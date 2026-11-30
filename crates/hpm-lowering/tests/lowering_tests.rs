@@ -55,6 +55,7 @@ const SPENDER: Address = address!("6666666666666666666666666666666666666666");
 const MATH_LIB: Address = address!("7777777777777777777777777777777777777777");
 const GUARD_ADDR: Address = address!("8888888888888888888888888888888888888888");
 const CALIBER: Address = address!("D1A2d9DF5db842DA2Ee81075Fa441602B2352915");
+const SAFE: Address = address!("9999999999999999999999999999999999999999");
 const WETH_ETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
 
 const fn sample_block_ref(chain: Chain) -> BlockRef {
@@ -1099,20 +1100,31 @@ fn multicall3_encodes_aggregate3_and_value_and_enforces_caller_and_default_erc20
         let mut holder_bound = wrap_eth.clone();
         holder_bound.native_value = U256::ZERO;
         holder_bound.caller_context = requirement;
+        let err = lower_bundle(
+            &base_request(ExecutionTarget::Multicall3, vec![holder_bound]),
+            &default_policy,
+        )
+        .expect_err("refused");
         assert!(
             matches!(
-                lower_bundle(
-                    &base_request(ExecutionTarget::Multicall3, vec![holder_bound]),
-                    &default_policy
-                ),
-                Err(LoweringError::UnsupportedCapability {
+                &err,
+                LoweringError::UnsupportedCapability {
                     code: DiagCode::E4005,
                     capability,
                     ..
-                }) if capability == missing
+                } if *capability == missing
             ),
-            "{requirement:?}"
+            "{requirement:?}: {err:?}"
         );
+        let expected = match requirement {
+            CallerContextRequirement::RequiresTxOrigin => {
+                "requires tx.origin == holder; only an EOA sending its own transaction (RawCalldata) provides it, so Multicall3 (0xcA11bde05977b3631167028862bE2a173976CA11) is refused (fail closed)"
+            }
+            _ => {
+                "requires msg.sender == holder, but Multicall3 (0xcA11bde05977b3631167028862bE2a173976CA11) calls it instead of the signing account; use RawCalldata"
+            }
+        };
+        assert!(err.to_string().contains(expected), "{err}");
     }
 }
 
@@ -1230,7 +1242,7 @@ fn holder_capabilities_meet_caller_context_requirements_per_account_stack() {
     let eoa = holder_capabilities(&AccountStack::Eoa(submitter));
     let safe = holder_capabilities(&AccountStack::Safe {
         safe: SafePin {
-            address: CALIBER,
+            address: SAFE,
             version: SafeVersion::V1_4_1,
             singleton: TARGET_A,
             singleton_codehash: B256::repeat_byte(0x51),

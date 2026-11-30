@@ -308,8 +308,9 @@ impl BackendCapFlags {
     pub const RUNTIME_RETURN_WIRING: u8 = 1 << 1;
     pub const SUPPORTS_NATIVE_VALUE: u8 = 1 << 2;
     pub const SUPPORTS_DELEGATECALL: u8 = 1 << 3;
-    pub const PRESERVES_ORIGIN_MSG_SENDER: u8 = 1 << 4;
+    pub const HOLDER_IS_MSG_SENDER: u8 = 1 << 4;   // EOA and Safe holders
     pub const REQUIRES_MERKLE_PROOF: u8 = 1 << 5;
+    pub const HOLDER_IS_TX_ORIGIN: u8 = 1 << 6;    // EOA holders only
 
     #[must_use]
     pub const fn new(bits: u8) -> Self {
@@ -327,7 +328,12 @@ pub struct BackendCapabilities {
     pub flags: BackendCapFlags,
     pub max_state_slots: u8,
 }
+
+/// Schema 2.0.0: the capabilities of a holder's account stack (ADR-029 §1).
+pub const fn holder_capabilities(stack: &AccountStack) -> BackendCapFlags;
 ```
+
+ADR-029 split the schema-1.x caller-context flag (bit 4) into `HOLDER_IS_MSG_SENDER` (bit 4) and `HOLDER_IS_TX_ORIGIN` (bit 6); `RawCalldata` carries both. A call that requires `msg.sender == holder` (`CallerContextRequirement::RequiresHolderMsgSender`) or `tx.origin == holder` (`RequiresTxOrigin`) is refused with `E4005` when the backend or holder lacks the matching bit, so `RequiresTxOrigin` is refused on a Safe.
 
 ### 3.1 Capability Matrix Across All Backends
 
@@ -346,7 +352,7 @@ pub struct BackendCapabilities {
 | `Weiroll` | Yes (1 tx) | **Yes** (`0x00..0x7f` state slots) | Yes (`flags = 0x03`) | Yes (`flags = 0x00`, allowlisted) | Weiroll VM / Smart Account | No |
 | `Makina` (`MediciV1` / `MakinaCoreV2` / `MakinaX`) | Yes (1 tx) | **Yes** (within approved instruction) | Dialect-dependent (golden-tested) | Dialect-restricted | Caliber / Safe Module | **Yes** (verified vs onchain root) |
 | `Multicall3` | Yes (1 tx) | **No** (`E4005` if `Transaction<T>` wired!) | Yes (`aggregate3Value`) | No | Multicall3 contract (`0xcA11...`) | No |
-| `RawCalldata` | **No** (sequential txs) | **No** (requires Receipt/Replan Barrier) | Yes (`tx.value`) | No | Originating EOA | No |
+| `RawCalldata` | **No** (sequential txs) | **No** (requires Receipt/Replan Barrier) | Yes (`tx.value`) | No | Originating EOA (also `tx.origin`; both holder bits) | No |
 
 ### 3.2 Exact Weiroll Command, Enso Safety Rules & State Layout
 

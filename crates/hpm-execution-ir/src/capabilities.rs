@@ -7,7 +7,7 @@
 use hpm_domain::{AccountStack, ExecutionTarget, MakinaDialect};
 use serde::{Deserialize, Serialize};
 
-/// Typed capability bitset matching `SPEC-02 §3` verbatim.
+/// Typed capability bitset matching `SPEC-02 §3` (bit 4 renamed and bit 6 added by ADR-029).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct BackendCapFlags(u8);
@@ -21,11 +21,14 @@ impl BackendCapFlags {
     pub const SUPPORTS_NATIVE_VALUE: u8 = 1 << 2;
     /// Bit 3: supports allowlisted `DELEGATECALL` sub-calls.
     pub const SUPPORTS_DELEGATECALL: u8 = 1 << 3;
-    /// Bit 4: every target sees the holder of the funds as `msg.sender` (EOA and Safe holders).
+    /// Bit 4: targets see the account that owns the positions as `msg.sender` (EOA and Safe
+    /// holders). In the schema 1.x matrix that account is the signing EOA, so only `RawCalldata`
+    /// sets it.
     pub const HOLDER_IS_MSG_SENDER: u8 = 1 << 4;
     /// Bit 5: requires an onchain Merkle leaf proof against an active verifier root.
     pub const REQUIRES_MERKLE_PROOF: u8 = 1 << 5;
-    /// Bit 6: every target sees the holder as `tx.origin` (EOA holders only, never a Safe).
+    /// Bit 6: targets see the account that owns the positions as `tx.origin` (EOA holders only,
+    /// never a Safe).
     pub const HOLDER_IS_TX_ORIGIN: u8 = 1 << 6;
 
     /// Constructs a capability bitset from raw flags.
@@ -197,6 +200,12 @@ mod tests {
         assert_eq!(
             bits(ExecutionTarget::Makina {
                 dialect: MakinaDialect::MakinaCoreV2
+            }),
+            0b0010_0111
+        );
+        assert_eq!(
+            bits(ExecutionTarget::Makina {
+                dialect: MakinaDialect::MakinaX
             }),
             0b0010_0111
         );
