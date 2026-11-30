@@ -478,9 +478,13 @@
         "AccountRefusal",
         "AnvilNode",
         "BaseUpgradeName",
+        "ClockRefusal",
         "ForkProofError",
         "ForkSource",
-        "ProofRole"
+        "GateDirection",
+        "GateObservation",
+        "GateSide",
+        "PlanExpectation"
       ],
       "key_functions": [
         "admit_account",
@@ -497,18 +501,25 @@
       ],
       "key_structs": [
         "AnvilLaunchConfig",
+        "BlockStamp",
+        "CallProbe",
+        "ChainClock",
+        "ChainTime",
+        "ClockAdvance",
         "DeployedProofSuite",
         "EphemeralAnvilHarness",
+        "GateEvidence",
         "LiveForkProofReport",
-        "PinnedForkBlock"
+        "PinnedForkBlock",
+        "RevertExpectation"
       ],
       "name": "hpm-fork-proofs",
       "public_api_counts": {
         "consts": 19,
-        "enums": 6,
+        "enums": 11,
         "functions": 11,
-        "structs": 5,
-        "traits": 0,
+        "structs": 12,
+        "traits": 1,
         "type_aliases": 0
       },
       "rustdoc_path": null,
@@ -1124,6 +1135,6 @@
       ]
     }
   ],
-  "first_party_pub_traits": 0,
+  "first_party_pub_traits": 1,
   "schema_version": "1.0.0"
 }
