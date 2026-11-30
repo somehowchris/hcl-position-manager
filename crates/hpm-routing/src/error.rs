@@ -27,6 +27,28 @@ pub enum RoutingError {
         min_required: U256,
     },
 
+    /// A trade's enforced floor share fell below a contributor's reference-price floor (`E6010`).
+    #[error(
+        "price deviation: enforced output {enforceable_out} < reference floor {reference_floor} for demand index {demand_index}"
+    )]
+    PriceDeviation {
+        /// Zero-based index of the [`crate::TokenDemand`] whose reference floor was missed.
+        demand_index: usize,
+        /// The contributor's share of the legs' enforced floor.
+        enforceable_out: U256,
+        /// The demand's reference-price floor ([`crate::TokenDemand::min_amount_out`]).
+        reference_floor: U256,
+    },
+
+    /// An exact-output target exceeds what the spend ceiling buys (`E6010`).
+    #[error("exact-output target {amount_out} unreachable: the spend ceiling buys {max_out}")]
+    CoverUnreachable {
+        /// Required output.
+        amount_out: U256,
+        /// Replayed output of the whole spend ceiling.
+        max_out: U256,
+    },
+
     /// External quote provider (`1inch v6`) invoked without explicit CLI opt-in (`E4021`).
     #[error("external swap quote provider requires explicit --allow-external-quote opt-in (E4021)")]
     ExternalQuoteDisabled,
@@ -170,6 +192,8 @@ impl RoutingError {
         match self {
             Self::Infeasible(_)
             | Self::InsufficientOutput { .. }
+            | Self::PriceDeviation { .. }
+            | Self::CoverUnreachable { .. }
             | Self::PoolState(_)
             | Self::TickWindowExhausted { .. }
             | Self::CurveNoConvergence { .. }
@@ -200,6 +224,8 @@ impl RoutingError {
             }
             Self::Infeasible(_)
             | Self::InsufficientOutput { .. }
+            | Self::PriceDeviation { .. }
+            | Self::CoverUnreachable { .. }
             | Self::InvalidSnapshot(_)
             | Self::PoolState(_)
             | Self::TickWindowExhausted { .. }

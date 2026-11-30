@@ -5,6 +5,10 @@
 //! and hop executes sequentially against a sparse overlay cloned ONLY per touched [`PoolId`],
 //! updating reserves, `sqrtPriceX96`, ticks, liquidity, Curve/Balancer balances, Pendle reserves,
 //! and ERC-4626 caps after EVERY hop so a shared pool is NEVER quoted twice from stale reserves!
+//!
+//! A [`SplitShape`] replays one split route at any input size (exact-output bisection), and
+//! [`enforce_reference_floors`] holds every contributor's enforced floor to its reference-price
+//! floor (design §5.5).
 
 use alloy_primitives::{Address, U256};
 use hpm_domain::{AssetId, AssetKind, Chain};
@@ -15,7 +19,7 @@ use smallvec::SmallVec;
 use crate::error::RoutingError;
 use crate::num::u256_mul_div_floor;
 use crate::subgraph::{CandidatePath, PathHop};
-use crate::types::{SwapLeg, default_protocol_id};
+use crate::types::{PositionAllocation, SwapLeg, default_protocol_id};
 
 /// Default per-crossed-tick gas overhead (`hpm_protocols::math::clmm::CLMM_PER_TICK_GAS`).
 pub const PER_TICK_GAS_UNITS: u64 = hpm_protocols::math::clmm::CLMM_PER_TICK_GAS;
@@ -54,6 +58,40 @@ pub struct ReplayedPath {
     pub gas_units: u64,
     /// Total initialized CLMM ticks crossed across all hops in the path.
     pub crossed_ticks: u32,
+}
+
+/// A split route independent of its size: candidate paths and their integer split weights.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitShape {
+    /// Candidate paths carrying flow, in split order.
+    pub paths: SmallVec<[CandidatePath; 8]>,
+    /// Integer split weight of each path (positive sum).
+    pub weights: SmallVec<[u64; 8]>,
+}
+
+impl SplitShape {
+    /// Exact-input replay of this shape for `amount_in` on a fresh overlay of `snapshot`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`replay_weighted_split`] errors.
+    pub fn replay(
+        &self,
+        snapshot: &PoolSnapshot,
+        chain: Chain,
+        amount_in: U256,
+        max_slippage_bps: u16,
+    ) -> Result<SplitReplayOutcome, RoutingError> {
+        let paths: SmallVec<[&CandidatePath; 8]> = self.paths.iter().collect();
+        replay_weighted_split(
+            snapshot,
+            chain,
+            &paths,
+            &self.weights,
+            amount_in,
+            max_slippage_bps,
+        )
+    }
 }
 
 /// Complete Stage-4 exact `U256` replay outcome for a split set of candidate paths.
@@ -306,6 +344,51 @@ pub fn replay_split_sequential(
         total_legs_gas,
         total_crossed_ticks,
     })
+}
+
+/// Quantizes `amount_in` over `weights` (remainder to the path with the best heuristic score) and
+/// replays the split sequentially, as Stage 3 evaluates every candidate active set.
+///
+/// # Errors
+///
+/// Returns [`RoutingError`] if quantization or sequential replay fails.
+pub fn replay_weighted_split(
+    snapshot: &PoolSnapshot,
+    chain: Chain,
+    paths: &[&CandidatePath],
+    weights: &[u64],
+    amount_in: U256,
+    max_slippage_bps: u16,
+) -> Result<SplitReplayOutcome, RoutingError> {
+    let best_marginal_idx = paths
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, p)| p.heuristic_score)
+        .map_or(0, |(i, _)| i);
+    let split_amounts = quantize_split_amounts_u256(amount_in, weights, best_marginal_idx)?;
+    replay_split_sequential(snapshot, chain, paths, &split_amounts, max_slippage_bps)
+}
+
+/// Holds every contributor's enforced floor share to its reference-price floor (design §5.5).
+///
+/// A leg's floor is `floor(replay_out · (10000 − max_slippage_bps) / 10000)`, replayed at the
+/// pool's fee cap; each contributor's share of it must reach the demand's `min_amount_out`, which
+/// a desired-state request sets to `reference_value · (10000 − max_price_deviation_bps) / 10000`.
+///
+/// # Errors
+///
+/// Returns [`RoutingError::PriceDeviation`] for the first contributor whose share falls short.
+pub fn enforce_reference_floors(allocations: &[PositionAllocation]) -> Result<(), RoutingError> {
+    allocations
+        .iter()
+        .find(|alloc| alloc.enforceable_min_amount_out < alloc.min_amount_out)
+        .map_or(Ok(()), |alloc| {
+            Err(RoutingError::PriceDeviation {
+                demand_index: alloc.demand_index,
+                enforceable_out: alloc.enforceable_min_amount_out,
+                reference_floor: alloc.min_amount_out,
+            })
+        })
 }
 
 /// Read-only exact single-hop quote delegating directly to `hpm_protocols::math::quote_pool_swap`.
