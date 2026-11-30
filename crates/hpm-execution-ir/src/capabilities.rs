@@ -126,6 +126,8 @@ pub const fn holder_capabilities(stack: &AccountStack) -> BackendCapFlags {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use alloy_primitives::{Address, B256, U256};
     use hpm_domain::{AccountCode, EoaAccount, SafePin, SafeVersion};
 
@@ -146,10 +148,10 @@ mod tests {
                 singleton: Address::repeat_byte(0x55),
                 singleton_codehash: B256::repeat_byte(0x51),
                 proxy_codehash: B256::repeat_byte(0x52),
-                owners: vec![Address::repeat_byte(0xa1)],
+                owners: BTreeSet::from([Address::repeat_byte(0xa1)]),
                 threshold: 1,
                 tx_guard: Address::ZERO,
-                modules: Vec::new(),
+                modules: BTreeSet::new(),
                 fallback_handler: Address::ZERO,
                 nonce: U256::ZERO,
             },
