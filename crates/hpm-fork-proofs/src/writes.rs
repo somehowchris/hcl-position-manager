@@ -50,6 +50,21 @@ enum Phase {
     Abandoned(StartedAdvance),
 }
 
+impl Phase {
+    /// Refuses a write while an advance is in progress or after one was abandoned.
+    const fn require_open(self) -> Result<(), ClockRefusal> {
+        match self {
+            Self::Open => Ok(()),
+            Self::Advancing(StartedAdvance { gate, secs }) => {
+                Err(ClockRefusal::AdvanceInProgress { gate, secs })
+            }
+            Self::Abandoned(StartedAdvance { gate, secs }) => {
+                Err(ClockRefusal::Unconfirmed { gate, secs })
+            }
+        }
+    }
+}
+
 /// The gate's state.
 #[derive(Debug)]
 struct GateState {
@@ -118,6 +133,18 @@ pub(crate) fn submit(
     params: Value,
 ) -> JoinHandle<Result<Vec<u8>, LinkError>> {
     writes.submitted(tx_hash);
+    send_recorded(link, writes, tx_hash, id, params)
+}
+
+/// [`submit`] for a transaction already recorded as unsettled (by
+/// [`ChainWrites::admit_handed_out_send`], in the same step as its admission).
+pub(crate) fn send_recorded(
+    link: &Arc<NodeLink>,
+    writes: &Arc<ChainWrites>,
+    tx_hash: B256,
+    id: Value,
+    params: Value,
+) -> JoinHandle<Result<Vec<u8>, LinkError>> {
     let (link, writes) = (Arc::clone(link), Arc::clone(writes));
     tokio::spawn(async move {
         let answer = link
@@ -159,15 +186,7 @@ impl ChainWrites {
 
     /// Refuses a write while an advance is in progress or after one was abandoned.
     fn require_open(&self) -> Result<(), ClockRefusal> {
-        match self.phase() {
-            Phase::Open => Ok(()),
-            Phase::Advancing(StartedAdvance { gate, secs }) => {
-                Err(ClockRefusal::AdvanceInProgress { gate, secs })
-            }
-            Phase::Abandoned(StartedAdvance { gate, secs }) => {
-                Err(ClockRefusal::Unconfirmed { gate, secs })
-            }
-        }
+        self.phase().require_open()
     }
 
     /// Refuses a harness write or clock move while a permit is held, an advance is in progress,
@@ -209,13 +228,17 @@ impl ChainWrites {
         self.state.lock().permit = false;
     }
 
-    /// Admits `eth_sendRawTransaction` from a client the harness handed out: only under a held
-    /// permit and while no advance is in progress or abandoned.
-    pub(crate) fn admit_handed_out_send(&self) -> Result<(), ForkProofError> {
-        self.require_open()?;
-        if !self.state.lock().permit {
+    /// Admits `eth_sendRawTransaction` of `tx_hash` from a client the harness handed out: only
+    /// under a held permit and while no advance is in progress or abandoned. The check and the
+    /// record of the transaction as unsettled are one step under the state lock, so a permit
+    /// released in between can never let the next writer start before this send settles.
+    pub(crate) fn admit_handed_out_send(&self, tx_hash: B256) -> Result<(), ForkProofError> {
+        let mut state = self.state.lock();
+        state.phase.require_open()?;
+        if !state.permit {
             return Err(WriteRefusal::NoPermit.into());
         }
+        state.unsettled.push(tx_hash);
         Ok(())
     }
 
@@ -349,5 +372,73 @@ impl std::fmt::Debug for WritePermit<'_> {
 impl Drop for WritePermit<'_> {
     fn drop(&mut self) {
         self.harness.chain_writes().end_permit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A handed-out send is admitted and recorded as unsettled in one step under the state
+    /// lock, so no permit release can fall between the check and the record.
+    #[test]
+    fn writes_admit_and_record_a_handed_out_send_in_one_step() {
+        let writes = ChainWrites::default();
+        let refused = |result: Result<(), ForkProofError>, why: &str| {
+            assert!(
+                matches!(result, Err(ForkProofError::Write(WriteRefusal::NoPermit))),
+                "{why}: {result:?}"
+            );
+        };
+        let first = B256::repeat_byte(0x01);
+        refused(writes.admit_handed_out_send(first), "no permit");
+        assert!(
+            writes.unsettled().is_empty(),
+            "a refused send is not recorded"
+        );
+
+        writes.state.lock().permit = true;
+        writes.admit_handed_out_send(first).unwrap();
+        assert_eq!(writes.unsettled(), [first], "admitted and recorded at once");
+        writes.end_permit();
+        refused(
+            writes.admit_handed_out_send(B256::repeat_byte(0x02)),
+            "permit released",
+        );
+        assert_eq!(
+            writes.unsettled(),
+            [first],
+            "an admitted send stays unsettled until its receipt"
+        );
+
+        writes.state.lock().permit = true;
+        let advance = StartedAdvance {
+            gate: "gate",
+            secs: 60,
+        };
+        for (phase, expected) in [
+            (
+                Phase::Advancing(advance),
+                ClockRefusal::AdvanceInProgress {
+                    gate: "gate",
+                    secs: 60,
+                },
+            ),
+            (
+                Phase::Abandoned(advance),
+                ClockRefusal::Unconfirmed {
+                    gate: "gate",
+                    secs: 60,
+                },
+            ),
+        ] {
+            writes.state.lock().phase = phase;
+            let result = writes.admit_handed_out_send(B256::repeat_byte(0x03));
+            assert!(
+                matches!(&result, Err(ForkProofError::Clock(refusal)) if *refusal == expected),
+                "{phase:?}: {result:?}"
+            );
+        }
+        assert_eq!(writes.unsettled(), [first], "nothing refused was recorded");
     }
 }

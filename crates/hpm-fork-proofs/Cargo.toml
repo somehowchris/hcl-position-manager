@@ -10,7 +10,6 @@ publish.workspace = true
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
-alloy-rpc-client.workspace = true
 alloy-rpc-types-eth.workspace = true
 alloy-sol-types.workspace = true
 axum.workspace = true
@@ -38,6 +37,7 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+alloy-rpc-client.workspace = true
 hpm-bridge.workspace = true
 hpm-indexer.workspace = true
 hpm-protocols.workspace = true
