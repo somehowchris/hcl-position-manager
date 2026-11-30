@@ -74,6 +74,14 @@ export default defineConfig({
     ["json", { outputFile: "test-results/ux-gates/playwright-report.json" }],
   ],
   outputDir: "test-results/ux-gates/artifacts",
+  webServer: process.env.E2E_START_SERVER === "1"
+    ? {
+        command: "npm run start",
+        url: baseURL,
+        reuseExistingServer: false,
+        env: { HPM_API_INTERNAL_URL: "http://127.0.0.1:1" },
+      }
+    : undefined,
   use: {
     baseURL,
     viewport: { width: 1440, height: 900 },

@@ -5,16 +5,15 @@
  *
  * - Strictly general RPC-only wallet reconstruction via `POST /api/hpm/v1/analyze`: the address
  *   input starts EMPTY (zero default / held-out addresses per `ADR-010`).
- * - Results carry an explicit provenance line; whenever the form drifts from the submitted query
- *   a saffron notice appears and CSV/JSON downloads are disabled until re-run. Backend answers for
- *   a different address, cost-basis method or earlier window are flagged, never silently shown.
+ * - Results retain the query that produced them. Exports require matching wallet, chain,
+ *   cost-basis method, and exact UTC endpoints, with no newer query pending or failed.
  * - Attribution reads the FINAL cumulative series values (never sums cumulative checkpoints) and
  *   closes on a hairline waterfall with a residual price/market row and a NAV mismatch check.
  * - Unknown lot PnL / borrow interest render "—" (never a fabricated 0.00).
  * - Browser-local reconcile reports every skipped CSV row and why.
  */
 
-import React, { useCallback, useId, useMemo, useState } from "react";
+import React, { useCallback, useId, useMemo, useRef, useState } from "react";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusBadge, StatusGlyph } from "@/components/glacier/StatusGlyph";
 import {
@@ -34,7 +33,8 @@ import {
   type WaterfallStep,
 } from "@/components/glacier/Surfaces";
 import { AddressChip, Amount, SvgPatternsDefs } from "@/components/glacier/FinancialPrimitives";
-import { analyzeWalletHistory } from "@/lib/api/client";
+import type { HistoryResponse } from "@/lib/api/adapters";
+import { analyzeWalletHistory, historyDateUnix, type HistoryQuery } from "@/lib/api/client";
 import type {
   ApiResult,
   CostBasisMethod,
@@ -61,12 +61,12 @@ const COST_BASIS_KEYS: Record<CostBasisMethod, MessageKey> = {
   specific_id: "history.costBasis.specific_id",
 };
 
-interface QueryParams {
-  readonly address: string;
-  readonly chain: string;
-  readonly fromDate: string;
-  readonly toDate: string;
-  readonly costBasisMethod: CostBasisMethod;
+type HistoryResult = ApiResult<HistoryResponse>;
+
+function formatHistoryWindow(from: number | null, to: number | null): string {
+  const stamp = (value: number | null) =>
+    value === null ? "—" : new Date(value * 1000).toISOString().replace(".000Z", "Z");
+  return `${stamp(from)} → ${stamp(to)}`;
 }
 
 function buildCsv(payload: HistoricalAnalyticsPayload): string {
@@ -141,30 +141,50 @@ function NotReported() {
   );
 }
 
-export function HistoricalAnalyticsView() {
+export function HistoricalAnalyticsView({
+  initialRange,
+}: {
+  readonly initialRange: { readonly fromDate: string; readonly toDate: string };
+}) {
   const { locale, t } = usePreferences();
   const formId = useId();
   const plot = usePlotWidth(720);
   const addressErrorId = `${formId}-address-error`;
+  const dateHintId = `${formId}-date-hint`;
+  const fromErrorId = `${formId}-from-error`;
+  const toErrorId = `${formId}-to-error`;
+  const specificIdHintId = `${formId}-specific-id-hint`;
   const staleNoticeId = `${formId}-stale-notice`;
+  const pendingNoticeId = `${formId}-pending-notice`;
+  const responseMismatchId = `${formId}-response-mismatch`;
 
   const [address, setAddress] = useState("");
   const [chain, setChain] = useState("Base");
-  const [fromDate, setFromDate] = useState("2026-09-01");
-  const [toDate, setToDate] = useState("2026-11-28");
+  const [fromDate, setFromDate] = useState(initialRange.fromDate);
+  const [toDate, setToDate] = useState(initialRange.toDate);
   const [costBasis, setCostBasis] = useState<CostBasisMethod>("fifo");
   const [addressTouched, setAddressTouched] = useState(false);
+  const [windowTouched, setWindowTouched] = useState(false);
 
-  const [submitted, setSubmitted] = useState<QueryParams | null>(null);
+  const requestGeneration = useRef(0);
+  const [pending, setPending] = useState<HistoryQuery | null>(null);
+  const [completed, setCompleted] = useState<{
+    query: HistoryQuery;
+    response: Extract<HistoryResult, { ok: true }>;
+  } | null>(null);
+  const [failure, setFailure] = useState<{
+    query: HistoryQuery;
+    response: Extract<HistoryResult, { ok: false }>;
+  } | null>(null);
   const [editingQuery, setEditingQuery] = useState(true);
-  const [result, setResult] = useState<ApiResult<HistoricalAnalyticsPayload> | null>(null);
-  const [loading, setLoading] = useState(false);
 
   const [curveMode, setCurveMode] = useState<"value" | "twr">("value");
   const [attributionMode, setAttributionMode] = useState<"bridge" | "periods">("bridge");
   const [bottomTab, setBottomTab] = useState<"lots" | "reconcile">("lots");
-  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [pointerIdx, setPointerIdx] = useState<number | null>(null);
+  const [keyboardIdx, setKeyboardIdx] = useState<number | null>(null);
   const [pinnedIdx, setPinnedIdx] = useState<number>(0);
+  const pinnedCardRef = useRef<HTMLElement>(null);
 
   const [toleranceBps, setToleranceBps] = useState(25);
   const [externalCsvText, setExternalCsvText] = useState("date,nav_usdc\n");
@@ -173,29 +193,49 @@ export function HistoricalAnalyticsView() {
   const trimmedAddress = address.trim();
   const addressValid = ADDRESS_RE.test(trimmedAddress);
   const showAddressError = addressTouched && !addressValid;
+  const fromUnix = historyDateUnix(fromDate, "start");
+  const toUnix = historyDateUnix(toDate, "end");
+  const reversedWindow = fromUnix !== null && toUnix !== null && fromUnix > toUnix;
+  const fromError = windowTouched && fromUnix === null;
+  const toError = windowTouched && (toUnix === null || reversedWindow);
+  const loading = pending !== null;
 
-  const runQuery = useCallback(async (params: QueryParams) => {
-    setLoading(true);
-    setExportNotice(null);
-    setSubmitted(params);
-    const res = await analyzeWalletHistory(params);
-    setResult(res);
-    if (res.ok) {
-      setEditingQuery(false);
-      if (res.data.checkpoints.length > 0) {
-        setPinnedIdx(res.data.checkpoints.length - 1);
-      }
-    }
-    setLoading(false);
+  const pinCheckpoint = useCallback((index: number) => {
+    setPinnedIdx(index);
+    setPointerIdx(null);
+    setKeyboardIdx(null);
   }, []);
+
+  const runQuery = useCallback(async (params: HistoryQuery) => {
+    const generation = ++requestGeneration.current;
+    setPending(params);
+    setFailure(null);
+    setExportNotice(null);
+    const res = await analyzeWalletHistory(params);
+    if (requestGeneration.current !== generation) return;
+
+    setPending(null);
+    if (res.ok) {
+      setCompleted({ query: params, response: res });
+      setEditingQuery(false);
+      pinCheckpoint(Math.max(0, res.data.payload.checkpoints.length - 1));
+    } else {
+      setFailure({ query: params, response: res });
+    }
+  }, [pinCheckpoint]);
 
   // Query fires strictly on form submission so a live mount has 0 unprompted network errors.
   const handleRunAnalysis = useCallback(
     async (ev: React.FormEvent) => {
       ev.preventDefault();
       setAddressTouched(true);
+      setWindowTouched(true);
       if (!ADDRESS_RE.test(address.trim())) {
         document.getElementById("history-address")?.focus();
+        return;
+      }
+      if (fromUnix === null || toUnix === null || reversedWindow) {
+        document.getElementById(fromUnix === null ? "history-from" : "history-to")?.focus();
         return;
       }
       await runQuery({
@@ -206,37 +246,45 @@ export function HistoricalAnalyticsView() {
         costBasisMethod: costBasis,
       });
     },
-    [address, chain, fromDate, toDate, costBasis, runQuery],
+    [address, chain, fromDate, toDate, fromUnix, toUnix, reversedWindow, costBasis, runQuery],
   );
 
-  const payload = result && result.ok ? result.data : null;
-  const isDemo = Boolean(result && result.ok && result.source === "demo");
+  const payload = completed?.response.data.payload ?? null;
+  const scope = completed?.response.data.scope;
+  const submitted = completed?.query;
+  const isDemo = completed?.response.source === "demo";
 
   // Form drift vs the query that produced the loaded results → stale, downloads locked.
   const isStale = Boolean(
-    payload &&
-      submitted &&
+    submitted &&
       (trimmedAddress.toLowerCase() !== submitted.address.toLowerCase() ||
         chain !== submitted.chain ||
         fromDate !== submitted.fromDate ||
         toDate !== submitted.toDate ||
         costBasis !== submitted.costBasisMethod),
   );
-  const addressMismatch = Boolean(
-    payload &&
-      submitted &&
-      payload.address &&
-      payload.address.toLowerCase() !== submitted.address.toLowerCase(),
-  );
+  const addressMismatch = Boolean(scope && submitted &&
+    (scope.walletAddress.toLowerCase() !== submitted.address.toLowerCase() ||
+      scope.exportAddress.toLowerCase() !== submitted.address.toLowerCase()));
+  const chainMismatch = Boolean(scope && submitted && scope.chain !== submitted.chain);
   const methodMismatch = Boolean(
-    payload && submitted && payload.costBasisMethod !== submitted.costBasisMethod,
+    scope && submitted && scope.costBasisMethod !== submitted.costBasisMethod,
   );
-  const windowStartsEarly = Boolean(
-    payload && submitted && payload.fromDate !== "—" && payload.fromDate < submitted.fromDate,
+  const requestedFrom = submitted ? historyDateUnix(submitted.fromDate, "start") : null;
+  const requestedTo = submitted ? historyDateUnix(submitted.toDate, "end") : null;
+  const windowMismatch = Boolean(
+    scope && (scope.fromUnixSecs !== requestedFrom || scope.toUnixSecs !== requestedTo ||
+      scope.fromUnixSecs === null || scope.toUnixSecs === null),
   );
+  const responseMismatch = addressMismatch || chainMismatch || methodMismatch || windowMismatch;
+  const exportDisabled = loading || Boolean(failure) || isStale || responseMismatch;
+  const exportDescription = loading || failure ? pendingNoticeId
+    : responseMismatch ? responseMismatchId : isStale ? staleNoticeId : undefined;
+  const returnedMethod = COST_BASIS_OPTIONS.find((option) => option === scope?.costBasisMethod);
+  const methodLabel = returnedMethod ? t(COST_BASIS_KEYS[returnedMethod]) : "—";
 
   const handleDownloadCsv = useCallback(() => {
-    if (!payload || isStale) return;
+    if (!payload || exportDisabled) return;
     const csv = buildCsv(payload);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -246,10 +294,10 @@ export function HistoricalAnalyticsView() {
     a.click();
     URL.revokeObjectURL(url);
     setExportNotice(t("history.exportedCsv"));
-  }, [payload, isStale, t]);
+  }, [payload, exportDisabled, t]);
 
   const handleDownloadJson = useCallback(() => {
-    if (!payload || isStale) return;
+    if (!payload || exportDisabled) return;
     const json = payload.reconciliationJson ?? JSON.stringify(payload, null, 2);
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -259,7 +307,7 @@ export function HistoricalAnalyticsView() {
     a.click();
     URL.revokeObjectURL(url);
     setExportNotice(t("history.exportedJson"));
-  }, [payload, isStale, t]);
+  }, [payload, exportDisabled, t]);
 
   // Segmented SVG paths that strictly break across unpriced checkpoints — ZERO interpolation.
   const chartGeometry = useMemo(() => {
@@ -404,8 +452,8 @@ export function HistoricalAnalyticsView() {
         : [];
 
     // Checkpoints before the requested From date are shaded and labeled (never silently mixed in).
-    const firstInWindow = submitted
-      ? pts.findIndex((c) => c.dateLabel >= submitted.fromDate)
+    const firstInWindow = requestedFrom !== null
+      ? pts.findIndex((c) => c.timestampUnixSecs >= requestedFrom)
       : 0;
     const outsideUntilX =
       firstInWindow > 0 ? (xFor(firstInWindow - 1) + xFor(firstInWindow)) / 2 : null;
@@ -428,7 +476,7 @@ export function HistoricalAnalyticsView() {
       cashflowMarkers,
       outsideUntilX,
     };
-  }, [payload, curveMode, submitted, plot.width]);
+  }, [payload, curveMode, requestedFrom, plot.width]);
 
   // FINAL cumulative attribution (series fields are cumulative to each checkpoint — never summed).
   const attribution = useMemo(() => {
@@ -530,7 +578,7 @@ export function HistoricalAnalyticsView() {
 
   const inBandCount = reconcile.rows.filter((r) => r.inBand).length;
   const outBandCount = reconcile.rows.length - inBandCount;
-  const cursorIdx = hoveredIdx ?? pinnedIdx;
+  const cursorIdx = keyboardIdx ?? pointerIdx ?? pinnedIdx;
   const activeCheckpoint = payload
     ? (payload.checkpoints[cursorIdx] ?? payload.checkpoints[0] ?? null)
     : null;
@@ -539,36 +587,39 @@ export function HistoricalAnalyticsView() {
     : null;
 
   const activeSeriesValue = curveMode === "value" ? activeCheckpoint?.swapRealizableBase : activeCheckpoint?.twrIndex;
+  const ccy = payload?.baseCurrency ?? "USDC";
+  const money = (n: number, signed = false) =>
+    formatDecimalString(n.toFixed(2), { locale, signed });
+  const activeSeriesLabel = activeSeriesValue == null
+    ? t(activeCheckpoint?.completeness === "unpriced" ? "fin.unpriced" : "history.attr.notReported")
+    : curveMode === "value"
+      ? `${money(activeSeriesValue)} ${ccy}`
+      : `${t("history.twrIndex")} ${money(activeSeriesValue)}`;
 
   const handleScrubberKeyDown = useCallback(
     (ev: React.KeyboardEvent<HTMLDivElement>) => {
       if (!payload || payload.checkpoints.length === 0) return;
       const last = payload.checkpoints.length - 1;
-      const cur = hoveredIdx ?? pinnedIdx;
-      if (ev.key === "ArrowLeft") {
+      const cur = keyboardIdx ?? pinnedIdx;
+      if (ev.key === "ArrowLeft" || ev.key === "ArrowDown") {
         ev.preventDefault();
-        setHoveredIdx(Math.max(0, cur - 1));
-      } else if (ev.key === "ArrowRight") {
+        setKeyboardIdx(Math.max(0, cur - 1));
+      } else if (ev.key === "ArrowRight" || ev.key === "ArrowUp") {
         ev.preventDefault();
-        setHoveredIdx(Math.min(last, cur + 1));
+        setKeyboardIdx(Math.min(last, cur + 1));
       } else if (ev.key === "Home") {
         ev.preventDefault();
-        setHoveredIdx(0);
+        setKeyboardIdx(0);
       } else if (ev.key === "End") {
         ev.preventDefault();
-        setHoveredIdx(last);
+        setKeyboardIdx(last);
       } else if (ev.key === "Enter" || ev.key === " ") {
         ev.preventDefault();
-        setPinnedIdx(cur);
-        setHoveredIdx(null);
+        pinCheckpoint(cur);
       }
     },
-    [payload, hoveredIdx, pinnedIdx],
+    [payload, keyboardIdx, pinnedIdx, pinCheckpoint],
   );
-
-  const ccy = payload?.baseCurrency ?? "USDC";
-  const money = (n: number, signed = false) =>
-    formatDecimalString(n.toFixed(2), { locale, signed });
 
   const fieldClass =
     "w-full rounded-xl border border-line-control bg-sheet px-3 py-2 text-ink min-h-10";
@@ -653,8 +704,8 @@ export function HistoricalAnalyticsView() {
                 type="button"
                 data-testid="history-export-csv"
                 onClick={handleDownloadCsv}
-                disabled={isStale}
-                aria-describedby={isStale ? staleNoticeId : undefined}
+                disabled={exportDisabled}
+                aria-describedby={exportDescription}
                 className="firn-ghost-btn type-caption min-h-9 disabled:cursor-not-allowed disabled:text-ink-3"
               >
                 {t("history.exportCsv2")}
@@ -663,8 +714,8 @@ export function HistoricalAnalyticsView() {
                 type="button"
                 data-testid="history-export-json"
                 onClick={handleDownloadJson}
-                disabled={isStale}
-                aria-describedby={isStale ? staleNoticeId : undefined}
+                disabled={exportDisabled}
+                aria-describedby={exportDescription}
                 className="firn-ghost-btn type-caption min-h-9 disabled:cursor-not-allowed disabled:text-ink-3"
               >
                 {t("history.exportJson")}
@@ -688,7 +739,7 @@ export function HistoricalAnalyticsView() {
             {" · "}
             {payload.chain} · <span className="type-hash">{payload.fromDate}</span> →{" "}
             <span className="type-hash">{payload.toDate}</span> ·{" "}
-            {t(COST_BASIS_KEYS[payload.costBasisMethod])}
+            {methodLabel}
           </p>
           <button
             type="button"
@@ -704,10 +755,11 @@ export function HistoricalAnalyticsView() {
           <form
             onSubmit={handleRunAnalysis}
             noValidate
+            aria-busy={loading}
             data-testid="history-query-form"
-            className="grid grid-cols-1 gap-3 md:grid-cols-12 items-start"
+            className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-12 items-start"
           >
-            <div className="md:col-span-5 space-y-1">
+            <div className="xl:col-span-4 min-w-0 space-y-1">
               <label htmlFor="history-address" className="block type-caption font-medium text-ink-2">
                 {t("history.addressLabel")}
               </label>
@@ -721,6 +773,7 @@ export function HistoricalAnalyticsView() {
                 aria-required="true"
                 aria-invalid={showAddressError}
                 aria-describedby={showAddressError ? addressErrorId : undefined}
+                disabled={loading}
                 value={address}
                 onChange={(ev) => setAddress(ev.target.value)}
                 onBlur={() => {
@@ -736,12 +789,13 @@ export function HistoricalAnalyticsView() {
               )}
             </div>
 
-            <div className="md:col-span-2 space-y-1">
+            <div className="xl:col-span-2 min-w-0 space-y-1">
               <label htmlFor="history-chain" className="block type-caption font-medium text-ink-2">
                 {t("history.chainLabel")}
               </label>
               <select
                 id="history-chain"
+                disabled={loading}
                 value={chain}
                 onChange={(ev) => setChain(ev.target.value)}
                 className={`${fieldClass} type-caption font-medium`}
@@ -753,7 +807,7 @@ export function HistoricalAnalyticsView() {
               </select>
             </div>
 
-            <div className="md:col-span-2 space-y-1">
+            <div className="xl:col-span-2 min-w-0 space-y-1">
               <label htmlFor="history-from" className="block type-caption font-medium text-ink-2">
                 {t("history.fromLabel")} (YYYY-MM-DD)
               </label>
@@ -762,14 +816,23 @@ export function HistoricalAnalyticsView() {
                 type="text"
                 inputMode="numeric"
                 pattern="\d{4}-\d{2}-\d{2}"
+                required
+                disabled={loading}
+                aria-invalid={fromError}
+                aria-describedby={fromError ? `${dateHintId} ${fromErrorId}` : dateHintId}
                 placeholder="YYYY-MM-DD"
                 value={fromDate}
                 onChange={(ev) => setFromDate(ev.target.value)}
                 className={`${fieldClass} type-hash`}
               />
+              {fromError && (
+                <p id={fromErrorId} className="type-caption text-garnet-ink">
+                  {t("history.invalidDate")}
+                </p>
+              )}
             </div>
 
-            <div className="md:col-span-2 space-y-1">
+            <div className="xl:col-span-2 min-w-0 space-y-1">
               <label htmlFor="history-to" className="block type-caption font-medium text-ink-2">
                 {t("history.toLabel")} (YYYY-MM-DD)
               </label>
@@ -778,58 +841,75 @@ export function HistoricalAnalyticsView() {
                 type="text"
                 inputMode="numeric"
                 pattern="\d{4}-\d{2}-\d{2}"
+                required
+                disabled={loading}
+                aria-invalid={toError}
+                aria-describedby={toError ? `${dateHintId} ${toErrorId}` : dateHintId}
                 placeholder="YYYY-MM-DD"
                 value={toDate}
                 onChange={(ev) => setToDate(ev.target.value)}
                 className={`${fieldClass} type-hash`}
               />
+              {toError && (
+                <p id={toErrorId} className="type-caption text-garnet-ink">
+                  {t(toUnix === null ? "history.invalidDate" : "history.reversedWindow")}
+                </p>
+              )}
             </div>
 
-            <div className="md:col-span-1 space-y-1">
+            <div className="xl:col-span-2 min-w-0 space-y-1">
               <label htmlFor="history-cost-basis" className="block type-caption font-medium text-ink-2">
                 {t("history.costBasisLabel")}
               </label>
               <select
                 id="history-cost-basis"
                 data-testid="history-cost-basis-select"
+                aria-describedby={specificIdHintId}
+                disabled={loading}
                 value={costBasis}
                 onChange={(ev) => setCostBasis(ev.target.value as CostBasisMethod)}
                 className={`${fieldClass} px-2 type-caption font-medium`}
               >
                 {COST_BASIS_OPTIONS.map((m) => (
-                  <option key={m} value={m}>
+                  <option key={m} value={m} disabled={m === "specific_id"}>
                     {t(COST_BASIS_KEYS[m])}
                   </option>
                 ))}
               </select>
+              <p id={specificIdHintId} className="type-caption text-ink-2">
+                {t("history.specificIdHint")}
+              </p>
             </div>
 
-            <div className="md:col-span-12 flex items-center justify-end gap-2 pt-1">
-              {payload && !isStale && (
+            <div className="sm:col-span-2 xl:col-span-12 flex flex-wrap items-center justify-between gap-3 pt-1">
+              <p id={dateHintId} className="type-caption text-ink-2">{t("history.dateHint")}</p>
+              <div className="ms-auto flex items-center gap-2">
+                {payload && !isStale && !loading && (
+                  <button
+                    type="button"
+                    onClick={() => setEditingQuery(false)}
+                    className="firn-ghost-btn type-caption min-h-9"
+                  >
+                    {t("history.collapseQuery")}
+                  </button>
+                )}
                 <button
-                  type="button"
-                  onClick={() => setEditingQuery(false)}
-                  className="firn-ghost-btn type-caption min-h-9"
+                  type="submit"
+                  data-testid="history-run-btn"
+                  data-variant="primary"
+                  disabled={loading}
+                  className="firn-pill-cta px-6 py-2.5 type-body-sm min-h-10"
                 >
-                  {t("history.collapseQuery")}
+                  {loading ? t("history.reconstructing") : t("history.runAnalysis")}
                 </button>
-              )}
-              <button
-                type="submit"
-                data-testid="history-run-btn"
-                data-variant="primary"
-                disabled={loading}
-                className="firn-pill-cta px-6 py-2.5 type-body-sm min-h-10"
-              >
-                {loading ? t("history.reconstructing") : t("history.runAnalysis")}
-              </button>
+              </div>
             </div>
           </form>
         </EditorialSheet>
       )}
 
       {/* Ready prompt before the first query (0 unprompted 503 console errors on live mount) */}
-      {result === null && !loading && (
+      {!completed && !failure && !loading && (
         <EditorialSheet as="section" data-testid="history-ready-state">
           <div className="grid grid-cols-1 gap-6 md:grid-cols-12 items-center">
             <div className="md:col-span-7 space-y-2.5">
@@ -843,11 +923,20 @@ export function HistoricalAnalyticsView() {
         </EditorialSheet>
       )}
 
-      {/* Fail-closed HTTP 503 offline state */}
-      {result && !result.ok && (
+      {failure && (
         <OfflineStateCard
-          onRetry={submitted ? () => void runQuery(submitted) : undefined}
-          detail={result.detail}
+          onRetry={() => {
+            setAddress(failure.query.address);
+            setChain(failure.query.chain);
+            setFromDate(failure.query.fromDate);
+            setToDate(failure.query.toDate);
+            setCostBasis(failure.query.costBasisMethod);
+            setEditingQuery(true);
+            return runQuery(failure.query);
+          }}
+          detail={failure.response.detail}
+          status={failure.response.status}
+          title={failure.response.title}
         />
       )}
 
@@ -860,7 +949,7 @@ export function HistoricalAnalyticsView() {
       {payload && attribution && (
         <>
           {/* Honesty & drift notices (provenance already lives in the compact summary bar when collapsed) */}
-          {(editingQuery || isStale || addressMismatch || methodMismatch || windowStartsEarly) && (
+          {(editingQuery || exportDisabled) && (
             <div className="space-y-2" data-testid="history-provenance">
               {editingQuery && (
                 <p className="type-caption text-ink-2" data-ui-number="true">
@@ -870,7 +959,18 @@ export function HistoricalAnalyticsView() {
                   </bdi>
                   {" · "}
                   {payload.chain} · {payload.fromDate} → {payload.toDate} ·{" "}
-                  {t(COST_BASIS_KEYS[payload.costBasisMethod])}
+                  {methodLabel}
+                </p>
+              )}
+
+              {(loading || failure) && (
+                <p
+                  id={pendingNoticeId}
+                  role="status"
+                  className="type-caption text-ink-2"
+                  data-testid="history-retained-result"
+                >
+                  {t(loading ? "history.pendingShowingPrevious" : "history.failedShowingPrevious")}
                 </p>
               )}
 
@@ -887,35 +987,48 @@ export function HistoricalAnalyticsView() {
                 </p>
               )}
 
-              {(addressMismatch || methodMismatch || windowStartsEarly) && (
-                <ul className="space-y-1 type-caption text-saffron-ink" data-testid="history-response-mismatch">
-                  {addressMismatch && submitted && (
+              {responseMismatch && submitted && scope && (
+                <ul
+                  id={responseMismatchId}
+                  className="space-y-1 type-caption text-saffron-ink"
+                  data-testid="history-response-mismatch"
+                >
+                  <li className="font-medium">{t("history.mismatchDownloads")}</li>
+                  {addressMismatch && (
                     <li className="flex items-start gap-1.5">
                       <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
-                      <span>
-                        {t("history.addressMismatchLead")}{" "}
-                        <bdi dir="ltr" className="type-hash">{truncateAddress(payload.address)}</bdi>,{" "}
-                        {t("history.addressMismatchTail")}{" "}
-                        <bdi dir="ltr" className="type-hash">{truncateAddress(submitted.address)}</bdi>.
-                      </span>
+                      <span>{t("history.addressMismatch")}</span>
                     </li>
                   )}
-                  {methodMismatch && submitted && (
+                  {chainMismatch && (
+                    <li className="flex items-start gap-1.5">
+                      <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
+                      <span>{t("history.chainMismatch")} {payload.chain} ≠ {submitted.chain}</span>
+                    </li>
+                  )}
+                  {methodMismatch && (
                     <li className="flex items-start gap-1.5">
                       <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
                       <span>
-                        {t("history.methodMismatch")} {t(COST_BASIS_KEYS[payload.costBasisMethod])} ≠{" "}
+                        {t("history.methodMismatch")} {methodLabel} ≠{" "}
                         {t(COST_BASIS_KEYS[submitted.costBasisMethod])}
                       </span>
                     </li>
                   )}
-                  {windowStartsEarly && submitted && (
+                  {windowMismatch && (
                     <li className="flex items-start gap-1.5">
                       <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
-                      <span>
-                        {t("history.windowEarlyLead")} {payload.fromDate},{" "}
-                        {t("history.windowEarlyTail")} {submitted.fromDate}.
-                      </span>
+                      <div className="min-w-0">
+                        <p>{t("history.windowMismatch")}</p>
+                        <p className="break-words">
+                          {t("history.windowReturned")}{" "}
+                          <bdi dir="ltr" className="type-hash">{formatHistoryWindow(scope.fromUnixSecs, scope.toUnixSecs)}</bdi>
+                        </p>
+                        <p className="break-words">
+                          {t("history.windowRequested")}{" "}
+                          <bdi dir="ltr" className="type-hash">{formatHistoryWindow(requestedFrom, requestedTo)}</bdi>
+                        </p>
+                      </div>
                     </li>
                   )}
                 </ul>
@@ -1013,10 +1126,7 @@ export function HistoricalAnalyticsView() {
                       </h2>
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 type-caption text-ink-2">
                         <span data-ui-number="true">
-                          {activeCheckpoint.dateLabel} ·{" "}
-                          {activeSeriesValue == null
-                            ? t("fin.unpriced")
-                            : `${money(activeSeriesValue)}${curveMode === "value" ? ` ${ccy}` : ""}`}
+                          {activeCheckpoint.dateLabel} · {activeSeriesLabel}
                         </span>
                         {curveMode === "value" && (
                           <span className="inline-flex items-center gap-1.5">
@@ -1055,7 +1165,7 @@ export function HistoricalAnalyticsView() {
                     className="viz-stage viz-series-stage w-full h-auto block"
                     data-testid="history-nav-svg"
                     role="img"
-                    aria-label={t("history.chartAria")}
+                    aria-label={t(curveMode === "twr" ? "history.chartTwrAria" : "history.chartAria")}
                   >
                     {/* Checkpoints before the requested window: shaded + labeled */}
                     {chartGeometry.outsideUntilX !== null && (
@@ -1221,33 +1331,33 @@ export function HistoricalAnalyticsView() {
                         <g
                           key={`${c.timestampUnixSecs}-${idx}`}
                           className="viz-timeline-hit"
-                          onMouseEnter={() => setHoveredIdx(idx)}
-                          onMouseLeave={() => setHoveredIdx(null)}
-                          onClick={() => setPinnedIdx(idx)}
+                          onMouseEnter={() => setPointerIdx(idx)}
+                          onMouseLeave={() => setPointerIdx(null)}
+                          onClick={() => pinCheckpoint(idx)}
                         >
                           <rect x={hitStart} y="16" width={Math.max(0, hitEnd - hitStart)} height="164" fill="transparent" />
+                          {(isPinned || isCursor) && (
+                            <line
+                              x1={cx}
+                              y1="22"
+                              x2={cx}
+                              y2="168"
+                              stroke="var(--glacier)"
+                              strokeWidth={isPinned ? "1.25" : "1"}
+                              strokeDasharray={isPinned ? undefined : "3 3"}
+                              pointerEvents="none"
+                            />
+                          )}
                           {val === null ? (
-                            <g>
-                              <rect x={cx - 8} y="22" width="16" height="146" fill="var(--well)" fillOpacity="0.7" />
-                              <circle cx={cx} cy="168" r="4.5" fill="var(--sheet)" stroke="var(--ink-2)" strokeWidth="1.5" />
+                            <g pointerEvents="none">
+                              <rect x={cx - 8} y="22" width="16" height="146" fill="var(--well)" fillOpacity="0.5" />
+                              <circle cx={cx} cy="168" r="4.5" fill="var(--sheet)" stroke={isCursor || isPinned ? "var(--glacier)" : "var(--ink-2)"} strokeWidth="1.5" />
                               <text x={clampedLabelX} y="186" textAnchor="middle" fill="var(--ink-2)" fontSize="11">
                                 <tspan fontFamily="var(--font-mono)">{c.dateLabel}</tspan>
-                                {` · ${t("fin.unpriced")}`}
+                                {` · ${t(c.completeness === "unpriced" ? "fin.unpriced" : "history.unavailablePoint")}`}
                               </text>
                             </g>
                           ) : (
-                            <>
-                              {(isPinned || isCursor) && (
-                                <line
-                                  x1={cx}
-                                  y1="22"
-                                  x2={cx}
-                                  y2="168"
-                                  stroke="var(--glacier)"
-                                  strokeWidth={isPinned ? "1.25" : "1"}
-                                  strokeDasharray={isPinned ? undefined : "3 3"}
-                                />
-                              )}
                               <circle
                                 cx={cx}
                                 cy={chartGeometry.yForVal(val)}
@@ -1255,8 +1365,8 @@ export function HistoricalAnalyticsView() {
                                 fill={isPinned || isCursor ? "var(--glacier)" : "var(--viz-coral)"}
                                 stroke={isPinned ? "var(--sheet)" : "none"}
                                 strokeWidth={isPinned ? 1.5 : 0}
+                                pointerEvents="none"
                               />
-                            </>
                           )}
                         </g>
                       );
@@ -1273,13 +1383,14 @@ export function HistoricalAnalyticsView() {
                       aria-valuemin={1}
                       aria-valuemax={payload.checkpoints.length}
                       aria-valuenow={cursorIdx + 1}
-                      aria-valuetext={`${activeCheckpoint.dateLabel} — ${
-                        activeCheckpoint.swapRealizableBase !== null
-                          ? `${money(activeCheckpoint.swapRealizableBase)} ${ccy}`
-                          : t("fin.unpriced")
-                      }`}
+                      aria-valuetext={`${activeCheckpoint.dateLabel} · ${activeSeriesLabel}`}
+                      onFocus={() => {
+                        setPointerIdx(null);
+                        setKeyboardIdx(pinnedIdx);
+                      }}
+                      onBlur={() => setKeyboardIdx(null)}
                       onKeyDown={handleScrubberKeyDown}
-                      className="inline-flex items-center gap-2 rounded-lg border border-rule bg-sheet px-2.5 py-1 type-caption text-ink"
+                      className="inline-flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-rule bg-sheet px-2.5 py-1 type-caption text-ink"
                     >
                       <span className="type-hash font-medium" data-ui-number="true">
                         {activeCheckpoint.dateLabel}
@@ -1295,10 +1406,7 @@ export function HistoricalAnalyticsView() {
                         data-testid="history-checkpoint-prev"
                         aria-label={t("history.checkpointPrev")}
                         disabled={pinnedIdx <= 0}
-                        onClick={() => {
-                          setHoveredIdx(null);
-                          setPinnedIdx((p) => Math.max(0, p - 1));
-                        }}
+                        onClick={() => pinCheckpoint(Math.max(0, pinnedIdx - 1))}
                         className="firn-ghost-btn type-caption min-h-8 disabled:text-ink-3"
                       >
                         ←
@@ -1308,15 +1416,27 @@ export function HistoricalAnalyticsView() {
                         data-testid="history-checkpoint-next"
                         aria-label={t("history.checkpointNext")}
                         disabled={pinnedIdx >= payload.checkpoints.length - 1}
-                        onClick={() => {
-                          setHoveredIdx(null);
-                          setPinnedIdx((p) => Math.min(payload.checkpoints.length - 1, p + 1));
-                        }}
+                        onClick={() => pinCheckpoint(Math.min(payload.checkpoints.length - 1, pinnedIdx + 1))}
                         className="firn-ghost-btn type-caption min-h-8 disabled:text-ink-3"
                       >
                         →
                       </button>
                     </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 type-caption">
+                    <p className="min-w-0 text-ink-2" data-testid="history-pin-summary">
+                      {t("history.pinnedCheckpoint")}{" "}
+                      <bdi dir="ltr" className="type-hash">
+                        {pinnedCheckpoint.dateLabel} · #{formatInteger(pinnedCheckpoint.blockNumber, locale)}
+                      </bdi>
+                    </p>
+                    <button
+                      type="button"
+                      className="firn-ghost-btn type-caption min-h-8 xl:hidden"
+                      onClick={() => pinnedCardRef.current?.focus()}
+                    >
+                      {t("history.pinDetails")}
+                    </button>
                   </div>
 
                   {/* Aligned exit gap strip (bps) */}
@@ -1363,7 +1483,7 @@ export function HistoricalAnalyticsView() {
                             fill={idx === pinnedIdx ? "var(--glacier)" : "url(#eg-gap)"}
                             stroke="var(--ink-2)"
                             strokeWidth="0.75"
-                            onClick={() => setPinnedIdx(idx)}
+                            onClick={() => pinCheckpoint(idx)}
                             className="cursor-pointer"
                           />
                         );
@@ -1375,7 +1495,13 @@ export function HistoricalAnalyticsView() {
               </EditorialSheet>
 
               {/* The view's ONLY elevated card: Pinned Checkpoint */}
-              <aside className="xl:col-span-4" aria-labelledby="history-pinned-title" data-testid="history-pinned-card">
+              <aside
+                ref={pinnedCardRef}
+                tabIndex={-1}
+                className="min-w-0 scroll-mt-24 xl:col-span-4"
+                aria-labelledby="history-pinned-title"
+                data-testid="history-pinned-card"
+              >
                 <EditorialSheet elevated className="p-5 space-y-3">
                   <div className="flex items-center justify-between gap-2 pb-2 border-b border-rule">
                     <h2 id="history-pinned-title" className="type-title text-ink">
@@ -1547,8 +1673,10 @@ export function HistoricalAnalyticsView() {
             ) : (
               <figure className="m-0 space-y-2">
                 <svg
-                  viewBox="0 0 720 172"
-                  className="viz-stage w-full h-44 block"
+                  viewBox={`0 0 ${chartGeometry.width} 172`}
+                  style={{ maxWidth: chartGeometry.width }}
+                  className="viz-stage w-full h-auto block"
+                  data-testid="history-period-svg"
                   role="img"
                   aria-label={t("history.periods.aria")}
                 >
@@ -1641,7 +1769,7 @@ export function HistoricalAnalyticsView() {
                 onClick={() => setBottomTab("lots")}
                 className="firn-tab type-body-sm"
               >
-                {t("history.tabLots")} · {t(COST_BASIS_KEYS[payload.costBasisMethod])}
+                {t("history.tabLots")} · {methodLabel}
               </button>
               <button
                 type="button"
@@ -1663,7 +1791,7 @@ export function HistoricalAnalyticsView() {
                 role="tabpanel"
                 aria-labelledby="history-tab-lots"
                 tabIndex={0}
-                className="overflow-x-auto"
+                className="relative overflow-x-auto"
               >
                 <table className="w-full border-collapse text-start min-w-160" aria-label={t("history.lots.aria")}>
                   <thead>
@@ -1795,7 +1923,7 @@ export function HistoricalAnalyticsView() {
                         </div>
                       </div>
                     )}
-                    <div tabIndex={0} role="region" aria-label={t("history.reconcile.aria")} className="overflow-x-auto">
+                    <div tabIndex={0} role="region" aria-label={t("history.reconcile.aria")} className="relative overflow-x-auto">
                       <table className="w-full border-collapse text-start">
                         <thead>
                           <tr className="border-b border-rule">

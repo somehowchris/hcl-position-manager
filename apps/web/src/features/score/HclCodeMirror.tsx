@@ -5,15 +5,15 @@
  * (ADR-026 / SPEC-10 §6.5).
  *
  * - Enforces `var(--font-mono)` on `.cm-scroller`, `.cm-content`, and `.cm-gutters`.
- * - Tall viewport-filling container (`h-136` = 544px) with keyboard-accessible scroll region.
+ * - Responsive editing surface with a keyboard-accessible scroll region.
  * - `EditorView.lineWrapping`: SHA-256 pins and addresses wrap instead of silently clipping.
  * - Inline `miette`-style error/warning underlines.
  * - Optional `focusLine`: saffron `cm-focus-target` line decoration, scrolled into view
  *   (used by `/score?step=<id>` deep links from the Review Desk HazardSlab).
  */
 
-import React, { useEffect, useRef } from "react";
-import { EditorState } from "@codemirror/state";
+import React, { useEffect, useRef, useState } from "react";
+import { Annotation, Compartment, EditorState, Transaction } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
@@ -27,6 +27,8 @@ import {
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import type { HclDiagnosticItem } from "@/lib/api/types";
+
+const externalValue = Annotation.define<boolean>();
 
 const HCL_KEYWORDS = new Set([
   "workspace",
@@ -211,6 +213,7 @@ export interface HclCodeMirrorProps {
   readonly value: string;
   readonly diagnostics: readonly HclDiagnosticItem[];
   readonly onChange: (next: string) => void;
+  readonly recordExternalEdit?: boolean;
   /** 1-based line to highlight and scroll into view, or `null`. */
   readonly focusLine?: number | null;
   readonly contentAriaLabel?: string;
@@ -221,12 +224,17 @@ export function HclCodeMirror({
   value,
   diagnostics,
   onChange,
+  recordExternalEdit = false,
   focusLine = null,
   contentAriaLabel = "HCL strategy source editor",
   regionAriaLabel = "HCL strategy code editor",
 }: HclCodeMirrorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const [diagnosticConfig] = useState(() => new Compartment());
+  const [focusConfig] = useState(() => new Compartment());
+  const [labelConfig] = useState(() => new Compartment());
+  const initialValue = useRef(value);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
@@ -235,7 +243,7 @@ export function HclCodeMirror({
     if (!host) return;
 
     const state = EditorState.create({
-      doc: value,
+      doc: initialValue.current,
       extensions: [
         glacierTheme,
         lineNumbers(),
@@ -245,13 +253,11 @@ export function HclCodeMirror({
         keymap.of([...defaultKeymap, ...historyKeymap]),
         EditorView.lineWrapping,
         monochromeHclPlugin,
-        buildDiagnosticPlugin(diagnostics),
-        buildFocusLinePlugin(focusLine),
-        EditorView.contentAttributes.of({
-          "aria-label": contentAriaLabel,
-        }),
+        diagnosticConfig.of([]),
+        focusConfig.of([]),
+        labelConfig.of([]),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
+          if (update.transactions.some((tx) => tx.docChanged && !tx.annotation(externalValue))) {
             onChangeRef.current(update.state.doc.toString());
           }
         }),
@@ -261,38 +267,55 @@ export function HclCodeMirror({
     const view = new EditorView({ state, parent: host });
     view.scrollDOM.setAttribute("tabindex", "0");
     view.scrollDOM.setAttribute("role", "region");
-    view.scrollDOM.setAttribute("aria-label", regionAriaLabel);
     viewRef.current = view;
-
-    if (focusLine !== null && focusLine >= 1 && focusLine <= view.state.doc.lines) {
-      const target = view.state.doc.line(focusLine);
-      view.dispatch({ effects: EditorView.scrollIntoView(target.from, { y: "center" }) });
-    }
 
     return () => {
       view.destroy();
       viewRef.current = null;
     };
-    // Rebuild cleanly when diagnostics or the focus target change so decorations stay exact
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [diagnostics, focusLine, contentAriaLabel, regionAriaLabel]);
+  }, [diagnosticConfig, focusConfig, labelConfig]);
 
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     const current = view.state.doc.toString();
     if (current !== value) {
+      const changes = recordExternalEdit && value.endsWith(current)
+        ? { from: 0, insert: value.slice(0, value.length - current.length) }
+        : { from: 0, to: current.length, insert: value };
       view.dispatch({
-        changes: { from: 0, to: current.length, insert: value },
+        changes,
+        annotations: [externalValue.of(true), Transaction.addToHistory.of(recordExternalEdit)],
       });
     }
-  }, [value]);
+  }, [value, recordExternalEdit]);
+
+  useEffect(() => {
+    viewRef.current?.dispatch({ effects: diagnosticConfig.reconfigure(buildDiagnosticPlugin(diagnostics)) });
+  }, [diagnosticConfig, diagnostics]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({ effects: focusConfig.reconfigure(buildFocusLinePlugin(focusLine)) });
+    if (focusLine !== null && focusLine >= 1 && focusLine <= view.state.doc.lines && !view.hasFocus) {
+      const target = view.state.doc.line(focusLine);
+      view.dispatch({ effects: EditorView.scrollIntoView(target.from, { y: "center" }) });
+    }
+  }, [focusConfig, focusLine]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.scrollDOM.setAttribute("aria-label", regionAriaLabel);
+    view.dispatch({ effects: labelConfig.reconfigure(EditorView.contentAttributes.of({ "aria-label": contentAriaLabel })) });
+  }, [labelConfig, contentAriaLabel, regionAriaLabel]);
 
   return (
     <div
       ref={hostRef}
       data-testid="score-codemirror-editor"
-      className="glacier-cm-host h-136 w-full overflow-hidden rounded-xl border border-rule bg-sheet"
+      className="glacier-cm-host h-96 w-full overflow-hidden rounded-xl border border-rule bg-sheet sm:h-136"
     />
   );
 }

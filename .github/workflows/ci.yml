@@ -184,5 +184,15 @@ jobs:
         run: npm run typecheck
       - name: Lint Web Sources (oxlint --deny-warnings)
         run: npm run lint
+      - name: Typecheck and Lint Storybook
+        run: npm run check:storybook
       - name: Production Build (next build)
         run: npm run build
+      - name: Install Chromium for Web UI Tests
+        run: npx playwright install --with-deps chromium
+      - name: Build and Exercise Storybook
+        run: npm run test:storybook
+      - name: Exercise Critical User Journeys on Next.js
+        env:
+          E2E_START_SERVER: "1"
+        run: npm run test:cuj

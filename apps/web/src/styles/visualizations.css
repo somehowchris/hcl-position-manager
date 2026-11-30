@@ -29,6 +29,34 @@
   color: var(--ink);
 }
 
+/* Navigation stays anchored while the operator works below the first viewport. */
+.workbench-menu {
+  max-block-size: calc(100dvh - 3.5rem);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  box-shadow: 0 .7rem 1.4rem -.9rem var(--viz-plum);
+}
+
+.workbench-sidebar {
+  align-self: start;
+  position: sticky;
+  inset-block-start: 3.5rem;
+  block-size: calc(100dvh - 3.5rem);
+  overflow-y: auto;
+}
+
+.workbench-route {
+  border-radius: .4rem;
+}
+
+.workbench-route:hover {
+  background-color: var(--viz-selection);
+}
+
+.workbench-canvas {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--viz-selection) 22%, var(--paper)), var(--paper) 12rem);
+}
+
 .viz-page-header {
   position: relative;
   padding-block: clamp(.35rem, 1.15vw, 1rem) clamp(.65rem, 1.6vw, 1.3rem);
@@ -36,7 +64,7 @@
 }
 
 .viz-page-header .type-page-title {
-  font-size: clamp(2.55rem, 4.6vw, 4.65rem);
+  font-size: clamp(2.4rem, 4.1vw, 3.75rem);
   line-height: .95;
   text-wrap: balance;
   color: var(--viz-plum);
@@ -132,11 +160,19 @@
   border-color: var(--viz-coral);
 }
 
+.viz-flow-scroll {
+  overflow-x: auto;
+}
+
+.viz-flow-scroll > svg {
+  min-inline-size: 690px;
+}
+
 .viz-flow-node:focus-visible {
   outline: none;
 }
 
-.viz-flow-node:is(:hover, :focus-visible) > rect {
+.viz-flow-node:focus-visible > rect {
   stroke-width: 2;
   stroke: var(--viz-plum);
 }
@@ -205,7 +241,7 @@
 
 @media (max-width: 40rem) {
   .viz-page-header .type-page-title {
-    font-size: clamp(2.4rem, 8.5vw, 3.2rem);
+    font-size: clamp(2.25rem, 7.5vw, 3rem);
   }
 
   .viz-page-actions {

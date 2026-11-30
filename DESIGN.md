@@ -391,12 +391,15 @@ HTML bars share one percentage coordinate system with the dimension-line ticks. 
 
 The [visualization stylesheet](apps/web/src/styles/visualizations.css) scopes peach paper, coral and plum to the six web routes. Raw amounts, status glyphs, caution and blocking colors, and the export rail keep their semantic hierarchy. The same patterns and check labels identify comparisons in light, dark, CVD+ and forced colors.
 
-- **Review Desk.** Use an atmospheric clean verdict above a quiet working surface. Keep accounting mark stippled, realizable exit solid and friction hatched. Flow nodes offer the same adjacent-path emphasis on mouse and keyboard focus. Waterfalls share a scale and show the exact start and end.
-- **Rail Map.** Use labeled chain lanes and bundle outlines. The selected step keeps its incident edges in view, with dashed bridge and ordering links, endpoint shapes, and a full inspector. Pan, zoom, fit and the steps grid remain available.
-- **Strata.** Keep a continuous tree and a common composition scale. Selection stays visibly connected to its row and the inspector.
-- **Fleet.** Keep the log-scale scatter plot and shape-coded risk bands. A labeled outlier jumps to its row in the virtualized ledger when clicked or activated by keyboard.
-- **History.** Use a dashed accounting mark and solid realizable series with separate area segments on either side of an unpriced checkpoint. Pointer targets follow the actual spacing between timestamps. The keyboard selector and pinned details expose exact dates and amounts.
-- **Score.** Use the same heading rhythm and quiet surfaces around the editor and diagnostic readouts.
+- **Navigation.** Group Review Desk, Rail Map and Score under Execution. Group Strata, Ledger Wall and History under Portfolio. Anchor the compact menu to the sticky header and restore focus on Escape.
+- **Review Desk.** Use an atmospheric verdict above a quiet working surface. Keep the certified Solo amount beside the export action and offer Joint as a comparison in the evidence area. Use a stippled accounting mark, a solid realizable exit and hatched friction on a shared scale. Flow nodes expose adjacent paths on hover and keyboard focus.
+- **Rail Map.** Label chain lanes and bundle outlines. Reveal the focused step and its incident links. Give every layout the same selected step and evidence inspector. Start narrow viewports in the steps grid and keep explicit zoom and fit controls for the canvas.
+- **Strata.** Keep a continuous tree and a common composition scale. Connect the selected row to its inspector and disclose unavailable owned values in the total. Keep compact row controls reachable while the tree scrolls.
+- **Fleet.** Show risk using labeled shapes on a log scale. Jump from a plotted or queued position to its exact ledger row and preserve that identity across sorting and filtering.
+- **History.** Draw dashed accounting marks and solid realizable values with a break at each unpriced checkpoint. Use a shared time scale and expose the pinned observation through pointer and keyboard controls. Carry the exact completed query beside any available export.
+- **Score.** Lead with the source editor and disclose the module library alongside it where space allows. Preserve the current tab's draft when returning from a review and link each completed simulation to its exact plan and execution.
+
+The [workbench plan](plan/WEB_WORKBENCH.md) maps each operator journey to Storybook states, browser assertions and responsive captures.
 
 ### Artwork provenance
 

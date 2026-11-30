@@ -18,7 +18,7 @@
  *   unavailable (never a fabricated call).
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { useRailViewport, type SemanticZoomTier } from "@/lib/rail-viewport/useRailViewport";
 import { useGlowClaim } from "@/components/glacier/GlowProvider";
@@ -65,6 +65,33 @@ const METRO_NODE = 48;
 const FIT_PADDING = 20;
 
 type AsyncStrategy = "parallel_pre_async" | "sequential_source_first";
+type RailViewMode = "canvas" | "steps";
+
+const COMPACT_RAIL_QUERY = "(max-width: 47.999rem)";
+
+function subscribeCompactRail(listener: () => void) {
+  const media = window.matchMedia(COMPACT_RAIL_QUERY);
+  media.addEventListener("change", listener);
+  return () => media.removeEventListener("change", listener);
+}
+
+function compactRailSnapshot() {
+  return window.matchMedia(COMPACT_RAIL_QUERY).matches;
+}
+
+function desktopRailSnapshot() {
+  return false;
+}
+
+function stepControlId(stepId: string) {
+  return `rail-step-control-${stepId}`;
+}
+
+function focusRailEvidence(id: string) {
+  const element = document.getElementById(id);
+  element?.focus({ preventScroll: true });
+  element?.scrollIntoView({ block: "center" });
+}
 
 /** Compact pills show up to this many label lines before clamping (full text stays in `title`). */
 const COMPACT_LABEL_LINES = 3;
@@ -148,9 +175,11 @@ export interface RailMapViewProps {
 export function RailMapView({ initialResult }: RailMapViewProps) {
   const { locale, t } = usePreferences();
   const [result, setResult] = useState<ApiResult<LatestReviewPayload>>(initialResult);
-  const [strategyOverride, setStrategyOverride] = useState<AsyncStrategy | null>(null);
-  const [viewMode, setViewMode] = useState<"canvas" | "steps">("canvas");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [strategyOverride, setStrategyOverride] = useState<{ planId: string; strategy: AsyncStrategy } | null>(null);
+  const compactRail = useSyncExternalStore(subscribeCompactRail, compactRailSnapshot, desktopRailSnapshot);
+  const [viewOverride, setViewOverride] = useState<RailViewMode | null>(null);
+  const viewMode = viewOverride ?? (compactRail ? "steps" : "canvas");
+  const [selection, setSelection] = useState<{ planId: string; stepId: string } | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
 
   // `Reset 100%` honestly returns to 1.0x; the initial view is fitted to content on mount.
@@ -159,7 +188,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     minZoom: 0.45,
     maxZoom: 2.0,
   });
-  const { fitBounds } = viewport;
+  const { cancelGesture, fitBounds } = viewport;
+  useEffect(() => {
+    if (viewMode === "steps") cancelGesture();
+  }, [viewMode, cancelGesture]);
 
   const refresh = useCallback(async () => {
     const fresh = await fetchLatestReview();
@@ -179,7 +211,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   const isDemo = result.ok && result.source === "demo";
   const dag: RailDagData | null = result.ok ? result.data.railDag : null;
   const certifiedStrategy: AsyncStrategy = dag?.asyncStrategy ?? "parallel_pre_async";
-  const strategy: AsyncStrategy = strategyOverride ?? certifiedStrategy;
+  const strategy = strategyOverride && strategyOverride.planId === dag?.planId
+    ? strategyOverride.strategy
+    : certifiedStrategy;
+  const selectedId = selection && selection.planId === dag?.planId ? selection.stepId : null;
   const isStrategyPreview = dag !== null && strategy !== certifiedStrategy;
 
   // Derive ONE consistent graph (nodes, edges, bundles, boundaries, worldWidth) for the selected strategy.
@@ -450,6 +485,52 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   const compactH = Math.min(RAIL_NODE_H, Math.round(compactLine * COMPACT_LABEL_LINES + 16));
   const nodeW = tier === "metro" ? METRO_NODE : RAIL_NODE_W;
   const nodeH = tier === "metro" ? METRO_NODE : tier === "compact" ? compactH : RAIL_NODE_H;
+  const selectedIndex = activeNodes.findIndex((node) => node.id === selectedNode.id);
+
+  const selectStep = (node: RailNodeData) => {
+    if (node.id !== selectedId) setSelection({ planId: dag.planId, stepId: node.id });
+    if (viewMode === "canvas") {
+      viewport.revealBounds({
+        minX: node.x,
+        minY: node.y,
+        maxX: node.x + nodeW,
+        maxY: node.y + nodeH,
+      });
+    }
+  };
+
+  const selectStepAt = (index: number) => {
+    const node = activeNodes[index];
+    if (node) selectStep(node);
+  };
+
+  const onStepKeys = (ev: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number;
+    switch (ev.key) {
+      case "ArrowRight":
+      case "ArrowDown":
+        nextIndex = Math.min(activeNodes.length - 1, index + 1);
+        break;
+      case "ArrowLeft":
+      case "ArrowUp":
+        nextIndex = Math.max(0, index - 1);
+        break;
+      case "Home":
+        nextIndex = 0;
+        break;
+      case "End":
+        nextIndex = activeNodes.length - 1;
+        break;
+      default:
+        return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    const node = activeNodes[nextIndex];
+    if (!node) return;
+    selectStep(node);
+    document.getElementById(stepControlId(node.id))?.focus({ preventScroll: viewMode === "canvas" });
+  };
 
   const strategyLabel =
     strategy === "parallel_pre_async" ? t("rails.strategyParallel") : t("rails.strategySequential");
@@ -566,10 +647,42 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         subtitle={t("rails.titleContext")}
         rightSlot={
           <div className="flex flex-wrap items-center gap-4">
+            <div role="group" aria-label={t("rails.modeLabel")} className="inline-flex gap-4">
+              <button
+                type="button"
+                data-testid="rails-view-canvas"
+                aria-pressed={viewMode === "canvas"}
+                onClick={() => setViewOverride("canvas")}
+                className="firn-tab min-h-11 type-caption whitespace-nowrap"
+              >
+                {t("rails.viewCanvas")}
+              </button>
+              <button
+                type="button"
+                data-testid="rails-view-steps"
+                aria-pressed={viewMode === "steps"}
+                onClick={() => setViewOverride("steps")}
+                className="firn-tab min-h-11 type-caption whitespace-nowrap"
+              >
+                {t("rails.viewSteps")}
+              </button>
+            </div>
+            {/* Announces the strategy switch for screen readers (no duplicate visible pill). */}
+            <span data-testid="dag-async-mode-badge" role="status" className="sr-only">
+              {t("rails.strategyStatus")}: {strategyLabel}
+            </span>
+          </div>
+        }
+      />
+
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span className="type-caption text-ink-2">{t("rails.schedule")}</span>
             <QuietToggleGroup<AsyncStrategy>
               label={t("rails.strategyLabel")}
               value={strategy}
-              onChange={(next) => setStrategyOverride(next)}
+              onChange={(next) => setStrategyOverride({ planId: dag.planId, strategy: next })}
               options={[
                 {
                   value: "parallel_pre_async",
@@ -583,66 +696,89 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 },
               ]}
             />
-            <ToggleDivider />
-            <div role="group" aria-label={t("rails.modeLabel")} className="inline-flex gap-4">
+          </div>
+          {isStrategyPreview && (
+            <div data-testid="rail-scheduling-preview" role="status" className="flex flex-wrap items-center gap-2 type-caption text-saffron-ink">
+              <StatusGlyph state="caution" size={14} decorative />
+              <span>{t("rails.previewBadge")} · {t("rails.certifiedLabel")}: {certifiedStrategyShort}</span>
               <button
                 type="button"
-                data-testid="rails-view-canvas"
-                aria-pressed={viewMode === "canvas"}
-                onClick={() => setViewMode("canvas")}
-                className="firn-tab type-caption whitespace-nowrap"
+                className="firn-ghost-btn min-h-11 type-caption"
+                onClick={() => setStrategyOverride(null)}
               >
-                {t("rails.viewCanvas")}
-              </button>
-              <button
-                type="button"
-                data-testid="rails-view-steps"
-                aria-pressed={viewMode === "steps"}
-                onClick={() => setViewMode("steps")}
-                className="firn-tab type-caption whitespace-nowrap"
-              >
-                {t("rails.viewSteps")}
+                {t("rails.returnSchedule")}
               </button>
             </div>
-            {/* Announces the strategy switch for screen readers (no duplicate visible pill). */}
-            <span data-testid="dag-async-mode-badge" role="status" className="sr-only">
-              {t("rails.strategyStatus")}: {strategyLabel}
-            </span>
-          </div>
-        }
-      />
-
-      {/* Hairline toolbar: semantic tier + scheduling preview notice + drag-free viewport controls */}
-      <div
-        data-testid="plan-toolbar"
-        className="flex flex-wrap items-center justify-between gap-3 border-y border-rule py-2"
-      >
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="type-caption text-ink-2">
-            {t("rails.tierLabel")}: <span className="font-medium text-ink">{t(tierKey(tier))}</span>
-          </span>
-          {isStrategyPreview && (
-            <span
-              data-testid="rail-scheduling-preview"
-              role="status"
-              className="inline-flex items-center gap-1.5 rounded-full border border-saffron-ink bg-saffron-wash px-2.5 py-0.5 type-caption font-medium text-saffron-ink"
-            >
-              <StatusGlyph state="caution" size={12} decorative />
-              <span>
-                {t("rails.previewBadge")} ({t("rails.certifiedLabel")}: {certifiedStrategyShort})
-              </span>
-            </span>
           )}
         </div>
 
-        {viewMode === "canvas" && (
+        <section
+          className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2 border-y border-rule bg-sheet px-3 py-2.5 sm:px-4"
+          aria-labelledby="rail-selected-step"
+        >
+          <div className="min-w-0">
+            <p className="flex flex-wrap items-center gap-x-1.5 type-caption text-ink-2">
+              <StatusGlyph state={selectedNode.status} size={14} decorative />
+              <span>{t(STATUS_GLYPH_META[selectedNode.status].labelKey as MessageKey)}</span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {t("rails.step")} {selectedNode.stepIndex} {t("rails.of")} {activeNodes.length}
+                {" · "}{selectedNode.chain}{" · "}{t("rails.wave")} {selectedNode.wave}
+              </span>
+            </p>
+            <h2 id="rail-selected-step" tabIndex={-1} className="type-title text-ink">
+              {softBreakLabel(selectedNode.label)}
+            </h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-1 gap-y-2">
+            <button
+              type="button"
+              aria-label={t("rails.previousStep")}
+              className="firn-ghost-btn min-h-11 min-w-11 disabled:opacity-50"
+              disabled={selectedIndex < 1}
+              onClick={() => selectStepAt(selectedIndex - 1)}
+            >
+              <ChevronIcon direction="left" />
+            </button>
+            <button
+              type="button"
+              aria-label={t("rails.nextStep")}
+              className="firn-ghost-btn min-h-11 min-w-11 disabled:opacity-50"
+              disabled={selectedIndex >= activeNodes.length - 1}
+              onClick={() => selectStepAt(selectedIndex + 1)}
+            >
+              <ChevronIcon direction="right" />
+            </button>
+            <a
+              href="#rail-detail-heading"
+              className="firn-ghost-btn min-h-11 type-caption"
+              onClick={(ev) => {
+                ev.preventDefault();
+                focusRailEvidence("rail-detail-heading");
+              }}
+            >
+              {t("rails.detailLink")}
+            </a>
+          </div>
+        </section>
+      </div>
+
+      <p id="rail-step-keys" className="sr-only">{t("rails.stepKeys")}</p>
+      {viewMode === "canvas" && (
+        <div
+          data-testid="plan-toolbar"
+          className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-rule pb-2"
+        >
+          <span className="type-caption text-ink-2">
+            {t("rails.tierLabel")}: <span className="font-medium text-ink">{t(tierKey(tier))}</span>
+          </span>
           <div className="flex flex-wrap items-center gap-1">
             <button
               type="button"
               data-testid="rail-pan-left"
               aria-label={t("rails.panLeft")}
               onClick={() => viewport.panBy(64, 0)}
-              className="firn-ghost-btn type-caption min-h-8 min-w-8"
+              className="firn-ghost-btn min-h-11 min-w-11 type-caption"
             >
               <ChevronIcon direction="left" />
             </button>
@@ -651,7 +787,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               data-testid="rail-pan-right"
               aria-label={t("rails.panRight")}
               onClick={() => viewport.panBy(-64, 0)}
-              className="firn-ghost-btn type-caption min-h-8 min-w-8"
+              className="firn-ghost-btn min-h-11 min-w-11 type-caption"
             >
               <ChevronIcon direction="right" />
             </button>
@@ -660,7 +796,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               data-testid="rail-zoom-out"
               aria-label={t("rails.zoomOut")}
               onClick={viewport.zoomOut}
-              className="firn-ghost-btn type-caption min-h-8 min-w-8"
+              className="firn-ghost-btn min-h-11 min-w-11 type-caption"
             >
               <ZoomIcon sign="minus" />
             </button>
@@ -677,7 +813,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               data-testid="rail-zoom-in"
               aria-label={t("rails.zoomIn")}
               onClick={viewport.zoomIn}
-              className="firn-ghost-btn type-caption min-h-8 min-w-8"
+              className="firn-ghost-btn min-h-11 min-w-11 type-caption"
             >
               <ZoomIcon sign="plus" />
             </button>
@@ -686,7 +822,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               type="button"
               data-testid="rail-fit-bounds"
               onClick={fitCanvas}
-              className="firn-ghost-btn type-caption min-h-8 whitespace-nowrap"
+              className="firn-ghost-btn min-h-11 type-caption whitespace-nowrap"
             >
               {t("rails.fitBounds")}
             </button>
@@ -694,13 +830,13 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               type="button"
               data-testid="rail-reset-view"
               onClick={viewport.reset}
-              className="firn-ghost-btn type-caption min-h-8 whitespace-nowrap"
+              className="firn-ghost-btn min-h-11 type-caption whitespace-nowrap"
             >
               {t("rails.resetView")}
             </button>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Main Layout: full-width Rail Canvas / Steps Grid, then the single elevated Step Inspector */}
       <div className="space-y-6">
@@ -717,6 +853,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 aspectRatio: `${derivedGraph.worldWidth} / ${dag.chains.length * RAIL_LANE_HEIGHT + FIT_PADDING * 2}`,
                 minHeight: "20rem",
                 maxHeight: "34rem",
+                touchAction: "pan-y pinch-zoom",
               }}
               className={`viz-stage viz-route-stage relative w-full select-none ${
                 viewport.isDragging ? "cursor-grabbing" : "cursor-grab"
@@ -827,7 +964,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                         ? "var(--lagoon-ink)"
                         : "var(--viz-plum)";
 
-                    const traceNode = hoveredId ?? selectedId;
+                    const traceNode = hoveredId ?? selectedNode.id;
                     const onTrace = traceNode !== null && (edge.from === traceNode || edge.to === traceNode);
                     return (
                       <g key={edge.id} className="viz-route-edge" data-trace={onTrace} opacity={isDimmed ? 0.25 : 1}>
@@ -909,7 +1046,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 ))}
 
                 {/* Flat pill / card nodes (zoom-tier adaptive; text never drops below the floor) */}
-                {activeNodes.map((node) => {
+                {activeNodes.map((node, index) => {
                   const isSelected = selectedNode.id === node.id;
                   const isLive = node.status === "live";
                   const isDimmed = connectedToHovered !== null && !connectedToHovered.has(node.id);
@@ -934,10 +1071,15 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                         data-testid={`rail-node-${node.id}`}
                         aria-pressed={isSelected}
                         aria-label={nodeAria}
+                        aria-describedby={isSelected ? "rail-step-keys" : undefined}
                         title={`${node.label} · ${formatValue(node)}`}
-                        onClick={() => setSelectedId(node.id)}
-                        onFocus={() => setHoveredId(node.id)}
-                        onBlur={() => setHoveredId(null)}
+                        id={stepControlId(node.id)}
+                        tabIndex={isSelected ? 0 : -1}
+                        onClick={() => selectStep(node)}
+                        onFocus={(ev) => {
+                          if (ev.currentTarget.matches(":focus-visible")) selectStep(node);
+                        }}
+                        onKeyDown={(ev) => onStepKeys(ev, index)}
                         data-glow={isLive && isLiveNodeGlowing ? "true" : undefined}
                         className={`viz-route-node h-full w-full text-start transition-colors transition-quick ${
                           tier === "metro"
@@ -997,54 +1139,62 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           ) : (
             /* Synchronized accessible Steps grid */
             <EditorialSheet>
-              <div tabIndex={0} role="region" aria-label={t("rails.grid.aria")} className="overflow-x-auto">
-                <table role="grid" aria-label={t("rails.grid.aria")} className="w-full border-collapse text-start">
+              <div className="overflow-x-auto">
+                <table role="grid" aria-label={t("rails.grid.aria")} aria-describedby="rail-step-keys" className="w-full table-auto border-collapse text-start">
                   <thead>
                     <tr className="border-b border-rule">
                       <th className="py-2.5 pe-3 type-th text-start">{t("rails.grid.step")}</th>
                       <th className="py-2.5 pe-3 type-th text-start">{t("rails.grid.operation")}</th>
-                      <th className="py-2.5 pe-3 type-th text-start whitespace-nowrap">{t("rails.grid.chainWave")}</th>
-                      <th className="py-2.5 pe-3 type-th text-start">{t("rails.grid.bundle")}</th>
-                      <th className="py-2.5 pe-3 type-th text-start whitespace-nowrap">{t("rails.dependencies")}</th>
+                      <th className="hidden py-2.5 pe-3 type-th text-start xl:table-cell">{t("rails.grid.chainWave")}</th>
+                      <th className="hidden py-2.5 pe-3 type-th text-start xl:table-cell">{t("rails.grid.bundle")}</th>
+                      <th className="hidden py-2.5 pe-3 type-th text-start xl:table-cell">{t("rails.dependencies")}</th>
                       <th className="py-2.5 pe-3 type-th text-start">{t("rails.grid.status")}</th>
-                      <th className="py-2.5 type-th text-end">{t("rails.grid.value")}</th>
+                      <th className="hidden py-2.5 type-th text-end sm:table-cell">{t("rails.grid.value")}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-rule">
-                    {activeNodes.map((node) => {
+                    {activeNodes.map((node, index) => {
                       const active = selectedNode.id === node.id;
                       return (
                         <tr
                           key={node.id}
-                          onClick={() => setSelectedId(node.id)}
-                          className={`cursor-pointer transition-colors transition-quick ${
+                          aria-selected={active}
+                          className={`transition-colors transition-quick ${
                             active ? "bg-signal-wash" : "hover:bg-paper"
                           }`}
                         >
                           <td className="py-3 pe-3 type-caption text-ink-2" data-ui-number="true">
                             #{node.stepIndex}
                           </td>
-                          <td className="py-3 pe-3 type-body-sm font-medium text-ink">
+                          <td className="min-w-0 py-1 pe-3">
                             <button
                               type="button"
-                              onClick={() => setSelectedId(node.id)}
+                              id={stepControlId(node.id)}
+                              tabIndex={active ? 0 : -1}
+                              onClick={() => selectStep(node)}
+                              onKeyDown={(ev) => onStepKeys(ev, index)}
                               aria-pressed={active}
-                              className="text-start hover:underline"
+                              className="min-h-11 w-full text-start hover:underline"
                             >
-                              {node.label}
+                              <span className="block type-body-sm font-medium text-ink">
+                                {softBreakLabel(node.label)}
+                              </span>
+                              <span className="block type-caption text-ink-2 xl:hidden">
+                                {node.chain} · {t("rails.wave")} {node.wave}
+                              </span>
                             </button>
                           </td>
-                          <td className="py-3 pe-3 type-caption text-ink-2 whitespace-nowrap">
+                          <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">
                             {node.chain} · {t("rails.wave")} {node.wave}
                           </td>
-                          <td className="py-3 pe-3 type-caption text-ink-2">{node.bundleId ?? "—"}</td>
-                          <td className="py-3 pe-3 type-caption text-ink-2">
+                          <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">{node.bundleId ?? "—"}</td>
+                          <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">
                             {node.dependsOn.length > 0 ? node.dependsOn.join(" · ") : t("rails.root")}
                           </td>
                           <td className="py-3 pe-3">
                             <StatusGlyph state={node.status} />
                           </td>
-                          <td className="py-3 text-end type-body-sm text-ink whitespace-nowrap" data-ui-number="true">
+                          <td className="hidden py-3 text-end type-body-sm text-ink whitespace-nowrap sm:table-cell" data-ui-number="true">
                             {formatValue(node)}
                           </td>
                         </tr>
@@ -1090,18 +1240,30 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           <EditorialSheet elevated data-testid="rail-node-inspector" className="p-5 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-rule">
               <div className="min-w-0 space-y-0.5">
-                <h2 className="type-title text-ink">{selectedNode.label}</h2>
+                <h2 id="rail-detail-heading" tabIndex={-1} className="type-title break-words text-ink">{softBreakLabel(selectedNode.label)}</h2>
                 <p className="type-caption text-ink-2">
                   {t("rails.step")} {selectedNode.stepIndex} · {selectedNode.chain} · {t("rails.wave")}{" "}
                   {selectedNode.wave}
                   {selectedNode.bundleId ? ` · ${selectedNode.bundleId}` : ""}
                 </p>
               </div>
-              <StatusBadge
-                state={selectedNode.status}
-                label={t(STATUS_GLYPH_META[selectedNode.status].labelKey as MessageKey)}
-                tone={statusToneFor(selectedNode.status)}
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusBadge
+                  state={selectedNode.status}
+                  label={t(STATUS_GLYPH_META[selectedNode.status].labelKey as MessageKey)}
+                  tone={statusToneFor(selectedNode.status)}
+                />
+                <a
+                  href="#rail-selected-step"
+                  className="firn-ghost-btn min-h-11 type-caption"
+                  onClick={(ev) => {
+                    ev.preventDefault();
+                    focusRailEvidence("rail-selected-step");
+                  }}
+                >
+                  {t("rails.backToStep")}
+                </a>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-x-10 gap-y-4 lg:grid-cols-2">
