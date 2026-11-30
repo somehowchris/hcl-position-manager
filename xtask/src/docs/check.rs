@@ -60,6 +60,9 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     // 7. Public-docs hygiene check (zero internal leaks, held-out addresses, or secrets).
     check_public_docs_hygiene(workspace_root, &mut violations)?;
 
+    // 10. Inline literals never wrap, so each one must fit a phone line.
+    check_inline_literals(workspace_root, &mut violations)?;
+
     if !violations.is_empty() {
         return Err(format!(
             "xtask docs check found {} violation(s):\n  - {}",
@@ -69,7 +72,7 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "xtask docs check PASS: {} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), 6 Web UI routes synced, 19 crate READMEs wired, AGENTS.md & public-docs hygiene clean",
+        "xtask docs check PASS: {} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), 6 Web UI routes synced, 19 crate READMEs wired, AGENTS.md & public-docs hygiene clean, inline literals fit a phone line",
         expected.len(),
         hcl_stats.total(),
         hcl_stats.valid,
@@ -393,6 +396,215 @@ fn check_public_docs_hygiene(
     Ok(())
 }
 
+/// Longest inline literal in prose: a 328px phone column at 8.4px per character (14px mono).
+const MAX_PROSE_LITERAL_CHARS: usize = 38;
+/// Longest inline literal in a table cell: a 328px phone column at 7.35px per character
+/// (12.25px table mono), which is exactly one EIP-55 address.
+const MAX_TABLE_LITERAL_CHARS: usize = 42;
+
+fn check_inline_literals(
+    workspace_root: &Path,
+    violations: &mut Vec<String>,
+) -> Result<(), String> {
+    let pages_dir = workspace_root.join("apps/docs/docs/pages");
+    let mut pages = Vec::new();
+    collect_files_by_ext(&pages_dir, &["mdx"], &mut pages)?;
+    pages.sort();
+    for page in pages {
+        let rel = page
+            .strip_prefix(workspace_root)
+            .unwrap_or(&page)
+            .display()
+            .to_string();
+        let source = fs::read_to_string(&page)
+            .map_err(|e| format!("failed reading {}: {e}", page.display()))?;
+        violations.extend(inline_literal_violations(&rel, &source));
+    }
+    Ok(())
+}
+
+/// Where a line scan of an MDX page stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MdxScan {
+    Start,
+    Frontmatter,
+    Body,
+    Fence,
+}
+
+/// How [`inline_literal_violations`] treats one line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineKind {
+    Skip,
+    Table,
+    Prose,
+}
+
+/// Classifies `line` and returns the scan state for the next line. Frontmatter, fenced blocks,
+/// `import` lines, MDX comments and table separator rows are skipped.
+fn classify_line(line: &str, state: MdxScan) -> (LineKind, MdxScan) {
+    let trimmed = line.trim_start();
+    match state {
+        MdxScan::Start if line.trim() == "---" => (LineKind::Skip, MdxScan::Frontmatter),
+        MdxScan::Frontmatter if line.trim() == "---" => (LineKind::Skip, MdxScan::Body),
+        MdxScan::Frontmatter => (LineKind::Skip, MdxScan::Frontmatter),
+        MdxScan::Fence if trimmed.starts_with("```") => (LineKind::Skip, MdxScan::Body),
+        MdxScan::Fence => (LineKind::Skip, MdxScan::Fence),
+        MdxScan::Start | MdxScan::Body => {
+            if trimmed.starts_with("```") {
+                (LineKind::Skip, MdxScan::Fence)
+            } else if trimmed.starts_with("import ") || trimmed.starts_with("{/*") {
+                (LineKind::Skip, MdxScan::Body)
+            } else if trimmed.starts_with('|') {
+                let separator = trimmed.chars().all(|c| matches!(c, '|' | ':' | '-' | ' '));
+                let kind = if separator {
+                    LineKind::Skip
+                } else {
+                    LineKind::Table
+                };
+                (kind, MdxScan::Body)
+            } else {
+                (LineKind::Prose, MdxScan::Body)
+            }
+        }
+    }
+}
+
+/// Every inline literal in `source` that is too long for a phone line, and every table value
+/// list packed into one literal.
+fn inline_literal_violations(rel: &str, source: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut state = MdxScan::Start;
+    for (idx, line) in source.lines().enumerate() {
+        let (kind, next) = classify_line(line, state);
+        state = next;
+        let line_no = idx.saturating_add(1);
+        match kind {
+            LineKind::Table => violations.extend(table_row_violations(rel, line_no, line)),
+            LineKind::Prose => violations.extend(prose_violations(rel, line_no, line)),
+            LineKind::Skip => {}
+        }
+    }
+    violations
+}
+
+fn literal_too_long(rel: &str, line_no: usize, span: &str, max: usize) -> Option<String> {
+    let chars = literal_chars(span);
+    (chars > max).then(|| {
+        format!(
+            "{rel}:{line_no}: inline literal `{span}` is {chars} characters; literals never wrap, \
+             so keep prose literals ≤ {MAX_PROSE_LITERAL_CHARS} and table literals ≤ \
+             {MAX_TABLE_LITERAL_CHARS}, or use a code block"
+        )
+    })
+}
+
+fn table_row_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    // The piece before the leading `|` is not a cell; cell 0 is the key column.
+    for (cell_idx, cell) in split_unescaped_pipes(line).into_iter().skip(1).enumerate() {
+        for span in inline_code_spans(cell) {
+            violations.extend(literal_too_long(
+                rel,
+                line_no,
+                span,
+                MAX_TABLE_LITERAL_CHARS,
+            ));
+            if cell_idx > 0 && span.contains(", ") {
+                violations.push(format!(
+                    "{rel}:{line_no}: inline literal `{span}` lists several values; \
+                     use one code span per value"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+fn prose_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
+    inline_code_spans(line)
+        .into_iter()
+        .filter_map(|span| literal_too_long(rel, line_no, span, MAX_PROSE_LITERAL_CHARS))
+        .collect()
+}
+
+/// Rendered length of a literal: `\|` inside a table code span renders as `|`.
+fn literal_chars(span: &str) -> usize {
+    span.replace("\\|", "|").chars().count()
+}
+
+/// Splits a table row on every `|` that is not escaped as `\|`.
+fn split_unescaped_pipes(line: &str) -> Vec<&str> {
+    let mut cells = Vec::new();
+    let mut start = 0_usize;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '\\' => escaped = !escaped,
+            '|' if !escaped => {
+                cells.push(line.get(start..idx).unwrap_or(""));
+                start = idx.saturating_add(1);
+            }
+            _ => escaped = false,
+        }
+        if ch == '|' {
+            escaped = false;
+        }
+    }
+    cells.push(line.get(start..).unwrap_or(""));
+    cells
+}
+
+/// Length of the backtick run that starts at byte `at`.
+fn backtick_run(line: &str, at: usize) -> usize {
+    line.get(at..)
+        .unwrap_or("")
+        .chars()
+        .take_while(|c| *c == '`')
+        .count()
+}
+
+/// Every inline code span on `line`: a run of n backticks up to the next run of exactly n, with
+/// one padding space stripped from each side as `CommonMark` does.
+fn inline_code_spans(line: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut pos = 0_usize;
+    while let Some(found) = line.get(pos..).and_then(|rest| rest.find('`')) {
+        let open = pos.saturating_add(found);
+        let run = backtick_run(line, open);
+        let content_start = open.saturating_add(run);
+        let mut search = content_start;
+        let mut close = None;
+        while let Some(next) = line.get(search..).and_then(|rest| rest.find('`')) {
+            let at = search.saturating_add(next);
+            let len = backtick_run(line, at);
+            if len == run {
+                close = Some(at);
+                break;
+            }
+            search = at.saturating_add(len);
+        }
+        let Some(close) = close else {
+            pos = content_start;
+            continue;
+        };
+        let content = line.get(content_start..close).unwrap_or("");
+        let padded = content.len() > 2
+            && content.starts_with(' ')
+            && content.ends_with(' ')
+            && !content.trim().is_empty();
+        spans.push(if padded {
+            content
+                .get(1..content.len().saturating_sub(1))
+                .unwrap_or(content)
+        } else {
+            content
+        });
+        pos = close.saturating_add(run);
+    }
+    spans
+}
+
 fn collect_public_doc_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in entries {
@@ -445,4 +657,109 @@ fn collect_files_by_name(dir: &Path, target: &str, out: &mut Vec<PathBuf>) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REL: &str = "apps/docs/docs/pages/x.mdx";
+
+    #[test]
+    fn long_prose_literal_is_flagged() {
+        let ok = format!("Run `{}` now.\n", "a".repeat(MAX_PROSE_LITERAL_CHARS));
+        assert!(
+            inline_literal_violations(REL, &ok).is_empty(),
+            "a literal at the limit passes"
+        );
+        let long = format!("Run `{}` now.\n", "a".repeat(MAX_PROSE_LITERAL_CHARS + 1));
+        let violations = inline_literal_violations(REL, &long);
+        assert_eq!(violations.len(), 1, "one violation: {violations:?}");
+        assert!(
+            violations.first().is_some_and(|v| v
+                .starts_with("apps/docs/docs/pages/x.mdx:1: inline literal `")
+                && v.contains("is 39 characters")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn table_literal_limit_is_42() {
+        let address = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+        let row = format!("| `usdc` | `{address}` |\n");
+        assert!(
+            inline_literal_violations(REL, &row).is_empty(),
+            "one EIP-55 address fits a table cell"
+        );
+        let longer = format!("| `usdc` | `{address}0` |\n");
+        assert_eq!(
+            inline_literal_violations(REL, &longer).len(),
+            1,
+            "43 characters is too long"
+        );
+        let prose = format!("Address `{address}` here.\n");
+        assert_eq!(
+            inline_literal_violations(REL, &prose).len(),
+            1,
+            "the same address is too long for prose"
+        );
+    }
+
+    #[test]
+    fn value_list_in_one_span_is_flagged_outside_the_key_column() {
+        assert!(
+            inline_literal_violations(REL, "| `-c, --config` | Path |\n").is_empty(),
+            "a key may hold an alias pair"
+        );
+        let packed = inline_literal_violations(REL, "| `--chain` | Chain: `mainnet, base` |\n");
+        assert_eq!(
+            packed.len(),
+            1,
+            "a packed value list is flagged: {packed:?}"
+        );
+        assert!(
+            inline_literal_violations(REL, "| `--chain` | Chain: `mainnet`, `base` |\n").is_empty(),
+            "one span per value passes"
+        );
+    }
+
+    #[test]
+    fn fences_and_frontmatter_are_ignored() {
+        let long = "x".repeat(60);
+        let source = format!(
+            "---\ntitle: `{long}`\n---\n\nimport {{ A }} from '`{long}`'\n{{/* `{long}` */}}\n\n```bash\n`{long}`\n```\n\n| :--- | :--- |\nShort `ok`.\n"
+        );
+        assert!(
+            inline_literal_violations(REL, &source).is_empty(),
+            "frontmatter, imports, MDX comments and fences are skipped"
+        );
+        let after_fence = format!("```\ncode\n```\n`{long}`\n");
+        let violations = inline_literal_violations(REL, &after_fence);
+        assert!(
+            violations
+                .first()
+                .is_some_and(|v| v.starts_with("apps/docs/docs/pages/x.mdx:4:")),
+            "prose after a closed fence is checked again: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn escaped_pipes_count_as_one_character() {
+        let span = format!("{}\\|{}", "a".repeat(20), "b".repeat(21));
+        let row = format!("| `key` | `{span}` |\n");
+        assert!(
+            inline_literal_violations(REL, &row).is_empty(),
+            "`\\|` renders as one character, so 42 characters pass"
+        );
+        assert_eq!(
+            split_unescaped_pipes("| `a \\| b` | c |"),
+            ["", " `a \\| b` ", " c ", ""],
+            "an escaped pipe does not split the cell"
+        );
+        assert_eq!(
+            inline_code_spans("a `` b`c `` and `d`"),
+            ["b`c", "d"],
+            "a double-backtick span may hold a single backtick"
+        );
+    }
 }

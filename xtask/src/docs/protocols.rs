@@ -245,8 +245,43 @@ pub(super) fn join_with_and(items: &[String]) -> String {
     }
 }
 
-/// Renders one module kind: `intro` (plus the shared source path when every module follows it),
-/// a short table for modules that declare at most one protocol, then a paragraph for each module
+/// The sentence that replaces a Protocol column: each tabled module declares the protocol named
+/// after its own ID, except the renamed ones and those that declare none, which it names.
+fn protocol_sentence(tabled: &[&ProtocolManifestEntry]) -> String {
+    let renamed: Vec<String> = tabled
+        .iter()
+        .filter_map(|m| {
+            m.protocols
+                .first()
+                .filter(|p| **p != m.id)
+                .map(|p| format!("`{}` declares `{}`", m.id, mdx_escape_cell(p)))
+        })
+        .collect();
+    let bare: Vec<String> = tabled
+        .iter()
+        .filter(|m| m.protocols.is_empty())
+        .map(|m| format!("`{}`", m.id))
+        .collect();
+
+    let mut sentence = String::from("Each module declares the protocol with its own ID");
+    if !renamed.is_empty() {
+        let _ = write!(sentence, ", except that {}", join_with_and(&renamed));
+    }
+    sentence.push('.');
+    if !bare.is_empty() {
+        let verb = if bare.len() > 1 {
+            "declare"
+        } else {
+            "declares"
+        };
+        let _ = write!(sentence, " {} {verb} no protocol.", join_with_and(&bare));
+    }
+    sentence
+}
+
+/// Renders one module kind: `intro` (plus the shared source path when every module follows it,
+/// and one sentence naming each protocol that differs from its module ID), a short table keyed
+/// by module for modules that declare at most one protocol, then a paragraph for each module
 /// that declares several, so no table cell ever holds a long list. A module's dependencies are
 /// shown as the module IDs it builds on.
 fn emit_module_group(
@@ -263,19 +298,21 @@ fn emit_module_group(
     // The Source column is replaced by one sentence only when every row follows the pattern.
     let conventional_sources = show_protocol && tabled.iter().all(|m| has_conventional_source(m));
 
-    let mut lead: Vec<&str> = intro.into_iter().collect();
+    let mut lead: Vec<String> = intro.into_iter().map(String::from).collect();
     if conventional_sources {
-        lead.push("A module's `source` is `protocols/<module>/protocol.hcl`.");
+        lead.push(String::from(
+            "A module's `source` is `protocols/<module>/protocol.hcl`.",
+        ));
+    }
+    if show_protocol {
+        lead.push(protocol_sentence(&tabled));
     }
     if !lead.is_empty() {
         let _ = writeln!(out, "{}\n", lead.join(" "));
     }
 
     if !tabled.is_empty() {
-        let mut headers: Vec<&str> = Vec::with_capacity(4);
-        if show_protocol {
-            headers.push("Protocol");
-        }
+        let mut headers: Vec<&str> = Vec::with_capacity(3);
         headers.push("Module");
         if !conventional_sources {
             headers.push("Source");
@@ -292,12 +329,6 @@ fn emit_module_group(
 
         for m in &tabled {
             let mut cells: Vec<String> = Vec::with_capacity(headers.len());
-            if show_protocol {
-                cells.push(m.protocols.first().map_or_else(
-                    || String::from("—"),
-                    |p| format!("`{}`", mdx_escape_cell(p)),
-                ));
-            }
             cells.push(format!("`{}`", m.id));
             if !conventional_sources {
                 cells.push(format!("`{}`", m.path));
@@ -485,7 +516,51 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
 
 #[cfg(test)]
 mod tests {
-    use super::{chain_heading, join_with_and, proxy_label};
+    use std::collections::BTreeMap;
+
+    use super::{
+        ProtocolManifestEntry, chain_heading, emit_module_group, join_with_and, proxy_label,
+    };
+
+    fn module(id: &str, protocols: &[&str], depends_on: &[&str]) -> ProtocolManifestEntry {
+        ProtocolManifestEntry {
+            id: id.to_owned(),
+            kind: String::from("protocol"),
+            path: format!("protocols/{id}/protocol.hcl"),
+            version: String::from("1.0.0"),
+            sha256: String::from("00"),
+            depends_on: depends_on.iter().map(|d| (*d).to_owned()).collect(),
+            protocols: protocols.iter().map(|p| (*p).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn protocol_tables_are_keyed_by_module() {
+        let renamed = module("aerodrome_cl", &["aerodrome_slipstream"], &[]);
+        let same = module("weth", &["weth"], &[]);
+        let dependent = module("aave_v3", &["aave_v3"], &["protocols/weth/protocol.hcl"]);
+        let bare = module("helpers", &[], &[]);
+        let modules = [&renamed, &same, &dependent, &bare];
+        let by_path: BTreeMap<&str, &ProtocolManifestEntry> =
+            modules.iter().map(|m| (m.path.as_str(), *m)).collect();
+        let mut out = String::new();
+        emit_module_group(&modules, None, &by_path, &mut out);
+        assert!(
+            out.contains("| Module | Builds on |\n| :--- | :--- |\n"),
+            "the table is keyed by module: {out}"
+        );
+        assert!(!out.contains("| Protocol |"), "no Protocol column: {out}");
+        assert!(
+            out.contains("| `aave_v3` | weth |"),
+            "dependencies show module IDs: {out}"
+        );
+        assert!(
+            out.contains(
+                "Each module declares the protocol with its own ID, except that `aerodrome_cl` declares `aerodrome_slipstream`. `helpers` declares no protocol."
+            ),
+            "the sentence names the renamed pair and the bare module: {out}"
+        );
+    }
 
     #[test]
     fn chain_headings_are_capitalized() {

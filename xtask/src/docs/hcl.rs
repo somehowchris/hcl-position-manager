@@ -17,7 +17,7 @@ pub(super) fn generate(files: &mut GeneratedFiles) -> Result<(), String> {
     emit_hcl_schema_json(files)?;
     emit_diagnostics_json(files)?;
     emit_hcl_blocks_mdx(files);
-    emit_hcl_builtins_mdx(files);
+    emit_hcl_builtins_mdx(files)?;
     emit_hcl_diagnostics_mdx(files);
     Ok(())
 }
@@ -471,21 +471,86 @@ fn builtin_summary(spec: &BuiltinSpec) -> String {
         )
 }
 
-fn push_builtin(out: &mut String, spec: &BuiltinSpec, stage_note: StageNote) {
+/// Longest signature kept on one line: it fits the 68ch article column at 13px mono.
+const MAX_SIGNATURE_LINE: usize = 88;
+
+/// `name(p1, p2)` -> `(name, [p1, p2])`, splitting on commas outside `()`, `<>` and `[]`.
+/// `None` when the signature has no `name(…)` shape. Fails on unbalanced brackets.
+fn signature_parts(signature: &str) -> Result<Option<(&str, Vec<&str>)>, String> {
+    let Some((name, rest)) = signature.split_once('(') else {
+        return Ok(None);
+    };
+    let Some(inner) = rest.strip_suffix(')') else {
+        return Ok(None);
+    };
+    let mut params = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' | '<' | '[' => depth = depth.saturating_add(1),
+            ')' | '>' | ']' => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    format!(
+                        "builtin `{}`: unbalanced `{ch}` in `{signature}`",
+                        name.trim()
+                    )
+                })?;
+            }
+            ',' if depth == 0 => {
+                params.push(inner.get(start..idx).unwrap_or("").trim());
+                start = idx.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(format!(
+            "builtin `{}`: unclosed bracket in `{signature}`",
+            name.trim()
+        ));
+    }
+    params.push(inner.get(start..).unwrap_or("").trim());
+    Ok(Some((name.trim(), params)))
+}
+
+/// A builtin's signature as a `text` code block. Signatures longer than
+/// [`MAX_SIGNATURE_LINE`] put one parameter per line, rustfmt style, so no literal ever has to
+/// wrap.
+fn signature_block(signature: &str, return_type: &str) -> Result<String, String> {
+    let one_line = format!("{signature} -> {return_type}");
+    let parts = signature_parts(signature)?;
+    let body = match parts {
+        Some((name, params))
+            if one_line.chars().count() > MAX_SIGNATURE_LINE && params.len() >= 2 =>
+        {
+            let mut wrapped = format!("{name}(\n");
+            for param in params {
+                let _ = writeln!(wrapped, "    {param},");
+            }
+            let _ = write!(wrapped, ") -> {return_type}");
+            wrapped
+        }
+        _ => one_line,
+    };
+    Ok(format!("```text\n{body}\n```\n\n"))
+}
+
+fn push_builtin(out: &mut String, spec: &BuiltinSpec, stage_note: StageNote) -> Result<(), String> {
     let _ = write!(
         out,
-        "### {}\n\n`{} -> {}`\n\n{}\n\n",
+        "### {}\n\n{}{}\n\n",
         spec.name,
-        spec.signature,
-        spec.return_type,
+        signature_block(spec.signature, spec.return_type)?,
         builtin_summary(spec)
     );
     if stage_note == StageNote::PerBuiltin {
         let _ = write!(out, "Stage: {}.\n\n", mdx_escape_cell(spec.stage));
     }
+    Ok(())
 }
 
-fn emit_hcl_builtins_mdx(files: &mut GeneratedFiles) {
+fn emit_hcl_builtins_mdx(files: &mut GeneratedFiles) -> Result<(), String> {
     let stage_note = if BUILTIN_SPECS.iter().all(|b| b.stage == CONST_STAGE) {
         StageNote::Shared
     } else {
@@ -522,7 +587,7 @@ fn emit_hcl_builtins_mdx(files: &mut GeneratedFiles) {
             let _ = write!(out, "{intro}\n\n");
         }
         for spec in specs {
-            push_builtin(&mut out, spec, stage_note);
+            push_builtin(&mut out, spec, stage_note)?;
         }
     }
     let other: Vec<&BuiltinSpec> = BUILTIN_SPECS
@@ -536,12 +601,13 @@ fn emit_hcl_builtins_mdx(files: &mut GeneratedFiles) {
     if !other.is_empty() {
         out.push_str("## Other builtins\n\n");
         for spec in other {
-            push_builtin(&mut out, spec, stage_note);
+            push_builtin(&mut out, spec, stage_note)?;
         }
     }
     out.push_str("Generated from the HCL compiler's builtin registry.\n");
 
     files.insert(String::from("docs/pages/reference/hcl/builtins.mdx"), out);
+    Ok(())
 }
 
 /// Diagnostic categories in page order: (`DiagCode::category`, section heading).
@@ -794,9 +860,11 @@ mod tests {
             .expect("builtins page generated");
         for spec in BUILTIN_SPECS {
             let body = section(page, spec.name);
+            let block = signature_block(spec.signature, spec.return_type)
+                .expect("builtin signatures are balanced");
             assert!(
-                body.contains(&format!("`{} -> {}`", spec.signature, spec.return_type)),
-                "builtins page misses `{}`",
+                body.contains(&block),
+                "builtins page misses the signature of `{}`",
                 spec.name
             );
         }
@@ -961,6 +1029,40 @@ mod tests {
                 assert!(!content.contains(term), "{path} still says `{term}`");
             }
         }
+    }
+
+    #[test]
+    fn signature_block_wraps_only_long_signatures() {
+        assert_eq!(
+            signature_block("bps(value: uint)", "Bps").expect("short signature"),
+            "```text\nbps(value: uint) -> Bps\n```\n\n",
+            "a short signature stays on one line"
+        );
+        assert_eq!(
+            signature_block(
+                "plan(reward_pool, marginal_deposit_gas, max_fee_drag_bps, max_recipients, f(a, b))",
+                "Map<K, V>"
+            )
+            .expect("long signature"),
+            "```text\nplan(\n    reward_pool,\n    marginal_deposit_gas,\n    max_fee_drag_bps,\n    max_recipients,\n    f(a, b),\n) -> Map<K, V>\n```\n\n",
+            "a long signature puts one top-level parameter per line"
+        );
+        let long_single = format!("only({})", "x".repeat(100));
+        assert_eq!(
+            signature_block(&long_single, "Map").expect("one parameter"),
+            format!("```text\n{long_single} -> Map\n```\n\n"),
+            "a single parameter is never split"
+        );
+    }
+
+    #[test]
+    fn signature_block_rejects_unbalanced_brackets() {
+        let err = signature_block("f(a))", "u256").expect_err("stray bracket rejected");
+        assert!(err.contains("`f`"), "the error names the builtin: {err}");
+        assert!(
+            signature_block("f(a, g(b)", "u256").is_err(),
+            "an unclosed bracket is rejected"
+        );
     }
 
     #[test]

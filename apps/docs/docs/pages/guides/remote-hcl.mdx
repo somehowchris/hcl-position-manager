@@ -59,7 +59,7 @@ hpm check --strict strategies/my_strategy.hcl
 
 ## Register modules from Rust
 
-Embedding hpm in Rust? Skip the manifest and register module sources in memory with `ProtocolModuleRegistry::register_custom_module` from [hpm-protocols](/reference/crates/hpm-protocols), or `CompileOptions.modules` from [hpm-hcl](/reference/crates/hpm-hcl).
+Embedding hpm in Rust? Skip the manifest and register module sources in memory with `register_custom_module` on `ProtocolModuleRegistry` from [hpm-protocols](/reference/crates/hpm-protocols), or `CompileOptions.modules` from [hpm-hcl](/reference/crates/hpm-hcl).
 
 ## Native module fetching
 
