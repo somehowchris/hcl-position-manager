@@ -26,7 +26,8 @@ This folder installs a pinned, Base-aware Foundry build and checks that it behav
 
 ```bash
 scripts/base-anvil/install.sh            # into ~/.local/share/hpm/base-anvil/v1.5.1
-scripts/base-anvil/verify.sh             # all four checks; or: verify.sh conformance reads e2e replay
+scripts/base-anvil/verify.sh             # conformance, reads, e2e; replay too when BASE_LOGS_RPC_URL is set
+BASE_LOGS_RPC_URL=<archive rpc> scripts/base-anvil/verify.sh replay   # replay alone
 ~/.local/share/hpm/base-anvil/v1.5.1/base-anvil --fork-url <base rpc>
 ```
 
@@ -52,7 +53,7 @@ Run on 2026-11-30 against Base mainnet around block 64.05 M.
 - **Replay runs in-process.** It uses `cast run`, which shares the node's EVM and precompile code but is not the anvil node itself. State changes through the node are covered by the end-to-end check only.
 - **Older Foundry base.** The build is Foundry `1.6.0`, older than stock `1.10`. Use it only for Base forks that touch precompiles; keep stock anvil elsewhere.
 - **Re-pin on every Base upgrade.** When Base schedules a new upgrade, bump the version, commit and checksums in `install.sh` and the `base-std` tag in `verify.sh`, then re-run `verify.sh`.
-- **Public endpoints rate-limit and differ.** One refuses older state, one caps log ranges at 50 blocks, one rejects batches. The scripts rotate between two endpoints; point `BASE_RPC_URL` and `BASE_LOGS_RPC_URL` at your own RPC where possible.
+- **Public endpoints rate-limit and differ.** One refuses older state, one caps log ranges at 50 blocks, one rejects batches. `BASE_RPC_URL` defaults to `https://mainnet.base.org`; point it at your own RPC where possible. Replay's 1,500-block `eth_getLogs` scan needs a log-capable archive RPC, which `mainnet.base.org` is not, so `BASE_LOGS_RPC_URL` has no default: `verify.sh replay` refuses to run without it, and `verify.sh` with no argument leaves replay out. Replay is therefore not a gate.
 - **The in-process simulator lags one upgrade.** `hpm-sim` already executes these precompiles: it links `base-common-precompiles` through `base-common-evm` 1.4.2. What it lacks is the Denim schedule: its Base pin (`5034ef8`, `revm 42`) knows no Denim, so it simulates blocks since 2026-11-05 under the Cobalt rules. The fix is the bump to `revm 43` and `base/base@990694f`, the commit this build's precompiles come from (design D4).
 - **The fork-proof harness is not wired.** It launches `anvil` by name (`crates/hpm-fork-proofs/src/harness.rs:273`). It needs a binary override and `--base` for Base forks that touch these tokens.
 

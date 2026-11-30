@@ -39,6 +39,8 @@ cargo run --locked -p xtask -- verify-contracts
 cargo run --locked -p xtask -- verify-protocols
 cargo run --locked -p xtask -- alloc-budget --fail-on-regression
 cargo run --locked -p xtask -- docs check
+cargo run --locked -p xtask -- check-heldout
+cargo run --locked -p xtask -- protocols pin --check
 
 # Docs full 3-stage local build & audit
 cargo run --locked -p xtask -- docs generate
