@@ -408,7 +408,7 @@ fn build_optional_route_request(
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
         netting: hpm_routing::NettingMode::RouterCow,
         allowed_pools: None,
-        single_family_paths: false,
+        path_families: hpm_routing::PathFamilies::Mixed,
     }))
 }
 

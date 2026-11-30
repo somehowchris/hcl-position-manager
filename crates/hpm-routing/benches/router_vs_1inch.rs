@@ -758,7 +758,7 @@ fn make_route_request(
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
         netting: NettingMode::RouterCow,
         allowed_pools: None,
-        single_family_paths: false,
+        path_families: PathFamilies::Mixed,
     }
 }
 

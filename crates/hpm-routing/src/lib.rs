@@ -74,12 +74,10 @@ pub use replay::{
 };
 pub use replay::{SplitShape, enforce_reference_floors, replay_weighted_split};
 pub use router::ConvexRouter;
-pub use subgraph::PathFamilies;
 pub use subgraph::{
     CandidatePath, CandidateSubgraph, MAX_CANDIDATE_PATHS, MAX_CANDIDATE_POOLS, PathHop,
     RoutingScratchpad, extract_candidate_subgraph, fast_pool_depth_score, filter_eligible_pools,
 };
-pub use types::NettingMode;
 pub use types::{
     ConvexBackendUsed, CowNettingRecord, EMPTY_CALLDATA_KECCAK256, EXTERNAL_QUOTE_RECEIPT_DOMAIN,
     ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission, PositionAllocation,
@@ -87,5 +85,6 @@ pub use types::{
     SolverTelemetry, SwapDirection, SwapLeg, SwapRouter, TokenDemand,
     compute_external_calldata_hash, default_protocol_id,
 };
-pub use types::{MonotonicClock, SolveBudget, SolveClock};
+pub use types::{MonotonicClock, SolveBudget, SolveClock, SteppedClock};
+pub use types::{NettingMode, PathFamilies};
 pub use types::{RoutedTrade, RoutingResultV2, SwapDemandKind, TradeOutcome};

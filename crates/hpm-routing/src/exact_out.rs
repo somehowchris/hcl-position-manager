@@ -2,16 +2,22 @@
 //!
 //! A `CoverDeficit` demand needs a known output, not a known input. For one split route the
 //! replayed output does not decrease as the input grows, so the least input that covers the
-//! target is found by bisecting on the input and replaying each probe exactly. The solve takes
-//! at most [`MAX_BISECTION_ITERATIONS`] steps and stops as soon as the surplus over the target is
-//! at most [`MAX_SURPLUS_BPS`] of the target. No quoter is consulted: every probe is a replay.
+//! target is found by bisecting on the input and replaying each probe exactly. The bisection
+//! takes at most [`MAX_BISECTION_ITERATIONS`] steps and stops as soon as the surplus over the
+//! target is at most [`MAX_SURPLUS_BPS`] of the target. No quoter is consulted: every probe is a
+//! replay.
+//!
+//! The spend ceiling is an upper bound, not an input the route must absorb: a concentrated-
+//! liquidity pool beyond its hydrated tick window, a vault cap or a reserve overflow can reject
+//! the whole ceiling while a fraction of it covers the target. When the ceiling does not
+//! replay, the solve first brackets the covering input below it.
 
 use alloy_primitives::U256;
 
 use crate::error::RoutingError;
 use crate::num::u256_mul_div_floor;
 
-/// Most bisection steps one exact-output solve takes.
+/// Most bisection steps one exact-output solve takes once its bracket is known.
 pub const MAX_BISECTION_ITERATIONS: u32 = 128;
 
 /// Surplus over the target, in basis points of the target, at which the bisection stops.
@@ -41,22 +47,28 @@ impl ExactOutSolution {
 /// Finds an input in `1..=max_amount_in` whose replayed output covers `amount_out`, spending as
 /// little as the surplus tolerance allows.
 ///
-/// `replay_out` maps an input to the output of an exact-input replay and must not decrease as the
-/// input grows. A probe it rejects with a trade-local error (too small to produce output, for
-/// example) counts as not covering the target. The upper end of the search bracket always covers
-/// the target, so the result does too; the bisection stops when the surplus is at most
-/// [`MAX_SURPLUS_BPS`] of `amount_out`, when the bracket has closed on the least covering input,
-/// or after [`MAX_BISECTION_ITERATIONS`] steps. A ceiling inside the 128-bit planning range always
-/// lets the bracket close within those steps; if a single input unit already moves the output by
-/// more than the tolerance, the least covering input is returned with that unavoidable surplus.
+/// `replay_out` maps an input to the output of an exact-input replay. Its inputs that replay
+/// form one range, over which the output does not decrease; below the range a probe is too small
+/// to produce output, above it the route cannot absorb the input, and either way `replay_out`
+/// rejects it with a [trade-local](RoutingError::is_trade_local) error.
+///
+/// 1. **Bracket.** If the ceiling replays, it covers the target or nothing does. If it does not
+///    replay, the ceiling is halved until an input replays (at most 256 halvings); when that
+///    input still falls short, a covering input is looked for between it and the least failing
+///    input (at most 256 more probes).
+/// 2. **Bisection.** Inside the bracket a rejected probe counts as too small. The bisection
+///    stops when the surplus is at most [`MAX_SURPLUS_BPS`] of `amount_out`, when the bracket has
+///    closed on the least covering input, or after [`MAX_BISECTION_ITERATIONS`] steps. A bracket
+///    inside the 128-bit planning range always closes within those steps; if a single input unit
+///    already moves the output by more than the tolerance, the least covering input is returned
+///    with that unavoidable surplus.
 ///
 /// # Errors
 ///
 /// - [`RoutingError::InvalidRequest`] if `amount_out` or `max_amount_in` is zero.
-/// - [`RoutingError::CoverUnreachable`] if the whole of `max_amount_in` buys less than
-///   `amount_out`.
-/// - Any error of `replay_out` at `max_amount_in`, and any probe error that is not
-///   [trade-local](RoutingError::is_trade_local).
+/// - [`RoutingError::CoverUnreachable`] if no input up to `max_amount_in` buys `amount_out`; it
+///   reports the largest output found.
+/// - Any probe error that is not [trade-local](RoutingError::is_trade_local).
 pub fn solve_exact_in_for_out<F>(
     amount_out: U256,
     max_amount_in: U256,
@@ -70,36 +82,133 @@ where
             "exact-output target and spend ceiling must be non-zero",
         ));
     }
-    let ceiling_out = replay_out(max_amount_in)?;
-    if ceiling_out < amount_out {
-        return Err(RoutingError::CoverUnreachable {
-            amount_out,
-            max_out: ceiling_out,
-        });
+    let bracket = bracket_cover(amount_out, max_amount_in, &mut replay_out)?;
+    bisect(amount_out, bracket, &mut replay_out)
+}
+
+/// Bracket of the least covering input: `covering` covers the target, and no input at or below
+/// `short` does.
+#[derive(Clone, Copy)]
+struct Bracket {
+    short: U256,
+    covering: ExactOutSolution,
+}
+
+impl Bracket {
+    const fn new(short: U256, amount_in: U256, amount_out: U256) -> Self {
+        Self {
+            short,
+            covering: ExactOutSolution {
+                amount_in,
+                amount_out,
+                iterations: 0,
+            },
+        }
+    }
+}
+
+/// What one replayed probe says about the target.
+enum Probe {
+    /// The output covers the target.
+    Covers(U256),
+    /// The output falls short of the target.
+    Short(U256),
+    /// The route rejects the input (too small to produce output, or more than it absorbs).
+    Rejected,
+}
+
+fn probe<F>(replay_out: &mut F, amount_in: U256, target: U256) -> Result<Probe, RoutingError>
+where
+    F: FnMut(U256) -> Result<U256, RoutingError>,
+{
+    match replay_out(amount_in) {
+        Ok(out) if out >= target => Ok(Probe::Covers(out)),
+        Ok(out) => Ok(Probe::Short(out)),
+        Err(err) if err.is_trade_local() => Ok(Probe::Rejected),
+        Err(err) => Err(err),
+    }
+}
+
+/// Brackets the least input in `1..=max_amount_in` that covers `amount_out`.
+fn bracket_cover<F>(
+    amount_out: U256,
+    max_amount_in: U256,
+    replay_out: &mut F,
+) -> Result<Bracket, RoutingError>
+where
+    F: FnMut(U256) -> Result<U256, RoutingError>,
+{
+    // A ceiling that replays covers the target, or nothing below it does.
+    match probe(replay_out, max_amount_in, amount_out)? {
+        Probe::Covers(out) => return Ok(Bracket::new(U256::ZERO, max_amount_in, out)),
+        Probe::Short(out) => {
+            return Err(RoutingError::CoverUnreachable {
+                amount_out,
+                max_out: out,
+            });
+        }
+        Probe::Rejected => {}
     }
 
-    let tolerance = surplus_tolerance(amount_out);
-    // Invariant: `covering` covers the target; every input at or below `short` does not.
-    let mut short = U256::ZERO;
-    let mut covering = ExactOutSolution {
-        amount_in: max_amount_in,
-        amount_out: ceiling_out,
-        iterations: 0,
+    // The route cannot absorb the whole ceiling: halve it until an input replays.
+    let mut rejected = max_amount_in;
+    let (mut short, mut short_out) = loop {
+        let half = rejected.wrapping_shr(1);
+        if half.is_zero() {
+            return Err(RoutingError::CoverUnreachable {
+                amount_out,
+                max_out: U256::ZERO,
+            });
+        }
+        match probe(replay_out, half, amount_out)? {
+            Probe::Covers(out) => return Ok(Bracket::new(U256::ZERO, half, out)),
+            Probe::Short(out) => break (half, out),
+            Probe::Rejected => rejected = half,
+        }
     };
+
+    // `short` replays short of the target and `rejected` is more than the route absorbs: a
+    // covering input, if any, lies between them.
+    while rejected.saturating_sub(short) > U256::from(1u64) {
+        let mid = midpoint(short, rejected);
+        match probe(replay_out, mid, amount_out)? {
+            Probe::Covers(out) => return Ok(Bracket::new(short, mid, out)),
+            Probe::Short(out) => (short, short_out) = (mid, out),
+            Probe::Rejected => rejected = mid,
+        }
+    }
+    Err(RoutingError::CoverUnreachable {
+        amount_out,
+        max_out: short_out,
+    })
+}
+
+/// Bisects `bracket` down to the least covering input, within the surplus tolerance.
+fn bisect<F>(
+    amount_out: U256,
+    bracket: Bracket,
+    replay_out: &mut F,
+) -> Result<ExactOutSolution, RoutingError>
+where
+    F: FnMut(U256) -> Result<U256, RoutingError>,
+{
+    let tolerance = surplus_tolerance(amount_out);
+    let Bracket {
+        mut short,
+        mut covering,
+    } = bracket;
     while covering.iterations < MAX_BISECTION_ITERATIONS
         && covering.surplus(amount_out) > tolerance
         && covering.amount_in.saturating_sub(short) > U256::from(1u64)
     {
-        let probe = midpoint(short, covering.amount_in);
+        let mid = midpoint(short, covering.amount_in);
         covering.iterations = covering.iterations.saturating_add(1);
-        match replay_out(probe) {
-            Ok(out) if out >= amount_out => {
-                covering.amount_in = probe;
+        match probe(replay_out, mid, amount_out)? {
+            Probe::Covers(out) => {
+                covering.amount_in = mid;
                 covering.amount_out = out;
             }
-            Ok(_) => short = probe,
-            Err(err) if err.is_trade_local() => short = probe,
-            Err(err) => return Err(err),
+            Probe::Short(_) | Probe::Rejected => short = mid,
         }
     }
     Ok(covering)
@@ -129,6 +238,7 @@ const fn midpoint(low: U256, high: U256) -> U256 {
 mod tests {
     use core::cell::Cell;
 
+    use hpm_pool_state::PoolId;
     use proptest::prelude::{ProptestConfig, proptest};
 
     use super::*;
@@ -233,6 +343,48 @@ mod tests {
         })
         .expect("covered");
         assert_eq!(solution.amount_in, target);
+    }
+
+    #[test]
+    fn exact_out_bisection_searches_below_a_ceiling_the_route_cannot_absorb() {
+        // 1:1 output up to 1_000; above that the route rejects the input (a tick window or a
+        // vault cap), so the ceiling itself is no covering bound.
+        let cap = U256::from(1_000u64);
+        let capped = |x: U256| {
+            if x > cap {
+                Err(RoutingError::VaultCapOrPaused { pool_id: PoolId(0) })
+            } else {
+                Ok(x)
+            }
+        };
+        for ceiling in [1_001u64, 1_000_000, u64::MAX] {
+            let target = U256::from(600u64);
+            let solution =
+                solve_exact_in_for_out(target, U256::from(ceiling), capped).expect("covered");
+            assert_eq!(solution.amount_in, target, "ceiling {ceiling}");
+            assert_eq!(solution.amount_out, target);
+        }
+        // Covered only in the gap between the last short halving (976) and the first rejected
+        // one (1_953).
+        let solution = solve_exact_in_for_out(U256::from(990u64), U256::from(1_000_000u64), capped)
+            .expect("covered in the gap");
+        assert_eq!(solution.amount_in, U256::from(990u64));
+        // A target above what the route absorbs reports the largest output it found.
+        let err = solve_exact_in_for_out(U256::from(5_000u64), U256::from(1_000_000u64), capped)
+            .expect_err("more than the route absorbs");
+        assert!(
+            matches!(err, RoutingError::CoverUnreachable { max_out, .. } if max_out == cap),
+            "{err}"
+        );
+        // A route that rejects every input reports nothing bought.
+        let err = solve_exact_in_for_out(U256::from(5u64), U256::from(1_000u64), |_| {
+            Err(RoutingError::Infeasible("no output".to_owned()))
+        })
+        .expect_err("nothing replays");
+        assert!(
+            matches!(err, RoutingError::CoverUnreachable { max_out, .. } if max_out.is_zero()),
+            "{err}"
+        );
     }
 
     #[test]

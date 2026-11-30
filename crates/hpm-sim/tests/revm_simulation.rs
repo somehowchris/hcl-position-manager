@@ -4968,7 +4968,7 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
         netting: hpm_routing::NettingMode::RouterCow,
         allowed_pools: None,
-        single_family_paths: false,
+        path_families: hpm_routing::PathFamilies::Mixed,
     };
     let mut router = ConvexRouter::new();
     let mut local_cand = router
