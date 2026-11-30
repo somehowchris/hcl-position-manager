@@ -297,12 +297,12 @@
         "consts": 2,
         "enums": 45,
         "functions": 2,
-        "structs": 78,
+        "structs": 79,
         "traits": 0,
         "type_aliases": 0
       },
       "rustdoc_path": "/rustdoc/hpm_domain/index.html",
-      "summary": "Core domain ontology, closed availability and staging types, 56 stable `DiagCode` diagnostics, `RiskMandate` guardrails, and canonical `schema_version = \"1.0.0\"` JSON DTOs.",
+      "summary": "Core domain ontology, closed availability and staging types, the stable `DiagCode` diagnostics, `RiskMandate` guardrails, and canonical `schema_version = \"1.0.0\"` JSON DTOs.",
       "version": "0.1.0",
       "workspace_deps": [
         "hpm-kernel"
