@@ -6,6 +6,7 @@
         "AccountingError",
         "CashFlowKind",
         "DebtRepaymentMode",
+        "LedgerOperation",
         "MwrHorizon",
         "MwrOutcome",
         "UnwindValuationInput"
@@ -36,14 +37,14 @@
         "DenomDisplaySpec",
         "DisposalRequest",
         "DisposalResult",
-        "DualValuationPolicy"
+        "DistributionRequest"
       ],
       "name": "hpm-accounting",
       "public_api_counts": {
         "consts": 2,
-        "enums": 6,
+        "enums": 7,
         "functions": 20,
-        "structs": 26,
+        "structs": 29,
         "traits": 0,
         "type_aliases": 0
       },
@@ -672,9 +673,9 @@
       ],
       "name": "hpm-kernel",
       "public_api_counts": {
-        "consts": 1,
+        "consts": 2,
         "enums": 9,
-        "functions": 38,
+        "functions": 41,
         "structs": 3,
         "traits": 0,
         "type_aliases": 1
