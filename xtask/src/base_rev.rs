@@ -160,6 +160,14 @@ pub(crate) enum PinError {
         /// The whole line.
         line: String,
     },
+    /// Another line names the variable other than as `$VAR` or `${VAR}`, so it may change the
+    /// value Bash ends up with (`export VAR=…`, `VAR+=…`, `read VAR`, `printf -v VAR`, …).
+    Touched {
+        /// The variable.
+        var: &'static str,
+        /// The whole line.
+        line: String,
+    },
 }
 
 impl fmt::Display for PinError {
@@ -176,6 +184,11 @@ impl fmt::Display for PinError {
                  commit id at the start of the line, followed by the line end or by a space or \
                  tab (Bash joins any other character, `#` included, to the value)"
             ),
+            Self::Touched { var, line } => write!(
+                f,
+                "{INSTALL_SCRIPT}: `{line}` names {var} outside its one assignment; elsewhere \
+                 only `${var}` and `${{{var}}}` may, so no other command can change its value"
+            ),
         }
     }
 }
@@ -188,6 +201,11 @@ impl fmt::Display for PinError {
 /// ([`only_a_comment_follows`]). Bash ends an assignment word only at a blank (or an operator),
 /// so `<sha>#note`, `<sha>\r` (a CRLF line) and `<sha>\f` assign more than the commit, and
 /// `<sha> cmd` sets it for `cmd` alone.
+///
+/// Outside full-line comments, every other mention of `var` must be the expansion `$var` or
+/// `${var}` ([`only_expanded`]); any other one (`export var=…`, `var+=…`, `true; var=…`,
+/// `read var`, `printf -v var`, `eval`, …) is `Touched`, because it could give the variable
+/// another value than the line this parser reads.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary-crate private module; plain `pub` trips unreachable_pub"
@@ -206,7 +224,8 @@ pub(crate) fn pin_assignment<'s>(
     if assignments.next().is_some() {
         return Err(PinError::Repeated(var));
     }
-    line.strip_prefix(var)
+    let commit = line
+        .strip_prefix(var)
         .and_then(|rest| rest.strip_prefix('='))
         .and_then(|value| value.split_at_checked(COMMIT_HEX_DIGITS))
         .filter(|(_, rest)| only_a_comment_follows(rest))
@@ -214,7 +233,46 @@ pub(crate) fn pin_assignment<'s>(
         .ok_or_else(|| PinError::Malformed {
             var,
             line: String::from(line),
+        })?;
+    let touched = script
+        .split('\n')
+        .filter(|other| !other.trim_start().starts_with('#'))
+        .find(|other| {
+            // The assignment's own name is at column 0; its comment may mention anything.
+            let checked = if *other == line {
+                other
+                    .get(
+                        var.len()
+                            .saturating_add(1)
+                            .saturating_add(COMMIT_HEX_DIGITS)..,
+                    )
+                    .map_or("", |rest| {
+                        rest.split_once('#').map_or(rest, |(code, _)| code)
+                    })
+            } else {
+                other
+            };
+            !only_expanded(checked, var)
+        });
+    touched.map_or(Ok(commit), |other| {
+        Err(PinError::Touched {
+            var,
+            line: String::from(other),
         })
+    })
+}
+
+/// Whether every mention of the shell variable `var` in `line` (as a whole word) is the
+/// expansion `$var` or `${var}`.
+fn only_expanded(line: &str, var: &str) -> bool {
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    line.match_indices(var).all(|(at, _)| {
+        let before = line.get(..at).unwrap_or_default();
+        let after = line.get(at.saturating_add(var.len())..).unwrap_or_default();
+        let whole_word = !before.bytes().next_back().is_some_and(word)
+            && !after.bytes().next().is_some_and(word);
+        !whole_word || (before.ends_with("${") && after.starts_with('}')) || before.ends_with('$')
+    })
 }
 
 /// `BASE_NODE_COMMIT` in the text of `install.sh`.
@@ -2305,6 +2363,58 @@ mod tests {
                 Err(malformed(&line)),
                 "{line:?}: Bash would assign more than the commit"
             );
+        }
+    }
+
+    #[test]
+    fn base_rev_pin_is_touched_only_by_its_assignment_and_expansions() {
+        // The PR-03 bypass review ran each second line after the pin through Bash: it ended
+        // with `bbbb…` (or, for `+=`, an 80-character value) while the parser read `aaaa…`.
+        let pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let script = |second: &str| {
+            format!(
+                "#!/usr/bin/env bash\nset -euo pipefail\nBASE_NODE_COMMIT={pin}  # pin\n\
+                 {second}\nprintf \"%s\" \"$BASE_NODE_COMMIT\"\n"
+            )
+        };
+        let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        for second in [
+            format!("export BASE_NODE_COMMIT={other}"),
+            format!("readonly BASE_NODE_COMMIT={other}"),
+            format!("declare BASE_NODE_COMMIT={other}"),
+            format!("true; BASE_NODE_COMMIT={other}"),
+            format!("[ -n x ] && BASE_NODE_COMMIT={other}"),
+            format!("BASE_NODE_COMMIT+={other}"),
+            format!("if true; then BASE_NODE_COMMIT={other}; fi"),
+            format!("printf -v BASE_NODE_COMMIT %s {other}"),
+            format!("read -r BASE_NODE_COMMIT <<< {other}"),
+            format!("eval BASE_NODE_COMMIT={other}"),
+            String::from("unset BASE_NODE_COMMIT"),
+            String::from("echo \"${BASE_NODE_COMMIT:=x}\""),
+            String::from("echo \"${#BASE_NODE_COMMIT}\""),
+            String::from("echo hi # BASE_NODE_COMMIT=x in a trailing comment"),
+        ] {
+            assert_eq!(
+                node_commit(&script(&second)),
+                Err(PinError::Touched {
+                    var: NODE_COMMIT_VAR,
+                    line: second.clone(),
+                }),
+                "{second}"
+            );
+        }
+        assert_eq!(
+            node_commit(&script(&format!("  BASE_NODE_COMMIT={other}"))),
+            Err(PinError::Repeated(NODE_COMMIT_VAR)),
+            "an indented reassignment is a second assignment"
+        );
+        for second in [
+            "echo \"$BASE_NODE_COMMIT ${BASE_NODE_COMMIT}\" $BASE_NODE_COMMIT/x",
+            "# export BASE_NODE_COMMIT=b (a comment)",
+            "   # BASE_NODE_COMMIT+=b (an indented comment)",
+            "MY_BASE_NODE_COMMIT=1; BASE_NODE_COMMIT_URL=2; echo $BASE_NODE_COMMITS",
+        ] {
+            assert_eq!(node_commit(&script(second)), Ok(CommitId(pin)), "{second}");
         }
     }
 
