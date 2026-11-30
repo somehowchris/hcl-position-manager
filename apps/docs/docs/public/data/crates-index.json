@@ -196,9 +196,9 @@
         "GuardVerificationStatus",
         "InteractivePolicy",
         "JsonMode",
+        "LiveBroadcastVerdict",
         "OutputFormat",
-        "RpcConnectMode",
-        "SimulationMode"
+        "RequestedExecution"
       ],
       "key_functions": [
         "build_evaluated_outputs_json",
@@ -231,9 +231,9 @@
       "name": "hpm-cli",
       "public_api_counts": {
         "consts": 33,
-        "enums": 10,
+        "enums": 12,
         "functions": 46,
-        "structs": 25,
+        "structs": 26,
         "traits": 0,
         "type_aliases": 0
       },

@@ -99,6 +99,38 @@ pub enum GuardVerificationStatus {
     OfflineWitnessOnly,
 }
 
+/// `FC-01` / `FC-10` verdict on whether a simulation's provenance permits `--keystore` signing and
+/// live broadcast.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-variant FC-01/FC-10 live broadcast verdict"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveBroadcastVerdict {
+    /// Live RPC fork simulation with the `HpmPostConditionGuard` verified onchain at the pinned
+    /// block.
+    Permitted,
+    /// Offline-witness simulation and/or a guard not verified onchain: `--keystore` is refused.
+    Refused,
+}
+
+impl LiveBroadcastVerdict {
+    /// The one `FC-01` / `FC-10` rule, shared by the `hpm execute --keystore` gate and the safety
+    /// screen so the two cannot disagree: only a live fork simulation whose guard was verified
+    /// onchain may be signed and broadcast.
+    #[must_use]
+    pub const fn for_provenance(
+        simulation_mode: SimulationMode,
+        guard_status: GuardVerificationStatus,
+    ) -> Self {
+        match (simulation_mode, guard_status) {
+            (SimulationMode::LiveFork, GuardVerificationStatus::VerifiedOnchain) => Self::Permitted,
+            (SimulationMode::LiveFork, GuardVerificationStatus::OfflineWitnessOnly)
+            | (SimulationMode::OfflineWitness, _) => Self::Refused,
+        }
+    }
+}
+
 /// Complete artifact bundle returned by [`plan_lower_and_simulate`].
 #[derive(Debug)]
 pub struct SimulatedStrategyBundle {
