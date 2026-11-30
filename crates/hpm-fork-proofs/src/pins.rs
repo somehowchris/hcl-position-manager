@@ -361,11 +361,11 @@ impl fmt::Display for BinaryRefusal {
 
 /// A node executable the harness runs, and keeps alive while the node runs.
 ///
-/// For the pinned build it is a private copy ([`stage_and_qualify`]): the installed binary is
-/// copied into a fresh directory under the system temporary directory (`TMPDIR`) that only this
-/// process created, both are made read-only, the copy is hashed and version-checked, and the
-/// node runs from that same copy. Dropping the executable removes the copy. For stock `anvil` it
-/// is the configured program, unchecked.
+/// For the pinned build it is a private copy ([`crate::AnvilNode::qualify`]): the installed
+/// binary is copied into a fresh directory under the system temporary directory (`TMPDIR`) that
+/// only this process created, both are made read-only, the copy is hashed and version-checked,
+/// and the node runs from that same copy. Dropping the executable removes the copy. For stock
+/// `anvil` it is the configured program, unchecked.
 #[derive(Debug)]
 pub struct NodeExecutable {
     path: PathBuf,
