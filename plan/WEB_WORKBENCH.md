@@ -8,7 +8,7 @@ The visual direction pairs the existing dusk terrain with warm paper, plum struc
 
 The Impeccable review prioritizes orientation, readable evidence and error recovery. Taste informs the shared layout, aligned edges and viewport checks in the running app. The workbench uses its existing six routes, API contracts, fonts and art. [Impeccable](https://github.com/pbakaus/impeccable) · [Taste](https://github.com/Leonxlnx/taste-skill)
 
-The reference-fidelity review found that the artwork sits inside a status banner and the workbench retains its preexisting dashboard composition. The [Affect UI inventory](AFFECT_UI.md) records the visual acceptance criteria and maps the full catalog to workbench needs.
+The reference audit at `f6246f4` found that the artwork sat inside a status banner and equal-weight graph steps competed with the selection. The [Affect UI inventory](AFFECT_UI.md) maps the catalog to workbench needs and records the acceptance criteria.
 
 ## Baseline audit
 
@@ -27,6 +27,12 @@ The reference-fidelity review found that the artwork sits inside a status banner
 A separate reviewer checked the plan against the source and existing tests. Review’s handoff compares both expected IDs with every available session result. The export surface uses the reviewed Solo simulation amount. The certificate binds bytes, approvals and expiry. History compares raw address, chain, cost-basis method and inclusive Unix bounds before display normalization. Missing owned valuations make the corresponding total incomplete.
 
 ## Implementation and acceptance
+
+### Composition
+
+The desktop header aligns execution and portfolio navigation to the same edges as the working surface. Review opens with the full-width terrain field and a single export surface at its lower edge. The certified Solo amount, expiry and action remain together. Valuation and Flow follow as evidence, with Joint linked to the comparison state. The phone dock measures its actual position when revealing a focused control.
+
+Rail Map traces the selected operation's direct prerequisites and dependents in their chain and bundle context. The inspector keeps input, output and base value near the selected operation. Score places source and results beside each other at wide widths and keeps source first on phones. Fleet ties the comparison and selected plot point to an exact row. Strata leads with owned totals and the selected claim path. History leads with the dated query and timeline, then the pinned checkpoint and its attribution.
 
 | Surface | Intent | Acceptance |
 |---|---|---|
@@ -55,11 +61,24 @@ Text and controls must render for light, dark, CVD+, forced colors and reduced m
 
 From `apps/web`, use `npm run storybook` to inspect the states and theme controls. `npm run test:storybook` builds the static stories and runs Playwright with axe. Stories import canonical Rust fixture data through a Vite alias confined to Storybook.
 
-Run `npm run build` followed by `E2E_START_SERVER=1 npm run test:cuj` to exercise production routes with Playwright fixtures. Set `E2E_BASE_URL` to target an existing Next.js instance. The [rendered matrix](../apps/web/e2e/workbench-visual.spec.ts) attaches screenshots of all six routes and the Review flow at 390, 768, 1024 and 1440px. Both suites run in [web CI](../.github/workflows/ci.yml).
+Run `npm run build` followed by `E2E_START_SERVER=1 npm run test:cuj` to exercise production routes with Playwright fixtures. Set `E2E_BASE_URL` to target an existing Next.js instance. The [rendered matrix](../apps/web/e2e/workbench-visual.spec.ts) captures all six routes at 320, 390, 768, 1024 and 1440px. Additional profiles cover dark mode with CVD+, forced colors and reduced motion. The checks exercise keyboard focus on Review tabs, Rail dependencies and the History checkpoint. Both suites run in [web CI](../.github/workflows/ci.yml).
 
 For the live integration gate, start `hpm serve` with a Base RPC and a shared local session token. Run production Next.js with the same token and `HPM_API_INTERNAL_URL` pointing at that backend. Gate 5 verifies session isolation, compile, plan, simulate and the exact Review handoff, plus fixture-driven export, expiry and recovery. Touch interactions are emulated in Chromium.
 
-### Verification results
+### Redesign verification
+
+| Check | Result | Evidence source |
+|---|---|---|
+| Before and after | 28 baseline captures and 69 final visual captures. The comparison pairs all six routes at 390, 768, 1024 and 1440px. | Production Next.js with canonical Rust fixtures |
+| Static Storybook | 15 Chromium cases and 17 captures. Axe and browser request isolation passed. | Canonical Rust fixtures via the Storybook alias |
+| Production journeys and visual profiles | 24 interaction cases and eight visual profiles. Checks include touch, keyboard, focus above the wrapped Review dock, delayed export, wallet query recovery, locale, dark/CVD+ and forced colors. | Production Next.js with Playwright fixture routes |
+| Accessibility and functional gates | All 52 cases passed. Gate 4 logged zero axe violations across 38 audits. Six cold desktop loads measured zero CLS and zero page overflow. Separate 390px probes measured zero CLS in Review and Score. | Live workbench startup and Rust integration, with fixtures for populated financial states and byte-for-byte unsigned export checks |
+| Backend and source | The Base-backed Score journey compiled, planned, simulated, connected SSE and returned the exact Review as `preview_offline`, with export locked. The demo export block and upstream source-header probes passed in a separate proxy run. | Local `hpm serve` over eRPC, plus a loopback source-header fixture |
+| Build and policy | Production build, app and Storybook typechecks and lint, npm audit, palette, OpenGrep and generated docs passed. | Local release validation |
+
+The captured phone and touch behavior uses Chromium emulation. The shared T3 browser launcher was blocked by AppArmor. Playwright supplied the browser captures and interaction validation.
+
+### Verification results at `f6246f4`
 
 | Check | Result |
 |---|---|

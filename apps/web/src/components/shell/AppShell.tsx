@@ -1,16 +1,5 @@
 "use client";
 
-/**
- * Firn & Ice Workstation App Shell (ADR-026 / SPEC-10 §4, §5.2).
- *
- * - Warm sunlit bone paper with Dune micro-dot field (`.firn-paper-dots`).
- * - Minimal 56px editorial top bar: <AlpineBrandMark /> + Instrument Serif "Glacier" wordmark,
- *   honest live/offline snapshot pill, and quiet desktop utility controls (moved inside the
- *   slide-down mobile drawer on `< sm` so 390px mobile headers stay crisp and spacious).
- * - Clean 224px (`lg:w-56`) left NavRail: ink text + 1px Cobalt hairline under the active label
- *   (no pill wash), quiet text Light/Dark + CVD+ switches, 3-strata brand mark in the footer.
- */
-
 import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -122,6 +111,10 @@ const NAV_ITEMS: readonly NavItem[] = [
 ];
 
 const NAV_GROUPS = ["execution", "portfolio"] as const;
+const NAV_GROUP_LABELS = {
+  execution: "nav.group.execution",
+  portfolio: "nav.group.portfolio",
+} as const;
 
 export function AppShell({ children }: { readonly children: React.ReactNode }) {
   const pathname = usePathname();
@@ -171,14 +164,14 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
   }, [mobileNavOpen]);
 
   const renderNavigation = (compact: boolean) => (
-    <div className={compact ? "grid grid-cols-1 gap-5 min-[24rem]:grid-cols-2" : "space-y-5"}>
+    <div className={compact ? "grid grid-cols-1 gap-5 min-[24rem]:grid-cols-2" : "workbench-nav-groups"}>
       {NAV_GROUPS.map((group) => (
         <section key={group} aria-labelledby={`${compact ? "mobile" : "desktop"}-nav-${group}`}>
           <h2
             id={`${compact ? "mobile" : "desktop"}-nav-${group}`}
-            className="px-2 pb-1 type-caption font-medium text-ink-3"
+            className={compact ? "px-2 pb-1 type-caption font-medium text-ink-3" : "sr-only"}
           >
-            {t(`nav.group.${group}`)}
+            {t(NAV_GROUP_LABELS[group])}
           </h2>
           <ul className="space-y-0.5">
             {NAV_ITEMS.filter((item) => item.group === group).map((item) => (
@@ -186,7 +179,6 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
                 <Link
                   href={item.href}
                   aria-current={pathname === item.href ? "page" : undefined}
-                  data-slot={compact ? undefined : "sidebar-row"}
                   onClick={compact ? () => setMobileNavOpen(false) : undefined}
                   className="firn-nav-link workbench-route flex min-h-11 items-center gap-2.5 px-2 py-2 type-body-sm font-medium"
                 >
@@ -210,7 +202,6 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
       }
       data-slot="toolbar"
     >
-      {/* Light / Dark: quiet ink-weight text switch (no pill well) */}
       <QuietToggleGroup
         label={t("topbar.schemeLabel")}
         value={scheme === "dark" ? "dark" : "light"}
@@ -231,7 +222,6 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
 
       <ToggleDivider />
 
-      {/* CVD+ colour-blind-safe mode: quiet text switch */}
       <button
         type="button"
         data-testid={isMobileDrawer ? undefined : "cvd-toggle-btn"}
@@ -251,7 +241,6 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
 
       <ToggleDivider />
 
-      {/* Locale Selector (en-US / de-CH / pseudo) */}
       <label
         className="sr-only"
         htmlFor={isMobileDrawer ? "glacier-locale-select-mobile" : "glacier-locale-select"}
@@ -278,6 +267,19 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
     </div>
   );
 
+  const connectionLabel = (desktop: boolean) => (
+    <span className="workbench-connection-label">
+      {(["live", "offline"] as const).map((mode) => {
+        const active = (mode === "live") === sse.connected;
+        return (
+          <span key={mode} aria-hidden={!active} data-testid={desktop && active ? "sse-mode-label" : undefined}>
+            {t(mode === "live" ? "topbar.live" : "topbar.offline")}
+          </span>
+        );
+      })}
+    </span>
+  );
+
   return (
     <GlowProvider>
       <GlyphSetProvider variant="outlined">
@@ -290,15 +292,13 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
             {t("app.skipToContent")}
           </a>
 
-          {/* Editorial 56px Top Bar */}
           <header
             ref={headerRef}
             data-slot="topbar"
-            className="sticky top-0 z-30 h-14 shrink-0 border-b border-rule bg-sheet"
+            className="workbench-header sticky top-0 z-30 shrink-0 border-b border-rule bg-sheet"
           >
-            <div className="flex h-full items-center justify-between gap-3 px-4 sm:px-6">
-              {/* Brand & Snapshot Status */}
-              <div className="flex items-center gap-3 min-w-0">
+            <div className="workbench-topbar">
+              <div className="workbench-identity flex items-center gap-3 min-w-0">
                 <button
                   ref={menuRef}
                   type="button"
@@ -306,7 +306,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
                   aria-expanded={mobileNavOpen}
                   aria-controls="mobile-nav-drawer"
                   aria-label={t("topbar.menuToggle")}
-                  className="lg:hidden inline-flex h-11 w-11 items-center justify-center rounded-full border border-rule bg-sheet text-ink hover:bg-well transition-colors transition-quick"
+                  className="lg:hidden inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-rule bg-sheet text-ink hover:bg-well transition-colors transition-quick"
                 >
                   <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
                     <path
@@ -329,43 +329,41 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
                   </span>
                 </Link>
 
-                {/* Honest Live / Offline Snapshot Status Pill */}
                 <div
                   data-slot="snapshot-pin"
-                  className="hidden md:flex min-w-0 items-center gap-2 type-caption text-ink-2"
+                  className="hidden md:flex min-w-0 items-center gap-1.5 type-caption text-ink-2"
                 >
                   <StatusGlyph
                     state={sse.connected ? "live" : "not-started"}
                     size={16}
                     decorative
                   />
-                  {sse.latestBlock !== null ? (
-                    <span className="hidden xl:inline truncate text-ink font-medium" data-ui-number="true">
+                  {connectionLabel(true)}
+                  {sse.latestBlock !== null && (
+                    <span className="sr-only" data-ui-number="true">
                       {t("topbar.snapshotAt")} #{formatInteger(sse.latestBlock, locale)}
                       {sse.latestChain ? ` · ${sse.latestChain}` : ""}
                     </span>
-                  ) : (
-                    <span className="hidden xl:inline truncate text-ink-2">{t("app.subtitle")}</span>
                   )}
-                  <span className="hidden xl:inline text-ink-3" aria-hidden="true">·</span>
-                  <span className="text-ink-2 whitespace-nowrap" data-testid="sse-mode-label">
-                    {sse.connected ? t("topbar.live") : t("topbar.offline")}
-                  </span>
                 </div>
               </div>
 
-              <div className="flex md:hidden min-w-0 items-center gap-1.5 type-caption text-ink-2">
-                <StatusGlyph
-                  state={sse.connected ? "live" : "not-started"}
-                  size={16}
-                  decorative
-                  className="shrink-0"
-                />
-                <span className="text-end">{sse.connected ? t("topbar.live") : t("topbar.offline")}</span>
-              </div>
+              <nav aria-label={t("nav.primaryLabel")} className="workbench-desktop-nav">
+                {renderNavigation(false)}
+              </nav>
 
-              {/* Desktop Utility Controls */}
-              {renderUtilityControls(false)}
+              <div className="workbench-utilities">
+                <div className="flex md:hidden min-w-0 items-center gap-1.5 type-caption text-ink-2">
+                  <StatusGlyph
+                    state={sse.connected ? "live" : "not-started"}
+                    size={16}
+                    decorative
+                    className="shrink-0"
+                  />
+                  {connectionLabel(false)}
+                </div>
+                {renderUtilityControls(false)}
+              </div>
             </div>
             <nav
               id="mobile-nav-drawer"
@@ -379,29 +377,14 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
             </nav>
           </header>
 
-          <div className="flex flex-1 min-w-0">
-            <aside className="workbench-sidebar hidden lg:flex lg:w-52 shrink-0 flex-col justify-between gap-5 border-e border-rule bg-sheet px-3.5 py-5">
-              <nav aria-label={t("nav.primaryLabel")}>{renderNavigation(false)}</nav>
-
-              <div className="border-t border-rule pt-4 px-1 space-y-1.5">
-                <div className="flex items-center gap-1.5 type-caption font-medium text-ink">
-                  <AlpineBrandMark size={16} />
-                  <span>{t("app.brandFull")}</span>
-                </div>
-                <p className="type-caption text-ink-2 leading-snug">
-                  {t("fin.zeroCustodyNote")}
-                </p>
-              </div>
-            </aside>
-
-            <main
-              id="main-content"
-              data-app-ready="true"
-              className="workbench-canvas flex-1 min-w-0 px-4 py-6 sm:px-8 lg:px-9 lg:py-7"
-            >
-              <div className="mx-auto w-full max-w-7xl min-w-0">{children}</div>
-            </main>
-          </div>
+          <main id="main-content" data-app-ready="true" className="workbench-canvas">
+            {pathname === "/" ? children : <div className="workbench-content workbench-route-content">{children}</div>}
+          </main>
+          {pathname !== "/" && (
+            <footer className="workbench-content workbench-footer type-caption text-ink-2">
+              {t("fin.zeroCustodyNote")}
+            </footer>
+          )}
         </div>
       </GlyphSetProvider>
     </GlowProvider>

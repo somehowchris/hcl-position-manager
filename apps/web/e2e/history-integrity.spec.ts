@@ -87,6 +87,36 @@ test("History checks both wallet identities, chain, and raw cost-basis method", 
   await expect(page.getByTestId("history-export-json")).toBeDisabled();
 });
 
+test("History keeps the last result during a failure and reconnects with the same query", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  await runAnalysis(page);
+  const csv = page.getByTestId("history-export-csv");
+  await expect(csv).toBeEnabled();
+
+  const attempts: unknown[] = [];
+  await page.route(ANALYZE, async (route) => {
+    attempts.push(route.request().postDataJSON());
+    if (attempts.length === 1) {
+      await route.fulfill({ status: 503, json: { code: "HPM-API-OFFLINE" } });
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.getByTestId("history-edit-query-btn").click();
+  await expect(page.getByTestId("history-address-input")).toBeFocused();
+  await page.getByTestId("history-run-btn").click();
+  await expect(page.getByTestId("history-retained-result")).toContainText("latest query failed");
+  await expect(page.getByTestId("history-nav-svg")).toBeVisible();
+  await expect(csv).toBeDisabled();
+
+  await page.getByRole("button", { name: "Retry query" }).click();
+  await expect(page.getByTestId("history-query-summary")).toBeVisible();
+  await expect(csv).toBeEnabled();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toEqual(attempts[0]);
+});
+
 test("History validates real calendar dates and sends inclusive UTC endpoints", async ({ page }) => {
   await installFixtureRoutes(page);
   const requests: unknown[] = [];
@@ -100,7 +130,9 @@ test("History validates real calendar dates and sends inclusive UTC endpoints", 
   const from = page.locator("#history-from");
   const to = page.locator("#history-to");
   const run = page.getByTestId("history-run-btn");
-  await from.fill("2026-02-31");
+  await expect(from).toHaveAttribute("type", "date");
+  await expect(to).toHaveAttribute("type", "date");
+  await from.fill("");
   await run.click();
   await expect(from).toBeFocused();
   await expect(from).toHaveAttribute("aria-invalid", "true");

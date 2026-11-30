@@ -41,6 +41,24 @@ test("Fleet preserves the position ID through sorting, filtering and keyboard ju
   await expect(selected).toBeInViewport();
 });
 
+test.describe("Touch portfolio controls", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test("Fleet picks a plotted position and opens the exact ledger row on touch screens", async ({ page }) => {
+    await installFixtureRoutes(page);
+    await openPortfolio(page, "/fleet");
+
+    const plottedAave = page.locator('[data-position-id="lending.aave_v3_wsteth"]');
+    await plottedAave.tap();
+    const selection = page.getByTestId("fleet-selected-point");
+    await expect(selection).toContainText("Aave v3 Base");
+    await selection.getByRole("button", { name: "Show selected row" }).tap();
+    const grid = page.getByTestId("fleet-virtual-list");
+    await expect(grid).toBeFocused();
+    await expect(grid.getByRole("row", { selected: true })).toContainText("Aave v3 Base");
+  });
+});
+
 test("Fleet and Strata keep an unavailable exit unknown and exclude explanatory leaves from owned counts", async ({ page }) => {
   await installFixtureRoutes(page);
   const fixture = buildStrataPositionsFixture();
@@ -100,6 +118,14 @@ test("Strata reveals the selected layer detail on a phone and falls back to the 
   }
 
   const selectedLeaf = page.getByTestId("strata-select-strata.pendle_v4_pt");
+  await selectedLeaf.click();
+  const claimPath = page.getByRole("navigation", { name: "Selected claim path" });
+  await expect(claimPath).toContainText("Owned claim");
+  await claimPath.getByTestId("strata-branch-strata.weth_base").click();
+  const weth = page.getByTestId("strata-select-strata.weth_base");
+  await expect(weth).toBeFocused();
+  await expect(weth).toHaveAttribute("aria-pressed", "true");
+  await expect(claimPath).toContainText("Look-through exposure");
   await selectedLeaf.click();
   const inspector = page.locator("#strata-layer-inspector");
   await page.getByRole("button", { name: "Inspect selected layer" }).click();

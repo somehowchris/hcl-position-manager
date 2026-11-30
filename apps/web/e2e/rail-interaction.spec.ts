@@ -12,9 +12,12 @@ test("keyboard navigation reveals a clipped step without turning wheel scroll in
 
   const canvas = page.getByTestId("rail-map-canvas");
   await expect(canvas).toBeVisible();
-  // At 200%, even the compact fixture has steps horizontally outside the canvas.
-  for (let i = 0; i < 5; i += 1) await page.getByTestId("rail-zoom-in").click();
-  await expect(page.getByTestId("rail-zoom-readout")).toHaveText("200%");
+  // Zoom from the reset scale, independent of the graph's fitted layout.
+  const zoom = page.getByTestId("rail-zoom-readout");
+  await page.getByTestId("rail-reset-view").click();
+  await expect(zoom).toHaveText("100%");
+  for (let i = 0; i < 4; i += 1) await page.getByTestId("rail-zoom-in").click();
+  await expect(zoom).toHaveText("200%");
 
   const nodes = canvas.locator('button[data-testid^="rail-node-"]');
   const last = nodes.last();
@@ -38,7 +41,30 @@ test("keyboard navigation reveals a clipped step without turning wheel scroll in
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.wheel(0, 170);
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(scrollY);
-  await expect(page.getByTestId("rail-zoom-readout")).toHaveText("200%");
+  await expect(zoom).toHaveText("200%");
+});
+
+test("the selected operation traces its direct dependencies and updates evidence", async ({ page }) => {
+  await openRails(page);
+
+  const canvas = page.getByTestId("rail-map-canvas");
+  const inspector = page.getByTestId("rail-node-inspector");
+  const relationships = inspector.getByTestId("rail-relationships");
+  const selection = page.locator("#rail-selected-step");
+  await expect(selection).toContainText("Across v3");
+  await expect(canvas.locator('[data-relation="selected"]')).toHaveCount(1);
+  await expect(canvas.locator('g[data-rail-direction="inbound"]')).toHaveCount(1);
+  await expect(canvas.locator('g[data-rail-direction="outbound"][data-kind="async_bridge"]')).toHaveCount(1);
+  await expect(canvas.locator('[data-relation="remote"]')).not.toHaveCount(0);
+
+  const next = relationships.locator('button[data-rail-direction="outbound"]');
+  await expect(next).toContainText("Mint wstETH");
+  await next.press("Enter");
+  await expect(selection).toBeFocused();
+  await expect(selection).toContainText("Mint wstETH");
+  await expect(canvas.locator('[data-relation="selected"]')).toContainText("Mint wstETH");
+  await expect(canvas.locator('g[data-rail-direction="inbound"][data-kind="async_bridge"]')).toHaveCount(1);
+  await expect(relationships.locator('button[data-rail-direction="inbound"]')).toContainText("Across v3");
 });
 
 test.describe("touch Rails", () => {

@@ -26,6 +26,22 @@ test("review verdicts and safety states", async ({ page }) => {
   await expect(page.getByRole("alert")).toContainText("Export blocked.");
 });
 
+test("review the preview-locked certificate and reach Flow with the keyboard", async ({ page }) => {
+  await page.goto("/iframe.html?id=workbench-review--review-workspace&viewMode=story");
+  await expect(page.getByRole("heading", { level: 1, name: "Preview only. Not certified." })).toBeVisible();
+  const decision = page.getByTestId("review-decision");
+  await expect(decision.getByTestId("certificate-expiry-box")).toBeVisible();
+  await expect(decision.getByTestId("rail-exit-figure")).toBeVisible();
+  await expect(decision.getByTestId("sign-execute-btn")).toBeDisabled();
+  await expect(decision.getByTestId("download-unsigned-btn")).toBeDisabled();
+
+  await page.getByRole("tab", { name: "Valuation", exact: true }).press("ArrowRight");
+  const flow = page.getByRole("tab", { name: "Flow", exact: true });
+  await expect(flow).toBeFocused();
+  await expect(flow).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("dual-band-sankey")).toBeVisible();
+});
+
 test("compare exit costs and open and dismiss provenance", async ({ page }, info) => {
   await page.goto("/iframe.html?id=workbench-review--valuation-and-provenance&viewMode=story");
   const exit = page.getByTestId("story-valuation-exit");
@@ -75,6 +91,16 @@ test("edit strategy and clear previous diagnostic", async ({ page }, info) => {
   await expect(page.getByRole("status")).toHaveText("Source changed. Recheck the strategy.");
 });
 
+test("complete the Score authoring sequence and expose its exact review handoff", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/iframe.html?id=workbench-score--workspace&viewMode=story");
+  await expect(page.getByRole("textbox", { name: "HCL strategy source editor" })).toBeVisible();
+  const review = page.getByRole("link", { name: "Open in Review Desk" });
+  await expect(review).toHaveAttribute("href", /^\/\?plan=0x[\da-f]{64}&execution=0x[\da-f]{64}$/i);
+  await expect(review).toHaveAttribute("data-variant", "primary");
+  await expect(page.getByRole("tabpanel", { name: "REVM Trace" })).toContainText("Live fork");
+});
+
 test("retry an offline workbench", async ({ page }) => {
   await page.goto("/iframe.html?id=workbench-recovery-and-valuation-states--offline&viewMode=story");
   await expect(page.getByRole("status")).toContainText("HTTP 503");
@@ -87,6 +113,19 @@ test("retry an offline workbench", async ({ page }) => {
 test("empty state links to strategy authoring", async ({ page }) => {
   await page.goto("/iframe.html?id=workbench-recovery-and-valuation-states--empty&viewMode=story");
   await expect(page.getByRole("link", { name: "Open Score" })).toHaveAttribute("href", "/score");
+});
+
+test("narrow recovery keeps the next action visible to a keyboard in forced colors", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+  await page.goto("/iframe.html?id=workbench-recovery-and-valuation-states--empty&viewMode=story");
+  const action = page.getByRole("link", { name: "Open Score" });
+  await expect(action).toBeInViewport();
+  await page.keyboard.press("Tab");
+  await expect(action).toBeFocused();
+  await expect(action).toHaveCSS("outline-style", "solid");
+  await expect(action).toHaveCSS("transition-duration", "0s");
+  expect(await page.locator("html").evaluate((element) => element.scrollWidth)).toBe(320);
 });
 
 test("distinguish incomplete, unpriced and unavailable valuation", async ({ page }) => {

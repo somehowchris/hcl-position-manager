@@ -237,7 +237,7 @@ components:
 
 Glacier Ledger is an operator's signing desk, not a dashboard. The North Star is the physical transition from granular firn to solid glacier ice: the unrealized accounting mark is drawn as stippled Firn, the verified realizable exit as solid Ice, and the friction between them as a hatched gap. The whole system exists so an operator can tell in seconds whether a plan is safe to export for signing, and why not when it is locked.
 
-The canvas is warm sunlit bone paper by day and deep alpine blue-black by night. Content sits directly on that paper as open editorial sections divided by single 1px hairlines, with generous 40px vertical rhythm. Cobalt-Glacier identifies the primary action, active navigation and selected tabs. The visualization palette brings peach paper, coral fills and plum structure to the workbench. Exactly one elevated card exists per view: the Sign Rail on the Review Desk, the Inspector on the Rail Map and Strata, the Pinned Checkpoint on History.
+The workbench uses warm peach paper, wine-plum structure and coral data series. Dark mode changes the paper and ink while preserving the same hierarchy. Cobalt-Glacier identifies the primary action, active navigation and selected tabs. Each route gives the operator one focal surface. The Review export surface uses elevation at the artwork boundary. The other routes establish hierarchy with typography, spacing and hairlines.
 
 The rejected direction is explicit: no 1990s Silverlight double-bezel grey chrome, no nested frames, no card grids of SaaS KPI tiles, no uppercase mono eyebrows, and never decorative texture behind numbers. Safety states are fail-closed and visually unmistakable: a Saffron-ruled Caution band, a 4-sided Garnet Hazard Slab, and a Seal that draws once along the Clean band's edge and settles away.
 
@@ -328,9 +328,11 @@ A warm-paper neutral world with one committed Cobalt-Glacier ink and six Machado
 
 ## Layout
 
-A 224px left nav rail (`lg:w-56`) beside a centred main stage capped at 80rem (`max-w-7xl`) with 16px gutters on phones, 32px at `sm`, 40px at `lg`. Routes stack open editorial sections with a 40px rhythm (`space-y-10`, `gap-y-10`); groups inside a section are tight (8–16px), and there is always more space above a heading than below it.
+A sticky header groups execution and portfolio destinations across the desktop. A compact disclosure provides navigation below 1024px. The header and routes align to a shared 93rem frame with fluid gutters. Locale, theme, CVD+ and connection state remain part of the shell.
 
-The Rail Map canvas spans the full stage width so nodes get the room (no empty column under a short canvas); its Inspector card sits beneath it, split into step details and the lowered call. The Review Desk uses a 12-column split: 8 columns of open analysis (dual valuation, proceeds bridge, flows, guards, gas) and a 4-column sticky Sign Rail (`top: 5rem`). Below 1024px the rail drops under the analysis and a fixed bottom export bar carries plan, countdown, net exit, any lock reason, and the gated "Export unsigned" CTA. The 4-stage lifecycle strip (`Simulate → Review → Export → Sign externally`) collapses to a bare hairline row (`3 / 4 · Export`) under 640px.
+The Review panorama spans the viewport and meets the export surface. Certified value, expiry and the next action share that surface. The lifecycle and open evidence follow. Below 1024px the fixed export bar keeps the primary action, plan, countdown, certified amount and any lock reason within reach. The lifecycle becomes a single current-step row below 640px.
+
+The Rail Map keeps the selected operation and its ordered direct relationships in view. The inspector sits beside the graph when room allows. On narrow screens the Steps view comes first, with graph navigation and an explicit path between selection and evidence.
 
 Figure strips are one 4-column grid (2 columns under `lg`) separated by 1px vertical hairlines directly on paper. Tables are hairline-divided with sticky headers; the 520-row fleet ledger is virtualised. Every layout is verified at 320, 390 and 1440px with zero horizontal page scroll.
 
@@ -344,7 +346,7 @@ Flat by default. Depth is carried by tone and hairlines, not shadows: open secti
 - **Cherenkov glow** (`box-shadow: 0 0 0 1.5px var(--glacier), 0 4px 16px -4px oklch(0.435 0.195 264 / 0.45)`; dark uses `--signal-core`): the armed Sign CTA only, arbitrated by `GlowProvider`.
 
 ### Named Rules
-**The One Card Rule.** `.firn-rail-card` is the only elevated surface in a view. Every other block is an open `.firn-sheet` section (transparent, `border-block-start: 1px solid var(--rule)`, radius 0). Nested cards are always wrong.
+**The One Card Rule.** Use elevation once where the route has a focal object that benefits from it. Use open sections and hairlines for the evidence around it.
 
 **The No Stipple Behind Numbers Rule.** Texture (dot field, horizon stipple) never sits behind figures, tables or signing controls.
 
@@ -403,7 +405,7 @@ The [workbench plan](plan/WEB_WORKBENCH.md) maps each operator journey to Storyb
 
 ### Artwork provenance
 
-[Terrain at dusk](apps/web/public/art/terrain-at-dusk.webp) was generated with built-in ImageGen and resized to a 1,800-pixel-wide WebP. It is used behind the clean verdict only.
+[Terrain at dusk](apps/web/public/art/terrain-at-dusk.webp) was generated with built-in ImageGen and resized to a 1,800-pixel-wide WebP. It spans the full Review opening for a certified verdict. The plan and amount associated with the reviewed simulation stay visible through the transition into the export surface.
 
 > Create an original raster atmospheric backdrop for a serious local portfolio workbench. Ultra wide landscape, approximately 3:1 intended crop. Subject: an abstract dusk terrain seen at a very oblique angle, sweeping concentric contours and offset geological layers bending across the right two thirds, like a screenprinted topographic plate on warm textured paper. Have fine photographic film grain and a soft analog lens bloom. Glowing roasted coral, burnt orange and dusty rose highlights melt into deep wine-plum and aubergine shadow; small soft cream reflections and strong dark shadow on the left where text will be separately overlaid. Very restrained elegant editorial art direction and cinematic depth. Tangible lit ridges with beautiful edges, not an illustration of finance. Preserve a continuous dark plum field on the left third. No people, no identifiable mountain, no text, no glyphs, no letters, no logos, no interface, no axis, no icons, no starbursts. Horizontal artwork only.
 
@@ -411,7 +413,7 @@ The [workbench plan](plan/WEB_WORKBENCH.md) maps each operator journey to Storyb
 ## Do's and Don'ts
 
 ### Do:
-- Do keep exactly one `.firn-rail-card` per view and render every other block as an open hairline section.
+- Do use an elevated surface once where the decision benefits from depth, with open hairline sections for the surrounding evidence.
 - Do render every amount in `--ink` with tabular lining numerals and explicit `+` / `−` (U+2212).
 - Do gate Sign, Copy and Download on one predicate and a verified backend payload; describe every disabled control.
 - Do draw bars and their dimension ticks in one shared percentage coordinate system.

@@ -261,6 +261,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       });
     });
     await page.getByTestId("score-simulate-btn").click();
+    await page.getByTestId("adr025-catalog-drawer").locator("summary").click();
     await page.getByTestId("catalog-search-input").fill("morpho");
     const insertBtn = page.locator('[data-testid^="insert-module-"]').first();
     await expect(insertBtn).toBeVisible();

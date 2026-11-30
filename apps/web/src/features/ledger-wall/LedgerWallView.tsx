@@ -4,8 +4,8 @@
  * Route 4 (`/fleet`): The Ledger Wall — Virtualized Fleet Console (ADR-026 / SPEC-10 §6.4.1).
  *
  * - Strictly live positions fetched from `GET /api/hpm/v1/positions` (honest 503 offline & empty states).
- * - Open editorial paper: one figure strip, exception queue, gap map and the ledger sit on hairline
- *   sections (no boxed KPI cards, no elevated card in this view).
+ * - Paired NAV opens the route, followed by the gap map, selected position and exception queue.
+ *   The ledger supports direct lookup and keyboard inspection.
  * - Exception queue counts EVERY exception before showing the top 4 by severity; "View all"
  *   applies the `needs:review` filter to the ledger.
  * - Gap Map plots EVERY position (log size × exit gap, honest data-derived axes), with a distinct
@@ -25,9 +25,7 @@ import {
 } from "@/components/glacier/BrandArt";
 import {
   EditorialSheet,
-  FigureStrip,
   MuseumLabel,
-  PageHeader,
 } from "@/components/glacier/Surfaces";
 import { Amount } from "@/components/glacier/FinancialPrimitives";
 import { fetchPortfolioPositions } from "@/lib/api/client";
@@ -247,12 +245,6 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     [allRows],
   );
   const queuePreview = allExceptions.slice(0, 4);
-  const exceptionCounts = useMemo(() => {
-    const counts: Record<RiskBand, number> = { critical: 0, elevated: 0, caution: 0, nominal: 0, unassessed: 0 };
-    for (const r of allExceptions) counts[r.riskBand] += 1;
-    return counts;
-  }, [allExceptions]);
-
   const filteredRows = useMemo(() => {
     const out = allRows.filter((row) => {
       if (chainFilter !== "all" && row.chain !== chainFilter) return false;
@@ -340,7 +332,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     ledgerRef.current?.scrollIntoView({ block: "start" });
   };
 
-  const locatePosition = (positionId: string) => {
+  const selectPosition = (positionId: string) => {
     if (!filteredRows.some((row) => row.positionId === positionId)) {
       setSearch("");
       setChainFilter("all");
@@ -348,6 +340,10 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
       setRiskFilter("all");
     }
     setSelectedPositionId(positionId);
+  };
+
+  const locatePosition = (positionId: string) => {
+    selectPosition(positionId);
     setPendingFocusId(positionId);
   };
 
@@ -377,7 +373,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     const padL = 44;
     const padR = 16;
     const top = 34;
-    const base = 148;
+    const base = 198;
     const plotted = allRows.filter((row): row is FleetPositionRow & { exitBase: number; gapBps: number } =>
       row.exitBase !== null && row.exitBase > 0 && row.gapBps !== null,
     );
@@ -385,29 +381,27 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     const sizes = plotted.map((r) => r.exitBase);
     const minSize = sizes.length > 0 ? Math.min(...sizes) : 1_000;
     const maxSize = sizes.length > 0 ? Math.max(...sizes) : 100_000;
-    const loLog = Math.log10(Math.max(1, minSize * 0.85));
-    const hiLog = Math.max(loLog + 0.25, Math.log10(Math.max(10, maxSize * 1.15)));
+    const loLog = Math.log10(Math.max(Number.MIN_VALUE, minSize * 0.85));
+    const hiLog = Math.max(loLog + 0.25, Math.log10(maxSize) + Math.log10(1.15));
     const maxGap = plotted.reduce((acc, r) => Math.max(acc, r.gapBps), 0);
     const yMax = Math.max(300, Math.ceil((maxGap * 1.1) / 50) * 50);
     // Rounded to 0.01 SVG units: Node and browser Math.log10 differ in the last ULP.
     const round2 = (v: number) => Math.round(v * 100) / 100;
     const xFor = (size: number) =>
-      round2(padL + ((Math.log10(Math.max(1, size)) - loLog) / (hiLog - loLog)) * (W - padL - padR));
+      round2(padL + ((Math.log10(size) - loLog) / (hiLog - loLog)) * (W - padL - padR));
     const yFor = (bps: number) =>
       round2(base - (Math.max(0, Math.min(yMax, bps)) / yMax) * (base - top));
 
     // Data-fitted nice log ticks spaced >= 52 SVG units apart
-    const candidates = [
-      100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 150_000, 250_000,
-      500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000,
-    ];
     const xTicks: number[] = [];
     let lastTickX = -Infinity;
-    for (const val of candidates) {
-      const lv = Math.log10(val);
-      if (lv < loLog || lv > hiLog) continue;
-      const tx = xFor(val);
-      if (tx - lastTickX >= 52) {
+    for (let decade = Math.floor(loLog); decade <= Math.ceil(hiLog); decade += 1) {
+      for (const mantissa of [1, 2.5, 5]) {
+        const val = Number((mantissa * 10 ** decade).toPrecision(3));
+        const log = Math.log10(val);
+        if (!Number.isFinite(log) || log < loLog || log > hiLog) continue;
+        const tx = xFor(val);
+        if (tx - lastTickX < 52) continue;
         xTicks.push(val);
         lastTickX = tx;
       }
@@ -504,6 +498,23 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   const gapDetail = valuation.markBase !== null && valuation.exitBase !== null
     ? `${formatDecimalString((Number(valuation.exitBase) - Number(valuation.markBase)).toFixed(0), { locale, signed: true })} ${baseCurrency}`
     : t("fleet.fig.gapUnassessed");
+  const selectedPlotPoint = gapMap.ordered.find((point) => point.positionId === activeRow?.positionId);
+  const pickPlotPoint = (event: React.MouseEvent<SVGSVGElement>) => {
+    if ((event.target as Element).closest('[role="button"]')) return;
+    const transform = event.currentTarget.getScreenCTM();
+    if (!transform) return;
+    const pointer = new DOMPoint(event.clientX, event.clientY).matrixTransform(transform.inverse());
+    let nearest: (typeof gapMap.ordered)[number] | undefined;
+    let nearestDistance = 14 ** 2;
+    for (const point of gapMap.ordered) {
+      const distance = (gapMap.xFor(point.exitBase) - pointer.x) ** 2 +
+        (gapMap.yFor(point.gapBps) - pointer.y) ** 2;
+      if (distance > nearestDistance) continue;
+      nearest = point;
+      nearestDistance = distance;
+    }
+    if (nearest) selectPosition(nearest.positionId);
+  };
   const exceptionTotal = allExceptions.length;
   const isExceptionFilter = search.trim().toLowerCase() === EXCEPTION_TOKEN;
 
@@ -536,59 +547,36 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     <div key="fleet-live" className="space-y-5">
       {isDemo && <DemoModeBanner />}
 
-      <PageHeader
-        title={t("fleet.titleLead")}
-        subtitle={`${formatInteger(allRows.length, locale)} ${t("fleet.subtitlePositions")} ${t("fleet.subtitleOn")} ${formatInteger(uniqueChains.length, locale)} ${t("fleet.subtitleChains")}, ${t("fleet.subtitleRanked")}.`}
-      />
-
-      <FigureStrip
-        ariaLabel={t("fleet.figuresLabel")}
-        items={[
-          {
-            id: "realizable",
-            label: t("fleet.fig.realizable"),
-            value: (
-              <Amount value={valuation.exitBase} denom={baseCurrency} compact className="type-figure" />
-            ),
-            detail: `${t("fleet.fig.mark")}: ${valuation.markBase === null ? t("fin.unpriced") : `${compact(valuation.markBase)} ${baseCurrency}`}`,
-            testId: "fleet-fig-realizable",
-          },
-          {
-            id: "gap",
-            label: t("fleet.fig.gap"),
-            value: valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 1 }),
-            detail: gapDetail,
-          },
-          {
-            id: "min-health",
-            label: t("fleet.fig.minHealth"),
-            value:
-              minHf !== null
-                ? formatDecimalString((minHf / 10000).toFixed(2), { locale })
-                : "—",
-            detail:
-              minHf !== null ? t("fleet.fig.minHealthDetail") : t("fleet.fig.minHealthNone"),
-          },
-          {
-            id: "exceptions",
-            label: t("fleet.fig.exceptions"),
-            value: formatInteger(exceptionTotal, locale),
-            detail: [
-              exceptionCounts.critical > 0
-                ? `${formatInteger(exceptionCounts.critical, locale)} ${t("fleet.fig.critical")}`
-                : null,
-              exceptionCounts.elevated > 0
-                ? `${formatInteger(exceptionCounts.elevated, locale)} ${t("fleet.fig.elevated")}`
-                : null,
-              exceptionCounts.caution > 0
-                ? `${formatInteger(exceptionCounts.caution, locale)} ${t("fleet.fig.caution")}`
-                : null,
-            ]
-              .filter(Boolean)
-              .join(" · ") || t("fleet.fig.noExceptions"),
-          },
-        ]}
-      />
+      <header className="fleet-overview">
+        <div className="fleet-overview-heading">
+          <h1 className="type-page-title">{t("fleet.titleLead")}</h1>
+          <p>
+            {formatInteger(allRows.length, locale)} {t("fleet.subtitlePositions")} {t("fleet.subtitleOn")}{" "}
+            {formatInteger(uniqueChains.length, locale)} {t("fleet.subtitleChains")}
+          </p>
+        </div>
+        <div className="fleet-overview-values" role="group" aria-label={t("fleet.figuresLabel")}>
+          <dl className="fleet-primary-value" data-testid="fleet-fig-realizable">
+            <dt>{t("fleet.fig.realizable")}</dt>
+            <dd>
+              <Amount value={valuation.exitBase} denom={baseCurrency} compact />
+            </dd>
+          </dl>
+          <dl className="fleet-valuation-comparison">
+            <div>
+              <dt>{t("fleet.fig.mark")}</dt>
+              <dd>{valuation.markBase === null ? t("fin.unpriced") : `${compact(valuation.markBase)} ${baseCurrency}`}</dd>
+            </div>
+            <div>
+              <dt>{t("fleet.fig.gap")}</dt>
+              <dd>
+                {valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 1 })}
+                <span className="fleet-gap-detail">{gapDetail}</span>
+              </dd>
+            </div>
+          </dl>
+        </div>
+      </header>
       {valuation.unvaluedCount > 0 && (
         <p className="flex items-start gap-2 type-body-sm text-ink-2" data-testid="fleet-unvalued">
           <StatusGlyph state="incomplete" size={16} decorative />
@@ -596,93 +584,21 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
         </p>
       )}
 
-      <div className="grid grid-cols-1 gap-x-8 gap-y-5 xl:grid-cols-12 items-start">
-        {/* Exception queue: full count, top 4 compact rows, band label at full ink contrast beside glyph */}
-        <EditorialSheet
-          as="section"
-          aria-labelledby="fleet-queue-title"
-          className="xl:col-span-5 pt-4 space-y-1.5"
-        >
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 id="fleet-queue-title" className="type-title text-ink">
-              {t("fleet.needsYou")}
-            </h2>
-            {exceptionTotal > 0 && (
-              <button
-                type="button"
-                data-testid="fleet-queue-view-all"
-                onClick={applyExceptionFilter}
-                className="type-caption text-ink-2 hover:text-ink whitespace-nowrap"
-              >
-                <span data-ui-number="true">
-                  {formatInteger(queuePreview.length, locale)} {t("fleet.queueOf")}{" "}
-                  {formatInteger(exceptionTotal, locale)}
-                </span>
-                <span aria-hidden="true"> · </span>
-                <span className="font-medium text-glacier underline-offset-4 hover:underline">
-                  {t("fleet.queueViewAll")}
-                </span>
-              </button>
-            )}
-          </div>
-          {queuePreview.length === 0 ? (
-            <p className="type-body-sm text-ink-2 py-2">{t("fleet.queueEmpty")}</p>
-          ) : (
-            <ul className="divide-y divide-rule border-t border-rule" data-testid="fleet-exception-queue">
-              {queuePreview.map((item) => {
-                const primaryReason = rowReasons(item)[0];
-                return (
-                  <li key={item.positionId} className="py-2 flex items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <StatusGlyph state={item.status} size={14} decorative />
-                        <span className={`type-caption font-medium shrink-0 ${bandInkClass(item.riskBand)}`}>
-                          {t(BAND_KEYS[item.riskBand])}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => locatePosition(item.positionId)}
-                          className="type-body-sm font-medium text-ink hover:underline text-start truncate min-w-0"
-                        >
-                          {item.label}
-                        </button>
-                      </div>
-                      <p className="type-caption text-ink-2 truncate">
-                        {item.chain} · {humanizeIdentifier(item.protocol)}
-                        {primaryReason ? ` · ${reasonText(primaryReason)}` : ""}
-                      </p>
-                    </div>
-                    <div className="text-end shrink-0">
-                      <Amount
-                        value={item.exitBase?.toFixed(0) ?? null}
-                        outcome={item.unwindOutcome}
-                        denom={baseCurrency}
-                        decimals={0}
-                        className="type-caption font-medium"
-                      />
-                      <div className="type-caption text-ink-2" data-ui-number="true">
-                        {item.gapBps === null ? "—" : formatBps(item.gapBps, locale, { decimals: 0 })}
-                      </div>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </EditorialSheet>
-
+      <div className="fleet-analysis">
         {/* Gap Map: fitted x-domain, outliers labeled by position name, zero-count legend bands hidden */}
-        <EditorialSheet as="section" aria-label={t("fleet.gapMap.aria")} className="xl:col-span-7 min-w-0 pt-4">
+        <section aria-labelledby="fleet-gap-heading" className="fleet-gap-field min-w-0">
+          <h2 id="fleet-gap-heading" className="fleet-plate-heading">{t("fleet.gapMap.title")}</h2>
           <figure ref={plot.ref} className="m-0">
             {gapMap.plottedCount === 0 ? (
-              <p data-testid="fleet-plot-empty" className="viz-stage px-4 py-8 type-body-sm text-ink-2">
+              <p data-testid="fleet-plot-empty" className="fleet-plot-empty px-4 py-8 type-body-sm text-ink-2">
                 {t("fleet.gapMap.empty")}
               </p>
             ) : (
               <>
                 <svg
-                  viewBox={`0 0 ${gapMap.W} 184`}
-                  className="viz-stage viz-series-stage w-full h-auto block"
+                  viewBox={`0 0 ${gapMap.W} 234`}
+                  className="fleet-gap-plot w-full h-auto block"
+                  onClick={pickPlotPoint}
                   role="group"
                   aria-label={t("fleet.gapMap.aria")}
                 >
@@ -740,7 +656,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                       </g>
                     );
                   })}
-                  <text x={(gapMap.W + gapMap.padL) / 2} y="180" textAnchor="middle" fill="var(--ink-3)" fontSize="11">
+                  <text x={(gapMap.W + gapMap.padL) / 2} y="231" textAnchor="middle" fill="var(--ink-3)" fontSize="11">
                     {`${t("fleet.gapMap.axisX")} (${baseCurrency}, ${t("fleet.gapMap.logScale")}) · ${t("fleet.gapMap.axisY")}`}
                   </text>
 
@@ -749,12 +665,13 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                     {gapMap.ordered
                       .filter((pt) => !gapMap.outlierIds.has(pt.positionId))
                       .map((pt) => (
-                        <BandMark
-                          key={pt.positionId}
-                          band={pt.riskBand}
-                          cx={gapMap.xFor(pt.exitBase)}
-                          cy={gapMap.yFor(pt.gapBps)}
-                        />
+                        <g key={pt.positionId} data-position-id={pt.positionId}>
+                          <BandMark
+                            band={pt.riskBand}
+                            cx={gapMap.xFor(pt.exitBase)}
+                            cy={gapMap.yFor(pt.gapBps)}
+                          />
+                        </g>
                       ))}
                   </g>
 
@@ -808,6 +725,21 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                       </g>
                     );
                   })}
+                  {selectedPlotPoint && (
+                    <g className="fleet-plot-selection" aria-hidden="true" pointerEvents="none">
+                      <line
+                        x1={gapMap.xFor(selectedPlotPoint.exitBase)}
+                        x2={gapMap.xFor(selectedPlotPoint.exitBase)}
+                        y1={gapMap.yFor(selectedPlotPoint.gapBps)}
+                        y2={gapMap.base}
+                      />
+                      <circle
+                        cx={gapMap.xFor(selectedPlotPoint.exitBase)}
+                        cy={gapMap.yFor(selectedPlotPoint.gapBps)}
+                        r="9"
+                      />
+                    </g>
+                  )}
                 </svg>
 
                 {/* Shape legend: only non-zero risk bands shown with counts */}
@@ -830,7 +762,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             )}
 
             <MuseumLabel
-              className="mt-1.5"
+              className="fleet-chart-note mt-1.5"
               finding={`${t("fleet.gapMap.plotted")} · ${formatInteger(gapMap.plottedCount, locale)}`}
               detail={
                 gapMap.unplotted > 0
@@ -839,11 +771,115 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
               }
             />
           </figure>
+          {activeRow && (
+            <div className="fleet-selected-point" data-testid="fleet-selected-point">
+              <div className="fleet-selected-pick">
+                <StatusGlyph state={activeRow.status} size={16} decorative />
+                <strong>{activeRow.label}</strong>
+              </div>
+              <dl>
+                <div>
+                  <dt>{t("fleet.col.exit")}</dt>
+                  <dd>
+                    <Amount value={activeRow.exitBase?.toFixed(2) ?? null} outcome={activeRow.unwindOutcome} denom={baseCurrency} />
+                  </dd>
+                </div>
+                <div>
+                  <dt>{t("fleet.col.gap")}</dt>
+                  <dd>{activeRow.gapBps === null ? "—" : formatBps(activeRow.gapBps, locale, { decimals: 1 })}</dd>
+                </div>
+              </dl>
+              <button type="button" onClick={() => locatePosition(activeRow.positionId)}>
+                {t("fleet.gapMap.showSelected")}
+              </button>
+            </div>
+          )}
+        </section>
+
+        {/* Exception queue: full count, top 4 compact rows, band label at full ink contrast beside glyph */}
+        <EditorialSheet
+          as="section"
+          aria-labelledby="fleet-queue-title"
+          className="fleet-exceptions space-y-1.5"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 id="fleet-queue-title" className="type-title text-ink">
+              {t("fleet.needsYou")} <span className="fleet-exception-count">{formatInteger(exceptionTotal, locale)}</span>
+            </h2>
+            {exceptionTotal > 0 && (
+              <button
+                type="button"
+                data-testid="fleet-queue-view-all"
+                onClick={applyExceptionFilter}
+                className="type-caption text-ink-2 hover:text-ink whitespace-nowrap"
+              >
+                <span data-ui-number="true">
+                  {formatInteger(queuePreview.length, locale)} {t("fleet.queueOf")}{" "}
+                  {formatInteger(exceptionTotal, locale)}
+                </span>
+                <span aria-hidden="true"> · </span>
+                <span className="font-medium text-glacier underline-offset-4 hover:underline">
+                  {t("fleet.queueViewAll")}
+                </span>
+              </button>
+            )}
+          </div>
+          <p className="fleet-health type-caption">
+            {t("fleet.fig.minHealth")}{" "}
+            {minHf !== null
+              ? formatDecimalString((minHf / 10_000).toFixed(2), { locale })
+              : t("fleet.fig.minHealthNone")}
+          </p>
+          {queuePreview.length === 0 ? (
+            <p className="type-body-sm text-ink-2 py-2">{t("fleet.queueEmpty")}</p>
+          ) : (
+            <ul className="divide-y divide-rule border-t border-rule" data-testid="fleet-exception-queue">
+              {queuePreview.map((item) => {
+                const primaryReason = rowReasons(item)[0];
+                return (
+                  <li key={item.positionId} className="py-2 flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <StatusGlyph state={item.status} size={14} decorative />
+                        <span className={`type-caption font-medium shrink-0 ${bandInkClass(item.riskBand)}`}>
+                          {t(BAND_KEYS[item.riskBand])}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => locatePosition(item.positionId)}
+                          className="type-body-sm font-medium text-ink hover:underline text-start truncate min-w-0"
+                        >
+                          {item.label}
+                        </button>
+                      </div>
+                      <p className="type-caption text-ink-2 truncate">
+                        {item.chain} · {humanizeIdentifier(item.protocol)}
+                        {primaryReason ? ` · ${reasonText(primaryReason)}` : ""}
+                      </p>
+                    </div>
+                    <div className="text-end shrink-0">
+                      <Amount
+                        value={item.exitBase?.toFixed(0) ?? null}
+                        outcome={item.unwindOutcome}
+                        denom={baseCurrency}
+                        decimals={0}
+                        className="type-caption font-medium"
+                      />
+                      <div className="type-caption text-ink-2" data-ui-number="true">
+                        {item.gapBps === null ? "—" : formatBps(item.gapBps, locale, { decimals: 0 })}
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </EditorialSheet>
+
       </div>
 
       {/* Filter bar + viewport-filling virtualized dense ledger visible in the first viewport */}
-      <EditorialSheet as="section" aria-labelledby="fleet-ledger-title" className="pt-4 space-y-2.5">
+      <EditorialSheet as="section" aria-labelledby="fleet-ledger-title" className="fleet-ledger-section pt-4 space-y-2.5">
         <span ref={ledgerRef} aria-hidden="true" className="block" />
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2.5">
           <h2 id="fleet-ledger-title" className="type-title text-ink me-2">

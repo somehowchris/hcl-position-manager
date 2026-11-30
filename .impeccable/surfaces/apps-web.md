@@ -16,8 +16,8 @@ related_targets: ["apps/web/src/app/page.tsx","apps/web/src/features/review-desk
 
 ## Design direction
 
-Use spacious editorial type and a broad terrain image where the operator first reads the verdict. Peach paper and plum lines support the working surface. Coral picks out the realizable series. Ink, hatching, glyphs and text identify data and state.
+Use a full-width terrain field at the certified Review verdict. Its lower edge meets the certificate and export surface. An aligned horizontal header leaves room for the work at desktop widths, with a compact disclosure on phones. Peach paper and plum lines support the working surface. Coral picks out the realizable series. Ink, hatching, glyphs and text identify data and state.
 
-Put the interaction where the user reads the data. Trace graph dependencies on focus, pin a real dated checkpoint from the timeline or keyboard selector, and use a labeled Fleet outlier to jump to the ledger. At narrow widths keep the selected value and the relevant action legible. Reduced motion stops transitions and forced colors keeps explicit focus outlines, labels and patterns.
+Put the interaction where the user reads the data. Trace the selected operation and its dependencies, pin a dated checkpoint from the timeline or keyboard selector, and use a labeled Fleet outlier to jump to the ledger. Keep the selected value and the relevant action legible on phones. Reduced motion stops transitions. Forced colors retains explicit focus outlines, labels and patterns.
 
 The [workbench visualization design](../../DESIGN.md#workbench-visualizations) records the methods and artwork provenance.

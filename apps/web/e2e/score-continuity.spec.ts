@@ -22,16 +22,20 @@ async function replaceSource(page: Page, value: string) {
   await page.keyboard.insertText(value);
 }
 
-test("the source comes first at phone width and restores before resolving an exact step", async ({ page, context }) => {
+test("the source comes first at phone width and restores before resolving an exact step", async ({ page, context }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await installFixtureRoutes(page, { reviewKind: "empty" });
   await installCatalogFixture(page);
   await openScore(page);
 
   await expect(page.getByTestId("score-codemirror-editor")).toBeInViewport();
+  await expect(page.getByRole("heading", { name: "Results" })).toBeInViewport();
   const library = page.getByTestId("adr025-catalog-drawer");
   const search = library.getByTestId("catalog-search-input");
   await expect(search).toBeHidden();
+  const screenshot = testInfo.outputPath("score-phone.png");
+  await page.screenshot({ path: screenshot, animations: "disabled", scale: "css" });
+  await testInfo.attach("score-phone-workspace", { path: screenshot, contentType: "image/png" });
   await library.locator("summary").click();
   await expect(search).toBeVisible();
 
@@ -137,4 +141,66 @@ test("result tabs support arrow navigation with one tab stop", async ({ page }) 
   await stages.press("Home");
   await expect(diagnostics).toBeFocused();
   await expect(page.getByRole("tabpanel", { name: "Diagnostics" })).toBeVisible();
+});
+
+test("the workspace keeps its results in view and advances the primary check", async ({ page }, testInfo) => {
+  await installCatalogFixture(page);
+  let finishCompile!: () => void;
+  const compiling = new Promise<void>((resolve) => { finishCompile = resolve; });
+  await page.route("**/api/hpm/v1/compile", async (route) => {
+    await compiling;
+    await route.fulfill({ json: { success: true, program_id: PLAN_ID, positions: 4, contract_calls: 2 } });
+  });
+  await page.route("**/api/hpm/v1/plan", (route) => route.fulfill({
+    json: { plan_id: PLAN_ID, wave_count: 2, dag: { atomic_bundles: [{}, {}] } },
+  }));
+  await page.route("**/api/hpm/v1/simulate", (route) => route.fulfill({
+    json: {
+      passed: true,
+      plan_id: PLAN_ID,
+      execution_id: EXECUTION_ID,
+      simulation_mode: "live_fork",
+      report: { gas_breakdown: { tx_gas_used: 184_220 } },
+    },
+  }));
+  await openScore(page);
+  const results = page.getByRole("region", { name: "Results" });
+  const source = page.getByRole("region", { name: "strategy.hcl" });
+  await expect(results).toBeInViewport();
+  const sourceBox = await source.boundingBox();
+  const resultsBox = await results.boundingBox();
+  if (!sourceBox || !resultsBox) throw new Error("Source and results must render in the work surface");
+  expect(resultsBox.y).toBeCloseTo(sourceBox.y, 0);
+  expect(resultsBox.x).toBeGreaterThanOrEqual(sourceBox.x + sourceBox.width - 1);
+  await expect(page.getByTestId("adr025-catalog-drawer")).not.toHaveAttribute("open", "");
+
+  const compile = page.getByTestId("score-compile-btn");
+  const plan = page.getByTestId("score-plan-btn");
+  const simulate = page.getByTestId("score-simulate-btn");
+  const primary = page.locator('[data-ui-actions="score-actions"] [data-variant="primary"]');
+  await expect(primary).toHaveCount(1);
+  await expect(compile).toHaveAttribute("data-variant", "primary");
+  await compile.focus();
+  await compile.press("Enter");
+  await expect(page.getByTestId("score-status-banner")).toHaveText(/compiling/i);
+  await expect(compile).toBeFocused();
+  await expect(plan).toBeDisabled();
+  finishCompile();
+  await expect(plan).toHaveAttribute("data-variant", "primary");
+  await expect(compile).toBeFocused();
+  await expect(page.getByTestId("score-diagnostics-panel")).toContainText(/zero diagnostics/i);
+
+  await plan.click();
+  await expect(simulate).toHaveAttribute("data-variant", "primary");
+  await expect(page.getByRole("tabpanel", { name: "Stages" })).toContainText(/Waves/);
+
+  await simulate.click();
+  const review = page.getByTestId("score-open-review-link");
+  await expect(review).toHaveAttribute("data-variant", "primary");
+  await expect(review).toBeInViewport();
+  await expect(primary).toHaveCount(1);
+  await expect(page.getByTestId("revm-trace-waterfall")).toContainText(/184,220/);
+  const screenshot = testInfo.outputPath("score-simulated-workspace.png");
+  await page.screenshot({ path: screenshot, animations: "disabled", scale: "css" });
+  await testInfo.attach("score-simulated-workspace", { path: screenshot, contentType: "image/png" });
 });
