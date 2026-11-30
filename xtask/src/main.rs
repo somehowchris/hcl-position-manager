@@ -21,13 +21,14 @@
 //!   on drift without writing (design §5.1).
 //! - `check-base-rev`: every `base/base` git dependency in the workspace manifests and `Cargo.lock`
 //!   pins the commit base-anvil is built from (`BASE_NODE_COMMIT` in
-//!   `scripts/base-anvil/install.sh`), and `cargo metadata` resolves and builds every `base/base`
-//!   package from Cargo's checkout of it, so `hpm-sim` and the fork-proof node run one set of
-//!   Base rules (design §5.9, D4).
+//!   `scripts/base-anvil/install.sh`), and every package, lock entry and member dependency named
+//!   after a package of Cargo's (clean) checkout of that commit comes from exactly that source and
+//!   checkout, so `hpm-sim` and the fork-proof node run one set of Base rules (design §5.9, D4).
 //! - `base-watch <pins|schedule|anvil-lock>`: the parsing behind the weekly
-//!   `base-upgrade-watch.yml` (the pins of `install.sh`, the resolved Base mainnet schedule of two
-//!   `config.rs` files, and base-anvil's `Cargo.lock` provenance), so the workflow runs tested
-//!   Rust instead of `sed` and `awk` (design §5.9).
+//!   `base-upgrade-watch.yml` (the pins of `install.sh`; Base mainnet's `MAINNET` config and the
+//!   functions that map it onto the upgrade ladder, from `config.rs` and `upgrade.rs` at two
+//!   commits; and base-anvil's `Cargo.lock`, `Cargo.toml` and Cargo config provenance), so the
+//!   workflow runs tested Rust instead of `sed` and `awk` (design §5.9).
 
 mod alloc_budget;
 mod base_rev;
