@@ -2,7 +2,7 @@ name: Base Upgrade Watch
 
 # Design §5.9, "Upgrades the pin does not know": `BaseSpecId::from_timestamp` cannot return an
 # upgrade that the pinned base/base commit leaves unscheduled. That is how Denim went unnoticed at
-# 5034ef8: every later block was simulated under Cobalt rules. Once a week this job compares Base
+# 5034ef8: every later block was simulated under Cobalt rules. Once a day this job compares Base
 # mainnet's upgrade schedule (`const MAINNET` in base-common-chains) at the pinned commit with the
 # schedule in the latest base/base release, and opens an issue when they differ. The pinned commit
 # is BASE_NODE_COMMIT in scripts/base-anvil/install.sh, which `xtask check-base-rev` holds equal to
@@ -14,7 +14,7 @@ name: Base Upgrade Watch
 
 on:
   schedule:
-    - cron: "41 5 * * *"   # daily (owner decision O3): Base has scheduled upgrades with 7 days' notice
+    - cron: "41 5 * * *"   # daily at 05:41 UTC (owner decision O5): Base has scheduled upgrades with 7 days' notice
   workflow_dispatch:
     inputs:
       release:
