@@ -67,6 +67,19 @@ export function StaticAssetLink({ path, children }: StaticAssetLinkProps) {
   )
 }
 
+export interface AddressTableProps {
+  children?: ReactNode
+}
+
+/**
+ * Wrapper xtask puts around each chain's contract table on `/reference/protocols/contracts`, so
+ * `_root.css` can stack the table as records on any column too narrow for its addresses. The
+ * Markdown mirrors keep only the table.
+ */
+export function AddressTable({ children }: AddressTableProps) {
+  return <div className="hpm-address-table">{children}</div>
+}
+
 export interface DocsFigureProps {
   /** Root-relative public image path (e.g., `/images/ui/01c-review-desk-sealed-1440.png`). */
   src: string
@@ -182,6 +195,8 @@ export function LandingHero() {
  * raw Markdown mirrors emit clean standard Markdown links with zero JSX artifacts.
  */
 export const markdown = {
+  AddressTable: (_props: unknown, element: { renderChildren: () => unknown[] }) =>
+    typeof element?.renderChildren === 'function' ? element.renderChildren() : [],
   StatusPill: (props: { label?: string }) => `**[${props?.label ?? ''}]**`,
   DocsDirectory: () =>
     DIRECTORY_ITEMS.map(

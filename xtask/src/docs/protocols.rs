@@ -423,10 +423,11 @@ fn entry_proxy(entry: &Value) -> Option<String> {
         .and_then(proxy_label)
 }
 
-/// Class of the wrapper around each chain's address table. `_root.css` stacks such a table as
-/// records whenever its column is narrower than the table needs (a tablet's, too), not only below
-/// Vocs' md breakpoint like other keyed tables; Vocs' Markdown twin keeps only the table.
-const ADDRESS_TABLE_CLASS: &str = "hpm-address-table";
+/// Component around each chain's address table (`src/components/RustdocLink.tsx`). It renders
+/// `div.hpm-address-table`, which `_root.css` stacks as records whenever its column is narrower
+/// than the table needs (a tablet's, too), not only below Vocs' md breakpoint like other keyed
+/// tables. Its Markdown renderer keeps only the table in the page's Markdown twin.
+const ADDRESS_TABLE: &str = "AddressTable";
 
 fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
     let contracts = contracts_val
@@ -472,7 +473,7 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
         SearchIndexing::Indexed,
     ));
     out.push_str(
-        "import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+        "import { AddressTable, StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
          # Contracts\n\n\
          Addresses are EIP-55 checksummed. ",
     );
@@ -495,7 +496,7 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
             lead.push(String::from("None of these contracts is a proxy."));
         }
         let _ = writeln!(out, "{}\n", lead.join(" "));
-        let _ = writeln!(out, "<div className=\"{ADDRESS_TABLE_CLASS}\">\n");
+        let _ = writeln!(out, "<{ADDRESS_TABLE}>\n");
         if show_proxy {
             out.push_str("| Contract | Address | Proxy |\n| :--- | :--- | :--- |\n");
         } else {
@@ -510,7 +511,7 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
             }
             out.push('\n');
         }
-        out.push_str("\n</div>\n");
+        let _ = writeln!(out, "\n</{ADDRESS_TABLE}>");
     }
 
     if !standards.is_empty() {
@@ -680,15 +681,19 @@ mod tests {
             .get("docs/pages/reference/protocols/contracts.mdx")
             .expect("contracts page");
         assert_eq!(
-            page.matches("<div className=\"hpm-address-table\">\n\n| Contract | Address")
+            page.matches("<AddressTable>\n\n| Contract | Address")
                 .count(),
             2,
             "both chain tables, with and without a Proxy column, are wrapped:\n{page}"
         );
         assert_eq!(
-            page.matches("|\n\n</div>\n").count(),
+            page.matches("|\n\n</AddressTable>\n").count(),
             2,
             "a blank line keeps each table Markdown inside its JSX wrapper:\n{page}"
+        );
+        assert!(
+            page.contains("import { AddressTable, StaticAssetLink } from"),
+            "the page imports the wrapper:\n{page}"
         );
         assert!(
             page.contains("Shared ABIs for common token standards.\n\n| Standard | ABI file |"),
