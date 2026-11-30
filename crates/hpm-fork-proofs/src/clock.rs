@@ -842,7 +842,7 @@ pub struct ChainClock<'h> {
 }
 
 impl<'h> ChainClock<'h> {
-    /// The clock of `harness`'s node, over the harness's raw client on its loopback URL.
+    /// The clock of `harness`'s node, over the harness's link to the node it started.
     ///
     /// # Errors
     ///
@@ -2366,6 +2366,35 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// ADR-003 C4: `ChainClock` is the one call site of the clock RPCs. Their names live only in
+    /// this module, and outside the transport that defines them, only this module names the
+    /// methods that send them.
+    #[test]
+    fn chain_clock_is_the_one_call_site_of_the_clock_rpcs() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut sites = Vec::new();
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code = text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"));
+            for line in code {
+                if line.contains("NodeMethod::IncreaseTime") || line.contains("NodeMethod::Mine") {
+                    sites.push(name.clone());
+                }
+            }
+        }
+        sites.sort();
+        sites.dedup();
+        assert_eq!(
+            sites,
+            ["clock.rs", "link.rs"],
+            "only ChainClock sends a clock RPC; link.rs defines the methods"
+        );
     }
 
     #[test]
