@@ -12,7 +12,7 @@ use hpm_registry::ContractRegistry;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{GeneratedFiles, mdx_escape_cell};
+use super::{GeneratedFiles, SearchIndexing, mdx_escape_cell, page_frontmatter};
 
 #[derive(Debug, Deserialize)]
 struct ProtocolManifestToml {
@@ -153,12 +153,15 @@ const ARCHETYPE_KIND: &str = "archetype";
 
 fn emit_protocols_mdx(manifest: &ProtocolManifestToml, files: &mut GeneratedFiles) {
     let mut out = String::with_capacity(16_384);
+    out.push_str(&page_frontmatter(
+        "Protocol Modules",
+        Some(
+            "Built-in HCL protocol modules, the protocols each one declares, and how the modules depend on each other.",
+        ),
+        SearchIndexing::Indexed,
+    ));
     out.push_str(
-        "---\n\
-         title: Protocol Modules\n\
-         description: Built-in HCL protocol modules, the protocols each one declares, and how the modules depend on each other.\n\
-         ---\n\n\
-         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+        "import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
          # Protocol Modules\n\n\
          Each module is an `.hcl` file pinned by version and SHA-256. \
          The <StaticAssetLink path=\"/schemas/protocols-catalog.json\">catalog JSON</StaticAssetLink> lists the full digest a `module` block needs. \
@@ -446,12 +449,15 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
     });
 
     let mut out = String::with_capacity(24_576);
+    out.push_str(&page_frontmatter(
+        "Contracts",
+        Some(
+            "Verified contract addresses and proxy types, grouped by chain, plus the shared standard ABIs.",
+        ),
+        SearchIndexing::Indexed,
+    ));
     out.push_str(
-        "---\n\
-         title: Contracts\n\
-         description: Verified contract addresses and proxy types, grouped by chain, plus the shared standard ABIs.\n\
-         ---\n\n\
-         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+        "import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
          # Contracts\n\n\
          Addresses are EIP-55 checksummed. ",
     );

@@ -1,13 +1,24 @@
-//! Emits canonical `/data/openapi.json` (byte-equal to `fixtures/ui/openapi.json`) and
-//! cycle-bounded `apps/docs/openapi/openapi.vocs.json` for Vocs native `OpenAPI` rendering.
+//! Emits canonical `/data/openapi.json` (byte-equal to `fixtures/ui/openapi.json`),
+//! cycle-bounded `apps/docs/openapi/openapi.vocs.json` for Vocs native `OpenAPI` rendering, and
+//! the `docs/pages/api/` override pages that turn off Ask AI on every `OpenAPI` route.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
-use super::GeneratedFiles;
+use super::{GeneratedFiles, SearchIndexing, insert_unique, mdx_escape_cell, page_frontmatter};
+
+/// Vocs' `OpenAPI` method order (`internal/openapi/parser.ts` `methods`).
+const VOCS_METHODS: [&str; 8] = [
+    "get", "post", "put", "patch", "delete", "head", "options", "trace",
+];
+/// Tag extensions that change a Vocs group's route, name or kind.
+const ROUTE_TAG_EXTENSIONS: [&str; 3] = ["x-traitTag", "x-displayName", "x-pagePath"];
+/// Directory of the override pages, relative to `apps/docs/`.
+const OVERRIDE_DIR: &str = "docs/pages/api";
 
 pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Result<(), String> {
     let fixture_path = workspace_root
@@ -31,6 +42,7 @@ pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Res
 
     break_schema_cycles(&mut parsed);
     clean_vocs_operation_summaries(&mut parsed);
+    emit_override_pages(&parsed, files)?;
 
     let mut vocs_json = serde_json::to_string_pretty(&parsed)
         .map_err(|e| format!("failed encoding openapi.vocs.json: {e}"))?;
@@ -38,6 +50,240 @@ pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Res
     files.insert(String::from("openapi/openapi.vocs.json"), vocs_json);
 
     Ok(())
+}
+
+/// One `OpenAPI` group as Vocs 2.14.1 builds it: the operations sharing a first tag.
+#[derive(Debug)]
+struct ApiGroup<'a> {
+    name: &'a str,
+    description: Option<&'a str>,
+}
+
+/// A group while operations are still being assigned to it.
+struct GroupDraft<'a> {
+    group: ApiGroup<'a>,
+    operations: usize,
+}
+
+/// Override pages exist only to carry `showAskAi: false` (Vocs reads `OpenAPI` page frontmatter
+/// only from a page at the exact route). They mirror the generated header with Vocs'
+/// `# title [subtitle]` syntax, the index re-adds `<OpenApi.Endpoints />`, and
+/// `searchPriority: 0` keeps them out of search.
+fn emit_override_pages(spec: &Value, files: &mut GeneratedFiles) -> Result<(), String> {
+    let title = info_text(spec, "title")?;
+    let description = info_text(spec, "description")?;
+
+    let mut index = page_frontmatter(frontmatter_scalar(title)?, None, SearchIndexing::Unindexed);
+    let _ = write!(
+        index,
+        "import {{ OpenApi }} from 'vocs'\n\n# {} [{}]\n\n<OpenApi.Endpoints />\n",
+        subheading(title)?,
+        subheading(description)?
+    );
+    insert_unique(files, format!("{OVERRIDE_DIR}/index.mdx"), index)?;
+
+    for group in api_groups(spec)? {
+        let page_title = format!("{} · {title}", group.name);
+        let mut page = page_frontmatter(
+            frontmatter_scalar(&page_title)?,
+            None,
+            SearchIndexing::Unindexed,
+        );
+        let _ = write!(page, "# {}", group.name);
+        if let Some(text) = group.description {
+            let _ = write!(page, " [{}]", subheading(text)?);
+        }
+        page.push('\n');
+        insert_unique(files, format!("{OVERRIDE_DIR}/{}.mdx", group.name), page)?;
+    }
+    Ok(())
+}
+
+/// The required string `info.{field}` of the spec.
+fn info_text<'a>(spec: &'a Value, field: &str) -> Result<&'a str, String> {
+    spec.get("info")
+        .and_then(|info| info.get(field))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("openapi.json: `info.{field}` must be a string"))
+}
+
+/// The `OpenAPI` groups Vocs 2.14.1 mounts, in its order: declared tags first, then undeclared
+/// first tags as operations reach them; each operation joins the group of its first tag (or
+/// `default`), and groups without operations are dropped. Fails closed on everything that would
+/// give a group a different route or id than its name.
+fn api_groups(spec: &Value) -> Result<Vec<ApiGroup<'_>>, String> {
+    if spec.get("webhooks").is_some() {
+        return Err(String::from(
+            "openapi.json: top-level `webhooks` add Vocs groups this derivation does not model; extend `api_groups`",
+        ));
+    }
+    let mut drafts = declared_groups(spec)?;
+    let operation_ids = assign_operations(spec, &mut drafts)?;
+    drafts.retain(|draft| draft.operations > 0);
+    let groups: Vec<ApiGroup<'_>> = drafts.into_iter().map(|draft| draft.group).collect();
+    check_vocs_ids(&groups, &operation_ids)?;
+    Ok(groups)
+}
+
+/// Groups seeded from the document-level `tags`, in order. A tag without a name is skipped.
+fn declared_groups(spec: &Value) -> Result<Vec<GroupDraft<'_>>, String> {
+    let mut drafts: Vec<GroupDraft<'_>> = Vec::new();
+    let tags = spec
+        .get("tags")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    for tag in tags {
+        let Some(name) = tag
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+        else {
+            continue;
+        };
+        if let Some(extension) = ROUTE_TAG_EXTENSIONS
+            .iter()
+            .find(|ext| tag.get(**ext).is_some())
+        {
+            return Err(format!(
+                "openapi.json: tag `{name}` sets `{extension}`, which changes its Vocs route; extend `api_groups`"
+            ));
+        }
+        if drafts.iter().all(|draft| draft.group.name != name) {
+            drafts.push(GroupDraft {
+                group: ApiGroup {
+                    name,
+                    description: tag
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .filter(|d| !d.trim().is_empty()),
+                },
+                operations: 0,
+            });
+        }
+    }
+    Ok(drafts)
+}
+
+/// Assigns every operation to the group of its first tag and returns the operation ids in
+/// document order.
+fn assign_operations<'a>(
+    spec: &'a Value,
+    drafts: &mut Vec<GroupDraft<'a>>,
+) -> Result<Vec<&'a str>, String> {
+    let mut operation_ids = Vec::new();
+    let Some(paths) = spec.get("paths").and_then(Value::as_object) else {
+        return Ok(operation_ids);
+    };
+    for (pathname, item) in paths {
+        for method in VOCS_METHODS {
+            let Some(operation) = item.get(method).filter(|op| !op.is_null()) else {
+                continue;
+            };
+            let label = format!("{} {pathname}", method.to_ascii_uppercase());
+            if operation.get("x-openrpc").is_some() {
+                return Err(format!(
+                    "openapi.json: {label} sets `x-openrpc`, which expands into Vocs operations this derivation does not model; extend `api_groups`"
+                ));
+            }
+            let id = operation
+                .get("operationId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    format!("openapi.json: {label} has no `operationId`, so its Vocs id is derived from the path; extend `api_groups`")
+                })?;
+            operation_ids.push(id);
+            let group = match operation
+                .get("tags")
+                .and_then(Value::as_array)
+                .and_then(|tags| tags.first())
+            {
+                None => "default",
+                Some(first) => first.as_str().ok_or_else(|| {
+                    format!("openapi.json: {label} has a first tag that is not a string")
+                })?,
+            };
+            if let Some(draft) = drafts.iter_mut().find(|draft| draft.group.name == group) {
+                draft.operations = draft.operations.saturating_add(1);
+            } else {
+                drafts.push(GroupDraft {
+                    group: ApiGroup {
+                        name: group,
+                        description: None,
+                    },
+                    operations: 1,
+                });
+            }
+        }
+    }
+    Ok(operation_ids)
+}
+
+/// Vocs slugs every operation id, then every group name, with one shared github-slugger. Its
+/// group id (and so the route `/api/{name}`) equals the name only when every operation id matches
+/// `[a-z0-9_-]+`, every group name matches `[a-z0-9-]+`, and all of them are distinct.
+fn check_vocs_ids(groups: &[ApiGroup<'_>], operation_ids: &[&str]) -> Result<(), String> {
+    let is_slug = |text: &str, underscore: bool| {
+        !text.is_empty()
+            && text.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || (underscore && c == '_')
+            })
+    };
+    if let Some(id) = operation_ids.iter().find(|id| !is_slug(id, true)) {
+        return Err(format!(
+            "openapi.json: operationId `{id}` is not a github-slugger fixed point ([a-z0-9_-]+); extend `api_groups`"
+        ));
+    }
+    if let Some(group) = groups.iter().find(|group| !is_slug(group.name, false)) {
+        return Err(format!(
+            "openapi.json: tag `{}` is not a github-slugger fixed point ([a-z0-9-]+), so its Vocs route differs from its name; extend `api_groups`",
+            group.name
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for name in operation_ids
+        .iter()
+        .copied()
+        .chain(groups.iter().map(|group| group.name))
+    {
+        if !seen.insert(name) {
+            return Err(format!(
+                "openapi.json: `{name}` is used twice among operation ids and tags, so Vocs suffixes its slug; extend `api_groups`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Spec text for a Vocs `# title [subtitle]` heading, MDX-escaped. Brackets and line breaks would
+/// end the subtitle early, so they are rejected.
+fn subheading(text: &str) -> Result<String, String> {
+    if text.contains(['[', ']', '\n', '\r']) {
+        return Err(format!(
+            "openapi.json: `{text}` cannot be a Vocs subtitle (brackets or line breaks)"
+        ));
+    }
+    Ok(mdx_escape_cell(text))
+}
+
+/// `text` when it is safe as an unquoted YAML scalar on a `title:` line.
+fn frontmatter_scalar(text: &str) -> Result<&str, String> {
+    const YAML_INDICATORS: &[char] = &[
+        '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@',
+        '`',
+    ];
+    let unsafe_scalar = text.trim().is_empty()
+        || text.trim() != text
+        || text.starts_with(YAML_INDICATORS)
+        || text.ends_with(':')
+        || text.contains(": ")
+        || text.contains(" #")
+        || text.contains(['\'', '"', '\n', '\r']);
+    if unsafe_scalar {
+        return Err(format!(
+            "openapi.json: `{text}` is not a plain YAML scalar for a page title"
+        ));
+    }
+    Ok(text)
 }
 
 /// Shortens verbose utoipa summaries (normalizing newlines, stripping trailing `(METHOD /...)`
@@ -157,5 +403,188 @@ fn rewrite_cyclic_refs(
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{
+        GeneratedFiles, api_groups, emit_override_pages, frontmatter_scalar, mdx_escape_cell,
+        subheading,
+    };
+
+    fn spec(tags: &Value, paths: &Value) -> Value {
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Demo API (demo)", "description": "Demo service, see ADR-025." },
+            "tags": tags,
+            "paths": paths,
+        })
+    }
+
+    fn sample() -> Value {
+        spec(
+            &json!([
+                { "name": "alpha", "description": "Alpha routes (FC-07)" },
+                { "name": "beta", "description": "Beta <routes> {x}" },
+                { "name": "empty", "description": "No operations" }
+            ]),
+            &json!({
+                "/a": { "get": { "operationId": "get_a", "tags": ["alpha"] } },
+                "/b": { "post": { "operationId": "post_b", "tags": ["beta", "extra"] } },
+                "/c": { "get": { "operationId": "get_c", "tags": ["gamma"] } }
+            }),
+        )
+    }
+
+    fn pages(spec: &Value) -> GeneratedFiles {
+        let mut files = GeneratedFiles::new();
+        emit_override_pages(spec, &mut files).expect("override pages render");
+        files
+    }
+
+    #[test]
+    fn override_pages_follow_vocs_groups() {
+        let files = pages(&sample());
+        let keys: Vec<&str> = files.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "docs/pages/api/alpha.mdx",
+                "docs/pages/api/beta.mdx",
+                "docs/pages/api/gamma.mdx",
+                "docs/pages/api/index.mdx"
+            ],
+            "the index plus one page per group with operations; none for an empty tag or a second tag"
+        );
+        for (path, page) in &files {
+            assert!(
+                page.contains("\nshowAskAi: false\nsearchPriority: 0\n---\n"),
+                "{path}: Ask AI off and kept out of search"
+            );
+        }
+        assert_eq!(
+            files.get("docs/pages/api/gamma.mdx").map(String::as_str),
+            Some(
+                "---\ntitle: gamma · Demo API (demo)\nshowAskAi: false\nsearchPriority: 0\n---\n\n# gamma\n"
+            ),
+            "an undeclared tag has no subtitle"
+        );
+        assert_eq!(
+            files.get("docs/pages/api/index.mdx").map(String::as_str),
+            Some(
+                "---\ntitle: Demo API (demo)\nshowAskAi: false\nsearchPriority: 0\n---\n\nimport { OpenApi } from 'vocs'\n\n# Demo API (demo) [Demo service, see ADR-025.]\n\n<OpenApi.Endpoints />\n"
+            ),
+            "the index re-adds the endpoint list"
+        );
+    }
+
+    #[test]
+    fn override_pages_mirror_the_spec_text_verbatim() {
+        let files = pages(&sample());
+        for (name, description) in [
+            ("alpha", "Alpha routes (FC-07)"),
+            ("beta", "Beta <routes> {x}"),
+        ] {
+            let page = files
+                .get(&format!("docs/pages/api/{name}.mdx"))
+                .expect("group page");
+            assert!(
+                page.ends_with(&format!("\n# {name} [{}]\n", mdx_escape_cell(description))),
+                "{name}: subtitle is the escaped tag description, ids included: {page}"
+            );
+        }
+        assert!(
+            files
+                .get("docs/pages/api/alpha.mdx")
+                .is_some_and(|p| p.starts_with("---\ntitle: alpha · Demo API (demo)\n")),
+            "the title equals Vocs' default group title"
+        );
+    }
+
+    #[test]
+    fn api_groups_fail_closed() {
+        let op = |id: &str, tag: &str| json!({ "operationId": id, "tags": [tag] });
+        let cases = [
+            (
+                "operation id equal to a tag",
+                spec(
+                    &json!([{ "name": "alpha" }]),
+                    &json!({ "/a": { "get": op("alpha", "alpha") } }),
+                ),
+            ),
+            (
+                "tag that github-slugger changes",
+                spec(
+                    &json!([{ "name": "Foo Bar" }]),
+                    &json!({ "/a": { "get": op("get_a", "Foo Bar") } }),
+                ),
+            ),
+            (
+                "x-pagePath",
+                spec(
+                    &json!([{ "name": "alpha", "x-pagePath": "a" }]),
+                    &json!({ "/a": { "get": op("get_a", "alpha") } }),
+                ),
+            ),
+            (
+                "x-displayName",
+                spec(
+                    &json!([{ "name": "alpha", "x-displayName": "Alpha" }]),
+                    &json!({ "/a": { "get": op("get_a", "alpha") } }),
+                ),
+            ),
+            (
+                "x-traitTag",
+                spec(
+                    &json!([{ "name": "alpha", "x-traitTag": true }]),
+                    &json!({ "/a": { "get": op("get_a", "alpha") } }),
+                ),
+            ),
+            (
+                "x-openrpc",
+                spec(
+                    &json!([]),
+                    &json!({ "/a": { "post": { "operationId": "rpc", "tags": ["alpha"], "x-openrpc": {} } } }),
+                ),
+            ),
+            (
+                "missing operationId",
+                spec(
+                    &json!([]),
+                    &json!({ "/a": { "get": { "tags": ["alpha"] } } }),
+                ),
+            ),
+        ];
+        for (what, case) in cases {
+            assert!(api_groups(&case).is_err(), "{what} must fail closed");
+        }
+        let mut webhooks = sample();
+        if let Some(obj) = webhooks.as_object_mut() {
+            obj.insert(String::from("webhooks"), json!({}));
+        }
+        assert!(api_groups(&webhooks).is_err(), "webhooks must fail closed");
+        assert!(api_groups(&sample()).is_ok(), "the sample itself passes");
+    }
+
+    #[test]
+    fn frontmatter_scalar_and_subheading_fail_closed() {
+        assert_eq!(
+            frontmatter_scalar("alpha · Demo API (demo)").ok(),
+            Some("alpha · Demo API (demo)"),
+            "a plain title passes"
+        );
+        for bad in ["a: b", "a #b", "'a'", "-a", "[a]", "a:", " a", ""] {
+            assert!(frontmatter_scalar(bad).is_err(), "`{bad}` rejected");
+        }
+        assert_eq!(
+            subheading("a <b> {c}").ok().as_deref(),
+            Some("a &lt;b&gt; \\{c\\}"),
+            "MDX-escaped"
+        );
+        assert!(subheading("a [b]").is_err(), "brackets rejected");
+        assert!(subheading("a\nb").is_err(), "line breaks rejected");
     }
 }

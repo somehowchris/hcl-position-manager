@@ -8,7 +8,10 @@ use hpm_hcl::{CompileMode, compile_str};
 use hpm_protocols::ProtocolModuleRegistry;
 use hpm_registry::ContractRegistry;
 
-use super::collect_generated_files;
+use super::{GeneratedFiles, collect_generated_files};
+
+/// Generated `OpenAPI` override pages, relative to `apps/docs/`.
+const OVERRIDE_PAGES_DIR: &str = "docs/pages/api";
 
 pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     let mut violations = Vec::new();
@@ -32,6 +35,31 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
                 ));
             }
         }
+    }
+    // `docs generate` never deletes files, so an override page for a renamed or removed tag would
+    // linger and Vocs would mount it as a guide page.
+    let override_dir = docs_root.join(OVERRIDE_PAGES_DIR);
+    let mut on_disk = Vec::new();
+    if override_dir.is_dir() {
+        let entries = fs::read_dir(&override_dir)
+            .map_err(|e| format!("read_dir {}: {e}", override_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_file()
+                && Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext == "mdx" || ext == "md")
+            {
+                on_disk.push(name);
+            }
+        }
+    }
+    on_disk.sort();
+    for stale in stale_paths(&on_disk, &expected, OVERRIDE_PAGES_DIR) {
+        violations.push(format!(
+            "apps/docs/{stale}: stale OpenAPI override page; no OpenAPI group mounts it (delete it, then run docs generate)"
+        ));
     }
 
     // 2. Canonical OpenAPI byte parity vs fixtures/ui/openapi.json.
@@ -60,6 +88,9 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     // 7. Public-docs hygiene check (zero internal leaks, held-out addresses, or secrets).
     check_public_docs_hygiene(workspace_root, &mut violations)?;
 
+    // 8. Ask AI is off on every page (Vocs has no global switch).
+    let ask_ai_pages = check_ask_ai_off(workspace_root, &mut violations)?;
+
     // 10. Inline literals never wrap, so each one must fit a phone line.
     check_inline_literals(workspace_root, &mut violations)?;
 
@@ -72,7 +103,7 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "xtask docs check PASS: {} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), 6 Web UI routes synced, 19 crate READMEs wired, AGENTS.md & public-docs hygiene clean, inline literals fit a phone line",
+        "xtask docs check PASS: {} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), 6 Web UI routes synced, 19 crate READMEs wired, AGENTS.md & public-docs hygiene clean, Ask AI off on {ask_ai_pages} pages, inline literals fit a phone line",
         expected.len(),
         hcl_stats.total(),
         hcl_stats.valid,
@@ -396,6 +427,49 @@ fn check_public_docs_hygiene(
     Ok(())
 }
 
+/// Files in `dir` (names relative to it) that no generator produced.
+fn stale_paths(on_disk: &[String], generated: &GeneratedFiles, dir: &str) -> Vec<String> {
+    on_disk
+        .iter()
+        .map(|name| format!("{dir}/{name}"))
+        .filter(|path| !generated.contains_key(path))
+        .collect()
+}
+
+/// Every MDX page must turn off Ask AI in its frontmatter. Returns the number of pages checked.
+fn check_ask_ai_off(workspace_root: &Path, violations: &mut Vec<String>) -> Result<usize, String> {
+    let pages_dir = workspace_root.join("apps/docs/docs/pages");
+    let mut pages = Vec::new();
+    collect_files_by_ext(&pages_dir, &["md", "mdx"], &mut pages)?;
+    pages.sort();
+    for page in &pages {
+        let rel = page
+            .strip_prefix(workspace_root)
+            .unwrap_or(page)
+            .display()
+            .to_string();
+        let source = fs::read_to_string(page)
+            .map_err(|e| format!("failed reading {}: {e}", page.display()))?;
+        if !frontmatter_turns_off_ask_ai(&source) {
+            violations.push(format!(
+                "{rel}: frontmatter must set `showAskAi: false` (Vocs has no global Ask AI switch)"
+            ));
+        }
+    }
+    Ok(pages.len())
+}
+
+/// True when `source` opens with a `---` frontmatter block holding the line `showAskAi: false`.
+fn frontmatter_turns_off_ask_ai(source: &str) -> bool {
+    let mut lines = source.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return false;
+    }
+    lines
+        .take_while(|line| line.trim_end() != "---")
+        .any(|line| line.trim_end() == "showAskAi: false")
+}
+
 /// Longest inline literal in prose: a 328px phone column at 8.4px per character (14px mono).
 const MAX_PROSE_LITERAL_CHARS: usize = 38;
 /// Longest inline literal in a table cell: a 328px phone column at 7.35px per character
@@ -664,6 +738,43 @@ mod tests {
     use super::*;
 
     const REL: &str = "apps/docs/docs/pages/x.mdx";
+
+    #[test]
+    fn frontmatter_flag_is_detected() {
+        assert!(
+            frontmatter_turns_off_ask_ai("---\ntitle: T\nshowAskAi: false\n---\n\n# T\n"),
+            "flag inside the frontmatter"
+        );
+        assert!(
+            !frontmatter_turns_off_ask_ai("---\ntitle: T\n---\n\nshowAskAi: false\n"),
+            "the flag after the frontmatter does not count"
+        );
+        assert!(
+            !frontmatter_turns_off_ask_ai("---\ntitle: T\nshowAskAi: true\n---\n"),
+            "true is not false"
+        );
+        assert!(
+            !frontmatter_turns_off_ask_ai("# T\nshowAskAi: false\n"),
+            "no frontmatter"
+        );
+    }
+
+    #[test]
+    fn stale_api_pages_are_reported() {
+        let mut generated = GeneratedFiles::new();
+        generated.insert(String::from("docs/pages/api/index.mdx"), String::new());
+        generated.insert(String::from("docs/pages/api/system.mdx"), String::new());
+        let on_disk = [
+            String::from("index.mdx"),
+            String::from("old-tag.mdx"),
+            String::from("system.mdx"),
+        ];
+        assert_eq!(
+            stale_paths(&on_disk, &generated, "docs/pages/api"),
+            ["docs/pages/api/old-tag.mdx"],
+            "only the page no generator produced"
+        );
+    }
 
     #[test]
     fn long_prose_literal_is_flagged() {

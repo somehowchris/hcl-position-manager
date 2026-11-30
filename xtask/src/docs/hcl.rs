@@ -11,7 +11,7 @@ use hpm_hcl::{
 };
 use serde_json::{Value, json};
 
-use super::{GeneratedFiles, mdx_escape_cell};
+use super::{GeneratedFiles, SearchIndexing, mdx_escape_cell, page_frontmatter};
 
 pub(super) fn generate(files: &mut GeneratedFiles) -> Result<(), String> {
     emit_hcl_schema_json(files)?;
@@ -274,14 +274,14 @@ fn push_block(out: &mut String, spec: &BlockSchemaSpec, shared: &[&str]) {
 }
 
 fn emit_hcl_blocks_mdx(files: &mut GeneratedFiles) {
-    let mut out = String::with_capacity(8192);
+    let mut out = page_frontmatter(
+        "HCL Blocks",
+        Some("Every block the hpm HCL compiler accepts, with the attributes each block allows."),
+        SearchIndexing::Indexed,
+    );
     let _ = write!(
         out,
-        "---\n\
-         title: HCL Blocks\n\
-         description: Every block the hpm HCL compiler accepts, with the attributes each block allows.\n\
-         ---\n\n\
-         import {{ StaticAssetLink }} from '../../../../src/components/RustdocLink'\n\n\
+        "import {{ StaticAssetLink }} from '../../../../src/components/RustdocLink'\n\n\
          # HCL Blocks\n\n\
          Each block lists the attributes the compiler allows. Any other attribute fails compilation with `{unknown_attr}`.\n\n\
          Machine-readable schema: <StaticAssetLink path=\"/schemas/hcl.schema.json\">`/schemas/hcl.schema.json`</StaticAssetLink>\n\n",
@@ -558,12 +558,15 @@ fn emit_hcl_builtins_mdx(files: &mut GeneratedFiles) -> Result<(), String> {
     };
 
     let mut out = String::with_capacity(6144);
+    out.push_str(&page_frontmatter(
+        "HCL Builtins",
+        Some(
+            "Pure builtin functions for exact integer math, asset units, hex values, and compounding in hpm strategies.",
+        ),
+        SearchIndexing::Indexed,
+    ));
     out.push_str(
-        "---\n\
-         title: HCL Builtins\n\
-         description: Pure builtin functions for exact integer math, asset units, hex values, and compounding in hpm strategies.\n\
-         ---\n\n\
-         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+        "import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
          # HCL Builtins\n\n",
     );
     if stage_note == StageNote::Shared {
@@ -711,12 +714,13 @@ fn emit_hcl_diagnostics_mdx(files: &mut GeneratedFiles) {
     let show_severity = !DiagCode::ALL.iter().all(|&c| prefix_matches_severity(c));
 
     let mut out = String::with_capacity(8192);
+    out.push_str(&page_frontmatter(
+        "Diagnostic Codes",
+        Some("Every hpm diagnostic code with a short summary, grouped by category."),
+        SearchIndexing::Indexed,
+    ));
     out.push_str(
-        "---\n\
-         title: Diagnostic Codes\n\
-         description: Every hpm diagnostic code with a short summary, grouped by category.\n\
-         ---\n\n\
-         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+        "import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
          # Diagnostic Codes\n\n",
     );
     if show_severity {

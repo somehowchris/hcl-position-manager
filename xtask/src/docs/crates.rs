@@ -16,7 +16,7 @@ use syn::{
 };
 
 use super::protocols::join_with_and;
-use super::{GeneratedFiles, mdx_escape_cell};
+use super::{GeneratedFiles, SearchIndexing, mdx_escape_cell, page_frontmatter};
 
 /// Where a public item is defined: its Rustdoc page prefix (`struct`, `fn`, ...) and the path of
 /// the module that holds it, from the crate root.
@@ -877,12 +877,13 @@ fn check_crate_layers(crates: &BTreeMap<String, CrateSummary>) -> Result<(), Str
 
 fn emit_crates_index_mdx(crates: &BTreeMap<String, CrateSummary>, files: &mut GeneratedFiles) {
     let mut out = String::with_capacity(12_288);
+    out.push_str(&page_frontmatter(
+        "Workspace Crates",
+        Some("The Rust crates in the hpm workspace, how they are layered, and what each one does."),
+        SearchIndexing::Indexed,
+    ));
     out.push_str(
-        "---\n\
-         title: Workspace Crates\n\
-         description: The Rust crates in the hpm workspace, how they are layered, and what each one does.\n\
-         ---\n\n\
-         import { RustdocLink, StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+        "import { RustdocLink, StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
          # Workspace Crates\n\n\
          Crates are grouped into the layers below. \
          A crate depends only on crates in its own layer or the layers above it. \
@@ -963,15 +964,10 @@ fn emit_crate_mdx(
     example_headings: &BTreeMap<String, (String, String)>,
     files: &mut GeneratedFiles,
 ) {
-    let mut out = String::with_capacity(4096);
-    let _ = writeln!(
-        out,
-        "---\n\
-         title: {}\n\
-         description: {}\n\
-         ---\n",
-        summary.name,
-        crate_description(summary),
+    let mut out = page_frontmatter(
+        &summary.name,
+        Some(&crate_description(summary)),
+        SearchIndexing::Indexed,
     );
     if !summary.excluded_from_rustdoc {
         out.push_str("import { RustdocLink } from '../../../../src/components/RustdocLink'\n\n");
