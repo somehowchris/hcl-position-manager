@@ -183,12 +183,14 @@ impl EphemeralAnvilHarness {
     /// # Errors
     ///
     /// Returns [`ForkProofError::LaunchConfig`] for an invalid configuration,
-    /// [`ForkProofError::NodeBinary`] when the binary cannot be executed,
+    /// [`ForkProofError::NodeBinary`] when a Base-aware build is not the pinned one or the binary
+    /// cannot be executed,
     /// [`ForkProofError::ForkPin`] when a pinned fork's head is not the pin,
     /// [`ForkProofError::Timeout`] when the node does not answer within `cfg.startup_timeout`, and
     /// [`ForkProofError::AnvilProcess`] when it exits early or keeps losing the port race.
     pub async fn spawn(cfg: AnvilLaunchConfig) -> Result<Self, ForkProofError> {
         cfg.validate()?;
+        cfg.node.qualify()?;
         for attempt in 1..=PORT_ATTEMPTS {
             let port = reserve_loopback_port()?;
             let node = NodeProcess::start(&cfg, port)?;
@@ -244,7 +246,8 @@ impl EphemeralAnvilHarness {
         self.chain
     }
 
-    /// The node's chain-head time, which every runtime built by [`Self::build_runtime`] reads.
+    /// The node's chain time (the latest head timestamp the harness has read), which every runtime
+    /// built by [`Self::build_runtime`] reads.
     #[must_use]
     pub const fn chain_time(&self) -> &ChainTime {
         &self.chain_time
@@ -254,6 +257,12 @@ impl EphemeralAnvilHarness {
     #[must_use]
     pub const fn rpc_url(&self) -> &Url {
         &self.rpc_url
+    }
+
+    /// The raw JSON-RPC client of the loopback node (transaction submission, receipts and the
+    /// clock RPCs of [`crate::clock::ChainClock`]).
+    pub(crate) const fn raw_rpc(&self) -> &RpcClient {
+        &self.raw_rpc
     }
 
     /// Returns a zero-cost `Arc` handle to the loopback [`ErpcClient`].
@@ -272,16 +281,19 @@ impl EphemeralAnvilHarness {
         loopback_erpc_client(self.chain, &self.rpc_url)
     }
 
-    /// Fetches the latest canonical [`SnapshotHeader`] from ephemeral Anvil via `hpm-rpc`.
+    /// Fetches the latest canonical [`SnapshotHeader`] from ephemeral Anvil via `hpm-rpc`, and
+    /// moves the chain time ([`Self::chain_time`]) to its timestamp.
     ///
     /// # Errors
     ///
     /// Returns [`ForkProofError::Rpc`] on JSON-RPC failure.
     pub async fn latest_header(&self) -> Result<SnapshotHeader, ForkProofError> {
-        Ok(self
+        let header = self
             .erpc
             .fetch_snapshot_header(self.chain, BlockNumberOrTag::Latest)
-            .await?)
+            .await?;
+        self.chain_time.observe_head(header.timestamp);
+        Ok(header)
     }
 
     /// Generates a brand-new random local EOA strictly inside `hpm-exec` and funds it with
@@ -297,8 +309,9 @@ impl EphemeralAnvilHarness {
     ) -> Result<ExecutionSigner, ForkProofError> {
         let fresh = ExecutionSigner::LocalPrivateKey(LocalPrivateKeySigner::random_ephemeral()?);
         let recipient = fresh.address();
+        // The one place dev #0 signs: `connect` admitted it as the funder.
         let receipt = self
-            .send_signed_eip1559_tx(
+            .send_signed(
                 &self.genesis_signer,
                 TxKind::Call(recipient),
                 amount_wei,
@@ -317,11 +330,31 @@ impl EphemeralAnvilHarness {
     /// Signs and submits any concrete EIP-1559 transaction (`Call` or `Create`) strictly through
     /// `hpm_exec::sign_eoa_tx_to_raw_rlp` + `eth_sendRawTransaction` and awaits its mined receipt.
     ///
+    /// No anvil dev account signs it or is called by it (ADR-003, design §11.3).
+    ///
     /// # Errors
     ///
-    /// Returns [`ForkProofError`] if nonce/header queries, signing, RPC submission, or receipt
-    /// polling fail.
+    /// Returns [`ForkProofError::AccountRefused`] when the signer (as submitter) or the called
+    /// account (as recipient) is a dev account, and [`ForkProofError`] if nonce/header queries,
+    /// signing, RPC submission, or receipt polling fail.
     pub async fn send_signed_eip1559_tx(
+        &self,
+        signer: &ExecutionSigner,
+        to: TxKind,
+        value: U256,
+        input: AlloyBytes,
+        gas_limit: u64,
+    ) -> Result<TransactionReceipt, ForkProofError> {
+        admit_account(signer.address(), ProofRole::Submitter)?;
+        if let TxKind::Call(callee) = to {
+            admit_account(callee, ProofRole::Recipient)?;
+        }
+        self.send_signed(signer, to, value, input, gas_limit).await
+    }
+
+    /// Signs, submits and awaits one EIP-1559 transaction without the account rule; callers admit
+    /// the signer and the callee first.
+    async fn send_signed(
         &self,
         signer: &ExecutionSigner,
         to: TxKind,
@@ -373,7 +406,8 @@ impl EphemeralAnvilHarness {
     ///
     /// # Errors
     ///
-    /// Returns [`ForkProofError`] if deployment reverts, returns no address, or yields empty code.
+    /// Returns [`ForkProofError::AccountRefused`] when `deployer` is an anvil dev account, and
+    /// [`ForkProofError`] if deployment reverts, returns no address, or yields empty code.
     pub async fn deploy_contract_signed(
         &self,
         deployer: &ExecutionSigner,
@@ -381,8 +415,9 @@ impl EphemeralAnvilHarness {
         initcode: AlloyBytes,
         gas_limit: u64,
     ) -> Result<(Address, B256), ForkProofError> {
+        admit_account(deployer.address(), ProofRole::Deployer)?;
         let receipt = self
-            .send_signed_eip1559_tx(deployer, TxKind::Create, U256::ZERO, initcode, gas_limit)
+            .send_signed(deployer, TxKind::Create, U256::ZERO, initcode, gas_limit)
             .await?;
         if !receipt.status() {
             return Err(ForkProofError::DeployFailed {
@@ -557,8 +592,8 @@ impl EphemeralAnvilHarness {
     /// Builds an [`HpmRuntime`] configured against this ephemeral Anvil node, workspace
     /// `ContractRegistry`, and durable `redb` `Broadcaster` in `journal_path`.
     ///
-    /// The broadcaster reads the node's chain-head time ([`Self::chain_time`]) on every chain and
-    /// in every launch mode, so expiry checks follow the fork after a
+    /// The broadcaster reads the node's chain time ([`Self::chain_time`]) on every chain and in
+    /// every launch mode, so expiry checks follow the fork's head, including after a
     /// [`crate::clock::ChainClock`] advance. This is the in-process form of the runtime's
     /// `[runtime] mode = "local-fork"` (DD-35); the runtime configuration gains that mode in
     /// task 19.2.
@@ -891,9 +926,11 @@ impl EphemeralAnvilHarness {
         Ok(expected_anvil_post_eth)
     }
 
-    /// Polls the node until it serves a header, it exits, or `timeout` passes. The answer must
-    /// come from this node: the process is checked again after a header arrives, because another
-    /// node may already hold the port this one failed to bind.
+    /// Polls the node until it serves a header, it exits, or `timeout` passes. The process is
+    /// checked again after a header arrives, which catches a node that failed to bind because
+    /// another node already held its port. It cannot catch a node that binds late (a fork still
+    /// loading its upstream) while another node answers on the port: a different pin then fails
+    /// the pin check, and the same pin goes unnoticed.
     async fn wait_until_ready(&mut self, timeout: Duration) -> Result<Readiness, ForkProofError> {
         let start = Instant::now();
         loop {
@@ -1490,6 +1527,9 @@ mod tests {
     use hpm_domain::Chain;
 
     use super::*;
+    use crate::node::{
+        ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilNode, BaseUpgradeName, LaunchRefusal,
+    };
 
     fn header(number: u64, hash: B256) -> SnapshotHeader {
         SnapshotHeader {
@@ -1530,16 +1570,103 @@ mod tests {
     #[tokio::test]
     async fn spawn_local_node_seeds_chain_time_from_genesis() {
         let cfg = AnvilLaunchConfig::local_mainnet();
-        let ForkSource::Local { timestamp, .. } = cfg.source else {
-            return;
-        };
+        let timestamp = hpm_sim::MAINNET_BPO2_TIMESTAMP.saturating_add(3_600);
+        assert!(
+            matches!(cfg.source, ForkSource::Local { timestamp: genesis, .. } if genesis == timestamp),
+            "{cfg:?}"
+        );
         let harness = EphemeralAnvilHarness::spawn(cfg).await.unwrap();
         assert_eq!(harness.chain_time().now_unix_secs(), timestamp);
         assert_eq!(harness.latest_header().await.unwrap().timestamp, timestamp);
+
+        harness.create_funded_eoa(U256::from(1_u8)).await.unwrap();
+        let head = harness.latest_header().await.unwrap();
+        assert!(head.timestamp > timestamp, "a mined block moves time");
+        assert_eq!(
+            harness.chain_time().now_unix_secs(),
+            head.timestamp,
+            "chain time follows every head the harness reads"
+        );
+    }
+
+    /// Dev #0 funds and nothing else; no dev account is ever called (ADR-003, design §11.3).
+    #[tokio::test]
+    async fn spawn_harness_refuses_dev_accounts_as_submitter_deployer_and_recipient() {
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_base())
+            .await
+            .unwrap();
+        let head = harness.latest_header().await.unwrap();
+        let mut key = String::from(ANVIL_GENESIS_ACCOUNT0_KEY_HEX);
+        let dev_zero = ExecutionSigner::LocalPrivateKey(
+            LocalPrivateKeySigner::from_hex_zeroizing(&mut key).unwrap(),
+        );
+        let refused = |err: ForkProofError, role: ProofRole, index: u8| {
+            matches!(
+                err,
+                ForkProofError::AccountRefused {
+                    role: refused_role,
+                    reason: AccountRefusal::DevAccount { index: refused_index },
+                    ..
+                } if refused_role == role && refused_index == index
+            )
+        };
+
+        let fresh = Address::repeat_byte(0x11);
+        let err = harness
+            .send_signed_eip1559_tx(
+                &dev_zero,
+                TxKind::Call(fresh),
+                U256::from(1_u8),
+                AlloyBytes::new(),
+                21_000,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            refused(err, ProofRole::Submitter, 0),
+            "dev #0 never submits"
+        );
+        let err = harness
+            .deploy_contract_signed(&dev_zero, "Empty", AlloyBytes::new(), 100_000)
+            .await
+            .unwrap_err();
+        assert!(refused(err, ProofRole::Deployer, 0), "dev #0 never deploys");
+
+        let sender = harness
+            .create_funded_eoa(U256::from(1_000_000_000_000_000_u64))
+            .await
+            .unwrap();
+        let funded = harness.latest_header().await.unwrap();
+        let activation_admin = ANVIL_DEV_ACCOUNTS.get(5).copied().unwrap();
+        let err = harness
+            .send_signed_eip1559_tx(
+                &sender,
+                TxKind::Call(activation_admin),
+                U256::from(1_u8),
+                AlloyBytes::new(),
+                21_000,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            refused(err, ProofRole::Recipient, 5),
+            "dev #5 is never called"
+        );
+
+        assert_eq!(
+            funded.block_number,
+            head.block_number.saturating_add(1),
+            "only the funding transfer was mined"
+        );
+        assert_eq!(
+            harness.latest_header().await.unwrap().block_hash,
+            funded.block_hash,
+            "the refused transactions were never sent"
+        );
     }
 
     #[tokio::test]
-    async fn spawn_refuses_a_base_aware_node_on_another_chain() {
+    async fn spawn_refuses_a_base_aware_node_off_a_pinned_base_fork() {
         let mut cfg = AnvilLaunchConfig::base_denim_fork(
             PathBuf::from("/nonexistent"),
             String::from("http://127.0.0.1:1"),
@@ -1548,6 +1675,29 @@ mod tests {
         );
         cfg.chain = Chain::EthereumMainnet;
         let err = EphemeralAnvilHarness::spawn(cfg).await.unwrap_err();
-        assert!(matches!(err, ForkProofError::LaunchConfig { .. }), "{err}");
+        assert!(
+            matches!(
+                err,
+                ForkProofError::LaunchConfig {
+                    reason: LaunchRefusal::BaseAwareOffBase
+                }
+            ),
+            "{err}"
+        );
+        let mut cfg = AnvilLaunchConfig::local_base();
+        cfg.node = AnvilNode::BaseAware {
+            bin_dir: PathBuf::from("/nonexistent"),
+            upgrade: BaseUpgradeName::Denim,
+        };
+        let err = EphemeralAnvilHarness::spawn(cfg).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ForkProofError::LaunchConfig {
+                    reason: LaunchRefusal::BaseAwareUnpinned
+                }
+            ),
+            "{err}"
+        );
     }
 }

@@ -484,21 +484,20 @@
         "ForkScenario",
         "ForkSource",
         "GateDirection",
-        "GateObservation"
+        "GateExpectation"
       ],
       "key_functions": [
         "admit_account",
         "anvil_args",
-        "base_anvil_bin_dir",
         "base_fork_url",
         "build_authorised_proof_mandate",
         "build_erc4626_vault_initcode",
         "decode_hex_bytecode",
-        "dev_account_index",
-        "fork_cache_dir",
         "load_guard_creation_bytecode",
         "run_live_rpc_fork_proof",
-        "runtime_codehash_from_hex"
+        "runtime_codehash_from_hex",
+        "workspace_root_dir",
+        "zero_l1_fee_base_config"
       ],
       "key_structs": [
         "AnvilLaunchConfig",
@@ -510,16 +509,16 @@
         "DeployedProofSuite",
         "EphemeralAnvilHarness",
         "GateEvidence",
+        "GateMismatch",
         "LiveForkProofReport",
-        "NodeBuildPin",
-        "PinnedForkBlock"
+        "NodeBuildPin"
       ],
       "name": "hpm-fork-proofs",
       "public_api_counts": {
-        "consts": 29,
-        "enums": 13,
-        "functions": 14,
-        "structs": 13,
+        "consts": 17,
+        "enums": 15,
+        "functions": 11,
+        "structs": 14,
         "traits": 1,
         "type_aliases": 0
       },

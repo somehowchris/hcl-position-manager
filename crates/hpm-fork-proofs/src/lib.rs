@@ -8,8 +8,8 @@
 //!   `hardhat_*` or `evm_*` RPC method but `evm_increaseTime` and `evm_mine` (closed allowlist,
 //!   `ADR-003` C8); the fork clock moves only through [`ChainClock`], forward and tied to a named
 //!   gate shown from both sides (`ADR-003` amendment 1).
-//! - Anvil dev account #0 only funds fresh keys; no other dev account plays any role
-//!   ([`admit_account`]).
+//! - Anvil dev account #0 only funds fresh keys; no dev account signs, deploys or is called by
+//!   any other transaction the harness submits ([`admit_account`]).
 //! - ZERO `alloy-signer-local` imports (all transaction signing delegates strictly to `hpm-exec`).
 //! - Real ECDSA-signed EIP-1559 funding transfers, contract deployments, competing transactions, and
 //!   `ExecutionId`-gated `DeFi` settlement bundles executed against live ephemeral `anvil` nodes.
@@ -25,7 +25,8 @@ pub mod pins;
 
 pub use clock::{
     BlockStamp, CallProbe, ChainClock, ChainTime, ClockAdvance, ClockRefusal, GateDirection,
-    GateEvidence, GateObservation, GateProbe, GateSide, PlanExpectation, RevertExpectation,
+    GateEvidence, GateExpectation, GateMismatch, GateObservation, GateProbe, GateSide,
+    MAX_ADVANCE_SECS, MAX_MINED_BLOCKS, PlanExpectation, RevertExpectation,
 };
 pub use error::ForkProofError;
 pub use fixtures::{
@@ -40,13 +41,12 @@ pub use harness::{
     run_live_rpc_fork_proof, workspace_root_dir, zero_l1_fee_base_config,
 };
 pub use node::{
-    ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilLaunchConfig, AnvilNode, BaseUpgradeName,
-    BinaryRefusal, ForkSource, PinnedForkBlock, ProofRole, admit_account, anvil_args,
-    base_anvil_bin_dir, dev_account_index, fork_cache_dir,
+    ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilLaunchConfig, AnvilNode, BaseUpgradeName, ForkSource,
+    LaunchRefusal, PinnedForkBlock, ProofRole, admit_account, anvil_args,
 };
 pub use pins::{
-    BASE_ANVIL_BUILD, BASE_DENIM_PIN, DEFAULT_BASE_FORK_URL, ForkScenario, NodeBuildPin,
-    base_fork_url,
+    BASE_ANVIL_BUILD, BASE_DENIM_PIN, BinaryRefusal, DEFAULT_BASE_FORK_URL, ForkScenario,
+    NodeBuildPin, base_fork_url,
 };
 
 /// Canonical schema version for fork proof attestations.
