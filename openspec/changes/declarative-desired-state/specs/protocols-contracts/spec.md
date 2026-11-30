@@ -85,6 +85,20 @@ The `aero` module SHALL pin the post-merger aero.xyz contracts on Base (AERO, th
 - **WHEN** a schema 2.0.0 position declares `type = aerodrome_cl.position`
 - **THEN** compilation fails with `E2100`, because the pre-merger module declares no resource
 
+### Requirement: Named Aero pools
+The `aero` provider SHALL publish the pools a strategy may allocate to by name as `object "pool"` blocks, exported as `aero.pool.<name>`, whose `address` is a `contract` pinned in the contracts manifest as an EIP-1167 clone of the CL pool implementation. At every plan the observation SHALL check each named pool used as a weights key against its pin (`E6101` blocks that stake's allocation).
+
+#### Scenario: Named pool with unexpected code
+- **WHEN** the code at a named pool's address differs from its manifest pin at the plan block
+- **THEN** the stake's allocation update is blocked with `E6101`
+
+### Requirement: Unlisted pools by address
+A pool the `aero` provider does not publish MAY be given by address. It has no code pin and SHALL be accepted only when pinned registry reads at the plan block show a gauge for it that is activated with a non-zero emission cap.
+
+#### Scenario: Unlisted pool without a gauge
+- **WHEN** an allocation gives a raw pool address for which the factory registry returns no gauge
+- **THEN** the stake's allocation update is blocked with `E6103` and the reason names the pool
+
 ### Requirement: Safe contracts are pinned
 The contracts manifest SHALL pin Safe v1.4.1 on Base (the SafeL2 singleton, SafeProxyFactory, MultiSendCallOnly, CompatibilityFallbackHandler and SimulateTxAccessor) with their canonical codehashes, and Safe plans SHALL use only these.
 

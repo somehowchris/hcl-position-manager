@@ -103,7 +103,7 @@ Every position attribute SHALL have exactly one owner: a literal in the strategy
 - **THEN** compilation fails with `E1204`
 
 ### Requirement: Position sets with for_each
-`for_each` on a `position` SHALL expand it into instances addressed `position.<name>["<key>"]`. A map SHALL give its keys and `each.value`; a list of strings SHALL give `each.key = each.value`. Keys MUST be unique, at most 64 characters of `[A-Za-z0-9_-]`, and at most 256 instances (`E2103`). `position.<name>` without an index SHALL be a set reference usable in `scope` and `distribute.to`.
+`for_each` on a `position` SHALL expand it into instances addressed `position.<name>["<key>"]`. A map SHALL give its keys and `each.value`; a list of strings SHALL give `each.key = each.value`. Keys MUST be unique, at most 64 characters of `[A-Za-z0-9_-]`, and at most 256 instances (`E2103`). `position.<name>` without an index SHALL be a set reference usable in `distribute.to`.
 
 #### Scenario: Seven vault positions from one block
 - **WHEN** example 04 declares `position "mag7" { for_each = local.mag7 … }` over a map of seven `makina.machine.*` objects
@@ -126,6 +126,21 @@ A `weights` attribute SHALL be written as a list of objects `{ <key> = …, shar
 
 #### Scenario: The same pool twice
 - **WHEN** an allocation lists one pool address in two entries
+- **THEN** compilation fails with `E5042`
+
+### Requirement: Weight keys name objects or addresses
+When a `weights` schema declares `object_kind`, a key MAY name an object of that kind exported by the resource's module and SHALL stand for the object's `address` (`E2101` for a missing object, `E3107` for another kind). Any key MAY be an address literal, lowercase or EIP-55 (`E3013` for a wrong checksum). Keys SHALL compare as addresses, so naming one pool both ways MUST fail with `E5042`.
+
+#### Scenario: Named pool keys
+- **WHEN** an `aero.stake` allocation lists `{ pool = aero.pool.usdc_nvdac, share = bps(10000) }`
+- **THEN** the key compiles to the address that the `aero` provider's `usdc_nvdac` pool object pins
+
+#### Scenario: Unlisted pool by address
+- **WHEN** an allocation lists a pool the provider does not publish as `{ pool = "0x…", share = bps(5000) }`
+- **THEN** it compiles, and the plan accepts the pool only if the protocol registry's pinned reads show a live gauge for it
+
+#### Scenario: A named pool and its address
+- **WHEN** an allocation lists `aero.pool.usdc_nvdac` and, in another entry, the same pool's address
 - **THEN** compilation fails with `E5042`
 
 ### Requirement: Recipients
@@ -151,11 +166,15 @@ A `recipient` block SHALL name one external address on one chain and SHALL be us
 - **THEN** it compiles with no recipients, a price-deviation limit of 50 bps and a TWAP window of 1800 seconds
 
 ### Requirement: Compound policy grammar
-`policy "compound" "<name>"` SHALL require `version`, `risk_mandate`, one `scope` block and one `trigger` block with `mode = "threshold_optimal"`, optional `max_fee_drag_bps` (default `bps(500)`) and `min_interval_secs` (default 0), and SHALL accept zero or more `distribute` blocks. Other policy kinds, other trigger modes and `basis = "accrued"` MUST fail with `E1212`.
+`policy "compound" "<name>"` SHALL require `version`, `risk_mandate` and one `trigger` block with `mode = "threshold_optimal"`, optional `max_fee_drag_bps` (default `bps(500)`) and `min_interval_secs` (default 0), and SHALL accept zero or more `distribute` blocks. It SHALL NOT name positions: a `scope` block MUST fail with `E1001`. Its label MUST be an identifier (`E2002`). Other policy kinds, other trigger modes and `basis = "accrued"` MUST fail with `E1212`.
 
 #### Scenario: Example 04 policy
 - **WHEN** example 04's `policy "compound" "revenue"` is compiled
-- **THEN** it yields one policy over three stakes with a `threshold_optimal` trigger and two legs: 8000 bps to `"source"` and 2000 bps to `position.mag7` by origin with unmatched revenue spread pro rata
+- **THEN** it yields one policy whose sources are the three stakes, with a `threshold_optimal` trigger and two legs: 8000 bps to `"source"` and 2000 bps to `position.mag7` by origin with unmatched revenue spread pro rata
+
+#### Scenario: Policy that names positions
+- **WHEN** a compound policy declares `scope { positions = [position.stake_nvda] }`
+- **THEN** compilation fails with `E1001`, because positions attach policies, not the reverse
 
 #### Scenario: Reserved trigger mode
 - **WHEN** a compound policy declares `trigger { mode = "hybrid" }`
@@ -165,16 +184,50 @@ A `recipient` block SHALL name one external address on one chain and SHALL be us
 - **WHEN** a strategy declares `policy "rebalance" "weights" { … }`
 - **THEN** compilation fails with `E1212`
 
-### Requirement: Policy scope checks
-Every scoped position's resource MUST declare a `harvest` action (`E5032`) and lie inside the mandate's chains and protocols (`E5023`). A position MUST be in the scope of at most one compound policy (`E5038`).
+### Requirement: Positions attach compound policies
+A `position` MAY declare one nested `compound` block, which SHALL make the position a source of a compound policy, in one of two forms: the reference form `compound { policy = policy.<label> }` names a `policy "compound"` block (`E2002` if none); the inline form holds the policy body (`risk_mandate`, `trigger`, `distribute`, optional `version`, default `"1.0.0"`). A block MUST use exactly one form, and a position MUST NOT declare two `compound` blocks (`E5038`).
 
-#### Scenario: Scoped position cannot be harvested
-- **WHEN** a compound policy scopes an `aave_v3.supply` position, whose resource declares no `harvest`
-- **THEN** compilation fails with `E5032`
+#### Scenario: One policy shared by three stakes
+- **WHEN** `stake_nvda`, `stake_stocks` and `stake_majors` each declare `compound { policy = policy.revenue }`
+- **THEN** the compiled policy `revenue` has exactly these three positions as sources
 
-#### Scenario: Position in two policies
-- **WHEN** two compound policies both scope `position.stake_nvda`
+#### Scenario: Both forms in one block
+- **WHEN** a `compound` block sets `policy = policy.revenue` and also declares a `trigger` block
 - **THEN** compilation fails with `E5038`
+
+#### Scenario: Two compound blocks on one position
+- **WHEN** a position declares two `compound` blocks
+- **THEN** compilation fails with `E5038`
+
+#### Scenario: Unknown policy reference
+- **WHEN** a position declares `compound { policy = policy.revenu }` and no such policy exists
+- **THEN** compilation fails with `E2002`
+
+### Requirement: Shared and inline policies
+Any number of positions and `for_each` instances MAY reference one policy. An inline `compound` block SHALL compile to a policy named `position.<name>` whose sources are that block's positions. A `compound` block on a `for_each` block SHALL attach every instance, and `each` MUST NOT be used inside it (`E2103`). A policy that no position references SHALL compile and SHALL harvest nothing.
+
+#### Scenario: Inline policy on a one-off position
+- **WHEN** a position `usdc_usdt_cl` declares an inline `compound` block with `risk_mandate = risk_mandate.guard`, `trigger { mode = "threshold_optimal" }` and no `distribute` block
+- **THEN** it compiles to a policy named `position.usdc_usdt_cl` with that position as its only source and one leg of 10000 bps to `"source"`
+
+#### Scenario: Shared policy on a position set
+- **WHEN** a position `stakes` with `for_each` over three `aero.stake` allocations declares `compound { policy = policy.revenue }`
+- **THEN** each of the three instances is a source of `revenue`
+
+#### Scenario: Instance value inside a compound block
+- **WHEN** a `for_each` position's inline `compound` block declares a leg `to = each.value`
+- **THEN** compilation fails with `E2103`, because one block gives one policy for all of its instances
+
+### Requirement: Per-source policy checks
+For each source of a policy, in either form, the source's resource MUST declare a `harvest` action (`E5032`) and the source MUST lie inside the policy mandate's chains and protocols (`E5023`); each diagnostic SHALL point at that source's `compound` block.
+
+#### Scenario: Source cannot be harvested
+- **WHEN** an `aave_v3.supply` position, whose resource declares no `harvest`, declares `compound { policy = policy.revenue }`
+- **THEN** compilation fails with `E5032` at that position's `compound` block
+
+#### Scenario: Source outside the mandate
+- **WHEN** a policy's mandate lists `protocols = ["makina"]` and an `aero.stake` position references the policy
+- **THEN** compilation fails with `E5023` at the stake's `compound` block
 
 ### Requirement: Distribute leg shares and destinations
 Leg shares MUST be positive and sum to exactly 10000 (`E5030`), and leg destinations MUST be distinct (`E5037`). A policy without `distribute` blocks SHALL have one leg `{ share = bps(10000), to = "source" }`. A destination SHALL be `"source"`, `"hold"`, a position, a position set or a recipient.
@@ -188,7 +241,7 @@ Leg shares MUST be positive and sum to exactly 10000 (`E5030`), and leg destinat
 - **THEN** all proceeds compound back into the position that earned them
 
 ### Requirement: Distribute destination capabilities
-A `"source"` destination, a position or every member of a set MUST declare `increase` and `absorbs` (`E5033`). `weights = "by_origin"` MUST target a set whose members declare `absorbs` (`E5034`), and `unmatched` SHALL be accepted only with it, defaulting to `"pro_rata"`. Explicit weights MUST name set members (`E5044`) and sum to 10000 (`E5040`). `"hold"` MUST name an `as` asset on the scope's chain (`E5036`).
+Every source (for `"source"`), the position, or every member of the set MUST declare `increase` and `absorbs` (`E5033`). `weights = "by_origin"` MUST target a set whose members declare `absorbs` (`E5034`), and `unmatched` SHALL be accepted only with it, defaulting to `"pro_rata"`. Explicit weights MUST name set members (`E5044`) and sum to 10000 (`E5040`). `"hold"` MUST name `as`, an asset on every source's chain (`E5036`).
 
 #### Scenario: By origin on a single position
 - **WHEN** a leg declares `to = position.stake_nvda` and `weights = "by_origin"`

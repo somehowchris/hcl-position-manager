@@ -62,11 +62,11 @@ position "usdc_usdt_cl" {
   range   = { lower = tick(-10), upper = tick(10) }
   staked  = true
   initial = { asset = asset.usdc, amount = "250000" }   # funds creation only
-}
 
-policy "compound" "rewards" {         # SPEC-12 §2 grammar
-  scope   { positions = [position.usdc_usdt_cl] }
-  trigger { mode = "threshold_optimal" }
+  compound {                          # SPEC-12 §2 grammar; inline, for this position only
+    risk_mandate = risk_mandate.guard
+    trigger { mode = "threshold_optimal" }
+  }
 }
 ```
 
@@ -393,7 +393,9 @@ risk_mandate "guard" {
 }
 
 policy "compound" "rewards" {
-  scope { positions = [position.usdc_usdt_cl] }
+  version      = "1.0.0"
+  risk_mandate = risk_mandate.guard
+  trigger { mode = "threshold_optimal" }
 
   distribute {
     share = bps(1000)                   # 10 % to savings
@@ -405,8 +407,14 @@ policy "compound" "rewards" {
     to    = "source"
   }
 }
+
+position "usdc_usdt_cl" {
+  # … as in §3.1, with this reference in place of the inline block
+  compound { policy = policy.rewards }  # this position is the policy's source; others may reference it too
+}
 ```
 
+- **Attachment:** a policy names no position. A position attaches one with a nested `compound` block, by reference (`compound { policy = policy.<label> }`, shared by any number of positions) or inline (§3.1); design revision 5.
 - **Destinations:** `"source"` (the position that earned it), another position or a set of positions, a declared `recipient`, or `"hold"` in a named asset.
 - **Weights across a set** are written in the file, `"equal"`, or `"by_origin"`. By origin, revenue from a pool goes to the destination whose deposit asset is one of that pool's tokens: if 3 of 8 USDC come from the USDC / NVDAc pool, 20 % of those 3 goes to the NVDAc vault. This is exact because revenue is claimed per pool, so every earmarked amount keeps its origin. `unmatched` says where revenue from other pools goes: spread in the same proportions (the default), back to the source, or held.
 - **Basis.** "What we earn" means realised proceeds by default: tokens that arrive from a harvest, measured from the receipt. Yield that accrues inside a position (lending interest, vault share price) is opt-in with `basis = "accrued"`: the engine keeps a high-water mark per position in native units and realises only the outgoing share. Price movement is never earnings.

@@ -15,6 +15,16 @@ Held-out account HO-02 is referred to by id only. Example 04 is the only file th
 
 **Revision 4 (2026-11-30, Wave 0 errata and owner decisions).** The defects, deviations and review resolutions of PR-01, PR-02, PR-03, PR-05, PR-08, PR-09, PR-12 and PR-35 were checked against this document and the code on their branches. Accepted errata are folded in place and listed in §1.4 with the PR that found each; tasks.md gains the matching ownership, Done, Verify and dependency changes. The owner confirmed every **Owner** row of §1.2, D3's `pro_rata` rule and ADR-003 C5 (action O1), and declined the CI fork secret (O2): live fork proofs run on agents' machines only, and the CI fork job skips with a notice (§11.9).
 
+**Revision 5 (2026-11-30, owner decisions on policy attachment and named pools).** A position now declares how its proceeds are handled, with a nested `compound` block that references a shared `policy "compound"` or declares one inline; the policy's `scope` block is gone (DD-48). Allocation pools are named, pinned provider objects `aero.pool.<name>`, with a raw address kept for unlisted pools (DD-49). Every other policy semantic is unchanged. §1.5 lists the changes and the errata that PRs already in flight (PR-12, PR-13, PR-14) take.
+
+| Change | Folded into |
+|---|---|
+| `compound { policy = policy.<label> }` or `compound { risk_mandate = …, trigger { … }, distribute { … } }` on a position; `policy "compound"` has no `scope`; "source" is the position that attaches the policy | DD-48; §3.1, §3.2, §3.6, §4.2, §5.1, §5.4.2, §10.1; SPEC-01, SPEC-12, ADR-028; hcl-language and flow deltas |
+| `E5038` reused for compound attachment; `E5023`, `E5032` reworded per source; no code added, removed or renumbered | §3.6, §3.7 |
+| Weights keys may name a provider object; `aero.pool.<name>` objects pinned as EIP-1167 clones; raw addresses checked through the registry | DD-49; §3.2, §3.3, §5.1, §9.3, §9.4, Appendix A.7; protocols-contracts delta |
+| Example 04: named pools, one shared `policy "compound" "revenue"` referenced by the three stakes | example 04, §10.1; IMPLEMENTATION_PLAN §3.1, §11.1 |
+| Ownership: PR-44 policy grammar and both forms, PR-50/51 weights keys and objects, PR-52 pool objects and pins, PR-53 example 04, PR-54 by origin over shared policies | tasks.md |
+
 ---
 
 ## 0. Context, goals and non-goals
@@ -96,7 +106,7 @@ Rows marked **Owner** change a spec, an ADR or a plan statement. The owner confi
 | DD-36 | **Owner.** **Approval binds artefact, file and digest.** `PlanArtifact` carries the canonical `IntentSet`, so `apply` recomputes the intent id, every executable id and the approval digest itself. `hpm apply <FILE>` requires the strategy file, refuses `E8100` when `compile(FILE).desired_digest` or the provider digest differs from the artefact's, and gates with the file's mandate. Non-interactive `--approve` takes the full 32-byte digest; interactive confirmation types the first six hex characters of the digest `apply` recomputed. | A six-hex `--approve` against artefact-supplied ids: 24 bits, grindable through `expires_at` by anyone who can write the artefact. |
 | DD-37 | **Owner.** **EIP-7702 delegated accounts are refused** as holder, submitter or Safe owner (`E7107`) unless the delegate's codehash is pinned in the manifest (archetype `Eip7702Delegate`; none is pinned in this change). The account code is committed in the intent id and re-observed at every gate. | Treating a delegated account as an EOA: its delegate code can move funds or bump the nonce outside the approval. |
 | DD-38 | **Runs are keyed by the approval digest** (`RunId`). `runs`, earmark reservations and `ActiveRun` holds use it; the intent id ignores blocks and bytes, so two plans of the same intent would collide. | Keying by intent id. |
-| DD-39 | **Earmark lifecycle.** Earmarks belong to a policy by **name**, carry the `PolicyId` that split them and are of kind `Harvest` (split from a harvest receipt) or `Residual` (swap surplus, and on an atomic holder the excess of DD-32). When a policy's legs change, its unspent earmarks are re-split by the new legs (state-only op `ResplitEarmarks`); when the policy or the earmark's source position is removed, they are released to free inventory (`ReleaseEarmarks`, `W6114`). Harvest earmarks form buckets in every plan; Residual earmarks are spent only in a policy round that a due harvest or a Harvest earmark opens (§5.4.2), so a final re-plan is empty (INV-DS-04). | Keying by `PolicyId`: an edit strands the earmarks and locks the tokens out of free inventory. |
+| DD-39 | **Earmark lifecycle.** Earmarks belong to a policy by **name**, carry the `PolicyId` that split them and are of kind `Harvest` (split from a harvest receipt) or `Residual` (swap surplus, and on an atomic holder the excess of DD-32). When a policy's legs change, its unspent earmarks are re-split by the new legs (state-only op `ResplitEarmarks`); when the policy or the earmark's source position is removed, or the source no longer attaches that policy (DD-48), they are released to free inventory (`ReleaseEarmarks`, `W6114`). Harvest earmarks form buckets in every plan; Residual earmarks are spent only in a policy round that a due harvest or a Harvest earmark opens (§5.4.2), so a final re-plan is empty (INV-DS-04). | Keying by `PolicyId`: an edit strands the earmarks and locks the tokens out of free inventory. |
 | DD-40 | **Owner.** **Bound resources are discovered before they are created.** A bound resource with a `create` action declares `observe.discover`, the ids the holder already owns that match the resource's identity (`E2111` if missing). A desired bound resource without a binding is `Blocked(E6104)` while any discovered id is not bound in this store; only an empty discovery allows `Create`. Bindings are keyed by chain, holder and resource address, not by workspace name. | Treating an unbound bound resource as absent: a lost or renamed `state.redb` mints a second funded position. |
 | DD-41 | **One holder per strategy** in this change: all positions resolve to one account (`E1208`), and a Safe holder's positions sit on one chain (`E2109`). A Safe's `submitter` is a second account that holds nothing. DS-6 keys plans by (chain, account). | Many `AccountStack`s per plan: `PlanArtifact`, `build_intents`, `IntentIdContext` and `RoundLoweringRequest` each carry one. |
 | DD-42 | **Owner.** **Enforcement on an EOA follows plan rule 1 strictly.** `SimulationGateOnly(ProtocolRateOnEoa)` is allowed only for a yield declared `rate = "fixed"` on a manifest-pinned target (Aave's aToken, 1:1 up to rounding); any other protocol-rate yield on an EOA needs a native argument or an allowance cap, else `E7100`. `erc4626.vault_position` therefore increases with `mint(shares, holder)` under an exact allowance cap and is refused on an EOA for `decrease` and `destroy` (the guard covers them on a Safe). Non-market steps without a deadline argument use `SimulationGateOnly(NoDeadlineArg)`; at `expires_at` a still-pending EOA transaction is cancelled by a 0-value self-send at the same nonce under the approval's cancel fee ceiling. | Revision 1's `ProtocolRateOnEoa` for any protocol-rate yield: an EOA ERC-4626 deposit is exactly the donation attack DS-2a proves. |
@@ -105,6 +115,8 @@ Rows marked **Owner** change a spec, an ADR or a plan statement. The owner confi
 | DD-45 | **NFT custody is checked by the engine.** For every bound resource the observation records `getApproved(id)` and the holder's approved operators on the collection, found by an incremental `ApprovalForAll(holder, *)` log scan from the collection's first block (manifest `first_block`), cached in the binding and re-checked with `isApprovedForAll` at every plan. Any approved address or operator blocks the resource's harvest and value-moving actions (`E6113`). This is ERC-721 standard behaviour, so it lives in core. | A provider precondition on `getApproved` only: `VotingEscrow.isAuthorized` also accepts `isApprovedForAll` operators, who can claim to any recipient. |
 | DD-46 | **Reversibility is committed and expression-valued.** Every provider action declares `reversibility` with one of `reversible()`, `locked_until(<unix>)`, `permanent()`, `queued_exit(<secs>)`; the value enters the intent id. A run containing a non-reversible executable needs interactive confirmation or `--accept-irreversible` (`E8109`). | A literal with a `reversible` default: `update "term"` would render as reversible although it extends a lock by up to four years. |
 | DD-47 | **Allocation budget per crate.** `xtask alloc-budget` reads committed per-crate ceilings from `xtask/alloc-budget.toml`; a PR that raises a ceiling states the delta and the reason in its description. The single workspace cap of 350 (304 used) is retired in PR-02. | One workspace cap: 46 clones for the whole program, and parallel PRs that pass alone fail together on `main`. |
+| DD-48 | **Owner (revision 5).** **A position attaches its compound policy.** A `position` carries at most one nested `compound` block, either a reference (`compound { policy = policy.<label> }`) or an inline policy body (`compound { risk_mandate = …, trigger { … }, distribute { … } }`); `policy "compound"` declares no positions. The position is the policy's *source*. One policy may be referenced by any number of positions and `for_each` instances; per-source checks (`E5023`, `E5032`, `E5033` for `"source"`), the DD-08 threshold and DD-39 earmarks stay per source, and due harvests of every source and policy share the same rounds. | A `scope` list on the policy (revision 4): a position's proceed handling lives away from the position, and "at most one policy per position" needs its own check (`E5038`). |
+| DD-49 | **Owner (revision 5).** **Allocation pools are named provider objects.** A weights key whose schema declares `object_kind` may name an object of that kind exported by the resource's module (`aero.pool.<name>`), which stands for the object's `address`, a manifest-pinned contract (an EIP-1167 clone of `cl_pool_impl`, Appendix A.7) whose code the observation checks at every plan; a raw address stays allowed for pools the provider does not publish and is accepted only on the registry evidence of the stake's own reads (§9.4 "Pool keys"). The `WeightMap` keeps addresses, so the model does not change. | Raw addresses only: no checked identity and nothing readable in the file. Objects only: every new pool would wait for a provider release. |
 
 ### 1.3 Deviations from the plan text
 
@@ -170,6 +182,28 @@ Each row names the PR whose defect, deviation or review notes found the point; t
 | R4-39 | PR-01, PR-02 | gitleaks flags commit `e8e0c1c` (a public vault address, `generic-api-key`) | `.gitleaksignore` (one commit-scoped fingerprint) |
 | R4-40 | PR-01, PR-03, PR-08 | Stale spec text: SPEC-09's schema-1.x flags and safety screen, SPEC-03 "until the bump", SPEC-04 §5.2 | SPEC-04 and SPEC-09 here; tasks 10.5, 31.4 |
 
+### 1.5 Revision 5 (owner decisions): policy attachment and named pools
+
+The owner reversed the direction in which a policy is attached and named the allocation pools (DD-48, DD-49). Every other policy semantic stays as revision 4 states it: the `harvest`, `increase` and `absorbs` requirements, the mandate's chain and protocol checks (now per source), `by_origin`, `unmatched`, `min`, `as`, recipients, the DD-08 threshold per position, and the batching of every due position into the same rounds.
+
+| # | Change | Folded into |
+|---|---|---|
+| R5-01 | `position` gains an optional nested `compound` block, in the reference or the inline form (exactly one form; at most one block per position); `policy "compound"` loses `scope`; the *source* of a policy is a position that attaches it; an inline policy is named `position.<name>`, and a policy label must be an identifier | §3.1, §3.2, §4.2 (`CompiledPolicy.sources`), §5.1 |
+| R5-02 | Per-source checks run at each source's `compound` block, for both forms: `E5032`, `E5023`, `E5033` for a `"source"` leg, `E5036` for `as` | §3.2, §3.6 |
+| R5-03 | Codes: `E5038` now means an invalid policy version or compound attachment (two `compound` blocks on one position, which replaces "position in two policies"; neither or both forms in one block; a `policy` value that is not a `policy.<label>` reference); `E5023` and `E5032` are reworded per source; an unknown `policy.<label>` or a label that is not an identifier is the existing `E2002`; `each` inside a `compound` block is `E2103`; a weights key that names an object of another kind is `E3107`. No code is added, removed or renumbered. | §3.6, §3.7 |
+| R5-04 | A source that stops attaching a policy (its block or its `compound` block deleted, or the block attaching another policy, including a switch between the inline and the reference form, which changes the policy's name) releases that source's unspent earmarks of the old policy (`W6114`, `ReleaseReason::SourceRemoved`) | DD-39, §5.4.2 |
+| R5-05 | Weights keys may name an object of the schema's `object_kind`; the `aero` provider publishes `aero.pool.<name>` objects over manifest-pinned pools; the observation checks a named pool's code at every plan (`E6101`); a raw address is accepted on the stake's registry reads | DD-49, §3.2, §3.3, §5.1, §9.3, §9.4, Appendix A.7 |
+| R5-06 | Example 04 and the plan's snippets use the new forms | example 04, §3.2, §10.1, IMPLEMENTATION_PLAN §3.1 and §11.1 |
+
+**Errata for PRs in flight.** Wave 1 started from revision 4. Each PR below takes its erratum in one follow-up commit before it merges (the revision 4 rule); a PR that has not started reads this revision.
+
+| PR | Erratum |
+|---|---|
+| PR-12 (task 12.4) | The `DiagCode` summaries of `E5023`, `E5032` and `E5038` read as §3.7 (text only; no variant is added, removed or reordered), and `diagnostics.json` is regenerated. |
+| PR-13 (tasks 13.1, 13.3) | `CompiledPolicy.scope` is renamed `sources`: same type (`Vec<ResourceAddress>`, instances expanded, ascending) and same place in `write_canonical`, so the `DesiredState::digest` golden does not change. The doc comments of `Destination::Source` ("the source that earned the proceed") and `ReleaseReason::SourceRemoved` ("a source removed, or no longer attaching the policy") follow. |
+| PR-14 (tasks 14.1, 14.3) | `BlockKind::Compound` replaces `BlockKind::Scope`: zero labels (`E1209`), allowed only inside a schema-2.0.0 `position` (`E1001` anywhere else, including inside `policy`); `trigger` and `distribute` resolve under both `policy` and `compound`. The v2 pass-list skeleton reports `policy` and `compound` blocks as reserved (`E1212`) until PR-44 (§13.3 rule 2), never as unknown (`E1001`). |
+| PR-07, PR-10, PR-11 | None. The pool pins land with the `aero.stake` provider in PR-52, which owns the contracts manifest in DS-4b; PR-10's TWAP check already reads every example-04 pool by address. |
+
 ---
 
 ## 2. Architecture
@@ -222,8 +256,8 @@ Notation: `"x"` is a keyword or literal, `Label` is a quoted string label, `[ ]`
 
 ### 3.1 Parser and AST changes (`hpm-hcl/src/{ast,parser,schema}.rs`)
 
-- New `BlockKind`s: `Account`, `Recipient`, `Policy`, `Scope`, `Trigger`, `Distribute`, `OutflowCap`, `Resource`, `Schema`, `Observe`, `ReadV2` (provider read), `State`, `Drift`, `Import`, `Refuse`, `Transition` (provider `action`), `Call` (provider call, distinct from `Action(Call)`), `Bound`, `Precondition`, `Gate`, `Vars`, `Quote`, `YieldsDiscovered`, `Binds`, `Verify`, `Settle`, `Interface`, `Deployment`, `Object`, `Venue`, `Command`, `Valuation`, `Estimate`. Block kinds are resolved by context (file kind and parent), not by name alone: `call` inside a provider `action` is `BlockKind::Call`; at the top of a v1 strategy it stays `Action(Call)`. There are three file kinds: a strategy, a v1 module (`protocol.hcl`, unchanged until DS-6) and a provider file (`provider.hcl`, manifest `kind = "provider"`, DD-33). A provider file holds only `protocol`, `contract`, `interface`, `deployment`, `object`, `resource` and `venue` blocks; `template`, `use` and `module` in a provider file are `E1211`.
-- Two-label blocks are accepted for `policy "<kind>" "<name>"`, `action "update" "<attr>"` and `object "<kind>" "<name>"`; the label count per block kind is a table in `schema.rs` (`E1209` on mismatch).
+- New `BlockKind`s: `Account`, `Recipient`, `Policy`, `Compound`, `Trigger`, `Distribute`, `OutflowCap`, `Resource`, `Schema`, `Observe`, `ReadV2` (provider read), `State`, `Drift`, `Import`, `Refuse`, `Transition` (provider `action`), `Call` (provider call, distinct from `Action(Call)`), `Bound`, `Precondition`, `Gate`, `Vars`, `Quote`, `YieldsDiscovered`, `Binds`, `Verify`, `Settle`, `Interface`, `Deployment`, `Object`, `Venue`, `Command`, `Valuation`, `Estimate`. Block kinds are resolved by context (file kind and parent), not by name alone: `call` inside a provider `action` is `BlockKind::Call`; at the top of a v1 strategy it stays `Action(Call)`. `compound` exists only inside a schema-2.0.0 `position` (revision 5; it replaces revision 4's `Scope`), and `trigger` and `distribute` resolve under both `policy` and `compound`. There are three file kinds: a strategy, a v1 module (`protocol.hcl`, unchanged until DS-6) and a provider file (`provider.hcl`, manifest `kind = "provider"`, DD-33). A provider file holds only `protocol`, `contract`, `interface`, `deployment`, `object`, `resource` and `venue` blocks; `template`, `use` and `module` in a provider file are `E1211`.
+- Two-label blocks are accepted for `policy "<kind>" "<name>"`, `action "update" "<attr>"` and `object "<kind>" "<name>"`; `compound` takes no label; the label count per block kind is a table in `schema.rs` (`E1209` on mismatch).
 - `Index` traversal (`x["k"]`, `x[0]`) is evaluated (lifts `E3004` at `eval.rs:1085` for both evaluators). Splat stays unsupported (`E3004`).
 - `parser.rs:889`: a function call with more than one namespace segment is `E1210` instead of being truncated.
 - `DiagCode` gains the codes of §3.7; `BLOCK_SCHEMAS` gains the v2 blocks (feeds `xtask docs`).
@@ -273,14 +307,18 @@ Position     ::= "position" Label "{"
                    [ "for_each" "=" Expr ]                          (* object (map) or list of strings *)
                    [ "initial"  "=" "{" "asset" "=" AssetRef "," "amount" "=" DecimalString "}" ]
                    { AttrName "=" Expr }                            (* attributes of the resource schema *)
+                   [ Compound ]                                     (* how the position's proceeds are handled; at most one, E5038 *)
                  "}"
+Compound     ::= "compound" "{"
+                   ( "policy" "=" PolicyRef                         (* reference form: a policy shared by any number of positions *)
+                   | [ "version" "=" SemVerString ] PolicyBody )    (* inline form: this block's own policy; version default "1.0.0" *)
+                 "}"                                                (* exactly one of the two forms, E5038 *)
 
-Policy       ::= "policy" "\"compound\"" Label "{"
-                   "version"      "=" SemVerString
-                   "risk_mandate" "=" MandateRef
-                   Scope  Trigger  { Distribute }
+Policy       ::= "policy" "\"compound\"" Label "{"                 (* Label is an identifier, [A-Za-z_][A-Za-z0-9_]*, E2002 *)
+                   "version" "=" SemVerString
+                   PolicyBody                                       (* names no position: positions attach it *)
                  "}"
-Scope        ::= "scope" "{" "positions" "=" "[" PositionOrSetRef { "," PositionOrSetRef } "]" "}"
+PolicyBody   ::= "risk_mandate" "=" MandateRef  Trigger  { Distribute }
 Trigger      ::= "trigger" "{" "mode" "=" "\"threshold_optimal\""
                                [ "max_fee_drag_bps"  "=" BpsExpr ]     (* default bps(500) *)
                                [ "min_interval_secs" "=" Int ]         (* default 0 *)
@@ -296,9 +334,14 @@ Distribute   ::= "distribute" "{"
                  "}"
 
 ResourceTypeRef ::= Ident "." Ident                       (* aero.stake *)
-ObjectRef       ::= Ident "." Ident "." Ident             (* makina.machine.ynvdac *)
+ObjectRef       ::= Ident "." Ident "." Ident             (* makina.machine.ynvdac, aero.pool.usdc_nvdac *)
 PositionRef     ::= "position" "." Ident [ "[" StringLit "]" ]
 PositionSetRef  ::= "position" "." Ident                  (* a position with for_each, as a value *)
+PolicyRef       ::= "policy" "." Ident                    (* policy.revenue *)
+WeightsLit      ::= "[" WeightEntry { "," WeightEntry } "]"
+WeightEntry     ::= "{" Ident "=" ( ObjectRef | AddressLit ) "," "share" "=" BpsExpr "}"
+                                                          (* the key field is the schema's key; ObjectRef only if the schema
+                                                             declares object_kind (DD-04, DD-49) *)
 ```
 
 **Semantics.**
@@ -311,17 +354,22 @@ PositionSetRef  ::= "position" "." Ident                  (* a position with for
   - `type` resolves through the module alias map to a provider `resource` (`E2100`). `chain` must be in the resource's `chains` (`E2107`) and in the account's `chains` (`E2109`).
   - The allowed attributes are exactly the resource schema's (`E1205` unknown, `E1206` missing required). Each value is type-checked against its `AttrSpec` and stored as an `AttrValue`.
   - `initial` funds creation only; it is accepted only if the resource's schema declares `initial` (`E1207`). Its asset must be on the position's chain.
-  - `for_each` expands the block into instances `position.<name>["<key>"]`. A map's keys are the instance keys and its values are `each.value`; a list of strings gives `each.key = each.value = <string>`. Keys must be unique, 1 to 64 characters of `[A-Za-z0-9_-]` (an empty key names nothing), and at most 256 instances (`E2103`). `position.<name>` without an index is a set reference, usable in `scope` and `distribute.to`. `each` is in scope in every attribute.
+  - `for_each` expands the block into instances `position.<name>["<key>"]`. A map's keys are the instance keys and its values are `each.value`; a list of strings gives `each.key = each.value = <string>`. Keys must be unique, 1 to 64 characters of `[A-Za-z0-9_-]` (an empty key names nothing), and at most 256 instances (`E2103`). `position.<name>` without an index is a set reference, usable in `distribute.to`. `each` is in scope in every attribute except inside `compound`.
+  - A `weights` value is a list of `{ <key> = …, share = bps(n) }` objects whose key field the schema names (DD-04). If the schema declares `object_kind`, a key may be an object of that kind exported by the resource's own module (`aero.pool.usdc_nvdac`; `E2101` if there is none, `E3107` for an object of another kind or module), which stands for the object's `address` (DD-49); any key may be an address literal instead (lowercase or EIP-55; a wrong mixed-case checksum is `E3013`). Keys compare as addresses, so a named pool and the same pool by address are one key (`E5042`).
+  - `compound` (DD-48) attaches a compound policy to the position, which becomes a **source** of that policy: a position whose proceeds the policy handles. The reference form `compound { policy = policy.<label> }` names a `policy "compound"` block (`E2002` if none); any number of positions and `for_each` instances may reference one policy. The inline form holds the policy body itself (`risk_mandate`, `trigger`, `distribute`, and `version`, default `"1.0.0"`) and compiles to a policy named `position.<name>` (the block's address without an instance key) whose sources are this block's positions; policy labels are identifiers (`E2002`), so an inline name never collides with a label. A block with both forms or neither, a `policy` value that is not a `policy.<label>` reference, and a second `compound` block in one position are `E5038`. On a `for_each` block, `compound` attaches every instance, and the inline form gives one policy for all of them; `each` is not available inside `compound` (`E2103`).
 - `policy "compound"`:
-  - `scope.positions` lists positions or sets; each resource must declare a `harvest` action (`E5032`) and lie inside the mandate's chains and protocols (`E5023`). A position may be in the scope of at most one compound policy (`E5038`).
+  - It names no position. Its sources are the positions whose `compound` block references it, instances expanded; a policy that no position references compiles and does nothing (its leftover earmarks are released, §5.4.2).
+  - Checked per source, at that source's `compound` block, for both forms: the resource declares a `harvest` action (`E5032`), and the position's chain and its module's protocol lie inside the policy mandate's chains and protocols (`E5023`).
   - No `distribute` block means one leg `{ share = bps(10000), to = "source" }`.
   - Leg shares are `> 0` and sum to exactly `10000` (`E5030`). Destinations are distinct across legs (`E5037`).
-  - `to = "source"`: each proceed goes back to the scoped position that earned it, which must declare `increase` and `absorbs` (`E5033`).
+  - `to = "source"`: each proceed goes back to the source that earned it; every source must declare `increase` and `absorbs` (`E5033`).
   - `to = position.x` or a set: each destination must declare `increase` and `absorbs` (`E5033`). For a set, `weights` defaults to `"equal"`. `"by_origin"` requires a set (`E5034`). Explicit weights must name members of the set (`E5044`) and sum to `10000` (`E5040`).
   - `to = recipient.r`: an exact transfer of the leg's bucket, after converting to `as` if given.
   - `to = "hold"`: requires `as` (`E5036`); the bucket is converted to `as` and released from the earmark into free inventory.
-  - `as` must be on the chain of the scoped positions (`E5036`).
+  - `as` must be on the chain of every source (`E5036`).
   - `min` is the minimum bucket value (in its asset or in base currency if a `units()` of the base currency) below which the bucket carries over; default is the economic minimum from the fee-drag rule (§5.6).
+  - `version` is a SemVer string (`E5038`).
+  - Sharing a policy shares its legs, mandate and trigger, never a decision: the threshold, the last-harvest time and the `"source"` buckets are per source (§5.4.2), and the due harvests of every source of every policy are planned in the same rounds.
 
 **Example 01, rewritten (DS-1 target).**
 
@@ -365,6 +413,57 @@ position "usdc_supply" {
 }
 ```
 
+Example 01 attaches no policy: an Aave supply has no `harvest`, so a `compound` block on it would be `E5032`.
+
+**Example 02, rewritten (DS-4 target): the inline form.** A one-off position carries its own policy.
+
+```hcl
+position "usdc_usdt_cl" {
+  type  = aero.cl_position
+  chain = "base"
+  # pool, range, staked and initial as in IMPLEMENTATION_PLAN §3.1
+
+  compound {                             # inline: compiles to the policy "position.usdc_usdt_cl"
+    risk_mandate = risk_mandate.guard
+    trigger { mode = "threshold_optimal" }
+  }                                      # no distribute block: every proceed compounds into this position
+}
+```
+
+**Example 04 (DS-4b target): the reference form and named pools.** Three stakes share one policy; each is a source of it.
+
+```hcl
+policy "compound" "revenue" {
+  version      = "1.0.0"
+  risk_mandate = risk_mandate.guard
+  trigger { mode = "threshold_optimal" }
+
+  distribute {
+    share = bps(8000)
+    to    = "source"                     # the stake that earned the proceed
+  }
+  distribute {
+    share     = bps(2000)
+    to        = position.mag7
+    weights   = "by_origin"
+    unmatched = "pro_rata"
+  }
+}
+
+position "stake_stocks" {
+  type  = aero.stake
+  chain = "base"
+  term  = "max"
+
+  allocation = [
+    { pool = aero.pool.usdc_spcxc, share = bps(2084) },
+    # … four more named pools, as in example 04
+  ]
+
+  compound { policy = policy.revenue }   # stake_nvda and stake_majors reference it too
+}
+```
+
 ### 3.3 Provider module grammar
 
 A provider module is a `protocols/**/provider.hcl` file (DD-33), next to the v1 `protocol.hcl` it leaves untouched. It contains `protocol` and `contract` blocks (the same manifest pins as the v1 module) and the new blocks below; it imports no other module. Strategy files containing any of these new blocks get `E1211`.
@@ -377,7 +476,8 @@ Interface    ::= "interface" Label "{" "abi" "=" AbiPath [ "abi_sha256" "=" HexS
                     it must be an ABI file listed in contracts/manifest.toml (E3106) *)
 Deployment   ::= "deployment" Label "{" { ChainSlug "=" "contract" "." Ident } "}"
 Object       ::= "object" Label(kind) Label(name) "{" { Ident "=" Expr } "}"
-                 (* exported as <module alias>.<kind>.<name>; values are constants or contract refs *)
+                 (* exported as <module alias>.<kind>.<name>; values are constants or contract refs; an object a
+                    weights key may name (object_kind) has an "address" field that is a contract ref (DD-49) *)
 
 Resource     ::= "resource" Label "{"
                    "identity" "=" ( "\"derived\"" | "\"bound\"" )
@@ -405,7 +505,7 @@ AttrSpecObj  ::= "{" "type" "=" AttrType "," "role" "=" ( "\"identity\"" | "\"ta
                      [ "," "key" "=" "\"" Ident "\"" "," "key_type" "=" "\"address\"" ]   (* weights *)
                      [ "," "max_items" "=" Int ]          (* weights *)
                      [ "," "values" "=" "[" StringLit { "," StringLit } "]" ]   (* enum and term *)
-                     [ "," "object_kind" "=" "\"" Ident "\"" ]                  (* object *)
+                     [ "," "object_kind" "=" "\"" Ident "\"" ]                  (* object; weights: keys may name such objects *)
                  "}"
 AttrType     ::= "\"asset\"" | "\"address\"" | "\"quantity\"" | "\"weights\"" | "\"flag\""
                | "\"enum\"" | "\"term\"" | "\"object\"" | "\"tick_range\"" | "\"pool_key\"" | "\"initial\""
@@ -621,7 +721,12 @@ Roots (`E2110` for an unknown root or field):
 | Duplicate weight key (the same pool twice) | `E5042` |
 | Zero share in a weight map | `E5043` |
 | Resource not available on the position's chain (an `aero.stake` outside Base) | `E2107` |
-| Scope outside the mandate's chains or protocols | `E5023` |
+| Policy source outside the policy mandate's chains or protocols, at the source's `compound` block | `E5023` |
+| Policy source whose resource has no `harvest` action | `E5032` |
+| Second `compound` block in a position; a `compound` block with neither or both forms; a `policy` value that is not a `policy.<label>` reference; a policy `version` that is not SemVer | `E5038` |
+| Unknown `policy.<label>`; a policy label that is not an identifier | `E2002` (existing code) |
+| `each` inside a `compound` block | `E2103` |
+| Weights key naming an object of another kind or module | `E3107` |
 | Module version differs from the manifest | `E2106` |
 
 **Not compile-time:** "the pool has no gauge" needs a pinned read (`targetToGauge(pool) == 0`), so it is a plan-time precondition failure (`E6103`, reason names the pool) that blocks that position's allocation; `hpm check` does no I/O. A share that rounds to zero amount is also plan-time (`E5047`).
@@ -670,16 +775,16 @@ Roots (`E2110` for an unknown root or field):
 | `E4101` | Plan variable not available for this action kind. |
 | `E4102` | `log` or receipt expression outside its block. |
 | `E4103` | Read dependency cycle. |
-| `E5023` | Scoped position's chain or protocol is outside the risk mandate's chains or protocols (SPEC-12's reserved meaning). |
+| `E5023` | Policy source's chain or protocol is outside the policy mandate's chains or protocols (SPEC-12's reserved meaning). |
 | `E5030` | Distribute shares must be positive and sum to 10000. |
 | `E5031` | Recipient is not listed in the risk mandate. |
-| `E5032` | Scoped position cannot be harvested. |
+| `E5032` | Policy source cannot be harvested. |
 | `E5033` | Destination cannot absorb proceeds. |
 | `E5034` | `by_origin` needs a position set whose resources declare `absorbs`. |
 | `E5035` | Recipient has no outflow cap. |
 | `E5036` | Invalid `as` asset or `hold` without `as`. |
 | `E5037` | Duplicate distribute destination. |
-| `E5038` | Invalid policy version or position in two policies. |
+| `E5038` | Invalid policy version or compound attachment. |
 | `E5040` | Weights must sum to 10000. |
 | `E5041` | Too many weight entries. |
 | `E5042` | Duplicate weight key. |
@@ -720,7 +825,7 @@ Roots (`E2110` for an unknown root or field):
 | `E8108` | Transfer to a recipient never paid before was not accepted. |
 | `E8109` | Irreversible effect was not accepted. |
 
-SPEC-12's reserved `E5020` to `E5026` and `W5027` keep their meaning; only `E5023` is implemented in this change (row above).
+SPEC-12's reserved `E5020` to `E5026` and `W5027` keep their meaning; only `E5023` is implemented in this change (row above). Revision 5 changed the summaries of `E5023`, `E5032` and `E5038` (§1.5): a policy *source* is a position whose `compound` block attaches the policy, and `E5038`'s "position in two policies" became "a second `compound` block in one position"; no code was added, removed or renumbered.
 
 The new variants are appended after `E8020` in `DiagCode` and in `DiagCode::ALL` (the registry stays append-only, so the derived `Ord` of a `DiagCode` is registry order). `DiagnosticEnvelope::sort_canonical` compares code numbers, so same-span diagnostics still sort `E1201` before `E2002`. `DiagCode::since_schema() -> DiagSchema` (`DiagSchema::{V1, V2}`, an exhaustive match with no wildcard) says which schema introduced a code; the docs generator (`xtask/src/docs/hcl.rs`) puts the schema-2.0.0 codes under the rolling-out banner and `diagnostics.json` carries a `since_schema` key per entry.
 
@@ -868,16 +973,17 @@ pub enum TermSpec { Max, Permanent, Weeks(u16) }
 pub struct WeightMap { entries: Vec<(Address, Bps)> }  // private: constructor checks ascending, unique, non-zero, sum 10000, len <= max
 pub struct ObjectValue { pub kind: String, pub name: String, pub fields: BTreeMap<String, ObjectField> }
 pub enum ObjectField { Address(Address), Asset(AssetId), Uint(U256), Text(String) }
-pub struct CompiledPolicy {
+pub struct CompiledPolicy {                            // a `policy "compound"` block, or an inline `compound` named "position.<name>" (DD-48)
     pub id: PolicyId, pub name: String, pub version: String, pub mandate: String,
-    pub scope: Vec<ResourceAddress>, pub trigger: Trigger, pub legs: Vec<DistributionLeg>,
+    pub sources: Vec<ResourceAddress>,                 // positions whose `compound` block attaches it, instances expanded, ascending; may be empty
+    pub trigger: Trigger, pub legs: Vec<DistributionLeg>,
 }
 pub enum Trigger { ThresholdOptimal { max_fee_drag_bps: Bps, min_interval_secs: u64 } }
 pub struct DistributionLeg {
     pub index: u16, pub share: Bps, pub to: Destination, pub as_asset: Option<AssetId>,
     pub weights: LegWeights, pub unmatched: Unmatched, pub min: Option<MinBucket>,
 }
-pub enum Destination { Source, Hold, Position(ResourceAddress), PositionSet(Vec<ResourceAddress>), Recipient(String) }
+pub enum Destination { Source, Hold, Position(ResourceAddress), PositionSet(Vec<ResourceAddress>), Recipient(String) }   // Source: the source that earned the proceed
 pub enum LegWeights { Equal, ByOrigin, Explicit(BTreeMap<ResourceAddress, Bps>) }
 pub enum Unmatched { ProRata, Source, Hold }
 pub enum MinBucket { Asset { asset: AssetId, amount: U256 }, Base(U256) }
@@ -1108,7 +1214,7 @@ pub enum StateOp {
     ResplitEarmarks { policy: String, from: PolicyId, to: PolicyId },  // legs changed (DD-39)
     ReleaseEarmarks { policy: String, reason: ReleaseReason },        // W6114
 }
-pub enum ReleaseReason { PolicyRemoved, SourceRemoved }
+pub enum ReleaseReason { PolicyRemoved, SourceRemoved }   // SourceRemoved: a source removed, or no longer attaching the policy (DD-48)
 pub enum IntentStatus {
     Executable,
     Deferred { earliest_unix: u64, reason: String },
@@ -1343,7 +1449,7 @@ Each subsection lists the new files (the owning work package edits only these, p
 
 ### 5.1 `hpm-hcl`
 
-**Files.** `src/v2/{mod,account,mandate,desired,policy,recipient}.rs`, `src/provider/{mod,schema,namespaces,venue,receipt,discover,estimate,drift,object,settle}.rs` (one file per feature, so parallel PRs never share one), `src/abi_shape.rs`, `src/recipe/{mod,eval,builtins}.rs`, `src/observe.rs`, `src/resolve.rs`, `src/bind.rs`, `src/import.rs`. `compiler.rs` changes only by one hook that calls `v2::compile_v2` when `schema_version = "2.0.0"`; the v2 pass list in `v2/mod.rs` has a single owner at a time (§13.2). `contracts.rs` gains `output_params` and named-tuple encoding; `template.rs` exports the module alias map.
+**Files.** `src/v2/{mod,account,mandate,desired,policy,recipient}.rs`, `src/provider/{mod,schema,namespaces,venue,receipt,discover,estimate,drift,object,settle}.rs` (one file per feature, so parallel PRs never share one), `src/abi_shape.rs`, `src/recipe/{mod,eval,builtins}.rs`, `src/observe.rs`, `src/resolve.rs`, `src/bind.rs`, `src/import.rs`. `compiler.rs` changes only by one hook that calls `v2::compile_v2` when `schema_version = "2.0.0"`; the v2 pass list in `v2/mod.rs` has a single owner at a time (§13.2). `v2/policy.rs` compiles every `policy` block and every position's `compound` block (both forms, DD-48) into `CompiledPolicy`s with their `sources`; `v2/desired.rs` hands each `compound` block to it. `contracts.rs` gains `output_params` and named-tuple encoding; `template.rs` exports the module alias map.
 
 **Seam.**
 
@@ -1405,7 +1511,7 @@ pub fn evaluate_import(s: &CompiledStrategy, addr: &ResourceAddress, obs: &Resou
 **Observation session** (`observe.rs`).
 1. Instances: every desired resource on every pinned chain. A bound resource without a binding observes only reads that do not use `self.id`, plus its `discover` expression; its `present` is `Known(false)` and the diff decides from `discovered` (DD-40).
 2. Reads form a DAG per instance; a layer is every read whose inputs are available. `for_each` reads expand when their input is known. Identical reads across instances deduplicate by `ReadCallId`.
-3. Every read with a `target` adds a `ReadKind::Code` for that target in the same layer; the pin is checked on ingest (§3.3 pin table). A failed pin makes every dependent value `Unavailable` and records `E6101` for the instance.
+3. Every read with a `target` adds a `ReadKind::Code` for that target in the same layer; the pin is checked on ingest (§3.3 pin table). A failed pin makes every dependent value `Unavailable` and records `E6101` for the instance. Every weights key equal to the `address` of an object of the attribute's `object_kind` (a named pool, DD-49) adds a `ReadKind::Code` of that address to the first layer, checked with the `manifest()` rule; a failure records `E6101` and blocks the `update` of that attribute. Any other key carries no pin of its own (§9.4 "Pool keys").
 4. When reads are done: evaluate `present`, `state`, `drift`, `valuation`, harvest `estimate`s, `absorbs`, the harvest's `origin_assets` and `discover` for this instance (DD-40, architecture fix B2).
 5. **NFT custody** (DD-45, ERC-721 standard, engine-level): for every bound resource with an id, read `getApproved(id)`, a `ReadKind::Logs` scan of `ApprovalForAll(holder, *, *)` on the collection from the binding's `operators.scanned_to_block + 1` (or the manifest entry's `first_block` at import), and `isApprovedForAll(holder, op)` for every operator ever approved.
 6. A final layer reads balances (ERC-20 `balanceOf`; native through `ReadKind::NativeBalance`) for every asset that appears in a desired attribute, `initial`, a leg `as`, an outflow cap, a consumes/approve list or an estimate, plus the base currency; and allowances (`allowance(owner, spender)`, `getApproved(id)` for ERC-721) for every approve entry that evaluates from reads.
@@ -1627,14 +1733,14 @@ pub struct PolicyOutcome {
 }
 ```
 
-**Threshold** per scoped position `p`: `accrued = Σ value(estimates_p)`, `principal = Σ value(valuation_p)`, `cost = gas_price · (gas(harvest_p) + gas(source-leg actions of p) + swap_batch_gas / n_due) + l1_fee`, counting both rounds on an EOA (`rounds = 2`). Harvest is due iff `accrued > 0`, `compound_threshold_met(accrued, cost, principal)`, `fee_drag_within_bps(accrued, cost, max_fee_drag_bps)` and `now − last_harvest(p) ≥ min_interval_secs` (the kernel functions are the exact inequalities, so both hold at `accrued = cost = 0`; without `accrued > 0` a zero-cost model, such as a local node at gas price 0, would put a no-op harvest in every plan) (last harvest = newest Harvest-earmark block timestamp with source `p`; `now` = the pinned block's timestamp, the only clock of the plan). Unpriced estimate tokens contribute zero value. Values use `ReferencePrice` floor arithmetic in base-currency units (U256, then narrowed to u128 with a typed error).
+**Threshold** per source `p` (a position whose `compound` block attaches the policy, DD-48): `accrued = Σ value(estimates_p)`, `principal = Σ value(valuation_p)`, `cost = gas_price · (gas(harvest_p) + gas(source-leg actions of p) + swap_batch_gas / n_due) + l1_fee`, counting both rounds on an EOA (`rounds = 2`). Harvest is due iff `accrued > 0`, `compound_threshold_met(accrued, cost, principal)`, `fee_drag_within_bps(accrued, cost, max_fee_drag_bps)` and `now − last_harvest(p) ≥ min_interval_secs` (the kernel functions are the exact inequalities, so both hold at `accrued = cost = 0`; without `accrued > 0` a zero-cost model, such as a local node at gas price 0, would put a no-op harvest in every plan) (last harvest = newest Harvest-earmark block timestamp with source `p`; `now` = the pinned block's timestamp, the only clock of the plan). Unpriced estimate tokens contribute zero value. Values use `ReferencePrice` floor arithmetic in base-currency units (U256, then narrowed to u128 with a typed error). Sources of one shared policy are decided one by one; the due harvests of every source of every policy go into the same round, and an opened round forms the buckets of every opened policy together.
 
-**Policy rounds** (DD-39). A policy round is *opened* by a due harvest or by any Spendable `Harvest` earmark of the policy (the second round of EOA compounding). Buckets are formed only in an opened round. `Residual` earmarks (swap surplus, the atomic excess of DD-32) join the buckets of an opened round and otherwise carry without an executable; dust carries the same way. So after a successful apply the next plan holds no executable until a harvest is due again (INV-DS-04). Before forming buckets, the policy step emits `ResplitEarmarks` for unspent earmarks whose `policy_id` differs from the policy's current id (same name, new legs) and `ReleaseEarmarks` (`W6114`) for earmarks of a removed policy or a removed source position.
+**Policy rounds** (DD-39). A policy round is *opened* by a due harvest or by any Spendable `Harvest` earmark of the policy (the second round of EOA compounding). Buckets are formed only in an opened round. `Residual` earmarks (swap surplus, the atomic excess of DD-32) join the buckets of an opened round and otherwise carry without an executable; dust carries the same way. So after a successful apply the next plan holds no executable until a harvest is due again (INV-DS-04). Before forming buckets, the policy step emits `ResplitEarmarks` for unspent earmarks whose `policy_id` differs from the policy's current id (same name, new legs) and `ReleaseEarmarks` (`W6114`) for earmarks of a removed policy, or of a source that was removed or no longer attaches the policy (its `compound` block deleted or attaching another policy; switching between the inline and the reference form changes the policy's name, so it releases too).
 
 **Distribution** (the canonical order, DD-10):
 1. **At receipt** (runtime, `settle`): each proceed `(source, origin, asset, x)` is split by `split_exact_u128(x, [leg shares in declaration order])`, remainder to the last leg; one `Harvest` earmark per leg (`part = 0`) that records the source's `origin_assets[origin]`. On an atomic holder with projected inputs, DD-32's settlement rule applies instead.
 2. **Per leg** at planning, over its Spendable earmarks in key order:
-   - `source`: one bucket per source position, target asset = its observed `absorbs` (`ResourceObservation.absorbs`, per instance).
+   - `source`: one bucket per source, target asset = its observed `absorbs` (`ResourceObservation.absorbs`, per instance).
    - `position.x`: one bucket, target = the observed `absorbs` of `x`; a `Pair` target makes a pair bucket (`RequestQuantity::PairBucket`).
    - `recipient.r`: one bucket per asset, or one bucket with target `as`.
    - `hold`: one bucket with target `as`; released to free inventory on execution.
@@ -1965,7 +2071,7 @@ Calls are listed in execution order; on an EOA each call is its own executable, 
 | `erc4626.vault_position` · decrease / destroy | `vault.withdraw(d, holder, holder)` / `vault.redeem(all, holder, holder)` | shares (protocol_rate, variable): **EOA refused (`E7100`)**; Safe guard max-spend | assets: Safe guard delta | Safe guard | Arg `receiver` | ERC-4626 offers no native share cap on exit; use a Safe |
 | `aero.cl_position` · create | `t0.approve(nfpm, a0)`; `t1.approve(nfpm, a1)`; `nfpm.mint({…, a0, a1, min0, min1, holder, deadline, 0})` | Arg `amount0Desired`/`amount1Desired` + exact approvals | liquidity (market): Arg `amount0Min`/`amount1Min` | Arg `deadline` | Arg `recipient` | id from `Transfer(0, holder, id)`; residual allowance: EOA revoked next plan, Safe `approve(·,0)` + guard zero-allowance; stake is the next round |
 | `aero.cl_position` · update `staked` | `nfpm.approve(gauge, id)` (ERC-721); `gauge.deposit(id)` | — | — | EOA sim-gate; Safe guard | — | verify `gauge.stakedContains(holder, id)` |
-| `aero.cl_position` · increase (staked) | `gauge.withdraw(id)`; approvals; `nfpm.increaseLiquidity({id, a0, a1, min0, min1, deadline})`; `nfpm.approve(gauge, id)`; `gauge.deposit(id)` | Arg desired + exact approvals | Arg mins (market); emissions paid by `gauge.withdraw` (discovered, same rule as harvest) | Arg `deadline` | — | DD-26; mandate checked after each EOA step; the emissions become the policy's earmarks when the position is in a policy scope, else free inventory (PR-10 confirms the payout) |
+| `aero.cl_position` · increase (staked) | `gauge.withdraw(id)`; approvals; `nfpm.increaseLiquidity({id, a0, a1, min0, min1, deadline})`; `nfpm.approve(gauge, id)`; `gauge.deposit(id)` | Arg desired + exact approvals | Arg mins (market); emissions paid by `gauge.withdraw` (discovered, same rule as harvest) | Arg `deadline` | — | DD-26; mandate checked after each EOA step; the emissions become the policy's earmarks when the position attaches a compound policy, else free inventory (PR-10 confirms the payout) |
 | `aero.cl_position` · decrease (staked) | `gauge.withdraw(id)`; `nfpm.decreaseLiquidity({id, L, min0, min1, deadline})`; `nfpm.collect({id, holder, max, max})`; `nfpm.approve(gauge, id)`; `gauge.deposit(id)` | liquidity `L` (Arg) | Arg mins (market); emissions from `gauge.withdraw` (discovered) | Arg `deadline` | Arg `collect.recipient` | |
 | `aero.cl_position` · harvest | `gauge.claimEmissions(holder, holder)` | — | AERO (discovered) | EOA sim-gate; Safe guard | Arg `recipient` | origin = the gauge's pool |
 | `aero.cl_position` · destroy | `gauge.withdraw(id)`; `decreaseLiquidity(all)`; `collect`; `nfpm.burn(id)` | as decrease | as decrease | Arg | Arg | |
@@ -2275,6 +2381,20 @@ contract "cl_gauge_impl" {
 }
 # (full 32-byte hashes in Appendix A; the module file carries them in full)
 
+# Named pools (DD-49): one contract pin and one object per pool the provider publishes. The manifest entry
+# is an EIP-1167 clone of cl_pool_impl (Appendix A.7), so strategies write aero.pool.usdc_nvdac, never the address.
+contract "pool_usdc_nvdac" {
+  chain = "base"
+  address = "0xF668e21993f0ACd7ab00BB1cFbAeD0df28A3C8EC"
+  registry_ref = "aero_pool_usdc_nvdac_base"
+  verified_hash = "0x55e3735a…"                 # the CL clone codehash (Appendix A.2)
+}
+object "pool" "usdc_nvdac" {
+  chain   = "base"
+  address = contract.pool_usdc_nvdac
+}
+# … the other ten pools of Appendix A.7 identically
+
 interface "erc20"           { abi = "standards/ERC20" }
 interface "rewards_manager" { abi = "aero/IVotingRewardsManager" }   # one per gauge, attested by factory_registry.gaugeToRewards
 interface "cl_gauge"        { abi = "aero-cl/ICLGauge" }             # clones of cl_gauge_impl
@@ -2320,6 +2440,8 @@ venue "metarouter" {
 
 Native-ETH proceeds are wrapped through the `weth` provider's per-leg venue `wrap` (`WETH9.deposit()` with value, 1:1, `LegKind::WrapNative`) before routing; the Metarouter `WRAP_ETH` command is not used because its input layout was never executed. The Metaquoter stays pinned in the manifest but is not called: the expected output of a swap round is its simulated output (§5.5). The `fee_cap_ppm` template above is a placeholder until PR-36 confirms the post-merger pool's fee-cap read on a fork; a V2 pool's cap (fee module maximum plus MEV tax) is declared the same way.
 
+**Named pools** (DD-49). An `object "pool"` has two fields: `chain` and `address`, a `contract` of the module pinned in `contracts/manifest.toml` with `proxy_kind = "Eip1167Clone"`, its implementation `cl_pool_impl` and both codehashes. A name is the pool's pair in Aero's display order, lower case, joined by `_` (`usdc_nvdac`, `aero_cbbtc`); a second pool of the same pair adds its tick spacing (`usdc_usdt_1`). The provider publishes the pools of Appendix A.7; a pool it does not publish is written by address (§9.4 "Pool keys"). Adding a named pool is a provider release: a manifest entry, a `contract` and an `object`, re-pinned by `xtask protocols pin`.
+
 ### 9.4 `aero.stake` (DS-4b)
 
 ```hcl
@@ -2333,7 +2455,7 @@ resource "stake" {
 
   schema {
     term       = { type = "term", role = "target", values = ["max", "permanent"] }   # or a number of weeks
-    allocation = { type = "weights", role = "target", key = "pool", key_type = "address", max_items = 20, tolerance_bps = 1 }
+    allocation = { type = "weights", role = "target", key = "pool", key_type = "address", object_kind = "pool", max_items = 20, tolerance_bps = 1 }
     initial    = { type = "initial", role = "target", required = false }
   }
 
@@ -2636,6 +2758,10 @@ resource "stake" {
 
 (`concat(list, list)` is the list builtin alongside `flatten`.)
 
+**Pool keys** (DD-49). An allocation key is a named pool (`aero.pool.<name>`, §9.3) or a raw address. Both compile to the pool's address, so the reads, preconditions, calldata and read-backs above are the same for both; they differ only in what is checked about the pool itself.
+- **Named pool.** Its address and code are pinned in the contracts manifest (an EIP-1167 clone of `cl_pool_impl`), checked offline by `xtask verify-contracts`, on a fork by the data-driven `manifest_live_pins` proof, and at every plan by the observation session's code read of every named key (§5.1 step 3): a mismatch is `E6101` and blocks `update "allocation"`.
+- **Raw address** (a pool the provider does not publish). `hpm check` accepts any address literal (lowercase or EIP-55; a wrong mixed-case checksum is `E3013`); the same pool named twice, in either form, is `E5042`. At plan time it has no code pin; it is accepted only on the evidence of pinned contracts that the stake reads for every key: `factory_registry::targetToGauge(pool)` returns a gauge (`gauge_exists`, else `E6103` "the pool has no gauge on Base"), that gauge is activated with a non-zero emission cap (`gauge_live`, else `E6103`), and its rewards manager is read from the registry and pinned `attested_by` it (`E6101` on a failed pin) before any fee or incentive read. The stake never calls a pool, so the registry is what decides which pools can receive allocation; a name adds a checked identity and a readable file.
+
 **Facts from plan §11.2 and where they live.**
 
 | Fact | Provider element |
@@ -2866,15 +2992,15 @@ resource "machine_position" {
 
 1. Header: `schema_version = "2.0.0"` selects v2. Providers `aero` 1.0.0 (`protocols/aero/provider.hcl`) and `makina` 3.0.0 (`protocols/makina/provider.hcl`) resolve through the registry; their `sha256` must be the pinned values (the example's `TO-BE-PINNED` and its module `source` paths are updated in DS-4b by task 53.2), versions equal the manifest (`E2106`).
 2. `account "holder"`: EOA. `asset "usdc"`: Base USDC. Mandate `guard`: chains `[base]`, protocols `["aero", "makina"]` (slugs of the modules' `protocol` blocks, `E5023`), slippage and drain 50 bps, `recipients = []`.
-3. Stakes: `type = aero.stake`, chain Base (in the resource's chains, `E2107`), `term = "max"` (`TermSpec::Max`). Allocations type-check as weights: `stake_nvda` 10000; `stake_stocks` 2084 + 2084 + 2084 + 2083 + 1665 = 10000; `stake_majors` 5 × 2000 = 10000 (`E5040`); 1, 5 and 5 entries ≤ 20 (`E5041`); no duplicate pool (`E5042`); no zero share (`E5043`). No `initial`, so each stake must be imported before the first plan.
+3. Stakes: `type = aero.stake`, chain Base (in the resource's chains, `E2107`), `term = "max"` (`TermSpec::Max`). Every allocation key is a named pool (`aero.pool.*`, `E2101` if one is missing), compiled to its address (DD-49). Allocations type-check as weights: `stake_nvda` 10000; `stake_stocks` 2084 + 2084 + 2084 + 2083 + 1665 = 10000; `stake_majors` 5 × 2000 = 10000 (`E5040`); 1, 5 and 5 entries ≤ 20 (`E5041`); no duplicate pool (`E5042`); no zero share (`E5043`). No `initial`, so each stake must be imported before the first plan.
 4. `locals.mag7` is a map of seven `makina.machine.*` object references (`E2101` if one is missing). `position "mag7"` expands into `position.mag7["aapl"]` … `position.mag7["tsla"]` (`E2103` checks keys), each `type = makina.machine_position`, `machine = each.value`, no `amount` (allowed: `required = false`).
-5. Policy `compound "revenue"`: version 1.0.0, mandate `guard`; scope = the three stakes (each has `harvest`, `E5032`); trigger `threshold_optimal`; legs `{8000, "source"}` and `{2000, position.mag7, by_origin, pro_rata}`: shares sum to 10000 (`E5030`), `source` targets absorb AERO, the set's members absorb their accounting token (`E5033`, `E5034`), destinations distinct (`E5037`); no recipient leg, so `E5031`/`E5035` do not apply.
-6. Output: `DesiredState` with 10 resources and one policy, `ProviderLibrary` with `aero.stake`, `makina.machine_position` and venue `aero.metarouter`, and `program_digest`.
+5. Policy `compound "revenue"`: version 1.0.0, mandate `guard`; its sources are the three stakes, each attaching it with `compound { policy = policy.revenue }` (`E2002` if the label were wrong), and each checked at its `compound` block (`harvest`, `E5032`; Base and `aero` inside the mandate, `E5023`); trigger `threshold_optimal`; legs `{8000, "source"}` and `{2000, position.mag7, by_origin, pro_rata}`: shares sum to 10000 (`E5030`), `source` targets absorb AERO, the set's members absorb their accounting token (`E5033`, `E5034`), destinations distinct (`E5037`); no recipient leg, so `E5031`/`E5035` do not apply.
+6. Output: `DesiredState` with 10 resources and one policy with three sources, `ProviderLibrary` with `aero.stake`, `makina.machine_position` and venue `aero.metarouter`, and `program_digest`.
 
 ### 10.2 Read-only plan on the real account (DS-4b exit, part 1)
 
 - Before import, `hpm plan` shows each stake as `blocked E6104` (import required): the holder owns matching stakes (discovery, DD-40) and no binding exists. `hpm import examples/desired-state/04-saero-revenue-split.hcl 'position.stake_nvda' <id>` (and the other two; ids from the example's `# hpm:import` marker lines) runs each stake's observation, checks `owned`, refuses empty or multi-chain stakes and stakes with an approved address or operator (`E6113`), and writes three bindings.
-- `hpm plan` pins Base at `latest − 2`; observes each stake (≈ 25 reads plus fan-out per gauge and incentive program), each vault (11 reads), balances, allowances and NFT custody of the holder, and reference prices through the venues' TWAP reads (USDC base; AERO via the AERO/USDC CL pool; stock tokens via their USDC CL pools; cbBTC, cbETH, USDT via their pools; observation cardinality covers a 1,800 s window on all 11 example-04 pools at the pin block, re-proven in PR-10).
+- `hpm plan` pins Base at `latest − 2`; observes each stake (≈ 25 reads plus fan-out per gauge and incentive program, and the code of each named pool against its manifest pin), each vault (11 reads), balances, allowances and NFT custody of the holder, and reference prices through the venues' TWAP reads (USDC base; AERO via the AERO/USDC CL pool; stock tokens via their USDC CL pools; cbBTC, cbETH, USDT via their pools; observation cardinality covers a 1,800 s window on all 11 example-04 pools at the pin block, re-proven in PR-10).
 - Diff per stake: `allocation` is unchanged when every declared pool is within 1 bp of its share, `idle = 0` and no foreign gauge holds stake; `term` is due when a one-week extension is reachable. A due term couples with an allocation update; inside the cooldown both are `defer` with the earliest time `lastAllocated + cooldown`. Vault positions without a target and without a binding are unchanged (created by the policy), or `blocked E6104` if the holder already holds shares of that vault.
 - Policy: per stake, accrued (fee and incentive estimates valued at reference prices), principal (staked AERO × AERO price) and cost (claim + compounding gas, two rounds on an EOA) give the threshold decision. Due stakes get a `harvest`.
 - Result: the first plan holds only what is due: a term extension riding on an allocation refresh (or deferred), and claims only above the threshold. Unfed vaults are listed (W6110): with this allocation only NVDAc, GOOGLc and METAc vaults are fed.
@@ -3087,7 +3213,7 @@ Also new: `base-upgrade-watch` (weekly, §5.9) and the `G-SPEC` CI job `openspec
 ### 13.3 Planning refinements (folded from the delivery program)
 
 1. **Fact proofs land in DS-0 (PR-10):** the stake spike's checks (27 since PR-02), MAXTIME, WETH fees as native ETH, Metarouter `0x08`, the post-merger CL gauge path, TWAP availability, fee yield per volume, Makina deposits after an advance and the emission rate are proven before any engine PR relies on them (§11.8).
-2. **Staged gating fails closed.** Grammar a later PR implements is `E1212` until that PR lands: weights, term, objects, `for_each`, `gate`, `drift`, `binds`, `discover`, `yields_discovered`, `settle`, `estimate`, recipients and `by_origin`; `kind = "safe"` is `E1208` until PR-32. From PR-27 the runtime also refuses strategies with `policy` blocks (until PR-46) and creates or imports of bound resources (until PR-42), so no intermediate `main` can mint an NFT without its binding and discovery rules or silently ignore a policy.
+2. **Staged gating fails closed.** Grammar a later PR implements is `E1212` until that PR lands: `policy` blocks and a position's `compound` block (until PR-44), weights, term, objects (including a weights key that names one), `for_each`, `gate`, `drift`, `binds`, `discover`, `yields_discovered`, `settle`, `estimate`, recipients and `by_origin`; `kind = "safe"` is `E1208` until PR-32. From PR-27 the runtime also refuses strategies whose desired state holds a policy, from a `policy` block or an inline `compound` block (until PR-46), and creates or imports of bound resources (until PR-42), so no intermediate `main` can mint an NFT without its binding and discovery rules or silently ignore a policy.
 3. **The ERC-721 approve standard and the `NativeCheck` mode land in DS-1 lowering (PR-23),** so DS-2a and DS-3 do not edit the same lowering files in parallel.
 4. **Kernel C's `evaluate_gate_freshness` lands with Kernel D (PR-08),** because both edit `check-kernel-sync.py` and `verify-z3.sh`.
 5. **Makina's Base pins and `ProxyKind::NativePrecompile` land in DS-0 (PR-11).**
@@ -3096,6 +3222,7 @@ Also new: `base-upgrade-watch` (weekly, §5.9) and the `G-SPEC` CI job `openspec
 8. **The Makina queued exit (deferred completion) gets runtime support with unit tests (task 55.5).**
 9. **Example 01 is rewritten in PR-29,** because the CLI examples suite runs `plan` on every `examples/*.hcl`; PR-17 uses a fixture copy until then.
 10. **Porting the v1 proofs off Multicall3 stays in DS-6** (DD-14 keeps the v1 path).
+11. **Policy attachment and named pools (revision 5, DD-48, DD-49).** PR-14 knows the `compound` block kind and reserves it; PR-44 compiles both `compound` forms and the per-source checks; PR-50 accepts `object_kind` on a weights spec and PR-51 resolves object keys, `compound` on `for_each` blocks and the named-key code read; PR-52 publishes and pins the named pools and owns the contracts manifest in DS-4b; PR-53 promotes example 04 in the new form; PR-54 runs the by-origin split over shared policies.
 
 ---
 
@@ -3215,6 +3342,24 @@ Sanctions oracle (read from every depositor): `0x3A91A31cB3dC49b4db9Ce721F50a9D0
 ### A.6 Guard
 
 Computed by the guard task (§11.5) after pinning solc: init-code keccak, CREATE2 address through `0x4e59b44847b379578588920cA78FbF26c0B4956C` with salt `keccak256("hpm.HpmPostConditionGuard.v1")`, runtime codehash. Manifest entries `hpm_post_condition_guard_v1_base` and `hpm_post_condition_guard_v1_eth`, `status = "predicted"` until deployed.
+
+### A.7 Named Aero pools (revision 5, DD-49)
+
+The pools example 04 allocates to, published by the `aero` provider as `object "pool"` (§9.3). All eleven are CL pools (the DS-0 TWAP reads ran `observe` on each, §14), so each is expected to carry the CL clone codehash of A.2 with `cl_pool_impl` as its implementation. Task 52.1 reads every row at block 64 184 800 and pins it as `aero_pool_<name>_base` (`proxy_kind = "Eip1167Clone"`); a row whose code is not that clone is a defect of this appendix, reported in the PR before example 04 names it.
+
+| Object | Pair | Address |
+|---|---|---|
+| `aero.pool.usdc_nvdac` | USDC / NVDAc | `0xF668e21993f0ACd7ab00BB1cFbAeD0df28A3C8EC` |
+| `aero.pool.usdc_spcxc` | USDC / SPCXc | `0x880dB7Dda4407D99508574E680d067D1164B3cFE` |
+| `aero.pool.usdc_metac` | USDC / METAc | `0xd072410fa13D242e1d53721Bcf7AF02e3455DC96` |
+| `aero.pool.usdc_googlc` | USDC / GOOGLc | `0x16c70F04C3080a127486Cdf5a4C33c066bBF47C3` |
+| `aero.pool.usdc_sndkc` | USDC / SNDKc | `0x2836e062a3fe75943a7F4A552E2365b98E414E75` |
+| `aero.pool.usdc_antc` | USDC / ANTc | `0x599C4225FE90214795a0be228D20d7680f8CED15` |
+| `aero.pool.usdc_usdt` | USDC / USDT | `0xD448990883e3Bf9cDD8ebCA368A3ECF9D629aAf7` |
+| `aero.pool.aero_usdc` | AERO / USDC | `0x422dF9aa896e883c9CDcBad309C0785b7364A1cF` |
+| `aero.pool.aero_cbbtc` | AERO / cbBTC | `0xe6A7317DF4A9a7540663B99A07d1e019CAa8Afa4` |
+| `aero.pool.usdc_muc` | USDC / MUc | `0x41e21950362B1014bC629252ecFFF8fcA5F1646C` |
+| `aero.pool.cbeth_cbbtc` | cbETH / cbBTC | `0x5e3C5083F27654FaC92126CB3fBD8773306cD90D` |
 
 ---
 

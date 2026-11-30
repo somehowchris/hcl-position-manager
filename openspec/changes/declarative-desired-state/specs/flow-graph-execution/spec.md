@@ -422,8 +422,12 @@ After a successful apply and settlement with unchanged desired state, the next p
 A compound policy SHALL be evaluated at the pinned block from observed values only: accrued value from the provider's harvest estimates, principal from its valuation holdings, both priced at reference prices in the base currency, and cost from the gas price, gas hints or simulated gas, and the L1 fee, counting both rounds on a sequential holder. No rate or other live input SHALL come from the user.
 
 #### Scenario: Below the threshold
-- **WHEN** the observed rewards of a scoped position are worth less than the threshold for its principal and cost
+- **WHEN** the observed rewards of a policy's source are worth less than the threshold for its principal and cost
 - **THEN** the plan reports no changes for the policy
+
+#### Scenario: Shared policy decides per source
+- **WHEN** three stakes share one compound policy and two of them are above their thresholds
+- **THEN** the plan harvests exactly those two, in the same round, and the third waits
 
 ### Requirement: Policy rounds open only on harvests
 A policy round SHALL be opened only by a due harvest or by unspent harvest earmarks; residual earmarks (swap surplus, the excess over projected proceeds) and dust SHALL be spent only in an opened round and otherwise carry without an executable.
@@ -444,15 +448,19 @@ A harvest SHALL be due iff `accrued > 0`, `accrued² ≥ cost · (2 · principal
 - **THEN** its accrued value counts as zero and no harvest is due
 
 #### Scenario: Nothing accrued at zero cost
-- **WHEN** a local node charges no gas and a scoped position has accrued nothing
+- **WHEN** a local node charges no gas and a policy's source has accrued nothing
 - **THEN** no harvest is due and the plan contains no executable
 
 ### Requirement: Earmarks follow policy edits
-Earmarks SHALL belong to a policy by name and record the policy version that split them. When a policy's legs change, its unspent earmarks SHALL be re-split by the new legs; when the policy or the earmark's source position is removed, they SHALL be released to free inventory with `W6114`. Each change SHALL be a state-only operation committed in the intent id and recorded as a spend, so conservation holds.
+Earmarks SHALL belong to a policy by name and record the policy version that split them. When a policy's legs change, its unspent earmarks SHALL be re-split by the new legs; when the policy or the earmark's source position is removed, or the source no longer attaches the policy, they SHALL be released to free inventory with `W6114`. Each change SHALL be a state-only operation committed in the intent id and recorded as a spend, so conservation holds.
 
 #### Scenario: Leg shares edited
 - **WHEN** a policy's legs change from 80/20 to 70/30 while 10 AERO of its earmarks are unspent
 - **THEN** the next plan re-splits those earmarks 7/3 as a state-only change and builds buckets from the new split
+
+#### Scenario: Source attaches another policy
+- **WHEN** a stake that referenced `policy.revenue` now references `policy.other` while 4 AERO of its `revenue` earmarks are unspent
+- **THEN** the next plan releases those 4 AERO to free inventory with `W6114` as a state-only change
 
 ### Requirement: Receipt proceeds split across legs
 Each proceed (source, origin, asset, amount) SHALL be split at settlement across the policy's legs in declaration order by integer floor shares, with the remainder to the last leg, giving one earmark per leg. The split SHALL need no price. Formal target: Kernel D `split_exact_u128`.
