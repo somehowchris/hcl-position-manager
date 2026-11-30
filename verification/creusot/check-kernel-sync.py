@@ -21,23 +21,46 @@ Verifies with zero external Python dependencies:
        then enforces 100% EXACT token-stream equality on the ENTIRE canonicalized body!
        Any added/removed error variant, arithmetic op, branch, guard, or mutability
        mismatch fails immediately!
-  3. Built-in `--self-test` mutation suite verifying negative cases (extra `Err(...)`
-     branch, mutated arithmetic op, mutated error variant, mutated loop mutability,
-     hidden code in OOB `else` branch, restoring-vs-Knuth swap, and at least one mutation per
-     Kernel D function and per Kernel C gate) ALL fail parity!
-  4. Every shared constant, enum variant set, and struct field definition matches identically.
+  3. Built-in `--self-test` mutation suite: body mutations (extra `Err(...)` branch, mutated
+     arithmetic op, mutated error variant, mutated loop mutability, hidden code in OOB `else`
+     branch, restoring-vs-Knuth swap, at least one per Kernel D function and per Kernel C
+     gate) and whole-source mutations (a helper rebound to a same-signature stub, aliased,
+     or reached through a glob; `#[requires(false)]`; weakened `ensures`, invariants and logic
+     specs; a removed or non-decreasing variant; a hand-written `PartialEq`; a shadowing
+     inline module) ALL fail for their stated reason, and the unmutated sources pass.
+  4. Every shared constant, enum variant set, struct field definition and `#[derive]` list
+     matches identically.
   5. ZERO `#[trusted]` escapes, zero deprecated `#[open]`/`#[predicate]`, zero `unsafe`,
      zero `.unwrap()` / `.expect()` / `panic!` anywhere in `verification/creusot/src/*.rs`.
-  6. Every mirrored function carries at least one `#[ensures(...)]` Pearlite postcondition,
-     and every `while` loop carries both `#[invariant(...)]` and `#[variant(...)]`.
+  6. Structural checks over parsed top-level items (`check_structure`), against the
+     production source where it carries the information:
+     - bindings: every helper, type and constant a mirrored body (and its production twin)
+       calls or names resolves through the file's own items and imports to the checked item
+       production uses, never to a stub, an alias or a glob; no item shadows a primitive or
+       prelude name;
+     - preconditions: a mirrored function assumes exactly `EXPECTED_REQUIRES` (nothing for
+       every public, total function), and only private helpers may assume anything;
+     - attributes: apart from `requires`/`ensures`, a mirrored function carries only
+       attributes its production twin carries (no `#[logic]` on a program function);
+     - loops: every `while` carries its own `#[invariant]`s and exactly one `#[variant]`, and a
+       slice loop's variant is the `<slice>@.len() - <idx>@` measure its header implies;
+     - contracts: production has no contracts to compare against, so each mirrored function's
+       requires/ensures/invariant/variant clauses and each `#[logic]` specification function
+       are pinned by digest (`EXPECTED_CONTRACT_DIGESTS`, `EXPECTED_LOGIC_DIGESTS`): a weakened
+       clause fails until the reviewed change updates the digest (`--print-digests`);
+     - items: mirror files hold only imports (crate-internal, unaliased), mirrored or
+       `#[logic]` functions and the mirrored enums, structs and constants; no `impl`, `trait`,
+       `mod`, `macro_rules!`, and each mirrored function is defined exactly once.
   7. `verification/creusot/Cargo.toml` & `Cargo.lock` pin crates.io `creusot-contracts = "0.8.0"`.
 """
 
 from __future__ import annotations
 
+import hashlib
 import pathlib
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -126,6 +149,68 @@ EXPECTED_STRUCTS: dict[str, tuple[str, str]] = {
 }
 
 
+# Pinned contract digests (`--print-digests`): per mirrored function, its requires/ensures and
+# loop invariant/variant clauses; per `#[logic]` specification function, its whole item.
+EXPECTED_CONTRACT_DIGESTS: dict[str, str] = {
+    "checked_mul_div_u64": "7f0b01904e48ee5d",
+    "mul_div_floor_u64": "4bfaca80ace0cb90",
+    "mul_div_ceil_u64": "525ff3719bb70acb",
+    "checked_mul_div_u128": "34e15d463caee619",
+    "mul_div_floor_u128": "34e55a1e6c75297c",
+    "mul_div_ceil_u128": "67687f8882b0b0ed",
+    "exceeds_drain_guard": "ba3f9fdbcc8d2a75",
+    "exceeds_drain_guard_u128": "ba3f9fdbcc8d2a75",
+    "exceeds_slippage_guard_u128": "439f5d58a5182018",
+    "inefficiency_gap_bps_u128": "5d49febd887bfd41",
+    "health_ratio_ge_bps": "d96f6fc3e9218223",
+    "verify_claim_attribution": "043a3555217ad56a",
+    "pro_rata_allocate_u128": "9f1bb1abdf84e4d0",
+    "aggregate_tree_nav": "a6206d39f89babb5",
+    "net_opposing_flows": "7fc620375309e16c",
+    "verify_flow_rewrite": "1966b8b9fa583f7b",
+    "verify_netting_rewrite": "187ab616ed637f0c",
+    "verify_topo_order": "d0c6181ab64cf5fb",
+    "evaluate_approval_gate": "ebfb8a2201a8a438",
+    "verify_approval_gate": "4914655933dc887b",
+    "evaluate_gate_freshness": "46c15e192caf2a12",
+    "split_exact_u128": "53593c84a39dc979",
+    "check_exact_allocation": "67dd106970201ed6",
+    "deviation_exceeds": "1588b6310ce06857",
+    "share_within_tolerance": "033ff5e155233a72",
+    "verify_round_conservation": "b4fecfd4f17ba561",
+    "evaluate_time_gate": "7d80e7ad7f22fb51",
+    "fee_drag_within_bps": "3cf210ab61e9b6b2",
+    "min_economic_amount": "7a3bec1c4e531984",
+    "compound_threshold_met": "33543d28a6040e90",
+    "mul_u128_wide": "19dc6584f20a3194",
+    "div_u256_by_u128_unchecked_bounds": "7c59b355053d4acb",
+    "div_step_knuth": "9df36b1f7e03ffb8",
+    "gt_u256_pair": "7462c70870313f85",
+    "ge_u256_pair": "691f590da7d9fb73",
+    "checked_sum_u128": "166dbe580c5cdd7a",
+    "contains_zero_u128": "bfb0865287ed02d7",
+    "le_u256_pair": "dc16b0420fc13fd2",
+    "add_u128_wide": "efb70dc48d737233",
+}
+EXPECTED_LOGIC_DIGESTS: dict[str, str] = {
+    "kernel_a_fixed_point_guards.rs::pow2_63": "9bf2f6911fafe227",
+    "kernel_a_fixed_point_guards.rs::pow2_64": "446fa28ffee0628b",
+    "kernel_a_fixed_point_guards.rs::pow2_128": "84697a5f7c1d0aa3",
+    "kernel_a_fixed_point_guards.rs::u256_pair_val": "bcfe88487e73958d",
+    "kernel_a_fixed_point_guards.rs::mul_div_bounds": "c37fcab36f3a6409",
+    "kernel_b_allocation_nav.rs::sum_seq": "e92540f4c91964a6",
+    "kernel_b_allocation_nav.rs::held_nav_spec": "e25e20ac6a15fda3",
+    "kernel_b_allocation_nav.rs::all_children_meet_min": "b7038ead9426ae72",
+    "kernel_b_allocation_nav.rs::is_nonzero_commitment": "1f49153a289d1af2",
+    "kernel_b_allocation_nav.rs::checkpoint_preserved": "724700710b9db872",
+    "kernel_c_schedule_approval.rs::edges_strictly_ranked": "72dfbbd11097f7b8",
+    "kernel_c_schedule_approval.rs::approval_authorized_spec": "a5cffdf757bf6e5b",
+    "kernel_d_policy_math.rs::sum_seq": "f2cca13592002483",
+    "kernel_d_policy_math.rs::all_positive": "762f823efd4997f8",
+    "kernel_d_policy_math.rs::is_floor_share": "81a225c0155626e8",
+}
+
+
 @dataclass(frozen=True)
 class FnItem:
     name: str
@@ -133,7 +218,6 @@ class FnItem:
     is_const: bool
     params: str
     ret: str
-    preceding_attrs: str
     body: str
 
 
@@ -612,39 +696,12 @@ def extract_all_fns(src: str) -> dict[str, FnItem]:
         ret = norm_ws(ret_raw[2:]) if ret_raw.startswith("->") else "()"
         body = cleaned[brace_idx + 1 : body_end]
 
-        start = m.start()
-        prefix = cleaned[max(0, start - 2500) : start]
-        lines = prefix.splitlines()
-        attr_lines: list[str] = []
-        bracket_depth = 0
-        for line in reversed(lines):
-            stripped = line.strip()
-            if not stripped:
-                if attr_lines and bracket_depth == 0:
-                    break
-                continue
-            opens = stripped.count("[") + stripped.count("(") + stripped.count("{")
-            closes = stripped.count("]") + stripped.count(")") + stripped.count("}")
-            bracket_depth += closes - opens
-            if stripped.startswith("#[") or bracket_depth > 0:
-                attr_lines.append(stripped)
-            elif attr_lines and (
-                stripped.endswith((",", "&&", "||", "=>", "==>", ")]"))
-                or stripped.startswith(
-                    ("&&", "||", "Ok(", "Err(", "ApprovalCheckResult::", "Rounding::", "])")
-                )
-            ):
-                attr_lines.append(stripped)
-            else:
-                break
-        attr_block = "\n".join(reversed(attr_lines))
         fns[name] = FnItem(
             name=name,
             is_pub=is_pub,
             is_const=is_const,
             params=params,
             ret=ret,
-            preceding_attrs=attr_block,
             body=body,
         )
     return fns
@@ -706,21 +763,693 @@ def extract_struct_fields(src: str, struct_name: str) -> list[str]:
     return [norm_ws(part) for part in body.split(",") if norm_ws(part)]
 
 
-def check_while_loops(src: str, filename: str) -> list[str]:
+# ---------------------------------------------------------------------------------------------
+# Structural item model: top-level items, imports, name bindings, contracts and loop attributes.
+# ---------------------------------------------------------------------------------------------
+
+FILE_TOKEN_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])'"
+    r"|[A-Za-z_][A-Za-z0-9_]*"
+    r"|0x[0-9a-fA-F_]+|[0-9][0-9_]*(?:u8|u16|u32|u64|u128|usize)?"
+    r"|<<=|>>=|\+=|-=|==|!=|<=|>=|&&|\|\||::|->|<<|>>|[^\s]"
+)
+IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+RUST_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+        "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+        "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+        "true", "type", "unsafe", "use", "where", "while",
+    }
+)
+# Names a mirrored body may take from the language rather than from the crate. No item or import
+# in a kernel or mirror file may shadow them.
+STD_NAMES: frozenset[str] = frozenset(
+    {
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+        "bool", "char", "str", "Option", "Some", "None", "Result", "Ok", "Err",
+    }
+)
+EXPECTED_CONSTS: dict[str, tuple[str, str]] = {
+    "BPS_DENOMINATOR": ("fixed_point.rs", "kernel_a_fixed_point_guards.rs"),
+}
+# The only glob import a file may carry; a crate-internal glob could supply a stub silently.
+ALLOWED_GLOB_IMPORTS: frozenset[str] = frozenset({"creusot_contracts::prelude"})
+# Top-level item kinds a mirror kernel file may hold. `impl`/`trait` could redefine operators or
+# methods the bodies use, `mod` could hide a second definition, `macro_rules!` could shadow
+# `pearlite!`.
+MIRROR_ITEM_KINDS: frozenset[str] = frozenset({"use", "fn", "enum", "struct", "const"})
+
+# Preconditions the mirror may assume, per function. Production functions are total, so a
+# mirrored function may assume one only if production keeps it private and every in-crate call
+# site establishes it (Creusot proves those call sites). Anything else, `#[requires(false)]`
+# included, is drift.
+EXPECTED_REQUIRES: dict[str, list[str]] = {
+    "div_u256_by_u128_unchecked_bounds": ["d@ > 0", "hi@ < d@"],
+    "div_step_knuth": [
+        "d1@ >= pow2_63() && d1@ < pow2_64()",
+        "d0@ < pow2_64()",
+        "u_lo@ < pow2_64()",
+        "u_hi@ < d1@ * pow2_64() + d0@",
+    ],
+}
+
+
+@dataclass(frozen=True)
+class Item:
+    kind: str
+    name: str
+    vis: str
+    attrs: tuple[tuple[str, ...], ...]
+    tokens: tuple[str, ...]
+    body: tuple[str, ...]
+
+
+@dataclass
+class ModuleTable:
+    file: str
+    items: dict[str, list[Item]]
+    imports: dict[str, list[str]]
+    globs: list[list[str]]
+    all_items: list[Item]
+    errors: list[str]
+
+
+@dataclass(frozen=True)
+class Binding:
+    scope: str
+    name: str
+    kind: str
+
+
+def tokenize_file(src: str) -> list[str]:
+    return FILE_TOKEN_RE.findall(strip_comments(strip_cfg_tests(src)))
+
+
+def is_ident(tok: str) -> bool:
+    return IDENT_RE.fullmatch(tok) is not None
+
+
+def _item_end(tokens: list[str], i: int, stop_at_brace: bool) -> int:
+    """Index of the token ending the item that starts its search at `i`: the first depth-0 `;`,
+    or (if `stop_at_brace`) the `}` closing the first depth-0 `{`."""
+    depth = 0
+    for j in range(i, len(tokens)):
+        tok = tokens[j]
+        if tok in ("(", "["):
+            depth += 1
+        elif tok in (")", "]"):
+            depth -= 1
+        elif tok == "{":
+            if depth == 0 and stop_at_brace:
+                return find_matching_delim(tokens, j, "{", "}")
+            depth += 1
+        elif tok == "}":
+            depth -= 1
+        elif tok == ";" and depth == 0:
+            return j
+    return -1
+
+
+def parse_items(tokens: list[str]) -> tuple[list[Item], list[str]]:
+    """Parse top-level items (with their outer attributes) from a file's token stream."""
+    items: list[Item] = []
     errors: list[str] = []
-    cleaned = strip_comments(src)
-    lines = cleaned.splitlines()
-    for idx, line in enumerate(lines):
-        if re.match(r"^\s*while\b", line):
-            window = "\n".join(lines[max(0, idx - 25) : idx])
-            if "#[invariant(" not in window:
-                errors.append(f"{filename}:{idx + 1}: `while` loop missing `#[invariant(...)]`")
-            if "#[variant(" not in window:
-                errors.append(f"{filename}:{idx + 1}: `while` loop missing `#[variant(...)]`")
+    i = 0
+    n = len(tokens)
+    while i < n:
+        attrs: list[tuple[str, ...]] = []
+        while i + 1 < n and tokens[i] == "#":
+            inner = tokens[i + 1] == "!"
+            open_idx = i + 2 if inner else i + 1
+            if open_idx >= n or tokens[open_idx] != "[":
+                break
+            close = find_matching_delim(tokens, open_idx, "[", "]")
+            if close == -1:
+                errors.append("unbalanced attribute")
+                return (items, errors)
+            if inner:
+                items.append(Item("inner_attr", "", "", (tuple(tokens[open_idx + 1 : close]),), (), ()))
+            else:
+                attrs.append(tuple(tokens[open_idx + 1 : close]))
+            i = close + 1
+        if i >= n:
+            if attrs:
+                errors.append("attributes at end of file")
+            break
+        start = i
+        vis = ""
+        if tokens[i] == "pub":
+            vis = "pub"
+            i += 1
+            if i < n and tokens[i] == "(":
+                close = find_matching_delim(tokens, i, "(", ")")
+                vis = "pub(" + " ".join(tokens[i + 1 : close]) + ")"
+                i = close + 1
+        while i + 1 < n and tokens[i] in ("const", "async", "unsafe") and tokens[i + 1] in (
+            "fn",
+            "async",
+            "unsafe",
+        ):
+            i += 1
+        kw = tokens[i] if i < n else ""
+        name = tokens[i + 1] if i + 1 < n and is_ident(tokens[i + 1]) else ""
+        body: tuple[str, ...] = ()
+        if kw == "fn":
+            end = _item_end(tokens, i, stop_at_brace=True)
+            if end == -1 or tokens[end] != "}":
+                errors.append(f"fn `{name}` without a body")
+                return (items, errors)
+            open_idx = next(j for j in range(i, end) if tokens[j] == "{" and _depth0(tokens, i, j))
+            body = tuple(tokens[open_idx + 1 : end])
+        elif kw in ("use", "const", "static", "type"):
+            end = _item_end(tokens, i, stop_at_brace=False)
+            if kw == "static" and name == "mut":
+                name = tokens[i + 2]
+        elif kw in ("enum", "struct", "union", "trait", "impl", "mod"):
+            end = _item_end(tokens, i, stop_at_brace=True)
+            if kw == "impl":
+                name = ""
+        elif kw == "macro_rules" and i + 2 < n and tokens[i + 1] == "!":
+            name = tokens[i + 2]
+            delim = i + 3
+            if delim < n and tokens[delim] == "{":
+                end = find_matching_delim(tokens, delim, "{", "}")
+            else:
+                end = _item_end(tokens, i, stop_at_brace=False)
+        elif kw == "extern":
+            end = _item_end(tokens, i, stop_at_brace=True)
+            name = ""
+        else:
+            items.append(Item("unknown", kw, vis, tuple(attrs), (kw,), ()))
+            i += 1
+            continue
+        if end == -1:
+            errors.append(f"unterminated `{kw}` item `{name}`")
+            return (items, errors)
+        items.append(Item(kw, name, vis, tuple(attrs), tuple(tokens[start : end + 1]), body))
+        i = end + 1
+    return (items, errors)
+
+
+def _depth0(tokens: list[str], start: int, idx: int) -> bool:
+    depth = 0
+    for j in range(start, idx):
+        if tokens[j] in ("(", "["):
+            depth += 1
+        elif tokens[j] in (")", "]"):
+            depth -= 1
+    return depth == 0
+
+
+def _split_top_level_commas(tokens: list[str]) -> list[list[str]]:
+    groups: list[list[str]] = [[]]
+    depth = 0
+    for tok in tokens:
+        if tok in ("{", "(", "["):
+            depth += 1
+        elif tok in ("}", ")", "]"):
+            depth -= 1
+        if tok == "," and depth == 0:
+            groups.append([])
+        else:
+            groups[-1].append(tok)
+    return [g for g in groups if g]
+
+
+def parse_use_tree(tokens: list[str], prefix: list[str]) -> list[tuple[str, list[str]]]:
+    """Expand a `use` tree into `(local_name, full_path)` pairs (`*` for a glob)."""
+    out: list[tuple[str, list[str]]] = []
+    path = list(prefix)
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "::":
+            i += 1
+            continue
+        if tok == "{":
+            close = find_matching_delim(tokens, i, "{", "}")
+            for group in _split_top_level_commas(tokens[i + 1 : close]):
+                out.extend(parse_use_tree(group, path))
+            i = close + 1
+            continue
+        if tok == "*":
+            out.append(("*", path))
+            i += 1
+            continue
+        if tok == "self" and i == len(tokens) - 1 and path:
+            out.append((path[-1], path))
+            i += 1
+            continue
+        if is_ident(tok):
+            path = path + [tok]
+            i += 1
+            if i < len(tokens) and tokens[i] == "as":
+                alias = tokens[i + 1] if i + 1 < len(tokens) else "_"
+                if alias != "_":
+                    out.append((alias, path))
+                i += 2
+                continue
+            if i >= len(tokens) or tokens[i] != "::":
+                out.append((tok, path))
+            continue
+        out.append(("<invalid>", path + [tok]))
+        i += 1
+    return out
+
+
+def build_module_table(file: str, src: str) -> ModuleTable:
+    items, errors = parse_items(tokenize_file(src))
+    table = ModuleTable(file=file, items={}, imports={}, globs=[], all_items=items, errors=errors)
+    for item in items:
+        if item.kind == "use":
+            tree = list(item.tokens[item.tokens.index("use") + 1 : -1])
+            for local, path in parse_use_tree(tree, []):
+                if local == "<invalid>":
+                    table.errors.append(f"unparsed import `{' '.join(item.tokens)}`")
+                elif local == "*":
+                    table.globs.append(path)
+                elif local in table.imports:
+                    table.errors.append(f"`{local}` is imported twice")
+                else:
+                    table.imports[local] = path
+        elif item.name and item.kind not in ("impl", "extern", "unknown", "inner_attr"):
+            table.items.setdefault(item.name, []).append(item)
+    for name in set(table.items) & set(table.imports):
+        table.errors.append(f"`{name}` is both defined and imported")
+    for name, defs in table.items.items():
+        if len(defs) > 1:
+            table.errors.append(f"`{name}` is defined {len(defs)} times at top level")
+    for name in (set(table.items) | set(table.imports)) & STD_NAMES:
+        table.errors.append(f"`{name}` shadows the primitive or prelude name `{name}`")
+    for path in table.globs:
+        joined = "::".join(path)
+        if joined not in ALLOWED_GLOB_IMPORTS:
+            table.errors.append(f"glob import `{joined}::*` could supply an unchecked binding")
+    return table
+
+
+def module_of(file: str) -> str | None:
+    return None if file == "lib.rs" else file.removesuffix(".rs")
+
+
+def resolve_item_in(tables: dict[str, ModuleTable], file: str, name: str, depth: int) -> Binding | str:
+    if depth > 8:
+        return f"import cycle at `{file}::{name}`"
+    table = tables.get(file)
+    if table is None:
+        return f"unknown module file `{file}`"
+    if name in table.items:
+        kind = table.items[name][0].kind
+        if kind == "mod":
+            return Binding(f"{name}.rs", "<module>", "mod")
+        return Binding(file, name, kind)
+    if name in table.imports:
+        return resolve_path(tables, file, table.imports[name], depth + 1)
+    if name in STD_NAMES:
+        return Binding("std", name, "std")
+    return f"`{name}` is unresolved in `{file}`"
+
+
+def resolve_path(tables: dict[str, ModuleTable], file: str, path: list[str], depth: int) -> Binding | str:
+    """Resolve an import or expression path to the item it names (extra segments, such as an
+    enum variant, are left to the caller)."""
+    head = path[0]
+    if head not in ("crate", "self", "super"):
+        table = tables.get(file)
+        if table is not None and (head in table.items or head in table.imports):
+            binding = resolve_item_in(tables, file, head, depth + 1)
+            for seg in path[1:]:
+                if not (isinstance(binding, Binding) and binding.kind == "mod"):
+                    break
+                binding = resolve_item_in(tables, binding.scope, seg, depth + 1)
+            return binding
+        if head in STD_NAMES:
+            return Binding("std", head, "std")
+        return Binding("extern", "::".join(path), "extern")
+    if head == "self":
+        mod = module_of(file)
+        segs = ([mod] if mod else []) + path[1:]
+    else:
+        segs = path[1:]
+    if not segs:
+        return f"empty path `{'::'.join(path)}`"
+    first_file = segs[0] + ".rs"
+    if first_file in tables and first_file != "lib.rs":
+        if len(segs) == 1:
+            return Binding(first_file, "<module>", "mod")
+        return resolve_item_in(tables, first_file, segs[1], depth + 1)
+    if "lib.rs" in tables:
+        return resolve_item_in(tables, "lib.rs", segs[0], depth + 1)
+    return f"unresolvable path `{'::'.join(path)}`"
+
+
+def body_references(tokens: list[str], file_names: frozenset[str] = frozenset()) -> list[list[str]]:
+    """Paths a body takes from outside itself: calls, path heads (`X::`), macros, capitalised
+    names (types, constants, struct literals) and any bare name the file defines or imports (a
+    helper passed as a value). Other bare names are locals or fields and are skipped."""
+    local_items = {
+        tokens[k + 1]
+        for k in range(len(tokens) - 1)
+        if tokens[k] in ("const", "static", "fn") and is_ident(tokens[k + 1])
+    }
+    refs: list[list[str]] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        prev = tokens[i - 1] if i else ""
+        if not is_ident(tok) or prev in (".", "::"):
+            i += 1
+            continue
+        path = [tok]
+        j = i
+        while j + 2 < n and tokens[j + 1] == "::" and is_ident(tokens[j + 2]):
+            path.append(tokens[j + 2])
+            j += 2
+        nxt = tokens[j + 1] if j + 1 < n else ""
+        if tok in ("crate", "self", "super"):
+            if len(path) > 1:
+                refs.append(path)
+        elif tok in RUST_KEYWORDS or tok in local_items:
+            pass
+        elif len(path) > 1 or nxt in ("(", "!") or tok[0].isupper() or tok in file_names:
+            refs.append(path)
+        i = j + 1
+    return refs
+
+
+def resolve_reference(tables: dict[str, ModuleTable], file: str, path: list[str]) -> tuple[str, Binding | str]:
+    """Return `(written_name, binding)` for a body reference: the written name is the segment
+    naming the item (the alias, if the file imports one)."""
+    if path[0] in ("crate", "self", "super"):
+        binding = resolve_path(tables, file, path, 0)
+        names_module = path[0] != "self" and len(path) > 2 and f"{path[1]}.rs" in tables
+        return (path[2] if names_module else path[1], binding)
+    binding = resolve_item_in(tables, file, path[0], 0)
+    written = path[0]
+    seg = 1
+    while isinstance(binding, Binding) and binding.kind == "mod" and seg < len(path):
+        written = path[seg]
+        binding = resolve_item_in(tables, binding.scope, path[seg], 0)
+        seg += 1
+    return (written, binding)
+
+
+def expected_scope(name: str, side: int) -> str | None:
+    for table in (
+        EXPECTED_PUBLIC_FUNCTIONS,
+        EXPECTED_INTERNAL_FUNCTIONS,
+        EXPECTED_ENUMS,
+        EXPECTED_STRUCTS,
+        EXPECTED_CONSTS,
+    ):
+        if name in table:
+            return table[name][side]
+    if name in STD_NAMES:
+        return "std"
+    return None
+
+
+def strip_token_attrs(tokens: tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i] == "#" and i + 1 < len(tokens) and tokens[i + 1] == "[":
+            i = find_matching_delim(list(tokens), i + 1, "[", "]") + 1
+            continue
+        out.append(tokens[i])
+        i += 1
+    return out
+
+
+def check_body_bindings(
+    tables: dict[str, ModuleTable], file: str, fn_name: str, body: tuple[str, ...], side: int
+) -> list[str]:
+    """Every name a mirrored body takes from outside must bind to the checked item production
+    binds it to (side 0 = production file, side 1 = mirror file), never to a stub or alias."""
+    errors: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    file_names = frozenset(tables[file].items) | frozenset(tables[file].imports)
+    for path in body_references(strip_token_attrs(body), file_names):
+        written, binding = resolve_reference(tables, file, path)
+        if (written, repr(binding)) in seen:
+            continue
+        seen.add((written, repr(binding)))
+        expected = expected_scope(written, side)
+        if isinstance(binding, str):
+            errors.append(f"{file}::{fn_name}: `{written}` does not resolve ({binding})")
+        elif expected is None:
+            errors.append(
+                f"{file}::{fn_name}: `{written}` resolves to `{binding.scope}::{binding.name}`, "
+                "which the parity check does not cover"
+            )
+        elif (binding.scope, binding.name) != (expected, written) and not (
+            expected == "std" and binding.scope == "std"
+        ):
+            errors.append(
+                f"{file}::{fn_name}: `{written}` resolves to `{binding.scope}::{binding.name}`, "
+                f"expected `{expected}::{written}`"
+            )
     return errors
 
 
-def load_mirrored_functions() -> tuple[dict[str, FnItem], dict[str, FnItem]]:
+def attr_name(attr: tuple[str, ...]) -> str:
+    parts: list[str] = []
+    for tok in attr:
+        if tok in ("(", "=", "["):
+            break
+        parts.append(tok)
+    return "".join(parts)
+
+
+def attr_args(attr: tuple[str, ...]) -> tuple[str, ...]:
+    if len(attr) >= 3 and attr[1] == "(" and attr[-1] == ")":
+        return attr[2:-1]
+    return ()
+
+
+def norm_clause(text: str) -> str:
+    return " ".join(FILE_TOKEN_RE.findall(text))
+
+
+def split_body_attrs(body: tuple[str, ...]) -> tuple[list[tuple[list[tuple[str, ...]], list[str]]], list[tuple[str, ...]]]:
+    """Return `(loops, statement_attrs)`: each `while` loop with the attributes directly
+    attached to it and its header tokens, and every other in-body attribute."""
+    loops: list[tuple[list[tuple[str, ...]], list[str]]] = []
+    statement_attrs: list[tuple[str, ...]] = []
+    pending: list[tuple[str, ...]] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        if body[i] == "#" and i + 1 < n and body[i + 1] == "[":
+            close = find_matching_delim(list(body), i + 1, "[", "]")
+            pending.append(tuple(body[i + 2 : close]))
+            i = close + 1
+            continue
+        if body[i] == "while":
+            open_idx = next((j for j in range(i, n) if body[j] == "{"), n)
+            loops.append((pending, list(body[i + 1 : open_idx])))
+            pending = []
+        elif pending:
+            statement_attrs.extend(pending)
+            pending = []
+        i += 1
+    statement_attrs.extend(pending)
+    return (loops, statement_attrs)
+
+
+def contract_lines(item: Item) -> list[str]:
+    lines = [
+        f"{attr_name(a)}: {' '.join(attr_args(a))}"
+        for a in item.attrs
+        if attr_name(a) in ("requires", "ensures")
+    ]
+    loops, _ = split_body_attrs(item.body)
+    for k, (attrs, _) in enumerate(loops, start=1):
+        lines.extend(f"loop{k}.{attr_name(a)}: {' '.join(attr_args(a))}" for a in attrs)
+    return lines
+
+
+def digest(lines: list[str]) -> str:
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
+
+
+def logic_item_digest(item: Item) -> str:
+    attrs = [" ".join(a) for a in item.attrs if attr_name(a) != "doc"]
+    return digest(attrs + [" ".join(item.tokens)])
+
+
+def top_level_fn(table: ModuleTable, name: str) -> Item | None:
+    defs = [it for it in table.items.get(name, []) if it.kind == "fn"]
+    return defs[0] if len(defs) == 1 else None
+
+
+def is_logic_fn(item: Item) -> bool:
+    return any(attr_name(a) == "logic" for a in item.attrs)
+
+
+def current_digests(cre_tables: dict[str, ModuleTable]) -> tuple[dict[str, str], dict[str, str]]:
+    contracts: dict[str, str] = {}
+    logic: dict[str, str] = {}
+    for fn_name, (_, creusot_file) in {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}.items():
+        item = top_level_fn(cre_tables[creusot_file], fn_name)
+        if item is not None:
+            contracts[fn_name] = digest(contract_lines(item))
+    for file, table in sorted(cre_tables.items()):
+        for item in table.all_items:
+            if item.kind == "fn" and is_logic_fn(item):
+                logic[f"{file}::{item.name}"] = logic_item_digest(item)
+    return (contracts, logic)
+
+
+def check_structure(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[list[str], int]:
+    """Bindings, preconditions, contracts, loop attributes and items of every mirrored function,
+    checked structurally against the production source. Returns `(errors, loops_checked)`."""
+    errors: list[str] = []
+    prod_tables = {name: build_module_table(name, src) for name, src in prod_src.items()}
+    cre_tables = {name: build_module_table(name, src) for name, src in cre_src.items()}
+    for side_tables in (prod_tables, cre_tables):
+        for name, table in sorted(side_tables.items()):
+            errors.extend(f"{name}: {err}" for err in table.errors)
+
+    # Mirror files hold only imports, mirrored or `#[logic]` functions, enums, structs, consts.
+    expected_fns = {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}
+    expected_types = {**EXPECTED_ENUMS, **EXPECTED_STRUCTS, **EXPECTED_CONSTS}
+    for name, table in sorted(cre_tables.items()):
+        for item in table.all_items:
+            if name == "lib.rs":
+                if item.kind not in ("use", "inner_attr") and not (
+                    item.kind == "mod" and item.tokens[-1] == ";"
+                ):
+                    errors.append(f"lib.rs: forbidden `{item.kind}` item `{item.name}`")
+                continue
+            if item.kind not in MIRROR_ITEM_KINDS:
+                errors.append(f"{name}: forbidden `{item.kind}` item `{item.name}` in a mirror file")
+            elif item.kind == "fn" and not is_logic_fn(item) and expected_fns.get(item.name, ("", ""))[1] != name:
+                errors.append(f"{name}: program function `{item.name}` mirrors no production function")
+            elif item.kind in ("enum", "struct", "const") and expected_types.get(item.name, ("", ""))[1] != name:
+                # An extra type or constant could shadow a prelude name the contracts use (`Int`).
+                errors.append(f"{name}: {item.kind} `{item.name}` mirrors no production {item.kind}")
+        if name == "lib.rs":
+            continue
+        # Imports name checked items by their own name, inside the crate (no alias, no extern).
+        for local, path in table.imports.items():
+            if path[0] not in ("crate", "self", "super"):
+                errors.append(f"{name}: external import `{'::'.join(path)}` in a mirror file")
+            elif path[-1] != local:
+                errors.append(f"{name}: import alias `{'::'.join(path)} as {local}` in a mirror file")
+
+    # Every mirrored function is defined exactly once in its file, at any depth, on both sides.
+    for fn_name, (prod_file, creusot_file) in expected_fns.items():
+        for file, src in ((prod_file, prod_src[prod_file]), (creusot_file, cre_src[creusot_file])):
+            count = len(re.findall(rf"\bfn\s+{re.escape(fn_name)}\s*[<(]", strip_comments(strip_cfg_tests(src))))
+            if count != 1:
+                errors.append(f"{file}::{fn_name} defined {count} times")
+
+    # Shared enums and structs derive the same traits (no hand-written `PartialEq`).
+    for type_name, (prod_file, creusot_file) in {**EXPECTED_ENUMS, **EXPECTED_STRUCTS}.items():
+        derives = []
+        for table in (prod_tables[prod_file], cre_tables[creusot_file]):
+            defs = table.items.get(type_name, [])
+            derives.append(sorted(" ".join(a) for d in defs for a in d.attrs if attr_name(a) == "derive"))
+        if derives[0] != derives[1]:
+            errors.append(f"{type_name}: derive mismatch\n  prod   : {derives[0]}\n  creusot: {derives[1]}")
+
+    loops_checked = 0
+    contracts, logic = current_digests(cre_tables)
+    for fn_name, (prod_file, creusot_file) in expected_fns.items():
+        p_item = top_level_fn(prod_tables[prod_file], fn_name)
+        c_item = top_level_fn(cre_tables[creusot_file], fn_name)
+        if p_item is None or c_item is None:
+            errors.append(f"{fn_name}: not a single top-level function in both {prod_file} and {creusot_file}")
+            continue
+        where = f"{creusot_file}::{fn_name}"
+
+        # Bindings: every called helper, type and constant is the checked one, on both sides.
+        errors.extend(check_body_bindings(prod_tables, prod_file, fn_name, p_item.body, 0))
+        errors.extend(check_body_bindings(cre_tables, creusot_file, fn_name, c_item.body, 1))
+
+        # Attributes: contracts aside, the mirror carries only attributes production carries.
+        prod_attrs = {" ".join(a) for a in p_item.attrs if attr_name(a) != "doc"}
+        for attr in c_item.attrs:
+            if attr_name(attr) in ("requires", "ensures", "doc"):
+                continue
+            if " ".join(attr) not in prod_attrs:
+                errors.append(f"{where}: attribute `#[{' '.join(attr)}]` is not on the production function")
+
+        # Preconditions: none unless listed, and only on private helpers.
+        requires = [" ".join(attr_args(a)) for a in c_item.attrs if attr_name(a) == "requires"]
+        expected_requires = [norm_clause(c) for c in EXPECTED_REQUIRES.get(fn_name, [])]
+        if requires != expected_requires:
+            errors.append(
+                f"{where}: precondition(s) {requires} differ from the expected {expected_requires}; "
+                f"production `{fn_name}` assumes nothing else of its inputs"
+            )
+        if expected_requires and (p_item.vis or c_item.vis):
+            errors.append(f"{where}: a precondition is allowed only on a private helper")
+        if not any(attr_name(a) == "ensures" for a in c_item.attrs):
+            errors.append(f"{where}: missing `#[ensures(...)]` Pearlite contract")
+
+        # Loops: each `while` carries its own invariant(s) and exactly one variant; a slice loop's
+        # variant is the measure its header implies.
+        loops, statement_attrs = split_body_attrs(c_item.body)
+        _, prod_statement_attrs = split_body_attrs(p_item.body)
+        for k, (attrs, header) in enumerate(loops, start=1):
+            loops_checked += 1
+            names = [attr_name(a) for a in attrs]
+            if names.count("invariant") < 1:
+                errors.append(f"{where}: loop {k} has no `#[invariant]`")
+            if names.count("variant") != 1:
+                errors.append(f"{where}: loop {k} has {names.count('variant')} `#[variant]` attributes, expected 1")
+            for other in sorted(set(names) - {"invariant", "variant"}):
+                errors.append(f"{where}: loop {k} carries `#[{other}]`")
+            if len(header) == 7 and header[1] == "<" and header[3:] == [".", "len", "(", ")"]:
+                idx, slice_name = header[0], header[2]
+                want = (slice_name, "@", ".", "len", "(", ")", "-", idx, "@")
+                for a in attrs:
+                    if attr_name(a) == "variant" and attr_args(a) != want:
+                        errors.append(
+                            f"{where}: loop {k} variant measure `{' '.join(attr_args(a))}` is not "
+                            f"`{slice_name}@.len() - {idx}@` for `while {idx} < {slice_name}.len()`"
+                        )
+        if [" ".join(a) for a in statement_attrs] != [" ".join(a) for a in prod_statement_attrs]:
+            errors.append(f"{where}: in-body attributes {statement_attrs} differ from production")
+
+        # Contracts (postconditions, invariants, variants) are pinned: production has none to
+        # compare against, so a weakened clause must show up as a reviewed digest change.
+        pinned = EXPECTED_CONTRACT_DIGESTS.get(fn_name)
+        if contracts.get(fn_name) != pinned:
+            errors.append(
+                f"{where}: contract digest {contracts.get(fn_name)} != pinned {pinned} "
+                "(a requires/ensures/invariant/variant clause changed; review it, then run "
+                "`--print-digests` and update EXPECTED_CONTRACT_DIGESTS)"
+            )
+
+    # `#[logic]` specification functions are pinned the same way: weakening `all_positive` or
+    # `sum_seq` weakens every contract that uses them without touching the contract text.
+    for key in sorted(set(logic) | set(EXPECTED_LOGIC_DIGESTS)):
+        if logic.get(key) != EXPECTED_LOGIC_DIGESTS.get(key):
+            errors.append(
+                f"{key}: logic digest {logic.get(key)} != pinned {EXPECTED_LOGIC_DIGESTS.get(key)} "
+                "(review the specification change, then run `--print-digests` and update "
+                "EXPECTED_LOGIC_DIGESTS)"
+            )
+    return (errors, loops_checked)
+
+
+def load_sources() -> tuple[dict[str, str], dict[str, str]]:
+    """Read every production kernel source and every Creusot mirror source, keyed by file name."""
+    prod_src = {p.name: p.read_text(encoding="utf-8") for p in sorted(PROD_DIR.glob("*.rs"))}
+    cre_src = {p.name: p.read_text(encoding="utf-8") for p in sorted(CREUSOT_DIR.glob("*.rs"))}
+    return (prod_src, cre_src)
+
+
+def load_mirrored_functions(
+    prod_src: dict[str, str], cre_src: dict[str, str]
+) -> tuple[dict[str, FnItem], dict[str, FnItem]]:
     """Load every expected function from production and mirror, keyed by bare name."""
     prod: dict[str, FnItem] = {}
     cre: dict[str, FnItem] = {}
@@ -731,20 +1460,280 @@ def load_mirrored_functions() -> tuple[dict[str, FnItem], dict[str, FnItem]]:
         **EXPECTED_INTERNAL_FUNCTIONS,
     }.items():
         if prod_file not in prod_files:
-            prod_files[prod_file] = extract_all_fns((PROD_DIR / prod_file).read_text(encoding="utf-8"))
+            prod_files[prod_file] = extract_all_fns(prod_src[prod_file])
         if creusot_file not in cre_files:
-            cre_files[creusot_file] = extract_all_fns(
-                (CREUSOT_DIR / creusot_file).read_text(encoding="utf-8")
-            )
+            cre_files[creusot_file] = extract_all_fns(cre_src[creusot_file])
         prod[fn_name] = prod_files[prod_file][fn_name]
         cre[fn_name] = cre_files[creusot_file][fn_name]
     return (prod, cre)
 
 
+SourceTransform = Callable[[dict[str, str]], dict[str, str]]
+
+KA = "kernel_a_fixed_point_guards.rs"
+KB = "kernel_b_allocation_nav.rs"
+KC = "kernel_c_schedule_approval.rs"
+KD = "kernel_d_policy_math.rs"
+
+
+def _sub(fname: str, old: str, new: str) -> SourceTransform:
+    def apply(src: dict[str, str]) -> dict[str, str]:
+        text = src[fname]
+        assert text.count(old) == 1, f"self-test anchor {old!r} found {text.count(old)} times in {fname}"
+        return {**src, fname: text.replace(old, new)}
+
+    return apply
+
+
+def _append(fname: str, extra: str) -> SourceTransform:
+    return lambda src: {**src, fname: src[fname] + "\n" + extra}
+
+
+def _chain(*transforms: SourceTransform) -> SourceTransform:
+    def apply(src: dict[str, str]) -> dict[str, str]:
+        for transform in transforms:
+            src = transform(src)
+        return src
+
+    return apply
+
+
+def _shadow_split_exact_in_inline_module(src: dict[str, str]) -> dict[str, str]:
+    """Stub the real `split_exact_u128` and keep a faithful copy in an inline module."""
+    text = src[KD]
+    start = text.index("#[ensures((^out)@.len() == out@.len())]")
+    body_open = text.index("{", text.index("pub fn split_exact_u128(", start))
+    depth = 0
+    for end in range(body_open, len(text)):
+        if text[end] == "{":
+            depth += 1
+        elif text[end] == "}":
+            depth -= 1
+            if depth == 0:
+                break
+    faithful = text[start : end + 1]
+    stubbed = text[start:body_open] + "{\n    Ok(())\n}"
+    shadow = "\nmod shadow {\n    use super::*;\n\n" + faithful + "\n}\n"
+    return {**src, KD: text.replace(faithful, stubbed) + shadow}
+
+
+_PRO_RATA_STUB = """/// Same-signature stub: allocates nothing and reports no remainder.
+#[ensures(result == Ok(0u128))]
+pub fn pro_rata_allocate_u128(
+    total: u128,
+    weights: &[u128],
+    out: &mut [u128],
+) -> Result<u128, crate::kernel_a_fixed_point_guards::KernelMathError> {
+    Ok(0)
+}
+"""
+_KD_KERNEL_B_IMPORT = "use crate::kernel_b_allocation_nav::{pro_rata_allocate_u128, verify_claim_attribution};"
+_KD_KERNEL_A_IMPORT = (
+    "    BPS_DENOMINATOR, KernelMathError, Rounding, checked_mul_div_u128, mul_u128_wide,\n};"
+)
+
+# Whole-source mutations: each rewrites the mirror sources and must make `collect_errors`
+# report an error containing the stated text (the binding, precondition, contract, loop or
+# item check it targets), not merely some error.
+SOURCE_MUTATIONS: list[tuple[str, SourceTransform, str]] = [
+    # P2-2 (a): `split_exact_u128`'s pro-rata call rebound to a same-signature stub.
+    (
+        "rebind_pro_rata_to_stub_in_other_module",
+        _chain(
+            _sub(
+                KD,
+                _KD_KERNEL_B_IMPORT,
+                "use crate::kernel_b_allocation_nav::verify_claim_attribution;\n"
+                "use crate::kernel_c_schedule_approval::pro_rata_allocate_u128;",
+            ),
+            _append(KC, _PRO_RATA_STUB),
+        ),
+        "`pro_rata_allocate_u128` resolves to",
+    ),
+    (
+        "rebind_pro_rata_to_local_stub",
+        _chain(
+            _sub(KD, _KD_KERNEL_B_IMPORT, "use crate::kernel_b_allocation_nav::verify_claim_attribution;"),
+            _append(KD, _PRO_RATA_STUB),
+        ),
+        "`pro_rata_allocate_u128` resolves to",
+    ),
+    (
+        "rebind_pro_rata_through_glob_import",
+        _chain(
+            _sub(
+                KD,
+                _KD_KERNEL_B_IMPORT,
+                "use crate::kernel_b_allocation_nav::verify_claim_attribution;\n"
+                "use crate::kernel_c_schedule_approval::*;",
+            ),
+            _append(KC, _PRO_RATA_STUB),
+        ),
+        "glob import",
+    ),
+    # P2-2 (b): a vacuous precondition on the total gate-freshness function.
+    (
+        "gate_freshness_requires_false",
+        _sub(
+            KC,
+            "#[ensures(match result {\n    GateFreshness::Fresh =>",
+            "#[requires(false)]\n#[ensures(match result {\n    GateFreshness::Fresh =>",
+        ),
+        "precondition",
+    ),
+    # Sibling gaps: a helper swapped for another of the same signature, a constant or an enum
+    # rebound, a primitive shadowed.
+    (
+        "helper_swapped_mul_wide_for_add_wide",
+        _sub(
+            KD,
+            _KD_KERNEL_A_IMPORT,
+            "    BPS_DENOMINATOR, KernelMathError, Rounding, checked_mul_div_u128,\n};\n"
+            "use self::add_u128_wide as mul_u128_wide;",
+        ),
+        "`mul_u128_wide` resolves to",
+    ),
+    (
+        "const_rebound_bps_denominator",
+        _chain(
+            _sub(
+                KD,
+                _KD_KERNEL_A_IMPORT,
+                "    KernelMathError, Rounding, checked_mul_div_u128, mul_u128_wide,\n};",
+            ),
+            _append(KD, "const BPS_DENOMINATOR: u32 = 10_001;\n"),
+        ),
+        "`BPS_DENOMINATOR` resolves to",
+    ),
+    (
+        "enum_rebound_kernel_math_error",
+        _chain(
+            _sub(
+                KD,
+                _KD_KERNEL_A_IMPORT,
+                "    BPS_DENOMINATOR, Rounding, checked_mul_div_u128, mul_u128_wide,\n};\n"
+                "use crate::kernel_c_schedule_approval::KernelMathError;",
+            ),
+            _append(
+                KC,
+                "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n"
+                "pub enum KernelMathError {\n    DivisionByZero,\n    Overflow,\n    Underflow,\n"
+                "    InvalidBps,\n    InvalidInput,\n}\n",
+            ),
+        ),
+        "`KernelMathError` resolves to",
+    ),
+    (
+        "struct_shadows_pearlite_int",
+        _append(KD, "pub struct Int;\n"),
+        "struct `Int` mirrors no production struct",
+    ),
+    (
+        "primitive_shadowed_by_module_alias",
+        _append(KD, "use crate::kernel_c_schedule_approval as u128;\n"),
+        "shadows",
+    ),
+    # Sibling gaps: weakened or dropped postconditions, loop invariants and logic specs.
+    (
+        "ensures_weakened_gate_freshness_stale_arm",
+        _sub(
+            KC,
+            "    GateFreshness::Stale =>\n"
+            "        gate_block@ >= plan_block@ && now_secs@.abs_diff(gate_ts@) > max_gate_age_secs@,",
+            "    GateFreshness::Stale => true,",
+        ),
+        "contract digest",
+    ),
+    (
+        "ensures_replaced_by_true_compound_threshold",
+        _sub(
+            KD,
+            "#[ensures(result == (\n"
+            "    accrued_base@ * accrued_base@ >= cost_base@ * (2 * principal_base@ + cost_base@)\n"
+            "))]",
+            "#[ensures(true)]",
+        ),
+        "contract digest",
+    ),
+    (
+        "ensures_dropped_add_wide_carry_bound",
+        _sub(KD, "#[ensures(result.0@ <= 1)]\n", ""),
+        "contract digest",
+    ),
+    (
+        "ensures_sum_mismatch_unbounded",
+        _sub(
+            KD,
+            "        && sum_seq(amounts@) <= u128::MAX@\n        && sum_seq(amounts@) != total@,",
+            "        && sum_seq(amounts@) != total@,",
+        ),
+        "contract digest",
+    ),
+    (
+        "invariant_weakened_contains_zero",
+        _sub(KD, "#[invariant(all_positive(values@.subsequence(0, i@)))]", "#[invariant(true)]"),
+        "contract digest",
+    ),
+    (
+        "logic_spec_weakened_all_positive",
+        _sub(
+            KD,
+            "pearlite! { forall<k: Int> 0 <= k && k < values.len() ==> values[k]@ > 0 }",
+            "pearlite! { true }",
+        ),
+        "logic digest",
+    ),
+    (
+        "variant_removed_second_pro_rata_loop",
+        _sub(KB, "    #[variant(weights@.len() - i@)]\n", ""),
+        "#[variant]",
+    ),
+    (
+        "variant_measure_not_decreasing",
+        _sub(KD, "#[variant(values@.len() - i@)]", "#[variant(values@.len())]"),
+        "variant measure",
+    ),
+    # Sibling gaps: an attribute or item that changes what is proven without touching a body.
+    (
+        "logic_attr_on_program_fn",
+        _sub(KD, "pub fn verify_round_conservation(", "#[logic(open)]\npub fn verify_round_conservation("),
+        "not on the production function",
+    ),
+    (
+        "derive_partial_eq_replaced_by_impl",
+        _chain(
+            _sub(
+                KC,
+                "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\npub enum GateFreshness",
+                "#[derive(Clone, Copy, Debug, Eq, Hash)]\npub enum GateFreshness",
+            ),
+            _append(
+                KC,
+                "impl PartialEq for GateFreshness {\n"
+                "    fn eq(&self, _other: &Self) -> bool {\n        true\n    }\n}\n",
+            ),
+        ),
+        "forbidden `impl`",
+    ),
+    (
+        "shadow_split_exact_in_inline_module",
+        _shadow_split_exact_in_inline_module,
+        "defined 2 times",
+    ),
+]
+
+
 def run_mutation_self_test() -> int:
     """Negative mutation self-test proving canonicalized parity rejects subtle
     injections across slice-loop and direct-body functions alike."""
-    prod, cre = load_mirrored_functions()
+    prod_src, cre_src = load_sources()
+    baseline = collect_errors(prod_src, cre_src)[0]
+    if baseline:
+        print("SELF-TEST FAIL: the unmutated sources do not pass:", file=sys.stderr)
+        for err in baseline:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    prod, cre = load_mirrored_functions(prod_src, cre_src)
 
     def mutate(fn_name: str, old: str, new: str) -> str:
         body = cre[fn_name].body
@@ -1007,42 +1996,47 @@ def run_mutation_self_test() -> int:
         ),
     ]
 
+    failures = 0
     for label, fn_name, p_body, mutated_c_body in mutations:
         assert mutated_c_body != cre[fn_name].body, f"self-test mutation {label} was a no-op"
         err = compare_function_bodies(fn_name, p_body, mutated_c_body)
         if err is None:
             print(f"SELF-TEST FAIL: mutation `{label}` on `{fn_name}` was NOT caught!", file=sys.stderr)
-            return 1
+            failures += 1
+
+    # Whole-source mutations run through the full check and must fail for their stated reason.
+    for label, transform, expected in SOURCE_MUTATIONS:
+        mutated_src = transform(dict(cre_src))
+        assert mutated_src != cre_src, f"self-test mutation {label} was a no-op"
+        errors = collect_errors(prod_src, mutated_src)[0]
+        if not any(expected in err for err in errors):
+            print(
+                f"SELF-TEST FAIL: source mutation `{label}` was NOT caught for `{expected}`"
+                + (f" (other errors: {errors})" if errors else ""),
+                file=sys.stderr,
+            )
+            failures += 1
+
+    if failures:
+        print(f"SELF-TEST FAIL: {failures} mutation(s) not rejected", file=sys.stderr)
+        return 1
 
     mutated_fns = sorted({fn_name for _, fn_name, _, _ in mutations})
+    total = len(mutations) + len(SOURCE_MUTATIONS)
     print(
-        f"SELF-TEST OK: {len(mutations)}/{len(mutations)} negative mutations across "
-        f"{len(mutated_fns)} functions REJECTED as expected: "
+        f"SELF-TEST OK: {total}/{total} negative mutations REJECTED as expected "
+        f"({len(mutations)} body mutations across {len(mutated_fns)} functions: "
         + ", ".join(label for label, _, _, _ in mutations)
-        + "."
+        + f"; {len(SOURCE_MUTATIONS)} whole-source binding/contract mutations: "
+        + ", ".join(label for label, _, _ in SOURCE_MUTATIONS)
+        + ")."
     )
     return 0
 
 
-def main() -> int:
-    if "--self-test" in sys.argv[1:]:
-        return run_mutation_self_test()
-
+def check_cargo_pins() -> list[str]:
+    """`Cargo.toml` and `Cargo.lock` pin resolvable creusot-contracts 0.8.0."""
     errors: list[str] = []
-    prod_cache: dict[str, str] = {}
-    creusot_cache: dict[str, str] = {}
-
-    def read_prod(name: str) -> str:
-        if name not in prod_cache:
-            prod_cache[name] = (PROD_DIR / name).read_text(encoding="utf-8")
-        return prod_cache[name]
-
-    def read_creusot(name: str) -> str:
-        if name not in creusot_cache:
-            creusot_cache[name] = (CREUSOT_DIR / name).read_text(encoding="utf-8")
-        return creusot_cache[name]
-
-    # 1. Check manifest & lockfile pin resolvable creusot-contracts 0.8.0
     cargo_toml = (CREUSOT_ROOT / "Cargo.toml").read_text(encoding="utf-8")
     cargo_lock_path = CREUSOT_ROOT / "Cargo.lock"
     if 'creusot-contracts = "0.8.0"' not in cargo_toml:
@@ -1053,6 +2047,18 @@ def main() -> int:
         lock_txt = cargo_lock_path.read_text(encoding="utf-8")
         if 'name = "creusot-contracts"\nversion = "0.8.0"' not in lock_txt:
             errors.append("verification/creusot/Cargo.lock does not resolve creusot-contracts 0.8.0")
+    return errors
+
+
+def collect_errors(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[list[str], dict[str, int]]:
+    """Run every source check over in-memory sources, returning `(errors, counts)`."""
+    errors: list[str] = []
+
+    def read_prod(name: str) -> str:
+        return prod_src[name]
+
+    def read_creusot(name: str) -> str:
+        return cre_src[name]
 
     # 2. Check BPS_DENOMINATOR parity
     prod_fp = strip_comments(read_prod("fixed_point.rs"))
@@ -1089,8 +2095,6 @@ def main() -> int:
             errors.append(
                 f"{fn_name}: return type mismatch\n  prod   : -> {pf.ret}\n  creusot: -> {cf.ret}"
             )
-        if "#[ensures(" not in cf.preceding_attrs:
-            errors.append(f"{creusot_file}::{fn_name}: missing `#[ensures(...)]` Pearlite contract")
 
         body_err = compare_function_bodies(fn_name, pf.body, cf.body)
         if body_err is not None:
@@ -1130,19 +2134,51 @@ def main() -> int:
         (r"\.expect\s*\(", "forbidden `.expect()`"),
         (r"\bpanic!\s*\(", "forbidden `panic!`"),
     ]
-    for path in sorted(CREUSOT_DIR.glob("*.rs")):
-        raw = path.read_text(encoding="utf-8")
+    for name, raw in sorted(cre_src.items()):
         cleaned = strip_comments(raw)
         for pat, desc in forbidden_patterns:
             if re.search(pat, cleaned):
-                errors.append(f"{path.name}: {desc}")
-        errors.extend(check_while_loops(raw, path.name))
+                errors.append(f"{name}: {desc}")
 
-    # 6. Core guard check: exceeds_drain_guard must use cross-multiplication, never `/`
+    # 6. Structural checks: bindings, preconditions, pinned contracts, loop attributes, items.
+    structure_errors, loops_checked = check_structure(prod_src, cre_src)
+    errors.extend(structure_errors)
+
+    # 7. Core guard check: exceeds_drain_guard must use cross-multiplication, never `/`
     drain_fns = extract_all_fns(read_creusot("kernel_a_fixed_point_guards.rs"))
     if "exceeds_drain_guard" not in drain_fns or "/" in drain_fns["exceeds_drain_guard"].body:
         errors.append("kernel_a_fixed_point_guards.rs::exceeds_drain_guard contains division or missing body")
 
+    counts = {
+        "exact_direct": exact_direct,
+        "exact_canon_loop": exact_canon_loop,
+        "enums": enum_checked,
+        "structs": struct_checked,
+        "loops": loops_checked,
+    }
+    return (errors, counts)
+
+
+def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        return run_mutation_self_test()
+
+    prod_src, cre_src = load_sources()
+    if "--print-digests" in sys.argv[1:]:
+        cre_tables = {name: build_module_table(name, src) for name, src in cre_src.items()}
+        contracts, logic = current_digests(cre_tables)
+        print("EXPECTED_CONTRACT_DIGESTS: dict[str, str] = {")
+        for key, value in contracts.items():
+            print(f'    "{key}": "{value}",')
+        print("}")
+        print("EXPECTED_LOGIC_DIGESTS: dict[str, str] = {")
+        for key, value in logic.items():
+            print(f'    "{key}": "{value}",')
+        print("}")
+        return 0
+
+    source_errors, counts = collect_errors(prod_src, cre_src)
+    errors = check_cargo_pins() + source_errors
     if errors:
         print(f"FAIL: {len(errors)} drift/hygiene error(s) detected:", file=sys.stderr)
         for err in errors:
@@ -1152,10 +2188,13 @@ def main() -> int:
     print(
         f"OK: 0 drift — verified {len(EXPECTED_PUBLIC_FUNCTIONS)} public + "
         f"{len(EXPECTED_INTERNAL_FUNCTIONS)} internal functions "
-        f"({exact_direct} direct exact token-for-token bodies incl. Knuth Algorithm D, "
-        f"{exact_canon_loop} loop-canonicalized exact token-for-token bodies), "
-        f"{enum_checked} enums, {struct_checked} structs, `BPS_DENOMINATOR=10_000`, "
-        f"`creusot-contracts=0.8.0` locked, 0 `#[trusted]` escapes, all loops annotated."
+        f"({counts['exact_direct']} direct exact token-for-token bodies incl. Knuth Algorithm D, "
+        f"{counts['exact_canon_loop']} loop-canonicalized exact token-for-token bodies), "
+        f"{counts['enums']} enums, {counts['structs']} structs, `BPS_DENOMINATOR=10_000`, "
+        f"`creusot-contracts=0.8.0` locked, 0 `#[trusted]` escapes; callee bindings, "
+        f"preconditions, {len(EXPECTED_CONTRACT_DIGESTS)} pinned contracts, "
+        f"{len(EXPECTED_LOGIC_DIGESTS)} pinned logic specs and {counts['loops']} loop "
+        f"invariant/variant sets checked."
     )
     return 0
 
