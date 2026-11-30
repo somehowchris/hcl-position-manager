@@ -86,14 +86,21 @@ The `aero` module SHALL pin the post-merger aero.xyz contracts on Base (AERO, th
 - **THEN** compilation fails with `E2100`, because the pre-merger module declares no resource
 
 ### Requirement: Named Aero pools
-The `aero` provider SHALL publish the pools a strategy may allocate to by name as `object "pool"` blocks, exported as `aero.pool.<name>`, whose `address` is a `contract` pinned in the contracts manifest as an EIP-1167 clone of the CL pool implementation. At every plan the observation SHALL check each named pool used as a weights key against its pin (`E6101` blocks that stake's allocation).
+The `aero` provider SHALL publish the pools a strategy may allocate to by name as `object "pool"` blocks, exported as `aero.pool.<name>`, whose `address` is a `contract` pinned in the contracts manifest as an EIP-1167 clone of the pool implementation it was deployed from. At every plan the observation SHALL check each named pool used as a weights key against its pin (`E6101` blocks that stake's allocation); the pinned address is the pool's identity.
 
 #### Scenario: Named pool with unexpected code
 - **WHEN** the code at a named pool's address differs from its manifest pin at the plan block
-- **THEN** the stake's allocation update is blocked with `E6101`
+- **THEN** the stake's allocation update is blocked with `E6101`, and the stake's other attributes are planned as usual
+
+### Requirement: Pool names follow their tokens
+A pool name SHALL be the lowercased `symbol()` of the pool's two tokens, in either order, joined by `_`. When the provider publishes more than one pool of a pair, every pool of that pair SHALL carry the suffix `_<tickSpacing()>`, introduced in a major provider version so an old bare name fails with `E2101`. The pin task SHALL check every name against those reads at the pin block.
+
+#### Scenario: Second pool of a pair
+- **WHEN** the provider publishes a second USDC / USDT pool next to `aero.pool.usdc_usdt`
+- **THEN** both are published as `aero.pool.usdc_usdt_<tick spacing>` in a new major provider version, and a strategy that still names `aero.pool.usdc_usdt` fails with `E2101`
 
 ### Requirement: Unlisted pools by address
-A pool the `aero` provider does not publish MAY be given by address. It has no code pin and SHALL be accepted only when pinned registry reads at the plan block show a gauge for it that is activated with a non-zero emission cap.
+A pool the `aero` provider does not publish MAY be given by address; `hpm check` SHALL check only the address literal. It has no code pin and SHALL be accepted only when pinned registry reads at the plan block show a gauge for it that is activated with a non-zero emission cap, the same gauge checks every named pool passes too.
 
 #### Scenario: Unlisted pool without a gauge
 - **WHEN** an allocation gives a raw pool address for which the factory registry returns no gauge

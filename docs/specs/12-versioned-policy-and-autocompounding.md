@@ -61,10 +61,10 @@ Position     ::= "position" Label "{" … [ Compound ] "}"             (* SPEC-0
 Compound     ::= "compound" "{"
                    ( "policy" "=" PolicyRef                         (* reference form: a policy shared by any number of positions *)
                    | [ "version" "=" SemVerString ] PolicyBody )    (* inline form: this block's own policy; version default "1.0.0" *)
-                 "}"                                                (* exactly one of the two forms, E5038 *)
-Policy       ::= "policy" "\"compound\"" Label "{"                 (* Label is an identifier, E2002 *)
+                 "}"                                                (* reference form iff "policy" is set; both or neither is E5038 *)
+Policy       ::= "policy" "\"compound\"" Label "{"                 (* Label is an identifier, E2002; unique across policy kinds, E2001 *)
                    "version" "=" SemVerString
-                   PolicyBody                                       (* names no position: positions attach it *)
+                   PolicyBody                                       (* lists no sources: positions attach it *)
                  "}"
 PolicyBody   ::= "risk_mandate" "=" MandateRef  Trigger  { Distribute }
 PolicyRef    ::= "policy" "." Ident                                 (* policy.revenue *)
@@ -83,7 +83,7 @@ Distribute   ::= "distribute" "{"
                  "}"
 ```
 
-Only `policy "compound"` with `trigger { mode = "threshold_optimal" }` is accepted; other kinds and modes, and `basis = "accrued"`, are reserved (`E1212`). A policy names no position: a position attaches one with a nested `compound` block (design revision 5, DD-48), either by reference, `compound { policy = policy.<label> }`, so one policy serves any number of positions and `for_each` instances, or inline, `compound { risk_mandate = …, trigger { … }, distribute { … } }`, for a one-off position. That position is the policy's **source**. A position has at most one `compound` block, and a block uses exactly one form (`E5038`). The full strategy grammar and its semantics are [SPEC-01](01-hcl-language.md) §2.1a.
+Only `policy "compound"` with `trigger { mode = "threshold_optimal" }` is accepted; other kinds and modes, and `basis = "accrued"`, are reserved (`E1212`). A policy lists no sources: a position attaches one with a nested `compound` block (design revision 5, DD-48), either by reference, `compound { policy = policy.<label> }`, so one policy serves any number of positions and `for_each` instances, or inline, `compound { risk_mandate = …, trigger { … }, distribute { … } }`, for a one-off position. That position is the policy's **source**; an inline policy is named `position.<name>.compound`. A position has at most one `compound` block, and a block is in the reference form exactly when it sets `policy` (`policy` beside a body part, or an empty block, is `E5038`). A policy no position attaches compiles with the warning `W5048`. The full strategy grammar and its semantics are [SPEC-01](01-hcl-language.md) §2.1a.
 
 **Original `ADR-027` grammar (Deferred beyond the compound kind):**
 
@@ -135,7 +135,7 @@ position "stake_nvda" {
 
 ### 2.2 Stage-1 Static Diagnostics (`E5020`–`W5027`)
 
-> Only `E5023` is implemented by `ADR-028`; `E5020`–`E5022`, `E5024`–`E5026` and `W5027` stay reserved. Desired-state policy codes `E5030`–`E5047` are listed in [SPEC-01](01-hcl-language.md) §8.3.1.
+> Only `E5023` is implemented by `ADR-028`; `E5020`–`E5022`, `E5024`–`E5026` and `W5027` stay reserved. Desired-state policy codes `E5030`–`W5048` are listed in [SPEC-01](01-hcl-language.md) §8.3.1.
 
 | Code | Condition Enforced at Stage 1 (`hpm check`) |
 |---|---|
@@ -152,14 +152,14 @@ position "stake_nvda" {
 
 ### 2.3 Distribution Legs
 
-Legs' shares are positive and sum to 10 000 (`E5030`); destinations are distinct (`E5037`). Destinations: `"source"` (the source that earned the proceed; every source must declare `increase` and `absorbs`, `E5033`), a position, a position set (weights `"equal"`, explicit (sum 10 000, `E5040`; members only, `E5044`) or `"by_origin"` (`E5034`)), a `recipient` (listed in the mandate, `E5031`, with an outflow cap, `E5035`), or `"hold"` with `as` (`E5036`). No `distribute` block means one leg `{ share = bps(10000), to = "source" }` (the old `reinvest_target` is the one-leg case).
+Legs' shares are positive and sum to 10 000 (`E5030`); destinations are distinct (`E5037`). Destinations: `"source"` (the source that earned the proceed; every source must declare `increase` and `absorbs`, `E5033`, as for `unmatched = "source"`), a position, a position set (weights `"equal"`, explicit (sum 10 000, `E5040`; members only, `E5044`) or `"by_origin"` (`E5034`)), a `recipient` (listed in the mandate, `E5031`, with an outflow cap, `E5035`), or `"hold"` with `as` (`E5036`). No `distribute` block means one leg `{ share = bps(10000), to = "source" }` (the old `reinvest_target` is the one-leg case). Every destination other than `"source"`, and `as`, must lie on each source's chain (`E5033`, `E5036`, at that source's `compound` block), so a policy with such a leg is shared only by sources on one chain. Sharing a policy shares its legs, mandate and trigger; the harvest decision, the last-harvest time and the `"source"` buckets are per source, while the other leg buckets and the by-origin `pro_rata` weights pool the earmarks of every source in the round.
 
-- **By origin.** A proceed with origin pool `o` is split equally over the destinations whose absorbed asset is one of `o`'s tokens. Unmatched revenue follows `unmatched`: `"pro_rata"` (default) spreads it by the base-currency value, at the pinned block, of the matched revenue each fed destination receives in the round, and carries it if a needed price is unavailable or every weight is zero (*owner-confirmed 2026-11-30*: design DD-09, the D3 assumption); `"source"` returns it to the source leg; `"hold"` releases it to free inventory.
+- **By origin.** A proceed with origin pool `o` is split equally over the destinations whose absorbed asset is one of `o`'s tokens. Unmatched revenue follows `unmatched`: `"pro_rata"` (default) spreads it by the base-currency value, at the pinned block, of the matched revenue each fed destination receives in the round, and carries it if a needed price is unavailable or every weight is zero (*owner-confirmed 2026-11-30*: design DD-09, the D3 assumption); `"source"` returns it to the source that earned it (a per-source bucket even without a `"source"` leg); `"hold"` releases it to free inventory. In a shared policy the matched revenue of every source counts, so a source whose pools match no destination is spread by the other sources' matched value.
 - **Split point.** At settlement each proceed is split across legs by `split_exact_u128` in declaration order, remainder to the last leg; per leg, buckets follow the canonical order of design §5.4.2 (DD-10). The split needs no price, so it is exact and replayable.
 - **Dust.** A bucket below `min` or below the economic minimum carries (`W6111`).
-- **Recipients.** Addresses are EIP-55 checksummed; caps are per (recipient, asset) in native units over a rolling period (DD-27), counted from on-chain transfer logs; a leg moves only earmarked proceeds; the plan prints the full address; the first transfer to an address needs explicit acceptance; changing it changes the intent id.
+- **Recipients.** Addresses are EIP-55 checksummed; caps are per (recipient, asset) in native units over a rolling period (DD-27), counted from on-chain transfer logs plus every transfer to the same (chain, recipient, asset) that the plan already admitted from any policy, against the bucket's own mandate cap; a leg moves only earmarked proceeds; the plan prints the full address; the first transfer to an address needs explicit acceptance; changing it changes the intent id.
 - **Rounds.** A policy round opens only on a due harvest or unspent harvest earmarks; residual earmarks (swap surplus, a Safe's excess over its projection) ride only in an opened round, so the plan after apply is empty (`INV-DS-04`).
-- **Policy edits.** Changed legs re-split unspent earmarks; a removed policy or source, or a source that no longer attaches the policy, releases them (`W6114`).
+- **Policy edits.** Changed legs re-split unspent earmarks; a removed policy, or a source that is removed or no longer attaches the policy, releases them (`W6114`; a detached source releases only its own, and a release wins over a re-split). Moving a source between the inline and the reference form changes its policy's name, so its unspent earmarks are released too; compounding resumes at the next harvest.
 - **Basis.** `"realised"` only; `"accrued"` is reserved (`E1212`).
 
 #### Requirement: `POL-001` Exact Receipt Split Across Legs
@@ -172,7 +172,7 @@ Each realised proceed SHALL be split across the policy's legs at settlement in i
 
 ### 2.4 Threshold Trigger
 
-Per source: `accrued` = Σ value of the provider's harvest estimates, `principal` = Σ value of its valuation holdings, `cost` = gas price × (harvest gas + gas of the source leg's actions + share of the swap batch) + L1 fee, counting both rounds on an EOA. Harvest is due iff `accrued > 0` **and** `accrued² ≥ cost · (2 · principal + cost)` **and** `cost · 10⁴ ≤ accrued · max_fee_drag_bps` **and** `now − last_harvest ≥ min_interval_secs`, where `now` is the pinned block's timestamp. Unpriced estimate tokens count as zero. Gas comes from provider `gas_hint`s, then from simulation, at most two passes (DD-28). The rule is the optimum $\sqrt{2GP + G^2}$ of the fixed-cost compounding problem and needs no APR; it replaces the discrete APR optimiser (*owner-confirmed 2026-11-30*: design DD-08). The sources of a shared policy are decided one by one, and the due harvests of every source of every policy are planned in the same rounds.
+Per source: `accrued` = Σ value of the provider's harvest estimates, `principal` = Σ value of its valuation holdings, `cost` = gas price × (harvest gas + gas of the source leg's actions + `⌈swap batch gas / n_due⌉`) + L1 fee on the source's chain, counting both rounds on an EOA. Harvest is due iff `accrued > 0` **and** `accrued² ≥ cost · (2 · principal + cost)` **and** `cost · 10⁴ ≤ accrued · max_fee_drag_bps` **and** `now − last_harvest ≥ min_interval_secs`, where `now` is the pinned block's timestamp and `last_harvest` is the source's newest harvest earmark of any policy. Unpriced estimate tokens count as zero. Gas comes from provider `gas_hint`s, then from simulation, at most two passes (DD-28). The rule is the optimum $\sqrt{2GP + G^2}$ of the fixed-cost compounding problem and needs no APR; it replaces the discrete APR optimiser (*owner-confirmed 2026-11-30*: design DD-08). The sources of a shared policy are decided one by one. `n_due` is computed per chain from the candidates (sources of every policy with `accrued > 0` and the interval passed): every candidate is tested at `n_due` = the number of candidates, failing ones are dropped, and the test repeats until none fails, so every due source pays for its share of the batch. The due harvests of every source of every policy on a chain are planned in the same rounds.
 
 #### Requirement: `POL-002` Threshold Harvest Rule
 A `threshold_optimal` compound policy SHALL mark a source's harvest due only when `accrued > 0`, `accrued² ≥ cost · (2 · principal + cost)`, the fee drag is within `max_fee_drag_bps` and `min_interval_secs` has passed, all evaluated on values observed at the pinned block.

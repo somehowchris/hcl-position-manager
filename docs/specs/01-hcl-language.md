@@ -162,11 +162,11 @@ Position     ::= "position" Label "{"
 Compound     ::= "compound" "{"
                    ( "policy" "=" PolicyRef                         (* reference form: a policy shared by any number of positions *)
                    | [ "version" "=" SemVerString ] PolicyBody )    (* inline form: this block's own policy; version default "1.0.0" *)
-                 "}"                                                (* exactly one of the two forms, E5038 *)
+                 "}"                                                (* reference form iff "policy" is set; both or neither is E5038 *)
 
-Policy       ::= "policy" "\"compound\"" Label "{"                 (* Label is an identifier, [A-Za-z_][A-Za-z0-9_]*, E2002 *)
+Policy       ::= "policy" "\"compound\"" Label "{"                 (* Label is an identifier, [A-Za-z_][A-Za-z0-9_]*, E2002; unique across policy kinds, E2001 *)
                    "version" "=" SemVerString
-                   PolicyBody                                       (* names no position: positions attach it *)
+                   PolicyBody                                       (* lists no sources: positions attach it *)
                  "}"
 PolicyBody   ::= "risk_mandate" "=" MandateRef  Trigger  { Distribute }
 Trigger      ::= "trigger" "{" "mode" "=" "\"threshold_optimal\""
@@ -191,7 +191,9 @@ PolicyRef       ::= "policy" "." Ident                    (* policy.revenue *)
 WeightsLit      ::= "[" WeightEntry { "," WeightEntry } "]"
 WeightEntry     ::= "{" Ident "=" ( ObjectRef | AddressLit ) "," "share" "=" BpsExpr "}"
                                                           (* the key field is the schema's key; ObjectRef only if the schema
-                                                             declares object_kind (DD-04, DD-49) *)
+                                                             declares object_kind (DD-04, DD-49). WeightsLit is the shape of the
+                                                             evaluated value: a local, each.value or for expression that
+                                                             evaluates to it is accepted, object references included *)
 ```
 
 **Semantics.**
@@ -205,21 +207,22 @@ WeightEntry     ::= "{" Ident "=" ( ObjectRef | AddressLit ) "," "share" "=" Bps
   - The allowed attributes are exactly the resource schema's (`E1205` unknown, `E1206` missing required). Each value is type-checked against its `AttrSpec` and stored as an `AttrValue`.
   - `initial` funds creation only; it is accepted only if the resource's schema declares `initial` (`E1207`). Its asset must be on the position's chain.
   - `for_each` expands the block into instances `position.<name>["<key>"]`. A map's keys are the instance keys and its values are `each.value`; a list of strings gives `each.key = each.value = <string>`. Keys must be unique, 1 to 64 characters of `[A-Za-z0-9_-]` (an empty key names nothing), and at most 256 instances (`E2103`). `position.<name>` without an index is a set reference, usable in `distribute.to`. `each` is in scope in every attribute except inside `compound`.
-  - A `weights` value is a list of `{ <key> = …, share = bps(n) }` objects whose key field the schema names (DD-04). If the schema declares `object_kind`, a key may be an object of that kind exported by the resource's own module (`aero.pool.usdc_nvdac`; `E2101` if there is none, `E3107` for an object of another kind or module), which stands for the object's `address` (DD-49); any key may be an address literal instead (lowercase or EIP-55; a wrong mixed-case checksum is `E3013`). Keys compare as addresses, so a named pool and the same pool by address are one key (`E5042`).
-  - `compound` (DD-48) attaches a compound policy to the position, which becomes a **source** of that policy: a position whose proceeds the policy handles. The reference form `compound { policy = policy.<label> }` names a `policy "compound"` block (`E2002` if none); any number of positions and `for_each` instances may reference one policy. The inline form holds the policy body itself (`risk_mandate`, `trigger`, `distribute`, and `version`, default `"1.0.0"`) and compiles to a policy named `position.<name>` (the block's address without an instance key) whose sources are this block's positions; policy labels are identifiers (`E2002`), so an inline name never collides with a label. A block with both forms or neither, a `policy` value that is not a `policy.<label>` reference, and a second `compound` block in one position are `E5038`. On a `for_each` block, `compound` attaches every instance, and the inline form gives one policy for all of them; `each` is not available inside `compound` (`E2103`).
+  - A `weights` value is a list of `{ <key> = …, share = bps(n) }` objects whose key field the schema names (DD-04). If the schema declares `object_kind`, a key may be an object of that kind exported by the resource's own module (`aero.pool.usdc_nvdac`; `E2101` if there is none, whose message names the published pool of the reversed pair if there is one; `E3107` for an object of another kind or module, as for an `object` attribute given one), which stands for the object's `address` (DD-49); any key may be an address literal instead (lowercase or EIP-55; a wrong mixed-case checksum is `E3013`). Keys compare as addresses, so a named pool and the same pool by address are one key (`E5042`).
+  - `compound` (DD-48) attaches a compound policy to the position, which becomes a **source** of that policy: a position whose proceeds the policy handles. A block is in the reference form exactly when it sets `policy`, and in the inline form otherwise. The reference form `compound { policy = policy.<label> }` names a `policy` block (`E2002` if none; `E5038` if it names a policy of another kind); any number of positions and `for_each` instances may reference one policy. The inline form holds the policy body itself (`risk_mandate` and `trigger`, `E1003` if either is missing; `distribute`; and `version`, default `"1.0.0"`) and compiles to a policy named `position.<name>.compound` (the block's address without an instance key) whose sources are this block's positions; policy labels are identifiers (`E2002`), so an inline name never collides with a label. A block that sets `policy` and any of `version`, `risk_mandate`, `trigger` or `distribute` (both forms), a block that sets none of them (neither), a `policy` value that is not a `policy.<label>` reference, and a second `compound` block in one position are `E5038`. Scope resolution runs first: `each` inside a `compound` block is `E2002` (not in scope there, because one block gives one policy for all instances), checked before the form. On a `for_each` block, `compound` attaches every instance, and the inline form gives one policy for all of them. Moving a source between the inline and the reference form changes its policy's name, so its earmarks still unspent at that plan are released to free inventory (`W6114`, §5.4.2).
 - `policy "compound"`:
-  - It names no position. Its sources are the positions whose `compound` block references it, instances expanded; a policy that no position references compiles and does nothing (its leftover earmarks are released, §5.4.2).
-  - Checked per source, at that source's `compound` block, for both forms: the resource declares a `harvest` action (`E5032`), and the position's chain and its module's protocol lie inside the policy mandate's chains and protocols (`E5023`).
+  - It lists no sources (its legs may still name positions as destinations). Its sources are the positions whose `compound` block references it, instances expanded; a policy that no position references compiles with the warning `W5048` and does nothing (its leftover earmarks are released, §5.4.2). Policy labels are unique across policy kinds (`E2001`), so `policy.<label>` names one policy of any kind.
+  - Checked per source, at that source's `compound` block, for both forms: the resource declares a `harvest` action (`E5032`); the position's chain and its module's protocol lie inside the policy mandate's chains and protocols (`E5023`, with a related span at the policy's `risk_mandate`); the `"source"` capabilities below (`E5033`); every destination other than `"source"` lies on the source's chain (`E5033`); and `as` is an asset on the source's chain (`E5036`). A policy with a leg to a position, a set, a recipient or with `as` can therefore be shared only by sources on one chain.
   - No `distribute` block means one leg `{ share = bps(10000), to = "source" }`.
   - Leg shares are `> 0` and sum to exactly `10000` (`E5030`). Destinations are distinct across legs (`E5037`).
-  - `to = "source"`: each proceed goes back to the source that earned it; every source must declare `increase` and `absorbs` (`E5033`).
-  - `to = position.x` or a set: each destination must declare `increase` and `absorbs` (`E5033`). For a set, `weights` defaults to `"equal"`. `"by_origin"` requires a set (`E5034`). Explicit weights must name members of the set (`E5044`) and sum to `10000` (`E5040`).
-  - `to = recipient.r`: an exact transfer of the leg's bucket, after converting to `as` if given.
+  - `to = "source"`, or `unmatched = "source"` on a by-origin leg: each proceed goes back to the source that earned it; every source must declare `increase` and `absorbs` (`E5033`). Unmatched revenue returned this way forms a per-source bucket even when no leg is `"source"` (§5.4.2).
+  - `to = position.x` or a set: each destination must declare `increase` and `absorbs` and lie on every source's chain (`E5033`). For a set, `weights` defaults to `"equal"`. `"by_origin"` requires a set (`E5034`). Explicit weights must name members of the set (`E5044`) and sum to `10000` (`E5040`).
+  - `to = recipient.r`: an exact transfer of the leg's bucket, after converting to `as` if given; the recipient's `chain` must be every source's chain (`E5033`).
   - `to = "hold"`: requires `as` (`E5036`); the bucket is converted to `as` and released from the earmark into free inventory.
   - `as` must be on the chain of every source (`E5036`).
   - `min` is the minimum bucket value (in its asset or in base currency if a `units()` of the base currency) below which the bucket carries over; default is the economic minimum from the fee-drag rule (§5.6).
-  - `version` is a SemVer string (`E5038`).
-  - Sharing a policy shares its legs, mandate and trigger, never a decision: the threshold, the last-harvest time and the `"source"` buckets are per source (§5.4.2), and the due harvests of every source of every policy are planned in the same rounds.
+  - `version` is a SemVer string (`E5038`); a `policy` block without `version`, `risk_mandate` or `trigger` is `E1003`.
+  - A destination may also be a source, of this policy or another: `E5037` compares destinations as written, so `"source"` and `position.stake_nvda` are distinct even when `stake_nvda` is a source; increases of one resource in one round add up into `coupled_increase`; and proceeds a destination's own action pays out (the emissions a staked `cl_position` increase withdraws, §6.2) become earmarks of the policy that destination attaches, with it as their source, or free inventory if it attaches none.
+  - Sharing a policy shares its legs, mandate and trigger. The harvest decision, the last-harvest time and the `"source"` buckets are per source (§5.4.2); the other leg buckets (position, set, recipient, `hold`) and the by-origin `pro_rata` weights pool the earmarks of every source in the opened round, so a source whose revenue matches no set member is spread by the other sources' matched value, where an inline copy of the same body would carry it (`W6111`). The due harvests of every source of every policy on one chain are planned in the same rounds.
 
 **Example 01, rewritten (DS-1 target).**
 
@@ -273,12 +276,14 @@ position "usdc_usdt_cl" {
   chain = "base"
   # pool, range, staked and initial as in IMPLEMENTATION_PLAN §3.1
 
-  compound {                             # inline: compiles to the policy "position.usdc_usdt_cl"
+  compound {                             # inline: compiles to the policy "position.usdc_usdt_cl.compound"
     risk_mandate = risk_mandate.guard
     trigger { mode = "threshold_optimal" }
   }                                      # no distribute block: every proceed compounds into this position
 }
 ```
+
+Moving this body into a named `policy` later changes the policy's name, so the earmarks still unspent at that plan are released to free inventory (`W6114`); compounding resumes from the next harvest.
 
 **Example 04 (DS-4b target): the reference form and named pools.** Three stakes share one policy; each is a source of it.
 
@@ -1186,7 +1191,7 @@ Diagnostics are pure concrete structs in `hpm-domain` (no `miette` dependency in
 | `E2001`–`E2999` | Resolution & Templates | `E2001` duplicate decl, `E2002` unresolved name, `E2003` dependency/position cycle, `W2005`/`E2006` unbound input, `E2011` module SHA-256 mismatch, `E2012` expansion limit; schema 2.0.0: `E2100`–`E2112` (resource types, module exports, account and recipient refs, `for_each`, namespaces, module version vs manifest, chain availability, recipe roots, bound resource without `discover`, recipe collection bound) |
 | `E3001`–`E3999` | Types, ABI & Contracts | `E3001` invalid ABI JSON, `E3002` unknown function, `E3004` ABI type mismatch, `E3006` non-view in `read`, `E3013` EIP-55 checksum mismatch, `E3020` asset mismatch, `E3023` incompatible receipt standard (ERC-721 vs ERC-20), `E3031` runtime bytecode mismatch, `E3032` proxy/Diamond/Unitroller impl codehash mismatch, `E3033` CREATE2 metamorphic/SELFDESTRUCT bytecode rejected, `E3034` unexpected EIP-7702 delegated EOA; schema 2.0.0: `E3100`–`E3108` (projections, recipe argument and type errors, unpinned dynamic target, events, non-view reads, bound argument paths, ABI not in the manifest, address argument of unproven provenance) |
 | `E4001`–`E4999` | Stage & Effects | `E4002` host math on `Transaction` value, `E4003` `Snapshot` read depends on `Transaction`, `E4005` `Transaction` binding unsupported by backend, `E4020` forbidden effect, `E4021` external quote requires explicit CLI opt-in; schema 2.0.0: `E4100`–`E4103` (recipe stage violations, read cycles) |
-| `E5001`–`E5999` | Risk Mandate & Policy | `E5001` invalid health band, `E5002` borrow forbidden, `E5005` raw calldata disallowed by mandate, `E5010` scam/drain bps breach; schema 2.0.0: `E5030`–`E5047` (distribution legs, recipients, outflow caps, weights, zero-amount shares); `E5020`–`W5027` are reserved by SPEC-12 and only `E5023` is implemented |
+| `E5001`–`E5999` | Risk Mandate & Policy | `E5001` invalid health band, `E5002` borrow forbidden, `E5005` raw calldata disallowed by mandate, `E5010` scam/drain bps breach; schema 2.0.0: `E5030`–`W5048` (distribution legs, recipients, outflow caps, weights, zero-amount shares, a policy no position attaches); `E5020`–`W5027` are reserved by SPEC-12 and only `E5023` is implemented |
 | `E6001`–`E6999` | Offchain Runtime & Routing | `E6001` observation unavailable/stale, `E6002` eRPC timeout, `E6010` convex router infeasible, `E6020` bridge route unavailable; schema 2.0.0: `E6100`–`E6108`, `W6109`–`W6111`, `E6112`, `E6113`, `W6114` (observation consistency, code pins, bound resources, preconditions, import, inventory, outstanding transactions, prices, deferrals, unfed destinations, dust, 128-bit range, NFT operators, released earmarks) |
 | `E7001`–`E7999` | Simulation & Fork Proofs | `E7001` REVM revert, `E7002` `MissingWitness`, `E7003` simulation certificate expired/invalidated, `E7004` base-value drain anomaly; schema 2.0.0: `E7100`–`E7107` (unenforceable bound, unenforced credit, prefix mandate, chain rules or upgrade window, read-back, proceeds, Safe configuration, EIP-7702 delegation) |
 | `E8001`–`E8999` | I/O, CLI & Execution | `E8001` file not found, `E8003` invalid UTF-8, `E8010` async boundary approval rejected/expired, `E8020` nonce lease conflict; schema 2.0.0: `E8100`–`E8109` (approval mismatch, expiry, gate failure, order, fee and gas ceilings, store version, Safe signatures, outstanding Safe nonce, new recipient not accepted, irreversible effect not accepted) |
@@ -1231,7 +1236,7 @@ The codes below are added append-only to `crates/hpm-domain/src/diag.rs`; no exi
 | `E3104` | Non-view function used as a read without `static = true`. |
 | `E3105` | Bound refers to an unknown argument. |
 | `E3106` | Interface ABI not listed in the contracts manifest. |
-| `E3107` | Recipe type error. |
+| `E3107` | Type error in a recipe expression or attribute value. |
 | `E3108` | Address argument whose origin is not the holder, a pinned contract, a pinned read or a declared recipient. |
 | `E4100` | Observe expression uses a plan-stage value. |
 | `E4101` | Plan variable not available for this action kind. |
@@ -1253,6 +1258,7 @@ The codes below are added append-only to `crates/hpm-domain/src/diag.rs`; no exi
 | `E5043` | Zero share in weights. |
 | `E5044` | Explicit weight names a position outside the set. |
 | `E5047` | A share rounds to a zero amount. |
+| `W5048` | Compound policy has no sources; it harvests nothing. |
 | `E6100` | Observation is not consistent with the pinned block (INV-DS-03). |
 | `E6101` | Code pin failed for a dynamic target. |
 | `E6102` | Bound resource is absent or no longer owned. |
@@ -1267,7 +1273,7 @@ The codes below are added append-only to `crates/hpm-domain/src/diag.rs`; no exi
 | `W6111` | Bucket below its economic minimum carries over. |
 | `E6112` | Amount exceeds the 128-bit planning range. |
 | `E6113` | An approved address or operator can move or claim this NFT. |
-| `W6114` | Earmarks released to free inventory (policy or source removed). |
+| `W6114` | Earmarks released to free inventory (policy removed, or a source removed or detached). |
 | `E7100` | Mandatory bound has no inclusion-time enforcement; step refused. |
 | `E7101` | Unenforced credit spent in the same round. |
 | `E7102` | Mandate broken at a prefix of a non-atomic sequence. |
@@ -1287,7 +1293,7 @@ The codes below are added append-only to `crates/hpm-domain/src/diag.rs`; no exi
 | `E8108` | Transfer to a recipient never paid before was not accepted. |
 | `E8109` | Irreversible effect was not accepted. |
 
-SPEC-12's reserved `E5020` to `E5026` and `W5027` keep their meaning; only `E5023` is implemented in this change. Revision 5 changed the summaries of `E5023`, `E5032` and `E5038` (§1.5): a policy *source* is a position whose `compound` block attaches the policy, and `E5038`'s "position in two policies" became "a second `compound` block in one position"; no code was added, removed or renumbered.
+SPEC-12's reserved `E5020` to `E5026` and `W5027` keep their meaning; only `E5023` is implemented in this change. Revision 5 changed the summaries of `E3107`, `E5023`, `E5032`, `E5038` and `W6114` and added the warning `W5048` (§1.5): a policy *source* is a position whose `compound` block attaches the policy, `E5038`'s "position in two policies" became "a second `compound` block in one position", `E3107` also covers an attribute value such as a weights key that names an object of another kind, and `W6114` also covers a detached source; no code was removed or renumbered.
 
 **Compile-time checks of schema 2.0.0** (each runs in `hpm check` without I/O):
 
@@ -1312,13 +1318,18 @@ SPEC-12's reserved `E5020` to `E5026` and `W5027` keep their meaning; only `E502
 | Duplicate weight key (the same pool twice) | `E5042` |
 | Zero share in a weight map | `E5043` |
 | Resource not available on the position's chain (an `aero.stake` outside Base) | `E2107` |
-| Policy source outside the policy mandate's chains or protocols, at the source's `compound` block | `E5023` |
+| Policy source outside the policy mandate's chains or protocols, at the source's `compound` block (related span: the policy's `risk_mandate`) | `E5023` |
 | Policy source whose resource has no `harvest` action | `E5032` |
-| Second `compound` block in a position; a `compound` block with neither or both forms; a `policy` value that is not a `policy.<label>` reference; a policy `version` that is not SemVer | `E5038` |
-| Unknown `policy.<label>`; a policy label that is not an identifier | `E2002` (existing code) |
-| `each` inside a `compound` block | `E2103` |
-| Weights key naming an object of another kind or module | `E3107` |
+| Policy destination other than `"source"` (position, set member, recipient) not on a source's chain; a source without `increase` or `absorbs` under a `"source"` leg or `unmatched = "source"`; each at the source's `compound` block | `E5033` |
+| Second `compound` block in a position; a `compound` block with neither or both forms (`policy` beside any of `version`, `risk_mandate`, `trigger`, `distribute`); a `policy` value that is not a `policy.<label>` reference or names a policy of another kind; a policy `version` that is not SemVer | `E5038` |
+| Policy block without `version`, `risk_mandate` or `trigger`; inline `compound` body without `risk_mandate` or `trigger` | `E1003` (existing code) |
+| Unknown `policy.<label>`; a policy label that is not an identifier; `each` inside a `compound` block | `E2002` (existing code) |
+| Two policies with one label, of any kinds | `E2001` (existing code) |
+| Weights key, or `object` attribute, naming an object of another kind or module | `E3107` |
+| Policy that no position attaches | `W5048` (warning) |
 | Module version differs from the manifest | `E2106` |
+
+**Messages** (revision 5). `E5038` names its case: `policy = "revenue"` gets a machine-applicable fix-it to `policy.revenue`; both forms: "a `compound` block takes `policy = policy.<label>` or a policy body, not both"; neither: "a `compound` block needs `policy = policy.<label>` or a policy body"; a second block: a related span at the first; a bad version: "`version` must be SemVer". A policy label that is not an identifier: "policy label must match `[A-Za-z_][A-Za-z0-9_]*` so `policy.<label>` can name it". `each` inside `compound`: "`each` is not in scope inside `compound`: one block gives one policy for all instances". A revision-4 `scope` block (`E1001`) has the help "a policy lists no sources; add `compound { policy = policy.<label> }` to each position". A wrong-kind key (`E3107`) names the expected kind: "`allocation` key must be an `aero.pool` object or an address; `makina.machine.ynvdac` is a `machine`".
 
 **Not compile-time:** "the pool has no gauge" needs a pinned read (`targetToGauge(pool) == 0`), so it is a plan-time precondition failure (`E6103`, reason names the pool) that blocks that position's allocation; `hpm check` does no I/O. A share that rounds to zero amount is also plan-time (`E5047`).
 
