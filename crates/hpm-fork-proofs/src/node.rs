@@ -1505,23 +1505,35 @@ mod tests {
         );
     }
 
-    /// A stock local anvil as the harness starts it, once it listens.
+    /// A stock local anvil as the harness starts it, once it listens. Like the harness, it
+    /// tries another port when another process took the reserved one first.
     fn listening_node() -> (NodeProcess, u16) {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let cfg = AnvilLaunchConfig::local_mainnet();
         let executable = Arc::new(cfg.node.qualify().unwrap());
-        let node = NodeProcess::start(&cfg, &executable, port).unwrap();
-        let started = Instant::now();
-        while node.listening_on().is_none() {
-            assert!(node.exit_status().unwrap().is_none(), "anvil exited");
-            assert!(started.elapsed() < Duration::from_secs(15), "anvil listens");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        (node, port)
+        (0..5)
+            .find_map(|_| {
+                let port = TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                let node = NodeProcess::start(&cfg, &executable, port).unwrap();
+                let started = Instant::now();
+                while node.listening_on().is_none() && node.exit_status().unwrap().is_none() {
+                    assert!(started.elapsed() < Duration::from_secs(15), "anvil listens");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if node.listening_on().is_some() {
+                    return Some((node, port));
+                }
+                assert!(
+                    lost_port_race(&node.stderr_tail()),
+                    "anvil exited: {}",
+                    node.stderr_tail()
+                );
+                None
+            })
+            .expect("anvil lost the port race five times")
     }
 
     /// Whether anything answers a TCP request on `port` within `wait`.
