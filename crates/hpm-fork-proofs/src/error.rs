@@ -11,8 +11,10 @@ use hpm_runtime::RuntimeError;
 use hpm_sim::SimError;
 
 use crate::clock::ClockRefusal;
+use crate::link::LinkError;
 use crate::node::{AccountRefusal, LaunchRefusal, PinnedForkBlock, ProofRole};
 use crate::pins::BinaryRefusal;
+use crate::writes::WriteRefusal;
 
 /// Concrete typed error returned by the ephemeral real-EOA Anvil fork proof harness.
 #[derive(Debug, thiserror::Error)]
@@ -96,6 +98,15 @@ pub enum ForkProofError {
     /// amendment 1, design §11.4).
     #[error("chain clock: {0}")]
     Clock(#[from] ClockRefusal),
+    /// The write gate refused a write: a write permit is held, a handed-out client sent without
+    /// one, or a submitted transaction never settled (design §11.4).
+    #[error("chain writes: {0}")]
+    Write(#[from] WriteRefusal),
+    /// A request through the harness's transport to its node failed or was refused: the node
+    /// exited, the harness retired it, the connection failed, or the node answered with an
+    /// error.
+    #[error("node link: {0}")]
+    Link(#[from] LinkError),
     /// `hpm-runtime` orchestration error.
     #[error("runtime orchestration failed: {0}")]
     Runtime(#[from] Box<RuntimeError>),

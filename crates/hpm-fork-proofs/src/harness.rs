@@ -11,6 +11,11 @@
 //!   takes the port first), are spoken to only after they report that listener themselves, and
 //!   stop on `Drop` with `SIGTERM`, then `SIGKILL` after a grace period, so zero orphan processes
 //!   linger and Foundry can write its fork RPC cache.
+//! - Every request reaches the node through the harness's [`crate::NodeLink`], which talks only to
+//!   the child it started and sends only the closed method set of [`crate::NodeMethod`]; the
+//!   clients a proof gets from the harness talk to a loopback gateway in front of that link
+//!   ([`EphemeralAnvilHarness::rpc_url`]), which serves reads, and signed sends only under the
+//!   harness's [`crate::WritePermit`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -24,7 +29,6 @@ use alloy_consensus::TxEip1559;
 use alloy_eips::BlockNumberOrTag;
 use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256, address, keccak256};
-use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::TransactionReceipt;
 use alloy_sol_types::{SolCall, sol};
 use base_common_evm::L1BlockInfo;
@@ -45,7 +49,7 @@ use hpm_lowering::{
 use hpm_registry::ContractRegistry;
 use hpm_rpc::{
     ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, SnapshotHeader,
-    build_strict_erpc_http_client, validate_erpc_url,
+    validate_erpc_url,
 };
 use hpm_runtime::{
     ApprovalGrant, ExecuteApprovedRequest, ExecutionSigningInput, HpmRuntime,
@@ -60,17 +64,20 @@ use hpm_sim::{
 use tempfile::TempDir;
 use url::Url;
 
-use crate::clock::{ChainTime, ChainWrites, WriteTurn};
+use crate::clock::ChainTime;
 use crate::error::ForkProofError;
 use crate::fixtures::{
     MULTICALL3_CREATION_HEX, WETH9_CREATION_HEX, build_erc4626_vault_initcode, decode_hex_bytecode,
     load_guard_creation_bytecode,
 };
+use crate::gateway::Gateway;
+use crate::link::{LinkError, NodeLink, NodeMethod, Retirement, decode};
 use crate::node::{
     ANVIL_GENESIS_ACCOUNT0_KEY_HEX, AnvilLaunchConfig, ForkSource, Frozen, NodeProcess,
     PinnedForkBlock, ProofRole, Stopped, admit_account, lost_port_race,
 };
 use crate::pins::NodeExecutable;
+use crate::writes::{ChainWrites, WritePermit, WriteRefusal, WriteTurn, submit};
 
 /// Ports tried before the harness gives up on the loopback port race.
 const PORT_ATTEMPTS: u8 = 5;
@@ -157,13 +164,15 @@ pub struct LiveForkProofReport {
 /// Ephemeral real-EOA Anvil harness providing loopback-validated `ErpcClient`, isolated `hpm-exec`
 /// signing, real EIP-1559 EOA funding & contract deployment, and RAII cleanup.
 pub struct EphemeralAnvilHarness {
+    /// Declared first, so it is dropped first: it retires the link and stops serving the clients
+    /// the harness handed out before the node is stopped.
+    gateway: Gateway,
     node: NodeProcess,
+    link: Arc<NodeLink>,
+    writes: Arc<ChainWrites>,
     chain: Chain,
     chain_time: ChainTime,
-    writes: ChainWrites,
-    rpc_url: Url,
     erpc: Arc<ErpcClient>,
-    raw_rpc: RpcClient,
     genesis_signer: ExecutionSigner,
 }
 
@@ -171,7 +180,8 @@ impl fmt::Debug for EphemeralAnvilHarness {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EphemeralAnvilHarness")
             .field("chain", &self.chain)
-            .field("rpc_url", &self.rpc_url.as_str())
+            .field("rpc_url", &self.gateway.url().as_str())
+            .field("node", &self.link)
             .field("genesis_funder", &self.genesis_signer.address())
             .finish_non_exhaustive()
     }
@@ -235,18 +245,19 @@ impl EphemeralAnvilHarness {
         }
     }
 
-    /// Builds the loopback clients and the genesis funder for `node` listening on `port`.
+    /// Builds the link to `node` listening on `port`, the gateway in front of it, the gateway's
+    /// client and the genesis funder.
     fn connect(node: NodeProcess, chain: Chain, port: u16) -> Result<Self, ForkProofError> {
-        let rpc_url = loopback_url(port)?;
+        let link = Arc::new(NodeLink::new(node.child(), port));
+        let writes = Arc::new(ChainWrites::default());
+        let gateway = Gateway::start(Arc::clone(&link), Arc::clone(&writes))?;
         validate_erpc_url(
-            &rpc_url,
+            gateway.url(),
             chain,
             &ErpcEndpointPolicy::LoopbackOrClusterInternal,
             PathValidationMode::AllowLocalForkPath,
         )?;
-        let erpc = Arc::new(loopback_erpc_client(chain, &rpc_url)?);
-        let raw_rpc =
-            RpcClient::new_http_with_client(build_strict_erpc_http_client()?, loopback_url(port)?);
+        let erpc = Arc::new(loopback_erpc_client(chain, gateway.url())?);
 
         let mut key_hex = String::from(ANVIL_GENESIS_ACCOUNT0_KEY_HEX);
         let genesis_signer = ExecutionSigner::LocalPrivateKey(
@@ -255,13 +266,13 @@ impl EphemeralAnvilHarness {
         admit_account(genesis_signer.address(), ProofRole::Funder)?;
 
         Ok(Self {
+            gateway,
             node,
+            link,
+            writes,
             chain,
             chain_time: ChainTime::starting_at(0),
-            writes: ChainWrites::default(),
-            rpc_url,
             erpc,
-            raw_rpc,
             genesis_signer,
         })
     }
@@ -279,29 +290,96 @@ impl EphemeralAnvilHarness {
         &self.chain_time
     }
 
-    /// Borrows the loopback JSON-RPC URL (`http://127.0.0.1:<port>`).
+    /// The loopback URL handed out for the node: the harness's gateway
+    /// (`http://127.0.0.1:<port>/hpm-fork-proofs/<token>`), not the node's own port. It serves
+    /// reads and, under [`Self::write_permit`], signed sends, only while the node the harness
+    /// started runs, and stops when the harness finishes or is dropped.
     #[must_use]
     pub const fn rpc_url(&self) -> &Url {
-        &self.rpc_url
+        self.gateway.url()
     }
 
-    /// The raw JSON-RPC client of the loopback node (transaction submission, receipts and the
-    /// clock RPCs of [`crate::clock::ChainClock`]).
-    pub(crate) const fn raw_rpc(&self) -> &RpcClient {
-        &self.raw_rpc
+    /// The port of the node the harness started.
+    #[cfg(test)]
+    pub(crate) fn node_port(&self) -> u16 {
+        self.link.port()
     }
 
-    /// The node's chain writes: the transactions this harness submits and every
-    /// [`crate::clock::ChainClock`] move take turns through it.
-    pub(crate) const fn chain_writes(&self) -> &ChainWrites {
+    /// The node's own URL, for tests that play another client of the node.
+    #[cfg(test)]
+    pub(crate) fn node_url(&self) -> Url {
+        loopback_url(self.node_port()).unwrap_or_else(|_| self.rpc_url().clone())
+    }
+
+    /// The harness's transport to its node: the only way a request reaches it.
+    pub(crate) fn link(&self) -> &NodeLink {
+        &self.link
+    }
+
+    /// The node's chain writes: the transactions this harness submits, every
+    /// [`crate::clock::ChainClock`] move and the runtime broadcasts under a [`WritePermit`] take
+    /// turns through it.
+    pub(crate) fn chain_writes(&self) -> &ChainWrites {
         &self.writes
     }
 
-    /// The harness's turn to write, once its own node still runs and no advance is in progress
-    /// or abandoned.
+    /// The harness's turn to write, once its own node still runs, no permit is held, no advance
+    /// is in progress or abandoned, and every transaction submitted earlier has settled.
     pub(crate) async fn write_turn(&self) -> Result<WriteTurn<'_>, ForkProofError> {
         self.node.require_running()?;
-        Ok(self.writes.lock().await?)
+        let turn = self.writes.lock(&self.link).await;
+        self.freeze_if_unsettled(turn.as_ref().err());
+        turn
+    }
+
+    /// The write permit a scenario driver holds while the runtimes this harness built broadcast
+    /// ([`Self::build_runtime`]): the clients the harness handed out send
+    /// `eth_sendRawTransaction` only while it is held. It waits for the harness's turn to write
+    /// (every earlier transaction settled first), and while it is held, harness writes and clock
+    /// moves are refused ([`WriteRefusal::PermitHeld`]) instead of interleaving with the
+    /// broadcasts. Release it with [`WritePermit::release`], which waits for every receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteRefusal::PermitHeld`] while another permit is held,
+    /// [`crate::ClockRefusal::AdvanceInProgress`] while a clock advance has not shown its gate
+    /// after the move, [`crate::ClockRefusal::Unconfirmed`] once one was abandoned,
+    /// [`WriteRefusal::Unsettled`] when an earlier transaction never settled, and
+    /// [`ForkProofError::AnvilProcess`] once the node the harness started has exited.
+    pub async fn write_permit(&self) -> Result<WritePermit<'_>, ForkProofError> {
+        self.node.require_running()?;
+        let turn = self.writes.permit(&self.link).await;
+        self.freeze_if_unsettled(turn.as_ref().err());
+        Ok(WritePermit::new(self, turn?))
+    }
+
+    /// Waits until every transaction submitted so far shows its receipt.
+    pub(crate) async fn settle_writes(&self) -> Result<(), ForkProofError> {
+        let settled = self.writes.settle(&self.link).await;
+        self.freeze_if_unsettled(settled.as_ref().err());
+        settled
+    }
+
+    /// A transaction that never settled may still land in any later block: freeze the node (the
+    /// link is already retired).
+    fn freeze_if_unsettled(&self, err: Option<&ForkProofError>) {
+        if let Some(ForkProofError::Write(WriteRefusal::Unsettled { tx_hash })) = err {
+            match self.node.freeze() {
+                Ok(frozen) => tracing::warn!(
+                    %tx_hash,
+                    ?frozen,
+                    "a submitted transaction never settled; the node is frozen and the harness \
+                     refuses every later call"
+                ),
+                Err(e) => {
+                    tracing::error!(
+                        %tx_hash,
+                        error = %e,
+                        "a submitted transaction never settled and the node could not be frozen"
+                    );
+                }
+            }
+        }
     }
 
     /// Refuses an answer just read from the node's port unless the node the harness started is
@@ -310,9 +388,11 @@ impl EphemeralAnvilHarness {
         self.node.require_running()
     }
 
-    /// Freezes the node (`SIGSTOP`, every thread confirmed stopped) after an abandoned clock
-    /// advance, or kills it when the stop cannot be confirmed.
-    pub(crate) fn freeze_node(&self) -> std::io::Result<Frozen> {
+    /// Retires the link for an abandoned clock advance, then freezes the node (`SIGSTOP`, every
+    /// thread confirmed stopped), or kills it when the stop cannot be confirmed.
+    pub(crate) fn abandon_node(&self, gate: &'static str, secs: u64) -> std::io::Result<Frozen> {
+        self.link
+            .retire(Retirement::AbandonedAdvance { gate, secs });
         self.node.freeze()
     }
 
@@ -329,12 +409,24 @@ impl EphemeralAnvilHarness {
     /// # Errors
     ///
     /// Returns [`crate::ClockRefusal::Unconfirmed`] when an advance was abandoned,
-    /// [`ForkProofError::AnvilProcess`] when the node exited during the proof (another process
-    /// may have answered on its port since) or could not be stopped.
+    /// [`WriteRefusal::Unsettled`] when a submitted transaction never showed its receipt,
+    /// [`ForkProofError::Link`] with [`LinkError::Retired`] when the harness retired its node
+    /// for another reason, and [`ForkProofError::AnvilProcess`] when the node exited during the
+    /// proof (another process may have answered on its port since) or could not be stopped.
     pub async fn finish(self) -> Result<(), ForkProofError> {
         let usable = self.writes.require_usable();
+        let settled = match usable {
+            Ok(()) => self.settle_writes().await,
+            Err(_) => Ok(()),
+        };
         let running = self.node.require_running();
-        let Self { mut node, .. } = self;
+        let retired = self.link.retirement();
+        let Self {
+            gateway, mut node, ..
+        } = self;
+        // Revoke every handed-out client before SIGTERM: a terminating anvil may drop its
+        // listener before it exits.
+        drop(gateway);
         let pid = node.pid();
         let stopped = tokio::task::spawn_blocking(move || node.shut_down())
             .await
@@ -342,7 +434,15 @@ impl EphemeralAnvilHarness {
                 detail: format!("stopping anvil pid {pid} did not finish: {e}"),
             })?;
         usable?;
+        settled?;
         running?;
+        if let Some(reason) = retired {
+            return Err(LinkError::Retired {
+                method: NodeMethod::BlockNumber,
+                reason,
+            }
+            .into());
+        }
         match stopped {
             Ok(Stopped::Killed(status) | Stopped::KilledWithoutSigterm(status)) => {
                 tracing::warn!(pid, %status, "anvil was killed; its RPC cache was not written");
@@ -355,20 +455,21 @@ impl EphemeralAnvilHarness {
         }
     }
 
-    /// Returns a zero-cost `Arc` handle to the loopback [`ErpcClient`].
+    /// Returns a zero-cost `Arc` handle to the loopback [`ErpcClient`] (through the harness's
+    /// gateway, [`Self::rpc_url`]).
     #[must_use]
     pub fn erpc(&self) -> Arc<ErpcClient> {
         Arc::clone(&self.erpc)
     }
 
-    /// Creates a new [`ErpcClient`] bound to this ephemeral Anvil instance (used for constructing
-    /// an independent [`Broadcaster`]).
+    /// Creates a new [`ErpcClient`] bound to this ephemeral Anvil instance through the harness's
+    /// gateway (used for constructing an independent [`Broadcaster`]).
     ///
     /// # Errors
     ///
     /// Returns [`ForkProofError::Rpc`] if constructing the hardened HTTP client fails.
     pub fn build_erpc_client(&self) -> Result<ErpcClient, ForkProofError> {
-        loopback_erpc_client(self.chain, &self.rpc_url)
+        loopback_erpc_client(self.chain, self.rpc_url())
     }
 
     /// Fetches the latest canonical [`SnapshotHeader`] from ephemeral Anvil via `hpm-rpc`, and
@@ -384,8 +485,10 @@ impl EphemeralAnvilHarness {
         let header = self
             .erpc
             .fetch_snapshot_header(self.chain, BlockNumberOrTag::Latest)
-            .await?;
+            .await;
+        // An exit explains any failure, and refuses any answer.
         self.node.require_running()?;
+        let header = header?;
         self.chain_time.observe_head(header.timestamp);
         Ok(header)
     }
@@ -452,7 +555,8 @@ impl EphemeralAnvilHarness {
 
     /// Signs, submits and awaits one EIP-1559 transaction without the account rule; callers admit
     /// the signer and the callee first. It holds the harness's turn to write until the receipt
-    /// is in, so its block never lands inside a clock advance.
+    /// is in, and the transaction stays unsettled until then (also when this future is dropped),
+    /// so its block never lands inside a clock advance.
     async fn send_signed(
         &self,
         signer: &ExecutionSigner,
@@ -482,13 +586,25 @@ impl EphemeralAnvilHarness {
         };
         let signed_tx = sign_eoa_tx_to_raw_rlp(signer, &tx)?;
         let raw_param = AlloyBytes::from(signed_tx.raw_eip2718);
-        let tx_hash: B256 = self
-            .raw_rpc
-            .request("eth_sendRawTransaction", (raw_param,))
-            .await
-            .map_err(|e| ForkProofError::AnvilProcess {
-                detail: format!("eth_sendRawTransaction failed: {e}"),
+        let params =
+            serde_json::to_value((raw_param,)).map_err(|e| ForkProofError::AssertionFailed {
+                detail: format!("cannot encode the signed transaction: {e}"),
             })?;
+        // Recorded as unsettled and sent on a task of its own: should this future be dropped from
+        // here on, the transaction still reaches the node, and the next writer first waits for
+        // its receipt.
+        let answer = submit(
+            &self.link,
+            &self.writes,
+            signed_tx.tx_hash,
+            serde_json::Value::from(1_u8),
+            params,
+        )
+        .await
+        .map_err(|e| ForkProofError::AnvilProcess {
+            detail: format!("eth_sendRawTransaction did not finish: {e}"),
+        })??;
+        let tx_hash: B256 = decode(NodeMethod::SendRawTransaction, &answer)?;
         if tx_hash != signed_tx.tx_hash {
             return Err(ForkProofError::AssertionFailed {
                 detail: format!(
@@ -613,7 +729,9 @@ impl EphemeralAnvilHarness {
     ///
     /// # Errors
     ///
-    /// Returns [`ForkProofError::Timeout`] if no receipt appears within `timeout`.
+    /// Returns [`ForkProofError::Timeout`] if no receipt appears within `timeout`,
+    /// [`ForkProofError::AnvilProcess`] once the node the harness started has exited, and
+    /// [`ForkProofError::Link`] when the request fails.
     pub async fn wait_for_receipt(
         &self,
         tx_hash: B256,
@@ -622,15 +740,13 @@ impl EphemeralAnvilHarness {
         self.writes.require_usable()?;
         let start = Instant::now();
         loop {
-            let maybe: Option<TransactionReceipt> = self
-                .raw_rpc
-                .request("eth_getTransactionReceipt", (tx_hash,))
-                .await
-                .map_err(|e| ForkProofError::AnvilProcess {
-                    detail: format!("eth_getTransactionReceipt failed: {e}"),
-                })?;
-            if let Some(receipt) = maybe {
-                self.node.require_running()?;
+            let maybe: Result<Option<TransactionReceipt>, LinkError> = self
+                .link
+                .request(NodeMethod::GetTransactionReceipt, (tx_hash,))
+                .await;
+            self.node.require_running()?;
+            if let Some(receipt) = maybe? {
+                self.writes.settled(tx_hash);
                 return Ok(receipt);
             }
             if start.elapsed() >= timeout {
@@ -658,8 +774,9 @@ impl EphemeralAnvilHarness {
         let ret = self
             .erpc
             .eth_call_pinned(header, token, bytes::Bytes::from(calldata))
-            .await?;
+            .await;
         self.node.require_running()?;
+        let ret = ret?;
         let decoded = balanceOfCall::abi_decode_returns(ret.as_ref()).map_err(|e| {
             ForkProofError::AssertionFailed {
                 detail: format!("failed decoding balanceOf({account}) on {token}: {e}"),
@@ -685,8 +802,9 @@ impl EphemeralAnvilHarness {
         let ret = self
             .erpc
             .eth_call_pinned(header, token, bytes::Bytes::from(calldata))
-            .await?;
+            .await;
         self.node.require_running()?;
+        let ret = ret?;
         let decoded = allowanceCall::abi_decode_returns(ret.as_ref()).map_err(|e| {
             ForkProofError::AssertionFailed {
                 detail: format!("failed decoding allowance({owner}, {spender}) on {token}: {e}"),
@@ -700,12 +818,13 @@ impl EphemeralAnvilHarness {
     ///
     /// The broadcaster reads the node's chain time ([`Self::chain_time`]) on every chain and in
     /// every launch mode, so expiry checks follow the fork's head, including after a
-    /// [`crate::clock::ChainClock`] advance. The runtime talks to the node over its own clients:
-    /// it does not take the harness's turn to write, so a proof must not broadcast through it
-    /// while it advances the clock, and once an advance is abandoned the frozen node never
-    /// answers it (those clients have no timeout; the proof's own timeout ends it). This is the in-process form of the runtime's
-    /// `[runtime] mode = "local-fork"` (DD-35); the runtime configuration gains that mode in
-    /// task 19.2.
+    /// [`crate::clock::ChainClock`] advance. The runtime's clients talk to the harness's gateway
+    /// ([`Self::rpc_url`]): its reads are served while the node runs, and its broadcasts only
+    /// while the proof holds the harness's [`WritePermit`] ([`Self::write_permit`]), which keeps
+    /// every clock move and harness write out until the broadcasts have settled. Once the node
+    /// exits, or the harness retires it or finishes, the runtime's every request is refused.
+    /// This is the in-process form of the runtime's `[runtime] mode = "local-fork"` (DD-35); the
+    /// runtime configuration gains that mode in task 19.2.
     ///
     /// # Errors
     ///
@@ -1057,6 +1176,8 @@ impl EphemeralAnvilHarness {
             }
             if let Some(addresses) = self.node.listening_on() {
                 if addresses == reserved {
+                    // The child's own listener: every request goes only to it from now on.
+                    self.link.witness_listener()?;
                     break;
                 }
                 return Err(ForkProofError::AnvilProcess {
@@ -1094,8 +1215,8 @@ impl EphemeralAnvilHarness {
             if start.elapsed() >= timeout {
                 return Err(ForkProofError::Timeout {
                     detail: format!(
-                        "ephemeral anvil at {} listens but did not serve a header within {timeout:?}",
-                        self.rpc_url
+                        "ephemeral anvil pid {} on port {port} listens but did not serve a header within {timeout:?}",
+                        self.node.pid()
                     ),
                 });
             }
@@ -1147,6 +1268,7 @@ fn verify_fork_pin(pin: PinnedForkBlock, head: &SnapshotHeader) -> Result<(), Fo
     }
 }
 
+#[cfg(test)]
 fn loopback_url(port: u16) -> Result<Url, ForkProofError> {
     let url = format!("http://127.0.0.1:{port}");
     Url::parse(&url).map_err(|e| ForkProofError::AnvilProcess {
@@ -1496,6 +1618,8 @@ pub async fn run_live_rpc_fork_proof(
             ),
         })?;
 
+    // The runtime broadcasts only under the harness's write permit, released once it settled.
+    let permit = harness.write_permit().await?;
     let broadcast = runtime
         .execute_approved(ExecuteApprovedRequest {
             bundle: &sim_out.sealed.bundle,
@@ -1521,6 +1645,7 @@ pub async fn run_live_rpc_fork_proof(
     let receipt = harness
         .wait_for_receipt(tx_hash, Duration::from_secs(20))
         .await?;
+    permit.release().await?;
     if !receipt.status() {
         return Err(ForkProofError::AssertionFailed {
             detail: format!("live fork guarded WETH9 wrap tx {tx_hash} reverted"),
@@ -1669,12 +1794,15 @@ fn reserve_loopback_port() -> Result<u16, ForkProofError> {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::B256;
+    use alloy_rpc_client::RpcClient;
     use hpm_domain::Chain;
+    use hpm_rpc::build_strict_erpc_http_client;
 
     use super::*;
     use crate::node::{
         ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilNode, BaseUpgradeName, LaunchRefusal,
     };
+    use crate::writes::WriteRefusal;
 
     fn header(number: u64, hash: B256) -> SnapshotHeader {
         SnapshotHeader {
@@ -1873,7 +2001,7 @@ mod tests {
         let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
             .await
             .unwrap();
-        let port = harness.rpc_url().port().unwrap();
+        let port = harness.node_port();
         assert!(crate::node::kill_utility(harness.node.pid(), "KILL").unwrap());
         let started = Instant::now();
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -1910,13 +2038,425 @@ mod tests {
         assert!(harness.finish().await.as_ref().is_err_and(exited), "finish");
     }
 
+    /// Another process that took a port: a plain TCP listener that records every byte it is
+    /// sent and answers each connection with a JSON-RPC error.
+    struct FakeListener {
+        received: Arc<parking_lot::Mutex<Vec<u8>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeListener {
+        /// Listens on `port`, or `None` when another process holds it.
+        fn start_on(port: u16) -> Option<Self> {
+            use std::io::{Read, Write};
+            let listener = TcpListener::bind(("127.0.0.1", port)).ok()?;
+            listener.set_nonblocking(true).unwrap();
+            let received = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread = {
+                let (received, stop) = (Arc::clone(&received), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        let Ok((mut stream, _)) = listener.accept() else {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        };
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_millis(200)))
+                            .unwrap();
+                        let mut buf = [0_u8; 4_096];
+                        while let Ok(read @ 1..) = stream.read(&mut buf) {
+                            received.lock().extend_from_slice(buf.get(..read).unwrap());
+                        }
+                        let body =
+                            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"fake"}}"#;
+                        let _sent = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                })
+            };
+            Some(Self {
+                received,
+                stop,
+                thread: Some(thread),
+            })
+        }
+
+        fn received(&self) -> String {
+            String::from_utf8_lossy(&self.received.lock()).into_owned()
+        }
+    }
+
+    impl Drop for FakeListener {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _joined = thread.join();
+            }
+        }
+    }
+
+    /// Kills the harness's node and waits until its port is free.
+    async fn kill_node(harness: &EphemeralAnvilHarness, port: u16) {
+        assert!(crate::node::kill_utility(harness.node.pid(), "KILL").unwrap());
+        let started = Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the port is freed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// P1-1: once the node the harness started has exited, nothing the harness handed out
+    /// reaches another listener on its port, not even one request byte: reads and sends through
+    /// handed-out clients fail, and so do the harness's own writes.
+    #[tokio::test]
+    async fn spawn_revokes_handed_out_clients_once_its_node_exited() {
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
+            .await
+            .unwrap();
+        let handed_out = harness.build_erpc_client().unwrap();
+        let raw = RpcClient::new_http_with_client(
+            build_strict_erpc_http_client().unwrap(),
+            harness.rpc_url().clone(),
+        );
+        handed_out
+            .fetch_snapshot_header(Chain::EthereumMainnet, BlockNumberOrTag::Latest)
+            .await
+            .unwrap();
+        let port = harness.node_port();
+        kill_node(&harness, port).await;
+        let Some(fake) = FakeListener::start_on(port) else {
+            // Another process took the freed port first: the check below needs our listener.
+            return;
+        };
+
+        let read = handed_out
+            .fetch_snapshot_header(Chain::EthereumMainnet, BlockNumberOrTag::Latest)
+            .await;
+        let sent: Result<B256, _> = raw
+            .request(
+                "eth_sendRawTransaction",
+                (AlloyBytes::from_static(&[0x02]),),
+            )
+            .await;
+        let mined = crate::clock::ChainClock::new(&harness)
+            .unwrap()
+            .mine(1)
+            .await;
+
+        assert!(read.is_err(), "a handed-out read was answered: {read:?}");
+        assert!(sent.is_err(), "a handed-out send was answered: {sent:?}");
+        assert!(mined.is_err(), "the clock wrote: {mined:?}");
+        assert_eq!(
+            fake.received(),
+            "",
+            "a request reached another process on the node's port"
+        );
+    }
+
+    /// P2-2: a client the harness handed out (a runtime's broadcaster) sends a transaction only
+    /// while the scenario driver holds the harness's write permit.
+    #[tokio::test]
+    async fn spawn_handed_out_clients_send_only_under_the_write_permit() {
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
+            .await
+            .unwrap();
+        let sender = harness
+            .create_funded_eoa(U256::from(1_000_000_000_000_000_u64))
+            .await
+            .unwrap();
+        let head = harness.latest_header().await.unwrap();
+        let fee = head.base_fee_per_gas.saturating_mul(2).max(2_000_000_000);
+        let tx = TxEip1559 {
+            chain_id: Chain::EthereumMainnet.chain_id().0,
+            nonce: 0,
+            gas_limit: 21_000,
+            max_fee_per_gas: fee,
+            max_priority_fee_per_gas: fee,
+            to: TxKind::Call(Address::repeat_byte(0x11)),
+            value: U256::from(1_u8),
+            access_list: AccessList::default(),
+            input: AlloyBytes::new(),
+        };
+        let signed = sign_eoa_tx_to_raw_rlp(&sender, &tx).unwrap();
+        let handed_out = RpcClient::new_http_with_client(
+            build_strict_erpc_http_client().unwrap(),
+            harness.rpc_url().clone(),
+        );
+
+        let sent: Result<B256, _> = handed_out
+            .request(
+                "eth_sendRawTransaction",
+                (AlloyBytes::from(signed.raw_eip2718.clone()),),
+            )
+            .await;
+
+        assert!(sent.is_err(), "sent without the write permit: {sent:?}");
+        assert_eq!(
+            harness.latest_header().await.unwrap().block_hash,
+            head.block_hash,
+            "nothing landed"
+        );
+
+        // Under the permit the same send lands; harness writes and clock moves are refused while
+        // it is held, so they never interleave with the runtime's broadcasts.
+        let permit = harness.write_permit().await.unwrap();
+        let permit_held =
+            |err: &ForkProofError| matches!(err, ForkProofError::Write(WriteRefusal::PermitHeld));
+        assert!(
+            harness
+                .create_funded_eoa(U256::from(1_u8))
+                .await
+                .as_ref()
+                .is_err_and(permit_held),
+            "a harness write under the permit"
+        );
+        let clock = crate::clock::ChainClock::new(&harness).unwrap();
+        assert!(
+            clock.mine(1).await.as_ref().is_err_and(permit_held),
+            "a clock move under the permit"
+        );
+        assert!(
+            harness
+                .write_permit()
+                .await
+                .as_ref()
+                .is_err_and(permit_held),
+            "one permit at a time"
+        );
+        let sent: B256 = handed_out
+            .request(
+                "eth_sendRawTransaction",
+                (AlloyBytes::from(signed.raw_eip2718),),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent, signed.tx_hash);
+        permit.release().await.unwrap();
+        assert!(
+            harness.chain_writes().unsettled().is_empty(),
+            "released once it settled"
+        );
+        let receipt = harness
+            .wait_for_receipt(sent, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(receipt.status(), "the permitted send landed");
+        harness.create_funded_eoa(U256::from(1_u8)).await.unwrap();
+        harness.finish().await.unwrap();
+    }
+
+    /// P2-5: the gateway the harness hands out serves reads and signed sends, and nothing else:
+    /// clock RPCs, cheats, batches and other paths never reach the node.
+    #[tokio::test]
+    async fn spawn_gateway_serves_reads_and_signed_sends_only() {
+        use std::io::{Read, Write};
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
+            .await
+            .unwrap();
+        let head = harness.latest_header().await.unwrap();
+        let client = RpcClient::new_http_with_client(
+            build_strict_erpc_http_client().unwrap(),
+            harness.rpc_url().clone(),
+        );
+        let number: alloy_primitives::U64 =
+            client.request_noparams("eth_blockNumber").await.unwrap();
+        assert_eq!(number.to::<u64>(), head.block_number, "reads are served");
+        let someone = Address::repeat_byte(0x22);
+        for (method, params) in [
+            // The clock RPCs are ChainClock's alone. ADR-003 C8 names no other node method,
+            // so neither does this test: anything outside NodeMethod is refused the same way.
+            (crate::clock::MINE, serde_json::json!([])),
+            (crate::clock::INCREASE_TIME, serde_json::json!([60])),
+            (
+                "eth_sendTransaction",
+                serde_json::json!([{ "from": someone }]),
+            ),
+            ("eth_sign", serde_json::json!([someone, "0x00"])),
+            ("personal_sign", serde_json::json!(["0x00", someone])),
+            (
+                "debug_traceCall",
+                serde_json::json!([{ "to": someone }, "latest"]),
+            ),
+            ("EVM_MINE", serde_json::json!([])),
+        ] {
+            let err = client
+                .request::<_, serde_json::Value>(method, params)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.as_error_resp().map(|resp| resp.code),
+                Some(-32_601),
+                "{method}: {err}"
+            );
+        }
+        let post = |path: &str, body: &str| {
+            let port = harness.rpc_url().port().unwrap();
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(
+                stream,
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        let batch = format!(
+            r#"[{{"jsonrpc":"2.0","id":1,"method":"{}","params":[]}}]"#,
+            crate::clock::MINE
+        );
+        let reply = post(harness.rpc_url().path(), &batch);
+        assert!(reply.contains("-32600"), "a batch is refused: {reply}");
+        let reply = post(
+            "/",
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"}"#,
+        );
+        assert!(
+            reply.starts_with("HTTP/1.1 404"),
+            "only the random path is served: {reply}"
+        );
+        assert_eq!(
+            harness.latest_header().await.unwrap().block_hash,
+            head.block_hash,
+            "nothing reached the node"
+        );
+        harness.finish().await.unwrap();
+    }
+
+    /// Polls `future` once.
+    async fn poll_once<F: Future + ?Sized>(
+        mut future: std::pin::Pin<&mut F>,
+    ) -> std::task::Poll<F::Output> {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await
+    }
+
+    /// P2-2: a harness send dropped at any poll leaves either nothing sent, or a transaction the
+    /// gate tracks until its receipt is in; the next write waits for that receipt, so a dropped
+    /// send never lands inside a later write (a clock advance included).
+    #[tokio::test]
+    async fn spawn_a_dropped_send_is_settled_before_the_next_write() {
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
+            .await
+            .unwrap();
+        let port = harness.node_port();
+        let clock = crate::clock::ChainClock::new(&harness).unwrap();
+        let mut cut_while_tracked = 0_u32;
+        for at in 1_u32.. {
+            let start = block_number_on(port).await;
+            let mut send = Box::pin(harness.create_funded_eoa(U256::from(1_u8)));
+            let mut finished = false;
+            for _ in 0..at {
+                if poll_once(send.as_mut()).await.is_ready() {
+                    finished = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if finished {
+                break;
+            }
+            drop(send);
+            let tracked = harness.chain_writes().unsettled();
+            let started = Instant::now();
+            let landed = loop {
+                if block_number_on(port).await > start {
+                    break true;
+                }
+                // A tracked send is on its way and must land; an untracked one must not.
+                let waited = if tracked.is_empty() { 300 } else { 10_000 };
+                if started.elapsed() > Duration::from_millis(waited) {
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(
+                landed,
+                !tracked.is_empty(),
+                "dropped at poll {at}: tracked {tracked:?}, landed {landed}"
+            );
+            cut_while_tracked = cut_while_tracked.saturating_add(u32::from(landed));
+            let mined = clock.mine(1).await.unwrap();
+            assert!(
+                harness.chain_writes().unsettled().is_empty(),
+                "dropped at poll {at}: the next write settled it first"
+            );
+            assert_eq!(
+                mined.number,
+                start.saturating_add(1).saturating_add(u64::from(landed)),
+                "dropped at poll {at}"
+            );
+        }
+        assert!(cut_while_tracked > 0, "some drop left a send in flight");
+        harness.finish().await.unwrap();
+    }
+
+    /// P2-2: a submitted transaction that never shows its receipt could land in any later block,
+    /// so the next writer retires the node: it is frozen and every call is refused.
+    #[tokio::test]
+    async fn spawn_a_transaction_that_never_settles_retires_the_node() {
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
+            .await
+            .unwrap();
+        let head = harness.latest_header().await.unwrap();
+        let handed_out = harness.build_erpc_client().unwrap();
+        let ghost = B256::repeat_byte(0xee);
+        harness
+            .chain_writes()
+            .settle_within(Duration::from_millis(200));
+        harness.chain_writes().record_submitted(ghost);
+        let clock = crate::clock::ChainClock::new(&harness).unwrap();
+
+        let mined = clock.mine(1).await;
+
+        assert!(
+            matches!(&mined, Err(ForkProofError::Write(WriteRefusal::Unsettled { tx_hash })) if *tx_hash == ghost),
+            "{mined:?}"
+        );
+        assert!(harness.latest_header().await.is_err(), "reads refused");
+        assert!(
+            handed_out
+                .fetch_snapshot_header(Chain::EthereumMainnet, BlockNumberOrTag::Latest)
+                .await
+                .is_err(),
+            "handed-out clients refused"
+        );
+        let other = RpcClient::new_http_with_client(
+            build_strict_erpc_http_client().unwrap(),
+            harness.node_url(),
+        );
+        let mined = tokio::time::timeout(
+            Duration::from_millis(300),
+            other.request_noparams::<serde_json::Value>(crate::clock::MINE),
+        )
+        .await;
+        assert!(
+            mined.is_err(),
+            "the frozen node mined for another client: {mined:?}"
+        );
+        assert!(harness.finish().await.is_err(), "finish reports it");
+        assert!(
+            head.block_number > 0,
+            "the node served a head before it was retired"
+        );
+    }
+
     /// `finish` stops the node the harness started, with SIGTERM, once the proof is done.
     #[tokio::test]
     async fn spawn_finish_stops_the_node_it_started() {
         let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
             .await
             .unwrap();
-        let port = harness.rpc_url().port().unwrap();
+        let port = harness.node_port();
         harness.latest_header().await.unwrap();
         harness.finish().await.unwrap();
         assert!(

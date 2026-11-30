@@ -34,22 +34,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloy_eips::{BlockId, RpcBlockHash};
 use alloy_primitives::{Address, B256, Bytes, Selector, U256};
-use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use alloy_sol_types::SolError;
 use hpm_exec::BroadcastClock;
-use tokio::sync::{Mutex, MutexGuard};
 use url::{Host, Url};
 
 use crate::error::ForkProofError;
 use crate::harness::EphemeralAnvilHarness;
+use crate::link::{LinkError, NodeMethod};
 use crate::node::{Frozen, ProofRole, admit_account};
+use crate::writes::{StartedAdvance, WriteTurn};
 
-/// Moves the time of the next mined block forward (ADR-003 C1).
-const INCREASE_TIME: &str = "evm_increaseTime";
+/// Moves the time of the next mined block forward (ADR-003 C1). This module is the only one that
+/// names a clock RPC; [`NodeMethod::IncreaseTime`] sends it.
+pub(crate) const INCREASE_TIME: &str = "evm_increaseTime";
 
-/// Mines one block (ADR-003 C1).
-const MINE: &str = "evm_mine";
+/// Mines one block (ADR-003 C1); [`NodeMethod::Mine`] sends it.
+pub(crate) const MINE: &str = "evm_mine";
 
 /// The longest single advance: 366 days.
 ///
@@ -125,125 +126,6 @@ impl fmt::Display for BlockStamp {
     }
 }
 
-/// An advance whose `evm_increaseTime` + `evm_mine` pair was started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StartedAdvance {
-    gate: &'static str,
-    secs: u64,
-}
-
-/// Where the harness's chain writes stand.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum WriteState {
-    /// Writes take turns.
-    #[default]
-    Open,
-    /// An advance started its pair and has not yet shown its gate after the move.
-    Advancing(StartedAdvance),
-    /// An advance stopped before it showed its gate after the move; the node is frozen.
-    Abandoned(StartedAdvance),
-}
-
-/// The chain writes of one harness: one at a time, none while an advance is moving the clock
-/// and showing its gate after the move, and no call at all once an advance was abandoned (its
-/// time change may still be pending on the node, or its gate was never shown after it).
-#[derive(Debug, Default)]
-pub(crate) struct ChainWrites {
-    turn: Mutex<()>,
-    state: parking_lot::Mutex<WriteState>,
-}
-
-impl ChainWrites {
-    fn state(&self) -> WriteState {
-        *self.state.lock()
-    }
-
-    fn set(&self, state: WriteState) {
-        *self.state.lock() = state;
-    }
-
-    /// Refuses every call once an advance was abandoned.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClockRefusal::Unconfirmed`] once an advance was abandoned.
-    pub(crate) fn require_usable(&self) -> Result<(), ClockRefusal> {
-        match self.state() {
-            WriteState::Abandoned(StartedAdvance { gate, secs }) => {
-                Err(ClockRefusal::Unconfirmed { gate, secs })
-            }
-            WriteState::Open | WriteState::Advancing(_) => Ok(()),
-        }
-    }
-
-    fn require_writable(&self) -> Result<(), ClockRefusal> {
-        match self.state() {
-            WriteState::Open => Ok(()),
-            WriteState::Advancing(StartedAdvance { gate, secs }) => {
-                Err(ClockRefusal::AdvanceInProgress { gate, secs })
-            }
-            WriteState::Abandoned(StartedAdvance { gate, secs }) => {
-                Err(ClockRefusal::Unconfirmed { gate, secs })
-            }
-        }
-    }
-
-    /// Waits for the harness's turn to write.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClockRefusal::AdvanceInProgress`] while an advance has not shown its gate after
-    /// the move, and [`ClockRefusal::Unconfirmed`] once an advance was abandoned.
-    pub(crate) async fn lock(&self) -> Result<WriteTurn<'_>, ClockRefusal> {
-        self.require_writable()?;
-        let turn = self.turn.lock().await;
-        self.require_writable()?;
-        Ok(WriteTurn { _held: turn })
-    }
-
-    /// Marks an advance as started, in the turn `_turn`.
-    fn begin_advance(&self, _turn: &WriteTurn<'_>, gate: &'static str, secs: u64) {
-        self.set(WriteState::Advancing(StartedAdvance { gate, secs }));
-    }
-
-    /// The started advance showed its gate after the move: writes take turns again.
-    fn confirm(&self) {
-        if matches!(self.state(), WriteState::Advancing(_)) {
-            self.set(WriteState::Open);
-        }
-    }
-
-    /// The started advance stopped first: refuse every later call. Returns the advance.
-    fn abandon(&self) -> Option<StartedAdvance> {
-        let mut state = self.state.lock();
-        match *state {
-            WriteState::Advancing(advance) => {
-                *state = WriteState::Abandoned(advance);
-                Some(advance)
-            }
-            WriteState::Open | WriteState::Abandoned(_) => None,
-        }
-    }
-
-    /// Whether an advance was abandoned.
-    #[cfg(test)]
-    pub(crate) fn abandoned(&self) -> bool {
-        matches!(self.state(), WriteState::Abandoned(_))
-    }
-
-    /// Whether an advance started its pair and has not shown its gate after the move yet.
-    #[cfg(test)]
-    pub(crate) fn advancing(&self) -> bool {
-        matches!(self.state(), WriteState::Advancing(_))
-    }
-}
-
-/// The harness's turn to write; the next writer waits until it is dropped.
-#[derive(Debug)]
-pub(crate) struct WriteTurn<'a> {
-    _held: MutexGuard<'a, ()>,
-}
-
 /// An advance that started its `evm_increaseTime` + `evm_mine` pair and has not shown its gate
 /// after the move yet. Dropping it unconfirmed (an error, a panic or a dropped caller) abandons
 /// the advance: the harness freezes its node and refuses every later call.
@@ -280,7 +162,7 @@ impl Drop for PendingAdvance<'_> {
         let Some(StartedAdvance { gate, secs }) = self.harness.chain_writes().abandon() else {
             return;
         };
-        match self.harness.freeze_node() {
+        match self.harness.abandon_node(gate, secs) {
             Ok(Frozen::Stopped) => tracing::warn!(
                 gate,
                 secs,
@@ -987,7 +869,6 @@ impl<'h> ChainClock<'h> {
         probe: &CallProbe,
         at: BlockStamp,
     ) -> Result<GateObservation, ForkProofError> {
-        const ETH_CALL: &str = "eth_call";
         admit_account(probe.from, ProofRole::Submitter)?;
         admit_account(probe.to, ProofRole::Recipient)?;
         self.harness.chain_writes().require_usable()?;
@@ -997,50 +878,63 @@ impl<'h> ChainClock<'h> {
             .value(probe.value)
             .input(TransactionInput::new(Bytes::clone(&probe.input)));
         let block = BlockId::Hash(RpcBlockHash::from_hash(at.hash, Some(true)));
-        let outcome: Result<Bytes, _> = self.rpc().request(ETH_CALL, (request, block)).await;
+        let outcome: Result<Bytes, LinkError> = self
+            .harness
+            .link()
+            .request(NodeMethod::Call, (request, block))
+            .await;
         self.harness.require_own_answer()?;
         match outcome {
             Ok(_) => Ok(GateObservation::Succeeded),
-            Err(err) => match err.as_error_resp() {
-                Some(payload) if is_revert(payload.code, &payload.message) => {
-                    Ok(GateObservation::Reverted {
-                        data: payload.as_revert_data().unwrap_or_default(),
-                    })
-                }
-                _ => Err(node_rpc(ETH_CALL, &err)),
-            },
+            Err(LinkError::Rpc {
+                code,
+                message,
+                data,
+                ..
+            }) if is_revert(code, &message) => Ok(GateObservation::Reverted {
+                data: data.unwrap_or_default(),
+            }),
+            Err(err) => Err(node_rpc(NodeMethod::Call, err)),
         }
     }
 
-    /// `evm_increaseTime(secs)` on the loopback node.
+    /// `evm_increaseTime(secs)` on the harness's node.
     async fn increase_time(&self, secs: u64) -> Result<(), ForkProofError> {
-        let _: serde_json::Value = self
-            .rpc()
-            .request(INCREASE_TIME, [secs])
-            .await
-            .map_err(|e| node_rpc(INCREASE_TIME, &e))?;
-        Ok(())
+        self.clock_rpc(NodeMethod::IncreaseTime, [secs]).await
     }
 
-    /// `evm_mine` on the loopback node.
+    /// `evm_mine` on the harness's node.
     async fn mine_block(&self) -> Result<(), ForkProofError> {
-        let _: serde_json::Value = self
-            .rpc()
-            .request_noparams(MINE)
-            .await
-            .map_err(|e| node_rpc(MINE, &e))?;
-        Ok(())
+        self.clock_rpc(NodeMethod::Mine, ()).await
     }
 
-    const fn rpc(self) -> &'h RpcClient {
-        self.harness.raw_rpc()
+    /// A clock RPC through the harness's link, the only path a clock RPC takes.
+    async fn clock_rpc(
+        &self,
+        method: NodeMethod,
+        params: impl serde::Serialize + Send,
+    ) -> Result<(), ForkProofError> {
+        let _: serde_json::Value = self
+            .harness
+            .link()
+            .request(method, params)
+            .await
+            .map_err(|e| node_rpc(method, e))?;
+        Ok(())
     }
 }
 
-fn node_rpc(method: &'static str, err: &impl fmt::Display) -> ForkProofError {
-    ForkProofError::NodeRpc {
-        method,
-        detail: err.to_string(),
+/// A node error as [`ForkProofError::NodeRpc`]; a refusal of the link itself (a retired link, a
+/// node that exited) stays [`ForkProofError::Link`].
+fn node_rpc(method: NodeMethod, err: LinkError) -> ForkProofError {
+    match err {
+        LinkError::Rpc { .. } | LinkError::Transport { .. } | LinkError::Malformed { .. } => {
+            ForkProofError::NodeRpc {
+                method: method.name(),
+                detail: err.to_string(),
+            }
+        }
+        refused => ForkProofError::Link(refused),
     }
 }
 
@@ -1175,6 +1069,7 @@ mod tests {
     use std::task::Poll;
     use std::time::Duration;
 
+    use alloy_rpc_client::RpcClient;
     use alloy_sol_types::{SolCall, sol};
     use hpm_lowering::assertDeadlineCall;
 
@@ -1780,7 +1675,7 @@ mod tests {
     fn other_client(harness: &EphemeralAnvilHarness) -> RpcClient {
         RpcClient::new_http_with_client(
             hpm_rpc::build_strict_erpc_http_client().unwrap(),
-            harness.rpc_url().clone(),
+            harness.node_url(),
         )
     }
 
@@ -1803,11 +1698,14 @@ mod tests {
                     data: Bytes::copy_from_slice(&CooldownActive::SELECTOR),
                 });
             }
-            let _: serde_json::Value = self
-                .other
-                .request_noparams(MINE)
-                .await
-                .map_err(|e| node_rpc(MINE, &e))?;
+            let _: serde_json::Value =
+                self.other
+                    .request_noparams(MINE)
+                    .await
+                    .map_err(|e| ForkProofError::NodeRpc {
+                        method: MINE,
+                        detail: e.to_string(),
+                    })?;
             Ok(GateObservation::Succeeded)
         }
     }
@@ -2100,10 +1998,10 @@ mod tests {
         Abandoned { after_move: bool },
     }
 
-    /// Runs an advance of 600 s on a fresh node, drops it at `cut`, and checks the harness it
-    /// leaves: either untouched and writable, or abandoned, refusing every call, with a node
-    /// that answers no other client either (a runtime's broadcaster cannot land a block).
-    async fn drop_advance_at(cut: Cut) -> CutOutcome {
+    /// Checks a harness whose advance of 600 s across gate `dropped` was abandoned at `cut`: it
+    /// refuses every call, its frozen node lands no block for another client, a client it handed
+    /// out is refused at once, and `finish` reports the abandonment.
+    async fn assert_abandoned(harness: &EphemeralAnvilHarness, clock: &ChainClock<'_>, cut: Cut) {
         let unconfirmed = |err: &ForkProofError| {
             matches!(
                 err,
@@ -2113,6 +2011,52 @@ mod tests {
                 })
             )
         };
+        assert!(
+            clock.head().await.as_ref().is_err_and(unconfirmed),
+            "{cut:?}: reads refused"
+        );
+        assert!(
+            clock.mine(1).await.as_ref().is_err_and(unconfirmed),
+            "{cut:?}: mines refused"
+        );
+        assert!(
+            harness
+                .create_funded_eoa(U256::from(1_u8))
+                .await
+                .as_ref()
+                .is_err_and(unconfirmed),
+            "{cut:?}: transactions refused"
+        );
+        let other = other_client(harness);
+        let mined = tokio::time::timeout(
+            Duration::from_millis(300),
+            other.request_noparams::<serde_json::Value>(MINE),
+        )
+        .await;
+        assert!(
+            mined.is_err(),
+            "{cut:?}: another client mined on an abandoned advance: {mined:?}"
+        );
+        // P1-1: a client the harness handed out (a runtime's) is refused at once, not left
+        // waiting on the frozen node.
+        let refused = tokio::time::timeout(
+            Duration::from_secs(2),
+            harness.build_erpc_client().unwrap().fetch_snapshot_header(
+                hpm_domain::Chain::EthereumMainnet,
+                alloy_eips::BlockNumberOrTag::Latest,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(refused, Ok(Err(_))),
+            "{cut:?}: a handed-out client was not refused at once: {refused:?}"
+        );
+    }
+
+    /// Runs an advance of 600 s on a fresh node, drops it at `cut`, and checks the harness it
+    /// leaves: either untouched and writable, or abandoned, refusing every call, with a node
+    /// that answers no other client either (a runtime's broadcaster cannot land a block).
+    async fn drop_advance_at(cut: Cut) -> CutOutcome {
         let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
             .await
             .unwrap();
@@ -2159,34 +2103,15 @@ mod tests {
             harness.finish().await.unwrap();
             return CutOutcome::Untouched;
         }
+        assert_abandoned(&harness, &clock, cut).await;
         assert!(
-            clock.head().await.as_ref().is_err_and(unconfirmed),
-            "{cut:?}: reads refused"
-        );
-        assert!(
-            clock.mine(1).await.as_ref().is_err_and(unconfirmed),
-            "{cut:?}: mines refused"
-        );
-        assert!(
-            harness
-                .create_funded_eoa(U256::from(1_u8))
-                .await
-                .as_ref()
-                .is_err_and(unconfirmed),
-            "{cut:?}: transactions refused"
-        );
-        let other = other_client(&harness);
-        let mined = tokio::time::timeout(
-            Duration::from_millis(300),
-            other.request_noparams::<serde_json::Value>(MINE),
-        )
-        .await;
-        assert!(
-            mined.is_err(),
-            "{cut:?}: another client mined on an abandoned advance: {mined:?}"
-        );
-        assert!(
-            harness.finish().await.as_ref().is_err_and(unconfirmed),
+            harness.finish().await.as_ref().is_err_and(|err| matches!(
+                err,
+                ForkProofError::Clock(ClockRefusal::Unconfirmed {
+                    gate: "dropped",
+                    secs: 600
+                })
+            )),
             "{cut:?}: finish"
         );
         CutOutcome::Abandoned {

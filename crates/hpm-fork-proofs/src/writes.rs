@@ -1,0 +1,353 @@
+//! The one admission gate for every chain write on the harness's node (ADR-003 amendment 1,
+//! design §11.4).
+//!
+//! Every supported writer takes its turn here: the transactions the harness submits, every
+//! [`crate::ChainClock`] move, and the runtime broadcasts of a scenario driver, which must hold
+//! the harness's [`WritePermit`] (the loopback gateway the harness hands out refuses
+//! `eth_sendRawTransaction` otherwise). One writer at a time, none while a clock advance is
+//! showing its gate after the move, and none at all once an advance was abandoned.
+//!
+//! A turn is not over when its writer stops waiting: every transaction submitted is recorded
+//! before it leaves, and stays unsettled until its receipt is seen. The next writer's admission,
+//! [`WritePermit::release`] and [`crate::EphemeralAnvilHarness::finish`] first wait for every
+//! unsettled transaction's receipt; one that never shows (within [`SETTLE_TIMEOUT`]) retires the
+//! node, because it could still land in any later block, inside a clock advance included.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use alloy_primitives::B256;
+use serde_json::Value;
+use tokio::sync::{Mutex, MutexGuard};
+use tokio::task::JoinHandle;
+
+use crate::clock::ClockRefusal;
+use crate::error::ForkProofError;
+use crate::link::{LinkError, NodeLink, NodeMethod, Retirement, is_error_reply};
+
+/// How long a submitted transaction may take to show its receipt before the node is retired.
+pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How often an unsettled transaction's receipt is polled.
+const SETTLE_POLL: Duration = Duration::from_millis(25);
+
+/// An advance whose clock pair (the time increase, then its block) was started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StartedAdvance {
+    pub(crate) gate: &'static str,
+    pub(crate) secs: u64,
+}
+
+/// Where the clock stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    /// Writes take turns.
+    #[default]
+    Open,
+    /// An advance started its pair and has not yet shown its gate after the move.
+    Advancing(StartedAdvance),
+    /// An advance stopped before it showed its gate after the move; the node is frozen.
+    Abandoned(StartedAdvance),
+}
+
+/// The gate's state.
+#[derive(Debug)]
+struct GateState {
+    phase: Phase,
+    /// A [`WritePermit`] is held.
+    permit: bool,
+    /// Transactions submitted whose receipt has not been seen yet.
+    unsettled: Vec<B256>,
+    /// How long an unsettled transaction may take to show its receipt ([`SETTLE_TIMEOUT`]).
+    settle_timeout: Duration,
+}
+
+impl Default for GateState {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Open,
+            permit: false,
+            unsettled: Vec::new(),
+            settle_timeout: SETTLE_TIMEOUT,
+        }
+    }
+}
+
+/// Why a write was refused at the gate.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WriteRefusal {
+    /// A scenario driver holds the write permit for its runtime broadcasts, so a harness write or
+    /// a clock move would interleave with them (or, from the permit's own task, wait forever).
+    #[error(
+        "the write permit is held for runtime broadcasts; release it before the harness writes or the clock moves"
+    )]
+    PermitHeld,
+    /// A client the harness handed out (a runtime's broadcaster) sent a transaction while no
+    /// [`WritePermit`] was held.
+    #[error(
+        "eth_sendRawTransaction from a handed-out client needs the harness's write permit (EphemeralAnvilHarness::write_permit)"
+    )]
+    NoPermit,
+    /// A submitted transaction never showed its receipt; the node is retired.
+    #[error(
+        "transaction {tx_hash} was submitted but showed no receipt within {SETTLE_TIMEOUT:?}; the node is retired"
+    )]
+    Unsettled {
+        /// The transaction.
+        tx_hash: B256,
+    },
+}
+
+/// The chain writes of one harness (see the module docs).
+#[derive(Debug, Default)]
+pub(crate) struct ChainWrites {
+    turn: Mutex<()>,
+    state: parking_lot::Mutex<GateState>,
+}
+
+/// Sends the signed transaction `tx_hash` (`eth_sendRawTransaction` with `id` and `params`) on a
+/// task of its own. It is recorded as unsettled before the task starts, and the task sends it to
+/// the end even if its caller stops waiting, so a dropped caller never leaves a transaction in
+/// flight that no writer waits for. A node that refuses it settles it at once.
+pub(crate) fn submit(
+    link: &Arc<NodeLink>,
+    writes: &Arc<ChainWrites>,
+    tx_hash: B256,
+    id: Value,
+    params: Value,
+) -> JoinHandle<Result<Vec<u8>, LinkError>> {
+    writes.submitted(tx_hash);
+    let (link, writes) = (Arc::clone(link), Arc::clone(writes));
+    tokio::spawn(async move {
+        let answer = link
+            .forward(NodeMethod::SendRawTransaction, &id, params)
+            .await;
+        if answer.as_ref().is_ok_and(|body| is_error_reply(body)) {
+            writes.settled(tx_hash);
+        }
+        answer
+    })
+}
+
+impl ChainWrites {
+    /// Shortens how long an unsettled transaction may take to settle.
+    #[cfg(test)]
+    pub(crate) fn settle_within(&self, timeout: Duration) {
+        self.state.lock().settle_timeout = timeout;
+    }
+
+    /// Records a transaction as submitted, as a send that never reached the node would leave it.
+    #[cfg(test)]
+    pub(crate) fn record_submitted(&self, tx_hash: B256) {
+        self.submitted(tx_hash);
+    }
+
+    fn phase(&self) -> Phase {
+        self.state.lock().phase
+    }
+
+    /// Refuses every call once an advance was abandoned.
+    pub(crate) fn require_usable(&self) -> Result<(), ClockRefusal> {
+        match self.phase() {
+            Phase::Abandoned(StartedAdvance { gate, secs }) => {
+                Err(ClockRefusal::Unconfirmed { gate, secs })
+            }
+            Phase::Open | Phase::Advancing(_) => Ok(()),
+        }
+    }
+
+    /// Refuses a write while an advance is in progress or after one was abandoned.
+    fn require_open(&self) -> Result<(), ClockRefusal> {
+        match self.phase() {
+            Phase::Open => Ok(()),
+            Phase::Advancing(StartedAdvance { gate, secs }) => {
+                Err(ClockRefusal::AdvanceInProgress { gate, secs })
+            }
+            Phase::Abandoned(StartedAdvance { gate, secs }) => {
+                Err(ClockRefusal::Unconfirmed { gate, secs })
+            }
+        }
+    }
+
+    /// Refuses a harness write or clock move while a permit is held, an advance is in progress,
+    /// or one was abandoned.
+    fn require_harness_writable(&self) -> Result<(), ForkProofError> {
+        self.require_open()?;
+        if self.state.lock().permit {
+            return Err(WriteRefusal::PermitHeld.into());
+        }
+        Ok(())
+    }
+
+    /// Waits for the harness's turn to write, then settles every transaction still unsettled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteRefusal::PermitHeld`] while a permit is held,
+    /// [`ClockRefusal::AdvanceInProgress`] while an advance has not shown its gate after the
+    /// move, [`ClockRefusal::Unconfirmed`] once an advance was abandoned, and
+    /// [`WriteRefusal::Unsettled`] when an earlier transaction never settles (the link is then
+    /// retired; the caller freezes the node).
+    pub(crate) async fn lock(&self, link: &NodeLink) -> Result<WriteTurn<'_>, ForkProofError> {
+        self.require_harness_writable()?;
+        let turn = self.turn.lock().await;
+        self.require_harness_writable()?;
+        self.settle(link).await?;
+        Ok(WriteTurn { _held: turn })
+    }
+
+    /// Takes the turn for a scenario driver's runtime broadcasts.
+    pub(crate) async fn permit(&self, link: &NodeLink) -> Result<WriteTurn<'_>, ForkProofError> {
+        let turn = self.lock(link).await?;
+        self.state.lock().permit = true;
+        Ok(turn)
+    }
+
+    /// The permit was released.
+    pub(crate) fn end_permit(&self) {
+        self.state.lock().permit = false;
+    }
+
+    /// Admits `eth_sendRawTransaction` from a client the harness handed out: only under a held
+    /// permit and while no advance is in progress or abandoned.
+    pub(crate) fn admit_handed_out_send(&self) -> Result<(), ForkProofError> {
+        self.require_open()?;
+        if !self.state.lock().permit {
+            return Err(WriteRefusal::NoPermit.into());
+        }
+        Ok(())
+    }
+
+    /// Records `tx_hash` as submitted (before it is sent).
+    fn submitted(&self, tx_hash: B256) {
+        self.state.lock().unsettled.push(tx_hash);
+    }
+
+    /// `tx_hash` settled: its receipt was seen, or the node refused it.
+    pub(crate) fn settled(&self, tx_hash: B256) {
+        self.state.lock().unsettled.retain(|hash| *hash != tx_hash);
+    }
+
+    /// The transactions submitted whose receipt has not been seen yet.
+    pub(crate) fn unsettled(&self) -> Vec<B256> {
+        self.state.lock().unsettled.clone()
+    }
+
+    /// Waits until every unsettled transaction shows its receipt. One that does not within the
+    /// settle timeout ([`SETTLE_TIMEOUT`]) retires the link.
+    pub(crate) async fn settle(&self, link: &NodeLink) -> Result<(), ForkProofError> {
+        let settle_timeout = self.state.lock().settle_timeout;
+        for tx_hash in self.unsettled() {
+            let deadline = Instant::now().checked_add(settle_timeout);
+            loop {
+                let receipt: Option<Value> = link
+                    .request(NodeMethod::GetTransactionReceipt, (tx_hash,))
+                    .await
+                    .map_err(ForkProofError::from)?;
+                if receipt.is_some() {
+                    self.settled(tx_hash);
+                    break;
+                }
+                if deadline.is_none_or(|deadline| Instant::now() >= deadline) {
+                    link.retire(Retirement::Unsettled { tx_hash });
+                    return Err(WriteRefusal::Unsettled { tx_hash }.into());
+                }
+                tokio::time::sleep(SETTLE_POLL).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks an advance as started, in the turn `_turn`.
+    pub(crate) fn begin_advance(&self, _turn: &WriteTurn<'_>, gate: &'static str, secs: u64) {
+        self.state.lock().phase = Phase::Advancing(StartedAdvance { gate, secs });
+    }
+
+    /// The started advance showed its gate after the move: writes take turns again.
+    pub(crate) fn confirm(&self) {
+        let mut state = self.state.lock();
+        if matches!(state.phase, Phase::Advancing(_)) {
+            state.phase = Phase::Open;
+        }
+    }
+
+    /// The started advance stopped first: refuse every later call. Returns the advance.
+    pub(crate) fn abandon(&self) -> Option<StartedAdvance> {
+        let mut state = self.state.lock();
+        match state.phase {
+            Phase::Advancing(advance) => {
+                state.phase = Phase::Abandoned(advance);
+                Some(advance)
+            }
+            Phase::Open | Phase::Abandoned(_) => None,
+        }
+    }
+
+    /// Whether an advance was abandoned.
+    #[cfg(test)]
+    pub(crate) fn abandoned(&self) -> bool {
+        matches!(self.phase(), Phase::Abandoned(_))
+    }
+
+    /// Whether an advance started its pair and has not shown its gate after the move yet.
+    #[cfg(test)]
+    pub(crate) fn advancing(&self) -> bool {
+        matches!(self.phase(), Phase::Advancing(_))
+    }
+}
+
+/// A turn to write; the next writer waits until it is dropped.
+#[derive(Debug)]
+pub(crate) struct WriteTurn<'a> {
+    _held: MutexGuard<'a, ()>,
+}
+
+/// The harness's write permit, held by a scenario driver while the runtimes the harness built
+/// broadcast ([`crate::EphemeralAnvilHarness::write_permit`]).
+///
+/// While it is held, the clients the harness handed out may send `eth_sendRawTransaction`, each
+/// recorded as unsettled before it reaches the node; harness writes and clock moves are refused
+/// ([`WriteRefusal::PermitHeld`]). [`Self::release`] waits for every receipt; dropping the permit
+/// instead leaves that wait to the next writer, [`crate::EphemeralAnvilHarness::finish`]
+/// included.
+#[must_use = "the permit admits runtime broadcasts only while it is held"]
+pub struct WritePermit<'h> {
+    harness: &'h crate::EphemeralAnvilHarness,
+    _turn: WriteTurn<'h>,
+}
+
+impl<'h> WritePermit<'h> {
+    pub(crate) const fn new(
+        harness: &'h crate::EphemeralAnvilHarness,
+        turn: WriteTurn<'h>,
+    ) -> Self {
+        Self {
+            harness,
+            _turn: turn,
+        }
+    }
+
+    /// Waits until every transaction submitted under this permit shows its receipt, then
+    /// releases the permit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteRefusal::Unsettled`] when a transaction never shows its receipt (the node
+    /// is then frozen and the harness retired), and passes through link failures.
+    pub async fn release(self) -> Result<(), ForkProofError> {
+        self.harness.settle_writes().await
+    }
+}
+
+impl std::fmt::Debug for WritePermit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WritePermit").finish_non_exhaustive()
+    }
+}
+
+impl Drop for WritePermit<'_> {
+    fn drop(&mut self) {
+        self.harness.chain_writes().end_permit();
+    }
+}

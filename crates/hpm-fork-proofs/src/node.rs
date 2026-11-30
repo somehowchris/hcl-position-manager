@@ -825,6 +825,11 @@ impl NodeProcess {
         self.child.pid()
     }
 
+    /// The child, shared with the harness's transport to it.
+    pub(crate) fn child(&self) -> Arc<NodeChild> {
+        Arc::clone(&self.child)
+    }
+
     /// The process's exit status if it has exited, without blocking.
     pub(crate) fn exit_status(&self) -> Result<Option<ExitStatus>, ForkProofError> {
         self.child.exit_status()

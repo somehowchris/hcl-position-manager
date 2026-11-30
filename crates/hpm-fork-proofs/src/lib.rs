@@ -19,9 +19,12 @@
 pub mod clock;
 pub mod error;
 pub mod fixtures;
+pub mod gateway;
 pub mod harness;
+pub mod link;
 pub mod node;
 pub mod pins;
+pub mod writes;
 
 pub use clock::{
     BlockStamp, CallProbe, ChainClock, ChainTime, ClockAdvance, ClockRefusal, GateDirection,
@@ -40,6 +43,7 @@ pub use harness::{
     EphemeralAnvilHarness, LiveForkProofReport, build_authorised_proof_mandate,
     run_live_rpc_fork_proof, workspace_root_dir, zero_l1_fee_base_config,
 };
+pub use link::{LinkError, NodeLink, NodeMethod, Retirement};
 pub use node::{
     ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilLaunchConfig, AnvilNode, BaseUpgradeName, ForkSource,
     LaunchRefusal, PinnedForkBlock, ProofRole, admit_account, anvil_args,
@@ -49,6 +53,8 @@ pub use pins::{
     ForkScenario, NodeBuildPin, NodeExecutable, PlatformDigest, RootProblem, base_anvil_bin_dir,
     base_fork_url,
 };
+
+pub use writes::{SETTLE_TIMEOUT, WritePermit, WriteRefusal};
 
 /// Canonical schema version for fork proof attestations.
 pub const FORK_PROOFS_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
