@@ -1,6 +1,6 @@
 #![doc = include_str!("../README.md")]
 
-//! 100% Local REVM (`=42.0.1`) + Alloy EVM (`=0.38.0`) + Base EVM (`1.4.2`) Simulation Engine.
+//! 100% Local REVM (`=43.0.3`) + Alloy EVM (`=0.39.0`) + Base EVM (`990694f`) Simulation Engine.
 //!
 //! Zero external simulation APIs, zero first-party `dyn` trait objects, zero `unsafe`, and zero
 //! silent empty-account or chain-rule fallbacks (`SPEC-03`):
@@ -9,8 +9,8 @@
 //!   EIP-1898 block-hash-pinned [`ErpcForkDb`] with per-candidate [`revm::database::CacheDB`]
 //!   overlays.
 //! - [`chain_rules`]: Explicit closed-enum [`ChainSimulator`] for Ethereum Mainnet (Osaka/BPO2)
-//!   and Base Mainnet (Jovian/Azul/Beryl/Cobalt + Fjord L1 DA fee + Jovian operator fee), failing
-//!   closed with [`SimError::UnsupportedFork`] on unknown chain rules (`FC-08`).
+//!   and Base Mainnet (Jovian/Azul/Beryl/Cobalt/Denim + Fjord L1 DA fee + Jovian operator fee),
+//!   failing closed with [`SimError::UnsupportedFork`] on unknown chain rules (`FC-08`).
 //! - [`inspector`]: Static-dispatch [`HpmInspector`] recording call trees, emitted logs, Gnosis
 //!   Safe `ExecutionFromModuleFailure` silent module failures, and `SELFDESTRUCT` traces.
 //! - [`decode`]: Standard `Error(string)`, `Panic(uint256)`, `HpmPostConditionGuard` custom error,
@@ -47,6 +47,17 @@ pub use chain_rules::{
     BaseL1FeeConfig, BaseSimContext, ChainSimulator, EnvelopeFeeInput, MAINNET_BPO1_TIMESTAMP,
     MAINNET_BPO2_TIMESTAMP, MAINNET_OSAKA_TIMESTAMP, MainnetSimContext, SimulationBlockMode,
     compute_base_operator_fee, encode_placeholder_eip1559_envelope, mainnet_blob_params_at,
+};
+pub use chain_rules::{
+    BASE_DENIM_TIMESTAMP, base_evm_factory, is_supported_base_upgrade, resolve_base_spec,
+};
+pub use chain_rules::{
+    BASE_PROTOCOL_VERSIONS_L1, BASE_SCHEDULE_ATTESTED_ENTRIES, BASE_SCHEDULE_ATTESTED_L1_BLOCK,
+    BASE_SCHEDULE_ATTESTED_L1_HASH, BASE_SCHEDULE_ATTESTED_MIN_PROTOCOL_VERSION,
+    BASE_SCHEDULE_ATTESTED_TIMESTAMP, BASE_SCHEDULE_MAX_ENTRIES, BASE_SCHEDULE_NOTICE_FLOOR_SECS,
+    BaseScheduleEvidence, BaseScheduleSource, base_certification_horizon, certify_base_window,
+    contract_schedule, first_activation_above_ceiling, first_schedule_divergence,
+    pinned_contract_schedule,
 };
 pub use db::{
     ErpcForkDb, OfflineWitnessDb, OfflineWitnessSnapshot, SimBackendDb, WitnessMissPolicy,

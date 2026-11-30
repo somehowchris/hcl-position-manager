@@ -79,6 +79,8 @@ jobs:
         run: cargo run --locked -p xtask -- verify-protocols
       - name: Verify Protocol Module SHA-256 Pins Are Current (xtask protocols pin --check)
         run: cargo run --locked -p xtask -- protocols pin --check
+      - name: Verify the Base EVM Rev Equals base-anvil's BASE_NODE_COMMIT (D4)
+        run: cargo run --locked -p xtask -- check-base-rev
       - name: Enforce Allocation & Clone Budget (BL-112 / ADR-024)
         run: cargo run --locked -p xtask -- alloc-budget --fail-on-regression
       - name: Verify Zero-Drift Docs, Fenced HCL Compilation & Public Hygiene
