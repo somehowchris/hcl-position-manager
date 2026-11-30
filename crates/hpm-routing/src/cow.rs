@@ -16,7 +16,7 @@ use smallvec::SmallVec;
 
 use crate::error::RoutingError;
 use crate::num::{pow10_u256, u256_mul_div_floor};
-use crate::types::{CowNettingRecord, PositionAllocation, TokenDemand};
+use crate::types::{CowNettingRecord, NettingMode, PositionAllocation, TokenDemand};
 
 /// Aggregated residual external trade sent to Stages 1–4 after Stage-0 `CoW` netting.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +150,10 @@ pub fn resolve_asset_token_id(
 
 /// Runs Stage-0 internal `CoW` netting across `demands` and aggregates residual external trades.
 ///
+/// Under [`NettingMode::FlowOnly`] the opposite-pair matching is skipped (the flow pass already
+/// netted): every demand's full input becomes residual, and same-pair demands are still merged
+/// into one trade whose proceeds [`allocate_proceeds_to_demands`] splits pro rata.
+///
 /// Enforces:
 /// - Distinct token units: never nets across mismatched token pairs.
 /// - `FC-06` custody & checkpoint isolation: pairs with zero `custody_domain`, differing
@@ -164,6 +168,7 @@ pub fn resolve_asset_token_id(
 pub fn run_cow_netting(
     snapshot: &PoolSnapshot,
     demands: &[TokenDemand],
+    netting: NettingMode,
 ) -> Result<CowNettingOutcome, RoutingError> {
     if demands.is_empty() {
         return Err(RoutingError::InvalidRequest("demands list is empty"));
@@ -193,15 +198,18 @@ pub fn run_cow_netting(
     }
 
     let mut records: Vec<CowNettingRecord> = Vec::new();
-    match_opposing_demands(
-        snapshot,
-        demands,
-        &token_pairs,
-        &mut remaining_in,
-        &mut cow_netted_in,
-        &mut cow_received_out,
-        &mut records,
-    )?;
+    match netting {
+        NettingMode::FlowOnly => {}
+        NettingMode::RouterCow => match_opposing_demands(
+            snapshot,
+            demands,
+            &token_pairs,
+            &mut remaining_in,
+            &mut cow_netted_in,
+            &mut cow_received_out,
+            &mut records,
+        )?,
+    }
 
     let external_trades = aggregate_residual_trades(demands, &token_pairs, &remaining_in)?;
 

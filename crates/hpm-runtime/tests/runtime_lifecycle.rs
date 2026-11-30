@@ -727,6 +727,9 @@ deposit "wrap_deposit" {{
         budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
         top_m_candidates: 2,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
+        netting: hpm_routing::NettingMode::RouterCow,
+        allowed_pools: None,
+        single_family_paths: false,
     };
 
     let planned = runtime
@@ -1997,6 +2000,9 @@ fn simulate_and_compare_external_quote_binds_revm_evidence_and_rejects_inflated_
         budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
         top_m_candidates: 2,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
+        netting: hpm_routing::NettingMode::RouterCow,
+        allowed_pools: None,
+        single_family_paths: false,
     };
     let mut router = hpm_routing::ConvexRouter::new();
     let mut local_cand = router
