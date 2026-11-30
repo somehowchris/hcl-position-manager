@@ -17,7 +17,10 @@ Machine-readable schema: <StaticAssetLink path="/schemas/hcl.schema.json">`/sche
 ### units
 
 ```text
-units(decimal_str: string, asset: AssetRef) -> Quantity<AssetId>
+units(
+    decimal_str: string,
+    asset: AssetRef,
+) -> Quantity<AssetId>
 ```
 
 Scales an exact decimal string to the asset's smallest units. Rejects excess precision.
@@ -25,7 +28,10 @@ Scales an exact decimal string to the asset's smallest units. Rejects excess pre
 ### raw
 
 ```text
-raw(value: string | uint, asset?: AssetRef) -> Uint256 | Quantity<AssetId>
+raw(
+    value: string | uint,
+    asset?: AssetRef,
+) -> Uint256 | Quantity<AssetId>
 ```
 
 Parses an exact decimal or `0x` hex integer into a Uint256, or into an asset-tagged Quantity when an asset is given.
@@ -45,7 +51,10 @@ Quantity operands must share the same asset.
 ### add
 
 ```text
-add(a: Uint256 | Quantity, b: Uint256 | Quantity) -> Uint256 | Quantity
+add(
+    a: Uint256 | Quantity,
+    b: Uint256 | Quantity,
+) -> Uint256 | Quantity
 ```
 
 Checked 256-bit addition.
@@ -53,7 +62,10 @@ Checked 256-bit addition.
 ### sub
 
 ```text
-sub(a: Uint256 | Quantity, b: Uint256 | Quantity) -> Uint256 | Quantity
+sub(
+    a: Uint256 | Quantity,
+    b: Uint256 | Quantity,
+) -> Uint256 | Quantity
 ```
 
 Checked 256-bit subtraction. Fails on underflow.
@@ -96,7 +108,10 @@ Applies a basis-point multiplier, rounded down: `floor(amount * bps / 10_000)`.
 ### apply_bps_up
 
 ```text
-apply_bps_up(amount: Uint256 | Quantity, rate: Bps | uint) -> Uint256 | Quantity
+apply_bps_up(
+    amount: Uint256 | Quantity,
+    rate: Bps | uint,
+) -> Uint256 | Quantity
 ```
 
 Applies a basis-point multiplier, rounded up: `ceil(amount * bps / 10_000)`.
@@ -104,7 +119,10 @@ Applies a basis-point multiplier, rounded up: `ceil(amount * bps / 10_000)`.
 ### min
 
 ```text
-min(a: Uint256 | Quantity, b: Uint256 | Quantity) -> Uint256 | Quantity
+min(
+    a: Uint256 | Quantity,
+    b: Uint256 | Quantity,
+) -> Uint256 | Quantity
 ```
 
 Returns the smaller operand.
@@ -112,7 +130,10 @@ Returns the smaller operand.
 ### max
 
 ```text
-max(a: Uint256 | Quantity, b: Uint256 | Quantity) -> Uint256 | Quantity
+max(
+    a: Uint256 | Quantity,
+    b: Uint256 | Quantity,
+) -> Uint256 | Quantity
 ```
 
 Returns the larger operand.
