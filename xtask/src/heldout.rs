@@ -13,8 +13,8 @@
 //! with its NUL bytes removed ([`readable`]), so text in a wide encoding reads as ASCII.
 //!
 //! An address spelled in pieces is found too ([`sightings`]): hex pieces separated only by `0x`
-//! prefixes, digit-group underscores, commas, whitespace, quotes, a backslash before a line break
-//! or `+` are read as one run (a 20-byte array `[0x28, 0xe0, …]`, `uint!(0x28e0_5904…_U160)`, a
+//! prefixes, digit-group underscores, commas, whitespace, quotes, a backslash before a line break,
+//! `+`, Markdown emphasis, zero-width characters or HTML tags (`<wbr/>`) are read as one run (a 20-byte array `[0x28, 0xe0, …]`, `uint!(0x28e0_5904…_U160)`, a
 //! string continued across lines, `concat!("28e0", "5904…")`), and so is text behind a numeric
 //! character reference or an escape that spells an ASCII letter or digit (`&#50;`, `&#x32;`,
 //! `\x32`, `2`, `\u{32}`), which a page or a string literal turns back into the address. An
@@ -612,17 +612,58 @@ fn run_sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
 }
 
 /// Whether `byte` may stand between two pieces of one address spelled in parts: a digit-group
-/// underscore, a list comma, whitespace, a quote, a backslash (a string continued across lines)
-/// or `+` (concatenated strings). A `0x` prefix before a piece is skipped as well.
+/// underscore, a list comma, whitespace, a quote, a backslash (a string continued across lines),
+/// `+` (concatenated strings), or Markdown's backtick and asterisk. A `0x` prefix before a piece
+/// is skipped as well, and so are [`INVISIBLE`] spellings and HTML tags ([`separator_len`]).
 const fn joins(byte: u8) -> bool {
     matches!(
         byte,
-        b'_' | b',' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'\\' | b'+'
+        b'_' | b',' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'\\' | b'+' | b'`' | b'*'
     )
 }
 
-/// Held-out addresses spelled in hex pieces that only [`joins`] bytes and `0x` prefixes separate
-/// (`[0x28, 0xe0, …]`, `0x28e0_5904…`, `"28e0" + "5904…"`). Windows inside one run are left to
+/// Spellings that render as nothing between two pieces of an address on a page: zero-width
+/// characters, a word joiner, a byte-order mark, a soft hyphen, and their HTML references.
+const INVISIBLE: [&[u8]; 14] = [
+    "\u{200b}".as_bytes(),
+    "\u{200c}".as_bytes(),
+    "\u{200d}".as_bytes(),
+    "\u{2060}".as_bytes(),
+    "\u{feff}".as_bytes(),
+    "\u{ad}".as_bytes(),
+    b"&shy;",
+    b"&ZeroWidthSpace;",
+    b"&NoBreak;",
+    b"&#8203;",
+    b"&#x200b;",
+    b"&#x200B;",
+    b"&#173;",
+    b"&#xad;",
+];
+
+/// Longest HTML tag read as a separator (`<wbr/>`, `</span><span class="x">`).
+const MAX_TAG: usize = 64;
+
+/// The length of an [`INVISIBLE`] spelling or of an HTML tag (`<` up to [`MAX_TAG`] bytes on one
+/// line `>`, such as `<wbr/>`) at the start of `rest`.
+fn separator_len(rest: &[u8]) -> Option<usize> {
+    if let Some(invisible) = INVISIBLE
+        .iter()
+        .find(|invisible| rest.starts_with(invisible))
+    {
+        return Some(invisible.len());
+    }
+    let body = rest.strip_prefix(b"<")?;
+    let close = body
+        .iter()
+        .take(MAX_TAG)
+        .position(|&byte| matches!(byte, b'>' | b'<' | b'\n'))?;
+    (body.get(close) == Some(&b'>')).then_some(close.saturating_add(2))
+}
+
+/// Held-out addresses spelled in hex pieces that only [`joins`] bytes, `0x` prefixes, invisible
+/// characters and HTML tags separate (`[0x28, 0xe0, …]`, `0x28e0_5904…`, `"28e0" + "5904…"`,
+/// `28e0<wbr/>5904…`). Windows inside one run are left to
 /// [`run_sightings`]; only windows across a piece boundary are hashed here.
 fn joined_sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
     let mut found = Vec::new();
@@ -638,6 +679,16 @@ fn joined_sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
         if hex_prefix {
             pieces.gap();
             index = index.saturating_add(2);
+            continue;
+        }
+        // Only these bytes can start a separator; the check is skipped for every other byte.
+        let may_separate = matches!(byte, b'<' | b'&' | 0xc2 | 0xe2 | 0xef);
+        if let Some(len) = may_separate
+            .then(|| text.get(index..).and_then(separator_len))
+            .flatten()
+        {
+            pieces.gap();
+            index = index.saturating_add(len);
             continue;
         }
         if byte.is_ascii_hexdigit() {
@@ -787,7 +838,9 @@ fn unescaped(text: &[u8]) -> Cow<'_, [u8]> {
     let mut decoded: Option<Vec<u8>> = None;
     let mut index = 0usize;
     while let Some(rest) = text.get(index..).filter(|rest| !rest.is_empty()) {
-        if let Some((byte, consumed)) = decode_escape(rest) {
+        // Every [`ESCAPES`] form starts with one of these bytes.
+        let may_escape = matches!(rest.first(), Some(b'&' | b'\\' | b'%'));
+        if let Some((byte, consumed)) = may_escape.then(|| decode_escape(rest)).flatten() {
             decoded
                 .get_or_insert_with(|| text.get(..index).unwrap_or_default().to_vec())
                 .push(byte);
@@ -1315,6 +1368,34 @@ mod tests {
                 sightings(form.as_bytes(), &held_out),
                 [Sighting { line, id: "HO-T1" }],
                 "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn heldout_matches_address_split_by_invisible_characters_and_tags() {
+        let held_out = injected();
+        let (head, tail) = bare(PLANTED).split_at(12);
+        for split in [
+            "\u{200b}",
+            "\u{2060}",
+            "\u{ad}",
+            "&shy;",
+            "&#8203;",
+            "<wbr/>",
+            "<wbr>",
+            "</span><span class=\"x\">",
+            "**",
+            "``",
+        ] {
+            let page = format!("# Probe\n\nHolder `0x{head}{split}{tail}`\n");
+            assert_eq!(
+                sightings(page.as_bytes(), &held_out),
+                [Sighting {
+                    line: 3,
+                    id: "HO-T1"
+                }],
+                "{split}"
             );
         }
     }
