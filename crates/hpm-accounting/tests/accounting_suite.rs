@@ -35,7 +35,7 @@ use hpm_domain::{
 };
 use hpm_kernel::{CustodyNodeMode, pro_rata_allocate_u128};
 use proptest::collection::vec as vec_of;
-use proptest::prelude::{ProptestConfig, any, proptest};
+use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_oneof, proptest};
 
 // Synthetic deterministic test addresses (100% general, zero real wallet addresses).
 const OWNER: Address = address!("0x1111111111111111111111111111111111111111");
@@ -3174,6 +3174,48 @@ fn lot_ledger_weighted_average_relief_keeps_lot_ids_unique() {
     );
 }
 
+/// The `PnL` identity holds when a claim's income offsets an equally large realised loss, even
+/// though the loss and the unrealised loss together do not fit 256 bits (review P2-3).
+#[test]
+fn lot_ledger_pnl_identity_offsets_income_against_losses_without_overflow() {
+    let pos = PositionId::new("identity_extremes").expect("id");
+    let principal = AssetId::erc20(Chain::Base, WSTETH_BASE);
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::Fifo);
+    ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: "claim".to_owned(),
+            position_id: pos.clone(),
+            asset: REWARD,
+            timestamp_unix_secs: 100,
+            quantity: U256::from(1u64),
+            cost_base: U256::MAX,
+            cash_flow_kind: CashFlowKind::YieldOrIncentiveClaim,
+        })
+        .expect("claim worth U256::MAX");
+    let sale = sell_reward(&mut ledger, &pos, 1, 0, None);
+    assert_eq!(sale.realized_pnl_base, SignedU256::negative(U256::MAX));
+    book_lot(
+        &mut ledger,
+        &pos,
+        ("deposit", principal),
+        1,
+        1,
+        CashFlowKind::ExternalDeposit,
+    );
+
+    // ΔNAV − CF = 0 − 1 = −1 and realised + unrealised + income = −MAX − 1 + MAX = −1.
+    assert_eq!(
+        ledger.verify_pnl_conservation(U256::ZERO, U256::ZERO),
+        Ok(true),
+        "the identity holds and its check must not overflow"
+    );
+    assert_eq!(
+        ledger.verify_pnl_conservation(U256::from(1u64), U256::ZERO),
+        Ok(false),
+        "a wrong start NAV still breaks the identity"
+    );
+}
+
 /// An acquisition of the round-trip property: `(home position, acquired at, quantity, basis)`.
 type LotSeed = (usize, u64, u64, u64);
 
@@ -3479,6 +3521,73 @@ fn check_round_trips(
     }
 }
 
+/// An amount anywhere in `U256`, biased to the edges.
+fn wide_amount() -> impl Strategy<Value = U256> {
+    prop_oneof![
+        Just(U256::ZERO),
+        Just(U256::MAX),
+        (0u64..1_000).prop_map(U256::from),
+        any::<u64>().prop_map(|below| U256::MAX - U256::from(below)),
+        any::<[u64; 4]>().prop_map(U256::from_limbs),
+    ]
+}
+
+/// Books one step of the identity property on `ledger`: a claim, a deposit, a sale or a payout of
+/// one unit of `amount`. A booking whose counters would leave 256 bits, or that finds nothing to
+/// relieve, is refused and changes nothing.
+fn book_extreme(ledger: &mut LotLedger, step: usize, kind: usize, amount: U256) {
+    let pos = PositionId::new("identity_property").expect("id");
+    let first_open = ledger.open_lots().first().map(|lot| lot.lot_id.clone());
+    let specific_lot_id = (ledger.method() == CostBasisMethod::SpecificId)
+        .then_some(first_open)
+        .flatten();
+    let acquire = |cash_flow_kind| AcquisitionRequest {
+        lot_id: format!("lot-{step}"),
+        position_id: pos.clone(),
+        asset: REWARD,
+        timestamp_unix_secs: 100,
+        quantity: U256::from(1u64),
+        cost_base: amount,
+        cash_flow_kind,
+    };
+    let booked = match kind {
+        0 => ledger.record_acquisition(acquire(CashFlowKind::YieldOrIncentiveClaim)),
+        1 => ledger.record_acquisition(acquire(CashFlowKind::ExternalDeposit)),
+        2 => ledger
+            .record_disposal(&DisposalRequest {
+                position_id: pos.clone(),
+                asset: REWARD,
+                timestamp_unix_secs: 200,
+                quantity: U256::from(1u64),
+                proceeds_base: amount,
+                specific_lot_id,
+                cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+            })
+            .map(|_| ()),
+        _ => ledger
+            .record_distribution(DistributionRequest {
+                distribution_id: format!("payout-{step}"),
+                position_id: pos.clone(),
+                asset: REWARD,
+                timestamp_unix_secs: 200,
+                quantity: U256::from(1u64),
+                value_base: amount,
+                recipient: RECIPIENT,
+                specific_lot_id,
+            })
+            .map(|_| ()),
+    };
+    if let Err(refusal) = booked {
+        assert!(
+            matches!(
+                refusal,
+                AccountingError::Math(_) | AccountingError::InsufficientLotQuantity { .. }
+            ),
+            "unexpected refusal {refusal:?}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -3493,6 +3602,28 @@ proptest! {
     ) {
         let method = COST_BASIS_METHODS.get(method_idx).copied().expect("index in range");
         check_round_trips(method, &lots, &moves, &sales);
+    }
+
+    /// The `PnL` identity check never overflows on a ledger whose bookings fit 256 bits, however
+    /// large its terms, and holds exactly when the start NAV of the fresh ledger is zero.
+    #[test]
+    fn prop_pnl_identity_never_overflows(
+        method_idx in 0usize..3,
+        steps in vec_of((0usize..4, wide_amount()), 1..12),
+        start_nav in wide_amount(),
+        end_nav in wide_amount(),
+    ) {
+        let method = COST_BASIS_METHODS.get(method_idx).copied().expect("index in range");
+        let mut ledger = LotLedger::new(BASE_CURRENCY, method);
+        for (step, &(kind, amount)) in steps.iter().enumerate() {
+            book_extreme(&mut ledger, step, kind, amount);
+        }
+        assert_eq!(ledger.verify_pnl_conservation(U256::ZERO, end_nav), Ok(true));
+        assert_eq!(
+            ledger.verify_pnl_conservation(start_nav, end_nav),
+            Ok(start_nav.is_zero()),
+            "a fresh ledger's identity is off by exactly the start NAV"
+        );
     }
 }
 
