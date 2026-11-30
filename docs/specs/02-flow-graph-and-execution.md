@@ -143,6 +143,7 @@ Lifecycle table (exhaustive `match` over `(desired, binding, present, pending, c
 | Desired | Binding | Observed present | Pending | Custody | Result |
 |---|---|---|---|---|---|
 | any | any | any | yes | any | `Blocked(E6106)` |
+| any | any | `Unavailable(CodePin)` | no | any | `Blocked(E6101)` |
 | any | any | `Unavailable` | no | any | `Blocked(E6001)` |
 | yes | none | no | no | any | derived: `Create` if the resource accepts it (`initial` or a target quantity), else `unchanged` (created by a policy leg). Bound (DD-40): `discovered` holds an id that no binding in this store claims → `Blocked(E6104)` import required (naming the ids); `discovered` empty and `initial` declared → `Create`; `discovered` empty, no `initial` → `Blocked(E6104)` ("nothing to manage: declare `initial` or import"); `discovered` not `Known` → `Blocked(E6001)` |
 | yes | none | yes | no | any | `Blocked(E6104)` import required |
@@ -163,6 +164,7 @@ Per-attribute rules (`attr.rs`, pure; tolerance math in `hpm_kernel::policy_math
 - Exact: inequality → `Update(attr)`.
 - Term: `CustomDrift.blocked` → `Blocked(E6103, reason)`; `due` → `Update(attr)`.
 - `role = policy` attributes are skipped; the policy owns them.
+- An attribute observed `Unavailable` blocks only its own transitions: `Blocked(E6101)` for `CodePin` (a named pool whose code differs from its pin), else `Blocked(E6001)`; the resource's other attributes are diffed as usual.
 
 **Inventory.** Funding comes from inventory, not raw idle balance. Inventory is keyed by chain, account and asset: `free = observed − reserved − held − earmarked`, computed per key with checked math (`Free::Available`, `Free::Overcommitted { deficit }` or `Free::Unavailable`; one bad key never fails the whole inventory). `reserved` is the account's declared `reserves` and `gas_reserve` (defaults: Base `0.002` ETH, Ethereum `0.02` ETH). Holds are `InFlight` (a transaction not yet included at or below the observed block) and `ActiveRun` (the spend ceilings of an approved run's executables without a pending record, keyed by run id). `earmarked` is the remaining amount of `Unsettled` and `Spendable` earmarks. An overcommitted key blocks only the intents that need it (`E6105`), and an unavailable one only those intents (`E6001`).
 

@@ -315,7 +315,7 @@ All contract addresses below are **live-verified via `cast codehash`** in [`cont
 
 ### 4.2a aero.xyz (Base, post-merger; decision D5)
 
-The supported Aero system for schema 2.0.0. One `aero` provider (`protocols/aero/provider.hcl`) declares the `cl_position` and `stake` resources and the `metarouter` venue. Aero's sources are partly GPL-3 and the Metarouter is under a restricted-use licence, so only interface ABIs and the router's command ids are used (`ADR-017`). Pins below were read at Base block 64 184 800 (verbatim from the change [design](../../openspec/changes/declarative-desired-state/design.md) Appendix A).
+The supported Aero system for schema 2.0.0. One `aero` provider (`protocols/aero/provider.hcl`) declares the `cl_position` and `stake` resources and the `metarouter` venue, and publishes the pools a stake may allocate to as named objects `aero.pool.<name>`, each pinned as a clone of the CL pool implementation (design revision 5, DD-49, §9.3 and Appendix A.7); a pool it does not publish is given by raw address and accepted only on the registry's gauge reads. Aero's sources are partly GPL-3 and the Metarouter is under a restricted-use licence, so only interface ABIs and the router's command ids are used (`ADR-017`). Pins below were read at Base block 64 184 800 (verbatim from the change [design](../../openspec/changes/declarative-desired-state/design.md) Appendix A).
 
 Sources: `dromos-labs/metadex-public@2ce1816b20948c26a2eec52419c9eccac3857136` (`deployment-addresses/{root,leaf,metarouter,pools}-base.json`) and `dromos-labs/metadex-slipstream-public@f99f2095918cab69eafeffa2c3d0a8762de737b7` (`cl-base.json`). The Metarouter's libraries run by DELEGATECALL and are part of a swap round's code identity.
 
