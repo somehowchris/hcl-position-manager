@@ -21,6 +21,7 @@ pub mod error;
 pub mod fixtures;
 pub mod harness;
 pub mod node;
+pub mod pins;
 
 pub use clock::{
     BlockStamp, CallProbe, ChainClock, ChainTime, ClockAdvance, ClockRefusal, GateDirection,
@@ -39,8 +40,13 @@ pub use harness::{
     run_live_rpc_fork_proof, workspace_root_dir, zero_l1_fee_base_config,
 };
 pub use node::{
-    ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilLaunchConfig, AnvilNode, BaseUpgradeName, ForkSource,
-    PinnedForkBlock, ProofRole, admit_account, anvil_args, dev_account_index,
+    ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilLaunchConfig, AnvilNode, BaseUpgradeName,
+    BinaryRefusal, ForkSource, PinnedForkBlock, ProofRole, admit_account, anvil_args,
+    base_anvil_bin_dir, dev_account_index, fork_cache_dir,
+};
+pub use pins::{
+    BASE_ANVIL_BUILD, BASE_DENIM_PIN, DEFAULT_BASE_FORK_URL, ForkScenario, NodeBuildPin,
+    base_fork_url,
 };
 
 /// Canonical schema version for fork proof attestations.
