@@ -7,6 +7,7 @@ use alloy_eips::eip2930::AccessList;
 use alloy_evm::{EthEvmFactory, Evm, EvmFactory};
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Log, TxKind, U256, b256, keccak256};
 use alloy_sol_types::{SolCall, sol};
+use base_common_chains::ChainUpgrades;
 use base_common_evm::{BaseEvmFactory, BaseHaltReason};
 use hpm_domain::{
     AnomalyAlert, ApprovalDeltaDto, AssetId, CanonicalWriter, Chain, DiagCode, DualValuation,
@@ -38,8 +39,9 @@ use revm::{Database, DatabaseCommit, DatabaseRef};
 use revm_inspectors::access_list::AccessListInspector;
 
 use crate::chain_rules::{
-    BaseL1FeeConfig, ChainSimulator, EnvelopeFeeInput, SimulationBlockMode, build_base_transaction,
-    encode_placeholder_eip1559_envelope,
+    BaseL1FeeConfig, BaseScheduleEvidence, ChainSimulator, EnvelopeFeeInput, SimulationBlockMode,
+    build_base_transaction, certify_base_window, encode_placeholder_eip1559_envelope,
+    pinned_contract_schedule,
 };
 use crate::db::SimBackendDb;
 use crate::decode::{
@@ -2337,6 +2339,22 @@ fn validate_bundle_context(
     }
     if let Some(expected_exec_id) = req.expected_execution_id {
         bundle.verify_byte_identity(expected_exec_id)?;
+    }
+    // FC-08 / design §5.9 SIM-01: a Base certificate needs schedule evidence covering the block
+    // it executes in, so an upgrade the pin does not know can never be certified under Denim.
+    // v1 binds the attested read and checks the block time only; dry runs skip the check and
+    // never certify.
+    if bundle.chain == Chain::Base
+        && req.registry_enforcement == RegistryEnforcement::RequireManifestForCertification
+    {
+        let (_, timestamp, _) = req.block_mode.resolve_block_fields(&req.header);
+        certify_base_window(
+            ChainUpgrades::mainnet(),
+            &pinned_contract_schedule(),
+            Some(&BaseScheduleEvidence::attested()),
+            timestamp,
+            timestamp,
+        )?;
     }
     Ok(())
 }

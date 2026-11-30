@@ -10,7 +10,9 @@
 //!   overlays.
 //! - [`chain_rules`]: Explicit closed-enum [`ChainSimulator`] for Ethereum Mainnet (Osaka/BPO2)
 //!   and Base Mainnet (Jovian/Azul/Beryl/Cobalt/Denim + Fjord L1 DA fee + Jovian operator fee),
-//!   failing closed with [`SimError::UnsupportedFork`] on unknown chain rules (`FC-08`).
+//!   failing closed with [`SimError::UnsupportedFork`] on unknown chain rules (`FC-08`); a Base
+//!   certificate also needs schedule evidence covering its block
+//!   ([`SimError::ScheduleUnverified`], design §5.9).
 //! - [`inspector`]: Static-dispatch [`HpmInspector`] recording call trees, emitted logs, Gnosis
 //!   Safe `ExecutionFromModuleFailure` silent module failures, and `SELFDESTRUCT` traces.
 //! - [`decode`]: Standard `Error(string)`, `Panic(uint256)`, `HpmPostConditionGuard` custom error,
