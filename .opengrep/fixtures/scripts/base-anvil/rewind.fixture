@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Fixture: a script without an extension is read like any other.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+cast rpc anvil_snapshot --rpc-url http://127.0.0.1:8545

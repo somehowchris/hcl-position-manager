@@ -71,10 +71,14 @@ jobs:
         run: cargo run --locked -p xtask -- no-dyn
       - name: Enforce Signer Custody Isolation
         run: cargo run --locked -p xtask -- check-signer-isolation
+      - name: Enforce Held-Out Benchmark Isolation (ADR-010 / D6)
+        run: cargo run --locked -p xtask -- check-heldout
       - name: Verify Content-Addressed Contract Registry
         run: cargo run --locked -p xtask -- verify-contracts
       - name: Verify Content-Addressed HCL Protocol Modules (ADR-025)
         run: cargo run --locked -p xtask -- verify-protocols
+      - name: Verify Protocol Module SHA-256 Pins Are Current (xtask protocols pin --check)
+        run: cargo run --locked -p xtask -- protocols pin --check
       - name: Enforce Allocation & Clone Budget (BL-112 / ADR-024)
         run: cargo run --locked -p xtask -- alloc-budget --fail-on-regression
       - name: Verify Zero-Drift Docs, Fenced HCL Compilation & Public Hygiene
@@ -105,6 +109,19 @@ jobs:
             echo "${DUP_EVM}" >&2
             exit 1
           fi
+
+  openspec-validate:
+    name: OpenSpec Change Validation (Strict)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Validate OpenSpec Changes & Specs (pinned @fission-ai/openspec 2.2.0, --strict)
+        env:
+          OPENSPEC_TELEMETRY: "0"
+        run: npx --yes @fission-ai/openspec@2.2.0 validate --all --strict --no-interactive
 
   cargo-deny:
     name: Cargo Deny (Licenses, Advisories, Bans & Sources)

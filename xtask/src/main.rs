@@ -10,15 +10,25 @@
 //!   and zero-error `hpm-hcl` compilation of every declarative `.hcl` module under `protocols/`.
 //! - `alloc-budget`: AST (`syn`) telemetry gate (`BL-112` / `ADR-024`) counting non-test
 //!   `.clone()`, `.cloned()`, `.clone_from(`, `.to_owned()`, and `.to_string()` across
-//!   `crates/*/src/**/*.rs` & `bins/*/src/**/*.rs` with `--max-clones <N>` and
-//!   `--fail-on-regression` enforcement.
+//!   `crates/*/src/**/*.rs` & `bins/*/src/**/*.rs`; `--fail-on-regression` enforces the per-crate
+//!   ceilings of `xtask/alloc-budget.toml` (DD-47), `--max-clones <N>` a workspace-wide cap.
 //! - `emit-ui-fixtures`: emits `fixtures/ui/openapi.json` and 10 deterministic golden JSON UI
 //!   scenario fixtures produced directly from real Rust DTOs (`SPEC-09 §4.6.1`, `SPEC-11 §1.3`).
+//! - `check-heldout`: scans every tracked text file for held-out benchmark addresses (by SHA-256
+//!   digest; `xtask` holds no address) and fails outside the 14 allowlisted paths (`ADR-010`, D6).
+//! - `protocols pin [--check]`: re-hashes every `protocols/` module in dependency order and
+//!   rewrites the `sha256` pins of importing modules and `protocols/manifest.toml`; `--check` fails
+//!   on drift without writing (design §5.1).
 
 mod alloc_budget;
 mod docs;
 mod emit_ui_fixtures;
+mod heldout;
+mod html_text;
 mod no_dyn;
+mod pin_protocols;
+#[cfg(test)]
+mod scratch;
 mod signer_isolation;
 mod verify_contracts;
 mod verify_protocols;
@@ -40,7 +50,7 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
         eprintln!(
-            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|verify-contracts|verify-protocols|alloc-budget|emit-ui-fixtures|docs>"
+            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|check-heldout|verify-contracts|verify-protocols|protocols|alloc-budget|emit-ui-fixtures|docs>"
         );
         return ExitCode::FAILURE;
     };
@@ -54,10 +64,16 @@ fn main() -> ExitCode {
         "check-signer-isolation" => signer_isolation::run(&root).map(|summary| {
             println!("{summary}");
         }),
+        "check-heldout" => heldout::run(&root).map(|summary| {
+            println!("{summary}");
+        }),
         "verify-contracts" => verify_contracts::run(&root).map(|summary| {
             println!("{summary}");
         }),
         "verify-protocols" => verify_protocols::run(&root).map(|summary| {
+            println!("{summary}");
+        }),
+        "protocols" => pin_protocols::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),
         "alloc-budget" => alloc_budget::run(&root, &rest).map(|summary| {
@@ -71,7 +87,7 @@ fn main() -> ExitCode {
         }),
         other => {
             eprintln!(
-                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, verify-contracts, verify-protocols, alloc-budget, emit-ui-fixtures, docs"
+                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, check-heldout, verify-contracts, verify-protocols, protocols, alloc-budget, emit-ui-fixtures, docs"
             );
             return ExitCode::FAILURE;
         }

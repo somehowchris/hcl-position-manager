@@ -1,0 +1,8 @@
+// Fixture: lowering never selects Weiroll's unchecked raw-data mode (FC-03).
+pub fn flags(raw: bool) -> u8 {
+    // ok: hpm-rust-no-weiroll-raw-data-mode
+    // A comment may name FLAG_RAW_DATA to forbid it.
+    // ruleid: hpm-rust-no-weiroll-raw-data-mode
+    let flag = if raw { FLAG_RAW_DATA } else { 0 };
+    flag
+}

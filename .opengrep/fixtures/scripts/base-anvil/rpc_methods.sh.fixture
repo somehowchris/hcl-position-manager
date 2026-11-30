@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# Fixture: a spike or evidence script may name exactly evm_increaseTime and evm_mine (ADR-003 C1,
+# C8), however a command is spelled: on one line, across line continuations, quoted, or through a
+# variable. A finding is reported on the first line of the logical command.
+set -euo pipefail
+L=http://127.0.0.1:8545
+CAST=${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/v1.5.1/cast
+secs=172800
+
+# The allowed pair, one line and continued.
+# ok: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock, hpm-scripts-rpc-method-literal
+"$CAST" rpc evm_increaseTime "$secs" --rpc-url $L >/dev/null; "$CAST" rpc evm_mine --rpc-url $L >/dev/null
+# ok: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock, hpm-scripts-rpc-method-literal
+"$CAST" rpc \
+  --rpc-url "$L" \
+  "evm_mine"
+# ok: hpm-scripts-closed-rpc-allowlist, hpm-scripts-rpc-method-literal
+cast rpc eth_chainId --rpc-url "$L"
+
+# One line.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+cast rpc evm_revert 0x1 --rpc-url "$L"
+
+# A line continuation before the method.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+"$CAST" rpc \
+  evm_revert 0x1 \
+  --rpc-url "$L"
+
+# Several continuations, options first, the method quoted.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+${CAST} rpc \
+  --rpc-url "$L" \
+  'anvil_setBlockTimestampInterval' \
+  12
+
+# An alias of an allowed method is not allowed, nor is a longer name.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+cast rpc anvil_increaseTime 60 --rpc-url "$L"
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-forward-only-clock
+cast rpc "evm_mine_detailed" --rpc-url "$L"
+# ruleid: hpm-scripts-closed-rpc-allowlist
+cast rpc evm_increaseTimeBy 60 --rpc-url "$L"
+
+# Any prefix spelling of a cheat or a rewind.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+cast rpc tenderly_setBalance 0x0000000000000000000000000000000000000001 0x1 --rpc-url "$L"
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+cast rpc hardhat_reset --rpc-url "$L"
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+cast rpc anvil_rollback 1 --rpc-url "$L"
+# A method outside every named list is still outside the closed one.
+# ruleid: hpm-scripts-closed-rpc-allowlist
+cast rpc anvil_nodeInfo --rpc-url "$L"
+
+# A method held in a variable: flagged where it is spelled, and the call with a non-literal method
+# is flagged as well, so a name assembled from pieces cannot pass either.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+method=evm_snapshot
+# ruleid: hpm-scripts-closed-rpc-allowlist
+prefix="evm_"
+assembled="${prefix}revert"
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc "$method" --rpc-url "$L"
+# ruleid: hpm-scripts-rpc-method-literal
+"$CAST" rpc \
+  --rpc-url "$L" \
+  "$assembled" 0x1
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc "$method"; cast rpc eth_blockNumber --rpc-url "$L"
+
+# JSON-RPC bodies.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+curl -s -H 'content-type: application/json' "$L" -d '{"jsonrpc":"2.0","id":1,"method":"anvil_setStorageAt","params":[]}'
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+curl -s "$L" \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"evm_revert","params":["0x1"]}'
+# ruleid: hpm-scripts-rpc-method-literal
+curl -s "$L" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":[]}"
+# ok: hpm-scripts-closed-rpc-allowlist, hpm-scripts-rpc-method-literal
+curl -s "$L" -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
+cat >"$TMPDIR/body.json" <<JSON
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+{"jsonrpc":"2.0","id":1,"method":"hardhat_setCode","params":[]}
+JSON
+
+# Forge cheatcodes and impersonation flags.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+forge script -s 'run()' --sig 'vm.prank(address)'
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+anvil --auto-impersonate --port 8546 &
+
+# Comments are read too: a line starting with # may sit inside a string and run code after it.
+# They may name the allowed pair (evm_increaseTime, then evm_mine), and nothing else.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+#   cast rpc anvil_impersonateAccount 0x0000000000000000000000000000000000000001
+x="
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+#"; cast rpc evm_snapshot --rpc-url "$L"; y="
+"
+# ok: hpm-scripts-closed-rpc-allowlist
+echo "ANVIL_PORT=${ANVIL_PORT:-8545} BASE_ANVIL_HOME=$BASE_ANVIL_HOME base-anvil"
+
+# An inline suppression comment hides nothing.
+# ruleid: hpm-scripts-closed-rpc-allowlist, hpm-scripts-no-impersonation-or-state-cheats
+cast rpc evm_revert 0x1 --rpc-url "$L" # nosemgrep
+# ruleid: hpm-scripts-closed-rpc-allowlist
+cast rpc anvil_nodeInfo --rpc-url "$L" # noopengrep
+
+# Quotes or a backslash inside the method word: the shell joins the pieces.
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+cast rpc ev''m_snapshot --rpc-url "$L"
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+cast rpc e""vm_revert 0x1 --rpc-url "$L"
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+"$CAST" rpc anvi''l_setBalance "$ME" 0x1 --rpc-url "$L"
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc "ev"'m_snapshot' --rpc-url "$L"
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc evm\_snapshot --rpc-url "$L" # eth_chainId
+# A literal elsewhere in the command does not stand for the method.
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc "$M" --rpc-url "$L" # eth_chainId
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc "$M" '["latest_block"]' --rpc-url "$L"
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc "${M,,}" --rpc-url "$L"
+# Any binary's `rpc` subcommand, not only one called cast.
+# ruleid: hpm-scripts-rpc-method-literal
+"$C" rpc "$method" --rpc-url "$L"
+# ruleid: hpm-scripts-rpc-method-literal
+cast rpc --raw "$method" '[]' --rpc-url "$L"
+# ok: hpm-scripts-rpc-method-literal
+cast rpc --raw eth_getBlockByNumber '["latest", false]' --rpc-url "$L"
+
+# Escapes that spell a letter, a digit or the underscore.
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+cast rpc $'evm\x5fsnapshot' --rpc-url "$L"
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+curl -s "$L" --data '{"jsonrpc":"2.0","id":1,"method":"evm\u005fsnapshot","params":[]}'
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+cast rpc "$(printf 'evm\137revert')" 0x1 --rpc-url "$L"
+
+# A continuation that joins two pieces of one word.
+# ruleid: hpm-scripts-no-hidden-rpc-method-text, hpm-scripts-rpc-method-literal
+cast rpc ev\
+m_snapshot --rpc-url "$L"
+# ruleid: hpm-scripts-no-hidden-rpc-method-text
+cast rpc evm_mine\
+_detailed --rpc-url "$L"
+
+# A JSON-RPC method assembled in the body, from a jq variable, or read from a file.
+# ruleid: hpm-scripts-rpc-method-literal
+curl -s "$L" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"evm${sep}snapshot\",\"params\":[]}"
+# ruleid: hpm-scripts-rpc-method-literal
+jq -n --arg m "$method" '{jsonrpc:"2.0",id:1,method:$m,params:[]}' | curl -s "$L" -d @-
+# ruleid: hpm-scripts-rpc-method-literal
+curl -s "$L" -H 'content-type: application/json' --data @probe_rewind.json
+# ruleid: hpm-scripts-rpc-method-literal
+curl -s "$L" --data-binary "@$TMPDIR/body.json"
+
+# A JSON-RPC body over several lines: the method is read inside the object that holds "jsonrpc".
+cat >"$TMPDIR/request.json" <<JSON
+{"jsonrpc": "2.0",
+ "id": 1,
+ # ruleid: hpm-scripts-rpc-method-literal
+ "method": "${method}",
+ "params": [{"to": "$ME", "data": "0x"}]}
+JSON
+# A body from a file sent to a node URL, however the URL is spelled.
+# ruleid: hpm-scripts-rpc-method-literal
+curl -s --data @"$TMPDIR/request.json" "${FORK_RPC_URL}"
+# ruleid: hpm-scripts-rpc-method-literal
+wget -qO- --post-file="$TMPDIR/request.json" http://localhost:8545
+# The same shapes outside JSON-RPC: an HTTP method in a plain object, an upload to another host.
+# ok: hpm-scripts-rpc-method-literal
+printf '%s\n' '{"method": "POST", "path": "/v1/upload"}' > "$TMPDIR/route.json"
+# ok: hpm-scripts-rpc-method-literal
+curl -fsS -X PUT --data-binary @"$TMPDIR/report.json" "https://storage.example.com/reports/latest"
+
+# Node flags that load saved state, set the genesis or mine on a timer.
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+anvil --fork-url "$RPC" --load-state "$WORK/state.json" &
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+anvil --block-time 2 --port 8547 &
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+anvil --init genesis.json &
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+"$BIN/base-anvil" \
+  --state "$WORK/state.json" &
+# ok: hpm-scripts-no-impersonation-or-state-cheats
+gh issue list --state open --limit 200 --json title
+# The node's own argument list, wherever the command starts and however it is wrapped.
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+nohup anvil --fork-url "$RPC" --state "$WORK/state.json" >/dev/null 2>&1 &
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+cd "$WORK" && timeout 600 "$BIN/base-anvil" --port 8547 --init genesis.json
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+ANVIL_IP_ADDR=127.0.0.1 ${ANVIL:-anvil} \
+  --port 8548 \
+  --state="$WORK/state.json" &
+# A shell, eval or a container that runs the node.
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+sh -c 'anvil --port 8550 --state "$WORK/state.json"' &
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+eval "anvil --init genesis.json"
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+docker run --rm -p 8545:8545 -v "$WORK:/work" ghcr.io/foundry-rs/foundry:stable anvil --state /work/state.json
+# Another program's --state or --init, also when its search names the node, is not the node's.
+# ok: hpm-scripts-no-impersonation-or-state-cheats
+gh issue list --search "anvil" --state open --json title
+# ok: hpm-scripts-no-impersonation-or-state-cheats
+gh issue list --search anvil \
+  --state open
+# ok: hpm-scripts-no-impersonation-or-state-cheats
+echo "anvil fork" | tee anvil.log; git init --initial-branch=main "$WORK/repo"
+# ok: hpm-scripts-no-impersonation-or-state-cheats
+sh -c 'gh issue list --search anvil --state open'
+# A shell name that holds a method name inside a longer name is another name.
+# ok: hpm-scripts-no-impersonation-or-state-cheats, hpm-scripts-forward-only-clock, hpm-scripts-closed-rpc-allowlist
+previous_anvil_reset=$(date +%s); my_anvil_mine_count=0; last_evm_snapshot_id=1

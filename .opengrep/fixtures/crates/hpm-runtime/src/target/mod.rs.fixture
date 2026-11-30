@@ -1,0 +1,6 @@
+// Fixture: a source folder named `target` deeper than the root is scanned; only the root build
+// directory is excluded (`--exclude /target`).
+pub fn rewind(c: &Client) {
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    c.request("evm_revert", (1,));
+}
