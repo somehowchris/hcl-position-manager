@@ -9,9 +9,9 @@ use alloy_primitives::{Address, B256, I256, U256, address, b256, keccak256};
 use alloy_sol_types::SolCall;
 use bytes::Bytes;
 use hpm_domain::{
-    AccountCode, AccountStack, BlockRef, BoundaryId, Chain, DiagCode, EoaAccount, ExecutionTarget,
-    MakinaDialect, ProgramId, RawCalldataPolicy, SafeAccount, SafePin, SafeVersion,
-    SimulationCertificate,
+    AccountCode, AccountStack, BlockRef, BoundaryId, Chain, DiagCode, EoaAccount, EoaCode,
+    ExecutionTarget, MakinaDialect, ProgramId, RawCalldataPolicy, SafeAccount, SafePin,
+    SafeVersion, SimulationCertificate,
 };
 use hpm_execution_ir::capabilities::holder_capabilities;
 use hpm_execution_ir::{
@@ -1238,7 +1238,7 @@ fn weiroll_refuses_holder_caller_context_requirements() {
 fn holder_capabilities_meet_caller_context_requirements_per_account_stack() {
     let submitter = EoaAccount {
         address: SENDER,
-        code: AccountCode::Empty,
+        code: EoaCode::Empty,
     };
     let eoa = holder_capabilities(&AccountStack::Eoa(submitter));
     let safe = holder_capabilities(&AccountStack::Safe(Box::new(SafeAccount {
@@ -2526,4 +2526,39 @@ fn schema_v1_lowering_request_with_the_old_caller_context_spelling_still_deseria
         serde_json::from_str::<CallerContextRequirement>("\"requires_holder_msg_sender\"").ok(),
         "both spellings name one requirement"
     );
+}
+
+#[test]
+fn contract_coded_eoa_layers_never_reach_holder_capabilities() {
+    let contract_code = serde_json::json!({ "contract": B256::repeat_byte(0xcc) });
+    let holder = serde_json::json!({ "kind": "eoa", "address": SENDER, "code": contract_code });
+    assert!(
+        serde_json::from_value::<AccountStack>(holder).is_err(),
+        "an EOA holder with contract code would get HOLDER_IS_TX_ORIGIN"
+    );
+    let submitter = serde_json::json!({ "address": SENDER, "code": contract_code });
+    assert!(
+        serde_json::from_value::<EoaAccount>(submitter).is_err(),
+        "a Safe submitter must be an EOA"
+    );
+
+    for code in [
+        AccountCode::Empty,
+        AccountCode::Delegated7702(TARGET_B),
+        AccountCode::Contract(B256::repeat_byte(0xcc)),
+    ] {
+        let tx_origin = EoaAccount::observed(SENDER, code).map(|eoa| {
+            CallerContextRequirement::RequiresTxOrigin
+                .missing_capability(holder_capabilities(&AccountStack::Eoa(eoa)))
+        });
+        let expected = match code {
+            AccountCode::Contract(_) => Err(DiagCode::E1208),
+            AccountCode::Empty | AccountCode::Delegated7702(_) => Ok(None),
+        };
+        assert_eq!(
+            tx_origin.map_err(|err| err.diag_code()),
+            expected,
+            "RequiresTxOrigin is met only by an account that has no contract code ({code:?})"
+        );
+    }
 }
