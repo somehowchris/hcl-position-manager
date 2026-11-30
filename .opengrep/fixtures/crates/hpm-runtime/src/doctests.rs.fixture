@@ -1,0 +1,50 @@
+//! Fixture: Rust in doc comments is compiled by rustdoc, and CI runs it, so it is held to the
+//! Rust rules even though comment lines are not.
+//!
+//! ```
+//! // ruleid: hpm-rust-no-impersonation-or-state-cheats
+//! provider.anvil_set_balance(who, amount).await?;
+//! ```
+//!
+//! ```text
+//! // ok: hpm-rust-no-impersonation-or-state-cheats
+//! anvil_set_balance(who, amount) is refused.
+//! ```
+
+/// Spawns the node.
+///
+/// ```no_run
+/// # async fn run(node: Node) -> Result<(), Error> {
+/// // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+/// node.evm_mine(None).await?;
+// A plain comment between doc lines does not end the block.
+/// // ruleid: hpm-rust-no-impersonation-or-state-cheats
+/// node.evm_revert(id).await?;
+/// # Ok(()) }
+/// ```
+///
+// ok: hpm-rust-no-impersonation-or-state-cheats
+/// Prose naming evm_snapshot and anvil_setBalance is not code.
+pub fn spawn() {}
+
+/// An indented block is a doctest:
+///
+///     // ruleid: hpm-rust-no-impersonation-or-state-cheats
+///     provider.anvil_reset(None).await?;
+pub fn reset() {}
+
+/**
+ * A block doc comment holds doctests too:
+ *
+ * ```
+ * // ruleid: hpm-rust-no-impersonation-or-state-cheats
+ * provider.hardhat_set_balance(who, amount).await?;
+ * ```
+ */
+pub fn block() {}
+
+/// ```ignore
+/// // ok: hpm-rust-no-impersonation-or-state-cheats
+/// provider.anvil_set_balance(who, amount).await?;
+/// ```
+pub fn ignored() {}

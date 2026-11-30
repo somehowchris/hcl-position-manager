@@ -7,14 +7,15 @@ Fixture files mirror the repository layout (`crates/`, `bins/`, `tests/`, `scrip
 tree. The repository scan skips them (`/.opengrep/fixtures` is one of `scan.py`'s anchored
 excludes), and every one carries a `.fixture` suffix, so no compiler, linter or shell picks them
 up. This check copies them, without the suffix, into a fresh directory under the repository's
-`target/` and runs `scan.py`'s own scan over that copy: the same flags and the same rule files,
-imported, not restated. The copy is scanned as its own project (`--project-root`), so no ignore
-file of the checkout around it applies (its `.gitignore` names
+`target/` and runs `scan.py`'s own scan over that copy: the same flags, the same rule files and
+the same doctest pass CI runs, imported, not restated. The copy is scanned as its own project
+(`--project-root`), so no ignore file of the checkout around it applies (its `.gitignore` names
 `target/`, which would hide every fixture under a `target` folder). A finding an inline
 `nosemgrep` comment marks ignored is still a finding, as the CI gate counts it:
 
-    // ruleid: rule-a, rule-b      (Rust, Solidity, TypeScript)
+    // ruleid: rule-a, rule-b      (Rust, Solidity, TypeScript, a Rust block in Markdown)
     # ruleid: rule-a               (shell, Python, YAML)
+    <!-- ok: rule-a -->            (Markdown prose)
 
 An annotation line expects exactly the listed rules to report the next line that is not itself an
 annotation. `ok: rule-a` documents a line that must not be reported; it adds no expectation, since
@@ -53,7 +54,11 @@ import scan  # noqa: E402  (the scan CI runs, imported so the two cannot drift)
 
 WORKFLOW = HERE.parent / ".github" / "workflows" / "evm-security.yml"
 SUFFIX = ".fixture"
-ANNOTATION = re.compile(r"^\s*(?://|#)\s*(ruleid|ok):\s*(\S.*?)\s*$")
+# A comment marker, after any block-quote `>`, doc-comment or `*` decoration before it:
+# `// ruleid:`, `# ruleid:`, `<!-- ok: ... -->`, `/// // ruleid:`, ` * // ruleid:`, `> // ruleid:`.
+ANNOTATION = re.compile(
+    r"^\s*(?:(?://[/!]?|#|<!--|>|\*)\s*)+(ruleid|ok):\s*(\S.*?)\s*(?:-->)?\s*$"
+)
 
 # Rules no tracked fixture can exercise, with the reason.
 NO_FIXTURE = {
@@ -247,7 +252,8 @@ def main() -> int:
         f"opengrep fixtures PASS: {len(expected)} findings exactly as annotated over {files} "
         f"fixture files, every one with a finding but {len(NEGATIVE_ONLY)} exclusion fixture(s); "
         f"{covered} of {len(known)} rules covered, {len(NO_FIXTURE)} without a possible fixture "
-        f"({', '.join(sorted(NO_FIXTURE))})"
+        f"({', '.join(sorted(NO_FIXTURE))}); doctests read from "
+        f"{len(report.get('doctests', []))} file(s)"
     )
     return 0
 
