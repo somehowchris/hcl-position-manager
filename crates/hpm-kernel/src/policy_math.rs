@@ -1,4 +1,5 @@
-//! Kernel D: exact policy math for desired-state planning (`design.md` §5.6).
+//! Kernel D: exact policy math for desired-state planning
+//! (`openspec/changes/declarative-desired-state/design.md` §5.6).
 //!
 //! Pure, allocation-free `u128` predicates and splits that the planner's diff and policy
 //! evaluation build on:
@@ -9,8 +10,9 @@
 //!   cross products, so no fractional basis point is lost to truncation.
 //! - [`verify_round_conservation`] checks that a bucket round moves or carries every unit it
 //!   received, and [`evaluate_time_gate`] opens a cooldown gate at `last + cooldown`.
-//! - [`fee_drag_within_bps`], [`min_economic_amount`] and [`compound_threshold_met`] decide whether
-//!   acting on a value is worth its cost, again without division or square roots.
+//! - [`fee_drag_within_bps`] and [`compound_threshold_met`] decide whether acting on a value is
+//!   worth its cost, again without division or square roots; [`min_economic_amount`] is the exact
+//!   ceiling-division dual of the fee-drag check.
 //!
 //! Every function is a free function over `u64`/`u128` with a canonical loop shape, mirrored with
 //! Pearlite contracts in `verification/creusot/src/kernel_d_policy_math.rs` and proven in
@@ -56,6 +58,9 @@ pub enum TimeGate {
 }
 
 /// Compares exact 256-bit unsigned values: `(a_hi, a_lo) <= (b_hi, b_lo)`.
+///
+/// Mirror image of the private `risk_guards::ge_u256_pair`:
+/// `le_u256_pair(a, b) == ge_u256_pair(b, a)`.
 #[inline]
 const fn le_u256_pair(a: (u128, u128), b: (u128, u128)) -> bool {
     a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1)
@@ -85,6 +90,16 @@ fn contains_zero_u128(values: &[u128]) -> bool {
 /// last entry receives its floor share plus the remainder `total − Σ floors`, which is smaller than
 /// `weights.len()`. Hence `Σ out == total` and no unit is lost or created. The order of `weights`
 /// is the rounding order, so callers pass entries in their canonical (declaration) order.
+///
+/// Only entries `0..n − 1` can show a zero floor share: the remainder can lift a last entry whose
+/// floor share is zero (`[9_999, 1]` of `2` gives `[1, 1]`). A caller that rejects zero floor shares
+/// checks the last entry's floor `⌊total · w_last / W⌋ > 0` itself.
+///
+/// Rounding bound: every entry but the last is less than one unit below its exact share
+/// `total · wᵢ / W`, and the last is at most `n − 1` units above it. So for basis-point shares that
+/// sum to `10_000`, every entry satisfies `share_within_tolerance(out[i], total, wᵢ, tolerance_bps)`
+/// (see [`share_within_tolerance`]) whenever `total · tolerance_bps >= (n − 1) · 10_000`; a
+/// narrower band may reject the split's own rounding.
 ///
 /// # Errors
 ///
@@ -138,15 +153,15 @@ pub fn check_exact_allocation(
         return ExactAllocationCheck::ZeroEntry;
     }
     match verify_claim_attribution(total, amounts) {
-        Ok(residual) => {
-            if residual == 0 {
-                ExactAllocationCheck::Exact
-            } else {
-                ExactAllocationCheck::SumMismatch
-            }
-        }
+        Ok(0) => ExactAllocationCheck::Exact,
         Err(KernelMathError::Overflow) => ExactAllocationCheck::Overflow,
-        Err(_) => ExactAllocationCheck::SumMismatch,
+        Ok(_)
+        | Err(
+            KernelMathError::Underflow
+            | KernelMathError::DivisionByZero
+            | KernelMathError::InvalidBps
+            | KernelMathError::InvalidInput,
+        ) => ExactAllocationCheck::SumMismatch,
     }
 }
 
@@ -203,7 +218,7 @@ pub fn share_within_tolerance(
 }
 
 /// Checks one bucket round: every unit `received` was either moved (one entry per leg or
-/// action) or carried to the next round, exactly: `received == Σ moved + carried`.
+/// action) or carried to the next round, exactly: `received == Σ moved + carried` (`INV-POL-02`).
 ///
 /// # Errors
 ///
@@ -248,7 +263,7 @@ pub fn evaluate_time_gate(
 }
 
 /// Whether paying `cost_base` to act on `value_base` keeps the fee drag within `max_bps`:
-/// `cost · 10⁴ <= value · max_bps`, over exact 256-bit products (no division).
+/// `cost · 10⁴ <= value · max_bps`, over exact 256-bit products (no division; `INV-POL-01`).
 ///
 /// # Errors
 ///
@@ -267,20 +282,26 @@ pub fn fee_drag_within_bps(
 }
 
 /// The smallest value whose fee drag at cost `cost_base` stays within `max_bps`:
-/// `⌈cost · 10⁴ / max_bps⌉`.
+/// `⌈cost · 10⁴ / max_bps⌉`, and `0` at zero cost, where every value is economic.
 ///
-/// For `max_bps > 0`, `fee_drag_within_bps(value, cost, max_bps)` holds exactly when
-/// `value >= min_economic_amount(cost, max_bps)`; a value below the minimum is dust and is carried.
+/// For every valid `max_bps`, `0` included, `fee_drag_within_bps(value, cost, max_bps)` holds
+/// exactly when `value >= min_economic_amount(cost, max_bps)`, and never when the minimum is
+/// [`KernelMathError::Overflow`]; a value below the minimum is dust and is carried.
 ///
 /// # Errors
 ///
-/// Returns [`KernelMathError::InvalidBps`] if `max_bps > 10_000`,
-/// [`KernelMathError::DivisionByZero`] if `max_bps == 0` (no fee drag is allowed, so no minimum
-/// exists), and [`KernelMathError::Overflow`] if the minimum exceeds `u128::MAX` (no `u128` value
-/// is economic).
+/// Returns [`KernelMathError::InvalidBps`] if `max_bps > 10_000`, and
+/// [`KernelMathError::Overflow`] if no `u128` value is economic: the minimum exceeds `u128::MAX`,
+/// or `max_bps == 0` (no fee drag is allowed) with a positive cost.
 pub fn min_economic_amount(cost_base: u128, max_bps: u32) -> Result<u128, KernelMathError> {
     if max_bps > BPS_DENOMINATOR {
         return Err(KernelMathError::InvalidBps);
+    }
+    if cost_base == 0 {
+        return Ok(0);
+    }
+    if max_bps == 0 {
+        return Err(KernelMathError::Overflow);
     }
     checked_mul_div_u128(
         cost_base,
@@ -292,8 +313,10 @@ pub fn min_economic_amount(cost_base: u128, max_bps: u32) -> Result<u128, Kernel
 
 /// Second-order optimal compounding threshold: `accrued² >= cost · (2 · principal + cost)`.
 ///
-/// True when the reward `accrued_base` justifies paying `cost_base` to compound it into
-/// `principal_base`, that is when it has reached `√(2 · cost · principal + cost²)`.
+/// True when the reward `accrued_base` has reached `√(2 · cost · principal + cost²)`, the point
+/// at which paying `cost_base` to compound it into `principal_base` pays off. This is exactly the
+/// inequality, so at zero cost it holds for every reward, zero included; a caller that needs a
+/// reward to exist checks `accrued_base > 0` itself.
 ///
 /// Evaluated without division or square roots over exact 256-bit limb pairs. The right side needs
 /// up to 258 bits; when it exceeds 256 bits the result is `false`, which is exact because
@@ -333,7 +356,7 @@ mod tests {
         Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest,
     };
 
-    use super::reference::U512;
+    use self::reference::U512;
     use super::{
         ExactAllocationCheck, KernelMathError, TimeGate, check_exact_allocation,
         compound_threshold_met, deviation_exceeds, evaluate_time_gate, fee_drag_within_bps,
@@ -360,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_math_split_exact_example_vectors_sum_to_total() {
+    fn split_exact_example_vectors_sum_to_total() {
         let stake = 1_234_567_890_123_456_789_000u128;
         for weights in SHARE_VECTORS {
             let out = split(stake, weights).unwrap();
@@ -380,7 +403,51 @@ mod tests {
     }
 
     #[test]
-    fn policy_math_split_exact_rejects_bad_weights() {
+    fn split_exact_lifts_only_a_last_zero_floor() {
+        // The remainder lifts a last entry whose floor share is zero: 1 bp of 2 units gets 1.
+        assert_eq!(split(2, &[9_999, 1]).unwrap(), [1, 1]);
+        assert_eq!(
+            check_exact_allocation(2, &[1, 1], MAX_ENTRIES),
+            ExactAllocationCheck::Exact
+        );
+        // The same weights in the other order show the zero floor share.
+        assert_eq!(split(2, &[1, 9_999]).unwrap(), [0, 2]);
+        assert_eq!(
+            check_exact_allocation(2, &[0, 2], MAX_ENTRIES),
+            ExactAllocationCheck::ZeroEntry
+        );
+        // Example 04's vector on 100 units: the 16.65 % entry takes the remainder of 4.
+        assert_eq!(split(100, SHARE_VECTORS[0]).unwrap(), [20; 5]);
+    }
+
+    #[test]
+    fn split_exact_rounding_can_fall_outside_a_narrow_band() {
+        let shares = [2_084u32, 2_084, 2_084, 2_083, 1_665];
+        let weights = shares.map(u128::from);
+        // Every entry is off its exact share by a fraction of a unit, so a zero tolerance
+        // rejects all five entries of the split.
+        let total = 1_234_567_890_123_456_789_007u128;
+        let out = split(total, &weights).unwrap();
+        for (&amount, &share) in out.iter().zip(&shares) {
+            assert_eq!(share_within_tolerance(amount, total, share, 0), Ok(false));
+        }
+        // 100 units at 1 bp is below the bound (100 · 1 < 4 · 10⁴): every entry is outside.
+        let out = split(100, &weights).unwrap();
+        for (&amount, &share) in out.iter().zip(&shares) {
+            assert_eq!(share_within_tolerance(amount, 100, share, 1), Ok(false));
+        }
+        // Above the bound (40_007 · 1 >= 4 · 10⁴) every entry is inside, although the last one
+        // takes a remainder of 2 units.
+        let out = split(40_007, &weights).unwrap();
+        assert_eq!(out, [8_337, 8_337, 8_337, 8_333, 6_663]);
+        for (&amount, &share) in out.iter().zip(&shares) {
+            assert_eq!(share_within_tolerance(amount, 40_007, share, 1), Ok(true));
+            assert_eq!(share_within_tolerance(amount, 40_007, share, 0), Ok(false));
+        }
+    }
+
+    #[test]
+    fn split_exact_rejects_bad_weights() {
         let mut out = [0u128; 2];
         assert_eq!(
             split_exact_u128(100, &[1, 0], &mut out),
@@ -407,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_math_exact_allocation_accepts_example_vectors() {
+    fn exact_allocation_accepts_example_vectors() {
         for amounts in SHARE_VECTORS {
             assert_eq!(
                 check_exact_allocation(10_000, amounts, MAX_ENTRIES),
@@ -418,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_math_exact_allocation_rejects_revert_cases() {
+    fn exact_allocation_rejects_revert_cases() {
         // One unit short of the total.
         assert_eq!(
             check_exact_allocation(10_000, &[2084, 2084, 2084, 2083, 1664], MAX_ENTRIES),
@@ -462,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_math_deviation_exceeds_band_edges() {
+    fn deviation_exceeds_band_edges() {
         // target 1_000 with 100 bps tolerance: the band is ±10 exactly.
         assert_eq!(deviation_exceeds(1_010, 1_000, 100, 0), Ok(false));
         assert_eq!(deviation_exceeds(990, 1_000, 100, 0), Ok(false));
@@ -489,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_math_share_within_tolerance_band_edges() {
+    fn share_within_tolerance_band_edges() {
         // 20.84 % of 10_000 with a 1 bp tolerance: [2_083, 2_085].
         assert_eq!(share_within_tolerance(2_084, 10_000, 2_084, 0), Ok(true));
         assert_eq!(share_within_tolerance(2_085, 10_000, 2_084, 0), Ok(false));
@@ -522,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_math_round_conservation_is_exact() {
+    fn round_conservation_is_exact() {
         assert_eq!(verify_round_conservation(1_000, &[600, 300], 100), Ok(()));
         assert_eq!(verify_round_conservation(1_000, &[], 1_000), Ok(()));
         assert_eq!(verify_round_conservation(0, &[], 0), Ok(()));
@@ -551,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_math_time_gate_cooldown_edges() {
+    fn time_gate_cooldown_edges() {
         // A 47 h (169_200 s) cooldown after an allocation at `last`.
         const COOLDOWN: u64 = 169_200;
         let last = 1_793_901_600u64;
@@ -595,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_math_fee_drag_and_minimum_boundaries() {
+    fn fee_drag_and_minimum_boundaries() {
         // Cost 15 at a 300 bps (3 %) cap: the minimum economic value is exactly 500.
         assert_eq!(min_economic_amount(15, 300), Ok(500));
         assert_eq!(fee_drag_within_bps(500, 15, 300), Ok(true));
@@ -609,12 +676,15 @@ mod tests {
         assert_eq!(fee_drag_within_bps(0, 0, 0), Ok(true));
         assert_eq!(min_economic_amount(7, 10_000), Ok(7));
         assert_eq!(fee_drag_within_bps(6, 7, 10_000), Ok(false));
-        // A zero cap admits no positive cost.
+        // A zero cap admits no positive cost (no u128 value is economic) and any zero cost.
         assert_eq!(fee_drag_within_bps(u128::MAX, 1, 0), Ok(false));
+        assert_eq!(min_economic_amount(1, 0), Err(KernelMathError::Overflow));
         assert_eq!(
-            min_economic_amount(1, 0),
-            Err(KernelMathError::DivisionByZero)
+            min_economic_amount(u128::MAX, 0),
+            Err(KernelMathError::Overflow)
         );
+        assert_eq!(min_economic_amount(0, 0), Ok(0));
+        assert_eq!(fee_drag_within_bps(u128::MAX, 0, 0), Ok(true));
         // The minimum can exceed every u128 value.
         assert_eq!(
             min_economic_amount(u128::MAX, 1),
@@ -633,11 +703,12 @@ mod tests {
     }
 
     #[test]
-    fn policy_math_compound_threshold_edges() {
+    fn compound_threshold_edges() {
         // cost 3, principal 12: 3·(24 + 3) = 81 = 9².
         assert!(compound_threshold_met(9, 3, 12));
         assert!(!compound_threshold_met(8, 3, 12));
-        // Zero cost: always worth it; zero reward with positive cost: never.
+        // Zero cost: the inequality holds for every reward, zero included (the caller decides
+        // whether a reward exists); zero reward with positive cost: never.
         assert!(compound_threshold_met(0, 0, u128::MAX));
         assert!(!compound_threshold_met(0, 1, 0));
         // Zero principal: the reward must cover the cost itself.
@@ -719,7 +790,7 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(4096))]
 
         #[test]
-        fn policy_math_prop_split_exact_conserves_floors_and_remainder(
+        fn prop_split_exact_conserves_floors_and_remainder(
             total in any::<u128>(),
             weights in positive_weights(),
         ) {
@@ -741,7 +812,40 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_split_exact_then_check_is_exact(
+        fn prop_split_exact_within_tolerance_above_the_rounding_bound(
+            cuts in prop_vec(1u32..10_000, 0..=19),
+            total in prop_oneof![0u128..=2_000_000, any::<u128>()],
+            tolerance_bps in prop_oneof![0u32..=20, valid_bps()],
+        ) {
+            // Basis-point shares summing to 10_000: the gaps between distinct cut points.
+            let mut points = cuts;
+            points.sort_unstable();
+            points.dedup();
+            points.push(10_000);
+            let shares: Vec<u32> = points
+                .iter()
+                .scan(0u32, |previous, &point| {
+                    let share = point.checked_sub(*previous).unwrap();
+                    *previous = point;
+                    Some(share)
+                })
+                .collect();
+            let weights: Vec<u128> = shares.iter().copied().map(u128::from).collect();
+            let out = split(total, &weights).unwrap();
+            let entries_less_one = u128::try_from(shares.len()).unwrap().checked_sub(1).unwrap();
+            let band = U512::from(total).mul(U512::from(u128::from(tolerance_bps)));
+            if band >= U512::from(entries_less_one).mul(U512::from(10_000)) {
+                for (&amount, &share) in out.iter().zip(&shares) {
+                    prop_assert_eq!(
+                        share_within_tolerance(amount, total, share, tolerance_bps),
+                        Ok(true)
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn prop_split_exact_then_check_is_exact(
             total in 1u128..=u128::MAX,
             weights in bps_weights(),
         ) {
@@ -755,7 +859,7 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_exact_allocation_matches_reference(
+        fn prop_exact_allocation_matches_reference(
             amounts in prop_vec(prop_oneof![0u128..=2, 1u128..=(1u128 << 124), any::<u128>()], 0..=24),
             max_entries in 0usize..=24,
             nudge in 0u8..=3,
@@ -789,7 +893,7 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_deviation_exceeds_matches_512_bit_reference(
+        fn prop_deviation_exceeds_matches_512_bit_reference(
             observed in edge_u128(),
             target in edge_u128(),
             tolerance_bps in valid_bps(),
@@ -802,7 +906,7 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_deviation_exceeds_at_band_edge(
+        fn prop_deviation_exceeds_at_band_edge(
             target in 0u128..=(1u128 << 110),
             tolerance_bps in valid_bps(),
             above in any::<bool>(),
@@ -824,7 +928,7 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_share_within_tolerance_matches_512_bit_reference(
+        fn prop_share_within_tolerance_matches_512_bit_reference(
             amount in edge_u128(),
             total in edge_u128(),
             share_bps in valid_bps(),
@@ -837,7 +941,7 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_share_within_tolerance_at_band_edges(
+        fn prop_share_within_tolerance_at_band_edges(
             total in 0u128..=(1u128 << 110),
             share_bps in valid_bps(),
             tolerance_bps in 0u32..=100,
@@ -867,7 +971,7 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_tolerance_rejects_invalid_bps(
+        fn prop_tolerance_rejects_invalid_bps(
             value in any::<u128>(),
             invalid_bps in 10_001u32..=u32::MAX,
             valid in valid_bps(),
@@ -887,7 +991,7 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_round_conservation_iff_exact(
+        fn prop_round_conservation_iff_exact(
             moved in prop_vec(prop_oneof![0u128..=1_000, 0u128..=(1u128 << 120), any::<u128>()], 0..=16),
             carried in edge_u128(),
             nudge in 0u8..=3,
@@ -919,7 +1023,7 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_time_gate_opens_at_last_plus_cooldown(
+        fn prop_time_gate_opens_at_last_plus_cooldown(
             now_secs in any::<u64>(),
             last_secs in any::<u64>(),
             cooldown_secs in prop_oneof![0u64..=400_000, any::<u64>()],
@@ -936,7 +1040,7 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_time_gate_is_monotone_in_now(
+        fn prop_time_gate_is_monotone_in_now(
             now_secs in any::<u64>(),
             later_by in any::<u64>(),
             last_secs in 0u64..=(1u64 << 62),
@@ -949,7 +1053,7 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_fee_drag_matches_reference_and_minimum(
+        fn prop_fee_drag_matches_reference_and_minimum(
             value in edge_u128(),
             cost in edge_u128(),
             max_bps in valid_bps(),
@@ -958,20 +1062,17 @@ mod tests {
             let allowed = U512::from(value).mul(U512::from(u128::from(max_bps)));
             let within = scaled_cost <= allowed;
             prop_assert_eq!(fee_drag_within_bps(value, cost, max_bps), Ok(within));
-            // Duality: within the drag cap iff at or above the minimum economic amount.
+            // Duality for every valid cap, zero included: within the drag cap iff at or above the
+            // minimum economic amount, and never when no u128 value is economic.
             match min_economic_amount(cost, max_bps) {
                 Ok(minimum) => prop_assert_eq!(within, value >= minimum),
                 Err(KernelMathError::Overflow) => prop_assert!(!within),
-                Err(KernelMathError::DivisionByZero) => {
-                    prop_assert_eq!(max_bps, 0);
-                    prop_assert_eq!(within, cost == 0);
-                }
                 Err(other) => prop_assert!(false, "unexpected error {other:?}"),
             }
         }
 
         #[test]
-        fn policy_math_prop_min_economic_amount_is_tight(
+        fn prop_min_economic_amount_is_tight(
             cost in 0u128..=(1u128 << 100),
             max_bps in 1u32..=10_000,
         ) {
@@ -983,7 +1084,7 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_economics_reject_invalid_bps(
+        fn prop_economics_reject_invalid_bps(
             value in any::<u128>(),
             invalid_bps in 10_001u32..=u32::MAX,
         ) {
@@ -1002,7 +1103,7 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(100_000))]
 
         #[test]
-        fn policy_math_prop_compound_threshold_matches_512_bit_reference(
+        fn prop_compound_threshold_matches_512_bit_reference(
             accrued in edge_u128(),
             cost in edge_u128(),
             principal in edge_u128(),
@@ -1014,7 +1115,7 @@ mod tests {
         }
 
         #[test]
-        fn policy_math_prop_compound_threshold_at_exact_root(
+        fn prop_compound_threshold_at_exact_root(
             cost in 0u128..=(1u128 << 60),
             principal in 0u128..=(1u128 << 60),
             nudge in 0u128..=2,
@@ -1038,106 +1139,107 @@ mod tests {
             );
         }
     }
-}
 
-/// Independent 512-bit reference arithmetic for the property tests of this module.
-#[cfg(test)]
-mod reference {
-    use core::cmp::Ordering;
+    /// Independent 512-bit reference arithmetic for the property tests of this module.
+    mod reference {
+        use core::cmp::Ordering;
 
-    /// Little-endian 512-bit unsigned integer; operations truncate at 512 bits, which no test
-    /// input reaches.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct U512([u64; 8]);
+        /// Little-endian 512-bit unsigned integer; operations truncate at 512 bits, which no test
+        /// input reaches. Arithmetic is by method rather than by `Add`/`Mul` impls, because this
+        /// crate denies `clippy::arithmetic_side_effects`, which flags operators on custom types.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) struct U512([u64; 8]);
 
-    /// Splits `value` into its low and high 64-bit halves.
-    fn halves(value: u128) -> (u64, u64) {
-        let low = u64::try_from(value & u128::from(u64::MAX)).unwrap_or(u64::MAX);
-        let high = u64::try_from(value >> 64).unwrap_or(u64::MAX);
-        (low, high)
-    }
-
-    impl From<u128> for U512 {
-        fn from(value: u128) -> Self {
-            let (low, high) = halves(value);
-            Self([low, high, 0, 0, 0, 0, 0, 0])
-        }
-    }
-
-    impl U512 {
-        /// Exact sum (mod `2^512`).
-        pub(super) fn add(self, rhs: Self) -> Self {
-            let mut limbs = [0u64; 8];
-            let mut carry = 0u128;
-            for ((slot, &a), &b) in limbs.iter_mut().zip(&self.0).zip(&rhs.0) {
-                let wide = u128::from(a)
-                    .wrapping_add(u128::from(b))
-                    .wrapping_add(carry);
-                let (low, high) = halves(wide);
-                *slot = low;
-                carry = u128::from(high);
-            }
-            Self(limbs)
+        /// Splits `value` into its low and high 64-bit halves.
+        fn halves(value: u128) -> (u64, u64) {
+            let low = u64::try_from(value & u128::from(u64::MAX)).unwrap_or(u64::MAX);
+            let high = u64::try_from(value >> 64).unwrap_or(u64::MAX);
+            (low, high)
         }
 
-        /// Exact difference, or `None` if `rhs > self`.
-        pub(super) fn checked_sub(self, rhs: Self) -> Option<Self> {
-            if rhs > self {
-                return None;
+        impl From<u128> for U512 {
+            fn from(value: u128) -> Self {
+                let (low, high) = halves(value);
+                Self([low, high, 0, 0, 0, 0, 0, 0])
             }
-            let mut limbs = [0u64; 8];
-            let mut borrow = false;
-            for ((slot, &a), &b) in limbs.iter_mut().zip(&self.0).zip(&rhs.0) {
-                let (partial, borrow_a) = a.overflowing_sub(b);
-                let (limb, borrow_b) = partial.overflowing_sub(u64::from(borrow));
-                *slot = limb;
-                borrow = borrow_a || borrow_b;
-            }
-            Some(Self(limbs))
         }
 
-        /// Exact product (mod `2^512`), schoolbook over 64-bit limbs.
-        pub(super) fn mul(self, rhs: Self) -> Self {
-            let mut limbs = [0u64; 8];
-            for (i, &a) in self.0.iter().enumerate() {
+        impl U512 {
+            /// Exact sum (mod `2^512`).
+            pub(super) fn add(self, rhs: Self) -> Self {
+                let mut limbs = [0u64; 8];
                 let mut carry = 0u128;
-                for (slot, &b) in limbs.iter_mut().skip(i).zip(&rhs.0) {
-                    // a·b + slot + carry < 2^128 because every term is below 2^64 · 2^64.
+                for ((slot, &a), &b) in limbs.iter_mut().zip(&self.0).zip(&rhs.0) {
                     let wide = u128::from(a)
-                        .wrapping_mul(u128::from(b))
-                        .wrapping_add(u128::from(*slot))
+                        .wrapping_add(u128::from(b))
                         .wrapping_add(carry);
                     let (low, high) = halves(wide);
                     *slot = low;
                     carry = u128::from(high);
                 }
+                Self(limbs)
             }
-            Self(limbs)
-        }
-    }
 
-    impl Ord for U512 {
-        fn cmp(&self, other: &Self) -> Ordering {
-            self.0.iter().rev().cmp(other.0.iter().rev())
-        }
-    }
+            /// Exact product (mod `2^512`), schoolbook over 64-bit limbs.
+            pub(super) fn mul(self, rhs: Self) -> Self {
+                let mut limbs = [0u64; 8];
+                for (i, &a) in self.0.iter().enumerate() {
+                    let mut carry = 0u128;
+                    for (slot, &b) in limbs.iter_mut().skip(i).zip(&rhs.0) {
+                        // a·b + slot + carry <= (2⁶⁴ − 1)² + 2·(2⁶⁴ − 1) = 2¹²⁸ − 1, so the sum
+                        // never wraps.
+                        let wide = u128::from(a)
+                            .wrapping_mul(u128::from(b))
+                            .wrapping_add(u128::from(*slot))
+                            .wrapping_add(carry);
+                        let (low, high) = halves(wide);
+                        *slot = low;
+                        carry = u128::from(high);
+                    }
+                }
+                Self(limbs)
+            }
 
-    impl PartialOrd for U512 {
-        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-            Some(self.cmp(other))
+            /// Exact difference, or `None` if `rhs > self`.
+            pub(super) fn checked_sub(self, rhs: Self) -> Option<Self> {
+                if rhs > self {
+                    return None;
+                }
+                let mut limbs = [0u64; 8];
+                let mut borrow = false;
+                for ((slot, &a), &b) in limbs.iter_mut().zip(&self.0).zip(&rhs.0) {
+                    let (partial, borrow_a) = a.overflowing_sub(b);
+                    let (limb, borrow_b) = partial.overflowing_sub(u64::from(borrow));
+                    *slot = limb;
+                    borrow = borrow_a || borrow_b;
+                }
+                Some(Self(limbs))
+            }
         }
-    }
 
-    #[test]
-    fn policy_math_reference_u512_arithmetic() {
-        let max = U512::from(u128::MAX);
-        let one = U512::from(1);
-        // (2^128 − 1)² = 2^256 − 2^129 + 1.
-        let square = max.mul(max);
-        assert_eq!(square, U512([1, 0, u64::MAX - 1, u64::MAX, 0, 0, 0, 0]));
-        assert_eq!(max.add(one), U512([0, 0, 1, 0, 0, 0, 0, 0]));
-        assert_eq!(max.add(one).checked_sub(one), Some(max));
-        assert_eq!(one.checked_sub(max), None);
-        assert!(square > max && one < max);
+        impl Ord for U512 {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.0.iter().rev().cmp(other.0.iter().rev())
+            }
+        }
+
+        impl PartialOrd for U512 {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        #[test]
+        fn u512_arithmetic() {
+            let max = U512::from(u128::MAX);
+            let one = U512::from(1);
+            // (2^128 − 1)² = 2^256 − 2^129 + 1.
+            let square = max.mul(max);
+            assert_eq!(square, U512([1, 0, u64::MAX - 1, u64::MAX, 0, 0, 0, 0]));
+            assert_eq!(max.add(one), U512([0, 0, 1, 0, 0, 0, 0, 0]));
+            assert_eq!(max.add(one).checked_sub(one), Some(max));
+            assert_eq!(one.checked_sub(max), None);
+            assert!(square > max && one < max);
+        }
     }
 }

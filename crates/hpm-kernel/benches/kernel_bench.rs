@@ -4,11 +4,11 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use hpm_kernel::{
-    CustodyNodeMode, FlatTreeNode, Rounding, aggregate_tree_nav, check_exact_allocation,
-    checked_mul_div_u64, checked_mul_div_u128, checked_mul_div_u256, compound_threshold_met,
-    deviation_exceeds, evaluate_gate_freshness, evaluate_time_gate, exceeds_drain_guard_u128,
-    fee_drag_within_bps, min_economic_amount, share_within_tolerance, split_exact_u128,
-    verify_flow_rewrite, verify_round_conservation, verify_topo_order,
+    CustodyNodeMode, ExactAllocationCheck, FlatTreeNode, Rounding, aggregate_tree_nav,
+    check_exact_allocation, checked_mul_div_u64, checked_mul_div_u128, checked_mul_div_u256,
+    compound_threshold_met, deviation_exceeds, evaluate_gate_freshness, evaluate_time_gate,
+    exceeds_drain_guard_u128, fee_drag_within_bps, min_economic_amount, share_within_tolerance,
+    split_exact_u128, verify_flow_rewrite, verify_round_conservation, verify_topo_order,
 };
 
 fn bench_mul_div(c: &mut Criterion) {
@@ -118,10 +118,14 @@ fn bench_policy_math(c: &mut Criterion) {
         let mut out = [0u128; 20];
         b.iter(|| split_exact_u128(black_box(stake), black_box(&weights), black_box(&mut out)));
     });
+    // Sanity check once outside the measurement loop, so the next two benches measure the exact
+    // path rather than an early return (zero unwrap/panic!).
     let mut amounts = [0u128; 20];
-    if split_exact_u128(stake, &weights, &mut amounts).is_err() {
-        amounts = [0; 20];
-    }
+    assert!(
+        split_exact_u128(stake, &weights, &mut amounts).is_ok()
+            && check_exact_allocation(stake, &amounts, 20) == ExactAllocationCheck::Exact,
+        "policy_math bench fixture must split exactly"
+    );
     group.bench_function("check_exact_allocation_20", |b| {
         b.iter(|| check_exact_allocation(black_box(stake), black_box(&amounts), black_box(20)));
     });
