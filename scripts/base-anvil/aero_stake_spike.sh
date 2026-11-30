@@ -9,9 +9,11 @@
 # (`ADR-003`). Nothing touches mainnet.
 #
 # Clock: steps 6 and 10 advance the local clock with `evm_increaseTime` then `evm_mine`, as ADR-003
-# Amendment 1 (D7) permits: forward only, and each advance crosses a named gate shown from both
-# sides (the allocation cooldown: CooldownActive in steps 4 and 5, success in step 6; the term
-# week: StakingPeriodNotInFuture in step 2, success in step 10).
+# Amendment 1 (D7) permits: forward only, and each advance crosses a named protocol time gate
+# (C5 (a)) that the script shows failing at the head just before the advance and passing after it
+# (the allocation cooldown: CooldownActive at the end of step 5, success in step 6; the term week:
+# no term accepted at the start of step 10, then success). Each advance logs the gate, the seconds
+# advanced, and the block number and timestamp before and after (C5).
 #
 # Keys: the holder (anvil dev account #0) and the trader (#1) carry EIP-7702 delegations on a Base
 # mainnet fork. ADR-003 (revision 2) allows a genesis account only as the funder of fresh keys, so
@@ -67,7 +69,14 @@ reverts_with() { local sel=$1 out; shift
   out=$("$CAST" call "$@" --from "${AS:-$ME}" --rpc-url $L 2>&1) && fail "expected a revert with $sel, call succeeded"
   echo "$out" | grep -q "$sel" || fail "expected $sel, got: $(echo "$out" | tr '\n' ' ' | cut -c1-160)"; }
 swap_input() { "$CAST" abi-encode "$SWAP_IN" "([$1],$2,(0,$3),true,1,$4)"; }   # pool, tokenIn, exact amount, recipient
-warp() { "$CAST" rpc evm_increaseTime "$1" --rpc-url $L >/dev/null; "$CAST" rpc evm_mine --rpc-url $L >/dev/null; }
+tip()  { "$CAST" block latest -f number --rpc-url $L | awk '{print $1}'; }
+# warp <gate> <seconds>: the only clock move ADR-003 C1 allows (evm_increaseTime, then evm_mine),
+# forward only (C2), logged as C5 asks: the gate it crosses, the seconds, and the head before and after.
+warp() { local gate=$1 secs=$2 before
+  [ "$secs" -gt 0 ] || fail "clock advances must be forward (C2), got $secs s"
+  before="block $(tip) at $(now)"
+  "$CAST" rpc evm_increaseTime "$secs" --rpc-url $L >/dev/null; "$CAST" rpc evm_mine --rpc-url $L >/dev/null
+  echo "   clock  +$secs s across the protocol time gate '$gate': $before -> block $(tip) at $(now)"; }
 max_weeks() { for w in 209 208; do "$CAST" call "$@" $w ${EXTRA:-} --from $ME --rpc-url $L >/dev/null 2>&1 && { echo $w; return; }; done; fail "no accepted term"; }
 
 echo "fork block $("$CAST" block-number --rpc-url $L), cooldown $(one $LEAF 'allocationCooldown()(uint48)') s, max gauges $(one $LEAF 'maxGauges()(uint256)')"
@@ -120,7 +129,7 @@ reverts_with "$("$CAST" sig 'CooldownActive()')" $VOTER "$ALLOCATE" $ID "[($CHAI
 echo "   ok   putting it to work inside the cooldown reverts (CooldownActive)"
 
 step "6. after the cooldown: book the addition and re-weight to 40 / 30 / 30, in one call"
-warp $(( $(one $LEAF 'allocationCooldown()(uint48)') + COOLDOWN_MARGIN ))
+warp "allocation cooldown" $(( $(one $LEAF 'allocationCooldown()(uint48)') + COOLDOWN_MARGIN ))
 send $PK "allocate (delta + 3 gauges)" $VOTER "$ALLOCATE" $ID "[($CHAIN,$ADD,0,0)]" "[($CHAIN,0,0,$GAUGES)]" $ME
 same "$(one $LEAF 'allocations(uint256,address)(uint128)' $ID $G_USDC_USDT)" "$A" "gauge 1 holds 40 %"
 same "$(one $LEAF 'allocations(uint256,address)(uint128)' $ID $G_AERO_USDC)" "$B_" "gauge 2 holds 30 %"
@@ -175,7 +184,12 @@ echo "   ok   a balance check that fails reverts the whole transaction (Insuffic
 send $PK "revoke the allowance" $USDC "approve(address,uint256)" $ROUTER 0
 
 step "10. extend the term"
-warp 604800   # one more week: the longest term now ends at least a week later
+# The gate: until a week has passed, no candidate term moves the end of the stake (the same week
+# boundary, StakingPeriodNotInFuture, or past the longest allowed period, StakingPeriodTooLong).
+TERM_CLOSED="$("$CAST" sig 'StakingPeriodNotInFuture()')\|$("$CAST" sig 'StakingPeriodTooLong()')"
+for w in 209 208; do reverts_with "$TERM_CLOSED" $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID $w; done
+echo "   ok   before the term week, no term extends the stake (StakingPeriodNotInFuture or StakingPeriodTooLong)"
+warp "term-extension week" 604800
 WEEKS=$(max_weeks $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID)
 send $PK "increaseStakingPeriod" $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID $WEEKS
 NEW_END=$(many $ESCROW 'staked(uint256)((uint128,uint48,bool))' $ID | awk '{print $2}')
