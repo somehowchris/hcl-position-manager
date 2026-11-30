@@ -643,8 +643,8 @@ Branch `feat/ds-35-routing-core` · lane ROUTE · requires — (startable now) �
   Tests: per-trade conservation proptests; a trade without a path is `Unroutable` and the rest still routes. Verify: as 35.2.
   Done: `SwapDemandKind`, `TradeOutcome` (*(rev 4)* `Routed(Box<RoutedTrade>)`), `RoutingResultV2`; *(rev 4, as built)* `route_v2` accepts only `FlowOnly` and `Iterations`, allocates per trade, and reports the typed trade-local errors of design §5.5.
 - [x] 35.4 **Exact-out and floors.** Owns `crates/hpm-routing/src/{exact_out.rs (new),replay.rs}`. In: §5.5. Deps: 35.3.
-  Tests: bisection converges within 128 iterations and 1 bp surplus; `min_out` below the reference-price floor is `Unroutable(PriceDeviation)`. Verify: as 35.2; `cargo bench -p hpm-routing --no-run`; `cargo run --locked -p xtask -- alloc-budget --fail-on-regression`.
-  Done: `solve_exact_in_for_out`; *(rev 4, as built)* the bracket search below a ceiling that does not replay and the per-path fallback (design §5.5); reference floors scaled to the input each contributor spent.
+  Tests: *(rev 5)* the least covering input equals a brute-force reference on exhaustive small domains; at most 128 steps after the first probe; monotone split allocation; the router matches per-pool brute force exactly at `max_splits = 1`; `min_out` below the scaled reference floor is `Unroutable(PriceDeviation)`. Verify: as 35.2; `cargo bench -p hpm-routing --no-run`; `cargo run --locked -p xtask -- alloc-budget --fail-on-regression`.
+  Done: `solve_exact_in_for_out`; *(rev 4, as built)* the bracket search below a ceiling that does not replay and the per-path fallback (design §5.5); reference floors scaled to the input each contributor spent. *(rev 5)* Three-state search closing on the least covering input; highest-averages split allocation; every single path searched; capacity split; ranking by input cost; request-level base-currency gas check; Stage-3 counters kept on an empty result.
 
 ## 36. PR-36 · DS-3 · Fail-closed hydration and post-merger fee caps
 

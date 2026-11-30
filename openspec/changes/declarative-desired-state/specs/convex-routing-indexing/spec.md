@@ -44,11 +44,15 @@ For a command-batch venue, a routed path MUST NOT mix pool kinds (for aero.xyz, 
 - **THEN** the router returns the best path that stays within one family
 
 ### Requirement: Exact-output deficits
-A deficit of a known output amount SHALL be solved by monotone bisection over exact-input replay in at most 128 iterations, with a surplus of at most 1 bp of the required output.
+A deficit of a known output amount SHALL be solved by a search over exact-input replay that closes on the least input covering the amount, in at most 128 steps after the first probe, with a surplus of at most 1 bp of the required output unless one input unit moves the output by more.
 
 #### Scenario: Funding the second token of a CL position
 - **WHEN** a create from USDC alone needs exactly 120,000 USDT
 - **THEN** the router finds an exact-input USDC amount whose replayed output covers 120,000 USDT with at most 12 USDT surplus
+
+#### Scenario: A share price plateau
+- **WHEN** a vault issues one share for any deposit from 200 to 399 units and a deficit of one share has a 399-unit ceiling
+- **THEN** the router spends 200 units, the least input that covers the share
 
 ### Requirement: Unroutable trades carry over
 A trade with no eligible path, or whose floor fails the price-deviation check, SHALL return as unroutable with its reason, and its bucket SHALL carry over to a later plan instead of failing the whole request.
