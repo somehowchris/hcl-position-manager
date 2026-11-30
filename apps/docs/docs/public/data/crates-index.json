@@ -294,10 +294,10 @@
       ],
       "name": "hpm-domain",
       "public_api_counts": {
-        "consts": 1,
-        "enums": 38,
+        "consts": 2,
+        "enums": 39,
         "functions": 2,
-        "structs": 70,
+        "structs": 73,
         "traits": 0,
         "type_aliases": 0
       },
