@@ -68,6 +68,7 @@ jobs:
             --exclude contracts/cache \
             --exclude contracts/lib \
             --config .opengrep/rules/hpm-rust-security.yaml \
+            --config .opengrep/rules/hpm-scripts-security.yaml \
             --config .opengrep/rules/hpm-solidity-security.yaml \
             --config .opengrep/rules/hpm-web-guards.yaml \
             --sarif --output reports/opengrep.sarif \

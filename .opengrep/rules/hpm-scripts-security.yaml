@@ -1,0 +1,38 @@
+rules:
+  - id: hpm-scripts-no-impersonation-or-state-cheats
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      ADR-003 violation: spike and evidence scripts MUST NOT impersonate accounts
+      (vm.prank, vm.startPrank, anvil_impersonateAccount, anvil_autoImpersonateAccount,
+      hardhat_impersonateAccount, --auto-impersonate) or cheat on state
+      (anvil_setBalance, anvil_setStorageAt, anvil_setCode, anvil_setNonce,
+      anvil_dealERC20, anvil_setERC20Allowance, vm.deal, vm.store, vm.etch); fund
+      fresh keys with signed transactions instead.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 / SPEC-03"
+    patterns:
+      - pattern-regex: '^[^\n]*(\bvm\.(prank|startPrank|deal|store|etch)\b|anvil_impersonateAccount|anvil_autoImpersonateAccount|hardhat_impersonateAccount|--auto-impersonate|anvil_setBalance|anvil_setStorageAt|anvil_setCode|anvil_setNonce|anvil_dealERC20|anvil_setERC20Allowance)[^\n]*'
+      - pattern-not-regex: '^\s*#'
+    paths:
+      include:
+        - "scripts/**/*.sh"
+
+  - id: hpm-scripts-forward-only-clock
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      ADR-003 Amendment 1 (C1, C2) violation: scripts may move a local fork's clock
+      only forward, with evm_increaseTime followed by evm_mine (or evm_mine alone);
+      evm_setNextBlockTimestamp, evm_setTime, anvil_setTime and anvil_mine stay
+      forbidden.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C1-C2"
+    patterns:
+      - pattern-regex: '^[^\n]*\b(evm_setNextBlockTimestamp|evm_setTime|anvil_setTime|anvil_mine)\b[^\n]*'
+      - pattern-not-regex: '^\s*#'
+    paths:
+      include:
+        - "scripts/**/*.sh"
