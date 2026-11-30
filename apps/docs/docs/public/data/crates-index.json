@@ -381,7 +381,8 @@
         "SealedProxyExpectation"
       ],
       "key_functions": [
-        "backend_capabilities"
+        "backend_capabilities",
+        "holder_capabilities"
       ],
       "key_structs": [
         "ActionGraph",
@@ -401,7 +402,7 @@
       "public_api_counts": {
         "consts": 0,
         "enums": 9,
-        "functions": 1,
+        "functions": 2,
         "structs": 18,
         "traits": 0,
         "type_aliases": 0

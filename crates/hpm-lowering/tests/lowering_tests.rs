@@ -9,10 +9,13 @@ use alloy_primitives::{Address, B256, I256, U256, address, b256, keccak256};
 use alloy_sol_types::SolCall;
 use bytes::Bytes;
 use hpm_domain::{
-    BlockRef, BoundaryId, Chain, DiagCode, ExecutionTarget, MakinaDialect, ProgramId,
-    RawCalldataPolicy, SimulationCertificate,
+    AccountCode, AccountStack, BlockRef, BoundaryId, Chain, DiagCode, EoaAccount, ExecutionTarget,
+    MakinaDialect, ProgramId, RawCalldataPolicy, SafePin, SafeVersion, SimulationCertificate,
 };
-use hpm_execution_ir::{LoweredPayload, PostConditionCommitment, SealedProxyExpectation};
+use hpm_execution_ir::capabilities::holder_capabilities;
+use hpm_execution_ir::{
+    BackendCapFlags, LoweredPayload, PostConditionCommitment, SealedProxyExpectation,
+};
 use hpm_lowering::{
     AaveHealthCheck, ArgMutability, AtomicityRequirement, BalanceDeltaCheck, BalanceFloorCheck,
     BroadcastReceiptStatus, CallArg, CallArgRole, CallFailureMode, CallKind,
@@ -988,19 +991,33 @@ fn makina_enforces_root_check_native_value_and_caller_context_guards() {
         Err(LoweringError::NativeValueMismatch { .. })
     ));
 
-    // RequiresOriginMsgSender rejected with E4005!
-    let mut eoa_call = base_call;
-    eoa_call.caller_context = CallerContextRequirement::RequiresOriginMsgSender;
-    let mut ctx_req = req;
-    ctx_req.calls = vec![eoa_call];
-    assert!(matches!(
-        lower_bundle(&ctx_req, &policy),
-        Err(LoweringError::UnsupportedCapability {
-            code: DiagCode::E4005,
-            capability: "PRESERVES_ORIGIN_MSG_SENDER",
-            ..
-        })
-    ));
+    // Holder caller-context requirements rejected with E4005: the caliber executor calls targets.
+    for (requirement, missing) in [
+        (
+            CallerContextRequirement::RequiresHolderMsgSender,
+            "HOLDER_IS_MSG_SENDER",
+        ),
+        (
+            CallerContextRequirement::RequiresTxOrigin,
+            "HOLDER_IS_TX_ORIGIN",
+        ),
+    ] {
+        let mut ctx_call = base_call.clone();
+        ctx_call.caller_context = requirement;
+        let mut ctx_req = req.clone();
+        ctx_req.calls = vec![ctx_call];
+        assert!(
+            matches!(
+                lower_bundle(&ctx_req, &policy),
+                Err(LoweringError::UnsupportedCapability {
+                    code: DiagCode::E4005,
+                    capability,
+                    ..
+                }) if capability == missing
+            ),
+            "{requirement:?}"
+        );
+    }
 }
 
 #[test]
@@ -1069,20 +1086,34 @@ fn multicall3_encodes_aggregate3_and_value_and_enforces_caller_and_default_erc20
         Err(LoweringError::NativeValueMismatch { .. })
     ));
 
-    let mut eoa_bound = wrap_eth;
-    eoa_bound.native_value = U256::ZERO;
-    eoa_bound.caller_context = CallerContextRequirement::RequiresOriginMsgSender;
-    assert!(matches!(
-        lower_bundle(
-            &base_request(ExecutionTarget::Multicall3, vec![eoa_bound]),
-            &default_policy
+    for (requirement, missing) in [
+        (
+            CallerContextRequirement::RequiresHolderMsgSender,
+            "HOLDER_IS_MSG_SENDER",
         ),
-        Err(LoweringError::UnsupportedCapability {
-            code: DiagCode::E4005,
-            capability: "PRESERVES_ORIGIN_MSG_SENDER",
-            ..
-        })
-    ));
+        (
+            CallerContextRequirement::RequiresTxOrigin,
+            "HOLDER_IS_TX_ORIGIN",
+        ),
+    ] {
+        let mut holder_bound = wrap_eth.clone();
+        holder_bound.native_value = U256::ZERO;
+        holder_bound.caller_context = requirement;
+        assert!(
+            matches!(
+                lower_bundle(
+                    &base_request(ExecutionTarget::Multicall3, vec![holder_bound]),
+                    &default_policy
+                ),
+                Err(LoweringError::UnsupportedCapability {
+                    code: DiagCode::E4005,
+                    capability,
+                    ..
+                }) if capability == missing
+            ),
+            "{requirement:?}"
+        );
+    }
 }
 
 #[test]
@@ -1151,6 +1182,105 @@ fn multicall3_forbids_eth_on_optional_calls_and_enforces_strict_erc20_void_allow
 }
 
 #[test]
+fn weiroll_refuses_holder_caller_context_requirements() {
+    let policy = LoweringPolicy::default();
+    for (requirement, missing) in [
+        (
+            CallerContextRequirement::RequiresHolderMsgSender,
+            "HOLDER_IS_MSG_SENDER",
+        ),
+        (
+            CallerContextRequirement::RequiresTxOrigin,
+            "HOLDER_IS_TX_ORIGIN",
+        ),
+    ] {
+        let call = LoweringCall {
+            caller_context: requirement,
+            ..sample_transfer_call(100, ArgMutability::Pinned)
+        };
+        assert!(
+            matches!(
+                lower_bundle(&base_request(ExecutionTarget::Weiroll, vec![call]), &policy),
+                Err(LoweringError::UnsupportedCapability {
+                    code: DiagCode::E4005,
+                    target: ExecutionTarget::Weiroll,
+                    capability,
+                    ..
+                }) if capability == missing
+            ),
+            "{requirement:?}"
+        );
+    }
+    let agnostic = sample_transfer_call(100, ArgMutability::Pinned);
+    assert!(
+        lower_bundle(
+            &base_request(ExecutionTarget::Weiroll, vec![agnostic]),
+            &policy
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn holder_capabilities_meet_caller_context_requirements_per_account_stack() {
+    let submitter = EoaAccount {
+        address: SENDER,
+        code: AccountCode::Empty,
+    };
+    let eoa = holder_capabilities(&AccountStack::Eoa(submitter));
+    let safe = holder_capabilities(&AccountStack::Safe {
+        safe: SafePin {
+            address: CALIBER,
+            version: SafeVersion::V1_4_1,
+            singleton: TARGET_A,
+            singleton_codehash: B256::repeat_byte(0x51),
+            proxy_codehash: B256::repeat_byte(0x52),
+            owners: vec![SENDER],
+            threshold: 1,
+            tx_guard: Address::ZERO,
+            modules: Vec::new(),
+            fallback_handler: Address::ZERO,
+            nonce: U256::ZERO,
+        },
+        submitter,
+    });
+
+    for requirement in [
+        CallerContextRequirement::ContextAgnostic,
+        CallerContextRequirement::RequiresHolderMsgSender,
+        CallerContextRequirement::RequiresTxOrigin,
+    ] {
+        assert_eq!(
+            requirement.missing_capability(eoa),
+            None,
+            "EOA meets {requirement}"
+        );
+    }
+    assert_eq!(
+        CallerContextRequirement::RequiresHolderMsgSender.missing_capability(safe),
+        None,
+        "a Safe is msg.sender of its batch"
+    );
+    assert_eq!(
+        CallerContextRequirement::RequiresTxOrigin.missing_capability(safe),
+        Some("HOLDER_IS_TX_ORIGIN"),
+        "tx.origin is the submitter, never the Safe"
+    );
+    assert_eq!(
+        CallerContextRequirement::ContextAgnostic.missing_capability(BackendCapFlags::new(0)),
+        None
+    );
+    assert_eq!(
+        CallerContextRequirement::RequiresHolderMsgSender.to_string(),
+        "msg.sender == holder"
+    );
+    assert_eq!(
+        CallerContextRequirement::RequiresTxOrigin.to_string(),
+        "tx.origin == holder"
+    );
+}
+
+#[test]
 fn fc10_mandatory_postcondition_guard_blocks_unguarded_state_changes_and_raw_calldata() {
     let policy = LoweringPolicy::default();
     let mut unguarded = base_request(
@@ -1185,14 +1315,15 @@ fn fc10_mandatory_postcondition_guard_blocks_unguarded_state_changes_and_raw_cal
         post_condition_guard_policy: PostConditionGuardPolicy::AllowUnguardedSequential,
         ..LoweringPolicy::default()
     };
-    let eoa_call = LoweringCall {
-        caller_context: CallerContextRequirement::RequiresOriginMsgSender,
+    let sender_call = LoweringCall {
+        caller_context: CallerContextRequirement::RequiresHolderMsgSender,
         ..sample_transfer_call(100, ArgMutability::Pinned)
     };
-    let mut req_seq = base_request(
-        ExecutionTarget::RawCalldata,
-        vec![eoa_call.clone(), eoa_call],
-    );
+    let origin_call = LoweringCall {
+        caller_context: CallerContextRequirement::RequiresTxOrigin,
+        ..sample_transfer_call(100, ArgMutability::Pinned)
+    };
+    let mut req_seq = base_request(ExecutionTarget::RawCalldata, vec![sender_call, origin_call]);
     assert!(matches!(
         lower_bundle(&req_seq, &seq_policy),
         Err(LoweringError::UnsupportedCapability {
@@ -1216,7 +1347,7 @@ fn fc10_mandatory_postcondition_guard_blocks_unguarded_state_changes_and_raw_cal
         native_value: U256::ZERO,
         args: vec![],
         return_mode: ReturnCaptureMode::Discard,
-        caller_context: CallerContextRequirement::RequiresOriginMsgSender,
+        caller_context: CallerContextRequirement::RequiresHolderMsgSender,
         failure_mode: CallFailureMode::MustSucceed,
     };
     let req_raw = base_request(ExecutionTarget::RawCalldata, vec![raw_override]);

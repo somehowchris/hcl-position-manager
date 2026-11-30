@@ -28,9 +28,8 @@ use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
 use hpm_domain::{DiagCode, ExecutionTarget};
 use hpm_execution_ir::{
-    BackendCapFlags, IrError, LoweredBundle, LoweredPayload, PostConditionCommitment,
-    SealedCodePin, SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope,
-    backend_capabilities,
+    IrError, LoweredBundle, LoweredPayload, PostConditionCommitment, SealedCodePin,
+    SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope, backend_capabilities,
 };
 use hpm_registry::ProxyKind;
 
@@ -1150,17 +1149,14 @@ fn lower_weiroll_target(
     let caps = backend_capabilities(ExecutionTarget::Weiroll);
     let mut sum_value = U256::ZERO;
     for (idx, call) in calls.iter().enumerate() {
-        if call.caller_context == CallerContextRequirement::RequiresOriginMsgSender
-            && !caps
-                .flags
-                .contains(BackendCapFlags::PRESERVES_ORIGIN_MSG_SENDER)
-        {
+        if let Some(capability) = call.caller_context.missing_capability(caps.flags) {
             return Err(LoweringError::UnsupportedCapability {
                 code: DiagCode::E4005,
                 target: ExecutionTarget::Weiroll,
-                capability: "PRESERVES_ORIGIN_MSG_SENDER",
+                capability,
                 detail: format!(
-                    "call #{idx} requires msg.sender == originating EOA, but Weiroll VM executes calls from the VM/smart-account address"
+                    "call #{idx} requires {}, but Weiroll VM executes calls from the VM/smart-account address",
+                    call.caller_context
                 ),
             });
         }
