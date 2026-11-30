@@ -1,0 +1,430 @@
+/*
+ * hpm docs theme for Vocs 2.14.1, built on the Glacier Ledger palette.
+ *
+ * Vocs loads this file (docs/pages/_root.css) and Vite bundles it after the Vocs stylesheet.
+ * Every Vocs rule sits in a cascade layer, so the plain rules below win without important flags.
+ * Colours come only from Glacier Ledger tokens (var(--gl-*), generated from
+ * apps/web/src/styles/tokens.css) and Vocs tokens (var(--vocs-*)). light-dark() pairs follow
+ * the color-scheme Vocs sets on <html>.
+ * `cargo run -p xtask -- docs check` lints this file; `docs assemble` checks the built site.
+ *
+ * The look: no gradients, no boxed tables, quiet inline code, prose at a readable measure,
+ * and table rows with room to breathe.
+ */
+@import '../glacier-tokens.generated.css';
+
+/* 1. Theme tokens: Vocs semantic tokens mapped onto Glacier Ledger -------------------------- */
+
+:root {
+  --vocs-background-color-primary: var(--gl-canvas);
+  --vocs-background-color-surface: var(--gl-surface);
+  --vocs-background-color-surfaceMuted: var(--gl-well);
+  /* Like Vocs: the tint equals the page in light and sits one step above the sheet in dark. */
+  --vocs-background-color-surfaceTint: light-dark(var(--gl-canvas), var(--gl-raised));
+  --vocs-background-color-code-block: var(--gl-canvas);
+  /* The quiet literal wash: ink at 5.5% in light and 7.5% in dark, visible on every surface. */
+  --vocs-background-color-inline-code: light-dark(
+    color-mix(in oklab, var(--gl-ink) 5.5%, transparent),
+    color-mix(in oklab, var(--gl-ink) 7.5%, transparent)
+  );
+  --vocs-background-color-code-highlighted: var(--gl-signal-wash);
+
+  --vocs-text-color-primary: var(--gl-ink);
+  --vocs-text-color-heading: var(--gl-ink);
+  --vocs-text-color-link: var(--gl-ink);
+  --vocs-text-color-link-hover: var(--gl-ink-2);
+  --vocs-text-color-secondary: var(--gl-ink-2);
+  --vocs-text-color-quote: var(--gl-ink-2);
+  --vocs-text-color-muted: var(--gl-ink-3);
+
+  /* Status text on Vocs badges (OpenAPI methods, response codes, "Required"). Tints stay Vocs'. */
+  --vocs-color-info: var(--gl-signal-ink);
+  --vocs-color-success: var(--gl-lagoon-ink);
+  --vocs-color-warning: var(--gl-saffron-ink);
+  --vocs-color-destructive: var(--gl-ember-ink);
+
+  --vocs-border-color-primary: var(--gl-line-hair);
+  --vocs-border-color-secondary: var(--gl-line-hair);
+  --vocs-border-color-code-highlighted: var(--gl-line-control);
+
+  --vocs-leading-p: 1.75;
+  --vocs-leading-li: 1.75;
+  --vocs-leading-h2: 1.25;
+  --vocs-leading-h3: 1.25;
+  --vocs-leading-table: 1.6;
+  --vocs-text-code-block: 13px;
+}
+
+/* Table text is 15px from tablet up; phones keep the Vocs default of 14px. */
+@media (width > 40rem) {
+  :root {
+    --vocs-text-td: 0.9375rem;
+  }
+}
+
+/* 2. Chrome --------------------------------------------------------------------------------- */
+
+/*
+ * Vocs draws two gradient fades around the sidebar nav (Layout.client.tsx: data-v-sidebar-curtain
+ * and data-v-sidebar-footer-curtain) and offers no config, frontmatter or token switch for them.
+ * Neither element has a display utility, so this plain rule removes both; the footer gets a
+ * hairline instead. `docs assemble` fails if Vocs renames either attribute.
+ */
+[data-v-sidebar-curtain],
+[data-v-sidebar-footer-curtain] {
+  display: none;
+}
+
+/* The active row keeps its accent text (Vocs `text-accent8!`) without the tinted pill. */
+[data-v-sidebar-item][data-active] {
+  background-color: transparent;
+  font-weight: 500;
+}
+
+[data-v-sidebar-footer-content] {
+  border-top: 1px solid var(--vocs-border-color-primary);
+  padding-top: 0.5rem;
+}
+
+/* Pager links stay plain text on every width; Vocs boxes them on small screens. */
+[data-v-pagination] a {
+  border-width: 0;
+  padding: 0;
+}
+
+/* 3. Prose ---------------------------------------------------------------------------------- */
+
+/* Sections are separated by space (Vocs keeps its mt-10 gap), not by a hairline. */
+article[data-v-content] > h2[data-v] {
+  border-top-width: 0;
+  padding-top: 0;
+}
+
+article[data-v-content] h4[data-v] {
+  line-height: 1.25;
+}
+
+/* Running text stops at a readable measure; code, tables and figures keep the full column. */
+article[data-v-content] > :is(p, ul, ol, blockquote) {
+  max-width: 68ch;
+}
+
+/* 4. Inline code ---------------------------------------------------------------------------- */
+
+/* A literal is a quiet tint, not a chip. */
+article[data-v-content] :not(pre) > code[data-v]:not(.twoslash-popup-code) {
+  border-width: 0;
+  padding: 0.1em 0.25em;
+  font-weight: 400;
+}
+
+/*
+ * Literals in our own pages never break; `docs check` keeps them short enough for a phone line.
+ * Spec-rendered Markdown on /api sits in nested div[data-v-content] blocks and is excluded here.
+ */
+article[data-v-content] :not(pre) > code[data-v]:not(div[data-v-content] *) {
+  white-space: nowrap;
+}
+
+/*
+ * Spec literals come from crates/hpm-api and can be longer than a phone line, so they keep
+ * normal wrapping and break inside only when one is wider than its line (never clipped).
+ */
+article[data-v-content] div[data-v-content] :not(pre) > code[data-v] {
+  overflow-wrap: anywhere;
+}
+
+article[data-v-content] a code[data-v] {
+  color: inherit;
+}
+
+/* 5. Tables: an open ledger ----------------------------------------------------------------- */
+
+article[data-v-content] div[data-v-table-wrapper] {
+  border-width: 0;
+  border-radius: 0;
+  margin-inline: 0;
+  margin-block: 1.75rem 2.25rem;
+}
+
+article[data-v-content] table[data-v] {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Two-column lookups shrink to their content, with a clear gutter after the key. */
+article[data-v-content] table[data-v]:not(:has(th:nth-child(3))) {
+  width: auto;
+}
+
+article[data-v-content] table[data-v]:not(:has(th:nth-child(3))) :is(th, td):first-child {
+  padding-inline-end: 3rem;
+}
+
+article[data-v-content] table[data-v] th {
+  background-color: transparent;
+  padding-block: 0 0.75rem;
+  color: var(--vocs-text-color-secondary);
+}
+
+article[data-v-content] table[data-v] td {
+  padding-block: 1rem;
+  vertical-align: top;
+}
+
+/* Long lookups (20 rows or more) use compact rows. */
+article[data-v-content] table[data-v]:has(tbody > tr:nth-child(20)) td {
+  padding-block: 0.5rem;
+}
+
+article[data-v-content] table[data-v] :is(th, td):first-child {
+  padding-inline-start: 0;
+}
+
+article[data-v-content] table[data-v] :is(th, td):last-child {
+  padding-inline-end: 0;
+}
+
+article[data-v-content] table[data-v] tr:last-child td {
+  border-bottom-width: 0;
+}
+
+/* A cell holding only a literal reads as plain monospace, so lookups are not walls of tints. */
+article[data-v-content] table[data-v] td > code[data-v]:only-child {
+  background-color: transparent;
+  padding: 0;
+}
+
+@media (width <= 40rem) {
+  article[data-v-content] table[data-v] td {
+    padding-block: 0.75rem;
+  }
+
+  article[data-v-content] table[data-v]:not(:has(th:nth-child(3))) :is(th, td):first-child {
+    padding-inline-end: 1rem;
+  }
+}
+
+/*
+ * Below Vocs' md breakpoint (748px) a literal still never wraps. So a table keyed by literals
+ * reads as records: the key on its own line, then each cell at full width. The header row stays
+ * in the accessibility tree. Matrices of four or more columns keep a readable width and scroll
+ * inside Vocs' table wrapper.
+ */
+@media (width < 748px) {
+  article[data-v-content] table[data-v]:has(td:first-child > code:only-child):not(:has(th:nth-child(4))) {
+    display: block;
+
+    & thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    & :is(tbody, tr, td) {
+      display: block;
+    }
+
+    & tr {
+      padding-block: 0.75rem;
+      border-bottom: 1px solid var(--vocs-border-color-primary);
+    }
+
+    & tr:last-child {
+      border-bottom-width: 0;
+    }
+
+    & td {
+      padding: 0;
+      border-width: 0;
+    }
+
+    & td + td {
+      margin-top: 0.25rem;
+    }
+
+    & td:empty {
+      display: none;
+    }
+  }
+
+  article[data-v-content] table[data-v]:has(th:nth-child(4)) {
+    min-width: 40rem;
+  }
+}
+
+/* 6. Components ----------------------------------------------------------------------------- */
+
+.hpm-badge-supported,
+.hpm-badge-roadmap {
+  display: inline-block;
+  padding: 1px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.hpm-badge-supported {
+  background-color: var(--gl-lagoon-wash);
+  color: var(--gl-lagoon-ink);
+}
+
+.hpm-badge-roadmap {
+  background-color: var(--gl-saffron-wash);
+  color: var(--gl-saffron-ink);
+}
+
+.hpm-screenshot-figure {
+  margin: 2rem 0;
+}
+
+.hpm-screenshot-figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 6px;
+  border: 1px solid var(--vocs-border-color-primary);
+}
+
+.hpm-screenshot-figure figcaption {
+  margin-top: 0.75rem;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  color: var(--vocs-text-color-secondary);
+}
+
+/* 7. Landing: an open hero and a hairline-separated directory ------------------------------- */
+
+.hpm-hero {
+  margin: 1.5rem 0 3.5rem;
+}
+
+.hpm-hero-title {
+  margin: 0 0 1rem;
+  font-size: clamp(2.25rem, 4.4vw, 3.25rem);
+  font-weight: 600;
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+}
+
+.hpm-hero-desc {
+  margin: 0 0 2rem;
+  max-width: 54ch;
+  font-size: 1.125rem;
+  line-height: 1.65;
+  color: var(--vocs-text-color-secondary);
+  text-wrap: pretty;
+}
+
+.hpm-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 1.5rem;
+}
+
+.hpm-btn-primary,
+.hpm-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  padding: 0 1.25rem;
+  border-radius: 9999px;
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-decoration: none;
+  transition-property: opacity, border-color;
+  transition-duration: 120ms;
+  transition-timing-function: ease-out;
+}
+
+/* One primary pill per view, in the Glacier Ledger CTA colours (tokens.css --cta-bg, --cta-fg). */
+.hpm-btn-primary {
+  border: 1px solid var(--gl-cta-bg);
+  background-color: var(--gl-cta-bg);
+  color: var(--gl-cta-fg);
+}
+
+/* Glacier Ledger hover and focus (DESIGN.md, Hover / Focus). */
+.hpm-btn-primary:hover {
+  opacity: 0.92;
+}
+
+.hpm-btn-primary:focus-visible,
+.hpm-btn-secondary:focus-visible {
+  outline: 2px solid var(--gl-signal-ink);
+  outline-offset: 3px;
+}
+
+.hpm-btn-secondary {
+  border: 1px solid var(--vocs-border-color-primary);
+  background-color: transparent;
+  color: var(--vocs-text-color-heading);
+}
+
+.hpm-btn-secondary:hover {
+  border-color: var(--vocs-text-color-secondary);
+}
+
+.hpm-hero-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+  margin: 0;
+  font-size: 0.875rem;
+  color: var(--vocs-text-color-secondary);
+}
+
+.hpm-hero-links a,
+.hpm-directory-title a {
+  text-decoration-line: underline;
+  text-decoration-color: var(--vocs-border-color-primary);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+}
+
+.hpm-hero-links a:hover,
+.hpm-directory-title a:hover {
+  color: var(--vocs-text-color-heading);
+  text-decoration-color: currentColor;
+}
+
+.hpm-directory {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 3rem;
+  row-gap: 2.5rem;
+  margin: 0 0 3.5rem;
+}
+
+.hpm-directory-item {
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--vocs-border-color-primary);
+}
+
+.hpm-directory-title {
+  margin: 0 0 0.5rem;
+  font-size: 1.0625rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.hpm-directory-summary {
+  margin: 0;
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  color: var(--vocs-text-color-secondary);
+}
+
+@media (width <= 680px) {
+  .hpm-directory {
+    grid-template-columns: 1fr;
+    row-gap: 2rem;
+  }
+}

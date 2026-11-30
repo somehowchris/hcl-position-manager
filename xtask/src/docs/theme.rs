@@ -62,6 +62,11 @@ impl Palette {
             .chain(&self.aliases)
             .find(|token| token.name == name)
     }
+
+    /// True when `name` (without `--`) is a palette token or alias.
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
 }
 
 /// Reads and parses the palette from [`TOKENS_SOURCE`].
@@ -117,7 +122,7 @@ fn parse_palette(source: &str) -> Result<Palette, String> {
 }
 
 /// Removes every `/* … */` comment. Fails on an unterminated comment.
-fn strip_comments(source: &str) -> Result<String, String> {
+pub(super) fn strip_comments(source: &str) -> Result<String, String> {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
     while let Some(start) = rest.find("/*") {
@@ -410,6 +415,21 @@ pub(super) fn rustdoc_bar_css(palette: &Palette) -> Result<String, String> {
     ))
 }
 
+/// The token names after every `var(--gl-` in `text`. A `var(--gl-*)` wildcard in prose names no
+/// token and is skipped.
+pub(super) fn gl_token_refs(text: &str) -> Vec<&str> {
+    const NEEDLE: &str = "var(--gl-";
+    text.match_indices(NEEDLE)
+        .filter_map(|(idx, _)| {
+            let rest = text.get(idx.saturating_add(NEEDLE.len())..)?;
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(rest.len());
+            rest.get(..end).filter(|name| !name.is_empty())
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RegionState {
     Before,
@@ -698,6 +718,23 @@ mod tests {
             "source comments never leak"
         );
         rustdoc_bar_css(&palette).expect("bar colours are literal");
+    }
+
+    #[test]
+    fn gl_token_refs_finds_every_reference() {
+        let text = "a { color: var(--gl-ink); background: light-dark(var(--gl-canvas),var(--gl-ink-2)); }\n\
+                    /* Colours come from var(--gl-*) tokens. */ 'var(--gl-ink-3)' var(--glacier)";
+        assert_eq!(
+            gl_token_refs(text),
+            ["ink", "canvas", "ink-2", "ink-3"],
+            "every --gl- reference, wildcards and other prefixes skipped"
+        );
+        let palette = palette();
+        assert!(
+            palette.contains("ink") && palette.contains("cta-fg"),
+            "tokens and aliases"
+        );
+        assert!(!palette.contains("ink-9"), "unknown names");
     }
 
     #[test]

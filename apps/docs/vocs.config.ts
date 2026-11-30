@@ -96,17 +96,23 @@ export default defineConfig({
   renderStrategy: 'full-static',
   // Shell examples use `# comment` lines; only `$` marks a prompt, so comments stay comments
   // (muted, copyable as part of the block) instead of being treated as root prompts.
+  // github-light colours below 4.5:1 on the bone code block are replaced: the keyword red by
+  // GitHub's darker red (the approved look), the comment grey, orange and green by Glacier
+  // Ledger inks. The orange and green are unused today and replaced so new samples stay AA.
   codeHighlight: {
     shellPrompt: { promptChars: ['$'] },
-  },
-  accentColor: 'light-dark(#224db8, #6da5f8)',
-  head: {
-    style: [
-      {
-        innerHTML: fs.readFileSync(path.join(DOCS_DIR, 'styles.css'), 'utf8'),
+    colorReplacements: {
+      'github-light': {
+        '#d73a49': '#b31d28',
+        '#6a737d': 'var(--gl-ink-3)',
+        '#e36209': 'var(--gl-ember-ink)',
+        '#22863a': 'var(--gl-lagoon-ink)',
       },
-    ],
+    },
   },
+  // Vocs writes the accent as an inline style on <html>, so it is set here; the value comes
+  // from the generated Glacier Ledger palette in docs/glacier-tokens.generated.css.
+  accentColor: 'var(--gl-glacier)',
   editLink: {
     pattern: 'https://github.com/somehowchris/hcl-position-manager/edit/main/apps/docs/docs/pages/:path',
     text: 'Edit on GitHub',
