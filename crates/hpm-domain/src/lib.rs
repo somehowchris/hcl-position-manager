@@ -28,7 +28,8 @@ pub mod source;
 pub mod stage;
 
 pub use account::{
-    AccountCode, AccountStack, Atomicity, EnvelopeKind, EoaAccount, SafePin, SafeVersion,
+    AccountCode, AccountStack, Atomicity, EnvelopeKind, EoaAccount, SafeAccount, SafePin,
+    SafeVersion,
 };
 pub use amount::{BaseValue, Bps, Debt, Health, Quantity, Ratio, Shares, Sign, SignedBaseValue};
 pub use canonical::CanonicalWriter;

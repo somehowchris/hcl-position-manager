@@ -10,7 +10,8 @@ use alloy_sol_types::SolCall;
 use bytes::Bytes;
 use hpm_domain::{
     AccountCode, AccountStack, BlockRef, BoundaryId, Chain, DiagCode, EoaAccount, ExecutionTarget,
-    MakinaDialect, ProgramId, RawCalldataPolicy, SafePin, SafeVersion, SimulationCertificate,
+    MakinaDialect, ProgramId, RawCalldataPolicy, SafeAccount, SafePin, SafeVersion,
+    SimulationCertificate,
 };
 use hpm_execution_ir::capabilities::holder_capabilities;
 use hpm_execution_ir::{
@@ -1240,14 +1241,14 @@ fn holder_capabilities_meet_caller_context_requirements_per_account_stack() {
         code: AccountCode::Empty,
     };
     let eoa = holder_capabilities(&AccountStack::Eoa(submitter));
-    let safe = holder_capabilities(&AccountStack::Safe {
+    let safe = holder_capabilities(&AccountStack::Safe(Box::new(SafeAccount {
         safe: SafePin {
             address: SAFE,
             version: SafeVersion::V1_4_1,
             singleton: TARGET_A,
             singleton_codehash: B256::repeat_byte(0x51),
             proxy_codehash: B256::repeat_byte(0x52),
-            owners: BTreeSet::from([SENDER]),
+            owners: BTreeMap::from([(SENDER, AccountCode::Empty)]),
             threshold: 1,
             tx_guard: Address::ZERO,
             modules: BTreeSet::new(),
@@ -1255,7 +1256,7 @@ fn holder_capabilities_meet_caller_context_requirements_per_account_stack() {
             nonce: U256::ZERO,
         },
         submitter,
-    });
+    })));
 
     for requirement in [
         CallerContextRequirement::ContextAgnostic,
