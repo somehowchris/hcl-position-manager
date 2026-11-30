@@ -1,0 +1,5 @@
+# gitleaks fingerprints allowed on purpose (commit:file:rule:line). Keep each entry to one finding.
+# e8e0c1c seeded scripts/base-anvil/e2e_fork.sh with MACHINE_TOKEN=<yNVDAc share-token address>, a public
+# Base contract address (design Appendix A.5) that generic-api-key reads as a token; PR-02 renames the variable.
+# If that commit is rewritten (a rebase), replace the SHA with the rewritten commit's.
+e8e0c1cdee79cf9f3b7dbc208d4e91e998549b1a:scripts/base-anvil/e2e_fork.sh:generic-api-key:20
