@@ -24,6 +24,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 pub mod convex;
+mod cover_splits;
 pub mod cow;
 pub mod error;
 pub mod exact_out;

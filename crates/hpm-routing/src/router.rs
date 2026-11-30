@@ -18,6 +18,7 @@ use crate::convex::{
     ContinuousSplitCandidate, solve_clarabel_conic, solve_dual_decomposition,
     solve_fast_convex_split,
 };
+use crate::cover_splits::{CoverTarget, EXACT_GRID_CEILING, pool_disjoint, search_cover_splits};
 use crate::cow::{
     CowNettingOutcome, NetExternalTrade, allocate_proceeds_to_demands, allocate_trade_proceeds,
     flow_only_residuals, resolve_asset_token_id, run_cow_netting,
@@ -31,8 +32,8 @@ use crate::gas::{
 };
 use crate::num::{u256_mul_div_ceil, u256_mul_div_floor};
 use crate::replay::{
-    PoolStateOverlay, ShapeProbe, SplitShape, allocate_monotone_into, enforce_reference_floors,
-    tie_first_index, widen,
+    PoolStateOverlay, ProbeOutput, ShapeProbe, SplitShape, allocate_monotone_into,
+    enforce_reference_floors, tie_first_index, widen,
 };
 use crate::subgraph::{
     CandidatePath, CandidateSubgraph, RoutingScratchpad, extract_candidate_subgraph,
@@ -726,7 +727,7 @@ impl SearchStats {
 
 /// Ranked candidates of one trade, best first, and the work spent finding them.
 struct TradeSearch {
-    ranked: Vec<EvaluatedActiveSet>,
+    ranked: SmallVec<[EvaluatedActiveSet; 8]>,
     stats: SearchStats,
 }
 
@@ -838,7 +839,7 @@ fn search_trade(
     stats.replay_us = search.replay_us;
 
     Ok(TradeSearch {
-        ranked: search.ranked_candidates.into_vec(),
+        ranked: search.ranked_candidates,
         stats,
     })
 }
@@ -886,10 +887,10 @@ fn route_v2_trade(
 ///    suit the trade's real size; each new shape's search starts at that input. When that round
 ///    lowers the least covering input by more than 1 bp, one more round runs at the new input
 ///    ([`MAX_SCALE_ROUNDS`]).
-/// 5. Each covering shape is evaluated once at its solved input, gas included, and must replay
-///    exactly the output its probe saw.
-/// 6. Candidates are ranked by what they cost ([`rank_by_input_cost`]); every one of them
-///    reaches the reference-floor check.
+/// 5. Each covering shape is evaluated at its solved input. If it misses the price floor,
+///    its follow-up search also tries larger inputs within the ceiling.
+/// 6. A bounded allocation grid can supply a cover that the proportional shapes missed.
+///    Replay its candidate, then rank concrete routes by input and gas.
 ///
 /// Shapes are compared in canonical form ([`canonical_shape`]), so no allocation is searched
 /// twice. Single paths are mandatory work; split shapes are optional work that the budget gate
@@ -914,9 +915,132 @@ fn cover_candidates(
     }
     preflight_gas_pricing(snapshot, gas_context(request, trade))?;
 
+    let target = cover_target(request, trade, amount_out)?;
     let mut memo = CoverMemo::new(snapshot, amount_out, ceiling);
     let mut stats = SearchStats::default();
-    let splits_allowed = request.max_splits >= 2 && subgraph.paths.len() >= 2;
+    let splits_allowed = allows_splits(request, subgraph);
+    let (capacities, split_shapes) =
+        search_cover_shapes(scratch, ctx, trade, subgraph, &mut memo, &mut stats)?;
+
+    // 5. Verify cover and price floor at the concrete input.
+    let eval_t0 = gate.now_us();
+    let mut evaluated = evaluate_covering(ctx, snapshot, trade, &memo, target, &mut stats)?;
+    let mut max_out = memo.max_out();
+    let mut complete = !splits_allowed;
+    let has_admissible = evaluated
+        .iter()
+        .any(|eval| target.admits(eval.replay.total_amount_in, evaluated_probe(eval)));
+    let has_capped_path = capacities.iter().any(|capacity| {
+        !capacity.max_out.is_zero() && capacity.max_in < ceiling.min(U256::from(u128::MAX))
+    });
+    if splits_allowed
+        && gate.admits_evaluation(split_shapes)
+        && ((has_capped_path && ceiling <= U256::from(EXACT_GRID_CEILING)) || !has_admissible)
+    {
+        let mut path_caps: SmallVec<[Option<U256>; 24]> =
+            core::iter::repeat_n(None, subgraph.paths.len()).collect();
+        for capacity in &capacities {
+            if let Some(cap) = path_caps.get_mut(capacity.index) {
+                *cap = Some(capacity.max_in);
+            }
+        }
+        let grid = search_cover_splits(
+            snapshot,
+            &subgraph.paths,
+            &path_caps,
+            target,
+            request.max_splits,
+        );
+        max_out = max_out.max(grid.max_out);
+        complete = grid.complete;
+        if let Some((shape, amount_in)) = grid.cover {
+            stats.evaluations = stats.evaluations.saturating_add(1);
+            let eval = evaluate_shape_at(
+                ctx,
+                snapshot,
+                trade,
+                &shape,
+                ConvexBackendUsed::CapacitySplit,
+                amount_in,
+            )?;
+            if !target.admits(amount_in, evaluated_probe(&eval)) {
+                return Err(RoutingError::InvariantViolated(
+                    "allocation grid and exact replay diverged",
+                ));
+            }
+            evaluated.push(eval);
+        }
+    }
+    if evaluated.is_empty() {
+        return Err(if complete {
+            RoutingError::CoverUnreachable {
+                amount_out,
+                max_out,
+            }
+        } else {
+            RoutingError::CoverSearchIncomplete {
+                amount_out,
+                max_out,
+            }
+        });
+    }
+    let admits = |eval: &EvaluatedActiveSet| {
+        target.admits(eval.replay.total_amount_in, evaluated_probe(eval))
+    };
+    if evaluated.iter().any(admits) {
+        evaluated.retain(admits);
+    }
+    stats = stats.with_replay_us(gate.elapsed_us(eval_t0));
+
+    // 6. Cheapest first.
+    Ok(TradeSearch {
+        ranked: SmallVec::from_vec(rank_by_input_cost(evaluated)),
+        stats,
+    })
+}
+
+fn cover_target(
+    request: &RouteRequest,
+    trade: &NetExternalTrade,
+    amount_out: U256,
+) -> Result<CoverTarget, RoutingError> {
+    // CoverDeficit demands are kept separate by the residual pass.
+    let [(demand_index, _)] = trade.contributors.as_slice() else {
+        return Err(RoutingError::InvariantViolated(
+            "exact-output trade needs one contributor",
+        ));
+    };
+    let demand = request
+        .demands
+        .get(*demand_index)
+        .ok_or(RoutingError::InvariantViolated(
+            "exact-output contributor is missing",
+        ))?;
+    Ok(CoverTarget {
+        output: amount_out,
+        ceiling: trade.amount_in,
+        reference_floor: demand.min_amount_out,
+        slippage_bps: request.max_slippage_bps,
+    })
+}
+
+fn allows_splits(request: &RouteRequest, subgraph: &CandidateSubgraph) -> bool {
+    request.max_splits >= 2 && subgraph.paths.len() >= 2
+}
+
+/// Discovers proportional shapes at the ceiling and at the inferred cover size.
+fn search_cover_shapes(
+    scratch: &mut RoutingScratchpad,
+    ctx: &SolveCtx<'_, '_>,
+    trade: &NetExternalTrade,
+    subgraph: &CandidateSubgraph,
+    memo: &mut CoverMemo<'_>,
+    stats: &mut SearchStats,
+) -> Result<(SmallVec<[PathCapacity; 24]>, u32), RoutingError> {
+    let (snapshot, amount_out, ceiling) = (memo.snapshot, memo.target, memo.ceiling);
+    let gate = ctx.gate;
+    let request = ctx.request;
+    let splits_allowed = allows_splits(request, subgraph);
     let mut split_shapes = 0u32;
 
     // 1. Every path alone.
@@ -946,33 +1070,25 @@ fn cover_candidates(
             );
         }
     }
-    stats = stats.with_replay_us(gate.elapsed_us(probe_t0));
+    *stats = stats.with_replay_us(gate.elapsed_us(probe_t0));
 
     // 3. Stage 3 at the ceiling, when nothing covers yet.
     if memo.least_cover().is_none() && splits_allowed {
         let at_ceiling = search_trade(scratch, ctx, snapshot, trade, subgraph, ceiling)?;
-        stats = stats.merged(at_ceiling.stats);
+        *stats = stats.merged(at_ceiling.stats);
         let probe_t0 = gate.now_us();
         memo.search_stage3(at_ceiling.ranked, ceiling, None, gate, &mut split_shapes);
-        stats = stats.with_replay_us(gate.elapsed_us(probe_t0));
+        *stats = stats.with_replay_us(gate.elapsed_us(probe_t0));
     }
 
-    let Some(scale) = memo.least_cover() else {
-        return Err(RoutingError::CoverUnreachable {
-            amount_out,
-            max_out: memo.max_out(),
-        });
-    };
-
     // 4. Splits sized for the least covering input, once more if that lowered it by over 1 bp.
-    if splits_allowed {
-        let mut scale = scale;
+    if splits_allowed && let Some(mut scale) = memo.least_cover() {
         for _ in 0..MAX_SCALE_ROUNDS {
             let at_scale = search_trade(scratch, ctx, snapshot, trade, subgraph, scale)?;
-            stats = stats.merged(at_scale.stats);
+            *stats = stats.merged(at_scale.stats);
             let probe_t0 = gate.now_us();
             memo.search_stage3(at_scale.ranked, scale, Some(scale), gate, &mut split_shapes);
-            stats = stats.with_replay_us(gate.elapsed_us(probe_t0));
+            *stats = stats.with_replay_us(gate.elapsed_us(probe_t0));
             match memo.least_cover() {
                 Some(lowered) if lowered_by_over_one_bp(scale, lowered) => scale = lowered,
                 _ => break,
@@ -980,20 +1096,18 @@ fn cover_candidates(
         }
     }
 
-    // 5. One evaluation per covering shape, at its solved input.
-    let eval_t0 = gate.now_us();
-    let evaluated = evaluate_covering(ctx, snapshot, trade, &memo, &mut stats)?;
-    stats = stats.with_replay_us(gate.elapsed_us(eval_t0));
-
-    // 6. Cheapest first.
-    Ok(TradeSearch {
-        ranked: rank_by_input_cost(evaluated),
-        stats,
-    })
+    Ok((capacities, split_shapes))
 }
 
-/// Evaluates every covering shape of `memo` once, gas included, at its solved input, counting
-/// each evaluation in `stats`.
+const fn evaluated_probe(eval: &EvaluatedActiveSet) -> ProbeOutput {
+    ProbeOutput {
+        amount: eval.replay.total_amount_out,
+        floor: eval.replay.total_min_amount_out,
+    }
+}
+
+/// Evaluates every covering shape at its least gross cover and, when necessary, looks for the
+/// first subsequent input that also meets the scaled reference floor.
 ///
 /// A shape whose evaluation fails (gas, or a fault its probe cannot see, such as a pool without
 /// an address) is dropped as Stage 3 drops it.
@@ -1006,12 +1120,13 @@ fn evaluate_covering(
     snapshot: &PoolSnapshot,
     trade: &NetExternalTrade,
     memo: &CoverMemo<'_>,
+    target: CoverTarget,
     stats: &mut SearchStats,
 ) -> Result<Vec<EvaluatedActiveSet>, RoutingError> {
     let mut evaluated = Vec::with_capacity(memo.searched.len());
     for (searched, solution) in memo.covered() {
         stats.evaluations = stats.evaluations.saturating_add(1);
-        let Ok(eval) = evaluate_shape_at(
+        let Ok(mut eval) = evaluate_shape_at(
             ctx,
             snapshot,
             trade,
@@ -1026,9 +1141,104 @@ fn evaluate_covering(
                 "an exact-output probe and the replay of its shape diverged",
             ));
         }
+        if !target.admits(solution.amount_in, evaluated_probe(&eval))
+            && let Some(input) =
+                next_floor_cover(snapshot, &searched.shape, target, solution.amount_in)
+        {
+            stats.evaluations = stats.evaluations.saturating_add(1);
+            let next = evaluate_shape_at(
+                ctx,
+                snapshot,
+                trade,
+                &searched.shape,
+                searched.backend,
+                input,
+            )?;
+            if !target.admits(input, evaluated_probe(&next)) {
+                return Err(RoutingError::InvariantViolated(
+                    "floor probe and exact replay diverged",
+                ));
+            }
+            eval = next;
+        }
         evaluated.push(eval);
     }
     Ok(evaluated)
+}
+
+/// A rounded reference check can alternate between passing and failing. Test the next input,
+/// then advance past any plateau below that input's reference floor. Only the search for a fixed
+/// output threshold uses bisection, under the same monotonic replay assumptions as gross cover.
+fn next_floor_cover(
+    snapshot: &PoolSnapshot,
+    shape: &SplitShape,
+    target: CoverTarget,
+    gross_cover: U256,
+) -> Option<U256> {
+    let mut probe = ShapeProbe::new(snapshot, shape);
+    let ceiling = target.ceiling.min(U256::from(u128::MAX));
+    let one = U256::from(1u64);
+    let mut input = gross_cover;
+    let mut remaining = crate::MAX_BISECTION_ITERATIONS;
+    while remaining != 0 && input < ceiling {
+        input = input.checked_add(one)?;
+        remaining = remaining.saturating_sub(1);
+        let Ok(output) = probe.quote(input, target.slippage_bps) else {
+            continue;
+        };
+        if target.admits(input, output) {
+            return Some(input);
+        }
+        let fixed_floor = target.floor_at(input)?;
+        let (next, output) = next_cover_at_fixed_floor(
+            &mut probe,
+            target,
+            input,
+            ceiling,
+            fixed_floor,
+            &mut remaining,
+        )?;
+        if target.admits(next, output) {
+            return Some(next);
+        }
+        input = next;
+    }
+    None
+}
+
+/// First larger input whose output reaches both fixed thresholds. A later input's required
+/// reference floor cannot fall below `fixed_floor`, so skipped inputs cannot be admissible
+/// when terminal outputs are monotone and rejections are upward-closed.
+fn next_cover_at_fixed_floor(
+    probe: &mut ShapeProbe<'_, '_>,
+    target: CoverTarget,
+    mut short: U256,
+    ceiling: U256,
+    fixed_floor: U256,
+    remaining: &mut u32,
+) -> Option<(U256, ProbeOutput)> {
+    let one = U256::from(1u64);
+    let mut end = ceiling.checked_add(one)?;
+    let mut cover = None;
+    while end.saturating_sub(short) > one {
+        if *remaining == 0 {
+            return None;
+        }
+        *remaining = remaining.saturating_sub(1);
+        let input = short.saturating_add(end.saturating_sub(short).wrapping_shr(1));
+        match probe.quote(input, target.slippage_bps) {
+            Ok(output) if output.amount >= target.output && output.floor >= fixed_floor => {
+                cover = Some((input, output));
+                end = input;
+            }
+            Ok(_) => short = input,
+            Err(_) => {
+                cover = None;
+                end = input;
+            }
+        }
+    }
+    cover
 }
 
 /// Stage-2/3 rounds an exact-output trade runs at its least covering input (design §5.5): a
@@ -1140,7 +1350,7 @@ impl<'s> CoverMemo<'s> {
     /// the gate admits them; shapes already searched cost nothing.
     fn search_stage3(
         &mut self,
-        ranked: Vec<EvaluatedActiveSet>,
+        ranked: impl IntoIterator<Item = EvaluatedActiveSet>,
         at: U256,
         hint: Option<U256>,
         gate: &BudgetGate<'_>,
@@ -1203,13 +1413,22 @@ fn canonical_shape(shape: SplitShape, at: Option<U256>) -> Option<SplitShape> {
     let allocated = at.is_some_and(|at| {
         allocate_monotone_into(at, &shape.weights, tie_first, &mut amounts).is_ok()
     });
-    let funded = |index: usize| !allocated || amounts.get(index).is_some_and(|a| !a.is_zero());
+    let funded = |index: usize| amounts.get(index).is_some_and(|a| !a.is_zero());
+    // Removing the tie leader can reorder ties between two surviving paths.
+    let preserve_tie = allocated
+        && !funded(tie_first)
+        && amounts
+            .iter()
+            .filter(|amount| !amount.is_zero())
+            .take(2)
+            .count()
+            == 2;
     let (paths, weights): (SmallVec<[CandidatePath; 8]>, SmallVec<[u128; 8]>) = shape
         .paths
         .into_iter()
         .zip(shape.weights)
         .enumerate()
-        .filter(|&(index, (_, weight))| weight > 0 && funded(index))
+        .filter(|&(index, (_, weight))| weight > 0 && (!allocated || preserve_tie || funded(index)))
         .map(|(_, leg)| leg)
         .unzip();
     let divisor = weights.iter().fold(0u128, |acc, &w| gcd(acc, w));
@@ -1317,8 +1536,13 @@ fn fill_split_shapes(
     while bought(&head) >= target {
         head.pop();
     }
-    let Some((fill, rest, least)) = with_remainder(snapshot, paths, &head, target, range) else {
-        return fills;
+    let (fill, rest, least) = loop {
+        if let Some(fill) = with_remainder(snapshot, paths, &head, target, range) {
+            break fill;
+        }
+        if head.pop().is_none() {
+            return fills;
+        }
     };
     fills.push(fill);
     // Capped legs that buy less per unit than the remainder leg did are better left to it.
@@ -1437,13 +1661,6 @@ fn capped_only(legs: &[CappedLeg<'_>]) -> FillSplit {
             .iter()
             .fold(U256::ZERO, |acc, leg| acc.saturating_add(leg.cap.max_in)),
     }
-}
-
-/// Whether `a` and `b` share no pool.
-fn pool_disjoint(a: &CandidatePath, b: &CandidatePath) -> bool {
-    a.hops
-        .iter()
-        .all(|x| b.hops.iter().all(|y| x.pool_id != y.pool_id))
 }
 
 /// Orders exact-output candidates cheapest first and drops repeated leg lists (design §5.5).

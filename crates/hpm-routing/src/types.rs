@@ -147,7 +147,9 @@ pub enum SolveBudget {
     /// exact-output trade runs Stages 2 and 3 at most three times (at its spend ceiling only when
     /// no path or fill split covers, then at its least covering input, and once more at the new
     /// least cover when that round lowered it by more than 1 bp), and searches each candidate
-    /// shape with at most [`crate::MAX_BISECTION_ITERATIONS`] `+ 1` replays.
+    /// shape with at most [`crate::MAX_BISECTION_ITERATIONS`] `+ 1` gross replays. A shape whose
+    /// gross cover misses its price floor may use a separate 128 replays. A bounded allocation
+    /// search can also consider partial fills of several disjoint paths.
     Iterations {
         /// Interior-point iterations of the Stage-2 conic solve (`0` skips the conic seed).
         conic: u32,

@@ -44,7 +44,7 @@ For a command-batch venue, a routed path MUST NOT mix pool kinds (for aero.xyz, 
 - **THEN** the router returns the best path that stays within one family
 
 ### Requirement: Exact-output deficits
-A deficit of a known output amount SHALL be solved by a search over exact-input replay that closes on the least input covering the amount, in at most 128 steps after the first probe, with a surplus of at most 1 bp of the required output unless one input unit moves the output by more.
+A deficit SHALL search exact-input replay for the least gross cover of each candidate shape, within 128 steps after the first probe. If the candidate misses the scaled reference floor, the router SHALL search larger inputs within a separate probe budget. The router SHALL also search budgeted allocations across pool-disjoint paths when proportional splits miss a cover. A split search that neither finds a cover nor exhausts the allocations SHALL report incomplete search.
 
 #### Scenario: Funding the second token of a CL position
 - **WHEN** a create from USDC alone needs exactly 120,000 USDT
@@ -57,6 +57,14 @@ A deficit of a known output amount SHALL be solved by a search over exact-input 
 #### Scenario: Capped venues behind a covering pool
 - **WHEN** a pool covers a deficit of 100 tokens alone for about 200 but misses the reference floor, and two vaults capped at 60 tokens each issue one share per token
 - **THEN** the router fills the deficit through the two vaults for 100 tokens, which clears the floor
+
+#### Scenario: A rounded floor needs the next output step
+- **WHEN** the least gross cover falls short of the scaled floor and the next output step passes both bounds
+- **THEN** the route uses the first admissible input found within the probe budget
+
+#### Scenario: Two capped paths both have unused capacity
+- **WHEN** a small integer search finds a covering split under the spend ceiling that leaves two paths below their respective caps
+- **THEN** the router replays and considers that split
 
 ### Requirement: Unroutable trades carry over
 A trade with no eligible path, or whose floor fails the price-deviation check, SHALL return as unroutable with its reason, and its bucket SHALL carry over to a later plan instead of failing the whole request.
