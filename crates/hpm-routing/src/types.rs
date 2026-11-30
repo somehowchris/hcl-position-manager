@@ -640,8 +640,8 @@ pub enum TradeOutcome {
 /// Result of [`crate::ConvexRouter::route_v2`]: one outcome per residual trade (design §5.5).
 #[derive(Debug)]
 pub struct RoutingResultV2 {
-    /// Routed trades in `(token_in, token_out)` snapshot-token order, then demands whose tokens
-    /// the snapshot lacks, in demand order.
+    /// One outcome per residual trade in `(token_in, token_out)` snapshot-token order, then one
+    /// per demand whose tokens the snapshot lacks, in demand order.
     pub trades: Vec<TradeOutcome>,
     /// Pinned snapshot block hash every routed leg was solved at.
     pub snapshot_block_hash: B256,
