@@ -8,7 +8,9 @@ name: Base Upgrade Watch
 # is BASE_NODE_COMMIT in scripts/base-anvil/install.sh, which `xtask check-base-rev` holds equal to
 # the Cargo.toml pins; the job also checks that the base-anvil build install.sh pins
 # (SOURCE_COMMIT) really resolves base/base to that commit. It reads public GitHub data and never
-# changes the repository.
+# changes the repository. Every rule it applies is `xtask base-watch` (xtask/src/base_watch.rs,
+# with unit tests): the shell only fetches files, so an expression the watch cannot evaluate fails
+# the job instead of passing as "no drift".
 
 on:
   schedule:
@@ -32,7 +34,8 @@ jobs:
   watch:
     name: Pinned vs. Released Base Mainnet Upgrade Schedule
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # A cold build of xtask (it links the workspace crates) takes most of this.
+    timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
       UPSTREAM: base/base
@@ -40,6 +43,11 @@ jobs:
       RELEASE: ${{ inputs.release }}
     steps:
       - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build xtask
+        run: cargo build --locked -p xtask
 
       - name: Read the pins from scripts/base-anvil/install.sh
         id: pins
@@ -47,22 +55,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          # The pin grammar of `xtask check-base-rev` (WATCH_PIN_PATTERN in xtask/src/base_rev.rs;
-          # a unit test there holds this line to it).
-          mapfile -t pins < <(sed -nE 's/^BASE_NODE_COMMIT=([0-9a-f]{40})([[:space:]#].*)?$/\1/p' scripts/base-anvil/install.sh)
-          if [ "${#pins[@]}" -ne 1 ]; then
-            echo "::error title=No pinned base/base commit::scripts/base-anvil/install.sh must assign BASE_NODE_COMMIT exactly once, to a full commit id."
+          # BASE_NODE_COMMIT and SOURCE_COMMIT, read with check-base-rev's parser (Bash's word
+          # rule); a missing, repeated or malformed pin fails here.
+          if ! pins=$(cargo run -q --locked -p xtask -- base-watch pins); then
+            echo "::error title=Unreadable pins::scripts/base-anvil/install.sh must assign BASE_NODE_COMMIT and SOURCE_COMMIT exactly once each, to a full commit id."
             exit 1
           fi
-          mapfile -t sources < <(sed -nE 's/^SOURCE_COMMIT=([0-9a-f]{40})([[:space:]#].*)?$/\1/p' scripts/base-anvil/install.sh)
-          if [ "${#sources[@]}" -ne 1 ]; then
-            echo "::error title=No pinned base-anvil commit::scripts/base-anvil/install.sh must assign SOURCE_COMMIT exactly once, to a full commit id."
-            exit 1
-          fi
-          {
-            echo "base_node_commit=${pins[0]}"
-            echo "source_commit=${sources[0]}"
-          } >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$pins" >> "$GITHUB_OUTPUT"
 
       - name: Compare the schedules and open an issue on drift
         shell: bash
@@ -92,29 +91,23 @@ jobs:
             fi
           }
 
-          # Base mainnet's upgrade schedule in a fetched config.rs: one `<field>:<value>` line per
-          # `*_timestamp` and `*_block` field of `const MAINNET: ChainConfig`, whitespace removed.
-          schedule() {
-            awk '/^const MAINNET: ChainConfig = ChainConfig [{]/ { inside = 1; next }
-                 inside && /^[}];/ { inside = 0 }
-                 inside && /^[[:space:]]*[a-z0-9_]+_(timestamp|block):/ { gsub(/[[:space:]]/, ""); print }' "$1"
-          }
-
           fetch "$PINNED" "$work/pinned.rs"
           fetch "$release" "$work/released.rs"
-          pinned_schedule=$(schedule "$work/pinned.rs")
-          if [ -z "$pinned_schedule" ]; then
-            echo "::error title=Pinned schedule not found::no Base mainnet schedule in ${SCHEDULE_PATH} at ${PINNED}; update this workflow's extraction."
+
+          # `same`, or `drift` and one line per changed field, with every field resolved to its
+          # value (constants followed). A schedule either side cannot evaluate fails the job.
+          if ! result=$(cargo run -q --locked -p xtask -- base-watch schedule "$work/pinned.rs" "$work/released.rs"); then
+            echo "::error title=Base schedule not evaluable::xtask base-watch could not resolve Base mainnet's schedule in ${SCHEDULE_PATH} at ${PINNED} or ${release}; see the log and update xtask/src/base_watch.rs."
             exit 1
           fi
-          released_schedule=$(schedule "$work/released.rs")
-          if [ -z "$released_schedule" ]; then
-            released_schedule="(no Base mainnet schedule found in ${SCHEDULE_PATH} at ${release})"
-          fi
-
-          if [ "$pinned_schedule" = "$released_schedule" ]; then
+          verdict=$(head -n 1 <<< "$result")
+          if [ "$verdict" = "same" ]; then
             echo "::notice title=No Base upgrade drift::${UPSTREAM} ${release} schedules the same Base mainnet upgrades as the pinned ${PINNED}."
             exit 0
+          fi
+          if [ "$verdict" != "drift" ]; then
+            echo "::error title=Unexpected base-watch output::${verdict}"
+            exit 1
           fi
 
           title="Base upgrade schedule drift: ${UPSTREAM} ${release} differs from the pinned ${PINNED:0:7}"
@@ -130,11 +123,12 @@ jobs:
           {
             echo "The weekly \`base-upgrade-watch\` found that Base mainnet's upgrade schedule in \`${UPSTREAM}\` \`${release}\` differs from the schedule at the commit hpm pins: \`${PINNED}\` (\`BASE_NODE_COMMIT\` in \`scripts/base-anvil/install.sh\`)."
             echo
-            echo "\`BaseSpecId::from_timestamp\` cannot return an upgrade that the pinned commit leaves unscheduled, so blocks after a new activation are simulated under the previous rules (design §5.9). To fix it: re-pin \`base-common-{evm,chains}\` in \`Cargo.toml\` and base-anvil together (\`cargo run --locked -p xtask -- check-base-rev\`), whitelist the new upgrade in \`crates/hpm-sim/src/chain_rules.rs\` once \`hpm-sim\` supports it, then rerun the B20 parity fork proofs."
+            echo "\`BaseSpecId::from_timestamp\` cannot return an upgrade that the pinned commit leaves unscheduled, so blocks after a new activation are simulated under the previous rules (design §5.9). To fix it: re-pin \`base-common-{evm,chains}\` in \`Cargo.toml\` and base-anvil together (\`cargo run --locked -p xtask -- check-base-rev\`), whitelist the new upgrade in \`crates/hpm-sim/src/chain_rules.rs\` once \`hpm-sim\` supports it, re-attest the L1 schedule there, then rerun the B20 parity fork proofs."
+            echo
+            echo "Resolved values (\`-\` pinned ${PINNED}, \`+\` ${UPSTREAM} ${release}):"
             echo
             echo '```diff'
-            diff -u --label "pinned ${PINNED}" --label "${UPSTREAM} ${release}" \
-              <(printf '%s\n' "$pinned_schedule") <(printf '%s\n' "$released_schedule") || true
+            tail -n +2 <<< "$result"
             echo '```'
             echo
             echo "Source: \`${SCHEDULE_PATH}\` (\`const MAINNET\`). Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
@@ -153,16 +147,16 @@ jobs:
 
           # install.sh's attestation proves the binary was built from base-anvil's SOURCE_COMMIT;
           # which base/base commit that build compiles in is only stated by BASE_NODE_COMMIT. The
-          # build's own Cargo.lock is the evidence: every base/base package must resolve to it.
+          # build's own Cargo.lock is the evidence: every base/base package, under any URL
+          # spelling, must resolve to it (xtask base-watch anvil-lock parses it as TOML).
           lock=$(mktemp)
           trap 'rm -f "$lock"' EXIT
           if ! gh api -H 'Accept: application/vnd.github.raw' "repos/base/base-anvil/contents/Cargo.lock?ref=${SOURCE_COMMIT}" > "$lock"; then
             echo "::error title=GitHub API failure::could not fetch Cargo.lock from base/base-anvil at ${SOURCE_COMMIT}."
             exit 1
           fi
-          mapfile -t built_from < <(grep -oE 'git\+https://github\.com/base/base(\.git)?[?#][^"]*' "$lock" | sed -E 's/.*#//' | sort -u)
-          if [ "${#built_from[@]}" -ne 1 ] || [ "${built_from[0]}" != "$PINNED" ]; then
-            echo "::error title=base-anvil is not built from BASE_NODE_COMMIT::base/base-anvil ${SOURCE_COMMIT} resolves base/base to '${built_from[*]}', but scripts/base-anvil/install.sh pins BASE_NODE_COMMIT=${PINNED}; re-pin them together."
+          if ! provenance=$(cargo run -q --locked -p xtask -- base-watch anvil-lock "$lock" "$PINNED"); then
+            echo "::error title=base-anvil is not built from BASE_NODE_COMMIT::base/base-anvil ${SOURCE_COMMIT} does not resolve every base/base package to the pinned ${PINNED} (see the log); re-pin scripts/base-anvil/install.sh and Cargo.toml together."
             exit 1
           fi
-          echo "::notice title=base-anvil provenance::base/base-anvil ${SOURCE_COMMIT} resolves every base/base package to the pinned ${PINNED}."
+          echo "::notice title=base-anvil provenance::${provenance}"
