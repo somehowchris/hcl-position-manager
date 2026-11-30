@@ -82,7 +82,7 @@ A mandatory bound with no permitted mode refuses the step (`E7100`); the plan re
 
 ### 5. Execution per holder
 
-- **EOA, one transaction at a time (`INV-DS-07`).** Each executable is submitted alone. The next waits for a canonical receipt at the proceed depth, a re-observation of what it touches and a fresh simulation. The mandate is checked after every prefix; a sequence that breaks it at any prefix (for example a leveraged loop) is refused on a non-atomic holder (`E7102`).
+- **EOA, one transaction at a time (`INV-DS-07`).** Each executable is submitted alone. The next waits for a canonical receipt at the proceed depth, a re-observation of what it touches and a fresh simulation. The mandate is checked after every prefix of `hpm`'s own steps, against the history observed at each gate; a sequence that breaks it at any prefix (for example a leveraged loop) is refused on a non-atomic holder (`E7102`).
 - **Safe, one batch.**
   - Inner operations are `CALL` only; `safeTxGas`, `baseGas` and `gasPrice` are zero and `gasToken` and `refundReceiver` are the zero address, so an inner failure reverts the whole transaction and consumes no Safe nonce. No other SafeTx shape is representable.
   - Owners sign the EIP-712 `safeTxHash` offline (signatures sorted ascending by owner) or call `approveHash`, which is an EOA executable under the same approval whose receipt precedes the Safe step. When the submitter is an owner, its part of the set is the submitter-is-owner form, so a leaked set cannot be submitted by anyone else; otherwise a complete set is a bearer instrument until its deadline, which the plan states. Signature handling lives in `hpm-exec` (`INV-CLI-06`). The Safe Transaction Service is not used (`ADR-001`).

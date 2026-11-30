@@ -76,7 +76,8 @@ risk_mandate "guard" {
 # Pools are named by the aero module, which pins each one's address and code, so a typo cannot send
 # power to a lookalike. If a named pool's code stops matching its pin, the engine leaves that stake
 # alone until it matches again: no claim, re-allocation, increase or extension, and no new stake is
-# created on it. A pool the module does not name can be given by address instead, for example
+# created on it. The pin is checked again just before a create, allocation, increase or extension is
+# signed. A pool the module does not name can be given by address instead, for example
 # `{ pool = "0x…", share = bps(500) }`; it has no code pin and, like every pool, is accepted only while
 # Aero's registry shows a live gauge for it. While a gauge is not live, the stake is neither
 # re-allocated nor increased nor extended.

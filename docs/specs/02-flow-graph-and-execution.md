@@ -450,7 +450,7 @@ Every atomic batch that changes state SHALL open with the guard's transient bala
 - **THEN** the plan fails closed with `E6101` ("guard not deployed") and no executable is emitted.
 
 #### Requirement: `FLOW-007` Enforced Credits Only; One Receipt at a Time (`INV-DS-05`, `INV-DS-07`)
-A step SHALL spend only reserved inventory and on-chain-enforced credits; spending an `Unenforced` yield in the round that produces it is `E7101`. A non-atomic sequence SHALL satisfy the mandate after every prefix (`E7102`) and SHALL submit the next executable only after the previous receipt is canonical at the proceed depth and the next step has been re-observed and re-simulated.
+A step SHALL spend only reserved inventory and on-chain-enforced credits; spending an `Unenforced` yield in the round that produces it is `E7101`. A non-atomic sequence SHALL satisfy the mandate after every prefix of `hpm`'s own steps, against the history observed at each gate (`E7102`) and SHALL submit the next executable only after the previous receipt is canonical at the proceed depth and the next step has been re-observed and re-simulated.
 
 ##### Scenario: Claim output on an EOA
 - **GIVEN** an EOA compound policy whose harvest is due
