@@ -633,16 +633,16 @@ Branch `feat/ds-34-ds2a-exit` · lanes RT, CLI, PROOF · requires PR-33 · ≈2,
 
 Branch `feat/ds-35-routing-core` · lane ROUTE · requires — (startable now) · ≈2,200 lines (*(rev 4)* measured about 4,150 without generated files, about 1,700 of them tests; the overrun is accepted and stated in the description) · no fork proof · parallel: *(rev 4)* 35.1 → 35.2 → 35.3 → 35.4 (35.2 needs 35.1's `types.rs` and `router.rs`, and 35.3 needs both; the earlier `35.1 ∥ 35.2` was not possible). *(rev 4)* Every task of the group also owns `crates/hpm-routing/src/lib.rs` (appended `pub mod` and `pub use` lines) and `crates/hpm-routing/benches/*.rs` (callers of the changed signatures); the 35.1 and 35.2 integration tests live in 35.3's `routing_tests.rs`. The removal of `RouteRequest::solve_budget_ms` owned its `rg` hits under the rename rule, including SPEC-06 §6.
 
-- [ ] 35.1 **Deterministic budget.** Owns `crates/hpm-routing/src/{types,router,gas,convex}.rs` (budget parts). In: §5.5. Deps: —.
+- [x] 35.1 **Deterministic budget.** Owns `crates/hpm-routing/src/{types,router,gas,convex}.rs` (budget parts). In: §5.5. Deps: —.
   Tests: identical `RoutePlan` across runs with a throttled clock. Verify: `cargo nextest run -p hpm-routing --locked -E 'test(budget)'`.
   Done: `SolveBudget::{Iterations, WallClock}`; wall clock only in telemetry.
-- [ ] 35.2 **Flow-only netting and eligibility.** Owns `crates/hpm-routing/src/{cow,subgraph}.rs`. In: §5.5. Deps: —.
+- [x] 35.2 **Flow-only netting and eligibility.** Owns `crates/hpm-routing/src/{cow,subgraph}.rs`. In: §5.5. Deps: —.
   Tests: `FlowOnly` skips Stage-0 CoW and keeps residual merge and pro-rata; `allowed_pools` filters; single-family paths never mix pool kinds (compared as `PoolKindTag`, never matched by variant). Verify: `cargo nextest run -p hpm-routing --locked`.
   Done: `NettingMode`, `allowed_pools`, *(rev 4)* `path_families: PathFamilies` (replaces the bool `single_family_paths`; design §4 "Lint-shaped types"), paths enumerated once per pool kind (design §5.5).
-- [ ] 35.3 **`route_v2`.** Owns `crates/hpm-routing/src/{router,error}.rs`, `crates/hpm-routing/tests/routing_tests.rs`. In: §5.5. Deps: 35.1, 35.2.
+- [x] 35.3 **`route_v2`.** Owns `crates/hpm-routing/src/{router,error}.rs`, `crates/hpm-routing/tests/routing_tests.rs`. In: §5.5. Deps: 35.1, 35.2.
   Tests: per-trade conservation proptests; a trade without a path is `Unroutable` and the rest still routes. Verify: as 35.2.
   Done: `SwapDemandKind`, `TradeOutcome` (*(rev 4)* `Routed(Box<RoutedTrade>)`), `RoutingResultV2`; *(rev 4, as built)* `route_v2` accepts only `FlowOnly` and `Iterations`, allocates per trade, and reports the typed trade-local errors of design §5.5.
-- [ ] 35.4 **Exact-out and floors.** Owns `crates/hpm-routing/src/{exact_out.rs (new),replay.rs}`. In: §5.5. Deps: 35.3.
+- [x] 35.4 **Exact-out and floors.** Owns `crates/hpm-routing/src/{exact_out.rs (new),replay.rs}`. In: §5.5. Deps: 35.3.
   Tests: bisection converges within 128 iterations and 1 bp surplus; `min_out` below the reference-price floor is `Unroutable(PriceDeviation)`. Verify: as 35.2; `cargo bench -p hpm-routing --no-run`; `cargo run --locked -p xtask -- alloc-budget --fail-on-regression`.
   Done: `solve_exact_in_for_out`; *(rev 4, as built)* the bracket search below a ceiling that does not replay and the per-path fallback (design §5.5); reference floors scaled to the input each contributor spent.
 
