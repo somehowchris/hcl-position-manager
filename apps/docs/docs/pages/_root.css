@@ -136,8 +136,10 @@ article[data-v-content] :not(pre) > code[data-v]:not(div[data-v-content] *) {
  * Spec literals come from crates/hpm-api and some are longer than a phone line. Each one is an
  * inline box, so the line breaks before a literal that does not fit, and a literal breaks inside
  * only when it is wider than its whole line (never clipped). Plain inline code would split
- * short ids such as HPM-E5005 at their hyphens. The cost: punctuation right after a literal can
- * start the next line.
+ * short ids such as HPM-E5005 at their hyphens. The cost: Chromium may break on either side of a
+ * box, so an opening bracket can end the line before a literal, and a comma, full stop or closing
+ * bracket can start the line after one. Shortening the spec spans in crates/hpm-api (so they can
+ * be nowrap like ours) removes both.
  */
 article[data-v-content] div[data-v-content] :not(pre) > code[data-v] {
   display: inline-block;
@@ -266,8 +268,9 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
       color: var(--vocs-text-color-secondary);
     }
 
+    /* An empty cell (no env var, no proxy) takes no space but stays in the accessibility tree. */
     & td:empty {
-      display: none;
+      margin-top: 0;
     }
   }
 

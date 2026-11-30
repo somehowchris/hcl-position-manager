@@ -16,7 +16,7 @@ function markdownHref(basePath: string, path: string): string {
  * One plain link to the page's Markdown mirror, where Vocs' "Copy page for AI" button sat until
  * `showAskAi: false` turned it off together with Ask AI. It is styled like that button and the
  * outline entries (`.hpm-outline-link` in `_root.css`). Vocs renders the outline, and so this
- * slot, only from 1376px up and only on pages with an outline (not on `/` or `/api`).
+ * slot, only from 1376px up and only on pages with an outline (not on `/` or any `/api` page).
  */
 export function OutlineFooter() {
   const { basePath } = useConfig()
