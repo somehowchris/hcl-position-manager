@@ -17,8 +17,10 @@
 //! the node and its outcome is unknown.
 //!
 //! The method on the wire is always [`NodeMethod::name`]: a closed enum holding exactly the reads
-//! the harness and the clients it hands out make, `eth_sendRawTransaction`, and the two clock
-//! RPCs (`evm_increaseTime`, `evm_mine`; ADR-003 C8). [`NodeLink::request`] takes a
+//! the harness and the clients it hands out make (every method the workspace's RPC clients send,
+//! and `web3_clientVersion` for the local-fork mode check of ADR-003 C6),
+//! `eth_sendRawTransaction`, and the two clock RPCs (`evm_increaseTime`, `evm_mine`; ADR-003 C8),
+//! which only [`crate::ChainClock`] sends (ADR-003 C4). [`NodeLink::request`] takes a
 //! [`NodeMethod`], never a string, so no other method can be sent:
 //!
 //! ```no_run
@@ -66,6 +68,8 @@ const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
     reason = "the closed ADR-003 C8 method set; a new method is a deliberate change here"
 )]
 pub enum NodeMethod {
+    /// `web3_clientVersion` (the local-fork mode check of ADR-003 C6).
+    ClientVersion,
     /// `eth_chainId`.
     ChainId,
     /// `eth_blockNumber`.
@@ -98,7 +102,8 @@ pub enum NodeMethod {
 
 impl NodeMethod {
     /// Every method, in declaration order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
+        Self::ClientVersion,
         Self::ChainId,
         Self::BlockNumber,
         Self::GetBlockByNumber,
@@ -119,6 +124,7 @@ impl NodeMethod {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::ClientVersion => "web3_clientVersion",
             Self::ChainId => "eth_chainId",
             Self::BlockNumber => "eth_blockNumber",
             Self::GetBlockByNumber => "eth_getBlockByNumber",
@@ -627,7 +633,9 @@ mod tests {
         let names: Vec<&str> = NodeMethod::ALL.into_iter().map(NodeMethod::name).collect();
         for name in &names {
             assert!(
-                name.starts_with("eth_") || [INCREASE_TIME, MINE].contains(name),
+                name.starts_with("eth_")
+                    || *name == "web3_clientVersion"
+                    || [INCREASE_TIME, MINE].contains(name),
                 "{name} is outside ADR-003 C8"
             );
             assert!(
