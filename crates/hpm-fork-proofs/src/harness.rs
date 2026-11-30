@@ -191,10 +191,10 @@ impl EphemeralAnvilHarness {
     /// [`ForkProofError::AnvilProcess`] when it exits early or keeps losing the port race.
     pub async fn spawn(cfg: AnvilLaunchConfig) -> Result<Self, ForkProofError> {
         cfg.validate()?;
-        cfg.node.qualify()?;
+        let executable = Arc::new(cfg.node.qualify()?);
         for attempt in 1..=PORT_ATTEMPTS {
             let port = reserve_loopback_port()?;
-            let node = NodeProcess::start(&cfg, port)?;
+            let node = NodeProcess::start(&cfg, &executable, port)?;
             let mut harness = Self::connect(node, cfg.chain, port)?;
             match harness.wait_until_ready(cfg.startup_timeout).await? {
                 Readiness::Ready => {

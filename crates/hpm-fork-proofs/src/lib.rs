@@ -46,7 +46,7 @@ pub use node::{
 };
 pub use pins::{
     BASE_ANVIL_BUILD, BASE_DENIM_PIN, BinaryRefusal, DEFAULT_BASE_FORK_URL, ForkScenario,
-    NodeBuildPin, base_fork_url,
+    NodeBuildPin, NodeExecutable, PlatformDigest, base_anvil_bin_dir, base_fork_url,
 };
 
 /// Canonical schema version for fork proof attestations.

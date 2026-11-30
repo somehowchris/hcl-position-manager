@@ -489,6 +489,7 @@
       "key_functions": [
         "admit_account",
         "anvil_args",
+        "base_anvil_bin_dir",
         "base_fork_url",
         "build_authorised_proof_mandate",
         "build_erc4626_vault_initcode",
@@ -517,8 +518,8 @@
       "public_api_counts": {
         "consts": 17,
         "enums": 15,
-        "functions": 11,
-        "structs": 15,
+        "functions": 12,
+        "structs": 17,
         "traits": 1,
         "type_aliases": 0
       },

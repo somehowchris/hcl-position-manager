@@ -1,7 +1,8 @@
 //! Live smoke of the pinned base-anvil node (design §11.1, §11.2; proofs-map risk R18).
 //!
 //! One scenario, run by `G-FORK(harness_node)` and the fork-proof workflow: the harness qualifies
-//! the pinned base-anvil build (checksum, then version and commit), refuses a fork whose head is
+//! the pinned base-anvil build (a private copy checked against the compiled-in digest, then its
+//! version and commit; the node runs from that copy), refuses a fork whose head is
 //! not the pin, and on the pinned Base block parses the head header and the receipts of real
 //! signed transfers. A fresh key is funded by anvil dev account #0, the only funder, and then
 //! signs a transfer of its own, so the parsed receipt is a proof party's.
@@ -42,7 +43,7 @@ async fn harness_node_base_anvil_serves_the_pin_and_parses_header_and_receipts()
 
     refuses_a_wrong_pin_hash(cfg.clone(), pin).await.unwrap();
 
-    // Spawn qualifies the build first: checksum, then version and commit.
+    // Spawn qualifies the build first: a private copy, its digest, then version and commit.
     let harness = EphemeralAnvilHarness::spawn(cfg).await.unwrap();
     assert_eq!(harness.chain(), Chain::Base);
     let head = harness.latest_header().await.unwrap();
