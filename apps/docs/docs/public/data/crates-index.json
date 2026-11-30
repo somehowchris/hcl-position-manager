@@ -901,14 +901,19 @@
       "key_enums": [
         "ConvexBackendUsed",
         "ExternalQuoteOptIn",
+        "NettingMode",
+        "PathFamilies",
         "RevmVerificationState",
         "RoutingError",
-        "SwapDirection",
-        "SwapRouter"
+        "SolveBudget",
+        "SolveClock",
+        "SwapDemandKind",
+        "SwapDirection"
       ],
       "key_functions": [
         "aerov2_swap_exact_in",
         "allocate_proceeds_to_demands",
+        "allocate_trade_proceeds",
         "apply_slippage_floor",
         "balancer_swap_exact_in",
         "clmm_hydrated_max_in",
@@ -917,11 +922,11 @@
         "clmm_tick_at_sqrt_ratio",
         "compute_discontinuous_gas_cost",
         "compute_external_calldata_hash",
-        "convert_wei_fee_to_token_units_ceil",
-        "curve_ng_swap_exact_in"
+        "convert_wei_fee_to_token_units_ceil"
       ],
       "key_structs": [
         "ActiveSetSearchOutput",
+        "BudgetGate",
         "CandidatePath",
         "CandidateSubgraph",
         "ContinuousSplitCandidate",
@@ -929,17 +934,16 @@
         "CowNettingOutcome",
         "CowNettingRecord",
         "EvaluatedActiveSet",
+        "ExactOutSolution",
         "ExactSwapOutput",
-        "ExternalQuoteComparison",
-        "ExternalQuoteSubmission",
-        "GasContext"
+        "ExternalQuoteComparison"
       ],
       "name": "hpm-routing",
       "public_api_counts": {
-        "consts": 13,
-        "enums": 6,
-        "functions": 47,
-        "structs": 29,
+        "consts": 14,
+        "enums": 12,
+        "functions": 52,
+        "structs": 37,
         "traits": 0,
         "type_aliases": 0
       },

@@ -24,8 +24,10 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 pub mod convex;
+mod cover_splits;
 pub mod cow;
 pub mod error;
+pub mod exact_out;
 pub mod gas;
 pub mod math;
 pub mod num;
@@ -46,7 +48,10 @@ pub use cow::{
     CowNettingOutcome, NetExternalTrade, VerifiedTokenNetting, allocate_proceeds_to_demands,
     net_same_token_flows, run_cow_netting,
 };
+pub use cow::{FlowOnlyResiduals, allocate_trade_proceeds, flow_only_residuals};
 pub use error::RoutingError;
+pub use exact_out::{ExactOutSolution, MAX_BISECTION_ITERATIONS, solve_exact_in_for_out};
+pub use gas::BudgetGate;
 pub use gas::{
     ActiveSetSearchOutput, BASE_TX_GAS_UNITS, EvaluatedActiveSet, GasContext,
     compute_discontinuous_gas_cost, convert_wei_fee_to_token_units_ceil, evaluate_active_set,
@@ -66,6 +71,7 @@ pub use replay::{
     apply_slippage_floor, quantize_split_amounts_u256, quote_single_hop_readonly,
     replay_split_sequential,
 };
+pub use replay::{SplitShape, enforce_reference_floors, replay_weighted_split};
 pub use router::ConvexRouter;
 pub use subgraph::{
     CandidatePath, CandidateSubgraph, MAX_CANDIDATE_PATHS, MAX_CANDIDATE_POOLS, PathHop,
@@ -78,3 +84,6 @@ pub use types::{
     SolverTelemetry, SwapDirection, SwapLeg, SwapRouter, TokenDemand,
     compute_external_calldata_hash, default_protocol_id,
 };
+pub use types::{MonotonicClock, SolveBudget, SolveClock, SteppedClock};
+pub use types::{NettingMode, PathFamilies};
+pub use types::{RoutedTrade, RoutingResultV2, SwapDemandKind, TradeOutcome};

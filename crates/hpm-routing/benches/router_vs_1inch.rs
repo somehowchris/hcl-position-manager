@@ -54,8 +54,8 @@ use hpm_pool_state::{
 use hpm_registry::ContractRegistry;
 use hpm_routing::{
     CandidatePath, ConvexRouter, ExternalQuoteOptIn, ExternalQuoteSubmission, GasContext,
-    ProtocolMask, RevmVerificationState, RouteCandidate, RouteRequest, RoutingError,
-    RoutingScratchpad, SwapRouter, TokenDemand, clmm_sqrt_ratio_at_tick,
+    NettingMode, PathFamilies, ProtocolMask, RevmVerificationState, RouteCandidate, RouteRequest,
+    RoutingError, RoutingScratchpad, SolveBudget, SwapRouter, TokenDemand, clmm_sqrt_ratio_at_tick,
     compute_discontinuous_gas_cost, compute_external_calldata_hash, extract_candidate_subgraph,
     filter_eligible_pools, replay_split_sequential, signed_bps_delta,
     validate_external_quote_submission_parity,
@@ -751,9 +751,14 @@ fn make_route_request(
         gas_price_wei,
         l1_base_fee_wei,
         exclude_protocols: ProtocolMask::NONE,
-        solve_budget_ms,
+        budget: SolveBudget::WallClock {
+            ms: solve_budget_ms,
+        },
         top_m_candidates: 4,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
+        netting: NettingMode::RouterCow,
+        allowed_pools: None,
+        path_families: PathFamilies::Mixed,
     }
 }
 
@@ -1269,6 +1274,7 @@ fn solve_synthetic_10part_onchain_split(
         &fixture.snapshot,
         ProtocolMask::NONE,
         SubgraphFilterFlags::DEFAULT_ROUTING,
+        None,
     );
     let mut scratch = RoutingScratchpad::new();
     let subgraph = extract_candidate_subgraph(
@@ -1277,6 +1283,7 @@ fn solve_synthetic_10part_onchain_split(
         TokenId(1), // USDC
         TokenId(0), // WETH
         3,
+        PathFamilies::Mixed,
         &mut scratch,
     )
     .map_err(|e| format!("synthetic 1inch subgraph: {e}"))?;

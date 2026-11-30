@@ -1,12 +1,18 @@
-//! Public routing request/response contracts, protocol bitmasks, telemetry, and external quote
-//! comparison types (`SPEC-06 §6`).
+//! Public routing request/response contracts, protocol bitmasks, solve budgets, telemetry, and
+//! external quote comparison types (`SPEC-06 §6`, design §5.5).
+
+use core::cell::Cell;
+use std::time::Instant;
 
 use alloy_primitives::{Address, B256, U256, b256, keccak256};
 use hpm_domain::{AssetId, BlockRef, ChainId, DiagCode, PositionId, ProtocolId};
 use hpm_kernel::CheckpointAttestation;
 use hpm_pool_state::{PoolId, PoolKindTag, SubgraphFilterFlags};
+use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+
+use crate::error::RoutingError;
 
 /// Canonical BLAKE3 domain separator for `hpm-sim`'s sealed external quote REVM receipt.
 pub const EXTERNAL_QUOTE_RECEIPT_DOMAIN: &str = "hpm.dev/v1/external-quote-revm-receipt";
@@ -98,6 +104,214 @@ impl ProtocolMask {
     }
 }
 
+/// Where opposite-direction demands are netted (design §5.5).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed netting placement: once in the flow pass, or in the router's Stage 0"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NettingMode {
+    /// Desired-state requests: the flow pass has already netted, so the router skips its Stage-0
+    /// opposite-pair matching and keeps same-pair aggregation and pro-rata attribution.
+    FlowOnly,
+    /// Schema 1.x requests: the router nets opposite pairs in Stage 0 (`FC-06`).
+    RouterCow,
+}
+
+/// Pool kinds one candidate path may chain (design §5.5).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed path-shape policy: any pool kinds, or one pool kind per path"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PathFamilies {
+    /// Any pool kind may follow any other along a path.
+    Mixed,
+    /// Every hop of a path uses the pool kind of its first hop (command-batch venues, where
+    /// chaining two kinds is unproven). Kinds are compared as opaque tags, never named.
+    Single,
+}
+
+/// Solver effort budget of one routing request (design §5.5).
+///
+/// Under [`Self::Iterations`] the router never reads the clock to decide anything, so equal inputs
+/// give equal routes on every machine; the clock feeds telemetry only. [`Self::WallClock`] is the
+/// anytime budget of schema 1.x requests, whose results depend on machine speed.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed solver budget model: deterministic iteration caps or a wall-clock deadline"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SolveBudget {
+    /// Deterministic iteration caps, applied to every Stage 1 to 3 search of the request. An
+    /// exact-output trade runs Stages 2 and 3 at most three times (at its spend ceiling only when
+    /// no path or fill split covers, then at its least covering input, and once more at the new
+    /// least cover when that round lowered it by more than 1 bp), and searches each candidate
+    /// shape with at most [`crate::MAX_BISECTION_ITERATIONS`] `+ 1` gross replays. A shape whose
+    /// gross cover misses its price floor may use a separate 128 replays. A bounded allocation
+    /// search can also consider partial fills of several disjoint paths.
+    Iterations {
+        /// Interior-point iterations of the Stage-2 conic solve (`0` skips the conic seed).
+        conic: u32,
+        /// Dual-ascent iterations of the Stage-2 dual-decomposition seed (`0` skips that seed).
+        dual: u32,
+        /// Stage-3 active-set evaluations; the single-path incumbents are always evaluated, and
+        /// optional work stops once this many evaluations were spent. It also caps the split
+        /// shapes one exact-output trade searches (its single paths are always searched).
+        active_sets: u32,
+    },
+    /// Anytime wall-clock budget, one deadline shared by every trade of the request.
+    WallClock {
+        /// Budget in milliseconds; at least [`SolveBudget::MIN_WALL_CLOCK_MS`] is granted.
+        ms: u64,
+    },
+}
+
+impl SolveBudget {
+    /// Conic interior-point iterations granted under [`Self::WallClock`].
+    pub const WALL_CLOCK_CONIC_ITERATIONS: u32 = 120;
+
+    /// Dual-ascent iterations granted under [`Self::WallClock`].
+    pub const WALL_CLOCK_DUAL_ITERATIONS: u32 = 48;
+
+    /// Smallest wall-clock budget granted, in milliseconds.
+    pub const MIN_WALL_CLOCK_MS: u64 = 10;
+
+    /// Longest time the conic solver may run under [`Self::WallClock`], in milliseconds.
+    pub const MAX_CONIC_WALL_CLOCK_MS: u64 = 2_000;
+
+    /// Deterministic budget for desired-state requests: the wall-clock iteration caps, and an
+    /// active-set cap well above what a complete Stage-3 search evaluates.
+    pub const DETERMINISTIC: Self = Self::Iterations {
+        conic: Self::WALL_CLOCK_CONIC_ITERATIONS,
+        dual: Self::WALL_CLOCK_DUAL_ITERATIONS,
+        active_sets: 256,
+    };
+
+    /// Interior-point iteration cap of one conic solve.
+    #[must_use]
+    pub const fn conic_iterations(self) -> u32 {
+        match self {
+            Self::Iterations { conic, .. } => conic,
+            Self::WallClock { .. } => Self::WALL_CLOCK_CONIC_ITERATIONS,
+        }
+    }
+
+    /// Dual-ascent iteration cap of one dual-decomposition solve.
+    #[must_use]
+    pub const fn dual_iterations(self) -> u32 {
+        match self {
+            Self::Iterations { dual, .. } => dual,
+            Self::WallClock { .. } => Self::WALL_CLOCK_DUAL_ITERATIONS,
+        }
+    }
+}
+
+/// Microsecond time source read by the router.
+///
+/// The router reads it for telemetry and, only under [`SolveBudget::WallClock`], to test its
+/// deadline. A [`Self::Stepped`] clock stands in for a slow machine, which shows that
+/// [`SolveBudget::Iterations`] never depends on the clock.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed clock sources: the process clock or a clock stepped on every read"
+)]
+#[derive(Clone, Debug)]
+pub enum SolveClock {
+    /// The process monotonic clock (the default).
+    Monotonic(MonotonicClock),
+    /// A deterministic clock that advances a fixed step on every read.
+    Stepped(SteppedClock),
+}
+
+impl SolveClock {
+    /// Microseconds since the clock's origin; never decreases.
+    #[must_use]
+    pub fn now_us(&self) -> u64 {
+        match self {
+            Self::Monotonic(clock) => clock.now_us(),
+            Self::Stepped(clock) => clock.now_us(),
+        }
+    }
+}
+
+impl Default for SolveClock {
+    fn default() -> Self {
+        Self::Monotonic(MonotonicClock::new())
+    }
+}
+
+/// Clock backed by [`std::time::Instant`].
+#[derive(Clone, Copy, Debug)]
+pub struct MonotonicClock {
+    origin: Instant,
+}
+
+impl MonotonicClock {
+    /// Starts a clock whose origin is now.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+
+    /// Microseconds since the origin.
+    #[must_use]
+    pub fn now_us(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+}
+
+impl Default for MonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Clock that reads `0` first and advances `step_us` after every read.
+#[derive(Clone, Debug)]
+pub struct SteppedClock {
+    now_us: Cell<u64>,
+    step_us: u64,
+}
+
+impl SteppedClock {
+    /// A clock at `0` that advances `step_us` per read.
+    #[must_use]
+    pub const fn new(step_us: u64) -> Self {
+        Self {
+            now_us: Cell::new(0),
+            step_us,
+        }
+    }
+
+    /// The current reading; the clock then advances one step.
+    #[must_use]
+    pub fn now_us(&self) -> u64 {
+        let now = self.now_us.get();
+        self.now_us.set(now.saturating_add(self.step_us));
+        now
+    }
+}
+
+/// What a [`TokenDemand`] asks of the router (design §5.5).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed swap demand taxonomy: exact input or exact output"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SwapDemandKind {
+    /// Exact input: spend all of `amount_in` and receive what the route yields.
+    SpendBucket,
+    /// Exact output: receive at least `amount_out` of `token_out` while spending as little of
+    /// `token_in` as possible, never more than the demand's `amount_in` (the spend ceiling).
+    CoverDeficit {
+        /// Required output in smallest units of `token_out`.
+        amount_out: U256,
+    },
+}
+
 /// Individual position swap demand entering Stage 0 `CoW` netting and multi-hop routing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenDemand {
@@ -107,10 +321,16 @@ pub struct TokenDemand {
     pub token_in: AssetId,
     /// Desired output asset (native token units).
     pub token_out: AssetId,
-    /// Exact gross input quantity in smallest units of `token_in`.
+    /// Exact gross input quantity in smallest units of `token_in`; the spend ceiling of a
+    /// [`SwapDemandKind::CoverDeficit`] demand.
     pub amount_in: U256,
-    /// Per-position guaranteed minimum output in smallest units of `token_out` (`FC-06`).
+    /// Per-position guaranteed minimum output in smallest units of `token_out` (`FC-06`). For a
+    /// desired-state demand it is the reference-price floor of the whole `amount_in` (the spend
+    /// ceiling of a [`SwapDemandKind::CoverDeficit`] demand); `route_v2` scales it to the input
+    /// actually spent.
     pub min_amount_out: U256,
+    /// Exact input or exact output.
+    pub kind: SwapDemandKind,
     /// Non-zero 32-byte custody & entitlement domain commitment (required for Stage-0 `CoW` netting).
     pub custody_domain: [u8; 32],
     /// Verified reward-checkpoint attestation (`FC-06`); `Unpreserved` blocks `CoW` netting fail-closed.
@@ -132,6 +352,29 @@ impl TokenDemand {
             token_out,
             amount_in,
             min_amount_out,
+            kind: SwapDemandKind::SpendBucket,
+            custody_domain: [0u8; 32],
+            checkpoint: CheckpointAttestation::NotSensitive,
+        }
+    }
+
+    /// Exact-output demand: receive `amount_out` of `token_out`, spending at most
+    /// `max_amount_in` of `token_in`, with `min_amount_out` as the output floor.
+    #[must_use]
+    pub const fn cover_deficit(
+        token_in: AssetId,
+        token_out: AssetId,
+        max_amount_in: U256,
+        amount_out: U256,
+        min_amount_out: U256,
+    ) -> Self {
+        Self {
+            position_id: None,
+            token_in,
+            token_out,
+            amount_in: max_amount_in,
+            min_amount_out,
+            kind: SwapDemandKind::CoverDeficit { amount_out },
             custody_domain: [0u8; 32],
             checkpoint: CheckpointAttestation::NotSensitive,
         }
@@ -161,12 +404,21 @@ pub struct RouteRequest {
     pub l1_base_fee_wei: Option<u128>,
     /// Protocol families excluded from subgraph selection.
     pub exclude_protocols: ProtocolMask,
-    /// Anytime wall-clock solver budget in milliseconds (default `150`).
-    pub solve_budget_ms: u64,
+    /// Solver effort budget (default [`SolveBudget::WallClock`] of `150` ms; `route_v2`, which
+    /// serves desired-state requests, accepts only [`SolveBudget::Iterations`]).
+    pub budget: SolveBudget,
     /// Number of Top-$M$ exact-`U256` finalists returned for Stage-5 REVM ranking (default `3`).
     pub top_m_candidates: u8,
     /// Roaring bitmap filter policy applied in Stage 1 (default `DEFAULT_ROUTING`).
     pub filter_flags: SubgraphFilterFlags,
+    /// Where opposite-direction demands are netted (default [`NettingMode::RouterCow`]).
+    pub netting: NettingMode,
+    /// When set, only these pools (bits are [`PoolId`]s of the pinned snapshot) may carry a leg;
+    /// intersected with the Stage-1 eligibility bitmaps (default `None`).
+    pub allowed_pools: Option<RoaringBitmap>,
+    /// Pool kinds one candidate path may chain (default [`PathFamilies::Mixed`]; command-batch
+    /// venues, where mixed chaining is unproven, use [`PathFamilies::Single`]).
+    pub path_families: PathFamilies,
 }
 
 impl RouteRequest {
@@ -182,7 +434,7 @@ impl RouteRequest {
     /// Default active split limit.
     pub const DEFAULT_MAX_SPLITS: u8 = 4;
 
-    /// Default solver budget in milliseconds.
+    /// Default wall-clock solver budget in milliseconds.
     pub const DEFAULT_SOLVE_BUDGET_MS: u64 = 150;
 
     /// Default number of Top-$M$ finalists returned for local REVM verification.
@@ -209,9 +461,14 @@ impl RouteRequest {
             gas_price_wei,
             l1_base_fee_wei: None,
             exclude_protocols: ProtocolMask::NONE,
-            solve_budget_ms: Self::DEFAULT_SOLVE_BUDGET_MS,
+            budget: SolveBudget::WallClock {
+                ms: Self::DEFAULT_SOLVE_BUDGET_MS,
+            },
             top_m_candidates: Self::DEFAULT_TOP_M,
             filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
+            netting: NettingMode::RouterCow,
+            allowed_pools: None,
+            path_families: PathFamilies::Mixed,
         }
     }
 }
@@ -286,7 +543,8 @@ pub struct PositionAllocation {
     /// Post-slippage enforceable output floor (`cow_received_out + external_leg_min_share`,
     /// strictly verified `>= min_amount_out`).
     pub enforceable_min_amount_out: U256,
-    /// Demand's individual guaranteed minimum output.
+    /// Demand's individual guaranteed minimum output (`route_v2`: its reference floor scaled to
+    /// `total_amount_in`).
     pub min_amount_out: U256,
 }
 
@@ -308,6 +566,9 @@ pub enum ConvexBackendUsed {
     DualDecompositionFrankWolfe,
     /// Pure-Rust `clarabel` CSC conic interior-point solver (`SOCP` / `PowerCone` / hypograph).
     ClarabelConic,
+    /// Exact-output fill split over pool-disjoint paths: the capped paths weighted by their
+    /// exact capacities, alone or with the path that buys the rest for least (design §5.5).
+    CapacitySplit,
 }
 
 /// Deterministic solver performance and pruning diagnostics attached to every [`RoutePlan`].
@@ -372,6 +633,68 @@ pub struct RoutePlan {
     pub price_impact_bps: u32,
     /// Per-stage solver telemetry.
     pub telemetry: SolverTelemetry,
+}
+
+/// One residual trade routed by [`crate::ConvexRouter::route_v2`] (design §5.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutedTrade {
+    /// Exact input or exact output, as the contributing demands asked.
+    pub kind: SwapDemandKind,
+    /// Input asset.
+    pub token_in: AssetId,
+    /// Output asset.
+    pub token_out: AssetId,
+    /// Exact input the legs spend.
+    pub amount_in: U256,
+    /// Exact Stage-4 replay output of the legs.
+    pub amount_out: U256,
+    /// Sum of the terminal leg floors: the output the legs enforce on chain.
+    pub min_amount_out: U256,
+    /// Concrete legs in exact sequential execution order.
+    pub legs: Vec<SwapLeg>,
+    /// Per-contributor attribution of input, output and floor (no `CoW` part).
+    pub allocations: Vec<PositionAllocation>,
+    /// Discontinuous execution gas units of the legs (`base + sum(pool_gas + tick_gas)`).
+    pub expected_gas_units: u64,
+    /// Gas + L1 DA cost in `RouteRequest::base_currency` smallest units.
+    pub gas_cost_base: U256,
+    /// Gas + L1 DA cost in `token_out` smallest units.
+    pub gas_cost_out_token: U256,
+    /// Realized price impact versus the best single-pool spot rate, in basis points.
+    pub price_impact_bps: u32,
+    /// Solver telemetry of this trade, summed over its searches; exact-output bisection
+    /// replays count towards `stage4_replay_us`, and `total_solve_us` counts from the request's
+    /// start.
+    pub telemetry: SolverTelemetry,
+}
+
+/// Outcome of one residual trade (design §5.5): routed, or carried over with its reason.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed per-trade outcome: routed or unroutable"
+)]
+#[derive(Debug)]
+pub enum TradeOutcome {
+    /// The trade routes; its legs and per-contributor attribution follow (boxed: large variant,
+    /// design §4 "Lint-shaped types").
+    Routed(Box<RoutedTrade>),
+    /// No admissible route: the contributing demands carry over to a later plan.
+    Unroutable {
+        /// Indices of the contributing demands in `RouteRequest::demands`.
+        contributors: SmallVec<[u16; 4]>,
+        /// Why the trade does not route.
+        reason: RoutingError,
+    },
+}
+
+/// Result of [`crate::ConvexRouter::route_v2`]: one outcome per residual trade (design §5.5).
+#[derive(Debug)]
+pub struct RoutingResultV2 {
+    /// One outcome per residual trade in `(token_in, token_out)` snapshot-token order, then one
+    /// per demand whose tokens the snapshot lacks, in demand order.
+    pub trades: Vec<TradeOutcome>,
+    /// Pinned snapshot block hash every routed leg was solved at.
+    pub snapshot_block_hash: B256,
 }
 
 /// Mandatory local REVM verification status for Stage-5 finalist ranking (`SPEC-06 §5.5`).
