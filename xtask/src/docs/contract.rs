@@ -8,7 +8,7 @@
 //! `OutlineFooter` slot, which no built file proves. Neither is changed by `docs assemble`, so it
 //! runs them before it changes anything.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,13 +40,50 @@ const VOCS_CSS_NEEDLES: [(&str, &str); 2] = [
         "the phone records in `_root.css` switch exactly at Vocs' md breakpoint, 748px",
     ),
 ];
-/// Shiki colours (lowercase) that `codeHighlight.colorReplacements` in `vocs.config.ts` replaces
-/// because they fail AA on the docs code block.
-const REPLACED_SHIKI_COLOURS: [&str; 3] = [
-    "--shiki-light:#d73a49",
-    "--shiki-light:#6a737d",
-    "--shiki-dark:#768390",
+/// One `codeHighlight.colorReplacements` entry of `vocs.config.ts` that the built pages prove.
+pub(super) struct ShikiReplacement {
+    /// The Shiki theme the entry sits under.
+    pub(super) theme: &'static str,
+    /// The scheme whose `--shiki-{scheme}` variable carries the colour.
+    scheme: &'static str,
+    /// The theme's colour (lowercase), below AA on the docs code block.
+    pub(super) from: &'static str,
+    /// What replaces it.
+    pub(super) to: &'static str,
+}
+
+/// The replacements that today's code samples exercise: no page may keep a `from` colour, and some
+/// page must show each `to` colour, so a Shiki update that changes a theme colour fails here
+/// instead of shipping it unreplaced. `docs check` ties each entry to `vocs.config.ts`.
+pub(super) const SHIKI_REPLACEMENTS: [ShikiReplacement; 3] = [
+    ShikiReplacement {
+        theme: "github-light",
+        scheme: "light",
+        from: "#d73a49",
+        to: "#b31d28",
+    },
+    ShikiReplacement {
+        theme: "github-light",
+        scheme: "light",
+        from: "#6a737d",
+        to: "var(--gl-ink-3)",
+    },
+    ShikiReplacement {
+        theme: "github-dark-dimmed",
+        scheme: "dark",
+        from: "#768390",
+        to: "var(--gl-ink-3)",
+    },
 ];
+/// `!important` declarations in the Vocs stylesheets the pages link (Vocs 2.14.1). A layered
+/// important beats the theme's plain rules, so a new one may silently cancel a theme rule: when
+/// the count changes, re-check Vocs' important declarations against `_root.css`, then update it.
+const AUDITED_VOCS_IMPORTANT: usize = 57;
+/// Tokens the theme sets that only a Vocs stylesheet loaded on demand reads, and where they show.
+const LAZY_CSS_TOKENS: [(&str, &str); 1] = [(
+    "--vocs-text-color-link-hover",
+    "the Scalar \"Try\" modal (`playground-modal-*.css`); Markdown links hover at Vocs' `text-link/80`",
+)];
 /// Text of the `OutlineFooter` slot in `docs/pages/_slots.tsx`, which exists only in client JS.
 const OUTLINE_FOOTER_TEXT: &str = "View as Markdown";
 /// Class of that link, styled by `_root.css`.
@@ -111,14 +148,41 @@ struct BuiltPage {
 /// What the contract needs from `dist/public/assets` besides the theme asset.
 #[derive(Default)]
 struct Bundle {
-    /// Every Vocs stylesheet (`assets/*.css` except the `_root` asset), concatenated.
-    vocs_css: String,
+    /// Every Vocs stylesheet (`assets/*.css` except the `_root` asset), by file name.
+    stylesheets: BTreeMap<String, String>,
     /// The [`CLIENT_ONLY_HOOKS`] that some `assets/*.js` chunk renders.
     client_hooks: BTreeSet<&'static str>,
     /// Every `assets/_slots-*.js` chunk (the client half of `docs/pages/_slots.tsx`), concatenated.
     slots_js: String,
     /// Each `assets/search-index-*.json`: its file name and contents.
     search_indexes: Vec<(String, String)>,
+}
+
+/// Vocs' own CSS as the contract reads it.
+struct VocsCss {
+    /// The Vocs stylesheets that some page links, concatenated: what styles the docs.
+    linked: String,
+    /// Every Vocs stylesheet, those loaded on demand (the `OpenAPI` playground) included.
+    all: String,
+}
+
+impl VocsCss {
+    /// Splits the bundle's stylesheets by whether some page links them (by file name).
+    fn new(bundle: &Bundle, linked_names: &BTreeSet<String>) -> Self {
+        let mut css = Self {
+            linked: String::new(),
+            all: String::new(),
+        };
+        for (name, text) in &bundle.stylesheets {
+            if linked_names.contains(name) {
+                css.linked.push_str(text);
+                css.linked.push('\n');
+            }
+            css.all.push_str(text);
+            css.all.push('\n');
+        }
+        css
+    }
 }
 
 /// Checks every built page, the theme asset, the Vocs bundle and the slot wiring of the Vocs
@@ -137,10 +201,18 @@ pub(super) fn assert_built_site(dist_public: &Path, vocs_package: &Path) -> Resu
 
     let mut violations = Vec::new();
     let mut assets: BTreeSet<String> = BTreeSet::new();
+    let mut linked_names: BTreeSet<String> = BTreeSet::new();
     for page in &pages {
         violations.extend(page_violations(page, &mut assets));
+        linked_names.extend(
+            stylesheet_hrefs(&page.html)
+                .into_iter()
+                .filter_map(|href| href.rsplit_once("assets/").map(|(_, name)| name.to_owned())),
+        );
     }
+    let vocs_css = VocsCss::new(&bundle, &linked_names);
     violations.extend(spec_prose_violations(&pages));
+    violations.extend(shiki_replacement_violations(&pages));
     violations.extend(bundle_violations(&bundle));
     violations.extend(slot_wiring_violations(|rel| {
         let path = vocs_package.join(rel);
@@ -153,7 +225,9 @@ pub(super) fn assert_built_site(dist_public: &Path, vocs_package: &Path) -> Resu
     }));
     match single_asset(&assets) {
         Ok(Some(asset)) => match fs::read_to_string(dist_public.join(asset)) {
-            Ok(css) => violations.extend(theme_asset_violations(asset, &css, &pages, &bundle)),
+            Ok(css) => violations.extend(theme_asset_violations(
+                asset, &css, &pages, &bundle, &vocs_css,
+            )),
             Err(e) => violations.push(format!(
                 "{asset}: linked from the pages but unreadable: {e}"
             )),
@@ -242,8 +316,7 @@ fn load_bundle(assets_dir: &Path) -> Result<Bundle, String> {
             .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
         match kind {
             AssetKind::VocsStylesheet => {
-                bundle.vocs_css.push_str(&text);
-                bundle.vocs_css.push('\n');
+                bundle.stylesheets.insert(name, text);
             }
             AssetKind::Script => {
                 bundle.client_hooks.extend(
@@ -314,8 +387,9 @@ fn page_violations(page: &BuiltPage, assets: &mut BTreeSet<String>) -> Vec<Strin
         }
     }
     let lower = page.html.to_ascii_lowercase();
-    for colour in REPLACED_SHIKI_COLOURS {
-        if lower.contains(colour) {
+    for replacement in &SHIKI_REPLACEMENTS {
+        let colour = format!("--shiki-{}:{}", replacement.scheme, replacement.from);
+        if lower.contains(&colour) {
             violations.push(format!(
                 "{}: has `{colour}`, so `codeHighlight.colorReplacements` in vocs.config.ts no longer applies (theme name changed?)",
                 page.rel
@@ -323,6 +397,27 @@ fn page_violations(page: &BuiltPage, assets: &mut BTreeSet<String>) -> Vec<Strin
         }
     }
     violations
+}
+
+/// Every [`SHIKI_REPLACEMENTS`] entry that no page shows: Shiki no longer emits the colour it
+/// replaces, so the theme's colour reaches the pages unreplaced under some other value.
+fn shiki_replacement_violations(pages: &[BuiltPage]) -> Vec<String> {
+    let lower: Vec<String> = pages
+        .iter()
+        .map(|page| page.html.to_ascii_lowercase())
+        .collect();
+    SHIKI_REPLACEMENTS
+        .iter()
+        .filter_map(|replacement| {
+            let colour = format!("--shiki-{}:{}", replacement.scheme, replacement.to);
+            (!lower.iter().any(|html| html.contains(&colour))).then(|| {
+                format!(
+                    "no page has `{colour}`: `{}` no longer emits `{}`, so its replacement in vocs.config.ts stopped applying and the new colour ships unchecked (Shiki theme updated?)",
+                    replacement.theme, replacement.from
+                )
+            })
+        })
+        .collect()
 }
 
 /// Spec prose must stay in `div[data-v-content]` (rule I1n), and the containers must still exist.
@@ -423,12 +518,26 @@ fn lightning_toggle_violations(css: &str, vocs_css: &str) -> Vec<String> {
         .collect()
 }
 
+/// A changed number of `!important` declarations in the Vocs stylesheets the pages link.
+fn vocs_important_violations(linked: &str) -> Vec<String> {
+    let count = linked.matches("!important").count();
+    (count != AUDITED_VOCS_IMPORTANT)
+        .then(|| {
+            format!(
+                "Vocs' page stylesheets carry {count} `!important` declarations, not the {AUDITED_VOCS_IMPORTANT} that _root.css was audited against; a layered important beats the theme's plain rules, so re-check them against _root.css, then update AUDITED_VOCS_IMPORTANT in xtask/src/docs/contract.rs"
+            )
+        })
+        .into_iter()
+        .collect()
+}
+
 /// The built theme asset checked against itself, the pages and Vocs' own stylesheets.
 fn theme_asset_violations(
     asset: &str,
     css: &str,
     pages: &[BuiltPage],
     bundle: &Bundle,
+    vocs_css: &VocsCss,
 ) -> Vec<String> {
     let mut violations: Vec<String> = root_css_violations(css)
         .into_iter()
@@ -436,15 +545,16 @@ fn theme_asset_violations(
         .collect();
     violations.extend(missing_hooks(css, pages, &bundle.client_hooks));
     violations.extend(missing_elements(css, pages));
-    violations.extend(unconsumed_vocs_tokens(css, &bundle.vocs_css));
-    violations.extend(lightning_toggle_violations(css, &bundle.vocs_css));
+    violations.extend(unconsumed_vocs_tokens(css, vocs_css));
+    violations.extend(lightning_toggle_violations(css, &vocs_css.linked));
+    violations.extend(vocs_important_violations(&vocs_css.linked));
     if !css.contains(&format!(".{OUTLINE_LINK_CLASS}{{")) {
         violations.push(format!(
             "{asset}: no `.{OUTLINE_LINK_CLASS}` rule, so the \"{OUTLINE_FOOTER_TEXT}\" link in docs/pages/_slots.tsx is unstyled"
         ));
     }
     for (needle, why) in VOCS_CSS_NEEDLES {
-        if !bundle.vocs_css.contains(needle) {
+        if !vocs_css.linked.contains(needle) {
             violations.push(format!(
                 "Vocs' stylesheets lack `{needle}`, which the docs rely on: {why}"
             ));
@@ -461,8 +571,8 @@ fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     rest.get(..rest.find('"')?)
 }
 
-/// The `href` of every `<link rel="stylesheet">` that points at the `_root` asset.
-fn root_stylesheet_hrefs(html: &str) -> BTreeSet<&str> {
+/// The `href` of every `<link rel="stylesheet">`.
+fn stylesheet_hrefs(html: &str) -> BTreeSet<&str> {
     html.match_indices("<link")
         .filter_map(|(idx, _)| {
             let rest = html.get(idx..)?;
@@ -471,9 +581,16 @@ fn root_stylesheet_hrefs(html: &str) -> BTreeSet<&str> {
                 rel.split_whitespace()
                     .any(|token| token.eq_ignore_ascii_case("stylesheet"))
             });
-            let href = attribute(tag, "href")?;
-            (stylesheet && href.contains(ROOT_CSS_PREFIX)).then_some(href)
+            stylesheet.then(|| attribute(tag, "href")).flatten()
         })
+        .collect()
+}
+
+/// The `href` of every `<link rel="stylesheet">` that points at the `_root` asset.
+fn root_stylesheet_hrefs(html: &str) -> BTreeSet<&str> {
+    stylesheet_hrefs(html)
+        .into_iter()
+        .filter(|href| href.contains(ROOT_CSS_PREFIX))
         .collect()
 }
 
@@ -588,9 +705,10 @@ fn missing_elements(css: &str, pages: &[BuiltPage]) -> Vec<String> {
         .collect()
 }
 
-/// Every `--vocs-*` token the theme sets that Vocs' stylesheets never read: the mapping would
-/// silently stop applying after a Vocs rename.
-fn unconsumed_vocs_tokens(css: &str, vocs_css: &str) -> Vec<String> {
+/// Every `--vocs-*` token the theme sets that the Vocs stylesheets the pages link never read (for
+/// a [`LAZY_CSS_TOKENS`] entry: that no Vocs stylesheet reads): the mapping would silently stop
+/// applying after a Vocs rename. The theme asset itself never counts as a reader.
+fn unconsumed_vocs_tokens(css: &str, vocs_css: &VocsCss) -> Vec<String> {
     let declared: BTreeSet<&str> = css
         .match_indices("--vocs-")
         .filter_map(|(idx, _)| {
@@ -601,15 +719,24 @@ fn unconsumed_vocs_tokens(css: &str, vocs_css: &str) -> Vec<String> {
         .collect();
     declared
         .into_iter()
-        .filter(|name| {
-            ![")", ","]
+        .filter_map(|name| {
+            let lazy = LAZY_CSS_TOKENS.iter().find(|(token, _)| *token == name);
+            let readers = if lazy.is_some() {
+                &vocs_css.all
+            } else {
+                &vocs_css.linked
+            };
+            let read = [")", ","]
                 .iter()
-                .any(|end| vocs_css.contains(&format!("var({name}{end}")))
-        })
-        .map(|name| {
-            format!(
-                "`{name}` is set by the theme but read by no Vocs stylesheet (renamed by Vocs?)"
-            )
+                .any(|end| readers.contains(&format!("var({name}{end}")));
+            (!read).then(|| match lazy {
+                Some((_, where_)) => format!(
+                    "`{name}` is set by the theme for {where_}, but no Vocs stylesheet reads it any more (renamed by Vocs?)"
+                ),
+                None => format!(
+                    "`{name}` is set by the theme but read by no Vocs stylesheet the pages link (renamed by Vocs?)"
+                ),
+            })
         })
         .collect()
 }
@@ -645,13 +772,14 @@ fn root_css_violations(css: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
-        BuiltPage, Bundle, attribute_names, bundle_violations, lightning_toggle_violations,
-        missing_elements, missing_hooks, page_violations, root_css_violations,
-        root_stylesheet_hrefs, single_asset, slot_wiring_violations, spec_prose_violations,
-        tag_compounds, theme_asset_violations, unconsumed_vocs_tokens,
+        AUDITED_VOCS_IMPORTANT, AssetKind, BuiltPage, Bundle, VocsCss, asset_kind, attribute_names,
+        bundle_violations, lightning_toggle_violations, missing_elements, missing_hooks,
+        page_violations, root_css_violations, root_stylesheet_hrefs, shiki_replacement_violations,
+        single_asset, slot_wiring_violations, spec_prose_violations, stylesheet_hrefs,
+        tag_compounds, theme_asset_violations, unconsumed_vocs_tokens, vocs_important_violations,
     };
 
     /// The four Lightning CSS switches as Vocs 2.14.1 minifies them.
@@ -671,12 +799,24 @@ mod tests {
         }
     }
 
-    fn bundle(vocs_css: &str) -> Bundle {
+    fn bundle() -> Bundle {
         Bundle {
-            vocs_css: vocs_css.to_owned(),
+            stylesheets: BTreeMap::new(),
             client_hooks: BTreeSet::new(),
             slots_js: String::from("children:\"View as Markdown\",className:\"hpm-outline-link\""),
             search_indexes: vec![(String::from("search-index-1.json"), String::from("{}"))],
+        }
+    }
+
+    /// Vocs CSS that the pages link, with Vocs 2.14.1's count of important declarations.
+    fn vocs(linked: &str) -> VocsCss {
+        let css = format!(
+            "{linked}{}",
+            "i{x:0!important}".repeat(AUDITED_VOCS_IMPORTANT)
+        );
+        VocsCss {
+            linked: css.clone(),
+            all: css,
         }
     }
 
@@ -904,10 +1044,11 @@ mod tests {
 
     #[test]
     fn vocs_css_must_read_every_token_the_theme_sets() {
+        // The theme reads `--vocs-text-color-link` itself; only Vocs' CSS counts as a reader.
         let theme = ":root{--vocs-text-color-link:var(--gl-ink);--vocs-text-color-link-hover:var(--gl-ink-2);--vocs-leading-p:1.75}a{color:var(--vocs-text-color-link)}";
-        let vocs =
+        let linked =
             "a{color:var(--vocs-text-color-link-hover)}p{line-height:var(--vocs-leading-p,1.5)}";
-        let unread = unconsumed_vocs_tokens(theme, vocs);
+        let unread = unconsumed_vocs_tokens(theme, &vocs(linked));
         assert_eq!(unread.len(), 1, "{unread:?}");
         assert!(
             unread
@@ -915,6 +1056,111 @@ mod tests {
                 .is_some_and(|m| m.contains("`--vocs-text-color-link`")),
             "a longer token name does not count as a read: {unread:?}"
         );
+    }
+
+    #[test]
+    fn tokens_count_as_read_only_by_the_stylesheets_pages_link() {
+        let theme = ":root{--vocs-leading-p:1.75;--vocs-text-color-link-hover:var(--gl-ink-2)}";
+        let lazy_only = VocsCss {
+            linked: String::from("a{color:var(--vocs-text-color-link)}"),
+            all: String::from(
+                "p{line-height:var(--vocs-leading-p)}.scalar a:hover{color:var(--vocs-text-color-link-hover)}",
+            ),
+        };
+        let unread = unconsumed_vocs_tokens(theme, &lazy_only);
+        assert!(
+            unread.len() == 1
+                && unread
+                    .first()
+                    .is_some_and(|m| m.contains("`--vocs-leading-p`") && m.contains("pages link")),
+            "a token only the lazy playground CSS reads is unread, unless it is allowlisted: {unread:?}"
+        );
+        let gone = VocsCss {
+            linked: String::from("p{line-height:var(--vocs-leading-p)}"),
+            all: String::from("p{line-height:var(--vocs-leading-p)}"),
+        };
+        let unread = unconsumed_vocs_tokens(theme, &gone);
+        assert!(
+            unread.len() == 1
+                && unread.first().is_some_and(
+                    |m| m.contains("`--vocs-text-color-link-hover`") && m.contains("Try")
+                ),
+            "an allowlisted token still needs one Vocs reader: {unread:?}"
+        );
+    }
+
+    #[test]
+    fn a_changed_count_of_vocs_important_declarations_is_reported() {
+        assert!(
+            vocs_important_violations(&vocs("").linked).is_empty(),
+            "the audited count passes"
+        );
+        let one_more = format!("{}h2{{padding-top:0!important}}", vocs("").linked);
+        let violations = vocs_important_violations(&one_more);
+        assert!(
+            violations.len() == 1
+                && violations
+                    .first()
+                    .is_some_and(|v| v.contains("58") && v.contains("AUDITED_VOCS_IMPORTANT")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn shiki_replacements_must_show_on_some_page() {
+        let replaced = [
+            page("<span style=\"--shiki-light:#B31D28;--shiki-dark:#F47067\">fn</span>"),
+            page(
+                "<span style=\"--shiki-light:var(--gl-ink-3);--shiki-dark:var(--gl-ink-3)\"># x</span>",
+            ),
+        ];
+        assert!(
+            shiki_replacement_violations(&replaced).is_empty(),
+            "each replacement shows on some page"
+        );
+        let drifted = [page(
+            "<span style=\"--shiki-light:#cf222e;--shiki-dark:#636e7b\">fn</span><span style=\"--shiki-light:#6e7781\"># x</span>",
+        )];
+        let violations = shiki_replacement_violations(&drifted);
+        assert_eq!(
+            violations.len(),
+            3,
+            "new theme colours no longer match the replacement keys: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn asset_kinds_keep_the_theme_out_of_vocs_css() {
+        for (name, kind) in [
+            ("_root-x.css", AssetKind::Other),
+            ("index-x.css", AssetKind::VocsStylesheet),
+            ("playground-modal-x.css", AssetKind::VocsStylesheet),
+            ("vocs-group-icons-x.CSS", AssetKind::VocsStylesheet),
+            ("x.js", AssetKind::Script),
+            ("_slots-x.js", AssetKind::Script),
+            ("search-index-x.json", AssetKind::SearchIndex),
+            ("other.json", AssetKind::Other),
+            ("font.woff2", AssetKind::Other),
+        ] {
+            assert!(asset_kind(name) == kind, "`{name}`");
+        }
+        let mut bundle = bundle();
+        for name in ["index-b2.css", "playground-modal-c3.css"] {
+            bundle
+                .stylesheets
+                .insert(String::from(name), format!("/*{name}*/"));
+        }
+        let linked: BTreeSet<String> = stylesheet_hrefs(HEAD)
+            .into_iter()
+            .filter_map(|href| href.rsplit_once("assets/").map(|(_, name)| name.to_owned()))
+            .collect();
+        let css = VocsCss::new(&bundle, &linked);
+        assert!(
+            css.linked.contains("index-b2") && !css.linked.contains("playground"),
+            "only linked stylesheets: {}",
+            css.linked
+        );
+        assert!(css.all.contains("playground"), "{}", css.all);
     }
 
     #[test]
@@ -926,12 +1172,14 @@ mod tests {
                 "assets/_root-a.css",
                 css,
                 &pages,
-                &bundle("[data-v-link]{}@media not all and (width>=748px){}")
+                &bundle(),
+                &vocs("[data-v-link]{}@media not all and (width>=748px){}")
             )
             .is_empty(),
             "both needles present"
         );
-        let violations = theme_asset_violations("assets/_root-a.css", css, &pages, &bundle(""));
+        let violations =
+            theme_asset_violations("assets/_root-a.css", css, &pages, &bundle(), &vocs(""));
         assert_eq!(violations.len(), 2, "{violations:?}");
         assert!(
             violations.iter().any(|v| v.contains("`[data-v-link]`"))
@@ -943,10 +1191,10 @@ mod tests {
     #[test]
     fn bundle_needs_the_slot_and_a_search_index_without_override_pages() {
         assert!(
-            bundle_violations(&bundle("")).is_empty(),
+            bundle_violations(&bundle()).is_empty(),
             "a sound bundle passes"
         );
-        let mut broken = bundle("");
+        let mut broken = bundle();
         broken.slots_js = String::from("children:\"View as Markdown\",className:\"x\"");
         broken.search_indexes = vec![(
             String::from("search-index-1.json"),
@@ -967,7 +1215,7 @@ mod tests {
             3,
             "no slot chunk: its text and its class are both missing"
         );
-        let mut none = bundle("");
+        let mut none = bundle();
         none.search_indexes.clear();
         assert_eq!(bundle_violations(&none).len(), 1, "no search index");
     }
@@ -1036,12 +1284,14 @@ mod tests {
 
     #[test]
     fn theme_asset_must_style_the_outline_link() {
-        let vocs = format!("[data-v-link]{{}}@media not all and (width>=748px){{}}{VOCS_TOGGLES}");
+        let linked =
+            format!("[data-v-link]{{}}@media not all and (width>=748px){{}}{VOCS_TOGGLES}");
         let violations = theme_asset_violations(
             "assets/_root-a.css",
             ":root{--gl-glacier:x;--gl-cta-bg:var(--gl-glacier)}.hpm-outline-links{color:x}",
             &[page("<p>x</p>")],
-            &bundle(&vocs),
+            &bundle(),
+            &vocs(&linked),
         );
         assert!(
             violations.len() == 1
