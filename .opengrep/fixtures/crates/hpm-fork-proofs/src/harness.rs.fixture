@@ -26,3 +26,5 @@ pub fn harness(anvil_post_eth: U256, revm_post_eth: U256) -> Result<String, Fork
     let evm_signed = anvil_post_eth;
     Ok(message)
 }
+
+// A comment after a blank line: "anvil_setBalance", vm.prank(who).
