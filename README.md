@@ -33,9 +33,9 @@ Operators author composable, deeply nested multi-chain DeFi strategies (for exam
 | [`protocols/`](protocols/) | 35 content-addressed `.hcl` protocol modules (`13` archetypes, `21` concrete protocols, `catalog.hcl`) covering 58 protocols & 130 verified contract bindings ([`manifest.toml`](protocols/manifest.toml)) |
 | [`verification/tla/`](verification/tla/) | Formal TLA+ specification ([`CrossChainSaga.tla`](verification/tla/CrossChainSaga.tla)) and exhaustive TLC safety & liveness configs |
 | [`infra/erpc/`](infra/erpc/) | Strictly RPC-only [`erpc.yaml`](infra/erpc/erpc.yaml) (2-of-3 fail-closed quorum across Mainnet, Base, Optimism, Arbitrum) and [`docker-compose.erpc.yml`](infra/erpc/docker-compose.erpc.yml) |
-| [`examples/`](examples/) | Three SHA-256-pinned Base HCL strategies (`01-aave-v3-lending`, `02-aerodrome-cl-autocompound`, `03-base-stablecoin-portfolio`) — see [`examples/README.md`](examples/README.md) |
+| [`examples/`](examples/) | Three SHA-256-pinned Base HCL strategies (`01-aave-v3-lending`, `02-aerodrome-cl-autocompound`, `03-base-stablecoin-portfolio`), **plan-only today** (they compile and plan; their verbs do not lower to executable bytes yet), plus schema `2.0.0` desired-state targets under `examples/desired-state/` — see [`examples/README.md`](examples/README.md) |
 | [`xtask/`](xtask/) | Workspace governance & invariant runners (`no-dyn`, `check-signer-isolation`, `verify-contracts`, `verify-protocols`, `alloc-budget`, `emit-ui-fixtures`) |
-| [`docs/`](docs/) | OpenSpec technical specs (`01`–`12`), ADRs, DevSecOps research, independent verification reports, and external audit logs — indexed in [`docs/INDEX.md`](docs/INDEX.md), [`PLAN.md`](PLAN.md), [`STATE.md`](STATE.md), [`PRODUCT.md`](PRODUCT.md), and [`DESIGN.md`](DESIGN.md) |
+| [`docs/`](docs/) | OpenSpec technical specs (`01`–`13`), ADRs, DevSecOps research, independent verification reports, and external audit logs — indexed in [`docs/INDEX.md`](docs/INDEX.md), [`PLAN.md`](PLAN.md), [`STATE.md`](STATE.md), [`PRODUCT.md`](PRODUCT.md), and [`DESIGN.md`](DESIGN.md) |
 | [`bench/`](bench/) | Reproducible 2-vCPU-pinned Criterion benchmark harness ([`run-2vcpu.sh`](bench/run-2vcpu.sh)) and committed baselines ([`latest.md`](bench/results/latest.md)) |
 
 ---

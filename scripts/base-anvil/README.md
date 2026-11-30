@@ -1,0 +1,75 @@
+# base-anvil: a local Base fork that executes B20 tokens
+
+Base's B20 tokens, such as Coinbase's tokenized stocks, are native precompiles: the token address holds the single byte `0xef` and the logic lives in the node. Stock anvil has no code for them, so a local fork fails on any call that touches one (`EVM error OpcodeNotFound`). That blocks fork proofs for every position that receives, swaps or deposits these tokens.
+
+This folder installs a pinned, Base-aware Foundry build and checks that it behaves like mainnet.
+
+## What was chosen, and why not a fork of our own
+
+| Option | Finding | Verdict |
+|---|---|---|
+| Stock Foundry (Homebrew `1.10.0`) | Built without Base support. Fails with `OpcodeNotFound`. | Cannot be used |
+| Upstream Foundry release built with the `base` feature | Open issue [foundry-rs/foundry#17950](https://github.com/foundry-rs/foundry/issues/17950): a forked Base mainnet still runs the rules from before the Cobalt upgrade of 2026-09-30, because the pinned Base snapshot is stale. B20 gas differs from mainnet. | Not correct yet |
+| [`base/base-anvil`](https://github.com/base/base-anvil) `v1.5.1` | Base's official Foundry build, Apache-2.0. The precompiles are not reimplemented: they are compiled in from the Base node (`base/base`, MIT) at commit `990694f`, which schedules the Denim upgrade live on mainnet since 2026-11-05. No later upgrade is scheduled. | **Chosen** |
+| Writing our own precompiles or fork | Would drift from the chain with every Base upgrade. | Rejected |
+
+## Safety
+
+- **Pinned:** release tag `v1.5.1`, source commit `571865d16650580623d69a1eba4840badbaa1843`.
+- **Checksum:** `install.sh` checks the archive against a SHA-256 written in the script, per platform.
+- **Provenance:** it then verifies each binary's GitHub build attestation: built by `base/base-anvil`'s release workflow, from that tag and that commit. A binary from any other tag fails.
+- **No remote installer:** the upstream `curl | bash` installer is never run.
+- **Isolated:** binaries go into their own directory. Stock `forge`, `cast` and `anvil` are untouched.
+
+## Use
+
+```bash
+scripts/base-anvil/install.sh            # into ~/.local/share/hpm/base-anvil/v1.5.1
+scripts/base-anvil/verify.sh             # all four checks; or: verify.sh conformance reads e2e replay
+~/.local/share/hpm/base-anvil/v1.5.1/base-anvil --fork-url <base rpc>
+```
+
+`base-anvil` is `anvil --base`. Talk to the node with the `cast` from the same directory: stock `cast` refuses a node that advertises the Base network family.
+
+## What was verified
+
+Run on 2026-11-30 against Base mainnet around block 64.05 M.
+
+| Check | What it does | Result |
+|---|---|---|
+| Conformance | Base's own `base-std` suite at tag `v2.0.0-Denim`, run against the real precompiles | 784 passed, 0 failed, 14 skipped |
+| Read parity | Forked node versus the chain at the same block: metadata, supply, balances, allowances for the seven stock tokens, and a Makina vault price that depends on them | 50 of 50 equal |
+| End to end | A local dev key buys USDC, buys NVDAc through the aero.xyz router, transfers it, approves and deposits into the Makina yNVDAc vault | Pass; shares received equal the quoted amount |
+| Mainnet replay | 88 real transactions touching the stock tokens re-executed locally; status and exact `gasUsed` compared with the receipts | 88 of 88 equal |
+
+- **The 14 skipped tests** are marked mock-only by Base: they need states no live chain can reach.
+- **The replay sample** held 56 router and aggregator calls, 29 direct `approve` calls, 1 direct `transfer` and 2 revenue claims through the Aero voter. Three router calls matched only after the earlier transactions of their block were applied first, which `replay_diff.py --full-on-mismatch` does.
+- **No impersonation** and no balance cheats are used anywhere (`ADR-003`). The dev key is funded by the local node's genesis, as in the existing fork proofs.
+
+## Limits
+
+- **Replay runs in-process.** It uses `cast run`, which shares the node's EVM and precompile code but is not the anvil node itself. State changes through the node are covered by the end-to-end check only.
+- **Older Foundry base.** The build is Foundry `1.6.0`, older than stock `1.10`. Use it only for Base forks that touch precompiles; keep stock anvil elsewhere.
+- **Re-pin on every Base upgrade.** When Base schedules a new upgrade, bump the version, commit and checksums in `install.sh` and the `base-std` tag in `verify.sh`, then re-run `verify.sh`.
+- **Public endpoints rate-limit and differ.** One refuses older state, one caps log ranges at 50 blocks, one rejects batches. The scripts rotate between two endpoints; point `BASE_RPC_URL` and `BASE_LOGS_RPC_URL` at your own RPC where possible.
+- **The in-process simulator is not covered.** `hpm-sim` runs `revm 42` without these precompiles. The Base node's `base-common-precompiles` crate is the library to adopt; it targets `revm 43`.
+- **The fork-proof harness is not wired.** It launches `anvil` by name (`crates/hpm-fork-proofs/src/harness.rs:273`). It needs a binary override and `--base` for Base forks that touch these tokens.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `install.sh` | Download, checksum, provenance check, install |
+| `verify.sh` | Runs the four checks |
+| `e2e_fork.sh` | The end-to-end check on a fork |
+| `collect_b20_txs.py` | Lists recent mainnet transactions that touch the given tokens |
+| `replay_diff.py` | Replays them locally and compares with mainnet |
+| `aero_stake_spike.sh` | Runs the life cycle of an aero.xyz AERO stake on a fork; see below |
+
+## The staking spike
+
+`aero_stake_spike.sh <bin dir> <base rpc>` is not part of `verify.sh`. It answers how an aero.xyz stake behaves, for the `aero.stake` provider in `openspec/changes/declarative-desired-state/IMPLEMENTATION_PLAN.md` (§11.2).
+
+Two test keys create a stake, allocate it to gauges, run into the 47-hour cooldown, add to the stake, re-allocate, earn fees from real trades, claim them, swap through the router with balance checks, and extend the term. 26 checks passed on 2026-11-30.
+
+It advances the fork's clock by 47 hours and by a week. That is neither impersonation nor a balance cheat, but it needs an explicit `ADR-003` ruling before it becomes a fork proof in the repo.

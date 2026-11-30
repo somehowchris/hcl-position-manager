@@ -1,6 +1,6 @@
 # SPEC-05: DeFi Protocols, Adapter Archetypes & Content-Addressed Contract Registry
 
-- **Status:** Implemented & Verified (`ADR-025` Declarative `.hcl` Protocol Modules)
+- **Status:** Implemented & Verified (`ADR-025` Declarative `.hcl` Protocol Modules); **amended 2026-11-30 by [ADR-028](../adr/028-declarative-desired-state-model.md)** (provider resources, §3.4 and §3.5; aero.xyz, §4.2a) and [ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) (Safe and guard pins)
 - **Schema Version:** `1.0.0`
 - **Owned Crates:** `crates/hpm-registry`, `crates/hpm-protocols`
 - **Owned Artifacts:** [`contracts/manifest.toml`](../../contracts/manifest.toml), [`contracts/manifest.json`](../../contracts/manifest.json), [`contracts/abis/`](../../contracts/abis/), [`contracts/interfaces/IHpmCoreInterfaces.sol`](../../contracts/interfaces/IHpmCoreInterfaces.sol), [`protocols/manifest.toml`](../../protocols/manifest.toml), [`protocols/catalog.hcl`](../../protocols/catalog.hcl), [`protocols/`](../../protocols/)
@@ -19,11 +19,11 @@
    - `implementation_codehash`: `keccak256` of runtime bytecode at `implementation` (or facet map for EIP-2535 diamonds).
    - **Fail-Closed Rule**: A raw bytecode hash pins deployment identity, NEVER ABI semantics; an ABI JSON pins wire signatures, NEVER live bytecode safety. All four fields are verified together before a contract may participate in lowering or execution.
 3. **Zero `dyn`, Zero Panics, Clean-Room Licensing**:
-   - First-party adapter dispatch uses a closed Rust `ProtocolAdapter` enum (zero `Box<dyn Trait>`, zero `Any`, avoiding dynamic-dispatch adapter tables and N+1 SQLite query anti-patterns).
+   - First-party adapter dispatch uses a closed Rust `ProtocolAdapter` enum (zero `Box<dyn Trait>`, zero `Any`, avoiding dynamic-dispatch adapter tables and N+1 SQLite query anti-patterns). **Frozen by ADR-028:** no new variants; the schema-2.0.0 path derives transitions from provider recipes, never from Rust adapters; protocol-named variants are removed in DS-6.
    - Every numeric conversion uses checked `U256`/`I256` and `hpm-kernel` verified `mul_div`.
    - Makina interoperability follows `ADR-017`: zero BUSL-1.1 source code is vendored; only verified onchain ABIs, public selector/leaf specifications, and clean-room Rust encoders validated against live deployed contracts are used.
 4. **Economic Unit Type Safety (Failure Case #4)**: Every adapter binds `Quantity<AssetId>` semantics — never untyped `uint256`. Native ETH (`AssetId::Native`), Mainnet WETH, Base WETH, ERC-4626 vault shares, ERC-721 concentrated-liquidity NFTs (UniV3/Aerodrome Slipstream/Velodrome Slipstream), Pendle PT/YT/SY, and debt tokens are distinct types that cannot silently substitute across chains or standards.
-5. **Declarative Terraform-Style `.hcl` Protocol Modules & Rust Primitive Boundary (`ADR-025`)**: Protocols MUST NOT require hardcoded per-protocol Rust action-builder boilerplate. Protocol metadata, contract bindings, discovery declarations, and reusable action templates live as content-addressed, loosely-coupled, dependency-based `.hcl` modules in [`protocols/`](../../protocols/) (`35` SHA-256-pinned `.hcl` modules covering `58` protocols & `130` verified contract bindings, gated by `cargo run --locked -p xtask -- verify-protocols`), dogfooding our pure typed `hpm-hcl` compiler (zero `rhai` in core) so ANY protocol or user strategy can depend on and `use` other protocol modules — and arbitrary custom protocols require zero Rust code. Rust inside `crates/hpm-protocols` is reserved strictly for genuinely Rust-dependent primitives: exact `U256` curve math kernels (`src/math/*`), Aave/Compound exact integer health-factor formulas, Makina MSB/Merkle preimage math, compiled ABI selectors for RPC decoding (`src/abi.rs`), generalized RPC discovery probes (`src/discovery.rs`), REVM simulation, and cryptography.
+5. **Declarative Terraform-Style `.hcl` Protocol Modules & Rust Primitive Boundary (`ADR-025`)**: Protocols MUST NOT require hardcoded per-protocol Rust action-builder boilerplate. Protocol metadata, contract bindings, discovery declarations, and reusable action templates live as content-addressed, loosely-coupled, dependency-based `.hcl` modules in [`protocols/`](../../protocols/) (`35` SHA-256-pinned `.hcl` modules covering `58` protocols & `130` verified contract bindings, gated by `cargo run --locked -p xtask -- verify-protocols`), dogfooding our pure typed `hpm-hcl` compiler (zero `rhai` in core) so ANY protocol or user strategy can depend on and `use` other protocol modules — and arbitrary custom protocols require zero Rust code. Rust inside `crates/hpm-protocols` is reserved strictly for genuinely Rust-dependent primitives: exact `U256` curve math kernels (`src/math/*`), Aave/Compound exact integer health-factor formulas, Makina MSB/Merkle preimage math, compiled ABI selectors for RPC decoding (`src/abi.rs`), generalized RPC discovery probes (`src/discovery.rs`), REVM simulation, and cryptography. *Amended by ADR-028:* modules additionally declare executable `resource` types in new `provider.hcl` files (§3.4); action templates and `use` serve schema-1.x strategies only.
 
 ---
 
@@ -100,9 +100,11 @@ pub struct VerifiedContract {
 
 ---
 
-## 3. Protocol Archetypes & Static Enum Dispatch (`crates/hpm-protocols`)
+## 3. Protocol Archetypes, Provider Resources & Static Enum Dispatch (`crates/hpm-protocols`)
 
 ### 3.1 Adapter Archetype Taxonomy
+
+> **Location and additions (ADR-028, ADR-029).** The enum lives in `crates/hpm-domain/src/ids.rs`. DS-0 adds `PostConditionGuard`, `DeterministicDeployer`, `VoteEscrowStake`, `CommandRouter`, `SmartAccount`, `SmartAccountFactory`, `MultiSendCallOnly`, `Eip7702Delegate` (no entry in this change) and `BasePredeploy`; `ProxyKind` gains `SafeProxy` (singleton at slot 0) and `NativePrecompile` (code `0xef`). Contract entries gain an optional `first_block` (start of the ERC-721 operator scan), an optional CREATE2 `deployment` record and `status = "deployed" | "predicted"` (a predicted entry fails closed until verified live).
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -182,15 +184,105 @@ Every `ProtocolAdapter` variant implements deterministic, zero-allocation method
 - `decompose_position(&self, pos: &RawPositionState, snap: &SnapshotHeader) -> Result<PositionDecomposition, ProtocolError>` — decomposes onchain balances/NFTs/shares into `YieldComponentKind` buckets (`Principal`, `NativeYield`, `SwapFees`, `IncentiveEmissions`, `BorrowInterestPaid`, `ProtocolFeesPaid`, `GasFeesPaid`, `PriceMoveAndIl` — aligned 1:1 with `SPEC-04 §2.2`) and unique custody-root claims for `hpm-accounting` (preventing double-counting per Failure Case #9).
 - `discover_positions(&self, owner: Address, rpc: &BatchReadPlan) -> Result<DiscoveryProbeSpec, ProtocolError>` — emits batched `Multicall3` probes and bounded log topic filters to discover ANY arbitrary address's current or historical positions via eRPC (zero hardcoding!).
 
+**Status (ADR-028):** frozen. `build_action` is not used by schema-2.0.0 plans. `decompose_position` and `discover_positions` remain for analytics and for `hpm import --discover` candidate listing until DS-6 ports them; discovery only lists candidates, and observation of a managed resource is the provider's `observe` block.
+
 ### 3.3 Declarative Terraform-Style `.hcl` Protocol Modules & `ProtocolModuleRegistry` (`ADR-025`)
 
 All protocol definitions and reusable action templates live as first-class, content-addressed `.hcl` modules under [`protocols/`](../../protocols/), dogfooding `hpm-hcl` directly (zero `rhai`, zero dynamic dispatch):
 
-- **Content-Addressed Manifest ([`protocols/manifest.toml`](../../protocols/manifest.toml))**: Pins every `.hcl` file (`35` modules total: `13` reusable archetype modules in `protocols/archetypes/*.hcl`, `21` concrete protocol modules in `protocols/<slug>/protocol.hcl`, and [`protocols/catalog.hcl`](../../protocols/catalog.hcl) covering the full `58`-protocol catalog with `130` verified contract bindings referencing [`contracts/manifest.toml`](../../contracts/manifest.toml)) by `sha256` digest and explicit `depends_on` edges.
-- **Transitive Dependency Composition (`hpm-hcl`)**: Any `.hcl` protocol module or user strategy declares `module "<alias>" { source = "protocols/<slug>/protocol.hcl" sha256 = "sha256:..." }` and invokes exported templates via `use "<inst>" { template = "<alias>.<tpl>" params = { ... } }`. Multi-layer dependency chains (e.g. `strategy.hcl -> pendle_v4 -> beefy_clm -> aerodrome_cl -> weth`) support deterministic diamond-dependency deduplication, cycle detection (`E2003`), SHA-256 content-pin verification (`E2011`), and `MAX_TEMPLATE_DEPTH = 16` (`E2012`), plus declarative `protocol "<slug>" { ... }` metadata blocks surfaced in `CompiledProgram::protocols`.
+- **Content-Addressed Manifest ([`protocols/manifest.toml`](../../protocols/manifest.toml))**: Pins every `.hcl` file (`35` modules total: `13` reusable archetype modules in `protocols/archetypes/*.hcl`, `21` concrete protocol modules in `protocols/<slug>/protocol.hcl`, and [`protocols/catalog.hcl`](../../protocols/catalog.hcl) covering the full `58`-protocol catalog with `130` verified contract bindings referencing [`contracts/manifest.toml`](../../contracts/manifest.toml)) by `sha256` digest and explicit `depends_on` edges. *Amended by ADR-028:* `aero` (aero.xyz, decision D5) is added; schema-2.0.0 providers are new `protocols/<p>/provider.hcl` files (and `protocols/archetypes/erc4626/provider.hcl`) with `kind = "provider"` entries, and the v1 `protocol.hcl` modules stay byte-identical until DS-6, so no v1 pin changes; `MIN_PROTOCOL_MODULES` stays 21 and counts v1 modules; a module's `version` must equal its manifest entry (`E2106`); `xtask protocols pin [--check]` re-hashes importers in topological order.
+- **Transitive Dependency Composition (`hpm-hcl`)**: Any `.hcl` protocol module or user strategy declares `module "<alias>" { source = "protocols/<slug>/protocol.hcl" sha256 = "sha256:..." }` and invokes exported templates via `use "<inst>" { template = "<alias>.<tpl>" params = { ... } }` (schema 1.x only; `use` of templates is `E1200` in a schema-2.0.0 strategy). Multi-layer dependency chains (e.g. `strategy.hcl -> pendle_v4 -> beefy_clm -> aerodrome_cl -> weth`) support deterministic diamond-dependency deduplication, cycle detection (`E2003`), SHA-256 content-pin verification (`E2011`), and `MAX_TEMPLATE_DEPTH = 16` (`E2012`), plus declarative `protocol "<slug>" { ... }` metadata blocks surfaced in `CompiledProgram::protocols`.
 - **Zero-Rust Custom Protocols (`ProtocolModuleRegistry` in `crates/hpm-protocols/src/hcl_modules.rs`)**: Loads and SHA-256-verifies workspace modules plus arbitrary user-authored `.hcl` protocol modules without adding any Rust enum variant or hardcoded action builder. Static receipt-standard checks (`E3023` rejecting raw ERC-721 NFTs in fungible slots, `E3020` asset-unit checks) apply uniformly to built-in and custom `.hcl` protocols.
 - **Strict Pure-Rust Primitive Boundary**: Rust code inside `crates/hpm-protocols` stays strictly limited to zero-alloc pure-Rust computational primitives (`src/math/*` exact `U256` swap/CLMM/Solidly/Pendle/Balancer/Curve/ERC-4626 kernels & `PoolOverlay`, lending integer health-factor math, Makina MSB-bitmap/Merkle leaf math, `src/abi.rs` compiled ABI selectors, `src/discovery.rs` RPC probe specs, and `src/hcl_modules.rs`).
-- **Automated CI Gate (`xtask verify-protocols`)**: `cargo run --locked -p xtask -- verify-protocols` verifies 100% disk/manifest `.hcl` parity (zero unpinned files, zero symlinks), SHA-256 integrity, acyclic module DAG, contract binding parity against `contracts/manifest.toml`, and zero-error `hpm-hcl` compilation across all `35` modules.
+- **Automated CI Gate (`xtask verify-protocols`)**: `cargo run --locked -p xtask -- verify-protocols` verifies 100% disk/manifest `.hcl` parity (zero unpinned files, zero symlinks), SHA-256 integrity, acyclic module DAG, contract binding parity against `contracts/manifest.toml`, and zero-error `hpm-hcl` compilation across all `35` modules. *Amended by ADR-028:* it also type-checks every provider recipe against its ABIs and reports resource counts and an `executable` column.
+
+### 3.4 Provider Resource Contract (schema 2.0.0, `ADR-028`)
+
+A **provider** is a `protocols/**/provider.hcl` file (or a local provider module) next to the protocol's schema-1.x `protocol.hcl`, which it leaves untouched. It holds the same `protocol` and `contract` pins plus `interface`, `deployment`, `object`, `resource` and `venue` blocks, and imports no other module. The grammar is [SPEC-01](./01-hcl-language.md) §2.1b and the recipe language §2.1c; this section states the contract a provider makes with the engine.
+
+- **Resource attributes.** `identity` (`derived`: keyed by account and contract; `bound`: an on-chain id kept in state), `id_type`, `chains`, `fungible`, `absorbs` (the asset a distribution leg converts into), `destroy` (`action` or `unmanage`, with `unmanage_ends_at` for a resource that cannot be exited early) and `funding`.
+- **`schema`.** Typed attributes, each with a role: `identity` (any difference is a replace), `target` (drift outside tolerance and minimum change gives `increase`, `decrease` or `update "<attr>"`) or `policy` (owned by a `policy` block); kinds include quantities in native units with `accrual`, weight maps keyed by a schema field with `max_items`, exact values and terms.
+- **`observe`.** Reads executed together at one pinned block per chain, the `present` test, the observed `state` of every target attribute and custom `drift` rules. A bound resource that can be created also declares `discover`: the ids the holder already owns that match its identity (`E2111` if missing), so a lost state store can never lead to a second create.
+- **`import`.** `owned` and `refuse` rules evaluated at the pinned block (for example a stake held by a relay is refused).
+- **Actions.** A closed set: `create`, `increase`, `decrease`, `update "<attr>"`, `harvest`, `destroy`. Each declares what it consumes and yields; each yield's class (`market`, `protocol_rate` with `rate = "fixed"` for a code-fixed conversion, or discovered through `yields_discovered`) and its on-chain enforcement (`min_out`, `exact_out`, `none`); `approve` entries (ERC-20 amount or ERC-721 id); `bound` blocks naming the argument that enforces them (`by = arg(…)` or `tx_value()`); preconditions and time gates with a plain-sentence reason; completion (`immediate` or `deferred` with a `settle` block); a mandatory `reversibility` expression (`reversible()`, `locked_until(t)`, `permanent()`, `queued_exit(secs)`) that the intent id commits; receipt rules (`binds`, `yields_discovered`); and `verify` read-backs after apply.
+- **`estimate` and `valuation`.** Accrued rewards and principal holdings read at the pinned block, the inputs of the threshold policy.
+- **Venues.** `venue` blocks declare swaps: the router call as a command batch or one call per leg, the pool kinds (as slugs) each command serves, TWAP reads for reference prices and fee caps. The allow-revert flag is unrepresentable, and the recipient and owner of every command are always the holder.
+- **Pins.** Every dynamic call target declares `target` and `pin` (`E3102`), checked at the pinned block and again in simulation (`E6101`):
+
+| Pin | Meaning |
+|---|---|
+| `manifest(<id>)` | the address and codehash of a `contracts/manifest.toml` entry |
+| `clone_of(<impl>)` | the target is an EIP-1167 clone of a pinned implementation (CL pools and gauges) |
+| `attested_by(<read>)` | the target equals the value a pinned contract returns for it (a gauge's rewards manager from the factory registry) |
+| `precompile("b20")` | Base's B20 precompile class (code `0xef`), with the upgrade-window rule |
+| `observed()` | a token address observed at the pinned block (balances only, never a call target that moves value) |
+
+- **ABIs.** Interfaces only for ABIs listed in `contracts/manifest.toml` (`E3106`); ABI files only, never vendored source (`ADR-017`). Every protocol-fact constant in a provider carries a comment naming the fact and its source.
+
+#### Requirement: `PROV-001` Closed Transition Set
+A provider SHALL declare only `create`, `increase`, `decrease`, `update "<attr>"`, `harvest`, `destroy` and venue swaps.
+
+##### Scenario: Action outside the closed set
+- **GIVEN** a provider resource with `action "rebalance"`
+- **WHEN** `hpm check` compiles the provider
+- **THEN** compilation fails naming the closed set of action names.
+
+#### Requirement: `PROV-002` Declared Enforcement
+Every yield SHALL declare its class and enforcement; every value recipient SHALL be bound by `bound "recipient"`; the engine SHALL refuse a step whose mandatory bound has no enforcement point (`E7100`).
+
+##### Scenario: Claim recipient not bound
+- **GIVEN** a `harvest` action whose claim call takes a recipient argument and declares no `bound "recipient"`
+- **WHEN** `hpm plan` assigns enforcement modes to the claim
+- **THEN** the step is refused with `E7100`, because the recipient of value has no enforcement point.
+
+#### Requirement: `PROV-003` Pinned Dynamic Targets
+Every dynamic call target SHALL be pinned and checked at the pinned block and in simulation (`E6101`).
+
+##### Scenario: Gauge is not a clone of the pinned implementation
+- **GIVEN** a CL gauge read pinned with `clone_of(contract.cl_gauge_impl)` and an observed gauge whose code is not that clone
+- **WHEN** `hpm plan` observes the position
+- **THEN** the position is blocked with `E6101` and no executable touches the gauge.
+
+#### Requirement: `PROV-004` Blocking Reasons
+Every precondition and time gate SHALL carry a plain-sentence reason shown in the plan.
+
+##### Scenario: Vault share cap full
+- **GIVEN** a Makina vault whose share cap is reached at the pinned block
+- **WHEN** `hpm plan` evaluates a deposit leg into it
+- **THEN** that leg is `blocked E6103` with the provider's reason, and the other legs proceed.
+
+### 3.5 Per-Action Enforcement Table
+
+On an EOA each call is its own executable; on a Safe all calls of the round form one batch closed by the guard ([ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) §3). The mandatory-bound matrix behind this table is [SPEC-02](./02-flow-graph-and-execution.md) §3.4. References (§, `DD-nn`) point to the change [design](../../openspec/changes/declarative-desired-state/design.md), from which the table is taken verbatim.
+
+Calls are listed in execution order; on an EOA each call is its own executable, on a Safe all calls of the round form one batch opened by `guard.snapshotBalances` and closed by the guard. "Arg" means `NativeArg`. "EOA sim-gate" means `SimulationGateOnly`: in the Deadline column with reason `NoDeadlineArg` (cancel at expiry), in the Min received column only for a `rate = "fixed"` yield (`ProtocolRateOnEoa`) or a non-token receipt (`NonTokenReceipt` plus `verify`). Every row's harvest and value-moving actions on a bound resource are additionally blocked while an approved address or operator exists (`E6113`, DD-45).
+
+| Provider · action | Calls | Max spent | Min received (class) | Deadline | Recipient | Notes |
+|---|---|---|---|---|---|---|
+| `aave_v3.supply` · create / increase | `asset.approve(pool, d)`; `pool.supply(asset, d, holder, 0)` | Arg `amount` + exact approval | aToken `d − 2` (protocol_rate, `rate = "fixed"`): EOA sim-gate; Safe guard delta | EOA sim-gate; Safe guard | Arg `onBehalfOf` | `d` = delta or create amount; `reversible()` |
+| `aave_v3.supply` · decrease | `pool.withdraw(asset, d, holder)` | aToken `d + 2` (protocol_rate, fixed): EOA sim-gate; Safe guard max-spend | asset `d` (exact by code, fixed): EOA sim-gate; Safe guard delta | as above | Arg `to` | precondition: holder has no debt |
+| `aave_v3.supply` · destroy | `pool.withdraw(asset, 2²⁵⁶−1, holder)` | whole aToken balance | asset ≥ observed balance (protocol_rate) | as above | Arg `to` | binding forgotten at settlement |
+| `erc4626.vault_position` · increase | `asset.approve(vault, max_in(previewMint(s)))`; `vault.mint(s, holder)` with `s = previewDeposit(d)` | `Allowance` (the exact approval caps what `mint` can pull) | shares `s` exact: Arg `shares` on both holders (+ Safe guard delta) | as above | Arg `receiver` | DD-42; a donation that raises the share price beyond `max_in` makes `mint` revert; residual allowance revoked (EOA next plan, Safe in batch); used by the offline proofs (fixture vault with `mint`, task 6.5) |
+| `erc4626.vault_position` · decrease / destroy | `vault.withdraw(d, holder, holder)` / `vault.redeem(all, holder, holder)` | shares (protocol_rate, variable): **EOA refused (`E7100`)**; Safe guard max-spend | assets: Safe guard delta | Safe guard | Arg `receiver` | ERC-4626 offers no native share cap on exit; use a Safe |
+| `aero.cl_position` · create | `t0.approve(nfpm, a0)`; `t1.approve(nfpm, a1)`; `nfpm.mint({…, a0, a1, min0, min1, holder, deadline, 0})` | Arg `amount0Desired`/`amount1Desired` + exact approvals | liquidity (market): Arg `amount0Min`/`amount1Min` | Arg `deadline` | Arg `recipient` | id from `Transfer(0, holder, id)`; residual allowance: EOA revoked next plan, Safe `approve(·,0)` + guard zero-allowance; stake is the next round |
+| `aero.cl_position` · update `staked` | `nfpm.approve(gauge, id)` (ERC-721); `gauge.deposit(id)` | — | — | EOA sim-gate; Safe guard | — | verify `gauge.stakedContains(holder, id)` |
+| `aero.cl_position` · increase (staked) | `gauge.withdraw(id)`; approvals; `nfpm.increaseLiquidity({id, a0, a1, min0, min1, deadline})`; `nfpm.approve(gauge, id)`; `gauge.deposit(id)` | Arg desired + exact approvals | Arg mins (market); emissions paid by `gauge.withdraw` (discovered, same rule as harvest) | Arg `deadline` | — | DD-26; mandate checked after each EOA step; the emissions become the policy's earmarks when the position is in a policy scope, else free inventory (PR-10 confirms the payout) |
+| `aero.cl_position` · decrease (staked) | `gauge.withdraw(id)`; `nfpm.decreaseLiquidity({id, L, min0, min1, deadline})`; `nfpm.collect({id, holder, max, max})`; `nfpm.approve(gauge, id)`; `gauge.deposit(id)` | liquidity `L` (Arg) | Arg mins (market); emissions from `gauge.withdraw` (discovered) | Arg `deadline` | Arg `collect.recipient` | |
+| `aero.cl_position` · harvest | `gauge.claimEmissions(holder, holder)` | — | AERO (discovered) | EOA sim-gate; Safe guard | Arg `recipient` | origin = the gauge's pool |
+| `aero.cl_position` · destroy | `gauge.withdraw(id)`; `decreaseLiquidity(all)`; `collect`; `nfpm.burn(id)` | as decrease | as decrease | Arg | Arg | |
+| `aero.stake` · create | `aero.approve(escrow, v)`; `escrow.createStake(v, w, permanent)` | Arg `value` + exact approval | stake amount `v` (protocol_rate, non-token): sim-gate + verify `staked(id).amount == v` | EOA sim-gate; Safe guard | — | id from `Transfer(0, holder, id)`; allocation is the next round; `permanent()` or `locked_until(ve_end_for_weeks(t, w))` |
+| `aero.stake` · increase | `aero.approve(escrow, v)`; `escrow.increaseStakeAmount(id, v)` | Arg `value` + exact approval | stake amount (non-token): sim-gate + verify | as above | — | always `followed_by` allocation; deferred with it |
+| `aero.stake` · update `term` | `escrow.increaseStakingPeriod(id, w)` | — | — | as above | — | precondition: not permanent; `locked_until(ve_end_for_weeks(t, w))`; verify `staked(id).end == ve_end_for_weeks(t, w)` at the receipt block's timestamp |
+| `aero.stake` · update `allocation` | `voter.allocate(id, chainDispatches, gaugeDispatches, holder)` | — (value 0) | — | as above | Arg `refundRecipient` | gate: cooldown; preconditions: chain active, gauges exist, activated, non-zero emission cap, ≤ `maxGauges`, no allocation on other chains; verify every `allocations(id, gauge)` exactly (E7104) |
+| `aero.stake` · harvest | `voter.claimRewards(id, [{8453, 0, 0, holder, fees, incentives}], holder)` | — | each pool's tokens (discovered) | as above | Arg `params[0].recipient` | sim blocks a non-holder recipient (E7105); engine custody check: no approved address and no approved operator (`E6113`, DD-45), because `VotingEscrow.isAuthorized` accepts both |
+| `aero.metarouter` · swap round | `t.approve(metarouter, Σ in_t)` per input token; `metarouter.execute(commands, inputs, deadline)` | Arg `AmountSpend` + exact approval; native `TxValue` for `wrap_native` | Arg `minAmountOut` per command (market) **and** `NativeCheck` balance check per output asset | Arg `deadline` | Arg `recipient` = holder (encoder enforced) | allow-revert flag unrepresentable; one family per path |
+| `uniswap_v3.swap_router02` · swap leg | `t.approve(router, in)`; `router.multicall(deadline, [exactInput({path, holder, in, minOut})])` | Arg + exact approval | Arg `amountOutMinimum` (market) | Arg `deadline` (multicall) | Arg `recipient` | DS-3 venue; not batchable with aero |
+| `makina.machine_position` · increase | `token.approve(depositor, a)`; `depositor.deposit(a, holder, minShares, 0)` | Arg `assets` + exact approval | shares (protocol_rate): Arg `minShares` on both holders (+ Safe guard delta) | EOA sim-gate; Safe guard | Arg `receiver` | preconditions: whitelist, sanctions, recovery mode, share cap; B20 token: native-precompile pin; `queued_exit(read.finalization)` |
+| `makina.machine_position` · decrease (deferred) | `redeemer.requestRedeem(shares, holder, minAssets)`; settle: `redeemer.claimAssets(requestId)` after `finalizationDelay` | Arg `shares` | Arg `minAssets` | EOA sim-gate; Safe guard | Arg `receiver` | request id from the receipt; declared and unit-tested, not part of any exit proof |
+| distribute · transfer to recipient | `token.transfer(recipient, a)` (native: value transfer) | Arg `amount` / `TxValue` | — | EOA sim-gate; Safe guard | Arg `to` (mandate-listed, full address in the plan) | outflow cap checked at plan time |
+| Safe · batch start | `guard.snapshotBalances(safe, tokens)` (first inner call) | — | — | — | — | transient storage only; makes the batch's balance bounds exact (DD-19) |
+| Safe · approveHash | owner EOA `safe.approveHash(h)` | — | — | — | — | its receipt is required before the Safe step |
+| Safe · reject (nonce burn) | SafeTx `{to: safe, data: 0x, CALL, nonce}` | — | — | guard not needed | — | burns an outstanding nonce |
 
 ---
 
@@ -204,6 +296,9 @@ All contract addresses below are **live-verified via `cast codehash`** in [`cont
 - **Invariants**: `AssetId::Native(chain)` and `AssetId::Erc20(chain, WETH)` are strictly distinct types. Auto-wrapping occurs ONLY via an explicit flow-graph edge emitted by `hpm-flow` and charged gas (`~45k` gas). Native ETH gas reserve is ring-fenced before any `deposit()` amount is sized.
 
 ### 4.2 Aerodrome (Base: v2 Volatile/Stable + Slipstream CL + Gauges/Voter)
+
+> **Pre-merger contracts (decision D5, ADR-028).** Aerodrome merged into aero.xyz on 2026-10-21, and the pre-merger gauges below no longer pay. The `aerodrome_*` and `velodrome_*` v1 modules declare no resources, so they are never schema-2.0.0 position targets; their pools stay swap venues for the schema-1.x path until DS-6 removes the files. The post-merger system is §4.2a.
+
 - **Deployments (Base `8453`)**:
   - `FactoryRegistry`: `0x5C3F18F06CC09CA1910767A34a20F771039E37C0` (enumerates active v2 + Slipstream factories via `poolFactories()`).
   - v2 `PoolFactory`: `0x420DD381b31aEf6683db6B902084cB0FFECe40Da` (pool impl `0xA4e46b4f...`); v2 `Router`: `0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43`; `Voter`: `0x16613524e02ad97eDfeF371bC883F2F5d6C480A5`.
@@ -217,6 +312,44 @@ All contract addresses below are **live-verified via `cast codehash`** in [`cont
   - `update` (tick range rebalance): `CLGauge.withdraw(tokenId)` (if staked) -> `decreaseLiquidity(liquidity)` -> `collect(MAX, MAX)` -> `burn(tokenId)` -> convex swap excess token0/token1 -> `mint(newTickLower, newTickUpper, ...)` -> `CLGauge.deposit(newTokenId)`.
   - `withdraw`: `CLGauge.withdraw(tokenId)` -> `decreaseLiquidity` -> `collect`. Note: when staked in an Aerodrome CL Gauge, **100% of swap fees go to veAERO voters** and LPs receive **AERO emissions only**; when unstaked, LPs earn swap fees (`tokensOwed0/1`) and zero AERO. `decompose_position` models this toggle explicitly!
   - **CRITICAL COMPOSABILITY RULE (GPT-6.2 Failure Case #4)**: An Aerodrome Slipstream CL position is a **non-fungible ERC-721 NFT (`PositionKind::ConcentratedNft`)** — it CANNOT be passed directly into a fungible ERC-20 wrapper or Pendle SY! Nested `WETH -> wstETH -> Aerodrome -> Pendle` flows MUST either (a) use an **Aerodrome v2 fungible LP token** (with a verified Pendle SY supporting that v2 LP), OR (b) wrap the Slipstream position through a verified **fungible ERC-20 vault wrapper** (e.g. **Beefy CLM `BeefyVaultConcLiq`**) whose share token is accepted by the target SY. Attempting to pass a raw `ConcentratedNft` into an `Erc20Fungible` slot fails statically at `hpm check` with `E3023` (`IncompatibleReceiptStandard`, alongside `E3020` `AssetMismatch` for cross-chain/wrong-asset substitutions per `SPEC-01`).
+
+### 4.2a aero.xyz (Base, post-merger; decision D5)
+
+The supported Aero system for schema 2.0.0. One `aero` provider (`protocols/aero/provider.hcl`) declares the `cl_position` and `stake` resources and the `metarouter` venue. Aero's sources are partly GPL-3 and the Metarouter is under a restricted-use licence, so only interface ABIs and the router's command ids are used (`ADR-017`). Pins below were read at Base block 64 184 800 (verbatim from the change [design](../../openspec/changes/declarative-desired-state/design.md) Appendix A).
+
+Sources: `dromos-labs/metadex-public@2ce1816b20948c26a2eec52419c9eccac3857136` (`deployment-addresses/{root,leaf,metarouter,pools}-base.json`) and `dromos-labs/metadex-slipstream-public@f99f2095918cab69eafeffa2c3d0a8762de737b7` (`cl-base.json`). The Metarouter's libraries run by DELEGATECALL and are part of a swap round's code identity.
+
+| Manifest role | Address | Runtime codehash | Proxy kind |
+|---|---|---|---|
+| AERO token | `0x3f5bF3EdAc59d650D8fDf9657a71F2f904A3a4Ee` | `0x4a7a844a493b672816a8adadf8500083dd100dd25976803f3964c079a819d0b9` | None |
+| sAERO escrow (`escrow`) | `0xBF7977E1521e9a3032bf7243Ee4712f311f13915` | `0x1474067e90b379bf030a4b67292648a6873bb2c5ce0ae1eb64b4e3b21b5be87e` | None |
+| root Voter (`voter`) | `0x49d7d4f17Ec56Ef8fA04E464AF5D1A4942CC31e6` | `0x8a5513b4047058fcc5d8b6ae28f46a1ba03d95e31855ab202fa5e4a9f2e01b1b` | None |
+| LeafVoter (`leaf_voter`) | `0x382409fad8503FbCdbB27A4211551fa03e884078` | `0x363145d181429cc6f7b7c55a7b332fedb5a06b44da5371acee8a94d34d140f35` | None |
+| FactoryRegistry (`factory_registry`) | `0x7b2A2c12dC5Ea2a31455952a05031C3E4BB28F3E` | `0xcd0b88f96b36edf4d58c6b41119653e25d12bf52d1ea1cd7f636eab29cdb0bd1` | None |
+| Metarouter (`metarouter`) | `0x0fEf9e88A7b76BCDBF451780C6774FE32965Ee98` | `0x73b6a400a151c2609fdfdb73dc282e8273c84943feb37662176e2b7ade2a70d9` | None |
+| Metarouter library clPositionLib | `0x96FA373A6D7930D67AccF441529CCF3477405493` | `0xe2c604acd05ebcced323f47325f6dacdd35b27613bf49f70c98ed89e72fe34a5` | None |
+| Metarouter library claimsLib | `0x8EdA4655Fd8E6bB3afF3D3f36610B1efeC24aa22` | `0xb118d0762776884b5511f6a1aac1876702bc19f2ff4bc707944fb274cf66369d` | None |
+| Metarouter library crosschainLib | `0x47A3b182d028d503a6e6CD2BD1b4c11960D12113` | `0xb7bf13b3509612e23e859a0eca68cad31a269c3f7d8e9c9cdc2110ea7927f679` | None |
+| Metarouter library liquidityLib | `0x0028A78d20d2D5D230cc4B2A23b90793a95CB691` | `0x90b0ac5fb7f8319be2a2c22fd68ce76a763f55d50b0afccedbd655c15079d641` | None |
+| Metarouter library paymentsLib | `0xa37042E33c31E41b74Bf18F0c1B27000f10e9e13` | `0x23e0d44098d912335e4f4d2c2c257cd9133f0b544e5ce2e0023461bb18b1f046` | None |
+| Metarouter library stakeRelayLib | `0xFF89B14b2f26F2afB27FA65c9Ff97F6CBBeDdA6E` | `0x09eff8e6a6d904f1ea49c69611a55db9fd48294a45ae7b7b115228566d1086c4` | None |
+| Metarouter library stakingLib | `0xe463e88DF582C0B7a6d530f85C2c6954Fb4F3C00` | `0xc36865cf57ece1586edeeff2d36982fe9ed2a913effc7665369def1bf52ccd8e` | None |
+| Metaquoter (`metaquoter`) | `0x1dDfeC5058180C207F55BB77D95AcDd0d8227868` | `0x8f9a9051a4509af163d400db3221d612d37656bb07753d71dfe78bf2016259b0` | None |
+| CL factory (`cl_factory`) | `0x9CB220581b91b0C83223012FE69688b92aD07a76` | `0x6c09090837ace0aefe6bfa24a3bc772d13a9775b7e3109c9fece534a0ce053a6` | None |
+| CL position manager (`nfpm`) | `0x4857DB576eE0e45F10525eC59527BfD10beeC60b` | `0xb2d0d8278354542651e2db288b71292635d9fd7bd28784f736373da801974599` | None |
+| CL pool implementation (`cl_pool_impl`) | `0x1642634C8CB1C9f1B84c9a1a08534F8c3F4E89f8` | `0x041172c7cbffc45627f9dd52727a0124cd6eeb2b5830ab392df54f71a6948693` | None |
+| CL gauge factory | `0xf437f62053ACB121665b8fDBfeA8F214FB8E589d` | `0x321cba18f09e874bd9558a2d7fccf8ae041bdb48dd152f200abe0e71a781fe07` | None |
+| CL gauge implementation (`cl_gauge_impl`) | `0x89E91A960154b1ed6c093039a8F0725ab67D14E0` | `0xfdb516e0cf5b1c3f42789c4d7607a16e16b0ae5e73894e21e52a29c93b1ecee3` | None |
+| CL dynamic swap fee hook | `0xC0ed888AfE87ed1AcF01D9f19bB850159e3ce434` | `0x198b45ce022f423a9852526890d236531333e97861078501357e1c72f0eeecbd` | None |
+| V2 volatile pool factory | `0x8E6a9FCd1d638CC760Ffba397605Fe3355dE76D2` | `0x975417bdbc8e5df051479a271f5a03582df5f09f179771c68e2708dddeb56ef0` | None |
+| V2 stable pool factory | `0x78589E876edcEbdce72ee3436ab3c9AD3a7cEF2D` | `0x3b34cd7ed303be01986b097c49f1a29d211783ef63f5e920db0ffb9291396cc2` | None |
+| V2 volatile pool implementation | `0x0526cF035C1156b5C598b0d3c2445e38af2e8bDE` | `0x15269fbb3aca4305485be2669a8394ec6a14c75181e1eb4c2d46c5b1ee2a7782` | None |
+| V2 stable pool implementation | `0xf525988f88B7D8b64631D86070FEC5BFDc50C174` | `0x9d1476a920eac769acf23251d79fd656f5566538080c06fc05573e5946b64a91` | None |
+
+- Every CL pool is an EIP-1167 clone of the CL pool implementation; clone runtime codehash `0x55e3735acd886d76160bfd959db31dd476e73e46e8a0d70ac36e4c53ef5a2a45` (45 bytes). Every CL gauge is a clone of the CL gauge implementation; clone runtime codehash `0xb03fb822ffeb7154c5d94f0206d76b417f4f97b2b0a744e07e289cfb5fd0c639`. Pin with `clone_of(…)`.
+- Voting-rewards managers (one per gauge) are full contracts with per-instance immutables, so their codehashes differ; pin with `attested_by(factory_registry.gaugeToRewards(gauge))`, which equals `gauge.votingRewardsManager()` for all 11 gauges sampled.
+- Every B20 token's code is the single byte `0xef` (codehash `0x309b8896ee4c1ff7ec1966155373dee42663b6b40c3fedc70ba501684848d2a3`); pin with `precompile("b20")`.
+- Live parameters at the pin block: `allocationCooldown() = 169200` (47 h), `maxGauges() = 20`, `chainStatus() = 1` (Active), sAERO `VERSION() = 3.0.0`, Voter `CHAIN0() = 0`.
 
 ### 4.3 Velodrome (Optimism / Superchain: v2 + Slipstream CL)
 - **Deployments (Optimism `10`)**: v2 `PoolFactory` `0xF1046053aa5682b4F9a81b5481394DA16BE5FF5a`, v2 `Router` `0xa062aE8A9c5e11aaA026fc2670B0D65cCc8B2858`, `Voter` `0x41C914ee0c7E1A5edCD0295623e6dC557B5aBf3C`, Slipstream `CLFactory` `0xCc0bDDB707055e04e497aB22a59c2aF4391cd12F`, `CLNonfungiblePositionManager` `0x416b433906b1B72FA758e166e239c43d68dC6F29`, `UniversalRouter` `0x01D40099fCD87C018969B0e8D4aB1633Fb34763C`.
@@ -290,7 +423,7 @@ All contract addresses below are **live-verified via `cast codehash`** in [`cont
   - `Depositor`: `0x9662d85fdBc68F2218974aabdcdE5e61B59132B0` (impl `0xf3448437...`, 27 entries); `Redeemer`: `0xE44b62dD3F6379D6d14c38081fe1499D1a56250F` (impl `0x18A68A9E...`, 73 entries); `SecurityModule`: `0x3147675eF8cCA992184CaF2D6c6ecFBd81c39347` (impl `0x539FABBB...`, 69 entries).
 - **Dual Role in HCL Position Manager**:
   1. **As a Target DeFi Protocol (Vault / Staking Position)**: Users deposit accounting assets (`WETH`/`WBTC`/`USDC`) via `Depositor` -> `Machine` shares, redeem via `Redeemer` (respecting epoch/async redemption queues), and optionally stake Machine shares into `SecurityModule` (explicitly modeling cooldown NFT `SMCooldownReceipt` lockups as `ValuationOutcome::Locked` during cooldown and slashing risk metadata!).
-  2. **As a Permissioned Execution Backend (`ExecutionTarget::Makina` / Legacy `Medici`)**:
+  2. **As a Permissioned Execution Backend (`ExecutionTarget::Makina` / Legacy `Medici`)** — on the schema-2.0.0 path this becomes **Makina as holder** ([ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) §1, DS-2b: a Caliber variant of `AccountStack`, leaves verified against the active root):
      - **Clean-Room Specification (`ADR-017`)**: Zero BUSL-1.1 code is copied from `MakinaHQ`. `hpm-lowering` emits Weiroll command words + state arrays + Merkle proofs verified against the exact deployed `Caliber` / `Executor` bytecode:
        - **`MediciV1` Leaf Commitment** (aligned verbatim with `SPEC-02 §3.3`):
          - `commands_hash = keccak256(abi.encodePacked(commands))`
@@ -298,6 +431,10 @@ All contract addresses below are **live-verified via `cast codehash`** in [`cont
          - `leaf = keccak256(commands_hash || state_hash || abi.encode(uint128(bitmap)))` (note: onchain `Executor.sol` hashes this preimage once more on OpenZeppelin `MerkleProof.verify` lookup, matching the tree builder's leaf-hashing stage).
        - **`MakinaCoreV2` (`Caliber.sol`) / `MakinaX` Instruction Hashing**: Hashes commands, masked state, position & token metadata, and instruction type using the exact **double-hashed Merkle leaf** + MSB-first bitmap verified against deployed golden vectors (`E5015` if leaf proof does not match active onchain root fetched via eRPC).
        - **Mandatory Encoding Invariants**: (i) NEVER match checked bits by byte-value equality — track bitmask strictly by SSA state-slot index; (ii) NEVER splice base-10 slot indices into hex strings; (iii) NEVER allow Enso Weiroll unchecked raw-data mode where command selector fails to constrain effective calldata selector (GPT-6.2 Failure Case #3!); (iv) NEVER hardcode positional state indices without verifying the bitmap slot is explicitly declared mutable and bounds-checked.
+
+#### Makina vaults as a provider (`makina.machine_position`, DS-4b)
+
+Separate from Makina as a holder, the `makina` provider (`protocols/makina/provider.hcl`) lets an account deposit into seven Base Machines, one per tokenized stock, each taking its B20 stock token through a Depositor with a `minShares` bound. The depositor whitelist, the sanctions check (`isSanctioned(address)` on the pinned oracle), recovery mode and the share cap are preconditions read at every plan; redemption is a deferred transition (`requestRedeem`, then `claimAssets` after `finalizationDelay`), labelled `queued_exit`. Pins (machine, depositor, redeemer and share-token proxies by codehash with their beacons; B20 accounting tokens by `precompile("b20")`) are listed in the change design's Appendix A.5 and land in `contracts/manifest.toml` in DS-0. Legal eligibility is not checked by `hpm`; the plan prints the provider's note.
 
 ### 4.10 Uniswap v2, v3, and v4 (Mainnet & Base)
 - **Uniswap v2**: Mainnet `Factory` `0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f`, `Router02` `0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D`; Base `Factory` `0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6`, `Router02` `0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24`. Standard `x * y = k` (`0.30%` fee, exact integer `getAmountOut` rounding down).

@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Checks that the pinned base-anvil build behaves like Base mainnet for B20 tokens.
+#
+#   1. conformance  Base's own base-std suite, run against the real precompiles (in-process)
+#   2. read parity  a forked node versus the live chain at the same block
+#   3. end to end   a local dev key buys a stock token, moves it and deposits into a Makina vault
+#   4. replay       real mainnet transactions re-executed locally; status and gasUsed must match
+#
+# Read-only towards mainnet. Uses no impersonation and no balance cheats.
+#
+# usage: verify.sh [conformance|reads|e2e|replay ...]     (no argument runs all four)
+# env:   BASE_ANVIL_BIN_DIR  directory with the pinned anvil/cast/forge (default: install.sh target)
+#        BASE_RPC_URL        Base RPC serving state for recent blocks (default https://mainnet.base.org)
+#        BASE_LOGS_RPC_URL   Base RPC for log queries (default https://base-rpc.publicnode.com)
+#        REPLAY_SAMPLE       how many router-style transactions to replay (default 40)
+# Public endpoints rate-limit and differ in what they serve. Point both at your own RPC if you can.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+BIN=${BASE_ANVIL_BIN_DIR:-${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/v1.5.1}
+RPC=${BASE_RPC_URL:-https://mainnet.base.org}
+LOGS_RPC=${BASE_LOGS_RPC_URL:-https://base-rpc.publicnode.com}
+SAMPLE=${REPLAY_SAMPLE:-40}
+BASE_STD_TAG=v2.0.0-Denim
+BASE_STD_COMMIT=a2954a8d576fd1ccfc8dceed8801c555280662f8
+[ -x "$BIN/anvil" ] || { echo "no pinned build in $BIN; run install.sh first" >&2; exit 1; }
+WORK=$(mktemp -d); NODE_PID=""
+cleanup() { [ -n "$NODE_PID" ] && kill "$NODE_PID" 2>/dev/null || true; rm -rf "$WORK"; }
+trap cleanup EXIT
+STEPS=("$@"); [ ${#STEPS[@]} -eq 0 ] && STEPS=(conformance reads e2e replay)
+FAILED=0
+
+conformance() {
+  echo "== 1. conformance: base-std $BASE_STD_TAG against the real precompiles"
+  git clone --quiet --depth 1 --branch "$BASE_STD_TAG" --recurse-submodules --shallow-submodules \
+    https://github.com/base/base-std.git "$WORK/base-std" 2>/dev/null
+  [ "$(git -C "$WORK/base-std" rev-parse HEAD)" = "$BASE_STD_COMMIT" ] || { echo "   base-std tag moved; refusing to run" >&2; return 1; }
+  # A run against the Solidity mocks would prove nothing, so first confirm which world is under test.
+  # (Output goes to a file first: `grep -q` on a pipe would kill forge early and trip pipefail.)
+  (cd "$WORK/base-std" && FOUNDRY_BASE=true "$BIN/forge" test --match-path 'test/unit/B20/erc20/*' -vv >"$WORK/mode.log" 2>&1) || true
+  grep -q "LIVE PRECOMPILE mode" "$WORK/mode.log" || { echo "   suite did not run against the real precompiles" >&2; return 1; }
+  local line
+  (cd "$WORK/base-std" && FOUNDRY_BASE=true "$BIN/forge" test >"$WORK/suite.log" 2>&1) || true
+  line=$(grep -E "^Ran [0-9]+ test suites" "$WORK/suite.log" | tail -1)
+  echo "   $line"
+  echo "$line" | grep -q " 0 failed" || return 1
+}
+
+reads() {
+  echo "== 2. read parity: forked node versus the chain at the same block"
+  local port=18760 l head fb bad=0
+  head=$("$BIN/cast" block-number --rpc-url "$RPC"); fb=$((head - 5)); l=http://127.0.0.1:$port
+  "$BIN/anvil" --base --fork-url "$RPC" --fork-block-number "$fb" --port $port --silent & NODE_PID=$!
+  for _ in $(seq 1 40); do "$BIN/cast" block-number --rpc-url $l >/dev/null 2>&1 && break; sleep 0.5; done
+  cmp() { local a b
+    a=$("$BIN/cast" call "$@" --rpc-url $l 2>&1 | head -1); b=$("$BIN/cast" call "$@" --block "$fb" --rpc-url "$RPC" 2>&1 | head -1)
+    if [ "$a" = "$b" ]; then echo "   ok   $2 $1"; else echo "   DIFF $2 $1: fork=$a chain=$b"; bad=1; fi; }
+  local pool=0xF668e21993f0ACd7ab00BB1cFbAeD0df28A3C8EC holder=0x2ad7de46614FefEE6702b626dACa480538132510
+  for t in 0xb200000000000000000000C2e324d24d7eEcd1fb 0xb200000000000000000000d9192b6B456483C2E8 \
+           0xb2000000000000000000002D0BA3164cc74f58B7 0xb2000000000000000000008bC8786B856E61707C \
+           0xB200000000000000000000Ab99cFa739E253872B 0xb20000000000000000000078ee7ce2fE4908108C \
+           0xb2000000000000000000001e800a7f5189430cD0; do
+    cmp "$t" "symbol()(string)"; cmp "$t" "name()(string)"; cmp "$t" "decimals()(uint8)"; cmp "$t" "totalSupply()(uint256)"
+    cmp "$t" "balanceOf(address)(uint256)" $pool; cmp "$t" "balanceOf(address)(uint256)" $holder
+    cmp "$t" "allowance(address,address)(uint256)" $holder $pool
+  done
+  cmp 0x2ad7de46614FefEE6702b626dACa480538132510 "convertToShares(uint256)(uint256)" 100000000   # Makina vault pricing reads its B20 balance
+  kill "$NODE_PID" 2>/dev/null || true; NODE_PID=""
+  return $bad
+}
+
+e2e() {
+  echo "== 3. end to end on the fork"
+  bash "$HERE/e2e_fork.sh" "$BIN" "$RPC" 18761 | sed 's/^/   /'
+}
+
+replay() {
+  echo "== 4. replay of real mainnet transactions"
+  python3 -I "$HERE/collect_b20_txs.py" --rpc "$LOGS_RPC,$RPC" --out "$WORK/txs.json" --blocks 1500 | sed 's/^/   /'
+  [ -s "$WORK/txs.json" ] || { echo "   could not list transactions (endpoint limits?)" >&2; return 1; }
+  python3 -I "$HERE/replay_diff.py" --cast "$BIN/cast" --rpc "$RPC" --meta-rpc "$LOGS_RPC,$RPC" --txs "$WORK/txs.json" \
+    --out "$WORK/replay.json" --sample "$SAMPLE" --workers 2 --full-on-mismatch 2>"$WORK/replay.err" | sed 's/^/   /'
+  [ -s "$WORK/replay.json" ] || { tail -2 "$WORK/replay.err" | sed 's/^/   /' >&2; return 1; }
+  # A replay that could not run (endpoint error) is not a pass: require zero mismatches and zero errors.
+  python3 -I -c "import json,sys; r=json.load(open('$WORK/replay.json'))['totals']; sys.exit(1 if r.get('mismatch') or r.get('error') or r.get('no-receipt') else 0)"
+}
+
+for s in "${STEPS[@]}"; do
+  if "$s"; then echo "   PASS"; else echo "   FAIL"; FAILED=1; fi
+  echo
+done
+[ $FAILED -eq 0 ] && echo "ALL CHECKS PASSED" || { echo "SOME CHECKS FAILED"; exit 1; }
