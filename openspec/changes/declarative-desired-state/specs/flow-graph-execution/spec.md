@@ -150,7 +150,7 @@ A step SHALL spend only inventory reserved at the pinned block and credits enfor
 
 #### Scenario: Claim output on a Safe
 - **WHEN** a harvest is due on a Safe holder
-- **THEN** the claim, the swap and the add-liquidity calls form one batch that spends the simulated claim amounts and ends with the guard
+- **THEN** when the claim has enforceable projected credits, the claim, swap and add-liquidity calls form one batch that spends up to those credits and ends with the guard
 
 ### Requirement: Time gates defer steps
 A transition whose time gate is closed at the pinned block SHALL be shown as deferred with its earliest time (`W6109`) and MUST NOT produce an executable. All members of its `followed_by` group, and the bucket that feeds a deferred increase, SHALL defer with it.
@@ -683,10 +683,10 @@ The surplus of an output token SHALL be split over the buckets that swapped into
 - **THEN** settlement records residual earmarks of 6 and 4 units for the two stakes, both locked to the destination, and the next plan releases exactly the second stake's 4 units with `W6114`
 
 ### Requirement: Atomic holders spend simulated proceeds in the same batch
-On an atomic holder, a due harvest SHALL be simulated first as a preview at the pinned block (at most once per plan), and its proceeds, less a haircut equal to the mandate's slippage limit, MAY be spent in the same batch as projected bucket inputs, protected by revert on insufficient balance and the guard's floors. A shortfall found by the gate simulation SHALL abort the run before broadcast.
+On an atomic holder, a due harvest SHALL be simulated first as a preview at the pinned block (at most once per plan), and its proceeds, less a haircut equal to the mandate’s slippage limit, MAY be spent in that batch up to an inclusion-enforced lower bound per source, origin, asset and leg. Uncovered proceeds SHALL be available to consume through receipt-backed earmarks. A shortfall found by the gate simulation SHALL abort the run before broadcast.
 
 #### Scenario: Safe compounding batch
-- **WHEN** a harvest is due on a Safe
+- **WHEN** a harvest is due on a Safe and the producer enforces the projected input shares at inclusion
 - **THEN** one batch claims, swaps, increases and allocates, opened by the snapshot and closed by the guard
 
 ### Requirement: Safe policy passes use frozen preview eligibility
@@ -708,7 +708,15 @@ Settlement SHALL split each actual receipt proceed across the declared legs befo
 - **THEN** settlement records 50 spent by the source and 50 unspent `Harvest` for the recipient
 
 ### Requirement: Projected debits require per-leg coverage
-The gate SHALL refuse a Safe batch before signing if a leg’s simulated shares cannot cover its projected debit. Settlement SHALL refuse an included receipt whose per-leg shares cannot cover its executed debits, leaving the records untouched.
+The plan SHALL spend projected credits only under enforced per-leg bounds. The gate SHALL refuse a batch whose simulated shares fall below its debits. If an included receipt still fails coverage, settlement SHALL atomically pause the run with the canonical receipt and its holds preserved.
+
+#### Scenario: The producer can change the log partition
+- **WHEN** a producer guarantees two units in total but may emit two one-unit proceeds logs for an equal split
+- **THEN** the first leg has no enforceable one-unit credit. It waits for receipt-backed input, even if simulation produced one two-unit log
+
+#### Scenario: Canonical reconciliation remains unresolved
+- **WHEN** an included receipt fails per-leg reconciliation
+- **THEN** the durable reconciliation-required state retains its canonical receipt and reservations. Automatic recovery pauses with no rebroadcast, further writes on that holder and chain, or fabricated earmarks
 
 #### Scenario: A receipt has sufficient total proceeds but a leg falls short
 - **WHEN** a policy splits each of two one-unit receipt logs equally with remainder to the last leg, and the first leg has an executed projected debit of one unit

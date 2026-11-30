@@ -76,7 +76,7 @@ A mandatory bound with no permitted mode refuses the step (`E7100`); the plan re
 
 ### 4. Only enforced credits are spendable (`INV-DS-05`)
 
-- Within one approved plan a step may spend inventory reserved at the pinned block plus credits enforced on-chain: `Reserved`, `EnforcedByBound` (an earlier step's own bound), or `GuardBatch` (an atomic holder only, inside the same batch, protected by the guard's balance and spend checks). Harvest proceeds spent as `GuardBatch` credits are the preview's simulated amounts less a slippage haircut; at settlement the receipt's proceeds are matched to them per source, origin and asset, and the excess is earmarked for a later round.
+- A plan can spend `Reserved` inventory and on-chain-enforced `EnforcedByBound` and `GuardBatch` credits. A projected harvest leg in a Safe uses at most its haircut preview share and its enforced lower bound for that source, origin, asset and leg. Uncovered proceeds wait for a settled receipt. Settlement splits the actual proceeds before subtracting executed debits from each leg. Unspent legs keep `Harvest` earmarks and the excess on spent legs becomes `Residual`.
 - An `Unenforced` yield (a reward claim on an EOA) is recorded from its receipt as earmarked proceeds for its position; the next plan spends it. Spending it in the same round is `E7101`.
 - Fee-on-transfer and rebasing assets are never chained. Allowances are observed state: a leftover allowance is drift and is revoked.
 
