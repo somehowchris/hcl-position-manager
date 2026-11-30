@@ -528,4 +528,3 @@ At settlement each receipt proceed SHALL be matched to its projected spend by so
 #### Scenario: Claim larger than projected
 - **WHEN** a Safe batch spent 99.5 AERO of projected emissions and the receipt shows 100.2 AERO
 - **THEN** the 0.7 AERO excess is split by the legs into residual earmarks and the projected 99.5 is recorded as spent
-
