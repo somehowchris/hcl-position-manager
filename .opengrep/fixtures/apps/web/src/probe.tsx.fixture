@@ -1,0 +1,17 @@
+// Fixture: Glacier Ledger Web UI guards (SPEC-10, SPEC-11, ADR-001).
+// ruleid: hpm-web-no-arbitrary-tailwind-font
+const FONT = "text-[13px] font-medium";
+// ruleid: hpm-web-no-banned-slop-utilities
+const SLOP = "bg-gradient-to-r from-sky-50 to-white";
+// ruleid: hpm-web-no-unsafe-dom-or-direct-indexer-api
+const PRICES = "https://api.etherscan.io/api?module=stats";
+// ok: hpm-web-no-arbitrary-tailwind-font, hpm-web-no-banned-slop-utilities
+const CALM = "text-sm text-slate-700";
+
+export function Probe({ html }: { html: string }) {
+  // ruleid: hpm-web-no-console-calls
+  console.log("render", PRICES);
+  // ruleid: hpm-web-no-unsafe-dom-or-direct-indexer-api
+  const props = { dangerouslySetInnerHTML: { __html: html } };
+  return <div className={`${FONT} ${SLOP} ${CALM}`} {...props} />;
+}

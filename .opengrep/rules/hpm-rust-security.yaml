@@ -328,7 +328,8 @@ rules:
       category: architecture
       hpm_spec: "RUST_STANDARDS"
     patterns:
-      - pattern-regex: '^[^\n]*\bdyn\s+[A-Za-z_][A-Za-z0-9_:]*[^\n]*'
+      # `dyn` and its trait on one line: a comment that ends in "dyn" must not join the next line.
+      - pattern-regex: '^[^\n]*\bdyn[ \t]+[A-Za-z_][A-Za-z0-9_:]*[^\n]*'
       - pattern-not-regex: '^[ \t]*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
