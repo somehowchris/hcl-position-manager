@@ -17,6 +17,7 @@
 pub mod amount;
 pub mod canonical;
 pub mod chain;
+pub mod desired_ids;
 pub mod diag;
 pub mod dto;
 pub mod error;
@@ -28,6 +29,10 @@ pub mod stage;
 pub use amount::{BaseValue, Bps, Debt, Health, Quantity, Ratio, Shares, Sign, SignedBaseValue};
 pub use canonical::CanonicalWriter;
 pub use chain::{BlockRef, Chain, ChainId, UnixMs};
+pub use desired_ids::{
+    EarmarkKey, ExecutableId, IdError, IntentId, MAX_INSTANCE_KEY_LEN, PolicyId, ResourceAddress,
+    ResourceTypeRef, RunId,
+};
 pub use diag::{
     DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel, FixApplicability, Remediation,
     Severity, TextEdit,
