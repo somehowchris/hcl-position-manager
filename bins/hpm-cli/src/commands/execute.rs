@@ -121,10 +121,11 @@ struct ExecuteJsonOutput {
 ///
 /// # Errors
 ///
-/// Returns [`CliError::PolicyBlocked`] (exit 2) on missing/mismatched `approval_digest` or hazard
-/// alert, [`CliError::SimulationRevert`] (exit 3) on REVM revert, [`CliError::UserAborted`]
-/// (exit 4) on operator abort, or [`CliError::Usage`] (exit 7) if neither `--keystore` nor
-/// `--unsigned-out` is supplied.
+/// Returns [`CliError::PolicyBlocked`] (exit 2) on missing/mismatched `approval_digest`, hazard
+/// alert, or a `--keystore` run without live fork + onchain guard provenance (`FC-01`/`FC-10`,
+/// checked before the digest), [`CliError::SimulationRevert`] (exit 3) on REVM revert,
+/// [`CliError::UserAborted`] (exit 4) on operator abort, or [`CliError::Usage`] (exit 7) if
+/// neither `--keystore` nor `--unsigned-out` is supplied.
 #[expect(
     clippy::too_many_lines,
     reason = "enforces compile -> REVM sim -> 6-zone safety screen -> explicit approval_digest -> unsigned export OR non-echoing keystore broadcast"
@@ -242,6 +243,15 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
         ));
     };
 
+    // 3b. STRICT `FC-01` / `FC-10` FAIL-CLOSED GATE for `--keystore`: NEVER sign or live-broadcast an
+    //     offline-witness bundle or a bundle whose terminal `HpmPostConditionGuard` was not verified
+    //     onchain! This depends only on simulation provenance, so it runs BEFORE the approval digest
+    //     check: an offline-witness digest binds the current wall-clock second (`expires_at`), and a
+    //     stale or wrong digest must not mask the provenance refusal (nor prompt for approval first).
+    if args.keystore.is_some() {
+        ensure_live_broadcast_provenance(simulated.simulation_mode, simulated.guard_status)?;
+    }
+
     // 4. Explicit approval_digest verification (`INV-CLI-07`: ZERO blind `--yes`, NEVER self-approves!).
     let approved_digest =
         verify_explicit_approval(args.approve_digest.as_deref(), cert, ctx.interactive)?;
@@ -332,17 +342,8 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
         return Ok(());
     }
 
-    // 5b. Encrypted keystore signing + Journal-Before-Broadcast execution path (`--keystore <PATH>`)
-    // STRICT `FC-01` / `FC-10` FAIL-CLOSED GATE: NEVER sign or live-broadcast an offline-witness
-    // bundle or a bundle whose terminal `HpmPostConditionGuard` was not verified onchain!
-    if simulated.simulation_mode != SimulationMode::LiveFork
-        || simulated.guard_status != GuardVerificationStatus::VerifiedOnchain
-    {
-        return Err(CliError::policy_blocked(
-            "FC-01/FC-10: `--keystore` live broadcast requires live RPC fork simulation (`--rpc-url`) AND an onchain HpmPostConditionGuard (`--guard-address`) verified at the pinned block to match CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH; refusing to broadcast offline-witness bundle",
-        ));
-    }
-
+    // 5b. Encrypted keystore signing + Journal-Before-Broadcast execution path (`--keystore <PATH>`).
+    //     The `FC-01` / `FC-10` live-provenance gate already ran at step 3b.
     let Some(ref ks_path) = args.keystore else {
         return Err(CliError::usage("missing --keystore or --unsigned-out"));
     };
@@ -449,6 +450,22 @@ fn verify_explicit_approval(
     Ok(cert.approval_digest)
 }
 
+/// `FC-01` / `FC-10`: `--keystore` signing and live broadcast require a live RPC fork simulation
+/// AND an `HpmPostConditionGuard` verified onchain at the pinned block.
+fn ensure_live_broadcast_provenance(
+    simulation_mode: SimulationMode,
+    guard_status: GuardVerificationStatus,
+) -> Result<(), CliError> {
+    if simulation_mode != SimulationMode::LiveFork
+        || guard_status != GuardVerificationStatus::VerifiedOnchain
+    {
+        return Err(CliError::policy_blocked(
+            "FC-01/FC-10: `--keystore` live broadcast requires live RPC fork simulation (`--rpc-url`) AND an onchain HpmPostConditionGuard (`--guard-address`) verified at the pinned block to match CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH; refusing to broadcast offline-witness bundle",
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_certificate_not_expired(
     cert: &SimulationCertificate,
     now_secs: u64,
@@ -467,8 +484,44 @@ mod tests {
     use alloy_primitives::B256;
     use hpm_domain::{BlockRef, Chain, SimulationCertificate};
 
-    use super::ensure_certificate_not_expired;
+    use super::{ensure_certificate_not_expired, ensure_live_broadcast_provenance};
     use crate::error::CliError;
+    use crate::lowering_bridge::{GuardVerificationStatus, SimulationMode};
+
+    #[test]
+    fn fc01_fc10_keystore_gate_requires_live_fork_and_onchain_guard() -> Result<(), String> {
+        if let Err(err) = ensure_live_broadcast_provenance(
+            SimulationMode::LiveFork,
+            GuardVerificationStatus::VerifiedOnchain,
+        ) {
+            return Err(format!("live fork + verified guard must pass, got {err}"));
+        }
+        for (mode, guard) in [
+            (
+                SimulationMode::OfflineWitness,
+                GuardVerificationStatus::OfflineWitnessOnly,
+            ),
+            (
+                SimulationMode::OfflineWitness,
+                GuardVerificationStatus::VerifiedOnchain,
+            ),
+            (
+                SimulationMode::LiveFork,
+                GuardVerificationStatus::OfflineWitnessOnly,
+            ),
+        ] {
+            match ensure_live_broadcast_provenance(mode, guard) {
+                Err(CliError::PolicyBlocked { ref detail })
+                    if detail.starts_with("FC-01/FC-10") => {}
+                other => {
+                    return Err(format!(
+                        "{mode:?} + {guard:?} must fail closed with FC-01/FC-10, got {other:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn fc01_certificate_expiry_gate_rejects_expired_and_accepts_fresh() -> Result<(), String> {
