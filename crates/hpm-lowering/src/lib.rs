@@ -28,9 +28,8 @@ use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
 use hpm_domain::{DiagCode, ExecutionTarget};
 use hpm_execution_ir::{
-    BackendCapFlags, IrError, LoweredBundle, LoweredPayload, PostConditionCommitment,
-    SealedCodePin, SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope,
-    backend_capabilities,
+    IrError, LoweredBundle, LoweredPayload, PostConditionCommitment, SealedCodePin,
+    SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope, backend_capabilities,
 };
 use hpm_registry::ProxyKind;
 
@@ -1150,20 +1149,13 @@ fn lower_weiroll_target(
     let caps = backend_capabilities(ExecutionTarget::Weiroll);
     let mut sum_value = U256::ZERO;
     for (idx, call) in calls.iter().enumerate() {
-        if call.caller_context == CallerContextRequirement::RequiresOriginMsgSender
-            && !caps
-                .flags
-                .contains(BackendCapFlags::PRESERVES_ORIGIN_MSG_SENDER)
-        {
-            return Err(LoweringError::UnsupportedCapability {
-                code: DiagCode::E4005,
-                target: ExecutionTarget::Weiroll,
-                capability: "PRESERVES_ORIGIN_MSG_SENDER",
-                detail: format!(
-                    "call #{idx} requires msg.sender == originating EOA, but Weiroll VM executes calls from the VM/smart-account address"
-                ),
-            });
-        }
+        spec::require_caller_context(
+            idx,
+            call,
+            ExecutionTarget::Weiroll,
+            caps.flags,
+            "the Weiroll VM (the smart-account address)",
+        )?;
         sum_value = sum_value.checked_add(call.native_value).ok_or_else(|| {
             LoweringError::InvalidCallSpec("Weiroll native ETH value sum overflow".to_owned())
         })?;
