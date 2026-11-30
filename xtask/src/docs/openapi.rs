@@ -18,7 +18,7 @@ const VOCS_METHODS: [&str; 8] = [
 /// Tag extensions that change a Vocs group's route, name or kind.
 const ROUTE_TAG_EXTENSIONS: [&str; 3] = ["x-traitTag", "x-displayName", "x-pagePath"];
 /// Directory of the override pages, relative to `apps/docs/`.
-const OVERRIDE_DIR: &str = "docs/pages/api";
+pub(super) const OVERRIDE_DIR: &str = "docs/pages/api";
 
 pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Result<(), String> {
     let fixture_path = workspace_root
@@ -69,6 +69,10 @@ struct GroupDraft<'a> {
 /// only from a page at the exact route). They mirror the generated header with Vocs'
 /// `# title [subtitle]` syntax, the index re-adds `<OpenApi.Endpoints />`, and
 /// `searchPriority: 0` keeps them out of search.
+///
+/// Known Vocs artefact: Vocs wraps an override in `<div data-v-openapi-intro id={group.id}>` and
+/// slugs the `# {name}` heading to the same id, so each group page carries `id="{name}"` twice.
+/// `#{name}` still lands on the group header, and nothing links to it.
 fn emit_override_pages(spec: &Value, files: &mut GeneratedFiles) -> Result<(), String> {
     let title = info_text(spec, "title")?;
     let description = info_text(spec, "description")?;
@@ -107,10 +111,13 @@ fn info_text<'a>(spec: &'a Value, field: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("openapi.json: `info.{field}` must be a string"))
 }
 
-/// The `OpenAPI` groups Vocs 2.14.1 mounts, in its order: declared tags first, then undeclared
-/// first tags as operations reach them; each operation joins the group of its first tag (or
-/// `default`), and groups without operations are dropped. Fails closed on everything that would
-/// give a group a different route or id than its name.
+/// The `OpenAPI` groups Vocs 2.14.1 mounts: declared tags first, in order, then undeclared first
+/// tags; each operation joins the group of its first tag (or `default`), and groups without
+/// operations are dropped. Vocs walks `paths` in document order, but `serde_json` (built without
+/// `preserve_order`) yields them sorted by key here. That changes only the order of undeclared
+/// groups and of error reports, never the output: pages are keyed by group name, and every id
+/// collision fails closed in any order. Fails closed on everything that would give a group a
+/// different route or id than its name.
 fn api_groups(spec: &Value) -> Result<Vec<ApiGroup<'_>>, String> {
     if spec.get("webhooks").is_some() {
         return Err(String::from(
@@ -164,8 +171,8 @@ fn declared_groups(spec: &Value) -> Result<Vec<GroupDraft<'_>>, String> {
     Ok(drafts)
 }
 
-/// Assigns every operation to the group of its first tag and returns the operation ids in
-/// document order.
+/// Assigns every operation to the group of its first tag and returns the operation ids, with
+/// `paths` in key order (see [`api_groups`]).
 fn assign_operations<'a>(
     spec: &'a Value,
     drafts: &mut Vec<GroupDraft<'a>>,
@@ -509,14 +516,14 @@ mod tests {
         let op = |id: &str, tag: &str| json!({ "operationId": id, "tags": [tag] });
         let cases = [
             (
-                "operation id equal to a tag",
+                "used twice",
                 spec(
                     &json!([{ "name": "alpha" }]),
                     &json!({ "/a": { "get": op("alpha", "alpha") } }),
                 ),
             ),
             (
-                "tag that github-slugger changes",
+                "is not a github-slugger fixed point",
                 spec(
                     &json!([{ "name": "Foo Bar" }]),
                     &json!({ "/a": { "get": op("get_a", "Foo Bar") } }),
@@ -551,21 +558,23 @@ mod tests {
                 ),
             ),
             (
-                "missing operationId",
+                "has no `operationId`",
                 spec(
                     &json!([]),
                     &json!({ "/a": { "get": { "tags": ["alpha"] } } }),
                 ),
             ),
         ];
-        for (what, case) in cases {
-            assert!(api_groups(&case).is_err(), "{what} must fail closed");
+        for (reason, case) in cases {
+            let err = api_groups(&case).expect_err("the case fails closed");
+            assert!(err.contains(reason), "expected `{reason}`: {err}");
         }
         let mut webhooks = sample();
         if let Some(obj) = webhooks.as_object_mut() {
             obj.insert(String::from("webhooks"), json!({}));
         }
-        assert!(api_groups(&webhooks).is_err(), "webhooks must fail closed");
+        let err = api_groups(&webhooks).expect_err("webhooks fail closed");
+        assert!(err.contains("`webhooks`"), "{err}");
         assert!(api_groups(&sample()).is_ok(), "the sample itself passes");
     }
 

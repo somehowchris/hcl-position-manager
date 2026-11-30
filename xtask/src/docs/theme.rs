@@ -34,7 +34,8 @@ const BAR_TOKENS: [(&str, &str); 4] = [
 const TOKEN_LAYER: &str = "tokens";
 /// The palette is the first `:root` block of the layer that declares this property.
 const TOKEN_BLOCK_MARKER: &str = "--canvas:";
-/// Selector of the per-scheme overrides `apps/web` applies in dark mode.
+/// Selector of the per-scheme overrides `apps/web` applies in dark mode. Quote style, whitespace
+/// and a `:root` qualifier do not matter (see [`is_dark_scheme_selector`]).
 const DARK_SELECTOR: &str = "[data-scheme=\"dark\"]";
 
 /// One palette entry: a token name without its `--` prefix and its light and dark values, with
@@ -100,13 +101,20 @@ pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Res
 fn parse_palette(source: &str) -> Result<Palette, String> {
     let clean = strip_comments(source)?;
     let layer = layer_body(&clean, TOKEN_LAYER)?;
-    let root = rule_bodies(layer, ":root")?
+    let root = rule_bodies(layer, |prelude| prelude == ":root")?
         .into_iter()
         .find(|body| body.contains(TOKEN_BLOCK_MARKER))
         .ok_or_else(|| {
             format!("no `:root` block in `@layer {TOKEN_LAYER}` declares `{TOKEN_BLOCK_MARKER}`")
         })?;
-    let dark = rule_bodies(layer, DARK_SELECTOR)?.join(";");
+    // Without the dark rules, the CTA aliases would silently lose their dark half.
+    let dark_rules = rule_bodies(layer, is_dark_scheme_selector)?;
+    if dark_rules.is_empty() {
+        return Err(format!(
+            "no `{DARK_SELECTOR}` rule in `@layer {TOKEN_LAYER}`; the dark half of the CTA aliases comes from it (selector renamed?)"
+        ));
+    }
+    let dark = dark_rules.join(";");
 
     let tokens = parse_tokens(&declarations(root)?)?;
     let aliases = fold_aliases(root, &dark, &tokens)?;
@@ -173,9 +181,19 @@ fn layer_body<'a>(source: &'a str, layer: &str) -> Result<&'a str, String> {
     Err(format!("missing `@layer {layer} {{ … }}` block"))
 }
 
-/// Every top-level `{selector} { … }` body inside `layer`, in source order. Nested rules (such as
-/// those inside `@media`) are not descended into.
-fn rule_bodies<'a>(layer: &'a str, selector: &str) -> Result<Vec<&'a str>, String> {
+/// True for [`DARK_SELECTOR`] in any quote style (or none), with any whitespace, and with or
+/// without a `:root` qualifier.
+fn is_dark_scheme_selector(prelude: &str) -> bool {
+    let bare: String = prelude
+        .chars()
+        .filter(|c| !(c.is_whitespace() || matches!(c, '"' | '\'')))
+        .collect();
+    bare.strip_prefix(":root").unwrap_or(&bare) == "[data-scheme=dark]"
+}
+
+/// Every top-level rule body inside `layer` whose whitespace-collapsed selector satisfies
+/// `matches`, in source order. Nested rules (such as those inside `@media`) are not descended into.
+fn rule_bodies(layer: &str, matches: impl Fn(&str) -> bool) -> Result<Vec<&str>, String> {
     let mut bodies = Vec::new();
     let mut pos = 0_usize;
     while let Some(rest) = layer.get(pos..) {
@@ -188,7 +206,7 @@ fn rule_bodies<'a>(layer: &'a str, selector: &str) -> Result<Vec<&'a str>, Strin
                 let body_start = pos.saturating_add(stop).saturating_add(1);
                 let end = block_end(layer, body_start)
                     .map_err(|e| format!("`{}`: {e}", collapse_whitespace(prelude)))?;
-                if collapse_whitespace(prelude) == selector {
+                if matches(&collapse_whitespace(prelude)) {
                     bodies.push(layer.get(body_start..end).unwrap_or(""));
                 }
                 pos = end.saturating_add(1);
@@ -415,6 +433,27 @@ pub(super) fn rustdoc_bar_css(palette: &Palette) -> Result<String, String> {
     ))
 }
 
+/// Every hex colour in `text`: `#` and 3, 4, 6 or 8 hex digits, then a non-identifier character.
+/// Shared by the `docs check` theme lint and the rustdoc index test.
+pub(super) fn hex_colours(text: &str) -> Vec<&str> {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    text.match_indices('#')
+        .filter_map(|(idx, _)| {
+            let rest = text.get(idx.saturating_add(1)..)?;
+            let digits = rest
+                .find(|c: char| !c.is_ascii_hexdigit())
+                .unwrap_or(rest.len());
+            let ends_word = rest
+                .get(digits..)
+                .and_then(|tail| tail.chars().next())
+                .is_none_or(|c| !is_ident(c));
+            (matches!(digits, 3 | 4 | 6 | 8) && ends_word)
+                .then(|| text.get(idx..idx.saturating_add(digits).saturating_add(1)))
+                .flatten()
+        })
+        .collect()
+}
+
 /// The token names after every `var(--gl-` in `text`. A `var(--gl-*)` wildcard in prose names no
 /// token and is skipped.
 pub(super) fn gl_token_refs(text: &str) -> Vec<&str> {
@@ -594,24 +633,48 @@ mod tests {
     #[test]
     fn rejects_unterminated_declaration() {
         let open_paren = FIXTURE.replace("oklch(0.975 0.008 84));", "oklch(0.975 0.008 84);");
-        assert!(
-            parse_palette(&open_paren).is_err(),
-            "a value with an unclosed bracket is rejected"
-        );
+        let err = parse_palette(&open_paren).expect_err("unclosed bracket rejected");
+        assert!(err.contains("unterminated bracket"), "{err}");
         let open_block = "@layer tokens { :root { --canvas: light-dark(a, b);";
-        assert!(
-            parse_palette(open_block).is_err(),
-            "an unterminated block is rejected"
-        );
+        let err = parse_palette(open_block).expect_err("unterminated block rejected");
+        assert!(err.contains("unterminated `{` block"), "{err}");
         let open_comment = FIXTURE.replace("/* Surfaces */", "/* Surfaces");
-        assert!(
-            parse_palette(&open_comment).is_err(),
-            "an unterminated comment is rejected"
-        );
+        let err = parse_palette(&open_comment).expect_err("unterminated comment rejected");
+        assert!(err.contains("unterminated `/*` comment"), "{err}");
         let no_colon = FIXTURE.replace("--paper:     var(--canvas);", "--paper var(--canvas);");
-        assert!(
-            parse_palette(&no_colon).is_err(),
-            "a declaration without a colon is rejected"
+        let err = parse_palette(&no_colon).expect_err("declaration without a colon rejected");
+        assert!(err.contains("has no `:`"), "{err}");
+    }
+
+    #[test]
+    fn rejects_missing_dark_scheme_rule() {
+        let renamed = FIXTURE.replace("[data-scheme=\"dark\"]", "[data-theme=\"dark\"]");
+        let err = parse_palette(&renamed).expect_err("a renamed dark rule fails closed");
+        assert!(err.contains("[data-scheme=\"dark\"]"), "{err}");
+        for variant in [
+            ":root[data-scheme=\"dark\"]",
+            "[data-scheme='dark']",
+            ":root[data-scheme = dark]",
+        ] {
+            let css = render_tokens_css(
+                &parse_palette(&FIXTURE.replace("[data-scheme=\"dark\"]", variant))
+                    .expect("equivalent dark selector parses"),
+            );
+            assert!(
+                css.contains("--gl-cta-fg: light-dark(var(--gl-on-glacier), var(--gl-canvas));"),
+                "`{variant}` keeps the dark override: {css}"
+            );
+        }
+    }
+
+    #[test]
+    fn hex_colours_finds_colours_only() {
+        assert_eq!(
+            hex_colours(
+                "a { color: #fff; border: 1px solid #d7dde4 } #main-x #abcdefabc #12345 #1234"
+            ),
+            ["#fff", "#d7dde4", "#1234"],
+            "3, 4, 6 and 8 digits are colours; ids, 5 digits and long runs are not"
         );
     }
 
