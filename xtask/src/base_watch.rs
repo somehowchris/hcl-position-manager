@@ -8,12 +8,19 @@
 //! - `pins`: prints `base_node_commit=<sha>` and `source_commit=<sha>` (for `$GITHUB_OUTPUT`),
 //!   read from `scripts/base-anvil/install.sh` with `check-base-rev`'s parser, which follows Bash's
 //!   word rule.
-//! - `schedule <pinned config.rs> <released config.rs>`: resolves every `*_timestamp` and
-//!   `*_block` field of `const MAINNET: ChainConfig` in each file to its value (integer literals,
-//!   `Some(…)`, `None`, and constants of the same file, followed through) and prints `same`, or
-//!   `drift` and one `- field: value` / `+ field: value` line per difference. A field it cannot
-//!   evaluate is an error, so a schedule the watch cannot read fails the job instead of passing
-//!   as unchanged.
+//! - `schedule <pinned config.rs> <released config.rs> <pinned upgrade.rs> <released
+//!   upgrade.rs>`: compares what `ChainUpgrades::mainnet()` is built from at the two commits and
+//!   prints `same`, or `drift` and one `- item: value` / `+ item: value` line per difference:
+//!   - every field of `const MAINNET: ChainConfig`. A `*_timestamp` or `*_block` field is
+//!     resolved to its value (integer literals, `Some(…)`, `None`, and constants of the same
+//!     file, followed through), and one it cannot evaluate is an error, so a schedule the watch
+//!     cannot read fails the job instead of passing as unchanged. Any other field is compared by
+//!     value when it evaluates, else by its tokens and those of the constants it names; a new
+//!     field shows as drift;
+//!   - the tokens (doc comments aside) of `ChainConfig::upgrade_config` and
+//!     `ChainConfig::mainnet` in `config.rs`, and of `BaseUpgradeExt`'s `mainnet`, `forks_for`
+//!     and `from_timestamp` in `upgrade.rs`, which map those fields onto the upgrade ladder. A
+//!     missing function is an error.
 //! - `anvil-lock <Cargo.lock> <commit> <Cargo.toml> [<Cargo config>…]`: base-anvil's build must
 //!   take the pinned tree from `base/base` at `<commit>` (`BASE_NODE_COMMIT`). The names of the
 //!   tree's packages come from Cargo's checkout of that commit for this workspace (the one
@@ -29,7 +36,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use syn::{Expr, Item, Lit, Member};
+use proc_macro2::{TokenStream, TokenTree};
+use quote::ToTokens;
+use syn::{Attribute, Expr, ImplItem, Item, Lit, Member, TraitItem, Type};
 use toml::{Table, Value};
 
 use crate::base_rev::{
@@ -46,10 +55,19 @@ const MAINNET_CONST: &str = "MAINNET";
 /// How deep a chain of constants may go before it counts as a cycle.
 const MAX_CONST_DEPTH: usize = 16;
 
+/// The `ChainConfig` methods in `config.rs` that turn `MAINNET` into the upgrade ladder.
+const CONFIG_FUNCTIONS: [&str; 2] = ["upgrade_config", "mainnet"];
+
+/// The `BaseUpgradeExt` functions in `upgrade.rs` that build and read the upgrade ladder: the
+/// trait's default `mainnet` and the implementation's `forks_for` and `from_timestamp`.
+const LADDER_TRAIT: &str = "BaseUpgradeExt";
+const LADDER_TRAIT_FUNCTIONS: [&str; 1] = ["mainnet"];
+const LADDER_IMPL_FUNCTIONS: [&str; 2] = ["forks_for", "from_timestamp"];
+
 /// The package base-anvil compiles Base's precompiles from; its build must contain it.
 const PRECOMPILES_PACKAGE: &str = "base-common-precompiles";
 
-const USAGE: &str = "usage: xtask base-watch <pins | schedule <pinned config.rs> <released config.rs> | anvil-lock <Cargo.lock> <commit> <Cargo.toml> [<Cargo config>...]>";
+const USAGE: &str = "usage: xtask base-watch <pins | schedule <pinned config.rs> <released config.rs> <pinned upgrade.rs> <released upgrade.rs> | anvil-lock <Cargo.lock> <commit> <Cargo.toml> [<Cargo config>...]>";
 
 /// One schedule field's value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,8 +90,27 @@ impl fmt::Display for Activation {
     }
 }
 
-/// Base mainnet's schedule in one `config.rs`, in field order.
-type Schedule = Vec<(String, Activation)>;
+/// One compared item: a resolved schedule value, or tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Entry {
+    /// A `MAINNET` field resolved to its value.
+    Value(Activation),
+    /// A field that does not evaluate, or a function: its tokens.
+    Tokens(String),
+}
+
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Value(value) => value.fmt(f),
+            Self::Tokens(tokens) => f.write_str(tokens),
+        }
+    }
+}
+
+/// What Base mainnet's schedule is built from, in file order: `MAINNET`'s fields, then the
+/// functions (`fn <name>`).
+type Schedule = Vec<(String, Entry)>;
 
 /// Why a `base-watch` subcommand could not give an answer.
 #[derive(Debug)]
@@ -103,6 +140,11 @@ enum WatchError {
     ConstCycle {
         file: String,
         field: String,
+    },
+    /// A function the schedule is built with is not where the watch looks for it.
+    NoFunction {
+        file: String,
+        function: String,
     },
     /// The commit argument is not a full commit id.
     Commit(String),
@@ -149,6 +191,11 @@ impl fmt::Display for WatchError {
                 "{file}: `{MAINNET_CONST}.{field}` follows more than {MAX_CONST_DEPTH} constants \
                  (a cycle?)"
             ),
+            Self::NoFunction { file, function } => write!(
+                f,
+                "{file} has no `{function}`, which builds Base's upgrade ladder; update xtask \
+                 base-watch for the new layout"
+            ),
             Self::Commit(raw) => write!(f, "`{raw}` is not a full lowercase commit id"),
             Self::NotTheCheckout { commit, checkout } => write!(
                 f,
@@ -193,10 +240,16 @@ fn dispatch(workspace_root: &Path, args: &[String]) -> Result<String, WatchError
         [command] if command == "pins" => {
             pins(&read(&workspace_root.join(INSTALL_SCRIPT), INSTALL_SCRIPT)?)
         }
-        [command, pinned, released] if command == "schedule" => {
-            let pinned = mainnet_schedule(pinned, &read(Path::new(pinned), pinned)?)?;
-            let released = mainnet_schedule(released, &read(Path::new(released), released)?)?;
-            Ok(compare(&pinned, &released))
+        [command, pinned, released, pinned_ladder, released_ladder] if command == "schedule" => {
+            let side = |config: &str, ladder: &str| -> Result<Schedule, WatchError> {
+                let mut schedule = mainnet_schedule(config, &read(Path::new(config), config)?)?;
+                schedule.extend(ladder_functions(ladder, &read(Path::new(ladder), ladder)?)?);
+                Ok(schedule)
+            };
+            Ok(compare(
+                &side(pinned, pinned_ladder)?,
+                &side(released, released_ladder)?,
+            ))
         }
         [command, lock, commit, manifest, configs @ ..] if command == "anvil-lock" => {
             let commit =
@@ -237,12 +290,17 @@ fn pins(script: &str) -> Result<String, WatchError> {
     Ok(format!("base_node_commit={node}\nsource_commit={source}"))
 }
 
-/// Base mainnet's schedule in the `config.rs` text `source` (named `file` in errors).
-fn mainnet_schedule(file: &str, source: &str) -> Result<Schedule, WatchError> {
-    let parsed = syn::parse_file(source).map_err(|err| WatchError::Parse {
+fn parse_rust(file: &str, source: &str) -> Result<syn::File, WatchError> {
+    syn::parse_file(source).map_err(|err| WatchError::Parse {
         file: String::from(file),
         reason: err.to_string(),
-    })?;
+    })
+}
+
+/// Base mainnet's schedule in the `config.rs` text `source` (named `file` in errors): every
+/// `MAINNET` field, then the [`CONFIG_FUNCTIONS`] of `impl ChainConfig`.
+fn mainnet_schedule(file: &str, source: &str) -> Result<Schedule, WatchError> {
+    let parsed = parse_rust(file, source)?;
     let consts: BTreeMap<String, &Expr> = parsed
         .items
         .iter()
@@ -278,20 +336,129 @@ fn mainnet_schedule(file: &str, source: &str) -> Result<Schedule, WatchError> {
         consts: &consts,
     };
     let mut schedule = Schedule::new();
+    let mut activations = 0_usize;
     for field in &mainnet.fields {
         let Member::Named(name) = &field.member else {
-            continue;
+            return Err(WatchError::Unsupported {
+                file: String::from(file),
+                field: field.member.to_token_stream().to_string(),
+                kind: "an unnamed field",
+            });
         };
         let name = name.to_string();
-        if name.ends_with("_timestamp") || name.ends_with("_block") {
-            let value = evaluator.eval(&name, &field.expr, 0)?;
-            schedule.push((name, value));
-        }
+        let entry = if name.ends_with("_timestamp") || name.ends_with("_block") {
+            activations = activations.saturating_add(1);
+            Entry::Value(evaluator.eval(&name, &field.expr, 0)?)
+        } else {
+            evaluator.eval(&name, &field.expr, 0).map_or_else(
+                |_| Entry::Tokens(evaluator.tokens_with_consts(&field.expr)),
+                Entry::Value,
+            )
+        };
+        schedule.push((name, entry));
     }
-    if schedule.is_empty() {
+    if activations == 0 {
         return Err(no_schedule());
     }
+    for function in CONFIG_FUNCTIONS {
+        let found = parsed.items.iter().find_map(|item| match item {
+            Item::Impl(block)
+                if block.trait_.is_none() && names_type(&block.self_ty, "ChainConfig") =>
+            {
+                impl_function(&block.items, function)
+            }
+            _ => None,
+        });
+        schedule.push(function_entry(
+            file,
+            &format!("ChainConfig::{function}"),
+            found,
+        )?);
+    }
     Ok(schedule)
+}
+
+/// The [`LADDER_TRAIT_FUNCTIONS`] and [`LADDER_IMPL_FUNCTIONS`] of `BaseUpgradeExt` in the
+/// `upgrade.rs` text `source` (named `file` in errors).
+fn ladder_functions(file: &str, source: &str) -> Result<Schedule, WatchError> {
+    let parsed = parse_rust(file, source)?;
+    let mut functions = Schedule::new();
+    for function in LADDER_TRAIT_FUNCTIONS {
+        let found = parsed.items.iter().find_map(|item| match item {
+            Item::Trait(definition) if definition.ident == LADDER_TRAIT => {
+                definition.items.iter().find_map(|item| match item {
+                    TraitItem::Fn(method) if method.sig.ident == function => {
+                        let mut method = method.clone();
+                        method.attrs.retain(not_doc);
+                        Some(method.to_token_stream().to_string())
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        });
+        functions.push(function_entry(
+            file,
+            &format!("{LADDER_TRAIT}::{function}"),
+            found,
+        )?);
+    }
+    for function in LADDER_IMPL_FUNCTIONS {
+        let found = parsed.items.iter().find_map(|item| match item {
+            Item::Impl(block)
+                if block.trait_.as_ref().is_some_and(|(_, path, _)| {
+                    path.segments
+                        .last()
+                        .is_some_and(|last| last.ident == LADDER_TRAIT)
+                }) && names_type(&block.self_ty, "BaseUpgrade") =>
+            {
+                impl_function(&block.items, function)
+            }
+            _ => None,
+        });
+        functions.push(function_entry(
+            file,
+            &format!("BaseUpgrade::{function}"),
+            found,
+        )?);
+    }
+    Ok(functions)
+}
+
+/// Whether `ty` is the path type `name` (any module prefix).
+fn names_type(ty: &Type, name: &str) -> bool {
+    matches!(ty, Type::Path(path) if path.path.segments.last().is_some_and(|last| last.ident == name))
+}
+
+/// The tokens of `function` in an impl block, without its doc comments.
+fn impl_function(items: &[ImplItem], function: &str) -> Option<String> {
+    items.iter().find_map(|item| match item {
+        ImplItem::Fn(method) if method.sig.ident == function => {
+            let mut method = method.clone();
+            method.attrs.retain(not_doc);
+            Some(method.to_token_stream().to_string())
+        }
+        _ => None,
+    })
+}
+
+/// Whether `attr` is anything but a doc comment (`///` or `#[doc = …]`).
+fn not_doc(attr: &Attribute) -> bool {
+    !attr.path().is_ident("doc")
+}
+
+/// `fn <name>` and its tokens, or [`WatchError::NoFunction`].
+fn function_entry(
+    file: &str,
+    name: &str,
+    tokens: Option<String>,
+) -> Result<(String, Entry), WatchError> {
+    tokens
+        .map(|tokens| (format!("fn {name}"), Entry::Tokens(tokens)))
+        .ok_or_else(|| WatchError::NoFunction {
+            file: String::from(file),
+            function: format!("fn {name}"),
+        })
 }
 
 /// Evaluates schedule field expressions against the constants of one file.
@@ -301,6 +468,34 @@ struct Evaluator<'a> {
 }
 
 impl Evaluator<'_> {
+    /// The tokens of `expr`, followed by ` where NAME = <tokens>` for every constant of the file
+    /// it names (followed through, each once), so a change behind a name still shows.
+    fn tokens_with_consts(&self, expr: &Expr) -> String {
+        let mut text = expr.to_token_stream().to_string();
+        let mut named = Vec::new();
+        let mut pending = vec![expr.to_token_stream()];
+        while let Some(stream) = pending.pop() {
+            for ident in idents(stream) {
+                if named.contains(&ident) || named.len() >= MAX_CONST_DEPTH {
+                    continue;
+                }
+                if let Some(value) = self.consts.get(&ident) {
+                    pending.push(value.to_token_stream());
+                    named.push(ident);
+                }
+            }
+        }
+        for name in named {
+            if let Some(value) = self.consts.get(&name) {
+                text.push_str(" where ");
+                text.push_str(&name);
+                text.push_str(" = ");
+                text.push_str(&value.to_token_stream().to_string());
+            }
+        }
+        text
+    }
+
     fn unsupported(&self, field: &str, kind: &'static str) -> WatchError {
         WatchError::Unsupported {
             file: String::from(self.file),
@@ -364,20 +559,36 @@ impl Evaluator<'_> {
     }
 }
 
-/// `same`, or `drift` and the fields whose values differ.
+/// Every identifier in `stream`, in order, groups included.
+fn idents(stream: TokenStream) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![stream];
+    while let Some(stream) = pending.pop() {
+        for tree in stream {
+            match tree {
+                TokenTree::Ident(ident) => found.push(ident.to_string()),
+                TokenTree::Group(group) => pending.push(group.stream()),
+                TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+            }
+        }
+    }
+    found
+}
+
+/// `same`, or `drift` and the items whose values differ.
 fn compare(pinned: &Schedule, released: &Schedule) -> String {
-    let pinned_values: BTreeMap<&str, Activation> = pinned
+    let pinned_values: BTreeMap<&str, &Entry> = pinned
         .iter()
-        .map(|(field, value)| (field.as_str(), *value))
+        .map(|(field, value)| (field.as_str(), value))
         .collect();
-    let released_values: BTreeMap<&str, Activation> = released
+    let released_values: BTreeMap<&str, &Entry> = released
         .iter()
-        .map(|(field, value)| (field.as_str(), *value))
+        .map(|(field, value)| (field.as_str(), value))
         .collect();
     let mut lines = Vec::new();
     for (field, value) in pinned {
         match released_values.get(field.as_str()) {
-            Some(released) if released == value => {}
+            Some(released) if *released == value => {}
             Some(released) => {
                 lines.push(format!("- {field}: {value}"));
                 lines.push(format!("+ {field}: {released}"));
@@ -497,8 +708,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        Activation, AnvilBuild, WatchError, anvil_provenance, compare, dispatch, mainnet_schedule,
-        pins,
+        Activation, AnvilBuild, Entry, WatchError, anvil_provenance, compare, dispatch,
+        ladder_functions, mainnet_schedule, pins,
     };
     use crate::base_rev::CommitId;
     use crate::base_rev::{NODE_COMMIT_VAR, PinError};
@@ -506,8 +717,27 @@ mod tests {
     const PINNED: &str = "1111111111111111111111111111111111111111";
     const OTHER: &str = "2222222222222222222222222222222222222222";
 
+    /// The `impl ChainConfig` of base's `config.rs`: `mainnet` and `upgrade_config` (shortened).
+    const CONFIG_IMPL: &str = "impl ChainConfig {\n\
+         /// Base mainnet.\n\
+         pub const fn mainnet() -> &'static Self { &MAINNET }\n\
+         /// The upgrade activation timestamps.\n\
+         pub const fn upgrade_config(&self) -> UpgradeConfig {\n\
+             UpgradeConfig {\n\
+                 regolith_time: Some(self.regolith_timestamp),\n\
+                 base: BaseUpgradeConfig {\n\
+                     denim: self.denim_timestamp,\n\
+                     everest: self.everest_timestamp,\n\
+                     // Zenith is a genesis-only testing gate.\n\
+                     zenith: None,\n\
+                 },\n\
+             }\n\
+         }\n\
+     }\n";
+
     /// The shape of base's `crates/common/chains/src/config.rs`: helper constants, other
-    /// `ChainConfig`s, and the mainnet schedule with literals, `Some` and `None`.
+    /// `ChainConfig`s, the mainnet schedule with literals, `Some`, `None` and a macro, and the
+    /// `impl ChainConfig` ([`CONFIG_IMPL`]).
     fn config_rs(denim: &str, extra_items: &str) -> String {
         format!(
             "use alloy_primitives::{{address, b256}};\n\
@@ -523,17 +753,66 @@ mod tests {
                  denim_timestamp: {denim},\n\
                  everest_timestamp: None,\n\
                  genesis_l1_hash: b256!(\"5c13d307623a926cd31415036c8b7fa14572f9dac64528e857a470511fc30771\"),\n\
-             }};\n"
+             }};\n\
+             {CONFIG_IMPL}"
         )
     }
 
-    fn schedule_of(text: &str) -> Vec<(String, Activation)> {
+    /// The shape of base's `crates/common/chains/src/upgrade.rs` (shortened), with
+    /// `forks_for`'s body `ladder`.
+    fn upgrade_rs(ladder: &str) -> String {
+        format!(
+            "pub trait BaseUpgradeExt: Sized {{\n\
+                 fn forks_for(cfg: &ChainConfig) -> [(BaseUpgrade, ForkCondition); 14];\n\
+                 /// Base mainnet list of execution upgrades.\n\
+                 fn mainnet() -> [(BaseUpgrade, ForkCondition); 14] {{ Self::forks_for(ChainConfig::mainnet()) }}\n\
+                 fn from_timestamp(chain_spec: impl Upgrades, timestamp: u64) -> BaseUpgrade;\n\
+             }}\n\
+             impl BaseUpgradeExt for BaseUpgrade {{\n\
+                 fn forks_for(cfg: &ChainConfig) -> [(BaseUpgrade, ForkCondition); 14] {{ {ladder} }}\n\
+                 fn from_timestamp(chain_spec: impl Upgrades, timestamp: u64) -> BaseUpgrade {{\n\
+                     if chain_spec.is_denim_active_at_timestamp(timestamp) {{ Self::Denim }} else {{ Self::Bedrock }}\n\
+                 }}\n\
+             }}\n\
+             #[cfg(test)]\n\
+             mod tests {{}}\n"
+        )
+    }
+
+    /// The `forks_for` body of [`upgrade_rs`] at the pin (shortened).
+    const LADDER: &str = "let denim = cfg.denim_timestamp.map_or(ForkCondition::Never, ForkCondition::Timestamp); \
+         let everest = cfg.everest_timestamp.map_or(ForkCondition::Never, ForkCondition::Timestamp); \
+         [(Self::Denim, denim), (Self::Everest, everest)]";
+
+    fn schedule_of(text: &str) -> Vec<(String, Entry)> {
         mainnet_schedule("config.rs", text).expect("a readable schedule")
+    }
+
+    /// The `MAINNET` activation fields of a schedule, as values.
+    fn activations(schedule: &[(String, Entry)]) -> Vec<(String, Activation)> {
+        schedule
+            .iter()
+            .filter_map(|(field, entry)| match entry {
+                Entry::Value(value)
+                    if field.ends_with("_timestamp") || field.ends_with("_block") =>
+                {
+                    Some((field.clone(), *value))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Both files of one side, as `xtask base-watch schedule` reads them.
+    fn side(config: &str, upgrade: &str) -> Vec<(String, Entry)> {
+        let mut schedule = schedule_of(config);
+        schedule.extend(ladder_functions("upgrade.rs", upgrade).expect("readable ladder"));
+        schedule
     }
 
     #[test]
     fn base_watch_reads_the_mainnet_schedule() {
-        let schedule = schedule_of(&config_rs("Some(1_793_901_600)", ""));
+        let schedule = activations(&schedule_of(&config_rs("Some(1_793_901_600)", "")));
         let expected = [
             ("bedrock_block", Activation::Value(0)),
             ("regolith_timestamp", Activation::Value(1_686_789_347)),
@@ -543,9 +822,104 @@ mod tests {
             ("everest_timestamp", Activation::Unscheduled),
         ]
         .map(|(field, value)| (String::from(field), value));
+        assert_eq!(schedule, expected, "MAINNET's schedule fields, in order");
+        let fields: Vec<String> = schedule_of(&config_rs("Some(1_793_901_600)", ""))
+            .into_iter()
+            .map(|(field, _)| field)
+            .collect();
         assert_eq!(
-            schedule, expected,
-            "only MAINNET's schedule fields, in order"
+            fields,
+            [
+                "chain_id",
+                "block_time",
+                "bedrock_block",
+                "regolith_timestamp",
+                "pectra_blob_schedule_timestamp",
+                "cobalt_timestamp",
+                "denim_timestamp",
+                "everest_timestamp",
+                "genesis_l1_hash",
+                "fn ChainConfig::upgrade_config",
+                "fn ChainConfig::mainnet",
+            ],
+            "every MAINNET field, then the functions that map them"
+        );
+    }
+
+    #[test]
+    fn base_watch_sees_every_mainnet_field_and_the_ladder_functions() {
+        // The PR-03 bypass review's schedule probes, which the field-name filter called `same`.
+        let pinned = side(&config_rs("Some(1_793_901_600)", ""), &upgrade_rs(LADDER));
+        let drift = |config: String, upgrade: String| compare(&pinned, &side(&config, &upgrade));
+
+        let new_field = config_rs("Some(1_793_901_600)", "").replace(
+            "everest_timestamp: None,",
+            "everest_timestamp: None,\nfusaka_activation: Some(1_800_000_000),",
+        );
+        assert_eq!(
+            drift(new_field, upgrade_rs(LADDER)),
+            "drift\n+ fusaka_activation: Some(1800000000)",
+            "a field without a schedule-like name"
+        );
+
+        for (edit, what) in [
+            ("zenith: None,", "zenith: Some(1_800_000_000),"),
+            (
+                "everest: self.everest_timestamp,",
+                "everest: self.denim_timestamp,",
+            ),
+        ] {
+            let config = config_rs("Some(1_793_901_600)", "").replace(edit, what);
+            let result = drift(config, upgrade_rs(LADDER));
+            assert!(
+                result.starts_with("drift\n- fn ChainConfig::upgrade_config: ")
+                    && result.contains("\n+ fn ChainConfig::upgrade_config: "),
+                "{what}: {result}"
+            );
+        }
+
+        let remapped = LADDER.replace("cfg.everest_timestamp.map_or", "cfg.denim_timestamp.map_or");
+        let result = drift(config_rs("Some(1_793_901_600)", ""), upgrade_rs(&remapped));
+        assert!(
+            result.starts_with("drift\n- fn BaseUpgrade::forks_for: "),
+            "a remapped ladder entry: {result}"
+        );
+
+        let reworded = config_rs("Some(1_793_901_600)", "")
+            .replace("/// The upgrade activation timestamps.", "/// Activations.")
+            .replace("// Zenith is a genesis-only testing gate.", "");
+        assert_eq!(
+            drift(reworded, upgrade_rs(LADDER)),
+            "same",
+            "comments and doc comments are not drift"
+        );
+
+        let hashed = |hash: &str| {
+            config_rs("Some(1_793_901_600)", &format!("const GENESIS: B256 = b256!(\"{hash}\");"))
+                .replace(
+                    "genesis_l1_hash: b256!(\"5c13d307623a926cd31415036c8b7fa14572f9dac64528e857a470511fc30771\")",
+                    "genesis_l1_hash: GENESIS",
+                )
+        };
+        assert!(
+            compare(&schedule_of(&hashed("aa")), &schedule_of(&hashed("bb")))
+                .starts_with("drift\n- genesis_l1_hash: GENESIS where GENESIS = "),
+            "a field that does not evaluate is compared with the constants it names"
+        );
+
+        assert!(
+            matches!(
+                ladder_functions("upgrade.rs", &upgrade_rs(LADDER).replace("fn forks_for(cfg: &ChainConfig) -> [(BaseUpgrade, ForkCondition); 14] {", "fn ladder(cfg: &ChainConfig) -> [(BaseUpgrade, ForkCondition); 14] {")),
+                Err(WatchError::NoFunction { function, .. }) if function == "fn BaseUpgrade::forks_for"
+            ),
+            "a function the watch cannot find fails the job"
+        );
+        assert!(
+            matches!(
+                mainnet_schedule("config.rs", &config_rs("Some(1_793_901_600)", "").replace(CONFIG_IMPL, "")),
+                Err(WatchError::NoFunction { function, .. }) if function == "fn ChainConfig::upgrade_config"
+            ),
+            "so does a missing `upgrade_config`"
         );
     }
 
@@ -571,16 +945,22 @@ mod tests {
 
     #[test]
     fn base_watch_reports_scheduled_added_and_removed_fields() {
-        let pinned = schedule_of(&config_rs("Some(1_793_901_600)", ""));
+        let pinned = activations(&schedule_of(&config_rs("Some(1_793_901_600)", "")))
+            .into_iter()
+            .map(|(field, value)| (field, Entry::Value(value)))
+            .collect::<Vec<_>>();
         let mut released = pinned.clone();
         if let Some(everest) = released
             .iter_mut()
             .find(|(field, _)| field == "everest_timestamp")
         {
-            everest.1 = Activation::Scheduled(1_797_000_000);
+            everest.1 = Entry::Value(Activation::Scheduled(1_797_000_000));
         }
         released.retain(|(field, _)| field != "bedrock_block");
-        released.push((String::from("zenith_timestamp"), Activation::Unscheduled));
+        released.push((
+            String::from("zenith_timestamp"),
+            Entry::Value(Activation::Unscheduled),
+        ));
         assert_eq!(
             compare(&pinned, &released),
             "drift\n- bedrock_block: 0\n- everest_timestamp: None\n+ everest_timestamp: \
