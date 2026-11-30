@@ -72,6 +72,12 @@ pub enum RoutingError {
         pool_id: PoolId,
     },
 
+    /// An internal invariant of the router failed: an exact-output probe and the Stage-4 replay
+    /// of the same shape and input disagreed, or a split allocation did not seat its whole
+    /// input. A router fault, never a property of the trade, so it fails the request (`E6010`).
+    #[error("routing invariant violated: {0}")]
+    InvariantViolated(&'static str),
+
     /// External quote provider (`1inch v6`) invoked without explicit CLI opt-in (`E4021`).
     #[error("external swap quote provider requires explicit --allow-external-quote opt-in (E4021)")]
     ExternalQuoteDisabled,
@@ -236,6 +242,7 @@ impl RoutingError {
             | Self::SnapshotMismatch { .. }
             | Self::InvalidSnapshot(_)
             | Self::CommitDiverged { .. }
+            | Self::InvariantViolated(_)
             | Self::NettingViolation(_) => false,
         }
     }
@@ -256,6 +263,7 @@ impl RoutingError {
             | Self::TokenAbsent { .. }
             | Self::GasUnpriced { .. }
             | Self::CommitDiverged { .. }
+            | Self::InvariantViolated(_)
             | Self::InvalidSnapshot(_)
             | Self::PoolState(_)
             | Self::TickWindowExhausted { .. }

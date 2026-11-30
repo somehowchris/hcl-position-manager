@@ -143,16 +143,19 @@ pub enum PathFamilies {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SolveBudget {
-    /// Deterministic iteration caps, applied to every Stage 1 to 3 search of the request (an
-    /// exact-output trade runs two searches, plus a bisection bounded by
-    /// [`crate::MAX_BISECTION_ITERATIONS`] per candidate shape).
+    /// Deterministic iteration caps, applied to every Stage 1 to 3 search of the request. An
+    /// exact-output trade runs Stages 2 and 3 at most three times (at its spend ceiling only when
+    /// no path or fill split covers, then at its least covering input, and once more at the new
+    /// least cover when that round lowered it by more than 1 bp), and searches each candidate
+    /// shape with at most [`crate::MAX_BISECTION_ITERATIONS`] `+ 1` replays.
     Iterations {
         /// Interior-point iterations of the Stage-2 conic solve (`0` skips the conic seed).
         conic: u32,
         /// Dual-ascent iterations of the Stage-2 dual-decomposition seed (`0` skips that seed).
         dual: u32,
         /// Stage-3 active-set evaluations; the single-path incumbents are always evaluated, and
-        /// optional work stops once this many evaluations were spent.
+        /// optional work stops once this many evaluations were spent. It also caps the split
+        /// shapes one exact-output trade searches (its single paths are always searched).
         active_sets: u32,
     },
     /// Anytime wall-clock budget, one deadline shared by every trade of the request.
@@ -561,8 +564,8 @@ pub enum ConvexBackendUsed {
     DualDecompositionFrankWolfe,
     /// Pure-Rust `clarabel` CSC conic interior-point solver (`SOCP` / `PowerCone` / hypograph).
     ClarabelConic,
-    /// Exact-output split over pool-disjoint paths weighted by what each absorbs, tried when no
-    /// path covers the target alone (design §5.5).
+    /// Exact-output fill split over pool-disjoint paths: the capped paths weighted by their
+    /// exact capacities, alone or with the path that buys the rest for least (design §5.5).
     CapacitySplit,
 }
 

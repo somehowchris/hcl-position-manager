@@ -335,11 +335,11 @@ fn wei_to_base_units(
     clippy::too_many_arguments,
     reason = "hot active-set evaluator taking borrowed snapshot slices without temporary allocation"
 )]
-pub fn evaluate_active_set(
+pub fn evaluate_active_set<W: Copy + Into<u128>>(
     snapshot: &PoolSnapshot,
     chain: Chain,
     paths: &[&CandidatePath],
-    weights: &[u64],
+    weights: &[W],
     amount_in: U256,
     max_slippage_bps: u16,
     gas_ctx: GasContext,
@@ -358,7 +358,7 @@ pub fn evaluate_active_set(
     Ok(EvaluatedActiveSet {
         shape: SplitShape {
             paths: paths.iter().map(|&path| path.clone()).collect(),
-            weights: SmallVec::from_slice(weights),
+            weights: weights.iter().map(|&w| w.into()).collect(),
         },
         replay,
         total_gas_units,

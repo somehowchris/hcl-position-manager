@@ -49,9 +49,7 @@ pub use cow::{
 };
 pub use cow::{FlowOnlyResiduals, allocate_trade_proceeds, flow_only_residuals};
 pub use error::RoutingError;
-pub use exact_out::{
-    ExactOutSolution, MAX_BISECTION_ITERATIONS, MAX_SURPLUS_BPS, solve_exact_in_for_out,
-};
+pub use exact_out::{ExactOutSolution, MAX_BISECTION_ITERATIONS, solve_exact_in_for_out};
 pub use gas::BudgetGate;
 pub use gas::{
     ActiveSetSearchOutput, BASE_TX_GAS_UNITS, EvaluatedActiveSet, GasContext,
