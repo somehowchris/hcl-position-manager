@@ -12,13 +12,28 @@
 //! No file is skipped: one holding NUL bytes (UTF-16 or UTF-32 text, a stray NUL, an image) is read
 //! with its NUL bytes removed ([`readable`]), so text in a wide encoding reads as ASCII.
 //!
+//! An address spelled in pieces is found too ([`sightings`]): hex pieces separated only by `0x`
+//! prefixes, digit-group underscores, commas, whitespace, quotes, a backslash before a line break
+//! or `+` are read as one run (a 20-byte array `[0xab, 0xcd, …]`, `uint!(0xabcd_ef01…_U160)`, a
+//! string continued across lines, `concat!("abcd", "ef01…")`), and so is text behind a numeric
+//! character reference or an escape that spells an ASCII letter or digit (`&#50;`, `&#x32;`,
+//! `\x32`, `2`, `\u{32}`), which a page or a string literal turns back into the address. An
+//! address computed by code (decimal bytes, arithmetic) is out of reach of a text scan; ADR-010
+//! bans special-casing an account, and review owns what a scan cannot see.
+//!
 //! No symlink is followed, and none may be tracked: a link is a violation wherever it points, as is
 //! a tracked file that the working tree replaces with one. The allowlist holds paths, and a link
 //! would let an allowlisted file's content appear under a path the allowlist does not name (a link
 //! under `crates/` to example 04). The index decides what is a link (`git ls-files --stage`, mode
 //! `120000`), so a checkout without symlink support cannot hide one; no symlink is allowlisted, so
-//! committing one needs a change to this policy. A submodule (mode `160000`) tracks another
-//! repository's commit, not files of this one, and is counted but not scanned.
+//! committing one needs a change to this policy. No submodule (mode `160000`) may be tracked
+//! either: its files belong to another repository, this scan cannot read them, and code here could
+//! still `include_str!` them.
+//!
+//! The scan reads the working tree, so no tracked file may set the `working-tree-encoding` or
+//! `filter` attribute (`git check-attr`): either makes the checked-out text differ from the
+//! committed text (an EBCDIC checkout of a UTF-8 blob, a smudge filter), and the commit is what is
+//! published.
 //!
 //! `xtask` holds only the digests ([`HELD_OUT`]), never an address, so this file is not itself a
 //! place the addresses live. A bare and a `0x`-prefixed token normalise to the same string, so one
@@ -32,9 +47,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
 
 use alloy_primitives::{B256, b256};
 use sha2::{Digest as _, Sha256};
@@ -184,6 +200,19 @@ struct Tracked {
     entry: Entry,
 }
 
+/// The attributes that make the working tree differ from the commit, which `check-attr` reports.
+const CONTENT_ATTRIBUTES: [&str; 2] = ["working-tree-encoding", "filter"];
+
+/// A tracked path whose working-tree text differs from its committed text by an attribute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Attribute {
+    path: String,
+    /// One of [`CONTENT_ATTRIBUTES`].
+    name: String,
+    /// Its value, as `git check-attr` prints it (`set` for a bare attribute).
+    value: String,
+}
+
 /// What the working tree holds at a path the index records as a regular file.
 #[derive(Debug)]
 enum WorkTree {
@@ -200,11 +229,12 @@ enum WorkTree {
 struct Scan {
     files: usize,
     files_with_nul: usize,
-    gitlinks: usize,
     allowlisted_holders: BTreeSet<&'static str>,
     violations: Vec<Violation>,
     /// Tracked paths that are symlinks, in the index or in the working tree.
     symlinks: Vec<String>,
+    /// Tracked submodules (gitlinks).
+    submodules: Vec<String>,
 }
 
 impl Scan {
@@ -243,10 +273,17 @@ enum HeldoutError {
     Index(String),
     /// A tracked file could not be read.
     Read { path: String, source: io::Error },
-    /// Held-out addresses where the allowlist does not permit them, and tracked symlinks.
+    /// `git check-attr` could not be fed the tracked paths.
+    AttrInput(io::Error),
+    /// A `git check-attr -z` output is not `<path> NUL <attribute> NUL <value> NUL` records.
+    AttrOutput(String),
+    /// Held-out addresses where the allowlist does not permit them, tracked symlinks and
+    /// submodules, and attributes that change a file's text on checkout.
     Found {
         violations: Vec<Violation>,
         symlinks: Vec<String>,
+        submodules: Vec<String>,
+        attributes: Vec<Attribute>,
     },
 }
 
@@ -266,9 +303,15 @@ impl fmt::Display for HeldoutError {
                 write!(f, "unexpected git ls-files --stage record: {record}")
             }
             Self::Read { path, source } => write!(f, "failed reading {path}: {source}"),
+            Self::AttrInput(source) => write!(f, "cannot pass tracked paths to git: {source}"),
+            Self::AttrOutput(output) => {
+                write!(f, "unexpected git check-attr -z output: {output}")
+            }
             Self::Found {
                 violations,
                 symlinks,
+                submodules,
+                attributes,
             } => {
                 if !violations.is_empty() {
                     writeln!(
@@ -292,6 +335,30 @@ impl fmt::Display for HeldoutError {
                     )?;
                     for path in symlinks {
                         writeln!(f, "  - {path}: symlink")?;
+                    }
+                }
+                if !submodules.is_empty() {
+                    writeln!(
+                        f,
+                        "{} tracked submodule(s); their files belong to another repository, \
+                         which check-heldout cannot read, yet code here could include them \
+                         (vendor the files instead):",
+                        submodules.len()
+                    )?;
+                    for path in submodules {
+                        writeln!(f, "  - {path}: submodule")?;
+                    }
+                }
+                if !attributes.is_empty() {
+                    writeln!(
+                        f,
+                        "{} tracked file(s) whose checked-out text differs from the committed \
+                         text, so the scan would read other text than is published (drop the \
+                         attribute):",
+                        attributes.len()
+                    )?;
+                    for Attribute { path, name, value } in attributes {
+                        writeln!(f, "  - {path}: {name}={value}")?;
                     }
                 }
                 Ok(())
@@ -318,10 +385,18 @@ fn check_tree(
     allowlist: &[Holder],
 ) -> Result<String, HeldoutError> {
     let mut scan = Scan::default();
-    for Tracked { path, entry } in tracked_files(root)? {
+    let tracked = tracked_files(root)?;
+    let attributes = content_attributes(
+        root,
+        tracked
+            .iter()
+            .filter(|tracked| tracked.entry == Entry::File)
+            .map(|tracked| tracked.path.as_str()),
+    )?;
+    for Tracked { path, entry } in tracked {
         match entry {
             Entry::Symlink => scan.symlinks.push(path),
-            Entry::Gitlink => scan.gitlinks = scan.gitlinks.saturating_add(1),
+            Entry::Gitlink => scan.submodules.push(path),
             Entry::File => match read_tracked(root, &path)? {
                 WorkTree::Content(bytes) => scan.file(&path, &bytes, held_out, allowlist),
                 WorkTree::Symlink => scan.symlinks.push(path),
@@ -329,23 +404,103 @@ fn check_tree(
             },
         }
     }
-    if !scan.violations.is_empty() || !scan.symlinks.is_empty() {
+    if !scan.violations.is_empty()
+        || !scan.symlinks.is_empty()
+        || !scan.submodules.is_empty()
+        || !attributes.is_empty()
+    {
         return Err(HeldoutError::Found {
             violations: scan.violations,
             symlinks: scan.symlinks,
+            submodules: scan.submodules,
+            attributes,
         });
     }
     Ok(format!(
         "check-heldout PASS: {} tracked files scanned ({} with NUL bytes, read with the NULs removed), \
-         no tracked symlink, {} submodule(s) not scanned, against {} held-out digests; held-out \
-         addresses only in {}/{} allowlisted files, each naming only the accounts it may",
+         no tracked symlink or submodule, no working-tree-encoding or filter attribute, against {} \
+         held-out digests; held-out addresses only in {}/{} allowlisted files, each naming only the \
+         accounts it may",
         scan.files,
         scan.files_with_nul,
-        scan.gitlinks,
         held_out.len(),
         scan.allowlisted_holders.len(),
         allowlist.len(),
     ))
+}
+
+/// Every [`CONTENT_ATTRIBUTES`] entry that `git check-attr` reports set for one of `paths`.
+fn content_attributes<'a>(
+    root: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<Vec<Attribute>, HeldoutError> {
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-attr", "-z", "--stdin"])
+        .args(CONTENT_ATTRIBUTES)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(HeldoutError::GitSpawn)?;
+    let stdin = child.stdin.take();
+    // Feed the paths on another thread: git answers as it reads, so writing every path before
+    // reading would block once the output pipe fills.
+    let output = thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            stdin.map_or_else(
+                || Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+                |mut stdin| stdin.write_all(&input),
+            )
+        });
+        let output = child.wait_with_output().map_err(HeldoutError::GitSpawn);
+        let written = writer
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the path writer panicked")));
+        written.map_err(HeldoutError::AttrInput)?;
+        output
+    })?;
+    if !output.status.success() {
+        return Err(HeldoutError::GitFailed {
+            status: output.status.to_string(),
+            stderr: String::from(String::from_utf8_lossy(&output.stderr).trim()),
+        });
+    }
+    parse_check_attr(&output.stdout)
+}
+
+/// The set attributes in `git check-attr -z` output: `<path> NUL <attribute> NUL <value> NUL`
+/// records, where `unspecified` and `unset` mean the attribute does not apply.
+fn parse_check_attr(stdout: &[u8]) -> Result<Vec<Attribute>, HeldoutError> {
+    let text = String::from_utf8(stdout.to_vec())
+        .map_err(|err| HeldoutError::AttrOutput(String::from_utf8_lossy(err.as_bytes()).into()))?;
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fields: Vec<&str> = text
+        .strip_suffix('\0')
+        .unwrap_or(&text)
+        .split('\0')
+        .collect();
+    let (records, remainder) = fields.as_chunks::<3>();
+    if !remainder.is_empty() {
+        return Err(HeldoutError::AttrOutput(text.replace('\0', "\\0")));
+    }
+    Ok(records
+        .iter()
+        .filter(|[_, _, value]| !matches!(*value, "unspecified" | "unset"))
+        .map(|[path, name, value]| Attribute {
+            path: String::from(*path),
+            name: String::from(*name),
+            value: String::from(*value),
+        })
+        .collect())
 }
 
 /// Every path in the index with how it is recorded, from `git ls-files -z --stage`, once per path
@@ -421,8 +576,24 @@ fn read_tracked(workspace_root: &Path, path: &str) -> Result<WorkTree, HeldoutEr
     }
 }
 
-/// Every held-out address in `text`, in order, at most once per line and account.
+/// Every held-out address in `text`, in order, at most once per line and account: in a hex run, in
+/// hex pieces joined by separators ([`joined_sightings`]), and both again in the text with its
+/// character references and escapes of ASCII letters and digits decoded ([`unescaped`]). Decoding
+/// never yields a line break, so line numbers hold in the decoded text too.
 pub(crate) fn sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
+    let mut found = run_sightings(text, held_out);
+    found.extend(joined_sightings(text, held_out));
+    if let Cow::Owned(decoded) = unescaped(text) {
+        found.extend(run_sightings(&decoded, held_out));
+        found.extend(joined_sightings(&decoded, held_out));
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// Held-out addresses inside one hex run: a standalone token or any 40-digit window of a longer run.
+fn run_sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
     let mut found = Vec::new();
     let mut lines = LineCursor::new(text);
     let mut run_start = 0usize;
@@ -437,9 +608,224 @@ pub(crate) fn sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
         // `split` consumes exactly one separator byte after every run but the last.
         run_start = run_start.saturating_add(run.len()).saturating_add(1);
     }
-    found.sort_unstable();
-    found.dedup();
     found
+}
+
+/// Whether `byte` may stand between two pieces of one address spelled in parts: a digit-group
+/// underscore, a list comma, whitespace, a quote, a backslash (a string continued across lines)
+/// or `+` (concatenated strings). A `0x` prefix before a piece is skipped as well.
+const fn joins(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'_' | b',' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'\\' | b'+'
+    )
+}
+
+/// Held-out addresses spelled in hex pieces that only [`joins`] bytes and `0x` prefixes separate
+/// (`[0xab, 0xcd, …]`, `0xabcd_ef01…`, `"abcd" + "ef01…"`). Windows inside one run are left to
+/// [`run_sightings`]; only windows across a piece boundary are hashed here.
+fn joined_sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
+    let mut found = Vec::new();
+    let mut lines = LineCursor::new(text);
+    let mut pieces = Pieces::default();
+    let mut index = 0usize;
+    while let Some(&byte) = text.get(index) {
+        let hex_prefix = byte == b'0'
+            && matches!(text.get(index.saturating_add(1)), Some(b'x' | b'X'))
+            && text
+                .get(index.saturating_add(2))
+                .is_some_and(u8::is_ascii_hexdigit);
+        if hex_prefix {
+            pieces.gap();
+            index = index.saturating_add(2);
+            continue;
+        }
+        if byte.is_ascii_hexdigit() {
+            pieces.push(byte, index);
+        } else if joins(byte) {
+            pieces.gap();
+        } else {
+            pieces.flush(held_out, &mut lines, &mut found);
+        }
+        index = index.saturating_add(1);
+    }
+    pieces.flush(held_out, &mut lines, &mut found);
+    found
+}
+
+/// Hex digits of consecutive pieces, with the text offset of each and where each piece starts.
+#[derive(Debug, Default)]
+struct Pieces {
+    digits: Vec<u8>,
+    offsets: Vec<usize>,
+    /// Indexes into `digits` where a piece after a separator starts.
+    starts: Vec<usize>,
+    /// A separator followed the last digit.
+    gap: bool,
+}
+
+impl Pieces {
+    const fn gap(&mut self) {
+        if !self.digits.is_empty() {
+            self.gap = true;
+        }
+    }
+
+    fn push(&mut self, digit: u8, offset: usize) {
+        if self.gap {
+            self.starts.push(self.digits.len());
+            self.gap = false;
+        }
+        self.digits.push(digit);
+        self.offsets.push(offset);
+    }
+
+    /// Hashes every 40-digit window that crosses a piece boundary, then starts over.
+    fn flush(
+        &mut self,
+        held_out: &[HeldOut],
+        lines: &mut LineCursor<'_>,
+        found: &mut Vec<Sighting>,
+    ) {
+        if !self.starts.is_empty() {
+            for (start, window) in self
+                .digits
+                .array_windows::<ADDRESS_HEX_DIGITS>()
+                .enumerate()
+            {
+                let next = self.starts.partition_point(|&boundary| boundary <= start);
+                let crosses = self
+                    .starts
+                    .get(next)
+                    .is_some_and(|&boundary| boundary < start.saturating_add(ADDRESS_HEX_DIGITS));
+                if !crosses {
+                    continue;
+                }
+                let digest = normalised_digest(window);
+                if let Some(entry) = held_out.iter().find(|entry| entry.digest == digest) {
+                    let offset = self.offsets.get(start).copied().unwrap_or_default();
+                    found.push(Sighting {
+                        line: lines.line_at(offset),
+                        id: entry.id,
+                    });
+                }
+            }
+        }
+        self.digits.clear();
+        self.offsets.clear();
+        self.starts.clear();
+        self.gap = false;
+    }
+}
+
+/// A character reference or escape that may spell an ASCII letter or digit.
+struct Escape {
+    prefix: &'static [u8],
+    radix: u32,
+    min_digits: usize,
+    max_digits: usize,
+    close: Option<u8>,
+}
+
+/// HTML numeric references (`&#50;`, `&#x32;`), `\x32`, `\u{32}`, `2` and URL `%32`.
+const ESCAPES: [Escape; 7] = [
+    Escape {
+        prefix: b"&#x",
+        radix: 16,
+        min_digits: 1,
+        max_digits: 8,
+        close: Some(b';'),
+    },
+    Escape {
+        prefix: b"&#X",
+        radix: 16,
+        min_digits: 1,
+        max_digits: 8,
+        close: Some(b';'),
+    },
+    Escape {
+        prefix: b"&#",
+        radix: 10,
+        min_digits: 1,
+        max_digits: 8,
+        close: Some(b';'),
+    },
+    Escape {
+        prefix: b"\\x",
+        radix: 16,
+        min_digits: 2,
+        max_digits: 2,
+        close: None,
+    },
+    Escape {
+        prefix: b"\\u{",
+        radix: 16,
+        min_digits: 1,
+        max_digits: 6,
+        close: Some(b'}'),
+    },
+    Escape {
+        prefix: b"\\u",
+        radix: 16,
+        min_digits: 4,
+        max_digits: 4,
+        close: None,
+    },
+    Escape {
+        prefix: b"%",
+        radix: 16,
+        min_digits: 2,
+        max_digits: 2,
+        close: None,
+    },
+];
+
+/// `text` with every [`ESCAPES`] form that spells an ASCII letter or digit replaced by that
+/// character, or `text` itself when it holds none. No other byte changes, so no line break is
+/// added or removed.
+fn unescaped(text: &[u8]) -> Cow<'_, [u8]> {
+    let mut decoded: Option<Vec<u8>> = None;
+    let mut index = 0usize;
+    while let Some(rest) = text.get(index..).filter(|rest| !rest.is_empty()) {
+        if let Some((byte, consumed)) = decode_escape(rest) {
+            decoded
+                .get_or_insert_with(|| text.get(..index).unwrap_or_default().to_vec())
+                .push(byte);
+            index = index.saturating_add(consumed);
+        } else {
+            if let (Some(out), Some(&byte)) = (decoded.as_mut(), rest.first()) {
+                out.push(byte);
+            }
+            index = index.saturating_add(1);
+        }
+    }
+    decoded.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// The ASCII letter or digit an escape at the start of `rest` spells, and the escape's length.
+fn decode_escape(rest: &[u8]) -> Option<(u8, usize)> {
+    ESCAPES.iter().find_map(|escape| {
+        let body = rest.strip_prefix(escape.prefix)?;
+        let count = body
+            .iter()
+            .take(escape.max_digits)
+            .take_while(|&&byte| char::from(byte).is_digit(escape.radix))
+            .count();
+        if count < escape.min_digits {
+            return None;
+        }
+        let digits = std::str::from_utf8(body.get(..count)?).ok()?;
+        let mut consumed = escape.prefix.len().saturating_add(count);
+        if let Some(close) = escape.close {
+            if body.get(count) != Some(&close) {
+                return None;
+            }
+            consumed = consumed.saturating_add(1);
+        }
+        let value = u32::from_str_radix(digits, escape.radix).ok()?;
+        let byte = u8::try_from(value).ok().filter(u8::is_ascii_alphanumeric)?;
+        Some((byte, consumed))
+    })
 }
 
 /// `sha256("0x" ‖ lowercase(window))` for a 40-hex-digit window.
@@ -498,8 +884,9 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        ALLOWLIST, Entry, HELD_OUT, HeldOut, HeldoutError, Names, Scan, Sighting, Tracked,
-        Violation, check_tree, check_workspace, digest_of, parse_stage_record, readable, sightings,
+        ALLOWLIST, Attribute, Entry, HELD_OUT, HeldOut, HeldoutError, Names, Scan, Sighting,
+        Tracked, Violation, check_tree, check_workspace, digest_of, parse_check_attr,
+        parse_stage_record, readable, sightings, unescaped,
     };
     use crate::scratch::Scratch;
 
@@ -844,8 +1231,19 @@ mod tests {
                 },
             ],
             symlinks: vec![String::from("crates/x/link.hcl")],
+            submodules: vec![String::from("vendor/data")],
+            attributes: vec![Attribute {
+                path: String::from("crates/x/a.rs"),
+                name: String::from("working-tree-encoding"),
+                value: String::from("IBM037"),
+            }],
         };
         let text = err.to_string();
+        assert!(text.contains("  - vendor/data: submodule"), "{text}");
+        assert!(
+            text.contains("  - crates/x/a.rs: working-tree-encoding=IBM037"),
+            "{text}"
+        );
         assert!(text.contains("2 held-out benchmark address(es)"), "{text}");
         assert!(
             text.contains("a.rs:3: held-out benchmark address HO-01"),
@@ -861,11 +1259,143 @@ mod tests {
         let only_links = HeldoutError::Found {
             violations: Vec::new(),
             symlinks: vec![String::from("l")],
+            submodules: Vec::new(),
+            attributes: Vec::new(),
         }
         .to_string();
         assert!(
             only_links.starts_with("1 tracked symlink(s)"),
             "no empty address section: {only_links}"
+        );
+    }
+
+    /// `PLANTED` without its prefix, as 20 bytes in hex pairs.
+    fn planted_pairs() -> Vec<String> {
+        bare(PLANTED)
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| String::from_utf8_lossy(pair).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn heldout_matches_address_spelled_in_pieces() {
+        let held_out = injected();
+        let hex = bare(PLANTED);
+        let pairs = planted_pairs();
+        let (head, tail) = hex.split_at(12);
+        let byte_array = format!(
+            "const A: [u8; 20] = [\n    {},\n];\n",
+            pairs
+                .iter()
+                .map(|pair| format!("0x{pair}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let grouped = format!(
+            "let a = uint!(0x{}_U160);\n",
+            hex.as_bytes()
+                .chunks(8)
+                .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+                .collect::<Vec<_>>()
+                .join("_")
+        );
+        for (form, line) in [
+            (byte_array, 2),
+            (grouped, 1),
+            (format!("let a = concat!(\"0x{head}\", \"{tail}\");\n"), 1),
+            (format!("let a = \"{head}\\\n             {tail}\";\n"), 1),
+            (format!("x = '{head}' + '{tail}'\n"), 1),
+            (
+                format!("// first line\nlet a = \"{head}\"\n    + \"{tail}\";\n"),
+                2,
+            ),
+        ] {
+            assert_eq!(
+                sightings(form.as_bytes(), &held_out),
+                [Sighting { line, id: "HO-T1" }],
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn heldout_pieces_stop_at_other_characters() {
+        let held_out = injected();
+        let (head, tail) = bare(PLANTED).split_at(12);
+        for form in [
+            format!("let a = \"{head}\"; let b = \"{tail}\";\n"),
+            format!("a = {head}\nb = {tail}\n"),
+            format!("[{head}] [{tail}]\n"),
+        ] {
+            assert_eq!(sightings(form.as_bytes(), &held_out), [], "{form}");
+        }
+    }
+
+    #[test]
+    fn heldout_matches_address_behind_references_and_escapes() {
+        fn encode(spell: impl Fn(u8) -> String) -> String {
+            bare(PLANTED).bytes().map(spell).collect()
+        }
+        let held_out = injected();
+        for form in [
+            encode(|byte| format!("&#{byte};")),
+            encode(|byte| format!("&#x{byte:x};")),
+            encode(|byte| format!("&#X{byte:X};")),
+            encode(|byte| format!("\\x{byte:02x}")),
+            encode(|byte| format!("\\u{byte:04x}")),
+            encode(|byte| format!("\\\\u{byte:04x}")),
+            encode(|byte| format!("\\u{{{byte:x}}}")),
+            encode(|byte| format!("%{byte:02X}")),
+        ] {
+            let text = format!("<p>header</p>\n<p>{form}</p>\n");
+            assert_eq!(
+                sightings(text.as_bytes(), &held_out),
+                [Sighting {
+                    line: 2,
+                    id: "HO-T1"
+                }],
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn heldout_decodes_only_ascii_letters_and_digits() {
+        assert_eq!(
+            unescaped(b"&#50;&#x41;\\x7a\\u0030\\u{5f}%20&#10;&#x1F600;\\x0a"),
+            b"2Az0\\u{5f}%20&#10;&#x1F600;\\x0a".as_slice()
+        );
+        assert!(
+            matches!(unescaped(b"plain text 0x12"), std::borrow::Cow::Borrowed(_)),
+            "text without escapes is not copied"
+        );
+    }
+
+    #[test]
+    fn heldout_parses_check_attr_output() {
+        let out = b"a.hcl\0working-tree-encoding\0IBM037\0a.hcl\0filter\0unspecified\0\
+                    b.rs\0working-tree-encoding\0unset\0b.rs\0filter\0lfs\0";
+        let set = parse_check_attr(out).expect("well-formed");
+        assert_eq!(
+            set,
+            [
+                Attribute {
+                    path: String::from("a.hcl"),
+                    name: String::from("working-tree-encoding"),
+                    value: String::from("IBM037"),
+                },
+                Attribute {
+                    path: String::from("b.rs"),
+                    name: String::from("filter"),
+                    value: String::from("lfs"),
+                },
+            ]
+        );
+        assert_eq!(parse_check_attr(b"").expect("empty"), []);
+        assert!(
+            parse_check_attr(b"a.hcl\0filter\0").is_err(),
+            "a truncated record fails closed"
         );
     }
 
@@ -999,6 +1529,77 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("crates/hpm-domain/src/heldout.hcl"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn heldout_traversal_rejects_a_submodule() {
+        // A gitlink tracks another repository's commit; its files are never scanned here.
+        let scratch = tracked_tree("heldout-submodule");
+        git(scratch.root(), &["add", "--all"]);
+        git(
+            scratch.root(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},vendor/heldout-data", "1".repeat(40)),
+            ],
+        );
+        let err = check_tree(scratch.root(), &registry(), &ALLOWLIST)
+            .expect_err("a tracked submodule must not pass");
+        assert!(
+            err.to_string()
+                .contains("  - vendor/heldout-data: submodule"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn heldout_traversal_rejects_attributes_that_change_the_checkout() {
+        // With a filter or working-tree-encoding, the scanned checkout is not the committed text.
+        for (attribute, shown) in [
+            ("filter=probe", "filter=probe"),
+            (
+                "working-tree-encoding=ISO-8859-1",
+                "working-tree-encoding=ISO-8859-1",
+            ),
+        ] {
+            let scratch = tracked_tree("heldout-attributes");
+            scratch.write(".gitattributes", &format!("crates/** {attribute}\n"));
+            git(scratch.root(), &["add", "--all"]);
+            let err = check_tree(scratch.root(), &registry(), &ALLOWLIST)
+                .expect_err("a content attribute must not pass");
+            assert!(
+                err.to_string()
+                    .contains(&format!("  - crates/hpm-domain/src/lib.rs: {shown}")),
+                "{attribute}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn heldout_traversal_flags_an_address_in_byte_pieces() {
+        let scratch = tracked_tree("heldout-pieces");
+        let pairs = planted_pairs();
+        scratch.write(
+            "crates/hpm-domain/src/holder.rs",
+            &format!(
+                "pub const HOLDER: [u8; 20] = [{}];\n",
+                pairs
+                    .iter()
+                    .map(|pair| format!("0x{pair}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+        git(scratch.root(), &["add", "--all"]);
+        let err = check_tree(scratch.root(), &registry(), &ALLOWLIST)
+            .expect_err("an address split into bytes is still the address");
+        assert!(
+            err.to_string()
+                .contains("crates/hpm-domain/src/holder.rs:1: held-out benchmark address HO-02"),
             "{err}"
         );
     }
