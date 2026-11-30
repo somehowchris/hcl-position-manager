@@ -13,8 +13,9 @@
 //! - [`schedule_and_approval`]: DAG topological acyclicity verification, `ExecutionId` +
 //!   receipt-availability approval gating, and gate-block freshness.
 //! - [`policy_math`] (Kernel D): exact splits of positive weights, validation of explicit
-//!   allocations, exact tolerance bands, bucket-round conservation and cooldown gates for
-//!   desired-state diffs and policies.
+//!   allocations, exact tolerance bands, bucket-round conservation, cooldown gates, and harvest
+//!   economics (fee drag, minimum economic amount, compounding threshold) for desired-state diffs
+//!   and policies.
 
 #![no_std]
 #![doc = include_str!("../README.md")]
@@ -51,7 +52,8 @@ pub use schedule_and_approval::{
 };
 
 pub use policy_math::{
-    ExactAllocationCheck, TimeGate, check_exact_allocation, deviation_exceeds, evaluate_time_gate,
+    ExactAllocationCheck, TimeGate, check_exact_allocation, compound_threshold_met,
+    deviation_exceeds, evaluate_time_gate, fee_drag_within_bps, min_economic_amount,
     share_within_tolerance, split_exact_u128, verify_round_conservation,
 };
 pub use schedule_and_approval::{GateFreshness, evaluate_gate_freshness};

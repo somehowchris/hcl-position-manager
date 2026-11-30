@@ -15,7 +15,8 @@
 //! - [`kernel_d_policy_math`]: exact splits of positive weights (floors, remainder to the last
 //!   entry, `Σ out == total`), validation of explicit allocations, exact tolerance bands
 //!   (`deviation_exceeds`, `share_within_tolerance`) as 256-bit cross products, bucket-round
-//!   conservation and cooldown gates.
+//!   conservation, cooldown gates, and harvest economics (`fee_drag_within_bps`,
+//!   `min_economic_amount`, `compound_threshold_met`).
 
 #![no_std]
 
@@ -40,7 +41,8 @@ pub use kernel_c_schedule_approval::{
     verify_topo_order,
 };
 pub use kernel_d_policy_math::{
-    ExactAllocationCheck, TimeGate, check_exact_allocation, deviation_exceeds, evaluate_time_gate,
+    ExactAllocationCheck, TimeGate, check_exact_allocation, compound_threshold_met,
+    deviation_exceeds, evaluate_time_gate, fee_drag_within_bps, min_economic_amount,
     share_within_tolerance, split_exact_u128, verify_round_conservation,
 };
 pub use kernel_c_schedule_approval::{GateFreshness, evaluate_gate_freshness};

@@ -14,7 +14,7 @@ Pure, `#![no_std]`, zero-dependency financial verification kernels forming the f
 | A | `fixed_point`, `risk_guards` | Checked `mul_div`, basis points, drain, slippage and health guards |
 | B | `allocation_and_rewrites` | Claim attribution, pro-rata allocation, tree NAV, netting and rewrite witnesses |
 | C | `schedule_and_approval` | DAG order certificates, approval gating and gate-block freshness |
-| D | `policy_math` | Desired-state policy math: exact splits, allocation checks, tolerance bands, round conservation and cooldown gates |
+| D | `policy_math` | Desired-state policy math: exact splits, allocation checks, tolerance bands, round conservation, cooldown gates and harvest economics |
 
 ## Quick Example
 
@@ -40,7 +40,8 @@ Shares become exact amounts (floors, remainder to the last entry), which are val
 
 ```rust
 use hpm_kernel::{
-    ExactAllocationCheck, TimeGate, check_exact_allocation, deviation_exceeds, evaluate_time_gate,
+    ExactAllocationCheck, TimeGate, check_exact_allocation, compound_threshold_met,
+    deviation_exceeds, evaluate_time_gate, fee_drag_within_bps, min_economic_amount,
     share_within_tolerance, split_exact_u128, verify_round_conservation,
 };
 
@@ -68,4 +69,12 @@ assert_eq!(
     TimeGate::Deferred { earliest_secs: last + 169_200 }
 );
 assert_eq!(evaluate_time_gate(last + 169_200, last, 169_200).unwrap(), TimeGate::Open);
+
+// Harvest economics: a cost of 15 at a 3 % fee-drag cap needs a value of at least 500, and a
+// reward of 9 is worth compounding at cost 3 into a principal of 12 (9² = 3 · (2 · 12 + 3)).
+assert_eq!(min_economic_amount(15, 300).unwrap(), 500);
+assert!(fee_drag_within_bps(500, 15, 300).unwrap());
+assert!(!fee_drag_within_bps(499, 15, 300).unwrap());
+assert!(compound_threshold_met(9, 3, 12));
+assert!(!compound_threshold_met(8, 3, 12));
 ```
