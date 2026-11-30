@@ -54,12 +54,19 @@ conformance() {
 reads() {
   echo "== 2. read parity: forked node versus the chain at the same block"
   local port=18760 l head fb bad=0
-  head=$("$BIN/cast" block-number --rpc-url "$RPC"); fb=$((head - 5)); l=http://127.0.0.1:$port
+  # This function runs inside `if "$s"`, where Bash suspends errexit, so every call's status is checked by hand.
+  head=$("$BIN/cast" block-number --rpc-url "$RPC") || { echo "   could not read the chain head" >&2; return 1; }
+  fb=$((head - 5)); l=http://127.0.0.1:$port
   "$BIN/anvil" --base --fork-url "$RPC" --fork-block-number "$fb" --port $port --silent & NODE_PID=$!
   for _ in $(seq 1 40); do "$BIN/cast" block-number --rpc-url $l >/dev/null 2>&1 && break; sleep 0.5; done
-  cmp() { local a b
-    a=$("$BIN/cast" call "$@" --rpc-url $l 2>&1 | head -1); b=$("$BIN/cast" call "$@" --block "$fb" --rpc-url "$RPC" 2>&1 | head -1)
-    if [ "$a" = "$b" ]; then echo "   ok   $2 $1"; else echo "   DIFF $2 $1: fork=$a chain=$b"; bad=1; fi; }
+  # A read counts only when both calls succeed: two identical errors are not parity.
+  cmp() { local a b ra rb
+    a=$("$BIN/cast" call "$@" --rpc-url $l 2>&1); ra=$?
+    b=$("$BIN/cast" call "$@" --block "$fb" --rpc-url "$RPC" 2>&1); rb=$?
+    a=${a%%$'\n'*}; b=${b%%$'\n'*}
+    if [ "$ra" -ne 0 ] || [ "$rb" -ne 0 ]; then echo "   FAIL $2 $1: fork rc=$ra ($a) chain rc=$rb ($b)"; bad=1
+    elif [ "$a" = "$b" ]; then echo "   ok   $2 $1"
+    else echo "   DIFF $2 $1: fork=$a chain=$b"; bad=1; fi; }
   local pool=0xF668e21993f0ACd7ab00BB1cFbAeD0df28A3C8EC holder=0x2ad7de46614FefEE6702b626dACa480538132510
   for t in 0xb200000000000000000000C2e324d24d7eEcd1fb 0xb200000000000000000000d9192b6B456483C2E8 \
            0xb2000000000000000000002D0BA3164cc74f58B7 0xb2000000000000000000008bC8786B856E61707C \
@@ -87,8 +94,9 @@ replay() {
   python3 -I "$HERE/replay_diff.py" --cast "$BIN/cast" --rpc "$RPC" --meta-rpc "$LOGS_RPC,$RPC" --txs "$WORK/txs.json" \
     --out "$WORK/replay.json" --sample "$SAMPLE" --workers 2 --full-on-mismatch 2>"$WORK/replay.err" | sed 's/^/   /'
   [ -s "$WORK/replay.json" ] || { tail -2 "$WORK/replay.err" | sed 's/^/   /' >&2; return 1; }
-  # A replay that could not run (endpoint error) is not a pass: require zero mismatches and zero errors.
-  python3 -I -c "import json,sys; r=json.load(open('$WORK/replay.json'))['totals']; sys.exit(1 if r.get('mismatch') or r.get('error') or r.get('no-receipt') else 0)"
+  # A replay that could not run (endpoint error, missing metadata, empty sample) is not a pass:
+  # require at least one match and zero mismatches, errors and unresolved transactions.
+  python3 -I -c "import json,sys; r=json.load(open('$WORK/replay.json'))['totals']; sys.exit(1 if not r.get('match') or r.get('mismatch') or r.get('error') or r.get('no-receipt') or r.get('no-metadata') else 0)"
 }
 
 for s in "${STEPS[@]}"; do

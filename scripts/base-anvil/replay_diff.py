@@ -93,6 +93,10 @@ def main():
     for h, t in zip(hashes, rpc_batch(meta, [("eth_getTransactionByHash", [h]) for h in hashes])):
         if t:
             txs[h] = t
+    # A collected hash the metadata endpoint cannot resolve is a failure, never a silent drop.
+    missing = [h for h in hashes if h not in txs]
+    if missing:
+        print(f"metadata missing for {len(missing)} of {len(hashes)} collected transactions", file=sys.stderr)
     groups = collections.defaultdict(list)
     for h, t in txs.items():
         groups[classify(t)].append(h)
@@ -123,7 +127,7 @@ def main():
                 "to": r["to"], "mainnet": {"status": want[0], "gasUsed": want[1]}, "local": {"status": st, "gasUsed": gas},
                 "mode": mode, "result": res, "error": err}
 
-    rows = []
+    rows = [{"tx": h, "kind": "unknown", "result": "no-metadata"} for h in missing]
     with cf.ThreadPoolExecutor(max_workers=a.workers) as ex:
         for n, row in enumerate(ex.map(one, chosen), 1):
             rows.append(row)
@@ -139,6 +143,8 @@ def main():
               "not_matching": [r for r in rows if r["result"] != "match"], "rows": rows}
     json.dump(report, open(a.out, "w"), indent=1)
     print(json.dumps({"replayed": report["replayed"], "totals": report["totals"], "summary": report["summary"]}, indent=1))
+    if not chosen:
+        raise SystemExit("no transaction could be replayed: an empty sample is not a pass")
 
 
 if __name__ == "__main__":
