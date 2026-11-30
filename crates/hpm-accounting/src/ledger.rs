@@ -30,7 +30,8 @@ pub enum CashFlowKind {
     ExternalWithdrawal,
     /// Internal swap or rebalance (`CF = 0`).
     InternalRebalance,
-    /// Organic protocol yield or incentive reward claim (`CF = 0`).
+    /// Organic protocol yield or incentive reward claim (`CF = 0`); its cost basis is booked as
+    /// ordinary income ([`LotLedger::cumulative_ordinary_income_base`]).
     YieldOrIncentiveClaim,
     /// Protocol or gas fee payment (`CF = 0`).
     FeeOrGasPayment,
@@ -152,6 +153,7 @@ pub struct LotLedger {
     journal: Vec<CashFlowEvent>,
     cumulative_realized_pnl: SignedU256,
     cumulative_external_cashflow: SignedU256,
+    cumulative_ordinary_income_base: U256,
 }
 
 impl LotLedger {
@@ -166,6 +168,7 @@ impl LotLedger {
             journal: Vec::new(),
             cumulative_realized_pnl: SignedU256::ZERO,
             cumulative_external_cashflow: SignedU256::ZERO,
+            cumulative_ordinary_income_base: U256::ZERO,
         }
     }
 
@@ -182,6 +185,10 @@ impl LotLedger {
     }
 
     /// Records a lot acquisition (deposit, rebalance buy, or claimed reward entering inventory).
+    ///
+    /// A [`CashFlowKind::YieldOrIncentiveClaim`] acquisition books its `cost_base` (the reward's
+    /// value when claimed) as ordinary income, so the claim keeps the `PnL` identity of
+    /// [`Self::verify_pnl_conservation`] balanced (`SPEC-12 §5.1`).
     ///
     /// # Errors
     ///
@@ -209,6 +216,15 @@ impl LotLedger {
             SignedU256::ZERO
         };
         let next_external_cashflow = self.cumulative_external_cashflow.checked_add(ext_cf)?;
+        let income = if req.cash_flow_kind == CashFlowKind::YieldOrIncentiveClaim {
+            req.cost_base
+        } else {
+            U256::ZERO
+        };
+        let next_ordinary_income = self
+            .cumulative_ordinary_income_base
+            .checked_add(income)
+            .ok_or(KernelMathError::Overflow)?;
 
         let key = (req.position_id.clone(), req.asset);
         let lot = TaxLot {
@@ -231,6 +247,7 @@ impl LotLedger {
         let _inserted = self.seen_lot_ids.insert(lot_dedup_key);
         self.lots.entry(key).or_default().push_back(lot);
         self.cumulative_external_cashflow = next_external_cashflow;
+        self.cumulative_ordinary_income_base = next_ordinary_income;
         self.journal.push(event);
         Ok(())
     }
@@ -405,6 +422,13 @@ impl LotLedger {
         self.cumulative_external_cashflow
     }
 
+    /// Returns cumulative ordinary income: the summed claim-time value of every
+    /// [`CashFlowKind::YieldOrIncentiveClaim`] acquisition.
+    #[must_use]
+    pub const fn cumulative_ordinary_income_base(&self) -> U256 {
+        self.cumulative_ordinary_income_base
+    }
+
     /// Borrows the complete cash-flow event journal.
     #[must_use]
     pub fn journal(&self) -> &[CashFlowEvent] {
@@ -425,9 +449,13 @@ impl LotLedger {
         lots
     }
 
-    /// Verifies the fundamental accounting `PnL` conservation identity (`SPEC-04 §4.3`):
-    /// `RealizedPnL + UnrealizedPnL == EndNAV - StartNAV - NetExternalCashFlow` (when `StartNAV`
-    /// is `0` for a fresh ledger initialized before first deposit).
+    /// Verifies the fundamental accounting `PnL` conservation identity (`SPEC-04 §4.3`,
+    /// `SPEC-12 §5.1`):
+    /// `RealizedPnL + UnrealizedPnL + OrdinaryIncome == EndNAV - StartNAV - NetExternalCashFlow`
+    /// (when `StartNAV` is `0` for a fresh ledger initialized before first deposit).
+    ///
+    /// A claimed reward enters inventory with its claim-time value as cost basis, so without the
+    /// ordinary-income term the identity would be off by exactly that value.
     ///
     /// # Errors
     ///
@@ -440,7 +468,10 @@ impl LotLedger {
         let nav_delta = SignedU256::from_diff(end_nav_base, start_nav_base);
         let lhs = nav_delta.checked_sub(self.cumulative_external_cashflow)?;
         let unrealized = self.unrealized_pnl_base(end_nav_base)?;
-        let rhs = self.cumulative_realized_pnl.checked_add(unrealized)?;
+        let rhs = self
+            .cumulative_realized_pnl
+            .checked_add(unrealized)?
+            .checked_add(SignedU256::positive(self.cumulative_ordinary_income_base))?;
         Ok(lhs == rhs)
     }
 }
