@@ -5,16 +5,18 @@ rules:
     message: >-
       ADR-003 / SPEC-03 violation: fork proofs, tests and production code MUST NOT
       impersonate accounts (vm.prank, vm.startPrank, anvil_impersonateAccount,
-      anvil_autoImpersonateAccount, hardhat_impersonateAccount, --auto-impersonate)
-      or cheat on state (anvil_setBalance, anvil_setStorageAt, anvil_setCode,
-      anvil_setNonce, anvil_dealERC20, anvil_setERC20Allowance, vm.deal, vm.store,
-      vm.etch); fund fresh keys and sign real transactions instead.
+      anvil_autoImpersonateAccount, anvil_impersonateSignature, --auto-impersonate)
+      or cheat on state (anvil_setBalance, anvil_addBalance, anvil_setStorageAt,
+      anvil_setCode, anvil_setNonce, anvil_dealERC20, anvil_setERC20Allowance,
+      anvil_loadState, vm.deal, vm.store, vm.etch), under any alias the node accepts
+      (hardhat_*, tenderly_*, evm_setAccountNonce, anvil_setERC20Balance); fund fresh
+      keys and sign real transactions instead.
     metadata:
       category: security
       hpm_spec: "ADR-003 / SPEC-03"
     patterns:
-      - pattern-regex: '^[^\n]*(\bvm\.(prank|startPrank|deal|store|etch)\b|anvil_impersonateAccount|anvil_autoImpersonateAccount|hardhat_impersonateAccount|--auto-impersonate|anvil_setBalance|anvil_setStorageAt|anvil_setCode|anvil_setNonce|anvil_dealERC20|anvil_setERC20Allowance)[^\n]*'
-      - pattern-not-regex: '^\s*(//|/\*|\*)'
+      - pattern-regex: '^[^\n]*(\bvm\.(prank|startPrank|deal|store|etch)\b|--auto-impersonate|(anvil|hardhat)_(impersonateAccount|autoImpersonateAccount|impersonateSignature)|(anvil|hardhat|tenderly)_(setBalance|addBalance)|(anvil|hardhat)_(setStorageAt|setCode|setNonce|dealERC20|loadState)|evm_setAccountNonce|anvil_setERC20(Balance|Allowance))[^\n]*'
+      - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
         - "crates/**"
@@ -27,14 +29,16 @@ rules:
     message: >-
       ADR-003 Amendment 1 (D7) violation: only ChainClock in
       crates/hpm-fork-proofs/src/clock.rs may issue clock RPCs (evm_increaseTime,
-      evm_mine, evm_setNextBlockTimestamp, evm_setTime, anvil_setTime, anvil_mine);
-      production crates and every other test never move a node's clock.
+      evm_mine, evm_mine_detailed, evm_setNextBlockTimestamp, evm_setTime, anvil_mine,
+      anvil_setBlockTimestampInterval, anvil_removeBlockTimestampInterval, and the
+      anvil_* and hardhat_mine aliases); production crates and every other test never
+      move a node's clock.
     metadata:
       category: security
       hpm_spec: "ADR-003 C4 / SPEC-03"
     patterns:
-      - pattern-regex: '^[^\n]*\b(evm_increaseTime|evm_mine|evm_setNextBlockTimestamp|evm_setTime|anvil_setTime|anvil_mine)\b[^\n]*'
-      - pattern-not-regex: '^\s*(//|/\*|\*)'
+      - pattern-regex: '^[^\n]*\b((evm|anvil)_(increaseTime|setNextBlockTimestamp|setTime|mine|mine_detailed)|hardhat_mine|anvil_(set|remove)BlockTimestampInterval)\b[^\n]*'
+      - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
         - "crates/**"
@@ -53,7 +57,7 @@ rules:
       hpm_spec: "FC-03 / SPEC-02"
     patterns:
       - pattern-regex: '^[^\n]*(FLAG_RAW_DATA|RAW_DATA_FLAG|CALLTYPE_RAW|WeirollFlag::RawData|raw_data_mode)[^\n]*'
-      - pattern-not-regex: '^\s*(//|/\*|\*)'
+      - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
         - "crates/hpm-lowering/**"
@@ -132,7 +136,7 @@ rules:
       hpm_spec: "FC-05 / SPEC-04"
     patterns:
       - pattern-regex: '^[^\n]*\b(f32|f64)\b[^\n]*'
-      - pattern-not-regex: '^\s*(//|/\*|\*)'
+      - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
         - "crates/hpm-kernel/**"
@@ -172,7 +176,7 @@ rules:
       hpm_spec: "RUST_STANDARDS"
     patterns:
       - pattern-regex: '^[^\n]*\bdyn\s+[A-Za-z_][A-Za-z0-9_:]*[^\n]*'
-      - pattern-not-regex: '^\s*(//|/\*|\*)'
+      - pattern-not-regex: '^\s*(//|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
         - "crates/**/*.rs"
