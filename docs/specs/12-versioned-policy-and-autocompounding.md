@@ -186,7 +186,7 @@ A `threshold_optimal` compound policy SHALL mark a source's harvest due only whe
 
 ## 3. Pass 0.5 Piggyback Admission & 500-Position Chunking (`hpm-flow` + `hpm-sim`)
 
-> **Superseded by ADR-028 and ADR-029.** Standalone Weiroll and Multicall3 are no longer execution targets. Compounding is one guarded batch on a Safe (claim proceeds simulated once at the pinned block, less a slippage haircut, are spent as `GuardBatch` credits, and the receipt's excess is earmarked at settlement) and two rounds on an EOA (claim, then swap and add from earmarks). Pass 0.5 admission and fleet chunking are not scheduled.
+> **Superseded by ADR-028 and ADR-029.** The EOA settles harvests before spending their proceeds in a later round. A Safe can fund the same guarded batch with projected harvest shares that have inclusion-enforced per-leg coverage and a slippage haircut. Uncovered proceeds wait for receipt-backed earmarks.
 
 1. **Wave-0 Piggyback Admission (Pass 0.5, before Passes 1–5):**
    - Evaluates eligible pending claims against the post-base-trade `PoolStateOverlay` via `ConvexRouter::estimate_marginal_route_cost` (eliminating shared-pool double-quoting `FC-05`) and Lambert $W_0$ piggyback threshold $R^*_{\text{piggyback}}$.
