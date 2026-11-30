@@ -5,7 +5,6 @@
 ## Core Invariants
 - Zero third-party simulation APIs (Tenderly, Blowfish, etc. are banned).
 - Explicit closed-enum `ChainSimulator` fails closed on unknown hardforks (`SimError::UnsupportedFork`); on Base the supported ceiling is Denim.
-- A Base certificate also needs evidence of Base's upgrade schedule (Ethereum's `ProtocolVersions.getSchedule()`) that covers its block; past the evidence's horizon a step still simulates but never certifies (`SimError::ScheduleUnverified`).
 - The Base EVM rev equals the commit base-anvil is built from (`BASE_NODE_COMMIT` in `scripts/base-anvil/install.sh`), so fork proofs compare one set of Base rules (`cargo run --locked -p xtask -- check-base-rev`).
 
 ## Quick Example

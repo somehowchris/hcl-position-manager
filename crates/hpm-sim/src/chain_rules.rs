@@ -500,10 +500,12 @@ pub fn resolve_base_spec(upgrades: impl Upgrades, timestamp: u64) -> Result<Base
 // still `None` at `990694f`) would resolve to Denim forever. Base's authoritative schedule is
 // Ethereum's `ProtocolVersions` contract ([`BASE_PROTOCOL_VERSIONS_L1`]): its `getSchedule()`
 // lists one activation per registered upgrade in [`BaseUpgrade::CONTRACT_VARIANTS`] order, and
-// Base's proofs commit the schedule id derived from it. So a Base certificate requires evidence
-// of that schedule, read at a known L1 block, and the window it certifies must end before the
-// horizon the evidence supports ([`base_certification_horizon`]). Simulation never needs
-// evidence; only certification does (design §5.9, "Upgrades the pin does not know").
+// Base's proofs commit the schedule id derived from it. So the rule below admits a Base
+// certificate only with evidence of that schedule, read at a known L1 block, and only for a
+// window that ends before the horizon the evidence supports ([`base_certification_horizon`]).
+// Simulation never needs evidence; only certification does (design §5.9, "Upgrades the pin does
+// not know"). Nothing calls the rule yet: the v1 pipeline still certifies under the pin alone
+// until owner decision O3 settles how certification behaves once the compiled attestation lapses.
 
 /// Ethereum Mainnet `ProtocolVersions` proxy holding Base mainnet's upgrade schedule.
 ///
