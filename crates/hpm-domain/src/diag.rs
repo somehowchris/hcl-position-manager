@@ -1,5 +1,5 @@
-//! Stable diagnostic code registry (`E0xxx..E8xxx`, `W2xxx`, `W3xxx`), structured diagnostics,
-//! and machine-applicable text remediations (`SPEC-01 §8.3`).
+//! Stable diagnostic code registry (`E0xxx..E8xxx`, `W2xxx`, `W3xxx`, `W6xxx`), structured
+//! diagnostics, and machine-applicable text remediations (`SPEC-01 §8.3`).
 
 use core::fmt;
 
@@ -25,6 +25,9 @@ pub enum Severity {
 }
 
 /// Stable append-only diagnostic codes across all compiler, runtime, simulation, and CLI stages.
+///
+/// The derived `Ord` is registry (declaration) order: the schema 1.x codes in numeric order, then
+/// the schema 2.0.0 codes. [`DiagnosticEnvelope::sort_canonical`] orders by code number instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum DiagCode {
@@ -998,11 +1001,72 @@ impl DiagCode {
         }
     }
 
-    /// Strategy schema version that introduced this code: `"1.0.0"`, or `"2.0.0"` for the
-    /// desired-state codes, which the generated docs list under their rollout banner.
+    /// Strategy schema that introduced this code; the generated docs list the
+    /// [`DiagSchema::V2`] codes under their rollout banner. Exhaustive, so every new code
+    /// states its schema.
     #[must_use]
-    pub const fn since_schema(self) -> &'static str {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat append-only registry: one match arm per diagnostic code"
+    )]
+    pub const fn since_schema(self) -> DiagSchema {
         match self {
+            Self::E0001
+            | Self::E0102
+            | Self::E0103
+            | Self::E0104
+            | Self::E1001
+            | Self::E1002
+            | Self::E1003
+            | Self::E1004
+            | Self::E1104
+            | Self::E1105
+            | Self::E2001
+            | Self::E2002
+            | Self::E2003
+            | Self::W2005
+            | Self::E2006
+            | Self::E2011
+            | Self::E2012
+            | Self::E2013
+            | Self::E3001
+            | Self::E3002
+            | Self::E3004
+            | Self::E3006
+            | Self::E3013
+            | Self::W3014
+            | Self::E3020
+            | Self::E3022
+            | Self::E3023
+            | Self::E3031
+            | Self::E3032
+            | Self::E3033
+            | Self::E3034
+            | Self::E4002
+            | Self::E4003
+            | Self::E4005
+            | Self::E4007
+            | Self::E4008
+            | Self::E4020
+            | Self::E4021
+            | Self::E5001
+            | Self::E5002
+            | Self::E5005
+            | Self::E5010
+            | Self::E5015
+            | Self::E6001
+            | Self::E6002
+            | Self::E6005
+            | Self::E6010
+            | Self::E6020
+            | Self::E7001
+            | Self::E7002
+            | Self::E7003
+            | Self::E7004
+            | Self::E8001
+            | Self::E8003
+            | Self::E8010
+            | Self::E8020 => DiagSchema::V1,
             Self::E1200
             | Self::E1201
             | Self::E1202
@@ -1089,8 +1153,40 @@ impl DiagCode {
             | Self::E8106
             | Self::E8107
             | Self::E8108
-            | Self::E8109 => "2.0.0",
-            _ => "1.0.0",
+            | Self::E8109 => DiagSchema::V2,
+        }
+    }
+
+    /// Numeric part of the code (`E2103` → `2103`): the order of
+    /// [`DiagnosticEnvelope::sort_canonical`] (`SPEC-01 §1`).
+    fn number(self) -> u16 {
+        self.as_str()
+            .get(1..)
+            .and_then(|digits| digits.parse().ok())
+            .unwrap_or(u16::MAX)
+    }
+}
+
+/// Strategy schema version that introduced a [`DiagCode`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of strategy schema generations; a new one is a reviewed addition"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DiagSchema {
+    /// Schema 1.x (`"1.0.0"`), the imperative strategies.
+    V1,
+    /// Schema 2.0.0 (`"2.0.0"`), the desired-state strategies, rolling out in DS-1 to DS-4b.
+    V2,
+}
+
+impl DiagSchema {
+    /// Version string as `diagnostics.json` writes it (`"1.0.0"` or `"2.0.0"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => "1.0.0",
+            Self::V2 => "2.0.0",
         }
     }
 }
@@ -1149,7 +1245,7 @@ pub struct Remediation {
 /// Concrete structured diagnostic (zero `miette` dependency in `hpm-domain`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
-    /// Stable diagnostic code (`E0xxx..E8xxx`, `W2xxx`, `W3xxx`).
+    /// Stable diagnostic code (`E0xxx..E8xxx`, `W2xxx`, `W3xxx`, `W6xxx`).
     pub code: DiagCode,
     /// Severity level.
     pub severity: Severity,
@@ -1240,14 +1336,16 @@ impl DiagnosticEnvelope {
     }
 
     /// Sorts diagnostics canonically by `(file_id, start, end, code, message)` for deterministic
-    /// output across runs.
+    /// output across runs. Codes compare by number (`E1201` before `E2002`), not by the
+    /// registry order of [`DiagCode`]'s `Ord`.
     pub fn sort_canonical(&mut self) {
         self.diagnostics.sort_by(|a, b| {
             let key_a = a.primary_span.map(|s| (s.file_id.0, s.start, s.end));
             let key_b = b.primary_span.map(|s| (s.file_id.0, s.start, s.end));
             key_a
                 .cmp(&key_b)
-                .then_with(|| a.code.cmp(&b.code))
+                .then_with(|| a.code.number().cmp(&b.code.number()))
+                .then_with(|| a.code.as_str().cmp(b.code.as_str()))
                 .then_with(|| a.message.cmp(&b.message))
         });
     }
@@ -1296,13 +1394,6 @@ mod tests {
         }
     }
 
-    fn number(code: DiagCode) -> u16 {
-        code.as_str()
-            .get(1..)
-            .and_then(|digits| digits.parse().ok())
-            .expect("four-digit code")
-    }
-
     #[test]
     fn diag_codes_are_unique_and_listed_in_declaration_order() {
         let names: BTreeSet<&str> = DiagCode::ALL.iter().map(|c| c.as_str()).collect();
@@ -1326,6 +1417,7 @@ mod tests {
         let declared: Vec<&str> = body
             .lines()
             .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
             .filter_map(|line| line.strip_suffix(','))
             .collect();
         let listed: Vec<&str> = DiagCode::ALL.iter().map(|c| c.as_str()).collect();
@@ -1363,11 +1455,11 @@ mod tests {
             .expect("E8020 is the last schema 1.x code");
         let (v1, v2) = DiagCode::ALL.split_at(split);
         assert!(
-            v1.iter().all(|c| c.since_schema() == "1.0.0"),
+            v1.iter().all(|c| c.since_schema() == DiagSchema::V1),
             "schema 1.x codes"
         );
         assert!(
-            v2.iter().all(|c| c.since_schema() == "2.0.0"),
+            v2.iter().all(|c| c.since_schema() == DiagSchema::V2),
             "schema 2.0.0 codes"
         );
         let v2_names: Vec<&str> = v2.iter().map(|c| c.as_str()).collect();
@@ -1379,15 +1471,16 @@ mod tests {
         let in_reserved_range: Vec<DiagCode> = DiagCode::ALL
             .iter()
             .copied()
-            .filter(|&c| (5020..=5027).contains(&number(c)))
+            .filter(|&c| (5020..=5027).contains(&c.number()))
             .collect();
         assert_eq!(
             in_reserved_range,
             [DiagCode::E5023],
             "only E5023 is implemented"
         );
-        assert!(
-            DiagCode::E5023.summary().contains("mandate"),
+        assert_eq!(
+            DiagCode::E5023.summary(),
+            "Scoped position's chain or protocol is outside the risk mandate's chains or protocols.",
             "SPEC-12 meaning"
         );
     }
@@ -1396,10 +1489,60 @@ mod tests {
     fn diag_warnings_of_schema_v2() {
         let warnings: Vec<&str> = DiagCode::ALL
             .iter()
-            .filter(|c| c.since_schema() == "2.0.0" && c.default_severity() == Severity::Warning)
+            .filter(|c| {
+                c.since_schema() == DiagSchema::V2 && c.default_severity() == Severity::Warning
+            })
             .map(|c| c.as_str())
             .collect();
         assert_eq!(warnings, ["W6109", "W6110", "W6111", "W6114"]);
+    }
+
+    #[test]
+    fn diag_code_numbers_are_unique_and_schema_v1_is_declared_in_numeric_order() {
+        let numbers: BTreeSet<u16> = DiagCode::ALL.iter().map(|c| c.number()).collect();
+        assert_eq!(
+            numbers.len(),
+            DiagCode::ALL.len(),
+            "two codes share a number"
+        );
+        assert!(numbers.iter().all(|&n| n < u16::MAX), "every code parses");
+        let v1: Vec<u16> = DiagCode::ALL
+            .iter()
+            .filter(|c| c.since_schema() == DiagSchema::V1)
+            .map(|c| c.number())
+            .collect();
+        assert!(
+            v1.windows(2).all(|pair| pair.first() < pair.get(1)),
+            "schema 1.x codes keep their numeric registry order"
+        );
+        assert_eq!(DiagSchema::V1.as_str(), "1.0.0");
+        assert_eq!(DiagSchema::V2.as_str(), "2.0.0");
+    }
+
+    #[test]
+    fn diag_sort_canonical_orders_same_span_codes_by_number() {
+        let span = SourceSpan {
+            file_id: crate::source::FileId(0),
+            start: 4,
+            end: 9,
+        };
+        let mut envelope = DiagnosticEnvelope::new();
+        for code in [
+            DiagCode::W6109,
+            DiagCode::E8020,
+            DiagCode::E2002,
+            DiagCode::E1201,
+            DiagCode::E1001,
+        ] {
+            envelope.push(Diagnostic::new(code, "same span").with_span(span));
+        }
+        envelope.sort_canonical();
+        let order: Vec<&str> = envelope
+            .diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
+        assert_eq!(order, ["E1001", "E1201", "E2002", "W6109", "E8020"]);
     }
 
     #[test]
