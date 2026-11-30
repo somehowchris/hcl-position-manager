@@ -1054,6 +1054,7 @@
     {
       "key_enums": [
         "BaseL1FeeConfig",
+        "BaseScheduleSource",
         "CallFrameKind",
         "ChainSimulator",
         "HealthCheckStage",
@@ -1061,26 +1062,26 @@
         "ProtocolHealthProbe",
         "RegistryEnforcement",
         "SimBackendDb",
-        "SimError",
-        "SimulationBlockMode"
+        "SimError"
       ],
       "key_functions": [
+        "base_certification_horizon",
+        "base_evm_factory",
         "build_base_transaction",
+        "certify_base_window",
         "compare_local_vs_external_quote",
         "compute_base_operator_fee",
         "compute_simulation_report_digest",
+        "contract_schedule",
         "decode_log_event",
         "decode_revert_data",
         "default_void_return_erc20_allowlist",
-        "encode_placeholder_eip1559_envelope",
-        "erc20_approval_topic",
-        "erc20_transfer_topic",
-        "evaluate_all_guards",
-        "extract_erc20_approvals"
+        "encode_placeholder_eip1559_envelope"
       ],
       "key_structs": [
         "AssetBasePrice",
         "BalanceReconciliationEntry",
+        "BaseScheduleEvidence",
         "BaseSimContext",
         "CallFrame",
         "CertifiedWaveSpendAttestation",
@@ -1089,20 +1090,19 @@
         "DecodedErc20Transfer",
         "EnvelopeFeeInput",
         "ErpcForkDb",
-        "ExpectedOutputCheck",
-        "GuardEvalContext"
+        "ExpectedOutputCheck"
       ],
       "name": "hpm-sim",
       "public_api_counts": {
-        "consts": 14,
-        "enums": 12,
-        "functions": 20,
-        "structs": 29,
+        "consts": 23,
+        "enums": 13,
+        "functions": 29,
+        "structs": 30,
         "traits": 0,
         "type_aliases": 0
       },
       "rustdoc_path": "/rustdoc/hpm_sim/index.html",
-      "summary": "100% local REVM (`=42.0.1`) + Alloy EVM (`=0.38.0`) + Base EVM simulation engine with static-dispatch `HpmInspector`, explicit chain-rule hardfork selection, ABI revert decoding, and all 7 scam/drain anomaly guards.",
+      "summary": "100% local REVM (`=43.0.3`) + Alloy EVM (`=0.39.0`) + Base EVM (`base/base` `990694f`) simulation engine with static-dispatch `HpmInspector`, explicit chain-rule hardfork selection, ABI revert decoding, and all 7 scam/drain anomaly guards.",
       "version": "0.1.0",
       "workspace_deps": [
         "hpm-domain",
