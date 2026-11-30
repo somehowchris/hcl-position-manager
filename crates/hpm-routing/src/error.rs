@@ -3,7 +3,7 @@
 use alloy_primitives::U256;
 use hpm_domain::DiagCode;
 use hpm_kernel::KernelMathError;
-use hpm_pool_state::{PoolId, PoolStateError};
+use hpm_pool_state::{PoolId, PoolStateError, TokenId};
 use hpm_protocols::ProtocolError;
 
 /// Concrete error enum returned by `hpm-routing` solver stages (zero `anyhow`).
@@ -45,8 +45,31 @@ pub enum RoutingError {
     CoverUnreachable {
         /// Required output.
         amount_out: U256,
-        /// Replayed output of the whole spend ceiling.
+        /// Largest replayed output found at or below the spend ceiling.
         max_out: U256,
+    },
+
+    /// A demand's input or output token is absent from the pinned snapshot (`E6010`).
+    #[error("demand index {demand_index} names a token absent from the pinned snapshot")]
+    TokenAbsent {
+        /// Zero-based index of the [`crate::TokenDemand`].
+        demand_index: usize,
+    },
+
+    /// Gas cannot be valued in a trade's output token: the token has no price hint and no active
+    /// pool with the native token, although the native token is priced (`E6010`).
+    #[error("no gas price for token {token_id:?}: no price hint and no active native pool")]
+    GasUnpriced {
+        /// Snapshot handle of the unpriced token.
+        token_id: TokenId,
+    },
+
+    /// Committing a routed trade's legs to the working snapshot diverged from their Stage-4
+    /// replay (`E6010`).
+    #[error("committing a leg through pool {pool_id:?} diverged from its Stage-4 replay")]
+    CommitDiverged {
+        /// Pool of the diverging leg.
+        pool_id: PoolId,
     },
 
     /// External quote provider (`1inch v6`) invoked without explicit CLI opt-in (`E4021`).
@@ -184,6 +207,7 @@ impl RoutingError {
             other => Self::Infeasible(other.to_string()),
         }
     }
+
     /// Whether this error condemns only the trade being routed, so that
     /// [`crate::ConvexRouter::route_v2`] carries that trade over and routes the rest. Errors about
     /// the request or the snapshot as a whole fail the request instead.
@@ -194,6 +218,8 @@ impl RoutingError {
             | Self::InsufficientOutput { .. }
             | Self::PriceDeviation { .. }
             | Self::CoverUnreachable { .. }
+            | Self::TokenAbsent { .. }
+            | Self::GasUnpriced { .. }
             | Self::PoolState(_)
             | Self::TickWindowExhausted { .. }
             | Self::CurveNoConvergence { .. }
@@ -209,6 +235,7 @@ impl RoutingError {
             | Self::InvalidRequest(_)
             | Self::SnapshotMismatch { .. }
             | Self::InvalidSnapshot(_)
+            | Self::CommitDiverged { .. }
             | Self::NettingViolation(_) => false,
         }
     }
@@ -226,6 +253,9 @@ impl RoutingError {
             | Self::InsufficientOutput { .. }
             | Self::PriceDeviation { .. }
             | Self::CoverUnreachable { .. }
+            | Self::TokenAbsent { .. }
+            | Self::GasUnpriced { .. }
+            | Self::CommitDiverged { .. }
             | Self::InvalidSnapshot(_)
             | Self::PoolState(_)
             | Self::TickWindowExhausted { .. }

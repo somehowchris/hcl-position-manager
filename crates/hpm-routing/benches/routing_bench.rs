@@ -12,8 +12,8 @@ use hpm_pool_state::{
     TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes,
 };
 use hpm_routing::{
-    BudgetGate, ConvexRouter, GasContext, MonotonicClock, NettingMode, PathFamilies, ProtocolMask,
-    RouteRequest, RoutingScratchpad, SolveBudget, TokenDemand, clmm_sqrt_ratio_at_tick,
+    BudgetGate, ConvexRouter, GasContext, NettingMode, PathFamilies, ProtocolMask, RouteRequest,
+    RoutingScratchpad, SolveBudget, SolveClock, TokenDemand, clmm_sqrt_ratio_at_tick,
     extract_candidate_subgraph, filter_eligible_pools, quantize_split_amounts_u256,
     replay_split_sequential, select_active_sets_with_fixed_gas, solve_clarabel_conic,
     solve_exact_in_for_out, solve_fast_convex_split,
@@ -369,7 +369,7 @@ fn bench_routing(c: &mut Criterion) {
                 black_box(&snap),
                 black_box(&subgraph),
                 black_box(trade_size),
-                SolveBudget::DETERMINISTIC,
+                SolveBudget::WallClock { ms: 150 },
                 &mut local_scratch,
             )
             .ok()
@@ -380,7 +380,7 @@ fn bench_routing(c: &mut Criterion) {
         &snap,
         &subgraph,
         trade_size,
-        SolveBudget::DETERMINISTIC,
+        SolveBudget::WallClock { ms: 150 },
         &mut scratch,
     ) else {
         return;
@@ -399,7 +399,8 @@ fn bench_routing(c: &mut Criterion) {
         output_token_id: TokenId(1),
     };
 
-    let clock = MonotonicClock::new();
+    // No deadline and no binding cap, as the former `None` deadline.
+    let clock = SolveClock::default();
     let gate = BudgetGate::new(SolveBudget::DETERMINISTIC, &clock);
     group.bench_function("stage3_fixed_gas_active_set_prune", |b| {
         b.iter(|| {

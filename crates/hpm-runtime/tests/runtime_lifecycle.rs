@@ -729,7 +729,7 @@ deposit "wrap_deposit" {{
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
         netting: hpm_routing::NettingMode::RouterCow,
         allowed_pools: None,
-        single_family_paths: false,
+        path_families: hpm_routing::PathFamilies::Mixed,
     };
 
     let planned = runtime
@@ -2002,7 +2002,7 @@ fn simulate_and_compare_external_quote_binds_revm_evidence_and_rejects_inflated_
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
         netting: hpm_routing::NettingMode::RouterCow,
         allowed_pools: None,
-        single_family_paths: false,
+        path_families: hpm_routing::PathFamilies::Mixed,
     };
     let mut router = hpm_routing::ConvexRouter::new();
     let mut local_cand = router

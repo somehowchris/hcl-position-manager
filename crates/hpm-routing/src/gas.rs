@@ -42,17 +42,17 @@ const L1_DA_GAS_PER_BYTE: u64 = 16;
 /// [`SolveBudget::WallClock`] it compares the clock with the deadline. The clock is read for
 /// telemetry in both modes.
 #[derive(Debug)]
-pub struct BudgetGate<'c, C> {
-    clock: &'c C,
+pub struct BudgetGate<'c> {
+    clock: &'c SolveClock,
     budget: SolveBudget,
     /// Consulted only under [`SolveBudget::WallClock`].
     deadline_us: u64,
 }
 
-impl<'c, C: SolveClock> BudgetGate<'c, C> {
+impl<'c> BudgetGate<'c> {
     /// Fixes the gate of a solve starting now on `clock`.
     #[must_use]
-    pub fn new(budget: SolveBudget, clock: &'c C) -> Self {
+    pub fn new(budget: SolveBudget, clock: &'c SolveClock) -> Self {
         let deadline_us = match budget {
             SolveBudget::Iterations { .. } => u64::MAX,
             SolveBudget::WallClock { ms } => {
@@ -171,9 +171,9 @@ pub struct ActiveSetSearchOutput {
 ///
 /// # Errors
 ///
-/// Returns [`RoutingError::InvalidSnapshot`] if the snapshot lacks verified native/target price
-/// hints and has no active direct native-to-target pool, or [`RoutingError::MathOverflow`] on
-/// arithmetic overflow.
+/// Returns [`RoutingError::GasUnpriced`] if the target token has no price hint and no active
+/// direct native-to-target pool, [`RoutingError::InvalidSnapshot`] if the native token itself is
+/// unpriced, or [`RoutingError::MathOverflow`] on arithmetic overflow.
 pub fn convert_wei_fee_to_token_units_ceil(
     snapshot: &PoolSnapshot,
     total_fee_wei: U256,
@@ -191,7 +191,10 @@ pub fn convert_wei_fee_to_token_units_ceil(
 ///
 /// # Errors
 ///
-/// Returns [`RoutingError::MathOverflow`] on `U256` arithmetic overflow.
+/// Returns [`RoutingError::GasUnpriced`] if gas cannot be valued in the output token (a fault of
+/// that trade only), [`RoutingError::InvalidRequest`] if it cannot be valued in the base currency,
+/// [`RoutingError::InvalidSnapshot`] if the native token is unpriced, or
+/// [`RoutingError::MathOverflow`] on `U256` arithmetic overflow.
 pub fn compute_discontinuous_gas_cost(
     snapshot: &PoolSnapshot,
     gas_ctx: GasContext,
@@ -235,7 +238,15 @@ pub fn compute_discontinuous_gas_cost(
             let base_tid = snapshot.token_id(addr).ok_or(RoutingError::InvalidRequest(
                 "base_currency ERC-20 token is absent from pinned PoolSnapshot",
             ))?;
-            wei_to_token_units_ceil(snapshot, total_wei, native_info, base_tid)?
+            // An unpriced base currency condemns every trade of the request, not one.
+            wei_to_token_units_ceil(snapshot, total_wei, native_info, base_tid).map_err(|err| {
+                match err {
+                    RoutingError::GasUnpriced { .. } => RoutingError::InvalidRequest(
+                        "base_currency has no price hint and no active native pool",
+                    ),
+                    other => other,
+                }
+            })?
         }
     };
 
@@ -309,7 +320,7 @@ type WeightedSplitList = SmallVec<[(CandidatePath, u64); 8]>;
     clippy::too_many_lines,
     reason = "Stage-3 active-set orchestrator combining subgraph, continuous seeds, gas, and budget parameters"
 )]
-pub fn select_active_sets_with_fixed_gas<C: SolveClock>(
+pub fn select_active_sets_with_fixed_gas(
     snapshot: &PoolSnapshot,
     chain: Chain,
     subgraph: &CandidateSubgraph,
@@ -319,13 +330,14 @@ pub fn select_active_sets_with_fixed_gas<C: SolveClock>(
     max_slippage_bps: u16,
     top_m: u8,
     gas_ctx: GasContext,
-    gate: &BudgetGate<'_, C>,
+    gate: &BudgetGate<'_>,
 ) -> Result<ActiveSetSearchOutput, RoutingError> {
     let max_splits_us = usize::from(max_splits.clamp(1, 6));
     let top_m_us = usize::from(top_m.clamp(1, 8));
 
     // Pre-flight dimensional gas validation so missing native/base/output price hints fail closed
-    // immediately (`InvalidSnapshot` / `InvalidRequest`) instead of collapsing into `Infeasible`.
+    // immediately (`InvalidSnapshot` / `InvalidRequest` / `GasUnpriced`) instead of collapsing
+    // into `Infeasible`.
     if gas_ctx.gas_price_wei > 0 || gas_ctx.l1_base_fee_wei.is_some_and(|f| f > 0) {
         let _ = compute_discontinuous_gas_cost(snapshot, gas_ctx, 1, 100_000)?;
     }
@@ -593,7 +605,7 @@ pub fn select_active_sets_with_fixed_gas<C: SolveClock>(
     clippy::too_many_arguments,
     reason = "internal wrapper bridging owned (path, weight) pairs into evaluate_active_set"
 )]
-fn evaluate_owned_pairs<C: SolveClock>(
+fn evaluate_owned_pairs(
     snapshot: &PoolSnapshot,
     chain: Chain,
     pairs: &[(CandidatePath, u64)],
@@ -601,7 +613,7 @@ fn evaluate_owned_pairs<C: SolveClock>(
     max_slippage_bps: u16,
     gas_ctx: GasContext,
     backend: ConvexBackendUsed,
-    gate: &BudgetGate<'_, C>,
+    gate: &BudgetGate<'_>,
     evaluations: &mut u32,
     replay_us: &mut u64,
 ) -> Result<EvaluatedActiveSet, RoutingError> {
@@ -685,7 +697,8 @@ fn resolve_native_token_and_hint(snapshot: &PoolSnapshot) -> (Option<TokenId>, O
 /// 1. Exact 1:1 identity when `target_token` is `CustodyKind::Native`.
 /// 2. Verified `base_price_hint_e18` ratio when both native and target carry positive hints.
 /// 3. Active direct native-to-target pool spot quote via `hpm-protocols::math` when hints are absent.
-/// 4. Fails closed with [`RoutingError::InvalidSnapshot`] otherwise.
+/// 4. Fails closed otherwise: [`RoutingError::GasUnpriced`] when only the target is unpriced,
+///    [`RoutingError::InvalidSnapshot`] when the native token is.
 fn wei_to_token_units_ceil(
     snapshot: &PoolSnapshot,
     total_wei: U256,
@@ -740,6 +753,11 @@ fn wei_to_token_units_ceil(
         }
     }
 
+    if native_hint_opt.is_some() {
+        return Err(RoutingError::GasUnpriced {
+            token_id: target_token,
+        });
+    }
     Err(RoutingError::InvalidSnapshot(
         "cannot convert non-zero gas wei to target token without verified native/target price hints or active native pool",
     ))
@@ -747,39 +765,16 @@ fn wei_to_token_units_ceil(
 
 #[cfg(test)]
 mod tests {
-    use core::cell::Cell;
-
     use super::*;
+    use crate::types::SteppedClock;
 
-    /// Clock that counts its reads and advances `step_us` on each one.
-    #[derive(Debug, Default)]
-    struct CountingClock {
-        now_us: Cell<u64>,
-        step_us: u64,
-        reads: Cell<u32>,
-    }
-
-    impl CountingClock {
-        fn stepping(step_us: u64) -> Self {
-            Self {
-                step_us,
-                ..Self::default()
-            }
-        }
-    }
-
-    impl SolveClock for CountingClock {
-        fn now_us(&self) -> u64 {
-            self.reads.set(self.reads.get().saturating_add(1));
-            let now = self.now_us.get();
-            self.now_us.set(now.saturating_add(self.step_us));
-            now
-        }
+    const fn stepping(step_us: u64) -> SolveClock {
+        SolveClock::Stepped(SteppedClock::new(step_us))
     }
 
     #[test]
     fn budget_gate_iterations_decide_without_reading_the_clock() {
-        let clock = CountingClock::stepping(1_000_000);
+        let clock = stepping(1_000_000);
         let budget = SolveBudget::Iterations {
             conic: 0,
             dual: 7,
@@ -793,31 +788,32 @@ mod tests {
         assert!(gate.admits_evaluation(2));
         assert!(!gate.admits_evaluation(3), "the cap is exact");
         assert!(!gate.admits_evaluation(u32::MAX));
-        assert_eq!(
-            clock.reads.get(),
-            0,
-            "an iteration budget never reads the clock"
-        );
         assert_eq!(gate.budget(), budget);
+        assert_eq!(
+            clock.now_us(),
+            0,
+            "an iteration budget never reads the clock: the first read is still at 0"
+        );
     }
 
     #[test]
     fn budget_gate_wall_clock_closes_at_the_deadline() {
-        let clock = CountingClock::stepping(4_000);
+        let clock = stepping(4_000);
         // 10 ms budget fixed at t = 0; each read advances 4 ms.
         let gate = BudgetGate::new(SolveBudget::WallClock { ms: 10 }, &clock);
         assert!(gate.admits_conic_seed(), "t = 4 ms");
         assert!(gate.admits_dual_seed(), "t = 8 ms");
         assert!(!gate.admits_evaluation(0), "t = 12 ms is past the deadline");
-        assert!(
-            clock.reads.get() >= 4,
-            "a wall-clock budget reads the clock"
+        assert_eq!(
+            clock.now_us(),
+            16_000,
+            "a wall-clock budget read the clock 4 times"
         );
     }
 
     #[test]
     fn budget_gate_wall_clock_grants_the_minimum_budget() {
-        let clock = CountingClock::stepping(9_000);
+        let clock = stepping(9_000);
         let gate = BudgetGate::new(SolveBudget::WallClock { ms: 0 }, &clock);
         assert!(
             gate.admits_evaluation(0),
@@ -828,11 +824,11 @@ mod tests {
 
     #[test]
     fn budget_gate_telemetry_reads_the_clock_in_every_mode() {
-        let clock = CountingClock::stepping(5);
+        let clock = stepping(5);
         let gate = BudgetGate::new(SolveBudget::DETERMINISTIC, &clock);
         let t0 = gate.now_us();
         assert_eq!(gate.elapsed_us(t0), 5);
-        assert_eq!(clock.reads.get(), 2);
+        assert_eq!(clock.now_us(), 10, "two telemetry reads");
     }
 
     #[test]
