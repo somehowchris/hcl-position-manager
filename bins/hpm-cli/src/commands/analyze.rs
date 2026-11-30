@@ -960,10 +960,10 @@ mod tests {
     };
     use crate::error::CliError;
 
-    /// Lot-ledger summary counts come from typed journal operations: a transfer-in lot is not an
-    /// opening lot and a distribution is not a disposal, whatever their memo text says.
+    /// Pins the lot-ledger summary counts for transfer and distribution entries: a transfer-in lot
+    /// is not an opening lot and a distribution is not a disposal.
     #[test]
-    fn lot_summary_counts_typed_operations_not_memos() -> Result<(), String> {
+    fn lot_summary_excludes_transfers_and_distributions_from_lot_counts() -> Result<(), String> {
         use hpm_accounting::{
             AcquisitionRequest, CashFlowKind, DisposalRequest, DistributionRequest, LotLedger,
             TransferRequest,
@@ -1036,7 +1036,10 @@ mod tests {
             ));
         }
         if !summary.accounting_complete {
-            return Err(String::from("no warnings were raised"));
+            return Err(format!(
+                "unexpected lot-accounting warnings: {:?}",
+                summary.accounting_warnings
+            ));
         }
         Ok(())
     }
