@@ -60,6 +60,9 @@ FLAGS = [
     # An inline nosemgrep, nosem or noopengrep comment hides nothing: the finding is still
     # reported (marked ignored) and the gate counts it.
     "--disable-nosem",
+    # Rule ids as the rule files spell them, not prefixed with the rule file's path, so a finding
+    # has one id wherever the rules and the tree sit (and in both passes).
+    "--no-rewrite-rule-ids",
     # No file is skipped for its size.
     "--max-target-bytes",
     "0",
@@ -336,9 +339,13 @@ def targets(root: Path, isolated: bool) -> list[str]:
 def opengrep_scan(
     opengrep: str, root: Path, ignore: Path, json_out: Path, sarif_out: Path | None, isolated: bool
 ) -> dict:
-    """One `opengrep scan` of `root` with [`FLAGS`] and every rule file; returns its JSON report.
-    An isolated scan gets its own project root, so no enclosing git checkout's ignore files
-    apply."""
+    """One scan of `root` with [`FLAGS`] and every rule file; returns its JSON report, and writes
+    its SARIF log to `sarif_out`. An isolated scan gets its own project root, so no enclosing git
+    checkout's ignore files apply.
+
+    The SARIF log comes from a second run: opengrep 2.1.0 leaves out of its JSON report every
+    finding an inline nosemgrep comment marks ignored whenever it writes SARIF in the same run
+    (`--sarif --json-output`, `--json --sarif-output`), and the gate reads the JSON."""
     command = [
         opengrep,
         "scan",
@@ -349,16 +356,19 @@ def opengrep_scan(
         *(["--project-root=."] if isolated else []),
         "--quiet",
     ]
-    if sarif_out is not None:
-        command += ["--sarif", "--output", str(sarif_out), "--json-output", str(json_out)]
-    else:
-        command += ["--json", "--output", str(json_out)]
-    command.append(".")
-    result = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
-    if not json_out.is_file():
-        raise SystemExit(
-            f"opengrep exited with {result.returncode} and no report:\n{result.stderr}"
+    outputs = [("--json", json_out)] + ([("--sarif", sarif_out)] if sarif_out else [])
+    for fmt, out in outputs:
+        result = subprocess.run(
+            [*command, fmt, "--output", str(out), "."],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
         )
+        if not out.is_file():
+            raise SystemExit(
+                f"opengrep exited with {result.returncode} and no report:\n{result.stderr}"
+            )
     return json.loads(json_out.read_text(encoding="utf-8"))
 
 
@@ -375,10 +385,8 @@ def remap(report: dict, written: dict[str, str]) -> dict:
 
 def merge_sarif(main: dict, doctest: dict, written: dict[str, str]) -> dict:
     """The doctest pass's SARIF results appended to the first pass's run, each location renamed
-    to its source file and each rule index taken from the first run's rule list."""
-    run = main["runs"][0]
-    index = {rule["id"]: n for n, rule in enumerate(run["tool"]["driver"].get("rules", []))}
-    results = run.setdefault("results", [])
+    to the file it came from; a result the first pass holds already is left out."""
+    results = main["runs"][0].setdefault("results", [])
 
     def key(result: dict) -> tuple:
         location = (result.get("locations") or [{}])[0].get("physicalLocation", {})
@@ -388,8 +396,6 @@ def merge_sarif(main: dict, doctest: dict, written: dict[str, str]) -> dict:
     seen = {key(result) for result in results}
     for extra in doctest.get("runs", []):
         for result in extra.get("results", []):
-            if result.get("ruleId") in index:
-                result["ruleIndex"] = index[result["ruleId"]]
             for location in result.get("locations", []):
                 artifact = location.get("physicalLocation", {}).get("artifactLocation", {})
                 if artifact.get("uri") in written:
@@ -398,6 +404,23 @@ def merge_sarif(main: dict, doctest: dict, written: dict[str, str]) -> dict:
                 seen.add(key(result))
                 results.append(result)
     return main
+
+
+def sarif_findings(log: dict) -> set[tuple[str, int, str]]:
+    """Every (path, line, rule) a SARIF log reports, suppressed results included."""
+    found = set()
+    for run_ in log.get("runs", []):
+        for result in run_.get("results", []):
+            for location in result.get("locations", [])[:1]:
+                physical = location.get("physicalLocation", {})
+                found.add(
+                    (
+                        physical.get("artifactLocation", {}).get("uri"),
+                        physical.get("region", {}).get("startLine"),
+                        result.get("ruleId"),
+                    )
+                )
+    return found
 
 
 def run(

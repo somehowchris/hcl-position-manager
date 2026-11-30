@@ -40,6 +40,7 @@ changing a rule:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import subprocess
@@ -218,7 +219,10 @@ def main() -> int:
         tree.mkdir()
         files = materialise(args.fixtures.resolve(), tree)
         expected, per_file = annotations(tree, known)
-        report = scan.run(args.opengrep, tree, scratch / "scan", isolated=True)
+        # As CI runs it: with a SARIF log requested too, which must report what the JSON does.
+        sarif = scratch / "fixtures.sarif"
+        report = scan.run(args.opengrep, tree, scratch / "scan", isolated=True, sarif=sarif)
+        logged = scan.sarif_findings(json.loads(sarif.read_text(encoding="utf-8")))
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     if report.get("errors"):
@@ -227,9 +231,16 @@ def main() -> int:
         print(f"opengrep fixtures FAIL: {len(report['errors'])} scan error(s)")
         return 1
     actual = {
-        (finding["path"], finding["start"]["line"], finding["check_id"].rsplit(".", 1)[-1])
+        (finding["path"], finding["start"]["line"], finding["check_id"])
         for finding in report["results"]
     }
+    if logged != actual:
+        for path, line, rule in sorted(actual - logged):
+            print(f"NOT IN SARIF {path}:{line}: {rule}")
+        for path, line, rule in sorted(logged - actual):
+            print(f"NOT IN JSON  {path}:{line}: {rule}")
+        print("opengrep fixtures FAIL: the SARIF log and the JSON report disagree")
+        return 1
 
     missing = sorted(expected - actual)
     unexpected = sorted(actual - expected)
