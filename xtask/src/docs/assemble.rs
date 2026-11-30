@@ -772,6 +772,10 @@ mod tests {
                 format!("<p>\n0x{head}<script>var x = 1;</script>{tail}</p>\n"),
             ),
             (
+                "self-closing-script",
+                format!("<p>\n0x{head}<script/>var x = 1;</script>{tail}</p>\n"),
+            ),
+            (
                 "comment",
                 format!("<p>\n0x{head}<!-- a < b -->{tail}</p>\n"),
             ),

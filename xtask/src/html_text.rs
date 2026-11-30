@@ -9,9 +9,12 @@
 //!   value may hold `>` and line breaks and still belongs to its tag.
 //! - The content of `script`, `style`, `iframe`, `noembed` and `noframes`, which a browser does
 //!   not render, is removed from the page text; the scan of the page's bytes reads it. The
-//!   content of `noscript` (shown when scripting is off) and of the inert `template`, CDATA
-//!   sections and every attribute value (titles, alt text, labels) are removed from it too and
-//!   kept apart, each to be scanned on its own. `xmp` content is shown as written.
+//!   content of `noscript` (shown when scripting is off) and of the inert `template`, and every
+//!   attribute value (titles, alt text, labels) are removed from it too and kept apart, each to
+//!   be scanned on its own. `xmp` content is shown as written. As in HTML, a self-closing `/>`
+//!   ends only a void or foreign element: `<script/>` still opens a script.
+//! - Inside `svg` and `math` (and so in an SVG file), a CDATA section is text; in HTML it is a
+//!   bogus comment that ends at the first `>`, and what follows is shown.
 //! - `title` and `textarea` text is read with its character references, `plaintext` to the end.
 //! - Character references are decoded in full: every named reference of the HTML standard
 //!   ([`entities`]), the 106 legacy names also without their `;` (in an attribute value not
@@ -37,8 +40,8 @@ mod entities;
 pub(crate) struct PageText {
     /// The page's rendered text, in order, one line per line of the page.
     pub(crate) visible: Vec<u8>,
-    /// Text read on its own, each with the line of the page it starts on: attribute values, the
-    /// content of unrendered elements and CDATA sections.
+    /// Text read on its own, each with the line of the page it starts on: attribute values and the
+    /// content of `noscript` and `template`.
     pub(crate) apart: Vec<(usize, Vec<u8>)>,
 }
 
@@ -76,6 +79,7 @@ pub(crate) fn page_text(html: &[u8]) -> PageText {
         out: PageText::default(),
         template_depth: 0,
         inert: None,
+        foreign_depth: 0,
     };
     tokenizer.run();
     let mut page = tokenizer.out;
@@ -95,6 +99,8 @@ struct Tokenizer<'a> {
     out: PageText,
     /// Open `template` elements, whose content is inert.
     template_depth: usize,
+    /// Open `svg` and `math` elements, whose content is foreign (XML-like) content.
+    foreign_depth: usize,
     /// The text of the outermost open `template`, with the line it starts on.
     inert: Option<(usize, Vec<u8>)>,
 }
@@ -187,11 +193,12 @@ impl<'a> Tokenizer<'a> {
                     .map_or(rest.len(), |end| end.saturating_add(4))
             };
             self.skip(len);
-        } else if rest.starts_with(b"<![CDATA[") {
+        } else if rest.starts_with(b"<![CDATA[") && self.foreign_depth > 0 {
             let body = rest.get(9..).unwrap_or_default();
-            let content = find(body, b"]]>").map_or(body, |end| body.get(..end).unwrap_or(body));
-            self.out.apart.push((self.line, content.to_vec()));
-            self.skip(9_usize.saturating_add(content.len()).saturating_add(3));
+            let content = find(body, b"]]>").unwrap_or(body.len());
+            self.skip(9);
+            self.take_text(content);
+            self.skip(3);
         } else if rest.starts_with(b"</") {
             match rest.get(2) {
                 Some(byte) if byte.is_ascii_alphabetic() => self.tag(TagKind::End),
@@ -232,7 +239,11 @@ impl<'a> Tokenizer<'a> {
         }
         self.skip(parsed.len);
         let name = parsed.name.as_slice();
+        let foreign_root = name == b"svg" || name == b"math";
         if kind == TagKind::End {
+            if foreign_root {
+                self.foreign_depth = self.foreign_depth.saturating_sub(1);
+            }
             if name == b"template" && self.template_depth > 0 {
                 self.template_depth = self.template_depth.saturating_sub(1);
                 if self.template_depth == 0
@@ -243,12 +254,21 @@ impl<'a> Tokenizer<'a> {
             }
             return;
         }
-        if parsed.self_closing {
+        let foreign = self.foreign_depth > 0;
+        // A self-closing flag ends a foreign element (and `<svg/>` itself); HTML ignores it on
+        // every other element with content.
+        if parsed.self_closing && (foreign || foreign_root) {
+            return;
+        }
+        if foreign_root {
+            self.foreign_depth = self.foreign_depth.saturating_add(1);
             return;
         }
         if UNRENDERED_RAW_TEXT.contains(&name) {
             let content = self.content_until_end_tag(name);
             self.skip(content);
+        } else if foreign {
+            // Foreign elements have no special content.
         } else if name == b"noscript" {
             let content = self.content_until_end_tag(name);
             let text = self.rest().get(..content).unwrap_or_default();
@@ -659,12 +679,28 @@ mod tests {
         assert_eq!(text(&page), "28e0\n590477\n8899t&t<b>x</b><i>&amp;</i>");
         assert_eq!(
             apart(&page),
-            [
-                (2, String::from("in\nert")),
-                (3, String::from("no")),
-                (3, String::from("cd")),
-            ]
+            [(2, String::from("in\nert")), (3, String::from("no"))]
         );
+    }
+
+    #[test]
+    fn html_text_reads_cdata_and_self_closing_tags_as_html_does() {
+        // In HTML a CDATA section is a bogus comment up to the first `>`, and the rest is shown.
+        assert_eq!(text(&page_text(b"head<![CDATA[>tail]]>")), "headtail]]>");
+        assert_eq!(text(&page_text(b"a<![CDATA[x]]>b")), "ab");
+        // In SVG or MathML it is text.
+        assert_eq!(
+            text(&page_text(
+                b"<svg><text>28e0<![CDATA[5904]]></text></svg>77<![CDATA[x]]>88"
+            )),
+            "28e059047788"
+        );
+        // HTML ignores `/>` on an element with content: the script still runs to its end tag.
+        assert_eq!(text(&page_text(b"head<script/>x</script>tail")), "headtail");
+        assert_eq!(text(&page_text(b"a<title/>t&amp;</title>b")), "at&b");
+        // A foreign element honours it, and `<svg/>` opens nothing.
+        assert_eq!(text(&page_text(b"<svg><script/>x</svg>y<svg/>z")), "xyz");
+        assert_eq!(text(&page_text(b"<svg/><script>s</script>t")), "t");
     }
 
     #[test]
