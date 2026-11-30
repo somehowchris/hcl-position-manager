@@ -1,6 +1,6 @@
 # ADR-029: Account Layers, Inclusion-Time Enforcement Modes, Per-Executable Approval Gates & Durable Resource State
 
-- **Status:** Accepted (2026-11-30). Implementation in DS-1 (EOA, approval, state), DS-2a (Safe) and DS-2b (Makina Caliber, gated by its spike). Rows marked *owner confirmation pending* stay provisional until confirmed.
+- **Status:** Accepted (2026-11-30). Implementation in DS-1 (EOA, approval, state), DS-2a (Safe) and DS-2b (Makina Caliber, gated by its spike). Rows once marked *owner-confirmed 2026-11-30* were confirmed by the owner on 2026-11-30 (owner action O1); none is provisional.
 - **Date:** 2026-11-30
 - **Deciders:** HPM owner (decisions D1, D2, D4) and HPM Architecture
 - **Refines:** `ADR-016` (lowering still precedes simulation and approval; approval now covers a sequence of executables, each gated again before its signature). **Supersedes on the schema-2.0.0 path:** the `ExecutionTarget` backend model of `SPEC-02` §3 and the unconditional guard rule `FC-10` as worded in `PLAN.md` §10.
@@ -34,9 +34,9 @@ Owner decision **D1** bounds the answer: an execution-time check on-chain is acc
 
 - A strategy declares `account "<name>" { kind = "eoa" | "safe", address, submitter (Safe only), chains, reserves, gas_reserve }`. `kind = "makina"` is `E1208` until DS-2b. All positions of one strategy share one holder (`E1208`), and a Safe holder's positions sit on one chain (`E2109`), until DS-6 keys plans by chain and account.
 - **EIP-7702 delegations are refused.** A holder, submitter or Safe owner whose code is a 7702 delegation to a delegate the manifest does not pin is refused at plan time and at every gate (`E7107`): delegate code can move funds or bump the nonce outside the approval, the same risk for which Safe modules are refused. The account code is committed in the intent id.
-- **A Safe is pinned, not declared.** Singleton (the manifest's Safe v1.4.1: `SafeL2` on Base, `Safe` on Ethereum), proxy and singleton codehashes, owners, threshold, fallback handler and nonce are observed at the plan block and committed in the approval. A Safe with an enabled module or a transaction guard is refused (`E7106`): either could move funds or block execution outside the approval.
+- **A Safe is pinned, not declared.** Singleton (the manifest's Safe v1.4.1: `SafeL2` on Base, `Safe` on Ethereum), proxy and singleton codehashes, owners with each owner's account code, threshold, fallback handler and nonce are observed at the plan block and committed in the approval (an owner's code is committed like the holder's and the submitter's, design §4.1). A Safe with an enabled module or a transaction guard is refused (`E7106`): either could move funds or block execution outside the approval.
 - Capability flags split `PRESERVES_ORIGIN_MSG_SENDER` into `HOLDER_IS_MSG_SENDER` (EOA, Safe) and `HOLDER_IS_TX_ORIGIN` (EOA only); a call that needs `tx.origin` is refused on a Safe.
-- **Standalone Weiroll and Multicall3 stop being execution targets.** Multicall3 stays for pinned batched reads; the Weiroll and Makina encoders stay for Makina. `ExecutionTarget` survives only behind the schema-1.x path and is deleted with it in DS-6 (*owner confirmation pending*). EIP-5792 wallet batches are deferred.
+- **Standalone Weiroll and Multicall3 stop being execution targets.** Multicall3 stays for pinned batched reads; the Weiroll and Makina encoders stay for Makina. `ExecutionTarget` survives only behind the schema-1.x path and is deleted with it in DS-6 (*owner-confirmed 2026-11-30*). EIP-5792 wallet batches are deferred.
 - **Makina Caliber (DS-2b).** A Caliber runs only instructions its risk manager approved. The `account` block names a hash-pinned leaf and proof artefact supplied by governance; `hpm` verifies it against the active root at the pinned block and lowers actions only to those leaves (a missing leaf is a plan-time error naming it). Every management instruction carries its paired accounting instruction; the encoder rejects a missing one. Makina source stays out of the repository (`ADR-017`).
 
 ### 2. On-chain parts: the guard only (D1)
@@ -95,7 +95,7 @@ A mandatory bound with no permitted mode refuses the step (`E7100`); the plan re
 | Artefact | Commits to | Excludes |
 |---|---|---|
 | **Intent id** | what the plan does: desired-state digest, provider module hashes, account stack (with the Safe pin and every account's code), chains, every intent with its amounts, status, flows, step bounds and their modes, reversibility, full recipient addresses, bucket inputs (earmarks or projected proceeds), state-only operations, per-asset spend ceilings | block hash and number, gas, fees, calldata, route splits |
-| **Executable id** (one per EOA transaction or SafeTx) | exact bytes, sender and nonce (or SafeTx fields and `safeTxHash`), plan block number and hash, deadline, step bounds with modes, sealed code pins, guard commitment | fee fields and gas limit (*owner confirmation pending*) |
+| **Executable id** (one per EOA transaction or SafeTx) | exact bytes, sender and nonce (or SafeTx fields and `safeTxHash`), plan block number and hash, deadline, step bounds with modes, sealed code pins, guard commitment | fee fields and gas limit (*owner-confirmed 2026-11-30*) |
 | **Plan approval** | `H("hpm.dev/v2/approval", intent id, executable ids in order, fee ceilings per chain, gas ceilings in order, cancel fee ceilings per chain, expires_at)`; the digest is also the run's id | — |
 
 - `hpm apply <FILE>` requires the strategy file: it refuses an artefact whose desired-state or provider digest differs from the file's, recomputes the intent id from the artefact's canonical intent set and every executable id and the approval digest itself, refuses any mismatch (`E8100`) and gates with the file's mandate; it never trusts ids the artefact claims.
@@ -104,7 +104,7 @@ A mandatory bound with no permitted mode refuses the step (`E7100`); the plan re
 - **Gate before each signature.** For executable *k*, approved against plan block *B*:
   1. the artefact and approval digests verify and *k* is the run's next step;
   2. executables before *k* are confirmed, canonical and at least the proceed depth deep (`E8103`);
-  3. a fresh gate block *G* is pinned with *G* ≥ *B* and ≥ the last receipt's block, and *G* must be fresh (at most 120 s old);
+  3. a fresh gate block *G* is pinned with *G* ≥ *B* and ≥ the last receipt's block, and *G* must be fresh (its timestamp within 120 s of the current time on either side; a gate timestamp from the future fails closed like an old one);
   4. the resources, balances and allowances *k* touches are re-observed at *G* and its preconditions and time gate re-evaluated (`E8102` aborts the run);
   5. the exact unsigned bytes from *k* to the end are simulated at *G*: every bound holds against measured deltas, the mandate holds at this prefix, gas stays within the approved ceiling;
   6. the bytes are signed and the exact signed envelope is simulated from the real submitter, giving a gate certificate; fees and gas limit must be within the ceilings (`E8104`);
@@ -125,7 +125,7 @@ The chain stays the source of truth. `hpm-runtime` keeps only what the chain can
 | `earmarks` | chain ‖ tx hash ‖ log index ‖ leg ‖ part | receipt-backed proceeds per origin and distribution leg, owned by a policy name, reservations (by run id) and spends | harvested rewards survive between rounds and policy edits |
 | `runs` | approval digest (run id) | the approved artefact and the next step | `hpm apply` resumes after a crash; two plans of one intent never share a run |
 
-The plan text named three tables; `meta` and `runs` are added (*owner confirmation pending*).
+The plan text named three tables; `meta` and `runs` are added (*owner-confirmed 2026-11-30*).
 
 - **Write order** across files (there is no cross-file transaction): run written → gate → sign → signed-bytes simulation → pending `Written` → journal row with the raw signed bytes → send → journal and pending `Broadcast` → journal `Confirmed` → pending `Included` → after the settle depth, one transaction writes pending `Settled`, bindings, earmarks, spends and basis → run advances. An envelope or signature set handed out of `hpm` is recorded as `Exported` first and recovered by the holder's nonce or the Safe's execution logs. Every step is durable before the next starts, and recovery is idempotent because every key is content-derived.
 - **Settlement.** The next executable may proceed after 2 confirmations; records are written after the settle depth (Base 10, Ethereum 3; 1 and 1 in the explicit local-fork mode of `ADR-003` C6). Records younger than the chain's `safe` head are re-verified by block hash at every plan; a reorged-out source drops the bindings and unspent earmarks it created and returns its pending record to `Broadcast`.

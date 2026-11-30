@@ -19,11 +19,15 @@ Ledger inflows backed by an earmark SHALL be recorded as claims with lot id `<tx
 - **THEN** the ledger holds one claim lot per proceed, not two
 
 ### Requirement: Distributions are not losses
-A transfer from earmarked proceeds to a mandate-listed recipient SHALL be recorded as a distribution with its counterparty address, and MUST NOT be recorded as a loss or as realised capital PnL.
+A transfer from earmarked proceeds to a mandate-listed recipient SHALL be recorded as a distribution with its counterparty address. A distribution MUST NOT record the distributed value as a loss: the payout SHALL be an external outflow at its value and SHALL leave total PnL unchanged. The price change of the relieved lots since they were acquired SHALL be realised capital PnL, which is zero for proceeds held in the base currency.
 
 #### Scenario: Recipient leg
 - **WHEN** a 10 % leg transfers 5 USDC of proceeds to a listed recipient
 - **THEN** the ledger records a 5 USDC distribution to that address and the position's PnL is unchanged by it
+
+#### Scenario: Distributed token fell in price after the claim
+- **WHEN** 10 AERO claimed at 1.00 USDC each are distributed when AERO trades at 0.90 USDC
+- **THEN** the ledger records a 9 USDC external outflow, realises −1 USDC of capital PnL for the price move since the claim, and total PnL is unchanged by the payout
 
 ### Requirement: Transfers between managed positions move basis
 Moving proceeds from one managed position into another, such as compounding into a stake or a vault deposit funded by an earmark, SHALL be recorded as an internal transfer that moves cost basis without realising PnL.

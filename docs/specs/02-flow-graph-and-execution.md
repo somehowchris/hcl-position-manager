@@ -159,7 +159,7 @@ Per-attribute rules (`attr.rs`, pure; tolerance math in `hpm_kernel::policy_math
 - Identity mismatch → `Replace` (destroy, then create, in one round when the destroy's yields are enforced credits, else across rounds).
 - Quantity, `accrual = none`: `deviation_exceeds(observed, target, tolerance_bps, min_change)` → `Increase(target − observed)` or `Decrease(observed − target)`.
 - Quantity, `accrual = up` (DD-30): `basis' = min(basis, observed)`; increase iff `observed + tol < target` (delta `target − observed`); decrease iff `target + tol < basis'` (delta `basis' − target`); `basis'` is written back at settlement.
-- Weights: drift iff any declared key's share is outside `share_within_tolerance(amount, total, share_bps, tolerance_bps)`, a declared key is missing, `unassigned > 0` or `foreign` is non-empty → `Update(attr)`.
+- Weights: drift iff a declared key is missing, `unassigned > 0`, `foreign` is non-empty, or a declared key's amount is neither its exact split amount (`split_exact_u128(total, shares in ascending key order)`) nor inside `share_within_tolerance(amount, total, share_bps, tolerance_bps)` → `Update(attr)` (design revision 4: the exact-split arm makes the rule converge when the tolerance is narrower than the split's rounding).
 - Exact: inequality → `Update(attr)`.
 - Term: `CustomDrift.blocked` → `Blocked(E6103, reason)`; `due` → `Update(attr)`.
 - `role = policy` attributes are skipped; the policy owns them.
@@ -270,7 +270,7 @@ Token flow netting SHALL emit a Creusot-validated `RewriteWitness` (`hpm-kernel:
 
 ## 3. Execution Envelopes per Account Layer (`REQ-C03`)
 
-On the schema-2.0.0 path execution is dispatched by `hpm-domain::AccountStack` ([ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) §1): `Eoa` (holder = operator = submitter; one transaction per call; not atomic) and `Safe { safe: SafePin, submitter }` (`execTransaction` delegate-calling the pinned `MultiSendCallOnly`; inner `CALL` only; `safeTxGas = baseGas = gasPrice = 0`; atomic). A Makina Caliber variant follows in DS-2b. Standalone Weiroll and Multicall3 are not execution targets, because the protocol would see the executor as owner; Multicall3 stays for pinned reads and the Weiroll encoder for Makina leaves. The `ExecutionTarget` model below applies to schema-1.x plans only and is deleted in DS-6 (*owner confirmation pending*, design DD-14).
+On the schema-2.0.0 path execution is dispatched by `hpm-domain::AccountStack` ([ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) §1): `Eoa` (holder = operator = submitter; one transaction per call; not atomic) and `Safe { safe: SafePin, submitter }` (`execTransaction` delegate-calling the pinned `MultiSendCallOnly`; inner `CALL` only; `safeTxGas = baseGas = gasPrice = 0`; atomic). A Makina Caliber variant follows in DS-2b. Standalone Weiroll and Multicall3 are not execution targets, because the protocol would see the executor as owner; Multicall3 stays for pinned reads and the Weiroll encoder for Makina leaves. The `ExecutionTarget` model below applies to schema-1.x plans only and is deleted in DS-6 (*owner-confirmed 2026-11-30*, design DD-14).
 
 **Schema 1.x.** Execution backends are modeled as a **closed enum** `ExecutionTarget` (zero `dyn`). Every backend exposes an explicit `BackendCapabilities` struct; if an IR construct requires a capability the selected backend lacks, lowering fails deterministically with `E4005` (`UnsupportedCapability`) rather than silently approximating.
 

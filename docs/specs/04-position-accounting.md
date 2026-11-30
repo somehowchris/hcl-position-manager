@@ -306,7 +306,7 @@ External capital inflows/outflows ($\text{CF}_k$: wallet deposits into tracked s
 The desired-state engine moves value between managed positions and to declared recipients. Its ledger entries are classified from the state records of `hpm-runtime` ([SPEC-13](./13-desired-state-engine.md) §4), never from memo text:
 
 1. **Claimed income is in the PnL identity (DS-0).** `LotLedger` keeps `cumulative_ordinary_income_base`, incremented on every `YieldOrIncentiveClaim`; `verify_pnl_conservation` checks `NAV_end − NAV_start − external flows = ordinary income claimed + realised capital PnL + unrealised capital PnL`.
-2. **Distributions are not losses (DS-0).** A transfer to a mandate-listed recipient is `CashFlowKind::Distribution`, an external outflow with a typed `counterparty: Option<Address>`; it is never counted as a realised loss.
+2. **Distributions are not losses (DS-0).** A transfer to a mandate-listed recipient is `CashFlowKind::Distribution`, an external outflow with a typed `counterparty: Option<Address>`. The distributed value is never recorded as a loss: the payout is an external outflow at its value and leaves total PnL unchanged. The price change of the relieved lots since they were acquired is realised capital PnL, which is zero for proceeds held in the base currency (booking the payout at the relieved basis instead would make the external cash flow differ from what left the portfolio, so MWR and TWR would use a wrong amount).
 3. **Internal transfers move basis (DS-0).** A transfer between two managed positions of one holder moves cost basis without realising PnL (`record_internal_transfer`).
 4. **Earmark-backed inflows are claims (DS-4).** Proceeds recorded as earmarks are claims with lot id `txhash:logIndex`, so processing the same receipt twice changes nothing.
 5. **Basis is carried into reinvested positions (DS-4b).** A vault deposit from a stake's revenue moves the earmark's basis into the share lot; a stake increase from its own revenue moves the reward basis into the stake position.
@@ -674,6 +674,22 @@ pub fn verify_approval_gate(
         && receipt_gate != ReceiptGate::Pending
 }
 ```
+
+#### Kernel D (`hpm_kernel::policy_math`) and the Kernel C Extension `evaluate_gate_freshness` — Desired-State Policy Math (`ADR-028`)
+Added by the `declarative-desired-state` change (design §5.6, PR-08). Kernel D ships as Kernels A to C do: production code in `crates/hpm-kernel/src/policy_math.rs`, the Creusot mirror `verification/creusot/src/kernel_d_policy_math.rs` with Pearlite contracts, `check-kernel-sync.py` parity with `--self-test` mutations, and hand-written Z3 VCs in `verification/smt/kernel_d_policy_math.smt2` (`VC-D01` to `VC-D11` and the negative `NEG-D01`); `cargo creusot prove` is not run in CI (design DD-17). All arguments are `u128` or `u64`; no function divides where a cross-multiplication suffices.
+
+| Function | Contract (proved shape) | Errors and edges |
+|---|---|---|
+| `split_exact_u128(total, weights, out)` | `Σ out = total`; `out[i] = ⌊total·wᵢ/W⌋` for `i < n−1`; the last entry gets the remainder (`< n`) | `InvalidInput` for empty weights, a zero weight or a length mismatch; `Overflow` when `Σ weights > u128::MAX`; the remainder can lift a zero floor on the last entry only, so callers check the last floor themselves |
+| `check_exact_allocation(total, amounts, max)` | `Exact` iff `0 < len ≤ max`, every amount `> 0` and `Σ = total` | first failure in the order `Empty → TooManyEntries → ZeroEntry → Overflow / SumMismatch` |
+| `share_within_tolerance(amount, total, share_bps, tol)` | `|amount·10⁴ − total·share| ≤ total·tol` (256-bit cross products) | `InvalidBps` above `10_000`; every split entry is inside the band whenever `total · tol ≥ (n − 1) · 10⁴` |
+| `deviation_exceeds(observed, target, tol, min_change)` | `|o − t|·10⁴ > t·tol` and `|o − t| ≥ min_change` | `InvalidBps` above `10_000`; `target = 0` makes every non-zero observation a deviation |
+| `verify_round_conservation(received, moved, carried)` (`INV-POL-02`) | `Ok` iff `received = Σ moved + carried` | `Overflow` (Σ moved > `u128::MAX`), `Underflow` (Σ moved > received), `InvalidInput` otherwise |
+| `fee_drag_within_bps(value, cost, max_bps)` (`INV-POL-01`) | `cost·10⁴ ≤ value·max_bps` | `InvalidBps` above `10_000` |
+| `min_economic_amount(cost, max_bps)` | `⌈cost·10⁴ / max_bps⌉`, the exact dual of `fee_drag_within_bps` for every valid cap (`VC-D09`) | `Ok(0)` at zero cost; `Overflow` when no `u128` value is economic (the ceiling exceeds `u128::MAX`, or `max_bps = 0` with a positive cost); never divides by zero |
+| `compound_threshold_met(accrued, cost, principal)` | `accrued² ≥ cost·(2·principal + cost)` over U256 limb pairs; a right side above 256 bits gives `false`, which is exact | none; `true` at zero cost, so the due rule adds `accrued > 0` (SPEC-12 §2.4) |
+| `evaluate_time_gate(now, last, cooldown)` | `Open` iff `now ≥ last + cooldown`, else `Deferred { earliest = last + cooldown }` | `Overflow` when `last + cooldown > u64::MAX` |
+| `evaluate_gate_freshness(plan_block, gate_block, gate_ts, now, max_age)` (Kernel C, `VC-D11`) | `BeforePlanBlock` iff `gate_block < plan_block` (checked first); else `Stale` iff `|now − gate_ts| > max_age`; else `Fresh` | two-sided: a gate timestamp more than `max_age` ahead of `now` fails closed like an old one; `gate_block = plan_block` is allowed; `evaluate_approval_gate` is unchanged |
 
 #### Requirement: `ACCT-004` Mandatory Creusot Proof CI Gate
 All three production kernels inside `crates/hpm-kernel` (`fixed_point`/`risk_guards`, `allocation_and_rewrites`, `schedule_and_approval`) SHALL maintain 100% proved Why3/SMT Verification Conditions inside the excluded `verification/` workspace under `cargo creusot` with zero `#[trusted]` escapes on arithmetic, conservation, or approval bodies.

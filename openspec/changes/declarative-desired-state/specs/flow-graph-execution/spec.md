@@ -95,7 +95,7 @@ For a quantity with `accrual = "up"`, the binding SHALL keep a principal basis, 
 - **THEN** the basis is lowered to 15,000 and the plan proposes an increase of 10,000
 
 ### Requirement: Weight drift
-A `weights` attribute SHALL drift, producing `update "<attr>"`, when a declared key's amount is outside its share of the total by more than the tolerance, a declared key is missing, the unassigned amount is non-zero, or any amount sits on an undeclared key. Formal target: Kernel D `share_within_tolerance`.
+A `weights` attribute SHALL drift, producing `update "<attr>"`, when a declared key's amount is outside its share of the total by more than the tolerance and differs from its exact split amount, a declared key is missing, the unassigned amount is non-zero, or any amount sits on an undeclared key. Formal target: Kernel D `share_within_tolerance`.
 
 #### Scenario: Imported allocation within one basis point
 - **WHEN** an imported stake's per-gauge amounts are each within 1 bp of the declared shares, nothing is unassigned and no undeclared gauge holds stake
@@ -104,6 +104,13 @@ A `weights` attribute SHALL drift, producing `update "<attr>"`, when a declared 
 #### Scenario: New stake lands unassigned
 - **WHEN** a stake's idle amount is non-zero
 - **THEN** the allocation drifts and an `update "allocation"` is proposed
+
+### Requirement: An exact split never drifts
+A declared key whose amount equals the engine's exact split of the total (Kernel D `split_exact_u128` over the shares in ascending key order) MUST NOT drift, so the plan after a successful allocation is empty even when the tolerance is narrower than the split's rounding.
+
+#### Scenario: Exact split at zero tolerance
+- **WHEN** an allocation with `tolerance_bps = 0` over five gauges was written from the exact split of 100 units, so the last gauge holds the rounding remainder
+- **THEN** the next plan reports the allocation unchanged
 
 ### Requirement: Identity change replaces
 A differing identity attribute SHALL produce a replace: destroy, then create. Both SHALL be in one round when the destroy's yields are enforced credits on the holder, otherwise the create follows in a later round, and funds that cannot be used rest in inventory for the next plan.
@@ -329,7 +336,7 @@ Any change to an approved executable's bytes or to the plan's intent SHALL requi
 - **THEN** the run aborts with `E8102` and the user re-plans and approves the new plan
 
 ### Requirement: Gate before every signature
-Before signing executable k, `apply` SHALL confirm that executables before k are canonical at the proceed depth (`E8103`), pin a gate block at or after the plan block and no more than 120 s old, re-observe what k touches, re-check its preconditions and gate (`E8102`), simulate the exact bytes from k, and simulate the signed bytes from the real submitter within the fee and gas ceilings (`E8104`).
+Before signing executable k, `apply` SHALL confirm that executables before k are canonical at the proceed depth (`E8103`), pin a gate block at or after the plan block whose timestamp is within 120 s of the current time on either side (an old gate block and one from the future both fail closed), re-observe what k touches, re-check its preconditions and gate (`E8102`), simulate the exact bytes from k, and simulate the signed bytes from the real submitter within the fee and gas ceilings (`E8104`).
 
 #### Scenario: Balance spent elsewhere
 - **WHEN** the holder's USDC was moved out between the plan and the gate of the supply step
@@ -426,7 +433,7 @@ A policy round SHALL be opened only by a due harvest or by unspent harvest earma
 - **THEN** the plan lists the carried surplus and contains no executable
 
 ### Requirement: Threshold harvest rule
-A harvest SHALL be due iff `accrued² ≥ cost · (2 · principal + cost)`, `cost · 10⁴ ≤ accrued · max_fee_drag_bps`, and at least `min_interval_secs` have passed since the position's newest harvest earmark. Unpriced estimate tokens SHALL count as zero value. Formal targets: Kernel D `compound_threshold_met` and `fee_drag_within_bps`.
+A harvest SHALL be due iff `accrued > 0`, `accrued² ≥ cost · (2 · principal + cost)`, `cost · 10⁴ ≤ accrued · max_fee_drag_bps`, and at least `min_interval_secs` have passed since the position's newest harvest earmark. Unpriced estimate tokens SHALL count as zero value. Formal targets: Kernel D `compound_threshold_met` and `fee_drag_within_bps`, which are the exact inequalities and therefore hold at zero cost with nothing accrued; the `accrued > 0` clause keeps such a plan empty.
 
 #### Scenario: Threshold boundary
 - **WHEN** a position has a principal of 100,000 USDC, a harvest cost of 2 USDC and the default fee-drag limit, so that `cost · (2 · principal + cost) = 400,004`
@@ -435,6 +442,10 @@ A harvest SHALL be due iff `accrued² ≥ cost · (2 · principal + cost)`, `cos
 #### Scenario: Unpriced reward token
 - **WHEN** a position's only accrued reward is a token with no reference price
 - **THEN** its accrued value counts as zero and no harvest is due
+
+#### Scenario: Nothing accrued at zero cost
+- **WHEN** a local node charges no gas and a scoped position has accrued nothing
+- **THEN** no harvest is due and the plan contains no executable
 
 ### Requirement: Earmarks follow policy edits
 Earmarks SHALL belong to a policy by name and record the policy version that split them. When a policy's legs change, its unspent earmarks SHALL be re-split by the new legs; when the policy or the earmark's source position is removed, they SHALL be released to free inventory with `W6114`. Each change SHALL be a state-only operation committed in the intent id and recorded as a spend, so conservation holds.

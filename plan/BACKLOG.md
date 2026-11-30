@@ -79,7 +79,7 @@ Change [`declarative-desired-state`](../openspec/changes/declarative-desired-sta
 
 | ID | Title | Phase | Target Area | Status | Acceptance Criteria |
 | :--- | :--- | :---: | :--- | :---: | :--- |
-| `BL-601` | DS-0 specification, ADRs and ledger (PR-01) | P6 | `openspec/changes/`, `docs/adr/`, `docs/specs/`, ledger | **In review** | `openspec validate declarative-desired-state --strict` with no warnings; `xtask docs check`; owner action O1 recorded |
+| `BL-601` | DS-0 specification, ADRs and ledger (PR-01) | P6 | `openspec/changes/`, `docs/adr/`, `docs/specs/`, ledger | **In review** | `openspec validate declarative-desired-state --strict` with no warnings; `xtask docs check`; owner action O1 confirmed (2026-11-30) |
 | `BL-602` | DS-0 guards, tooling and evidence: `xtask check-heldout`, docs hygiene digests, cheat and clock scanners, `protocols pin`, per-crate allocation budget (PR-02) | P6 | `xtask/`, `.opengrep/`, CI | Queued | Each guard fails on a planted violation; green on `main` the day it lands |
 | `BL-603` | DS-0 revm 43 + Base Denim + in-process B20 (PR-03, PR-04) | P6 | `hpm-sim`, root `Cargo.toml` | Queued | Denim block certifies; unscheduled upgrade fails closed (`E7103`); `b20_read_parity` fork proof |
 | `BL-604` | DS-0 fork-proof harness on base-anvil, pins, `ChainClock`, fork CI; reproducible guard with predicted CREATE2 address; external pins (PR-05 to PR-07, PR-11) | P6 | `hpm-fork-proofs`, `contracts/` | Queued | `harness_node` smoke; offline `ensure_guard`; `manifest_live_pins` |
