@@ -72,6 +72,9 @@ def nested_excluded_paths(repo: Path, rules: Path) -> list[str]:
     ).stdout.decode("utf-8", "surrogateescape")
     nested = []
     for path in filter(None, listing.split("\0")):
+        # The fixtures mirror the repository layout on purpose; the scan skips them at the root.
+        if path.startswith(".opengrep/fixtures/"):
+            continue
         for entry in ROOT_ONLY_EXCLUDES:
             found = ("/" + path).find("/" + entry, 1)
             if entry.endswith("/") and found > 0 or path.endswith("/" + entry):
