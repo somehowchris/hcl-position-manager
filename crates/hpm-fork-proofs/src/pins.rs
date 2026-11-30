@@ -1982,6 +1982,45 @@ mod tests {
         );
     }
 
+    /// P1-3, the path without `/proc`: right before a spawn, the copy's path must still name the
+    /// hashed file, owned by this user and read-only, with the pinned digest.
+    #[test]
+    fn qualify_reverifies_the_copy_path_where_it_cannot_run_the_open_file() {
+        let build = fake_build(PINNED_REPORT, 0);
+        let pinned = digest(build.path());
+        let executable = qualify_as_pinned(build.path(), pinned).unwrap();
+        let staged = executable.staged.as_ref().unwrap();
+        let copy = executable.path().to_path_buf();
+        let dir = copy.parent().unwrap().to_path_buf();
+        assert_eq!(staged.reverify(&copy), Ok(()), "the untouched copy passes");
+
+        // Rewritten in place (same file, read-only again): the digest no longer matches.
+        std::fs::set_permissions(&copy, Permissions::from_mode(0o700)).unwrap();
+        let mut bytes = std::fs::read(&copy).unwrap();
+        bytes.extend_from_slice(b"# rewritten\n");
+        std::fs::write(&copy, &bytes).unwrap();
+        std::fs::set_permissions(&copy, Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            matches!(staged.reverify(&copy), Err(BinaryRefusal::Checksum { expected, .. }) if expected == pinned),
+            "a copy rewritten in place is refused"
+        );
+
+        // Another file renamed onto the path: not the file that was hashed.
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        let swapped = dir.join("anvil.swap");
+        std::fs::write(&swapped, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&swapped, Permissions::from_mode(0o500)).unwrap();
+        std::fs::rename(&swapped, &copy).unwrap();
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(
+            staged.reverify(&copy),
+            Err(BinaryRefusal::Staging {
+                kind: io::ErrorKind::PermissionDenied
+            }),
+            "a file swapped in at the path is refused"
+        );
+    }
+
     #[test]
     fn qualify_refuses_another_build_or_no_report() {
         let stock = fake_build(STOCK_REPORT, 0);
