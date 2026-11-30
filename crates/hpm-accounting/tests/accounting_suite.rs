@@ -3476,6 +3476,171 @@ fn lot_ledger_large_transfer_opens_unique_lot_ids_without_a_pairwise_scan() {
     );
 }
 
+/// FIFO relieves lots in order of acquisition time, not of booking: an acquisition booked after
+/// a later-dated one is relieved first (PR-09 review, round 3, P1).
+#[test]
+fn lot_ledger_fifo_relieves_a_backdated_acquisition_first() {
+    let a = PositionId::new("backdated").expect("id");
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::Fifo);
+    acquire_reward_at(&mut ledger, &a, "late", 200, 1, 90);
+    acquire_reward_at(&mut ledger, &a, "early", 100, 1, 10);
+    assert_eq!(
+        lots_of(&ledger, &a),
+        [
+            ("early".to_owned(), 100, U256::from(1u64), U256::from(10u64)),
+            ("late".to_owned(), 200, U256::from(1u64), U256::from(90u64)),
+        ],
+        "the backdated lot takes its place by acquisition time"
+    );
+
+    let sale = sell_reward(&mut ledger, &a, 1, 100, None);
+    assert_eq!(
+        (sale.relieved_cost_base, sale.realized_pnl_base),
+        (U256::from(10u64), SignedU256::positive(U256::from(90u64))),
+        "the lot acquired first is relieved first, whatever the booking order"
+    );
+    let relieved: Vec<&str> = sale
+        .consumed_lots
+        .iter()
+        .map(|slice| slice.lot_id.as_str())
+        .collect();
+    assert_eq!(relieved, ["early"]);
+}
+
+/// Acquisitions booked in time order, as a block-order replay books them, with sales in between:
+/// `(acquisition or sale, seconds since the previous booking, quantity, basis, share sold in
+/// bps)`.
+type BookingSeed = (bool, u64, u64, u64, u64);
+
+/// What one sale relieves: `(relieved basis, realised PnL, (lot id, quantity, basis) per slice)`.
+type ModelRelief = (U256, SignedU256, Vec<(String, U256, U256)>);
+
+/// Reference model of a ledger booked in time order, as the ledger behaved before lots took
+/// their place by acquisition time: units leave in booking order, `Fifo` splitting a lot's basis
+/// pro rata rounded down, `WeightedAverage` relieving `⌊pool basis · quantity / pool quantity⌋`.
+/// It shares no code with the ledger.
+#[derive(Default)]
+struct BookingOrderModel {
+    /// Open lots in booking order: `(lot id, quantity, basis)`.
+    lots: std::collections::VecDeque<(String, U256, U256)>,
+    /// Basis of all open lots together.
+    pool_basis: U256,
+}
+
+impl BookingOrderModel {
+    fn held(&self) -> U256 {
+        self.lots.iter().fold(U256::ZERO, |sum, lot| sum + lot.1)
+    }
+
+    fn acquire(&mut self, lot_id: String, quantity: u64, basis: u64) {
+        self.lots
+            .push_back((lot_id, U256::from(quantity), U256::from(basis)));
+        self.pool_basis += U256::from(basis);
+    }
+
+    fn sell(&mut self, method: CostBasisMethod, quantity: U256, proceeds: U256) -> ModelRelief {
+        let held = self.held();
+        let mut slices = Vec::new();
+        let mut outstanding = quantity;
+        while !outstanding.is_zero() {
+            let front = self
+                .lots
+                .front_mut()
+                .expect("the model holds the sold quantity");
+            if front.1 <= outstanding {
+                outstanding -= front.1;
+                slices.push(self.lots.pop_front().expect("front lot"));
+            } else {
+                let basis = front.2 * outstanding / front.1;
+                front.1 -= outstanding;
+                front.2 -= basis;
+                slices.push((front.0.clone(), outstanding, basis));
+                outstanding = U256::ZERO;
+            }
+        }
+        let relieved = if method == CostBasisMethod::WeightedAverage {
+            self.pool_basis * quantity / held
+        } else {
+            slices.iter().fold(U256::ZERO, |sum, slice| sum + slice.2)
+        };
+        self.pool_basis -= relieved;
+        (relieved, SignedU256::from_diff(proceeds, relieved), slices)
+    }
+}
+
+/// Books `bookings` in time order on a ledger and on [`BookingOrderModel`], then sells what is
+/// left: every sale relieves the basis the model relieves from the same units (under `Fifo`, the
+/// same basis from each lot).
+fn check_booking_order(method: CostBasisMethod, bookings: &[BookingSeed]) {
+    let a = PositionId::new("booking_order").expect("id");
+    let mut ledger = LotLedger::new(BASE_CURRENCY, method);
+    let mut model = BookingOrderModel::default();
+    let mut clock = 1_000u64;
+    let sell_both = |ledger: &mut LotLedger, model: &mut BookingOrderModel, quantity: U256| {
+        let proceeds = quantity * U256::from(2u64);
+        let sale = ledger
+            .record_disposal(&DisposalRequest {
+                position_id: a.clone(),
+                asset: REWARD,
+                timestamp_unix_secs: 9_000,
+                quantity,
+                proceeds_base: proceeds,
+                specific_lot_id: None,
+                cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+            })
+            .expect("sale of an open quantity");
+        let (relieved, pnl, slices) = model.sell(method, quantity, proceeds);
+        assert_eq!(
+            (sale.relieved_cost_base, sale.realized_pnl_base),
+            (relieved, pnl),
+            "{method:?}: the sale relieves what booking order relieves"
+        );
+        let units: Vec<(String, U256)> = sale
+            .consumed_lots
+            .iter()
+            .map(|slice| (slice.lot_id.clone(), slice.quantity))
+            .collect();
+        let model_units: Vec<(String, U256)> = slices
+            .iter()
+            .map(|(lot_id, quantity, _)| (lot_id.clone(), *quantity))
+            .collect();
+        assert_eq!(
+            units, model_units,
+            "{method:?}: units leave in booking order"
+        );
+        if method == CostBasisMethod::Fifo {
+            let bases: Vec<U256> = sale
+                .consumed_lots
+                .iter()
+                .map(|slice| slice.cost_basis_relieved_base)
+                .collect();
+            let model_bases: Vec<U256> = slices.iter().map(|slice| slice.2).collect();
+            assert_eq!(bases, model_bases, "FIFO relieves each lot's own basis");
+        }
+    };
+
+    for (index, &(acquire, elapsed, quantity, basis, bps)) in bookings.iter().enumerate() {
+        clock += elapsed;
+        let held = model.held();
+        if acquire || held.is_zero() {
+            let lot_id = format!("l{index}");
+            acquire_reward_at(&mut ledger, &a, &lot_id, clock, quantity, basis);
+            model.acquire(lot_id, quantity, basis);
+        } else {
+            sell_both(&mut ledger, &mut model, share_of(held, bps));
+        }
+    }
+    let held = model.held();
+    if !held.is_zero() {
+        sell_both(&mut ledger, &mut model, held);
+    }
+    assert_eq!(
+        ledger.total_remaining_cost_basis(),
+        Ok(U256::ZERO),
+        "{method:?}: selling everything relieves all the basis"
+    );
+}
+
 /// An acquisition of the round-trip property: `(home position, acquired at, quantity, basis)`.
 type LotSeed = (usize, u64, u64, u64);
 
@@ -4140,6 +4305,17 @@ proptest! {
     ) {
         let method = COST_BASIS_METHODS.get(method_idx).copied().expect("index in range");
         check_transfers_move_their_basis(method, &lots, &moves);
+    }
+
+    /// Acquisitions booked in time order, many in one second, are relieved in booking order:
+    /// ordering lots by acquisition time changes nothing for such a ledger.
+    #[test]
+    fn prop_bookings_in_time_order_relieve_in_booking_order(
+        average in any::<bool>(),
+        bookings in vec_of((any::<bool>(), prop_oneof![Just(0u64), 0u64..3, 0u64..100], 1u64..1_000, 0u64..1_000, 1u64..=10_000), 1..24),
+    ) {
+        let method = if average { CostBasisMethod::WeightedAverage } else { CostBasisMethod::Fifo };
+        check_booking_order(method, &bookings);
     }
 
     /// Under `Fifo` and `SpecificId` a round trip through a position holding no slice of the
