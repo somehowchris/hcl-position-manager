@@ -61,7 +61,11 @@ Checked 256-bit subtraction. Fails on underflow.
 ### mul_div_down
 
 ```text
-mul_div_down(a: Uint256 | Quantity, b: Uint256, denom: Uint256) -> Uint256 | Quantity
+mul_div_down(
+    a: Uint256 | Quantity,
+    b: Uint256,
+    denom: Uint256,
+) -> Uint256 | Quantity
 ```
 
 Computes `floor(a * b / denom)` with a 512-bit intermediate.
@@ -69,7 +73,11 @@ Computes `floor(a * b / denom)` with a 512-bit intermediate.
 ### mul_div_up
 
 ```text
-mul_div_up(a: Uint256 | Quantity, b: Uint256, denom: Uint256) -> Uint256 | Quantity
+mul_div_up(
+    a: Uint256 | Quantity,
+    b: Uint256,
+    denom: Uint256,
+) -> Uint256 | Quantity
 ```
 
 Computes `ceil(a * b / denom)` with a 512-bit intermediate.
@@ -77,7 +85,10 @@ Computes `ceil(a * b / denom)` with a 512-bit intermediate.
 ### apply_bps_down
 
 ```text
-apply_bps_down(amount: Uint256 | Quantity, rate: Bps | uint) -> Uint256 | Quantity
+apply_bps_down(
+    amount: Uint256 | Quantity,
+    rate: Bps | uint,
+) -> Uint256 | Quantity
 ```
 
 Applies a basis-point multiplier, rounded down: `floor(amount * bps / 10_000)`.

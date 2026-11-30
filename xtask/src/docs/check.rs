@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use hpm_hcl::{CompileMode, compile_str};
@@ -905,6 +906,10 @@ fn docs_theme_violations(root_css: &str, vocs_config: &str) -> Vec<String> {
 
 /// Longest inline literal in prose: a 328px phone column at 8.4px per character (14px mono).
 const MAX_PROSE_LITERAL_CHARS: usize = 38;
+/// Characters a prose literal loses per list or quote level: Vocs indents a list by 24px and each
+/// nested list by 16px more, and a quote by about 35px at 15px text; 3 characters of 14px mono
+/// (25px) per level keeps every case on a phone line.
+const NESTING_PENALTY_CHARS: usize = 3;
 /// Longest inline literal in a table cell: a 328px phone column at 7.35px per character
 /// (12.25px table mono), which is exactly one EIP-55 address.
 const MAX_TABLE_LITERAL_CHARS: usize = 42;
@@ -944,7 +949,17 @@ enum MdxScan {
 enum LineKind {
     Skip,
     Table,
+    Heading,
     Prose,
+}
+
+/// True for an ATX heading line: one to six `#`, then a space or the end of the line.
+fn is_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+    (1..=6).contains(&hashes)
+        && trimmed
+            .get(hashes..)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
 /// Classifies `line` and returns the scan state for the next line. Frontmatter, fenced blocks,
@@ -962,6 +977,8 @@ fn classify_line(line: &str, state: MdxScan) -> (LineKind, MdxScan) {
                 (LineKind::Skip, MdxScan::Fence)
             } else if trimmed.starts_with("import ") || trimmed.starts_with("{/*") {
                 (LineKind::Skip, MdxScan::Body)
+            } else if is_heading(trimmed) {
+                (LineKind::Heading, MdxScan::Body)
             } else if trimmed.starts_with('|') {
                 let separator = trimmed.chars().all(|c| matches!(c, '|' | ':' | '-' | ' '));
                 let kind = if separator {
@@ -988,6 +1005,7 @@ fn inline_literal_violations(rel: &str, source: &str) -> Vec<String> {
         let line_no = idx.saturating_add(1);
         match kind {
             LineKind::Table => violations.extend(table_row_violations(rel, line_no, line)),
+            LineKind::Heading => violations.extend(heading_violations(rel, line_no, line)),
             LineKind::Prose => violations.extend(prose_violations(rel, line_no, line)),
             LineKind::Skip => {}
         }
@@ -1000,8 +1018,9 @@ fn literal_too_long(rel: &str, line_no: usize, span: &str, max: usize) -> Option
     (chars > max).then(|| {
         format!(
             "{rel}:{line_no}: inline literal `{span}` is {chars} characters; literals never wrap, \
-             so keep prose literals ≤ {MAX_PROSE_LITERAL_CHARS} and table literals ≤ \
-             {MAX_TABLE_LITERAL_CHARS}, or use a code block"
+             so keep this one ≤ {max} (prose {MAX_PROSE_LITERAL_CHARS}, \
+             {NESTING_PENALTY_CHARS} less per list or quote level; tables \
+             {MAX_TABLE_LITERAL_CHARS}), or use a code block"
         )
     })
 }
@@ -1010,6 +1029,14 @@ fn table_row_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
     let mut violations = Vec::new();
     // The piece before the leading `|` is not a cell; cell 0 is the key column.
     for (cell_idx, cell) in split_unescaped_pipes(line).into_iter().skip(1).enumerate() {
+        if cell_idx == 0 && key_mixes_text_and_one_literal(cell) {
+            violations.push(format!(
+                "{rel}:{line_no}: key cell `{}` mixes text with one literal; the docs theme reads \
+                 a lone literal in a key cell (`td > code:only-child`) as a literal key and turns \
+                 the table into phone records, so make the key exactly one literal or plain text",
+                cell.trim()
+            ));
+        }
         for span in inline_code_spans(cell) {
             violations.extend(literal_too_long(
                 rel,
@@ -1028,11 +1055,67 @@ fn table_row_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
     violations
 }
 
-fn prose_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
+/// True when a table cell holds one inline literal next to plain text and no other inline
+/// element, which CSS cannot tell from a cell holding only that literal: `:only-child` ignores
+/// text nodes.
+fn key_mixes_text_and_one_literal(cell: &str) -> bool {
+    let cell = cell.trim();
+    let spans = code_spans(cell);
+    let [(range, _)] = spans.as_slice() else {
+        return false;
+    };
+    let outside = format!(
+        "{}{}",
+        cell.get(..range.start).unwrap_or(""),
+        cell.get(range.end..).unwrap_or("")
+    );
+    // A link, component or emphasis is a sibling element, so the literal is not an only child.
+    !outside.trim().is_empty() && !outside.contains(['[', '<', '*'])
+}
+
+fn heading_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
     inline_code_spans(line)
         .into_iter()
-        .filter_map(|span| literal_too_long(rel, line_no, span, MAX_PROSE_LITERAL_CHARS))
+        .map(|span| {
+            format!(
+                "{rel}:{line_no}: heading holds inline literal `{span}`; headings stay plain text \
+                 (a literal never wraps, and heading type leaves too few characters per phone line)"
+            )
+        })
         .collect()
+}
+
+fn prose_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
+    let max = MAX_PROSE_LITERAL_CHARS
+        .saturating_sub(nesting_level(line).saturating_mul(NESTING_PENALTY_CHARS));
+    inline_code_spans(line)
+        .into_iter()
+        .filter_map(|span| literal_too_long(rel, line_no, span, max))
+        .collect()
+}
+
+/// How deep `line` sits in lists and quotes: one level per `>` marker, per two spaces of indent,
+/// and for a list item marker (`-`, `*`, `+`, `1.` or `1)`).
+fn nesting_level(line: &str) -> usize {
+    let mut rest = line;
+    let mut quotes = 0_usize;
+    while let Some(after) = rest.trim_start_matches(' ').strip_prefix('>') {
+        quotes = quotes.saturating_add(1);
+        rest = after;
+    }
+    let body = rest.trim_start_matches(' ');
+    let indent = rest.len().saturating_sub(body.len());
+    let digits = body.chars().take_while(char::is_ascii_digit).count();
+    let item = ["- ", "* ", "+ "]
+        .iter()
+        .any(|marker| body.starts_with(marker))
+        || (digits > 0
+            && body
+                .get(digits..)
+                .is_some_and(|tail| tail.starts_with(". ") || tail.starts_with(") ")));
+    quotes
+        .saturating_add(indent / 2)
+        .saturating_add(usize::from(item))
 }
 
 /// Rendered length of a literal: `\|` inside a table code span renders as `|`.
@@ -1074,6 +1157,15 @@ fn backtick_run(line: &str, at: usize) -> usize {
 /// Every inline code span on `line`: a run of n backticks up to the next run of exactly n, with
 /// one padding space stripped from each side as `CommonMark` does.
 fn inline_code_spans(line: &str) -> Vec<&str> {
+    code_spans(line)
+        .into_iter()
+        .map(|(_, content)| content)
+        .collect()
+}
+
+/// Every inline code span on `line`: the byte range of the whole span, backticks included, and
+/// its content (see [`inline_code_spans`]).
+fn code_spans(line: &str) -> Vec<(Range<usize>, &str)> {
     let mut spans = Vec::new();
     let mut pos = 0_usize;
     while let Some(found) = line.get(pos..).and_then(|rest| rest.find('`')) {
@@ -1100,14 +1192,18 @@ fn inline_code_spans(line: &str) -> Vec<&str> {
             && content.starts_with(' ')
             && content.ends_with(' ')
             && !content.trim().is_empty();
-        spans.push(if padded {
-            content
-                .get(1..content.len().saturating_sub(1))
-                .unwrap_or(content)
-        } else {
-            content
-        });
-        pos = close.saturating_add(run);
+        let end = close.saturating_add(run);
+        spans.push((
+            open..end,
+            if padded {
+                content
+                    .get(1..content.len().saturating_sub(1))
+                    .unwrap_or(content)
+            } else {
+                content
+            },
+        ));
+        pos = end;
     }
     spans
 }
@@ -1396,6 +1492,74 @@ mod tests {
                 .is_some_and(|v| v.starts_with("apps/docs/docs/pages/x.mdx:4:")),
             "prose after a closed fence is checked again: {violations:?}"
         );
+    }
+
+    #[test]
+    fn key_cell_with_text_and_one_literal_is_flagged() {
+        let mixed = inline_literal_violations(
+            REL,
+            "| Items in one `for` comprehension | 4,096 | `E2013` |\n",
+        );
+        assert_eq!(mixed.len(), 1, "{mixed:?}");
+        assert!(
+            mixed.first().is_some_and(|v| v.contains("key cell")),
+            "{mixed:?}"
+        );
+        for ok in [
+            "| `--config` | Path |\n",
+            "| `-c, --config` | Path |\n",
+            "| [`hpm init`](/reference/cli/init) | Create a project |\n",
+            "| <StaticAssetLink path=\"/llms.txt\">`/llms.txt`</StaticAssetLink> | Index |\n",
+            "| `a` or `b` | Either |\n",
+            "| *Note* `x` | Emphasis is a sibling element |\n",
+            "| Plain key | Text with one `literal` |\n",
+        ] {
+            assert!(
+                inline_literal_violations(REL, ok).is_empty(),
+                "`{ok}` passes"
+            );
+        }
+    }
+
+    #[test]
+    fn headings_hold_no_inline_literals() {
+        let violations = inline_literal_violations(REL, "## Using `hpm plan`\n\n# Plain\n");
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(
+            violations
+                .first()
+                .is_some_and(|v| v.starts_with("apps/docs/docs/pages/x.mdx:1: heading")),
+            "{violations:?}"
+        );
+        assert!(
+            inline_literal_violations(REL, "#hashtag `x`\n").is_empty(),
+            "`#` without a space is not a heading"
+        );
+    }
+
+    #[test]
+    fn nested_lists_and_quotes_allow_shorter_literals() {
+        let lit = |n: usize| format!("`{}`", "a".repeat(n));
+        for (prefix, max) in [
+            ("", 38),
+            ("- ", 35),
+            ("1. ", 35),
+            ("  continued ", 35),
+            ("  - ", 32),
+            ("> ", 35),
+            ("> - ", 32),
+        ] {
+            assert!(
+                inline_literal_violations(REL, &format!("{prefix}{}\n", lit(max))).is_empty(),
+                "`{prefix}` allows {max}"
+            );
+            assert_eq!(
+                inline_literal_violations(REL, &format!("{prefix}{}\n", lit(max + 1))).len(),
+                1,
+                "`{prefix}` rejects {}",
+                max + 1
+            );
+        }
     }
 
     #[test]
