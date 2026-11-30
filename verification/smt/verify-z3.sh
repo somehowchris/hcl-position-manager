@@ -2,22 +2,39 @@
 # Machine-checked Z3 SMT-LIB2 proof runner for crates/hpm-kernel (SPEC-04 §5 / ACCT-004,
 # openspec/changes/declarative-desired-state/design.md §5.6 Kernel D).
 #
-# Fail-closed verification:
-#   1. `PROOF_IDS` pins the exact proof ids of every `.smt2` file. Each id must be echoed
-#      exactly once; a missing, duplicated or unlisted id fails, and the directory must hold
-#      exactly the listed files. The totals (`EXPECTED_TOTAL=38` positive,
-#      `EXPECTED_NEGATIVE_TOTAL=2` negative) are checked against the manifest.
-#   2. Every verdict is bound to the label echoed before it: a `VC-*` check MUST return `unsat`
-#      and a `NEG-*` check MUST return `sat` (zero `unknown`, zero errors, zero unlabelled or
-#      unanswered checks).
-#   3. Every `NEG-*` check MUST print its witness with `get-value`, and the witness is
+# Fail-closed verification, in layers that each add to a file's failures (none returns early):
+#   1. Structure (before z3): each file opens with its only `set-logic`; it uses only
+#      declarations, `assert`, `push`/`pop 1`, `echo`, `check-sat`, `get-value` and
+#      `(set-option :produce-models true)` (no `check-sat-assuming`, `reset`, `exit`, `eval`,
+#      `simplify`, literal `(assert false)`); every `echo` is one single-line
+#      `VC-<id>: <text>` or `NEG-<id>: <text>` label and opens a block with exactly one
+#      `check-sat`. In a file with VCs nothing but `set-logic`, `set-option`, `define-fun` and
+#      `declare-datatype(s)` sits outside the blocks, every block is
+#      `(push 1) ... (check-sat) (pop 1)`, a VC asserts its goal before `check-sat`, and a NEG
+#      check prints one `get-value` witness. So no echo can print a verdict, no scope can leak
+#      into the next block, and no top-level assertion can reach every VC.
+#   2. Pinned content (before z3): `PROOF_DIGESTS` pins a digest of every file's preamble and of
+#      every labelled block, over the s-expression tokens with comments dropped. A changed
+#      model, specification, constant or bound fails until the reviewed change updates the
+#      digest (`--print-digests`), as `EXPECTED_CONTRACT_DIGESTS` does for the Pearlite contracts.
+#   3. Non-vacuity (z3): every VC's premises, all its assertions except the final goal, must be
+#      `sat`, so no contradiction among them makes the VC hold for no input. (A contradiction
+#      inside the goal assertion itself is left to layer 2.)
+#   4. Ids and verdicts (z3): `PROOF_IDS` pins the exact proof ids of every `.smt2` file. Each id
+#      must be echoed exactly once; a missing, duplicated or unlisted id fails, and the directory
+#      must hold exactly the listed files. The totals (`EXPECTED_TOTAL=38` positive,
+#      `EXPECTED_NEGATIVE_TOTAL=2` negative) are checked against the manifest. Every verdict is
+#      bound to the label echoed before it: a `VC-*` check MUST return `unsat` and a `NEG-*`
+#      check MUST return `sat` (zero `unknown`, zero errors, zero unlabelled or unanswered checks).
+#   5. Witnesses: every `NEG-*` check MUST print its witness with `get-value`, and the witness is
 #      re-checked in exact integer arithmetic: it binds exactly the expected variables and
 #      exhibits the regression (`NEG-MUT-01`: the ACCT-004 truncated-division drain bypass;
 #      `NEG-D01`: Kernel D's dropped doubled-principal carry).
 #
-# `--self-test` applies mutations to copies of the proof files (a relabelled or duplicated VC,
-# a dropped or non-violating witness, a weakened VC-D03) and requires each to be rejected for
-# its expected reason.
+# `--self-test` applies mutations to copies of the proof files (a relabelled, duplicated or
+# swapped VC, a dropped or non-violating witness, a weakened VC-D03, a forged verdict, a vacuous
+# or leaking VC, a changed constant) and requires each to be rejected for its expected reason.
+# `--print-digests` prints `PROOF_DIGESTS` for the files as they are, after a reviewed change.
 
 set -euo pipefail
 
@@ -51,6 +68,313 @@ declare -A PROOF_IDS=(
 )
 EXPECTED_TOTAL=38
 EXPECTED_NEGATIVE_TOTAL=2
+
+# Pinned content digests (`--print-digests`): `<file>:PREAMBLE` (every command before the first
+# label) and `<file>:<id>` (a labelled block), sha256 of the s-expressions with comments dropped.
+declare -A PROOF_DIGESTS=(
+    ["kernel_a_fixed_point_and_guards.smt2:PREAMBLE"]="71b47b8072daf9d5"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A01"]="922bcabc51205b58"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A02"]="5c5e47236d2ace39"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A03"]="8f74cd9e1be9cb69"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A04"]="9083acd2eb40b94e"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A05"]="d71a58a47027c411"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A06a"]="29a22ab1da2b8f48"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A06a2"]="cea79a235627344c"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A06b"]="eabde16952a80d6a"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A06c"]="9bd88af8fb56ca5b"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A06d"]="76dbb59392861f29"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A07"]="df087e276cc32a43"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A08"]="2b1c86a8c922887f"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A09"]="f9677375e86460e0"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A10"]="73d1a91417bf689c"
+    ["kernel_a_fixed_point_and_guards.smt2:VC-A11"]="ec976297bf2a5e26"
+    ["kernel_b_allocation_and_nav.smt2:PREAMBLE"]="d3f04d60bd27fbf4"
+    ["kernel_b_allocation_and_nav.smt2:VC-B01"]="02cc4edf1af78328"
+    ["kernel_b_allocation_and_nav.smt2:VC-B02"]="04603b5c9b3ab3ab"
+    ["kernel_b_allocation_and_nav.smt2:VC-B03"]="9c5f0a5e4086d4fc"
+    ["kernel_b_allocation_and_nav.smt2:VC-B04"]="1697975ae622ff56"
+    ["kernel_b_allocation_and_nav.smt2:VC-B05"]="1d2a3f380270b43c"
+    ["kernel_b_allocation_and_nav.smt2:VC-B06"]="e7fd1ee88f0a476c"
+    ["kernel_b_allocation_and_nav.smt2:VC-B07"]="31f966f2e311d6d9"
+    ["kernel_c_schedule_and_approval.smt2:PREAMBLE"]="3a1252fd4a2e6a28"
+    ["kernel_c_schedule_and_approval.smt2:VC-C01"]="20ed4eaf1ec2ff69"
+    ["kernel_c_schedule_and_approval.smt2:VC-C02"]="d1e6d49f955b4057"
+    ["kernel_c_schedule_and_approval.smt2:VC-C03"]="483d4def02a7eed0"
+    ["kernel_c_schedule_and_approval.smt2:VC-C04"]="011362d9b130d5df"
+    ["kernel_c_schedule_and_approval.smt2:VC-C05"]="91dd4c9c0555415a"
+    ["kernel_d_policy_math.smt2:PREAMBLE"]="0b917b162687e3e2"
+    ["kernel_d_policy_math.smt2:VC-D01"]="62c20e9d11d28674"
+    ["kernel_d_policy_math.smt2:VC-D02"]="9daf3f680c77aa9f"
+    ["kernel_d_policy_math.smt2:VC-D03"]="b9db0a1bcea9499c"
+    ["kernel_d_policy_math.smt2:VC-D04"]="9327db68ca0b81f1"
+    ["kernel_d_policy_math.smt2:VC-D05"]="ae79475e9ee2b95d"
+    ["kernel_d_policy_math.smt2:VC-D06"]="dbfbfe2aa3b31d67"
+    ["kernel_d_policy_math.smt2:VC-D07"]="b9058d6bae47a509"
+    ["kernel_d_policy_math.smt2:VC-D08"]="b65d3e5e48c2075d"
+    ["kernel_d_policy_math.smt2:VC-D09"]="2c075ff66d5dcf86"
+    ["kernel_d_policy_math.smt2:VC-D10"]="ad5c4eef87e40bdc"
+    ["kernel_d_policy_math.smt2:VC-D11"]="f301f163f82e5017"
+    ["kernel_d_policy_math.smt2:NEG-D01"]="df780c3212ba070c"
+    ["negative_mutation_drain_guard.smt2:PREAMBLE"]="f2bff959af3b3db4"
+    ["negative_mutation_drain_guard.smt2:NEG-MUT-01"]="512ccc7793f10719"
+)
+
+# Structure lint, content digests and premise non-vacuity of one proof file:
+# argv = (lint | digests | nonvacuity, file[, z3]). Any parse error fails the mode.
+SMT_PY="$(cat <<'PY'
+import hashlib
+import re
+import subprocess
+import sys
+
+# One single-line label: an id, then printable ASCII without a quote (no echo prints a verdict).
+LABEL = re.compile(r'"(?P<id>(?:VC|NEG)-[A-Za-z0-9-]+): [\x20\x21\x23-\x7e]*"')
+COMMANDS = {
+    "set-logic", "set-option", "define-fun", "declare-datatype", "declare-datatypes",
+    "declare-const", "declare-fun", "assert", "push", "pop", "echo", "check-sat", "get-value",
+}
+OPTIONS = (["set-option", ":produce-models", "true"],)
+# Outside the blocks of a file with VCs: definitions only, never an assertion or a scope.
+VC_FILE_PREAMBLE = {"set-logic", "set-option", "define-fun", "declare-datatype", "declare-datatypes"}
+# Between a block's `(push 1)` (or label) and its `(check-sat)`.
+BLOCK_BODY = {"declare-const", "declare-fun", "define-fun", "assert", "set-option"}
+
+
+class SmtError(Exception):
+    pass
+
+
+def tokenize(text):
+    toks, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c.isspace():
+            i += 1
+        elif c == ";":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c in "()":
+            toks.append(c)
+            i += 1
+        elif c == '"':
+            j = i + 1
+            while True:
+                if j >= n:
+                    raise SmtError("unterminated string literal")
+                if text[j] == '"':
+                    if j + 1 < n and text[j + 1] == '"':
+                        j += 2
+                        continue
+                    break
+                j += 1
+            toks.append(text[i : j + 1])
+            i = j + 1
+        elif c == "|":
+            j = text.find("|", i + 1)
+            if j == -1:
+                raise SmtError("unterminated quoted symbol")
+            toks.append(text[i : j + 1])
+            i = j + 1
+        else:
+            j = i
+            while j < n and not text[j].isspace() and text[j] not in '();"|':
+                j += 1
+            toks.append(text[i:j])
+            i = j
+    return toks
+
+
+def show(sx):
+    return "(" + " ".join(show(x) for x in sx) + ")" if isinstance(sx, list) else sx
+
+
+def parse(text):
+    toks, pos = tokenize(text), 0
+
+    def read():
+        nonlocal pos
+        tok = toks[pos]
+        pos += 1
+        if tok == ")":
+            raise SmtError("unbalanced ')'")
+        if tok != "(":
+            return tok
+        out = []
+        while True:
+            if pos >= len(toks):
+                raise SmtError("unbalanced '('")
+            if toks[pos] == ")":
+                pos += 1
+                return out
+            out.append(read())
+
+    cmds = []
+    while pos < len(toks):
+        cmd = read()
+        if not (isinstance(cmd, list) and cmd and isinstance(cmd[0], str) and cmd[0] not in "()"):
+            raise SmtError(f"top-level form {show(cmd)!r} is not a command")
+        cmds.append(cmd)
+    return cmds
+
+
+def label_of(cmd):
+    """(id, printed text) of a well-formed label echo, else None."""
+    if len(cmd) == 2 and isinstance(cmd[1], str):
+        m = LABEL.fullmatch(cmd[1])
+        if m:
+            return m.group("id"), cmd[1][1:-1]
+    return None
+
+
+def split(cmds):
+    """(preamble, blocks): a block runs from its `echo` to the command before the next one."""
+    preamble, blocks = [], []
+    for cmd in cmds:
+        if cmd[0] == "echo":
+            blocks.append([cmd])
+        elif blocks:
+            blocks[-1].append(cmd)
+        else:
+            preamble.append(cmd)
+    return preamble, blocks
+
+
+def block_id(block):
+    label = label_of(block[0])
+    if label is None:
+        raise SmtError(f"echo {show(block[0])[:80]} is not a single-line VC-/NEG- label")
+    return label[0]
+
+
+def lint(cmds):
+    errors = []
+    for cmd in cmds:
+        head = cmd[0]
+        if head not in COMMANDS:
+            errors.append(f"forbidden command {head}")
+        elif head == "set-option" and cmd not in OPTIONS:
+            errors.append(f"forbidden option {show(cmd)}")
+        elif head == "echo" and label_of(cmd) is None:
+            errors.append(f"echo {show(cmd)[:80]} is not a single-line VC-/NEG- label")
+        elif head in ("push", "pop") and cmd != [head, "1"]:
+            errors.append(f"{show(cmd)}: scopes open and close one level at a time")
+        elif head == "assert" and cmd[1:] == ["false"]:
+            errors.append("literal (assert false)")
+    if not cmds or cmds[0] != ["set-logic", cmds[0][-1]] or [c[0] for c in cmds].count("set-logic") != 1:
+        errors.append("the file must open with its only (set-logic <logic>)")
+    preamble, blocks = split(cmds)
+    if not blocks:
+        errors.append("no labelled check")
+    ids = [(label_of(b[0]) or ("<invalid>", ""))[0] for b in blocks]
+    vc_file = any(i.startswith("VC-") for i in ids)
+    for cmd in preamble:
+        if vc_file and cmd[0] not in VC_FILE_PREAMBLE:
+            errors.append(f"{cmd[0]} outside a labelled push/pop block: {show(cmd)[:80]}")
+        elif not vc_file and cmd[0] in ("push", "pop", "check-sat", "get-value"):
+            errors.append(f"{cmd[0]} before the first label")
+    for name, block in zip(ids, blocks):
+        heads = [c[0] for c in block[1:]]
+        if heads.count("check-sat") != 1:
+            errors.append(f"{name}: {heads.count('check-sat')} (check-sat) commands, expected 1")
+            continue
+        cs = heads.index("check-sat")
+        before, after = heads[:cs], heads[cs + 1 :]
+        if vc_file:
+            if before[:1] != ["push"] or after[-1:] != ["pop"] or heads.count("push") + heads.count("pop") != 2:
+                errors.append(f"{name}: not exactly one (push 1) ... (check-sat) ... (pop 1) block")
+            body, tail = before[1:], after[:-1]
+        else:
+            if "push" in heads or "pop" in heads:
+                errors.append(f"{name}: a scope in a file without VCs")
+            body, tail = before, after
+            if body:
+                errors.append(f"{name}: commands between the label and (check-sat) in a file without VCs")
+        for head in body:
+            if head not in BLOCK_BODY:
+                errors.append(f"{name}: {head} before (check-sat)")
+        if name.startswith("VC-"):
+            if "assert" not in body:
+                errors.append(f"{name}: no goal asserted before (check-sat)")
+            if tail:
+                errors.append(f"{name}: commands after (check-sat)")
+        elif tail != ["get-value"]:
+            errors.append(f"{name}: a NEG check prints exactly one (get-value ...) witness after (check-sat)")
+    return errors
+
+
+def digest(cmds):
+    return hashlib.sha256("\n".join(show(c) for c in cmds).encode("utf-8")).hexdigest()[:16]
+
+
+def digests(cmds):
+    preamble, blocks = split(cmds)
+    if not blocks:
+        raise SmtError("no labelled check")
+    return [("PREAMBLE", digest(preamble))] + [(block_id(b), digest(b)) for b in blocks]
+
+
+def nonvacuity(cmds, z3):
+    """Every VC block with its final assertion (the goal) dropped must be `sat`."""
+    preamble, blocks = split(cmds)
+    script = [show(c) for c in preamble]
+    expected = []
+    for block in blocks:
+        if not block_id(block).startswith("VC-"):
+            continue
+        heads = [c[0] for c in block]
+        if heads.count("check-sat") != 1:
+            raise SmtError(f"{block_id(block)}: no single (check-sat)")
+        asserts = [i for i, h in enumerate(heads[: heads.index("check-sat")]) if h == "assert"]
+        if not asserts:
+            raise SmtError(f"{block_id(block)}: no goal asserted")
+        script += [show(c) for i, c in enumerate(block) if i != asserts[-1] and c[0] != "get-value"]
+        expected.append((block_id(block), label_of(block[0])[1]))
+    if not expected:
+        raise SmtError("no VC to check")
+    proc = subprocess.run(
+        [z3, "-in"], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=600
+    )
+    lines = proc.stdout.splitlines()
+    errors = []
+    if proc.returncode != 0 or proc.stderr.strip():
+        errors.append(f"z3 exited with status {proc.returncode}: {proc.stderr.strip()[:200]}")
+    for k, (vc, text) in enumerate(expected):
+        got = lines[2 * k : 2 * k + 2]
+        if got != [text, "sat"]:
+            verdict = got[1] if len(got) == 2 and got[0] == text else f"unanswered ({got})"
+            errors.append(f"{vc}: premises without the goal are {verdict}, not sat (the VC is vacuous)")
+    if len(lines) != 2 * len(expected):
+        errors.append(f"unexpected z3 output: {lines[2 * len(expected) :][:3]}")
+    return errors, len(expected)
+
+
+def main():
+    mode, path = sys.argv[1], sys.argv[2]
+    try:
+        with open(path, encoding="utf-8") as f:
+            cmds = parse(f.read())
+        if mode == "lint":
+            errors = lint(cmds)
+        elif mode == "digests":
+            for key, value in digests(cmds):
+                print(f"{key}\t{value}")
+            return 0
+        elif mode == "nonvacuity":
+            errors, count = nonvacuity(cmds, sys.argv[3])
+            if not errors:
+                print(count)
+        else:
+            raise SmtError(f"unknown mode {mode}")
+    except (SmtError, OSError, UnicodeDecodeError, subprocess.SubprocessError) as err:
+        errors = [str(err)]
+    for err in errors:
+        print(err)
+    return 1 if errors else 0
+
+
+sys.exit(main())
+PY
+)"
 
 # Re-checks one `get-value` witness of a `NEG-*` check: argv = (id, witness text).
 WITNESS_PY="$(cat <<'PY'
@@ -172,6 +496,7 @@ PY
 
 FILE_UNSAT=0
 FILE_SAT=0
+FILE_DIGESTS=0
 
 # Runs one proof file and checks its ids, verdicts and witnesses. Returns non-zero on failure.
 verify_file() {
@@ -179,6 +504,7 @@ verify_file() {
     local fpath="${dir}/${fname}"
     FILE_UNSAT=0
     FILE_SAT=0
+    FILE_DIGESTS=0
     if [[ -z "${PROOF_IDS[${fname}]+set}" ]]; then
         echo "FAIL [${fname}]: not in the proof manifest" >&2
         return 1
@@ -188,13 +514,71 @@ verify_file() {
         return 1
     fi
 
+    local bad_count=0 line key value pinned vc_premises=0
+    # Layer 1: structure, before any solver runs.
+    local lint_out
+    if ! lint_out="$(python3 -I -B -c "${SMT_PY}" lint "${fpath}" 2>&1)"; then
+        while IFS= read -r line; do
+            echo "FAIL [${fname}]: lint: ${line}" >&2
+        done <<< "${lint_out:-lint exited without a report}"
+        bad_count=$((bad_count + 1))
+    fi
+
+    # Layer 2: the preamble and every labelled block carry their pinned content digest.
+    local digest_out digest_rows=0
+    local -A digest_seen=()
+    if ! digest_out="$(python3 -I -B -c "${SMT_PY}" digests "${fpath}" 2>&1)"; then
+        echo "FAIL [${fname}]: content digests: ${digest_out:-no report}" >&2
+        bad_count=$((bad_count + 1))
+    else
+        while IFS=$'\t' read -r key value; do
+            [[ -n "${key}" ]] || continue
+            digest_rows=$((digest_rows + 1))
+            if [[ -n "${digest_seen[${key}]+set}" ]]; then
+                echo "FAIL [${fname}]: ${key} content appears twice" >&2
+                bad_count=$((bad_count + 1))
+                continue
+            fi
+            digest_seen[${key}]=1
+            pinned="${PROOF_DIGESTS["${fname}:${key}"]:-}"
+            if [[ "${value}" != "${pinned}" ]]; then
+                echo "FAIL [${fname}]: ${key} content digest ${value} != pinned ${pinned:-<none>} (review the proof change, then run \`verify-z3.sh --print-digests\` and update PROOF_DIGESTS)" >&2
+                bad_count=$((bad_count + 1))
+            fi
+        done <<< "${digest_out}"
+        for key in "${!PROOF_DIGESTS[@]}"; do
+            if [[ "${key}" == "${fname}:"* && -z "${digest_seen[${key#"${fname}:"}]+set}" ]]; then
+                echo "FAIL [${fname}]: pinned ${key#"${fname}:"} content is missing" >&2
+                bad_count=$((bad_count + 1))
+            fi
+        done
+        if [[ "${digest_rows}" -eq 0 ]]; then
+            echo "FAIL [${fname}]: no content digests" >&2
+            bad_count=$((bad_count + 1))
+        fi
+    fi
+
+    # Layer 3: every VC's premises (its assertions without the final goal) are satisfiable.
+    if [[ " ${PROOF_IDS[${fname}]} " == *" VC-"* ]]; then
+        local vac_out
+        if vac_out="$(python3 -I -B -c "${SMT_PY}" nonvacuity "${fpath}" "${Z3}" 2>&1)"; then
+            vc_premises="${vac_out}"
+        else
+            while IFS= read -r line; do
+                echo "FAIL [${fname}]: non-vacuity: ${line}" >&2
+            done <<< "${vac_out:-non-vacuity check exited without a report}"
+            bad_count=$((bad_count + 1))
+        fi
+    fi
+
+    # Layers 4 and 5: ids, verdicts and witnesses.
     local file_start_ns file_end_ns elapsed_ms output z3_status=0
     file_start_ns="$(date +%s%N)"
     output="$("${Z3}" "${fpath}" 2>&1)" || z3_status=$?
     file_end_ns="$(date +%s%N)"
     elapsed_ms="$(( (file_end_ns - file_start_ns) / 1000000 ))"
 
-    local unsat_count=0 sat_count=0 bad_count=0 label="" witness_id="" witness="" line
+    local unsat_count=0 sat_count=0 label="" witness_id="" witness=""
     local -a seen_ids=() witness_ids=() witness_texts=()
     while IFS= read -r line; do
         case "${line}" in
@@ -296,6 +680,10 @@ verify_file() {
         fi
     done
 
+    if [[ "${expected_unsat}" -gt 0 && "${vc_premises}" != "${expected_unsat}" ]]; then
+        echo "FAIL [${fname}]: ${vc_premises} VC premise sets checked, expected ${expected_unsat}" >&2
+        bad_count=$((bad_count + 1))
+    fi
     if [[ "${bad_count}" -ne 0 || "${unsat_count}" -ne "${expected_unsat}" || "${sat_count}" -ne "${expected_sat}" ]]; then
         echo "FAIL [${fname}]: expected ids [${PROOF_IDS[${fname}]}] (${expected_unsat} unsat, ${expected_sat} sat), got unsat=${unsat_count}, sat=${sat_count}, bad=${bad_count}" >&2
         echo "${output}" >&2
@@ -304,16 +692,18 @@ verify_file() {
 
     FILE_UNSAT="${unsat_count}"
     FILE_SAT="${sat_count}"
+    FILE_DIGESTS="${digest_rows}"
     if [[ "${expected_sat}" -eq 0 ]]; then
-        printf "[PASS] %-40s  %2d/%2d VCs unsat  (%d ms)\n" "${fname}" "${unsat_count}" "${expected_unsat}" "${elapsed_ms}"
+        printf "[PASS] %-40s  %2d/%2d VCs unsat, premises sat, %d digests  (%d ms)\n" \
+            "${fname}" "${unsat_count}" "${expected_unsat}" "${digest_rows}" "${elapsed_ms}"
     elif [[ "${expected_unsat}" -eq 0 ]]; then
-        printf "[PASS] %-40s  %d/%d NEG sat, witness checked  (%d ms)\n" \
-            "${fname}" "${sat_count}" "${expected_sat}" "${elapsed_ms}"
+        printf "[PASS] %-40s  %d/%d NEG sat, witness checked, %d digests  (%d ms)\n" \
+            "${fname}" "${sat_count}" "${expected_sat}" "${digest_rows}" "${elapsed_ms}"
         echo "--- ${fname} negative mutation counterexample ---"
         sed -n '/^NEG-/,$p' <<< "${output}"
     else
-        printf "[PASS] %-40s  %2d/%2d VCs unsat + %d/%d NEG sat, witness checked  (%d ms)\n" \
-            "${fname}" "${unsat_count}" "${expected_unsat}" "${sat_count}" "${expected_sat}" "${elapsed_ms}"
+        printf "[PASS] %-40s  %2d/%2d VCs unsat, premises sat + %d/%d NEG sat, witness checked, %d digests  (%d ms)\n" \
+            "${fname}" "${unsat_count}" "${expected_unsat}" "${sat_count}" "${expected_sat}" "${digest_rows}" "${elapsed_ms}"
         echo "--- ${fname} negative mutation counterexample ---"
         sed -n '/^NEG-/,$p' <<< "${output}"
     fi
@@ -344,6 +734,13 @@ check_manifest() {
             bad=1
         fi
     done
+    local key
+    for key in "${!PROOF_DIGESTS[@]}"; do
+        if [[ -z "${listed[${key%%:*}]+set}" ]]; then
+            echo "FAIL: pinned digest ${key} names no listed proof file" >&2
+            bad=1
+        fi
+    done
     local path
     for path in "${dir}"/*.smt2; do
         [[ -e "${path}" ]] || continue
@@ -361,7 +758,7 @@ check_manifest() {
 }
 
 run_suite() {
-    local total_start_ns total_end_ns total_ms fname total_vcs=0 total_negative=0
+    local total_start_ns total_end_ns total_ms fname total_vcs=0 total_negative=0 total_digests=0
     echo "=== HPM Formal Kernel Z3 SMT-LIB2 Verification ==="
     echo "Solver : $("${Z3}" --version) (${Z3})"
     echo ""
@@ -371,7 +768,12 @@ run_suite() {
         verify_file "${SCRIPT_DIR}" "${fname}" || exit 1
         total_vcs=$((total_vcs + FILE_UNSAT))
         total_negative=$((total_negative + FILE_SAT))
+        total_digests=$((total_digests + FILE_DIGESTS))
     done
+    if [[ "${total_digests}" -ne "${#PROOF_DIGESTS[@]}" ]]; then
+        echo "FAIL: ${total_digests} content digests checked, ${#PROOF_DIGESTS[@]} pinned" >&2
+        exit 1
+    fi
     if [[ "${total_vcs}" -ne "${EXPECTED_TOTAL}" || "${total_negative}" -ne "${EXPECTED_NEGATIVE_TOTAL}" ]]; then
         echo "FAIL: expected ${EXPECTED_TOTAL} positive and ${EXPECTED_NEGATIVE_TOTAL} negative verdicts, got ${total_vcs} and ${total_negative}" >&2
         exit 1
@@ -379,7 +781,7 @@ run_suite() {
     total_end_ns="$(date +%s%N)"
     total_ms="$(( (total_end_ns - total_start_ns) / 1000000 ))"
     echo ""
-    echo "SUMMARY: ${total_vcs}/${EXPECTED_TOTAL} positive VCs proved (unsat) + ${total_negative}/${EXPECTED_NEGATIVE_TOTAL} negative mutations refuted (sat, witnesses re-checked) in ${total_ms} ms."
+    echo "SUMMARY: ${total_vcs}/${EXPECTED_TOTAL} positive VCs proved (unsat, premises sat) + ${total_negative}/${EXPECTED_NEGATIVE_TOTAL} negative mutations refuted (sat, witnesses re-checked); structure linted and ${total_digests}/${#PROOF_DIGESTS[@]} pinned content digests matched; ${total_ms} ms."
 }
 
 # Self-test mutations: label -> (file, mutation, substring the rejection must contain). A file
@@ -412,9 +814,53 @@ def replace(old, new):
     return apply
 
 
+def chain(*applies):
+    def apply(text):
+        for step in applies:
+            text = step(text)
+        return text
+
+    return apply
+
+
+def in_block(label, old, new):
+    """Replace `old`, which occurs exactly once in the labelled block, by `new`."""
+
+    def apply(text):
+        start, end = block(text, label)
+        return text[:start] + replace(old, new)(text[start:end]) + text[end:]
+
+    return apply
+
+
+def body_replaced_by(label, donor):
+    """Keep `label`'s echo and put the donor block's body (push to pop) under it."""
+
+    def apply(text):
+        ds, de = block(text, donor)
+        donor_body = text[text.index("\n", ds) + 1 : de]
+        start, end = block(text, label)
+        return text[: text.index("\n", start) + 1] + donor_body + text[end:]
+
+    return apply
+
+
+def pop_removed(label):
+    def apply(text):
+        _, end = block(text, label)
+        return text[: end - len("(pop 1)")] + text[end:]
+
+    return apply
+
+
 A = "kernel_a_fixed_point_and_guards.smt2"
+B = "kernel_b_allocation_and_nav.smt2"
 D = "kernel_d_policy_math.smt2"
 N = "negative_mutation_drain_guard.smt2"
+VC_D03_OVERFLOW_REQUIRED = (
+    "  (=> (and (> len 0) (<= len max_entries) (not has_zero) (> sum U128_MAX))\n"
+    "      (= result AllocOverflow))\n"
+)
 MUTATIONS = {
     # P2-1: VC-D11 swapped for a second VC-D10, and NEG-D01's witness dropped or weakened.
     "vc_d11_replaced_by_second_vc_d10": (D, vc_d11_replaced_by_second_vc_d10, "duplicate proof id VC-D10"),
@@ -449,6 +895,57 @@ MUTATIONS = {
         N, replace("(assert (not mutated_breach))", "(assert mutated_breach)"),
         "NEG-MUT-01 does not exhibit the regression"),
     "unlisted_proof_file": ("<dir>", None, "unlisted proof file kernel_e_unlisted.smt2"),
+    # Pinned content: a proof id kept over another proof, P2-3 reverted in the model and the
+    # specification together, a constant changed, a comparison flipped in model and spec.
+    "vc_d11_body_replaced_by_vc_d10": (D, body_replaced_by("VC-D11", "VC-D10"), "VC-D11 content digest"),
+    "vc_d03_overflow_reverted_in_model_and_spec": (
+        D,
+        chain(
+            replace("(ite (= attribution AttrOverflow) AllocOverflow SumMismatch)", "SumMismatch"),
+            replace("(not has_zero) (<= sum U128_MAX) (not (= sum total))", "(not has_zero) (not (= sum total))"),
+            replace(VC_D03_OVERFLOW_REQUIRED, ""),
+        ),
+        "VC-D03 content digest",
+    ),
+    "kernel_d_bps_denominator_changed": (
+        D, replace("(define-fun BPS_DENOM () Int 10000)", "(define-fun BPS_DENOM () Int 1000)"),
+        "PREAMBLE content digest"),
+    "vc_d11_skew_inclusive_in_model_and_spec": (
+        D,
+        chain(
+            in_block("VC-D11", "(ite (> skew max_age) Stale Fresh)", "(ite (>= skew max_age) Stale Fresh)"),
+            in_block("VC-D11", "(and (<= (- now gate_ts) max_age) (<= (- gate_ts now) max_age))",
+                     "(and (< (- now gate_ts) max_age) (< (- gate_ts now) max_age))"),
+        ),
+        "VC-D11 content digest",
+    ),
+    # Structure: a verdict printed by an echo, a label that prints a verdict line, a scope that
+    # leaks into the next block, a check that assumes false.
+    "vc_d07_verdict_forged_by_echo": (
+        D, in_block("VC-D07", "(check-sat)", '(echo "unsat")'), "is not a single-line VC-/NEG- label"),
+    "vc_d07_label_prints_a_verdict_line": (
+        D,
+        chain(
+            replace('(echo "VC-D07: evaluate_time_gate opening iff, deferral time and monotonicity")',
+                    '(echo "VC-D07: evaluate_time_gate opening iff, deferral time and monotonicity\nunsat")'),
+            in_block("VC-D07", "(check-sat)\n", ""),
+        ),
+        "is not a single-line VC-/NEG- label",
+    ),
+    "vc_b01_pop_removed": (B, pop_removed("VC-B01"), "VC-B01: not exactly one (push 1)"),
+    "vc_b04_check_sat_assuming_false": (
+        B, in_block("VC-B04", "(check-sat)", "(check-sat-assuming (false))"),
+        "forbidden command check-sat-assuming"),
+    "vc_d05_assert_false": (
+        D, in_block("VC-D05", "(check-sat)", "(assert false)\n(check-sat)"), "literal (assert false)"),
+    # Non-vacuity: a contradiction among a VC's premises, or before every VC of a file.
+    "vc_d01_contradictory_premise": (
+        D, in_block("VC-D01", "(assert (and (in_u128 ah)", "(assert (and (< ah 0) (in_u128 ah)"),
+        "VC-D01: premises without the goal are unsat"),
+    "kernel_b_preamble_contradiction": (
+        B, replace("(define-fun U128_MAX () Int (- POW2_128 1))\n",
+                   "(define-fun U128_MAX () Int (- POW2_128 1))\n(assert (< U128_MAX 0))\n"),
+        "VC-B07: premises without the goal are unsat"),
 }
 
 if sys.argv[1] == "list":
@@ -527,11 +1024,28 @@ run_self_test() {
     echo "SELF-TEST OK: ${total}/${total} proof-runner mutations rejected for their expected reason: ${joined%, }."
 }
 
+# Prints `PROOF_DIGESTS` for the proof files as they are, to paste after a reviewed change.
+print_digests() {
+    local fname rows key value
+    echo "declare -A PROOF_DIGESTS=("
+    for fname in "${PROOF_FILES[@]}"; do
+        rows="$(python3 -I -B -c "${SMT_PY}" digests "${SCRIPT_DIR}/${fname}")" || {
+            echo "ERROR: ${fname}: ${rows}" >&2
+            return 1
+        }
+        while IFS=$'\t' read -r key value; do
+            printf '    ["%s:%s"]="%s"\n' "${fname}" "${key}" "${value}"
+        done <<< "${rows}"
+    done
+    echo ")"
+}
+
 case "${1:-}" in
     "") run_suite ;;
     --self-test) run_self_test ;;
+    --print-digests) print_digests ;;
     *)
-        echo "usage: $0 [--self-test]" >&2
+        echo "usage: $0 [--self-test | --print-digests]" >&2
         exit 2
         ;;
 esac
