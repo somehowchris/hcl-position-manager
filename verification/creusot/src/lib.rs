@@ -13,7 +13,8 @@
 //! - [`kernel_c_schedule_approval`]: DAG topological acyclicity certificate and `FC-01` / `FC-07`
 //!   `ExecutionId` + expiry + receipt-availability approval gating.
 //! - [`kernel_d_policy_math`]: exact splits of positive weights (floors, remainder to the last
-//!   entry, `Σ out == total`) and validation of explicit allocations.
+//!   entry, `Σ out == total`), validation of explicit allocations, and exact tolerance bands
+//!   (`deviation_exceeds`, `share_within_tolerance`) as 256-bit cross products.
 
 #![no_std]
 
@@ -37,4 +38,7 @@ pub use kernel_c_schedule_approval::{
     ApprovalCheckResult, ReceiptGate, evaluate_approval_gate, verify_approval_gate,
     verify_topo_order,
 };
-pub use kernel_d_policy_math::{ExactAllocationCheck, check_exact_allocation, split_exact_u128};
+pub use kernel_d_policy_math::{
+    ExactAllocationCheck, check_exact_allocation, deviation_exceeds, share_within_tolerance,
+    split_exact_u128,
+};

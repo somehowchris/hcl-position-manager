@@ -5,13 +5,15 @@
 //!
 //! - [`split_exact_u128`] turns positive weights into exact amounts (floors, remainder to the last
 //!   entry), and [`check_exact_allocation`] validates explicit amounts before they are bound.
+//! - [`deviation_exceeds`] and [`share_within_tolerance`] decide tolerance bands as exact 256-bit
+//!   cross products, so no fractional basis point is lost to truncation.
 //!
 //! Every function is a free function over `u64`/`u128` with a canonical loop shape, mirrored with
 //! Pearlite contracts in `verification/creusot/src/kernel_d_policy_math.rs` and proven in
 //! `verification/smt/kernel_d_policy_math.smt2`.
 
 use crate::allocation_and_rewrites::{pro_rata_allocate_u128, verify_claim_attribution};
-use crate::fixed_point::KernelMathError;
+use crate::fixed_point::{BPS_DENOMINATOR, KernelMathError, mul_u128_wide};
 
 /// Outcome of validating explicit allocation amounts against their total before binding.
 #[expect(
@@ -32,6 +34,12 @@ pub enum ExactAllocationCheck {
     SumMismatch,
     /// The sum of the amounts exceeds `u128::MAX`, so it cannot equal any total.
     Overflow,
+}
+
+/// Compares exact 256-bit unsigned values: `(a_hi, a_lo) <= (b_hi, b_lo)`.
+#[inline]
+const fn le_u256_pair(a: (u128, u128), b: (u128, u128)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1)
 }
 
 /// Returns `true` iff some entry of `values` is zero.
@@ -115,6 +123,58 @@ pub fn check_exact_allocation(
     }
 }
 
+/// Whether `observed` lies outside the tolerance band around `target` by enough to act on:
+/// `|observed − target| · 10⁴ > target · tolerance_bps` and `|observed − target| >= min_change`.
+///
+/// The comparison is an exact 256-bit cross product, so a deviation of a fraction of a basis point
+/// above the tolerance is never truncated away. A zero `target` turns every non-zero `observed`
+/// into a deviation (subject to `min_change`).
+///
+/// # Errors
+///
+/// Returns [`KernelMathError::InvalidBps`] if `tolerance_bps > 10_000`.
+pub fn deviation_exceeds(
+    observed: u128,
+    target: u128,
+    tolerance_bps: u32,
+    min_change: u128,
+) -> Result<bool, KernelMathError> {
+    if tolerance_bps > BPS_DENOMINATOR {
+        return Err(KernelMathError::InvalidBps);
+    }
+    let change = observed.abs_diff(target);
+    if change < min_change {
+        return Ok(false);
+    }
+    let scaled_change = mul_u128_wide(change, u128::from(BPS_DENOMINATOR));
+    let allowed = mul_u128_wide(target, u128::from(tolerance_bps));
+    Ok(!le_u256_pair(scaled_change, allowed))
+}
+
+/// Whether `amount` is `share_bps` of `total` within `tolerance_bps`, both in basis points of
+/// `total`: `|amount · 10⁴ − total · share_bps| <= total · tolerance_bps`.
+///
+/// Evaluated as the closed band `total · (share − tol)⁺ <= amount · 10⁴ <= total · (share + tol)`
+/// over exact 256-bit products, which is the same inequality without a signed difference.
+///
+/// # Errors
+///
+/// Returns [`KernelMathError::InvalidBps`] if `share_bps` or `tolerance_bps` exceeds `10_000`.
+pub fn share_within_tolerance(
+    amount: u128,
+    total: u128,
+    share_bps: u32,
+    tolerance_bps: u32,
+) -> Result<bool, KernelMathError> {
+    if share_bps > BPS_DENOMINATOR || tolerance_bps > BPS_DENOMINATOR {
+        return Err(KernelMathError::InvalidBps);
+    }
+    let scaled_amount = mul_u128_wide(amount, u128::from(BPS_DENOMINATOR));
+    let lower = mul_u128_wide(total, u128::from(share_bps.saturating_sub(tolerance_bps)));
+    let upper = mul_u128_wide(total, u128::from(share_bps.saturating_add(tolerance_bps)));
+    Ok(le_u256_pair(lower, scaled_amount) && le_u256_pair(scaled_amount, upper))
+}
+
 #[cfg(test)]
 mod tests {
     use std::vec;
@@ -122,11 +182,14 @@ mod tests {
 
     use proptest::collection::vec as prop_vec;
     use proptest::prelude::{
-        ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest,
+        Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest,
     };
 
     use super::reference::U512;
-    use super::{ExactAllocationCheck, KernelMathError, check_exact_allocation, split_exact_u128};
+    use super::{
+        ExactAllocationCheck, KernelMathError, check_exact_allocation, deviation_exceeds,
+        share_within_tolerance, split_exact_u128,
+    };
 
     /// Example 04's share vectors (basis points of the stake) and the cap of 20 entries.
     const SHARE_VECTORS: [&[u128]; 3] = [&[2084, 2084, 2084, 2083, 1665], &[2000; 5], &[10_000]];
@@ -249,6 +312,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn policy_math_deviation_exceeds_band_edges() {
+        // target 1_000 with 100 bps tolerance: the band is ±10 exactly.
+        assert_eq!(deviation_exceeds(1_010, 1_000, 100, 0), Ok(false));
+        assert_eq!(deviation_exceeds(990, 1_000, 100, 0), Ok(false));
+        assert_eq!(deviation_exceeds(1_011, 1_000, 100, 0), Ok(true));
+        assert_eq!(deviation_exceeds(989, 1_000, 100, 0), Ok(true));
+        // A fraction of a basis point above the band is a deviation (no truncation).
+        assert_eq!(deviation_exceeds(100_001, 100_000, 0, 0), Ok(true));
+        assert_eq!(deviation_exceeds(1_000_011, 1_000_000, 0, 0), Ok(true));
+        // The minimum change gates small but out-of-band deviations.
+        assert_eq!(deviation_exceeds(1_011, 1_000, 100, 11), Ok(true));
+        assert_eq!(deviation_exceeds(1_011, 1_000, 100, 12), Ok(false));
+        assert_eq!(deviation_exceeds(1_000, 1_000, 0, 0), Ok(false));
+        // A zero target: any non-zero observation deviates, whatever the tolerance.
+        assert_eq!(deviation_exceeds(1, 0, 10_000, 0), Ok(true));
+        assert_eq!(deviation_exceeds(0, 0, 10_000, 0), Ok(false));
+        // Full width: a 100 % tolerance admits a drop to zero, 99.99 % does not.
+        assert_eq!(deviation_exceeds(0, u128::MAX, 10_000, 0), Ok(false));
+        assert_eq!(deviation_exceeds(0, u128::MAX, 9_999, 0), Ok(true));
+        assert_eq!(deviation_exceeds(u128::MAX, 0, 10_000, u128::MAX), Ok(true));
+        assert_eq!(
+            deviation_exceeds(1, 1, 10_001, 0),
+            Err(KernelMathError::InvalidBps)
+        );
+    }
+
+    #[test]
+    fn policy_math_share_within_tolerance_band_edges() {
+        // 20.84 % of 10_000 with a 1 bp tolerance: [2_083, 2_085].
+        assert_eq!(share_within_tolerance(2_084, 10_000, 2_084, 0), Ok(true));
+        assert_eq!(share_within_tolerance(2_085, 10_000, 2_084, 0), Ok(false));
+        assert_eq!(share_within_tolerance(2_085, 10_000, 2_084, 1), Ok(true));
+        assert_eq!(share_within_tolerance(2_083, 10_000, 2_084, 1), Ok(true));
+        assert_eq!(share_within_tolerance(2_086, 10_000, 2_084, 1), Ok(false));
+        assert_eq!(share_within_tolerance(2_082, 10_000, 2_084, 1), Ok(false));
+        // Fractional: 1 of 3 is 3_333.33.. bps, off a 3_333 bps share by 1/3 bp.
+        assert_eq!(share_within_tolerance(1, 3, 3_333, 0), Ok(false));
+        assert_eq!(share_within_tolerance(1, 3, 3_333, 1), Ok(true));
+        // A band narrower than one unit can be empty: 1 bp of 1 with no tolerance.
+        assert_eq!(share_within_tolerance(0, 1, 1, 0), Ok(false));
+        assert_eq!(share_within_tolerance(1, 1, 1, 0), Ok(false));
+        // A tolerance wider than the share admits zero.
+        assert_eq!(share_within_tolerance(0, 10_000, 1, 2), Ok(true));
+        assert_eq!(share_within_tolerance(0, 0, 2_084, 0), Ok(true));
+        assert_eq!(share_within_tolerance(1, 0, 2_084, 10_000), Ok(false));
+        assert_eq!(
+            share_within_tolerance(u128::MAX, u128::MAX, 10_000, 0),
+            Ok(true)
+        );
+        assert_eq!(
+            share_within_tolerance(1, 1, 10_001, 0),
+            Err(KernelMathError::InvalidBps)
+        );
+        assert_eq!(
+            share_within_tolerance(1, 1, 0, 10_001),
+            Err(KernelMathError::InvalidBps)
+        );
+    }
+
     /// Positive weights whose sum cannot overflow (at most 24 entries below `2^100`), mixed with
     /// small basis-point weights.
     fn positive_weights() -> impl Strategy<Value = Vec<u128>> {
@@ -257,6 +380,48 @@ mod tests {
 
     fn bps_weights() -> impl Strategy<Value = Vec<u128>> {
         prop_vec(1u128..=10_000, 1..=20)
+    }
+
+    /// Full-range `u128` values mixed with small values and values next to `u128::MAX`.
+    fn edge_u128() -> impl Strategy<Value = u128> {
+        prop_oneof![
+            any::<u128>(),
+            0u128..=1_000_000,
+            (u128::MAX - 1_000_000)..=u128::MAX,
+            Just(0),
+            Just(u128::MAX),
+        ]
+    }
+
+    /// Valid basis points with both ends weighted.
+    fn valid_bps() -> impl Strategy<Value = u32> {
+        prop_oneof![0u32..=10_000, Just(0), Just(10_000)]
+    }
+
+    /// `|a − b|` in exact 512-bit math.
+    fn abs_diff_512(a: U512, b: U512) -> U512 {
+        a.checked_sub(b)
+            .or_else(|| b.checked_sub(a))
+            .unwrap_or_else(|| U512::from(0))
+    }
+
+    fn deviation_reference(
+        observed: u128,
+        target: u128,
+        tolerance_bps: u32,
+        min_change: u128,
+    ) -> bool {
+        let change = abs_diff_512(U512::from(observed), U512::from(target));
+        let scaled_change = change.mul(U512::from(10_000));
+        let allowed = U512::from(target).mul(U512::from(u128::from(tolerance_bps)));
+        scaled_change > allowed && change >= U512::from(min_change)
+    }
+
+    fn share_reference(amount: u128, total: u128, share_bps: u32, tolerance_bps: u32) -> bool {
+        let scaled_amount = U512::from(amount).mul(U512::from(10_000));
+        let expected = U512::from(total).mul(U512::from(u128::from(share_bps)));
+        let allowed = U512::from(total).mul(U512::from(u128::from(tolerance_bps)));
+        abs_diff_512(scaled_amount, expected) <= allowed
     }
 
     proptest! {
@@ -330,6 +495,104 @@ mod tests {
                 ExactAllocationCheck::SumMismatch
             };
             prop_assert_eq!(check_exact_allocation(total, &amounts, max_entries), expected);
+        }
+
+        #[test]
+        fn policy_math_prop_deviation_exceeds_matches_512_bit_reference(
+            observed in edge_u128(),
+            target in edge_u128(),
+            tolerance_bps in valid_bps(),
+            min_change in edge_u128(),
+        ) {
+            prop_assert_eq!(
+                deviation_exceeds(observed, target, tolerance_bps, min_change),
+                Ok(deviation_reference(observed, target, tolerance_bps, min_change))
+            );
+        }
+
+        #[test]
+        fn policy_math_prop_deviation_exceeds_at_band_edge(
+            target in 0u128..=(1u128 << 110),
+            tolerance_bps in valid_bps(),
+            above in any::<bool>(),
+            nudge in 0u128..=2,
+        ) {
+            // The band half-width is ⌊target · tol / 10⁴⌋; probe just inside and just outside.
+            let half_width = target.checked_mul(u128::from(tolerance_bps)).unwrap() / 10_000;
+            let change = half_width.checked_add(nudge).unwrap();
+            let observed = if above {
+                target.checked_add(change).unwrap()
+            } else {
+                target.saturating_sub(change)
+            };
+            let expected = deviation_reference(observed, target, tolerance_bps, 0);
+            prop_assert_eq!(deviation_exceeds(observed, target, tolerance_bps, 0), Ok(expected));
+            if observed.abs_diff(target) == change {
+                prop_assert_eq!(expected, nudge > 0);
+            }
+        }
+
+        #[test]
+        fn policy_math_prop_share_within_tolerance_matches_512_bit_reference(
+            amount in edge_u128(),
+            total in edge_u128(),
+            share_bps in valid_bps(),
+            tolerance_bps in valid_bps(),
+        ) {
+            prop_assert_eq!(
+                share_within_tolerance(amount, total, share_bps, tolerance_bps),
+                Ok(share_reference(amount, total, share_bps, tolerance_bps))
+            );
+        }
+
+        #[test]
+        fn policy_math_prop_share_within_tolerance_at_band_edges(
+            total in 0u128..=(1u128 << 110),
+            share_bps in valid_bps(),
+            tolerance_bps in 0u32..=100,
+            lower_edge in any::<bool>(),
+            outside in any::<bool>(),
+        ) {
+            // Band edges in amount units: ⌈total·(s − t)⁺ / 10⁴⌉ and ⌊total·(s + t) / 10⁴⌋.
+            let low_bps = u128::from(share_bps.saturating_sub(tolerance_bps));
+            let high_bps = u128::from(share_bps.checked_add(tolerance_bps).unwrap());
+            let low = total.checked_mul(low_bps).unwrap().div_ceil(10_000);
+            let high = total.checked_mul(high_bps).unwrap() / 10_000;
+            let amount = match (lower_edge, outside) {
+                (true, false) => low,
+                (true, true) => low.saturating_sub(1),
+                (false, false) => high,
+                (false, true) => high.checked_add(1).unwrap(),
+            };
+            let expected = share_reference(amount, total, share_bps, tolerance_bps);
+            prop_assert_eq!(
+                share_within_tolerance(amount, total, share_bps, tolerance_bps),
+                Ok(expected)
+            );
+            // The band can be empty when it is narrower than one unit (`low > high`).
+            if !outside {
+                prop_assert_eq!(expected, low <= high, "a non-empty band contains its edges");
+            }
+        }
+
+        #[test]
+        fn policy_math_prop_tolerance_rejects_invalid_bps(
+            value in any::<u128>(),
+            invalid_bps in 10_001u32..=u32::MAX,
+            valid in valid_bps(),
+        ) {
+            prop_assert_eq!(
+                deviation_exceeds(value, value, invalid_bps, 0),
+                Err(KernelMathError::InvalidBps)
+            );
+            prop_assert_eq!(
+                share_within_tolerance(value, value, invalid_bps, valid),
+                Err(KernelMathError::InvalidBps)
+            );
+            prop_assert_eq!(
+                share_within_tolerance(value, value, valid, invalid_bps),
+                Err(KernelMathError::InvalidBps)
+            );
         }
     }
 }

@@ -6,7 +6,7 @@
 
 use creusot_contracts::prelude::*;
 
-use crate::kernel_a_fixed_point_guards::KernelMathError;
+use crate::kernel_a_fixed_point_guards::{BPS_DENOMINATOR, KernelMathError, mul_u128_wide};
 use crate::kernel_b_allocation_nav::{pro_rata_allocate_u128, verify_claim_attribution};
 
 /// Outcome of validating explicit allocation amounts against their total before binding.
@@ -44,6 +44,16 @@ pub fn is_floor_share(total: Int, weight: Int, weight_sum: Int, share: Int) -> b
     pearlite! {
         share * weight_sum <= total * weight && total * weight < (share + 1) * weight_sum
     }
+}
+
+/// Compares exact 256-bit unsigned values: `(a_hi, a_lo) <= (b_hi, b_lo)`.
+#[ensures(result == (
+    crate::kernel_a_fixed_point_guards::u256_pair_val(a)
+        <= crate::kernel_a_fixed_point_guards::u256_pair_val(b)
+))]
+#[inline]
+const fn le_u256_pair(a: (u128, u128), b: (u128, u128)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1)
 }
 
 /// Returns `true` iff some entry of `values` is zero.
@@ -161,4 +171,52 @@ pub fn check_exact_allocation(
         Err(KernelMathError::Overflow) => ExactAllocationCheck::Overflow,
         Err(_) => ExactAllocationCheck::SumMismatch,
     }
+}
+
+/// Whether `observed` lies outside the tolerance band around `target` by enough to act on:
+/// `|observed − target| · 10⁴ > target · tolerance_bps` and `|observed − target| >= min_change`.
+#[ensures(tolerance_bps@ > BPS_DENOMINATOR@ ==> result == Err(KernelMathError::InvalidBps))]
+#[ensures(tolerance_bps@ <= BPS_DENOMINATOR@ ==> result == Ok(
+    observed@.abs_diff(target@) * BPS_DENOMINATOR@ > target@ * tolerance_bps@
+    && observed@.abs_diff(target@) >= min_change@
+))]
+pub fn deviation_exceeds(
+    observed: u128,
+    target: u128,
+    tolerance_bps: u32,
+    min_change: u128,
+) -> Result<bool, KernelMathError> {
+    if tolerance_bps > BPS_DENOMINATOR {
+        return Err(KernelMathError::InvalidBps);
+    }
+    let change = observed.abs_diff(target);
+    if change < min_change {
+        return Ok(false);
+    }
+    let scaled_change = mul_u128_wide(change, u128::from(BPS_DENOMINATOR));
+    let allowed = mul_u128_wide(target, u128::from(tolerance_bps));
+    Ok(!le_u256_pair(scaled_change, allowed))
+}
+
+/// Whether `amount` is `share_bps` of `total` within `tolerance_bps`:
+/// `|amount · 10⁴ − total · share_bps| <= total · tolerance_bps`, evaluated as the closed band
+/// `total · (share − tol)⁺ <= amount · 10⁴ <= total · (share + tol)`.
+#[ensures((share_bps@ > BPS_DENOMINATOR@ || tolerance_bps@ > BPS_DENOMINATOR@)
+    ==> result == Err(KernelMathError::InvalidBps))]
+#[ensures((share_bps@ <= BPS_DENOMINATOR@ && tolerance_bps@ <= BPS_DENOMINATOR@) ==> result == Ok(
+    (amount@ * BPS_DENOMINATOR@).abs_diff(total@ * share_bps@) <= total@ * tolerance_bps@
+))]
+pub fn share_within_tolerance(
+    amount: u128,
+    total: u128,
+    share_bps: u32,
+    tolerance_bps: u32,
+) -> Result<bool, KernelMathError> {
+    if share_bps > BPS_DENOMINATOR || tolerance_bps > BPS_DENOMINATOR {
+        return Err(KernelMathError::InvalidBps);
+    }
+    let scaled_amount = mul_u128_wide(amount, u128::from(BPS_DENOMINATOR));
+    let lower = mul_u128_wide(total, u128::from(share_bps.saturating_sub(tolerance_bps)));
+    let upper = mul_u128_wide(total, u128::from(share_bps.saturating_add(tolerance_bps)));
+    Ok(le_u256_pair(lower, scaled_amount) && le_u256_pair(scaled_amount, upper))
 }

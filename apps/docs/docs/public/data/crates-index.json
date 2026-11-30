@@ -658,10 +658,10 @@
         "checked_mul_div_u128",
         "checked_mul_div_u256",
         "checked_mul_div_u64",
+        "deviation_exceeds",
         "evaluate_approval_gate",
         "exceeds_drain_guard",
-        "exceeds_drain_guard_u128",
-        "exceeds_slippage_guard_u128"
+        "exceeds_drain_guard_u128"
       ],
       "key_structs": [
         "FlatTreeNode",
@@ -672,7 +672,7 @@
       "public_api_counts": {
         "consts": 1,
         "enums": 7,
-        "functions": 30,
+        "functions": 32,
         "structs": 3,
         "traits": 0,
         "type_aliases": 1
