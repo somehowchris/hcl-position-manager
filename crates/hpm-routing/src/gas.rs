@@ -18,7 +18,7 @@ use crate::convex::{ContinuousSplitCandidate, SPLIT_WEIGHT_SCALE, solve_fast_con
 use crate::error::RoutingError;
 use crate::math::WAD;
 use crate::num::{pow10_u256, u256_mul_div_ceil};
-use crate::replay::{SplitReplayOutcome, quantize_split_amounts_u256, replay_split_sequential};
+use crate::replay::{SplitReplayOutcome, SplitShape, replay_weighted_split};
 use crate::subgraph::{CandidatePath, CandidateSubgraph};
 use crate::types::{ConvexBackendUsed, SolveBudget, SolveClock};
 
@@ -133,6 +133,8 @@ pub struct GasContext {
 /// Complete exact-`U256` evaluation of one concrete discrete active set `S` after Stage-4 replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvaluatedActiveSet {
+    /// The evaluated split route, replayable at another size (exact-output bisection).
+    pub shape: SplitShape,
     /// Concrete sequential replay legs and gross totals.
     pub replay: SplitReplayOutcome,
     /// Total discontinuous execution gas units (`BASE_TX_GAS_UNITS + replay.total_legs_gas`).
@@ -260,13 +262,8 @@ pub fn evaluate_active_set(
     gas_ctx: GasContext,
     backend: ConvexBackendUsed,
 ) -> Result<EvaluatedActiveSet, RoutingError> {
-    let best_marginal_idx = paths
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, p)| p.heuristic_score)
-        .map_or(0, |(i, _)| i);
-    let split_amounts = quantize_split_amounts_u256(amount_in, weights, best_marginal_idx)?;
-    let replay = replay_split_sequential(snapshot, chain, paths, &split_amounts, max_slippage_bps)?;
+    let replay =
+        replay_weighted_split(snapshot, chain, paths, weights, amount_in, max_slippage_bps)?;
     let (total_gas_units, gas_cost_base, gas_cost_out_token) = compute_discontinuous_gas_cost(
         snapshot,
         gas_ctx,
@@ -276,6 +273,10 @@ pub fn evaluate_active_set(
     let net_output_after_gas = replay.total_amount_out.saturating_sub(gas_cost_out_token);
 
     Ok(EvaluatedActiveSet {
+        shape: SplitShape {
+            paths: paths.iter().map(|&path| path.clone()).collect(),
+            weights: SmallVec::from_slice(weights),
+        },
         replay,
         total_gas_units,
         gas_cost_base,

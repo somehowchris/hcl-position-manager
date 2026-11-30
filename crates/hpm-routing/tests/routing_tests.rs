@@ -2633,13 +2633,22 @@ fn routed_trade_breach(demands: &[TokenDemand], trade: &RoutedTrade) -> Option<S
             "floors exceed the enforced floor or output: {trade:?}"
         ));
     }
+    if let SwapDemandKind::CoverDeficit { amount_out } = trade.kind
+        && (trade.amount_out < amount_out || allocs.len() != 1)
+    {
+        return Some(format!(
+            "an exact-output trade misses its target: {trade:?}"
+        ));
+    }
     for alloc in allocs {
         let demand = demands.get(alloc.demand_index)?;
-        let bucket_short =
-            demand.kind == SwapDemandKind::SpendBucket && alloc.total_amount_in != demand.amount_in;
+        let spend_mismatch = match demand.kind {
+            SwapDemandKind::SpendBucket => alloc.total_amount_in != demand.amount_in,
+            SwapDemandKind::CoverDeficit { .. } => alloc.total_amount_in > demand.amount_in,
+        };
         if !alloc.cow_netted_in.is_zero()
             || (alloc.token_in, alloc.token_out) != (demand.token_in, demand.token_out)
-            || bucket_short
+            || spend_mismatch
         {
             return Some(format!("allocation does not match its demand: {alloc:?}"));
         }
@@ -2793,6 +2802,170 @@ fn route_v1_refuses_exact_output_demands() {
     assert!(matches!(err, RoutingError::InvalidRequest(_)), "{err}");
 }
 
+/// The only element of `items`.
+const fn only<T>(items: &[T]) -> Option<&T> {
+    match items {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+const fn routed(outcome: &TradeOutcome) -> Option<&RoutedTrade> {
+    match outcome {
+        TradeOutcome::Routed(trade) => Some(trade),
+        TradeOutcome::Unroutable { .. } => None,
+    }
+}
+
+fn unroutable(outcome: &TradeOutcome) -> Option<(&[u16], &RoutingError)> {
+    match outcome {
+        TradeOutcome::Routed(_) => None,
+        TradeOutcome::Unroutable {
+            contributors,
+            reason,
+        } => Some((contributors.as_slice(), reason)),
+    }
+}
+
+/// USDC (0) and USDT (1), both 6 decimals, across two constant-product pools of two kinds.
+fn usdc_usdt_pools() -> Option<(PoolSnapshot, BlockRef, [AssetId; 2])> {
+    const UNIT: u128 = 1_000_000;
+    build_cp_snapshot(
+        [6, 6],
+        &[
+            cp_pool(
+                PoolKindTag::UniV2,
+                0,
+                1,
+                20_000_000 * UNIT,
+                20_000_000 * UNIT,
+            ),
+            cp_pool(
+                PoolKindTag::AeroV2,
+                0,
+                1,
+                10_000_000 * UNIT,
+                10_000_000 * UNIT,
+            ),
+        ],
+    )
+}
+
+#[test]
+fn exact_out_cover_deficit_lands_within_one_bp_of_the_target() {
+    // A concentrated-liquidity position created from USDC alone needs exactly 120,000 USDT.
+    const UNIT: u128 = 1_000_000;
+    let (snap, block, [usd_coin, tether]) = usdc_usdt_pools().expect("pools");
+    let target = U256::from(120_000 * UNIT);
+    let demands = [TokenDemand::cover_deficit(
+        usd_coin,
+        tether,
+        U256::from(1_000_000 * UNIT),
+        target,
+        U256::from(119_000 * UNIT),
+    )];
+    let request = v2_request(block, usd_coin, &demands).expect("request");
+    let result = ConvexRouter::new()
+        .route_v2(&snap, &request)
+        .expect("route");
+    assert_eq!(v2_conservation_breach(&demands, &result), None);
+    let trade = only(&result.trades)
+        .and_then(routed)
+        .expect("one routed trade");
+    assert_eq!(
+        trade.kind,
+        SwapDemandKind::CoverDeficit { amount_out: target }
+    );
+    assert!(trade.amount_out >= target, "covers the deficit");
+    assert!(
+        trade.amount_out - target <= U256::from(12 * UNIT),
+        "at most 1 bp (12 USDT) of surplus: {}",
+        trade.amount_out - target
+    );
+    assert!(
+        trade.amount_in < U256::from(121_000 * UNIT),
+        "spends about the target, far below the ceiling"
+    );
+    assert!(
+        trade.min_amount_out >= U256::from(119_000 * UNIT),
+        "the enforced floor clears the reference floor"
+    );
+
+    // A ceiling that buys too little leaves the deficit unroutable, with its reason.
+    let short = [TokenDemand::cover_deficit(
+        usd_coin,
+        tether,
+        U256::from(100 * UNIT),
+        target,
+        U256::ZERO,
+    )];
+    let request = v2_request(block, usd_coin, &short).expect("request");
+    let result = ConvexRouter::new()
+        .route_v2(&snap, &request)
+        .expect("route");
+    let (contributors, reason) = only(&result.trades)
+        .and_then(unroutable)
+        .expect("one unroutable trade");
+    assert_eq!(contributors, [0]);
+    assert!(
+        matches!(reason, RoutingError::CoverUnreachable { .. }),
+        "{reason}"
+    );
+    assert_eq!(reason.diag_code(), DiagCode::E6010);
+}
+
+#[test]
+fn price_deviation_floor_below_the_reference_is_unroutable() {
+    // A stock token whose pool trades 3 % below its reference price, next to a fair pool.
+    const UNIT: u128 = 1_000_000;
+    let (snap, block, [usdc, stock, fair]) = build_cp_snapshot(
+        [6, 18, 18],
+        &[
+            cp_pool(PoolKindTag::UniV2, 0, 1, 10_300_000 * UNIT, 100_000 * WAD),
+            cp_pool(PoolKindTag::UniV2, 0, 2, 10_000_000 * UNIT, 100_000 * WAD),
+        ],
+    )
+    .expect("pools");
+    // Reference: 1,000 USDC buys 10 tokens; the mandate allows 50 bps of price deviation.
+    let reference_floor = U256::from(10 * WAD) * U256::from(9_950u64) / U256::from(10_000u64);
+    let demands = [
+        TokenDemand::simple(usdc, stock, U256::from(1_000 * UNIT), reference_floor),
+        TokenDemand::simple(usdc, fair, U256::from(1_000 * UNIT), U256::from(9 * WAD)),
+    ];
+    let request = v2_request(block, usdc, &demands).expect("request");
+    let result = ConvexRouter::new()
+        .route_v2(&snap, &request)
+        .expect("route");
+    assert_eq!(v2_conservation_breach(&demands, &result), None);
+    let (off_market, at_market) = match result.trades.as_slice() {
+        [first, second] => Some((first, second)),
+        _ => None,
+    }
+    .expect("two outcomes");
+    let (contributors, reason) = unroutable(off_market).expect("the far pool carries over");
+    let fair_trade = routed(at_market).expect("the fair pool routes");
+    assert_eq!(contributors, [0]);
+    let (demand_index, enforceable_out, reported) = match reason {
+        RoutingError::PriceDeviation {
+            demand_index,
+            enforceable_out,
+            reference_floor,
+        } => Some((*demand_index, *enforceable_out, *reference_floor)),
+        _ => None,
+    }
+    .expect("price deviation");
+    assert_eq!((demand_index, reported), (0, reference_floor));
+    assert!(
+        enforceable_out < reference_floor,
+        "the floor misses the reference"
+    );
+    assert_eq!(reason.diag_code(), DiagCode::E6010);
+    assert!(
+        fair_trade.min_amount_out >= U256::from(9 * WAD),
+        "the fair pool clears its floor"
+    );
+}
+
 #[test]
 fn budget_route_v2_outcomes_are_identical_under_a_throttled_clock() {
     let (snap, block, [a, b, c, d, isolated]) = v2_network().expect("network");
@@ -2890,15 +3063,22 @@ proptest! {
 
     #[test]
     fn prop_route_v2_conserves_every_trade(
-        picks in prop_vec((0usize..5, 1usize..5, 1u64..20_000u64), 1..7),
+        picks in prop_vec((0usize..5, 1usize..5, 1u64..20_000u64, proptest::bool::ANY), 1..7),
     ) {
         let (snap, block, tokens) = v2_network().expect("network");
         let token = |idx: usize| tokens.get(idx % tokens.len()).copied().expect("token");
         let demands: Vec<TokenDemand> = picks
             .iter()
-            .map(|&(from, step, whole)| {
-                let amount_in = U256::from(whole) * U256::from(WAD);
-                TokenDemand::simple(token(from), token(from + step), amount_in, U256::ZERO)
+            .map(|&(from, step, whole, exact_out)| {
+                let (token_in, token_out) = (token(from), token(from + step));
+                let amount = U256::from(whole) * U256::from(WAD);
+                if exact_out {
+                    // Cover `amount` with a ceiling that may or may not buy it.
+                    let ceiling = amount * U256::from(3u64) / U256::from(2u64);
+                    TokenDemand::cover_deficit(token_in, token_out, ceiling, amount, U256::ZERO)
+                } else {
+                    TokenDemand::simple(token_in, token_out, amount, U256::ZERO)
+                }
             })
             .collect();
         let request = v2_request(block, token(0), &demands).expect("request");

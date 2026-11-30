@@ -1036,7 +1036,7 @@ mod tests {
         assert_eq!(added(&exact), total, "repaired shares sum to the total");
         assert!(added(&floors) <= total, "floors never exceed the total");
         for (repaired, floor) in exact.iter().zip(&floors) {
-            assert!(repaired >= floor && *repaired - *floor <= U256::from(1u64));
+            assert!(repaired >= floor && repaired.saturating_sub(*floor) <= U256::from(1u64));
         }
     }
 
