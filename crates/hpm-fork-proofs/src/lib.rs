@@ -4,9 +4,10 @@
 //! (`SPEC-03`, `ADR-003`, `SIM-002`, `FC-01`, `FC-10`).
 //!
 //! Strictly enforces:
-//! - ZERO account impersonation and ZERO balance, storage, code or nonce cheats anywhere in this
-//!   crate; the fork clock moves only through [`ChainClock`], forward and tied to a named gate
-//!   shown from both sides (`ADR-003` amendment 1).
+//! - ZERO account impersonation or state cheats anywhere in this crate, and no `anvil_*`,
+//!   `hardhat_*` or `evm_*` RPC method but `evm_increaseTime` and `evm_mine` (closed allowlist,
+//!   `ADR-003` C8); the fork clock moves only through [`ChainClock`], forward and tied to a named
+//!   gate shown from both sides (`ADR-003` amendment 1).
 //! - Anvil dev account #0 only funds fresh keys; no other dev account plays any role
 //!   ([`admit_account`]).
 //! - ZERO `alloy-signer-local` imports (all transaction signing delegates strictly to `hpm-exec`).

@@ -2,7 +2,8 @@
 //! `FC-01`, `FC-10`).
 //!
 //! Strictly enforces:
-//! - ZERO account impersonation or cheatcodes anywhere in this file.
+//! - ZERO account impersonation or state cheats anywhere in this file; the clock moves only through
+//!   `ChainClock`.
 //! - ZERO `alloy-signer-local` imports (all signing occurs strictly inside `hpm-exec`).
 //! - Real ECDSA-signed EIP-1559 transactions executed on live ephemeral Foundry `anvil` nodes.
 

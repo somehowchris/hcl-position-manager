@@ -286,7 +286,7 @@ impl EphemeralAnvilHarness {
 
     /// Generates a brand-new random local EOA strictly inside `hpm-exec` and funds it with
     /// `amount_wei` via a **real ECDSA-signed EIP-1559 ETH transfer (`eth_sendRawTransaction`)**
-    /// from Anvil's genesis account #0 (ZERO impersonation, ZERO balance cheatcodes!).
+    /// from Anvil's genesis account #0 (zero impersonation or state cheats).
     ///
     /// # Errors
     ///
@@ -1042,7 +1042,7 @@ pub fn workspace_root_dir() -> PathBuf {
 }
 
 /// Executes a real signed fresh-EOA WETH9 wrap + `HpmPostConditionGuard` verification proof on a
-/// live Mainnet or Base RPC fork (`--fork-url`, ZERO impersonation / ZERO cheatcodes!).
+/// live Mainnet or Base RPC fork (`--fork-url`, zero impersonation or state cheats).
 ///
 /// Steps:
 /// 1. Spawns ephemeral `anvil --fork-url <fork_url> --chain-id <chain_id>` (NO impersonation flags).
