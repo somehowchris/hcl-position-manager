@@ -9,7 +9,7 @@ use hpm_hcl::{CompileMode, compile_str};
 use hpm_protocols::ProtocolModuleRegistry;
 use hpm_registry::ContractRegistry;
 
-use super::{GeneratedFiles, collect_generated_files, openapi, theme};
+use super::{GeneratedFiles, collect_generated_files, contract, openapi, theme};
 
 /// The docs theme stylesheet, which Vocs loads and Vite bundles.
 const ROOT_CSS: &str = "apps/docs/docs/pages/_root.css";
@@ -744,7 +744,26 @@ fn check_docs_theme(workspace_root: &Path, violations: &mut Vec<String>) -> Resu
     let vocs_config = fs::read_to_string(workspace_root.join(VOCS_CONFIG))
         .map_err(|e| format!("failed reading {VOCS_CONFIG}: {e}"))?;
     violations.extend(docs_theme_violations(&root_css, &vocs_config));
+    violations.extend(shiki_config_violations(&vocs_config));
     Ok(())
+}
+
+/// Every Shiki colour replacement that the built-site contract expects (and proves on the pages)
+/// but `vocs.config.ts` no longer configures.
+fn shiki_config_violations(vocs_config: &str) -> Vec<String> {
+    contract::SHIKI_REPLACEMENTS
+        .iter()
+        .filter(|r| {
+            !(vocs_config.contains(&format!("'{}'", r.theme))
+                && vocs_config.contains(&format!("'{}': '{}'", r.from, r.to)))
+        })
+        .map(|r| {
+            format!(
+                "{VOCS_CONFIG}: `codeHighlight.colorReplacements` must map '{}' to '{}' under '{}', as SHIKI_REPLACEMENTS in xtask/src/docs/contract.rs expects",
+                r.from, r.to, r.theme
+            )
+        })
+        .collect()
 }
 
 const fn is_ident_char(c: char) -> bool {
@@ -1354,6 +1373,31 @@ mod tests {
             docs_theme_violations(&extra, "").len(),
             1,
             "no other import"
+        );
+    }
+
+    #[test]
+    fn shiki_replacements_are_tied_to_vocs_config() {
+        let config = "colorReplacements: {\n\
+            'github-light': { '#d73a49': '#b31d28', '#6a737d': 'var(--gl-ink-3)' },\n\
+            'github-dark-dimmed': { '#768390': 'var(--gl-ink-3)' },\n}";
+        assert!(
+            shiki_config_violations(config).is_empty(),
+            "the configured replacements pass"
+        );
+        let drifted = config.replace(
+            "'#6a737d': 'var(--gl-ink-3)'",
+            "'#6e7781': 'var(--gl-ink-3)'",
+        );
+        let violations = shiki_config_violations(&drifted);
+        assert!(
+            violations.len() == 1 && violations.first().is_some_and(|v| v.contains("'#6a737d'")),
+            "{violations:?}"
+        );
+        assert_eq!(
+            shiki_config_violations(&config.replace("github-dark-dimmed", "github-dark")).len(),
+            1,
+            "the theme name is part of the tie"
         );
     }
 
