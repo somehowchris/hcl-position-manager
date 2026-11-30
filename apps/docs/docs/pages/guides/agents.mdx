@@ -1,51 +1,47 @@
 ---
-title: Agent Quickstart & Machine Endpoints
-description: Token-budgeted llms.txt task router, topic shards, 1:1 clean .md mirrors, JSON schemas, and repo-local AGENTS.md parity.
+title: For Agents
+description: Machine-readable entry points for AI agents, including llms.txt files, a Markdown copy of every page, and JSON schemas.
 ---
 
 import { StaticAssetLink } from '../../../src/components/RustdocLink'
 
-# Agent Quickstart & Machine Endpoints
+# For Agents
 
-This documentation site is engineered **agent-first**: every HTML page has a clean raw Markdown mirror with pre-expanded code snippets, and structured registries are served directly as static JSON.
+Every page here has a plain Markdown copy, and the command tree, schemas, and catalogs are static JSON files. Start with `/llms.txt` and fetch only what your task needs.
 
-## Token-Budgeted `llms*.txt` Hierarchy
+## Start with llms.txt
 
-| Endpoint | Purpose | Token Budget |
-| :--- | :--- | :--- |
-| <StaticAssetLink path="/llms.txt">`/llms.txt`</StaticAssetLink> | `llmstxt.org`-compliant entry router with core invariants & task-routing table | **Hard CI cap `<= 4,000` tokens** |
-| <StaticAssetLink path="/llms-cli.txt">`/llms-cli.txt`</StaticAssetLink> | Topic shard: Getting Started, CLI Operator Guide, Glacier Web UI, Deployment & CLI Reference | Focused (~10–25k tok) |
-| <StaticAssetLink path="/llms-hcl.txt">`/llms-hcl.txt`</StaticAssetLink> | Topic shard: HCL Language, Compiler, 19 Builtins & 56 Diagnostics | Focused (~10–20k tok) |
-| <StaticAssetLink path="/llms-protocols.txt">`/llms-protocols.txt`</StaticAssetLink> | Topic shard: ADR-025 Protocols, Custom Authoring, Remote Git HCL & 118 Contracts | Focused (~15–35k tok) |
-| <StaticAssetLink path="/llms-crates.txt">`/llms-crates.txt`</StaticAssetLink> | Topic shard: Rust Crates SDK, 6 Compiled Examples & 19-Crate Reference | Focused (~10–25k tok) |
-| <StaticAssetLink path="/llms-full.txt">`/llms-full.txt`</StaticAssetLink> | Complete concatenated site corpus (prefer shards above to preserve context window) | Full corpus |
+`/llms.txt` follows the llmstxt.org format, and CI caps it at 4,000 tokens. It lists the approximate token count of each topic file, so you can load one topic file instead of the whole site.
 
-## 1:1 Raw Markdown Mirrors (`.md`)
+| File | Contains |
+| :--- | :--- |
+| <StaticAssetLink path="/llms.txt">`/llms.txt`</StaticAssetLink> | Entry point with core invariants and task routing |
+| <StaticAssetLink path="/llms-cli.txt">`/llms-cli.txt`</StaticAssetLink> | Overview, CLI guide, web UI, deployment, and CLI reference |
+| <StaticAssetLink path="/llms-hcl.txt">`/llms-hcl.txt`</StaticAssetLink> | HCL language, compiler, builtins, and diagnostics |
+| <StaticAssetLink path="/llms-protocols.txt">`/llms-protocols.txt`</StaticAssetLink> | Built-in and custom protocols, remote modules, and contracts |
+| <StaticAssetLink path="/llms-crates.txt">`/llms-crates.txt`</StaticAssetLink> | Rust SDK, compiled examples, and crate reference |
+| <StaticAssetLink path="/llms-full.txt">`/llms-full.txt`</StaticAssetLink> | The whole site in one file |
 
-Every HTML page `<BASE_PATH>/<route>` is mirrored at `<BASE_PATH>/<route>.md` (HTTP `200 OK`) with:
-- Zero JSX wrapper tags (`<RustdocLink>` serialized to plain Markdown links)
-- All source-file snippet includes (Rust SDK examples & golden CLI outputs) pre-expanded verbatim (`0` unexpanded include directives)
-- Auto-injected `<link rel="alternate" type="text/markdown">` in every HTML `<head>`
+## Markdown mirrors
 
-Example fetches (append `.md` to any HTML route):
-- `https://somehowchris.github.io/hcl-position-manager/guides/cli.md`
-- `https://somehowchris.github.io/hcl-position-manager/guides/custom-protocol.md`
-- `https://somehowchris.github.io/hcl-position-manager/guides/rust-sdk.md`
-- `https://somehowchris.github.io/hcl-position-manager/reference/cli/simulate.md`
+Append `.md` to any page URL to get it as Markdown, for example `/guides/cli.md`. Rust SDK examples and CLI output samples appear inline. Each HTML page also links its mirror with `<link rel="alternate" type="text/markdown">`.
 
-## Canonical JSON Data & Schemas
+## JSON data and schemas
 
-| Endpoint | Contents | Source of Truth |
-| :--- | :--- | :--- |
-| <StaticAssetLink path="/data/openapi.json">`/data/openapi.json`</StaticAssetLink> | Canonical OpenAPI 3.1.0 spec (18 routes, 71 schemas) | Byte-identical to `fixtures/ui/openapi.json` |
-| <StaticAssetLink path="/data/commands.json">`/data/commands.json`</StaticAssetLink> | Full `clap::CommandFactory` CLI tree, env vars, exit codes `0–7` | `bins/hpm-cli` |
-| <StaticAssetLink path="/data/crates-index.json">`/data/crates-index.json`</StaticAssetLink> | Compact `cargo metadata` + `syn 2.0` API index (~30 KB) | All 19 `crates/hpm-*` |
-| <StaticAssetLink path="/schemas/hcl.schema.json">`/schemas/hcl.schema.json`</StaticAssetLink> | JSON Schema 2020-12 for HCL blocks, 9 actions, 19 builtins | `crates/hpm-hcl` |
-| <StaticAssetLink path="/schemas/diagnostics.json">`/schemas/diagnostics.json`</StaticAssetLink> | All 56 `DiagCode` entries (`code`, `severity`, `category`, `summary`) | `crates/hpm-domain` |
-| <StaticAssetLink path="/schemas/protocols-catalog.json">`/schemas/protocols-catalog.json`</StaticAssetLink> | 35 ADR-025 modules, 58 protocols, 130 bindings, SHA-256 pins | `protocols/manifest.toml` |
-| <StaticAssetLink path="/schemas/contracts-manifest.json">`/schemas/contracts-manifest.json`</StaticAssetLink> | 118 RPC-verified contracts & 80 SHA-256 ABIs | Byte-identical to `contracts/manifest.json` |
-| <StaticAssetLink path="/docs-manifest.json">`/docs-manifest.json`</StaticAssetLink> | Complete deployed inventory (`url`, `kind`, `sha256`, `bytes`, `approx_tokens`, `git_sha`) | Stage 3 `xtask docs assemble` |
+Data files:
 
-## Repo-Local Agent Parity (`AGENTS.md`)
+- <StaticAssetLink path="/data/openapi.json">`/data/openapi.json`</StaticAssetLink>: OpenAPI 3.1.0 spec for the `hpm serve` HTTP API.
+- <StaticAssetLink path="/data/commands.json">`/data/commands.json`</StaticAssetLink>: CLI command tree with flags, env vars, and exit codes.
+- <StaticAssetLink path="/data/crates-index.json">`/data/crates-index.json`</StaticAssetLink>: compact API index of the workspace crates.
+- <StaticAssetLink path="/docs-manifest.json">`/docs-manifest.json`</StaticAssetLink>: inventory of deployed files with URLs, hashes, sizes, and token estimates.
 
-Coding agents working directly inside a local Git checkout should start with root `AGENTS.md`, which points to the exact same canonical code sources, verification gates (`cargo xtask docs check`), and security invariants.
+Schemas:
+
+- <StaticAssetLink path="/schemas/hcl.schema.json">`/schemas/hcl.schema.json`</StaticAssetLink>: JSON Schema 2020-12 for HCL blocks, actions, and builtins.
+- <StaticAssetLink path="/schemas/diagnostics.json">`/schemas/diagnostics.json`</StaticAssetLink>: every diagnostic code with severity, category, and summary.
+- <StaticAssetLink path="/schemas/protocols-catalog.json">`/schemas/protocols-catalog.json`</StaticAssetLink>: protocol modules, protocols, and bindings, with SHA-256 pins.
+- <StaticAssetLink path="/schemas/contracts-manifest.json">`/schemas/contracts-manifest.json`</StaticAssetLink>: RPC-verified contracts, plus their ABIs with SHA-256 hashes.
+
+## Working in a local checkout
+
+In a clone of the repo, start with the root [`AGENTS.md`](https://github.com/somehowchris/hcl-position-manager/blob/main/AGENTS.md). It lists the source files behind the generated docs, the security rules, and checks such as `cargo xtask docs check`. The published OpenAPI spec and contracts manifest are byte-identical to `fixtures/ui/openapi.json` and `contracts/manifest.json`.

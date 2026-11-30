@@ -1,31 +1,20 @@
 ---
 title: hpm-pool-state
-description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-pool-state.
+description: Pool state snapshots and token-pool graphs that need no RPC, with reorg journals.
 ---
 
 import { RustdocLink } from '../../../../src/components/RustdocLink'
 
-# `hpm-pool-state`
+# hpm-pool-state
 
-Zero-RPC pool state snapshots: dense `TokenId`/`PoolId` interning, Compressed Sparse Row (`CSR`) token-pool incidence hypergraph, Structure-of-Arrays (`SoA`) buffers for 9 `DeFi` pool families, Roaring bitmaps, `rkyv` zero-copy persistence, and `redb` reorg-reversible journals.
+Pool state snapshots and token-pool graphs that need no RPC, with reorg journals.
 
-- **Version:** `0.1.0`
-- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
-- **Public API items:** `33` structs · `8` enums · `2` functions · `0` constants
-- **Rustdoc API:** <RustdocLink crate="hpm_pool_state">Open `hpm-pool-state` in Rustdoc →</RustdocLink>
+Version `0.1.0`. Depends on [hpm-domain](/reference/crates/hpm-domain).
 
-## Workspace Dependencies
+## Public API
 
-- [`hpm-domain`](/reference/crates/hpm-domain)
+Start with <RustdocLink crate="hpm_pool_state" item="csr/struct.PoolGraphCsr.html">PoolGraphCsr</RustdocLink>. See [Set up offline routing](/guides/rust-sdk#set-up-offline-routing) in the Rust SDK guide.
 
-## Key Public Structs
+Every public item is listed in <RustdocLink crate="hpm_pool_state" item="all.html">Rustdoc</RustdocLink>.
 
-`AddressBytes` · `AeroV2SoA` · `B256Bytes` · `BalancerSoA` · `BlockHeaderRecord` · `ClmmDelta` · `ClmmSoA` · `CurveNgSoA` · `Erc4626EdgeSoA` · `JournalGeneration` · `PendleLogitSoA` · `PlannedBlockUnwind` · `PoolBitmaps` · `PoolFlags` · `PoolGraphCsr` · `PoolId` · `PoolLocator` · `PoolSnapshot` · `PoolSnapshotArchive` · `PoolSnapshotHeader` · `RangeU32` · `RedbJournal` · `ReversibleBlockDelta` · `SubgraphFilterFlags`
-
-## Key Public Enums
-
-`AuxDeltaPresencePolicy` · `CustodyKind` · `HookPolicy` · `PoolKindTag` · `PoolStateError` · `SolidlyCurveKind` · `TickWordCoverage` · `VaultPauseState`
-
-## Key Public Functions
-
-`apply_forward_delta` · `apply_reverse_deltas`
+Generated from `cargo metadata`, the crate's public items, and the Rust SDK examples.

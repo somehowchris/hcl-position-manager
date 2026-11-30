@@ -1,32 +1,46 @@
 ---
 title: hpm plan
-description: Compile, optimize 5-pass Flow DAG, route via convex solver, and render ASCII Flow DAG
+description: Compile a strategy into an optimized flow graph, route it with a convex solver, and draw it in the terminal.
 ---
 
-# `hpm plan`
+# hpm plan
 
-Compile, optimize 5-pass Flow DAG, route via convex solver, and render ASCII Flow DAG
+Compile a strategy into an optimized flow graph, route it with a convex solver, and draw it in the terminal.
 
 ```bash
-hpm plan [OPTIONS]
+hpm plan [OPTIONS] <FILE>
 ```
 
-## Options & Arguments
+`<FILE>`: Path to the `.hcl` strategy file to plan.
 
-| Argument / Flag | Required | Default | Possible Values | Description |
-| :--- | :---: | :--- | :--- | :--- |
-| `<FILE>` | yes | — | — | Path to the `.hcl` strategy file to plan |
-| `--backend` | no | — | — | Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`) |
-| `--async-mode` | no | — | — | Optional cross-chain async strategy override (`parallel_pre_async` or `sequential_source_first`) |
-| `--var` | no | — | — | Input variable bindings (`KEY=VALUE`) |
-| `--compare-1inch` | no | — | `true`, `false` | Opt-in external 1inch v6 swap quote comparison — strictly opt-in over HTTPS ONLY when passed, and ALWAYS locally REVM-simulated via `HpmRuntime::simulate_and_compare_external_quote`! |
-| `--one-inch-url` | no | — | — | Optional custom 1inch v6 swap quote endpoint override (used ONLY when `--compare-1inch` is set) |
-| `--one-inch-api-key-file` | no | — | — | Optional `0400` file containing a 1inch API Bearer token (never passed as CLI arg) |
-| `--swap-in` | no | — | — | Input token address for `--compare-1inch` / convex routing quote |
-| `--swap-out` | no | — | — | Output token address for `--compare-1inch` / convex routing quote |
-| `--swap-amount` | no | — | — | Exact raw integer swap input amount for `--compare-1inch` / convex routing quote |
-| `--rpc-url` | no | — | — | Optional explicit RPC URL used for live REVM verification of `--compare-1inch` |
-| `--guard-address` | no | — | — | Deployed `HpmPostConditionGuard` contract address verified onchain for `--compare-1inch` |
-| `--json` | no | — | `true`, `false` | Emit machine-readable JSON output |
+## Options
 
-See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.
+| Option | Description |
+| :--- | :--- |
+| `--backend` | Execution backend override: `weiroll, makina, multicall3, raw_calldata` |
+| `--async-mode` | Cross-chain async strategy override: `parallel_pre_async, sequential_source_first` |
+| `--var` | Input variable binding as `KEY=VALUE`; repeatable |
+| `--compare-1inch` | Compare with a 1inch v6 swap quote |
+| `--one-inch-url` | Custom 1inch endpoint for `--compare-1inch` |
+| `--one-inch-api-key-file` | File holding a 1inch API bearer token |
+| `--swap-in` | Input token address for local routing and `--compare-1inch` |
+| `--swap-out` | Output token address for local routing and `--compare-1inch` |
+| `--swap-amount` | Exact raw integer input amount for routing and `--compare-1inch` |
+| `--rpc-url` | RPC URL for live verification of `--compare-1inch` |
+| `--guard-address` | Address of a deployed `HpmPostConditionGuard` |
+| `--json` | Emit machine-readable JSON output |
+
+- `--compare-1inch`: `hpm` contacts 1inch over HTTPS only when this flag is set, and always simulates the quote on a local fork (REVM).
+- `--one-inch-api-key-file`: Use a file with mode `0400`; the token is never passed as a CLI argument.
+
+`--compare-1inch` fails unless all of these are in place:
+
+- `--swap-in`, `--swap-out`, and `--swap-amount`
+- a non-zero `--guard-address`, which is verified onchain
+- a pool snapshot from `hpm index`
+
+Without `--compare-1inch`, the three swap flags run local routing, which also needs that snapshot.
+
+Global flags, environment variables, and exit codes are listed in the [CLI reference](/reference/cli).
+
+Generated from the `hpm` CLI definition.

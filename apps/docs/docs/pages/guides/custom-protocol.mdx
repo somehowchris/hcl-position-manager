@@ -1,15 +1,15 @@
 ---
-title: Authoring a Custom Protocol
-description: Zero-Rust ERC-4626 custom protocol walkthrough, RegistryOnly module resolution, concrete call lowering rules, and the Rust math boundary.
+title: Custom Protocols
+description: Integrate an ERC-4626 vault or a similar protocol with HCL alone, and see which changes still need Rust.
 ---
 
-# Authoring a Custom Protocol
+# Custom Protocols
 
-Most ERC-4626 vaults, ERC-20 wrappers, lending markets, and custom routers can be integrated into HPM with **zero Rust code** by declaring `asset`, `contract`, `protocol`, `position`, and concrete ABI `call` blocks in HCL2.
+Most ERC-4626 vaults, ERC-20 wrappers, lending markets, and custom routers need no Rust. You declare them in HCL instead, as the example below shows.
 
-## Zero-Rust Walkthrough: Custom ERC-4626 Vault on Base
+## Example: an ERC-4626 vault on Base
 
-This complete strategy declares a custom ERC-4626 protocol, binds its Mode A `JsonAbi` contract (using the standard `contracts/abis/standards/ERC4626.json` ABI), declares the position, and lowers concrete ABI `call` blocks ready for `hpm simulate`:
+This strategy declares an ERC-4626 protocol and binds its contracts to the standard ERC-20 and ERC-4626 ABIs. Two `call` blocks approve USDC and deposit it, ready for `hpm simulate`.
 
 ```hcl
 workspace "custom_erc4626_demo" {
@@ -82,20 +82,24 @@ call "deposit_into_vault" {
 }
 ```
 
-## Five Crucial Authoring Rules & Sharp Edges
+## Run it
 
-1. **CLI & API Use `ModuleResolutionPolicy::RegistryOnly`:**
-   Today, `hpm` CLI and `hpm serve` only resolve `module { source = "..." }` imports registered with exact SHA-256 pins in `protocols/manifest.toml` (there is no `--module-dir` CLI flag yet). To test a brand-new custom protocol without editing `protocols/manifest.toml`, inline the `protocol`/`contract`/`call` blocks in your strategy `.hcl` (as shown above) or register a `.hcl` module + SHA-256 entry in `protocols/manifest.toml` and verify with `hpm protocols --verify`.
-2. **Concrete `call` Blocks & `--backend multicall3` for `hpm simulate`:**
-   High-level declarative verbs (`deposit`, `withdraw`) compile into the Flow DAG for `hpm plan`, whereas `hpm simulate` lowers **concrete typed ABI `call` blocks** (using `--backend multicall3` today) and refuses fail-closed (`INV-CLI-07`) to fabricate synthetic transactions when zero `call` blocks exist. For contracts outside the built-in offline witness (`WETH9`, `Multicall3`, `HpmPostConditionGuard`), supply `--rpc-url` pointing to your local eRPC proxy or Anvil fork.
-3. **Nested Position Flattening (`position.a.b.c` → `a_b_c`):**
-   When referencing nested position labels inside expressions or `parent = ...`, hierarchical names flatten cleanly to underscore-joined identifiers.
-4. **Relative `abi_file` Paths & Unix `O_NOFOLLOW` Confinement:**
-   All `abi_file` paths in `contract` blocks resolve strictly relative to `contracts/` (e.g., `abis/standards/ERC4626.json`). Path traversal (`..`) and symlinks escaping `contracts/` are rejected fail-closed (`O_NOFOLLOW`) to prevent TOCTOU file swaps.
-5. **When You DO Need Rust Code (`crates/hpm-protocols`):**
-   You only need to touch Rust when introducing:
-   - Custom AMM invariant / bonding-curve math in `hpm-protocols` + `hpm-routing`
-   - A new closed-enum `ProtocolArchetype` or `ProtocolId` variant in `hpm-domain`
-   - Custom onchain RPC-only position discovery probes in `hpm-indexer`
+`hpm simulate` builds transactions only from typed `call` blocks. High-level verbs such as `deposit` are for `hpm plan`. With no `call` blocks, simulation fails rather than invent transactions.
 
-Next: learn how to share reusable HCL modules across repositories in [Remote Git HCL Modules](/guides/remote-hcl).
+- **Backend**: only `--backend multicall3` works today, and other backends fail with an error.
+- **RPC**: pass `--rpc-url` pointing at your local eRPC proxy or an Anvil fork. Without it, a local fork (REVM) holds bytecode only for WETH9, Multicall3, and HpmPostConditionGuard.
+
+## Rules to know
+
+- **Modules**: the CLI and `hpm serve` only resolve modules pinned by SHA-256 in `protocols/manifest.toml`. There is no `--module-dir` flag yet, so inline your blocks as above or [register a module](/guides/remote-hcl).
+- **ABI files**: `abi_file` is relative to `contracts/`. Paths with `..` and symlinks are rejected.
+- **ABI hash**: set `abi_sha256` to the `sha256sum` of that file.
+- **Nested names**: `position.a.b.c` refers to the position named `a_b_c`. See [position blocks](/reference/hcl#position).
+
+## When you need Rust
+
+You need Rust only for:
+
+- Custom AMM invariant or bonding-curve math, in [hpm-protocols](/reference/crates/hpm-protocols) and [hpm-routing](/reference/crates/hpm-routing).
+- A new `ProtocolArchetype` or `ProtocolId` variant; both are closed enums in [hpm-domain](/reference/crates/hpm-domain).
+- New probes that discover onchain positions using RPC calls only, in [hpm-indexer](/reference/crates/hpm-indexer).

@@ -1,33 +1,18 @@
 ---
 title: hpm-lowering
-description: Public API summary, workspace dependencies, and Rustdoc entrypoint for hpm-lowering.
+description: Compiles planned bundles to Weiroll, Makina, Multicall3, or policy-gated raw calldata, with onchain post-condition guards.
 ---
 
 import { RustdocLink } from '../../../../src/components/RustdocLink'
 
-# `hpm-lowering`
+# hpm-lowering
 
-Closed-enum transaction lowering engine compiling planned execution bundles to `Weiroll`, `Makina` (`MakinaCoreV2`, `MediciV1`, `MakinaX`), `Multicall3`, and policy-gated `RawCalldata`, with automatic onchain `HpmPostConditionGuard` sealing.
+Compiles planned bundles to Weiroll, Makina, Multicall3, or policy-gated raw calldata, with onchain post-condition guards.
 
-- **Version:** `0.1.0`
-- **First-party `pub trait`s:** `0` (strict zero-`dyn`)
-- **Public API items:** `16` structs · `23` enums · `52` functions · `18` constants
-- **Rustdoc API:** <RustdocLink crate="hpm_lowering">Open `hpm-lowering` in Rustdoc →</RustdocLink>
+Version `0.1.0`. Depends on [hpm-domain](/reference/crates/hpm-domain), [hpm-execution-ir](/reference/crates/hpm-execution-ir) and [hpm-registry](/reference/crates/hpm-registry).
 
-## Workspace Dependencies
+## Public API
 
-- [`hpm-domain`](/reference/crates/hpm-domain)
-- [`hpm-execution-ir`](/reference/crates/hpm-execution-ir)
-- [`hpm-registry`](/reference/crates/hpm-registry)
+Every public item is listed in <RustdocLink crate="hpm_lowering" item="all.html">Rustdoc</RustdocLink>.
 
-## Key Public Structs
-
-`DecodedGuardChecks` · `DecodedGuardDetails` · `DecodedWeirollCommand` · `LoweringCall` · `LoweringPolicy` · `LoweringRequest` · `MakinaContext` · `MakinaMerkleTree` · `MakinaPairedAccounting` · `MakinaSwapOrderSpec` · `Multicall3CallManifestEntry` · `MutableSlotGuardBinding` · `PostConditionGuardSpec` · `SealedBundle` · `SlotCommitment` · `WeirollEncodedProgram`
-
-## Key Public Enums
-
-`ArgMutability` · `AtomicityRequirement` · `BroadcastReceiptStatus` · `CallArg` · `CallArgRole` · `CallFailureMode` · `CallKind` · `CallerContextRequirement` · `DebtPositionKind` · `GuardBoundTarget` · `LoweringError` · `LoweringWarning` · `MakinaDispatchSpec` · `MakinaInstructionMetadata` · `MakinaInstructionType` · `MerkleOddPadding` · `OptionalClaimPolicy` · `PostConditionGuardPolicy` · `ReturnCaptureMode` · `ReturnDataShape`
-
-## Key Public Functions
-
-`abi_encode_weiroll_dynamic_bytes` · `attach_sealed_to_atomic_bundle` · `build_assert_deadline_guard_spec` · `build_assert_lending_invariants_call` · `build_assert_post_conditions_call` · `build_post_condition_guard_spec` · `compile_weiroll_program` · `compile_weiroll_program_for_dialect` · `compute_approval_digest` · `compute_caliber_masked_state_hash` · `compute_commands_hash` · `compute_makina_core_v2_leaf` · `compute_makina_leaf` · `compute_makina_x_leaf` · `compute_masked_state_hash` · `compute_medici_v1_leaf` · `compute_merkle_root_from_proof` · `compute_packed_address_array_hash` · `compute_policy_proof_hash` · `compute_slot_index_bitmap` · `decode_and_verify_guard_calldata` · `decode_and_verify_guard_details` · `decode_caliber_account_for_position_return` · `decode_makina_x_account_for_position_return`
+Generated from `cargo metadata` and the crate's public items.

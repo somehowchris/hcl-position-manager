@@ -1,21 +1,19 @@
 ---
-title: Built-in Protocols (ADR-025)
-description: Content-addressed HCL protocol module registry (35 modules, 58 protocols, 130 verified bindings), nested receipt composition, and Stage-0 compounding builtins.
+title: Built-in Protocols
+description: How hpm ships protocol modules as pinned HCL files, how nested positions compose, and what auto-compounding support exists today.
 ---
 
 import { StatusPill } from '../../../src/components/RustdocLink'
 
-# Built-in Protocols (`ADR-025`)
+# Built-in Protocols
 
-Protocol definitions in HPM live declaratively in content-addressed `.hcl` modules under `protocols/` and are compiled by dogfooding `hpm-hcl` via `ProtocolModuleRegistry`.
+hpm ships its protocol modules as pinned `.hcl` files under `protocols/`. They cover Ethereum Mainnet, Base, Optimism, and Arbitrum One. Run `hpm protocols` to list them, or browse the [protocol catalog](/reference/protocols).
 
-- **35 verified `.hcl` modules:** `13` reusable archetypes · `21` concrete protocol modules · `1` master catalog
-- **58 declared protocols** across Ethereum Mainnet, Base, Optimism, and Arbitrum One
-- **130 verified contract bindings** backed by `118` RPC-verified contracts and `80` SHA-256-pinned ABIs in `contracts/manifest.toml`
+Each module binds to contracts in `contracts/manifest.toml`, with addresses verified over RPC and ABIs pinned by SHA-256.
 
-## Importing a Built-in Protocol Module
+## Import a module
 
-Every `module` block pins the exact SHA-256 content digest from `protocols/manifest.toml`. Any byte mismatch fails compilation immediately with `E2011`:
+Every `module` block pins the exact SHA-256 content digest from `protocols/manifest.toml`. Any byte mismatch fails compilation with `E2011`.
 
 ```hcl
 workspace "aave_module_import" {
@@ -40,21 +38,29 @@ asset "usdc_base" {
 }
 ```
 
-## Nested Position Composition & `FC-04` / `E3023` Boundary
+## Nested positions
 
-HPM tracks arbitrarily nested DeFi positions (`WETH -> wstETH -> Aerodrome Slipstream CL -> Beefy CLM -> Pendle SY/PT -> Morpho Collateral`) while enforcing:
+hpm tracks positions nested to any depth, for example WETH → wstETH → Aerodrome Slipstream CL → Beefy CLM → Pendle SY/PT → Morpho collateral.
 
-1. **Receipt-Standard Compatibility (`E3023`):** An `erc721_nft` CLMM position **cannot** directly fund an `erc20_fungible` wrapper like Pendle SY — it must first be wrapped by a fungible CLM vault (such as `beefy_clm`) that mints an ERC-20 receipt token.
-2. **Unique Custody-Root Deduplication (`FC-09`):** Inner underlying layers are marked `LookThroughOnly` so portfolio NAV sums only outermost held receipts — never double-counting wrapped collateral.
+Each layer's `receipt_standard` must suit the layer it funds, or `hpm check` fails with `E3023`. To feed an ERC-721 CLMM position into Pendle, wrap it first in an ERC-20 vault such as `beefy_clm`. [HCL Language](/guides/hcl#diagnostics) shows the full error.
 
-## Auto-Compounding & Reward Sweeps: Supported Today vs. `ADR-027` Policy Roadmap
+Wrapped value is counted once: NAV sums only the outermost receipts you hold.
 
-<StatusPill kind="supported" label="Supported Today (Stage 0)" />
-Use HPM's pure integer Stage-0 builtins (`compound_apy_bps`, `optimal_compound_cadence`, `plan_compound_sweep`) inside `locals` to compute optimal gas-adjusted compounding cadence and deterministic sweep allocations (see `examples/02-aerodrome-cl-autocompound.hcl`).
+## Auto-compounding
 
-<StatusPill kind="roadmap" label="Planned Roadmap (ADR-027)" />
-Declarative recurring `policy "auto_compound" { ... }` blocks and autonomous keeper triggers are **not yet implemented**; today operators re-run `hpm plan` / `hpm simulate` / `hpm execute` on their chosen cadence.
+<StatusPill kind="supported" label="Supported today" />
+Three pure integer builtins handle compounding math inside `locals`:
 
-Browse the live generated tables:
-- [Protocol Modules & Dependency Graph (35 Modules)](/reference/protocols)
-- [Verified Contracts & ABIs (118 Contracts)](/reference/protocols/contracts)
+- `compound_apy_bps`: net effective APY in basis points after swap fees and per-harvest gas.
+- `optimal_compound_cadence`: the compounding cadence that maximizes net yield, plus its break-even interval.
+- `plan_compound_sweep`: splits claimed rewards across target legs.
+
+See the [auto-compounding example](https://github.com/somehowchris/hcl-position-manager/blob/main/examples/02-aerodrome-cl-autocompound.hcl).
+
+<StatusPill kind="roadmap" label="Planned" />
+Recurring `policy "auto_compound"` blocks and keeper triggers are not yet implemented. Today, compound by re-running plan, simulate, and execute on your own schedule ([Using the CLI](/guides/cli)).
+
+## Reference
+
+- [Protocol modules and dependency graph](/reference/protocols)
+- [Verified contracts and ABIs](/reference/protocols/contracts)

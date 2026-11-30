@@ -1,82 +1,97 @@
 ---
-title: Getting Started & Safety Model
-description: Core safety invariants, local installation, and a 5-minute 100% offline quickstart from hpm init to Glacier Ledger Web UI.
+title: Overview
+description: What hpm guarantees, how to build it, and a quickstart from hpm init to the Glacier Ledger web UI.
 ---
 
-# Getting Started & Safety Model
+# Overview
 
-HCL Position Manager (`hpm`) treats DeFi portfolio management like infrastructure-as-code with hardware-grade pre-execution verification.
+HCL Position Manager, or `hpm`, treats DeFi portfolio management like infrastructure-as-code. Every value-moving change is simulated and needs your approval before it executes.
 
-## Core Safety Model
+## What hpm guarantees
 
-| Invariant | Guarantee | Enforcement Point |
-| :--- | :--- | :--- |
-| **Dual-Valuation Truth** | Always surfaces **both** Accounting NAV (onchain mark-to-model) and Realizable Net-of-Friction Exit (`Solo` & `Joint`) with conservative ceiling-rounded spread in bps. | `hpm-accounting`, `hpm-kernel`, Review Desk |
-| **RPC-Only Data Plane (`INV-CLI-04`)** | Zero third-party indexer, price, or simulation APIs (`defillama`, `thegraph`, `tenderly`, `blowfish`, etc. permanently banned). All reads pin EIP-1898 `block_hash`. | `hpm-rpc`, `hpm-cli`, eRPC 2-of-3 quorum |
-| **Zero Key Custody (`INV-CLI-06`)** | Zero `--private-key` / `--mnemonic` / `--passphrase` CLI flags; HTTP API globally rejects custody keys on every `POST` route and exports strictly unsigned EIP-1559 payloads. | `hpm-api`, `hpm-cli`, `xtask check-signer-isolation` |
-| **Fail-Closed Approval (`INV-CLI-07`)** | Never self-approves or fabricates transactions. Every value-moving execution requires an unexpired local REVM 42 `SimulationCertificate`, `ExecutionId`, and explicit `approval_digest`. | `hpm-sim`, `hpm-exec`, `HpmPostConditionGuard.sol` |
+- **No key custody**: no CLI flag takes a private key, mnemonic, or passphrase, and neither `hpm serve` nor the Glacier Ledger web UI accepts one.
+- **Explicit approval**: every value-moving execution needs an unexpired simulation certificate from a local fork (REVM) and your approval digest.
+- **RPC-only reads**: chain state is read over JSON-RPC and pinned to a block hash, never fetched from third-party indexer, price, or simulation APIs.
+- **Two valuations**: hpm always reports Accounting NAV (the onchain mark-to-model value) and Realizable Exit (what a full unwind would net). It also shows the gap between them in basis points, rounded up.
 
-## Prerequisites & Build
+## Prerequisites and build
+
+Clone the [repository](https://github.com/somehowchris/hcl-position-manager) and run every command on this page from its root. You need Rust 1.100+, plus Foundry 1.10+ for contract tests and Node 22+ for the web UI.
+
+The first command builds the CLI. The two `xtask` commands are repository checks for the contract and protocol registries.
 
 ```bash
-# Prerequisites: Rust 1.100+ (Edition 2024), Foundry 1.10+ (for contract tests), Node 22+ (for Glacier Web UI)
 cargo build -p hpm-cli --bin hpm
 
-# Verify all workspace invariants and content-addressed registries offline
+# Verify the contract and protocol registries offline
 cargo run --locked -p xtask -- verify-contracts
 cargo run --locked -p xtask -- verify-protocols
 ```
 
-## 5-Minute Offline Quickstart
+## Quickstart
 
-Every step below up to `hpm plan` runs **100% offline** with zero RPC credentials or wallets required.
+Steps 1 to 3 run offline, with no RPC endpoint or wallet.
 
-### 1. Scaffold or Inspect a Verified Strategy
+### 1. Create or check a strategy
+
+`hpm init` creates a project folder with a config file and a starter strategy in `strategies/main.hcl`. Step 3 plans a bundled example either way.
 
 ```bash
-# Scaffold a fresh project (hpm.toml + SHA-256-pinned starter strategy)
+# Create a new project with hpm.toml and a starter strategy
 target/debug/hpm init ./my-desk --chain base --backend weiroll
 
-# Or verify one of the three committed Base examples
+# Or check one of the bundled Base examples
 target/debug/hpm --color never check --strict examples/01-aave-v3-lending.hcl
 ```
 
-### 2. Verify the 35 Content-Addressed Protocol Modules (`ADR-025`)
+### 2. Verify the protocol modules
+
+`hpm protocols --verify` lists the protocol modules, checks their SHA-256 digests, and compiles every module.
 
 ```bash
 target/debug/hpm protocols --verify
 ```
 
-### 3. Optimize the 5-Pass Flow DAG & Inspect Plan Telemetry
+### 3. Plan a strategy
+
+`hpm plan` compiles the strategy and prints the flow graph of actions it would run.
 
 ```bash
 target/debug/hpm --color never plan examples/03-base-stablecoin-portfolio.hcl \
   --var total_capital_usdc=100000
 ```
 
-### 4. Simulate Locally in REVM 42 & Export Unsigned EIP-1559 Payloads
+### 4. Simulate and export unsigned transactions
 
-When your strategy declares concrete ABI `call` blocks (see [Authoring a Custom Protocol](/guides/custom-protocol)), rehearse locally against an eRPC fork or Anvil node and export strictly unsigned EIP-1559 JSON for external hardware-wallet signing:
+This step needs an RPC endpoint, such as a local Anvil node or an eRPC endpoint, and a strategy with concrete ABI `call` blocks. The bundled examples have none, so `strategy.hcl` stands for your own file (see [Custom Protocols](/guides/custom-protocol)).
+
+`hpm simulate` rehearses the plan on the local fork and prints a safety screen with the approval digest. Pass that digest to `hpm execute` to write unsigned EIP-1559 JSON that you sign elsewhere, such as on a hardware wallet.
 
 ```bash
-# 1. Rehearse in local REVM 42 and inspect the mandatory 6-Zone Safety Screen
+# 1. Rehearse on the local fork and review the safety screen
 target/debug/hpm simulate strategy.hcl --backend multicall3 --rpc-url http://127.0.0.1:8545
 
-# 2. Export unsigned EIP-1559 payload bound to the verified approval_digest
+# 2. Export unsigned EIP-1559 transactions for that approval digest
 target/debug/hpm execute strategy.hcl \
   --approve-digest 0x<64-hex-approval-digest> \
   --unsigned-out ./unsigned-bundle.json
 ```
 
-### 5. Launch the Glacier Ledger Web Workbench
+### 5. Start the web UI
+
+Run `hpm serve` and the Glacier Ledger web UI in separate terminals, then open `http://127.0.0.1:3000`. Both need the same `HPM_SESSION_TOKEN`, so generate it once and export it in each terminal.
 
 ```bash
-# Terminal 1: Start the hardened Axum + OpenAPI 3.1 backend
-HPM_SESSION_TOKEN="$(openssl rand -hex 32)" \
-  target/debug/hpm serve --bind 127.0.0.1:8787
+# Once: generate a session token and copy it
+openssl rand -hex 32
 
-# Terminal 2: Launch the Next.js 15 Glacier Ledger UI
+# Terminal 1: start the API server
+export HPM_SESSION_TOKEN="<token>"
+target/debug/hpm serve --bind 127.0.0.1:8787
+
+# Terminal 2: start the Glacier Ledger web UI
+export HPM_SESSION_TOKEN="<token>"
 npm --prefix apps/web ci && npm --prefix apps/web run dev
 ```
 
-Continue to the [CLI Operator Guide](/guides/cli) or [Glacier Ledger Web UI Guide](/guides/web-ui).
+Next: [Using the CLI](/guides/cli) or [Web UI](/guides/web-ui).

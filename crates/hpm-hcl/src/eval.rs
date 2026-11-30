@@ -175,14 +175,14 @@ pub const BUILTIN_SPECS: &[BuiltinSpec] = &[
     },
     BuiltinSpec {
         name: "optimal_compound_cadence",
-        signature: "optimal_compound_cadence(principal, apr_bps, gas_cost, swap_fee_bps)",
+        signature: "optimal_compound_cadence(principal, gross_apr_bps, swap_fee_bps, gas_cost_per_harvest)",
         return_type: "Map",
         stage: "Stage 0 (Const)",
         summary: "Computes net-yield-maximizing annual compounding cadence and break-even interval in integer math.",
     },
     BuiltinSpec {
         name: "plan_compound_sweep",
-        signature: "plan_compound_sweep(mode, total_reward, targets)",
+        signature: "plan_compound_sweep(reward_pool, marginal_deposit_gas, max_fee_drag_bps, max_recipients, strategy_mode, legs)",
         return_type: "Map",
         stage: "Stage 0 (Const)",
         summary: "Allocates claimed reward proceeds across target legs using exact integer sweep modes.",

@@ -87,14 +87,19 @@ export default defineConfig({
   title: 'hpm',
   titleTemplate: '%s – HCL Position Manager (hpm)',
   description:
-    'Local-first, zero-custody, zero-dyn Rust DeFi strategy compiler, 5-pass Flow DAG optimizer, convex router, local REVM 42 simulator, and Glacier Ledger web workbench.',
+    'Local-first, zero-custody DeFi position manager in Rust. Write strategies in HCL, rehearse them on a local fork, and export unsigned transactions.',
   rootDir: CONFIG_DIR,
   srcDir: 'docs',
   pagesDir: 'pages',
   outDir: 'docs/dist',
   basePath: BASE_PATH || undefined,
   renderStrategy: 'full-static',
-  accentColor: 'light-dark(#0b688a, #5bc4e4)',
+  // Shell examples use `# comment` lines; only `$` marks a prompt, so comments stay comments
+  // (muted, copyable as part of the block) instead of being treated as root prompts.
+  codeHighlight: {
+    shellPrompt: { promptChars: ['$'] },
+  },
+  accentColor: 'light-dark(#224db8, #6da5f8)',
   head: {
     style: [
       {
@@ -147,47 +152,47 @@ export default defineConfig({
   ],
   sidebar: [
     {
-      text: 'Getting Started',
+      text: 'Start',
       items: [
-        { text: 'Overview & Safety Model', link: '/guides/getting-started' },
-        { text: 'CLI Operator Guide', link: '/guides/cli' },
-        { text: 'Glacier Ledger Web UI', link: '/guides/web-ui' },
-        { text: 'Deployment & eRPC Quorum', link: '/guides/deployment' },
+        { text: 'Overview', link: '/guides/getting-started' },
+        { text: 'Using the CLI', link: '/guides/cli' },
+        { text: 'Web UI', link: '/guides/web-ui' },
+        { text: 'Deployment', link: '/guides/deployment' },
       ],
     },
     {
       text: 'HCL & Protocols',
       items: [
-        { text: 'HCL Language & Compiler', link: '/guides/hcl' },
-        { text: 'Built-in Protocols (ADR-025)', link: '/guides/protocols' },
-        { text: 'Authoring a Custom Protocol', link: '/guides/custom-protocol' },
-        { text: 'Remote Git HCL Modules', link: '/guides/remote-hcl' },
+        { text: 'HCL Language', link: '/guides/hcl' },
+        { text: 'Built-in Protocols', link: '/guides/protocols' },
+        { text: 'Custom Protocols', link: '/guides/custom-protocol' },
+        { text: 'Remote Modules', link: '/guides/remote-hcl' },
       ],
     },
     {
-      text: 'Rust SDK & Agents',
+      text: 'Integrate',
       items: [
-        { text: 'Rust Crates SDK (Zero-dyn)', link: '/guides/rust-sdk' },
-        { text: 'Agent Quickstart & Schemas', link: '/guides/agents' },
+        { text: 'Rust SDK', link: '/guides/rust-sdk' },
+        { text: 'For Agents', link: '/guides/agents' },
       ],
     },
     {
-      text: 'Reference — CLI',
+      text: 'CLI Reference',
       collapsed: true,
       items: cliReferenceSidebar,
     },
     {
-      text: 'Reference — HCL',
+      text: 'HCL Reference',
       collapsed: true,
       items: hclReferenceSidebar,
     },
     {
-      text: 'Reference — Protocols & Contracts',
+      text: 'Protocols & Contracts',
       collapsed: true,
       items: protocolsReferenceSidebar,
     },
     {
-      text: 'Reference — Rust Crates',
+      text: 'Crate Reference',
       collapsed: true,
       items: cratesReferenceSidebar,
     },
