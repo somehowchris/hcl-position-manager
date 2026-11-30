@@ -6,10 +6,18 @@
 //! ripples through every importer, and a second run changes nothing. `--check` computes the same
 //! rewrite in memory and fails, listing the files, if any would change (the CI step).
 //!
-//! The manifest is read with `toml` and the imports with `hpm-hcl`'s parser; the pins are then
-//! located line by line and cross-checked against both, so a layout the line scanner does not
-//! understand fails closed instead of being rewritten blindly. Every `kind` is pinned the same
-//! way, including schema-2.0.0 providers (`kind = "provider"`), which import nothing (DD-33).
+//! Every pin is located by a real parser, never by a line scanner: the manifest's `sha256` values by
+//! the spans `toml` reports, and the import pins by the spans `hpm-hcl`'s parser (the one
+//! `verify-protocols` compiles with) reports for each top-level `module` block. What is rewritten is
+//! therefore exactly the value the registry and the compiler read, whatever the layout, and a block
+//! or key inside a comment or a string is not a pin. A pin must be a plain double-quoted string
+//! without escape sequences, so the splice is exact; anything else fails closed.
+//!
+//! Pins are written as lowercase hex, the form `hpm_protocols::ProtocolModuleEntry::sha256`
+//! documents. The registry compares case-insensitively, so an uppercase pin passes
+//! `verify-protocols` but counts as drift here and is rewritten in lowercase. Every `kind` is pinned
+//! the same way, including schema-2.0.0 providers (`kind = "provider"`), which import nothing
+//! (DD-33).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -18,8 +26,12 @@ use std::io;
 use std::ops::Range;
 use std::path::{Component, Path};
 
+use hpm_domain::{FileId, SourceFile, SourceSpan};
+use hpm_hcl::{AstArena, BlockKind, BlockNode, ExprKind};
+use hpm_protocols::PROTOCOLS_MANIFEST_SCHEMA_VERSION;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use toml::Spanned;
 
 /// Workspace-relative path of the protocol manifest.
 const MANIFEST_PATH: &str = "protocols/manifest.toml";
@@ -37,6 +49,9 @@ enum Mode {
 }
 
 /// Classification of a manifest entry; any other `kind` is a manifest error.
+///
+/// `hpm_protocols::ProtocolModuleKind` has no `Provider` yet; the PR that adds it replaces this
+/// copy of the manifest model with the registry's own types (see the provider test).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ModuleKind {
@@ -49,6 +64,7 @@ enum ModuleKind {
 
 #[derive(Debug, Deserialize)]
 struct RawManifest {
+    schema_version: String,
     hash_algorithm: String,
     #[serde(default)]
     modules: Vec<RawModule>,
@@ -59,6 +75,8 @@ struct RawModule {
     id: String,
     kind: ModuleKind,
     path: String,
+    /// The pin, with the span of its literal in the manifest text.
+    sha256: Spanned<String>,
     #[serde(default)]
     depends_on: Vec<String>,
 }
@@ -100,15 +118,25 @@ struct Rewrite {
     text: String,
 }
 
-/// Failure of `xtask protocols pin`.
+/// Failure of `xtask protocols pin`. `xtask` has no diagnostic-code namespace, so its errors carry
+/// none; each renders as one line of the command's output.
 #[derive(Debug)]
 enum PinError {
+    /// The command line is not `protocols pin [--check]`.
     Usage(String),
+    /// A file could not be read or written.
     Io { path: String, source: io::Error },
+    /// A path is a symlink or has a component other than a plain name, so it is not followed.
+    Confinement { path: String, detail: &'static str },
+    /// `protocols/manifest.toml` is malformed or inconsistent.
     Manifest(String),
-    Layout { path: String, detail: String },
+    /// A module does not parse, or one of its pins is not a plain string literal.
+    Unpinnable { path: String, detail: String },
+    /// A module's imports disagree with the manifest, or a provider imports (DD-33).
     Import { path: String, detail: String },
+    /// Module imports form a cycle; the modules on it or downstream of it.
     Cycle(Vec<String>),
+    /// `--check` found stale pins in these files.
     Drift(Vec<String>),
 }
 
@@ -120,12 +148,13 @@ impl fmt::Display for PinError {
                 "{detail}; usage: cargo run -p xtask -- protocols pin [--check]"
             ),
             Self::Io { path, source } => write!(f, "{path}: {source}"),
+            Self::Confinement { path, detail } => write!(f, "{path}: not followed: {detail}"),
             Self::Manifest(detail) => write!(f, "{MANIFEST_PATH}: {detail}"),
-            Self::Layout { path, detail } => write!(f, "{path}: cannot locate the pins: {detail}"),
+            Self::Unpinnable { path, detail } => write!(f, "{path}: cannot pin: {detail}"),
             Self::Import { path, detail } => write!(f, "{path}: {detail}"),
             Self::Cycle(paths) => write!(
                 f,
-                "module imports form a cycle through: {}",
+                "module imports form a cycle; these modules are on it or import it: {}",
                 paths.join(", ")
             ),
             Self::Drift(paths) => write!(
@@ -137,6 +166,8 @@ impl fmt::Display for PinError {
         }
     }
 }
+
+impl std::error::Error for PinError {}
 
 /// Entry point for `xtask protocols <args>`.
 #[expect(
@@ -191,22 +222,21 @@ fn load(workspace_root: &Path) -> Result<Tree, PinError> {
     let manifest = read_confined(workspace_root, MANIFEST_PATH)?;
     let raw: RawManifest = toml::from_str(&manifest)
         .map_err(|err| PinError::Manifest(format!("invalid TOML: {err}")))?;
+    if raw.schema_version != PROTOCOLS_MANIFEST_SCHEMA_VERSION {
+        return Err(PinError::Manifest(format!(
+            "schema_version is `{}`, expected `{PROTOCOLS_MANIFEST_SCHEMA_VERSION}`",
+            raw.schema_version
+        )));
+    }
     if raw.hash_algorithm != "sha256" {
         return Err(PinError::Manifest(format!(
             "hash_algorithm is `{}`, expected `sha256`",
             raw.hash_algorithm
         )));
     }
-    let manifest_pins = scan_manifest_pins(&manifest)?;
-    let listed: Vec<&str> = raw.modules.iter().map(|m| m.path.as_str()).collect();
-    let scanned: Vec<&str> = manifest_pins.iter().map(|p| p.path.as_str()).collect();
-    if listed != scanned {
-        return Err(PinError::Manifest(String::from(
-            "every [[modules]] entry needs one `path = \"…\"` and one `sha256 = \"…\"` line",
-        )));
-    }
 
     let mut ids = BTreeSet::new();
+    let mut manifest_pins = Vec::with_capacity(raw.modules.len());
     let mut modules = BTreeMap::new();
     for entry in raw.modules {
         validate_module_path(&entry.path)?;
@@ -216,8 +246,19 @@ fn load(workspace_root: &Path) -> Result<Tree, PinError> {
                 entry.id
             )));
         }
+        let value =
+            unquoted(&manifest, entry.sha256.span(), entry.sha256.get_ref()).ok_or_else(|| {
+                PinError::Manifest(format!(
+                    "the `sha256` of `{}` must be a plain double-quoted string",
+                    entry.path
+                ))
+            })?;
+        manifest_pins.push(ManifestPin {
+            path: entry.path.clone(),
+            value,
+        });
         let text = read_confined(workspace_root, &entry.path)?;
-        let imports = scan_import_pins(&entry.path, &text)?;
+        let imports = import_pins(&entry.path, &text)?;
         check_imports(&entry, &imports)?;
         let module = Module { text, imports };
         if modules.insert(entry.path.clone(), module).is_some() {
@@ -259,10 +300,7 @@ fn check_imports(entry: &RawModule, imports: &[ImportPin]) -> Result<(), PinErro
 fn plan(tree: &Tree) -> Result<Vec<Rewrite>, PinError> {
     let mut digests: BTreeMap<&str, String> = BTreeMap::new();
     let mut rewrites = Vec::new();
-    for path in dependency_order(&tree.modules)? {
-        let Some(module) = tree.modules.get(path) else {
-            continue;
-        };
+    for (path, module) in dependency_order(&tree.modules)? {
         let replacements = module
             .imports
             .iter()
@@ -306,10 +344,10 @@ fn plan(tree: &Tree) -> Result<Vec<Rewrite>, PinError> {
     Ok(rewrites)
 }
 
-/// Module paths ordered so that every module comes after all modules it imports; ties are broken
-/// by path, so the order is deterministic.
-fn dependency_order(modules: &BTreeMap<String, Module>) -> Result<Vec<&str>, PinError> {
-    let mut pending: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+/// Every module, ordered so that each comes after all modules it imports; ties are broken by path,
+/// so the order is deterministic.
+fn dependency_order(modules: &BTreeMap<String, Module>) -> Result<Vec<(&str, &Module)>, PinError> {
+    let mut pending: BTreeMap<&str, (&Module, BTreeSet<&str>)> = BTreeMap::new();
     for (path, module) in modules {
         let mut deps = BTreeSet::new();
         for pin in &module.imports {
@@ -324,19 +362,20 @@ fn dependency_order(modules: &BTreeMap<String, Module>) -> Result<Vec<&str>, Pin
             };
             deps.insert(dep.as_str());
         }
-        pending.insert(path.as_str(), deps);
+        pending.insert(path.as_str(), (module, deps));
     }
 
     let mut order = Vec::with_capacity(pending.len());
     while let Some(next) = pending
         .iter()
-        .find_map(|(path, deps)| deps.is_empty().then_some(*path))
+        .find_map(|(path, (_, deps))| deps.is_empty().then_some(*path))
     {
-        pending.remove(next);
-        for deps in pending.values_mut() {
+        if let Some((module, _)) = pending.remove(next) {
+            order.push((next, module));
+        }
+        for (_, deps) in pending.values_mut() {
             deps.remove(next);
         }
-        order.push(next);
     }
     if pending.is_empty() {
         Ok(order)
@@ -347,9 +386,8 @@ fn dependency_order(modules: &BTreeMap<String, Module>) -> Result<Vec<&str>, Pin
     }
 }
 
-/// Locates the pin of every top-level `module` block of an `.hcl` module, in file order.
-///
-/// The canonical layout is one attribute per line:
+/// Locates the pin of every top-level `module` block of an `.hcl` module, in file order, with
+/// `hpm-hcl`'s parser:
 ///
 /// ```hcl
 /// module "lending" {
@@ -359,213 +397,75 @@ fn dependency_order(modules: &BTreeMap<String, Module>) -> Result<Vec<&str>, Pin
 /// }
 /// ```
 ///
-/// The result is cross-checked against `hpm-hcl`'s parser, so a module block in any other layout
-/// (or one hidden from the line scanner, such as inside a block comment) fails closed.
-fn scan_import_pins(path: &str, text: &str) -> Result<Vec<ImportPin>, PinError> {
-    let layout = |line: usize, detail: &str| PinError::Layout {
+/// `source` and `sha256` must be plain string literals; `sha256` must start with `sha256:`.
+fn import_pins(path: &str, text: &str) -> Result<Vec<ImportPin>, PinError> {
+    let unpinnable = |detail: String| PinError::Unpinnable {
         path: String::from(path),
-        detail: format!("line {line}: {detail}"),
+        detail,
     };
-    let mut pins = Vec::new();
-    let mut open: Option<OpenModule> = None;
-    let mut line_start = 0usize;
-    for (index, raw) in text.split_inclusive('\n').enumerate() {
-        let line_no = index.saturating_add(1);
-        let trimmed = raw.trim();
-        match open.as_mut() {
-            None => {
-                if let Some(header) = module_header(trimmed) {
-                    if header != "{" {
-                        return Err(layout(
-                            line_no,
-                            "a module block must open with `{` and put each attribute on its own line",
-                        ));
-                    }
-                    open = Some(OpenModule::new(line_no));
-                }
-            }
-            Some(block) if trimmed == "}" => {
-                pins.push(
-                    block
-                        .finish()
-                        .map_err(|detail| layout(block.line, detail))?,
-                );
-                open = None;
-            }
-            Some(_) if trimmed.contains(['{', '}']) => {
-                return Err(layout(
-                    line_no,
-                    "nested blocks or braces inside a module block are not supported",
-                ));
-            }
-            Some(block) => {
-                if let Some(attribute) = Attribute::parse(raw) {
-                    block
-                        .record(attribute, line_start)
-                        .map_err(|detail| layout(line_no, detail))?;
-                }
-            }
-        }
-        line_start = line_start.saturating_add(raw.len());
+    let source = SourceFile::new(FileId(0), path, text)
+        .map_err(|err| unpinnable(format!("cannot index the source: {err}")))?;
+    let parsed = hpm_hcl::parse_source(&source);
+    if parsed.diagnostics.has_errors() {
+        return Err(unpinnable(String::from("the module does not parse as HCL")));
     }
-    if let Some(block) = open {
-        return Err(layout(block.line, "module block is never closed"));
-    }
-
-    let parsed =
-        hpm_hcl::extract_module_import_sources(path, text).map_err(|detail| PinError::Layout {
-            path: String::from(path),
-            detail,
-        })?;
-    let scanned: Vec<&str> = pins.iter().map(|pin| pin.source.as_str()).collect();
-    if parsed != scanned {
-        return Err(PinError::Layout {
-            path: String::from(path),
-            detail: format!(
-                "the parser sees module imports {parsed:?} but the line scanner sees {scanned:?}; \
-                 write each module block in the canonical layout"
-            ),
-        });
-    }
-    Ok(pins)
-}
-
-/// The text after `module "<label>"` on a module header line, or `None` for any other line.
-fn module_header(trimmed: &str) -> Option<&str> {
-    let rest = trimmed.strip_prefix("module")?;
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let label_and_rest = rest.trim_start().strip_prefix('"')?;
-    let (_, after_label) = label_and_rest.split_once('"')?;
-    Some(after_label.trim())
-}
-
-/// A module block whose closing brace has not been seen yet.
-#[derive(Debug)]
-struct OpenModule {
-    line: usize,
-    source: Option<String>,
-    pin: Option<Range<usize>>,
-}
-
-impl OpenModule {
-    const fn new(line: usize) -> Self {
-        Self {
-            line,
-            source: None,
-            pin: None,
-        }
-    }
-
-    fn record(&mut self, attribute: Attribute<'_>, line_start: usize) -> Result<(), &'static str> {
-        match attribute.key {
-            "source" if self.source.is_some() => Err("duplicate `source`"),
-            "source" => {
-                self.source = Some(String::from(attribute.value));
-                Ok(())
+    let arena = &parsed.arena;
+    arena
+        .top_blocks
+        .iter()
+        .filter_map(|&id| arena.get_block(id))
+        .filter(|block| block.kind == BlockKind::Module)
+        .map(|block| {
+            let (source, _) = literal(arena, text, block, "source").map_err(unpinnable)?;
+            let (pin, value) = literal(arena, text, block, "sha256").map_err(unpinnable)?;
+            if !pin.starts_with(PIN_PREFIX) {
+                return Err(unpinnable(format!(
+                    "the `sha256` of the import of `{source}` must start with `{PIN_PREFIX}`"
+                )));
             }
-            "sha256" if self.pin.is_some() => Err("duplicate `sha256`"),
-            "sha256" if !attribute.value.starts_with(PIN_PREFIX) => {
-                Err("`sha256` must be a string starting with `sha256:`")
-            }
-            "sha256" => {
-                self.pin = Some(attribute.span_in_file(line_start));
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn finish(&self) -> Result<ImportPin, &'static str> {
-        match (&self.source, &self.pin) {
-            (Some(source), Some(value)) => Ok(ImportPin {
-                source: source.clone(),
-                value: value.clone(),
-            }),
-            (None, _) => Err("module block without a `source` string"),
-            (Some(_), None) => Err("module block without a `sha256` pin"),
-        }
-    }
-}
-
-/// A `key = "value"` line, optionally followed by a `#` or `//` comment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Attribute<'a> {
-    key: &'a str,
-    value: &'a str,
-    /// Byte range of `value` within its line.
-    span: (usize, usize),
-}
-
-impl<'a> Attribute<'a> {
-    fn parse(line: &'a str) -> Option<Self> {
-        let (key, rest) = line.split_once('=')?;
-        let key = key.trim();
-        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return None;
-        }
-        let open = line.len().checked_sub(rest.trim_start().len())?;
-        let after_open = line.get(open..)?.strip_prefix('"')?;
-        let (value, tail) = after_open.split_once('"')?;
-        let tail = tail.trim();
-        if !(tail.is_empty() || tail.starts_with('#') || tail.starts_with("//")) {
-            return None;
-        }
-        let start = open.checked_add(1)?;
-        Some(Self {
-            key,
-            value,
-            span: (start, start.checked_add(value.len())?),
+            Ok(ImportPin {
+                source: String::from(source),
+                value,
+            })
         })
-    }
-
-    const fn span_in_file(&self, line_start: usize) -> Range<usize> {
-        line_start.saturating_add(self.span.0)..line_start.saturating_add(self.span.1)
-    }
+        .collect()
 }
 
-/// Locates the `sha256` value of every `[[modules]]` entry of the manifest, in file order.
-fn scan_manifest_pins(manifest: &str) -> Result<Vec<ManifestPin>, PinError> {
-    let mut pins = Vec::new();
-    let mut entry: Option<(Option<String>, Option<Range<usize>>)> = None;
-    let mut line_start = 0usize;
-    for raw in manifest.split_inclusive('\n') {
-        let trimmed = raw.trim();
-        if trimmed.starts_with('[') {
-            if let Some(done) = entry.take() {
-                pins.push(finish_manifest_entry(done)?);
-            }
-            if trimmed == "[[modules]]" {
-                entry = Some((None, None));
-            }
-        } else if let Some((path, value)) = entry.as_mut()
-            && let Some(attribute) = Attribute::parse(raw)
-        {
-            match attribute.key {
-                "path" => *path = Some(String::from(attribute.value)),
-                "sha256" => *value = Some(attribute.span_in_file(line_start)),
-                _ => {}
-            }
-        }
-        line_start = line_start.saturating_add(raw.len());
-    }
-    if let Some(done) = entry {
-        pins.push(finish_manifest_entry(done)?);
-    }
-    Ok(pins)
+/// The value of a block's `key = "…"` attribute and the byte range between its quotes.
+fn literal<'a>(
+    arena: &'a AstArena,
+    text: &str,
+    block: &BlockNode,
+    key: &str,
+) -> Result<(&'a str, Range<usize>), String> {
+    let not_literal = || format!("a module block's `{key}` must be a plain double-quoted string");
+    let attr = arena
+        .find_attr(block, key)
+        .ok_or_else(|| format!("a module block has no `{key}`"))?;
+    let expr = arena.get_expr(attr.value).ok_or_else(not_literal)?;
+    let ExprKind::String(sym) = expr.kind else {
+        return Err(not_literal());
+    };
+    let value = arena.resolve(sym).ok_or_else(not_literal)?;
+    let range = span_range(expr.span)
+        .and_then(|span| unquoted(text, span, value))
+        .ok_or_else(not_literal)?;
+    Ok((value, range))
 }
 
-fn finish_manifest_entry(
-    (path, value): (Option<String>, Option<Range<usize>>),
-) -> Result<ManifestPin, PinError> {
-    match (path, value) {
-        (Some(path), Some(value)) => Ok(ManifestPin { path, value }),
-        (path, _) => Err(PinError::Manifest(format!(
-            "[[modules]] entry {} lacks a one-line `path` or `sha256`",
-            path.as_deref().unwrap_or("<no path>")
-        ))),
-    }
+fn span_range(span: SourceSpan) -> Option<Range<usize>> {
+    Some(usize::try_from(span.start).ok()?..usize::try_from(span.end).ok()?)
+}
+
+/// The range between the quotes of the literal at `quoted` in `text`, if it is `"value"` exactly: a
+/// double-quoted string whose raw text is its value (no escape sequence), so splicing a new value
+/// in is exact.
+fn unquoted(text: &str, quoted: Range<usize>, value: &str) -> Option<Range<usize>> {
+    let inner = text
+        .get(quoted.clone())?
+        .strip_prefix('"')?
+        .strip_suffix('"')?;
+    (inner == value).then_some(quoted.start.checked_add(1)?..quoted.end.checked_sub(1)?)
 }
 
 /// `text` with each byte range replaced, ranges given in increasing, non-overlapping order.
@@ -574,26 +474,26 @@ fn splice(
     text: &str,
     replacements: &[(Range<usize>, String)],
 ) -> Result<String, PinError> {
+    let unpinnable = |detail: String| PinError::Unpinnable {
+        path: String::from(path),
+        detail,
+    };
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for (range, replacement) in replacements {
-        let kept = text
-            .get(cursor..range.start)
-            .ok_or_else(|| PinError::Layout {
-                path: String::from(path),
-                detail: format!(
-                    "pin at byte {} overlaps or precedes the previous one",
-                    range.start
-                ),
-            })?;
+        let kept = text.get(cursor..range.start).ok_or_else(|| {
+            unpinnable(format!(
+                "pin at byte {} overlaps or precedes the previous one",
+                range.start
+            ))
+        })?;
         out.push_str(kept);
         out.push_str(replacement);
         cursor = range.end;
     }
-    let rest = text.get(cursor..).ok_or_else(|| PinError::Layout {
-        path: String::from(path),
-        detail: format!("pin ends past the file at byte {cursor}"),
-    })?;
+    let rest = text
+        .get(cursor..)
+        .ok_or_else(|| unpinnable(format!("pin ends past the file at byte {cursor}")))?;
     out.push_str(rest);
     Ok(out)
 }
@@ -620,6 +520,10 @@ fn validate_module_path(path: &str) -> Result<(), PinError> {
 
 /// Reads a workspace-relative file as UTF-8, refusing a symlink anywhere on its path.
 fn read_confined(workspace_root: &Path, rel: &str) -> Result<String, PinError> {
+    let refuse = |detail: &'static str| PinError::Confinement {
+        path: String::from(rel),
+        detail,
+    };
     let io_err = |source: io::Error| PinError::Io {
         path: String::from(rel),
         source,
@@ -627,14 +531,11 @@ fn read_confined(workspace_root: &Path, rel: &str) -> Result<String, PinError> {
     let mut current = workspace_root.to_path_buf();
     for component in Path::new(rel).components() {
         let Component::Normal(segment) = component else {
-            return Err(PinError::Manifest(format!("invalid path `{rel}`")));
+            return Err(refuse("every path component must be a plain name"));
         };
         current.push(segment);
         if fs::symlink_metadata(&current).map_err(io_err)?.is_symlink() {
-            return Err(PinError::Layout {
-                path: String::from(rel),
-                detail: String::from("symlinks are not followed"),
-            });
+            return Err(refuse("symlinks are not followed"));
         }
     }
     fs::read_to_string(&current).map_err(io_err)
@@ -655,45 +556,12 @@ fn write_atomically(workspace_root: &Path, rewrite: &Rewrite) -> Result<(), PinE
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     use hpm_protocols::ProtocolModuleRegistry;
 
-    use super::{Attribute, Mode, PinError, module_header, parse_args, pin, sha256_hex};
-
-    /// A scratch workspace removed on drop.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            let root = std::env::temp_dir()
-                .join(format!("xtask-pin-protocols-{tag}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            fs::create_dir_all(&root).expect("create scratch root");
-            Self(root)
-        }
-
-        fn write(&self, rel: &str, text: &str) {
-            let path = self.0.join(rel);
-            fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
-            fs::write(path, text).expect("write fixture");
-        }
-
-        fn read(&self, rel: &str) -> String {
-            fs::read_to_string(self.0.join(rel)).expect("read fixture")
-        }
-
-        fn root(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use super::{Mode, PinError, parse_args, pin, sha256_hex, unquoted};
+    use crate::scratch::Scratch;
 
     const BASE: &str = "protocols/archetypes/base.hcl";
     const MID: &str = "protocols/mid/protocol.hcl";
@@ -745,7 +613,7 @@ mod tests {
     /// Three chained modules (top imports mid and base, mid imports base), every pin stale; the
     /// manifest lists the importer first so file order is not dependency order.
     fn chained(tag: &str) -> Scratch {
-        let scratch = Scratch::new(tag);
+        let scratch = Scratch::new(&format!("pin-protocols-{tag}"));
         scratch.write(BASE, &base_text());
         scratch.write(MID, &mid_text("TO-BE-PINNED"));
         scratch.write(TOP, &top_text(STALE, STALE));
@@ -861,7 +729,7 @@ mod tests {
         pin(scratch.root(), Mode::Write).expect("pin the v1 chain");
         let v1_before: Vec<String> = [BASE, MID, TOP].iter().map(|p| scratch.read(p)).collect();
 
-        let provider = "# Provider (schema 2.0.0).\nprovider \"aero\" {\n  version = \"1.0.0\"\n}\n\nresource \"stake\" {\n  kind = \"bound\"\n}\n";
+        let provider = "# Provider (schema 2.0.0).\nprotocol \"aero\" {\n  display_name = \"Aero\"\n}\n\nresource \"stake\" {\n  kind = \"bound\"\n}\n";
         scratch.write(PROVIDER, provider);
         let mut text = scratch.read(MANIFEST);
         text.push_str(&manifest_entry(
@@ -884,11 +752,20 @@ mod tests {
             sha256_hex(provider.as_bytes())
         );
         assert!(pin(scratch.root(), Mode::Check).is_ok());
+
+        // `verify-protocols` has no provider kind yet. The PR that adds
+        // `ProtocolModuleKind::Provider` flips this assertion and replaces xtask's copy of the
+        // manifest model with the registry's types.
+        let registry = ProtocolModuleRegistry::load_from_workspace(scratch.root());
+        assert!(
+            registry.is_err(),
+            "the registry now accepts providers: {registry:?}"
+        );
     }
 
     #[test]
     fn pin_protocols_rejects_a_provider_that_imports() {
-        let scratch = Scratch::new("provider-imports");
+        let scratch = Scratch::new("pin-protocols-provider-imports");
         scratch.write(BASE, &base_text());
         scratch.write(PROVIDER, &mid_text(STALE));
         scratch.write(
@@ -904,7 +781,7 @@ mod tests {
 
     #[test]
     fn pin_protocols_rejects_cycles_unlisted_imports_and_depends_on_drift() {
-        let cycle = Scratch::new("cycle");
+        let cycle = Scratch::new("pin-protocols-cycle");
         cycle.write(BASE, &import_block("mid", MID, STALE));
         cycle.write(MID, &mid_text(STALE));
         cycle.write(
@@ -920,7 +797,7 @@ mod tests {
             "{err}"
         );
 
-        let unlisted = Scratch::new("unlisted");
+        let unlisted = Scratch::new("pin-protocols-unlisted");
         unlisted.write(MID, &mid_text(STALE));
         unlisted.write(
             MANIFEST,
@@ -929,7 +806,7 @@ mod tests {
         let err = pin(unlisted.root(), Mode::Write).expect_err("unlisted import");
         assert!(err.to_string().contains("does not list"), "{err}");
 
-        let drift = Scratch::new("depends-on");
+        let drift = Scratch::new("pin-protocols-depends-on");
         drift.write(BASE, &base_text());
         drift.write(MID, &mid_text(STALE));
         drift.write(
@@ -943,41 +820,138 @@ mod tests {
         assert!(err.to_string().contains("depends_on"), "{err}");
     }
 
+    fn base_and_mid(scratch: &Scratch, mid: &str) {
+        scratch.write(BASE, &base_text());
+        scratch.write(MID, mid);
+        scratch.write(
+            MANIFEST,
+            &manifest(&[
+                manifest_entry("base", "archetype", BASE, STALE, &[]),
+                manifest_entry("mid", "protocol", MID, STALE, &[BASE]),
+            ]),
+        );
+    }
+
     #[test]
-    fn pin_protocols_fails_closed_on_layouts_the_scanner_cannot_place() {
+    fn pin_protocols_fails_closed_on_pins_it_cannot_splice() {
         for (tag, text) in [
-            (
-                "comment",
-                format!("/*\n{}*/\n", import_block("base", BASE, STALE)),
-            ),
-            (
-                "one-line",
-                format!("module \"base\" {{ source = \"{BASE}\" }}\n"),
-            ),
             (
                 "no-pin",
                 format!("module \"base\" {{\n  source = \"{BASE}\"\n}}\n"),
             ),
+            (
+                "escaped",
+                format!(
+                    "module \"base\" {{\n  source = \"{BASE}\"\n  sha256 = \"sha256:\\u0030{}\"\n}}\n",
+                    STALE.get(1..).expect("63 digits")
+                ),
+            ),
+            (
+                "template",
+                format!(
+                    "module \"base\" {{\n  source = \"{BASE}\"\n  sha256 = \"sha256:${{var.pin}}\"\n}}\n"
+                ),
+            ),
+            (
+                "no-prefix",
+                format!("module \"base\" {{\n  source = \"{BASE}\"\n  sha256 = \"{STALE}\"\n}}\n"),
+            ),
+            (
+                "unparsable",
+                format!("module \"base\" {{\n  source = \"{BASE}\"\n"),
+            ),
         ] {
-            let scratch = Scratch::new(tag);
-            scratch.write(BASE, &base_text());
-            scratch.write(MID, &text);
-            scratch.write(
-                MANIFEST,
-                &manifest(&[
-                    manifest_entry("base", "archetype", BASE, STALE, &[]),
-                    manifest_entry("mid", "protocol", MID, STALE, &[BASE]),
-                ]),
-            );
+            let scratch = Scratch::new(&format!("pin-protocols-{tag}"));
+            base_and_mid(&scratch, &text);
             let err = pin(scratch.root(), Mode::Write).expect_err(tag);
-            assert!(matches!(err, PinError::Layout { .. }), "{tag}: {err}");
+            assert!(matches!(err, PinError::Unpinnable { .. }), "{tag}: {err}");
             assert_eq!(scratch.read(MID), text, "{tag}: nothing written");
         }
+
+        // A block inside a comment is no import, so the manifest's depends_on disagrees.
+        let scratch = Scratch::new("pin-protocols-commented");
+        let text = format!("/*\n{}*/\n", import_block("base", BASE, STALE));
+        base_and_mid(&scratch, &text);
+        let err = pin(scratch.root(), Mode::Write).expect_err("commented-out import");
+        assert!(matches!(err, PinError::Import { .. }), "{err}");
+        assert_eq!(scratch.read(MID), text, "nothing written");
+    }
+
+    #[test]
+    fn pin_protocols_rewrites_the_pin_the_compiler_reads_not_a_decoy() {
+        let scratch = Scratch::new("pin-protocols-decoy");
+        let base = sha256_hex(base_text().as_bytes());
+        // The real block's header shares its line with a comment; a commented-out block above it
+        // carries the correct digest.
+        let mid = format!(
+            "/*\n{}*/\n/* real */ {}",
+            import_block("base", BASE, &base),
+            import_block("base", BASE, STALE)
+        );
+        base_and_mid(&scratch, &mid);
+        // In the manifest, a multi-line string holds a line that looks like the right pin.
+        let decoy = format!("notes = \"\"\"\nsha256 = \"{base}\"\n\"\"\"\n");
+        let text = scratch.read(MANIFEST).replacen(
+            "depends_on = []",
+            &format!("depends_on = []\n{decoy}"),
+            1,
+        );
+        scratch.write(MANIFEST, &text);
+
+        let err = pin(scratch.root(), Mode::Check).expect_err("both real pins are stale");
+        assert!(
+            matches!(err, PinError::Drift(ref paths) if paths == &[MID, MANIFEST]),
+            "{err}"
+        );
+        pin(scratch.root(), Mode::Write).expect("pin");
+        let mid_after = scratch.read(MID);
+        assert_eq!(
+            mid_after,
+            format!(
+                "/*\n{}*/\n/* real */ {}",
+                import_block("base", BASE, &base),
+                import_block("base", BASE, &base)
+            )
+        );
+        assert!(
+            scratch.read(MANIFEST).contains(&decoy),
+            "the decoy is untouched"
+        );
+        assert_eq!(manifest_sha(&scratch, BASE), base);
+        assert_eq!(
+            manifest_sha(&scratch, MID),
+            sha256_hex(mid_after.as_bytes())
+        );
+        assert!(pin(scratch.root(), Mode::Check).is_ok());
+        let registry = ProtocolModuleRegistry::load_from_workspace(scratch.root());
+        assert!(registry.is_ok(), "{registry:?}");
+    }
+
+    #[test]
+    fn pin_protocols_writes_lowercase_hex() {
+        let scratch = chained("case");
+        pin(scratch.root(), Mode::Write).expect("pin");
+        let base = sha256_hex(base_text().as_bytes());
+        let text = scratch
+            .read(MANIFEST)
+            .replacen(&base, &base.to_uppercase(), 1);
+        scratch.write(MANIFEST, &text);
+        assert!(
+            ProtocolModuleRegistry::load_from_workspace(scratch.root()).is_ok(),
+            "the registry compares case-insensitively"
+        );
+        let err = pin(scratch.root(), Mode::Check).expect_err("uppercase is drift");
+        assert!(
+            matches!(err, PinError::Drift(ref paths) if paths == &[MANIFEST]),
+            "{err}"
+        );
+        pin(scratch.root(), Mode::Write).expect("re-pin");
+        assert_eq!(manifest_sha(&scratch, BASE), base);
     }
 
     #[test]
     fn pin_protocols_rejects_unknown_kinds_and_bad_paths() {
-        let scratch = Scratch::new("kind");
+        let scratch = Scratch::new("pin-protocols-kind");
         scratch.write(BASE, &base_text());
         scratch.write(
             MANIFEST,
@@ -1001,26 +975,35 @@ mod tests {
             pin(scratch.root(), Mode::Write),
             Err(PinError::Manifest(_))
         ));
+        scratch.write(
+            MANIFEST,
+            &manifest(&[manifest_entry("base", "archetype", BASE, STALE, &[])])
+                .replace("schema_version = \"1.0.0\"", "schema_version = \"9.9.9\""),
+        );
+        let err = pin(scratch.root(), Mode::Write).expect_err("schema_version");
+        assert!(err.to_string().contains("schema_version"), "{err}");
     }
 
     #[test]
-    fn pin_protocols_parses_attributes_headers_and_args() {
-        let attr = Attribute::parse("  sha256  = \"sha256:abc\"  # note\n").expect("attribute");
+    fn pin_protocols_parses_literals_and_args() {
+        let text = r#"sha256 = "abc"  # note"#;
+        assert_eq!(unquoted(text, 9..14, "abc"), Some(10..13));
         assert_eq!(
-            (attr.key, attr.value, attr.span),
-            ("sha256", "sha256:abc", (13, 23))
+            unquoted(text, 9..14, "abd"),
+            None,
+            "raw text must equal the value"
         );
-        assert_eq!(Attribute::parse("  source = protocols/x.hcl\n"), None);
-        assert_eq!(Attribute::parse("  a.b = \"x\"\n"), None);
-        assert_eq!(Attribute::parse("  x = \"a\" + \"b\"\n"), None);
-
-        assert_eq!(module_header("module \"lending\" {"), Some("{"));
         assert_eq!(
-            module_header("module \"x\" { source = \"y\" }"),
-            Some("{ source = \"y\" }")
+            unquoted(text, 10..13, "abc"),
+            None,
+            "the span covers the quotes"
         );
-        assert_eq!(module_header("modules = []"), None);
-        assert_eq!(module_header("# module \"x\" {"), None);
+        assert_eq!(
+            unquoted("x = 'abc'", 4..9, "abc"),
+            None,
+            "double quotes only"
+        );
+        assert_eq!(unquoted(text, 9..99, "abc"), None);
 
         let args = |a: &[&str]| parse_args(&a.iter().map(|s| String::from(*s)).collect::<Vec<_>>());
         assert_eq!(args(&["pin"]).ok(), Some(Mode::Write));
