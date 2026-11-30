@@ -2107,6 +2107,9 @@ fn run_criterion_benchmarks(fixture: &BenchFixture) -> Result<(), String> {
     );
 
     // Benchmark 2c: Full local 1inch v6 verification pipeline (JSON parse + ExecutionId seal + REVM 43 execution + receipt mint & Stage-5 compare).
+    // The id keeps `revm42` on purpose: it is the Criterion baseline key that
+    // `bench/results/latest.json` records, and renaming it would orphan that baseline. The run
+    // itself uses REVM 43.
     group.bench_function(
         "oneinch_v6_local_verify/revm42_full_verify_and_compare",
         |b| {
