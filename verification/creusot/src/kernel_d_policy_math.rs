@@ -6,7 +6,9 @@
 
 use creusot_contracts::prelude::*;
 
-use crate::kernel_a_fixed_point_guards::{BPS_DENOMINATOR, KernelMathError, mul_u128_wide};
+use crate::kernel_a_fixed_point_guards::{
+    BPS_DENOMINATOR, KernelMathError, Rounding, checked_mul_div_u128, mul_u128_wide,
+};
 use crate::kernel_b_allocation_nav::{pro_rata_allocate_u128, verify_claim_attribution};
 
 /// Outcome of validating explicit allocation amounts against their total before binding.
@@ -66,6 +68,16 @@ pub fn is_floor_share(total: Int, weight: Int, weight_sum: Int, share: Int) -> b
 #[inline]
 const fn le_u256_pair(a: (u128, u128), b: (u128, u128)) -> bool {
     a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1)
+}
+
+/// Exact sum `a + b` as a 256-bit `(hi, lo)` pair with `hi ∈ {0, 1}`.
+#[ensures(crate::kernel_a_fixed_point_guards::u256_pair_val(result) == a@ + b@)]
+#[ensures(result.0@ <= 1)]
+#[inline]
+const fn add_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let (lo, carried) = a.overflowing_add(b);
+    let hi: u128 = if carried { 1 } else { 0 };
+    (hi, lo)
 }
 
 /// Returns `true` iff some entry of `values` is zero.
@@ -282,4 +294,82 @@ pub fn evaluate_time_gate(
     } else {
         Ok(TimeGate::Deferred { earliest_secs })
     }
+}
+
+/// Whether paying `cost_base` to act on `value_base` keeps the fee drag within `max_bps`:
+/// `cost · 10⁴ <= value · max_bps`, over exact 256-bit products (no division).
+#[ensures(max_bps@ > BPS_DENOMINATOR@ ==> result == Err(KernelMathError::InvalidBps))]
+#[ensures(max_bps@ <= BPS_DENOMINATOR@ ==> result == Ok(
+    cost_base@ * BPS_DENOMINATOR@ <= value_base@ * max_bps@
+))]
+pub fn fee_drag_within_bps(
+    value_base: u128,
+    cost_base: u128,
+    max_bps: u32,
+) -> Result<bool, KernelMathError> {
+    if max_bps > BPS_DENOMINATOR {
+        return Err(KernelMathError::InvalidBps);
+    }
+    let scaled_cost = mul_u128_wide(cost_base, u128::from(BPS_DENOMINATOR));
+    let allowed = mul_u128_wide(value_base, u128::from(max_bps));
+    Ok(le_u256_pair(scaled_cost, allowed))
+}
+
+/// The smallest value whose fee drag at cost `cost_base` stays within `max_bps`:
+/// `⌈cost · 10⁴ / max_bps⌉`.
+#[ensures(match result {
+    Ok(minimum) =>
+        max_bps@ <= BPS_DENOMINATOR@
+        && crate::kernel_a_fixed_point_guards::mul_div_bounds(
+            cost_base@ * BPS_DENOMINATOR@,
+            max_bps@,
+            minimum@,
+            Rounding::Up,
+        ),
+    Err(KernelMathError::InvalidBps) => max_bps@ > BPS_DENOMINATOR@,
+    Err(KernelMathError::DivisionByZero) => max_bps@ == 0,
+    Err(KernelMathError::Overflow) =>
+        max_bps@ > 0
+        && max_bps@ <= BPS_DENOMINATOR@
+        && cost_base@ * BPS_DENOMINATOR@ > u128::MAX@ * max_bps@,
+    Err(_) => false,
+})]
+pub fn min_economic_amount(cost_base: u128, max_bps: u32) -> Result<u128, KernelMathError> {
+    if max_bps > BPS_DENOMINATOR {
+        return Err(KernelMathError::InvalidBps);
+    }
+    checked_mul_div_u128(
+        cost_base,
+        u128::from(BPS_DENOMINATOR),
+        u128::from(max_bps),
+        Rounding::Up,
+    )
+}
+
+/// Second-order optimal compounding threshold: `accrued² >= cost · (2 · principal + cost)`,
+/// evaluated over exact 256-bit limb pairs; a right side beyond 256 bits gives `false`, which is
+/// exact because `accrued² < 2²⁵⁶`.
+#[ensures(result == (
+    accrued_base@ * accrued_base@ >= cost_base@ * (2 * principal_base@ + cost_base@)
+))]
+#[must_use]
+pub const fn compound_threshold_met(
+    accrued_base: u128,
+    cost_base: u128,
+    principal_base: u128,
+) -> bool {
+    let (doubled_hi, doubled_lo) = add_u128_wide(principal_base, principal_base);
+    let (carry_hi, factor_lo) = add_u128_wide(doubled_lo, cost_base);
+    let factor_hi = doubled_hi.wrapping_add(carry_hi);
+    let (product_hi, product_lo) = mul_u128_wide(cost_base, factor_lo);
+    let Some(spill) = cost_base.checked_mul(factor_hi) else {
+        return false;
+    };
+    let Some(threshold_hi) = product_hi.checked_add(spill) else {
+        return false;
+    };
+    le_u256_pair(
+        (threshold_hi, product_lo),
+        mul_u128_wide(accrued_base, accrued_base),
+    )
 }

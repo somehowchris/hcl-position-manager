@@ -77,6 +77,9 @@ EXPECTED_PUBLIC_FUNCTIONS: dict[str, tuple[str, str]] = {
     "share_within_tolerance": ("policy_math.rs", "kernel_d_policy_math.rs"),
     "verify_round_conservation": ("policy_math.rs", "kernel_d_policy_math.rs"),
     "evaluate_time_gate": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "fee_drag_within_bps": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "min_economic_amount": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "compound_threshold_met": ("policy_math.rs", "kernel_d_policy_math.rs"),
 }
 
 EXPECTED_INTERNAL_FUNCTIONS: dict[str, tuple[str, str]] = {
@@ -88,6 +91,7 @@ EXPECTED_INTERNAL_FUNCTIONS: dict[str, tuple[str, str]] = {
     "checked_sum_u128": ("allocation_and_rewrites.rs", "kernel_b_allocation_nav.rs"),
     "contains_zero_u128": ("policy_math.rs", "kernel_d_policy_math.rs"),
     "le_u256_pair": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "add_u128_wide": ("policy_math.rs", "kernel_d_policy_math.rs"),
 }
 
 # The slice-iterating functions where production uses `for` and Creusot uses indexed `while`.
@@ -947,6 +951,36 @@ def run_mutation_self_test() -> int:
             "evaluate_gate_freshness",
             prod["evaluate_gate_freshness"].body,
             mutate("evaluate_gate_freshness", "saturating_sub(gate_ts)", "wrapping_sub(gate_ts)"),
+        ),
+        (
+            "add_wide_drops_carry",
+            "add_u128_wide",
+            prod["add_u128_wide"].body,
+            mutate("add_u128_wide", "if carried { 1 } else { 0 }", "0"),
+        ),
+        (
+            "fee_drag_strict_cap",
+            "fee_drag_within_bps",
+            prod["fee_drag_within_bps"].body,
+            mutate("fee_drag_within_bps", "Ok(le_u256_pair(scaled_cost, allowed))", "Ok(!le_u256_pair(allowed, scaled_cost))"),
+        ),
+        (
+            "min_economic_amount_rounds_down",
+            "min_economic_amount",
+            prod["min_economic_amount"].body,
+            mutate("min_economic_amount", "Rounding::Up", "Rounding::Down"),
+        ),
+        (
+            "compound_threshold_overflow_reported_met",
+            "compound_threshold_met",
+            prod["compound_threshold_met"].body,
+            mutate("compound_threshold_met", "return false;", "return true;"),
+        ),
+        (
+            "compound_threshold_drops_high_factor_limb",
+            "compound_threshold_met",
+            prod["compound_threshold_met"].body,
+            mutate("compound_threshold_met", "checked_mul(factor_hi)", "checked_mul(carry_hi)"),
         ),
     ]
 

@@ -660,10 +660,10 @@
         "checked_mul_div_u128",
         "checked_mul_div_u256",
         "checked_mul_div_u64",
+        "compound_threshold_met",
         "deviation_exceeds",
         "evaluate_approval_gate",
-        "evaluate_gate_freshness",
-        "evaluate_time_gate"
+        "evaluate_gate_freshness"
       ],
       "key_structs": [
         "FlatTreeNode",
@@ -674,7 +674,7 @@
       "public_api_counts": {
         "consts": 1,
         "enums": 9,
-        "functions": 35,
+        "functions": 38,
         "structs": 3,
         "traits": 0,
         "type_aliases": 1
