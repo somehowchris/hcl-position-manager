@@ -387,8 +387,11 @@ fn check_build(report: &str, pin: &'static NodeBuildPin) -> Result<(), BinaryRef
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::Write as _;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
+
+    use alloy_primitives::Address;
 
     use super::*;
     use crate::harness::EphemeralAnvilHarness;
@@ -567,6 +570,132 @@ mod tests {
                 .all(|pair| matches!(pair, [Some(first), Some(next)] if first < next)),
             "the mask step runs after cast is installed and before any proof: {steps:?}"
         );
+    }
+
+    /// The indentation of `line`, in bytes.
+    fn indent(line: &str) -> usize {
+        line.len().saturating_sub(line.trim_start().len())
+    }
+
+    /// The `run: |` script of the workflow step named `step`, dedented.
+    fn workflow_step_script(workflow: &str, step: &str) -> String {
+        let mut lines = workflow
+            .lines()
+            .skip_while(|line| line.trim() != format!("- name: {step}"))
+            .skip(1)
+            .skip_while(|line| line.trim() != "run: |");
+        let run = lines.next().unwrap();
+        let run_indent = indent(run);
+        let body: Vec<&str> = lines
+            .take_while(|line| line.trim().is_empty() || indent(line) > run_indent)
+            .collect();
+        let indent = body
+            .iter()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| indent(line))
+            .min()
+            .unwrap();
+        body.iter()
+            .map(|line| line.get(indent..).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Runs the workflow's mask step on a synthetic example 04 (EIP-55 test vectors, never the
+    /// real file's values) with a `cast` stub, and returns the values it masked.
+    fn masked_values(example: &str, checksummed: &[Address]) -> BTreeSet<String> {
+        let workflow = repo_file(".github/workflows/fork-proofs.yml");
+        let script = workflow_step_script(
+            &workflow,
+            "Mask example 04's held-out values before any test runs",
+        );
+        let work = tempfile::tempdir().unwrap();
+        let examples = work.path().join("examples/desired-state");
+        std::fs::create_dir_all(&examples).unwrap();
+        std::fs::write(examples.join("04-saero-revenue-split.hcl"), example).unwrap();
+        // `cast to-check-sum-address <value>` prints the EIP-55 form, as Foundry's does.
+        let mut stub = String::from("#!/bin/sh\ncase \"$2\" in\n");
+        for address in checksummed {
+            let lower = format!("{address:#x}");
+            let cs = address.to_checksum(None);
+            writeln!(
+                stub,
+                "  {lower}|0x{upper}|{cs}) echo {cs} ;;",
+                upper = hex::encode_upper(address)
+            )
+            .unwrap();
+        }
+        stub.push_str("  *) echo \"unexpected cast input $2\" >&2; exit 1 ;;\nesac\n");
+        let bin = work.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("cast"), stub).unwrap();
+        std::fs::set_permissions(bin.join("cast"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = Command::new("bash")
+            .args(["-c", &script])
+            .current_dir(work.path())
+            .env("PATH", path)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "the mask step runs: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("::add-mask::"))
+            .map(String::from)
+            .collect()
+    }
+
+    /// Every spelling of an address a log may print is masked: as written, lowercase, uppercase
+    /// digits (`{:X}`, `{:#X}`) and EIP-55, each with and without `0x` (the runner masks
+    /// case-sensitively).
+    #[test]
+    fn pins_workflow_masks_every_spelling_class_of_every_value() {
+        // EIP-55 test vectors, written in three cases; none is an example 04 value.
+        let written = [
+            "0x52908400098527886E0F7030069857D2E4169EE7",
+            "0xde709f2102306220921060314715629080e2fb77",
+            "0x27B1FDB04752BBC536007A920D24ACB045561C26",
+        ];
+        let addresses: Vec<Address> = written.iter().map(|a| a.parse().unwrap()).collect();
+        let example = format!(
+            "# hpm:import {} 4242\n# hpm import aero.stake.main 31337\nstrategy {{\n  holder = \"{}\"\n  pool   = \"{}\"\n}}\n",
+            written[0], written[1], written[2]
+        );
+        let masked = masked_values(&example, &addresses);
+        for (address, as_written) in addresses.iter().zip(written) {
+            let lower = hex::encode(address);
+            let upper = hex::encode_upper(address);
+            let checksummed = address.to_checksum(None);
+            let classes = [
+                ("as written", String::from(as_written)),
+                ("as written, bare", String::from(&as_written[2..])),
+                ("lowercase", format!("0x{lower}")),
+                ("lowercase, bare", lower),
+                ("uppercase digits", format!("0x{upper}")),
+                ("uppercase digits, bare", upper),
+                ("EIP-55", checksummed.clone()),
+                ("EIP-55, bare", String::from(&checksummed[2..])),
+            ];
+            let missing: Vec<&str> = classes
+                .iter()
+                .filter(|(_, spelling)| !masked.contains(spelling))
+                .map(|(class, _)| *class)
+                .collect();
+            assert!(missing.is_empty(), "{as_written}: unmasked {missing:?}");
+        }
+        for id in ["4242", "31337"] {
+            assert!(masked.contains(id), "stake id {id} is masked");
+        }
     }
 
     #[test]
