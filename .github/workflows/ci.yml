@@ -71,6 +71,8 @@ jobs:
         run: cargo run --locked -p xtask -- no-dyn
       - name: Enforce Signer Custody Isolation
         run: cargo run --locked -p xtask -- check-signer-isolation
+      - name: Enforce Held-Out Benchmark Isolation (ADR-010 / D6)
+        run: cargo run --locked -p xtask -- check-heldout
       - name: Verify Content-Addressed Contract Registry
         run: cargo run --locked -p xtask -- verify-contracts
       - name: Verify Content-Addressed HCL Protocol Modules (ADR-025)
