@@ -6,8 +6,10 @@
 //! ripples through every importer, and a second run changes nothing. `--check` computes the same
 //! rewrite in memory and fails, listing the files, if any would change (the CI step). Both modes
 //! first require the disk-to-manifest parity `verify-protocols` checks: every `.hcl` file under
-//! `protocols/` is a manifest module and every module is on disk, so an omitted or empty `modules`
-//! list cannot pass with nothing hashed.
+//! `protocols/` is a manifest module and every module is on disk, over a non-empty inventory whose
+//! disk paths are spelled as the manifest spells them, so an omitted or empty `modules` list, an
+//! empty tree or a file whose name only looks like a listed module's cannot pass with nothing
+//! hashed.
 //!
 //! Every pin is located by a real parser, never by a line scanner: the manifest's `sha256` values by
 //! the spans `toml` reports, and the import pins by the spans `hpm-hcl`'s parser (the one
@@ -656,6 +658,7 @@ mod tests {
         Mode, PinError, STAGING_ATTEMPTS, create_staging, parse_args, pin, sha256_hex, unquoted,
     };
     use crate::scratch::Scratch;
+    use crate::verify_protocols::ParityError;
 
     const BASE: &str = "protocols/archetypes/base.hcl";
     const MID: &str = "protocols/mid/protocol.hcl";
@@ -1271,6 +1274,41 @@ mod tests {
             err.to_string().contains("protocols/stray/protocol.hcl"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn pin_protocols_refuses_an_empty_manifest_over_an_empty_tree() {
+        for (tag, modules) in [("omitted", ""), ("empty", "modules = []\n")] {
+            let scratch = Scratch::new(&format!("pin-protocols-empty-{tag}"));
+            scratch.write(MANIFEST, &format!("{}{modules}", manifest(&[])));
+            for mode in [Mode::Check, Mode::Write] {
+                let err = pin(scratch.root(), mode)
+                    .expect_err("zero modules pins and checks nothing; it never passes");
+                assert!(
+                    matches!(err, PinError::Parity(ParityError::Empty)),
+                    "{tag} {mode:?}: {err}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pin_protocols_check_refuses_a_module_whose_name_aliases_a_listed_one() {
+        // A pinned chain of three modules, then a fourth file named `archetypes\base.hcl` directly
+        // under protocols/: a backslash-to-slash rewrite made it the key of the listed base module,
+        // so `--check` passed over a module nothing hashed.
+        let scratch = chained("parity-backslash");
+        pin(scratch.root(), Mode::Write).expect("pin the chain");
+        pin(scratch.root(), Mode::Check).expect("the pinned chain is current");
+        scratch.write("protocols/archetypes\\base.hcl", &base_text());
+        for mode in [Mode::Check, Mode::Write] {
+            let err = pin(scratch.root(), mode).expect_err("a module the manifest cannot name");
+            assert!(
+                matches!(err, PinError::Parity(ParityError::Unrepresentable(_))),
+                "{mode:?}: {err}"
+            );
+        }
     }
 
     #[test]
