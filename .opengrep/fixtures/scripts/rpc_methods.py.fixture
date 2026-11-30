@@ -60,3 +60,9 @@ w3.provider.make_request(METHOD, [])
 # ruleid: hpm-scripts-py-rpc-method-literal
 w3.provider.make_request(
     method_name(), [])
+
+# The node's own argument vector; another program's --state is its own flag.
+# ruleid: hpm-scripts-no-impersonation-or-state-cheats
+node = subprocess.Popen(["anvil", "--fork-url", rpc, "--state", dump])
+# ok: hpm-scripts-no-impersonation-or-state-cheats
+issues = subprocess.run(["gh", "issue", "list", "--search", "anvil", "--state", "open"], check=True)

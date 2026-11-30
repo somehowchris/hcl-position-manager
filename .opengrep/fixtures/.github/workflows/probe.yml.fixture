@@ -18,3 +18,10 @@ jobs:
           cast rpc anvil_setTime 0 --rpc-url http://127.0.0.1:8545
           # ruleid: hpm-scripts-rpc-method-literal
           cast rpc "$METHOD" --rpc-url http://127.0.0.1:8545
+      - name: Issues that mention the node
+        run: |
+          # ok: hpm-scripts-no-impersonation-or-state-cheats
+          gh issue list --search "anvil" --state open --json title
+      - name: A node started from saved state
+        # ruleid: hpm-scripts-no-impersonation-or-state-cheats
+        run: anvil --port 8549 --state "$RUNNER_TEMP/state.json" &

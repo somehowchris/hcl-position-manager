@@ -38,6 +38,25 @@ pub async fn hidden(provider: &P, c: &Client) -> Result<(), Error> {
     Command::new("anvil").arg("--state").arg(&dump);
     // ok: hpm-rust-no-impersonation-or-state-cheats
     Command::new("gh").args(["issue", "list", "--state", "open"]);
+    // ok: hpm-rust-no-impersonation-or-state-cheats
+    Command::new("gh").args(["issue", "list", "--search", "anvil", "--state", "open"]);
+    // The node bound to a variable and extended in a later statement.
+    let mut node = Command::new(anvil_bin(&home));
+    node.arg("--fork-url").arg(url);
+    if seeded {
+        // ruleid: hpm-rust-no-impersonation-or-state-cheats
+        node.arg("--init").arg("genesis.json");
+    }
+    // An argument vector whose program is the node.
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    let argv = vec!["anvil", "--port", "0", "--state", "dump.json"];
+    // ok: hpm-rust-no-impersonation-or-state-cheats
+    let gh_argv = ["gh", "issue", "list", "--search", "anvil", "--state", "open"];
+    // An identifier that holds a method name inside a longer name is another name.
+    // ok: hpm-rust-no-impersonation-or-state-cheats, hpm-rust-clock-rpc-only-in-chain-clock
+    let previous_anvil_reset = my_evm_mine(previous_anvil_reset_count);
+    // ok: hpm-rust-no-impersonation-or-state-cheats, hpm-rust-clock-rpc-only-in-chain-clock
+    fn my_anvil_set_time_budget() -> u64 { last_evm_snapshot_id + my_hardhat_mine_count }
     /*
     A line inside a block comment that starts with // can close the comment and run code.
     // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
