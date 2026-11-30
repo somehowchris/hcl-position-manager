@@ -375,7 +375,7 @@ struct StagedRelief {
     /// Total basis relieved.
     relieved_cost: U256,
     /// What the relief took from each lot, in relief order; one slice per lot, so the slices
-    /// descend from distinct acquisitions.
+    /// descend from distinct acquisitions and carry distinct lot ids.
     slices: Vec<LotSlice>,
 }
 
@@ -940,6 +940,11 @@ impl LotLedger {
     /// slice rejoins the open lot of its acquisition if the queue holds one, and otherwise opens a
     /// lot named `<transfer_id>/<source lot id>`. Every checked sum and lot-id check happens here,
     /// so [`Self::commit_arrival`] cannot fail.
+    ///
+    /// The slices come from distinct lots of one queue, whose ids are distinct, and one transfer
+    /// id prefixes them all, so the ids this plan opens are distinct among themselves; only a
+    /// collision with an id the destination has already used needs a check, one set lookup per
+    /// opened lot.
     fn stage_arrival(
         &self,
         key: &QueueKey,
@@ -983,10 +988,8 @@ impl LotLedger {
                 remaining_quantity: slice.quantity,
                 remaining_cost_base: slice.cost_base,
             };
+            // Distinct from the other opened ids by construction; only the destination's can clash.
             let lot_key = self.ensure_new_lot(&lot)?;
-            if opens.iter().any(|(opened, _)| *opened == lot_key) {
-                return Err(duplicate_lot(lot_key));
-            }
             opens.push((lot_key, lot));
         }
         Ok(StagedArrival { rejoins, opens })
