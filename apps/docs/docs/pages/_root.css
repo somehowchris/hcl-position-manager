@@ -118,7 +118,7 @@ article[data-v-content] > :is(p, ul, ol, blockquote) {
 /* 4. Inline code ---------------------------------------------------------------------------- */
 
 /* A literal is a quiet tint, not a chip. */
-article[data-v-content] :not(pre) > code[data-v]:not(.twoslash-popup-code) {
+article[data-v-content] :not(pre) > code[data-v] {
   border-width: 0;
   padding: 0.1em 0.25em;
   font-weight: 400;

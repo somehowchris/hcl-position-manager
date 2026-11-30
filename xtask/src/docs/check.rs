@@ -217,12 +217,9 @@ const SYSTEM_COLOURS: [&str; 42] = [
     "windowframe",
     "windowtext",
 ];
-/// Selector patterns that fight Vocs instead of using its tokens and `data-v-*` hooks.
-const SELECTOR_HACKS: [(&str, &str); 4] = [
-    (
-        ".vocs\\:",
-        "Vocs utility classes are internal and change between releases; use `data-v-*` hooks",
-    ),
+/// Selector patterns that fight Vocs instead of using its tokens and `data-v-*` hooks. Classes
+/// and ids are checked by [`selector_violations`].
+const SELECTOR_HACKS: [(&str, &str); 3] = [
     (
         "[class",
         "class-substring selectors target Vocs internals; use `data-v-*` hooks",
@@ -777,33 +774,82 @@ fn starts_word(text: &str, idx: usize) -> bool {
         .is_none_or(|c| !is_ident_char(c))
 }
 
-/// The value of every declaration in `css`: the text after a `:` up to the next `;` or `}`. A `:`
-/// that runs into a `{` first belongs to a selector (a pseudo-class) or a media query and is
-/// skipped.
-fn declaration_values(css: &str) -> Vec<&str> {
+/// Every declaration in `css` as its property and value: the text before a `:` back to the
+/// previous `;`, `{` or `}`, and after it up to the next `;` or `}`. A `:` that runs into a `{`
+/// first belongs to a selector (a pseudo-class) or a media query and is skipped.
+fn declarations(css: &str) -> Vec<(&str, &str)> {
     css.match_indices(':')
         .filter_map(|(idx, _)| {
             let rest = css.get(idx.saturating_add(1)..)?;
             let end = rest.find([';', '}', '{']).unwrap_or(rest.len());
             let opens_block = rest.get(end..).is_some_and(|tail| tail.starts_with('{'));
-            (!opens_block).then(|| rest.get(..end)).flatten()
+            let before = css.get(..idx)?;
+            let start = before
+                .rfind([';', '{', '}'])
+                .map_or(0, |at| at.saturating_add(1));
+            let property = before.get(start..)?.trim();
+            (!opens_block).then(|| rest.get(..end).map(|value| (property, value)))?
         })
         .collect()
 }
 
-/// Colour functions anywhere, and named or system colours used as whole identifiers in a
-/// declaration value (so selectors such as `mark` and properties such as `background` pass).
+/// True for a property whose value may hold a colour (custom properties included).
+fn takes_colour(property: &str) -> bool {
+    let property = property.to_ascii_lowercase();
+    property.starts_with("--")
+        || property == "color"
+        || property.ends_with("-color")
+        || property.ends_with("-shadow")
+        || property.ends_with("text-stroke")
+        || ["fill", "stroke", "filter", "backdrop-filter"].contains(&property.as_str())
+        || [
+            "background",
+            "border",
+            "outline",
+            "text-decoration",
+            "text-emphasis",
+            "column-rule",
+        ]
+        .iter()
+        .any(|prefix| property.starts_with(prefix))
+}
+
+/// `value` without its quoted strings, which hold text, not colours.
+fn without_strings(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut quote: Option<char> = None;
+    for ch in value.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if matches!(ch, '"' | '\'') => quote = Some(ch),
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Colour functions anywhere, in any case, and hex colours and named or system colours (whole
+/// identifiers) in the value of a property that takes a colour, so selectors such as `mark`,
+/// properties such as `background`, ids and `transition-property: background` pass.
 fn colour_words(css: &str) -> Vec<String> {
+    let lower = css.to_ascii_lowercase();
     let mut found: Vec<String> = COLOUR_FUNCTIONS
         .iter()
         .filter(|func| {
-            css.match_indices(**func)
-                .any(|(idx, _)| starts_word(css, idx))
+            lower
+                .match_indices(**func)
+                .any(|(idx, _)| starts_word(&lower, idx))
         })
         .map(|func| format!("{func}…)"))
         .collect();
     let mut keywords: BTreeSet<String> = BTreeSet::new();
-    for value in declaration_values(css) {
+    for (property, value) in declarations(css) {
+        if !takes_colour(property) {
+            continue;
+        }
+        let value = without_strings(value);
+        keywords.extend(theme::hex_colours(&value).into_iter().map(String::from));
         for word in value.split(|c: char| !is_ident_char(c)) {
             let lower = word.to_ascii_lowercase();
             if NAMED_COLOURS.contains(&lower.as_str()) || SYSTEM_COLOURS.contains(&lower.as_str()) {
@@ -813,6 +859,89 @@ fn colour_words(css: &str) -> Vec<String> {
     }
     found.extend(keywords);
     found
+}
+
+/// True when `css` (lowercase) holds an important flag, with or without space after the `!`.
+fn has_important_flag(css: &str) -> bool {
+    css.match_indices('!').any(|(idx, _)| {
+        css.get(idx.saturating_add(1)..)
+            .is_some_and(|rest| rest.trim_start().starts_with("important"))
+    })
+}
+
+/// The prelude of every style rule in `css` (the text before a `{`, back to the previous `;`, `{`
+/// or `}`), nested rules included and at-rules (`@media …`) skipped.
+fn rule_preludes(css: &str) -> Vec<&str> {
+    css.match_indices('{')
+        .filter_map(|(idx, _)| {
+            let before = css.get(..idx)?;
+            let start = before
+                .rfind([';', '{', '}'])
+                .map_or(0, |at| at.saturating_add(1));
+            let prelude = before.get(start..)?.trim();
+            (!prelude.starts_with('@')).then_some(prelude)
+        })
+        .collect()
+}
+
+/// `selector` without attribute selectors and quoted strings, whose values may hold `.` or `#`.
+fn without_attribute_values(selector: &str) -> String {
+    let mut out = String::with_capacity(selector.len());
+    let mut depth = 0_usize;
+    for ch in without_strings(selector).chars() {
+        match ch {
+            '[' => depth = depth.saturating_add(1),
+            ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Why the theme names no class but `.hpm-*` and no id.
+const SELECTOR_ALLOWLIST_WHY: &str = "the theme selects Vocs through `data-v-*` hooks and elements, and our own markup through `.hpm-*` classes";
+/// Why `.dark` in particular never matches.
+const DARK_CLASS_WHY: &str = "Vocs never sets `.dark`; use light-dark() tokens";
+
+/// Every class selector other than our own `.hpm-*` and every id selector in `css`, with the
+/// reason: Vocs' classes and ids are internal and change between releases, and ids only raise
+/// specificity.
+fn selector_violations(css: &str) -> Vec<(String, &'static str)> {
+    let mut found = BTreeSet::new();
+    for prelude in rule_preludes(css) {
+        let bare = without_attribute_values(prelude);
+        let chars: Vec<(usize, char)> = bare.char_indices().collect();
+        for (pos, &(idx, ch)) in chars.iter().enumerate() {
+            if !matches!(ch, '.' | '#') {
+                continue;
+            }
+            let starts_name = chars.get(pos.saturating_add(1)).is_some_and(|&(_, next)| {
+                next.is_ascii_alphabetic() || matches!(next, '_' | '-' | '\\')
+            });
+            if !starts_name {
+                continue;
+            }
+            let rest = bare.get(idx.saturating_add(1)..).unwrap_or("");
+            let mut escaped = false;
+            let end = rest
+                .find(|c: char| {
+                    let stop = !(escaped || is_ident_char(c) || c == '\\');
+                    escaped = !escaped && c == '\\';
+                    stop
+                })
+                .unwrap_or(rest.len());
+            let name = rest.get(..end).unwrap_or("");
+            if ch == '#' {
+                found.insert((format!("id selector `#{name}`"), SELECTOR_ALLOWLIST_WHY));
+            } else if name.eq_ignore_ascii_case("dark") {
+                found.insert((String::from("`.dark`"), DARK_CLASS_WHY));
+            } else if !name.starts_with("hpm-") {
+                found.insert((format!("class selector `.{name}`"), SELECTOR_ALLOWLIST_WHY));
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 /// Attribute names repeated within one run of attribute selectors, such as `[data-v][data-v]`,
@@ -847,25 +976,32 @@ fn repeated_attributes(css: &str) -> Vec<&str> {
     repeated
 }
 
-/// Lints the comment-stripped `_root.css` and `vocs.config.ts` so the theme stays native.
+/// Lints the comment-stripped `_root.css` and `vocs.config.ts` so the theme stays native. CSS
+/// keywords, functions and at-rules are matched in any case.
 fn docs_theme_violations(root_css: &str, vocs_config: &str) -> Vec<String> {
     let mut found: Vec<(&str, String, &str)> = Vec::new();
-    let banned = [
-        (
-            "!important",
+    let lower = root_css.to_ascii_lowercase();
+    if has_important_flag(&lower) {
+        found.push((
+            ROOT_CSS,
+            String::from("`!important`"),
             "Vocs rules are layered, so a plain rule already wins",
-        ),
+        ));
+    }
+    let banned = [
         (
             "@layer",
             "the theme must stay unlayered to beat Vocs' layers",
         ),
         ("-gradient(", "the docs use no gradients"),
-        (".dark", "Vocs never sets `.dark`; use light-dark() tokens"),
     ];
     for (needle, why) in banned.into_iter().chain(SELECTOR_HACKS) {
-        if root_css.contains(needle) {
+        if lower.contains(needle) {
             found.push((ROOT_CSS, format!("`{needle}`"), why));
         }
+    }
+    for (what, why) in selector_violations(root_css) {
+        found.push((ROOT_CSS, what, why));
     }
     for name in repeated_attributes(root_css) {
         found.push((
@@ -874,7 +1010,7 @@ fn docs_theme_violations(root_css: &str, vocs_config: &str) -> Vec<String> {
             "specificity tricks are unnecessary: plain rules already beat Vocs' layers",
         ));
     }
-    let imports: Vec<&str> = root_css
+    let imports: Vec<&str> = lower
         .match_indices("@import")
         .map(|(idx, _)| {
             let rest = root_css.get(idx..).unwrap_or("");
@@ -893,11 +1029,7 @@ fn docs_theme_violations(root_css: &str, vocs_config: &str) -> Vec<String> {
             "the only import is the generated Glacier Ledger palette",
         ));
     }
-    for literal in theme::hex_colours(root_css)
-        .into_iter()
-        .map(String::from)
-        .chain(colour_words(root_css))
-    {
+    for literal in colour_words(root_css) {
         found.push((
             ROOT_CSS,
             format!("colour literal `{literal}`"),
@@ -1063,7 +1195,7 @@ fn table_row_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
                 span,
                 MAX_TABLE_LITERAL_CHARS,
             ));
-            if cell_idx > 0 && span.contains(", ") {
+            if cell_idx > 0 && lists_values(span) {
                 violations.push(format!(
                     "{rel}:{line_no}: inline literal `{span}` lists several values; \
                      use one code span per value"
@@ -1072,6 +1204,12 @@ fn table_row_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
         }
     }
     violations
+}
+
+/// True when a literal reads as a list of values (`a, b`), not as one value that contains a
+/// comma, such as a call `f(a, b)`, a JSON example or a quoted string.
+fn lists_values(span: &str) -> bool {
+    span.contains(", ") && !span.contains(['(', '{', '[', '"', '\''])
 }
 
 /// True when a table cell holds one inline literal next to plain text and no other inline
@@ -1089,7 +1227,11 @@ fn key_mixes_text_and_one_literal(cell: &str) -> bool {
         cell.get(range.end..).unwrap_or("")
     );
     // A link, component or emphasis is a sibling element, so the literal is not an only child.
-    !outside.trim().is_empty() && !outside.contains(['[', '<', '*'])
+    // Underscore emphasis needs a word boundary, so `snake_case` text does not count.
+    let underscore_emphasis = outside
+        .split_whitespace()
+        .any(|word| word.starts_with('_') || word.ends_with('_'));
+    !outside.trim().is_empty() && !outside.contains(['[', '<', '*']) && !underscore_emphasis
 }
 
 fn heading_violations(rel: &str, line_no: usize, line: &str) -> Vec<String> {
@@ -1334,7 +1476,19 @@ mod tests {
             "a { color: red; }",
             "a { background: Canvas; }",
             "a { border-color: rebeccapurple; }",
+            "a { color: var(--gl-ink) ! important; }",
+            "a { color: var(--gl-ink) !IMPORTANT; }",
+            "@LAYER docs { a { color: var(--gl-ink); } }",
+            "a { background: LINEAR-GRADIENT(var(--gl-ink), transparent); }",
+            "a { color: RGB(0 0 0); }",
+            "a { color: OKLCH(0.5 0.1 260); }",
+            "a { box-shadow: 0 0 2px Navy; }",
+            "a { --x: #1542ba; }",
             ".vocs\\:px-4 { padding: 0; }",
+            "#vocs-content a { color: var(--gl-ink); }",
+            "a:not(#x) { color: var(--gl-ink); }",
+            ".heading-anchor { color: var(--gl-ink); }",
+            ".hpm-hero .twoslash-popup-code { color: var(--gl-ink); }",
             "[class*='vocs'] { padding: 0; }",
             ":where(a) { color: var(--gl-ink); }",
             ":root:root { --vocs-text-color-primary: var(--gl-ink); }",
@@ -1356,12 +1510,27 @@ mod tests {
         let plain = format!(
             "{NATIVE_CSS}mark, menu {{ background: var(--gl-canvas); }}\n\
              a:link:hover {{ color: var(--gl-ink); }}\n\
-             @media (min-width: 40rem) {{ a[data-v-active][target='_blank'] {{ color: currentColor; }} }}\n"
+             @media (min-width: 40rem) {{ a[data-v-active][target='_blank'] {{ color: currentColor; }} }}\n\
+             .hpm-btn {{ transition-property: background, color; will-change: background; }}\n\
+             .hpm-note::before {{ content: 'mark red'; padding: 0.5rem 1.25em; }}\n\
+             a[href$='.md'], a[data-x=\"#add\"] {{ & .hpm-x {{ line-height: 1.5; }} }}\n"
         );
         assert_eq!(
             docs_theme_violations(&plain, ""),
             Vec::<String>::new(),
-            "colour words in selectors, properties and media queries pass"
+            "colour words in selectors, non-colour properties, strings and media queries pass, \
+             and so do our own classes and attribute values"
+        );
+        let shiki = format!("{NATIVE_CSS}.shiki .line {{ color: var(--gl-ink); }}\n");
+        assert_eq!(
+            docs_theme_violations(&shiki, "").len(),
+            2,
+            "each Vocs class is reported"
+        );
+        let id = docs_theme_violations(&format!("{NATIVE_CSS}#add {{ padding: 0; }}\n"), "");
+        assert!(
+            id.len() == 1 && id.first().is_some_and(|v| v.contains("id selector `#add`")),
+            "an id is an id, not a hex colour: {id:?}"
         );
         assert_eq!(
             docs_theme_violations("a { color: var(--gl-ink); }", "").len(),
@@ -1516,6 +1685,17 @@ mod tests {
             inline_literal_violations(REL, "| `--chain` | Chain: `mainnet`, `base` |\n").is_empty(),
             "one span per value passes"
         );
+        for one_value in [
+            "| `mul_div` | Call it as `mul_div(a, b, c)` |\n",
+            "| `--json` | Prints `{\"a\": 1, \"b\": 2}` |\n",
+            "| `x` | Sorted by `[a, b]` |\n",
+            "| `y` | Separator `', '` |\n",
+        ] {
+            assert!(
+                inline_literal_violations(REL, one_value).is_empty(),
+                "a call, JSON, array or string is one value: `{one_value}`"
+            );
+        }
     }
 
     #[test]
@@ -1545,6 +1725,11 @@ mod tests {
             "| Items in one `for` comprehension | 4,096 | `E2013` |\n",
         );
         assert_eq!(mixed.len(), 1, "{mixed:?}");
+        assert_eq!(
+            inline_literal_violations(REL, "| max_items `n` | 1 |\n").len(),
+            1,
+            "an underscore inside a word is not emphasis"
+        );
         assert!(
             mixed.first().is_some_and(|v| v.contains("key cell")),
             "{mixed:?}"
@@ -1556,6 +1741,7 @@ mod tests {
             "| <StaticAssetLink path=\"/llms.txt\">`/llms.txt`</StaticAssetLink> | Index |\n",
             "| `a` or `b` | Either |\n",
             "| *Note* `x` | Emphasis is a sibling element |\n",
+            "| _note_ `x` | Underscore emphasis is one too |\n",
             "| Plain key | Text with one `literal` |\n",
         ] {
             assert!(
