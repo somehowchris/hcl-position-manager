@@ -26,6 +26,7 @@
 pub mod convex;
 pub mod cow;
 pub mod error;
+pub mod exact_out;
 pub mod gas;
 pub mod math;
 pub mod num;
@@ -48,6 +49,9 @@ pub use cow::{
 };
 pub use cow::{FlowOnlyResiduals, allocate_trade_proceeds, flow_only_residuals};
 pub use error::RoutingError;
+pub use exact_out::{
+    ExactOutSolution, MAX_BISECTION_ITERATIONS, MAX_SURPLUS_BPS, solve_exact_in_for_out,
+};
 pub use gas::BudgetGate;
 pub use gas::{
     ActiveSetSearchOutput, BASE_TX_GAS_UNITS, EvaluatedActiveSet, GasContext,
@@ -68,6 +72,7 @@ pub use replay::{
     apply_slippage_floor, quantize_split_amounts_u256, quote_single_hop_readonly,
     replay_split_sequential,
 };
+pub use replay::{SplitShape, enforce_reference_floors, replay_weighted_split};
 pub use router::ConvexRouter;
 pub use subgraph::PathFamilies;
 pub use subgraph::{

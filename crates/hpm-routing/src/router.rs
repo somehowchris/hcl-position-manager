@@ -25,20 +25,21 @@ use crate::cow::{
     flow_only_residuals, resolve_asset_token_id, run_cow_netting,
 };
 use crate::error::RoutingError;
+use crate::exact_out::{ExactOutSolution, solve_exact_in_for_out};
 use crate::gas::{
     ActiveSetSearchOutput, BudgetGate, EvaluatedActiveSet, GasContext,
-    compute_discontinuous_gas_cost, select_active_sets_with_fixed_gas,
+    compute_discontinuous_gas_cost, evaluate_active_set, select_active_sets_with_fixed_gas,
 };
 use crate::num::u256_mul_div_floor;
-use crate::replay::PoolStateOverlay;
+use crate::replay::{PoolStateOverlay, SplitShape, enforce_reference_floors};
 use crate::subgraph::{
     CandidatePath, CandidateSubgraph, RoutingScratchpad, extract_candidate_subgraph,
     filter_eligible_pools,
 };
 use crate::types::{
-    ConvexBackendUsed, MonotonicClock, NettingMode, PositionAllocation, RevmVerificationState,
-    RouteCandidate, RoutePlan, RouteRequest, RoutedTrade, RoutingResult, RoutingResultV2,
-    SolveClock, SolverTelemetry, SwapDemandKind, SwapLeg, SwapRouter, TradeOutcome,
+    ConvexBackendUsed, MonotonicClock, NettingMode, RevmVerificationState, RouteCandidate,
+    RoutePlan, RouteRequest, RoutedTrade, RoutingResult, RoutingResultV2, SolveClock,
+    SolverTelemetry, SwapDemandKind, SwapLeg, SwapRouter, TradeOutcome,
 };
 
 /// Pure deterministic RPC-free convex CFMM multi-hop router (`SPEC-06`).
@@ -250,8 +251,9 @@ impl<C: SolveClock> ConvexRouter<C> {
         })
     }
 
-    /// Routes one residual trade of [`Self::route_v2`] on `snapshot`, taking the best-ranked
-    /// candidate whose floors cover every contributor's `min_amount_out`.
+    /// Routes one residual trade of [`Self::route_v2`] on `snapshot`: an exact-input trade spends
+    /// its whole input, an exact-output trade the least input that covers its target. The
+    /// best-ranked candidate whose floors reach every contributor's reference floor wins.
     fn route_v2_trade(
         scratch: &mut RoutingScratchpad,
         ctx: &SolveCtx<'_, '_, C>,
@@ -259,67 +261,78 @@ impl<C: SolveClock> ConvexRouter<C> {
         trade: &NetExternalTrade,
         progress: Progress,
     ) -> Result<RoutedTrade, RoutingError> {
-        let request = ctx.request;
-        match trade.kind {
-            SwapDemandKind::SpendBucket => {}
-            SwapDemandKind::CoverDeficit { .. } => {
-                return Err(RoutingError::InvalidRequest(
-                    "exact-output demands are not routed yet",
-                ));
+        let top_m = ctx.request.top_m_candidates.max(4);
+        let (found, candidates) = match trade.kind {
+            SwapDemandKind::SpendBucket => {
+                let mut found =
+                    search_trade(scratch, ctx, snapshot, trade, trade.amount_in, top_m)?;
+                let candidates = core::mem::take(&mut found.search.ranked_candidates);
+                (found, candidates)
             }
-        }
-        let found = search_trade(
-            scratch,
-            ctx,
-            snapshot,
-            trade,
-            trade.amount_in,
-            request.top_m_candidates.max(4),
-        )?;
-        let best_spot_out =
-            best_spot_reference_output(snapshot, &found.subgraph.paths, trade.amount_in);
-        let total_us = ctx.gate.elapsed_us(progress.total_start);
-        let base_telemetry =
-            found.telemetry(progress, total_us, ConvexBackendUsed::SinglePathIncumbent);
+            SwapDemandKind::CoverDeficit { amount_out } => {
+                Self::cover_candidates(scratch, ctx, snapshot, trade, amount_out)?
+            }
+        };
+        finish_v2_trade(ctx, snapshot, trade, progress, &found, candidates)
+    }
 
-        let mut first_floor_breach: Option<RoutingError> = None;
-        for eval in found.search.ranked_candidates {
-            let allocations = allocate_trade_proceeds(
-                &request.demands,
-                trade,
-                eval.replay.total_amount_in,
-                eval.replay.total_amount_out,
-                eval.replay.total_min_amount_out,
-            )?;
-            if let Err(breach) = check_contributor_floors(&allocations) {
-                first_floor_breach.get_or_insert(breach);
+    /// Candidates of an exact-output trade, each evaluated at the input that covers `amount_out`
+    /// (bisection over its split shape), best first.
+    ///
+    /// The search at the spend ceiling fixes the scale: its best covering shape is bisected to an
+    /// input `x`. The search then runs again at `x`, so the split (and its gas) suits the size the
+    /// trade really has; each of its shapes, and the ceiling shape last, is bisected in turn.
+    fn cover_candidates(
+        scratch: &mut RoutingScratchpad,
+        ctx: &SolveCtx<'_, '_, C>,
+        snapshot: &PoolSnapshot,
+        trade: &NetExternalTrade,
+        amount_out: U256,
+    ) -> Result<(TradeSearch, SmallVec<[EvaluatedActiveSet; 8]>), RoutingError> {
+        let top_m = ctx.request.top_m_candidates.max(4);
+        let ceiling = trade.amount_in;
+        let at_ceiling = search_trade(scratch, ctx, snapshot, trade, ceiling, top_m)?;
+        let ranked = &at_ceiling.search.ranked_candidates;
+        let Some(ceiling_best) = ranked
+            .iter()
+            .find(|eval| eval.replay.total_amount_out >= amount_out)
+        else {
+            let max_out = ranked
+                .iter()
+                .map(|eval| eval.replay.total_amount_out)
+                .max()
+                .unwrap_or(U256::ZERO);
+            return Err(RoutingError::CoverUnreachable {
+                amount_out,
+                max_out,
+            });
+        };
+        let scale = cover_with_shape(ctx, snapshot, &ceiling_best.shape, amount_out, ceiling)?;
+
+        let at_scale = search_trade(scratch, ctx, snapshot, trade, scale.amount_in, top_m)?;
+        let mut candidates: SmallVec<[EvaluatedActiveSet; 8]> = SmallVec::new();
+        for eval in at_scale
+            .search
+            .ranked_candidates
+            .iter()
+            .chain(core::iter::once(ceiling_best))
+        {
+            if candidates.iter().any(|known| known.shape == eval.shape) {
                 continue;
             }
-            return Ok(RoutedTrade {
-                kind: trade.kind,
-                token_in: trade.token_in,
-                token_out: trade.token_out,
-                amount_in: eval.replay.total_amount_in,
-                amount_out: eval.replay.total_amount_out,
-                min_amount_out: eval.replay.total_min_amount_out,
-                price_impact_bps: compute_price_impact_bps(
-                    best_spot_out,
-                    eval.replay.total_amount_out,
-                ),
-                legs: eval.replay.legs,
-                allocations,
-                expected_gas_units: eval.total_gas_units,
-                gas_cost_base: eval.gas_cost_base,
-                gas_cost_out_token: eval.gas_cost_out_token,
-                telemetry: SolverTelemetry {
-                    solver_backend: Some(eval.backend),
-                    ..base_telemetry
-                },
-            });
+            match cover_with_shape(ctx, snapshot, &eval.shape, amount_out, ceiling) {
+                Ok(solution) => candidates.push(evaluate_shape_at(
+                    ctx,
+                    snapshot,
+                    trade,
+                    eval,
+                    solution.amount_in,
+                )?),
+                Err(err) if err.is_trade_local() => {}
+                Err(err) => return Err(err),
+            }
         }
-        Err(first_floor_breach.unwrap_or_else(|| {
-            RoutingError::Infeasible("no candidate route for the residual trade".to_owned())
-        }))
+        Ok((at_scale, candidates))
     }
 
     fn route_single_net_trade(
@@ -824,12 +837,6 @@ fn search_trade<C: SolveClock>(
 
     // Stage 3 & 4: Discontinuous fixed-gas active-set pruning + exact U256 sequential replay.
     let s3_t0 = gate.now_us();
-    let gas_ctx = GasContext {
-        gas_price_wei: request.gas_price_wei,
-        l1_base_fee_wei: request.l1_base_fee_wei,
-        base_currency: request.base_currency,
-        output_token_id: trade.token_out_id,
-    };
     let search = select_active_sets_with_fixed_gas(
         snapshot,
         ctx.chain,
@@ -839,7 +846,7 @@ fn search_trade<C: SolveClock>(
         request.max_splits,
         request.max_slippage_bps,
         top_m,
-        gas_ctx,
+        gas_context(request, trade),
         gate,
     )?;
     let stage3_us = gate.elapsed_us(s3_t0).saturating_sub(search.replay_us);
@@ -902,6 +909,108 @@ fn validate_request(snapshot: &PoolSnapshot, request: &RouteRequest) -> Result<(
     Ok(())
 }
 
+/// Takes the first of `candidates` whose floors reach every contributor's reference floor
+/// (`enforce_reference_floors`), or reports the first breach.
+fn finish_v2_trade<C: SolveClock>(
+    ctx: &SolveCtx<'_, '_, C>,
+    snapshot: &PoolSnapshot,
+    trade: &NetExternalTrade,
+    progress: Progress,
+    found: &TradeSearch,
+    candidates: SmallVec<[EvaluatedActiveSet; 8]>,
+) -> Result<RoutedTrade, RoutingError> {
+    let total_us = ctx.gate.elapsed_us(progress.total_start);
+    let base_telemetry =
+        found.telemetry(progress, total_us, ConvexBackendUsed::SinglePathIncumbent);
+    let mut first_breach: Option<RoutingError> = None;
+    for eval in candidates {
+        let allocations = allocate_trade_proceeds(
+            &ctx.request.demands,
+            trade,
+            eval.replay.total_amount_in,
+            eval.replay.total_amount_out,
+            eval.replay.total_min_amount_out,
+        )?;
+        if let Err(breach) = enforce_reference_floors(&allocations) {
+            first_breach.get_or_insert(breach);
+            continue;
+        }
+        let best_spot_out = best_spot_reference_output(
+            snapshot,
+            &found.subgraph.paths,
+            eval.replay.total_amount_in,
+        );
+        return Ok(RoutedTrade {
+            kind: trade.kind,
+            token_in: trade.token_in,
+            token_out: trade.token_out,
+            amount_in: eval.replay.total_amount_in,
+            amount_out: eval.replay.total_amount_out,
+            min_amount_out: eval.replay.total_min_amount_out,
+            price_impact_bps: compute_price_impact_bps(best_spot_out, eval.replay.total_amount_out),
+            legs: eval.replay.legs,
+            allocations,
+            expected_gas_units: eval.total_gas_units,
+            gas_cost_base: eval.gas_cost_base,
+            gas_cost_out_token: eval.gas_cost_out_token,
+            telemetry: SolverTelemetry {
+                solver_backend: Some(eval.backend),
+                ..base_telemetry
+            },
+        });
+    }
+    Err(first_breach.unwrap_or_else(|| {
+        RoutingError::Infeasible("no candidate route for the residual trade".to_owned())
+    }))
+}
+
+/// Least input in `1..=ceiling` whose replay through `shape` covers `amount_out`.
+fn cover_with_shape<C>(
+    ctx: &SolveCtx<'_, '_, C>,
+    snapshot: &PoolSnapshot,
+    shape: &SplitShape,
+    amount_out: U256,
+    ceiling: U256,
+) -> Result<ExactOutSolution, RoutingError> {
+    let slippage_bps = ctx.request.max_slippage_bps;
+    solve_exact_in_for_out(amount_out, ceiling, |amount_in| {
+        shape
+            .replay(snapshot, ctx.chain, amount_in, slippage_bps)
+            .map(|replay| replay.total_amount_out)
+    })
+}
+
+/// Re-evaluates the split shape of `eval`, gas included, at `amount_in`.
+fn evaluate_shape_at<C>(
+    ctx: &SolveCtx<'_, '_, C>,
+    snapshot: &PoolSnapshot,
+    trade: &NetExternalTrade,
+    eval: &EvaluatedActiveSet,
+    amount_in: U256,
+) -> Result<EvaluatedActiveSet, RoutingError> {
+    let paths: SmallVec<[&CandidatePath; 8]> = eval.shape.paths.iter().collect();
+    evaluate_active_set(
+        snapshot,
+        ctx.chain,
+        &paths,
+        &eval.shape.weights,
+        amount_in,
+        ctx.request.max_slippage_bps,
+        gas_context(ctx.request, trade),
+        eval.backend,
+    )
+}
+
+/// Gas pricing of `trade`'s legs, valued in its output token.
+const fn gas_context(request: &RouteRequest, trade: &NetExternalTrade) -> GasContext {
+    GasContext {
+        gas_price_wei: request.gas_price_wei,
+        l1_base_fee_wei: request.l1_base_fee_wei,
+        base_currency: request.base_currency,
+        output_token_id: trade.token_out_id,
+    }
+}
+
 /// Checks that `route_v2` accepts the request: flow-only netting and demand indices that fit the
 /// `u16` contributor lists of [`TradeOutcome::Unroutable`].
 fn validate_v2_request(request: &RouteRequest) -> Result<(), RoutingError> {
@@ -916,21 +1025,6 @@ fn validate_v2_request(request: &RouteRequest) -> Result<(), RoutingError> {
         ));
     }
     Ok(())
-}
-
-/// Fails with the first contributor whose enforceable floor share falls below its
-/// `min_amount_out`.
-fn check_contributor_floors(allocations: &[PositionAllocation]) -> Result<(), RoutingError> {
-    allocations
-        .iter()
-        .find(|alloc| alloc.enforceable_min_amount_out < alloc.min_amount_out)
-        .map_or(Ok(()), |alloc| {
-            Err(RoutingError::InsufficientOutput {
-                demand_index: alloc.demand_index,
-                enforceable_out: alloc.enforceable_min_amount_out,
-                min_required: alloc.min_amount_out,
-            })
-        })
 }
 
 /// Applies `legs` in execution order to `working`, so later trades see post-trade pool state.

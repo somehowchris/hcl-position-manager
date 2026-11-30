@@ -12,11 +12,11 @@ use hpm_pool_state::{
     TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes,
 };
 use hpm_routing::{
-    BudgetGate, ConvexRouter, GasContext, MonotonicClock, PathFamilies, ProtocolMask, RouteRequest,
-    RoutingScratchpad, SolveBudget, TokenDemand, clmm_sqrt_ratio_at_tick,
+    BudgetGate, ConvexRouter, GasContext, MonotonicClock, NettingMode, PathFamilies, ProtocolMask,
+    RouteRequest, RoutingScratchpad, SolveBudget, TokenDemand, clmm_sqrt_ratio_at_tick,
     extract_candidate_subgraph, filter_eligible_pools, quantize_split_amounts_u256,
     replay_split_sequential, select_active_sets_with_fixed_gas, solve_clarabel_conic,
-    solve_fast_convex_split,
+    solve_exact_in_for_out, solve_fast_convex_split,
 };
 
 const fn synth_address(id: u32) -> Address {
@@ -450,5 +450,66 @@ fn bench_routing(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_routing);
+/// Desired-state routing (design §5.5): `route_v2` with flow-only netting and the deterministic
+/// budget, for an exact-input bucket and an exact-output deficit on the 10k-pool snapshot.
+fn bench_route_v2(c: &mut Criterion) {
+    let Some((snap, block_ref)) = build_10k_pool_benchmark_snapshot() else {
+        return;
+    };
+    let weth_asset = AssetId::erc20(Chain::Base, synth_address(1));
+    let usdc_asset = AssetId::erc20(Chain::Base, synth_address(2));
+    let v2_request = |demand: TokenDemand| {
+        let mut request = RouteRequest::single_swap(block_ref, demand, usdc_asset, 50_000_000);
+        request.netting = NettingMode::FlowOnly;
+        request.budget = SolveBudget::DETERMINISTIC;
+        request
+    };
+    let spend = v2_request(TokenDemand::simple(
+        weth_asset,
+        usdc_asset,
+        U256::from(150_000_000_000_000_000_000u128), // 150 WETH
+        U256::ZERO,
+    ));
+    let cover = v2_request(TokenDemand::cover_deficit(
+        weth_asset,
+        usdc_asset,
+        U256::from(150_000_000_000_000_000_000u128), // spend ceiling: 150 WETH
+        U256::from(120_000_000_000u64),              // exactly 120,000 USDC
+        U256::ZERO,
+    ));
+
+    let mut group = c.benchmark_group("hpm_routing_v2_10k");
+    group.bench_function("e2e_route_v2_spend_bucket_deterministic", |b| {
+        let mut router = ConvexRouter::new();
+        b.iter(|| router.route_v2(black_box(&snap), black_box(&spend)).ok());
+    });
+    group.bench_function("e2e_route_v2_cover_deficit_bisection", |b| {
+        let mut router = ConvexRouter::new();
+        b.iter(|| router.route_v2(black_box(&snap), black_box(&cover)).ok());
+    });
+
+    // The bisection alone, over an exact constant-product replay (no Stage 1 to 3).
+    let reserve = U256::from(20_000_000_000_000u64);
+    let replay = |amount_in: U256| {
+        let fee_in = amount_in.saturating_mul(U256::from(9_970u64));
+        let numerator = fee_in.saturating_mul(reserve);
+        let denominator = reserve
+            .saturating_mul(U256::from(10_000u64))
+            .saturating_add(fee_in);
+        Ok(numerator.checked_div(denominator).unwrap_or(U256::ZERO))
+    };
+    group.bench_function("exact_out_bisection_constant_product", |b| {
+        b.iter(|| {
+            solve_exact_in_for_out(
+                black_box(U256::from(120_000_000_000u64)),
+                black_box(U256::from(1_000_000_000_000u64)),
+                replay,
+            )
+            .ok()
+        });
+    });
+    group.finish();
+}
+
+criterion_group!(benches, bench_routing, bench_route_v2);
 criterion_main!(benches);
