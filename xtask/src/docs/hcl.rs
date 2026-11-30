@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use hpm_domain::diag::DiagSchema;
 use hpm_domain::{DiagCode, SCHEMA_VERSION, Severity};
 use hpm_hcl::{
     BLOCK_SCHEMAS, BUILTIN_SPECS, BlockSchemaSpec, BuiltinSpec, MAX_COMPREHENSION_ITEMS,
@@ -85,7 +86,7 @@ fn emit_diagnostics_json(files: &mut GeneratedFiles) -> Result<(), String> {
                 "severity": code.default_severity(),
                 "category": code.category(),
                 "summary": code.summary(),
-                "since_schema": code.since_schema(),
+                "since_schema": code.since_schema().as_str(),
             })
         })
         .collect();
@@ -609,10 +610,6 @@ const DIAG_SUMMARIES: &[(&str, &str)] = &[
         "E6001",
         "A required observation is unknown, unavailable, or too stale to accept.",
     ),
-    (
-        "E6100",
-        "An observation is not consistent with the pinned block.",
-    ),
 ];
 
 fn diag_summary(code: DiagCode) -> String {
@@ -642,8 +639,8 @@ fn prefix_matches_severity(code: DiagCode) -> bool {
     }
 }
 
-/// Schema version whose codes the diagnostics page lists under a rollout banner until DS-6.
-const ROLLOUT_SCHEMA: &str = "2.0.0";
+/// Schema whose codes the diagnostics page lists under a rollout banner until DS-6.
+const ROLLOUT_SCHEMA: DiagSchema = DiagSchema::V2;
 
 /// Status label of the rollout banner (design §5.12 "Docs").
 const ROLLOUT_BANNER: &str = "Schema 2.0.0, rolling out in DS-1 to DS-4b";
@@ -681,12 +678,13 @@ fn emit_hcl_diagnostics_mdx(files: &mut GeneratedFiles) {
     push_diag_sections(&mut out, &released, "##");
 
     if !rolling_out.is_empty() {
+        let schema = ROLLOUT_SCHEMA.as_str();
         let _ = write!(
             out,
-            "\n## Schema {ROLLOUT_SCHEMA}\n\n\
+            "\n## Schema {schema}\n\n\
              <StatusPill kind=\"roadmap\" label=\"{ROLLOUT_BANNER}\" />\n\n\
-             These codes apply to desired-state strategies (`schema_version = \"{ROLLOUT_SCHEMA}\"`). \
-             Each one is reported once the part of schema {ROLLOUT_SCHEMA} that checks it ships.\n",
+             These codes apply to desired-state strategies (`schema_version = \"{schema}\"`). \
+             Each one is reported once the part of schema {schema} that checks it ships.\n",
         );
         push_diag_sections(&mut out, &rolling_out, "###");
     }
@@ -875,7 +873,7 @@ mod tests {
             .get("docs/pages/reference/hcl/diagnostics.mdx")
             .expect("diagnostics page generated");
         let (released, rolling_out) = page
-            .split_once(&format!("\n## Schema {ROLLOUT_SCHEMA}\n"))
+            .split_once(&format!("\n## Schema {}\n", ROLLOUT_SCHEMA.as_str()))
             .expect("rollout section");
         assert!(
             rolling_out.contains(&format!(
@@ -922,7 +920,7 @@ mod tests {
             );
             assert_eq!(
                 entry.get("since_schema"),
-                Some(&json!(code.since_schema())),
+                Some(&json!(code.since_schema().as_str())),
                 "{code}"
             );
         }

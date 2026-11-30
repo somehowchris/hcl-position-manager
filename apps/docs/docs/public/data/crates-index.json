@@ -295,7 +295,7 @@
       "name": "hpm-domain",
       "public_api_counts": {
         "consts": 2,
-        "enums": 44,
+        "enums": 45,
         "functions": 2,
         "structs": 78,
         "traits": 0,
