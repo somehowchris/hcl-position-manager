@@ -7,6 +7,10 @@
 //!   deduplicated.
 //! - `RiskMandate::canonical_hash` writes sorted stable tags (`chain_id`, `protocol.tag()`) via
 //!   domain-separated BLAKE3, independent of JSON formatting or enum declaration order.
+//! - Schema 2.0.0 [`MandateV2`] rejects unknown fields, an empty name or protocol slug, and
+//!   duplicate chains, protocols or recipient names. `MandateV2::canonical_hash` writes chains by
+//!   ascending chain id, protocol slugs in full, recipients by name and outflow caps sorted, so
+//!   neither insertion order nor enum declaration order changes it.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -304,8 +308,9 @@ impl RiskMandate {
     }
 }
 
-/// Custom visitor rejecting duplicate elements in JSON arrays for sets (`chains`, `protocols`).
-fn deserialize_unique_set<'de, D, T>(deserializer: D) -> Result<BTreeSet<T>, D::Error>
+/// Custom visitor rejecting duplicate elements in JSON arrays for sets (`chains`, `protocols`,
+/// Safe owners and modules).
+pub(crate) fn deserialize_unique_set<'de, D, T>(deserializer: D) -> Result<BTreeSet<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de> + Ord + fmt::Display,
@@ -328,15 +333,77 @@ where
         {
             let mut set = BTreeSet::new();
             while let Some(elem) = seq.next_element::<T>()? {
-                if !set.insert(elem) {
-                    return Err(de::Error::custom("duplicate entry in mandate set"));
+                if set.contains(&elem) {
+                    return Err(de::Error::custom(format_args!("duplicate entry `{elem}`")));
                 }
+                set.insert(elem);
             }
             Ok(set)
         }
     }
 
     deserializer.deserialize_seq(UniqueSetVisitor(core::marker::PhantomData))
+}
+
+/// Custom visitor rejecting duplicate keys in JSON objects (`recipients`), where serde's default
+/// map would keep the last value silently.
+fn deserialize_unique_map<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord + fmt::Display,
+    V: Deserialize<'de>,
+{
+    struct UniqueMapVisitor<K, V>(core::marker::PhantomData<(K, V)>);
+
+    impl<'de, K, V> de::Visitor<'de> for UniqueMapVisitor<K, V>
+    where
+        K: Deserialize<'de> + Ord + fmt::Display,
+        V: Deserialize<'de>,
+    {
+        type Value = BTreeMap<K, V>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map with no duplicate keys")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: de::MapAccess<'de>,
+        {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = access.next_entry::<K, V>()? {
+                if map.contains_key(&key) {
+                    return Err(de::Error::custom(format_args!("duplicate key `{key}`")));
+                }
+                map.insert(key, value);
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueMapVisitor(core::marker::PhantomData))
+}
+
+/// Deserialises a mandate name, rejecting an empty or blank one.
+fn deserialize_mandate_name<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    if name.trim().is_empty() {
+        return Err(de::Error::custom("risk mandate name cannot be empty"));
+    }
+    Ok(name)
+}
+
+/// Deserialises protocol slugs with [`deserialize_unique_set`], rejecting an empty slug.
+fn deserialize_protocol_slugs<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    let slugs: BTreeSet<String> = deserialize_unique_set(deserializer)?;
+    if slugs.iter().any(String::is_empty) {
+        return Err(de::Error::custom("protocol slug cannot be empty"));
+    }
+    Ok(slugs)
 }
 
 #[derive(Deserialize)]
@@ -393,13 +460,14 @@ impl<'de> Deserialize<'de> for RiskMandate {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MandateV2 {
-    /// Mandate label.
+    /// Mandate label (not blank).
+    #[serde(deserialize_with = "deserialize_mandate_name")]
     pub name: String,
     /// Chains positions may sit on.
     #[serde(deserialize_with = "deserialize_unique_set")]
     pub chains: BTreeSet<Chain>,
-    /// Protocol slugs of the provider modules positions may use.
-    #[serde(deserialize_with = "deserialize_unique_set")]
+    /// Protocol slugs of the provider modules positions may use (none empty).
+    #[serde(deserialize_with = "deserialize_protocol_slugs")]
     pub protocols: BTreeSet<String>,
     /// Maximum swap slippage.
     pub max_slippage_bps: Bps,
@@ -413,7 +481,8 @@ pub struct MandateV2 {
     pub allow_metamorphic: bool,
     /// Lending health band, if the mandate allows lending positions.
     pub health: Option<HealthBand>,
-    /// External recipients by name.
+    /// External recipients by name; a name declared twice is rejected, never overwritten.
+    #[serde(deserialize_with = "deserialize_unique_map")]
     pub recipients: BTreeMap<String, RecipientDecl>,
     /// Outflow caps per recipient and asset.
     pub outflow_caps: Vec<OutflowCap>,
@@ -530,9 +599,10 @@ impl OutflowCap {
     }
 }
 
-/// Writes a collection length as a `u64`.
-fn write_len(w: &mut CanonicalWriter, len: usize) {
-    w.write_u64(u64::try_from(len).unwrap_or(u64::MAX));
+/// Writes a collection count as a `u32`, the width of every count in the v1 mandate hash and
+/// the intent id (design §5.4.4).
+pub(crate) fn write_len(w: &mut CanonicalWriter, len: usize) {
+    w.write_u32(u32::try_from(len).unwrap_or(u32::MAX));
 }
 
 /// Writes the chain id, then `0` for the native asset or `1` and the token address.
@@ -744,7 +814,7 @@ mod mandate_v2_tests {
     fn mandate_v2_hash_golden() {
         assert_eq!(
             mandate().canonical_hash(),
-            b256!("0x929eb7d0905ce09b3afcf95ce36821d0c9b20fea79e655aac68d19b8c93db78a"),
+            b256!("0x681e428ed4bb333df02755c4122db6d266e8c1629e54e9f195bfcec65978521a"),
             "golden"
         );
     }
@@ -789,5 +859,38 @@ mod mandate_v2_tests {
             serde_json::from_value::<MandateV2>(json).is_err(),
             "unknown field"
         );
+
+        for (field, value) in [
+            ("name", serde_json::json!("  ")),
+            ("protocols", serde_json::json!(["", "lending"])),
+            ("protocols", serde_json::json!(["vault", "vault"])),
+        ] {
+            let mut json = serde_json::to_value(mandate()).expect("serialises");
+            if let Some(object) = json.as_object_mut() {
+                object.insert(field.to_owned(), value.clone());
+            }
+            assert!(
+                serde_json::from_value::<MandateV2>(json).is_err(),
+                "{field} = {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn mandate_v2_rejects_a_recipient_declared_twice() {
+        let text = serde_json::to_string(&mandate()).expect("serialises");
+        let first = serde_json::to_string(&RecipientDecl {
+            chain: Chain::Base,
+            address: TREASURY,
+        })
+        .expect("serialises");
+        let duplicated = text.replacen(
+            "\"recipients\":{",
+            &format!("\"recipients\":{{\"ops\":{first},"),
+            1,
+        );
+        assert_ne!(duplicated, text, "the recipients object was found");
+        let err = serde_json::from_str::<MandateV2>(&duplicated).expect_err("duplicate key");
+        assert!(err.to_string().contains("duplicate key `ops`"), "{err}");
     }
 }
