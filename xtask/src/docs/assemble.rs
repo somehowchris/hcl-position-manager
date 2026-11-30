@@ -27,13 +27,17 @@ use std::process::Command;
 use serde_json::json;
 
 use super::sha256_hex;
-use crate::heldout::{self, HELD_OUT, HeldOut};
+use crate::heldout::{self, HeldOut};
 
 const DEFAULT_BASE_PATH: &str = "/hcl-position-manager";
 const DEFAULT_SITE_ORIGIN: &str = "https://somehowchris.github.io";
 const MAX_LLMS_TXT_TOKENS: usize = 4_000;
 
-pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, String> {
+pub(super) fn run(
+    workspace_root: &Path,
+    args: &[String],
+    held_out: &[HeldOut],
+) -> Result<String, String> {
     let mut base_path = String::from(DEFAULT_BASE_PATH);
     let mut site_origin = String::from(DEFAULT_SITE_ORIGIN);
     let mut skip_rustdoc = false;
@@ -76,6 +80,9 @@ pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
     }
 
     let canonical_prefix = format!("{site_origin}{base_path}");
+
+    // Theme diagnostics include published paths. Screen Vocs output before those paths can be logged.
+    heldout_free_site(&dist_public, held_out)?;
 
     // 0a. Built-site theme contract: one `_root` stylesheet, no inline styles, no Ask AI, and every
     //     hook, element, token and slot the theme relies on still rendered by Vocs. It reads only
@@ -124,7 +131,7 @@ pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
         .map_err(|e| format!("failed writing .nojekyll: {e}"))?;
 
     // 6. No held-out benchmark address anywhere in what is published (ADR-010).
-    let published = heldout_free_site(&dist_public, &HELD_OUT)?;
+    let published = heldout_free_site(&dist_public, held_out)?;
 
     Ok(format!(
         "xtask docs assemble PASS: {} rustdoc crates mounted, {} root .md mirrors (0 collisions), {contract}, /llms.txt = ~{} tok (<= {}), 4 topic shards + /docs-manifest.json ({} entries) + .nojekyll written, 0 held-out addresses in {} published files",
@@ -143,7 +150,13 @@ pub(super) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
 /// of files.
 fn heldout_free_site(dist_public: &Path, held_out: &[HeldOut]) -> Result<usize, String> {
     let mut files = Vec::new();
-    collect_all_files(dist_public, &mut files)?;
+    collect_all_files(dist_public, &mut files).map_err(|error| {
+        if heldout::sightings(error.as_bytes(), held_out).is_empty() {
+            error
+        } else {
+            String::from("failed inspecting a redacted published path")
+        }
+    })?;
     files.sort();
     let mut found = Vec::new();
     for path in &files {
@@ -716,7 +729,7 @@ fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 mod tests {
     use std::fmt::Write as _;
 
-    use super::{heldout_free_site, render_rustdoc_index_html};
+    use super::{heldout_free_site, render_rustdoc_index_html, run};
     use crate::docs::theme::hex_colours;
     use crate::heldout::{self, HeldOut, digest_of};
     use crate::scratch::Scratch;
@@ -741,6 +754,25 @@ mod tests {
 
     /// A synthetic stand-in; the real held-out addresses never appear in `xtask`.
     const PLANTED: &str = "0x5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de";
+
+    #[test]
+    fn assemble_redacts_published_paths_before_the_theme_gate() {
+        let scratch = Scratch::new("assemble-theme-heldout");
+        let public = "apps/docs/docs/dist/public";
+        scratch.write(&format!("{public}/assets/fixture.txt"), "");
+        scratch.write(&format!("{public}/holders/{PLANTED}.html"), "<p>holder</p>");
+
+        let theme_error = run(scratch.root(), &[], &[]).expect_err("missing theme stylesheet");
+        assert!(theme_error.contains("docs theme contract failed"));
+        assert!(theme_error.contains(PLANTED));
+
+        let error = run(scratch.root(), &[], &held_out()).expect_err("held-out published path");
+        assert!(error.contains(
+            "[redacted published path]: held-out benchmark address HO-T1 in the published path"
+        ));
+        assert!(!error.contains(PLANTED));
+        assert!(!error.contains("docs theme contract failed"));
+    }
 
     #[test]
     fn assemble_fails_on_a_heldout_address_in_built_output() {

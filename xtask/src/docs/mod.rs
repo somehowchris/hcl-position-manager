@@ -47,7 +47,7 @@ pub(crate) fn run(workspace_root: &Path, args: &[String]) -> Result<String, Stri
         "generate" => run_generate(workspace_root),
         "check" => check::run(workspace_root),
         "check-hcl" => check::run_check_hcl_only(workspace_root),
-        "assemble" => assemble::run(workspace_root, rest),
+        "assemble" => assemble::run(workspace_root, rest, &crate::heldout::HELD_OUT),
         other => Err(format!(
             "unknown `xtask docs` subcommand '{other}'; expected generate, check, check-hcl, or assemble"
         )),
