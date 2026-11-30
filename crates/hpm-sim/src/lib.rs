@@ -1,6 +1,6 @@
 #![doc = include_str!("../README.md")]
 
-//! 100% Local REVM (`=42.0.1`) + Alloy EVM (`=0.38.0`) + Base EVM (`1.4.2`) Simulation Engine.
+//! 100% Local REVM (`=43.0.3`) + Alloy EVM (`=0.39.0`) + Base EVM (`990694f`) Simulation Engine.
 //!
 //! Zero external simulation APIs, zero first-party `dyn` trait objects, zero `unsafe`, and zero
 //! silent empty-account or chain-rule fallbacks (`SPEC-03`):
@@ -9,8 +9,8 @@
 //!   EIP-1898 block-hash-pinned [`ErpcForkDb`] with per-candidate [`revm::database::CacheDB`]
 //!   overlays.
 //! - [`chain_rules`]: Explicit closed-enum [`ChainSimulator`] for Ethereum Mainnet (Osaka/BPO2)
-//!   and Base Mainnet (Jovian/Azul/Beryl/Cobalt + Fjord L1 DA fee + Jovian operator fee), failing
-//!   closed with [`SimError::UnsupportedFork`] on unknown chain rules (`FC-08`).
+//!   and Base Mainnet (Jovian/Azul/Beryl/Cobalt/Denim + Fjord L1 DA fee + Jovian operator fee),
+//!   failing closed with [`SimError::UnsupportedFork`] on unknown chain rules (`FC-08`).
 //! - [`inspector`]: Static-dispatch [`HpmInspector`] recording call trees, emitted logs, Gnosis
 //!   Safe `ExecutionFromModuleFailure` silent module failures, and `SELFDESTRUCT` traces.
 //! - [`decode`]: Standard `Error(string)`, `Panic(uint256)`, `HpmPostConditionGuard` custom error,
