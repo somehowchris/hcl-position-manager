@@ -20,8 +20,8 @@
 use core::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use alloy_primitives::{Address, U256};
-use hpm_domain::{AssetId, CostBasisMethod, PositionId};
+use alloy_primitives::{Address, U256, U512};
+use hpm_domain::{AssetId, CostBasisMethod, PositionId, Sign};
 use hpm_kernel::{KernelMathError, Rounding};
 use serde::{Deserialize, Serialize};
 
@@ -746,24 +746,35 @@ impl LotLedger {
     /// (when `StartNAV` is `0` for a fresh ledger initialized before first deposit).
     ///
     /// A claimed reward enters inventory with its claim-time value as cost basis, so without the
-    /// ordinary-income term the identity would be off by exactly that value.
+    /// ordinary-income term the identity would be off by exactly that value. The terms, with
+    /// `UnrealizedPnL` taken as `EndNAV` less every open lot's basis, are summed exactly in 512
+    /// bits: terms of opposite sign cancel however large they are, so the check never fails on a
+    /// ledger whose counters every booking kept within 256 bits.
     ///
     /// # Errors
     ///
-    /// Returns [`AccountingError::Math`] on overflow.
+    /// Returns [`AccountingError::Math`] if the 512-bit sum overflows, which would take 2^256
+    /// open lots.
     pub fn verify_pnl_conservation(
         &self,
         start_nav_base: U256,
         end_nav_base: U256,
     ) -> Result<bool, AccountingError> {
-        let nav_delta = SignedU256::from_diff(end_nav_base, start_nav_base);
-        let lhs = nav_delta.checked_sub(self.cumulative_external_cashflow)?;
-        let unrealized = self.unrealized_pnl_base(end_nav_base)?;
-        let rhs = self
-            .cumulative_realized_pnl
-            .checked_add(unrealized)?
-            .checked_add(SignedU256::positive(self.cumulative_ordinary_income_base))?;
-        Ok(lhs == rhs)
+        // ΔNAV − CF − (realised + unrealised + income) == 0, with unrealised = EndNAV − open basis.
+        let mut gap = ExactSum::default();
+        for term in [
+            SignedU256::from_diff(end_nav_base, start_nav_base),
+            self.cumulative_external_cashflow.negate(),
+            self.cumulative_realized_pnl.negate(),
+            SignedU256::negative(end_nav_base),
+            SignedU256::negative(self.cumulative_ordinary_income_base),
+        ] {
+            gap.add(term)?;
+        }
+        for lot in self.lots.values().flatten() {
+            gap.add(SignedU256::positive(lot.remaining_cost_base))?;
+        }
+        Ok(gap.is_zero())
     }
 }
 
@@ -1099,4 +1110,31 @@ fn split_off(lot: &mut TaxLot, quantity: U256) -> Result<TaxLot, AccountingError
         remaining_cost_base: cost,
         ..lot.clone()
     })
+}
+
+/// Exact sum of signed 256-bit terms: positive and negative terms accumulate apart in 512 bits,
+/// so terms of opposite sign cancel exactly however large the partial sums grow.
+#[derive(Default)]
+struct ExactSum {
+    positive: U512,
+    negative: U512,
+}
+
+impl ExactSum {
+    /// Adds `term`.
+    fn add(&mut self, term: SignedU256) -> Result<(), AccountingError> {
+        let side = match term.sign() {
+            Sign::Positive => &mut self.positive,
+            Sign::Negative => &mut self.negative,
+        };
+        *side = side
+            .checked_add(U512::from(term.magnitude()))
+            .ok_or(KernelMathError::Overflow)?;
+        Ok(())
+    }
+
+    /// Returns `true` iff the terms sum to zero.
+    fn is_zero(&self) -> bool {
+        self.positive == self.negative
+    }
 }
