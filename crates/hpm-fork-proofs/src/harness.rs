@@ -196,14 +196,15 @@ impl EphemeralAnvilHarness {
     pub async fn spawn(cfg: AnvilLaunchConfig) -> Result<Self, ForkProofError> {
         cfg.validate()?;
         // Copying, hashing and running the build blocks; keep it off the async workers.
-        let node = cfg.node.clone();
-        let executable = Arc::new(
-            tokio::task::spawn_blocking(move || node.qualify())
-                .await
-                .map_err(|e| ForkProofError::AnvilProcess {
-                    detail: format!("node qualification did not finish: {e}"),
-                })??,
-        );
+        let (cfg, qualified) = tokio::task::spawn_blocking(move || {
+            let qualified = cfg.node.qualify();
+            (cfg, qualified)
+        })
+        .await
+        .map_err(|e| ForkProofError::AnvilProcess {
+            detail: format!("node qualification did not finish: {e}"),
+        })?;
+        let executable = Arc::new(qualified?);
         for attempt in 1..=PORT_ATTEMPTS {
             let port = reserve_loopback_port()?;
             if let Some(harness) = Self::launch(&cfg, &executable, port).await? {
