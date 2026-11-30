@@ -10,8 +10,8 @@
 //!   and zero-error `hpm-hcl` compilation of every declarative `.hcl` module under `protocols/`.
 //! - `alloc-budget`: AST (`syn`) telemetry gate (`BL-112` / `ADR-024`) counting non-test
 //!   `.clone()`, `.cloned()`, `.clone_from(`, `.to_owned()`, and `.to_string()` across
-//!   `crates/*/src/**/*.rs` & `bins/*/src/**/*.rs` with `--max-clones <N>` and
-//!   `--fail-on-regression` enforcement.
+//!   `crates/*/src/**/*.rs` & `bins/*/src/**/*.rs`; `--fail-on-regression` enforces the per-crate
+//!   ceilings of `xtask/alloc-budget.toml` (DD-47), `--max-clones <N>` a workspace-wide cap.
 //! - `emit-ui-fixtures`: emits `fixtures/ui/openapi.json` and 10 deterministic golden JSON UI
 //!   scenario fixtures produced directly from real Rust DTOs (`SPEC-09 §4.6.1`, `SPEC-11 §1.3`).
 //! - `check-heldout`: scans every tracked text file for held-out benchmark addresses (by SHA-256
