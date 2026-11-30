@@ -11,10 +11,10 @@
 //!   goes through. It rejects unknown fields, a blank name, an empty protocol slug, duplicate
 //!   chains, protocols or recipient names, two recipient names for one chain and address, and
 //!   inconsistent outflow caps (an unlisted recipient, an asset off the recipient's chain, a
-//!   zero-length period, two caps for one recipient, asset and period). It keeps its caps in
-//!   hash order, so `==` and `MandateV2::canonical_hash` agree;
-//!   the hash writes chains by ascending chain id, protocol slugs in full and recipients by name,
-//!   so neither insertion order nor enum declaration order changes it.
+//!   zero-length period, two caps for one recipient and asset). It keeps its caps in hash order,
+//!   so `==` and `MandateV2::canonical_hash` agree; the hash writes chains by ascending chain id,
+//!   protocol slugs in full and recipients by name, so neither insertion order nor enum
+//!   declaration order changes it.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -445,7 +445,7 @@ impl<'de> Deserialize<'de> for RiskMandate {
 /// holds its invariants: a name that is not blank, no empty protocol slug, no two recipient names
 /// for one chain and address (outflows are counted per address), and outflow caps that each name
 /// a listed recipient, cap an asset on that recipient's chain over a period of at least one
-/// second, and are unique per recipient, asset and period. The caps are kept in hash order,
+/// second, and are unique per recipient and asset (DD-27). The caps are kept in hash order,
 /// so two mandates whose caps differ only in order are equal and hash alike
 /// ([`MandateV2::canonical_hash`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -485,7 +485,7 @@ pub struct MandateV2Parts {
     /// are two names for one chain and address.
     #[serde(deserialize_with = "deserialize_unique_map")]
     pub recipients: BTreeMap<String, RecipientDecl>,
-    /// Outflow caps per recipient, asset and period, in any order.
+    /// Outflow caps, at most one per recipient and asset, in any order.
     pub outflow_caps: Vec<OutflowCap>,
 }
 
@@ -501,9 +501,9 @@ pub struct RecipientDecl {
 
 /// Maximum amount of one asset a recipient may receive per rolling period.
 ///
-/// A recipient may have several caps on one asset with different periods (a daily and a weekly
-/// cap); every one of them is enforced. Two caps for the same recipient, asset and period are
-/// rejected ([`MandateError::DuplicateCap`]).
+/// A recipient has at most one cap per asset (DD-27): the observed outflow is one sum per
+/// recipient address and asset over the cap's period (design §4.2), so a second cap on the same
+/// asset, over any period, is rejected ([`MandateError::DuplicateCap`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutflowCap {
@@ -566,15 +566,13 @@ pub enum MandateError {
         /// Capped asset.
         asset: AssetId,
     },
-    /// Two outflow caps share a recipient, asset and period.
-    #[error("two outflow caps of `{recipient}` for {asset} over {period_secs} s")]
+    /// Two outflow caps share a recipient and asset, whatever their periods.
+    #[error("two outflow caps of `{recipient}` for {asset}; a recipient has one cap per asset")]
     DuplicateCap {
         /// Recipient name of the caps.
         recipient: String,
         /// Capped asset.
         asset: AssetId,
-        /// Shared period, in seconds.
-        period_secs: u64,
     },
 }
 
@@ -612,8 +610,7 @@ impl MandateV2 {
             return Err(alias_error(core::mem::take(&mut parts.recipients), decl));
         }
         let mut caps = core::mem::take(&mut parts.outflow_caps);
-        // Grouped by what they limit, so two caps of one recipient, asset and period are
-        // neighbours.
+        // Grouped by what they limit, so two caps of one recipient and asset are neighbours.
         caps.sort_unstable_by(|a, b| a.identity().cmp(&b.identity()));
         let mut checked: Vec<OutflowCap> = Vec::with_capacity(caps.len());
         for cap in caps {
@@ -801,14 +798,13 @@ impl OutflowCap {
         (self.period_secs == 0).then_some(CapFault::ZeroPeriod)
     }
 
-    /// What a cap limits: its recipient, asset (chain id, then native or token) and period. No
-    /// two caps of a mandate share it.
-    fn identity(&self) -> (&str, u64, Option<Address>, u64) {
+    /// What a cap limits: its recipient and asset (chain id, then native or token). No two caps
+    /// of a mandate share it, whatever their periods (DD-27).
+    fn identity(&self) -> (&str, u64, Option<Address>) {
         (
             &self.recipient,
             self.asset.chain.chain_id().0,
             token_of(self.asset),
-            self.period_secs,
         )
     }
 
@@ -865,10 +861,7 @@ enum CapFault {
 impl CapFault {
     fn into_error(self, cap: OutflowCap) -> MandateError {
         let OutflowCap {
-            recipient,
-            asset,
-            period_secs,
-            ..
+            recipient, asset, ..
         } = cap;
         match self {
             Self::UnlistedRecipient => MandateError::UnlistedRecipient { recipient },
@@ -878,11 +871,7 @@ impl CapFault {
                 chain,
             },
             Self::ZeroPeriod => MandateError::ZeroPeriod { recipient, asset },
-            Self::Duplicate => MandateError::DuplicateCap {
-                recipient,
-                asset,
-                period_secs,
-            },
+            Self::Duplicate => MandateError::DuplicateCap { recipient, asset },
         }
     }
 }
@@ -944,6 +933,7 @@ mod mandate_v2_tests {
     const TREASURY: Address = address!("0x7777777777777777777777777777777777777777");
     const OPS: Address = address!("0x8888888888888888888888888888888888888888");
     const USDC: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    const WETH: Address = address!("0x4200000000000000000000000000000000000006");
 
     fn bps(raw: u32) -> Bps {
         Bps::new(raw).expect("valid bps")
@@ -955,6 +945,14 @@ mod mandate_v2_tests {
             asset: AssetId::erc20(Chain::Base, USDC),
             amount: U256::from(amount),
             period_secs,
+        }
+    }
+
+    /// A cap on Base ETH.
+    fn native_cap(recipient: &str, amount: u64, period_secs: u64) -> OutflowCap {
+        OutflowCap {
+            asset: AssetId::native(Chain::Base),
+            ..cap(recipient, amount, period_secs)
         }
     }
 
@@ -987,7 +985,7 @@ mod mandate_v2_tests {
             ]),
             outflow_caps: vec![
                 cap("treasury", 1_000, 86_400),
-                cap("treasury", 5_000, 604_800),
+                native_cap("treasury", 5_000, 604_800),
                 cap("ops", 10, 86_400),
             ],
         }
@@ -1072,7 +1070,7 @@ mod mandate_v2_tests {
             },
             |m| {
                 if let Some(c) = m.outflow_caps.first_mut() {
-                    c.asset = AssetId::native(Chain::Base);
+                    c.asset = AssetId::erc20(Chain::Base, WETH);
                 }
             },
             |m| {
@@ -1080,7 +1078,7 @@ mod mandate_v2_tests {
                     c.recipient = "ops".to_owned();
                 }
             },
-            |m| m.outflow_caps.push(cap("ops", 10, 3_600)),
+            |m| m.outflow_caps.push(native_cap("ops", 10, 3_600)),
             |m| {
                 m.outflow_caps.pop();
             },
@@ -1133,8 +1131,8 @@ mod mandate_v2_tests {
             .collect();
         assert_eq!(
             names,
-            [("ops", 86_400), ("treasury", 86_400), ("treasury", 604_800)],
-            "hash order"
+            [("ops", 86_400), ("treasury", 604_800), ("treasury", 86_400)],
+            "hash order: native before tokens"
         );
     }
 
@@ -1155,7 +1153,7 @@ mod mandate_v2_tests {
     fn mandate_v2_hash_golden() {
         assert_eq!(
             mandate().canonical_hash(),
-            b256!("0x681e428ed4bb333df02755c4122db6d266e8c1629e54e9f195bfcec65978521a"),
+            b256!("0x2b9782e3a9a590740f4568389d7ec94056e3f3a8de13ad6e127be7a31a9dea7b"),
             "golden"
         );
     }
@@ -1250,6 +1248,10 @@ mod mandate_v2_tests {
                 "a second cap for the same recipient, asset and period",
                 cap("treasury", 2_000, 86_400),
             ),
+            (
+                "a second cap for the same recipient and asset over another period",
+                cap("ops", 50, 604_800),
+            ),
             ("a repeated cap", cap("ops", 10, 86_400)),
         ];
         for (why, extra) in cases {
@@ -1271,6 +1273,8 @@ mod mandate_v2_tests {
             (off_chain, DiagCode::E3020),
             (cap("ops", 1, 0), DiagCode::E5035),
             (cap("treasury", 2_000, 86_400), DiagCode::E2001),
+            (cap("ops", 50, 604_800), DiagCode::E2001),
+            (native_cap("treasury", 1, 3_600), DiagCode::E2001),
         ];
         for (extra, code) in cases {
             let mut with_extra = parts();
@@ -1281,27 +1285,25 @@ mod mandate_v2_tests {
                 "{extra:?}"
             );
         }
+        // DD-27: one cap per recipient and asset. The observed outflow is one sum per recipient
+        // address and asset (design §4.2), so a weekly cap next to a daily one would be checked
+        // against a single window.
         let err = MandateV2::new({
             let mut p = parts();
-            p.outflow_caps.push(cap("treasury", 2_000, 86_400));
+            p.outflow_caps.push(cap("ops", 50, 604_800));
             p
         })
-        .expect_err("conflicting caps");
+        .expect_err("a daily and a weekly cap");
         assert_eq!(
             err.to_string(),
             format!(
-                "two outflow caps of `treasury` for {} over 86400 s",
+                "two outflow caps of `ops` for {}; a recipient has one cap per asset",
                 AssetId::erc20(Chain::Base, USDC)
             ),
             "the conflict is named"
         );
-
-        let mut daily_and_weekly = parts();
-        daily_and_weekly.outflow_caps.push(cap("ops", 50, 604_800));
-        assert!(
-            MandateV2::new(daily_and_weekly).is_ok(),
-            "one asset may be capped over several periods"
-        );
+        // `parts()` caps one recipient on two assets and one asset for two recipients.
+        assert_eq!(mandate().outflow_caps().len(), 3);
     }
 
     #[test]
