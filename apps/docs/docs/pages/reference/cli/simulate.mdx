@@ -1,26 +1,34 @@
 ---
 title: hpm simulate
-description: Lower concrete bytes + run local REVM 42 certification + 6-Zone Pre-Execution Safety Screen
+description: Lower a strategy to transactions, simulate them on a local fork (REVM), and show the pre-execution safety screen.
 ---
 
-# `hpm simulate`
+# hpm simulate
 
-Lower concrete bytes + run local REVM 42 certification + 6-Zone Pre-Execution Safety Screen
+Lower a strategy to transactions, simulate them on a local fork (REVM), and show the pre-execution safety screen.
+
+A successful run issues a simulation certificate. Pass its approval digest to `hpm execute --approve-digest`.
 
 ```bash
-hpm simulate [OPTIONS]
+hpm simulate [OPTIONS] <FILE>
 ```
 
-## Options & Arguments
+`<FILE>`: Path to the `.hcl` strategy file to simulate.
 
-| Argument / Flag | Required | Default | Possible Values | Description |
-| :--- | :---: | :--- | :--- | :--- |
-| `<FILE>` | yes | — | — | Path to the `.hcl` strategy file to lower and simulate in local REVM 42 |
-| `--backend` | no | — | — | Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`) |
-| `--sender` | no | — | — | Optional sender EOA address override (`0x...`) |
-| `--guard-address` | no | — | — | Optional deployed `HpmPostConditionGuard` contract address (`0x...`) for live fork verification |
-| `--rpc-url` | no | — | — | Optional explicit RPC URL for live EIP-1898 fork simulation (default: deterministic local REVM witness) |
-| `--var` | no | — | — | Input variable bindings (`KEY=VALUE`) |
-| `--json` | no | — | `true`, `false` | Emit machine-readable JSON output |
+## Options
 
-See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.
+| Option | Description |
+| :--- | :--- |
+| `--backend` | Execution backend override: `weiroll, makina, multicall3, raw_calldata` |
+| `--sender` | Sender address override |
+| `--guard-address` | Address of a deployed `HpmPostConditionGuard` |
+| `--rpc-url` | RPC URL for a live fork simulation |
+| `--var` | Input variable binding as `KEY=VALUE`; repeatable |
+| `--json` | Emit machine-readable JSON output |
+
+- `--guard-address`: Used for live fork verification.
+- `--rpc-url`: Without it, the simulation uses a deterministic local witness.
+
+Global flags, environment variables, and exit codes are listed in the [CLI reference](/reference/cli).
+
+Generated from the `hpm` CLI definition.

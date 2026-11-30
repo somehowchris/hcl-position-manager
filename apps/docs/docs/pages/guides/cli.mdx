@@ -1,26 +1,26 @@
 ---
-title: CLI Operator Guide
-description: End-to-end operator guide for the 11-subcommand hpm CLI, Flow DAG, 6-Zone Safety Screen, signing custody, sagas, routing, and historical analytics.
+title: Using the CLI
+description: Run a strategy from init to execute, read the safety screen, choose a signing mode, and inspect cross-chain runs.
 ---
 
-# `hpm` CLI Operator Guide
+# Using the CLI
 
-The `hpm` binary (`bins/hpm-cli`) exposes **11 subcommands** backed by `clap 4.5` (with native `HPM_*` environment-variable fallbacks) and `miette 7.6` source-annotated diagnostics.
+`hpm` is a prompt-driven CLI with no full-screen terminal UI. For a browser view, use the [Glacier Ledger web UI](/guides/web-ui).
 
-> **Honest UI note:** `hpm` provides a non-interactive/prompt-driven CLI (`NO_COLOR`-safe, deterministic JSON/NDJSON modes) and the browser-based [Glacier Ledger Web UI](/guides/web-ui). **No terminal TUI (`ratatui`/`crossterm`) exists today.**
+Output honors `NO_COLOR`. Pass `--format json` or `--format ndjson` for machine-readable output.
 
-## Strategy Lifecycle (`init` → `check` → `plan` → `simulate` → `execute` → `status`)
+## Strategy lifecycle
 
-1. **`hpm init`** creates `hpm.toml` and `strategies/main.hcl` pinned to live SHA-256 digests from `protocols/manifest.toml`.
-2. **`hpm check --strict`** runs Stage-0 pure evaluation + Stage-1 type/ABI/custody verification (`exit 1` on any error or warning under `--strict`).
-3. **`hpm plan`** runs the 5-pass Flow DAG optimizer (read/approval pooling, witness-verified CoW netting `FC-06`, swap merging, resource/health serialization, cross-chain wave partitioning) and renders the ASCII/Unicode DAG.
-4. **`hpm simulate`** lowers concrete ABI `call` blocks, runs local REVM 42 fork simulation with all 7 scam/drain guards, and prints the mandatory **6-Zone Pre-Execution Safety Screen**.
-5. **`hpm execute`** verifies `ExecutionId` + `approval_digest` + unexpired `SimulationCertificate` before writing `--unsigned-out <path>` or signing via an encrypted Web3 V3 `--keystore` (prompted via non-echoing `rustix::termios` into `Zeroizing<String>`).
-6. **`hpm status`** inspects durable ACID `redb` `ExecutionJournal` and `CrossChainSagaStore` records under `.hpm/`.
+1. `hpm init` creates `hpm.toml` and `strategies/main.hcl`, with protocol modules pinned by SHA-256 digest.
+2. `hpm check --strict` validates the strategy and exits with code `1` on any error or warning.
+3. `hpm plan` builds and optimizes the flow graph, then prints it.
+4. `hpm simulate` runs the plan on a local fork (REVM) with scam and drain guards, then prints the safety screen.
+5. `hpm execute` checks the approval digest from the safety screen and an unexpired simulation certificate, then writes an unsigned transaction or signs with a keystore.
+6. `hpm status` shows execution records and cross-chain run (saga) records stored under `.hpm/`.
 
-## Golden Offline Output: 5-Pass Flow DAG (`hpm plan`)
+## Plan output
 
-Generated deterministically from `examples/03-base-stablecoin-portfolio.hcl` with `NO_COLOR=1`:
+Output for `examples/03-base-stablecoin-portfolio.hcl`, rendered with `NO_COLOR=1`:
 
 {/* hpm:snippet-start snippets/golden/plan-03-dag.txt text */}
 ```text
@@ -57,11 +57,9 @@ Generated deterministically from `examples/03-base-stablecoin-portfolio.hcl` wit
 ```
 {/* hpm:snippet-end */}
 
-## Mandatory 6-Zone Pre-Execution Safety Screen (`hpm simulate`)
+## Safety screen
 
-Before any execution can be approved, `hpm simulate` renders all six mandatory verification zones — Net Asset Flows, Dual Valuation & Friction, Hazard Alerts, Gas + Base L1 DA / Operator Fee Breakdown, Post-Condition Guard Pins, and the Cryptographic Approval Gate.
-
-> *Fixture note: the block below is a deterministic offline fixture rendered verbatim by `hpm-cli`'s production `render_safety_screen` formatter (placeholder hashes `0xfe…` / `0x2a…` and empty code-pin vector; live runs against eRPC populate real pinned block hashes and contract codehash pins).*
+`hpm simulate` prints this screen before any execution can be approved. It covers asset flows, valuation, hazards, fees, guards, and the approval gate. The sample is an offline fixture with placeholder hashes; live runs show real ones.
 
 {/* hpm:snippet-start snippets/golden/safety-6zone.txt text */}
 ```text
@@ -96,52 +94,94 @@ Before any execution can be approved, `hpm simulate` renders all six mandatory v
 ```
 {/* hpm:snippet-end */}
 
-### Approval Tiers
-- **Tier 1 (Nominal):** Exit spread below `inefficiency_warn_bps` (`100 bps` default) with zero warnings — approve via `--approve-digest <full-hex>` (or typing the last 6 hex chars interactively).
-- **Tier 2 (Caution):** Elevated spread (`100–250 bps`) or warning alerts — requires explicit digest verification.
-- **Hazard (`DO NOT SIGN`, exit code `2`):** Drain cap exceeded (`> 250 bps`), runtime/proxy codehash drift (`E3031`/`E3032`), metamorphic bytecode (`E3033`), EIP-7702 unexpected delegate (`E3034`), unlimited approval, or REVM revert (`exit 3`).
+### Approval tiers
 
-## Signing & Key Custody (`INV-CLI-06`)
+- **Nominal**: the exit spread (the Accounting vs Unwind Spread line) is below `inefficiency_warn_bps` (default 100 bps), with no warnings.
+- **Caution**: the spread is 100 to 250 bps, or the screen shows warnings.
+- **Hazard**: the screen prints DO NOT SIGN and hpm exits with code `2`.
 
-| Mode | Command | Custody Boundary |
-| :--- | :--- | :--- |
-| **Unsigned Hardware-Wallet Export (Recommended)** | `hpm execute strategy.hcl --approve-digest 0x... --unsigned-out ./tx.json` | Zero private keys on host; sign the exact EIP-1559 `signature_hash` on a Ledger/Safe/HSM. |
-| **Encrypted Web3 V3 Keystore** | `hpm execute strategy.hcl --approve-digest 0x... --keystore ~/.ethereum/key.json` | Non-echoing `termios` passphrase prompt; isolated strictly to `hpm-exec` with `ZeroizeOnDrop`. |
-| **Banned CLI Flags** | `--private-key`, `--mnemonic`, `--passphrase` | **Permanently absent** — passing secrets on command lines or HTTP requests is forbidden. |
+Hazards include:
 
-## Pool Indexing, Convex Routing & Opt-In 1inch Comparison
+- A net value loss above the `max_drain_bps` cap in your `risk_mandate` (default 250 bps).
+- Runtime or proxy codehash drift (`E3031`, `E3032`).
+- Metamorphic bytecode (`E3033`).
+- An unexpected EIP-7702 delegate (`E3034`).
+- An unlimited approval.
+
+A reverted simulation also blocks signing, with exit code `3`.
+
+For Nominal or Caution, approve with `--approve-digest <full-hex>`, or type the digest's last 6 hex characters at the interactive prompt.
+
+## Signing and key custody
+
+`hpm execute` needs exactly one of `--unsigned-out` or `--keystore`. No flag accepts a private key, mnemonic, or passphrase value. Never pass secrets on a command line or in an HTTP request.
+
+### Unsigned export
+
+This is the recommended mode: no private key touches the host. hpm writes the unsigned EIP-1559 transactions to the file you name, and you sign each exact `signature_hash` on a Ledger, Safe, or HSM.
 
 ```bash
-# Hydrate local RPC-only pool state snapshots into ./.hpm/
-hpm index --chain base --erpc-url http://127.0.0.1:4000
-
-# Compare HPM's local 5-stage convex router against an explicit opt-in external 1inch quote
-# (INV-CLI-05: external calldata is ALWAYS locally REVM 42 simulated before ranking)
-hpm plan strategy.hcl --compare-1inch --allow-external-quote
+hpm execute strategy.hcl --approve-digest 0x... --unsigned-out ./tx.json
 ```
 
-## Cross-Chain Sagas & `.hpm/*.redb` Recovery
+### Encrypted keystore
 
-Cross-chain `bridge` actions partition execution into pre-async (`Wave 0`) and post-async (`Wave 1+`) bundles separated by an `AsyncBoundary`. Under `parallel_pre_async` (default), independent pre-async actions execute concurrently while preserving wallet reservations (`E6005`). If a run pauses at a bridge arrival checkpoint (`exit 6`), inspect and resume via:
+hpm prompts for the passphrase without echoing it, or reads it from a file passed with `--passphrase-file`. The key and passphrase stay inside the [hpm-exec](/reference/crates/hpm-exec) crate and are zeroized on drop.
+
+Keystore signing also needs the local fork to run against live chain state (`--rpc-url`) and a deployed guard contract (`--guard-address`). Without both, hpm refuses to sign.
+
+```bash
+hpm execute strategy.hcl --approve-digest 0x... --keystore ~/.ethereum/key.json \
+  --rpc-url <RPC_URL> --guard-address <GUARD_ADDRESS>
+```
+
+## Pool indexing and routing
+
+`hpm plan --compare-1inch` ranks hpm's own swap route against a 1inch quote. It is opt-in, needs a pool snapshot from `hpm index`, and needs a deployed guard contract passed as `--guard-address`. If your 1inch endpoint needs an API key, pass it in a file with `--one-inch-api-key-file`.
+
+```bash
+# Cache pool state read over RPC into ./.hpm/
+hpm index --chain base --erpc-url http://127.0.0.1:4000
+
+# Compare hpm's route with a 1inch quote; the 1inch calldata is simulated locally first
+hpm plan strategy.hcl --compare-1inch \
+  --swap-in <TOKEN_IN> --swap-out <TOKEN_OUT> --swap-amount <RAW_AMOUNT> \
+  --guard-address <GUARD_ADDRESS>
+```
+
+## Cross-chain runs
+
+A `bridge` action splits execution into waves before and after the bridge. By default (`parallel_pre_async`), independent actions before the bridge run concurrently. Each one reserves its spend from the wallet balance, and a shortfall fails with `E6005`.
+
+A run that pauses at a bridge arrival checkpoint exits with code `6`. Inspect it with:
 
 ```bash
 hpm status --data-dir ./.hpm
 ```
 
-## Generalized RPC-Only Historical Analytics (`hpm analyze`)
+## Wallet history
 
-`hpm analyze` reconstructs arbitrary-wallet transaction history, cash-flow-adjusted **TWR / MWR / PnL**, and FIFO/LIFO/WAC tax-lot ledgers strictly from archive JSON-RPC state (`ADR-010` — zero hardcoded addresses, zero third-party indexers):
+`hpm analyze` rebuilds any wallet's history from archive JSON-RPC state, with no third-party indexer. It reports cash-flow-adjusted time-weighted return (TWR), money-weighted return (MWR), and PnL, plus FIFO or weighted-average-cost tax lots.
 
 ```bash
-hpm analyze --wallet 0xYourWalletAddress --chain base --from-block 63400000 --to-block 63456538 --format json
+hpm analyze --address 0xYourWalletAddress --chain base \
+  --from 2026-01-01 --to 2026-02-01 --json
 ```
 
-## Committed Strategy Recipes (`examples/`)
+## Example strategies
 
-| File | Description | Offline Command |
-| :--- | :--- | :--- |
-| `examples/01-aave-v3-lending.hcl` | SHA-256-pinned Aave v3 USDC lending on Base with conservative risk mandate | `hpm check --strict examples/01-aave-v3-lending.hcl` |
-| `examples/02-aerodrome-cl-autocompound.hcl` | Aerodrome Slipstream CLMM with Stage-0 `optimal_compound_cadence` math | `hpm check --strict examples/02-aerodrome-cl-autocompound.hcl --var gas_cost_usdc=0.45 --var swap_fee_bps=25` |
-| `examples/03-base-stablecoin-portfolio.hcl` | Multi-protocol Base stablecoin allocation across Morpho, Aave v3, Moonwell & Aerodrome | `hpm plan examples/03-base-stablecoin-portfolio.hcl --var total_capital_usdc=100000` |
+These three examples run offline:
 
-See the generated [CLI Reference Overview](/reference/cli) for all flags, environment variables, and exit codes `0–7`.
+```bash
+# Aave v3 USDC lending on Base
+hpm check --strict examples/01-aave-v3-lending.hcl
+
+# Aerodrome Slipstream auto-compounding
+hpm check --strict examples/02-aerodrome-cl-autocompound.hcl \
+  --var gas_cost_usdc=0.45 --var swap_fee_bps=25
+
+# Base stablecoin portfolio across Morpho, Aave v3, Moonwell, and Aerodrome
+hpm plan examples/03-base-stablecoin-portfolio.hcl --var total_capital_usdc=100000
+```
+
+See the [CLI reference](/reference/cli) for every flag, environment variable, and exit code.

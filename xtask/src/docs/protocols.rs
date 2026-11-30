@@ -1,7 +1,8 @@
-//! Generates live ADR-025 protocol catalog, verified contracts catalog, Mermaid `depends_on` DAG,
-//! and `/schemas/{protocols-catalog,contracts-manifest}.json` directly from manifests and registries.
+//! Generates the protocol modules page (grouped by module kind, with the modules each one builds
+//! on), the contracts page (grouped by chain), and
+//! `/schemas/{protocols-catalog,contracts-manifest}.json` directly from manifests and registries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -65,7 +66,7 @@ pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Res
     let bindings_count = verified_summary.contracts_verified;
 
     emit_protocols_catalog_json(&proto_manifest, declared_count, bindings_count, files)?;
-    emit_protocols_mdx(&proto_manifest, declared_count, bindings_count, files);
+    emit_protocols_mdx(&proto_manifest, files);
     emit_contracts_mdx(&contracts_val, files);
 
     Ok(())
@@ -112,91 +113,270 @@ fn emit_protocols_catalog_json(
     Ok(())
 }
 
-fn emit_protocols_mdx(
-    manifest: &ProtocolManifestToml,
-    declared_protocols: usize,
-    verified_bindings: usize,
-    files: &mut GeneratedFiles,
-) {
-    let archetypes = manifest
-        .modules
-        .iter()
-        .filter(|m| m.kind == "archetype")
-        .count();
-    let protocols = manifest
-        .modules
-        .iter()
-        .filter(|m| m.kind == "protocol")
-        .count();
-    let catalogs = manifest
-        .modules
-        .iter()
-        .filter(|m| m.kind == "catalog")
-        .count();
+/// How one known module kind renders on the protocol modules page.
+struct ModuleKindSection {
+    kind: &'static str,
+    heading: &'static str,
+    /// Sentence under the heading, or `None` when the module list lead-in already says it.
+    intro: Option<&'static str>,
+    /// The intro claims each module declares exactly one protocol, so it is left out when a
+    /// module of this kind declares none or several.
+    intro_needs_single_protocol: bool,
+}
 
+/// Display order and wording for each known module kind.
+/// Kinds missing from this table still render, after these, under their raw kind name.
+const MODULE_KIND_SECTIONS: [ModuleKindSection; 3] = [
+    ModuleKindSection {
+        kind: "archetype",
+        heading: "Archetypes",
+        intro: Some("Archetypes are reusable templates that other modules build on."),
+        intro_needs_single_protocol: false,
+    },
+    ModuleKindSection {
+        kind: "protocol",
+        heading: "Protocols",
+        intro: Some("Each of these modules defines one concrete protocol."),
+        intro_needs_single_protocol: true,
+    },
+    ModuleKindSection {
+        kind: "catalog",
+        heading: "Catalog",
+        intro: None,
+        intro_needs_single_protocol: false,
+    },
+];
+
+/// Module kind whose modules are reusable templates; a module built only on these declares its
+/// protocols directly from archetypes.
+const ARCHETYPE_KIND: &str = "archetype";
+
+fn emit_protocols_mdx(manifest: &ProtocolManifestToml, files: &mut GeneratedFiles) {
     let mut out = String::with_capacity(16_384);
-    let _ = writeln!(
-        out,
+    out.push_str(
         "---\n\
-         title: Protocol Modules Reference (ADR-025)\n\
-         description: Content-addressed SHA-256 HCL protocol modules, dependency DAG, and verified bindings generated live from protocols/manifest.toml.\n\
+         title: Protocol Modules\n\
+         description: Built-in HCL protocol modules, the protocols each one declares, and how the modules depend on each other.\n\
          ---\n\n\
-         import {{ StaticAssetLink }} from '../../../../src/components/RustdocLink'\n\n\
-         # Protocol Modules Reference (`ADR-025`)\n\n\
-         > Generated directly from `protocols/manifest.toml` and verified by `ProtocolModuleRegistry::verify_all_modules`. Never hand-edit SHA-256 digests.\n\n\
-         - **Modules:** `{total}` (`{archetypes}` archetypes · `{protocols}` concrete protocols · `{catalogs}` catalog)\n\
-         - **Declared Protocols:** `{declared_protocols}` · **Verified Contract Bindings:** `{verified_bindings}`\n\
-         - **Machine-readable catalog:** <StaticAssetLink path=\"/schemas/protocols-catalog.json\">`/schemas/protocols-catalog.json`</StaticAssetLink>\n\n\
-         ## Module Dependency Graph (`depends_on`)\n\n\
-         ```mermaid\n\
-         flowchart LR",
-        total = manifest.modules.len(),
+         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+         # Protocol Modules\n\n\
+         Each module is an `.hcl` file pinned by version and SHA-256. \
+         The <StaticAssetLink path=\"/schemas/protocols-catalog.json\">catalog JSON</StaticAssetLink> lists the full digest a `module` block needs. \
+         [Built-in Protocols](/guides/protocols) shows an import, and [Contracts](/reference/protocols/contracts) lists addresses.\n",
     );
 
-    for m in &manifest.modules {
-        if m.depends_on.is_empty() {
+    let modules_by_path: BTreeMap<&str, &ProtocolManifestEntry> = manifest
+        .modules
+        .iter()
+        .map(|m| (m.path.as_str(), m))
+        .collect();
+
+    let mut kinds: Vec<&str> = MODULE_KIND_SECTIONS.iter().map(|s| s.kind).collect();
+    let extra_kinds: BTreeSet<&str> = manifest
+        .modules
+        .iter()
+        .map(|m| m.kind.as_str())
+        .filter(|k| !kinds.contains(k))
+        .collect();
+    kinds.extend(extra_kinds);
+
+    for kind in kinds {
+        let modules: Vec<&ProtocolManifestEntry> =
+            manifest.modules.iter().filter(|m| m.kind == kind).collect();
+        if modules.is_empty() {
             continue;
         }
-        for dep in &m.depends_on {
-            let _ = writeln!(
-                out,
-                "  {} --> {}",
-                dep.replace('-', "_"),
-                m.id.replace('-', "_")
-            );
-        }
+        let section = MODULE_KIND_SECTIONS.iter().find(|s| s.kind == kind);
+        let heading = section.map_or(kind, |s| s.heading);
+        let intro = section
+            .filter(|s| {
+                !s.intro_needs_single_protocol || modules.iter().all(|m| m.protocols.len() == 1)
+            })
+            .and_then(|s| s.intro);
+        let _ = writeln!(out, "\n## {}\n", mdx_escape_cell(heading));
+        emit_module_group(&modules, intro, &modules_by_path, &mut out);
     }
-    out.push_str("```\n\n");
 
-    out.push_str("## All Content-Addressed `.hcl` Modules\n\n");
-    out.push_str("| Module ID | Kind | Path | SHA-256 (prefix) | Declared Protocols |\n| :--- | :--- | :--- | :--- | :--- |\n");
-
-    for m in &manifest.modules {
-        let short_sha: String = m.sha256.chars().take(12).collect();
-        let protos = if m.protocols.is_empty() {
-            String::from("—")
-        } else {
-            m.protocols
-                .iter()
-                .map(|p| format!("`{p}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let _ = writeln!(
-            out,
-            "| `{}` | `{}` | `{}` | `{}` | {} |",
-            m.id,
-            m.kind,
-            m.path,
-            short_sha,
-            mdx_escape_cell(&protos),
-        );
-    }
+    out.push_str(
+        "\nGenerated from `protocols/manifest.toml` after verifying each module's SHA-256 pin.\n",
+    );
 
     files.insert(
         String::from("docs/pages/reference/protocols/index.mdx"),
         out,
     );
+}
+
+/// Returns true when `module` lives at `protocols/<module id>/protocol.hcl`.
+fn has_conventional_source(module: &ProtocolManifestEntry) -> bool {
+    module
+        .path
+        .strip_prefix("protocols/")
+        .and_then(|rest| rest.strip_suffix("/protocol.hcl"))
+        .is_some_and(|dir| dir == module.id)
+}
+
+/// Module IDs that `module` depends on, sorted and MDX-escaped. The manifest records dependencies
+/// as module paths, so each one is mapped back to the ID of the module at that path; a path that
+/// matches no module is shown as written.
+fn dependency_ids(
+    module: &ProtocolManifestEntry,
+    modules_by_path: &BTreeMap<&str, &ProtocolManifestEntry>,
+) -> Vec<String> {
+    let ids: BTreeSet<String> = module
+        .depends_on
+        .iter()
+        .map(|dep| {
+            let id = modules_by_path
+                .get(dep.as_str())
+                .map_or(dep.as_str(), |m| m.id.as_str());
+            mdx_escape_cell(id)
+        })
+        .collect();
+    ids.into_iter().collect()
+}
+
+/// Joins prose list items as "a, b and c".
+pub(super) fn join_with_and(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// Renders one module kind: `intro` (plus the shared source path when every module follows it),
+/// a short table for modules that declare at most one protocol, then a paragraph for each module
+/// that declares several, so no table cell ever holds a long list. A module's dependencies are
+/// shown as the module IDs it builds on.
+fn emit_module_group(
+    modules: &[&ProtocolManifestEntry],
+    intro: Option<&str>,
+    modules_by_path: &BTreeMap<&str, &ProtocolManifestEntry>,
+    out: &mut String,
+) {
+    let (listed, tabled): (Vec<&ProtocolManifestEntry>, Vec<&ProtocolManifestEntry>) =
+        modules.iter().copied().partition(|m| m.protocols.len() > 1);
+
+    let show_protocol = tabled.iter().any(|m| !m.protocols.is_empty());
+    let show_builds_on = tabled.iter().any(|m| !m.depends_on.is_empty());
+    // The Source column is replaced by one sentence only when every row follows the pattern.
+    let conventional_sources = show_protocol && tabled.iter().all(|m| has_conventional_source(m));
+
+    let mut lead: Vec<&str> = intro.into_iter().collect();
+    if conventional_sources {
+        lead.push("A module's `source` is `protocols/<module>/protocol.hcl`.");
+    }
+    if !lead.is_empty() {
+        let _ = writeln!(out, "{}\n", lead.join(" "));
+    }
+
+    if !tabled.is_empty() {
+        let mut headers: Vec<&str> = Vec::with_capacity(4);
+        if show_protocol {
+            headers.push("Protocol");
+        }
+        headers.push("Module");
+        if !conventional_sources {
+            headers.push("Source");
+        }
+        if show_builds_on {
+            headers.push("Builds on");
+        }
+        let _ = writeln!(
+            out,
+            "| {} |\n|{}",
+            headers.join(" | "),
+            " :--- |".repeat(headers.len())
+        );
+
+        for m in &tabled {
+            let mut cells: Vec<String> = Vec::with_capacity(headers.len());
+            if show_protocol {
+                cells.push(m.protocols.first().map_or_else(
+                    || String::from("—"),
+                    |p| format!("`{}`", mdx_escape_cell(p)),
+                ));
+            }
+            cells.push(format!("`{}`", m.id));
+            if !conventional_sources {
+                cells.push(format!("`{}`", m.path));
+            }
+            if show_builds_on {
+                let deps = dependency_ids(m, modules_by_path);
+                cells.push(if deps.is_empty() {
+                    String::from("—")
+                } else {
+                    deps.join(", ")
+                });
+            }
+            let _ = writeln!(out, "| {} |", cells.join(" | "));
+        }
+    }
+
+    for (idx, m) in listed.iter().enumerate() {
+        if idx > 0 || !tabled.is_empty() {
+            out.push('\n');
+        }
+        let deps = dependency_ids(m, modules_by_path);
+        let only_archetypes = !m.depends_on.is_empty()
+            && m.depends_on.iter().all(|dep| {
+                modules_by_path
+                    .get(dep.as_str())
+                    .is_some_and(|d| d.kind == ARCHETYPE_KIND)
+            });
+        let lead = if only_archetypes {
+            "declares these protocols directly from archetypes"
+        } else {
+            "declares these protocols"
+        };
+        let mut protocols: Vec<String> = m.protocols.iter().map(|p| mdx_escape_cell(p)).collect();
+        protocols.sort_unstable();
+        let _ = writeln!(
+            out,
+            "The `{}` module (`{}`) {lead}: {}.",
+            m.id,
+            m.path,
+            protocols.join(", ")
+        );
+        if !deps.is_empty() {
+            let _ = writeln!(out, "\nIt builds on {}.", join_with_and(&deps));
+        }
+    }
+}
+
+/// Uppercases the first character of a manifest chain name for use as a section heading.
+fn chain_heading(chain_name: &str) -> String {
+    let mut chars = chain_name.chars();
+    let heading: String = chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    });
+    mdx_escape_cell(&heading)
+}
+
+/// Reader-facing name for a manifest `proxy_kind`, or `None` when the contract is not a proxy.
+/// Unknown kinds are shown as written.
+fn proxy_label(kind: &str) -> Option<String> {
+    let label = match kind {
+        k if k.is_empty() || k.eq_ignore_ascii_case("none") => return None,
+        "Eip1967" => "EIP-1967",
+        "Eip1967Beacon" => "EIP-1967 beacon",
+        "Eip1167Clone" => "EIP-1167 clone",
+        "Eip2535Diamond" => "EIP-2535 diamond",
+        "CompoundMTokenDelegator" => "Compound delegator",
+        "CompoundUnitroller" => "Compound unitroller",
+        other => return Some(mdx_escape_cell(other)),
+    };
+    Some(String::from(label))
+}
+
+/// Proxy label of one contract entry, read from `proxy_kind` (or the older `proxy_mode`).
+fn entry_proxy(entry: &Value) -> Option<String> {
+    entry
+        .get("proxy_kind")
+        .and_then(Value::as_str)
+        .or_else(|| entry.get("proxy_mode").and_then(Value::as_str))
+        .and_then(proxy_label)
 }
 
 fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
@@ -209,84 +389,140 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
 
-    let mut by_chain: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+    // Keyed by numeric chain ID first so sections follow chain order (1, 10, 8453, ...).
+    let mut by_chain: BTreeMap<(u64, String), Vec<&Value>> = BTreeMap::new();
     for entry in contracts {
-        let chain = entry
-            .get("chain")
+        let chain_id = entry
+            .get("chain_id")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::MAX);
+        let chain_name = entry
+            .get("chain_name")
+            .or_else(|| entry.get("chain"))
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_owned();
-        by_chain.entry(chain).or_default().push(entry);
+        by_chain
+            .entry((chain_id, chain_name))
+            .or_default()
+            .push(entry);
     }
 
+    // A chain table shows a Proxy column only when at least one of its contracts is a proxy.
+    let has_empty_proxy_cell = by_chain.values().any(|entries| {
+        entries.iter().any(|e| entry_proxy(e).is_some())
+            && entries.iter().any(|e| entry_proxy(e).is_none())
+    });
+
     let mut out = String::with_capacity(24_576);
-    let _ = writeln!(
-        out,
+    out.push_str(
         "---\n\
-         title: Verified Contracts & ABIs Reference\n\
-         description: Live-verified EIP-55 contract addresses, proxy modes, and SHA-256 ABI pins from contracts/manifest.json.\n\
+         title: Contracts\n\
+         description: Verified contract addresses and proxy types, grouped by chain, plus the shared standard ABIs.\n\
          ---\n\n\
-         import {{ StaticAssetLink }} from '../../../../src/components/RustdocLink'\n\n\
-         # Verified Contracts & ABIs Reference\n\n\
-         > Generated directly from `contracts/manifest.json` (`{contract_count}` verified contracts across `{chain_count}` chains · `{std_count}` standard ABI bundles).\n\n\
-         - **Machine-readable manifest:** <StaticAssetLink path=\"/schemas/contracts-manifest.json\">`/schemas/contracts-manifest.json`</StaticAssetLink>\n",
-        contract_count = contracts.len(),
-        chain_count = by_chain.len(),
-        std_count = standards.len(),
+         import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
+         # Contracts\n\n\
+         Addresses are EIP-55 checksummed. ",
+    );
+    if has_empty_proxy_cell {
+        out.push_str("An empty Proxy cell means the contract is not a proxy. ");
+    }
+    out.push_str(
+        "The <StaticAssetLink path=\"/schemas/contracts-manifest.json\">manifest JSON</StaticAssetLink> \
+         also records each contract's protocol and pins its codehash and ABI SHA-256.\n",
     );
 
+    for ((chain_id, chain_name), entries) in &by_chain {
+        let _ = writeln!(out, "\n## {}\n", chain_heading(chain_name));
+        let show_proxy = entries.iter().any(|e| entry_proxy(e).is_some());
+        let mut lead: Vec<String> = Vec::with_capacity(2);
+        if *chain_id != u64::MAX {
+            lead.push(format!("Chain ID {chain_id}."));
+        }
+        if !show_proxy {
+            lead.push(String::from("None of these contracts is a proxy."));
+        }
+        let _ = writeln!(out, "{}\n", lead.join(" "));
+        if show_proxy {
+            out.push_str("| Contract | Address | Proxy |\n| :--- | :--- | :--- |\n");
+        } else {
+            out.push_str("| Contract | Address |\n| :--- | :--- |\n");
+        }
+        for entry in entries {
+            let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+            let addr = entry.get("address").and_then(Value::as_str).unwrap_or("");
+            let _ = write!(out, "| `{id}` | `{addr}` |");
+            if show_proxy {
+                let _ = write!(out, " {} |", entry_proxy(entry).unwrap_or_default());
+            }
+            out.push('\n');
+        }
+    }
+
     if !standards.is_empty() {
-        out.push_str("\n## Standard ABI Bundles\n\n| ID | ABI Path | Entries | SHA-256 (prefix) |\n| :--- | :--- | :---: | :--- |\n");
+        out.push_str(
+            "\n## Standard ABIs\n\n\
+             Shared ABIs for common token standards.\n\n\
+             | Standard | ABI file |\n| :--- | :--- |\n",
+        );
         for std_entry in standards {
             let id = std_entry.get("id").and_then(Value::as_str).unwrap_or("");
             let path = std_entry
                 .get("abi_path")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let entries = std_entry
-                .get("abi_entries")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let sha: String = std_entry
-                .get("abi_sha256")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .chars()
-                .take(12)
-                .collect();
-            let _ = writeln!(out, "| `{id}` | `{path}` | `{entries}` | `{sha}` |");
+            let _ = writeln!(out, "| `{id}` | `{path}` |");
         }
     }
 
-    for (chain, entries) in &by_chain {
-        let _ = writeln!(out, "\n## Chain: `{chain}` ({} contracts)\n", entries.len());
-        out.push_str("| Contract ID | Protocol | Address (EIP-55) | Proxy Mode | Codehash (prefix) |\n| :--- | :--- | :--- | :--- | :--- |\n");
-        for entry in entries {
-            let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
-            let proto = entry.get("protocol").and_then(Value::as_str).unwrap_or("—");
-            let addr = entry.get("address").and_then(Value::as_str).unwrap_or("");
-            let proxy = entry
-                .get("proxy_kind")
-                .and_then(Value::as_str)
-                .or_else(|| entry.get("proxy_mode").and_then(Value::as_str))
-                .unwrap_or("none");
-            let codehash: String = entry
-                .get("codehash")
-                .and_then(Value::as_str)
-                .unwrap_or("—")
-                .chars()
-                .take(14)
-                .collect();
-            let _ = writeln!(
-                out,
-                "| `{id}` | `{}` | `{addr}` | `{proxy}` | `{codehash}` |",
-                mdx_escape_cell(proto)
-            );
-        }
-    }
+    out.push_str("\nGenerated from `contracts/manifest.json`.\n");
 
     files.insert(
         String::from("docs/pages/reference/protocols/contracts.mdx"),
         out,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chain_heading, join_with_and, proxy_label};
+
+    #[test]
+    fn chain_headings_are_capitalized() {
+        assert_eq!(
+            chain_heading("ethereum"),
+            "Ethereum",
+            "first letter is uppercased"
+        );
+        assert_eq!(chain_heading(""), "", "empty names stay empty");
+    }
+
+    #[test]
+    fn proxy_labels_are_readable() {
+        assert_eq!(proxy_label("None"), None, "non-proxies get an empty cell");
+        assert_eq!(proxy_label(""), None, "a missing kind is not a proxy");
+        assert_eq!(
+            proxy_label("Eip1967Beacon").as_deref(),
+            Some("EIP-1967 beacon"),
+            "known kinds use their standard name"
+        );
+        assert_eq!(
+            proxy_label("Custom<Kind>").as_deref(),
+            Some("Custom&lt;Kind&gt;"),
+            "unknown kinds are shown as written, MDX-escaped"
+        );
+    }
+
+    #[test]
+    fn prose_lists_join_with_and() {
+        let items = |xs: &[&str]| xs.iter().map(|x| String::from(*x)).collect::<Vec<_>>();
+        assert_eq!(join_with_and(&[]), "", "no items");
+        assert_eq!(join_with_and(&items(&["a"])), "a", "one item");
+        assert_eq!(join_with_and(&items(&["a", "b"])), "a and b", "two items");
+        assert_eq!(
+            join_with_and(&items(&["a", "b", "c"])),
+            "a, b and c",
+            "commas before the final and"
+        );
+    }
 }

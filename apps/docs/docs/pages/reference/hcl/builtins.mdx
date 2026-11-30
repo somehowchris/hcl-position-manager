@@ -1,30 +1,140 @@
 ---
-title: Stage-0 Builtins Reference (19)
-description: All 19 pure compile-time checked integer & economic-unit builtins exported by hpm-hcl.
+title: HCL Builtins
+description: Pure builtin functions for exact integer math, asset units, hex values, and compounding in hpm strategies.
 ---
 
-# Stage-0 Builtins Reference (19)
+import { StaticAssetLink } from '../../../../src/components/RustdocLink'
 
-> Generated directly from `hpm_hcl::BUILTIN_SPECS`. Every builtin is pure Stage-0 (`Const`), zero-float, and backed by `hpm-kernel` checked arithmetic.
+# HCL Builtins
 
-| Builtin | Signature | Return Type | Summary |
-| :--- | :--- | :--- | :--- |
-| `units` | `units(decimal_str: string, asset: AssetRef)` | `Quantity&lt;AssetId&gt;` | Scales an exact decimal string to smallest integer units using asset decimals (zero floats, rejects excess precision). |
-| `raw` | `raw(value: string \| uint, asset?: AssetRef)` | `Uint256 \| Quantity&lt;AssetId&gt;` | Parses an exact decimal or 0x-hex integer into a U256 (or asset-tagged Quantity when asset is provided). |
-| `bps` | `bps(value: uint)` | `Bps` | Constructs a validated basis-point quantity in `0..=10_000`. |
-| `add` | `add(a: Uint256 \| Quantity, b: Uint256 \| Quantity)` | `Uint256 \| Quantity` | Checked 256-bit addition enforcing identical AssetId across Quantity operands. |
-| `sub` | `sub(a: Uint256 \| Quantity, b: Uint256 \| Quantity)` | `Uint256 \| Quantity` | Checked 256-bit subtraction failing closed on underflow or mismatched AssetId. |
-| `mul_div_down` | `mul_div_down(a: Uint256 \| Quantity, b: Uint256, denom: Uint256)` | `Uint256 \| Quantity` | Full-precision 512-bit intermediate `floor(a * b / denom)` backed by `hpm-kernel`. |
-| `mul_div_up` | `mul_div_up(a: Uint256 \| Quantity, b: Uint256, denom: Uint256)` | `Uint256 \| Quantity` | Full-precision 512-bit intermediate `ceil(a * b / denom)` backed by `hpm-kernel`. |
-| `apply_bps_down` | `apply_bps_down(amount: Uint256 \| Quantity, rate: Bps \| uint)` | `Uint256 \| Quantity` | Applies a basis-point multiplier rounded down (`floor(amount * bps / 10_000)`). |
-| `apply_bps_up` | `apply_bps_up(amount: Uint256 \| Quantity, rate: Bps \| uint)` | `Uint256 \| Quantity` | Applies a basis-point multiplier rounded up (`ceil(amount * bps / 10_000)`). |
-| `min` | `min(a: Uint256 \| Quantity, b: Uint256 \| Quantity)` | `Uint256 \| Quantity` | Returns the smaller operand while enforcing identical AssetId on Quantity values. |
-| `max` | `max(a: Uint256 \| Quantity, b: Uint256 \| Quantity)` | `Uint256 \| Quantity` | Returns the larger operand while enforcing identical AssetId on Quantity values. |
-| `address` | `address(hex_str: string)` | `Address` | Parses and validates a 0x-prefixed 40-hex EIP-55 checksummed EVM address. |
-| `bytes` | `bytes(hex_str: string)` | `Bytes` | Parses an even-length 0x-prefixed hex byte string. |
-| `bytes32` | `bytes32(hex_str: string)` | `Bytes32` | Parses a fixed 32-byte 0x-prefixed hex word (codehash, pool id, or salt). |
-| `tick` | `tick(value: int)` | `Tick` | Validates a Uniswap v3 / Slipstream CLMM tick within `-887_272..=887_272`. |
-| `isqrt` | `isqrt(value: Uint256)` | `Uint256` | Exact integer floor square root of a 256-bit unsigned integer. |
-| `compound_apy_bps` | `compound_apy_bps(principal, gross_apr_bps, swap_fee_bps, gas_cost_per_harvest, compounds_per_year)` | `Uint256` | Integer-exact net effective APY in basis points after swap fee and per-harvest gas drag. |
-| `optimal_compound_cadence` | `optimal_compound_cadence(principal, apr_bps, gas_cost, swap_fee_bps)` | `Map` | Computes net-yield-maximizing annual compounding cadence and break-even interval in integer math. |
-| `plan_compound_sweep` | `plan_compound_sweep(mode, total_reward, targets)` | `Map` | Allocates claimed reward proceeds across target legs using exact integer sweep modes. |
+Every builtin is pure and runs at compile time. Arithmetic is checked and integer-only, with no floating point.
+
+Machine-readable schema: <StaticAssetLink path="/schemas/hcl.schema.json">`/schemas/hcl.schema.json`</StaticAssetLink>
+
+## Amounts and units
+
+### units
+
+`units(decimal_str: string, asset: AssetRef) -> Quantity<AssetId>`
+
+Scales an exact decimal string to the asset's smallest units. Rejects excess precision.
+
+### raw
+
+`raw(value: string | uint, asset?: AssetRef) -> Uint256 | Quantity<AssetId>`
+
+Parses an exact decimal or `0x` hex integer into a Uint256, or into an asset-tagged Quantity when an asset is given.
+
+### bps
+
+`bps(value: uint) -> Bps`
+
+Constructs a validated basis-point quantity in `0..=10_000`.
+
+## Integer math
+
+Quantity operands must share the same asset.
+
+### add
+
+`add(a: Uint256 | Quantity, b: Uint256 | Quantity) -> Uint256 | Quantity`
+
+Checked 256-bit addition.
+
+### sub
+
+`sub(a: Uint256 | Quantity, b: Uint256 | Quantity) -> Uint256 | Quantity`
+
+Checked 256-bit subtraction. Fails on underflow.
+
+### mul_div_down
+
+`mul_div_down(a: Uint256 | Quantity, b: Uint256, denom: Uint256) -> Uint256 | Quantity`
+
+Computes `floor(a * b / denom)` with a 512-bit intermediate.
+
+### mul_div_up
+
+`mul_div_up(a: Uint256 | Quantity, b: Uint256, denom: Uint256) -> Uint256 | Quantity`
+
+Computes `ceil(a * b / denom)` with a 512-bit intermediate.
+
+### apply_bps_down
+
+`apply_bps_down(amount: Uint256 | Quantity, rate: Bps | uint) -> Uint256 | Quantity`
+
+Applies a basis-point multiplier, rounded down: `floor(amount * bps / 10_000)`.
+
+### apply_bps_up
+
+`apply_bps_up(amount: Uint256 | Quantity, rate: Bps | uint) -> Uint256 | Quantity`
+
+Applies a basis-point multiplier, rounded up: `ceil(amount * bps / 10_000)`.
+
+### min
+
+`min(a: Uint256 | Quantity, b: Uint256 | Quantity) -> Uint256 | Quantity`
+
+Returns the smaller operand.
+
+### max
+
+`max(a: Uint256 | Quantity, b: Uint256 | Quantity) -> Uint256 | Quantity`
+
+Returns the larger operand.
+
+### isqrt
+
+`isqrt(value: Uint256) -> Uint256`
+
+Exact integer floor square root of a 256-bit unsigned integer.
+
+## Parsing and validation
+
+### address
+
+`address(hex_str: string) -> Address`
+
+Parses and validates a `0x`-prefixed, EIP-55 checksummed EVM address.
+
+### bytes
+
+`bytes(hex_str: string) -> Bytes`
+
+Parses an even-length `0x`-prefixed hex byte string.
+
+### bytes32
+
+`bytes32(hex_str: string) -> Bytes32`
+
+Parses a 32-byte `0x` hex word, such as a codehash, pool id, or salt.
+
+### tick
+
+`tick(value: int) -> Tick`
+
+Validates a Uniswap v3 or Slipstream CLMM tick within `-887_272..=887_272`.
+
+## Compounding
+
+### compound_apy_bps
+
+`compound_apy_bps(principal, gross_apr_bps, swap_fee_bps, gas_cost_per_harvest, compounds_per_year) -> Uint256`
+
+Integer-exact net effective APY in basis points after swap fee and per-harvest gas drag.
+
+### optimal_compound_cadence
+
+`optimal_compound_cadence(principal, gross_apr_bps, swap_fee_bps, gas_cost_per_harvest) -> Map`
+
+Finds the yearly compounding cadence that maximizes net yield, in integer math. Returns a map with keys such as `optimal_compounds_per_year`, `optimal_interval_hours`, and `optimal_net_apy_bps`.
+
+### plan_compound_sweep
+
+`plan_compound_sweep(reward_pool, marginal_deposit_gas, max_fee_drag_bps, max_recipients, strategy_mode, legs) -> Map`
+
+Splits a reward pool across target legs. `strategy_mode` is one of `underweight_rebalance`, `proportional`, `highest_apy`, or `per_position`.
+
+Each leg is an object with `id`, `current_value`, and `target_weight_bps`, plus optional `max_weight_bps` and `net_apy_bps`. The result map includes `allocations` keyed by leg `id`, `total_allocated`, and an `execute` flag.
+
+Generated from the HCL compiler's builtin registry.

@@ -1,33 +1,17 @@
 ---
 layout: minimal
-title: HCL Position Manager (hpm)
-description: Local-first, zero-custody, zero-dyn Rust DeFi strategy compiler, 5-pass Flow DAG optimizer, convex router, local REVM 42 simulator, and Glacier Ledger web workbench.
+title: HCL Position Manager
+description: Local-first, zero-custody DeFi position manager in Rust that rehearses HCL strategies on a local fork and exports unsigned EIP-1559 transactions.
 ---
 
-import { LandingHero, PipelineStepper, RustdocLink, StaticAssetLink } from '../../src/components/RustdocLink'
+import { DocsDirectory, LandingHero } from '../../src/components/RustdocLink'
 
 <LandingHero />
 
-## Deterministic Fail-Closed Pipeline
+<DocsDirectory />
 
-<PipelineStepper />
+## Core guarantees
 
-## Four Documentation Pillars
-
-| Pillar | Built For | Start Here |
-| :--- | :--- | :--- |
-| **1. CLI & Glacier Ledger Web UI** | Operators running `hpm` CLI (11 subcommands), `hpm serve`, and the 6-route Next.js workbench | [Getting Started](/guides/getting-started) · [CLI Operator Guide](/guides/cli) · [Glacier Web UI](/guides/web-ui) · [Interactive HTTP API](/api) |
-| **2. HCL, Protocols & Remote Git** | Strategy authors & protocol engineers building zero-Rust HCL modules and nested strategies | [HCL Language & Compiler](/guides/hcl) · [Built-in Protocols](/guides/protocols) · [Author a Custom Protocol](/guides/custom-protocol) · [Remote Git HCL](/guides/remote-hcl) |
-| **3. Agent-First Endpoints** | AI coding & research agents consuming token-budgeted Markdown & JSON schemas | [Agent Quickstart](/guides/agents) · <StaticAssetLink path="/llms.txt">`/llms.txt`</StaticAssetLink> · <StaticAssetLink path="/docs-manifest.json">`/docs-manifest.json`</StaticAssetLink> · <StaticAssetLink path="/data/openapi.json">`/data/openapi.json`</StaticAssetLink> |
-| **4. Rust Crates SDK** | Rust engineers embedding HPM's 19 zero-`dyn` static-dispatch crates | [Rust Crates SDK Guide](/guides/rust-sdk) · [Workspace Crate DAG](/reference/crates) · <RustdocLink>Stable Rustdoc →</RustdocLink> |
-
-## Non-Negotiable Engineering Invariants
-
-- **Zero Key Custody (`INV-CLI-06`):** `hpm serve` and the Glacier Ledger Web UI **never** accept private keys, mnemonics, or passphrases. All execution endpoints emit strictly unsigned EIP-1559 payloads bound to `ExecutionId` and `approval_digest`.
-- **Strictly RPC-Only (`ADR-001` / `INV-CLI-04`):** Zero third-party indexer, analytics, or simulation HTTP APIs. Fifteen non-RPC vendors are permanently denied before opening a socket; all live/archive state reads flow through `erpc` pinned to EIP-1898 `block_hash`.
-- **Zero-`dyn`, Zero-Float, Formally Checked Core:** 0 first-party `pub trait`s across 19 crates, `#![deny(clippy::arithmetic_side_effects)]`, Z3 27-VC machine-checked Knuth Algorithm D & drain guards, and a 26.8M-state TLC-verified cross-chain saga.
-- **Honest Surface Inventory:** HPM ships two production human interfaces — the **`hpm` CLI** and the **Glacier Ledger Web UI** (`apps/web`). No terminal TUI (`ratatui`/`crossterm`) exists today.
-
----
-
-**Ready to run your first offline strategy?** Continue to [Getting Started & Safety Model →](/guides/getting-started) or inspect the machine-readable entrypoint at <StaticAssetLink path="/llms.txt">`/llms.txt`</StaticAssetLink>.
+- **No key custody**: no CLI flag takes a private key, mnemonic, or passphrase, and neither `hpm serve` nor the Glacier Ledger web UI accepts one.
+- **Explicit approval**: every value-moving execution needs an unexpired simulation certificate from the local fork and your approval digest.
+- **RPC-only reads**: chain state is read over JSON-RPC and pinned to a block hash, never fetched from third-party indexer, price, or simulation APIs.

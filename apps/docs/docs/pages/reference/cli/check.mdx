@@ -1,23 +1,26 @@
 ---
 title: hpm check
-description: Static Stage-1 HCL verification & `miette` source-annotated diagnostics
+description: Compile and type-check a strategy file, then report diagnostics with source spans.
 ---
 
-# `hpm check`
+# hpm check
 
-Static Stage-1 HCL verification & `miette` source-annotated diagnostics
+Compile and type-check a strategy file, then report diagnostics with source spans.
 
 ```bash
-hpm check [OPTIONS]
+hpm check [OPTIONS] <FILE>
 ```
 
-## Options & Arguments
+`<FILE>`: Path to the `.hcl` strategy file to verify.
 
-| Argument / Flag | Required | Default | Possible Values | Description |
-| :--- | :---: | :--- | :--- | :--- |
-| `<FILE>` | yes | — | — | Path to the `.hcl` strategy file to verify |
-| `--var` | no | — | — | Input variable bindings (`KEY=VALUE`) |
-| `--strict` | no | — | `true`, `false` | Treat warnings as compilation errors (`exit 1`) |
-| `--json` | no | — | `true`, `false` | Emit machine-readable JSON diagnostics and summary |
+## Options
 
-See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.
+| Option | Description |
+| :--- | :--- |
+| `--var` | Input variable binding as `KEY=VALUE`; repeatable |
+| `--strict` | Treat warnings as errors (exit code `1`) |
+| `--json` | Emit machine-readable JSON diagnostics and summary |
+
+Global flags, environment variables, and exit codes are listed in the [CLI reference](/reference/cli).
+
+Generated from the `hpm` CLI definition.

@@ -1,23 +1,31 @@
 ---
-title: HCL Language & Compiler
-description: 3-stage HCL2 compiler (Const, Snapshot, Transaction), zero-float semantic units, 19 pure Stage-0 builtins, Modes A/B/C contract binding, and 56 diagnostics.
+title: HCL Language
+description: How hpm compiles HCL files, covering evaluation stages, integer units, contract binding modes, and the diagnostics that hpm check reports.
 ---
 
-# HCL Language & Compiler (`hpm-hcl`)
+# HCL Language
 
-HPM compiles Terraform-style `.hcl` files through a lossless `hcl-edit` CST parser and arena-backed static compiler with **zero `rhai`** and **zero floating-point monetary arithmetic**.
+hpm compiles Terraform-style `.hcl` files. Money math uses checked integers, never floating point. CI compiles the HCL examples in these docs.
 
-## 3-Stage Evaluation & Availability Model
+## Evaluation stages
 
-| Stage | Name | Evaluated When | Allowed Operations |
-| :---: | :--- | :--- | :--- |
-| **0** | `Stage::Const` | Compile time (`hpm check`) | All 19 pure checked-integer builtins (`units`, `raw`, `bps`, `mul_div_down/up`, `apply_bps_down/up`, `compound_apy_bps`, `optimal_compound_cadence`, `plan_compound_sweep`), bounded comprehensions (`<= 4,096`). |
-| **1** | `Stage::Snapshot` | Offchain planning (`hpm plan` / `read`) | Pinned EIP-1898 `view`/`pure` RPC reads (`read` blocks). Cannot depend on `Stage::Transaction` outputs (`E4003`). |
-| **2** | `Stage::Transaction` | Onchain execution (`Weiroll` / `Makina`) | Dynamic return-value wiring inside an atomic batch (`E4002` forbids pure host math on `Stage::Transaction` operands; `E4005` rejects backends lacking dynamic return wiring). |
+Each value belongs to one of three stages, based on when it becomes known.
 
-## Zero-Float Semantic Units (Compiled Live by CI)
+| Stage | Evaluated | Allows |
+| :--- | :--- | :--- |
+| Const | At compile time, in `hpm check` | Pure checked-integer builtins and comprehensions of up to 4,096 items |
+| Snapshot | Offchain, in `hpm plan` | Read-only RPC calls pinned to a block, from `read` blocks |
+| Transaction | Onchain, through the Weiroll or Makina backend | Return values wired between calls in one atomic batch |
 
-Every fenced `hcl` block in these docs (unless tagged `expect-error` or `roadmap`) is compiled against HPM's live registries during `cargo xtask docs check`:
+These diagnostics enforce the stage rules:
+
+- `E4003`: a Snapshot read depends on a Transaction value.
+- `E4002`: a math builtin such as `add` is applied to a Transaction value.
+- `E4005`: the selected backend cannot wire return values at runtime.
+
+## Integer units
+
+`units` turns an exact decimal string into the asset's smallest integer unit. `bps` builds a basis-point value. The [builtins reference](/reference/hcl/builtins) lists the rest.
 
 ```hcl
 workspace "hcl_units_demo" {
@@ -48,21 +56,46 @@ output "net_deploy" {
 }
 ```
 
-## Three Contract Binding Modes & 6 Proxy Kinds
+## Contract binding modes
 
-Every `contract` block declares **one** mutually exclusive verification mode (`E1004` rejects conflicting modes):
+Each `contract` block uses exactly one verification mode. Declaring conflicting modes fails with `E1004`.
 
-| Mode | Attributes | Live Verification Guarantee |
-| :--- | :--- | :--- |
-| **Mode A — `JsonAbi`** | `abi_file` + `abi_sha256` (or `abi_json`) + `codehash` | Verifies ABI file SHA-256 on disk, type-checks `contract::method(...)` arguments/returns, and pins onchain runtime bytecode `keccak256` (`E3031`). |
-| **Mode B — `RawBytecode`** | `runtime_bytecode` / `runtime_bytecode_file` + `signatures` | Pins exact bytecode for unverified contracts; raw calldata requires explicit `allow_raw_calldata = true` in the governing `risk_mandate` (`E5005`). |
-| **Mode C — `VerifiedHash`** | `registry_ref` / `registry_id` (or `verified_hash`) | Resolves directly from `contracts/manifest.toml` (118 verified contracts, 80 SHA-256 ABIs). |
+### Mode A: JSON ABI
 
-All three modes enforce **6 proxy verification kinds** (`eip1967_transparent`, `eip1967_uups`, `eip1967_beacon`, `eip1167_clone`, `eip2535_diamond` with per-selector `facet` pins, and `compound_unitroller`), reject CREATE2 metamorphic `SELFDESTRUCT` (`E3033`), and reject unexpected EIP-7702 (`0xef0100`) delegated EOAs (`E3034`).
+Point `abi_file` at an ABI file and pin its SHA-256 with `abi_sha256`. To inline the ABI instead, use `abi_json`. hpm type-checks every `contract::method(...)` call against it.
 
-## Type & Receipt-Standard Diagnostics (`miette`)
+Optionally, pin the deployed bytecode with `codehash`. A mismatch fails with `E3031`.
 
-Attempting to compose an incompatible receipt standard — for example passing an `erc721_nft` CLMM position directly into an `erc20_fungible` wrapper — fails at Stage 1 with **`E3023`**:
+### Mode B: raw bytecode
+
+Use it for unverified contracts. Pin the bytecode with `runtime_bytecode` or `runtime_bytecode_file`. List its function signatures in `signatures`.
+
+Raw calldata needs `allow_raw_calldata = true` on the contract and on the `risk_mandate` that covers the call. If either is missing, the call fails with `E5005`.
+
+### Mode C: verified hash
+
+hpm resolves the contract from `contracts/manifest.toml`. Select it with `registry_ref` or `registry_id`. An optional `verified_hash` must match the manifest codehash, or it fails with `E3031`.
+
+## Proxy and bytecode checks
+
+Any mode can verify a proxy and its implementation codehash. Modes A and B do this only when `proxy_mode` is set. Mode C inherits the proxy kind and codehash from the manifest by default.
+
+Set `proxy_mode` to one of these values. Except for Diamonds, also pin the implementation's runtime codehash with `expected_impl_codehash`.
+
+- `eip1967` or `eip1967_beacon`: EIP-1967 proxies and beacons.
+- `eip1167_clone`: EIP-1167 minimal clones.
+- `eip2535_diamond`: EIP-2535 Diamonds, with a facet pin per selector.
+- `compound_unitroller` or `compound_mtoken_delegator`: Compound-style proxies.
+- `eip7702_delegated_eoa`: an expected EIP-7702 delegation.
+
+hpm also rejects:
+
+- `E3033`: bytecode with an executable SELFDESTRUCT, a CREATE2 metamorphic risk.
+- `E3034`: unexpected EIP-7702 delegated EOAs, whose code starts with `0xef0100`.
+
+## Diagnostics
+
+Here a Pendle position takes an ERC-721 CLMM position as its parent. Pendle needs fungible ERC-20 shares, so `hpm check` fails with `E3023`.
 
 ```hcl expect-error=E3023
 workspace "e3023_incompatible_receipt" {
@@ -102,7 +135,7 @@ position "pendle_wrap" {
 }
 ```
 
-Golden `NO_COLOR=1` `miette` output produced by `hpm check`:
+`NO_COLOR=1 hpm check` prints:
 
 {/* hpm:snippet-start snippets/golden/miette-diagnostic.txt text */}
 ```text
@@ -131,7 +164,8 @@ E3023
 ```
 {/* hpm:snippet-end */}
 
-Explore the generated references:
-- [HCL Blocks & Attributes Reference](/reference/hcl)
-- [All 19 Stage-0 Builtins](/reference/hcl/builtins)
-- [All 56 Diagnostic Codes (`E0xxx–E8xxx`, `W2005`, `W3014`)](/reference/hcl/diagnostics)
+## Reference
+
+- [Blocks and attributes](/reference/hcl)
+- [Builtins](/reference/hcl/builtins)
+- [Diagnostic codes](/reference/hcl/diagnostics)

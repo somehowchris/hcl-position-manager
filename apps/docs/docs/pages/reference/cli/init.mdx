@@ -1,25 +1,28 @@
 ---
 title: hpm init
-description: Scaffold a clean `hpm.toml` and verified `ADR-025` `.hcl` starter strategy
+description: Create an hpm.toml project file and a starter strategy in a directory.
 ---
 
-# `hpm init`
+# hpm init
 
-Scaffold a clean `hpm.toml` and verified `ADR-025` `.hcl` starter strategy
+Create an `hpm.toml` project file and a starter strategy in a directory.
 
 ```bash
-hpm init [OPTIONS]
+hpm init [OPTIONS] [DIR]
 ```
 
-## Options & Arguments
+`[DIR]`: Directory to scaffold (default `.`). Receives `hpm.toml` and `strategies/main.hcl`.
 
-| Argument / Flag | Required | Default | Possible Values | Description |
-| :--- | :---: | :--- | :--- | :--- |
-| `<DIR>` | no | `.` | — | Target directory to scaffold (`hpm.toml` and `strategies/main.hcl`) |
-| `--chain` | no | `base` | — | Primary chain for the starter strategy (`mainnet` or `base`) |
-| `--backend` | no | `weiroll` | — | Default execution backend (`weiroll`, `makina`, `multicall3`, `raw_calldata`) |
-| `--async-mode` | no | `parallel_pre_async` | — | Default cross-chain async mode (`parallel_pre_async` or `sequential_source_first`) |
-| `--force` | no | — | `true`, `false` | Overwrite existing `hpm.toml` / `strategies/main.hcl` if present |
-| `--json` | no | — | `true`, `false` | Emit machine-readable JSON output |
+## Options
 
-See [CLI Overview & Global Flags](/reference/cli) for inherited global flags, environment variables, and exit codes.
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--chain` | `base` | Primary chain for the starter strategy: `mainnet, base` |
+| `--backend` | `weiroll` | Default execution backend: `weiroll, makina, multicall3, raw_calldata` |
+| `--async-mode` | `parallel_pre_async` | Default cross-chain async mode: `parallel_pre_async, sequential_source_first` |
+| `--force` | — | Overwrite an existing `hpm.toml` and starter strategy |
+| `--json` | — | Emit machine-readable JSON output |
+
+Global flags, environment variables, and exit codes are listed in the [CLI reference](/reference/cli).
+
+Generated from the `hpm` CLI definition.
