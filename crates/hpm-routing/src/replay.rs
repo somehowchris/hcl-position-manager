@@ -372,8 +372,11 @@ pub fn replay_weighted_split(
 /// Holds every contributor's enforced floor share to its reference-price floor (design §5.5).
 ///
 /// A leg's floor is `floor(replay_out · (10000 − max_slippage_bps) / 10000)`, replayed at the
-/// pool's fee cap; each contributor's share of it must reach the demand's `min_amount_out`, which
-/// a desired-state request sets to `reference_value · (10000 − max_price_deviation_bps) / 10000`.
+/// pool's fee in the pinned snapshot (the fee-cap replay arrives with PR-36, task 36.2). Each
+/// contributor's share of it must reach the allocation's `min_amount_out`: the demand's
+/// `reference_value · (10000 − max_price_deviation_bps) / 10000` scaled to the input that
+/// contributor spent ([`crate::allocate_trade_proceeds`]), so an exact-output trade that
+/// overpays its input misses it as surely as a spend bucket that is underpaid.
 ///
 /// # Errors
 ///

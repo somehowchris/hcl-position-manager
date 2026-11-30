@@ -11,7 +11,7 @@ use roaring::RoaringBitmap;
 use smallvec::SmallVec;
 
 use crate::error::RoutingError;
-use crate::types::ProtocolMask;
+use crate::types::{PathFamilies, ProtocolMask};
 
 /// Maximum candidate pools retained for Stage-2 convex optimization (`SPEC-06 §5.1`).
 pub const MAX_CANDIDATE_POOLS: usize = 32;
@@ -64,45 +64,6 @@ impl RoutingScratchpad {
     pub const fn bump(&self) -> &Bump {
         &self.arena
     }
-}
-
-/// Pool kinds one candidate path may chain (design §5.5).
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "closed path-shape policy: any pool kinds, or one pool kind per path"
-)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PathFamilies {
-    /// Any pool kind may follow any other along a path.
-    Mixed,
-    /// Every hop of a path uses the pool kind of its first hop (command-batch venues, where
-    /// chaining two kinds is unproven). Kinds are compared as opaque tags, never named.
-    Single,
-}
-
-impl PathFamilies {
-    /// Whether a path made of `hops` is admissible on `snapshot` under this policy. A hop whose
-    /// pool has no CSR locator is never admissible under [`Self::Single`].
-    #[must_use]
-    pub fn admits(self, snapshot: &PoolSnapshot, hops: &[PathHop]) -> bool {
-        match self {
-            Self::Mixed => true,
-            Self::Single => hops_share_one_pool_kind(snapshot, hops),
-        }
-    }
-}
-
-fn hops_share_one_pool_kind(snapshot: &PoolSnapshot, hops: &[PathHop]) -> bool {
-    let mut kinds = hops.iter().map(|hop| {
-        snapshot
-            .csr
-            .locator(hop.pool_id)
-            .map(|locator| locator.protocol_tag)
-    });
-    let Some(Some(first)) = kinds.next() else {
-        return false;
-    };
-    kinds.all(|kind| kind == Some(first))
 }
 
 /// Directed hop along a candidate simple route path.

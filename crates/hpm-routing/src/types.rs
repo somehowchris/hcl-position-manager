@@ -1,6 +1,7 @@
 //! Public routing request/response contracts, protocol bitmasks, solve budgets, telemetry, and
 //! external quote comparison types (`SPEC-06 §6`, design §5.5).
 
+use core::cell::Cell;
 use std::time::Instant;
 
 use alloy_primitives::{Address, B256, U256, b256, keccak256};
@@ -12,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::error::RoutingError;
-use crate::subgraph::PathFamilies;
 
 /// Canonical BLAKE3 domain separator for `hpm-sim`'s sealed external quote REVM receipt.
 pub const EXTERNAL_QUOTE_RECEIPT_DOMAIN: &str = "hpm.dev/v1/external-quote-revm-receipt";
@@ -118,6 +118,20 @@ pub enum NettingMode {
     RouterCow,
 }
 
+/// Pool kinds one candidate path may chain (design §5.5).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed path-shape policy: any pool kinds, or one pool kind per path"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PathFamilies {
+    /// Any pool kind may follow any other along a path.
+    Mixed,
+    /// Every hop of a path uses the pool kind of its first hop (command-batch venues, where
+    /// chaining two kinds is unproven). Kinds are compared as opaque tags, never named.
+    Single,
+}
+
 /// Solver effort budget of one routing request (design §5.5).
 ///
 /// Under [`Self::Iterations`] the router never reads the clock to decide anything, so equal inputs
@@ -129,7 +143,9 @@ pub enum NettingMode {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SolveBudget {
-    /// Deterministic iteration caps, applied to every routed trade of the request.
+    /// Deterministic iteration caps, applied to every Stage 1 to 3 search of the request (an
+    /// exact-output trade runs two searches, plus a bisection bounded by
+    /// [`crate::MAX_BISECTION_ITERATIONS`] per candidate shape).
     Iterations {
         /// Interior-point iterations of the Stage-2 conic solve (`0` skips the conic seed).
         conic: u32,
@@ -186,17 +202,41 @@ impl SolveBudget {
     }
 }
 
-/// Monotonic microsecond time source read by the router.
+/// Microsecond time source read by the router.
 ///
 /// The router reads it for telemetry and, only under [`SolveBudget::WallClock`], to test its
-/// deadline. Tests inject a throttled clock to show that [`SolveBudget::Iterations`] never
-/// depends on it.
-pub trait SolveClock {
-    /// Microseconds since an origin fixed when the clock was built; never decreases.
-    fn now_us(&self) -> u64;
+/// deadline. A [`Self::Stepped`] clock stands in for a slow machine, which shows that
+/// [`SolveBudget::Iterations`] never depends on the clock.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed clock sources: the process clock or a clock stepped on every read"
+)]
+#[derive(Clone, Debug)]
+pub enum SolveClock {
+    /// The process monotonic clock (the default).
+    Monotonic(MonotonicClock),
+    /// A deterministic clock that advances a fixed step on every read.
+    Stepped(SteppedClock),
 }
 
-/// [`SolveClock`] backed by [`std::time::Instant`].
+impl SolveClock {
+    /// Microseconds since the clock's origin; never decreases.
+    #[must_use]
+    pub fn now_us(&self) -> u64 {
+        match self {
+            Self::Monotonic(clock) => clock.now_us(),
+            Self::Stepped(clock) => clock.now_us(),
+        }
+    }
+}
+
+impl Default for SolveClock {
+    fn default() -> Self {
+        Self::Monotonic(MonotonicClock::new())
+    }
+}
+
+/// Clock backed by [`std::time::Instant`].
 #[derive(Clone, Copy, Debug)]
 pub struct MonotonicClock {
     origin: Instant,
@@ -210,6 +250,12 @@ impl MonotonicClock {
             origin: Instant::now(),
         }
     }
+
+    /// Microseconds since the origin.
+    #[must_use]
+    pub fn now_us(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
 }
 
 impl Default for MonotonicClock {
@@ -218,9 +264,29 @@ impl Default for MonotonicClock {
     }
 }
 
-impl SolveClock for MonotonicClock {
-    fn now_us(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
+/// Clock that reads `0` first and advances `step_us` after every read.
+#[derive(Clone, Debug)]
+pub struct SteppedClock {
+    now_us: Cell<u64>,
+    step_us: u64,
+}
+
+impl SteppedClock {
+    /// A clock at `0` that advances `step_us` per read.
+    #[must_use]
+    pub const fn new(step_us: u64) -> Self {
+        Self {
+            now_us: Cell::new(0),
+            step_us,
+        }
+    }
+
+    /// The current reading; the clock then advances one step.
+    #[must_use]
+    pub fn now_us(&self) -> u64 {
+        let now = self.now_us.get();
+        self.now_us.set(now.saturating_add(self.step_us));
+        now
     }
 }
 
@@ -253,8 +319,10 @@ pub struct TokenDemand {
     /// Exact gross input quantity in smallest units of `token_in`; the spend ceiling of a
     /// [`SwapDemandKind::CoverDeficit`] demand.
     pub amount_in: U256,
-    /// Per-position guaranteed minimum output in smallest units of `token_out` (`FC-06`); for a
-    /// desired-state demand, the reference-price floor.
+    /// Per-position guaranteed minimum output in smallest units of `token_out` (`FC-06`). For a
+    /// desired-state demand it is the reference-price floor of the whole `amount_in` (the spend
+    /// ceiling of a [`SwapDemandKind::CoverDeficit`] demand); `route_v2` scales it to the input
+    /// actually spent.
     pub min_amount_out: U256,
     /// Exact input or exact output.
     pub kind: SwapDemandKind,
@@ -331,8 +399,8 @@ pub struct RouteRequest {
     pub l1_base_fee_wei: Option<u128>,
     /// Protocol families excluded from subgraph selection.
     pub exclude_protocols: ProtocolMask,
-    /// Solver effort budget (default [`SolveBudget::WallClock`] of `150` ms; desired-state
-    /// requests use [`SolveBudget::Iterations`]).
+    /// Solver effort budget (default [`SolveBudget::WallClock`] of `150` ms; `route_v2`, which
+    /// serves desired-state requests, accepts only [`SolveBudget::Iterations`]).
     pub budget: SolveBudget,
     /// Number of Top-$M$ exact-`U256` finalists returned for Stage-5 REVM ranking (default `3`).
     pub top_m_candidates: u8,
@@ -343,9 +411,9 @@ pub struct RouteRequest {
     /// When set, only these pools (bits are [`PoolId`]s of the pinned snapshot) may carry a leg;
     /// intersected with the Stage-1 eligibility bitmaps (default `None`).
     pub allowed_pools: Option<RoaringBitmap>,
-    /// When `true`, no candidate path chains two pool kinds (command-batch venues, where mixed
-    /// chaining is unproven; default `false`).
-    pub single_family_paths: bool,
+    /// Pool kinds one candidate path may chain (default [`PathFamilies::Mixed`]; command-batch
+    /// venues, where mixed chaining is unproven, use [`PathFamilies::Single`]).
+    pub path_families: PathFamilies,
 }
 
 impl RouteRequest {
@@ -395,17 +463,7 @@ impl RouteRequest {
             filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
             netting: NettingMode::RouterCow,
             allowed_pools: None,
-            single_family_paths: false,
-        }
-    }
-
-    /// Pool kinds one candidate path of this request may chain.
-    #[must_use]
-    pub const fn path_families(&self) -> PathFamilies {
-        if self.single_family_paths {
-            PathFamilies::Single
-        } else {
-            PathFamilies::Mixed
+            path_families: PathFamilies::Mixed,
         }
     }
 }
@@ -480,7 +538,8 @@ pub struct PositionAllocation {
     /// Post-slippage enforceable output floor (`cow_received_out + external_leg_min_share`,
     /// strictly verified `>= min_amount_out`).
     pub enforceable_min_amount_out: U256,
-    /// Demand's individual guaranteed minimum output.
+    /// Demand's individual guaranteed minimum output (`route_v2`: its reference floor scaled to
+    /// `total_amount_in`).
     pub min_amount_out: U256,
 }
 
@@ -535,22 +594,6 @@ pub struct SolverTelemetry {
     pub total_solve_us: u64,
     /// Which Stage-2 backend produced the winning active split.
     pub solver_backend: Option<ConvexBackendUsed>,
-}
-
-impl SolverTelemetry {
-    /// Returns the telemetry without its wall-clock stage timings: the part that equal inputs
-    /// reproduce exactly under [`SolveBudget::Iterations`].
-    #[must_use]
-    pub const fn without_timings(self) -> Self {
-        Self {
-            stage1_prune_us: 0,
-            stage2_convex_us: 0,
-            stage3_gas_prune_us: 0,
-            stage4_replay_us: 0,
-            total_solve_us: 0,
-            ..self
-        }
-    }
 }
 
 /// Complete exact-`U256` executable routing plan (`SPEC-06 §6`, zero floats).
@@ -611,7 +654,9 @@ pub struct RoutedTrade {
     pub gas_cost_out_token: U256,
     /// Realized price impact versus the best single-pool spot rate, in basis points.
     pub price_impact_bps: u32,
-    /// Solver telemetry of this trade (`total_solve_us` counts from the request's start).
+    /// Solver telemetry of this trade, summed over its searches; exact-output bisection
+    /// replays count towards `stage4_replay_us`, and `total_solve_us` counts from the request's
+    /// start.
     pub telemetry: SolverTelemetry,
 }
 
@@ -620,14 +665,11 @@ pub struct RoutedTrade {
     clippy::exhaustive_enums,
     reason = "closed per-trade outcome: routed or unroutable"
 )]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one outcome per residual trade in a short Vec; boxing would add an allocation per routed trade"
-)]
 #[derive(Debug)]
 pub enum TradeOutcome {
-    /// The trade routes; its legs and per-contributor attribution follow.
-    Routed(RoutedTrade),
+    /// The trade routes; its legs and per-contributor attribution follow (boxed: large variant,
+    /// design §4 "Lint-shaped types").
+    Routed(Box<RoutedTrade>),
     /// No admissible route: the contributing demands carry over to a later plan.
     Unroutable {
         /// Indices of the contributing demands in `RouteRequest::demands`.

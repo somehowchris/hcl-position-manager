@@ -167,7 +167,9 @@ pub fn resolve_asset_token_id(
 ///
 /// Under [`NettingMode::FlowOnly`] the opposite-pair matching is skipped (the flow pass already
 /// netted): every demand's full input becomes residual, and same-pair demands are still merged
-/// into one trade whose proceeds [`allocate_proceeds_to_demands`] splits pro rata.
+/// into one trade whose proceeds [`allocate_proceeds_to_demands`] splits pro rata. A demand whose
+/// token the snapshot lacks fails the request here, as schema 1.x always has; `route_v2` reports
+/// it per demand instead ([`flow_only_residuals`]).
 ///
 /// Enforces:
 /// - Distinct token units: never nets across mismatched token pairs.
@@ -233,7 +235,7 @@ pub fn run_cow_netting(
 /// # Errors
 ///
 /// Returns [`RoutingError::InvalidRequest`] on a malformed demand (empty list, identical tokens,
-/// zero input or zero exact output), or [`RoutingError::MathOverflow`] on arithmetic overflow.
+/// zero input or zero exact output) or when merged spend buckets of one pair overflow `U256`.
 pub fn flow_only_residuals(
     snapshot: &PoolSnapshot,
     demands: &[TokenDemand],
@@ -254,7 +256,10 @@ pub fn flow_only_residuals(
         token_pairs.push(pair);
     }
     let remaining_in: Vec<U256> = demands.iter().map(|demand| demand.amount_in).collect();
-    let trades = aggregate_residual_trades(demands, &token_pairs, &remaining_in)?;
+    // Merging is the only arithmetic here: an overflow is a fault of the request, not of a trade.
+    let trades = aggregate_residual_trades(demands, &token_pairs, &remaining_in).map_err(|_| {
+        RoutingError::InvalidRequest("merged spend buckets of one pair overflow U256")
+    })?;
     Ok(FlowOnlyResiduals { trades, absent })
 }
 
@@ -592,9 +597,14 @@ pub fn allocate_proceeds_to_demands(
 
 /// Splits one routed residual trade among its contributors pro rata to their input.
 ///
-/// Used by [`crate::ConvexRouter::route_v2`]. The shares of `amount_in` and `amount_out` are
-/// exact (the remainder goes one unit at a time in contributor order); the floor shares of
-/// `min_amount_out` round down, so no contributor is promised more than the legs enforce.
+/// Used by [`crate::ConvexRouter::route_v2`] instead of [`allocate_proceeds_to_demands`], whose
+/// input check needs every demand's whole `amount_in` spent: an exact-output trade spends only
+/// part of its ceiling. The shares of `amount_in` and `amount_out` are exact (the remainder goes
+/// one unit at a time in contributor order); the floor shares of `min_amount_out` round down, so
+/// no contributor is promised more than the legs enforce. Each allocation's `min_amount_out` is
+/// the demand's reference floor scaled to the input it spent,
+/// `floor(demand.min_amount_out · share_in / demand.amount_in)`: unchanged for a spend bucket,
+/// which spends all of its `amount_in`, and proportional for an exact-output demand.
 ///
 /// # Errors
 ///
@@ -626,6 +636,8 @@ pub fn allocate_trade_proceeds(
             .ok_or(RoutingError::InvalidRequest(
                 "trade contributor index out of range",
             ))?;
+        let reference_floor =
+            u256_mul_div_floor(demand.min_amount_out, share_in, demand.amount_in)?;
         allocations.push(PositionAllocation {
             demand_index,
             position_id: demand.position_id.clone(),
@@ -636,7 +648,7 @@ pub fn allocate_trade_proceeds(
             external_routed_in: share_in,
             allocated_amount_out: share_out,
             enforceable_min_amount_out: floor,
-            min_amount_out: demand.min_amount_out,
+            min_amount_out: reference_floor,
         });
     }
     Ok(allocations)
@@ -701,51 +713,33 @@ fn distribute_external_trade_proceeds(
         return Ok(());
     }
 
-    let mut allocated_sum = U256::ZERO;
-    let mut shares: SmallVec<[(usize, U256); 8]> =
-        SmallVec::with_capacity(trade.contributors.len());
-
-    for &(demand_idx, weight_in) in &trade.contributors {
-        let share = u256_mul_div_floor(total_out, weight_in, trade.amount_in)?;
-        // Conservative guaranteed floor share of the enforceable post-slippage leg minimum:
-        // never assigns optimistic rounding wei to a position's safety floor!
-        let min_share = u256_mul_div_floor(total_min_out, weight_in, trade.amount_in)?;
-        allocated_sum = allocated_sum
-            .checked_add(share)
-            .ok_or(RoutingError::MathOverflow)?;
-        shares.push((demand_idx, share));
-        if let Some(slot) = ext_in_per_demand.get_mut(demand_idx) {
-            *slot = slot
-                .checked_add(weight_in)
-                .ok_or(RoutingError::MathOverflow)?;
-        }
-        if let Some(slot) = ext_min_out_per_demand.get_mut(demand_idx) {
-            *slot = slot
-                .checked_add(min_share)
-                .ok_or(RoutingError::MathOverflow)?;
-        }
+    // Exact output shares (the 1-wei remainder repaired in contributor order, so no wei is lost)
+    // and conservative floor shares (never an optimistic rounding wei in a safety floor).
+    let contributors = &trade.contributors;
+    let outs = pro_rata_shares(
+        total_out,
+        contributors,
+        trade.amount_in,
+        Remainder::Repaired,
+    )?;
+    let floors = pro_rata_shares(
+        total_min_out,
+        contributors,
+        trade.amount_in,
+        Remainder::Dropped,
+    )?;
+    for ((&(demand_idx, weight_in), share), floor) in contributors.iter().zip(outs).zip(floors) {
+        add_at(ext_in_per_demand, demand_idx, weight_in)?;
+        add_at(ext_out_per_demand, demand_idx, share)?;
+        add_at(ext_min_out_per_demand, demand_idx, floor)?;
     }
+    Ok(())
+}
 
-    // Exact integer remainder repair (0 <= rem < contributors.len()):
-    // Distribute 1 wei at a time in deterministic contributor order so ZERO wei is lost.
-    let mut remainder = total_out
-        .checked_sub(allocated_sum)
-        .ok_or(RoutingError::MathOverflow)?;
-    let one = U256::from(1u64);
-    for (_, share) in &mut shares {
-        if remainder.is_zero() {
-            break;
-        }
-        *share = share.checked_add(one).ok_or(RoutingError::MathOverflow)?;
-        remainder = remainder
-            .checked_sub(one)
-            .ok_or(RoutingError::MathOverflow)?;
-    }
-
-    for &(demand_idx, share) in &shares {
-        if let Some(slot) = ext_out_per_demand.get_mut(demand_idx) {
-            *slot = slot.checked_add(share).ok_or(RoutingError::MathOverflow)?;
-        }
+/// Adds `amount` to `slots[idx]` when that slot exists.
+fn add_at(slots: &mut [U256], idx: usize, amount: U256) -> Result<(), RoutingError> {
+    if let Some(slot) = slots.get_mut(idx) {
+        *slot = slot.checked_add(amount).ok_or(RoutingError::MathOverflow)?;
     }
     Ok(())
 }

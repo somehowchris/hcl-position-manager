@@ -8,8 +8,6 @@
 //! [`SolveClock`] for telemetry only, so equal inputs give equal plans on every machine
 //! (design §5.5).
 
-use std::borrow::Cow;
-
 use alloy_primitives::U256;
 use hpm_domain::{AssetId, Chain};
 use hpm_pool_state::PoolSnapshot;
@@ -17,7 +15,7 @@ use roaring::RoaringBitmap;
 use smallvec::SmallVec;
 
 use crate::convex::{
-    ContinuousSplitCandidate, solve_clarabel_conic, solve_dual_decomposition,
+    ContinuousSplitCandidate, SPLIT_WEIGHT_SCALE, solve_clarabel_conic, solve_dual_decomposition,
     solve_fast_convex_split,
 };
 use crate::cow::{
@@ -27,8 +25,8 @@ use crate::cow::{
 use crate::error::RoutingError;
 use crate::exact_out::{ExactOutSolution, solve_exact_in_for_out};
 use crate::gas::{
-    ActiveSetSearchOutput, BudgetGate, EvaluatedActiveSet, GasContext,
-    compute_discontinuous_gas_cost, evaluate_active_set, select_active_sets_with_fixed_gas,
+    BudgetGate, EvaluatedActiveSet, GasContext, compute_discontinuous_gas_cost,
+    evaluate_active_set, select_active_sets_with_fixed_gas,
 };
 use crate::num::u256_mul_div_floor;
 use crate::replay::{PoolStateOverlay, SplitShape, enforce_reference_floors};
@@ -37,38 +35,20 @@ use crate::subgraph::{
     filter_eligible_pools,
 };
 use crate::types::{
-    ConvexBackendUsed, MonotonicClock, NettingMode, RevmVerificationState, RouteCandidate,
-    RoutePlan, RouteRequest, RoutedTrade, RoutingResult, RoutingResultV2, SolveClock,
-    SolverTelemetry, SwapDemandKind, SwapLeg, SwapRouter, TradeOutcome,
+    ConvexBackendUsed, NettingMode, RevmVerificationState, RouteCandidate, RoutePlan, RouteRequest,
+    RoutedTrade, RoutingResult, RoutingResultV2, SolveBudget, SolveClock, SolverTelemetry,
+    SwapDemandKind, SwapLeg, SwapRouter, TradeOutcome,
 };
 
 /// Pure deterministic RPC-free convex CFMM multi-hop router (`SPEC-06`).
 ///
 /// Reuses a pre-allocated [`RoutingScratchpad`] (`bumpalo::Bump`) across solves to eliminate
 /// allocator contention on hot routing loops (`ADR-024`). Its [`SolveClock`] feeds telemetry and
-/// [`SolveBudget::WallClock`](crate::SolveBudget::WallClock) deadlines; it defaults to the
-/// process monotonic clock.
+/// [`SolveBudget::WallClock`] deadlines; it defaults to the process monotonic clock.
 #[derive(Debug)]
-pub struct ConvexRouter<C = MonotonicClock> {
+pub struct ConvexRouter {
     scratch: RoutingScratchpad,
-    clock: C,
-}
-
-impl ConvexRouter {
-    /// Constructs a new [`ConvexRouter`] with a default 64 KiB `bumpalo` scratchpad.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_clock(MonotonicClock::new())
-    }
-
-    /// Constructs a [`ConvexRouter`] with an explicit scratchpad byte capacity.
-    #[must_use]
-    pub fn with_scratchpad_bytes(bytes: usize) -> Self {
-        Self {
-            scratch: RoutingScratchpad::with_capacity(bytes),
-            clock: MonotonicClock::new(),
-        }
-    }
+    clock: SolveClock,
 }
 
 impl Default for ConvexRouter {
@@ -77,10 +57,25 @@ impl Default for ConvexRouter {
     }
 }
 
-impl<C: SolveClock> ConvexRouter<C> {
+impl ConvexRouter {
+    /// Constructs a new [`ConvexRouter`] with a default 64 KiB `bumpalo` scratchpad.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_clock(SolveClock::default())
+    }
+
+    /// Constructs a [`ConvexRouter`] with an explicit scratchpad byte capacity.
+    #[must_use]
+    pub fn with_scratchpad_bytes(bytes: usize) -> Self {
+        Self {
+            scratch: RoutingScratchpad::with_capacity(bytes),
+            clock: SolveClock::default(),
+        }
+    }
+
     /// Constructs a router reading `clock` for telemetry and wall-clock deadlines.
     #[must_use]
-    pub fn with_clock(clock: C) -> Self {
+    pub fn with_clock(clock: SolveClock) -> Self {
         Self {
             scratch: RoutingScratchpad::new(),
             clock,
@@ -104,7 +99,7 @@ impl<C: SolveClock> ConvexRouter<C> {
         request: &RouteRequest,
     ) -> Result<RoutingResult, RoutingError> {
         let Self { scratch, clock } = self;
-        let gate = BudgetGate::new(request.budget, &*clock);
+        let gate = BudgetGate::new(request.budget, clock);
         let total_start = gate.now_us();
         validate_request(snapshot, request)?;
         if request
@@ -164,12 +159,15 @@ impl<C: SolveClock> ConvexRouter<C> {
 
     /// Routes a desired-state request (design §5.5): one [`TradeOutcome`] per residual trade.
     ///
-    /// The request must use [`NettingMode::FlowOnly`]: the flow pass has netted, so spend buckets
-    /// of one pair are merged and their proceeds split pro rata, and nothing else is netted. Trades
-    /// are solved in snapshot-token order on one working copy of the snapshot, so a pool shared by
-    /// two trades is never quoted twice from stale state. A trade without an admissible route, or
-    /// whose floors fall below a contributor's `min_amount_out`, comes back
-    /// [`TradeOutcome::Unroutable`] with its reason while the other trades still route.
+    /// The request must use [`NettingMode::FlowOnly`] and [`SolveBudget::Iterations`]: the flow
+    /// pass has netted, so spend buckets of one pair are merged and their proceeds split pro
+    /// rata, nothing else is netted, and equal inputs give equal outcomes on every machine.
+    /// Trades are solved in snapshot-token order on one working copy of the snapshot, so a pool
+    /// shared by two trades is never quoted twice from stale state. A trade without an admissible
+    /// route, or whose floors fall below a contributor's scaled reference floor, comes back
+    /// [`TradeOutcome::Unroutable`] with its reason while the other trades still route. A merged
+    /// trade routes or carries over as a whole: its contributors trade one pair at one price, so
+    /// one contributor's price-deviation breach carries every contributor over with that reason.
     ///
     /// # Errors
     ///
@@ -181,7 +179,7 @@ impl<C: SolveClock> ConvexRouter<C> {
         request: &RouteRequest,
     ) -> Result<RoutingResultV2, RoutingError> {
         let Self { scratch, clock } = self;
-        let gate = BudgetGate::new(request.budget, &*clock);
+        let gate = BudgetGate::new(request.budget, clock);
         let total_start = gate.now_us();
         validate_request(snapshot, request)?;
         validate_v2_request(request)?;
@@ -208,7 +206,9 @@ impl<C: SolveClock> ConvexRouter<C> {
             total_start,
         };
 
-        let mut working = Cow::Borrowed(snapshot);
+        // Copy-on-write working snapshot (not `CoW` netting): cloned once, when a routed trade's
+        // legs are committed for the trades after it.
+        let mut working_snapshot = std::borrow::Cow::Borrowed(snapshot);
         let mut trades = Vec::with_capacity(
             residuals
                 .trades
@@ -217,12 +217,12 @@ impl<C: SolveClock> ConvexRouter<C> {
         );
         let last = residuals.trades.len().saturating_sub(1);
         for (position, trade) in residuals.trades.iter().enumerate() {
-            match Self::route_v2_trade(scratch, &ctx, &working, trade, progress) {
+            match route_v2_trade(scratch, &ctx, &working_snapshot, trade, progress) {
                 Ok(routed) => {
                     if position < last {
-                        commit_legs(working.to_mut(), &routed.legs)?;
+                        commit_legs(working_snapshot.to_mut(), &routed.legs)?;
                     }
-                    trades.push(TradeOutcome::Routed(routed));
+                    trades.push(TradeOutcome::Routed(Box::new(routed)));
                 }
                 Err(reason) if reason.is_trade_local() => {
                     trades.push(TradeOutcome::Unroutable {
@@ -235,13 +235,10 @@ impl<C: SolveClock> ConvexRouter<C> {
                 Err(fatal) => return Err(fatal),
             }
         }
-        for &idx in &residuals.absent {
+        for &demand_index in &residuals.absent {
             trades.push(TradeOutcome::Unroutable {
-                contributors: contributor_indices(core::iter::once(idx))?,
-                reason: RoutingError::Infeasible(
-                    "no eligible path: a demand token is absent from the pinned snapshot"
-                        .to_owned(),
-                ),
+                contributors: contributor_indices(core::iter::once(demand_index))?,
+                reason: RoutingError::TokenAbsent { demand_index },
             });
         }
 
@@ -251,120 +248,35 @@ impl<C: SolveClock> ConvexRouter<C> {
         })
     }
 
-    /// Routes one residual trade of [`Self::route_v2`] on `snapshot`: an exact-input trade spends
-    /// its whole input, an exact-output trade the least input that covers its target. The
-    /// best-ranked candidate whose floors reach every contributor's reference floor wins.
-    fn route_v2_trade(
-        scratch: &mut RoutingScratchpad,
-        ctx: &SolveCtx<'_, '_, C>,
-        snapshot: &PoolSnapshot,
-        trade: &NetExternalTrade,
-        progress: Progress,
-    ) -> Result<RoutedTrade, RoutingError> {
-        let top_m = ctx.request.top_m_candidates.max(4);
-        let (found, candidates) = match trade.kind {
-            SwapDemandKind::SpendBucket => {
-                let mut found =
-                    search_trade(scratch, ctx, snapshot, trade, trade.amount_in, top_m)?;
-                let candidates = core::mem::take(&mut found.search.ranked_candidates);
-                (found, candidates)
-            }
-            SwapDemandKind::CoverDeficit { amount_out } => {
-                Self::cover_candidates(scratch, ctx, snapshot, trade, amount_out)?
-            }
-        };
-        finish_v2_trade(ctx, snapshot, trade, progress, &found, candidates)
-    }
-
-    /// Candidates of an exact-output trade, each evaluated at the input that covers `amount_out`
-    /// (bisection over its split shape), best first.
-    ///
-    /// The search at the spend ceiling fixes the scale: its best covering shape is bisected to an
-    /// input `x`. The search then runs again at `x`, so the split (and its gas) suits the size the
-    /// trade really has; each of its shapes, and the ceiling shape last, is bisected in turn.
-    fn cover_candidates(
-        scratch: &mut RoutingScratchpad,
-        ctx: &SolveCtx<'_, '_, C>,
-        snapshot: &PoolSnapshot,
-        trade: &NetExternalTrade,
-        amount_out: U256,
-    ) -> Result<(TradeSearch, SmallVec<[EvaluatedActiveSet; 8]>), RoutingError> {
-        let top_m = ctx.request.top_m_candidates.max(4);
-        let ceiling = trade.amount_in;
-        let at_ceiling = search_trade(scratch, ctx, snapshot, trade, ceiling, top_m)?;
-        let ranked = &at_ceiling.search.ranked_candidates;
-        let Some(ceiling_best) = ranked
-            .iter()
-            .find(|eval| eval.replay.total_amount_out >= amount_out)
-        else {
-            let max_out = ranked
-                .iter()
-                .map(|eval| eval.replay.total_amount_out)
-                .max()
-                .unwrap_or(U256::ZERO);
-            return Err(RoutingError::CoverUnreachable {
-                amount_out,
-                max_out,
-            });
-        };
-        let scale = cover_with_shape(ctx, snapshot, &ceiling_best.shape, amount_out, ceiling)?;
-
-        let at_scale = search_trade(scratch, ctx, snapshot, trade, scale.amount_in, top_m)?;
-        let mut candidates: SmallVec<[EvaluatedActiveSet; 8]> = SmallVec::new();
-        for eval in at_scale
-            .search
-            .ranked_candidates
-            .iter()
-            .chain(core::iter::once(ceiling_best))
-        {
-            if candidates.iter().any(|known| known.shape == eval.shape) {
-                continue;
-            }
-            match cover_with_shape(ctx, snapshot, &eval.shape, amount_out, ceiling) {
-                Ok(solution) => candidates.push(evaluate_shape_at(
-                    ctx,
-                    snapshot,
-                    trade,
-                    eval,
-                    solution.amount_in,
-                )?),
-                Err(err) if err.is_trade_local() => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok((at_scale, candidates))
-    }
-
     fn route_single_net_trade(
         scratch: &mut RoutingScratchpad,
-        ctx: &SolveCtx<'_, '_, C>,
+        ctx: &SolveCtx<'_, '_>,
         snapshot: &PoolSnapshot,
         cow: &CowNettingOutcome,
         trade: &NetExternalTrade,
         progress: Progress,
     ) -> Result<RoutingResult, RoutingError> {
         let request = ctx.request;
+        let paths = trade_paths(scratch, ctx, snapshot, trade)?;
         let found = search_trade(
             scratch,
             ctx,
             snapshot,
             trade,
+            &paths.subgraph,
             trade.amount_in,
-            request.top_m_candidates.max(4),
         )?;
 
         // Compute best spot reference output for integer price_impact_bps telemetry.
         let best_spot_out =
-            best_spot_reference_output(snapshot, &found.subgraph.paths, trade.amount_in);
+            best_spot_reference_output(snapshot, &paths.subgraph.paths, trade.amount_in);
         let total_us = ctx.gate.elapsed_us(progress.total_start);
 
         // Stage 5: Assemble Top-M finalists enforcing per-position post-slippage `min_amount_out`
         // bounds strictly against each candidate's emitted enforceable terminal leg floors!
-        let base_telemetry =
-            found.telemetry(progress, total_us, ConvexBackendUsed::SinglePathIncumbent);
         let mut finalists: SmallVec<[RouteCandidate; 4]> = SmallVec::new();
         let mut top_insufficient_err: Option<RoutingError> = None;
-        for eval in found.search.ranked_candidates {
+        for eval in found.ranked {
             let allocations = match allocate_proceeds_to_demands(
                 &request.demands,
                 cow,
@@ -400,10 +312,7 @@ impl<C: SolveClock> ConvexRouter<C> {
                 gas_cost_out_token: eval.gas_cost_out_token,
                 net_output_after_gas: eval.net_output_after_gas,
                 price_impact_bps: impact_bps,
-                telemetry: SolverTelemetry {
-                    solver_backend: Some(eval.backend),
-                    ..base_telemetry
-                },
+                telemetry: paths.telemetry(found.stats, progress, total_us, eval.backend),
             };
             let rank = u8::try_from(finalists.len().saturating_add(1)).unwrap_or(u8::MAX);
             finalists.push(RouteCandidate {
@@ -437,7 +346,7 @@ impl<C: SolveClock> ConvexRouter<C> {
     )]
     fn route_multi_net_trades(
         scratch: &mut RoutingScratchpad,
-        ctx: &SolveCtx<'_, '_, C>,
+        ctx: &SolveCtx<'_, '_>,
         snapshot: &PoolSnapshot,
         cow: &CowNettingOutcome,
         progress: Progress,
@@ -487,7 +396,7 @@ impl<C: SolveClock> ConvexRouter<C> {
                 trade.token_in_id,
                 trade.token_out_id,
                 request.max_hops,
-                request.path_families(),
+                request.path_families,
                 scratch,
             )?;
             stage1_us = stage1_us.saturating_add(gate.elapsed_us(s1_t0));
@@ -717,8 +626,8 @@ impl<C: SolveClock> ConvexRouter<C> {
 }
 
 /// Borrowed inputs shared by every trade of one solve.
-struct SolveCtx<'a, 'c, C> {
-    gate: &'a BudgetGate<'c, C>,
+struct SolveCtx<'a, 'c> {
+    gate: &'a BudgetGate<'c>,
     chain: Chain,
     request: &'a RouteRequest,
     eligible: &'a RoaringBitmap,
@@ -732,21 +641,17 @@ struct Progress {
     total_start: u64,
 }
 
-/// Stages 1 to 3 of one residual trade: candidate subgraph, continuous seeds and the ranked
-/// exact-replay active sets.
-struct TradeSearch {
+/// Stage-1 candidate paths of one residual trade; they do not depend on the trade's size.
+struct TradePaths {
     subgraph: CandidateSubgraph,
-    search: ActiveSetSearchOutput,
-    conic_iterations: u32,
-    dual_iterations: u32,
     stage1_us: u64,
-    stage2_us: u64,
-    stage3_us: u64,
 }
 
-impl TradeSearch {
+impl TradePaths {
+    /// Telemetry of a trade routed over these paths by searches that ran up `stats`.
     fn telemetry(
         &self,
+        stats: SearchStats,
         progress: Progress,
         total_us: u64,
         backend: ConvexBackendUsed,
@@ -756,110 +661,303 @@ impl TradeSearch {
             candidate_pools_selected: u32::try_from(self.subgraph.pools.len()).unwrap_or(u32::MAX),
             candidate_paths_enumerated: u32::try_from(self.subgraph.paths.len())
                 .unwrap_or(u32::MAX),
-            conic_iterations: self.conic_iterations,
-            dual_decomp_iterations: self.dual_iterations,
-            active_set_evaluations: self.search.evaluations,
-            pruned_dust_splits: self.search.pruned_dust_splits,
+            conic_iterations: stats.conic_iterations,
+            dual_decomp_iterations: stats.dual_iterations,
+            active_set_evaluations: stats.evaluations,
+            pruned_dust_splits: stats.pruned_dust_splits,
             cow_netted_pairs: progress.cow_pairs,
             stage1_prune_us: progress.bitmap_us.saturating_add(self.stage1_us),
-            stage2_convex_us: self.stage2_us,
-            stage3_gas_prune_us: self.stage3_us,
-            stage4_replay_us: self.search.replay_us,
+            stage2_convex_us: stats.stage2_us,
+            stage3_gas_prune_us: stats.stage3_us,
+            stage4_replay_us: stats.replay_us,
             total_solve_us: total_us,
             solver_backend: Some(backend),
         }
     }
 }
 
-/// Runs Stages 1 to 3 for `amount_in` of `trade` on `snapshot`, returning up to `top_m` ranked
-/// candidates. The conic and dual-decomposition seeds run only while the budget gate admits them.
-fn search_trade<C: SolveClock>(
+/// Counters and timings of Stage 2 to 4 work on one trade, summed over its searches.
+#[derive(Clone, Copy, Default)]
+struct SearchStats {
+    conic_iterations: u32,
+    dual_iterations: u32,
+    evaluations: u32,
+    pruned_dust_splits: u32,
+    stage2_us: u64,
+    stage3_us: u64,
+    replay_us: u64,
+}
+
+impl SearchStats {
+    const fn merged(self, other: Self) -> Self {
+        Self {
+            conic_iterations: self.conic_iterations.saturating_add(other.conic_iterations),
+            dual_iterations: self.dual_iterations.saturating_add(other.dual_iterations),
+            evaluations: self.evaluations.saturating_add(other.evaluations),
+            pruned_dust_splits: self
+                .pruned_dust_splits
+                .saturating_add(other.pruned_dust_splits),
+            stage2_us: self.stage2_us.saturating_add(other.stage2_us),
+            stage3_us: self.stage3_us.saturating_add(other.stage3_us),
+            replay_us: self.replay_us.saturating_add(other.replay_us),
+        }
+    }
+
+    const fn with_replay_us(self, replay_us: u64) -> Self {
+        Self {
+            replay_us: self.replay_us.saturating_add(replay_us),
+            ..self
+        }
+    }
+}
+
+/// Ranked candidates of one trade, best first, and the work spent finding them.
+struct TradeSearch {
+    ranked: SmallVec<[EvaluatedActiveSet; 8]>,
+    stats: SearchStats,
+}
+
+/// Stage 1 for `trade`: its candidate paths, or `Infeasible` when it has none.
+fn trade_paths(
     scratch: &mut RoutingScratchpad,
-    ctx: &SolveCtx<'_, '_, C>,
+    ctx: &SolveCtx<'_, '_>,
     snapshot: &PoolSnapshot,
     trade: &NetExternalTrade,
-    amount_in: U256,
-    top_m: u8,
-) -> Result<TradeSearch, RoutingError> {
-    let gate = ctx.gate;
+) -> Result<TradePaths, RoutingError> {
     let request = ctx.request;
-
-    // Stage 1: CSR subgraph extraction into bumpalo arena.
-    let s1_t0 = gate.now_us();
+    let s1_t0 = ctx.gate.now_us();
     let subgraph = extract_candidate_subgraph(
         snapshot,
         ctx.eligible,
         trade.token_in_id,
         trade.token_out_id,
         request.max_hops,
-        request.path_families(),
+        request.path_families,
         scratch,
     )?;
-    let stage1_us = gate.elapsed_us(s1_t0);
+    let stage1_us = ctx.gate.elapsed_us(s1_t0);
     if subgraph.paths.is_empty() {
         return Err(RoutingError::Infeasible(format!(
             "no eligible paths between {:?} and {:?} within {} hops",
             trade.token_in, trade.token_out, request.max_hops
         )));
     }
+    Ok(TradePaths {
+        subgraph,
+        stage1_us,
+    })
+}
+
+/// Runs Stages 2 and 3 for `amount_in` of `trade` over `subgraph` on `snapshot`, returning up
+/// to `max(top_m_candidates, 4)` ranked candidates. The conic and dual-decomposition seeds run
+/// only while the budget gate admits them.
+fn search_trade(
+    scratch: &mut RoutingScratchpad,
+    ctx: &SolveCtx<'_, '_>,
+    snapshot: &PoolSnapshot,
+    trade: &NetExternalTrade,
+    subgraph: &CandidateSubgraph,
+    amount_in: U256,
+) -> Result<TradeSearch, RoutingError> {
+    let gate = ctx.gate;
+    let request = ctx.request;
 
     // Stage 2: Continuous Convex Relaxation (Fast KKT/FW warm-start + Clarabel CSC Conic + Dual Decomp).
     let s2_t0 = gate.now_us();
     let mut seeds: SmallVec<[ContinuousSplitCandidate; 4]> = SmallVec::new();
-    let mut conic_iterations: u32 = 0;
-    let mut dual_iterations: u32 = 0;
+    let mut stats = SearchStats::default();
     if request.max_splits >= 2 && subgraph.paths.len() >= 2 {
         let path_refs: SmallVec<[&CandidatePath; 24]> = subgraph.paths.iter().collect();
         if let Ok(fast) = solve_fast_convex_split(snapshot, &path_refs, amount_in) {
-            dual_iterations = dual_iterations.saturating_add(fast.iterations);
+            stats.dual_iterations = stats.dual_iterations.saturating_add(fast.iterations);
             seeds.push(fast);
         }
         if gate.admits_conic_seed()
             && let Ok(conic) =
-                solve_clarabel_conic(snapshot, &subgraph, amount_in, gate.budget(), scratch)
+                solve_clarabel_conic(snapshot, subgraph, amount_in, gate.budget(), scratch)
         {
-            conic_iterations = conic_iterations.saturating_add(conic.iterations);
+            stats.conic_iterations = stats.conic_iterations.saturating_add(conic.iterations);
             seeds.push(conic);
         }
         if gate.admits_dual_seed()
             && let Ok(dual) = solve_dual_decomposition(
                 snapshot,
-                &subgraph,
+                subgraph,
                 amount_in,
                 gate.budget().dual_iterations(),
             )
         {
-            dual_iterations = dual_iterations.saturating_add(dual.iterations);
+            stats.dual_iterations = stats.dual_iterations.saturating_add(dual.iterations);
             seeds.push(dual);
         }
     }
-    let stage2_us = gate.elapsed_us(s2_t0);
+    stats.stage2_us = gate.elapsed_us(s2_t0);
 
     // Stage 3 & 4: Discontinuous fixed-gas active-set pruning + exact U256 sequential replay.
     let s3_t0 = gate.now_us();
     let search = select_active_sets_with_fixed_gas(
         snapshot,
         ctx.chain,
-        &subgraph,
+        subgraph,
         &seeds,
         amount_in,
         request.max_splits,
         request.max_slippage_bps,
-        top_m,
+        request.top_m_candidates.max(4),
         gas_context(request, trade),
         gate,
     )?;
-    let stage3_us = gate.elapsed_us(s3_t0).saturating_sub(search.replay_us);
+    stats.stage3_us = gate.elapsed_us(s3_t0).saturating_sub(search.replay_us);
+    stats.evaluations = search.evaluations;
+    stats.pruned_dust_splits = search.pruned_dust_splits;
+    stats.replay_us = search.replay_us;
 
     Ok(TradeSearch {
-        subgraph,
-        search,
-        conic_iterations,
-        dual_iterations,
-        stage1_us,
-        stage2_us,
-        stage3_us,
+        ranked: search.ranked_candidates,
+        stats,
     })
+}
+
+/// Routes one residual trade of [`ConvexRouter::route_v2`] on `snapshot`: an exact-input trade
+/// spends its whole input, an exact-output trade the least input that covers its target. The
+/// best-ranked candidate whose floors reach every contributor's reference floor wins.
+fn route_v2_trade(
+    scratch: &mut RoutingScratchpad,
+    ctx: &SolveCtx<'_, '_>,
+    snapshot: &PoolSnapshot,
+    trade: &NetExternalTrade,
+    progress: Progress,
+) -> Result<RoutedTrade, RoutingError> {
+    let paths = trade_paths(scratch, ctx, snapshot, trade)?;
+    let found = match trade.kind {
+        SwapDemandKind::SpendBucket => search_trade(
+            scratch,
+            ctx,
+            snapshot,
+            trade,
+            &paths.subgraph,
+            trade.amount_in,
+        )?,
+        SwapDemandKind::CoverDeficit { amount_out } => {
+            cover_candidates(scratch, ctx, snapshot, trade, &paths.subgraph, amount_out)?
+        }
+    };
+    finish_v2_trade(ctx, snapshot, trade, &paths, found, progress)
+}
+
+/// Candidates of an exact-output trade, each evaluated at the least input that covers
+/// `amount_out` through its split shape, best first.
+///
+/// The spend ceiling is a bound, not a size the route must absorb. A search at the ceiling
+/// proposes the shape that fixes the scale; when none of its candidates covers the target (or
+/// none replays the whole ceiling), every candidate path alone is tried instead, since a path
+/// that cannot absorb the ceiling may still cover a smaller input. The least covering input over
+/// those shapes is the scale `x`. The search then runs again at `x`, so the split (and its gas)
+/// suits the trade's real size, and each of its shapes, with the scale shape last, is bisected
+/// to its least covering input. Bisection replays count as Stage-4 time.
+fn cover_candidates(
+    scratch: &mut RoutingScratchpad,
+    ctx: &SolveCtx<'_, '_>,
+    snapshot: &PoolSnapshot,
+    trade: &NetExternalTrade,
+    subgraph: &CandidateSubgraph,
+    amount_out: U256,
+) -> Result<TradeSearch, RoutingError> {
+    let gate = ctx.gate;
+    let ceiling = trade.amount_in;
+    let mut stats = SearchStats::default();
+    let mut max_out = U256::ZERO;
+    let mut seeds: SmallVec<[(SplitShape, ConvexBackendUsed); 8]> = SmallVec::new();
+    match search_trade(scratch, ctx, snapshot, trade, subgraph, ceiling) {
+        Ok(found) => {
+            stats = found.stats;
+            for eval in found.ranked {
+                max_out = max_out.max(eval.replay.total_amount_out);
+                if seeds.is_empty() && eval.replay.total_amount_out >= amount_out {
+                    seeds.push((eval.shape, eval.backend));
+                }
+            }
+        }
+        Err(RoutingError::Infeasible(_)) => {}
+        Err(err) => return Err(err),
+    }
+    if seeds.is_empty() {
+        seeds.extend(subgraph.paths.iter().map(|path| {
+            (
+                single_path_shape(path),
+                ConvexBackendUsed::SinglePathIncumbent,
+            )
+        }));
+    }
+
+    let bisect_t0 = gate.now_us();
+    let mut scale: Option<(ExactOutSolution, SplitShape, ConvexBackendUsed)> = None;
+    for (shape, backend) in seeds {
+        match cover_with_shape(ctx, snapshot, &shape, amount_out, ceiling) {
+            Ok(solution) => {
+                if scale
+                    .as_ref()
+                    .is_none_or(|(best, ..)| solution.amount_in < best.amount_in)
+                {
+                    scale = Some((solution, shape, backend));
+                }
+            }
+            Err(RoutingError::CoverUnreachable { max_out: out, .. }) => max_out = max_out.max(out),
+            Err(err) if err.is_trade_local() => {}
+            Err(err) => return Err(err),
+        }
+    }
+    stats = stats.with_replay_us(gate.elapsed_us(bisect_t0));
+    let Some((scale, scale_shape, scale_backend)) = scale else {
+        return Err(RoutingError::CoverUnreachable {
+            amount_out,
+            max_out,
+        });
+    };
+
+    let at_scale = match search_trade(scratch, ctx, snapshot, trade, subgraph, scale.amount_in) {
+        Ok(found) => {
+            stats = stats.merged(found.stats);
+            found.ranked
+        }
+        Err(RoutingError::Infeasible(_)) => SmallVec::new(),
+        Err(err) => return Err(err),
+    };
+    let bisect_t0 = gate.now_us();
+    let mut ranked: SmallVec<[EvaluatedActiveSet; 8]> = SmallVec::new();
+    let shapes = at_scale
+        .iter()
+        .map(|eval| (&eval.shape, eval.backend))
+        .chain(core::iter::once((&scale_shape, scale_backend)));
+    for (shape, backend) in shapes {
+        if ranked.iter().any(|known| known.shape == *shape) {
+            continue;
+        }
+        match cover_with_shape(ctx, snapshot, shape, amount_out, ceiling) {
+            Ok(solution) => ranked.push(evaluate_shape_at(
+                ctx,
+                snapshot,
+                trade,
+                shape,
+                backend,
+                solution.amount_in,
+            )?),
+            Err(err) if err.is_trade_local() => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(TradeSearch {
+        ranked,
+        stats: stats.with_replay_us(gate.elapsed_us(bisect_t0)),
+    })
+}
+
+/// The whole input along `path` (the weight of a Stage-3 single-path incumbent).
+fn single_path_shape(path: &CandidatePath) -> SplitShape {
+    SplitShape {
+        paths: core::iter::once(path.clone()).collect(),
+        weights: core::iter::once(SPLIT_WEIGHT_SCALE).collect(),
+    }
 }
 
 fn validate_request(snapshot: &PoolSnapshot, request: &RouteRequest) -> Result<(), RoutingError> {
@@ -909,21 +1007,20 @@ fn validate_request(snapshot: &PoolSnapshot, request: &RouteRequest) -> Result<(
     Ok(())
 }
 
-/// Takes the first of `candidates` whose floors reach every contributor's reference floor
-/// (`enforce_reference_floors`), or reports the first breach.
-fn finish_v2_trade<C: SolveClock>(
-    ctx: &SolveCtx<'_, '_, C>,
+/// Takes the first of `found`'s candidates whose floors reach every contributor's reference
+/// floor (`enforce_reference_floors`), or reports the first breach.
+fn finish_v2_trade(
+    ctx: &SolveCtx<'_, '_>,
     snapshot: &PoolSnapshot,
     trade: &NetExternalTrade,
+    paths: &TradePaths,
+    found: TradeSearch,
     progress: Progress,
-    found: &TradeSearch,
-    candidates: SmallVec<[EvaluatedActiveSet; 8]>,
 ) -> Result<RoutedTrade, RoutingError> {
+    let TradeSearch { ranked, stats } = found;
     let total_us = ctx.gate.elapsed_us(progress.total_start);
-    let base_telemetry =
-        found.telemetry(progress, total_us, ConvexBackendUsed::SinglePathIncumbent);
     let mut first_breach: Option<RoutingError> = None;
-    for eval in candidates {
+    for eval in ranked {
         let allocations = allocate_trade_proceeds(
             &ctx.request.demands,
             trade,
@@ -937,7 +1034,7 @@ fn finish_v2_trade<C: SolveClock>(
         }
         let best_spot_out = best_spot_reference_output(
             snapshot,
-            &found.subgraph.paths,
+            &paths.subgraph.paths,
             eval.replay.total_amount_in,
         );
         return Ok(RoutedTrade {
@@ -953,10 +1050,7 @@ fn finish_v2_trade<C: SolveClock>(
             expected_gas_units: eval.total_gas_units,
             gas_cost_base: eval.gas_cost_base,
             gas_cost_out_token: eval.gas_cost_out_token,
-            telemetry: SolverTelemetry {
-                solver_backend: Some(eval.backend),
-                ..base_telemetry
-            },
+            telemetry: paths.telemetry(stats, progress, total_us, eval.backend),
         });
     }
     Err(first_breach.unwrap_or_else(|| {
@@ -965,8 +1059,8 @@ fn finish_v2_trade<C: SolveClock>(
 }
 
 /// Least input in `1..=ceiling` whose replay through `shape` covers `amount_out`.
-fn cover_with_shape<C>(
-    ctx: &SolveCtx<'_, '_, C>,
+fn cover_with_shape(
+    ctx: &SolveCtx<'_, '_>,
     snapshot: &PoolSnapshot,
     shape: &SplitShape,
     amount_out: U256,
@@ -980,24 +1074,25 @@ fn cover_with_shape<C>(
     })
 }
 
-/// Re-evaluates the split shape of `eval`, gas included, at `amount_in`.
-fn evaluate_shape_at<C>(
-    ctx: &SolveCtx<'_, '_, C>,
+/// Evaluates `shape`, gas included, at `amount_in`.
+fn evaluate_shape_at(
+    ctx: &SolveCtx<'_, '_>,
     snapshot: &PoolSnapshot,
     trade: &NetExternalTrade,
-    eval: &EvaluatedActiveSet,
+    shape: &SplitShape,
+    backend: ConvexBackendUsed,
     amount_in: U256,
 ) -> Result<EvaluatedActiveSet, RoutingError> {
-    let paths: SmallVec<[&CandidatePath; 8]> = eval.shape.paths.iter().collect();
+    let paths: SmallVec<[&CandidatePath; 8]> = shape.paths.iter().collect();
     evaluate_active_set(
         snapshot,
         ctx.chain,
         &paths,
-        &eval.shape.weights,
+        &shape.weights,
         amount_in,
         ctx.request.max_slippage_bps,
         gas_context(ctx.request, trade),
-        eval.backend,
+        backend,
     )
 }
 
@@ -1011,13 +1106,21 @@ const fn gas_context(request: &RouteRequest, trade: &NetExternalTrade) -> GasCon
     }
 }
 
-/// Checks that `route_v2` accepts the request: flow-only netting and demand indices that fit the
-/// `u16` contributor lists of [`TradeOutcome::Unroutable`].
+/// Checks that `route_v2` accepts the request: flow-only netting, an iteration budget, and
+/// demand indices that fit the `u16` contributor lists of [`TradeOutcome::Unroutable`].
 fn validate_v2_request(request: &RouteRequest) -> Result<(), RoutingError> {
     if request.netting != NettingMode::FlowOnly {
         return Err(RoutingError::InvalidRequest(
             "route_v2 requires NettingMode::FlowOnly: netting happens once, in the flow pass",
         ));
+    }
+    match request.budget {
+        SolveBudget::Iterations { .. } => {}
+        SolveBudget::WallClock { .. } => {
+            return Err(RoutingError::InvalidRequest(
+                "route_v2 requires SolveBudget::Iterations: desired-state routes must be reproducible",
+            ));
+        }
     }
     if u16::try_from(request.demands.len()).is_err() {
         return Err(RoutingError::InvalidRequest(
@@ -1030,11 +1133,12 @@ fn validate_v2_request(request: &RouteRequest) -> Result<(), RoutingError> {
 /// Applies `legs` in execution order to `working`, so later trades see post-trade pool state.
 ///
 /// The legs were just replayed on the same state, so any failure here is a divergence between
-/// replay and commit, a fault of the whole request.
+/// replay and commit, a fault of the whole request that names the leg's pool.
 fn commit_legs(working: &mut PoolSnapshot, legs: &[SwapLeg]) -> Result<(), RoutingError> {
-    const DIVERGED: RoutingError =
-        RoutingError::InvalidSnapshot("committed leg diverged from its Stage-4 replay");
     for leg in legs {
+        let diverged = RoutingError::CommitDiverged {
+            pool_id: leg.pool_id,
+        };
         let tid_in = resolve_asset_token_id(working, leg.token_in)?;
         let tid_out = resolve_asset_token_id(working, leg.token_out)?;
         let applied = hpm_protocols::math::apply_pool_swap(
@@ -1044,9 +1148,11 @@ fn commit_legs(working: &mut PoolSnapshot, legs: &[SwapLeg]) -> Result<(), Routi
             tid_out,
             leg.amount_in,
         )
-        .map_err(|_| DIVERGED)?;
+        .map_err(|_| diverged)?;
         if applied.amount_out != leg.expected_amount_out {
-            return Err(DIVERGED);
+            return Err(RoutingError::CommitDiverged {
+                pool_id: leg.pool_id,
+            });
         }
     }
     Ok(())
@@ -1063,12 +1169,12 @@ fn contributor_indices(
         .collect()
 }
 
-fn build_cow_only_result<C: SolveClock>(
+fn build_cow_only_result(
     snapshot: &PoolSnapshot,
     request: &RouteRequest,
     cow: &CowNettingOutcome,
     cow_pairs: u32,
-    gate: &BudgetGate<'_, C>,
+    gate: &BudgetGate<'_>,
     total_start: u64,
 ) -> Result<RoutingResult, RoutingError> {
     let allocations = allocate_proceeds_to_demands(&request.demands, cow, &[], &[])?;
