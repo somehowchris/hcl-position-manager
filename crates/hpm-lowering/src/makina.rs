@@ -20,9 +20,8 @@ use hpm_execution_ir::{BackendCapFlags, LoweredPayload, backend_capabilities};
 
 use crate::error::{LoweringError, LoweringWarning};
 use crate::spec::{
-    ArgMutability, CallerContextRequirement, LoweringPolicy, LoweringRequest, MakinaContext,
-    MakinaDispatchSpec, MakinaInstructionMetadata, MakinaInstructionType, MakinaPairedAccounting,
-    MakinaSwapOrderSpec,
+    ArgMutability, LoweringPolicy, LoweringRequest, MakinaContext, MakinaDispatchSpec,
+    MakinaInstructionMetadata, MakinaInstructionType, MakinaPairedAccounting, MakinaSwapOrderSpec,
 };
 use crate::weiroll::{
     SlotCommitment, WEIROLL_MAX_STATE_SLOTS, WeirollDialect, compile_weiroll_program_for_dialect,
@@ -760,17 +759,14 @@ fn validate_makina_capabilities_and_value(
     let mut sum_value = U256::ZERO;
 
     for (idx, call) in calls.iter().enumerate() {
-        if call.caller_context == CallerContextRequirement::RequiresOriginMsgSender
-            && !caps
-                .flags
-                .contains(BackendCapFlags::PRESERVES_ORIGIN_MSG_SENDER)
-        {
+        if let Some(capability) = call.caller_context.missing_capability(caps.flags) {
             return Err(LoweringError::UnsupportedCapability {
                 code: DiagCode::E4005,
                 target: request.target,
-                capability: "PRESERVES_ORIGIN_MSG_SENDER",
+                capability,
                 detail: format!(
-                    "call #{idx} requires msg.sender == originating EOA, but Makina {dialect:?} executes via the caliber/safe-module executor"
+                    "call #{idx} requires {}, but Makina {dialect:?} executes via the caliber/safe-module executor",
+                    call.caller_context
                 ),
             });
         }
@@ -980,7 +976,7 @@ fn build_verified_paired_accounting(
 }
 
 /// Lowers a [`LoweringRequest`] targeting `ExecutionTarget::Makina { dialect }`, verifying:
-/// 1. `BackendCapFlags` caller-context (`PRESERVES_ORIGIN_MSG_SENDER`) & exact native ETH value
+/// 1. `BackendCapFlags` caller-context (`HOLDER_IS_MSG_SENDER`, `HOLDER_IS_TX_ORIGIN`) & exact native ETH value
 ///    conservation across all dialects;
 /// 2. Full Weiroll `FC-03` selector/flag/delegatecall/recipient/spender/numeric-bound pinning;
 /// 3. Slot-index MSB-first `uint128` bitmap with strict checked-slot policy;
