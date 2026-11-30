@@ -60,7 +60,7 @@ use hpm_sim::{
 use tempfile::TempDir;
 use url::Url;
 
-use crate::clock::{ChainTime, ChainWrites};
+use crate::clock::{ChainTime, ChainWrites, WriteTurn};
 use crate::error::ForkProofError;
 use crate::fixtures::{
     MULTICALL3_CREATION_HEX, WETH9_CREATION_HEX, build_erc4626_vault_initcode, decode_hex_bytecode,
@@ -68,7 +68,7 @@ use crate::fixtures::{
 };
 use crate::node::{
     ANVIL_GENESIS_ACCOUNT0_KEY_HEX, AnvilLaunchConfig, ForkSource, NodeProcess, PinnedForkBlock,
-    ProofRole, admit_account, lost_port_race,
+    ProofRole, Stopped, admit_account, lost_port_race,
 };
 use crate::pins::NodeExecutable;
 
@@ -195,7 +195,15 @@ impl EphemeralAnvilHarness {
     /// [`ForkProofError::AnvilProcess`] when it exits early or keeps losing the port race.
     pub async fn spawn(cfg: AnvilLaunchConfig) -> Result<Self, ForkProofError> {
         cfg.validate()?;
-        let executable = Arc::new(cfg.node.qualify()?);
+        // Copying, hashing and running the build blocks; keep it off the async workers.
+        let node = cfg.node.clone();
+        let executable = Arc::new(
+            tokio::task::spawn_blocking(move || node.qualify())
+                .await
+                .map_err(|e| ForkProofError::AnvilProcess {
+                    detail: format!("node qualification did not finish: {e}"),
+                })??,
+        );
         for attempt in 1..=PORT_ATTEMPTS {
             let port = reserve_loopback_port()?;
             if let Some(harness) = Self::launch(&cfg, &executable, port).await? {
@@ -215,10 +223,11 @@ impl EphemeralAnvilHarness {
         port: u16,
     ) -> Result<Option<Self>, ForkProofError> {
         let node = NodeProcess::start(cfg, executable, port)?;
-        let mut harness = Self::connect(node, cfg.chain, port)?;
+        let harness = Self::connect(node, cfg.chain, port)?;
         match harness.wait_until_ready(port, cfg.startup_timeout).await? {
             Readiness::Ready => {
                 harness.check_fork_pin(&cfg.source).await?;
+                harness.node.require_running()?;
                 Ok(Some(harness))
             }
             Readiness::LostPortRace => Ok(None),
@@ -287,6 +296,63 @@ impl EphemeralAnvilHarness {
         &self.writes
     }
 
+    /// The harness's turn to write, once its own node still runs and no advance is in progress
+    /// or abandoned.
+    pub(crate) async fn write_turn(&self) -> Result<WriteTurn<'_>, ForkProofError> {
+        self.node.require_running()?;
+        Ok(self.writes.lock().await?)
+    }
+
+    /// Refuses an answer just read from the node's port unless the node the harness started is
+    /// still running (and so still holds that port).
+    pub(crate) fn require_own_answer(&self) -> Result<(), ForkProofError> {
+        self.node.require_running()
+    }
+
+    /// Freezes the node (`SIGSTOP`) after an abandoned clock advance; `Ok(false)` if it had
+    /// already exited.
+    pub(crate) fn freeze_node(&self) -> std::io::Result<bool> {
+        self.node.freeze()
+    }
+
+    /// Ends the proof: checks that no clock advance was abandoned and that the node the harness
+    /// started is still running, then stops it with `SIGTERM` (Foundry writes its RPC cache) and
+    /// reaps it.
+    ///
+    /// A node still running at the end has held its port since it reported listening, and a
+    /// bound port cannot be bound again, so every answer on that port during the proof (to the
+    /// harness, its clock and the runtimes it built) came from that node. Call it at the end of
+    /// every proof; dropping the harness instead stops the node without these checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ClockRefusal::Unconfirmed`] when an advance was abandoned,
+    /// [`ForkProofError::AnvilProcess`] when the node exited during the proof (another process
+    /// may have answered on its port since) or could not be stopped.
+    pub async fn finish(self) -> Result<(), ForkProofError> {
+        let usable = self.writes.require_usable();
+        let running = self.node.require_running();
+        let Self { mut node, .. } = self;
+        let pid = node.pid();
+        let stopped = tokio::task::spawn_blocking(move || node.shut_down())
+            .await
+            .map_err(|e| ForkProofError::AnvilProcess {
+                detail: format!("stopping anvil pid {pid} did not finish: {e}"),
+            })?;
+        usable?;
+        running?;
+        match stopped {
+            Ok(Stopped::Killed(status) | Stopped::KilledWithoutSigterm(status)) => {
+                tracing::warn!(pid, %status, "anvil was killed; its RPC cache was not written");
+                Ok(())
+            }
+            Ok(Stopped::Terminated(_) | Stopped::AlreadyExited(_)) => Ok(()),
+            Err(e) => Err(ForkProofError::AnvilProcess {
+                detail: format!("failed stopping anvil pid {pid}: {e}"),
+            }),
+        }
+    }
+
     /// Returns a zero-cost `Arc` handle to the loopback [`ErpcClient`].
     #[must_use]
     pub fn erpc(&self) -> Arc<ErpcClient> {
@@ -308,12 +374,16 @@ impl EphemeralAnvilHarness {
     ///
     /// # Errors
     ///
-    /// Returns [`ForkProofError::Rpc`] on JSON-RPC failure.
+    /// Returns [`ForkProofError::Rpc`] on JSON-RPC failure, [`ForkProofError::AnvilProcess`]
+    /// when the node the harness started has exited (the answer may be another process's), and
+    /// [`crate::ClockRefusal::Unconfirmed`] once a clock advance was abandoned.
     pub async fn latest_header(&self) -> Result<SnapshotHeader, ForkProofError> {
+        self.writes.require_usable()?;
         let header = self
             .erpc
             .fetch_snapshot_header(self.chain, BlockNumberOrTag::Latest)
             .await?;
+        self.node.require_running()?;
         self.chain_time.observe_head(header.timestamp);
         Ok(header)
     }
@@ -358,7 +428,9 @@ impl EphemeralAnvilHarness {
     ///
     /// Returns [`ForkProofError::AccountRefused`] when the signer (as submitter) or the called
     /// account (as recipient) is a dev account, [`ForkProofError::Clock`] with
-    /// [`crate::ClockRefusal::Unconfirmed`] once a clock advance was left unconfirmed, and
+    /// [`crate::ClockRefusal::AdvanceInProgress`] while a clock advance has not shown its gate
+    /// after the move and [`crate::ClockRefusal::Unconfirmed`] once one was abandoned,
+    /// [`ForkProofError::AnvilProcess`] once the node the harness started has exited, and
     /// [`ForkProofError`] if nonce/header queries, signing, RPC submission, or receipt polling
     /// fail.
     pub async fn send_signed_eip1559_tx(
@@ -387,7 +459,7 @@ impl EphemeralAnvilHarness {
         input: AlloyBytes,
         gas_limit: u64,
     ) -> Result<TransactionReceipt, ForkProofError> {
-        let _turn = self.writes.lock().await?;
+        let _turn = self.write_turn().await?;
         let header = self.latest_header().await?;
         let nonce = self
             .erpc
@@ -545,6 +617,7 @@ impl EphemeralAnvilHarness {
         tx_hash: B256,
         timeout: Duration,
     ) -> Result<TransactionReceipt, ForkProofError> {
+        self.writes.require_usable()?;
         let start = Instant::now();
         loop {
             let maybe: Option<TransactionReceipt> = self
@@ -555,6 +628,7 @@ impl EphemeralAnvilHarness {
                     detail: format!("eth_getTransactionReceipt failed: {e}"),
                 })?;
             if let Some(receipt) = maybe {
+                self.node.require_running()?;
                 return Ok(receipt);
             }
             if start.elapsed() >= timeout {
@@ -577,11 +651,13 @@ impl EphemeralAnvilHarness {
         token: Address,
         account: Address,
     ) -> Result<U256, ForkProofError> {
+        self.writes.require_usable()?;
         let calldata = balanceOfCall { account }.abi_encode();
         let ret = self
             .erpc
             .eth_call_pinned(header, token, bytes::Bytes::from(calldata))
             .await?;
+        self.node.require_running()?;
         let decoded = balanceOfCall::abi_decode_returns(ret.as_ref()).map_err(|e| {
             ForkProofError::AssertionFailed {
                 detail: format!("failed decoding balanceOf({account}) on {token}: {e}"),
@@ -602,11 +678,13 @@ impl EphemeralAnvilHarness {
         owner: Address,
         spender: Address,
     ) -> Result<U256, ForkProofError> {
+        self.writes.require_usable()?;
         let calldata = allowanceCall { owner, spender }.abi_encode();
         let ret = self
             .erpc
             .eth_call_pinned(header, token, bytes::Bytes::from(calldata))
             .await?;
+        self.node.require_running()?;
         let decoded = allowanceCall::abi_decode_returns(ret.as_ref()).map_err(|e| {
             ForkProofError::AssertionFailed {
                 detail: format!("failed decoding allowance({owner}, {spender}) on {token}: {e}"),
@@ -620,7 +698,10 @@ impl EphemeralAnvilHarness {
     ///
     /// The broadcaster reads the node's chain time ([`Self::chain_time`]) on every chain and in
     /// every launch mode, so expiry checks follow the fork's head, including after a
-    /// [`crate::clock::ChainClock`] advance. This is the in-process form of the runtime's
+    /// [`crate::clock::ChainClock`] advance. The runtime talks to the node over its own clients:
+    /// it does not take the harness's turn to write, so a proof must not broadcast through it
+    /// while it advances the clock, and once an advance is abandoned the frozen node never
+    /// answers it (those clients have no timeout; the proof's own timeout ends it). This is the in-process form of the runtime's
     /// `[runtime] mode = "local-fork"` (DD-35); the runtime configuration gains that mode in
     /// task 19.2.
     ///
@@ -962,7 +1043,7 @@ impl EphemeralAnvilHarness {
     /// first header, and a child that failed to bind because the port was taken is a lost port
     /// race.
     async fn wait_until_ready(
-        &mut self,
+        &self,
         port: u16,
         timeout: Duration,
     ) -> Result<Readiness, ForkProofError> {
@@ -1512,6 +1593,8 @@ pub async fn run_live_rpc_fork_proof(
         });
     }
 
+    // Every answer above came from the node this proof started.
+    harness.finish().await?;
     Ok(LiveForkProofReport {
         chain,
         pre_block_number: pre_header.block_number,
@@ -1733,7 +1816,10 @@ mod tests {
 
     impl ForeignNode {
         async fn start() -> Self {
-            let port = reserve_loopback_port().unwrap();
+            Self::start_on(reserve_loopback_port().unwrap()).await
+        }
+
+        async fn start_on(port: u16) -> Self {
             let child = std::process::Command::new("anvil")
                 .args([
                     "--host",
@@ -1764,6 +1850,77 @@ mod tests {
             let _killed = self.child.kill();
             let _reaped = self.child.wait();
         }
+    }
+
+    /// The block number another client reads on `port`.
+    async fn block_number_on(port: u16) -> u64 {
+        let client = RpcClient::new_http_with_client(
+            build_strict_erpc_http_client().unwrap(),
+            loopback_url(port).unwrap(),
+        );
+        let number: alloy_primitives::U64 =
+            client.request_noparams("eth_blockNumber").await.unwrap();
+        number.to::<u64>()
+    }
+
+    /// Integrity review ISSUE 3 and races review R3: once the node the harness started has
+    /// exited, another process may take its port. The harness then refuses that process's
+    /// answers, sends it no write, and `finish` reports the exit.
+    #[tokio::test]
+    async fn spawn_harness_refuses_answers_once_its_node_exited() {
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
+            .await
+            .unwrap();
+        let port = harness.rpc_url().port().unwrap();
+        assert!(crate::node::kill_utility(harness.node.pid(), "KILL").unwrap());
+        let started = Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the port is freed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _foreign = ForeignNode::start_on(port).await;
+        let foreign_head = block_number_on(port).await;
+        let exited = |err: &ForkProofError| matches!(err, ForkProofError::AnvilProcess { detail } if detail.contains("exited"));
+
+        let read = harness.latest_header().await;
+        assert!(
+            read.as_ref().is_err_and(exited),
+            "the harness took another process's answer: {read:?}"
+        );
+        let clock = crate::clock::ChainClock::new(&harness).unwrap();
+        assert!(clock.mine(1).await.as_ref().is_err_and(exited), "mine");
+        assert!(
+            harness
+                .create_funded_eoa(U256::from(1_u8))
+                .await
+                .as_ref()
+                .is_err_and(exited),
+            "transaction"
+        );
+        assert_eq!(
+            block_number_on(port).await,
+            foreign_head,
+            "no write reached the other process"
+        );
+        assert!(harness.finish().await.as_ref().is_err_and(exited), "finish");
+    }
+
+    /// `finish` stops the node the harness started, with SIGTERM, once the proof is done.
+    #[tokio::test]
+    async fn spawn_finish_stops_the_node_it_started() {
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_mainnet())
+            .await
+            .unwrap();
+        let port = harness.rpc_url().port().unwrap();
+        harness.latest_header().await.unwrap();
+        harness.finish().await.unwrap();
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "the node no longer listens"
+        );
     }
 
     /// A stock "node" that runs `script` (it ignores anvil's arguments), with a short timeout.

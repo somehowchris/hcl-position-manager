@@ -72,6 +72,8 @@ async fn harness_node_base_anvil_serves_the_pin_and_parses_header_and_receipts()
         mined.timestamp >= head.timestamp,
         "time never runs backward"
     );
+    // The node this proof started still runs, so it answered every call on its port.
+    harness.finish().await.unwrap();
 }
 
 /// The scenario's node, pinned to its block number under another hash, is refused once it serves

@@ -645,6 +645,10 @@ async fn e2e_mainnet_real_eoa_compile_lower_revm_broadcast_parity() {
     assert_eq!(anvil_post_vault_weth, ONE_ETH);
     assert_eq!(anvil_post_mc3_weth, U256::ZERO);
     assert_eq!(anvil_post_allowance, U256::ZERO);
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 #[tokio::test]
@@ -904,6 +908,10 @@ async fn e2e_base_chain_real_eoa_guarded_execution() {
         "Base 0-wei share parity"
     );
     assert_eq!(anvil_post_shares, ONE_ETH);
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 #[tokio::test]
@@ -1137,6 +1145,10 @@ async fn fc10_live_anvil_competing_tx_drift_reverts_guard_atomically() {
     assert_eq!(user_post_shares, U256::ZERO);
     assert_eq!(user_wrapped_after, U256::ZERO);
     assert_eq!(mc3_post_weth, U256::ZERO);
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 #[tokio::test]
@@ -1315,6 +1327,10 @@ async fn fc01_hpm_exec_blocks_tampered_bundle_and_expired_cert_before_anvil_broa
         post_header.block_number, pre_header.block_number,
         "FC-01: zero transactions may reach Anvil mempool when pre-broadcast gate rejects"
     );
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 #[tokio::test]
@@ -1434,6 +1450,10 @@ async fn e2e_wallet_history_analytics_arbitrary_fresh_eoa_on_anvil() {
         cached.history.cached_timestamp_resolutions >= 2,
         "second history run must reuse redb timestamp cache"
     );
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 const SRC_SPOKE_POOL_MAINNET: Address = address!("0x5c7BCd6E7De5423a257D81B442095A1a6ced35C5");
@@ -2153,6 +2173,10 @@ async fn b1_m2_live_anvil_wave1_cross_chain_saga_live_store_and_verified_settlem
     assert_eq!(settled.post_async_tx_hash, Some(tx_hash));
     assert_eq!(settled.post_async_block_hash, receipt.block_hash);
     assert_eq!(settled.post_async_block_number, receipt.block_number);
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 #[tokio::test]
@@ -2631,6 +2655,10 @@ use "wrap_eth" {{
         revm_gas, receipt.gas_used,
         "HCL module dogfooding 0-gas parity between REVM 42 and live Anvil"
     );
+    harness
+        .finish()
+        .await
+        .expect("the node this proof started answered every call");
 }
 
 #[tokio::test]
