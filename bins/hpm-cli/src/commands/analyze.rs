@@ -16,7 +16,7 @@ use std::sync::Arc;
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, U256};
 use clap::Args;
-use hpm_accounting::{CashFlowKind, LotLedger, SignedU256};
+use hpm_accounting::{CashFlowKind, LedgerOperation, LotLedger, SignedU256};
 use hpm_domain::{Chain, CostBasisMethod, HistoricalAnalyticsExport, Known};
 use hpm_indexer::history::{
     bracket_archive_block_range, canonical_oracle_token_specs, fetch_canonical_block_pricing,
@@ -458,16 +458,18 @@ fn summarize_lot_ledger(
     mut warnings: Vec<String>,
     method: CostBasisMethod,
 ) -> LotLedgerSummary {
-    let mut opening_lot_count = 0usize;
-    let mut disposal_count = 0usize;
-    for ev in ledger.journal() {
-        if ev.kind == CashFlowKind::InternalRebalance && ev.memo.starts_with("acquire ") {
-            opening_lot_count = opening_lot_count.saturating_add(1);
-        }
-        if ev.memo.starts_with("dispose ") {
-            disposal_count = disposal_count.saturating_add(1);
-        }
-    }
+    let journal = ledger.journal();
+    let opening_lot_count = journal
+        .iter()
+        .filter(|ev| {
+            ev.operation == LedgerOperation::Acquisition
+                && ev.kind == CashFlowKind::InternalRebalance
+        })
+        .count();
+    let disposal_count = journal
+        .iter()
+        .filter(|ev| ev.operation == LedgerOperation::Disposal)
+        .count();
 
     let remaining_cost_basis_base_raw = match ledger.total_remaining_cost_basis() {
         Ok(total) => format!("{total}"),
@@ -485,7 +487,7 @@ fn summarize_lot_ledger(
         realized_pnl_base_raw: realized_pnl.to_raw_signed_string(),
         external_cashflow_base_raw: ext_cf.to_raw_signed_string(),
         remaining_cost_basis_base_raw,
-        cashflow_events_recorded: ledger.journal().len(),
+        cashflow_events_recorded: journal.len(),
         opening_lot_count,
         disposal_count,
         accounting_complete,
@@ -957,6 +959,87 @@ mod tests {
         enrich_reconcile_csv, enrich_reconcile_json, parse_cost_basis_arg, summarize_lot_ledger,
     };
     use crate::error::CliError;
+
+    /// Lot-ledger summary counts come from typed journal operations: a transfer-in lot is not an
+    /// opening lot and a distribution is not a disposal, whatever their memo text says.
+    #[test]
+    fn lot_summary_counts_typed_operations_not_memos() -> Result<(), String> {
+        use hpm_accounting::{
+            AcquisitionRequest, CashFlowKind, DisposalRequest, DistributionRequest, LotLedger,
+            TransferRequest,
+        };
+        use hpm_domain::PositionId;
+
+        let usdc = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        let weth = address!("0x4200000000000000000000000000000000000006");
+        let recipient = address!("0x5555555555555555555555555555555555555555");
+        let asset = AssetId::erc20(Chain::Base, weth);
+        let source = PositionId::new("source").map_err(|e| e.to_string())?;
+        let vault = PositionId::new("vault").map_err(|e| e.to_string())?;
+        let mut ledger = LotLedger::new(AssetId::erc20(Chain::Base, usdc), CostBasisMethod::Fifo);
+
+        ledger
+            .record_acquisition(AcquisitionRequest {
+                lot_id: String::from("opening"),
+                position_id: source.clone(),
+                asset,
+                timestamp_unix_secs: 1_760_000_000,
+                quantity: U256::from(100u64),
+                cost_base: U256::from(1_000u64),
+                cash_flow_kind: CashFlowKind::InternalRebalance,
+            })
+            .map_err(|e| format!("opening lot: {e}"))?;
+        ledger
+            .record_internal_transfer(TransferRequest {
+                transfer_id: String::from("t-1"),
+                from_position_id: source.clone(),
+                to_position_id: vault.clone(),
+                asset,
+                timestamp_unix_secs: 1_760_000_100,
+                quantity: U256::from(40u64),
+                specific_lot_id: None,
+            })
+            .map_err(|e| format!("transfer: {e}"))?;
+        ledger
+            .record_distribution(DistributionRequest {
+                distribution_id: String::from("d-1"),
+                position_id: source,
+                asset,
+                timestamp_unix_secs: 1_760_000_200,
+                quantity: U256::from(10u64),
+                value_base: U256::from(120u64),
+                recipient,
+                specific_lot_id: None,
+            })
+            .map_err(|e| format!("distribution: {e}"))?;
+        ledger
+            .record_disposal(&DisposalRequest {
+                position_id: vault,
+                asset,
+                timestamp_unix_secs: 1_760_000_300,
+                quantity: U256::from(20u64),
+                proceeds_base: U256::from(260u64),
+                specific_lot_id: None,
+                cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+            })
+            .map_err(|e| format!("disposal: {e}"))?;
+
+        let summary = summarize_lot_ledger(&ledger, Vec::new(), CostBasisMethod::Fifo);
+        let counts = (
+            summary.cashflow_events_recorded,
+            summary.opening_lot_count,
+            summary.disposal_count,
+        );
+        if counts != (5, 1, 1) {
+            return Err(format!(
+                "expected (events, opening lots, disposals) = (5, 1, 1), got {counts:?}"
+            ));
+        }
+        if !summary.accounting_complete {
+            return Err(String::from("no warnings were raised"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn specific_id_cost_basis_fails_closed() -> Result<(), String> {
