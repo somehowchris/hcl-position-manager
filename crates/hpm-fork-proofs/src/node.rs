@@ -18,11 +18,11 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256, address};
@@ -407,16 +407,16 @@ impl AnvilLaunchConfig {
 /// Builds the exact `anvil` argument vector for `cfg` listening on `127.0.0.1:port`.
 ///
 /// Pure and exhaustively unit-tested. A pinned Base proof yields
-/// `--host 127.0.0.1 --port <p> --chain-id 8453 --silent --base denim --optimism --fork-url <url>
+/// `--host 127.0.0.1 --port <p> --chain-id 8453 --base denim --optimism --fork-url <url>
 /// --fork-block-number <n> --cache-path <dir> --retries 10 --fork-retry-backoff 1000
-/// --compute-units-per-second 300`.
+/// --compute-units-per-second 300`. There is no `--silent`: the harness waits for the node's own
+/// `Listening on 127.0.0.1:<p>` line before it sends any RPC.
 #[must_use]
 pub fn anvil_args(cfg: &AnvilLaunchConfig, port: u16) -> Vec<OsString> {
     let mut args = Vec::with_capacity(24);
     push_flag(&mut args, "--host", "127.0.0.1");
     push_flag(&mut args, "--port", port.to_string());
     push_flag(&mut args, "--chain-id", cfg.chain.chain_id().0.to_string());
-    args.push(OsString::from("--silent"));
     if let AnvilNode::BaseAware { upgrade, .. } = &cfg.node {
         push_flag(&mut args, "--base", upgrade.as_flag());
         args.push(OsString::from("--optimism"));
@@ -511,19 +511,25 @@ fn send_sigterm(pid: u32) -> io::Result<()> {
 /// Bytes of the node's standard error kept for diagnostics.
 const STDERR_TAIL_BYTES: u64 = 4_096;
 
+/// What anvil prints on standard output once its JSON-RPC listener is bound, followed by the
+/// bound addresses (`127.0.0.1:<port>`, comma-separated when there are several).
+const LISTENING_PREFIX: &str = "Listening on ";
+
 /// A running `anvil` process. Dropping it stops the node with `SIGTERM`, then `SIGKILL` after
 /// [`SHUTDOWN_GRACE`], and reaps it, so no node outlives its harness; only then is its
 /// executable released (a checked copy is removed with it).
 pub(crate) struct NodeProcess {
     child: Child,
     stderr: File,
+    listening: Arc<OnceLock<String>>,
     _executable: Arc<NodeExecutable>,
 }
 
 impl NodeProcess {
     /// Launches `executable` (what [`AnvilNode::qualify`] returned for `cfg.node`) with
-    /// [`anvil_args`] on `port`; standard error goes to an anonymous temporary file read back by
-    /// [`Self::stderr_tail`].
+    /// [`anvil_args`] on `port`. Standard error goes to an anonymous temporary file read back by
+    /// [`Self::stderr_tail`]; standard output goes to a pipe that a thread drains and discards
+    /// (the banner holds the dev keys), keeping only the node's `Listening on` line.
     pub(crate) fn start(
         cfg: &AnvilLaunchConfig,
         executable: &Arc<NodeExecutable>,
@@ -538,21 +544,48 @@ impl NodeProcess {
             .map_err(|e| ForkProofError::AnvilProcess {
                 detail: format!("failed sharing the node's stderr log: {e}"),
             })?;
-        let child = run_retrying_busy(|| {
+        let mut child = run_retrying_busy(|| {
             let child_stderr = child_stderr.try_clone()?;
             Command::new(program)
                 .args(anvil_args(cfg, port))
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::from(child_stderr))
                 .spawn()
         })
         .map_err(|e| spawn_error(program, &e))?;
-        Ok(Self {
+        let stdout = child.stdout.take();
+        let listening = Arc::new(OnceLock::new());
+        let announce = Arc::clone(&listening);
+        // From here on, dropping the process stops the child.
+        let process = Self {
             child,
             stderr,
+            listening,
             _executable: Arc::clone(executable),
-        })
+        };
+        let stdout = stdout.ok_or_else(|| ForkProofError::AnvilProcess {
+            detail: String::from("the node's standard output was not captured"),
+        })?;
+        std::thread::Builder::new()
+            .name(String::from("anvil-stdout"))
+            .spawn(move || drain_stdout(stdout, &announce))
+            .map_err(|e| ForkProofError::AnvilProcess {
+                detail: format!("failed starting the node's output reader: {e}"),
+            })?;
+        Ok(process)
+    }
+
+    /// The addresses the node reported in its own `Listening on` line, once it printed one. The
+    /// line comes from this child's standard output and anvil prints it only after it bound its
+    /// listener, so it proves the child itself holds those addresses.
+    pub(crate) fn listening_on(&self) -> Option<&str> {
+        self.listening.get().map(String::as_str)
+    }
+
+    /// The process id, for diagnostics.
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// The process's exit status if it has exited, without blocking.
@@ -593,6 +626,36 @@ impl Drop for NodeProcess {
             Err(e) => tracing::warn!(pid, error = %e, "failed stopping anvil"),
         }
     }
+}
+
+/// Reads the node's standard output to its end, so the node never blocks on a full pipe, and
+/// sends the addresses of its first `Listening on` line. Every other line, the dev keys of the
+/// banner included, is discarded.
+fn drain_stdout(stdout: ChildStdout, announce: &OnceLock<String>) {
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                if announce.get().is_none()
+                    && let Some(addresses) = listening_addresses(&line)
+                {
+                    // Only the first line counts; a later one cannot replace it.
+                    let _first = announce.set(addresses);
+                }
+            }
+        }
+    }
+}
+
+/// The addresses of an anvil `Listening on <addresses>` line (anvil prints it at column 0).
+fn listening_addresses(line: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(line);
+    text.trim_end()
+        .strip_prefix(LISTENING_PREFIX)
+        .map(|addresses| String::from(addresses.trim()))
 }
 
 fn spawn_error(program: &Path, e: &io::Error) -> ForkProofError {
@@ -763,12 +826,12 @@ mod tests {
     ];
 
     /// Every flag the harness may pass. Impersonation and state-cheat flags are absent.
-    const ALLOWED_FLAGS: &str = "--host --port --chain-id --silent --base --optimism --number \
+    const ALLOWED_FLAGS: &str = "--host --port --chain-id --base --optimism --number \
         --timestamp --base-fee --fork-url --fork-block-number --cache-path --retries \
         --fork-retry-backoff --compute-units-per-second";
 
     /// Flags that stand alone; every other allowed flag takes exactly one value.
-    const SWITCHES: [&str; 2] = ["--silent", "--optimism"];
+    const SWITCHES: [&str; 1] = ["--optimism"];
 
     const URL: &str = "https://rpc.example.invalid/base";
 
@@ -849,7 +912,7 @@ mod tests {
         assert_eq!(
             strings(&anvil_args(&cfg, 18_545)),
             argv(&format!(
-                "--host 127.0.0.1 --port 18545 --chain-id 8453 --silent --base denim --optimism \
+                "--host 127.0.0.1 --port 18545 --chain-id 8453 --base denim --optimism \
                  --fork-url {URL} --fork-block-number 64184800 --cache-path /var/cache/hpm-anvil \
                  --retries 10 --fork-retry-backoff 1000 --compute-units-per-second 300"
             )),
@@ -870,7 +933,7 @@ mod tests {
         assert_eq!(
             strings(&anvil_args(&cfg, 4_000)),
             argv(&format!(
-                "--host 127.0.0.1 --port 4000 --chain-id 1 --silent --number 25000000 \
+                "--host 127.0.0.1 --port 4000 --chain-id 1 --number 25000000 \
                  --timestamp {timestamp} --base-fee 1000000000"
             )),
             "local mainnet argv"
@@ -890,7 +953,7 @@ mod tests {
         assert_eq!(
             strings(&anvil_args(&cfg, 9)),
             argv(&format!(
-                "--host 127.0.0.1 --port 9 --chain-id 8453 --silent --fork-url {URL}"
+                "--host 127.0.0.1 --port 9 --chain-id 8453 --fork-url {URL}"
             )),
             "legacy unpinned live fork argv"
         );
@@ -926,7 +989,11 @@ mod tests {
     fn anvil_args_every_node_and_source_sets_identity_flags_once() {
         for cfg in every_config() {
             let args = strings(&anvil_args(&cfg, 31_337));
-            for flag in ["--host", "--port", "--chain-id", "--silent"] {
+            assert!(
+                !args.iter().any(|a| a == "--silent"),
+                "the node announces its listener: {args:?}"
+            );
+            for flag in ["--host", "--port", "--chain-id"] {
                 assert_eq!(
                     args.iter().filter(|a| *a == flag).count(),
                     1,
@@ -1171,6 +1238,57 @@ mod tests {
             node.stderr_tail()
         );
         drop(listener);
+    }
+
+    #[test]
+    fn spawn_reads_the_listening_line() {
+        assert_eq!(
+            listening_addresses(b"Listening on 127.0.0.1:8545\n").as_deref(),
+            Some("127.0.0.1:8545")
+        );
+        assert_eq!(
+            listening_addresses(b"Listening on 127.0.0.1:1, [::1]:1\r\n").as_deref(),
+            Some("127.0.0.1:1, [::1]:1")
+        );
+        for other in [
+            &b"Available Accounts\n"[..],
+            b"  Listening on 127.0.0.1:1 (quoted)\n",
+            b"\xff\xfe\n",
+            b"",
+        ] {
+            assert_eq!(listening_addresses(other), None, "{other:?}");
+        }
+    }
+
+    /// A stock anvil, launched as the harness launches it, announces exactly its reserved
+    /// address, and its whole banner is drained.
+    #[test]
+    fn spawn_waits_for_the_childs_own_listening_line() {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cfg = AnvilLaunchConfig::local_mainnet();
+        let executable = Arc::new(cfg.node.qualify().unwrap());
+        let mut node = NodeProcess::start(&cfg, &executable, port).unwrap();
+        let started = Instant::now();
+        while node.listening_on().is_none() {
+            assert!(
+                node.exit_status().unwrap().is_none(),
+                "anvil exited: {}",
+                node.stderr_tail()
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "anvil never announced its listener"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            node.listening_on(),
+            Some(format!("127.0.0.1:{port}").as_str())
+        );
     }
 
     #[test]

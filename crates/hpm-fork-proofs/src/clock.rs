@@ -14,7 +14,7 @@
 //! logged with the seconds and the block before and after, and a successful advance returns the
 //! full record ([`ClockAdvance`]).
 //!
-//! Chain writes are serialised per harness ([`ChainWrites`]): transactions the harness submits,
+//! Chain writes are serialised per harness: transactions the harness submits,
 //! [`ChainClock::mine`] and the `evm_increaseTime` + `evm_mine` pair of [`ChainClock::advance`]
 //! take turns, so no block can land between the two halves of an advance. An advance whose pair
 //! is not confirmed (an RPC failure, a node that mined otherwise, or a caller that dropped the

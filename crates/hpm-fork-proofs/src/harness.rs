@@ -8,8 +8,9 @@
 //!   execution bundles are real ECDSA-signed EIP-1559 transactions (`eth_sendRawTransaction`)
 //!   signed strictly through `hpm-exec` (`ExecutionSigner`, `sign_eoa_tx_to_raw_rlp`, `Broadcaster`).
 //! - Ephemeral `anvil` child processes bind `127.0.0.1:<free_port>` (retrying when another process
-//!   takes the port first) and stop on `Drop` with `SIGTERM`, then `SIGKILL` after a grace period,
-//!   so zero orphan processes linger and Foundry can write its fork RPC cache.
+//!   takes the port first), are spoken to only after they report that listener themselves, and
+//!   stop on `Drop` with `SIGTERM`, then `SIGKILL` after a grace period, so zero orphan processes
+//!   linger and Foundry can write its fork RPC cache.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -69,6 +70,7 @@ use crate::node::{
     ANVIL_GENESIS_ACCOUNT0_KEY_HEX, AnvilLaunchConfig, ForkSource, NodeProcess, PinnedForkBlock,
     ProofRole, admit_account, lost_port_race,
 };
+use crate::pins::NodeExecutable;
 
 /// Ports tried before the harness gives up on the loopback port race.
 const PORT_ATTEMPTS: u8 = 5;
@@ -176,10 +178,12 @@ impl fmt::Debug for EphemeralAnvilHarness {
 }
 
 impl EphemeralAnvilHarness {
-    /// Spawns a fresh ephemeral `anvil` (`cfg.node`) on `127.0.0.1:<free_port>` with the flags of
-    /// [`crate::node::anvil_args`] and waits until its JSON-RPC serves canonical headers. When the
-    /// reserved port is taken before the node binds it, the harness retries on a new port. A
-    /// pinned fork must then serve exactly its pinned block as head.
+    /// Spawns a fresh ephemeral `anvil` (`cfg.node`, run from the executable
+    /// [`crate::AnvilNode::qualify`] returns) on `127.0.0.1:<free_port>` with the flags of
+    /// [`crate::node::anvil_args`], waits until the child reports listening on that address, and
+    /// then until its JSON-RPC serves canonical headers. When the reserved port is taken before
+    /// the node binds it, the harness retries on a new port. A pinned fork must then serve
+    /// exactly its pinned block as head.
     ///
     /// # Errors
     ///
@@ -194,21 +198,31 @@ impl EphemeralAnvilHarness {
         let executable = Arc::new(cfg.node.qualify()?);
         for attempt in 1..=PORT_ATTEMPTS {
             let port = reserve_loopback_port()?;
-            let node = NodeProcess::start(&cfg, &executable, port)?;
-            let mut harness = Self::connect(node, cfg.chain, port)?;
-            match harness.wait_until_ready(cfg.startup_timeout).await? {
-                Readiness::Ready => {
-                    harness.check_fork_pin(&cfg.source).await?;
-                    return Ok(harness);
-                }
-                Readiness::LostPortRace => {
-                    tracing::debug!(port, attempt, "anvil lost the loopback port race; retrying");
-                }
+            if let Some(harness) = Self::launch(&cfg, &executable, port).await? {
+                return Ok(harness);
             }
+            tracing::debug!(port, attempt, "anvil lost the loopback port race; retrying");
         }
         Err(ForkProofError::AnvilProcess {
             detail: format!("anvil lost the loopback port race {PORT_ATTEMPTS} times"),
         })
+    }
+
+    /// One launch attempt of `executable` on `port`: `None` when the node lost the port race.
+    async fn launch(
+        cfg: &AnvilLaunchConfig,
+        executable: &Arc<NodeExecutable>,
+        port: u16,
+    ) -> Result<Option<Self>, ForkProofError> {
+        let node = NodeProcess::start(cfg, executable, port)?;
+        let mut harness = Self::connect(node, cfg.chain, port)?;
+        match harness.wait_until_ready(port, cfg.startup_timeout).await? {
+            Readiness::Ready => {
+                harness.check_fork_pin(&cfg.source).await?;
+                Ok(Some(harness))
+            }
+            Readiness::LostPortRace => Ok(None),
+        }
     }
 
     /// Builds the loopback clients and the genesis funder for `node` listening on `port`.
@@ -938,17 +952,48 @@ impl EphemeralAnvilHarness {
         Ok(expected_anvil_post_eth)
     }
 
-    /// Polls the node until it serves a header, it exits, or `timeout` passes. The process is
-    /// checked again after a header arrives, which catches a node that failed to bind because
-    /// another node already held its port. It cannot catch a node that binds late (a fork still
-    /// loading its upstream) while another node answers on the port: a different pin then fails
-    /// the pin check, and the same pin goes unnoticed.
-    async fn wait_until_ready(&mut self, timeout: Duration) -> Result<Readiness, ForkProofError> {
+    /// Waits until the node the harness started is ready, it exits, or `timeout` passes.
+    ///
+    /// No RPC is sent until the child itself reports `Listening on 127.0.0.1:<port>` on its own
+    /// standard output. anvil prints that line only after it bound the listener (a fork after
+    /// loading its upstream block), and a bound port cannot be bound again, so from then on the
+    /// reserved port is the child's: another process's node on that port is never taken for it.
+    /// A child that reports any other address is refused. The process is checked again after the
+    /// first header, and a child that failed to bind because the port was taken is a lost port
+    /// race.
+    async fn wait_until_ready(
+        &mut self,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<Readiness, ForkProofError> {
         let start = Instant::now();
+        let reserved = format!("127.0.0.1:{port}");
         loop {
             if let Some(status) = self.node.exit_status()? {
                 return self.exited_early(status);
             }
+            if let Some(addresses) = self.node.listening_on() {
+                if addresses == reserved {
+                    break;
+                }
+                return Err(ForkProofError::AnvilProcess {
+                    detail: format!(
+                        "anvil pid {} reports `Listening on {addresses}`, not the reserved {reserved}",
+                        self.node.pid()
+                    ),
+                });
+            }
+            if start.elapsed() >= timeout {
+                return Err(ForkProofError::Timeout {
+                    detail: format!(
+                        "ephemeral anvil pid {} did not report listening on {reserved} within {timeout:?}",
+                        self.node.pid()
+                    ),
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        loop {
             if let Ok(head) = self
                 .erpc
                 .fetch_snapshot_header(self.chain, BlockNumberOrTag::Latest)
@@ -960,15 +1005,18 @@ impl EphemeralAnvilHarness {
                 self.chain_time.observe_head(head.timestamp);
                 return Ok(Readiness::Ready);
             }
+            if let Some(status) = self.node.exit_status()? {
+                return self.exited_early(status);
+            }
             if start.elapsed() >= timeout {
                 return Err(ForkProofError::Timeout {
                     detail: format!(
-                        "ephemeral anvil at {} did not respond within {:?}",
-                        self.rpc_url, timeout
+                        "ephemeral anvil at {} listens but did not serve a header within {timeout:?}",
+                        self.rpc_url
                     ),
                 });
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -1674,6 +1722,96 @@ mod tests {
             harness.latest_header().await.unwrap().block_hash,
             funded.block_hash,
             "the refused transactions were never sent"
+        );
+    }
+
+    /// Another process's stock anvil, already serving on a loopback port; stopped on drop.
+    struct ForeignNode {
+        child: std::process::Child,
+        port: u16,
+    }
+
+    impl ForeignNode {
+        async fn start() -> Self {
+            let port = reserve_loopback_port().unwrap();
+            let child = std::process::Command::new("anvil")
+                .args([
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    &port.to_string(),
+                    "--silent",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let node = Self { child, port };
+            let started = Instant::now();
+            while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(15),
+                    "the foreign node listens"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            node
+        }
+    }
+
+    impl Drop for ForeignNode {
+        fn drop(&mut self) {
+            let _killed = self.child.kill();
+            let _reaped = self.child.wait();
+        }
+    }
+
+    /// A stock "node" that runs `script` (it ignores anvil's arguments), with a short timeout.
+    fn scripted_node(script: &str) -> (TempDir, AnvilLaunchConfig) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("anvil");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = AnvilLaunchConfig::local_mainnet();
+        cfg.node = AnvilNode::Stock { bin };
+        cfg.startup_timeout = Duration::from_secs(2);
+        (dir, cfg)
+    }
+
+    /// P1-1: while the harness's own node has not bound the reserved port (a fork still loading
+    /// its upstream), another process's node answering there is never taken for it.
+    #[tokio::test]
+    async fn spawn_never_talks_to_a_node_it_did_not_start() {
+        let foreign = ForeignNode::start().await;
+        let (_dir, cfg) = scripted_node("#!/bin/sh\nexec sleep 30\n");
+        let executable = Arc::new(cfg.node.qualify().unwrap());
+
+        let launched = EphemeralAnvilHarness::launch(&cfg, &executable, foreign.port).await;
+
+        assert!(
+            matches!(launched, Err(ForkProofError::Timeout { .. })),
+            "the harness accepted a node it did not start: {launched:?}"
+        );
+    }
+
+    /// The child must report listening on exactly the reserved loopback address.
+    #[tokio::test]
+    async fn spawn_refuses_a_child_listening_elsewhere() {
+        let foreign = ForeignNode::start().await;
+        let (_dir, cfg) =
+            scripted_node("#!/bin/sh\necho 'Listening on 127.0.0.1:1'\nexec sleep 30\n");
+        let executable = Arc::new(cfg.node.qualify().unwrap());
+
+        let launched = EphemeralAnvilHarness::launch(&cfg, &executable, foreign.port).await;
+
+        assert!(
+            matches!(
+                &launched,
+                Err(ForkProofError::AnvilProcess { detail })
+                    if detail.contains("`Listening on 127.0.0.1:1`")
+            ),
+            "{launched:?}"
         );
     }
 
