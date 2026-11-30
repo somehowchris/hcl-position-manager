@@ -1929,6 +1929,248 @@ fn lot_ledger_disposal_overflow_is_atomic_and_preserves_lots_and_counters() {
     assert_eq!(disp_ledger.journal().len(), journal_before);
 }
 
+// --- Claimed income (design §5.7 A1, SPEC-12 §5.1) -------------------------------------------
+
+/// Synthetic reward token (100% general, no real address).
+const REWARD_TOKEN: Address = address!("0x4444444444444444444444444444444444444444");
+
+const COST_BASIS_METHODS: [CostBasisMethod; 3] = [
+    CostBasisMethod::Fifo,
+    CostBasisMethod::WeightedAverage,
+    CostBasisMethod::SpecificId,
+];
+
+const BASE_USDC: AssetId = AssetId::erc20(Chain::EthereumMainnet, USDC_MAINNET);
+const REWARD: AssetId = AssetId::erc20(Chain::Base, REWARD_TOKEN);
+
+/// Books a lot of `asset` at `cost` under `kind`, panicking on a fixture error.
+fn book_lot(
+    ledger: &mut LotLedger,
+    position_id: &PositionId,
+    lot: (&str, AssetId),
+    quantity: u64,
+    cost: u64,
+    kind: CashFlowKind,
+) {
+    let (lot_id, asset) = lot;
+    ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: lot_id.to_owned(),
+            position_id: position_id.clone(),
+            asset,
+            timestamp_unix_secs: 1_760_000_000,
+            quantity: U256::from(quantity),
+            cost_base: U256::from(cost),
+            cash_flow_kind: kind,
+        })
+        .expect("fixture acquisition");
+}
+
+/// `ΔNAV - CF - (realized + unrealized)` from `start_nav = 0`: the part of the `PnL` identity the
+/// ordinary-income term must explain.
+fn identity_gap_without_income(ledger: &LotLedger, end_nav: U256) -> SignedU256 {
+    let lhs = SignedU256::positive(end_nav)
+        .checked_sub(ledger.cumulative_external_cashflow())
+        .expect("lhs");
+    let rhs = ledger
+        .cumulative_realized_pnl()
+        .checked_add(ledger.unrealized_pnl_base(end_nav).expect("unrealized"))
+        .expect("rhs");
+    lhs.checked_sub(rhs).expect("gap")
+}
+
+#[test]
+fn lot_ledger_claim_then_sale_conserves_pnl_with_ordinary_income() {
+    let principal = AssetId::erc20(Chain::Base, WSTETH_BASE);
+    let pos = PositionId::new("staked_principal").expect("id");
+    for method in COST_BASIS_METHODS {
+        for sale_kind in [
+            CashFlowKind::InternalRebalance,
+            CashFlowKind::ExternalWithdrawal,
+        ] {
+            let mut ledger = LotLedger::new(BASE_USDC, method);
+            book_lot(
+                &mut ledger,
+                &pos,
+                ("principal", principal),
+                10_000,
+                10_000,
+                CashFlowKind::ExternalDeposit,
+            );
+            // Claim 250 reward units worth 500 at claim time: income, not external capital.
+            book_lot(
+                &mut ledger,
+                &pos,
+                ("claim-1", REWARD),
+                250,
+                500,
+                CashFlowKind::YieldOrIncentiveClaim,
+            );
+            assert_eq!(ledger.cumulative_ordinary_income_base(), U256::from(500u64));
+            assert_eq!(
+                ledger.cumulative_external_cashflow(),
+                SignedU256::positive(U256::from(10_000u64)),
+                "a claim is not external capital"
+            );
+            let nav_after_claim = U256::from(10_500u64);
+            assert_eq!(
+                identity_gap_without_income(&ledger, nav_after_claim),
+                SignedU256::positive(U256::from(500u64)),
+                "without the income term the identity is off by exactly the claimed value"
+            );
+            assert!(
+                ledger
+                    .verify_pnl_conservation(U256::ZERO, nav_after_claim)
+                    .expect("conservation"),
+                "{method:?}: the claim alone must conserve PnL"
+            );
+
+            // Sell the reward for 450: a 50 realised loss against its claim-time basis.
+            let sale = ledger
+                .record_disposal(&DisposalRequest {
+                    position_id: pos.clone(),
+                    asset: REWARD,
+                    timestamp_unix_secs: 1_760_086_400,
+                    quantity: U256::from(250u64),
+                    proceeds_base: U256::from(450u64),
+                    specific_lot_id: Some("claim-1".to_owned()),
+                    cash_flow_kind: sale_kind,
+                })
+                .expect("sale");
+            assert_eq!(sale.relieved_cost_base, U256::from(500u64));
+            assert_eq!(
+                sale.realized_pnl_base,
+                SignedU256::negative(U256::from(50u64))
+            );
+            let proceeds_kept = sale_kind == CashFlowKind::InternalRebalance;
+            if proceeds_kept {
+                book_lot(
+                    &mut ledger,
+                    &pos,
+                    ("sale-proceeds", BASE_USDC),
+                    450,
+                    450,
+                    CashFlowKind::InternalRebalance,
+                );
+            }
+
+            // The principal marks at 10_200 at the end; the proceeds are held at par or left.
+            let end_nav = U256::from(if proceeds_kept { 10_650u64 } else { 10_200u64 });
+            assert_eq!(ledger.cumulative_ordinary_income_base(), U256::from(500u64));
+            assert!(
+                ledger
+                    .verify_pnl_conservation(U256::ZERO, end_nav)
+                    .expect("conservation"),
+                "{method:?}/{sale_kind:?}: claim followed by a sale must conserve PnL"
+            );
+            assert_eq!(
+                identity_gap_without_income(&ledger, end_nav),
+                SignedU256::positive(U256::from(500u64)),
+                "after the sale the income term still explains exactly the claimed value"
+            );
+        }
+    }
+}
+
+#[test]
+fn lot_ledger_income_overflow_is_atomic() {
+    let pos = PositionId::new("income_overflow").expect("id");
+    let mut ledger = LotLedger::new(BASE_USDC, CostBasisMethod::Fifo);
+    ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: "claim-huge".to_owned(),
+            position_id: pos.clone(),
+            asset: REWARD,
+            timestamp_unix_secs: 1_760_000_000,
+            quantity: U256::from(1u64),
+            cost_base: U256::MAX,
+            cash_flow_kind: CashFlowKind::YieldOrIncentiveClaim,
+        })
+        .expect("first claim");
+    let overflow = ledger.record_acquisition(AcquisitionRequest {
+        lot_id: "claim-next".to_owned(),
+        position_id: pos.clone(),
+        asset: REWARD,
+        timestamp_unix_secs: 1_760_000_100,
+        quantity: U256::from(1u64),
+        cost_base: U256::from(1u64),
+        cash_flow_kind: CashFlowKind::YieldOrIncentiveClaim,
+    });
+    assert!(
+        matches!(overflow, Err(AccountingError::Math(_))),
+        "overflowing ordinary income must fail with a math error, got {overflow:?}"
+    );
+    assert_eq!(ledger.cumulative_ordinary_income_base(), U256::MAX);
+    assert_eq!(
+        ledger.journal().len(),
+        1,
+        "a failed claim writes no journal entry"
+    );
+    assert_eq!(ledger.open_lots().len(), 1, "a failed claim opens no lot");
+    book_lot(
+        &mut ledger,
+        &pos,
+        ("claim-next", REWARD),
+        1,
+        0,
+        CashFlowKind::YieldOrIncentiveClaim,
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn prop_claim_then_sale_conserves_pnl(
+        principal_cost in 1u64..1_000_000_000,
+        claim_qty in 1u64..1_000_000_000,
+        claim_value in 0u64..1_000_000_000,
+        sale_bps in 1u64..=10_000,
+        sale_price_bps in 0u64..30_000,
+        end_mark in 0u64..2_000_000_000,
+        method_idx in 0usize..3,
+    ) {
+        let method = COST_BASIS_METHODS.get(method_idx).copied().expect("index in range");
+        let pos = PositionId::new("prop_claim").expect("id");
+        let principal = AssetId::erc20(Chain::Base, WSTETH_BASE);
+        let mut ledger = LotLedger::new(BASE_USDC, method);
+        book_lot(&mut ledger, &pos, ("principal", principal), 1_000, principal_cost, CashFlowKind::ExternalDeposit);
+        book_lot(&mut ledger, &pos, ("claim", REWARD), claim_qty, claim_value, CashFlowKind::YieldOrIncentiveClaim);
+
+        let sold = (u128::from(claim_qty) * u128::from(sale_bps) / 10_000).max(1);
+        let proceeds = u128::from(claim_value) * u128::from(sale_bps) / 10_000 * u128::from(sale_price_bps) / 10_000;
+        ledger.record_disposal(&DisposalRequest {
+            position_id: pos.clone(),
+            asset: REWARD,
+            timestamp_unix_secs: 1_760_086_400,
+            quantity: U256::from(sold),
+            proceeds_base: U256::from(proceeds),
+            specific_lot_id: Some("claim".to_owned()),
+            cash_flow_kind: CashFlowKind::InternalRebalance,
+        }).expect("sale");
+        if proceeds > 0 {
+            ledger.record_acquisition(AcquisitionRequest {
+                lot_id: "proceeds".to_owned(),
+                position_id: pos,
+                asset: BASE_USDC,
+                timestamp_unix_secs: 1_760_086_400,
+                quantity: U256::from(proceeds),
+                cost_base: U256::from(proceeds),
+                cash_flow_kind: CashFlowKind::InternalRebalance,
+            }).expect("proceeds");
+        }
+
+        // The end mark enters both sides of the identity (ΔNAV and unrealized), so any mark of the
+        // principal and the unsold reward must satisfy it.
+        let end_nav = U256::from(u128::from(end_mark) + proceeds);
+        assert_eq!(ledger.cumulative_ordinary_income_base(), U256::from(claim_value));
+        assert!(
+            ledger.verify_pnl_conservation(U256::ZERO, end_nav).expect("conservation"),
+            "{method:?}: realized + unrealized + income must equal ΔNAV - CF"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
