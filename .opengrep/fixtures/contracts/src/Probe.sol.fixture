@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+interface IERC20 {
+    function transfer(address to, uint256 amount) external returns (bool);
+    function approve(address spender, uint256 amount) external returns (bool);
+}
+
+interface IFeed {
+    function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);
+}
+
+// Fixture: contract source guards (FC-03, TM-03, TM-12, TM-14, TM-17, E3033).
+contract Probe {
+    // ruleid: hpm-sol-no-weiroll-raw-data-flag
+    uint256 internal constant FLAG_RAW_DATA = 0x20;
+    mapping(address => bool) internal allowed;
+    address internal owner;
+
+    function run(address target, bytes calldata data) external {
+        // ruleid: hpm-sol-no-unchecked-delegatecall
+        target.delegatecall(data);
+    }
+
+    function guarded(address target, bytes calldata data) external {
+        require(allowed[target], "target");
+        // ok: hpm-sol-no-unchecked-delegatecall
+        target.delegatecall(data);
+    }
+
+    function fund(address[] calldata to) external payable {
+        // ruleid: hpm-sol-no-multicall-msg-value-loop
+        for (uint256 i = 0; i < to.length; i++) {
+            payable(to[i]).transfer(msg.value);
+        }
+    }
+
+    // ruleid: hpm-sol-no-multicall-msg-value-loop
+    function multicall(bytes[] calldata calls) external payable {
+        // ruleid: hpm-sol-no-unchecked-delegatecall
+        address(this).delegatecall(calls[0]);
+    }
+
+    function price(IFeed feed) external view returns (int256) {
+        // ruleid: hpm-sol-no-unchecked-chainlink-oracle
+        (, int256 answer, , , ) = feed.latestRoundData();
+        return answer;
+    }
+
+    function pay(IERC20 token, address to, uint256 amount) external {
+        // ruleid: hpm-sol-no-erc20-unchecked-return
+        token.transfer(to, amount);
+        // ruleid: hpm-sol-no-erc20-unchecked-return
+        token.approve(to, amount);
+    }
+
+    function onlyOwner() external view {
+        // ruleid: hpm-sol-no-tx-origin
+        require(tx.origin == owner, "owner");
+    }
+
+    function close() external {
+        // ruleid: hpm-sol-no-selfdestruct
+        selfdestruct(payable(owner));
+    }
+
+    function totalSupply() public pure returns (uint256) {
+        return 1;
+    }
+
+    function totalAssets() public pure returns (uint256) {
+        return 1;
+    }
+
+    function convertToShares(uint256 assets) external pure returns (uint256) {
+        // ruleid: hpm-sol-erc4626-require-virtual-offset
+        return assets * totalSupply() / totalAssets();
+    }
+}

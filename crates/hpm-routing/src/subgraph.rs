@@ -1,5 +1,8 @@
 //! Stage 1 — Roaring Bitmap + CSR Subgraph Pruning inside a reusable `bumpalo::Bump` scratchpad
 //! (`SPEC-06 §3.4 & §5.1`, `< 5 µs` bitmap pruning).
+//!
+//! Eligibility may be narrowed further by a caller allowlist of pools, and candidate paths may be
+//! held to one pool kind per path ([`PathFamilies`], design §5.5).
 
 use bumpalo::Bump;
 use bumpalo::collections::Vec as BumpVec;
@@ -8,7 +11,7 @@ use roaring::RoaringBitmap;
 use smallvec::SmallVec;
 
 use crate::error::RoutingError;
-use crate::types::ProtocolMask;
+use crate::types::{PathFamilies, ProtocolMask};
 
 /// Maximum candidate pools retained for Stage-2 convex optimization (`SPEC-06 §5.1`).
 pub const MAX_CANDIDATE_POOLS: usize = 32;
@@ -100,35 +103,42 @@ pub struct CandidateSubgraph {
 
 /// Intersects `PoolSnapshot` Roaring bitmaps (`active_pools`, `hook_safe_pools`,
 /// `liquid_tier_pools`, `by_protocol`) via SIMD bitwise AND (`< 5 µs` on 10k+ pools).
+///
+/// When the caller restricts routing to an allowlist (venue eligibility), the result is also
+/// intersected with `allowed_pools`.
 #[must_use]
 pub fn filter_eligible_pools(
     snapshot: &PoolSnapshot,
     exclude_protocols: ProtocolMask,
     filter_flags: SubgraphFilterFlags,
+    allowed_pools: Option<&RoaringBitmap>,
 ) -> RoaringBitmap {
-    snapshot
+    let mut eligible = snapshot
         .bitmaps
-        .eligible_pools(exclude_protocols.allowed_complement(), filter_flags)
+        .eligible_pools(exclude_protocols.allowed_complement(), filter_flags);
+    if let Some(allowed) = allowed_pools {
+        eligible &= allowed;
+    }
+    eligible
 }
 
 /// Extracts a bounded candidate subgraph (`|P_cand| <= 32`, `|E_paths| <= 24`) for `(src -> dst)`.
 ///
 /// Uses Roaring bitmap filtering and arena-allocated CSR bounded-`K`-hop bidirectional
-/// reachability through hub tokens.
+/// reachability through hub tokens. Under [`PathFamilies::Single`] the enumeration runs once per
+/// pool kind over that kind's eligible pools, so every path is single-kind and a deep pool of
+/// another kind can neither hide a single-kind path nor crowd it out of the bounded path set.
 ///
 /// # Errors
 ///
 /// Returns [`RoutingError::InvalidRequest`] if `max_hops == 0 || max_hops > 4` or `src == dst`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass arena-scoped bounded K-hop CSR traversal keeps all BumpVec lifetimes local"
-)]
 pub fn extract_candidate_subgraph(
     snapshot: &PoolSnapshot,
     eligible: &RoaringBitmap,
     src: TokenId,
     dst: TokenId,
     max_hops: u8,
+    families: PathFamilies,
     scratch: &mut RoutingScratchpad,
 ) -> Result<CandidateSubgraph, RoutingError> {
     if max_hops == 0 || max_hops > 4 {
@@ -151,242 +161,37 @@ pub fn extract_candidate_subgraph(
         return Err(RoutingError::InvalidRequest("token_id out of CSR bounds"));
     }
 
+    let query = PathQuery { src, dst, max_hops };
     let mut pools_scanned: u32 = 0;
-
-    // 1. Direct 1-hop pools between src and dst (keep top MAX_DIRECT_POOLS by fast depth score).
-    let mut direct_edges: BumpVec<'_, (PoolId, u64)> = BumpVec::with_capacity_in(16, arena);
-    if let Some(src_pools) = snapshot.pools_for_token(src) {
-        for &pid in src_pools {
-            if !eligible.contains(pid.0) {
-                continue;
-            }
-            pools_scanned = pools_scanned.saturating_add(1);
-            if let Some(tokens) = snapshot.csr.tokens_for_pool(pid)
-                && tokens.contains(&dst)
-            {
-                let score = fast_pool_depth_score(snapshot, pid);
-                if score > 0 {
-                    insert_top_k_bump(&mut direct_edges, (pid, score), MAX_DIRECT_POOLS);
-                }
-            }
-        }
-    }
-
     let mut paths: SmallVec<[CandidatePath; MAX_CANDIDATE_PATHS]> = SmallVec::new();
-    for &(pid, score) in &direct_edges {
-        let mut hops = SmallVec::new();
-        hops.push(PathHop {
-            pool_id: pid,
-            token_in: src,
-            token_out: dst,
-        });
-        paths.push(CandidatePath {
-            hops,
-            heuristic_score: score,
-        });
-    }
-
-    // 2. Bounded multi-hop reachability (2..=max_hops) with bidirectional hub-pruned BFS in arena.
-    if max_hops >= 2 {
-        let mut best_to_dst: BumpVec<'_, (PoolId, u64)> = BumpVec::from_iter_in(
-            core::iter::repeat_n((PoolId(u32::MAX), 0u64), num_tokens),
-            arena,
-        );
-        let mut dst_neighbors: BumpVec<'_, TokenId> = BumpVec::with_capacity_in(32, arena);
-
-        // Backward 1-hop scan from dst: record best direct pool (mid -> dst) for every neighbor mid.
-        if let Some(dst_pools) = snapshot.pools_for_token(dst) {
-            for &pid in dst_pools {
-                if !eligible.contains(pid.0) {
-                    continue;
-                }
-                pools_scanned = pools_scanned.saturating_add(1);
-                let score = fast_pool_depth_score(snapshot, pid);
-                if score == 0 {
-                    continue;
-                }
-                let Some(tokens) = snapshot.csr.tokens_for_pool(pid) else {
+    match families {
+        PathFamilies::Mixed => {
+            enumerate_paths(
+                snapshot,
+                eligible,
+                query,
+                arena,
+                &mut paths,
+                &mut pools_scanned,
+            );
+        }
+        PathFamilies::Single => {
+            // One enumeration per pool kind over that kind's eligible pools: every path found is
+            // single-kind by construction, and each kind keeps its own best pool per hop token.
+            for kind in PoolKindTag::ALL {
+                let Some(kind_pools) = snapshot.bitmaps.by_protocol.get(kind.index()) else {
                     continue;
                 };
-                for &tok in tokens {
-                    if tok == dst || tok == src {
-                        continue;
-                    }
-                    let Ok(t_idx) = usize::try_from(tok.0) else {
-                        continue;
-                    };
-                    if let Some(slot) = best_to_dst.get_mut(t_idx) {
-                        if slot.1 == 0 {
-                            dst_neighbors.push(tok);
-                        }
-                        if score > slot.1 {
-                            *slot = (pid, score);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Forward 1-hop scan from src: record top outgoing edges (src -> mid1).
-        let mut src_out: BumpVec<'_, (TokenId, PoolId, u64)> =
-            BumpVec::with_capacity_in(MAX_HUB_OUT_EDGES, arena);
-        collect_best_outgoing_neighbors(
-            snapshot,
-            eligible,
-            src,
-            dst,
-            &mut pools_scanned,
-            &mut src_out,
-            arena,
-        );
-
-        // 2-hop paths: src -> mid1 -> dst.
-        for &(mid1, pid1, score1) in &src_out {
-            let Ok(m1_idx) = usize::try_from(mid1.0) else {
-                continue;
-            };
-            if let Some(&(pid2, score2)) = best_to_dst.get(m1_idx)
-                && score2 > 0
-                && pid1 != pid2
-            {
-                let mut hops = SmallVec::new();
-                hops.push(PathHop {
-                    pool_id: pid1,
-                    token_in: src,
-                    token_out: mid1,
-                });
-                hops.push(PathHop {
-                    pool_id: pid2,
-                    token_in: mid1,
-                    token_out: dst,
-                });
-                push_bounded_path(
-                    &mut paths,
-                    CandidatePath {
-                        hops,
-                        heuristic_score: score1.min(score2),
-                    },
-                );
-            }
-        }
-
-        // 3-hop (and optional 4-hop) paths through high-liquidity hub intermediates.
-        if max_hops >= 3 {
-            let mut hop2_edges: BumpVec<'_, (TokenId, PoolId, u64)> =
-                BumpVec::with_capacity_in(MAX_HUB_OUT_EDGES, arena);
-
-            for &(mid1, pid1, score1) in &src_out {
-                hop2_edges.clear();
-                collect_best_outgoing_neighbors(
-                    snapshot,
-                    eligible,
-                    mid1,
-                    src,
-                    &mut pools_scanned,
-                    &mut hop2_edges,
-                    arena,
-                );
-
-                for &(mid2, pid2, score2) in &hop2_edges {
-                    if mid2 == src || mid2 == dst || mid2 == mid1 || pid2 == pid1 {
-                        continue;
-                    }
-                    let Ok(m2_idx) = usize::try_from(mid2.0) else {
-                        continue;
-                    };
-                    if let Some(&(pid3, score3)) = best_to_dst.get(m2_idx)
-                        && score3 > 0
-                        && pid3 != pid1
-                        && pid3 != pid2
-                    {
-                        let mut hops = SmallVec::new();
-                        hops.push(PathHop {
-                            pool_id: pid1,
-                            token_in: src,
-                            token_out: mid1,
-                        });
-                        hops.push(PathHop {
-                            pool_id: pid2,
-                            token_in: mid1,
-                            token_out: mid2,
-                        });
-                        hops.push(PathHop {
-                            pool_id: pid3,
-                            token_in: mid2,
-                            token_out: dst,
-                        });
-                        push_bounded_path(
-                            &mut paths,
-                            CandidatePath {
-                                hops,
-                                heuristic_score: score1.min(score2).min(score3),
-                            },
-                        );
-                    }
-
-                    // 4-hop expansion ONLY when max_hops == 4 and we still have sparse connectivity.
-                    if max_hops >= 4 && paths.len() < MAX_CANDIDATE_PATHS {
-                        let mut hop3_edges: BumpVec<'_, (TokenId, PoolId, u64)> =
-                            BumpVec::with_capacity_in(8, arena);
-                        collect_best_outgoing_neighbors(
-                            snapshot,
-                            eligible,
-                            mid2,
-                            mid1,
-                            &mut pools_scanned,
-                            &mut hop3_edges,
-                            arena,
-                        );
-                        for &(mid3, pid3, score3) in hop3_edges.iter().take(6) {
-                            if mid3 == src
-                                || mid3 == dst
-                                || mid3 == mid1
-                                || mid3 == mid2
-                                || pid3 == pid1
-                                || pid3 == pid2
-                            {
-                                continue;
-                            }
-                            let Ok(m3_idx) = usize::try_from(mid3.0) else {
-                                continue;
-                            };
-                            if let Some(&(pid4, score4)) = best_to_dst.get(m3_idx)
-                                && score4 > 0
-                                && pid4 != pid1
-                                && pid4 != pid2
-                                && pid4 != pid3
-                            {
-                                let mut hops = SmallVec::new();
-                                hops.push(PathHop {
-                                    pool_id: pid1,
-                                    token_in: src,
-                                    token_out: mid1,
-                                });
-                                hops.push(PathHop {
-                                    pool_id: pid2,
-                                    token_in: mid1,
-                                    token_out: mid2,
-                                });
-                                hops.push(PathHop {
-                                    pool_id: pid3,
-                                    token_in: mid2,
-                                    token_out: mid3,
-                                });
-                                hops.push(PathHop {
-                                    pool_id: pid4,
-                                    token_in: mid3,
-                                    token_out: dst,
-                                });
-                                push_bounded_path(
-                                    &mut paths,
-                                    CandidatePath {
-                                        hops,
-                                        heuristic_score: score1.min(score2).min(score3).min(score4),
-                                    },
-                                );
-                            }
-                        }
-                    }
+                let kind_eligible = eligible & kind_pools;
+                if !kind_eligible.is_empty() {
+                    enumerate_paths(
+                        snapshot,
+                        &kind_eligible,
+                        query,
+                        arena,
+                        &mut paths,
+                        &mut pools_scanned,
+                    );
                 }
             }
         }
@@ -432,6 +237,270 @@ pub fn extract_candidate_subgraph(
         paths: kept_paths,
         pools_scanned,
     })
+}
+
+/// Source, destination and hop bound of one Stage-1 path enumeration.
+#[derive(Clone, Copy)]
+struct PathQuery {
+    src: TokenId,
+    dst: TokenId,
+    max_hops: u8,
+}
+
+/// Enumerates direct and bounded multi-hop `src -> dst` paths over `eligible` into the bounded
+/// `paths` set, keeping the best pool per hop token (`SPEC-06 §5.1`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass arena-scoped bounded K-hop CSR traversal keeps all BumpVec lifetimes local"
+)]
+fn enumerate_paths(
+    snapshot: &PoolSnapshot,
+    eligible: &RoaringBitmap,
+    query: PathQuery,
+    arena: &Bump,
+    paths: &mut SmallVec<[CandidatePath; MAX_CANDIDATE_PATHS]>,
+    pools_scanned: &mut u32,
+) {
+    let PathQuery { src, dst, max_hops } = query;
+    let num_tokens = usize::try_from(snapshot.csr.num_tokens).unwrap_or(0);
+
+    // 1. Direct 1-hop pools between src and dst (keep top MAX_DIRECT_POOLS by fast depth score).
+    let mut direct_edges: BumpVec<'_, (PoolId, u64)> = BumpVec::with_capacity_in(16, arena);
+    if let Some(src_pools) = snapshot.pools_for_token(src) {
+        for &pid in src_pools {
+            if !eligible.contains(pid.0) {
+                continue;
+            }
+            *pools_scanned = pools_scanned.saturating_add(1);
+            if let Some(tokens) = snapshot.csr.tokens_for_pool(pid)
+                && tokens.contains(&dst)
+            {
+                let score = fast_pool_depth_score(snapshot, pid);
+                if score > 0 {
+                    insert_top_k_bump(&mut direct_edges, (pid, score), MAX_DIRECT_POOLS);
+                }
+            }
+        }
+    }
+
+    for &(pid, score) in &direct_edges {
+        let mut hops = SmallVec::new();
+        hops.push(PathHop {
+            pool_id: pid,
+            token_in: src,
+            token_out: dst,
+        });
+        paths.push(CandidatePath {
+            hops,
+            heuristic_score: score,
+        });
+    }
+
+    // 2. Bounded multi-hop reachability (2..=max_hops) with bidirectional hub-pruned BFS in arena.
+    if max_hops >= 2 {
+        let mut best_to_dst: BumpVec<'_, (PoolId, u64)> = BumpVec::from_iter_in(
+            core::iter::repeat_n((PoolId(u32::MAX), 0u64), num_tokens),
+            arena,
+        );
+        let mut dst_neighbors: BumpVec<'_, TokenId> = BumpVec::with_capacity_in(32, arena);
+
+        // Backward 1-hop scan from dst: record best direct pool (mid -> dst) for every neighbor mid.
+        if let Some(dst_pools) = snapshot.pools_for_token(dst) {
+            for &pid in dst_pools {
+                if !eligible.contains(pid.0) {
+                    continue;
+                }
+                *pools_scanned = pools_scanned.saturating_add(1);
+                let score = fast_pool_depth_score(snapshot, pid);
+                if score == 0 {
+                    continue;
+                }
+                let Some(tokens) = snapshot.csr.tokens_for_pool(pid) else {
+                    continue;
+                };
+                for &tok in tokens {
+                    if tok == dst || tok == src {
+                        continue;
+                    }
+                    let Ok(t_idx) = usize::try_from(tok.0) else {
+                        continue;
+                    };
+                    if let Some(slot) = best_to_dst.get_mut(t_idx) {
+                        if slot.1 == 0 {
+                            dst_neighbors.push(tok);
+                        }
+                        if score > slot.1 {
+                            *slot = (pid, score);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Forward 1-hop scan from src: record top outgoing edges (src -> mid1).
+        let mut src_out: BumpVec<'_, (TokenId, PoolId, u64)> =
+            BumpVec::with_capacity_in(MAX_HUB_OUT_EDGES, arena);
+        collect_best_outgoing_neighbors(
+            snapshot,
+            eligible,
+            src,
+            dst,
+            pools_scanned,
+            &mut src_out,
+            arena,
+        );
+
+        // 2-hop paths: src -> mid1 -> dst.
+        for &(mid1, pid1, score1) in &src_out {
+            let Ok(m1_idx) = usize::try_from(mid1.0) else {
+                continue;
+            };
+            if let Some(&(pid2, score2)) = best_to_dst.get(m1_idx)
+                && score2 > 0
+                && pid1 != pid2
+            {
+                let mut hops = SmallVec::new();
+                hops.push(PathHop {
+                    pool_id: pid1,
+                    token_in: src,
+                    token_out: mid1,
+                });
+                hops.push(PathHop {
+                    pool_id: pid2,
+                    token_in: mid1,
+                    token_out: dst,
+                });
+                push_bounded_path(
+                    paths,
+                    CandidatePath {
+                        hops,
+                        heuristic_score: score1.min(score2),
+                    },
+                );
+            }
+        }
+
+        // 3-hop (and optional 4-hop) paths through high-liquidity hub intermediates.
+        if max_hops >= 3 {
+            let mut hop2_edges: BumpVec<'_, (TokenId, PoolId, u64)> =
+                BumpVec::with_capacity_in(MAX_HUB_OUT_EDGES, arena);
+
+            for &(mid1, pid1, score1) in &src_out {
+                hop2_edges.clear();
+                collect_best_outgoing_neighbors(
+                    snapshot,
+                    eligible,
+                    mid1,
+                    src,
+                    pools_scanned,
+                    &mut hop2_edges,
+                    arena,
+                );
+
+                for &(mid2, pid2, score2) in &hop2_edges {
+                    if mid2 == src || mid2 == dst || mid2 == mid1 || pid2 == pid1 {
+                        continue;
+                    }
+                    let Ok(m2_idx) = usize::try_from(mid2.0) else {
+                        continue;
+                    };
+                    if let Some(&(pid3, score3)) = best_to_dst.get(m2_idx)
+                        && score3 > 0
+                        && pid3 != pid1
+                        && pid3 != pid2
+                    {
+                        let mut hops = SmallVec::new();
+                        hops.push(PathHop {
+                            pool_id: pid1,
+                            token_in: src,
+                            token_out: mid1,
+                        });
+                        hops.push(PathHop {
+                            pool_id: pid2,
+                            token_in: mid1,
+                            token_out: mid2,
+                        });
+                        hops.push(PathHop {
+                            pool_id: pid3,
+                            token_in: mid2,
+                            token_out: dst,
+                        });
+                        push_bounded_path(
+                            paths,
+                            CandidatePath {
+                                hops,
+                                heuristic_score: score1.min(score2).min(score3),
+                            },
+                        );
+                    }
+
+                    // 4-hop expansion ONLY when max_hops == 4 and we still have sparse connectivity.
+                    if max_hops >= 4 && paths.len() < MAX_CANDIDATE_PATHS {
+                        let mut hop3_edges: BumpVec<'_, (TokenId, PoolId, u64)> =
+                            BumpVec::with_capacity_in(8, arena);
+                        collect_best_outgoing_neighbors(
+                            snapshot,
+                            eligible,
+                            mid2,
+                            mid1,
+                            pools_scanned,
+                            &mut hop3_edges,
+                            arena,
+                        );
+                        for &(mid3, pid3, score3) in hop3_edges.iter().take(6) {
+                            if mid3 == src
+                                || mid3 == dst
+                                || mid3 == mid1
+                                || mid3 == mid2
+                                || pid3 == pid1
+                                || pid3 == pid2
+                            {
+                                continue;
+                            }
+                            let Ok(m3_idx) = usize::try_from(mid3.0) else {
+                                continue;
+                            };
+                            if let Some(&(pid4, score4)) = best_to_dst.get(m3_idx)
+                                && score4 > 0
+                                && pid4 != pid1
+                                && pid4 != pid2
+                                && pid4 != pid3
+                            {
+                                let mut hops = SmallVec::new();
+                                hops.push(PathHop {
+                                    pool_id: pid1,
+                                    token_in: src,
+                                    token_out: mid1,
+                                });
+                                hops.push(PathHop {
+                                    pool_id: pid2,
+                                    token_in: mid1,
+                                    token_out: mid2,
+                                });
+                                hops.push(PathHop {
+                                    pool_id: pid3,
+                                    token_in: mid2,
+                                    token_out: mid3,
+                                });
+                                hops.push(PathHop {
+                                    pool_id: pid4,
+                                    token_in: mid3,
+                                    token_out: dst,
+                                });
+                                push_bounded_path(
+                                    paths,
+                                    CandidatePath {
+                                        hops,
+                                        heuristic_score: score1.min(score2).min(score3).min(score4),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Scans incident eligible pools of `from` in CSR and retains up to [`MAX_HUB_OUT_EDGES`]

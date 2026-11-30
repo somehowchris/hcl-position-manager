@@ -2,10 +2,11 @@
 
 **Status:** Draft (Phase 1 — Architecture & Formal Specifications)  
 **Schema Version:** `1.0.0`  
+**Amended:** 2026-11-30 by [ADR-028](../adr/028-declarative-desired-state-model.md) and [ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) (§3.2, desired-state reads: verified block context, lagged observation tip, canonical receipts, no Safe Transaction Service, no clock or cheat RPCs)\
 **Owned Crate:** `crates/hpm-rpc` (plus storage/sync contract with `crates/hpm-indexer`)  
 **Owned Infrastructure:** [`infra/erpc/erpc.yaml`](../../infra/erpc/erpc.yaml), [`infra/erpc/docker-compose.erpc.yml`](../../infra/erpc/docker-compose.erpc.yml), [`infra/erpc/README.md`](../../infra/erpc/README.md)  
 **Upstream Dependencies:** `crates/hpm-domain`  
-**Cross-Spec Interfaces:** `03-revm-and-fork-verification.md`, `04-position-accounting.md`, `05-protocols-and-contracts.md`, `06-convex-routing-and-indexing.md`, `07-cross-chain-bridging.md`, `09-cli-and-api.md`
+**Cross-Spec Interfaces:** `03-revm-and-fork-verification.md`, `04-position-accounting.md`, `05-protocols-and-contracts.md`, `06-convex-routing-and-indexing.md`, `07-cross-chain-bridging.md`, `09-cli-and-api.md`, `13-desired-state-engine.md`
 
 ---
 
@@ -15,8 +16,9 @@ Every byte of runtime blockchain state in the HCL Position Manager — account b
 
 - **Hard-Banned Runtime Dependencies**: DefiLlama APIs, The Graph / Goldsky Subgraphs, Dune, Alchemy proprietary NFT/Token/Asset APIs, Etherscan/Basescan REST APIs, Tenderly simulation APIs, CoinGecko price APIs.
 - **Sole Permitted External Runtime HTTP APIs (Explicit Opt-In Only)**:
-  1. Optional CLI swap-quote candidate provider (`1inch v6 Classic Swap`, gated by `--allow-external-quote 1inch`, always locally simulated in REVM against the pinned block).
+  1. Optional CLI swap-quote candidate provider (`1inch v6 Classic Swap`, gated by `--allow-external-quote 1inch`, always locally simulated in REVM against the pinned block) — schema-1.x plans only; schema-2.0.0 `hpm plan` and `hpm apply` call no external quote or simulation API, and the comparison flags leave the CLI in DS-3 (design DD-15).
   2. Optional CCTP v2 self-relay attestation fetch (`--enable-cctp-self-relay`, always locally simulated in REVM before broadcast; default CCTP mode is 100% RPC-only observation per `SPEC-07`).
+- **Not permitted, including for Safes:** the Safe Transaction Service. Safe owners, threshold, modules, guard and nonce are read from the chain, and Safe signatures come from owners' keystores, `approveHash` receipts or files the user supplies (`ADR-001`, `ADR-029`).
 - **Defense-in-Depth Enforcement**:
   1. **Code / CI Layer**: `hpm-rpc` wraps `alloy-rpc-client 2.5.0` pointing ONLY at configured `ERPC_BASE_URL` (default `http://127.0.0.1:4000/main/evm/{chain_id}`); `cargo-deny` + OpenGrep ban unauthorized HTTP clients inside core crates.
   2. **Infrastructure / Minikube Layer**: Kubernetes `NetworkPolicy` restricts egress from `hpm-api`, `hpm-indexer`, and `hpm-runtime` pods strictly to internal cluster services (`erpc:4000`, `hpm-postgres:5432`, `erpc-redis:6379`, `otel-collector:4317`). ONLY the `erpc` pod is allowed external HTTPS egress to configured RPC upstreams!
@@ -93,6 +95,32 @@ pub struct ErpcClient {
 - **REVM `DatabaseRef` Implementation**: `ErpcRevmDb` caches accounts and storage slots strictly keyed by `(snapshot_block_hash, address, slot)` and contract bytecode globally by `codehash`, coalescing concurrent misses via `scc::HashMap`, batching known protocol storage slots ahead of execution, and halting immediately (`E7002` `MissingWitness` / `E6002` eRPC timeout) if any state read fails (NEVER fabricating zeros on empty return data).
 - **`Multicall3` Batching (`0xcA11bde05977b3631167028862bE2a173976CA11`)**: Automatically packs up to `250` read calls (or `<= 128 KiB` calldata) per `aggregate3` RPC call at the pinned `block_hash`, dividing automatically on gas-limit reverts so one reverting view call never fails the batch.
 - **Quorum Defense for Critical Reads**: Before signing any transaction, `hpm-registry` verifies target contract `codehash` and proxy implementation slots across `>= 2` independent upstream headers (via eRPC `consensus` / dual-upstream verification mode when enabled), rejecting divergent or stale nodes!
+
+### 3.2 Desired-State Reads (schema 2.0.0)
+
+The desired-state engine observes every resource of a plan at one pinned block per chain ([SPEC-02](./02-flow-graph-and-execution.md) §1.3, `INV-DS-03`) and gates every executable at a later block ([SPEC-13](./13-desired-state-engine.md) §3). It relies on these `hpm-rpc` behaviours:
+
+1. **Verified block context.** Every pinned `Multicall3` batch also returns the block number, timestamp and last block hash from inside the call, and fails with `E6100` unless they equal the pinned header's number, timestamp and parent hash. Native balances are read in the same batch.
+2. **Splitting and retries.** A pinned batch is split only when the upstream rejects its payload size; a reorg, block-not-found or non-canonical error returns at once. Hash-pinned reads retry at most three times, with a 250 ms × attempt backoff, on an unknown-block or header-not-found answer.
+3. **Lagged observation tip.** Observation pins `latest − 2` on Base and `latest − 1` on Ethereum by default (`ObservationTip::LaggedBy`), because eRPC's 2-of-3 consensus rejects hash-pinned reads while an upstream lags the head. Only the explicit local-fork mode (`[runtime] mode = "local-fork"`, accepted for a loopback anvil node with the expected chain id) pins `latest`; a loopback URL alone never changes the tip, because the production gateway is loopback too.
+4. **Range-checked log reads.** Operator scans, outflow-cap windows and the recovery of exported Safe transactions page `eth_getLogs` in windows of at most 10 000 blocks up to the pinned header, and fail unless that header is still canonical afterwards.
+5. **Canonical receipts.** Receipts are fetched through the shared client together with the header of the receipt's block, which is checked as canonical before the receipt is used; the broadcaster and the bridge verifier use the same path.
+6. **Unavailable is never zero.** An RPC failure maps to an unavailable value with a reason (`E6001`); no caller substitutes zero, an empty account or empty code.
+7. **Reference prices** come from TWAP reads that provider venues declare, executed through eRPC at the pinned block; spot prices are never used.
+8. **No clock or cheat RPCs.** Production code never issues `evm_*` or `anvil_*` methods, and `infra/erpc/erpc.yaml` keeps ignoring them; fork proofs send clock RPCs only to their own loopback node (`ADR-003` Amendment 1).
+
+#### Requirement: `RPC-001` Pinned Desired-State Reads Verify Their Block (`INV-DS-03`)
+Every pinned batch of a desired-state observation SHALL verify its block context from inside the call and fail with `E6100` on a mismatch; receipts SHALL be used only after their block is checked as canonical.
+
+##### Scenario: Upstream answers from another block
+- **GIVEN** an upstream that answers a hash-pinned multicall from a different block
+- **WHEN** the observation executor checks the returned block number, timestamp and parent hash
+- **THEN** the batch fails with `E6100` and none of its results are used.
+
+##### Scenario: Production gateway on localhost
+- **GIVEN** `hpm plan` against the default `http://127.0.0.1:4000` gateway without a local-fork configuration
+- **WHEN** observation pins its block on Base while the head is block N
+- **THEN** it pins block N − 2, and settlement waits for the production depths.
 
 ---
 
@@ -179,3 +207,4 @@ flowchart TB
 | `E08-04` | EIP-1898 Torn-Read Prevention | Fault-injection mock returning mismatched `blockHash` -> `hpm-rpc` MUST abort snapshot hydration cleanly (zero silent zero-fill). |
 | `E08-05` | Held-Out Historical Analytics Reconstruction (#14) | Run generalized `hpm analyze --address <addr>` across past checkpoints over `erpc` -> verify block-by-timestamp index, adaptive chunked `eth_getLogs`, archive `Multicall3` checkpoints in `redb`, and 0 hardcoded benchmark addresses in source. |
 | `E08-06` | Minikube Full-Stack Deployment Smoke (#15) | Validate Helm/K8s manifests with `kubeconform` + `trivy config`; deploy full stack to local Minikube (`erpc` + Postgres + Redis + OTel + `hpm-api` + `hpm-indexer` + Next.js UI) and pass live health + read + simulation smoke tests. |
+| `E08-07` | Desired-state block context (`RPC-001`) | Fault-injection mock answering a pinned batch from another block -> `E6100`; a hash-pinned read that first answers "header not found" succeeds on retry without splitting the batch. |

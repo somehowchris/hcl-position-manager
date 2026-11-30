@@ -1,341 +1,1027 @@
 {
-  "count": 56,
+  "count": 146,
   "diagnostics": [
     {
       "category": "Parse & Lex",
       "code": "E0001",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "HCL2 syntax error."
     },
     {
       "category": "Parse & Lex",
       "code": "E0102",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Unquoted integer literal exceeds u64::MAX; requires quoted decimal/hex or units()/raw()."
     },
     {
       "category": "Parse & Lex",
       "code": "E0103",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Non-integer monetary amount where integer smallest units are required."
     },
     {
       "category": "Parse & Lex",
       "code": "E0104",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Forbidden IEEE-754 floating-point literal in monetary expression."
     },
     {
       "category": "Schema",
       "code": "E1001",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Unknown top-level or nested block type."
     },
     {
       "category": "Schema",
       "code": "E1002",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Unknown attribute name inside block."
     },
     {
       "category": "Schema",
       "code": "E1003",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Missing required attribute."
     },
     {
       "category": "Schema",
       "code": "E1004",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Conflicting or missing mutually exclusive contract verification mode."
     },
     {
       "category": "Schema",
       "code": "E1104",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Legacy string `call = \"contract.method\"` syntax; use `contract::method(...)`."
     },
     {
       "category": "Schema",
       "code": "E1105",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Non-canonical contract call syntax fixable automatically."
     },
     {
       "category": "Resolution & Templates",
       "code": "E2001",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Duplicate declaration in the same scope."
     },
     {
       "category": "Resolution & Templates",
       "code": "E2002",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Unresolved identifier or reference."
     },
     {
       "category": "Resolution & Templates",
       "code": "E2003",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Dependency, template, or nested position cycle detected."
     },
     {
       "category": "Resolution & Templates",
       "code": "W2005",
       "severity": "warning",
+      "since_schema": "1.0.0",
       "summary": "Unbound input parameter (warning during `hpm check`)."
     },
     {
       "category": "Resolution & Templates",
       "code": "E2006",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Unbound input parameter required during `hpm plan`."
     },
     {
       "category": "Resolution & Templates",
       "code": "E2011",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Module or template SHA-256 content digest mismatch."
     },
     {
       "category": "Resolution & Templates",
       "code": "E2012",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Template expansion depth or node-count limit exceeded."
     },
     {
       "category": "Resolution & Templates",
       "code": "E2013",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Comprehension iteration limit (4,096) exceeded."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "E3001",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Invalid JSON ABI payload."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "E3002",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Unknown ABI function or event selector."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "E3004",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "ABI argument or return type mismatch."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "E3006",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Non-view/pure function invoked inside a `read` block."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "E3013",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Invalid EIP-55 address checksum."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "W3014",
       "severity": "warning",
+      "since_schema": "1.0.0",
       "summary": "Non-canonical EIP-55 address casing warning (machine-fixable)."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "E3020",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Incompatible AssetId across arithmetic or composition boundary."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "E3022",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Child position funding asset does not match parent receipt or declared residual."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "E3023",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Incompatible receipt standard (e.g., ERC-721 CLMM NFT passed into ERC-20 Pendle SY)."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "E3031",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Live runtime bytecode keccak256 mismatch against pinned manifest/source."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "E3032",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Proxy, beacon, clone, Diamond facet, or Unitroller implementation codehash drift."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "E3033",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "CREATE2 metamorphic / SELFDESTRUCT bytecode rejected fail-closed."
     },
     {
       "category": "Types, ABI & Contracts",
       "code": "E3034",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Unexpected EIP-7702 (0xef0100) delegated EOA bytecode detected."
     },
     {
       "category": "Stage, Availability & Effects",
       "code": "E4002",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Pure host math applied to Stage::Transaction operand."
     },
     {
       "category": "Stage, Availability & Effects",
       "code": "E4003",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Offchain Stage::Snapshot read depends on Stage::Transaction value."
     },
     {
       "category": "Stage, Availability & Effects",
       "code": "E4005",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Transaction<T> runtime wiring unsupported by selected execution backend."
     },
     {
       "category": "Stage, Availability & Effects",
       "code": "E4007",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Illegal consumption of AfterReceipt value inside an atomic batch or cross-batch InTx."
     },
     {
       "category": "Stage, Availability & Effects",
       "code": "E4008",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Weiroll 127-slot state capacity exceeded."
     },
     {
       "category": "Stage, Availability & Effects",
       "code": "E4020",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Forbidden effect invoked in restricted context."
     },
     {
       "category": "Stage, Availability & Effects",
       "code": "E4021",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "External swap quote provider requires explicit --allow-external-quote opt-in."
     },
     {
       "category": "Risk Mandate & Policy",
       "code": "E5001",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Invalid health-factor band configuration."
     },
     {
       "category": "Risk Mandate & Policy",
       "code": "E5002",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Borrow action disallowed under BorrowAuthority::Forbidden mandate."
     },
     {
       "category": "Risk Mandate & Policy",
       "code": "E5005",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Raw calldata disallowed under current RiskMandate."
     },
     {
       "category": "Risk Mandate & Policy",
       "code": "E5010",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Scam/drain basis-point guard exceeded."
     },
     {
       "category": "Risk Mandate & Policy",
       "code": "E5015",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Makina Merkle leaf proof failed verification against active onchain root."
     },
     {
       "category": "Offchain Runtime & Routing",
       "code": "E6001",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Required observation is Unknown, Unavailable, or unaccepted Stale."
     },
     {
       "category": "Offchain Runtime & Routing",
       "code": "E6002",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "eRPC transport timeout or RPC endpoint error."
     },
     {
       "category": "Offchain Runtime & Routing",
       "code": "E6005",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Insufficient wallet balance for reserved parallel branch spend."
     },
     {
       "category": "Offchain Runtime & Routing",
       "code": "E6010",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Local convex multi-hop router found no feasible executable route."
     },
     {
       "category": "Offchain Runtime & Routing",
       "code": "E6020",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "No bridge route available matching policy."
     },
     {
       "category": "Simulation & Fork Proofs",
       "code": "E7001",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Local REVM simulation reverted."
     },
     {
       "category": "Simulation & Fork Proofs",
       "code": "E7002",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Missing state witness in local REVM database."
     },
     {
       "category": "Simulation & Fork Proofs",
       "code": "E7003",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Simulation certificate expired or invalidated by reorg/drift."
     },
     {
       "category": "Simulation & Fork Proofs",
       "code": "E7004",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Simulated net base-value drain or valuation-spread anomaly blocked approval."
     },
     {
       "category": "I/O, CLI & Execution",
       "code": "E8001",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Source or manifest file not found (or invalid relative module path)."
     },
     {
       "category": "I/O, CLI & Execution",
       "code": "E8003",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Input file is not valid UTF-8."
     },
     {
       "category": "I/O, CLI & Execution",
       "code": "E8010",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Execution or async-boundary approval rejected or expired."
     },
     {
       "category": "I/O, CLI & Execution",
       "code": "E8020",
       "severity": "error",
+      "since_schema": "1.0.0",
       "summary": "Nonce lease conflict on sender domain."
+    },
+    {
+      "category": "Schema",
+      "code": "E1200",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Action verb, `call`, `use` or `template` in a desired-state strategy."
+    },
+    {
+      "category": "Schema",
+      "code": "E1201",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Block not allowed in a desired-state strategy."
+    },
+    {
+      "category": "Schema",
+      "code": "E1202",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Attribute removed in schema 2.0.0."
+    },
+    {
+      "category": "Schema",
+      "code": "E1203",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Schema version does not match the constructs used."
+    },
+    {
+      "category": "Schema",
+      "code": "E1204",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Attribute is owned by both a literal and a policy."
+    },
+    {
+      "category": "Schema",
+      "code": "E1205",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Unknown attribute for this resource type."
+    },
+    {
+      "category": "Schema",
+      "code": "E1206",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Missing required resource attribute."
+    },
+    {
+      "category": "Schema",
+      "code": "E1207",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "`initial` is not accepted by this resource or is invalid."
+    },
+    {
+      "category": "Schema",
+      "code": "E1208",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Unsupported account kind or invalid account layering."
+    },
+    {
+      "category": "Schema",
+      "code": "E1209",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Wrong number of block labels."
+    },
+    {
+      "category": "Schema",
+      "code": "E1210",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Call with more than one namespace segment."
+    },
+    {
+      "category": "Schema",
+      "code": "E1211",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Provider block outside a protocol module."
+    },
+    {
+      "category": "Schema",
+      "code": "E1212",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Reserved feature not supported in this release."
+    },
+    {
+      "category": "Schema",
+      "code": "E1213",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Provider action does not declare `reversibility`."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2100",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Unknown resource type."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2101",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Unknown module export."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2102",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Unresolved account or recipient reference."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2103",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Invalid `for_each`."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2104",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Unknown instance key."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2105",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Duplicate namespace in a module."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2106",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Module version differs from the manifest."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2107",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Resource type not available on this chain."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2108",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "No pinned contract for this chain."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2109",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Account does not operate on this chain."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2110",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Unknown recipe root or field."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2111",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Bound resource can be created but declares no `discover` expression."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2112",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Recipe collection exceeds 256 elements (comprehension, or `for_each` over a read result)."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3100",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Unknown projection field."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3101",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Recipe call argument type mismatch."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3102",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Dynamic call target without a pin."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3103",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Unknown event or event field."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3104",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Non-view function used as a read without `static = true`."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3105",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Bound refers to an unknown argument."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3106",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Interface ABI not listed in the contracts manifest."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3107",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Recipe type error."
+    },
+    {
+      "category": "Types, ABI & Contracts",
+      "code": "E3108",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Address argument whose origin is not the holder, a pinned contract, a pinned read or a declared recipient."
+    },
+    {
+      "category": "Stage, Availability & Effects",
+      "code": "E4100",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Observe expression uses a plan-stage value."
+    },
+    {
+      "category": "Stage, Availability & Effects",
+      "code": "E4101",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Plan variable not available for this action kind."
+    },
+    {
+      "category": "Stage, Availability & Effects",
+      "code": "E4102",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "`log` or receipt expression outside its block."
+    },
+    {
+      "category": "Stage, Availability & Effects",
+      "code": "E4103",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Read dependency cycle."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5023",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Scoped position's chain or protocol is outside the risk mandate's chains or protocols."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5030",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Distribute shares must be positive and sum to 10000."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5031",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Recipient is not listed in the risk mandate."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5032",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Scoped position cannot be harvested."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5033",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Destination cannot absorb proceeds."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5034",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "`by_origin` needs a position set whose resources declare `absorbs`."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5035",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Recipient has no outflow cap."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5036",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Invalid `as` asset or `hold` without `as`."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5037",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Duplicate distribute destination."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5038",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Invalid policy version or position in two policies."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5040",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Weights must sum to 10000."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5041",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Too many weight entries."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5042",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Duplicate weight key."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5043",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Zero share in weights."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5044",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Explicit weight names a position outside the set."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5047",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "A share rounds to a zero amount."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5049",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "An outflow cap's period must be at least one second."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6100",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Observation is not consistent with the pinned block (INV-DS-03)."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6101",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Code pin failed for a dynamic target."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6102",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Bound resource is absent or no longer owned."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6103",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Precondition failed (reason given)."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6104",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Pre-existing position must be imported first."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6105",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Inventory is overcommitted."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6106",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Outstanding transaction blocks planning."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6107",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Reference price unavailable."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6108",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Import refused (reason given)."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "W6109",
+      "severity": "warning",
+      "since_schema": "2.0.0",
+      "summary": "Step deferred by a time gate (earliest time given)."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "W6110",
+      "severity": "warning",
+      "since_schema": "2.0.0",
+      "summary": "Destination receives no revenue this round."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "W6111",
+      "severity": "warning",
+      "since_schema": "2.0.0",
+      "summary": "Bucket below its economic minimum carries over."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6112",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Amount exceeds the 128-bit planning range."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "E6113",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "An approved address or operator can move or claim this NFT."
+    },
+    {
+      "category": "Offchain Runtime & Routing",
+      "code": "W6114",
+      "severity": "warning",
+      "since_schema": "2.0.0",
+      "summary": "Earmarks released to free inventory (policy or source removed)."
+    },
+    {
+      "category": "Simulation & Fork Proofs",
+      "code": "E7100",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Mandatory bound has no inclusion-time enforcement; step refused."
+    },
+    {
+      "category": "Simulation & Fork Proofs",
+      "code": "E7101",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Unenforced credit spent in the same round."
+    },
+    {
+      "category": "Simulation & Fork Proofs",
+      "code": "E7102",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Mandate broken at a prefix of a non-atomic sequence."
+    },
+    {
+      "category": "Simulation & Fork Proofs",
+      "code": "E7103",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Chain rules unsupported or approval window crosses a scheduled upgrade."
+    },
+    {
+      "category": "Simulation & Fork Proofs",
+      "code": "E7104",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Read-back after apply does not match the intent."
+    },
+    {
+      "category": "Simulation & Fork Proofs",
+      "code": "E7105",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Proceeds do not reconcile or pay someone other than the holder."
+    },
+    {
+      "category": "Simulation & Fork Proofs",
+      "code": "E7106",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Safe configuration changed since the plan."
+    },
+    {
+      "category": "Simulation & Fork Proofs",
+      "code": "E7107",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Account is EIP-7702-delegated to a delegate that is not pinned."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8100",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Approval does not match the plan."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8101",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Approval expired."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8102",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Gate failed for an executable."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8103",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Executable out of order or predecessor not confirmed."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8104",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Fee or gas above the approved ceiling."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8105",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "State store version mismatch."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8106",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Safe signatures insufficient or invalid."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8107",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Outstanding Safe transaction at this nonce."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8108",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Transfer to a recipient never paid before was not accepted."
+    },
+    {
+      "category": "I/O, CLI & Execution",
+      "code": "E8109",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Irreversible effect was not accepted."
     }
   ],
   "schema_version": "1.0.0"

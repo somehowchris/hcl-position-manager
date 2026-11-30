@@ -62,7 +62,7 @@ stateDiagram-v2
 
 ## 6. Verification & Non-Negotiable Quality Gates
 - [ ] **Rust Core Guards:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`, `cargo run -p xtask -- no-dyn`, `cargo run -p xtask -- check-signer-isolation`, `cargo run -p xtask -- verify-contracts`, `cargo tree -d` (0 duplicate EVM/Alloy crates, 0 `secp256k1`).
-- [ ] **Solidity / Fork Proofs (when touched):** `forge test -vvv` green (ZERO `vm.prank` / `anvil_impersonateAccount` on production proofs).
+- [ ] **Solidity / Fork Proofs (when touched):** `forge test -vvv` green (ZERO `vm.prank` / `anvil_impersonateAccount` and zero balance, storage, code or nonce cheats on production proofs; clock advances only via `evm_increaseTime` + `evm_mine` from the fork-proof clock module, tied to a named gate shown before and after, per `ADR-003` Amendment 1).
 - [ ] **DevSecOps & Hygiene:** Zero secrets (`.gitleaks.toml`), no build artifacts or local-only notes tracked, valid YAML/TOML/JSON, `0` broken links across `PLAN.md` / `STATE.md` / `docs/INDEX.md`.
-- [ ] **RPC-Only & Anti-Overfitting Guards:** Zero non-eRPC runtime data APIs; zero hardcoded held-out benchmark addresses in production crates/UI.
+- [ ] **RPC-Only & Anti-Overfitting Guards:** Zero non-eRPC runtime data APIs; zero hardcoded held-out benchmark addresses in production crates/UI (sole exception D6: example 04 under `examples/desired-state/` names `HO-02`; nothing else may copy it).
 - [ ] **Swarm Review Gate:** Independent verifier PASS (`docs/reviews/phase*-verification.md`) and unanimous swarm **LGTM** with zero unresolved comments.

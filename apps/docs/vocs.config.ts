@@ -11,6 +11,7 @@ import {
 
 const CONFIG_DIR = path.dirname(fileURLToPath(import.meta.url))
 const DOCS_DIR = path.join(CONFIG_DIR, 'docs')
+const DOCS_REAL_DIR = fs.realpathSync(DOCS_DIR)
 
 function normalizeBasePath(raw: string | undefined): string {
   const trimmed = (raw ?? '/hcl-position-manager').trim().replace(/\/+$/, '')
@@ -63,7 +64,16 @@ function expandIncludeDirectives(markdown: string): string {
 
     const absFile = path.resolve(DOCS_DIR, relFile)
     if (fs.existsSync(absFile)) {
-      const raw = fs.readFileSync(absFile, 'utf8')
+      // Confined as Vocs confines its own includes: the resolved real path (`..`, symlinks)
+      // must stay under docs/, so the Markdown mirrors and llms-full.txt cannot publish a repo
+      // file such as an internal review or the held-out example 04.
+      const realFile = fs.realpathSync(absFile)
+      if (realFile !== DOCS_REAL_DIR && !realFile.startsWith(DOCS_REAL_DIR + path.sep)) {
+        throw new Error(
+          `markdown.output.transform: [!include ~/${targetSpec}] resolves outside ${DOCS_REAL_DIR}: ${realFile}`,
+        )
+      }
+      const raw = fs.readFileSync(realFile, 'utf8')
       const expanded = region ? extractRegion(raw, region) : raw.trimEnd()
       out.push(expanded)
     } else {

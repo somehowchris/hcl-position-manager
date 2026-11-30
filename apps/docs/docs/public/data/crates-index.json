@@ -6,6 +6,7 @@
         "AccountingError",
         "CashFlowKind",
         "DebtRepaymentMode",
+        "LedgerOperation",
         "MwrHorizon",
         "MwrOutcome",
         "UnwindValuationInput"
@@ -26,6 +27,7 @@
       ],
       "key_structs": [
         "AcquisitionRequest",
+        "AcquisitionSeq",
         "CashFlowEvent",
         "ClaimAttribution",
         "ClaimGraph",
@@ -35,15 +37,14 @@
         "DeduplicatedNavSummary",
         "DenomDisplaySpec",
         "DisposalRequest",
-        "DisposalResult",
-        "DualValuationPolicy"
+        "DisposalResult"
       ],
       "name": "hpm-accounting",
       "public_api_counts": {
         "consts": 2,
-        "enums": 6,
+        "enums": 7,
         "functions": 20,
-        "structs": 26,
+        "structs": 30,
         "traits": 0,
         "type_aliases": 0
       },
@@ -196,9 +197,9 @@
         "GuardVerificationStatus",
         "InteractivePolicy",
         "JsonMode",
+        "LiveBroadcastVerdict",
         "OutputFormat",
-        "RpcConnectMode",
-        "SimulationMode"
+        "RequestedExecution"
       ],
       "key_functions": [
         "build_evaluated_outputs_json",
@@ -231,9 +232,9 @@
       "name": "hpm-cli",
       "public_api_counts": {
         "consts": 33,
-        "enums": 10,
+        "enums": 12,
         "functions": 46,
-        "structs": 25,
+        "structs": 26,
         "traits": 0,
         "type_aliases": 0
       },
@@ -262,16 +263,16 @@
     },
     {
       "key_enums": [
+        "AccountCode",
+        "AccountError",
+        "AccountStack",
         "AlertSeverity",
         "AnomalyKind",
         "AssetKind",
         "AsyncBoundaryStatus",
         "AsyncExecutionStrategy",
-        "Availability",
-        "AvailabilityJoinError",
-        "BorrowAuthority",
-        "Chain",
-        "CostBasisMethod"
+        "Atomicity",
+        "Availability"
       ],
       "key_functions": [
         "mul_div_u256",
@@ -293,15 +294,15 @@
       ],
       "name": "hpm-domain",
       "public_api_counts": {
-        "consts": 1,
-        "enums": 38,
+        "consts": 2,
+        "enums": 48,
         "functions": 2,
-        "structs": 70,
+        "structs": 80,
         "traits": 0,
         "type_aliases": 0
       },
       "rustdoc_path": "/rustdoc/hpm_domain/index.html",
-      "summary": "Core domain ontology, closed availability and staging types, 56 stable `DiagCode` diagnostics, `RiskMandate` guardrails, and canonical `schema_version = \"1.0.0\"` JSON DTOs.",
+      "summary": "Core domain ontology, closed availability and staging types, the stable `DiagCode` diagnostics, `RiskMandate` guardrails, and canonical `schema_version = \"1.0.0\"` JSON DTOs.",
       "version": "0.1.0",
       "workspace_deps": [
         "hpm-kernel"
@@ -380,7 +381,8 @@
         "SealedProxyExpectation"
       ],
       "key_functions": [
-        "backend_capabilities"
+        "backend_capabilities",
+        "holder_capabilities"
       ],
       "key_structs": [
         "ActionGraph",
@@ -400,7 +402,7 @@
       "public_api_counts": {
         "consts": 0,
         "enums": 9,
-        "functions": 1,
+        "functions": 2,
         "structs": 18,
         "traits": 0,
         "type_aliases": 0
@@ -473,12 +475,25 @@
     },
     {
       "key_enums": [
-        "ForkProofError"
+        "AccountRefusal",
+        "AnvilNode",
+        "BaseUpgradeName",
+        "BinaryRefusal",
+        "ClockRefusal",
+        "ForkProofError",
+        "ForkScenario",
+        "ForkSource",
+        "GateDirection",
+        "GateExpectation"
       ],
       "key_functions": [
+        "admit_account",
+        "base_anvil_bin_dir",
+        "base_fork_url",
         "build_authorised_proof_mandate",
         "build_erc4626_vault_initcode",
         "decode_hex_bytecode",
+        "launch_args",
         "load_guard_creation_bytecode",
         "run_live_rpc_fork_proof",
         "runtime_codehash_from_hex",
@@ -487,17 +502,25 @@
       ],
       "key_structs": [
         "AnvilLaunchConfig",
+        "BlockReads",
+        "BlockStamp",
+        "CallProbe",
+        "ChainClock",
+        "ChainTime",
+        "ClockAdvance",
         "DeployedProofSuite",
         "EphemeralAnvilHarness",
-        "LiveForkProofReport"
+        "GateEvidence",
+        "GateMismatch",
+        "GateReading"
       ],
       "name": "hpm-fork-proofs",
       "public_api_counts": {
-        "consts": 11,
-        "enums": 1,
-        "functions": 8,
-        "structs": 4,
-        "traits": 0,
+        "consts": 19,
+        "enums": 20,
+        "functions": 12,
+        "structs": 23,
+        "traits": 1,
         "type_aliases": 0
       },
       "rustdoc_path": null,
@@ -644,23 +667,26 @@
         "ApprovalCheckResult",
         "CheckpointAttestation",
         "CustodyNodeMode",
+        "ExactAllocationCheck",
+        "GateFreshness",
         "KernelMathError",
         "ReceiptGate",
-        "Rounding"
+        "Rounding",
+        "TimeGate"
       ],
       "key_functions": [
         "aggregate_tree_nav",
         "apply_bps_u128",
         "apply_bps_u256",
         "apply_bps_u64",
+        "check_exact_allocation",
         "checked_mul_div_u128",
         "checked_mul_div_u256",
         "checked_mul_div_u64",
+        "compound_threshold_met",
+        "deviation_exceeds",
         "evaluate_approval_gate",
-        "exceeds_drain_guard",
-        "exceeds_drain_guard_u128",
-        "exceeds_slippage_guard_u128",
-        "gcd_u128"
+        "evaluate_gate_freshness"
       ],
       "key_structs": [
         "FlatTreeNode",
@@ -669,9 +695,9 @@
       ],
       "name": "hpm-kernel",
       "public_api_counts": {
-        "consts": 1,
-        "enums": 6,
-        "functions": 28,
+        "consts": 2,
+        "enums": 9,
+        "functions": 41,
         "structs": 3,
         "traits": 0,
         "type_aliases": 1
@@ -896,14 +922,19 @@
       "key_enums": [
         "ConvexBackendUsed",
         "ExternalQuoteOptIn",
+        "NettingMode",
+        "PathFamilies",
         "RevmVerificationState",
         "RoutingError",
-        "SwapDirection",
-        "SwapRouter"
+        "SolveBudget",
+        "SolveClock",
+        "SwapDemandKind",
+        "SwapDirection"
       ],
       "key_functions": [
         "aerov2_swap_exact_in",
         "allocate_proceeds_to_demands",
+        "allocate_trade_proceeds",
         "apply_slippage_floor",
         "balancer_swap_exact_in",
         "clmm_hydrated_max_in",
@@ -912,11 +943,11 @@
         "clmm_tick_at_sqrt_ratio",
         "compute_discontinuous_gas_cost",
         "compute_external_calldata_hash",
-        "convert_wei_fee_to_token_units_ceil",
-        "curve_ng_swap_exact_in"
+        "convert_wei_fee_to_token_units_ceil"
       ],
       "key_structs": [
         "ActiveSetSearchOutput",
+        "BudgetGate",
         "CandidatePath",
         "CandidateSubgraph",
         "ContinuousSplitCandidate",
@@ -924,17 +955,16 @@
         "CowNettingOutcome",
         "CowNettingRecord",
         "EvaluatedActiveSet",
+        "ExactOutSolution",
         "ExactSwapOutput",
-        "ExternalQuoteComparison",
-        "ExternalQuoteSubmission",
-        "GasContext"
+        "ExternalQuoteComparison"
       ],
       "name": "hpm-routing",
       "public_api_counts": {
-        "consts": 13,
-        "enums": 6,
-        "functions": 47,
-        "structs": 29,
+        "consts": 14,
+        "enums": 12,
+        "functions": 52,
+        "structs": 37,
         "traits": 0,
         "type_aliases": 0
       },
@@ -953,6 +983,7 @@
         "ErpcEndpointPolicy",
         "MulticallFailurePolicy",
         "PathValidationMode",
+        "PinnedCallOutcome",
         "RpcError"
       ],
       "key_functions": [
@@ -976,7 +1007,7 @@
       "name": "hpm-rpc",
       "public_api_counts": {
         "consts": 6,
-        "enums": 4,
+        "enums": 5,
         "functions": 7,
         "structs": 7,
         "traits": 0,
@@ -1045,6 +1076,7 @@
     {
       "key_enums": [
         "BaseL1FeeConfig",
+        "BaseScheduleSource",
         "CallFrameKind",
         "ChainSimulator",
         "HealthCheckStage",
@@ -1052,26 +1084,26 @@
         "ProtocolHealthProbe",
         "RegistryEnforcement",
         "SimBackendDb",
-        "SimError",
-        "SimulationBlockMode"
+        "SimError"
       ],
       "key_functions": [
+        "base_certification_horizon",
+        "base_evm_factory",
         "build_base_transaction",
+        "certify_base_window",
         "compare_local_vs_external_quote",
         "compute_base_operator_fee",
         "compute_simulation_report_digest",
+        "contract_schedule",
         "decode_log_event",
         "decode_revert_data",
         "default_void_return_erc20_allowlist",
-        "encode_placeholder_eip1559_envelope",
-        "erc20_approval_topic",
-        "erc20_transfer_topic",
-        "evaluate_all_guards",
-        "extract_erc20_approvals"
+        "encode_placeholder_eip1559_envelope"
       ],
       "key_structs": [
         "AssetBasePrice",
         "BalanceReconciliationEntry",
+        "BaseScheduleEvidence",
         "BaseSimContext",
         "CallFrame",
         "CertifiedWaveSpendAttestation",
@@ -1080,20 +1112,19 @@
         "DecodedErc20Transfer",
         "EnvelopeFeeInput",
         "ErpcForkDb",
-        "ExpectedOutputCheck",
-        "GuardEvalContext"
+        "ExpectedOutputCheck"
       ],
       "name": "hpm-sim",
       "public_api_counts": {
-        "consts": 14,
-        "enums": 12,
-        "functions": 20,
-        "structs": 29,
+        "consts": 23,
+        "enums": 13,
+        "functions": 29,
+        "structs": 30,
         "traits": 0,
         "type_aliases": 0
       },
       "rustdoc_path": "/rustdoc/hpm_sim/index.html",
-      "summary": "100% local REVM (`=42.0.1`) + Alloy EVM (`=0.38.0`) + Base EVM simulation engine with static-dispatch `HpmInspector`, explicit chain-rule hardfork selection, ABI revert decoding, and all 7 scam/drain anomaly guards.",
+      "summary": "100% local REVM (`=43.0.3`) + Alloy EVM (`=0.39.0`) + Base EVM (`base/base` `990694f`) simulation engine with static-dispatch `HpmInspector`, explicit chain-rule hardfork selection, ABI revert decoding, and all 7 scam/drain anomaly guards.",
       "version": "0.1.0",
       "workspace_deps": [
         "hpm-domain",
@@ -1106,6 +1137,6 @@
       ]
     }
   ],
-  "first_party_pub_traits": 0,
+  "first_party_pub_traits": 1,
   "schema_version": "1.0.0"
 }

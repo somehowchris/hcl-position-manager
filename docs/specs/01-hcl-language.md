@@ -2,6 +2,7 @@
 
 - **Spec ID**: `SPEC-01`
 - **Status**: `DRAFT (Phase 1 — OpenSpec Normative Contract)`
+- **Schema**: `2.0.0` desired-state strategies and provider modules ([ADR-028](../adr/028-declarative-desired-state-model.md)); the `1.x` grammar in §2.1, §6 and §7 stays valid for schema-`1.x` files until DS-6.
 - **Owner**: `@lang-sim-architect`
 - **Primary Crate(s)**: `crates/hpm-hcl`, `crates/hpm-execution-ir`, `crates/hpm-domain`, `crates/hpm-registry`, `crates/hpm-kernel`
 - **Canonical Workspace Crate DAG (GPT-6.2-sol Aligned)**:
@@ -15,12 +16,16 @@
   - [05-protocols-and-contracts.md](./05-protocols-and-contracts.md) (Verified ABI & contract registry manifest)
   - [08-erpc-and-data-layer.md](./08-erpc-and-data-layer.md) (RPC-only runtime data policy via eRPC)
   - [09-cli-and-api.md](./09-cli-and-api.md) (`miette` CLI & OpenAPI diagnostic schemas)
+  - [12-versioned-policy-and-autocompounding.md](./12-versioned-policy-and-autocompounding.md) (compound policy and `distribute` legs)
+  - [13-desired-state-engine.md](./13-desired-state-engine.md) (enforcement table, approval protocol and state lifecycle of the schema-2.0.0 engine)
 
 ---
 
 ## 1. Purpose, Scope & Architectural Principles
 
 The HCL Position Manager (HPM) language provides a **human-readable, declarative, statically checked, three-stage HCL2 dialect** for authoring, composing, simulating, and managing complex DeFi positions — from single-asset vault deposits to deeply nested multi-protocol, cross-chain strategies (`WETH -> wstETH -> Aerodrome Slipstream LP (via verified fungible wrapper) -> Pendle SY/PT/YT/LP`).
+
+From schema `2.0.0` ([ADR-028](../adr/028-declarative-desired-state-model.md)) a strategy declares end state only: which resources should exist, their target attributes, which policy owns which attribute and which account holds them. Transitions are derived by the engine from provider resources. `workspace.schema_version` selects the compiler (`compile_any`); mixing constructs of both schemas is `E1203`.
 
 ### 1.1 Anti-Patterns Explicitly Prohibited by Design
 
@@ -34,6 +39,7 @@ HPM's compiler architecture enforces strict first-principles non-regression rule
 | Missing `input` or failed RPC defaulting to `0` | Fabricates economic facts; causes catastrophic swaps/transfers to `address(0)` | Unbound inputs lower to `ConstValue::Param` holes (`W2005`/`E2006`); observations use `Known<T>` with NO `Default` and NO `unwrap_or(0)` |
 | String `call = "morpho.deposit"` silently dropped | Zero actions executed while exiting status `0` | Emit `E1104` with machine-applicable `miette` fix-it remediation |
 | Private key passed to parser CLI & direct broadcast | Violates key-custody isolation | `hpm-hcl`, `hpm-domain`, `hpm-flow`, and `hpm-sim` MUST NEVER depend on signer crates (`cargo-deny` + `xtask check-signer-isolation`) |
+| Action verbs, raw calls or live-state inputs in a strategy (schema 2.0.0) | Imperative scripts, invented diff targets, values that drift from the chain | `E1200` (verbs, `call`, `use`, `template`), `E1201` (`input`, `var`, `read`, `contract`, `discovery`, `portfolio`, `protocol`, `output`), `E1202` (`owner`, `default_backend`, `async_strategy`, `allow_raw_calldata`); `INV-DS-01` |
 
 ### 1.2 Non-Negotiable Rust Compiler Engineering Rules (`REQ-B06`)
 
@@ -51,7 +57,9 @@ All first-party code inside `crates/hpm-*` and `bins/hpm-*` MUST obey:
 
 HPM files use the `.hcl` extension (UTF-8, validated at load time; invalid UTF-8 emits `E8003`) and conform to the HCL2 syntactic structure parsed by `hcl-edit` (`0.9.x`).
 
-### 2.1 Formal Grammar (EBNF over HCL2 Blocks)
+### 2.1 Formal Grammar, Schema 1.x (EBNF over HCL2 Blocks)
+
+In schema `2.0.0`, `InputBlock`, `ContractBlock`, `ReadBlock`, `ActionBlock`, `TemplateBlock` and `OutputBlock` are rejected (§2.1a, `E1200`/`E1201`).
 
 ```ebnf
 Document       ::= { TopLevelBlock } ;
@@ -102,6 +110,384 @@ AmountExpr     ::= "units" "(" StringLit "," AssetRef ")"
 
 > **Grammar Constraint Note (`hcl-edit`)**: Because HCL2 parses unquoted numeric literals via `serde_json::Number` / `i64`/`u64`/`f64`, any integer literal exceeding `u64::MAX` (`18_446_744_073_709_551_615`) or containing decimals in a monetary context MUST fail parsing with `E0102` / `E0103` and instruct the author to use exact decimal strings via `units("1.5", asset.weth_mainnet)` or `raw("1500000000000000000", asset.weth_mainnet)`. Floating-point literals are **forbidden** in monetary expressions (`E0104`).
 
+### 2.1a Strategy Grammar v2 (schema 2.0.0)
+
+> Section numbers (`§`) and decision ids (`DD-nn`) in this subsection refer to the change design [`openspec/changes/declarative-desired-state/design.md`](../../openspec/changes/declarative-desired-state/design.md), from which the text is taken verbatim.
+
+```ebnf
+StrategyV2   ::= { Workspace | Account | Module | Asset | RiskMandate | Recipient | Locals | Position | Policy }
+
+Workspace    ::= "workspace" Label "{"
+                   "schema_version" "=" "\"2.0.0\""
+                   "base_currency"  "=" AssetRef
+                   "account"        "=" AccountRef
+                 "}"
+
+Account      ::= "account" Label "{"
+                   "kind"    "=" ( "\"eoa\"" | "\"safe\"" )
+                   "address" "=" AddressLit
+                   [ "submitter"   "=" AccountRef ]          (* required iff kind = "safe"; must name a kind = "eoa" account *)
+                   [ "chains"      "=" "[" ChainSlug { "," ChainSlug } "]" ]
+                   [ "gas_reserve" "=" DecimalString ]       (* native units, e.g. "0.005"; default per chain, §5.3.3 *)
+                   [ "reserves"    "=" "[" ReserveObj { "," ReserveObj } "]" ]
+                 "}"
+ReserveObj   ::= "{" "asset" "=" AssetRef "," "amount" "=" DecimalString "}"
+
+Recipient    ::= "recipient" Label "{" "chain" "=" ChainSlug  "address" "=" AddressLit "}"
+
+Module       ::= (* unchanged: source, version, sha256; version is now compared with the manifest, E2106 *)
+Asset        ::= (* unchanged *)
+Locals       ::= (* unchanged; constants, for-comprehensions, module object references *)
+
+RiskMandate  ::= "risk_mandate" Label "{"
+                   (* unchanged attributes: chains, protocols, max_slippage_bps, max_drain_bps, mode, borrow,
+                      allow_metamorphic, health { … } *)
+                   [ "recipients"              "=" "[" [ RecipientRef { "," RecipientRef } ] "]" ]   (* default [] *)
+                   [ "max_price_deviation_bps" "=" BpsExpr ]       (* default = max_slippage_bps *)
+                   [ "twap_window_secs"        "=" Int ]           (* default 1800 *)
+                   { OutflowCap }
+                 "}"                                                (* allow_raw_calldata is E1202 in v2 *)
+OutflowCap   ::= "outflow_cap" "{" "recipient" "=" RecipientRef  "asset" "=" AssetRef
+                                   "amount" "=" QuantityExpr  "period_secs" "=" Int "}"
+
+Position     ::= "position" Label "{"
+                   "type"  "=" ResourceTypeRef                     (* <module alias>.<resource> *)
+                   "chain" "=" ChainSlug
+                   [ "account"  "=" AccountRef ]                    (* default: workspace.account *)
+                   [ "for_each" "=" Expr ]                          (* object (map) or list of strings *)
+                   [ "initial"  "=" "{" "asset" "=" AssetRef "," "amount" "=" DecimalString "}" ]
+                   { AttrName "=" Expr }                            (* attributes of the resource schema *)
+                 "}"
+
+Policy       ::= "policy" "\"compound\"" Label "{"
+                   "version"      "=" SemVerString
+                   "risk_mandate" "=" MandateRef
+                   Scope  Trigger  { Distribute }
+                 "}"
+Scope        ::= "scope" "{" "positions" "=" "[" PositionOrSetRef { "," PositionOrSetRef } "]" "}"
+Trigger      ::= "trigger" "{" "mode" "=" "\"threshold_optimal\""
+                               [ "max_fee_drag_bps"  "=" BpsExpr ]     (* default bps(500) *)
+                               [ "min_interval_secs" "=" Int ]         (* default 0 *)
+                             "}"
+Distribute   ::= "distribute" "{"
+                   "share" "=" BpsExpr
+                   "to"    "=" ( "\"source\"" | "\"hold\"" | PositionRef | PositionSetRef | RecipientRef )
+                   [ "as"        "=" AssetRef ]
+                   [ "weights"   "=" ( "\"equal\"" | "\"by_origin\"" | "{" { "(" PositionRef ")" "=" BpsExpr } "}" ) ]   (* keys in parentheses *)
+                   [ "unmatched" "=" ( "\"pro_rata\"" | "\"source\"" | "\"hold\"" ) ]   (* only with by_origin; default pro_rata *)
+                   [ "basis"     "=" "\"realised\"" ]                                  (* "accrued" is E1212 *)
+                   [ "min"       "=" QuantityExpr ]
+                 "}"
+
+ResourceTypeRef ::= Ident "." Ident                       (* aero.stake *)
+ObjectRef       ::= Ident "." Ident "." Ident             (* makina.machine.ynvdac *)
+PositionRef     ::= "position" "." Ident [ "[" StringLit "]" ]
+PositionSetRef  ::= "position" "." Ident                  (* a position with for_each, as a value *)
+```
+
+**Semantics.**
+
+- `workspace.account` is the default holder of every position. `owner`, `default_backend` and `async_strategy` are `E1202`.
+- `account`: `kind = "eoa"` is a holder that is also operator and submitter. `kind = "safe"` is a Safe holder whose owners operate it and whose transactions `submitter` sends; owners, threshold, guard, modules, singleton and nonce are observed at the pinned block and committed in the approval, never declared. `chains` restricts the account (default: every chain a position names). `reserves` and `gas_reserve` feed the inventory (§5.3.3). `address` is accepted lowercase (new in schema 2.0.0; schema 1.x rejects it) or EIP-55; a wrong mixed-case checksum is `E3013` with the existing machine-applicable fix-it. An account whose observed code is an EIP-7702 delegation to an unpinned delegate is refused at plan time (`E7107`, DD-37).
+- **One holder per strategy** (DD-41): every position resolves to the same account (`E1208` otherwise); a Safe holder's positions all sit on one chain (`E2109`). A Safe's `submitter` account holds no position.
+- `recipient` names an external address. It is only usable as a `distribute` destination and only if listed in the policy's mandate `recipients` (`E5031`) with at least one `outflow_cap` (`E5035`). Its `address` must be EIP-55 checksummed; a lowercase or wrong-case address is `E3013` (DD-44).
+- `position`:
+  - `type` resolves through the module alias map to a provider `resource` (`E2100`). `chain` must be in the resource's `chains` (`E2107`) and in the account's `chains` (`E2109`).
+  - The allowed attributes are exactly the resource schema's (`E1205` unknown, `E1206` missing required). Each value is type-checked against its `AttrSpec` and stored as an `AttrValue`.
+  - `initial` funds creation only; it is accepted only if the resource's schema declares `initial` (`E1207`). Its asset must be on the position's chain.
+  - `for_each` expands the block into instances `position.<name>["<key>"]`. A map's keys are the instance keys and its values are `each.value`; a list of strings gives `each.key = each.value = <string>`. Keys must be unique, at most 64 characters of `[A-Za-z0-9_-]`, and at most 256 instances (`E2103`). `position.<name>` without an index is a set reference, usable in `scope` and `distribute.to`. `each` is in scope in every attribute.
+- `policy "compound"`:
+  - `scope.positions` lists positions or sets; each resource must declare a `harvest` action (`E5032`) and lie inside the mandate's chains and protocols (`E5023`). A position may be in the scope of at most one compound policy (`E5038`).
+  - No `distribute` block means one leg `{ share = bps(10000), to = "source" }`.
+  - Leg shares are `> 0` and sum to exactly `10000` (`E5030`). Destinations are distinct across legs (`E5037`).
+  - `to = "source"`: each proceed goes back to the scoped position that earned it, which must declare `increase` and `absorbs` (`E5033`).
+  - `to = position.x` or a set: each destination must declare `increase` and `absorbs` (`E5033`). For a set, `weights` defaults to `"equal"`. `"by_origin"` requires a set (`E5034`). Explicit weights must name members of the set (`E5044`) and sum to `10000` (`E5040`).
+  - `to = recipient.r`: an exact transfer of the leg's bucket, after converting to `as` if given.
+  - `to = "hold"`: requires `as` (`E5036`); the bucket is converted to `as` and released from the earmark into free inventory.
+  - `as` must be on the chain of the scoped positions (`E5036`).
+  - `min` is the minimum bucket value (in its asset or in base currency if a `units()` of the base currency) below which the bucket carries over; default is the economic minimum from the fee-drag rule (§5.6).
+
+**Example 01, rewritten (DS-1 target).**
+
+```hcl
+workspace "aave_usdc_supply" {
+  schema_version = "2.0.0"
+  base_currency  = asset.usdc
+  account        = account.holder
+}
+
+account "holder" {
+  kind    = "eoa"
+  address = "0x1111111111111111111111111111111111111111"
+}
+
+module "aave_v3" {
+  source  = "protocols/aave_v3/provider.hcl"
+  version = "2.0.0"
+  sha256  = "sha256:…"
+}
+
+asset "usdc" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+  symbol   = "USDC"
+}
+
+risk_mandate "guard" {
+  chains           = ["base"]
+  protocols        = ["aave_v3"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(50)
+}
+
+position "usdc_supply" {
+  type   = aave_v3.supply
+  chain  = "base"
+  asset  = asset.usdc
+  amount = units("25000", asset.usdc)
+}
+```
+
+### 2.1b Provider Module Grammar
+
+> Section numbers (`§`) and decision ids (`DD-nn`) in this subsection refer to the change design [`openspec/changes/declarative-desired-state/design.md`](../../openspec/changes/declarative-desired-state/design.md), from which the text is taken verbatim.
+
+Provider blocks in a strategy file are `E1211`. `self.vault::fn()` is not supported (DD-02); a call with more than one namespace segment is `E1210`.
+
+A provider module is a `protocols/**/provider.hcl` file (DD-33), next to the v1 `protocol.hcl` it leaves untouched. It contains `protocol` and `contract` blocks (the same manifest pins as the v1 module) and the new blocks below; it imports no other module. Strategy files containing any of these new blocks get `E1211`.
+
+```ebnf
+ProviderItem ::= Interface | Deployment | Object | Resource | Venue
+
+Interface    ::= "interface" Label "{" "abi" "=" AbiPath [ "abi_sha256" "=" HexString ] "}"
+                 (* AbiPath is relative to contracts/abis without ".json", e.g. "standards/ERC20";
+                    it must be an ABI file listed in contracts/manifest.toml (E3106) *)
+Deployment   ::= "deployment" Label "{" { ChainSlug "=" "contract" "." Ident } "}"
+Object       ::= "object" Label(kind) Label(name) "{" { Ident "=" Expr } "}"
+                 (* exported as <module alias>.<kind>.<name>; values are constants or contract refs *)
+
+Resource     ::= "resource" Label "{"
+                   "identity" "=" ( "\"derived\"" | "\"bound\"" )
+                   [ "id_type" "=" "\"uint256\"" ]                       (* required iff bound *)
+                   "chains"   "=" "[" ChainSlug { "," ChainSlug } "]"
+                   [ "fungible" "=" Bool ]                               (* default false; true => whole-balance rules *)
+                   [ "absorbs"  "=" Expr ]                               (* asset, or list of two assets with funding = clmm_pair, a distribute leg converts into;
+                                                                            evaluated per instance in the observe session (ResourceObservation.absorbs) *)
+                   [ "destroy"  "=" ( "\"action\"" | "\"unmanage\"" ) ] (* default "action" if an action "destroy" exists *)
+                   [ "unmanage_ends_at" "=" Expr ]                       (* end timestamp shown when the block is removed; 0 = none *)
+                   [ "funding" "=" FundingSplit ]                        (* how `initial` is split; default single *)
+                   Schema  Observe  [ Import ]  { Action }  [ Valuation ]
+                 "}"
+FundingSplit ::= "\"single\"" | "{" "kind" "=" "\"clmm_pair\"" "," "sqrt_price" "=" Expr ","
+                                    "tick_lower" "=" Expr "," "tick_upper" "=" Expr "}"
+
+Schema       ::= "schema" "{" { AttrName "=" AttrSpecObj } "}"
+AttrSpecObj  ::= "{" "type" "=" AttrType "," "role" "=" ( "\"identity\"" | "\"target\"" | "\"policy\"" )
+                     [ "," "required" "=" Bool ]          (* default true *)
+                     [ "," "of" "=" "\"" AttrName "\"" ]  (* quantity: the asset attribute it is denominated in *)
+                     [ "," "unit" "=" ( "\"asset\"" | "\"shares\"" | "\"liquidity\"" ) ]
+                     [ "," "accrual" "=" ( "\"up\"" | "\"none\"" ) ]      (* quantity; default none *)
+                     [ "," "tolerance_bps" "=" Int ]      (* quantity and weights *)
+                     [ "," "min_change" "=" DecimalString ]
+                     [ "," "key" "=" "\"" Ident "\"" "," "key_type" "=" "\"address\"" ]   (* weights *)
+                     [ "," "max_items" "=" Int ]          (* weights *)
+                     [ "," "values" "=" "[" StringLit { "," StringLit } "]" ]   (* enum and term *)
+                     [ "," "object_kind" "=" "\"" Ident "\"" ]                  (* object *)
+                 "}"
+AttrType     ::= "\"asset\"" | "\"address\"" | "\"quantity\"" | "\"weights\"" | "\"flag\""
+               | "\"enum\"" | "\"term\"" | "\"object\"" | "\"tick_range\"" | "\"pool_key\"" | "\"initial\""
+
+Observe      ::= "observe" "{" { Read | Vars } [ Discover ] "present" "=" Expr  State  { Drift } "}"
+                 (* observe-level vars may use reads and earlier vars only; actions see them as vars.<name> *)
+Discover     ::= "discover" "{" "ids" "=" Expr "}"
+                 (* list<uint>: ids the holder owns or has staked that match this resource's identity attributes;
+                    must not use self.id; required iff identity = "bound" and an action "create" exists (E2111, DD-40) *)
+Read         ::= "read" Label "{"
+                   ( "call" "=" NsCall | "owned_ids" "=" ContractRef )
+                   (* owned_ids: engine ERC-721 read: a Transfer(*, self.account, id) log scan of the collection from its manifest
+                      first_block, then ownerOf(id) == self.account per id; the value is list<uint>; used by `discover` *)
+                   [ "target"   "=" Expr ]          (* required iff the namespace is an interface *)
+                   [ "pin"      "=" PinExpr ]       (* required iff target is given (E3102) *)
+                   [ "for_each" "=" Expr ]          (* map or list; result is a map keyed like the input *)
+                   [ "optional" "=" Bool ]          (* a revert gives Unavailable instead of failing the resource *)
+                   [ "static"   "=" Bool ]          (* allow a non-view function as eth_call (E3104) *)
+                 "}"
+State        ::= "state" "{" { AttrName "=" Expr } "}"        (* observed value of every target attribute *)
+Drift        ::= "drift" Label(attr) "{" "due" "=" Expr [ "blocked" "=" Expr "reason" "=" Expr ] "}"
+                 (* required for attributes of type term; optional override for enum *)
+
+Import       ::= "import" "{" "owned" "=" Expr { Refuse } "}"
+Refuse       ::= "refuse" Label "{" "when" "=" Expr "reason" "=" Expr "}"
+
+Action       ::= "action" Label(kind) [ Label(attr) ] "{"
+                   [ "consumes" "=" "[" FlowObj { "," FlowObj } "]" ]
+                   [ "yields"   "=" "[" YieldObj { "," YieldObj } "]" ]
+                   [ "approve"  "=" "[" ApproveObj { "," ApproveObj } "]" ]
+                   [ "followed_by"   "=" "[" StringLit { "," StringLit } "]" ]   (* attr names of update actions *)
+                   [ "completion"    "=" ( "\"immediate\"" | "\"deferred\"" ) ]
+                   "reversibility" "=" ReversibilityExpr                    (* mandatory on every action; committed in the intent id (DD-46) *)
+                   [ "gas_hint" "=" Int ]
+                   { Vars | Quote | Call | Precondition | Gate | YieldsDiscovered | Binds | Verify | Settle | Estimate }
+                 "}"
+ActionKind   ::= "create" | "increase" | "decrease" | "update" | "harvest" | "destroy"
+ReversibilityExpr ::= "reversible()" | "permanent()" | "locked_until(" Expr ")" | "queued_exit(" Expr ")"
+                 (* Expr: a unix timestamp for locked_until, seconds for queued_exit; may branch with cond ? a : b *)
+FlowObj      ::= "{" "asset" "=" Expr "," "amount" "=" Expr "}"
+YieldObj     ::= "{" "asset" "=" Expr "," "amount" "=" Expr "," "class" "=" ( "\"market\"" | "\"protocol_rate\"" )
+                     "," "enforced" "=" ( "\"min_out\"" | "\"exact_out\"" | "\"none\"" )
+                     [ "," "rate" "=" ( "\"fixed\"" | "\"variable\"" ) ] "}"   (* default variable; fixed only for a code-fixed conversion such as aToken 1:1 (DD-42) *)
+ApproveObj   ::= "{" "asset" "=" Expr "," "spender" "=" Expr "," "amount" "=" Expr
+                     [ "," "standard" "=" ( "\"erc20\"" | "\"erc721\"" ) ] "}"     (* erc721: amount is the token id *)
+
+Vars         ::= "vars"  "{" { Ident "=" Expr } "}"
+Quote        ::= "quote" Label "{" "call" "=" NsCall [ "target" "=" Expr "pin" "=" PinExpr ] [ "static" "=" Bool ] "}"
+Call         ::= "call" Label "{" "call" "=" NsCall [ "target" "=" Expr "pin" "=" PinExpr ] [ "value" "=" Expr ] { Bound } "}"
+Bound        ::= "bound" BoundKind "{" BoundFields "by" "=" BoundBy "}"
+BoundKind    ::= "\"max_spent\"" | "\"min_received\"" | "\"deadline\"" | "\"recipient\""
+BoundFields  ::= "asset" "=" Expr "amount" "=" Expr       (* max_spent, min_received *)
+               | "at" "=" Expr                             (* deadline *)
+               | "address" "=" Expr                        (* recipient *)
+BoundBy      ::= "arg(\"" ArgPath "\")" | "tx_value()" | "allowance()"
+                 (* ArgPath: param name, or tuple path "params[0].recipient"; allowance(): max_spent capped by this action's exact approval *)
+Precondition ::= "precondition" Label "{" [ "for_each" "=" Expr ] "holds" "=" Expr "reason" "=" Expr "}"
+Gate         ::= "gate" Label "{" "not_before" "=" Expr "reason" "=" Expr "}"
+YieldsDiscovered ::= "yields_discovered" Label "{"
+                   "event" "=" NsEvent                          (* ns::EventName from the namespace's ABI *)
+                   "emitters" "=" Expr                          (* map: emitter address -> origin key *)
+                   "filter"   "=" "{" { EventField "=" Expr } "}"
+                   "asset"    "=" Expr  "amount" "=" Expr       (* over log.<field>, log.emitter, log.origin *)
+                   [ "origin_assets" "=" Expr ]                 (* map: origin -> list of assets; the by_origin match set; uses reads only,
+                                                                   evaluated in the observe session (ResourceObservation.origin_assets) *)
+                 "}"
+Binds        ::= "binds" "{" "id" "=" ReceiptExpr "}"           (* ReceiptExpr: erc721_minted(<contract or deployment>) *)
+Verify       ::= "verify" Label "{" [ "for_each" "=" Expr ] "call" "=" NsCall [ "target" "=" Expr "pin" "=" PinExpr ]
+                                    [ "field" "=" StringLit ] ( "equals" | "at_least" ) "=" Expr "reason" "=" Expr "}"
+                 (* read back after apply at a block at or after the receipt; mismatch is E7104 *)
+Settle       ::= "settle" Label "{" Gate Call "}"               (* second step of a deferred action *)
+Estimate     ::= "estimate" "{" "yields" "=" "[" FlowObj { "," FlowObj } "]" "}"   (* harvest only *)
+Valuation    ::= "valuation" "{" "holdings" "=" "[" FlowObj { "," FlowObj } "]" "}" (* mark value inputs *)
+
+Venue        ::= "venue" Label "{"
+                   "chains"     "=" "[" ChainSlug { "," ChainSlug } "]"
+                   "pool_kinds" "=" "[" PoolKindLit { "," PoolKindLit } "]"   (* PoolKindTag slugs of hpm-pool-state, e.g. "aero_cl";
+                                                                                 checked by the runtime, opaque to new Rust code *)
+                   "eligibility" "{" "pool_registered" "=" NsCallTemplate "}"   (* bool view over pool.<addr> *)
+                   [ "twap" "{" "call" "=" NsCallTemplate "pin" "=" PinExpr "}" ]  (* tick-cumulative read over pool.address and window
+                                                                                  (e.g. cl_pool::observe([window, 0])); a revert is Unavailable *)
+                   [ "fee_cap_ppm" "=" NsCallTemplate ]                       (* uint over pool.address: the highest fee the pool can charge *)
+                   ( BatchVenue | PerLegVenue )
+                 "}"
+BatchVenue   ::= "batch" "{" "target" "=" ContractOrDeploymentRef
+                             "selector" "=" "\"" FnSignature "\""            (* "execute(bytes,bytes[],uint256)" *)
+                             "forbidden_flags" "=" Int                       (* command byte mask, 0x80 for allow-revert *)
+                             "payer" "=" "\"user\""                          (* user pays by transferFrom: exact approvals *)
+                             { Command }
+                           "}"
+Command      ::= "command" Label "{" "id" "=" Int  "role" "=" CommandRole  [ "pool_kind" "=" PoolKindLit ]
+                                     "input" "=" "\"" AbiTupleType "\"" "fields" "=" "[" FieldLit { "," FieldLit } "]" "}"
+CommandRole  ::= "\"exact_in\"" | "\"balance_check\"" | "\"wrap_native\""
+PerLegVenue  ::= "per_leg" "{" "target" "=" ContractOrDeploymentRef  "call" "=" NsCallTemplate
+                               "bound" "min_received" "{" "by" "=" BoundBy "}"  "bound" "deadline" "{" "by" "=" BoundBy "}" "}"
+
+NsCall       ::= Ident "::" Ident "(" [ Expr { "," Expr } ] ")"
+PinExpr      ::= "clone_of(" ContractRef ")" | "attested_by(" ReadRef ")" | "precompile(\"b20\")"
+               | "manifest(" ContractRef ")" | "observed()"
+```
+
+**Namespaces.** A module's `contract`, `deployment` and `interface` labels share one namespace (`E2105` on a clash). `contract::fn()` calls the pinned contract (its chain must equal the position's chain, `E2108`). `deployment::fn()` selects the contract for `self.chain` (`E2108` if missing). `interface::fn()` requires `target` and `pin` (`E3102`). Static contracts are pinned by the manifest (`manifest()` is implied). Overload resolution and the view check reuse `resolve_abi_call` (`E3006` / `E3104`).
+
+**Pins** (checked at the pinned block by the observation executor and again in simulation):
+
+| Pin | Rule |
+|---|---|
+| `manifest(c)` | address and codehash equal the manifest entry, including proxy rules (`verify_live_contract`). |
+| `clone_of(c)` | the target's code is the 45-byte EIP-1167 clone of `c`'s address, and `c` passes its manifest pin. |
+| `attested_by(read.x[k])` | the target equals the address returned by that read of a manifest-pinned contract at the same block, has non-empty code, no EIP-7702 delegation and no metamorphic pattern (E3033/E3034 scanners). Used for per-gauge reward managers, whose codehashes differ per instance. |
+| `precompile("b20")` | code is exactly `0xef` and the address has the B20 prefix (`0xb2…`); the approval commits the Base upgrade active at the block. |
+| `observed()` | the codehash observed at the pinned block is recorded and committed in the executable; on a Safe it becomes a guard `CodehashCheck`. Used for strategy-declared tokens. |
+
+**Action kinds and plan variables.** Actions are a closed set. The engine supplies `plan.*` variables; using one an action kind does not get is `E4101`.
+
+| Action | When generated | `plan.*` available |
+|---|---|---|
+| `create` | lifecycle Create | `amount` (from `initial`, or the target quantity), `amount0`/`amount1` (with `funding = clmm_pair`), `deadline` |
+| `increase` | quantity drift up, or a policy leg into this resource | `amount` (the drift delta, or the bucket amount for a policy leg), `amount0`/`amount1` (with `funding = clmm_pair`), `deadline` |
+| `decrease` | quantity drift down | `amount` (the drift delta), `deadline` |
+| `update "<attr>"` | attribute drift, or `followed_by` | `coupled_increase` (sum of same-round `increase` amounts on this resource), `deadline` |
+| `harvest` | compound policy due | `deadline` |
+| `destroy` | block removed, provider has `destroy` | `observed` (whole balance), `deadline` |
+
+`plan.deadline` is the plan block timestamp plus the approval validity (§7.2). `followed_by` names `update` actions the engine always appends after this action in the same round; duplicates for one resource merge into one, and a time gate on any member defers the whole group.
+
+### 2.1c Recipe Expression Language
+
+> Section numbers (`§`) and decision ids (`DD-nn`) in this subsection refer to the change design [`openspec/changes/declarative-desired-state/design.md`](../../openspec/changes/declarative-desired-state/design.md), from which the text is taken verbatim.
+
+Roots (`E2110` for an unknown root or field):
+
+| Root | Meaning | Available in |
+|---|---|---|
+| `self.<attr>` | desired attribute values; plus `self.account` (holder address), `self.chain`, `self.id` (bound id), `self.initial` | everywhere |
+| `read.<name>` | decoded output of an observe read; tuples by component name or index, maps by `[key]` | observe (after its read), actions |
+| `snapshot.timestamp`, `snapshot.number` | the pinned block | everywhere |
+| `contract.<c>`, `deployment.<d>` | address of a pinned contract | everywhere |
+| `each.key`, `each.value` | current element of a `for_each` | inside that block |
+| `quote.<name>`, `plan.<v>` | plan-stage values | actions only (`E4100` in observe) |
+| `vars.<name>` | observe-level vars (reads only) and action-level vars (may use `quote`, `plan`) | where declared; action vars are evaluated in declaration order and may use earlier vars |
+| `pending.id`, `pending.included_at` | the bound id and block timestamp of the first step of a deferred action | `settle` only |
+| `log.<field>`, `log.emitter`, `log.origin` | the matched event | `yields_discovered` only (`E4102`) |
+| `pool.address`, `pool.family` | the candidate pool | venue `eligibility` only |
+
+**Venue command fields** (`fields` lists them in tuple order; the lowering encoder fills them, §5.8 "Swap batches"): `pools` (`address[]` of one forward path), `token_in`, `amount_spend` (tuple `(uint8 mode, uint256 value)` with mode 0 = exact amount), `payer_is_user` (always `true`), `min_out`, `recipient` (always the holder), `asset`, `owner` (always the holder), `min_balance`, `amount`.
+
+**Types:** `bool`, `uint` (U256), `int` (I256), `address`, `bytes`, `bytes32`, `string`, `asset`, `quantity`, `bps`, `list<T>`, `map<K,T>`, `tuple{…}` (named fields). Integers are U256 with checked arithmetic (`+ - * /`, `/` floors); a negative intermediate is a typed error, never a wrap. No floats anywhere (`E0104`).
+
+**Coercions** (the only implicit ones): an `asset` where an `address` is expected gives its token address (a native asset is `E3101`); an `address` where an `asset` is expected means the ERC-20 at that address on `self.chain`; a `contract` or `deployment` reference gives its address on `self.chain`; a decimal string gives a `uint`; an `address` used as a map key is its checksummed text.
+
+**Yield asset forms.** `yields_discovered.asset` must be one of four forms, which the compiler turns into receipt-rule data (anything else is `E3107`): `log.<field>`; `log.emitter` (the emitting token contract is the asset, for ERC-20 `Transfer`-based yields); `native_if(log.<field> == <map read>[log.origin], log.<field>)` (wrapped-native token booked as the native asset); `<map read>[join_key(log.origin, log.<field>)].<field>` (a token looked up from an observed table, e.g. incentive programs).
+
+**Yields that depend on bind-stage values.** A `yields` amount that uses `quote` or `vars` is unknown before binding; it is known after binding and cannot be consumed in the same round.
+
+**Operators:** `+ - * /`, comparisons, `&&`, `||`, `!`, `cond ? a : b`, list and map `for` comprehensions (at most 256 elements, `E2112`), index, projection.
+
+**Builtins** (recipe; the stage-0 strategy builtins are unchanged except the three compound builtins deleted in DS-4):
+
+| Builtin | Signature | Notes |
+|---|---|---|
+| `min`, `max` | `(uint, uint) -> uint` | |
+| `mul_div`, `mul_div_up` | `(uint, uint, uint) -> uint` | kernel `checked_mul_div_u256` |
+| `apply_bps` | `(uint, bps) -> uint` | floor |
+| `sum`, `len` | `(list<uint>) -> uint`, `(list or map) -> uint` | |
+| `keys`, `values`, `contains` | maps and lists | deterministic order: ascending key |
+| `range` | `(uint) -> list<uint>` | at most 256 |
+| `zero_address`, `bytes32_zero`, `max_uint256` | `() -> …` | |
+| `bytes` | `(string hex) -> bytes` | `bytes("")` is empty |
+| `merge`, `flatten`, `concat` | `(list<map>) -> map`, `(list<list>) -> list`, `(list, list) -> list` | `merge` rejects duplicate keys |
+| `get` | `(map, key, default) -> value` | the default when the key is absent |
+| `join_key` | `(any, any) -> string` | canonical text of both parts joined by `/` (address checksummed, uint decimal); builds fan-out keys |
+| `term_weeks` | `(term, uint max_weeks) -> uint` | `max` → `max_weeks`; a number of weeks → `min(n, max_weeks)`; `permanent` → 0 |
+| `sort_by` | `(list<tuple>, string field) -> list` | ascending by the field (address or uint); stable |
+| `same_set` | `(list<address>, list<address>) -> bool` | equal as sets |
+| `uint` | `(string) -> uint` | parses the canonical decimal text of a `for_each` key; anything else is a typed error |
+| `weights_to_amounts` | `(uint total, list<tuple{key, share}>, uint max_items) -> map<address, uint>` | `split_exact_u128` + `check_exact_allocation`; a share that floors to zero is an error (`E5047`) |
+| `weights_observed` | `(map<address,uint> entries, uint total, uint unassigned, map<address,uint> foreign) -> weights_state` | constructor for a `weights` attribute's observed value |
+| `week_floor` | `(uint t) -> uint` | `hpm_kernel::archetype::week_floor`, week = 604800 |
+| `ve_extension_weeks` | `(uint now, uint deadline, uint max_term_secs) -> uint` | largest week count valid for every inclusion time in `[now, deadline]` (DD-29) |
+| `ve_end_for_weeks` | `(uint t, uint weeks) -> uint` | `week_floor(t + weeks·604800)` |
+| `min_out` | `(uint) -> uint` | floor of `x·(10000 − max_slippage_bps)/10000` with the scoped mandate |
+| `max_in` | `(uint) -> uint` | ceiling of `x·(10000 + max_slippage_bps)/10000` with the scoped mandate (allowance caps, DD-42) |
+| `native_if` | `(bool, address) -> asset` | the chain's native asset when true, else the ERC-20 |
+| `erc721_minted` | `(contract or deployment) -> uint` | `binds` only: the id of `Transfer(0, self.account, id)` from that emitter; exactly one such log or the receipt is rejected |
+
+#### Stages and Static Checking
+
+- The recipe IR is typed at compile time against the ABIs (`AbiShape` keeps component names; §5.1 "ABI shapes"). Unknown projection `E3100`, argument mismatch `E3101`, unknown event or field `E3103`, unknown `arg()` path `E3105`, generic type error `E3107`.
+- Stage order inside a resource: observe reads form a DAG (`E4103` on a cycle); `present`, `state`, `drift`, `import` and `valuation` see only reads. `pin` and `target` of a read see only earlier reads. Actions see reads, then `quote`s (executed at the same pinned block after the diff), then `vars`, then calls.
+- Every `for_each` over a schema attribute is bounded by its `max_items`; over a read result it is bounded at 256 at run time (`E2112`).
+- **Address provenance** (DD-44): the type checker tags every `address` value with where it came from: `self.account`, a `contract`/`deployment` reference, a read of a pinned contract (including an `attested_by` target), `zero_address()`, or a literal. Every address-typed argument of a `call` must be the holder, a pinned contract, a pinned read, `zero_address()`, or the `address` of a `bound "recipient"` on that call; anything else, including a literal, is `E3108`.
+- `for_each` keys are strings: a map keeps its keys; a list of scalars is keyed by each element's canonical text (checksummed address, decimal uint); a `weights` attribute is keyed by its schema `key` field; a list of other values is `E2103`. Duplicate keys are `E2103`. The result of a `for_each` read is a map with the same keys.
+
 ### 2.2 Requirements & Scenarios — Syntax, Modules & Parameterization
 
 #### Requirement: `HCL-001` Span-Preserving Parse & Multi-Diagnostic Recovery
@@ -125,6 +511,36 @@ The compiler SHALL support parameterized reusable `template` blocks and external
 - **GIVEN** `template "a"` instantiating `template "b"` which instantiates `template "a"`
 - **WHEN** `hpm check` runs template resolution
 - **THEN** the compiler detects the cycle deterministically and emits `E2003` (`DependencyCycle`) with the minimal cycle path, without stack overflow or panic.
+
+#### Requirement: `HCL-007` Desired-State Strategies Declare No Transitions (`INV-DS-01`)
+A schema-2.0.0 strategy SHALL contain no action verb, `call`, `use` or `template`; the compiler SHALL reject each with `E1200` and continue collecting diagnostics.
+
+##### Scenario: Swap verb in a desired-state strategy
+- **GIVEN** a file with `workspace { schema_version = "2.0.0" }` and a `swap "s"` block
+- **WHEN** `hpm check` runs
+- **THEN** compilation exits with code `1` and reports `E1200` on the span of the `swap "s"` block
+- **AND** diagnostics for other blocks in the same file are still reported.
+
+#### Requirement: `HCL-008` Single Attribute Ownership
+An attribute whose resource schema role is `policy` SHALL NOT be written in the strategy (`E1204`); an attribute whose role is `target` SHALL be owned by its literal, and no policy SHALL write it.
+
+##### Scenario: Literal on a policy-owned attribute
+- **GIVEN** a schema-2.0.0 `position` whose resource schema declares an attribute with `role = "policy"`, and the strategy assigns that attribute a literal
+- **WHEN** `hpm check` runs
+- **THEN** compilation fails with `E1204` on the attribute's span.
+
+#### Requirement: `HCL-009` Pinned Dynamic Call Targets
+A provider `read`, `quote`, `call` or `verify` whose namespace is an `interface` SHALL declare `target` and `pin` (`E3102`); the pin SHALL be checked at the pinned block by observation and again in simulation (`E6101`).
+
+##### Scenario: Interface call without a pin
+- **GIVEN** a provider read `erc4626::totalAssets()` whose namespace is an `interface`, with `target = read.vault` and no `pin`
+- **WHEN** `hpm check` compiles the provider module
+- **THEN** compilation fails with `E3102` on the read's span.
+
+##### Scenario: Gauge code differs at the pinned block
+- **GIVEN** a read whose target is pinned with `clone_of(contract.gauge_impl)` and the observed target is not an EIP-1167 clone of that implementation at the pinned block
+- **WHEN** `hpm plan` observes the resource
+- **THEN** the resource is blocked with `E6101` and no executable touches it.
 
 ---
 
@@ -329,6 +745,8 @@ Every IR node $n$ carries a `(TypeId, Stage, Availability, EffectSet)` quadruple
 
 > **Security Invariant**: There is NO `FileWrite`, `ShellExec`, or `ArbitraryHttp` effect variant in `EffectSet`. Scripts are structurally incapable of performing arbitrary host I/O or acquiring signing keys.
 
+> **Schema 2.0.0:** provider recipes run in three sans-IO sessions (observe, resolve, bind) at one pinned block per chain. Values from receipts (`binds`, `yields_discovered`) are `AfterReceipt`; an intent that needs one is placed in the next round and is not approved in this plan (design DD-07).
+
 ### 5.2 Phase Separation Rules (Enforced Statically at Stage 1)
 
 | Rule ID | Expression / Dependency | Compile-Time Rule | Diagnostic Code |
@@ -365,6 +783,8 @@ Solidity ABI types (`uint256`, `int24`, `address`, `bytes`) are **necessary but 
 
 ## 6. First-Class DeFi Action Primitives (`REQ-B04`)
 
+> **Schema 1.x only.** In schema `2.0.0` action names are provider-only and form a closed set: `create`, `increase`, `decrease`, `update "<attr>"`, `harvest`, `destroy`, plus swaps through provider `venue`s (§2.1b). Strategies cannot name them (`E1200`). `HCL-005` (borrow authority) carries over when DS-5 adds debt to the provider grammar.
+
 Every action primitive compiles to typed high-level IR operations (`ActionOp`) before lowering to protocol adapter calls (`SPEC-05`) and execution backends (`SPEC-02`).
 
 | Action Block | Semantic Purpose | Required Attributes | Key Optional Attributes | Produces (`Stage::Transaction`) |
@@ -390,6 +810,8 @@ Any `borrow` action MUST reference a `risk_mandate` whose `health.borrow` is exp
 ---
 
 ## 7. Composable Nested Positions ("Positions Within Positions") (`REQ-B05`)
+
+> **Schema 1.x example.** Parent and child positions in schema `2.0.0` arrive with DS-5 (build parent first, unwind child first); until then a v2 strategy composes independent resources funded from inventory.
 
 HPM models deeply nested DeFi positions as an **explicit recursive composition tree**, eliminating double counting while preserving full layer-by-layer provenance, yield separation, and unwind paths (formalized in `SPEC-04`).
 
@@ -604,6 +1026,8 @@ TypedSsaIr (Program { nodes: Vec<IrNode>, types: TypeTable, ... })
 CompiledProgram { plan_id: PlanId, ir: Program, diagnostics: DiagnosticSet }
 ```
 
+**Schema dispatch (ADR-028).** After passes 1 and 2, `compile_any` reads `workspace.schema_version` and branches: any `1.x` gives `CompiledFile::V1(CompiledProgram)` through passes 3 to 6 above, unchanged; `"2.0.0"` gives `CompiledFile::V2(CompiledStrategy { desired: DesiredState, providers: ProviderLibrary, program_digest })` through the v2 pass list in `crates/hpm-hcl/src/v2/mod.rs`, with provider bodies compiled to the typed recipe IR in `crates/hpm-hcl/src/recipe/`. The CLI and API dispatch on `CompiledFile`.
+
 ### 8.2 Arena-Backed, Zero-`dyn`, Zero-Panic Core Types
 
 ```rust
@@ -692,14 +1116,139 @@ Diagnostics are pure concrete structs in `hpm-domain` (no `miette` dependency in
 | Code Range | Phase | Examples |
 |---|---|---|
 | `E0001`–`E0999` | Parse & Lex | `E0001` syntax error, `E0102` literal exceeds `u64`, `E0103` non-integer amount, `E0104` forbidden float in monetary expression |
-| `E1001`–`E1999` | Schema | `E1001` unknown block, `E1002` unknown attribute, `E1003` missing attribute, `E1004` conflicting contract mode, `E1104` string `call` attribute |
-| `E2001`–`E2999` | Resolution & Templates | `E2001` duplicate decl, `E2002` unresolved name, `E2003` dependency/position cycle, `W2005`/`E2006` unbound input, `E2011` module SHA-256 mismatch, `E2012` expansion limit |
-| `E3001`–`E3999` | Types, ABI & Contracts | `E3001` invalid ABI JSON, `E3002` unknown function, `E3004` ABI type mismatch, `E3006` non-view in `read`, `E3013` EIP-55 checksum mismatch, `E3020` asset mismatch, `E3023` incompatible receipt standard (ERC-721 vs ERC-20), `E3031` runtime bytecode mismatch, `E3032` proxy/Diamond/Unitroller impl codehash mismatch, `E3033` CREATE2 metamorphic/SELFDESTRUCT bytecode rejected, `E3034` unexpected EIP-7702 delegated EOA |
-| `E4001`–`E4999` | Stage & Effects | `E4002` host math on `Transaction` value, `E4003` `Snapshot` read depends on `Transaction`, `E4005` `Transaction` binding unsupported by backend, `E4020` forbidden effect, `E4021` external quote requires explicit CLI opt-in |
-| `E5001`–`E5999` | Risk Mandate & Policy | `E5001` invalid health band, `E5002` borrow forbidden, `E5005` raw calldata disallowed by mandate, `E5010` scam/drain bps breach |
-| `E6001`–`E6999` | Offchain Runtime & Routing | `E6001` observation unavailable/stale, `E6002` eRPC timeout, `E6010` convex router infeasible, `E6020` bridge route unavailable |
-| `E7001`–`E7999` | Simulation & Fork Proofs | `E7001` REVM revert, `E7002` `MissingWitness`, `E7003` simulation certificate expired/invalidated, `E7004` base-value drain anomaly |
-| `E8001`–`E8999` | I/O, CLI & Execution | `E8001` file not found, `E8003` invalid UTF-8, `E8010` async boundary approval rejected/expired, `E8020` nonce lease conflict |
+| `E1001`–`E1999` | Schema | `E1001` unknown block, `E1002` unknown attribute, `E1003` missing attribute, `E1004` conflicting contract mode, `E1104` string `call` attribute; schema 2.0.0: `E1200`–`E1213` (removed constructs, schema mismatch, attribute ownership, resource attributes, account kinds, label counts, namespaces, reserved features, missing `reversibility`) |
+| `E2001`–`E2999` | Resolution & Templates | `E2001` duplicate decl, `E2002` unresolved name, `E2003` dependency/position cycle, `W2005`/`E2006` unbound input, `E2011` module SHA-256 mismatch, `E2012` expansion limit; schema 2.0.0: `E2100`–`E2112` (resource types, module exports, account and recipient refs, `for_each`, namespaces, module version vs manifest, chain availability, recipe roots, bound resource without `discover`, recipe collection bound) |
+| `E3001`–`E3999` | Types, ABI & Contracts | `E3001` invalid ABI JSON, `E3002` unknown function, `E3004` ABI type mismatch, `E3006` non-view in `read`, `E3013` EIP-55 checksum mismatch, `E3020` asset mismatch, `E3023` incompatible receipt standard (ERC-721 vs ERC-20), `E3031` runtime bytecode mismatch, `E3032` proxy/Diamond/Unitroller impl codehash mismatch, `E3033` CREATE2 metamorphic/SELFDESTRUCT bytecode rejected, `E3034` unexpected EIP-7702 delegated EOA; schema 2.0.0: `E3100`–`E3108` (projections, recipe argument and type errors, unpinned dynamic target, events, non-view reads, bound argument paths, ABI not in the manifest, address argument of unproven provenance) |
+| `E4001`–`E4999` | Stage & Effects | `E4002` host math on `Transaction` value, `E4003` `Snapshot` read depends on `Transaction`, `E4005` `Transaction` binding unsupported by backend, `E4020` forbidden effect, `E4021` external quote requires explicit CLI opt-in; schema 2.0.0: `E4100`–`E4103` (recipe stage violations, read cycles) |
+| `E5001`–`E5999` | Risk Mandate & Policy | `E5001` invalid health band, `E5002` borrow forbidden, `E5005` raw calldata disallowed by mandate, `E5010` scam/drain bps breach; schema 2.0.0: `E5030`–`E5047` (distribution legs, recipients, outflow caps, weights, zero-amount shares); `E5020`–`W5027` are reserved by SPEC-12 and only `E5023` is implemented |
+| `E6001`–`E6999` | Offchain Runtime & Routing | `E6001` observation unavailable/stale, `E6002` eRPC timeout, `E6010` convex router infeasible, `E6020` bridge route unavailable; schema 2.0.0: `E6100`–`E6108`, `W6109`–`W6111`, `E6112`, `E6113`, `W6114` (observation consistency, code pins, bound resources, preconditions, import, inventory, outstanding transactions, prices, deferrals, unfed destinations, dust, 128-bit range, NFT operators, released earmarks) |
+| `E7001`–`E7999` | Simulation & Fork Proofs | `E7001` REVM revert, `E7002` `MissingWitness`, `E7003` simulation certificate expired/invalidated, `E7004` base-value drain anomaly; schema 2.0.0: `E7100`–`E7107` (unenforceable bound, unenforced credit, prefix mandate, chain rules or upgrade window, read-back, proceeds, Safe configuration, EIP-7702 delegation) |
+| `E8001`–`E8999` | I/O, CLI & Execution | `E8001` file not found, `E8003` invalid UTF-8, `E8010` async boundary approval rejected/expired, `E8020` nonce lease conflict; schema 2.0.0: `E8100`–`E8109` (approval mismatch, expiry, gate failure, order, fee and gas ceilings, store version, Safe signatures, outstanding Safe nonce, new recipient not accepted, irreversible effect not accepted) |
+
+#### 8.3.1 Schema 2.0.0 Codes (append-only)
+
+The codes below are added append-only to `crates/hpm-domain/src/diag.rs`; no existing code is renumbered. Section numbers (`§`) and decision ids (`DD-nn`) in this subsection refer to the change design [`openspec/changes/declarative-desired-state/design.md`](../../openspec/changes/declarative-desired-state/design.md), from which the text is taken verbatim.
+
+| Code | Summary |
+|---|---|
+| `E1200` | Action verb, `call`, `use` or `template` in a desired-state strategy. |
+| `E1201` | Block not allowed in a desired-state strategy. |
+| `E1202` | Attribute removed in schema 2.0.0. |
+| `E1203` | Schema version does not match the constructs used. |
+| `E1204` | Attribute is owned by both a literal and a policy. |
+| `E1205` | Unknown attribute for this resource type. |
+| `E1206` | Missing required resource attribute. |
+| `E1207` | `initial` is not accepted by this resource or is invalid. |
+| `E1208` | Unsupported account kind or invalid account layering. |
+| `E1209` | Wrong number of block labels. |
+| `E1210` | Call with more than one namespace segment. |
+| `E1211` | Provider block outside a protocol module. |
+| `E1212` | Reserved feature not supported in this release. |
+| `E1213` | Provider action does not declare `reversibility`. |
+| `E2100` | Unknown resource type. |
+| `E2101` | Unknown module export. |
+| `E2102` | Unresolved account or recipient reference. |
+| `E2103` | Invalid `for_each`. |
+| `E2104` | Unknown instance key. |
+| `E2105` | Duplicate namespace in a module. |
+| `E2106` | Module version differs from the manifest. |
+| `E2107` | Resource type not available on this chain. |
+| `E2108` | No pinned contract for this chain. |
+| `E2109` | Account does not operate on this chain. |
+| `E2110` | Unknown recipe root or field. |
+| `E2111` | Bound resource can be created but declares no `discover` expression. |
+| `E2112` | Recipe collection exceeds 256 elements (comprehension, or `for_each` over a read result). |
+| `E3100` | Unknown projection field. |
+| `E3101` | Recipe call argument type mismatch. |
+| `E3102` | Dynamic call target without a pin. |
+| `E3103` | Unknown event or event field. |
+| `E3104` | Non-view function used as a read without `static = true`. |
+| `E3105` | Bound refers to an unknown argument. |
+| `E3106` | Interface ABI not listed in the contracts manifest. |
+| `E3107` | Recipe type error. |
+| `E3108` | Address argument whose origin is not the holder, a pinned contract, a pinned read or a declared recipient. |
+| `E4100` | Observe expression uses a plan-stage value. |
+| `E4101` | Plan variable not available for this action kind. |
+| `E4102` | `log` or receipt expression outside its block. |
+| `E4103` | Read dependency cycle. |
+| `E5030` | Distribute shares must be positive and sum to 10000. |
+| `E5031` | Recipient is not listed in the risk mandate. |
+| `E5032` | Scoped position cannot be harvested. |
+| `E5033` | Destination cannot absorb proceeds. |
+| `E5034` | `by_origin` needs a position set whose resources declare `absorbs`. |
+| `E5035` | Recipient has no outflow cap. |
+| `E5036` | Invalid `as` asset or `hold` without `as`. |
+| `E5037` | Duplicate distribute destination. |
+| `E5038` | Invalid policy version or position in two policies. |
+| `E5040` | Weights must sum to 10000. |
+| `E5041` | Too many weight entries. |
+| `E5042` | Duplicate weight key. |
+| `E5043` | Zero share in weights. |
+| `E5044` | Explicit weight names a position outside the set. |
+| `E5047` | A share rounds to a zero amount. |
+| `E6100` | Observation is not consistent with the pinned block (INV-DS-03). |
+| `E6101` | Code pin failed for a dynamic target. |
+| `E6102` | Bound resource is absent or no longer owned. |
+| `E6103` | Precondition failed (reason given). |
+| `E6104` | Pre-existing position must be imported first. |
+| `E6105` | Inventory is overcommitted. |
+| `E6106` | Outstanding transaction blocks planning. |
+| `E6107` | Reference price unavailable. |
+| `E6108` | Import refused (reason given). |
+| `W6109` | Step deferred by a time gate (earliest time given). |
+| `W6110` | Destination receives no revenue this round. |
+| `W6111` | Bucket below its economic minimum carries over. |
+| `E6112` | Amount exceeds the 128-bit planning range. |
+| `E6113` | An approved address or operator can move or claim this NFT. |
+| `W6114` | Earmarks released to free inventory (policy or source removed). |
+| `E7100` | Mandatory bound has no inclusion-time enforcement; step refused. |
+| `E7101` | Unenforced credit spent in the same round. |
+| `E7102` | Mandate broken at a prefix of a non-atomic sequence. |
+| `E7103` | Chain rules unsupported or approval window crosses a scheduled upgrade. |
+| `E7104` | Read-back after apply does not match the intent. |
+| `E7105` | Proceeds do not reconcile or pay someone other than the holder. |
+| `E7106` | Safe configuration changed since the plan. |
+| `E7107` | Account is EIP-7702-delegated to a delegate that is not pinned. |
+| `E8100` | Approval does not match the plan. |
+| `E8101` | Approval expired. |
+| `E8102` | Gate failed for an executable. |
+| `E8103` | Executable out of order or predecessor not confirmed. |
+| `E8104` | Fee or gas above the approved ceiling. |
+| `E8105` | State store version mismatch. |
+| `E8106` | Safe signatures insufficient or invalid. |
+| `E8107` | Outstanding Safe transaction at this nonce. |
+| `E8108` | Transfer to a recipient never paid before was not accepted. |
+| `E8109` | Irreversible effect was not accepted. |
+
+SPEC-12's reserved `E5020` to `E5026` and `W5027` keep their meaning; only `E5023` is implemented in this change.
+
+**Compile-time checks of schema 2.0.0** (each runs in `hpm check` without I/O):
+
+| Check | Code |
+|---|---|
+| Action verb, `call`, `use` or `template` in a schema-2.0.0 strategy (INV-DS-01) | `E1200` |
+| Block not allowed in a schema-2.0.0 strategy (DD-22) | `E1201` |
+| Removed attribute (`owner`, `default_backend`, `async_strategy`, `allow_raw_calldata`) | `E1202` |
+| Schema version and constructs disagree | `E1203` |
+| Attribute owned by a literal and a policy (a `role = "policy"` attribute written in the file) | `E1204` |
+| Unknown or missing resource attribute; bad `initial` | `E1205`, `E1206`, `E1207` |
+| Unsupported account kind, Safe without an EOA submitter, positions on more than one holder (DD-41) | `E1208` |
+| A Safe holder's positions on more than one chain | `E2109` |
+| Recipient address not EIP-55 checksummed | `E3013` (existing code) |
+| Bound resource with a `create` action and no `observe.discover` | `E2111` |
+| Call argument address of unproven provenance | `E3108` |
+| Provider action without `reversibility` | `E1213` |
+| Distribute shares do not sum to 10000, or a zero share | `E5030` |
+| Recipient not listed in the mandate | `E5031` |
+| Weights do not sum to 10000 | `E5040` |
+| More weight entries than the schema's `max_items` (20 for `aero.stake`) | `E5041` |
+| Duplicate weight key (the same pool twice) | `E5042` |
+| Zero share in a weight map | `E5043` |
+| Resource not available on the position's chain (an `aero.stake` outside Base) | `E2107` |
+| Scope outside the mandate's chains or protocols | `E5023` |
+| Module version differs from the manifest | `E2106` |
+
+**Not compile-time:** "the pool has no gauge" needs a pinned read (`targetToGauge(pool) == 0`), so it is a plan-time precondition failure (`E6103`, reason names the pool) that blocks that position's allocation; `hpm check` does no I/O. A share that rounds to zero amount is also plan-time (`E5047`).
 
 ### 8.4 Canonical Content Hashing (`ProgramId` vs. `ExecutionId`)
 
@@ -707,6 +1256,7 @@ HPM enforces a strict separation between compile-time program identity and execu
 
 - **`ProgramId`** (`BLAKE3` keyed digest, `context = "hpm.dev/v1/compiled-program"`): covers `schema_version`, `language_version`, canonicalized IR node Merkle hashes (preserving semantic operation ordering on writes/side effects while excluding cosmetic whitespace, comments, and `SourceSpan`), pinned `TemplateRef` SHA-256 digests, `ContractSource` ABI/codehash digests, and `RiskMandate` canonical hash.
 - **`ExecutionId`** (`BLAKE3` keyed digest, `context = "hpm.dev/v1/execution-artifact"`): produced by `hpm-lowering` **BEFORE** REVM simulation and user approval; binds `ProgramId`, exact lowered calldata bytes, target address, native `value`, `sender`, `executor`, `chain_id`, `nonce`, gas/fee limits, `BlockRef`, verified proxy implementation codehashes, policy proof (Makina Merkle proof), and expiration timestamp. Any post-approval mutation invalidates `ExecutionId` and blocks `hpm-exec` broadcast (GPT-6.2-sol Failure Case #1).
+- **Schema 2.0.0 identities ([ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) §6):** `program_digest = H("hpm.dev/v2/program", desired digest, provider digest)`; `IntentId` commits what the plan does and excludes blocks, gas, fees and calldata; `ExecutableId` commits exact bytes, nonce, plan block, bounds with their enforcement modes and code pins, and excludes fees and gas limit (*owner-confirmed 2026-11-30*, design DD-05); the plan approval digest commits the intent id, the executable ids in order, fee and gas ceilings and expiry. `ExecutionId` remains the identity of schema-1.x bundles until DS-6.
 
 ---
 
@@ -723,5 +1273,6 @@ HPM enforces a strict separation between compile-time program identity and execu
 
 - Exit `0` (`EXIT_OK`): Zero `Severity::Error` diagnostics (`hpm check` succeeded; warnings permitted unless `--strict`).
 - Exit `1` (`EXIT_COMPILE_ERROR`): Stage 1 HCL parse, schema, ABI, type, stage/effect, or codehash error (`E0xxx`–`E4xxx`); structured `DiagnosticEnvelope` written to `stdout`, human/`miette` summary to `stderr`.
-- Exit `2`–`6` (used by `plan`/`simulate`/`execute` per `SPEC-09 §3.1`): `2` (`EXIT_POLICY_OR_RISK_BLOCK`, `E5xxx`), `3` (`EXIT_SIMULATION_REVERT`, `E7xxx`), `4` (`EXIT_USER_ABORTED`), `5` (`EXIT_RPC_OR_INDEX_ERROR`, `E6xxx`), `6` (`EXIT_EXECUTION_PARTIAL` paused at `AsyncBoundary`).
+- Exit `2`–`6` (used by `plan`/`simulate`/`execute` per `SPEC-09 §3.1`): `2` (`EXIT_POLICY_OR_RISK_BLOCK`, `E5xxx`), `3` (`EXIT_SIMULATION_REVERT`, `E7xxx`), `4` (`EXIT_USER_ABORTED`), `5` (`EXIT_RPC_OR_INDEX_ERROR`, `E6xxx`), `6` (`EXIT_EXECUTION_PARTIAL` paused at `AsyncBoundary` (schema 1.x), or `hpm apply` paused; resume with `hpm apply`).
 - Exit `7` (`EXIT_USAGE_ERROR`): Invalid CLI flags, missing/unreadable input file, invalid UTF-8 (`E8003`), or usage error (`E8xxx`).
+- Exit `8` (`EXIT_PLAN_HAS_CHANGES`): only with `hpm plan --detailed-exitcode`, when the plan contains changes.

@@ -1,0 +1,135 @@
+// Fixture: fork-proof code outside ChainClock: the closed allowlist by prefix (ADR-003 C8),
+// and no clock call either (C4).
+
+pub fn harness(anvil_post_eth: U256, revm_post_eth: U256) -> Result<String, ForkProofError> {
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    rpc("evm_increaseTime", (60,))?;
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    rpc("evm_mine", ())?;
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    rpc("hardhat_setBalance", (who, amount))?;
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    rpc("tenderly_addBalance", (who, amount))?;
+    // An unnamed method is still outside the closed list.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    rpc("anvil_nodeInfo", ())?;
+    // A key that merely starts with a banned prefix takes another name (design 11.4).
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    let key = "evm_gas_used";
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    let body = r#"{"method":"hardhat_metadata"}"#;
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    vm.deal(who, amount);
+    // ok: hpm-rust-no-vm-prank-or-impersonate
+    let message = format!("parity mismatch: anvil={anvil_post_eth}, revm={revm_post_eth}");
+    // ok: hpm-rust-no-vm-prank-or-impersonate
+    let evm_signed = anvil_post_eth;
+    Ok(message)
+}
+
+pub async fn typed_and_hidden(provider: &P) -> Result<(), ForkProofError> {
+    // alloy's typed AnvilApi takes no method string; the call itself is refused.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    provider.anvil_set_balance(who, amount).await?;
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    AnvilApi::anvil_impersonate_account(provider, who).await?;
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    provider.anvil_node_info().await?;
+    // The allowed pair, typed, is still a clock call outside ChainClock.
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    provider.evm_increase_time(60).await?;
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    provider.evm_mine(None).await?;
+    // Escapes that spell a letter, a digit or the underscore.
+    // ruleid: hpm-rust-no-hidden-rpc-method-text
+    rpc("evm\x5frevert", (1,))?;
+    // ruleid: hpm-rust-no-hidden-rpc-method-text
+    rpc("anvil\u{5f}setBalance", (who, amount))?;
+    // ruleid: hpm-rust-no-hidden-rpc-method-text
+    rpc("\x65vm_snapshot", ())?;
+    // ruleid: hpm-rust-no-hidden-rpc-method-text
+    let body = r#"{"method":"evm\u005frevert"}"#;
+    // A string continuation that joins the pieces of one word.
+    // ruleid: hpm-rust-no-hidden-rpc-method-text
+    rpc("ev\
+         m_revert", (1,))?;
+    // A camelCase method in a multi-line string, with no quote on its line.
+    let method = "
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    anvil_setLoggingEnabled
+";
+    // A line that starts like a comment inside a multi-line string, closes it and runs code.
+    let skipped = "
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    // "; rpc("anvil_nodeInfo", ())?; let _rest = "
+";
+    // A rustfmt continuation line is code, not a block-comment line.
+    let id = U256::from(1u64)
+        // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+        * U256::from(c.request::<u64>("evm_snapshot", ()).await?);
+    // An inline suppression comment hides nothing.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    rpc("evm_revert", (1,))?; // nosemgrep
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    rpc("anvil_nodeInfo", ())?; // noopengrep: hpm-rust-no-vm-prank-or-impersonate
+    // The node rejects upper case, so a name in capitals is only ever lowered before it is sent.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    rpc(&"EVM_SNAPSHOT".to_lowercase(), ())?;
+    // Fork-proof code launches the node, so its state loaders are refused however it is built.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    cmd.arg("--init").arg(&genesis);
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    cmd.arg("--state=dump.json");
+    // ok: hpm-rust-no-hidden-rpc-method-text
+    let body: &str = include_str!("bodies/funding.json");
+    Ok(())
+}
+
+pub fn spawn(fork_url: Option<&str>, dump: Option<&Path>) -> Result<Child, ForkProofError> {
+    // The node's own argument list, built as the harness builds it: a command bound to a variable
+    // and extended in later statements, one of them conditional.
+    let mut cmd = Command::new("anvil");
+    cmd.arg("--host")
+        .arg("127.0.0.1")
+        .arg("--silent");
+    if let Some(fork_url) = fork_url {
+        cmd.arg("--fork-url").arg(fork_url);
+    }
+    if let Some(dump) = dump {
+        // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+        cmd.arg("--state").arg(dump);
+    }
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    let seeded = Command::new("anvil").args(["--port", "0", "--init", "genesis.json"]).spawn();
+    // A wrapper or a shell that runs the node passes it the flags all the same.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    let wrapped = Command::new("timeout").args(["600", "anvil", "--state", "dump.json"]).spawn();
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    let shell = Command::new("sh").args(["-c", "anvil --port 0 --state dump.json"]).spawn();
+    let mut nohup = Command::new("nohup");
+    nohup.arg("anvil");
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    nohup.arg("--init").arg("genesis.json");
+    cmd.spawn().map_err(ForkProofError::from)
+}
+
+pub fn unrelated(previous_anvil_reset_at: u64) -> Result<(), ForkProofError> {
+    // Another program's --state is its flag, not the node's, even when its search names anvil.
+    // ok: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    let issues = Command::new("gh").args(["issue", "list", "--state", "open"]).output();
+    let mut gh = Command::new("gh");
+    // ok: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+    gh.args(["issue", "list", "--label", "fork-proofs"]).arg("--state").arg("open");
+    // Fork-proof code holds the closed list: a statement that names anvil is never exempt.
+    // ruleid: hpm-rust-no-vm-prank-or-impersonate
+    let search = Command::new("gh").args(["issue", "list", "--search", "anvil", "--state", "open"]);
+    // An identifier that holds a method name inside a longer name is another name.
+    // ok: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats, hpm-rust-clock-rpc-only-in-chain-clock
+    let previous_anvil_reset = my_evm_mine(previous_anvil_reset_at);
+    Ok(())
+}
+
+// A comment after a blank line names `anvil_setBalance` and vm.prank(who); it is skipped.
+
+// ruleid: hpm-rust-no-vm-prank-or-impersonate, hpm-rust-no-impersonation-or-state-cheats
+// A comment line that holds a double quote is read: "anvil_setBalance".

@@ -1,6 +1,8 @@
 ; ============================================================================
 ; Kernel C — Unbounded Z3 SMT-LIB2 Proofs for DAG Acyclicity & Approval Gate
 ; Source: crates/hpm-kernel/src/schedule_and_approval.rs (SPEC-04 §5, FC-01/FC-07)
+; Gate freshness (evaluate_gate_freshness), added to this source with Kernel D, is proven as
+; VC-D11 in kernel_d_policy_math.smt2, not here.
 ;
 ; Every VC asserts the NEGATION of the theorem over the full domain.
 ; Expected verdict for EVERY VC: `unsat` (0 counterexamples across all inputs).

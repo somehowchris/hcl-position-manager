@@ -1,0 +1,4 @@
+# Fixture: nor does a feature that turns it on.
+[dependencies]
+# ruleid: hpm-deps-no-anvil-cheat-api
+alloy-provider = { version = "2.5.0", default-features = false, features = ["anvil-api"] }

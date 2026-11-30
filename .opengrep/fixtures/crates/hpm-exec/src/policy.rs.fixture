@@ -1,0 +1,32 @@
+// Fixture: execution-crate guards (FC-05, TM-18, ADR-001, the zero-dyn law, reliability).
+use clap::Parser;
+
+#[derive(Debug, Parser)]
+pub struct Args {
+    // ruleid: hpm-rust-no-private-key-cli-flag
+    #[arg(long = "private-key")]
+    pub key: String,
+}
+
+pub fn fee(amount: u128) -> u128 {
+    // ruleid: hpm-rust-no-float-in-accounting-or-execution
+    let rate: f64 = 0.003;
+    // ok: hpm-rust-no-float-in-accounting-or-execution
+    // An f64 named in a comment is not a float.
+    amount / 333
+}
+
+pub fn events() {
+    // ruleid: hpm-rust-no-broadcast-channel-for-execution
+    let (tx, _rx) = tokio::sync::broadcast::channel::<u64>(16);
+    drop(tx);
+}
+
+// The annotation above ends in "dyn": a comment that does must not swallow the next line.
+// ruleid: hpm-rust-no-first-party-dyn
+pub fn failure() -> Box<dyn std::error::Error> {
+    Box::new(std::fmt::Error)
+}
+
+// ruleid: hpm-rust-rpc-only-no-third-party-indexers
+pub const PRICES: &str = "https://coins.llama.fi/prices/current";

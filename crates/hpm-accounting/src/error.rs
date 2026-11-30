@@ -4,6 +4,8 @@ use alloy_primitives::{B256, U256};
 use hpm_domain::{AssetId, DomainError, PositionId};
 use hpm_kernel::KernelMathError;
 
+use crate::ledger::{CashFlowKind, LedgerOperation};
+
 /// Concrete error enum returned by claim-graph, dual-valuation, lot-ledger, and historical
 /// time-series operations.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -79,6 +81,34 @@ pub enum AccountingError {
     /// Invalid or malformed input configuration.
     #[error("invalid accounting input: {0}")]
     InvalidInput(String),
+    /// A distribution or internal-transfer id was booked before; a replay is refused, never
+    /// booked twice.
+    #[error("duplicate ledger entry id: {0}")]
+    DuplicateEntryId(String),
+    /// A lot id is already used for this `(position, asset)`: a replayed acquisition (such as a
+    /// claim lot `txhash:logIndex` recorded twice) or a transferred lot whose derived id is taken.
+    /// The lot is refused, never booked twice.
+    #[error("duplicate lot id `{lot_id}` for position {position_id} ({asset})")]
+    DuplicateLotId {
+        /// Position that already holds the lot id.
+        position_id: PositionId,
+        /// Asset of the lot.
+        asset: AssetId,
+        /// Refused lot id.
+        lot_id: String,
+    },
+    /// An internal transfer named the same position as source and destination.
+    #[error("internal transfer from position {0} to itself")]
+    SelfTransfer(PositionId),
+    /// A ledger operation was given a cash-flow kind it cannot book (a distribution is booked only
+    /// by `LotLedger::record_distribution`, which carries the recipient).
+    #[error("cash-flow kind {kind:?} cannot be booked by a {operation:?}")]
+    UnsupportedCashFlowKind {
+        /// Operation that refused the kind.
+        operation: LedgerOperation,
+        /// Refused cash-flow kind.
+        kind: CashFlowKind,
+    },
     /// Canonical JSON serialization failure.
     #[error("serialization error: {0}")]
     Serialization(String),

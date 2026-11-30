@@ -1,0 +1,7 @@
+// Fixture: xtask and the Rust examples are held to the named bans too.
+pub fn probe(c: &Client) {
+    // ruleid: hpm-rust-no-impersonation-or-state-cheats
+    c.request("anvil_impersonateAccount", (who,));
+    // ruleid: hpm-rust-clock-rpc-only-in-chain-clock
+    c.request("evm_increaseTime", (60,));
+}
