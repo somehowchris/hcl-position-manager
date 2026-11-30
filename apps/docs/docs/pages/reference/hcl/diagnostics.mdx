@@ -135,6 +135,7 @@ These codes apply to desired-state strategies (`schema_version = "2.0.0"`). Each
 | `E1210` | Call with more than one namespace segment. |
 | `E1211` | Provider block outside a protocol module. |
 | `E1212` | Reserved feature not supported in this release. |
+| `E1213` | Provider action does not declare `reversibility`. |
 
 ### Resolution and templates
 
@@ -152,6 +153,7 @@ These codes apply to desired-state strategies (`schema_version = "2.0.0"`). Each
 | `E2109` | Account does not operate on this chain. |
 | `E2110` | Unknown recipe root or field. |
 | `E2111` | Bound resource can be created but declares no `discover` expression. |
+| `E2112` | Recipe collection exceeds 256 elements (comprehension, or `for_each` over a read result). |
 
 ### Types, ABIs, and contracts
 

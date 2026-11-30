@@ -190,6 +190,8 @@ pub enum DiagCode {
     E1211,
     /// Reserved feature not supported in this release.
     E1212,
+    /// Provider action does not declare `reversibility`.
+    E1213,
 
     // --- E21xx: Resolution, modules & references ---
     /// Unknown resource type.
@@ -216,6 +218,8 @@ pub enum DiagCode {
     E2110,
     /// Bound resource can be created but declares no `discover` expression.
     E2111,
+    /// Recipe collection exceeds 256 elements (comprehension, or `for_each` over a read result).
+    E2112,
 
     // --- E31xx: Recipes, ABI & addresses ---
     /// Unknown projection field.
@@ -427,6 +431,7 @@ impl DiagCode {
         Self::E1210,
         Self::E1211,
         Self::E1212,
+        Self::E1213,
         Self::E2100,
         Self::E2101,
         Self::E2102,
@@ -439,6 +444,7 @@ impl DiagCode {
         Self::E2109,
         Self::E2110,
         Self::E2111,
+        Self::E2112,
         Self::E3100,
         Self::E3101,
         Self::E3102,
@@ -580,6 +586,7 @@ impl DiagCode {
             Self::E1210 => "E1210",
             Self::E1211 => "E1211",
             Self::E1212 => "E1212",
+            Self::E1213 => "E1213",
             Self::E2100 => "E2100",
             Self::E2101 => "E2101",
             Self::E2102 => "E2102",
@@ -592,6 +599,7 @@ impl DiagCode {
             Self::E2109 => "E2109",
             Self::E2110 => "E2110",
             Self::E2111 => "E2111",
+            Self::E2112 => "E2112",
             Self::E3100 => "E3100",
             Self::E3101 => "E3101",
             Self::E3102 => "E3102",
@@ -767,6 +775,7 @@ impl DiagCode {
             Self::E1210 => "Call with more than one namespace segment.",
             Self::E1211 => "Provider block outside a protocol module.",
             Self::E1212 => "Reserved feature not supported in this release.",
+            Self::E1213 => "Provider action does not declare `reversibility`.",
             Self::E2100 => "Unknown resource type.",
             Self::E2101 => "Unknown module export.",
             Self::E2102 => "Unresolved account or recipient reference.",
@@ -779,6 +788,9 @@ impl DiagCode {
             Self::E2109 => "Account does not operate on this chain.",
             Self::E2110 => "Unknown recipe root or field.",
             Self::E2111 => "Bound resource can be created but declares no `discover` expression.",
+            Self::E2112 => {
+                "Recipe collection exceeds 256 elements (comprehension, or `for_each` over a read result)."
+            }
             Self::E3100 => "Unknown projection field.",
             Self::E3101 => "Recipe call argument type mismatch.",
             Self::E3102 => "Dynamic call target without a pin.",
@@ -877,7 +889,8 @@ impl DiagCode {
             | Self::E1209
             | Self::E1210
             | Self::E1211
-            | Self::E1212 => "Schema",
+            | Self::E1212
+            | Self::E1213 => "Schema",
             Self::E2001
             | Self::E2002
             | Self::E2003
@@ -897,7 +910,8 @@ impl DiagCode {
             | Self::E2108
             | Self::E2109
             | Self::E2110
-            | Self::E2111 => "Resolution & Templates",
+            | Self::E2111
+            | Self::E2112 => "Resolution & Templates",
             Self::E3001
             | Self::E3002
             | Self::E3004
@@ -1080,6 +1094,7 @@ impl DiagCode {
             | Self::E1210
             | Self::E1211
             | Self::E1212
+            | Self::E1213
             | Self::E2100
             | Self::E2101
             | Self::E2102
@@ -1092,6 +1107,7 @@ impl DiagCode {
             | Self::E2109
             | Self::E2110
             | Self::E2111
+            | Self::E2112
             | Self::E3100
             | Self::E3101
             | Self::E3102
@@ -1362,21 +1378,53 @@ impl DiagnosticEnvelope {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
 
     use super::*;
 
-    /// The codes design §3.7 adds for schema 2.0.0, plus SPEC-12's `E5023`, in registry order.
-    const SCHEMA_V2_CODES: [&str; 87] = [
-        "E1200", "E1201", "E1202", "E1203", "E1204", "E1205", "E1206", "E1207", "E1208", "E1209",
-        "E1210", "E1211", "E1212", "E2100", "E2101", "E2102", "E2103", "E2104", "E2105", "E2106",
-        "E2107", "E2108", "E2109", "E2110", "E2111", "E3100", "E3101", "E3102", "E3103", "E3104",
-        "E3105", "E3106", "E3107", "E3108", "E4100", "E4101", "E4102", "E4103", "E5023", "E5030",
-        "E5031", "E5032", "E5033", "E5034", "E5035", "E5036", "E5037", "E5038", "E5040", "E5041",
-        "E5042", "E5043", "E5044", "E5047", "E6100", "E6101", "E6102", "E6103", "E6104", "E6105",
-        "E6106", "E6107", "E6108", "W6109", "W6110", "W6111", "E6112", "E6113", "W6114", "E7100",
-        "E7101", "E7102", "E7103", "E7104", "E7105", "E7106", "E7107", "E8100", "E8101", "E8102",
-        "E8103", "E8104", "E8105", "E8106", "E8107", "E8108", "E8109",
-    ];
+    /// Text design §3.7 appends to a summary that is not part of the code's summary.
+    const DESIGN_NOTES: [(&str, &str); 1] = [("E5023", " (SPEC-12's reserved meaning)")];
+
+    /// The design of the change that introduced schema 2.0.0, active or archived.
+    fn design_md() -> String {
+        let changes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../openspec/changes");
+        let archived = fs::read_dir(changes.join("archive"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|dir| {
+                dir.file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|name| name.ends_with("declarative-desired-state"))
+            });
+        std::iter::once(changes.join("declarative-desired-state"))
+            .chain(archived)
+            .find_map(|dir| fs::read_to_string(dir.join("design.md")).ok())
+            .expect("design.md of the declarative-desired-state change, active or archived")
+    }
+
+    /// `(code, summary)` rows of design §3.7 "Diagnostics added": the codes schema 2.0.0 adds,
+    /// plus SPEC-12's `E5023`, in table order.
+    fn design_v2_rows() -> Vec<(String, String)> {
+        let design = design_md();
+        let section = design
+            .split_once("\n### 3.7 Diagnostics added")
+            .map(|(_, rest)| rest)
+            .expect("design §3.7 heading");
+        let rows: Vec<(String, String)> = section
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.starts_with('#') && *line != "---")
+            .filter_map(|line| {
+                let (code, summary) = line.strip_prefix("| `")?.split_once("` | ")?;
+                Some((code.to_owned(), summary.strip_suffix(" |")?.to_owned()))
+            })
+            .collect();
+        assert!(rows.len() > 1, "design §3.7 table rows");
+        rows
+    }
 
     /// SPEC-01 §8.3: the first digit of a code selects its category.
     fn range_category(code: DiagCode) -> Option<&'static str> {
@@ -1463,7 +1511,35 @@ mod tests {
             "schema 2.0.0 codes"
         );
         let v2_names: Vec<&str> = v2.iter().map(|c| c.as_str()).collect();
-        assert_eq!(v2_names, SCHEMA_V2_CODES);
+        let design_rows = design_v2_rows();
+        let design_names: Vec<&str> = design_rows.iter().map(|(code, _)| code.as_str()).collect();
+        assert_eq!(
+            v2_names, design_names,
+            "the schema 2.0.0 codes are design §3.7's"
+        );
+    }
+
+    #[test]
+    fn diag_design_codes_deserialise_with_their_summaries() {
+        for (code, summary) in design_v2_rows() {
+            let parsed =
+                serde_json::from_value::<DiagCode>(serde_json::Value::String(code.clone())).ok();
+            let note = DESIGN_NOTES
+                .iter()
+                .find(|(noted, _)| *noted == code)
+                .map_or("", |(_, note)| note);
+            let expected = summary.replacen(note, "", 1);
+            assert_eq!(
+                parsed.map(DiagCode::summary),
+                Some(expected.as_str()),
+                "{code} deserialises and carries design §3.7's summary"
+            );
+            assert_eq!(
+                parsed.map(DiagCode::since_schema),
+                Some(DiagSchema::V2),
+                "{code}"
+            );
+        }
     }
 
     #[test]

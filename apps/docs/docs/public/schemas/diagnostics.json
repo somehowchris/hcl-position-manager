@@ -1,5 +1,5 @@
 {
-  "count": 143,
+  "count": 145,
   "diagnostics": [
     {
       "category": "Parse & Lex",
@@ -485,6 +485,13 @@
       "summary": "Reserved feature not supported in this release."
     },
     {
+      "category": "Schema",
+      "code": "E1213",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Provider action does not declare `reversibility`."
+    },
+    {
       "category": "Resolution & Templates",
       "code": "E2100",
       "severity": "error",
@@ -567,6 +574,13 @@
       "severity": "error",
       "since_schema": "2.0.0",
       "summary": "Bound resource can be created but declares no `discover` expression."
+    },
+    {
+      "category": "Resolution & Templates",
+      "code": "E2112",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "Recipe collection exceeds 256 elements (comprehension, or `for_each` over a read result)."
     },
     {
       "category": "Types, ABI & Contracts",
