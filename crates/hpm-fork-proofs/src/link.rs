@@ -170,7 +170,7 @@ impl fmt::Display for NodeMethod {
 }
 
 /// Why the harness no longer talks to its node at all.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Retirement {
     /// A clock advance stopped before it showed its gate after the move (the node is frozen).
@@ -379,7 +379,7 @@ impl NodeLink {
 
     /// Why the link is retired, if it is.
     pub(crate) fn retirement(&self) -> Option<Retirement> {
-        self.retired.borrow().clone()
+        *self.retired.borrow()
     }
 
     /// Sends `method` with `params` to the node and decodes the result.
@@ -429,14 +429,14 @@ impl NodeLink {
         }))
         .map_err(|e| malformed(method, &e))?;
         let mut retired = self.retired.subscribe();
-        let already = retired.borrow_and_update().clone();
+        let already = *retired.borrow_and_update();
         if let Some(reason) = already {
             return Err(LinkError::Retired { method, reason });
         }
         let answer = tokio::select! {
             biased;
             reason = retired.wait_for(Option::is_some) => {
-                let reason = reason.ok().and_then(|reason| reason.clone()).unwrap_or(Retirement::Finished);
+                let reason = reason.ok().and_then(|reason| *reason).unwrap_or(Retirement::Finished);
                 Err(LinkError::Retired { method, reason })
             }
             answer = self.exchange(method, &body) => answer,
@@ -601,21 +601,22 @@ fn http_body(response: &[u8]) -> Result<Vec<u8>, String> {
         .ok_or_else(|| format!("no complete HTTP head in {} bytes", response.len()))?;
     let head = String::from_utf8_lossy(response.get(..split).unwrap_or_default());
     let rest = response.get(split.saturating_add(4)..).unwrap_or_default();
-    let mut lines = head.split("\r\n");
-    let status = lines.next().unwrap_or_default();
+    let (status, headers) = head.split_once("\r\n").unwrap_or((&head, ""));
     let code = status.split_whitespace().nth(1);
     if !status.starts_with("HTTP/1.") || code != Some("200") {
         return Err(format!("the node answered `{status}`"));
     }
     let header = |name: &str| {
-        lines.clone().find_map(|line| {
+        headers.split("\r\n").find_map(|line| {
             let (key, value) = line.split_once(':')?;
-            key.trim()
-                .eq_ignore_ascii_case(name)
-                .then(|| value.trim().to_ascii_lowercase())
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
         })
     };
-    if header("transfer-encoding").is_some_and(|coding| coding.contains("chunked")) {
+    if header("transfer-encoding").is_some_and(|coding| {
+        coding
+            .split(',')
+            .any(|encoding| encoding.trim().eq_ignore_ascii_case("chunked"))
+    }) {
         return dechunk(rest);
     }
     match header("content-length") {

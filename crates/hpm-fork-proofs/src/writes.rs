@@ -264,16 +264,15 @@ impl ChainWrites {
         self.state.lock().unsettled.retain(|hash| *hash != tx_hash);
     }
 
-    /// The transactions submitted whose receipt has not been seen yet.
-    pub(crate) fn unsettled(&self) -> Vec<B256> {
-        self.state.lock().unsettled.clone()
+    fn next_unsettled(&self) -> Option<B256> {
+        self.state.lock().unsettled.first().copied()
     }
 
     /// Waits until every unsettled transaction shows its receipt. One that does not within the
     /// settle timeout ([`SETTLE_TIMEOUT`]) retires the link.
     pub(crate) async fn settle(&self, link: &NodeLink) -> Result<(), ForkProofError> {
         let settle_timeout = self.state.lock().settle_timeout;
-        for tx_hash in self.unsettled() {
+        while let Some(tx_hash) = self.next_unsettled() {
             let receipt = tokio::time::timeout(settle_timeout, async {
                 loop {
                     let receipt: Option<Value> = link
@@ -393,6 +392,13 @@ impl Drop for WritePermit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl ChainWrites {
+        /// A snapshot of the pending transactions for test assertions.
+        pub(crate) fn unsettled(&self) -> Vec<B256> {
+            self.state.lock().unsettled.clone()
+        }
+    }
 
     /// A handed-out send is admitted and recorded as unsettled in one step under the state
     /// lock, so no permit release can fall between the check and the record.

@@ -318,7 +318,7 @@ impl EphemeralAnvilHarness {
     /// The node's own URL, for tests that play another client of the node.
     #[cfg(test)]
     pub(crate) fn node_url(&self) -> Url {
-        loopback_url(self.node_port()).unwrap_or_else(|_| self.rpc_url().clone())
+        loopback_url(self.node_port()).expect("the node's loopback URL")
     }
 
     /// The harness's transport to its node: the only way a request reaches it.
