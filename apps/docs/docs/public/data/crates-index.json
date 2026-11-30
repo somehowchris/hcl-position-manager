@@ -1072,11 +1072,11 @@
         "compare_local_vs_external_quote",
         "compute_base_operator_fee",
         "compute_simulation_report_digest",
+        "contract_schedule",
         "decode_log_event",
         "decode_revert_data",
         "default_void_return_erc20_allowlist",
-        "encode_placeholder_eip1559_envelope",
-        "erc20_approval_topic"
+        "encode_placeholder_eip1559_envelope"
       ],
       "key_structs": [
         "AssetBasePrice",
@@ -1096,7 +1096,7 @@
       "public_api_counts": {
         "consts": 23,
         "enums": 13,
-        "functions": 28,
+        "functions": 29,
         "structs": 30,
         "traits": 0,
         "type_aliases": 0
