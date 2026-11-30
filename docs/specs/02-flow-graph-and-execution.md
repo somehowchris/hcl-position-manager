@@ -22,7 +22,7 @@ HPM treats a portfolio of **one to hundreds of DeFi positions** across multiple 
 
 ### 1.1 Lifecycle Phases (`plan` / `apply` / `import` / `state`)
 
-**Schema 2.0.0.** `hpm plan` runs steps 1 to 16 at one pinned block per chain and writes a `PlanArtefact`; `hpm apply` runs steps 17 and 18, one gated executable at a time ([SPEC-13](./13-desired-state-engine.md) §3). `hpm import` writes a binding for an existing resource; `hpm state` reads and edits the records. Entry points (§) refer to the change [design](../../openspec/changes/declarative-desired-state/design.md).
+**Schema 2.0.0.** `hpm plan` runs steps 1 to 16 at one pinned block per chain and writes a `PlanArtifact`; `hpm apply` runs steps 17 and 18, one gated executable at a time ([SPEC-13](./13-desired-state-engine.md) §3). `hpm import` writes a binding for an existing resource; `hpm state` reads and edits the records. Entry points (§) refer to the change [design](../../openspec/changes/declarative-desired-state/design.md).
 
 | # | Step | Crate | Entry point (§5) | Output |
 |---|---|---|---|---|
@@ -43,7 +43,7 @@ HPM treats a portfolio of **one to hundreds of DeFi positions** across multiple 
 | 13 | Bind | `hpm-hcl::bind` | `CallBinder` (sans-IO quotes) | `BoundRound`: `BoundCall`s, `SwapBatchSpec`s |
 | 14 | Lower | `hpm-lowering::v2` | `lower_round` | `LoweredRound` (EOA executables or one Safe executable) |
 | 15 | Simulate | `hpm-sim` | `simulate_sequence` / `simulate_safe_batch` | per-step outcomes, certificates, gas, proceeds |
-| 16 | Propose | `hpm-runtime::plan_v2`, CLI | `plan_desired` → `PlanArtefact` | artefact, rendered plan |
+| 16 | Propose | `hpm-runtime::plan_v2`, CLI | `plan_desired` → `PlanArtifact` | artefact, rendered plan |
 | 17 | Apply | `hpm-runtime::apply` + `hpm-exec` | `apply_run` | receipts, records |
 | 18 | Record | `hpm-runtime::state`, `receipts` | `StateStore::settle` | bindings, earmarks |
 
@@ -138,21 +138,22 @@ pub struct DiffSet {
 }
 ```
 
-Lifecycle table (exhaustive `match` over `(desired, binding, present, pending)`; "pending" means a non-terminal pending record or an active run touching the resource):
+Lifecycle table (exhaustive `match` over `(desired, binding, present, pending, custody)` with the arms in row order, first match wins: pending first, then a `present` that is not `Known`, then the rest. "Pending" means a non-terminal pending record or an active run touching the resource. `custody` (`enum Custody { Clean, Exposed }`, private to `hpm-flow`'s `diff/lifecycle.rs`) is `Exposed` when a bound resource's NFT has an approved address or operator (`ObservedState.nft_custody`, DD-45), else `Clean`; it is `Clean` for derived resources):
 
-| Desired | Binding | Observed present | Pending | Result |
-|---|---|---|---|---|
-| any | any | any | yes | `Blocked(E6106)` |
-| yes | none | no | no | derived: `Create` if the resource accepts it (`initial` or a target quantity), else `unchanged` (created by a policy leg). Bound (DD-40): `discovered` holds an id that no binding in this store claims → `Blocked(E6104)` import required (naming the ids); `discovered` empty and `initial` declared → `Create`; `discovered` empty, no `initial` → `Blocked(E6104)` ("nothing to manage: declare `initial` or import"); `discovered` not `Known` → `Blocked(E6001)` |
-| yes | none | yes | no | `Blocked(E6104)` import required |
-| yes | managed | yes | no | per-attribute diff (below) |
-| yes | managed | no | no | derived fungible: `Create` (balance gone out of band); bound: `Blocked(E6102)` |
-| yes | unmanaged | any | no | `Blocked(E6104)` |
-| no | managed | yes | no | `Destroy` if `DestroyMode::Action`, else `StateOnly(Unmanage { ends_at })` |
-| no | managed | no | no | `StateOnly(Forget)` |
-| no | none or unmanaged | any | no | nothing |
-| any | any | not `Known` (`Unavailable`; `Stale`, `Unknown`, `Unsupported` never occur in v2) | no | `Blocked(E6001)` |
-| yes | managed (bound) | yes | no | per-attribute diff; harvest and value-moving actions are additionally `Blocked(E6113)` while an approved address or operator exists (DD-45) |
+| Desired | Binding | Observed present | Pending | Custody | Result |
+|---|---|---|---|---|---|
+| any | any | any | yes | any | `Blocked(E6106)` |
+| any | any | `Unavailable` | no | any | `Blocked(E6001)` |
+| yes | none | no | no | any | derived: `Create` if the resource accepts it (`initial` or a target quantity), else `unchanged` (created by a policy leg). Bound (DD-40): `discovered` holds an id that no binding in this store claims → `Blocked(E6104)` import required (naming the ids); `discovered` empty and `initial` declared → `Create`; `discovered` empty, no `initial` → `Blocked(E6104)` ("nothing to manage: declare `initial` or import"); `discovered` not `Known` → `Blocked(E6001)` |
+| yes | none | yes | no | any | `Blocked(E6104)` import required |
+| yes | managed | yes | no | `Clean` | per-attribute diff (below) |
+| yes | managed | yes | no | `Exposed` | per-attribute diff; its harvest and value-moving actions are `Blocked(E6113)` (DD-45) |
+| yes | managed | no | no | any | derived fungible: `Create` (balance gone out of band); bound: `Blocked(E6102)` |
+| yes | unmanaged | any | no | any | `Blocked(E6104)` |
+| no | managed | yes | no | `Clean` | `Destroy` if `DestroyMode::Action`, else `StateOnly(Unmanage { ends_at })` |
+| no | managed | yes | no | `Exposed` | `Blocked(E6113)` if `DestroyMode::Action`, else `StateOnly(Unmanage { ends_at })` |
+| no | managed | no | no | any | `StateOnly(Forget)` |
+| no | none or unmanaged | any | no | any | nothing |
 
 Per-attribute rules (`attr.rs`, pure; tolerance math in `hpm_kernel::policy_math`):
 - Identity mismatch → `Replace` (destroy, then create, in one round when the destroy's yields are enforced credits, else across rounds).
@@ -163,7 +164,7 @@ Per-attribute rules (`attr.rs`, pure; tolerance math in `hpm_kernel::policy_math
 - Term: `CustomDrift.blocked` → `Blocked(E6103, reason)`; `due` → `Update(attr)`.
 - `role = policy` attributes are skipped; the policy owns them.
 
-**Inventory.** Funding comes from inventory, not raw idle balance. Inventory is keyed by chain, account and asset: `free = observed − reserved − held − earmarked`, checked. `reserved` is the account's declared `reserves` and `gas_reserve` (defaults: Base `0.002` ETH, Ethereum `0.02` ETH). Holds are `InFlight` (a transaction not yet included at or below the observed block) and `ActiveRun` (the spend ceilings of an approved run's executables without a pending record, keyed by run id). `earmarked` is the remaining amount of `Unsettled` and `Spendable` earmarks. A negative `free` blocks only the intents that need that key (`E6105`).
+**Inventory.** Funding comes from inventory, not raw idle balance. Inventory is keyed by chain, account and asset: `free = observed − reserved − held − earmarked`, computed per key with checked math (`Free::Available`, `Free::Overcommitted { deficit }` or `Free::Unavailable`; one bad key never fails the whole inventory). `reserved` is the account's declared `reserves` and `gas_reserve` (defaults: Base `0.002` ETH, Ethereum `0.02` ETH). Holds are `InFlight` (a transaction not yet included at or below the observed block) and `ActiveRun` (the spend ceilings of an approved run's executables without a pending record, keyed by run id). `earmarked` is the remaining amount of `Unsettled` and `Spendable` earmarks. An overcommitted key blocks only the intents that need it (`E6105`), and an unavailable one only those intents (`E6001`).
 
 **Rounds (DD-07).** A plan contains one round of executables. An intent whose inputs depend on a receipt (a bound id created by this plan, a bucket with `Unsettled` inputs, or on a sequential holder a discovered yield of a harvest in this plan) belongs to the next round and is shown as `next`, not approved. This applies to a Safe too, because MultiSend cannot chain return values.
 
@@ -393,7 +394,7 @@ Every mandatory bound of a schema-2.0.0 step has exactly one inclusion-time enfo
 | `BatchGuard { check }` | the guard call that closes the atomic batch checks it (deadline, codehash, beacon codehash, balance floor, snapshot max spend, snapshot balance delta, zero allowance) |
 | `NativeArg { call, arg }` | an argument in the exact calldata enforces it (min-out, exact amount, deadline, recipient); accepted only when pinned and non-vacuous |
 | `NativeCheck { call, command }` | a protocol-native check inside the same transaction, such as a router's balance-check command |
-| `Allowance` | the step's own exact approval caps what the consumer can pull (ERC-4626 `mint`) |
+| `Allowance { approval_call }` | max spent only: the step's own exact approval caps what the consumer can pull (ERC-4626 `mint`) |
 | `SimulationGateOnly(reason)` | no on-chain point exists; allowed only for `CodeIdentityOnEoa`, `ProxyImplementationSlot`, `NativePrecompile`, `NonTokenReceipt`, `ProtocolRateOnEoa` (fixed-rate yield on a manifest-pinned target only) and `NoDeadlineArg`, each backed by a fresh simulation immediately before signing |
 
 **Mandatory-bound matrix** (verbatim from the change [design](../../openspec/changes/declarative-desired-state/design.md) §6.1):
@@ -417,7 +418,7 @@ A step's bounds come from its provider declaration (`bound` blocks, yields with 
 No row needs a new check kind (DD-19). On a Safe the balance bounds are measured from the guard's transient snapshot taken by the batch's first inner call, so an inflow between plan and inclusion (accrual, an airdrop, a donation) neither loosens nor tightens them: `SnapshotBalanceDelta` checks `post − snapshot ≥ min`, `SnapshotMaxSpend` checks `snapshot − post ≤ max`. The calldata pre-balance sections (`BalanceDelta`, `MaxSpend`) stay for schema-1.x bundles only. `BalanceFloorCheck` is an absolute floor and needs no snapshot.
 
 #### Requirement: `FLOW-005` Every Mandatory Bound Has an Enforcement Mode (`INV-DS-06`)
-Lowering SHALL assign each mandatory bound of a step (max spent per consumed asset, min received, deadline, recipient of value, code identity of each call target, allowance residue) exactly one mode: `BatchGuard`, `NativeArg`, `NativeCheck`, an allowance cap set by the step's own exact approval, or `SimulationGateOnly` for the reasons `CodeIdentityOnEoa`, `ProxyImplementationSlot`, `NativePrecompile`, `NonTokenReceipt`, `ProtocolRateOnEoa` (only for a yield declared fixed-rate on a manifest-pinned target) and `NoDeadlineArg` (a non-market EOA step without a deadline argument, cancelled at expiry) only. A `NativeArg` SHALL be pinned in the encoded calldata and non-vacuous. A step with a mandatory bound and no permitted mode SHALL be refused with `E7100`.
+Lowering SHALL assign each mandatory bound of a step (max spent per consumed asset, min received, deadline, recipient of value, code identity of each call target, allowance residue) exactly one mode: `BatchGuard`, `NativeArg`, `NativeCheck`, `Allowance` (max spent only: the step's own exact approval caps what the consumer can pull), or `SimulationGateOnly` for the reasons `CodeIdentityOnEoa`, `ProxyImplementationSlot`, `NativePrecompile`, `NonTokenReceipt`, `ProtocolRateOnEoa` (only for a yield declared fixed-rate on a manifest-pinned target) and `NoDeadlineArg` (a non-market EOA step without a deadline argument, cancelled at expiry) only. A `NativeArg` SHALL be pinned in the encoded calldata and non-vacuous. A step with a mandatory bound and no permitted mode SHALL be refused with `E7100`.
 
 ##### Scenario: Market swap without a minimum on an EOA
 - **GIVEN** an EOA swap leg whose venue offers no min-out argument and no balance check
@@ -568,7 +569,7 @@ The orchestrator SHALL NEVER pre-sign or auto-execute post-async destination bun
 
 ## 5. Pre-Execution Visualization & JSON Contract (`REQ-C05`, `XSPEC-02`)
 
-> **Schema 2.0.0:** plans are emitted as `PlanArtefact` (`schema = "hpm.plan/2"`, defined in `hpm-execution-ir::model`); `PlanResponse` below stays for schema 1.x until DS-6.
+> **Schema 2.0.0:** plans are emitted as `PlanArtifact` (`schema = "hpm.plan/2"`, defined in `hpm-execution-ir::model`); `PlanResponse` below stays for schema 1.x until DS-6.
 
 This schema is the authoritative contract shared 1:1 between `crates/hpm-flow`, `crates/hpm-sim`, `crates/hpm-api` (`SPEC-09`), `bins/hpm-cli` (`SPEC-09`), and `apps/web` (`SPEC-10`). All monetary quantities serialize as **exact decimal strings** (full 256-bit integers — NEVER JSON floats!) alongside display-formatted helpers.
 

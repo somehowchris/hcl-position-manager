@@ -55,6 +55,7 @@ A step's bounds come from its provider declaration (bounds, yields with `enforce
 | `BatchGuard { check }` | the guard call that closes the atomic batch checks it (deadline, codehash, beacon codehash, balance floor, max spend, balance delta, zero allowance) |
 | `NativeArg { call, arg }` | an argument in the exact calldata enforces it (min-out, exact amount, deadline, recipient); accepted only when pinned and non-vacuous (a min-out of 0, an unlimited deadline or a foreign recipient are vacuous) |
 | `NativeCheck { call, command }` | a protocol-native check inside the same transaction, such as a router's balance-check command |
+| `Allowance { approval_call }` | max spent only: the step's own exact approval caps what the consumer can pull (ERC-4626 `mint`) |
 | `SimulationGateOnly(reason)` | no on-chain point exists; allowed only for `CodeIdentityOnEoa`, `ProxyImplementationSlot`, `NativePrecompile`, `NonTokenReceipt`, `ProtocolRateOnEoa` (only for a yield the provider declares fixed-rate on a manifest-pinned target, such as Aave's 1:1 aToken) and `NoDeadlineArg` (a non-market EOA step without a deadline argument, cancelled at expiry), each backed by the fresh simulation immediately before signing |
 
 A mandatory bound with no permitted mode refuses the step (`E7100`); the plan records the mode of every bound and the intent id commits to it.
@@ -63,7 +64,7 @@ A mandatory bound with no permitted mode refuses the step (`E7100`); the plan re
 |---|---|---|
 | Max spent, each consumed asset | `NativeArg` on the exact amount plus an exact approval, or the exact approval alone when it caps what the consumer can pull (ERC-4626 `mint`); native value by `tx.value`; else refuse | `NativeArg` where present, plus guard snapshot max-spend |
 | Min received, market yield | `NativeArg` (min-out) or `NativeCheck` (balance check); else refuse | as EOA, plus guard snapshot balance delta or floor |
-| Min received, protocol-rate token | `NativeArg` if the call has one; else `SimulationGateOnly(ProtocolRateOnEoa)` for a fixed-rate yield on a manifest-pinned target; else refuse (so an ERC-4626 deposit or exit is refused on an EOA, matching plan rule 1) | guard snapshot balance delta |
+| Min received, protocol-rate token | `NativeArg` if the call has one; else `SimulationGateOnly(ProtocolRateOnEoa)` for a fixed-rate yield on a manifest-pinned target; else refuse (so an ERC-4626 exit, `decrease` or `destroy`, is refused on an EOA, matching plan rule 1, while `increase` uses `mint(shares)` with `NativeArg` shares plus `Allowance`, design DD-42) | guard snapshot balance delta |
 | Min received, non-token receipt (stake amount, NFT liquidity) | `SimulationGateOnly(NonTokenReceipt)` plus a `verify` read-back after the receipt | same |
 | Min received, discovered yield (reward claims) | none; never spent in the same round (`E7101`) | spent in the batch at the simulated amount, protected by revert on insufficient balance and the guard floors |
 | Deadline | market steps: `NativeArg`, else refuse; other steps: `NativeArg` where the call has one, else `SimulationGateOnly(NoDeadlineArg)`; a transaction still pending at expiry is replaced by a 0-value self-send at its nonce under the approval's cancel fee ceiling | guard deadline in every batch |
