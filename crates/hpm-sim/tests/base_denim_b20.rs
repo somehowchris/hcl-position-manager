@@ -6,6 +6,10 @@
 //!   own EVM stack ([`base_evm_factory`], [`BaseSimContext::build_evm_env`], [`HpmInspector`],
 //!   [`SimBackendDb`]) over a synthetic database whose activation flags are seeded the way
 //!   `base-anvil` seeds them (`base_activation_seeds`), and are refused when the flags are absent.
+//!   The EVM is a hand-built mirror of the pipeline's `execute_single_tx`, not the pipeline
+//!   itself, because the pipeline reports gas for a whole bundle and these tests pin each step's
+//!   gas. The B20 path through `Simulator::simulate_bundle` is proven on a fork by
+//!   `hpm-fork-proofs`' `b20_read_parity`.
 
 #![expect(
     clippy::expect_used,
@@ -23,26 +27,25 @@ use alloy_sol_types::{SolCall, SolError, SolValue, sol};
 use base_common_chains::{ChainUpgrades, Upgrades};
 use base_common_evm::{BaseEvmFactory, BaseHaltReason, BaseSpecId, BaseUpgrade};
 use hpm_domain::{
-    AssetId, BorrowAuthority, Bps, Chain, ExecutionTarget, HealthBand, MandateMode,
+    AssetId, BorrowAuthority, Bps, Chain, DiagCode, ExecutionTarget, HealthBand, MandateMode,
     MetamorphicPolicy, PlanId, ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate,
 };
 use hpm_execution_ir::{LoweredBundle, LoweredPayload, RawCallTx, SealedTxEnvelope};
 use hpm_registry::ContractRegistry;
 use hpm_rpc::SnapshotHeader;
-use hpm_sim::chain_rules::{
-    BASE_DENIM_TIMESTAMP, base_evm_factory, is_supported_base_upgrade, resolve_base_spec,
-};
 use hpm_sim::{
-    AssetBasePrice, BASE_FEE_VAULT, BASE_L1_FEE_VAULT, BASE_OPERATOR_FEE_VAULT, BaseL1FeeConfig,
-    BaseSimContext, ChainSimulator, EnvelopeFeeInput, HpmInspector, OfflineWitnessDb,
-    OfflineWitnessSnapshot, PostConditionEnforcement, RegistryEnforcement, SimBackendDb, SimError,
-    SimulationBlockMode, SimulationRequest, Simulator, WitnessMissPolicy,
-    encode_placeholder_eip1559_envelope,
+    AssetBasePrice, BASE_DENIM_TIMESTAMP, BASE_FEE_VAULT, BASE_L1_FEE_VAULT,
+    BASE_OPERATOR_FEE_VAULT, BaseL1FeeConfig, BaseSimContext, ChainSimulator, EnvelopeFeeInput,
+    HpmInspector, OfflineWitnessDb, OfflineWitnessSnapshot, PostConditionEnforcement,
+    RegistryEnforcement, SimBackendDb, SimError, SimulationBlockMode, SimulationRequest, Simulator,
+    WitnessMissPolicy, base_evm_factory, encode_placeholder_eip1559_envelope,
+    is_supported_base_upgrade, resolve_base_spec,
 };
 use revm::DatabaseRef;
 use revm::context::TxEnv;
 use revm::context::result::{ExecutionResult, Output};
 use revm::database::CacheDB;
+use revm_inspectors::access_list::AccessListInspector;
 
 /// One hour after Denim activated on Base mainnet (`2026-11-05T19:00:00Z`).
 const DENIM_PLUS_ONE_HOUR: u64 = BASE_DENIM_TIMESTAMP + 3_600;
@@ -110,8 +113,12 @@ sol! {
 
 type TestResult<T> = Result<T, String>;
 
-/// The EVM `hpm-sim` builds for a Base step: the pipeline's database overlay and inspector.
-type SimBaseEvm = <BaseEvmFactory as EvmFactory>::Evm<CacheDB<SimBackendDb>, HpmInspector>;
+/// The inspectors the pipeline's `execute_single_tx` attaches to every step.
+type StepInspector = (HpmInspector, AccessListInspector);
+
+/// A mirror of the EVM `execute_single_tx` builds for a Base step: the same factory, database
+/// overlay type and inspector pair.
+type SimBaseEvm = <BaseEvmFactory as EvmFactory>::Evm<CacheDB<SimBackendDb>, StepInspector>;
 
 const fn denim_header() -> SnapshotHeader {
     SnapshotHeader {
@@ -348,6 +355,14 @@ fn everest_zenith_and_unscheduled_upgrades_fail_closed() {
             ),
             "{extra:?} must fail closed, got {refused:?}"
         );
+        // The spec delta (`revm-fork-verification`, "Unknown upgrade") wants `E7103` here. That
+        // code does not exist yet (PR-12 adds it); remapping this refusal to it is planned work,
+        // and must change this assertion when it lands.
+        assert_eq!(
+            refused.map_err(|err| err.diag_code()).err(),
+            Some(DiagCode::E7001),
+            "{extra:?}: an above-ceiling upgrade reports E7001 until E7103 exists"
+        );
     }
 
     // Every upgrade the pinned mainnet schedule leaves unscheduled is refused, so a re-pin that
@@ -420,8 +435,9 @@ fn b20_database(flags: ActivationFlags) -> TestResult<CacheDB<SimBackendDb>> {
     Ok(SimBackendDb::OfflineWitness(db).into_candidate_overlay())
 }
 
-/// Builds the EVM the pipeline builds for a Denim step (`execute_single_tx`): the shared factory,
-/// the context's env, the explicit L1 fee parameters and `HpmInspector`.
+/// Builds a mirror of the EVM `execute_single_tx` builds for a Denim step: the factory (equal to
+/// the pipeline's `BaseEvmFactory::default()`), the context's env, the explicit L1 fee parameters
+/// and the `(HpmInspector, AccessListInspector)` pair.
 fn b20_evm(flags: ActivationFlags) -> TestResult<SimBaseEvm> {
     let ctx = denim_context()?;
     if ctx.spec_id.upgrade() != BaseUpgrade::Denim {
@@ -433,7 +449,10 @@ fn b20_evm(flags: ActivationFlags) -> TestResult<SimBaseEvm> {
     let mut evm = base_evm_factory().create_evm_with_inspector(
         b20_database(flags)?,
         ctx.build_evm_env(),
-        HpmInspector::new(MAX_CALL_FRAMES),
+        (
+            HpmInspector::new(MAX_CALL_FRAMES),
+            AccessListInspector::default(),
+        ),
     );
     if let BaseL1FeeConfig::Explicit(ref l1_info) = ctx.l1_fee_config {
         evm.ctx_mut().chain = l1_info.as_ref().clone();
@@ -448,8 +467,9 @@ enum StepOutcome {
     Reverted { output: Bytes },
 }
 
-/// Executes one call the way the pipeline's `execute_single_tx` does: a Base transaction carrying
-/// an EIP-1559 envelope for the L1 data fee, committed to the overlay.
+/// Executes one call as the pipeline's `execute_single_tx` does: a Base transaction carrying an
+/// EIP-1559 envelope for the L1 data fee. Its state is then committed to the overlay, as the
+/// pipeline commits each step.
 fn step(evm: &mut SimBaseEvm, nonce: u64, to: Address, input: Vec<u8>) -> TestResult<StepOutcome> {
     let input = Bytes::from(input);
     let tx_env = TxEnv::builder()
@@ -644,7 +664,8 @@ fn b20_create_transfer_and_balance_of_run_in_process_under_denim() {
     );
 
     // hpm-sim's inspector saw the precompile frames.
-    let frames = evm.inspector().frames();
+    let (hpm_inspector, _) = evm.inspector();
+    let frames = hpm_inspector.frames();
     assert!(
         frames
             .iter()
