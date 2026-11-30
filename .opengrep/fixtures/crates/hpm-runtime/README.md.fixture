@@ -77,6 +77,29 @@ evm_snapshot, anvil_setBalance and evm_mine are refused.
 cast rpc evm_revert 0x1
 ```
 
+The order of the words counts, as in rustdoc: an attribute after another language's name does not
+make a block Rust, before it it does; an error code alone names no Rust block.
+
+```text,no_run
+// ok: hpm-rust-no-impersonation-or-state-cheats
+provider.anvil_set_balance(who, amount).await?;
+```
+
+```no_run,text
+// ruleid: hpm-rust-no-impersonation-or-state-cheats
+provider.anvil_set_balance(who, amount).await?;
+```
+
+```E0599
+// ok: hpm-rust-no-impersonation-or-state-cheats
+provider.anvil_set_balance(who, amount).await?;
+```
+
+```ignore-wasm32
+// ruleid: hpm-rust-no-impersonation-or-state-cheats
+provider.anvil_set_balance(who, amount).await?;
+```
+
 - A list item names `anvil_reset`, and its continuation is prose, not an indented block:
 
     <!-- ok: hpm-rust-no-impersonation-or-state-cheats -->
