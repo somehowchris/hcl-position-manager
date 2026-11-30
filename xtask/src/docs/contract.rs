@@ -40,7 +40,11 @@ const VOCS_CSS_NEEDLES: [(&str, &str); 2] = [
 ];
 /// Shiki colours (lowercase) that `codeHighlight.colorReplacements` in `vocs.config.ts` replaces
 /// because they fail AA on the docs code block.
-const REPLACED_SHIKI_COLOURS: [&str; 2] = ["--shiki-light:#d73a49", "--shiki-light:#6a737d"];
+const REPLACED_SHIKI_COLOURS: [&str; 3] = [
+    "--shiki-light:#d73a49",
+    "--shiki-light:#6a737d",
+    "--shiki-dark:#768390",
+];
 /// Text of the `OutlineFooter` slot in `docs/pages/_slots.tsx`, which exists only in client JS.
 const OUTLINE_FOOTER_TEXT: &str = "View as Markdown";
 /// Document ids of the `OpenAPI` override pages; `searchPriority: 0` keeps them out of search.
