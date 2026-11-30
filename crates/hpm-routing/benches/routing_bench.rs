@@ -12,10 +12,11 @@ use hpm_pool_state::{
     TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes,
 };
 use hpm_routing::{
-    ConvexRouter, GasContext, ProtocolMask, RouteRequest, RoutingScratchpad, TokenDemand,
-    clmm_sqrt_ratio_at_tick, extract_candidate_subgraph, filter_eligible_pools,
-    quantize_split_amounts_u256, replay_split_sequential, select_active_sets_with_fixed_gas,
-    solve_clarabel_conic, solve_fast_convex_split,
+    BudgetGate, ConvexRouter, GasContext, MonotonicClock, ProtocolMask, RouteRequest,
+    RoutingScratchpad, SolveBudget, TokenDemand, clmm_sqrt_ratio_at_tick,
+    extract_candidate_subgraph, filter_eligible_pools, quantize_split_amounts_u256,
+    replay_split_sequential, select_active_sets_with_fixed_gas, solve_clarabel_conic,
+    solve_fast_convex_split,
 };
 
 const fn synth_address(id: u32) -> Address {
@@ -359,15 +360,20 @@ fn bench_routing(c: &mut Criterion) {
                 black_box(&snap),
                 black_box(&subgraph),
                 black_box(trade_size),
-                150,
+                SolveBudget::DETERMINISTIC,
                 &mut local_scratch,
             )
             .ok()
         });
     });
 
-    let Ok(conic_seed) = solve_clarabel_conic(&snap, &subgraph, trade_size, 150, &mut scratch)
-    else {
+    let Ok(conic_seed) = solve_clarabel_conic(
+        &snap,
+        &subgraph,
+        trade_size,
+        SolveBudget::DETERMINISTIC,
+        &mut scratch,
+    ) else {
         return;
     };
     let path_refs: Vec<_> = subgraph.paths.iter().collect();
@@ -384,6 +390,8 @@ fn bench_routing(c: &mut Criterion) {
         output_token_id: TokenId(1),
     };
 
+    let clock = MonotonicClock::new();
+    let gate = BudgetGate::new(SolveBudget::DETERMINISTIC, &clock);
     group.bench_function("stage3_fixed_gas_active_set_prune", |b| {
         b.iter(|| {
             select_active_sets_with_fixed_gas(
@@ -396,7 +404,7 @@ fn bench_routing(c: &mut Criterion) {
                 50,
                 3,
                 gas_ctx,
-                None,
+                &gate,
             )
             .ok()
         });

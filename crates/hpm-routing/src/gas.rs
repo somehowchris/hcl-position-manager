@@ -5,8 +5,9 @@
 //! (NEVER smooth zero-intercept gas!). Greedily prunes unprofitable dust splits whose marginal
 //! output gain fails to cover fixed per-pool + per-tick gas cost in output token units, using
 //! exact Stage-4 `U256` sequential replay for every candidate active set.
-
-use std::time::Instant;
+//!
+//! How much optional work a solve may do is decided by a [`BudgetGate`] built from the request's
+//! [`SolveBudget`] (design §5.5).
 
 use alloy_primitives::{Address, U256};
 use hpm_domain::{AssetId, AssetKind, Chain};
@@ -19,7 +20,7 @@ use crate::math::WAD;
 use crate::num::{pow10_u256, u256_mul_div_ceil};
 use crate::replay::{SplitReplayOutcome, quantize_split_amounts_u256, replay_split_sequential};
 use crate::subgraph::{CandidatePath, CandidateSubgraph};
-use crate::types::ConvexBackendUsed;
+use crate::types::{ConvexBackendUsed, SolveBudget, SolveClock};
 
 /// Fixed base transaction + router dispatch gas overhead paid whenever `legs.len() > 0`.
 pub const BASE_TX_GAS_UNITS: u64 = 45_000;
@@ -32,6 +33,89 @@ const PER_LEG_CALLDATA_BYTES: u64 = 160;
 
 /// Calldata gas weight per non-zero byte (EIP-2028 / Base L1 DA conservative upper bound).
 const L1_DA_GAS_PER_BYTE: u64 = 16;
+
+/// Budget gate of one solve, fixed from a [`SolveBudget`] when the solve starts.
+///
+/// It decides whether optional work may still start: the conic and dual-decomposition Stage-2
+/// seeds, and every Stage-3 evaluation beyond the single-path incumbents. Under
+/// [`SolveBudget::Iterations`] it counts and never reads the clock; under
+/// [`SolveBudget::WallClock`] it compares the clock with the deadline. The clock is read for
+/// telemetry in both modes.
+#[derive(Debug)]
+pub struct BudgetGate<'c, C> {
+    clock: &'c C,
+    budget: SolveBudget,
+    /// Consulted only under [`SolveBudget::WallClock`].
+    deadline_us: u64,
+}
+
+impl<'c, C: SolveClock> BudgetGate<'c, C> {
+    /// Fixes the gate of a solve starting now on `clock`.
+    #[must_use]
+    pub fn new(budget: SolveBudget, clock: &'c C) -> Self {
+        let deadline_us = match budget {
+            SolveBudget::Iterations { .. } => u64::MAX,
+            SolveBudget::WallClock { ms } => {
+                let budget_us = ms.max(SolveBudget::MIN_WALL_CLOCK_MS).saturating_mul(1_000);
+                clock.now_us().saturating_add(budget_us)
+            }
+        };
+        Self {
+            clock,
+            budget,
+            deadline_us,
+        }
+    }
+
+    /// The budget this gate enforces.
+    #[must_use]
+    pub const fn budget(&self) -> SolveBudget {
+        self.budget
+    }
+
+    /// Whether the Stage-2 conic seed may run.
+    #[must_use]
+    pub fn admits_conic_seed(&self) -> bool {
+        match self.budget {
+            SolveBudget::Iterations { conic, .. } => conic > 0,
+            SolveBudget::WallClock { .. } => self.before_deadline(),
+        }
+    }
+
+    /// Whether the Stage-2 dual-decomposition seed may run.
+    #[must_use]
+    pub fn admits_dual_seed(&self) -> bool {
+        match self.budget {
+            SolveBudget::Iterations { dual, .. } => dual > 0,
+            SolveBudget::WallClock { .. } => self.before_deadline(),
+        }
+    }
+
+    /// Whether another optional Stage-3 evaluation may start after `spent` evaluations.
+    #[must_use]
+    pub fn admits_evaluation(&self, spent: u32) -> bool {
+        match self.budget {
+            SolveBudget::Iterations { active_sets, .. } => spent < active_sets,
+            SolveBudget::WallClock { .. } => self.before_deadline(),
+        }
+    }
+
+    /// Current clock reading in microseconds (telemetry only).
+    #[must_use]
+    pub fn now_us(&self) -> u64 {
+        self.clock.now_us()
+    }
+
+    /// Microseconds elapsed since the reading `since_us` (telemetry only).
+    #[must_use]
+    pub fn elapsed_us(&self, since_us: u64) -> u64 {
+        self.clock.now_us().saturating_sub(since_us)
+    }
+
+    fn before_deadline(&self) -> bool {
+        self.clock.now_us() < self.deadline_us
+    }
+}
 
 /// Gas pricing parameters for Stage-3 discontinuous active-set selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +298,8 @@ type WeightedSplitList = SmallVec<[(CandidatePath, u64); 8]>;
 ///    incumbent to guarantee multi-pool synergy is discovered even if a single solver stalled.
 /// 4. Returns Top-`M` distinct verified candidates sorted strictly by `net_output_after_gas`.
 ///
+/// Steps 2 and 3 are optional work: each evaluation starts only while `gate` admits it.
+///
 /// # Errors
 ///
 /// Returns [`RoutingError::Infeasible`] if zero feasible executable routes exist.
@@ -222,7 +308,7 @@ type WeightedSplitList = SmallVec<[(CandidatePath, u64); 8]>;
     clippy::too_many_lines,
     reason = "Stage-3 active-set orchestrator combining subgraph, continuous seeds, gas, and budget parameters"
 )]
-pub fn select_active_sets_with_fixed_gas(
+pub fn select_active_sets_with_fixed_gas<C: SolveClock>(
     snapshot: &PoolSnapshot,
     chain: Chain,
     subgraph: &CandidateSubgraph,
@@ -232,7 +318,7 @@ pub fn select_active_sets_with_fixed_gas(
     max_slippage_bps: u16,
     top_m: u8,
     gas_ctx: GasContext,
-    deadline: Option<Instant>,
+    gate: &BudgetGate<'_, C>,
 ) -> Result<ActiveSetSearchOutput, RoutingError> {
     let max_splits_us = usize::from(max_splits.clamp(1, 6));
     let top_m_us = usize::from(top_m.clamp(1, 8));
@@ -251,7 +337,7 @@ pub fn select_active_sets_with_fixed_gas(
     // 1. Evaluate all k = 1 single-path incumbents first (immediate executable fallback!).
     let mut single_path_scores: SmallVec<[(usize, U256); 24]> = SmallVec::new();
     for (idx, path) in subgraph.paths.iter().enumerate() {
-        let t0 = Instant::now();
+        let t0 = gate.now_us();
         let res = evaluate_active_set(
             snapshot,
             chain,
@@ -262,7 +348,7 @@ pub fn select_active_sets_with_fixed_gas(
             gas_ctx,
             ConvexBackendUsed::SinglePathIncumbent,
         );
-        replay_us = replay_us.saturating_add(elapsed_us(t0));
+        replay_us = replay_us.saturating_add(gate.elapsed_us(t0));
         evaluations = evaluations.saturating_add(1);
         if let Ok(eval) = res {
             single_path_scores.push((idx, eval.net_output_after_gas));
@@ -273,7 +359,7 @@ pub fn select_active_sets_with_fixed_gas(
     // 2. Evaluate and backward-prune each Stage-2 continuous split candidate.
     if max_splits_us >= 2 {
         for seed in continuous_seeds {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+            if !gate.admits_evaluation(evaluations) {
                 break;
             }
             if seed.paths.is_empty() {
@@ -302,6 +388,7 @@ pub fn select_active_sets_with_fixed_gas(
                 max_slippage_bps,
                 gas_ctx,
                 seed.backend,
+                gate,
                 &mut evaluations,
                 &mut replay_us,
             );
@@ -313,12 +400,15 @@ pub fn select_active_sets_with_fixed_gas(
             // Backward greedy discontinuous-gas dust-split elimination:
             // Drop any split whose removal strictly increases net-of-gas output (or ties with less gas)!
             while active.len() > 1 {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
+                if !gate.admits_evaluation(evaluations) {
                     break;
                 }
                 let mut best_drop: Option<(usize, EvaluatedActiveSet, WeightedSplitList)> = None;
 
                 for drop_idx in 0..active.len() {
+                    if !gate.admits_evaluation(evaluations) {
+                        break;
+                    }
                     let reduced_paths: SmallVec<[&CandidatePath; 8]> = active
                         .iter()
                         .enumerate()
@@ -365,6 +455,7 @@ pub fn select_active_sets_with_fixed_gas(
                         max_slippage_bps,
                         gas_ctx,
                         reduced_backend,
+                        gate,
                         &mut evaluations,
                         &mut replay_us,
                     ) {
@@ -409,11 +500,14 @@ pub fn select_active_sets_with_fixed_gas(
                 .collect();
 
             while greedy_set.len() < max_splits_us {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
+                if !gate.admits_evaluation(evaluations) {
                     break;
                 }
                 let mut best_addition: Option<(usize, EvaluatedActiveSet)> = None;
                 for &cand_idx in &top_pool_indices {
+                    if !gate.admits_evaluation(evaluations) {
+                        break;
+                    }
                     if greedy_set.contains(&cand_idx) {
                         continue;
                     }
@@ -437,6 +531,7 @@ pub fn select_active_sets_with_fixed_gas(
                             max_slippage_bps,
                             gas_ctx,
                             opt.backend,
+                            gate,
                             &mut evaluations,
                             &mut replay_us,
                         ) {
@@ -497,7 +592,7 @@ pub fn select_active_sets_with_fixed_gas(
     clippy::too_many_arguments,
     reason = "internal wrapper bridging owned (path, weight) pairs into evaluate_active_set"
 )]
-fn evaluate_owned_pairs(
+fn evaluate_owned_pairs<C: SolveClock>(
     snapshot: &PoolSnapshot,
     chain: Chain,
     pairs: &[(CandidatePath, u64)],
@@ -505,12 +600,13 @@ fn evaluate_owned_pairs(
     max_slippage_bps: u16,
     gas_ctx: GasContext,
     backend: ConvexBackendUsed,
+    gate: &BudgetGate<'_, C>,
     evaluations: &mut u32,
     replay_us: &mut u64,
 ) -> Result<EvaluatedActiveSet, RoutingError> {
     let path_refs: SmallVec<[&CandidatePath; 8]> = pairs.iter().map(|(p, _)| p).collect();
     let weights: SmallVec<[u64; 8]> = pairs.iter().map(|(_, w)| *w).collect();
-    let t0 = Instant::now();
+    let t0 = gate.now_us();
     let res = evaluate_active_set(
         snapshot,
         chain,
@@ -521,7 +617,7 @@ fn evaluate_owned_pairs(
         gas_ctx,
         backend,
     );
-    *replay_us = replay_us.saturating_add(elapsed_us(t0));
+    *replay_us = replay_us.saturating_add(gate.elapsed_us(t0));
     *evaluations = evaluations.saturating_add(1);
     res
 }
@@ -648,6 +744,106 @@ fn wei_to_token_units_ceil(
     ))
 }
 
-fn elapsed_us(start: Instant) -> u64 {
-    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+#[cfg(test)]
+mod tests {
+    use core::cell::Cell;
+
+    use super::*;
+
+    /// Clock that counts its reads and advances `step_us` on each one.
+    #[derive(Debug, Default)]
+    struct CountingClock {
+        now_us: Cell<u64>,
+        step_us: u64,
+        reads: Cell<u32>,
+    }
+
+    impl CountingClock {
+        fn stepping(step_us: u64) -> Self {
+            Self {
+                step_us,
+                ..Self::default()
+            }
+        }
+    }
+
+    impl SolveClock for CountingClock {
+        fn now_us(&self) -> u64 {
+            self.reads.set(self.reads.get().saturating_add(1));
+            let now = self.now_us.get();
+            self.now_us.set(now.saturating_add(self.step_us));
+            now
+        }
+    }
+
+    #[test]
+    fn budget_gate_iterations_decide_without_reading_the_clock() {
+        let clock = CountingClock::stepping(1_000_000);
+        let budget = SolveBudget::Iterations {
+            conic: 0,
+            dual: 7,
+            active_sets: 3,
+        };
+        let gate = BudgetGate::new(budget, &clock);
+
+        assert!(!gate.admits_conic_seed(), "conic = 0 skips the conic seed");
+        assert!(gate.admits_dual_seed());
+        assert!(gate.admits_evaluation(0));
+        assert!(gate.admits_evaluation(2));
+        assert!(!gate.admits_evaluation(3), "the cap is exact");
+        assert!(!gate.admits_evaluation(u32::MAX));
+        assert_eq!(
+            clock.reads.get(),
+            0,
+            "an iteration budget never reads the clock"
+        );
+        assert_eq!(gate.budget(), budget);
+    }
+
+    #[test]
+    fn budget_gate_wall_clock_closes_at_the_deadline() {
+        let clock = CountingClock::stepping(4_000);
+        // 10 ms budget fixed at t = 0; each read advances 4 ms.
+        let gate = BudgetGate::new(SolveBudget::WallClock { ms: 10 }, &clock);
+        assert!(gate.admits_conic_seed(), "t = 4 ms");
+        assert!(gate.admits_dual_seed(), "t = 8 ms");
+        assert!(!gate.admits_evaluation(0), "t = 12 ms is past the deadline");
+        assert!(
+            clock.reads.get() >= 4,
+            "a wall-clock budget reads the clock"
+        );
+    }
+
+    #[test]
+    fn budget_gate_wall_clock_grants_the_minimum_budget() {
+        let clock = CountingClock::stepping(9_000);
+        let gate = BudgetGate::new(SolveBudget::WallClock { ms: 0 }, &clock);
+        assert!(
+            gate.admits_evaluation(0),
+            "a zero budget is raised to MIN_WALL_CLOCK_MS (t = 9 ms < 10 ms)"
+        );
+        assert!(!gate.admits_evaluation(0), "t = 18 ms");
+    }
+
+    #[test]
+    fn budget_gate_telemetry_reads_the_clock_in_every_mode() {
+        let clock = CountingClock::stepping(5);
+        let gate = BudgetGate::new(SolveBudget::DETERMINISTIC, &clock);
+        let t0 = gate.now_us();
+        assert_eq!(gate.elapsed_us(t0), 5);
+        assert_eq!(clock.reads.get(), 2);
+    }
+
+    #[test]
+    fn budget_deterministic_default_matches_wall_clock_iteration_caps() {
+        let wall = SolveBudget::WallClock { ms: 150 };
+        assert_eq!(
+            SolveBudget::DETERMINISTIC.conic_iterations(),
+            wall.conic_iterations()
+        );
+        assert_eq!(
+            SolveBudget::DETERMINISTIC.dual_iterations(),
+            wall.dual_iterations()
+        );
+    }
 }
