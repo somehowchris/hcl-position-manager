@@ -20,8 +20,21 @@ pub(super) const DOCS_TOKENS_PATH: &str = "docs/glacier-tokens.generated.css";
 pub(super) const RUSTDOC_HEAD_PATH: &str = "rustdoc/head.html";
 const REGION_START: &str = "/* hpm:glacier-tokens:start */";
 const REGION_END: &str = "/* hpm:glacier-tokens:end */";
-/// Semantic aliases the docs use, folded per scheme like `apps/web` resolves them.
-const ALIASES: [&str; 2] = ["cta-bg", "cta-fg"];
+/// Whether `apps/web` gives an alias its own value in dark mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DarkOverride {
+    /// The alias may keep its light target in dark mode.
+    Optional,
+    /// The alias must have a dark override; without it, the dark rule was renamed or lost.
+    Required,
+}
+
+/// Semantic aliases the docs use, folded per scheme like `apps/web` resolves them. The dark CTA
+/// label is the canvas (`--cta-fg: var(--canvas)`), not the light label on a light fill.
+const ALIASES: [(&str, DarkOverride); 2] = [
+    ("cta-bg", DarkOverride::Optional),
+    ("cta-fg", DarkOverride::Required),
+];
 /// Rustdoc bar variable -> palette token. Parsing fails closed if one of these is missing;
 /// every other token the docs reference is validated by `docs check` step 9.
 const BAR_TOKENS: [(&str, &str); 4] = [
@@ -108,6 +121,17 @@ fn parse_palette(source: &str) -> Result<Palette, String> {
             format!("no `:root` block in `@layer {TOKEN_LAYER}` declares `{TOKEN_BLOCK_MARKER}`")
         })?;
     // Without the dark rules, the CTA aliases would silently lose their dark half.
+    let lookalikes = rule_bodies(layer, |prelude| {
+        prelude.contains("data-scheme")
+            && prelude.contains("dark")
+            && !is_dark_scheme_selector(prelude)
+    })?;
+    if !lookalikes.is_empty() {
+        return Err(format!(
+            "{} rule(s) in `@layer {TOKEN_LAYER}` name `data-scheme` and `dark` but are not `{DARK_SELECTOR}`; the generator reads dark overrides only from that selector, so extend `is_dark_scheme_selector` (selector renamed?)",
+            lookalikes.len()
+        ));
+    }
     let dark_rules = rule_bodies(layer, is_dark_scheme_selector)?;
     if dark_rules.is_empty() {
         return Err(format!(
@@ -302,7 +326,11 @@ fn light_dark_halves(value: &str) -> Result<Option<(String, String)>, String> {
         .strip_suffix(')')
         .ok_or_else(|| format!("`{value}` does not end with `)`"))?;
     match split_top_level(inner, ',')?.as_slice() {
-        [light, dark] if !light.trim().is_empty() && !dark.trim().is_empty() => Ok(Some((
+        [light, dark] if light.trim().is_empty() || dark.trim().is_empty() => Err(format!(
+            "`light-dark()` has an empty argument in `{}`",
+            collapse_whitespace(value)
+        )),
+        [light, dark] => Ok(Some((
             prefix_var_references(&collapse_whitespace(light)),
             prefix_var_references(&collapse_whitespace(dark)),
         ))),
@@ -325,7 +353,8 @@ fn plain_var_target(value: &str) -> Option<&str> {
 }
 
 /// Resolves [`ALIASES`]: each must be a plain `var(--token)` in the palette block, and its dark
-/// half follows a plain `var(--token)` override in the dark rules when one exists.
+/// half follows a plain `var(--token)` override in the dark rules, which a
+/// [`DarkOverride::Required`] alias must have.
 fn fold_aliases(
     root: &str,
     dark: &str,
@@ -334,10 +363,18 @@ fn fold_aliases(
     let root_decls = declarations(root)?;
     let dark_decls = declarations(dark)?;
     let mut aliases = Vec::with_capacity(ALIASES.len());
-    for alias in ALIASES {
+    for (alias, dark_override) in ALIASES {
         let light = alias_target(&root_decls, alias, tokens)?
             .ok_or_else(|| format!("missing alias `--{alias}` in the palette block"))?;
-        let dark_target = alias_target(&dark_decls, alias, tokens)?.unwrap_or(light);
+        let dark_target = match (alias_target(&dark_decls, alias, tokens)?, dark_override) {
+            (Some(target), _) => target,
+            (None, DarkOverride::Optional) => light,
+            (None, DarkOverride::Required) => {
+                return Err(format!(
+                    "alias `--{alias}` has no override in a `{DARK_SELECTOR}` rule; apps/web gives it one, so its dark half would silently be the light one (rule renamed or moved?)"
+                ));
+            }
+        };
         aliases.push(PaletteToken {
             name: alias.to_owned(),
             light: format!("var(--gl-{light})"),
@@ -668,6 +705,38 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_renamed_or_missing_cta_dark_override() {
+        // Only the override rule is renamed; the `color-scheme` rule still matches the selector.
+        let renamed = FIXTURE.replacen(
+            "[data-scheme=\"dark\"] {\n    --cta-fg",
+            "[data-scheme=\"dark\"]:not([data-x]) {\n    --cta-fg",
+            1,
+        );
+        assert_ne!(renamed, FIXTURE, "the fixture has the override rule");
+        let err = parse_palette(&renamed).expect_err("a renamed override rule fails closed");
+        assert!(err.contains("is_dark_scheme_selector"), "{err}");
+        let moved = FIXTURE.replacen(
+            "[data-scheme=\"dark\"] {\n    --cta-fg: var(--canvas);",
+            "[data-contrast=\"more\"] {\n    --cta-fg: var(--canvas);",
+            1,
+        );
+        assert_ne!(moved, FIXTURE, "the fixture has the override rule");
+        let err = parse_palette(&moved).expect_err("a missing cta-fg override fails closed");
+        assert!(
+            err.contains("`--cta-fg` has no override"),
+            "the required alias names itself: {err}"
+        );
+    }
+
+    #[test]
+    fn empty_light_dark_argument_is_named() {
+        let err = light_dark_halves("light-dark(oklch(0.5 0 0), )").expect_err("empty half");
+        assert!(err.contains("empty argument"), "{err}");
+        let err = light_dark_halves("light-dark(a, b, c)").expect_err("three halves");
+        assert!(err.contains("found 3"), "{err}");
+    }
+
+    #[test]
     fn hex_colours_finds_colours_only() {
         assert_eq!(
             hex_colours(
@@ -770,7 +839,7 @@ mod tests {
                 "bar token `--{name}` for `{variable}` present"
             );
         }
-        for alias in ALIASES {
+        for (alias, _) in ALIASES {
             assert!(
                 css.contains(&format!("\n  --gl-{alias}: ")),
                 "alias `--gl-{alias}` emitted"

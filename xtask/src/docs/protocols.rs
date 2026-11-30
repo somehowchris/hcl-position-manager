@@ -249,7 +249,8 @@ pub(super) fn join_with_and(items: &[String]) -> String {
 }
 
 /// The sentence that replaces a Protocol column: each tabled module declares the protocol named
-/// after its own ID, except the renamed ones and those that declare none, which it names.
+/// after its own ID, except the renamed ones and those that declare none, which it names. When no
+/// module keeps its own ID, it names only the exceptions.
 fn protocol_sentence(tabled: &[&ProtocolManifestEntry]) -> String {
     let renamed: Vec<String> = tabled
         .iter()
@@ -266,20 +267,29 @@ fn protocol_sentence(tabled: &[&ProtocolManifestEntry]) -> String {
         .map(|m| format!("`{}`", m.id))
         .collect();
 
-    let mut sentence = String::from("Each module declares the protocol with its own ID");
-    if !renamed.is_empty() {
-        let _ = write!(sentence, ", except that {}", join_with_and(&renamed));
+    let keeps_own_id = tabled
+        .iter()
+        .any(|m| m.protocols.first().is_some_and(|p| *p == m.id));
+    let mut parts: Vec<String> = Vec::new();
+    if keeps_own_id {
+        let mut lead = String::from("Each module declares the protocol with its own ID");
+        if !renamed.is_empty() {
+            let _ = write!(lead, ", except that {}", join_with_and(&renamed));
+        }
+        lead.push('.');
+        parts.push(lead);
+    } else if !renamed.is_empty() {
+        parts.push(format!("{}.", join_with_and(&renamed)));
     }
-    sentence.push('.');
     if !bare.is_empty() {
         let verb = if bare.len() > 1 {
             "declare"
         } else {
             "declares"
         };
-        let _ = write!(sentence, " {} {verb} no protocol.", join_with_and(&bare));
+        parts.push(format!("{} {verb} no protocol.", join_with_and(&bare)));
     }
-    sentence
+    parts.join(" ")
 }
 
 /// Renders one module kind: `intro` (plus the shared source path when every module follows it,
@@ -583,6 +593,23 @@ mod tests {
             protocol_sentence(&[&same]),
             "Each module declares the protocol with its own ID.",
             "no exception, no tail"
+        );
+    }
+
+    #[test]
+    fn protocol_sentence_has_no_lead_when_no_module_keeps_its_id() {
+        let helpers = module("helpers", &[], &[]);
+        let math = module("math", &[], &[]);
+        let renamed = module("aerodrome_cl", &["aerodrome_slipstream"], &[]);
+        assert_eq!(
+            protocol_sentence(&[&helpers, &math]),
+            "`helpers` and `math` declare no protocol.",
+            "every module bare"
+        );
+        assert_eq!(
+            protocol_sentence(&[&renamed, &helpers]),
+            "`aerodrome_cl` declares `aerodrome_slipstream`. `helpers` declares no protocol.",
+            "every protocol renamed"
         );
     }
 
