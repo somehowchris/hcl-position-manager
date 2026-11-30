@@ -2,7 +2,8 @@
  * hpm docs theme for Vocs 2.14.1, built on the Glacier Ledger palette.
  *
  * Vocs loads this file (docs/pages/_root.css) and Vite bundles it after the Vocs stylesheet.
- * Every Vocs rule sits in a cascade layer, so the plain rules below win without important flags.
+ * Every rule in Vocs' main stylesheet sits in a cascade layer, so the plain rules below win
+ * without important flags.
  * Colours come only from Glacier Ledger tokens (var(--gl-*), generated from
  * apps/web/src/styles/tokens.css) and Vocs tokens (var(--vocs-*)). The build compiles each
  * light-dark() pair to var(--lightningcss-light, …) var(--lightningcss-dark, …) and defines
@@ -30,6 +31,8 @@
     color-mix(in oklab, var(--gl-ink) 7.5%, transparent)
   );
   --vocs-background-color-code-highlighted: var(--gl-signal-wash);
+  /* The OpenAPI deep-link flash, a Vocs grey under 3.5:1 behind secondary text, as that wash. */
+  --vocs-openapi-flash-bg: var(--gl-signal-wash);
 
   --vocs-text-color-primary: var(--gl-ink);
   --vocs-text-color-heading: var(--gl-ink);
@@ -125,7 +128,8 @@ article[data-v-content] :not(pre) > code[data-v] {
 }
 
 /*
- * Literals in our own pages never break; `docs check` keeps them short enough for a phone line.
+ * Literals in our own pages never break from 360px up; `docs check` keeps them short enough for
+ * a phone line.
  * Spec-rendered Markdown on /api sits in nested div[data-v-content] blocks (as would Vocs callout
  * and steps content, which no page uses) and is excluded here. Vocs' OpenAPI type chips sit
  * outside those blocks, so they stay whole like our own literals.
@@ -150,8 +154,39 @@ article[data-v-content] div[data-v-content] :not(pre) > code[data-v] {
   line-height: 1.25;
 }
 
-article[data-v-content] a code[data-v] {
-  color: inherit;
+/*
+ * `docs check` sizes literals for a 360px phone. Narrower (320px is the WCAG reflow width), a
+ * literal or a long identifier may break inside rather than be clipped: our literals take the
+ * spec literals' inline box, and any word wider than its line wraps.
+ */
+@media (width < 360px) {
+  article[data-v-content] {
+    overflow-wrap: anywhere;
+  }
+
+  article[data-v-content] :not(pre) > code[data-v]:not(div[data-v-content] *) {
+    display: inline-block;
+    max-width: 100%;
+    white-space: normal;
+    line-height: 1.25;
+  }
+}
+
+/*
+ * Vocs writes a nested OpenAPI property as one dotted path (prefix, then label) in a flex row, so
+ * an expanded schema would clip it on a phone and run it under the sample panel on a tablet. The
+ * name may shrink to its row; each part is an inline box, so the line breaks between the prefix
+ * and the label first, and inside a part only when it is wider than the whole row.
+ */
+[data-v-openapi-property-name] {
+  min-width: 0;
+  max-width: 100%;
+}
+
+[data-v-openapi-property-name] > span {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 /* 5. Tables: an open ledger ----------------------------------------------------------------- */
@@ -225,9 +260,34 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
  * reads as records: the key on its own line, then each cell at full width. The header row stays
  * in the accessibility tree. Matrices of four or more columns keep a readable width and scroll
  * inside Vocs' table wrapper.
+ *
+ * The switch is a query on the `ledger` container. Below 748px every table wrapper is one, and
+ * always narrower than 46rem. At every width, so is the wrapper of an address table
+ * (`.hpm-address-table`, which xtask emits on /reference/protocols/contracts): the widest one,
+ * a 35-character key and a 42-character address, needs 722px, so on a column narrower than 46rem,
+ * such as a tablet's, those tables read as records too, instead of scrolling and splitting
+ * "EIP-1967" at its hyphen.
  */
 @media (width < 748px) {
-  article[data-v-content] table[data-v]:has(td:first-child > code:only-child):not(:has(th:nth-child(4))) {
+  article[data-v-content] div[data-v-table-wrapper] {
+    container: ledger / inline-size;
+  }
+
+  article[data-v-content] table[data-v]:has(th:nth-child(4)) {
+    min-width: 38rem;
+  }
+}
+
+.hpm-address-table div[data-v-table-wrapper] {
+  container: ledger / inline-size;
+}
+
+/*
+ * Only those wrappers are `ledger` containers, so the query scopes these rules without an
+ * `article[data-v-content]` prefix. Their specificity still beats every table rule above.
+ */
+@container ledger (width < 46rem) {
+  table[data-v]:has(td:first-child > code:only-child):not(:has(th:nth-child(4))) {
     display: block;
 
     & thead {
@@ -261,23 +321,15 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
       margin-top: 0.25rem;
     }
 
-    /* The key reads as the record's title; a literal between key and note as an attribute. */
+    /* The key reads as the record's title. */
     & td:first-child > code {
       font-weight: 600;
-    }
-
-    & td:not(:first-child, :last-child) > code:only-child {
-      color: var(--vocs-text-color-secondary);
     }
 
     /* An empty cell (no env var, no proxy) takes no space but stays in the accessibility tree. */
     & td:empty {
       margin-top: 0;
     }
-  }
-
-  article[data-v-content] table[data-v]:has(th:nth-child(4)) {
-    min-width: 40rem;
   }
 }
 

@@ -423,6 +423,11 @@ fn entry_proxy(entry: &Value) -> Option<String> {
         .and_then(proxy_label)
 }
 
+/// Class of the wrapper around each chain's address table. `_root.css` stacks such a table as
+/// records whenever its column is narrower than the table needs (a tablet's, too), not only below
+/// Vocs' md breakpoint like other keyed tables; Vocs' Markdown twin keeps only the table.
+const ADDRESS_TABLE_CLASS: &str = "hpm-address-table";
+
 fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
     let contracts = contracts_val
         .get("contracts")
@@ -490,6 +495,7 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
             lead.push(String::from("None of these contracts is a proxy."));
         }
         let _ = writeln!(out, "{}\n", lead.join(" "));
+        let _ = writeln!(out, "<div className=\"{ADDRESS_TABLE_CLASS}\">\n");
         if show_proxy {
             out.push_str("| Contract | Address | Proxy |\n| :--- | :--- | :--- |\n");
         } else {
@@ -504,6 +510,7 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
             }
             out.push('\n');
         }
+        out.push_str("\n</div>\n");
     }
 
     if !standards.is_empty() {
@@ -534,9 +541,11 @@ fn emit_contracts_mdx(contracts_val: &Value, files: &mut GeneratedFiles) {
 mod tests {
     use std::collections::BTreeMap;
 
+    use serde_json::json;
+
     use super::{
-        ProtocolManifestEntry, chain_heading, emit_module_group, join_with_and, protocol_sentence,
-        proxy_label,
+        ProtocolManifestEntry, chain_heading, emit_contracts_mdx, emit_module_group, join_with_and,
+        protocol_sentence, proxy_label,
     };
 
     fn module(id: &str, protocols: &[&str], depends_on: &[&str]) -> ProtocolManifestEntry {
@@ -649,6 +658,41 @@ mod tests {
             join_with_and(&items(&["a", "b", "c"])),
             "a, b and c",
             "commas before the final and"
+        );
+    }
+
+    #[test]
+    fn address_tables_are_wrapped_for_the_ledger_container() {
+        let manifest = json!({
+            "contracts": [
+                {"id": "pool_eth", "chain_id": 1, "chain_name": "ethereum",
+                 "address": "0x00000000000000000000000000000000000000a1", "proxy_kind": "Eip1967"},
+                {"id": "router_eth", "chain_id": 1, "chain_name": "ethereum",
+                 "address": "0x00000000000000000000000000000000000000a2"},
+                {"id": "router_op", "chain_id": 10, "chain_name": "optimism",
+                 "address": "0x00000000000000000000000000000000000000a3"}
+            ],
+            "standards": [{"id": "erc20", "abi_path": "abis/standards/ERC20.json"}]
+        });
+        let mut files = BTreeMap::new();
+        emit_contracts_mdx(&manifest, &mut files);
+        let page = files
+            .get("docs/pages/reference/protocols/contracts.mdx")
+            .expect("contracts page");
+        assert_eq!(
+            page.matches("<div className=\"hpm-address-table\">\n\n| Contract | Address")
+                .count(),
+            2,
+            "both chain tables, with and without a Proxy column, are wrapped:\n{page}"
+        );
+        assert_eq!(
+            page.matches("|\n\n</div>\n").count(),
+            2,
+            "a blank line keeps each table Markdown inside its JSX wrapper:\n{page}"
+        );
+        assert!(
+            page.contains("Shared ABIs for common token standards.\n\n| Standard | ABI file |"),
+            "the standard ABI table is a plain lookup, not an address table:\n{page}"
         );
     }
 }
