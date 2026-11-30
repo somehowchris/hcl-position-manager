@@ -17,7 +17,7 @@ UNI_ROUTER=0x2626664c2603336E57B271c5C0b26F421741e481        # Uniswap v3 SwapRo
 METAROUTER=0x0fEf9e88A7b76BCDBF451780C6774FE32965Ee98        # aero.xyz router
 NVDAC=0xb20000000000000000000078ee7ce2fE4908108C            # B20 token
 POOL=0xF668e21993f0ACd7ab00BB1cFbAeD0df28A3C8EC             # aero.xyz USDC / NVDAc pool
-MACHINE_TOKEN=0xB862067aa005bE1530cB0CEDFdF33658f9Bb1E01     # yNVDAc
+YNVDAC=0xB862067aa005bE1530cB0CEDFdF33658f9Bb1E01            # yNVDAc, the machine's share token
 DEPOSITOR=0xC35dc5e4a2BeF3295E8C7d7b62Be12306000a3f8        # Makina depositor for yNVDAc
 
 "$ANVIL" --base --fork-url "$RPC" --port "$PORT" --silent &
@@ -26,7 +26,10 @@ for _ in $(seq 1 40); do "$CAST" block-number --rpc-url $L >/dev/null 2>&1 && br
 echo "fork block $("$CAST" block-number --rpc-url $L), node $("$CAST" client --rpc-url $L 2>/dev/null || echo anvil)"
 
 call() { "$CAST" call "$@" --rpc-url $L | awk '{print $1}'; }
-send() { "$CAST" send "$@" --private-key $PK --rpc-url $L --json | python3 -I -c 'import json,sys; r=json.load(sys.stdin); print("   status", r["status"], "gasUsed", int(r["gasUsed"],16), "logs", len(r["logs"]))'; }
+# Every transaction carries an explicit gas limit: the node's own estimate for router swaps came out
+# too low in the staking spike (aero_stake_spike.sh), and a low estimate fails as out-of-gas. With no
+# estimate, a reverting call is mined instead of refused, so a non-success status fails the step.
+send() { "$CAST" send "$@" --gas-limit 5000000 --private-key $PK --rpc-url $L --json | python3 -I -c 'import json,sys; r=json.load(sys.stdin); print("   status", r["status"], "gasUsed", int(r["gasUsed"],16), "logs", len(r["logs"])); sys.exit(0 if r["status"]=="0x1" else 1)'; }
 step() { echo; echo "== $*"; }
 
 step "1. buy USDC with 0.2 ETH (Uniswap v3)"
@@ -52,7 +55,7 @@ step "5. deposit into the yNVDAc vault with a minimum-shares bound"
 MACHINE=$(call $DEPOSITOR "machine()(address)"); EXP=$(call $MACHINE "convertToShares(uint256)(uint256)" $D); MIN=$(python3 -I -c "print($EXP * 995 // 1000)")   # 256-bit values overflow shell arithmetic
 echo "   expected shares $EXP, minimum accepted $MIN"
 send $DEPOSITOR "deposit(uint256,address,uint256,bytes32)" $D $ME $MIN 0x0000000000000000000000000000000000000000000000000000000000000000
-SH=$(call $MACHINE_TOKEN "balanceOf(address)(uint256)" $ME); echo "   yNVDAc shares received: $SH"; python3 -I -c "import sys; sys.exit(0 if $SH >= $MIN else 1)"
+SH=$(call $YNVDAC "balanceOf(address)(uint256)" $ME); echo "   yNVDAc shares received: $SH"; python3 -I -c "import sys; sys.exit(0 if $SH >= $MIN else 1)"
 
 step "6. final balances"
 echo "   NVDAc left: $(call $NVDAC "balanceOf(address)(uint256)" $ME) (expected $((N - Q - D)))"

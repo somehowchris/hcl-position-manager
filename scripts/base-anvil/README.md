@@ -20,6 +20,7 @@ This folder installs a pinned, Base-aware Foundry build and checks that it behav
 - **Provenance:** it then verifies each binary's GitHub build attestation: built by `base/base-anvil`'s release workflow, from that tag and that commit. A binary from any other tag fails.
 - **No remote installer:** the upstream `curl | bash` installer is never run.
 - **Isolated:** binaries go into their own directory. Stock `forge`, `cast` and `anvil` are untouched.
+- **Re-checkable:** `install.sh` writes `SHA256SUMS` next to the binaries it verified, so a consumer such as the fork-proof harness checks the files before it runs them (`sha256sum -c SHA256SUMS`).
 
 ## Use
 
@@ -44,7 +45,7 @@ Run on 2026-11-30 against Base mainnet around block 64.05 M.
 
 - **The 14 skipped tests** are marked mock-only by Base: they need states no live chain can reach.
 - **The replay sample** held 56 router and aggregator calls, 29 direct `approve` calls, 1 direct `transfer` and 2 revenue claims through the Aero voter. Three router calls matched only after the earlier transactions of their block were applied first, which `replay_diff.py --full-on-mismatch` does.
-- **No impersonation** and no balance cheats are used anywhere (`ADR-003`). The dev key is funded by the local node's genesis, as in the existing fork proofs.
+- **No impersonation** and no balance cheats are used anywhere (`ADR-003`). The dev key is funded by the local node's genesis, as in the existing fork proofs. It acts as itself here; the repo's fork proofs use genesis account #0 only to fund fresh keys (`ADR-003`, revision 2), because the genesis accounts carry EIP-7702 delegations on a Base mainnet fork.
 
 ## Limits
 
@@ -52,7 +53,7 @@ Run on 2026-11-30 against Base mainnet around block 64.05 M.
 - **Older Foundry base.** The build is Foundry `1.6.0`, older than stock `1.10`. Use it only for Base forks that touch precompiles; keep stock anvil elsewhere.
 - **Re-pin on every Base upgrade.** When Base schedules a new upgrade, bump the version, commit and checksums in `install.sh` and the `base-std` tag in `verify.sh`, then re-run `verify.sh`.
 - **Public endpoints rate-limit and differ.** One refuses older state, one caps log ranges at 50 blocks, one rejects batches. The scripts rotate between two endpoints; point `BASE_RPC_URL` and `BASE_LOGS_RPC_URL` at your own RPC where possible.
-- **The in-process simulator is not covered.** `hpm-sim` runs `revm 42` without these precompiles. The Base node's `base-common-precompiles` crate is the library to adopt; it targets `revm 43`.
+- **The in-process simulator lags one upgrade.** `hpm-sim` already executes these precompiles: it links `base-common-precompiles` through `base-common-evm` 1.4.2. What it lacks is the Denim schedule: its Base pin (`5034ef8`, `revm 42`) knows no Denim, so it simulates blocks since 2026-11-05 under the Cobalt rules. The fix is the bump to `revm 43` and `base/base@990694f`, the commit this build's precompiles come from (design D4).
 - **The fork-proof harness is not wired.** It launches `anvil` by name (`crates/hpm-fork-proofs/src/harness.rs:273`). It needs a binary override and `--base` for Base forks that touch these tokens.
 
 ## Files
@@ -72,4 +73,6 @@ Run on 2026-11-30 against Base mainnet around block 64.05 M.
 
 Two test keys create a stake, allocate it to gauges, run into the 47-hour cooldown, add to the stake, re-allocate, earn fees from real trades, claim them, swap through the router with balance checks, and extend the term. 26 checks passed on 2026-11-30.
 
-It advances the fork's clock by 47 hours and by a week. That is neither impersonation nor a balance cheat, but it needs an explicit `ADR-003` ruling before it becomes a fork proof in the repo.
+It advances the fork's clock by 47 hours and by a week, with `evm_increaseTime` then `evm_mine`. `ADR-003` Amendment 1 (D7) permits that: forward only, and each advance crosses a named gate that the script shows failing before and passing after (the allocation cooldown, the term-extension week).
+
+Its holder and trader were anvil dev accounts #0 and #1, which carry EIP-7702 delegations on a Base mainnet fork. `ADR-003` (revision 2) allows a genesis account only as the funder of fresh keys, so the script stays spike evidence: the DS-0 fact proofs (PR-10) re-prove its checks from fresh keys funded by signed transactions.

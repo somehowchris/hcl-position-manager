@@ -8,8 +8,15 @@
 # Two funded local dev keys act through the real contracts. No impersonation and no balance cheats
 # (`ADR-003`). Nothing touches mainnet.
 #
-# NOTE: steps 6 and 10 advance the local clock (`evm_increaseTime`). That is not impersonation, but
-# it needs an explicit `ADR-003` ruling before this becomes a fork proof in the repo.
+# Clock: steps 6 and 10 advance the local clock with `evm_increaseTime` then `evm_mine`, as ADR-003
+# Amendment 1 (D7) permits: forward only, and each advance crosses a named gate shown from both
+# sides (the allocation cooldown: CooldownActive in steps 4 and 5, success in step 6; the term
+# week: StakingPeriodNotInFuture in step 2, success in step 10).
+#
+# Keys: the holder (anvil dev account #0) and the trader (#1) carry EIP-7702 delegations on a Base
+# mainnet fork. ADR-003 (revision 2) allows a genesis account only as the funder of fresh keys, so
+# this script stays spike evidence: the fact proofs (PR-10) re-prove its checks from fresh keys
+# funded by signed transactions.
 #
 # usage: aero_stake_spike.sh <dir with base-aware anvil+cast> <base rpc url> [port]
 set -euo pipefail
