@@ -29,13 +29,13 @@ function buildRustdocHref(crate?: string, item?: string): string {
 /**
  * Plain anchor link to static Rustdoc HTML (bypasses Waku SPA client router so hard navigation
  * lands cleanly on `/rustdoc/**` with zero hydration mismatch), styled exactly like Markdown
- * links through Vocs' `data-v-link` hook.
+ * links through the `data-v` and `data-v-link` hooks that Vocs' own Markdown links carry.
  */
 export function RustdocLink({ crate, item, children }: RustdocLinkProps) {
   const href = buildRustdocHref(crate, item)
   const label = children ?? (crate ? `${crate} rustdoc` : 'Rustdoc API Reference')
   return (
-    <a href={href} rel="noopener" data-v-link="">
+    <a href={href} rel="noopener" data-v="" data-v-link="">
       {label}
     </a>
   )
@@ -55,12 +55,13 @@ function buildStaticAssetHref(assetPath: string): string {
 /**
  * Plain anchor link for Stage-1/Stage-3 static JSON, schema, and `llms*.txt` assets so Waku's SPA
  * router never hijacks raw downloads and `DOCS_BASE_PATH` is always applied cleanly, styled
- * exactly like Markdown links through Vocs' `data-v-link` hook.
+ * exactly like Markdown links through the `data-v` and `data-v-link` hooks that Vocs' own
+ * Markdown links carry.
  */
 export function StaticAssetLink({ path, children }: StaticAssetLinkProps) {
   const href = buildStaticAssetHref(path)
   return (
-    <a href={href} rel="noopener" data-v-link="">
+    <a href={href} rel="noopener" data-v="" data-v-link="">
       {children ?? path}
     </a>
   )
