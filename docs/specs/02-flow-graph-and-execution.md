@@ -18,7 +18,7 @@
 
 ## 1. Purpose & Terraform-Like Plan/Apply Semantics (`REQ-C01`)
 
-HPM treats a portfolio of **one to hundreds of DeFi positions** across multiple chains the same way Terraform treats cloud infrastructure: users declare desired resource state in `.hcl` (schema `2.0.0`, [ADR-028](../adr/028-declarative-desired-state-model.md)); the engine derives every transition, and `hpm plan` after `hpm apply` reports no changes (`INV-DS-04`). Schema-`1.x` files keep declaring positions and actions until DS-6, and `hpm-flow` computes a **deterministic, content-addressed, diff-driven Execution DAG (`ExecutionDag`)** from observed onchain state (`PortfolioSnapshot`) to target state.
+HPM treats a portfolio of **one to hundreds of DeFi positions** across multiple chains the same way Terraform treats cloud infrastructure: users declare desired resource state in `.hcl` (schema `2.0.0`, [ADR-028](../adr/028-declarative-desired-state-model.md)); the engine derives every transition, and `hpm plan` after `hpm apply` reports no changes for converged resources (`INV-DS-04`). Schema-`1.x` files keep declaring positions and actions until DS-6, and `hpm-flow` computes a **deterministic, content-addressed, diff-driven Execution DAG (`ExecutionDag`)** from observed onchain state (`PortfolioSnapshot`) to target state.
 
 ### 1.1 Lifecycle Phases (`plan` / `apply` / `import` / `state`)
 
@@ -33,14 +33,14 @@ HPM treats a portfolio of **one to hundreds of DeFi positions** across multiple 
 | 5 | Inventory | `hpm-runtime::inventory` | `compute_inventory` | `Inventory` |
 | 6 | Diff | `hpm-flow::diff` | `diff` | `DiffSet` (transition requests, blocked, state-only ops) |
 | 7 | Policy | `hpm-flow::policy` + `hpm-kernel::policy_math` | `evaluate_policies` | due `TransitionRequest`s, `Bucket`s |
-| 7a | Preview (atomic holder, loop (c)) | `hpm-hcl::bind` + `hpm-sim` | due harvests bound and simulated at the pinned block, then step 7 once more with `projected` | `Proceed`s as `BucketInput::Projected` (DD-32) |
+| 7a | Preview (atomic holder, loop (c)) | `hpm-hcl::bind` + `hpm-sim` | due harvests bound and simulated at the pinned block, then step 7 once more with the frozen preview eligibility and results | `Proceed`s as `BucketInput::Projected` (DD-32) |
 | 7b | Pair splits | `hpm-runtime::plan_v2` + `hpm-protocols` math | `pair_splits` | `PairSplit` per pair request (DD-21) |
 | 8 | Resolve | `hpm-hcl::resolve` | `TransitionResolver` (sans-IO quotes) | `ResolvedTransition`s |
-| 9 | Generate | `hpm-flow::intent` | `build_intents`, `IntentSet::to_arena` | `IntentSet`, `FlowDagArena` |
-| 10 | Net | `hpm-flow` | `FlowPlanner::prepare` (passes 1, 2, residual) | `Prepared`, `RouteQuery`s |
+| 9 | Generate | `hpm-flow::intent` | `build_intents`, `IntentSet::to_arena` | `RoundDraft`, `FlowDagArena` |
+| 10 | Net | `hpm-flow` | `FlowPlanner::prepare_v2` (passes 1, 2, residual) | `PreparedRound`, `RouteQuery`s |
 | 11 | Route | `hpm-runtime::route_bridge` + `hpm-routing` | `build_route_request` → `ConvexRouter::route_v2` → `to_route_answers`, on `snapshot_at(header)` | `RouteAnswers` |
-| 12 | Optimise | `hpm-flow` | `FlowPlanner::finish` (passes 3 to 5) | `FlowPlanOutput` with round order |
-| 13 | Bind | `hpm-hcl::bind` | `CallBinder` (sans-IO quotes) | `BoundRound`: `BoundCall`s, `SwapBatchSpec`s |
+| 12 | Optimise | `hpm-flow` | `FlowPlanner::finish_v2` (`route_fill`, which admits recipient payouts at their exact amounts, then runs passes 3 to 5) | `FinishedRound` with a finalized `IntentSet` and its `RoundPlan` |
+| 13 | Bind | `hpm-hcl::bind` | `CallBinder` (sans-IO quotes, using both outputs of step 12) | `BoundRound`: `BoundCall`s, `SwapBatchSpec`s |
 | 14 | Lower | `hpm-lowering::v2` | `lower_round` | `LoweredRound` (EOA executables or one Safe executable) |
 | 15 | Simulate | `hpm-sim` | `simulate_sequence` / `simulate_safe_batch` | per-step outcomes, certificates, gas, proceeds |
 | 16 | Propose | `hpm-runtime::plan_v2`, CLI | `plan_desired` → `PlanArtifact` | artefact, rendered plan |
@@ -178,7 +178,7 @@ Per-attribute rules (`attr.rs`, pure; tolerance math in `hpm_kernel::policy_math
 
 - `INV-DS-02`: every amount in a plan derives from a declared attribute or a pinned-block read.
 - `INV-DS-03`: observations and the pool snapshot for one chain share a block hash, and the approval commits to it.
-- `INV-DS-04`: plan after apply is empty within the declared tolerances.
+- `INV-DS-04`: Plan after apply is empty for converged changes within the declared tolerances. A due harvest or a remaining Spendable harvest share can open a policy round.
 - `INV-DS-08`: destroy touches only managed resources; a fungible resource is managed as a whole balance.
 - `INV-DS-10`: diff is pure; equal plan inputs give an equal intent id (`FLOW-004`).
 
@@ -427,7 +427,7 @@ A step's bounds come from its provider declaration (`bound` blocks, yields with 
 | Allowance residue | any | exact approvals; a residual allowance after the round is drift and is revoked by the next plan (shown in the plan) | `approve(spender, 0)` after a consumer that may use less, plus `BatchGuard` `ZeroAllowanceCheck` for every approval in the batch |
 | Health | — | out of scope (no debt in DS-1 to DS-4b); a withdrawal while the holder has debt is refused by a precondition | same |
 
-No row needs a new check kind (DD-19). On a Safe the balance bounds are measured from the guard's transient snapshot taken by the batch's first inner call, so an inflow between plan and inclusion (accrual, an airdrop, a donation) neither loosens nor tightens them: `SnapshotBalanceDelta` checks `post − snapshot ≥ min`, `SnapshotMaxSpend` checks `snapshot − post ≤ max`. The calldata pre-balance sections (`BalanceDelta`, `MaxSpend`) stay for schema-1.x bundles only. `BalanceFloorCheck` is an absolute floor and needs no snapshot.
+No row needs a new check kind (DD-19). On a Safe the balance bounds are measured from the guard's transient snapshot taken by the batch's first inner call, so an inflow between plan and inclusion (accrual, an airdrop, a donation) neither loosens nor tightens them: `SnapshotBalanceDelta` checks `post − snapshot ≥ min`, `SnapshotMaxSpend` checks `snapshot − post ≤ max`. The latter measures the net decrease over the batch. An inflow within the batch can offset an outflow. Each payout’s exact amount comes from its sealed ERC-20 transfer calldata. The calldata pre-balance sections (`BalanceDelta`, `MaxSpend`) stay for schema-1.x bundles only. `BalanceFloorCheck` is an absolute floor and needs no snapshot.
 
 #### Requirement: `FLOW-005` Every Mandatory Bound Has an Enforcement Mode (`INV-DS-06`)
 Lowering SHALL assign each mandatory bound of a step (max spent per consumed asset, min received, deadline, recipient of value, code identity of each call target, allowance residue) exactly one mode: `BatchGuard`, `NativeArg`, `NativeCheck`, `Allowance` (max spent only: the step's own exact approval caps what the consumer can pull), or `SimulationGateOnly` for the reasons `CodeIdentityOnEoa`, `ProxyImplementationSlot`, `NativePrecompile`, `NonTokenReceipt`, `ProtocolRateOnEoa` (only for a yield declared fixed-rate on a manifest-pinned target) and `NoDeadlineArg` (a non-market EOA step without a deadline argument, cancelled at expiry) only. A `NativeArg` SHALL be pinned in the encoded calldata and non-vacuous. A step with a mandatory bound and no permitted mode SHALL be refused with `E7100`.

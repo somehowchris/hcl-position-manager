@@ -412,7 +412,7 @@ After settlement, every `verify` read-back of the applied transitions SHALL be e
 - **THEN** the read-back reports `E7104` for that gauge
 
 ### Requirement: INV-DS-04 Plan after apply is empty
-After a successful apply and settlement with unchanged desired state, the next plan SHALL contain no executable and no blocked intent within the declared tolerances. Intents deferred by a time gate or waiting for a policy threshold, and residual earmarks or dust carried to the next policy round, MAY be listed, without executables.
+After successful apply and settlement with unchanged desired and observed state, the next plan SHALL contain no executable or blocked intent for the converged changes. A due harvest or a remaining Spendable harvest share MAY open a policy round. Time-gated intents, residual earmarks and dust MAY carry.
 
 #### Scenario: Re-plan after a supply
 - **WHEN** example 01 is applied on a fork and `hpm plan` runs again
@@ -604,7 +604,7 @@ A recipient leg SHALL move only earmarked proceeds, never principal, as an exact
 - **THEN** the cap still counts the earlier transfers, because they are read from chain logs
 
 ### Requirement: The cap bounds hpm's own payouts
-The outflow cap SHALL bound `hpm`'s own payouts against the transfers observed up to the gate block. At inclusion the guard's spend check SHALL hold a Safe batch to its exact transfer amounts, and on an EOA the exact amount argument is the only bound; a transfer another process makes after the gate block is not controlled, and the next plan SHALL count it.
+The outflow cap SHALL bound `hpm`’s own payouts against transfers observed up to the gate block. The sealed ERC-20 transfer calldata SHALL specify the exact amount for either holder. A Safe’s `SnapshotMaxSpend` check SHALL bound the batch’s net decrease per asset. An inflow within the batch can offset an outflow in that check. The next plan SHALL count transfers another process makes after the gate block.
 
 #### Scenario: Transfer by another process after the gate
 - **WHEN** a plan transfers 600 USDC under a 1,000 USDC cap whose window holds 300 USDC at the gate block, and another process sends the recipient 200 USDC after the gate block and before the transfer is included
@@ -642,6 +642,13 @@ A payout SHALL be admitted against its cap after routing, at its exact amount: t
 #### Scenario: Converted payout over its cap
 - **WHEN** a recipient leg's bucket holds 30 USDC and AERO that routing converts to USDC with an enforced minimum of 80 USDC, the cap is 100 USDC per period, and the window holds nothing
 - **THEN** the exact payout is 110 USDC, over the cap, so the transfer is blocked with `E6103`, the plan holds no swap of that AERO, and the bucket's USDC and AERO earmarks stay spendable
+
+### Requirement: Admission finalizes payout intents before binding
+The planner SHALL route payout candidates even when they hold zero units of the target asset. Admission SHALL emit the final typed intent set and execution order. Binding and identity calculation SHALL use those outputs.
+
+#### Scenario: Payout funded entirely by conversion
+- **WHEN** a recipient bucket holds only AERO and routing converts it to USDC with an enforced minimum of 80 USDC under an unused cap of 100 USDC
+- **THEN** the final intent set includes one executable transfer of 80 USDC, ordered after its approval and swap, and the approved calldata and identities use that final transfer
 
 ### Requirement: Swap surplus stays with its destination
 Swap output above the enforced minimum SHALL be earmarked from the receipt as a residual earmark locked to the destination of the bucket that paid for the swap, and spent with that destination's next opened policy round.
@@ -682,9 +689,27 @@ On an atomic holder, a due harvest SHALL be simulated first as a preview at the 
 - **WHEN** a harvest is due on a Safe
 - **THEN** one batch claims, swaps, increases and allocates, opened by the snapshot and closed by the guard
 
+### Requirement: Safe policy passes use frozen preview eligibility
+Each Safe policy pass after preview SHALL filter candidate sources to the successful preview set before computing their swap-batch share. An empty preview set SHALL keep the due set empty for that plan.
+
+#### Scenario: Repricing would add an unpreviewed harvest
+- **WHEN** two Safe sources have zero principal, rewards worth 100 and 40, harvest costs of 2 each and a fee-drag limit of 10%, the swap batch estimate of 6 makes only the first source due, and simulation reprices the swap batch to 2
+- **THEN** the first source is tested with the full batch cost of 2 and remains due. The second source stays unclaimed and contributes no projected bucket inputs
+
 ### Requirement: Projected proceeds settle into earmarks
-At settlement each receipt proceed SHALL be matched to its projected spend by source, origin and asset; every leg's earmark receives its projected part, recorded as spent, plus its share of the excess as a residual earmark, so every unit stays in the policy's earmarks.
+Settlement SHALL split each actual receipt proceed across the declared legs before applying executed projected debits. Debits SHALL match shares by source, origin, asset and leg in receipt log order. A share on a leg without a matching executed debit SHALL remain `Harvest`. A leg with executed projected debits SHALL record its own spent amount and retain each positive remainder as `Residual`.
 
 #### Scenario: Claim larger than projected
-- **WHEN** a Safe batch spent 99.5 AERO of projected emissions and the receipt shows 100.2 AERO
-- **THEN** the 0.7 AERO excess is split by the legs into residual earmarks and the projected 99.5 is recorded as spent
+- **WHEN** a Safe batch spent 99.5 AERO of projected emissions across all legs and their actual shares cover those debits out of the receipt’s 100.2 AERO
+- **THEN** spends sum to 99.5 AERO and the legs’ residuals sum to 0.7 AERO
+
+#### Scenario: One Safe payout is capped
+- **WHEN** a Safe harvest returns 100 units for an equal source and recipient split, the source spends its projected 50 units, and the recipient fails its payout cap
+- **THEN** settlement records 50 spent by the source and 50 unspent `Harvest` for the recipient
+
+### Requirement: Projected debits require per-leg coverage
+The gate SHALL refuse a Safe batch before signing if a leg’s simulated shares cannot cover its projected debit. Settlement SHALL refuse an included receipt whose per-leg shares cannot cover its executed debits, leaving the records untouched.
+
+#### Scenario: A receipt has sufficient total proceeds but a leg falls short
+- **WHEN** a policy splits each of two one-unit receipt logs equally with remainder to the last leg, and the first leg has an executed projected debit of one unit
+- **THEN** settlement refuses the debit with `E7105` and leaves the records untouched

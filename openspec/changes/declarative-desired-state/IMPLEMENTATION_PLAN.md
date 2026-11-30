@@ -422,7 +422,7 @@ position "usdc_usdt_cl" {
 - **Dust.** A bucket below its leg's minimum carries over in the earmark table until it is worth moving.
 - **External recipients are the riskiest primitive.**
   - A `recipient` is a named block. It must be listed in the mandate, which also caps the outflow per period, and every leg to it names `as`, an ERC-20 asset that cap covers (design §3.2, revision 5.1).
-  - A leg moves only earmarked proceeds, never principal. The earmark table guarantees it by construction; at inclusion it is an exact transfer amount on an EOA and the guard's spend check on a Safe.
+  - A leg moves only earmarked proceeds. The sealed ERC-20 transfer calldata fixes its amount for either holder. The Safe guard also checks the per-asset batch net decrease.
   - Changing a recipient address changes the intent, so it needs a fresh approval, and the plan prints the address in full.
   - A Caliber can pay an external recipient only if its leaf set contains that transfer.
 - **Accounting** records the outflow as a distribution, not a loss.
