@@ -117,8 +117,10 @@ impl ResourceTypeRef {
 ///
 /// Built only through [`ResourceAddress::new`] or [`FromStr`], so the name is always an
 /// identifier and the key always 1 to [`MAX_INSTANCE_KEY_LEN`] characters of `[A-Za-z0-9_-]`.
-/// Serialises as its display text. Ordered by name, then key, an unindexed address first.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Serialises as its display text and is ordered by the bytes of that text, so a
+/// `BTreeMap<ResourceAddress, _>`, a sort of the written strings and a store keyed by the text
+/// all agree (`position.a` < `position.a0` < `position.a["k"]` < `position.a_`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ResourceAddress {
     name: String,
     key: Option<String>,
@@ -163,6 +165,30 @@ impl ResourceAddress {
     pub fn write_canonical(&self, w: &mut CanonicalWriter) {
         w.write_str(&self.to_string());
     }
+
+    /// Bytes of the display text after the shared `position.` prefix.
+    fn text_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        let index = self.key.iter().flat_map(|key| {
+            b"[\""
+                .iter()
+                .copied()
+                .chain(key.bytes())
+                .chain(b"\"]".iter().copied())
+        });
+        self.name.bytes().chain(index)
+    }
+}
+
+impl Ord for ResourceAddress {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.text_bytes().cmp(other.text_bytes())
+    }
+}
+
+impl PartialOrd for ResourceAddress {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl FromStr for ResourceAddress {
@@ -174,10 +200,13 @@ impl FromStr for ResourceAddress {
         let Some((name, index)) = rest.split_once('[') else {
             return Self::new(rest, None);
         };
-        let key = index
+        let (key, tail) = index
             .strip_prefix('"')
-            .and_then(|quoted| quoted.strip_suffix("\"]"))
+            .and_then(|quoted| quoted.split_once('"'))
             .ok_or_else(malformed)?;
+        if tail != "]" {
+            return Err(malformed());
+        }
         Self::new(name, Some(key))
     }
 }
@@ -274,7 +303,7 @@ impl PartialOrd for EarmarkKey {
 }
 
 #[cfg(test)]
-mod tests {
+mod resource_address_tests {
     use alloy_primitives::b256;
     use proptest::prelude::*;
     use serde::de::DeserializeOwned;
@@ -316,6 +345,19 @@ mod tests {
             prop_assert_eq!(parsed.name(), name.as_str());
             prop_assert_eq!(parsed.key(), key.as_deref());
             prop_assert_eq!(json_round_trip(&addr), addr);
+        }
+
+        #[test]
+        fn resource_address_order_is_display_text_order(
+            a in "[a-c_][a-c0-9_]{0,3}",
+            b in "[a-c_][a-c0-9_]{0,3}",
+            ka in proptest::option::of("[a-c0-9_-]{1,3}"),
+            kb in proptest::option::of("[a-c0-9_-]{1,3}"),
+        ) {
+            let left = ResourceAddress::new(&a, ka.as_deref()).expect("valid by construction");
+            let right = ResourceAddress::new(&b, kb.as_deref()).expect("valid by construction");
+            prop_assert_eq!(left.cmp(&right), left.to_string().cmp(&right.to_string()));
+            prop_assert_eq!(left == right, left.to_string() == right.to_string());
         }
 
         #[test]
@@ -392,6 +434,9 @@ mod tests {
             "position.mag7[\"nvda\"",
             "position.mag7[\"nvda\"]x",
             "position.mag7['nvda']",
+            "position.a[\"b\"][\"c\"]",
+            "position.a[\"b\"]\"]",
+            "position.a[\"b\"]]\"]",
         ] {
             assert_eq!(
                 text.parse::<ResourceAddress>(),
@@ -430,12 +475,17 @@ mod tests {
     }
 
     #[test]
-    fn resource_address_orders_by_name_then_key() {
+    fn resource_address_orders_by_display_text() {
         let mut addrs = [
             address("b", None),
+            address("a_", None),
             address("a", Some("z")),
+            address("a0", None),
             address("a", None),
             address("a", Some("b")),
+            address("pool", Some("x")),
+            address("pool2", None),
+            address("aZ", None),
         ];
         addrs.sort();
         let texts: Vec<String> = addrs.iter().map(ToString::to_string).collect();
@@ -443,11 +493,19 @@ mod tests {
             texts,
             [
                 "position.a",
+                "position.a0",
+                "position.aZ",
                 "position.a[\"b\"]",
                 "position.a[\"z\"]",
-                "position.b"
+                "position.a_",
+                "position.b",
+                "position.pool2",
+                "position.pool[\"x\"]",
             ]
         );
+        let mut by_text = texts.clone();
+        by_text.sort();
+        assert_eq!(texts, by_text, "struct order is text order");
     }
 
     #[test]
