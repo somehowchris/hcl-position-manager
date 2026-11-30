@@ -1,13 +1,13 @@
 //! Fork-proof node launch (design §11.1, §11.3).
 //!
 //! This module decides which `anvil` build serves a proof ([`AnvilNode`]), what state it starts
-//! from ([`ForkSource`]) and the exact command line ([`anvil_args`], a pure function). It also
+//! from ([`ForkSource`]) and the exact command line ([`launch_args`], a pure function). It also
 //! owns the node process, which it stops with `SIGTERM` and kills with `SIGKILL` only after a
 //! five-second grace period, because Foundry writes its fork RPC cache
 //! (`~/.foundry/cache/rpc/<chain>/<block>`) only on a clean exit. What a pinned build must be,
 //! and how the harness checks it, lives in [`crate::pins`].
 //!
-//! The harness never passes an impersonation or state-cheat flag: [`anvil_args`] emits only the
+//! The harness never passes an impersonation or state-cheat flag: [`launch_args`] emits only the
 //! flags written out in it, and a unit test checks every node and source combination against a
 //! closed flag allowlist (ADR-003).
 //!
@@ -214,7 +214,7 @@ impl fmt::Display for PinnedForkBlock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
     clippy::exhaustive_enums,
-    reason = "closed set of node start states; anvil_args matches on every one (design §11.1)"
+    reason = "closed set of node start states; launch_args matches on every one (design §11.1)"
 )]
 pub enum ForkSource {
     /// An unforked genesis (offline proofs, zero network calls).
@@ -416,7 +416,7 @@ impl AnvilLaunchConfig {
 /// --compute-units-per-second 300`. There is no `--silent`: the harness waits for the node's own
 /// `Listening on 127.0.0.1:<p>` line before it sends any RPC.
 #[must_use]
-pub fn anvil_args(cfg: &AnvilLaunchConfig, port: u16) -> Vec<OsString> {
+pub fn launch_args(cfg: &AnvilLaunchConfig, port: u16) -> Vec<OsString> {
     let mut args = Vec::with_capacity(24);
     push_flag(&mut args, "--host", "127.0.0.1");
     push_flag(&mut args, "--port", port.to_string());
@@ -752,7 +752,7 @@ pub(crate) struct NodeProcess {
 
 impl NodeProcess {
     /// Launches `executable` (what [`AnvilNode::qualify`] returned for `cfg.node`) with
-    /// [`anvil_args`] on `port`, through [`NodeExecutable::command`]. Standard error goes to an
+    /// [`launch_args`] on `port`, through [`NodeExecutable::command`]. Standard error goes to an
     /// anonymous temporary file read back by [`Self::stderr_tail`]; standard output goes to a
     /// pipe that a thread drains and discards (the banner holds the dev keys), keeping only the
     /// node's `Listening on` line.
@@ -777,7 +777,7 @@ impl NodeProcess {
                 reason,
             })?;
         command
-            .args(anvil_args(cfg, port))
+            .args(launch_args(cfg, port))
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
         let mut child = run_retrying_busy(|| {
@@ -1194,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn anvil_args_base_denim_fork_matches_the_design() {
+    fn launch_args_base_denim_fork_matches_the_design() {
         let cfg = AnvilLaunchConfig::base_denim_fork(
             PathBuf::from("/opt/base-anvil/v1.5.1"),
             String::from(URL),
@@ -1202,7 +1202,7 @@ mod tests {
             PathBuf::from("/var/cache/hpm-anvil"),
         );
         assert_eq!(
-            strings(&anvil_args(&cfg, 18_545)),
+            strings(&launch_args(&cfg, 18_545)),
             argv(&format!(
                 "--host 127.0.0.1 --port 18545 --chain-id 8453 --base denim --optimism \
                  --fork-url {URL} --fork-block-number 64184800 --cache-path /var/cache/hpm-anvil \
@@ -1219,11 +1219,11 @@ mod tests {
     }
 
     #[test]
-    fn anvil_args_local_stock_matches_the_legacy_launch() {
+    fn launch_args_local_stock_matches_the_legacy_launch() {
         let cfg = AnvilLaunchConfig::local_mainnet();
         let timestamp = MAINNET_BPO2_TIMESTAMP.saturating_add(3_600);
         assert_eq!(
-            strings(&anvil_args(&cfg, 4_000)),
+            strings(&launch_args(&cfg, 4_000)),
             argv(&format!(
                 "--host 127.0.0.1 --port 4000 --chain-id 1 --number 25000000 \
                  --timestamp {timestamp} --base-fee 1000000000"
@@ -1235,7 +1235,7 @@ mod tests {
     }
 
     #[test]
-    fn anvil_args_unpinned_live_fork_stays_stock() {
+    fn launch_args_unpinned_live_fork_stays_stock() {
         let cfg = AnvilLaunchConfig::live_fork(Chain::Base, String::from(URL));
         assert_eq!(
             cfg.node,
@@ -1243,7 +1243,7 @@ mod tests {
             "live_fork stays Stock"
         );
         assert_eq!(
-            strings(&anvil_args(&cfg, 9)),
+            strings(&launch_args(&cfg, 9)),
             argv(&format!(
                 "--host 127.0.0.1 --port 9 --chain-id 8453 --fork-url {URL}"
             )),
@@ -1253,9 +1253,9 @@ mod tests {
     }
 
     #[test]
-    fn anvil_args_every_node_and_source_uses_only_allowed_flags() {
+    fn launch_args_every_node_and_source_uses_only_allowed_flags() {
         for cfg in every_config() {
-            let args = strings(&anvil_args(&cfg, 31_337));
+            let args = strings(&launch_args(&cfg, 31_337));
             let mut rest = args.iter();
             while let Some(arg) = rest.next() {
                 assert!(
@@ -1278,9 +1278,9 @@ mod tests {
     }
 
     #[test]
-    fn anvil_args_every_node_and_source_sets_identity_flags_once() {
+    fn launch_args_every_node_and_source_sets_identity_flags_once() {
         for cfg in every_config() {
-            let args = strings(&anvil_args(&cfg, 31_337));
+            let args = strings(&launch_args(&cfg, 31_337));
             assert!(
                 !args.iter().any(|a| a == "--silent"),
                 "the node announces its listener: {args:?}"
@@ -1303,9 +1303,9 @@ mod tests {
     }
 
     #[test]
-    fn anvil_args_base_flags_iff_base_aware() {
+    fn launch_args_base_flags_iff_base_aware() {
         for cfg in every_config() {
-            let args = strings(&anvil_args(&cfg, 1));
+            let args = strings(&launch_args(&cfg, 1));
             let base_aware = matches!(cfg.node, AnvilNode::BaseAware { .. });
             assert_eq!(
                 flag_value(&args, "--base"),
@@ -1321,9 +1321,9 @@ mod tests {
     }
 
     #[test]
-    fn anvil_args_source_flags_match_the_source() {
+    fn launch_args_source_flags_match_the_source() {
         for cfg in every_config() {
-            let args = strings(&anvil_args(&cfg, 1));
+            let args = strings(&launch_args(&cfg, 1));
             let has = |flag: &str| args.iter().any(|a| a == flag);
             match &cfg.source {
                 ForkSource::Local {
@@ -1375,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn anvil_args_startup_timeouts_follow_node_and_source() {
+    fn launch_args_startup_timeouts_follow_node_and_source() {
         for cfg in every_config() {
             let expected = match (&cfg.node, &cfg.source) {
                 (_, ForkSource::Local { .. }) => Duration::from_secs(15),
@@ -1387,7 +1387,7 @@ mod tests {
     }
 
     #[test]
-    fn anvil_args_base_aware_node_runs_only_a_pinned_base_fork() {
+    fn launch_args_base_aware_node_runs_only_a_pinned_base_fork() {
         for cfg in every_config() {
             let base_aware = matches!(cfg.node, AnvilNode::BaseAware { .. });
             let pinned = matches!(cfg.source, ForkSource::Remote { .. });

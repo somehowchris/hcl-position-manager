@@ -159,14 +159,20 @@ jobs:
       - name: Run live fork proofs
         id: proofs
         shell: bash
+        env:
+          HPM_ERPC_URL: ${{ vars.HPM_ERPC_URL }}
         run: |
           set -euo pipefail
-          filter=()
+          filter='all()'
           if [ -z "${HPM_MAINNET_FORK_URL}" ]; then
             echo "::notice title=Mainnet fork proofs skipped::HPM_MAINNET_FORK_URL is not set; the live Ethereum mainnet proofs did not run."
-            filter=(-E 'not test(/^live_mainnet_/)')
+            filter+=' and not test(/^live_mainnet_/)'
           fi
-          cargo nextest run -p hpm-fork-proofs -p hpm-cli --locked --profile fork --run-ignored only "${filter[@]}"
+          if [ -z "${HPM_ERPC_URL}" ]; then
+            echo "::notice title=B20 parity proof skipped::HPM_ERPC_URL is not set for the independent Base archive oracle."
+            filter+=' and not binary(b20_read_parity)'
+          fi
+          cargo nextest run -p hpm-fork-proofs -p hpm-cli --locked --profile fork --run-ignored only -E "$filter"
 
       - name: Save the fork RPC cache
         if: always() && steps.proofs.outcome != 'skipped'

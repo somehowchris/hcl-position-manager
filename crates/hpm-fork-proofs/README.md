@@ -15,6 +15,7 @@ The harness is built to withstand accidental interference, and to make it imposs
 - **Child crashes.** A node that exits is never replaced without notice. Every later request is refused, and `finish` reports the exit.
 - **Cancellation.**
   - A clock advance dropped inside its pair, or before it has shown its gate after the move, is abandoned. The harness retires its link, freezes the node (or kills it when the stop cannot be confirmed) and refuses every later call.
+  - Standalone mining uses the same retirement guard until it confirms the requested head.
   - A dropped send still reaches the node and stays unsettled until its receipt is seen. The next writer waits for that receipt; a transaction that never settles freezes the node and retires the harness.
 - **Stale files from killed runs.** Checked copies live in a private 0700 root, `$TMPDIR/hpm-fork-proofs-<uid>`. Each copy's lock file is held by its process until the copy is removed. A later qualification removes only copies whose lock is free, and from those only the copy and its lock file.
 - **A slow or flaky RPC.**
@@ -40,7 +41,4 @@ What such a process can still do:
 - talk to the node's port directly instead of through the gateway;
 - take a port the moment it is freed.
 
-Without `/proc` (macOS) two more gaps remain:
-
-- the link can only check that the child is not reaped, so a request can still reach another process between an exiting child's socket close and its reaping;
-- a copy runs from its path after a check of its identity and digest, which leaves a short window between that check and the exec.
+Fork execution requires Linux with readable `/proc` listener and descriptor tables. The harness refuses startup when it cannot verify which child owns the listener. Binary qualification can still recheck file identity and digest on platforms that lack descriptor-based execution.

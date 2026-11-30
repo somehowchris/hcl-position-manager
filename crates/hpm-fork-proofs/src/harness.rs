@@ -2,7 +2,7 @@
 //!
 //! Strictly enforces:
 //! - Zero account impersonation and zero balance, storage, code or nonce cheats: the node is
-//!   launched only with the flags of [`crate::node::anvil_args`], and the only clock control is
+//!   launched only with the flags of [`crate::node::launch_args`], and the only clock control is
 //!   [`crate::clock::ChainClock`] (ADR-003 amendment 1).
 //! - ALL local EOA funding transfers, contract deployments, competing transactions, and `DeFi`
 //!   execution bundles are real ECDSA-signed EIP-1559 transactions (`eth_sendRawTransaction`)
@@ -71,7 +71,9 @@ use crate::fixtures::{
     load_guard_creation_bytecode,
 };
 use crate::gateway::Gateway;
-use crate::link::{LinkError, NodeLink, NodeMethod, Retirement, decode};
+use crate::link::{
+    LinkError, NodeLink, NodeMethod, Retirement, decode, listener_inspection_available,
+};
 use crate::node::{
     ANVIL_GENESIS_ACCOUNT0_KEY_HEX, AnvilLaunchConfig, ForkSource, Frozen, NodeProcess,
     PinnedForkBlock, ProofRole, Stopped, admit_account, lost_port_race,
@@ -190,7 +192,7 @@ impl fmt::Debug for EphemeralAnvilHarness {
 impl EphemeralAnvilHarness {
     /// Spawns a fresh ephemeral `anvil` (`cfg.node`, run from the executable
     /// [`crate::AnvilNode::qualify`] returns) on `127.0.0.1:<free_port>` with the flags of
-    /// [`crate::node::anvil_args`], waits until the child reports listening on that address, and
+    /// [`crate::node::launch_args`], waits until the child reports listening on that address, and
     /// then until its JSON-RPC serves canonical headers. When the reserved port is taken before
     /// the node binds it, the harness retries on a new port. A pinned fork must then serve
     /// exactly its pinned block as head.
@@ -202,9 +204,17 @@ impl EphemeralAnvilHarness {
     /// cannot be executed,
     /// [`ForkProofError::ForkPin`] when a pinned fork's head is not the pin,
     /// [`ForkProofError::Timeout`] when the node does not answer within `cfg.startup_timeout`, and
-    /// [`ForkProofError::AnvilProcess`] when it exits early or keeps losing the port race.
+    /// [`ForkProofError::AnvilProcess`] when listener ownership cannot be verified, the node
+    /// exits early, or it keeps losing the port race.
     pub async fn spawn(cfg: AnvilLaunchConfig) -> Result<Self, ForkProofError> {
         cfg.validate()?;
+        if !listener_inspection_available(Path::new("/proc")) {
+            return Err(ForkProofError::AnvilProcess {
+                detail: String::from(
+                    "fork proofs require Linux /proc listener ownership inspection",
+                ),
+            });
+        }
         // Copying, hashing and running the build blocks; keep it off the async workers.
         let (cfg, qualified) = tokio::task::spawn_blocking(move || {
             let qualified = cfg.node.qualify();
@@ -388,11 +398,10 @@ impl EphemeralAnvilHarness {
         self.node.require_running()
     }
 
-    /// Retires the link for an abandoned clock advance, then freezes the node (`SIGSTOP`, every
+    /// Retires the link for an abandoned clock write, then freezes the node (`SIGSTOP`, every
     /// thread confirmed stopped), or kills it when the stop cannot be confirmed.
-    pub(crate) fn abandon_node(&self, gate: &'static str, secs: u64) -> std::io::Result<Frozen> {
-        self.link
-            .retire(Retirement::AbandonedAdvance { gate, secs });
+    pub(crate) fn abandon_node(&self, reason: Retirement) -> std::io::Result<Frozen> {
+        self.link.retire(reason);
         self.node.freeze()
     }
 
@@ -2232,6 +2241,15 @@ mod tests {
                 .is_err_and(permit_held),
             "one permit at a time"
         );
+        let queued = sign_eoa_tx_to_raw_rlp(&sender, &TxEip1559 { nonce: 1, ..tx }).unwrap();
+        assert_pending_duplicate_is_refused(
+            &harness,
+            &handed_out,
+            AlloyBytes::from(queued.raw_eip2718),
+            queued.tx_hash,
+        )
+        .await;
+
         let sent: B256 = handed_out
             .request(
                 "eth_sendRawTransaction",
@@ -2252,6 +2270,34 @@ mod tests {
         assert!(receipt.status(), "the permitted send landed");
         harness.create_funded_eoa(U256::from(1_u8)).await.unwrap();
         harness.finish().await.unwrap();
+    }
+
+    async fn assert_pending_duplicate_is_refused(
+        harness: &EphemeralAnvilHarness,
+        client: &RpcClient,
+        queued_raw: AlloyBytes,
+        expected_hash: B256,
+    ) {
+        let queued_hash: B256 = client
+            .request("eth_sendRawTransaction", (queued_raw.clone(),))
+            .await
+            .unwrap();
+        assert_eq!(queued_hash, expected_hash);
+        let receipt: Option<TransactionReceipt> = client
+            .request("eth_getTransactionReceipt", (queued_hash,))
+            .await
+            .unwrap();
+        assert!(receipt.is_none(), "nonce gap keeps the transaction pending");
+        let duplicate = client
+            .request::<_, B256>("eth_sendRawTransaction", (queued_raw,))
+            .await
+            .unwrap_err();
+        assert!(
+            duplicate
+                .to_string()
+                .contains("already has an unsettled submission")
+        );
+        assert_eq!(harness.chain_writes().unsettled(), [queued_hash]);
     }
 
     /// P2-5: the gateway the harness hands out serves reads and signed sends, and nothing else:
@@ -2286,7 +2332,7 @@ mod tests {
                 "debug_traceCall",
                 serde_json::json!([{ "to": someone }, "latest"]),
             ),
-            ("EVM_MINE", serde_json::json!([])),
+            ("ETH_BLOCKNUMBER", serde_json::json!([])),
         ] {
             let err = client
                 .request::<_, serde_json::Value>(method, params)
@@ -2416,7 +2462,13 @@ mod tests {
         harness.chain_writes().record_submitted(ghost);
         let clock = crate::clock::ChainClock::new(&harness).unwrap();
 
-        let mined = clock.mine(1).await;
+        let mut sent = harness
+            .link()
+            .pause_after_send(NodeMethod::GetTransactionReceipt);
+        let mined = tokio::time::timeout(Duration::from_secs(2), clock.mine(1))
+            .await
+            .expect("settlement timeout includes a stalled receipt RPC");
+        sent.try_recv().expect("receipt request reached the node");
 
         assert!(
             matches!(&mined, Err(ForkProofError::Write(WriteRefusal::Unsettled { tx_hash })) if *tx_hash == ghost),

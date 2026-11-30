@@ -51,7 +51,7 @@ pub struct NodeBuildPin {
 impl NodeBuildPin {
     /// The pinned `anvil` SHA-256 for the platform `os`/`arch` (`std::env::consts` names).
     #[must_use]
-    pub fn anvil_digest(&self, os: &str, arch: &str) -> Option<B256> {
+    pub fn digest_for_platform(&self, os: &str, arch: &str) -> Option<B256> {
         self.anvil_digests
             .iter()
             .find(|row| row.os == os && row.arch == arch)
@@ -627,7 +627,7 @@ pub(crate) fn qualify_build(
 ) -> Result<NodeExecutable, BinaryRefusal> {
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let expected = pin
-        .anvil_digest(os, arch)
+        .digest_for_platform(os, arch)
         .ok_or(BinaryRefusal::UnpinnedPlatform { os, arch })?;
     stage_and_qualify(bin_dir, pin, expected)
 }
@@ -1504,14 +1504,17 @@ mod tests {
         );
         assert_eq!(
             BASE_ANVIL_BUILD
-                .anvil_digest("linux", "x86_64")
+                .digest_for_platform("linux", "x86_64")
                 .map(|d| d.to_string()),
             Some(String::from(
                 "0xd62576b709edf9a605b8d0d68707f1454c20f1e1c451db312951138ae46f05b8"
             )),
             "the attested linux-x86_64 anvil"
         );
-        assert_eq!(BASE_ANVIL_BUILD.anvil_digest("windows", "x86_64"), None);
+        assert_eq!(
+            BASE_ANVIL_BUILD.digest_for_platform("windows", "x86_64"),
+            None
+        );
     }
 
     #[test]
@@ -1612,7 +1615,8 @@ mod tests {
             format!("{}  anvil\n", hex::encode(digest(build.path()))),
         )
         .unwrap();
-        let pinned = BASE_ANVIL_BUILD.anvil_digest(std::env::consts::OS, std::env::consts::ARCH);
+        let pinned =
+            BASE_ANVIL_BUILD.digest_for_platform(std::env::consts::OS, std::env::consts::ARCH);
         let refused = refusal(&base_aware(build.path()));
         match pinned {
             Some(pinned) => assert!(
@@ -2175,7 +2179,7 @@ mod tests {
             }
         };
         let unpinned_platform = BASE_ANVIL_BUILD
-            .anvil_digest(std::env::consts::OS, std::env::consts::ARCH)
+            .digest_for_platform(std::env::consts::OS, std::env::consts::ARCH)
             .is_none();
         for report in [PINNED_REPORT, STOCK_REPORT] {
             let build = fake_build(report, 0);

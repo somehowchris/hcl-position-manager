@@ -33,7 +33,7 @@
 //! ```compile_fail
 //! # use hpm_fork_proofs::{NodeLink, NodeMethod};
 //! fn does_not_compile(link: &NodeLink) {
-//!     let _cheat = link.request::<_, serde_json::Value>("anvil_setBalance", ());
+//!     let _read = link.request::<_, serde_json::Value>("eth_chainId", ());
 //! }
 //! ```
 //!
@@ -44,6 +44,7 @@
 use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::{B256, Bytes};
@@ -182,6 +183,12 @@ pub enum Retirement {
         /// Its seconds.
         secs: u64,
     },
+    /// Standalone mining stopped before the requested head was confirmed.
+    #[error("mining {blocks} blocks stopped before the resulting head was confirmed")]
+    AbandonedMine {
+        /// Number of blocks requested.
+        blocks: u64,
+    },
     /// A submitted transaction never showed a receipt, so it may still land in any later block
     /// (the node is frozen).
     #[error("transaction {tx_hash} was submitted but never settled")]
@@ -268,20 +275,24 @@ pub struct NodeLink {
     child: Arc<NodeChild>,
     listener: OnceLock<Listener>,
     retired: watch::Sender<Option<Retirement>>,
+    #[cfg(test)]
+    pause_after_send: parking_lot::Mutex<Option<(NodeMethod, tokio::sync::oneshot::Sender<()>)>>,
 }
 
 /// How the link knows the child still holds its listening socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Listener {
-    /// The child's descriptor `fd` names socket inode `inode` (Linux `/proc`).
-    Socket {
-        /// The descriptor in the child.
-        fd: u64,
-        /// The socket's inode.
-        inode: u64,
-    },
-    /// No `/proc` to read: the link checks only that the child is not reaped.
-    Unwitnessed,
+struct Listener {
+    /// The descriptor in the child.
+    fd: u64,
+    /// The socket's inode.
+    inode: u64,
+}
+
+/// Whether the host exposes the listener table and descriptor inspection required by the link.
+pub(crate) fn listener_inspection_available(proc: &Path) -> bool {
+    cfg!(target_os = "linux")
+        && proc.join("self/net/tcp").is_file()
+        && proc.join("self/fd").is_dir()
 }
 
 impl fmt::Debug for NodeLink {
@@ -291,7 +302,7 @@ impl fmt::Debug for NodeLink {
             .field("child", &self.child)
             .field("listener", &self.listener.get())
             .field("retired", &*self.retired.borrow())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -303,6 +314,8 @@ impl NodeLink {
             child,
             listener: OnceLock::new(),
             retired: watch::Sender::new(None),
+            #[cfg(test)]
+            pause_after_send: parking_lot::Mutex::new(None),
         }
     }
 
@@ -311,20 +324,16 @@ impl NodeLink {
     ///
     /// # Errors
     ///
-    /// Returns [`LinkError::NotListening`] when `/proc` exists but shows no such listening socket
-    /// among the child's descriptors.
+    /// Returns [`LinkError::NotListening`] if the listener cannot be verified among the child's
+    /// descriptors.
     pub(crate) fn witness_listener(&self) -> Result<(), LinkError> {
-        let listener = if std::path::Path::new("/proc/self/fd").is_dir() {
-            listening_socket(self.child.pid(), self.port)
-                .ok()
-                .flatten()
-                .ok_or(LinkError::NotListening {
-                    method: NodeMethod::BlockNumber,
-                    pid: self.child.pid(),
-                })?
-        } else {
-            Listener::Unwitnessed
-        };
+        let listener = listening_socket(self.child.pid(), self.port)
+            .ok()
+            .flatten()
+            .ok_or(LinkError::NotListening {
+                method: NodeMethod::BlockNumber,
+                pid: self.child.pid(),
+            })?;
         let _first = self.listener.set(listener);
         Ok(())
     }
@@ -333,6 +342,27 @@ impl NodeLink {
     #[cfg(test)]
     pub(crate) const fn port(&self) -> u16 {
         self.port
+    }
+
+    /// For one request of this method, signal after writing it to the node and stall its reply.
+    #[cfg(test)]
+    pub(crate) fn pause_after_send(
+        &self,
+        method: NodeMethod,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (sent, receiver) = tokio::sync::oneshot::channel();
+        *self.pause_after_send.lock() = Some((method, sent));
+        receiver
+    }
+
+    #[cfg(test)]
+    fn sent_notification(&self, method: NodeMethod) -> Option<tokio::sync::oneshot::Sender<()>> {
+        let mut pause = self.pause_after_send.lock();
+        if pause.as_ref().is_some_and(|(wanted, _)| *wanted == method) {
+            pause.take().map(|(_, sent)| sent)
+        } else {
+            None
+        }
     }
 
     /// Retires the link for `reason` (the first reason stays): every later request is refused
@@ -426,8 +456,7 @@ impl NodeLink {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))
             .await
             .map_err(transport)?;
-        // The connection completed. If the child still runs, it held the port all along, so the
-        // connection is to its listener; otherwise nothing is written.
+        // Check that the child still holds the witnessed listener after the connect.
         self.require_child(method)?;
         let head = format!(
             "POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n\
@@ -438,6 +467,11 @@ impl NodeLink {
         stream.write_all(head.as_bytes()).await.map_err(transport)?;
         stream.write_all(body).await.map_err(transport)?;
         stream.flush().await.map_err(transport)?;
+        #[cfg(test)]
+        if let Some(sent) = self.sent_notification(method) {
+            let _ = sent.send(());
+            std::future::pending::<()>().await;
+        }
         let mut response = Vec::new();
         (&mut stream)
             .take(MAX_RESPONSE_BYTES)
@@ -451,12 +485,12 @@ impl NodeLink {
     fn require_child(&self, method: NodeMethod) -> Result<(), LinkError> {
         let pid = self.child.pid();
         let gone = |state: String| LinkError::NodeExited { method, pid, state };
-        match self.listener.get() {
-            None => return Err(LinkError::NotListening { method, pid }),
-            Some(Listener::Socket { fd, inode }) if !holds_socket(pid, *fd, *inode) => {
-                return Err(gone(String::from("no longer holds its listening socket")));
-            }
-            Some(Listener::Socket { .. } | Listener::Unwitnessed) => {}
+        let listener = self
+            .listener
+            .get()
+            .ok_or(LinkError::NotListening { method, pid })?;
+        if !holds_socket(pid, listener.fd, listener.inode) {
+            return Err(gone(String::from("no longer holds its listening socket")));
         }
         match self.child.exit_status() {
             Ok(None) => Ok(()),
@@ -489,7 +523,7 @@ fn listening_socket(pid: u32, port: u16) -> io::Result<Option<Listener>> {
             continue;
         };
         if holds_socket(pid, fd, inode) {
-            return Ok(Some(Listener::Socket { fd, inode }));
+            return Ok(Some(Listener { fd, inode }));
         }
     }
     Ok(None)
@@ -629,29 +663,35 @@ mod tests {
     use crate::clock::{INCREASE_TIME, MINE};
 
     #[test]
+    fn link_requires_listener_inspection() {
+        assert!(!listener_inspection_available(
+            tempfile::tempdir().unwrap().path()
+        ));
+    }
+
+    #[test]
     fn link_methods_are_the_closed_c8_set() {
         let names: Vec<&str> = NodeMethod::ALL.into_iter().map(NodeMethod::name).collect();
-        for name in &names {
-            assert!(
-                name.starts_with("eth_")
-                    || *name == "web3_clientVersion"
-                    || [INCREASE_TIME, MINE].contains(name),
-                "{name} is outside ADR-003 C8"
-            );
-            assert!(
-                !name.starts_with("anvil_") && !name.starts_with("hardhat_"),
-                "{name}"
-            );
-        }
-        let clock: Vec<&str> = names
-            .iter()
-            .copied()
-            .filter(|name| name.starts_with("evm_"))
-            .collect();
         assert_eq!(
-            clock,
-            [INCREASE_TIME, MINE],
-            "the clock RPCs are the only evm_ methods"
+            names,
+            [
+                "web3_clientVersion",
+                "eth_chainId",
+                "eth_blockNumber",
+                "eth_getBlockByNumber",
+                "eth_getBlockByHash",
+                "eth_getBalance",
+                "eth_getCode",
+                "eth_getStorageAt",
+                "eth_getTransactionCount",
+                "eth_getTransactionReceipt",
+                "eth_getLogs",
+                "eth_call",
+                "eth_sendRawTransaction",
+                INCREASE_TIME,
+                MINE,
+            ],
+            "ADR-003 C8 defines the full method set"
         );
         let writes: Vec<NodeMethod> = NodeMethod::ALL
             .into_iter()
@@ -665,10 +705,6 @@ mod tests {
                 NodeMethod::Mine
             ]
         );
-        let mut unique = names.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(unique.len(), names.len(), "no method twice");
     }
 
     #[test]
@@ -687,7 +723,7 @@ mod tests {
             "debug_traceCall",
             "personal_sign",
             "eth_signTransaction",
-            "EVM_MINE",
+            "ETH_CHAINID",
             "",
         ] {
             assert_eq!(NodeMethod::handed_out(name), None, "{name} is not served");
