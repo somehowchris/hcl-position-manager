@@ -57,11 +57,14 @@ hpm-runtime = { path = "crates/hpm-runtime" }
 hpm-api = { path = "crates/hpm-api" }
 
 # === Qualified EVM / REVM / Alloy / Base Stack (Single Family, Zero secp256k1) ===
-revm = { version = "=42.0.1", default-features = false, features = ["std", "c-kzg", "blst", "portable", "memory_limit"] }
-revm-inspectors = { version = "0.42.2", default-features = false, features = ["std"] }
-alloy-evm = { version = "=0.38.0", default-features = false, features = ["std"] }
-base-common-evm = { git = "https://github.com/base/base", rev = "5034ef80bc90261ff6c4841fdf4baed34283abad", default-features = false }
-base-common-chains = { git = "https://github.com/base/base", rev = "5034ef80bc90261ff6c4841fdf4baed34283abad", default-features = false }
+revm = { version = "=43.0.3", default-features = false, features = ["std", "c-kzg", "blst", "portable", "memory_limit"] }
+revm-inspectors = { version = "=0.43.0", default-features = false, features = ["std"] }
+alloy-evm = { version = "=0.39.0", default-features = false, features = ["std"] }
+# Base precompiles (B20, policy and activation registries) arrive through base-common-evm. The rev is the
+# commit base-anvil v1.5.1 is built from (`BASE_NODE_COMMIT` in scripts/base-anvil/install.sh); re-pin both
+# together on every Base upgrade. `default-features = false` keeps C secp256k1 out of the build.
+base-common-evm = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9", default-features = false }
+base-common-chains = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9", default-features = false }
 
 alloy-primitives = { version = "1.7.3", default-features = false, features = ["std", "serde"] }
 alloy-json-abi = { version = "1.7.3", default-features = false, features = ["std", "serde_json"] }
