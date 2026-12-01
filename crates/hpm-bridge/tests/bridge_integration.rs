@@ -603,6 +603,19 @@ async fn handle_bridge_rpc_call(
         "eth_getBalance" => {
             json!({ "jsonrpc": "2.0", "id": id, "result": "0x8ac7230489e80000" })
         }
+        "eth_getTransactionCount" => {
+            let sender = params
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<Address>().ok())
+                .unwrap_or(Address::ZERO);
+            let res = st
+                .eth_call_responses
+                .get(&(sender, "nonce".to_owned()))
+                .cloned()
+                .unwrap_or_else(|| "0x0".to_owned());
+            json!({ "jsonrpc": "2.0", "id": id, "result": res })
+        }
         "eth_getTransactionReceipt" => {
             let requested = params
                 .first()
@@ -1226,7 +1239,7 @@ async fn ccip_arrival_rejects_missing_same_tx_transfer_and_native_asset() {
         blk_hash,
         blk_num,
         tx_hash,
-        0,
+        1,
     ));
     let state = Arc::new(AsyncMutex::new(st));
     let url = spawn_bridge_mock_rpc(Arc::clone(&state))
@@ -1290,7 +1303,7 @@ async fn ccip_arrival_rejects_missing_same_tx_transfer_and_native_asset() {
         blk_hash,
         blk_num,
         tx_hash,
-        1,
+        0,
     ));
     assert!(matches!(
         verifier
@@ -2018,7 +2031,7 @@ fn build_signed_bridge_wave_bundle(
         max_priority_fee_per_gas: 1_500_000_000,
         gas_limit: 210_000,
         block_ref,
-        verified_codehashes: BTreeMap::new(),
+        verified_codehashes: BTreeMap::from([(USDC_BASE, keccak256(TEST_ERC20_MOCK_BYTECODE))]),
         verified_impl_codehashes: BTreeMap::new(),
         mandate_hash,
         expires_at_unix_secs: 1_800_000_000,
@@ -3450,6 +3463,15 @@ fn build_m7_ccip_state(
             tx_fail,
             0,
         ),
+        erc20_transfer_log(
+            off_ramp,
+            TEST_RECIPIENT,
+            delivered,
+            blk_hash,
+            blk_num,
+            tx_retry,
+            1,
+        ),
         make_rpc_log(
             off_ramp,
             v15_retry_ok.topics(),
@@ -3457,30 +3479,21 @@ fn build_m7_ccip_state(
             blk_hash,
             blk_num,
             tx_retry,
-            1,
+            2,
         ),
         erc20_transfer_log(
             off_ramp,
             TEST_RECIPIENT,
             delivered,
-            blk_hash,
-            blk_num,
-            tx_retry,
-            2,
-        ),
-        make_rpc_log(
-            off_ramp,
-            v16_ok.topics(),
-            v16_ok.data.as_ref(),
             blk_hash,
             blk_num,
             tx_v16,
             3,
         ),
-        erc20_transfer_log(
+        make_rpc_log(
             off_ramp,
-            TEST_RECIPIENT,
-            delivered,
+            v16_ok.topics(),
+            v16_ok.data.as_ref(),
             blk_hash,
             blk_num,
             tx_v16,
@@ -5527,4 +5540,781 @@ proptest! {
             );
         }
     }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Across native ETH WETH encoding, Stargate/CCTP USDC validation, and Relay transferFrom encoding"
+)]
+fn w3_across_native_eth_relay_transfer_from_stargate_and_cctp_asset_validation() {
+    use hpm_bridge::{canonical_usdc, decode_relay_source_request_id, encode_erc20_transfer_from};
+
+    // 1. Across V3 native ETH encodes WETH (never Address::ZERO) for inputToken & outputToken!
+    let native_req = BridgeQuoteRequest {
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        src_asset: AssetId::native(Chain::EthereumMainnet),
+        dst_asset: AssetId::native(Chain::Base),
+        amount_in: U256::from(1_000_000_000_000_000_000u128),
+        sender: TEST_SENDER,
+        recipient: TEST_RECIPIENT,
+        max_fee_bps: 50,
+        max_latency_secs: 7_200,
+        allowed_bridges: BridgeMask::ALL,
+        cctp_mode: CctpRelayMode::RpcOnlyExternalRelayerObserver,
+    };
+    let params = BridgeBuildParams {
+        now_unix_secs: 1_764_370_500,
+        expected_amount_out: U256::from(999_000_000_000_000_000u128),
+        min_amount_out: U256::from(995_000_000_000_000_000u128),
+        native_msg_fee_wei: U256::from(100_000u64),
+        deadline_offset_secs: 3_600,
+        sla_timeout_offset_secs: 7_200,
+        cctp_speed: CctpTransferSpeed::Fast,
+        stargate_mode: StargateTransportMode::Taxi,
+        relay_depository: Some(address!("1111111111111111111111111111111111111111")),
+        hyperlane_routes: None,
+        op_stack_min_gas_limit: 200_000,
+    };
+    let across_quote = BridgeAdapter::AcrossV3
+        .build_quote_and_calldata(&native_req, &params)
+        .expect("Across V3 native ETH quote");
+    let call0 = across_quote
+        .execution_calls
+        .first()
+        .expect("depositV3 call");
+    assert_eq!(call0.value, native_req.amount_in);
+    let src_weth = canonical_wrapped_native(Chain::EthereumMainnet);
+    let dst_weth = canonical_wrapped_native(Chain::Base);
+    // ABI words: selector(4) + depositor(32) + recipient(32) + inputToken(32) + outputToken(32)
+    assert_eq!(
+        call0.calldata.get(68..100),
+        Some(src_weth.into_word().as_slice()),
+        "Across V3 native inputToken must be WETH, never Address::ZERO"
+    );
+    assert_eq!(
+        call0.calldata.get(100..132),
+        Some(dst_weth.into_word().as_slice()),
+        "Across V3 native outputToken must be WETH, never Address::ZERO"
+    );
+
+    // 2. Stargate v2 MUST reject native ETH and non-USDC ERC-20 (only USDC pools are pinned)!
+    assert!(matches!(
+        BridgeAdapter::StargateV2.build_quote_and_calldata(&native_req, &params),
+        Err(BridgeError::UnsupportedCorridor {
+            protocol: BridgeProtocol::StargateV2,
+            ..
+        })
+    ));
+    let non_usdc_req = BridgeQuoteRequest {
+        src_asset: AssetId::erc20(Chain::EthereumMainnet, src_weth),
+        dst_asset: AssetId::erc20(Chain::Base, dst_weth),
+        ..native_req
+    };
+    assert!(matches!(
+        BridgeAdapter::StargateV2.build_quote_and_calldata(&non_usdc_req, &params),
+        Err(BridgeError::UnsupportedCorridor {
+            protocol: BridgeProtocol::StargateV2,
+            ..
+        })
+    ));
+    assert!(matches!(
+        BridgeAdapter::CctpV2.build_quote_and_calldata(&non_usdc_req, &params),
+        Err(BridgeError::UnsupportedCorridor {
+            protocol: BridgeProtocol::CctpV2,
+            ..
+        })
+    ));
+
+    // Canonical USDC passes BOTH Stargate v2 and CCTP v2!
+    let usdc_req = BridgeQuoteRequest {
+        src_asset: AssetId::erc20(
+            Chain::EthereumMainnet,
+            canonical_usdc(Chain::EthereumMainnet).expect("eth usdc"),
+        ),
+        dst_asset: AssetId::erc20(Chain::Base, canonical_usdc(Chain::Base).expect("base usdc")),
+        amount_in: U256::from(1_000_000_000u64),
+        ..native_req
+    };
+    let usdc_params = BridgeBuildParams {
+        expected_amount_out: U256::from(999_000_000u64),
+        min_amount_out: U256::from(995_000_000u64),
+        ..params
+    };
+    assert!(
+        BridgeAdapter::StargateV2
+            .build_quote_and_calldata(&usdc_req, &usdc_params)
+            .is_ok()
+    );
+    assert!(
+        BridgeAdapter::CctpV2
+            .build_quote_and_calldata(&usdc_req, &usdc_params)
+            .is_ok()
+    );
+
+    // 3. Relay ERC-20 deposit encodes `transferFrom(sender, depository, amount) || intent_tag`!
+    let depository = address!("1111111111111111111111111111111111111111");
+    let intent_tag = B256::repeat_byte(0x5A);
+    let mut expected_inner =
+        encode_erc20_transfer_from(TEST_SENDER, depository, usdc_req.amount_in).to_vec();
+    expected_inner.extend_from_slice(intent_tag.as_slice());
+    assert_eq!(expected_inner.len(), 132);
+    let relay_quote = BridgeAdapter::Relay
+        .build_quote_and_calldata(&usdc_req, &usdc_params)
+        .expect("Relay ERC-20 quote");
+    let multicall = relay_quote.execution_calls.get(1).expect("Relay multicall");
+    // Ensure inner transferFrom selector (0x23b872dd) appears in the encoded multicall calldata!
+    assert!(
+        multicall
+            .calldata
+            .windows(4)
+            .any(|w| w == [0x23, 0xb8, 0x72, 0xdd]),
+        "Relay ERC-20 deposit must encode transferFrom(sender, depository, amount)"
+    );
+    let ev = relay_v2_ev::SolverCallExecuted {
+        to: USDC_ETH,
+        data: AlloyBytes::from(expected_inner),
+        amount: U256::ZERO,
+    }
+    .encode_log_data();
+    assert_eq!(
+        decode_relay_source_request_id(ev.topics(), ev.data.as_ref()),
+        Some(intent_tag),
+        "decode_relay_source_request_id must decode 132-byte transferFrom || intent_tag"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies live Circle EMPTY_NONCE source MessageSent decoding and body-correlated destination arrival"
+)]
+async fn w3_cctp_v2_empty_nonce_source_burn_and_body_correlated_destination_arrival() {
+    use hpm_bridge::{compute_cctp_v2_body_correlation, decode_cctp_source_message_sent};
+
+    // Build a realistic 180-byte live Circle CCTP v2 source message with EMPTY_NONCE = bytes32(0)!
+    let mut full_msg = vec![0u8; 180];
+    if let Some(s) = full_msg.get_mut(..4) {
+        s.copy_from_slice(&1u32.to_be_bytes());
+    }
+    if let Some(s) = full_msg.get_mut(4..8) {
+        s.copy_from_slice(&cctp_domain(Chain::EthereumMainnet).to_be_bytes());
+    }
+    if let Some(s) = full_msg.get_mut(8..12) {
+        s.copy_from_slice(&cctp_domain(Chain::Base).to_be_bytes());
+    }
+    // bytes[12..44] intentionally left ALL ZERO (`EMPTY_NONCE` emitted by live MessageTransmitterV2!)
+    let body = b"live-circle-cctp-v2-burn-message";
+    if let Some(s) = full_msg.get_mut(148..180) {
+        s.copy_from_slice(body);
+    }
+
+    let msg_sent = MessageSent {
+        message: AlloyBytes::from(full_msg),
+    }
+    .encode_log_data();
+    let decoded_src = decode_cctp_source_message_sent(msg_sent.topics(), msg_sent.data.as_ref())
+        .expect("live EMPTY_NONCE source MessageSent must decode");
+    assert!(decoded_src.nonce.is_zero());
+    let body_hash = decoded_src.message_body_hash.expect("body hash present");
+    let expected_corr = compute_cctp_v2_body_correlation(
+        cctp_domain(Chain::EthereumMainnet),
+        cctp_domain(Chain::Base),
+        body_hash,
+    );
+
+    // Destination MessageReceived carries Iris-populated non-zero nonce + identical messageBody!
+    let iris_nonce = B256::repeat_byte(0x9E);
+    let blk_num = 3_900u64;
+    let blk_hash = B256::repeat_byte(0xE1);
+    let tx_hash = B256::repeat_byte(0xE2);
+    let delivered = U256::from(5_000_000_000u64);
+    let mut st = finalized_mock_state(blk_num, blk_hash, delivered);
+    let msg_recv = MessageReceived {
+        caller: TEST_SENDER,
+        sourceDomain: cctp_domain(Chain::EthereumMainnet),
+        nonce: iris_nonce,
+        sender: CCTP_V2_TOKEN_MESSENGER.into_word(),
+        finalityThresholdExecuted: 1_000,
+        messageBody: AlloyBytes::copy_from_slice(body),
+    }
+    .encode_log_data();
+    let mint = MintAndWithdraw {
+        mintRecipient: TEST_RECIPIENT,
+        amount: delivered,
+        mintToken: USDC_BASE,
+        feeCollected: U256::ZERO,
+    }
+    .encode_log_data();
+    st.logs.push(make_rpc_log(
+        CCTP_V2_MESSAGE_TRANSMITTER,
+        msg_recv.topics(),
+        msg_recv.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_hash,
+        0,
+    ));
+    st.logs.push(make_rpc_log(
+        CCTP_V2_TOKEN_MESSENGER,
+        mint.topics(),
+        mint.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_hash,
+        1,
+    ));
+    // Mock `usedNonces(iris_nonce) == 1` ONLY for the Iris-populated nonce (NOT `expected_corr`)!
+    st.eth_call_responses.insert(
+        (
+            CCTP_V2_MESSAGE_TRANSMITTER,
+            format!("0x{}", hex::encode(encode_cctp_v2_used_nonces(iris_nonce))),
+        ),
+        format!("0x{}", hex::encode(U256::from(1u64).abi_encode())),
+    );
+    let url = spawn_bridge_mock_rpc(Arc::new(AsyncMutex::new(st)))
+        .await
+        .expect("spawn RPC");
+    let erpc = build_bridge_erpc(Chain::Base, url).expect("erpc");
+    let verifier = ArrivalVerifier::new(&erpc);
+    let req = ArrivalVerificationRequest {
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+        recipient: TEST_RECIPIENT,
+        min_amount_out: delivered,
+        probe: ArrivalProtocolProbe::CctpV2 {
+            message_transmitter: CCTP_V2_MESSAGE_TRANSMITTER,
+            token_messenger: CCTP_V2_TOKEN_MESSENGER,
+            nonce: expected_corr,
+        },
+    };
+    let window = ArrivalScanWindow {
+        from_block: blk_num,
+        to_block: blk_num + 5,
+        policy: ConfirmationPolicy::Finalized,
+    };
+    let out = verifier
+        .verify_arrival(&req, &window)
+        .await
+        .expect("CCTP v2 body-correlated arrival succeeds");
+    assert!(matches!(
+        out,
+        ArrivalCheckOutcome::Finalized(ref arr) if arr.delivered_amount() == delivered
+    ));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies batched CCIP OffRamp exclusive log-index window, token check, and block_hash check"
+)]
+async fn w3_ccip_batched_offramp_prevents_double_counting_and_checks_token_and_block_hash() {
+    let blk_num = 3_950u64;
+    let blk_hash = B256::repeat_byte(0xC1);
+    let tx_hash = B256::repeat_byte(0xC2);
+    let off_ramp = address!("7777777777777777777777777777777777777777");
+    let msg1 = B256::repeat_byte(0x11);
+    let msg2 = B256::repeat_byte(0x22);
+    let amt1 = U256::from(1_000_000_000u64);
+    let amt2 = U256::from(2_500_000_000u64);
+
+    let mut st = finalized_mock_state(blk_num, blk_hash, amt1 + amt2);
+    let ev1 = ExecutionStateChanged {
+        sequenceNumber: 1,
+        messageId: msg1,
+        state: 2,
+        returnData: AlloyBytes::new(),
+    }
+    .encode_log_data();
+    let ev2 = ExecutionStateChanged {
+        sequenceNumber: 2,
+        messageId: msg2,
+        state: 2,
+        returnData: AlloyBytes::new(),
+    }
+    .encode_log_data();
+    // Batched tx: [Transfer(amt1)@0, Exec(msg1)@1, spoofed_token_Transfer@2, orphan_block_Transfer@3, Transfer(amt2)@4, Exec(msg2)@5]
+    let spoofed_xfer = Transfer {
+        from: off_ramp,
+        to: TEST_RECIPIENT,
+        value: U256::from(999_999_999u64),
+    }
+    .encode_log_data();
+    st.logs.extend([
+        erc20_transfer_log(
+            off_ramp,
+            TEST_RECIPIENT,
+            amt1,
+            blk_hash,
+            blk_num,
+            tx_hash,
+            0,
+        ),
+        make_rpc_log(
+            off_ramp,
+            ev1.topics(),
+            ev1.data.as_ref(),
+            blk_hash,
+            blk_num,
+            tx_hash,
+            1,
+        ),
+        make_rpc_log(
+            address!("9999999999999999999999999999999999999999"),
+            spoofed_xfer.topics(),
+            spoofed_xfer.data.as_ref(),
+            blk_hash,
+            blk_num,
+            tx_hash,
+            2,
+        ),
+        erc20_transfer_log(
+            off_ramp,
+            TEST_RECIPIENT,
+            U256::from(777_777_777u64),
+            B256::repeat_byte(0xEE),
+            blk_num,
+            tx_hash,
+            3,
+        ),
+        erc20_transfer_log(
+            off_ramp,
+            TEST_RECIPIENT,
+            amt2,
+            blk_hash,
+            blk_num,
+            tx_hash,
+            4,
+        ),
+        make_rpc_log(
+            off_ramp,
+            ev2.topics(),
+            ev2.data.as_ref(),
+            blk_hash,
+            blk_num,
+            tx_hash,
+            5,
+        ),
+    ]);
+    let url = spawn_bridge_mock_rpc(Arc::new(AsyncMutex::new(st)))
+        .await
+        .expect("spawn RPC");
+    let erpc = build_bridge_erpc(Chain::Base, url).expect("erpc");
+    let verifier = ArrivalVerifier::new(&erpc);
+    let window = ArrivalScanWindow {
+        from_block: blk_num,
+        to_block: blk_num + 5,
+        policy: ConfirmationPolicy::Finalized,
+    };
+
+    for (msg_id, expected_amt) in [(msg1, amt1), (msg2, amt2)] {
+        let req = ArrivalVerificationRequest {
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+            recipient: TEST_RECIPIENT,
+            min_amount_out: expected_amt,
+            probe: ArrivalProtocolProbe::ChainlinkCcip {
+                off_ramp,
+                message_id: msg_id,
+            },
+        };
+        let out = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .expect("batched CCIP message verifies");
+        assert!(
+            matches!(out, ArrivalCheckOutcome::Finalized(ref arr) if arr.delivered_amount() == expected_amt),
+            "batched CCIP message must credit exact window amount {expected_amt}, got {out:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies RBF source update plus canonical-revert and nonce-supersession bound-claim recovery"
+)]
+async fn w3_saga_reconcile_failed_bound_claim_unblocks_reverted_and_superseded_txs() {
+    let dir = TempDir::new().expect("tempdir");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
+    let store = CrossChainSagaStore::open(dir.path().join("w3_recover.redb")).expect("open");
+    let delivered = U256::from(2_000_000_000u64);
+    let spend = U256::from(1_000_000_000u64);
+    let blk_num = 63_457_100u64;
+    let blk_hash = B256::repeat_byte(0xD1);
+
+    let wave = mint_bridge_wave_bundle(TEST_RECIPIENT, spend, 5, 88).expect("wave");
+    let dst_tx_hash = wave.tx_hash;
+    let corr = SourceBridgeCorrelationId::AcrossDepositId(U256::from(888u64));
+    let saga_id = B256::repeat_byte(0x55);
+    let src_tx1 = B256::repeat_byte(0xA1);
+    let src_tx2 = B256::repeat_byte(0xA2);
+    let now = 1_764_370_500u64;
+
+    let _ = store
+        .create_saga(CreateSagaRequest {
+            saga_id,
+            boundary_id: BoundaryId(1),
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: TEST_SENDER,
+            recipient: TEST_RECIPIENT,
+            expected_src_emitter: ACROSS_V3_SPOKEPOOL_ETH,
+            expected_dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+            expected_dst_emitter: ACROSS_V3_SPOKEPOOL_BASE,
+            expected_source_bridge_id: None,
+            amount_in: delivered,
+            min_amount_out: spend,
+            fill_deadline_unix_secs: now + 3_600,
+            sla_timeout_unix_secs: now + 1_800,
+            now_unix_secs: now,
+        })
+        .expect("create saga");
+
+    // 1. RBF source broadcast update from SourceBroadcasted MUST succeed!
+    let _ = store
+        .record_source_broadcasted(
+            saga_id,
+            SourceBroadcastRecord {
+                source_exec_id: ExecutionId(B256::repeat_byte(0x71)),
+                source_nonce_lease_digest: B256::repeat_byte(0x72),
+                source_tx_hash: src_tx1,
+                approval_expires_at_unix_secs: now + 600,
+                now_unix_secs: now + 1,
+            },
+        )
+        .expect("initial broadcast");
+    let rbf_saga = store
+        .record_source_broadcasted(
+            saga_id,
+            SourceBroadcastRecord {
+                source_exec_id: ExecutionId(B256::repeat_byte(0x71)),
+                source_nonce_lease_digest: B256::repeat_byte(0x73),
+                source_tx_hash: src_tx2,
+                approval_expires_at_unix_secs: now + 600,
+                now_unix_secs: now + 2,
+            },
+        )
+        .expect("RBF update from SourceBroadcasted succeeds");
+    assert_eq!(rbf_saga.source_tx_hash, Some(src_tx2));
+
+    rpc.confirm_existing_saga(
+        &store,
+        saga_id,
+        26_514_999,
+        B256::repeat_byte(0xC9),
+        corr,
+        now + 3,
+    )
+    .await
+    .expect("confirm RBF source tx");
+    let arrival = rpc
+        .mint_arrival(
+            corr,
+            blk_num,
+            blk_hash,
+            B256::repeat_byte(0xB1),
+            0,
+            delivered,
+            ArrivalTestFinality::Finalized,
+        )
+        .await
+        .expect("mint arrival");
+    let _ = store
+        .finalize_and_reserve_credit(saga_id, &arrival, now + 4)
+        .expect("reserve");
+    let _ = store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: wave.attestation.execution_id(),
+            spend_amt: spend,
+            expires_at_unix_secs: now + 600,
+            now_unix_secs: now + 5,
+        })
+        .expect("approve");
+    let claim = store
+        .acquire_submission_claim(BoundaryId(1), &wave.attestation, now + 6)
+        .expect("claim");
+    store
+        .bind_submission_claim_envelopes(&claim, &wave.bundle, &wave.signed_raw_txs, now + 7)
+        .expect("bind");
+
+    // 2. While bound tx is still pending (no receipt & finalized nonce 5 <= 5), recovery MUST fail closed!
+    rpc.state
+        .lock()
+        .await
+        .eth_call_responses
+        .insert((wave.sender, "nonce".to_owned()), format!("0x{:x}", 5u64));
+    assert!(
+        store
+            .reconcile_failed_bound_claim_to_hold(
+                saga_id,
+                claim.claim_id(),
+                &rpc.erpc,
+                "still pending".to_owned(),
+                now + 8,
+            )
+            .await
+            .is_err(),
+        "pending bound tx must NOT be released to hold"
+    );
+
+    // 3. Once bound tx canonically REVERTS (`status == 0x0`), recovery transitions to RecoverableCustodyHold!
+    rpc.register_dest_receipt(
+        dst_tx_hash,
+        blk_num + 2,
+        B256::repeat_byte(0xD2),
+        wave.sender,
+        ReceiptStatusHex::Reverted,
+    )
+    .await;
+    let held = store
+        .reconcile_failed_bound_claim_to_hold(
+            saga_id,
+            claim.claim_id(),
+            &rpc.erpc,
+            "destination tx reverted onchain".to_owned(),
+            now + 9,
+        )
+        .await
+        .expect("reverted bound tx transitions to RecoverableCustodyHold");
+    assert_eq!(held.state, SagaState::RecoverableCustodyHold);
+    assert!(
+        store
+            .load_active_submission_claim(saga_id)
+            .expect("load claim")
+            .is_none(),
+        "stuck claim cleared"
+    );
+    store
+        .verify_store_invariants()
+        .expect("invariants hold after revert recovery");
+
+    // 4. Operator re-approves from RecoverableCustodyHold; if next bound tx is dropped & nonce-superseded
+    //    (`finalized_nonce == 6 > bound_nonce 5`), recovery AGAIN unsticks it cleanly!
+    let _ = store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: wave.attestation.execution_id(),
+            spend_amt: spend,
+            expires_at_unix_secs: now + 900,
+            now_unix_secs: now + 10,
+        })
+        .expect("re-approve after hold");
+    let claim2 = store
+        .acquire_submission_claim(BoundaryId(1), &wave.attestation, now + 11)
+        .expect("claim2");
+    store
+        .bind_submission_claim_envelopes(&claim2, &wave.bundle, &wave.signed_raw_txs, now + 12)
+        .expect("bind2");
+    {
+        let mut guard = rpc.state.lock().await;
+        guard.receipts.remove(&dst_tx_hash);
+        guard
+            .eth_call_responses
+            .insert((wave.sender, "nonce".to_owned()), format!("0x{:x}", 6u64));
+    }
+    let held2 = store
+        .reconcile_failed_bound_claim_to_hold(
+            saga_id,
+            claim2.claim_id(),
+            &rpc.erpc,
+            "nonce superseded onchain".to_owned(),
+            now + 13,
+        )
+        .await
+        .expect("nonce-superseded bound tx transitions to RecoverableCustodyHold");
+    assert_eq!(held2.state, SagaState::RecoverableCustodyHold);
+    store
+        .verify_store_invariants()
+        .expect("invariants hold after nonce-supersession recovery");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Across native ETH refund WETH mapping, deferredRefunds rejection, and Everclear Settled refund check"
+)]
+async fn w3_source_refund_handles_across_native_rejects_deferred_and_requires_everclear_settled() {
+    mod w3_refund_ev {
+        alloy_sol_types::sol! {
+            event ExecutedRelayerRefundRoot(
+                uint256 amountToReturn,
+                uint256 indexed chainId,
+                uint256[] refundAmounts,
+                uint32 indexed rootBundleId,
+                uint32 indexed leafId,
+                address l2TokenAddress,
+                address[] refundAddresses,
+                bool deferredRefunds,
+                address caller
+            );
+
+            event Settled(
+                bytes32 indexed _intentId,
+                address _account,
+                address _asset,
+                uint256 _amount
+            );
+        }
+    }
+
+    let blk_num = 3_970u64;
+    let blk_hash = B256::repeat_byte(0xF1);
+    let tx_deferred = B256::repeat_byte(0xF2);
+    let tx_immediate = B256::repeat_byte(0xF3);
+    let tx_everclear = B256::repeat_byte(0xF4);
+    let refund_amt = U256::from(1_000_000_000_000_000_000u128);
+    let weth_eth = canonical_wrapped_native(Chain::EthereumMainnet);
+
+    let mut st = finalized_mock_state(blk_num, blk_hash, refund_amt);
+    // 1. Across V3 deferredRefunds == true MUST stay Pending (funds not transferred yet)!
+    let deferred_ev = w3_refund_ev::ExecutedRelayerRefundRoot {
+        amountToReturn: U256::ZERO,
+        chainId: U256::from(1u64),
+        refundAmounts: vec![refund_amt],
+        rootBundleId: 1,
+        leafId: 0,
+        l2TokenAddress: weth_eth,
+        refundAddresses: vec![TEST_SENDER],
+        deferredRefunds: true,
+        caller: TEST_RECIPIENT,
+    }
+    .encode_log_data();
+    st.logs.push(make_rpc_log(
+        ACROSS_V3_SPOKEPOOL_ETH,
+        deferred_ev.topics(),
+        deferred_ev.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_deferred,
+        0,
+    ));
+
+    let state = Arc::new(AsyncMutex::new(st));
+    let url = spawn_bridge_mock_rpc(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let erpc = build_bridge_erpc(Chain::EthereumMainnet, url).expect("erpc");
+    let verifier = ArrivalVerifier::new(&erpc);
+    let window = ArrivalScanWindow {
+        from_block: blk_num,
+        to_block: blk_num + 5,
+        policy: ConfirmationPolicy::Finalized,
+    };
+
+    let across_native_req = RefundVerificationRequest {
+        protocol: BridgeProtocol::AcrossV3,
+        src_chain: Chain::EthereumMainnet,
+        src_contract: ACROSS_V3_SPOKEPOOL_ETH,
+        src_asset: AssetId::native(Chain::EthereumMainnet),
+        refund_recipient: TEST_SENDER,
+        intent_id: None,
+        min_refund_amount: refund_amt,
+    };
+    assert_eq!(
+        verifier
+            .verify_source_refund(&across_native_req, &window)
+            .await
+            .expect("deferred check"),
+        RefundCheckOutcome::Pending,
+        "deferredRefunds == true must stay Pending"
+    );
+
+    // 2. Across V3 immediate ExecutedRelayerRefundRoot for WETH satisfies native ETH refund!
+    let immediate_ev = w3_refund_ev::ExecutedRelayerRefundRoot {
+        amountToReturn: U256::ZERO,
+        chainId: U256::from(1u64),
+        refundAmounts: vec![refund_amt],
+        rootBundleId: 2,
+        leafId: 0,
+        l2TokenAddress: weth_eth,
+        refundAddresses: vec![TEST_SENDER],
+        deferredRefunds: false,
+        caller: TEST_RECIPIENT,
+    }
+    .encode_log_data();
+    state.lock().await.logs.push(make_rpc_log(
+        ACROSS_V3_SPOKEPOOL_ETH,
+        immediate_ev.topics(),
+        immediate_ev.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_immediate,
+        1,
+    ));
+    assert!(matches!(
+        verifier
+            .verify_source_refund(&across_native_req, &window)
+            .await
+            .expect("immediate across native refund"),
+        RefundCheckOutcome::Refunded {
+            src_tx_hash,
+            refunded_amount,
+            ..
+        } if src_tx_hash == tx_immediate && refunded_amount == refund_amt
+    ));
+
+    // 3. Everclear source refund requires non-zero `intent_id` and matches `Settled` only!
+    let everclear_spoke = address!("8888888888888888888888888888888888888888");
+    let intent_id = B256::repeat_byte(0x42);
+    let make_ec_req = |id: Option<B256>| RefundVerificationRequest {
+        protocol: BridgeProtocol::Everclear,
+        src_chain: Chain::EthereumMainnet,
+        src_contract: everclear_spoke,
+        src_asset: AssetId::erc20(Chain::EthereumMainnet, USDC_ETH),
+        refund_recipient: TEST_SENDER,
+        intent_id: id,
+        min_refund_amount: U256::from(5_000_000u64),
+    };
+    assert!(matches!(
+        verifier
+            .verify_source_refund(&make_ec_req(None), &window)
+            .await,
+        Err(BridgeError::ArrivalVerificationFailed {
+            protocol: BridgeProtocol::Everclear,
+            ..
+        })
+    ));
+    assert!(matches!(
+        verifier
+            .verify_source_refund(&make_ec_req(Some(B256::ZERO)), &window)
+            .await,
+        Err(BridgeError::ArrivalVerificationFailed {
+            protocol: BridgeProtocol::Everclear,
+            ..
+        })
+    ));
+    let settled_ev = w3_refund_ev::Settled {
+        _intentId: intent_id,
+        _account: TEST_SENDER,
+        _asset: USDC_ETH,
+        _amount: U256::from(5_000_000u64),
+    }
+    .encode_log_data();
+    state.lock().await.logs.push(make_rpc_log(
+        everclear_spoke,
+        settled_ev.topics(),
+        settled_ev.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_everclear,
+        2,
+    ));
+    assert!(matches!(
+        verifier
+            .verify_source_refund(&make_ec_req(Some(intent_id)), &window)
+            .await
+            .expect("everclear settled refund"),
+        RefundCheckOutcome::Refunded {
+            src_tx_hash,
+            refunded_amount,
+            ..
+        } if src_tx_hash == tx_everclear && refunded_amount == U256::from(5_000_000u64)
+    ));
 }
