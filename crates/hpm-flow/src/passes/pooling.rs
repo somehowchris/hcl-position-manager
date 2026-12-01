@@ -22,15 +22,15 @@ const GAS_SAVED_PER_APPROVAL: u64 = 26_000;
 const GAS_SAVED_PER_CLAIM: u64 = 65_000;
 
 /// Live contracted graph view enabling O(visited) full-contraction cycle checks across all
-/// pooling sub-passes without ever creating cycles.
-struct ContractionState {
+/// pooling and bridge-consolidation sub-passes without ever creating cycles.
+pub(crate) struct ContractionState {
     out_adj: Vec<SmallVec<[usize; 4]>>,
     in_adj: Vec<SmallVec<[usize; 4]>>,
     scratch: ReachabilityScratch,
 }
 
 impl ContractionState {
-    fn from_arena(arena: &FlowDagArena) -> Self {
+    pub(crate) fn from_arena(arena: &FlowDagArena) -> Self {
         Self {
             out_adj: arena.build_out_adjacency(),
             in_adj: arena.build_in_adjacency(),
@@ -40,7 +40,12 @@ impl ContractionState {
 
     /// Returns `true` iff contracting `cand` into `rep` is BOTH free of intervening onchain writes
     /// AND mathematically guaranteed to preserve acyclicity on the live contracted DAG.
-    fn can_contract_safely(&mut self, arena: &FlowDagArena, rep: GraphIdx, cand: GraphIdx) -> bool {
+    pub(crate) fn can_contract_safely(
+        &mut self,
+        arena: &FlowDagArena,
+        rep: GraphIdx,
+        cand: GraphIdx,
+    ) -> bool {
         let (Ok(rep_i), Ok(cand_i)) = (usize::try_from(rep.0), usize::try_from(cand.0)) else {
             return false;
         };
@@ -64,9 +69,23 @@ impl ContractionState {
             && !self.scratch.has_path_len_ge_2(&self.out_adj, cand_i, rep_i)
     }
 
+    /// Returns `true` iff `rep` and `cand` have NO directed path between them in either direction
+    /// in the live contracted DAG, ensuring contraction cannot merge causally ordered nodes or
+    /// introduce a cycle (e.g. `cand1 -> X -> cand2` after contracting `cand1` into `rep`).
+    pub(crate) fn can_contract_independent(&mut self, rep: GraphIdx, cand: GraphIdx) -> bool {
+        let (Ok(rep_i), Ok(cand_i)) = (usize::try_from(rep.0), usize::try_from(cand.0)) else {
+            return false;
+        };
+        if rep_i == cand_i {
+            return false;
+        }
+        !self.scratch.has_path(&self.out_adj, rep_i, cand_i)
+            && !self.scratch.has_path(&self.out_adj, cand_i, rep_i)
+    }
+
     /// Applies the edge contraction `cand -> rep` to the live adjacency lists so all subsequent
     /// candidate merges see the contracted graph immediately.
-    fn record_contraction(&mut self, rep: GraphIdx, cand: GraphIdx) {
+    pub(crate) fn record_contraction(&mut self, rep: GraphIdx, cand: GraphIdx) {
         let (Ok(rep_i), Ok(cand_i)) = (usize::try_from(rep.0), usize::try_from(cand.0)) else {
             return;
         };
@@ -296,6 +315,25 @@ fn coalesce_erc20_approvals(
             *requires_zero_reset = any_needs_reset;
             if let Some(first_in) = rep_node.token_in.first_mut() {
                 first_in.amount_raw = total_amount.to_string();
+            }
+        }
+
+        // Apply `config.zero_reset_tokens` policy to EVERY surviving unmerged approval vertex in
+        // `indices` too (e.g., `approve1 -> swap1 -> approve2` for Mainnet USDT where `approve2`
+        // cannot coalesce into `approve1` due to the intervening swap!).
+        if needs_zero_reset_policy {
+            for &idx in indices.iter().skip(1) {
+                if mergeable.contains(&idx) {
+                    continue;
+                }
+                if let Some(node) = arena.get_mut(idx)
+                    && let FlowNodePayload::Approval {
+                        requires_zero_reset,
+                        ..
+                    } = &mut node.payload
+                {
+                    *requires_zero_reset = true;
+                }
             }
         }
 
