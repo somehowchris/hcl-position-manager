@@ -360,9 +360,7 @@ fn eval_pool_swap(
                 .to_u256();
             let fee_ppm = snapshot
                 .aero_v2
-                .fee_ppm
-                .get(row)
-                .copied()
+                .replay_fee_ppm(row)
                 .ok_or(ProtocolError::InvalidParameters("AeroV2 fee_ppm missing"))?;
             let (res_in, res_out, dec_in, dec_out) = match direction {
                 SwapDirection::ZeroForOne => (r0, r1, dec0, dec1),
@@ -775,9 +773,8 @@ fn eval_clmm_table(
                 .ok_or(ProtocolError::InvalidParameters("CLMM liquidity missing"))?,
         ),
     };
-    let fee_ppm = *clmm
-        .fee_ppm
-        .get(row)
+    let fee_ppm = clmm
+        .replay_fee_ppm(row)
         .ok_or(ProtocolError::InvalidParameters("CLMM fee_ppm missing"))?;
     let tick_spacing = *clmm
         .tick_spacing

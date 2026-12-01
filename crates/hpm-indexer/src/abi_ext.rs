@@ -24,8 +24,11 @@ pub mod solidly_v2_ext {
     use alloy_sol_types::sol;
 
     sol! {
-        /// `SolidlyPool.stable()`.
+        /// `SolidlyPool.stable()` (pools that predate the `POOL_TYPE()` label).
         function stable() external view returns (bool);
+        /// `POOL_TYPE()`: a pool's kind as a left-aligned ASCII `bytes32` label, `V2_STABLE` or
+        /// `V2_VOLATILE` for a Solidly v2 pool (concentrated-liquidity pools report `CL`).
+        function POOL_TYPE() external view returns (bytes32);
     }
 }
 
