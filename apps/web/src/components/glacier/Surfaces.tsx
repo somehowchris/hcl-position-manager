@@ -142,12 +142,13 @@ export function VerdictHeroBand({
         {reasonsSlot}
 
         {(metaSlot || actionSlot) && (
-          <div className="flex flex-wrap items-center gap-3 pt-1">
+          <div className={layout === "panorama" ? "viz-verdict-actions" : "flex flex-wrap items-center gap-3 pt-1"}>
             {metaSlot}
             {actionSlot}
           </div>
         )}
       </div>
+      {layout === "panorama" && <div className="viz-verdict-horizon" data-testid="review-horizon" aria-hidden="true" />}
     </section>
   );
 }

@@ -16,7 +16,7 @@ related_targets: ["apps/web/src/app/page.tsx","apps/web/src/features/review-desk
 
 ## Design direction
 
-Use a full-width terrain field at the certified Review verdict. Its lower edge meets the certificate and export surface. An aligned horizontal header leaves room for the work at desktop widths, with a compact disclosure on phones. Peach paper and plum lines support the working surface. Coral picks out the realizable series. Ink, hatching, glyphs and text identify data and state.
+Center the certified verdict and its actions in the plum field shared with the header. Bring a curved stippled contour landscape up to its lower edge, then let the artwork fade into paper. Center the certificate in that workspace and connect it to the four evidence links. On phones the links follow the certificate and the export dock keeps the primary action in reach. Coral picks out the realizable series. Ink, hatching, glyphs and text identify data and state.
 
 Put the interaction where the user reads the data. Trace the selected operation and its dependencies, pin a dated checkpoint from the timeline or keyboard selector, and use a labeled Fleet outlier to jump to the ledger. Keep the selected value and the relevant action legible on phones. Reduced motion stops transitions. Forced colors retains explicit focus outlines, labels and patterns.
 

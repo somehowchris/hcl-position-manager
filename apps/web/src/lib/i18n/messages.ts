@@ -152,6 +152,8 @@ const CORE_EN = {
   "review.sankeyCaptionBody":
     "Outer stippled firn band shows accounting mark; inner solid ice band shows realizable unwind; friction exits downward.",
   "review.signRailTitle": "Unsigned export",
+  "review.goToCertificate": "View certificate",
+  "review.evidenceNavigation": "Review evidence",
   "review.handoff.unavailable": "This simulation is unavailable",
   "review.handoff.detail": "The latest review does not match the plan and execution you opened. Return to your draft to simulate again, or open the latest review explicitly.",
   "review.handoff.backToScore": "Return to strategy",
@@ -567,6 +569,8 @@ const CORE_DE: Record<CoreKey, string> = {
   "review.sankeyCaptionBody":
     "Äusseres gerastertes Firnband zeigt den Buchwert; inneres Eisband zeigt den realisierbaren Erlös; Ausstiegskosten fliessen nach unten ab.",
   "review.signRailTitle": "Unsignierter Export",
+  "review.goToCertificate": "Zertifikat ansehen",
+  "review.evidenceNavigation": "Prüfnachweise",
   "review.handoff.unavailable": "Diese Simulation ist nicht verfügbar",
   "review.handoff.detail": "Die aktuelle Prüfung gehört zu einem anderen Plan oder einer anderen Ausführung. Kehre zum Entwurf zurück und simuliere erneut, oder öffne die aktuelle Prüfung.",
   "review.handoff.backToScore": "Zurück zur Strategie",

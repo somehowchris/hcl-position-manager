@@ -72,9 +72,9 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 
 ### Workbench visualization redesign
 
-- Branch `design/visualization-redesign` builds on `f6246f4` and current main at `64a2366`. The [design record](DESIGN.md#workbench-visualizations) covers the six Next.js routes, artwork and connected evidence.
-- The [UX plan](plan/WEB_WORKBENCH.md) links the team audit, operation paths and verification matrix. The rendered comparisons pair four viewport sizes across all six routes. The independent Review audit identified a narrow keyboard case, now covered by a regression for focus behind the mobile export dock.
-- 15 static Storybook cases and 32 production fixture journeys and profiles passed. The live Rust integration ran Score through compile, plan, simulate and its exact Review handoff. Six cold desktop loads measured zero CLS, and separate 390px Review and Score probes measured zero CLS.
+- Branch `design/visualization-redesign` builds on `f6246f4` and main at `64a2366`. The [design record](DESIGN.md#workbench-visualizations) covers the six Next.js routes and the reference-driven Review revision after `342ae09`.
+- Review now centers the certified decision above an original contour landscape and orients the evidence around one certificate. The [UX plan](plan/WEB_WORKBENCH.md) records the reference choices and verification matrix. The Review journey checks fragment navigation, tab selection, focus at evidence and focus above a wrapped mobile dock.
+- 15 static Storybook cases and 33 production fixture journeys and profiles passed. The live Rust integration ran Score through compile, plan, simulate and its exact Review handoff. Six cold desktop loads measured zero CLS. The earlier redesign also passed separate 390px Review and Score CLS probes.
 - The 52 existing accessibility and functional cases passed with zero axe violations. The Base-backed live simulation ended in a non-exportable offline-witness preview. Canonical fixtures supply the populated portfolio and History states and the verified unsigned export checks. The [verification record](plan/WEB_WORKBENCH.md#redesign-verification) lists fixture boundaries and the separate proxy probes.
 - The [Affect UI review](plan/AFFECT_UI.md) inventories 270 published items. Pinned MIT Segmented Control and Separator are integrated. Pro candidates require licensed access.
 - Desired-state policy PR #17 remains a separate draft. Its latest independent review requires final coverage references through planning, swap packing, enforcing calls and executable sealing.

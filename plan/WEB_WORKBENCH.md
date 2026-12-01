@@ -4,7 +4,7 @@
 
 The workbench should make the next operator decision obvious and keep the evidence for that decision within reach. Strategy authoring leads into trace and review. Portfolio monitoring leads into the owned claim, its valuation, or the dated checkpoint that explains a change. Each route gets one clear starting point, precise feedback and an accessible path to the underlying records.
 
-The visual direction pairs the existing dusk terrain with warm paper, plum structure and coral data series. The panorama belongs at the review decision. Analysis uses quiet surfaces, aligned edges, measured plots and clear selection. Blue identifies actions and focus. Risk states retain their labels, glyphs and patterns. Movement shows which evidence responds to focus or selection and respects reduced motion.
+IMG_1563 sets the order of the certified Review page. A centered decision sits in a continuous color field. A broad curved landscape leads to a compact central certificate and its connected evidence. IMG_1562 supplies clay, coral and plum, while IMG_1564 informs the depth of the artwork and the response to interaction. Analysis uses quiet surfaces, aligned edges, measured plots and clear selection. Blue identifies actions and focus. Risk states retain their labels, glyphs and patterns. Movement follows evidence selection and respects reduced motion.
 
 The Impeccable review prioritizes orientation, readable evidence and error recovery. Taste informs the shared layout, aligned edges and viewport checks in the running app. The workbench uses its existing six routes, API contracts, fonts and art. [Impeccable](https://github.com/pbakaus/impeccable) · [Taste](https://github.com/Leonxlnx/taste-skill)
 
@@ -30,7 +30,7 @@ A separate reviewer checked the plan against the source and existing tests. Revi
 
 ### Composition
 
-The desktop header aligns execution and portfolio navigation to the same edges as the working surface. Review opens with the full-width terrain field and a single export surface at its lower edge. The certified Solo amount, expiry and action remain together. Valuation and Flow follow as evidence, with Joint linked to the comparison state. The phone dock measures its actual position when revealing a focused control.
+The desktop header aligns execution and portfolio navigation to the same edges as the working surface. On certified Review, the header carries the verdict field's plum onto the first fold. The certified Solo amount, expiry and action remain together above the curved horizon. The stippled landscape fades into paper, with one narrow certificate connected to valuation, flow, net asset flows and guards. The two tab links open the relevant view and move focus to the evidence. On a phone, the links follow the certificate in reading order and the export dock measures its actual position when revealing a focused control.
 
 Rail Map traces the selected operation's direct prerequisites and dependents in their chain and bundle context. The inspector keeps input, output and base value near the selected operation. Score places source and results beside each other at wide widths and keeps source first on phones. Fleet ties the comparison and selected plot point to an exact row. Strata leads with owned totals and the selected claim path. History leads with the dated query and timeline, then the pinned checkpoint and its attribution.
 
@@ -67,11 +67,15 @@ For the live integration gate, start `hpm serve` with a Base RPC and a shared lo
 
 ### Redesign verification
 
+The Review composition revision compares the previous banner and wide export sheet at `342ae09` with the centered verdict, curved contour field and certificate links. The production visual matrix captures the full desktop composition, the first fold and the scrolled certificate. Its assertions check that the field spans the viewport, the verdict and certificate are centered, the artwork decodes, forced colors hides the decorative field and the mobile action remains reachable. A production journey verifies the certificate link, native fragment focus and the Valuation and Flow states. The forced-colors contrast gate covers the expiry and certificate status.
+
+The new composition uses fixture data. The separate live Base journey verifies the exact handoff and its export lock. Local captures and logs are under `apps/web/test-results/reference-revision/`.
+
 | Check | Result | Evidence source |
 |---|---|---|
-| Before and after | 28 baseline captures and 69 final visual captures. The comparison pairs all six routes at 390, 768, 1024 and 1440px. | Production Next.js with canonical Rust fixtures |
+| Before and after | The six-route comparison pairs 390, 768, 1024 and 1440px. The Review revision adds a continuous desktop composition and paired desktop and phone views showing the certificate. | Production Next.js with canonical Rust fixtures |
 | Static Storybook | 15 Chromium cases and 17 captures. Axe and browser request isolation passed. | Canonical Rust fixtures via the Storybook alias |
-| Production journeys and visual profiles | 24 interaction cases and eight visual profiles. Checks include touch, keyboard, focus above the wrapped Review dock, delayed export, wallet query recovery, locale, dark/CVD+ and forced colors. | Production Next.js with Playwright fixture routes |
+| Production journeys and visual profiles | 25 interaction cases and eight visual profiles. Checks include touch, keyboard, certificate evidence links, focus above the wrapped Review dock, delayed export, wallet query recovery, locale, dark/CVD+ and forced colors. | Production Next.js with Playwright fixture routes |
 | Accessibility and functional gates | All 52 cases passed. Gate 4 logged zero axe violations across 38 audits. Six cold desktop loads measured zero CLS and zero page overflow. Separate 390px probes measured zero CLS in Review and Score. | Live workbench startup and Rust integration, with fixtures for populated financial states and byte-for-byte unsigned export checks |
 | Backend and source | The Base-backed Score journey compiled, planned, simulated, connected SSE and returned the exact Review as `preview_offline`, with export locked. The demo export block and upstream source-header probes passed in a separate proxy run. | Local `hpm serve` over eRPC, plus a loopback source-header fixture |
 | Build and policy | Production build, app and Storybook typechecks and lint, npm audit, palette, OpenGrep and generated docs passed. | Local release validation |
