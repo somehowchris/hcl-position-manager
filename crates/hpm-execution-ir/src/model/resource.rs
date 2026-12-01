@@ -147,6 +147,126 @@ pub enum AttrRole {
     Policy,
 }
 
+/// Smallest change worth a transaction for a quantity attribute.
+///
+/// Multi-asset providers (e.g. `aave_v3.supply` with `min_change = "1"`) declare thresholds in
+/// decimal token units before any strategy asset is known; unitless share/liquidity quantities
+/// declare raw smallest units. [`MinChange::resolve`] scales decimal thresholds against the
+/// position's asset decimals so `"1"` means `10^6` on 6-decimal USDC and `10^18` on 18-decimal
+/// WETH.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed minimum-change representation: raw smallest units or decimal token units"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MinChange {
+    /// Already in smallest units (unitless shares, liquidity, or pre-scaled tests).
+    Raw(U256),
+    /// Decimal token quantity (`mantissa / 10^scale`) resolved against the position's asset
+    /// decimals.
+    Decimal {
+        /// Unscaled non-negative decimal integer digits (`"0.5"` -> `mantissa = 5, scale = 1`).
+        mantissa: U256,
+        /// Number of fractional digits (`"1"` -> `0`, `"0.5"` -> `1`).
+        scale: u8,
+    },
+}
+
+impl MinChange {
+    /// Zero minimum change (no floor beyond tolerance).
+    pub const ZERO: Self = Self::Raw(U256::ZERO);
+
+    /// Strictly parses an unsigned decimal token string (e.g. `"1"`, `"0.5"`, `"100.25"`) into a
+    /// normalized [`MinChange::Decimal`]. Rejects empty strings, signs, leading/trailing dots
+    /// (`".5"`, `"10."`), non-digits, excessive fractional precision (`> 77`), and `U256` overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static error description when `raw` is not a valid non-negative decimal string.
+    pub fn parse_decimal(raw: &str) -> Result<Self, &'static str> {
+        if raw.is_empty() {
+            return Err("min_change must be a non-empty decimal string");
+        }
+        let (whole, frac) = match raw.split_once('.') {
+            Some((w, f)) => {
+                if w.is_empty() || f.is_empty() || f.contains('.') {
+                    return Err("min_change decimal requires digits on both sides of `.`");
+                }
+                (w, f)
+            }
+            None => (raw, ""),
+        };
+        if !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("min_change must contain only ASCII digits and at most one `.`");
+        }
+        let trimmed_frac = frac.trim_end_matches('0');
+        let scale = u8::try_from(trimmed_frac.len())
+            .ok()
+            .filter(|&s| s <= 77)
+            .ok_or("min_change fractional precision exceeds 77 digits")?;
+        let mut combined = String::with_capacity(whole.len().saturating_add(trimmed_frac.len()));
+        combined.push_str(whole);
+        combined.push_str(trimmed_frac);
+        let mantissa =
+            U256::from_str_radix(&combined, 10).map_err(|_| "min_change overflows U256")?;
+        if mantissa.is_zero() {
+            Ok(Self::Decimal {
+                mantissa: U256::ZERO,
+                scale: 0,
+            })
+        } else {
+            Ok(Self::Decimal { mantissa, scale })
+        }
+    }
+
+    /// Resolves this threshold into smallest token units using the asset's `decimals`.
+    ///
+    /// Returns `None` if a [`MinChange::Decimal`] requires asset decimals that were not supplied
+    /// or if scaling overflows `U256`. Non-zero decimal values finer than `10^-decimals` round up
+    /// to `1` smallest unit so a positive threshold never silently collapses to zero.
+    #[must_use]
+    pub fn resolve(self, decimals: Option<u8>) -> Option<U256> {
+        match self {
+            Self::Raw(raw) => Some(raw),
+            Self::Decimal { mantissa, scale } => {
+                if mantissa.is_zero() {
+                    return Some(U256::ZERO);
+                }
+                let decimals = decimals?;
+                if decimals >= scale {
+                    let shift = decimals.checked_sub(scale)?;
+                    let factor = pow10_u256(shift)?;
+                    mantissa.checked_mul(factor)
+                } else {
+                    let shift = scale.checked_sub(decimals)?;
+                    let divisor = pow10_u256(shift)?;
+                    let quot = mantissa.checked_div(divisor)?;
+                    let rem = mantissa.checked_rem(divisor)?;
+                    if rem.is_zero() {
+                        Some(quot)
+                    } else {
+                        quot.checked_add(U256::from(1_u8))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Checked `10^exp` in `U256` (`None` when `exp > 77`).
+fn pow10_u256(exp: u8) -> Option<U256> {
+    if exp > 77 {
+        return None;
+    }
+    let ten = U256::from(10_u8);
+    let mut acc = U256::from(1_u8);
+    for _ in 0..exp {
+        acc = acc.checked_mul(ten)?;
+    }
+    Some(acc)
+}
+
 /// How a schema attribute's drift is computed.
 #[expect(clippy::exhaustive_enums, reason = "closed attribute comparison kinds")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,7 +277,7 @@ pub enum AttrKind {
         /// Drift tolerance.
         tolerance_bps: Bps,
         /// Smallest change worth a transaction.
-        min_change: U256,
+        min_change: MinChange,
         /// Whether the amount grows by itself (DD-30).
         accrual: Accrual,
     },
@@ -248,11 +368,19 @@ mod tests {
         ]
     }
 
+    fn min_change() -> impl Strategy<Value = MinChange> {
+        prop_oneof![
+            u256().prop_map(MinChange::Raw),
+            (u256(), 0_u8..=18_u8)
+                .prop_map(|(mantissa, scale)| MinChange::Decimal { mantissa, scale }),
+        ]
+    }
+
     fn attr_kind() -> impl Strategy<Value = AttrKind> {
         prop_oneof![
             (
                 bps(),
-                u256(),
+                min_change(),
                 prop_oneof![Just(Accrual::Up), Just(Accrual::None)]
             )
                 .prop_map(|(tolerance_bps, min_change, accrual)| AttrKind::Quantity {
@@ -379,5 +507,44 @@ mod tests {
             Vec::<AttrName>::new(),
         )]);
         assert!(serde_json::to_string(&keyed).is_err());
+    }
+
+    #[test]
+    fn model_resource_min_change_decimal_scaling_resolves_multi_asset_decimals() {
+        let one = MinChange::parse_decimal("1").expect("valid integer decimal");
+        assert_eq!(one.resolve(Some(6)), Some(U256::from(1_000_000_u64)));
+        assert_eq!(
+            one.resolve(Some(18)),
+            Some(U256::from(1_000_000_000_000_000_000_u128))
+        );
+        assert_eq!(one.resolve(None), None);
+
+        let half = MinChange::parse_decimal("0.50").expect("valid fractional decimal");
+        assert_eq!(
+            half,
+            MinChange::Decimal {
+                mantissa: U256::from(5_u8),
+                scale: 1
+            }
+        );
+        assert_eq!(half.resolve(Some(6)), Some(U256::from(500_000_u64)));
+        assert_eq!(
+            half.resolve(Some(18)),
+            Some(U256::from(500_000_000_000_000_000_u128))
+        );
+
+        // Positive sub-wei decimal rounds up to 1 smallest unit instead of collapsing to 0.
+        let sub_unit = MinChange::parse_decimal("0.0000001").expect("valid 7-dec");
+        assert_eq!(sub_unit.resolve(Some(6)), Some(U256::from(1_u8)));
+
+        let zero = MinChange::parse_decimal("0.00").expect("valid zero");
+        assert_eq!(zero.resolve(None), Some(U256::ZERO));
+
+        for bad in ["", ".5", "10.", "-1", "+1", "1e6", "1.2.3", "abc"] {
+            assert!(
+                MinChange::parse_decimal(bad).is_err(),
+                "expected invalid decimal `{bad}`"
+            );
+        }
     }
 }

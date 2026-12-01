@@ -24,12 +24,12 @@ use hpm_execution_ir::model::{
     BucketTarget, ChainObservation, ChainRulesProbe, ChangeReason, Completion, CustomDrift,
     DesiredResource, DesiredState, DestroyMode, Discovery, Finality, FundingMode, Fungibility,
     GateOutcome, IdentityKind, InitialFunding, InitialPolicy, Intent, IntentIndex, IntentKind,
-    IntentSet, IntentStatus, Management, NftCustody, Observed, ObservedAttr, ObservedState,
-    ObservedWeights, OperatorScan, PLAN_ARTIFACT_SCHEMA, PendingKind, PendingRecord, PendingState,
-    PlanApproval, PlanArtifact, RECORD_SCHEMA_VERSION, ReadValues, ReceiptRules, RecipeHandle,
-    RequestQuantity, ResolvedTransition, ResourceObservation, ResourceSpec, ResourceSpecs,
-    Reversibility, RoundOpener, RunState, StateOp, StateSnapshot, TermSpec, TransitionKey,
-    TransitionRequest, WeightMap,
+    IntentSet, IntentStatus, Management, MinChange, NftCustody, Observed, ObservedAttr,
+    ObservedState, ObservedWeights, OperatorScan, PLAN_ARTIFACT_SCHEMA, PendingKind, PendingRecord,
+    PendingState, PlanApproval, PlanArtifact, RECORD_SCHEMA_VERSION, ReadValues, ReceiptRules,
+    RecipeHandle, RequestQuantity, ResolvedTransition, ResourceObservation, ResourceSpec,
+    ResourceSpecs, Reversibility, RoundOpener, RunState, StateOp, StateSnapshot, TermSpec,
+    TransitionKey, TransitionRequest, WeightMap,
 };
 use hpm_flow::{DiffSet, diff};
 use proptest::prelude::*;
@@ -91,7 +91,7 @@ const fn target(role: AttrRole, kind: AttrKind) -> AttrSpec {
 fn quantity_kind(tolerance: u32, min_change: u128, accrual: Accrual) -> AttrKind {
     AttrKind::Quantity {
         tolerance_bps: bps(tolerance),
-        min_change: amount(min_change),
+        min_change: MinChange::Raw(amount(min_change)),
         accrual,
     }
 }
@@ -421,6 +421,7 @@ impl World {
                     .into_iter()
                     .map(|(name, value)| (attr(name), value))
                     .collect(),
+                quantity_decimals: BTreeMap::new(),
                 initial: None,
             },
         );
@@ -2189,6 +2190,255 @@ fn an_unavailable_target_value_blocks_the_position() {
 }
 
 #[test]
+fn code_pin_presence_blocks_with_e6101() {
+    let mut world = plain(1_000, 1_000);
+    world.observation_mut("vault").present = Observed::Unavailable(UnavailableReason::CodePin);
+    assert_only_blocked(&world.run(), "vault", DiagCode::E6101, "code pin");
+}
+
+#[test]
+fn unavailable_allocation_blocks_followed_by_term_and_increase_while_other_attrs_diff() {
+    // 1. Non-CodePin unavailable allocation blocks its own update AND `followed_by` actions
+    // (`Increase` and `Update("term")`) with E6001.
+    let mut world = World::new();
+    world.stake();
+    world.specs.entry(type_ref("stake")).and_modify(|spec| {
+        spec.followed_by.insert(
+            TransitionKey::Update(attr("term")),
+            vec![attr("allocation")],
+        );
+    });
+    world.set_declared("stake", "amount", AttrValue::Quantity(amount(1_500)));
+    world.set_observed("stake", "allocation", unavailable());
+    world.set_observed(
+        "stake",
+        "term",
+        known(ObservedAttr::Custom(CustomDrift {
+            due: true,
+            blocked: None,
+            display: "extend term".to_owned(),
+        })),
+    );
+    let set = world.run();
+    assert!(
+        set.requests.is_empty(),
+        "followed_by Increase and Update(term) must be suppressed when allocation is unavailable: {set:?}"
+    );
+    assert_eq!(
+        codes(&set),
+        vec![
+            (position("stake"), DiagCode::E6001),
+            (position("stake"), DiagCode::E6001),
+            (position("stake"), DiagCode::E6001),
+        ],
+        "allocation + Increase + Update(term) must each be Blocked(E6001): {:?}",
+        set.blocked
+    );
+
+    // 2. CodePin on allocation blocks its update and followed_by term/Increase with E6101.
+    world.set_observed(
+        "stake",
+        "allocation",
+        Observed::Unavailable(UnavailableReason::CodePin),
+    );
+    let set = world.run();
+    assert!(
+        set.requests.is_empty(),
+        "CodePin on allocation must block followed_by Increase and Update(term): {set:?}"
+    );
+    assert_eq!(
+        codes(&set),
+        vec![
+            (position("stake"), DiagCode::E6101),
+            (position("stake"), DiagCode::E6101),
+            (position("stake"), DiagCode::E6101),
+        ],
+        "allocation + Increase + Update(term) must each be Blocked(E6101): {:?}",
+        set.blocked
+    );
+
+    // 3. When `term` is NOT in `followed_by` of `allocation`, `term` still diffs while
+    // `allocation` (and `Increase`) remain blocked.
+    world.specs.entry(type_ref("stake")).and_modify(|spec| {
+        spec.followed_by
+            .remove(&TransitionKey::Update(attr("term")));
+    });
+    let set = world.run();
+    assert_eq!(
+        set.requests.len(),
+        1,
+        "unrelated term update must still diff when allocation fails its code pin: {set:?}"
+    );
+    assert_eq!(
+        set.requests.first().map(|req| &req.transition),
+        Some(&TransitionKey::Update(attr("term")))
+    );
+    assert_eq!(
+        codes(&set),
+        vec![
+            (position("stake"), DiagCode::E6101),
+            (position("stake"), DiagCode::E6101),
+        ]
+    );
+}
+
+#[test]
+fn create_blocks_on_code_pin_desired_attribute_but_allows_absent_attributes() {
+    let mut world = World::new();
+    let initial = InitialFunding {
+        asset: token(),
+        amount: amount(1_000),
+    };
+    world
+        .declare(
+            "stake",
+            "stake",
+            vec![
+                ("amount", AttrValue::Quantity(amount(1_000))),
+                ("term", AttrValue::Term(TermSpec::Max)),
+                (
+                    "allocation",
+                    AttrValue::Weights(weights(&[(GAUGES[0], 10_000)])),
+                ),
+            ],
+        )
+        .initial = Some(initial);
+    // Position is absent and has no binding; attributes are simply absent (no id yet) -> Create!
+    let mut obs = ResourceObservation {
+        present: known(false),
+        attrs: BTreeMap::new(),
+        absorbs: None,
+        origin_assets: BTreeMap::new(),
+        discovered: Some(known(Vec::new())),
+        valuation: Vec::new(),
+        estimates: Vec::new(),
+        reads: ReadValues::default(),
+    };
+    world
+        .chain_mut()
+        .resources
+        .insert(position("stake"), obs.clone());
+    let created = world.run();
+    assert_eq!(created.requests.len(), 1);
+    assert_eq!(
+        created.requests.first().map(|req| &req.transition),
+        Some(&TransitionKey::Create)
+    );
+    assert_eq!(created.blocked.len(), 0);
+
+    // Now the named pool in `allocation` fails its code pin -> Blocked(E6101)!
+    obs.attrs.insert(
+        attr("allocation"),
+        Observed::Unavailable(UnavailableReason::CodePin),
+    );
+    world.chain_mut().resources.insert(position("stake"), obs);
+    assert_only_blocked(&world.run(), "stake", DiagCode::E6101, "`allocation`");
+}
+
+fn decimal_supply_spec() -> ResourceSpec {
+    ResourceSpec {
+        type_ref: type_ref("supply"),
+        identity: IdentityKind::Derived,
+        fungibility: Fungibility::Fungible,
+        chains: BTreeSet::from([CHAIN]),
+        attrs: BTreeMap::from([
+            (attr("asset"), target(AttrRole::Identity, AttrKind::Exact)),
+            (
+                attr("amount"),
+                target(
+                    AttrRole::Target,
+                    AttrKind::Quantity {
+                        tolerance_bps: bps(0),
+                        min_change: MinChange::parse_decimal("1").expect("valid decimal"),
+                        accrual: Accrual::None,
+                    },
+                ),
+            ),
+        ]),
+        transitions: BTreeSet::from([
+            TransitionKey::Create,
+            TransitionKey::Increase,
+            TransitionKey::Decrease,
+            TransitionKey::Destroy,
+        ]),
+        followed_by: BTreeMap::new(),
+        destroy: DestroyMode::Action,
+        absorbs: AbsorbsDecl::Undeclared,
+        discovery: Discovery::Absent,
+        initial: InitialPolicy::Refused,
+        funding: FundingMode::Single,
+    }
+}
+
+fn add_supply_position(
+    world: &mut World,
+    name: &str,
+    asset_id: AssetId,
+    decimals: u8,
+    target_amt: u128,
+    observed_amt: u128,
+) {
+    let res = world.declare(
+        name,
+        "supply",
+        vec![
+            ("asset", AttrValue::Asset(asset_id)),
+            ("amount", AttrValue::Quantity(amount(target_amt))),
+        ],
+    );
+    res.quantity_decimals.insert(attr("amount"), decimals);
+    world.bind(binding(name, "supply", derived()));
+    world.observe(
+        name,
+        observation(
+            known(true),
+            vec![
+                (
+                    "asset",
+                    known(ObservedAttr::Exact(AttrValue::Asset(asset_id))),
+                ),
+                ("amount", observed_amount(observed_amt)),
+            ],
+        ),
+    );
+}
+
+#[test]
+fn multi_asset_decimal_min_change_scales_per_position_decimals() {
+    let mut world = World::new();
+    world
+        .specs
+        .insert(type_ref("supply"), decimal_supply_spec());
+    let weth_one: u128 = 1_000_000_000_000_000_000;
+    add_supply_position(&mut world, "usdc", token(), 6, 10_000_000, 9_000_001);
+    add_supply_position(
+        &mut world,
+        "weth",
+        AssetId::native(CHAIN),
+        18,
+        10 * weth_one,
+        9 * weth_one,
+    );
+
+    let set = world.run();
+    assert_eq!(set.unchanged, vec![position("usdc")]);
+    assert_eq!(set.requests.len(), 1);
+    let first = set.requests.first().expect("one increase request");
+    assert_eq!(first.resource, position("weth"));
+    assert_eq!(first.transition, TransitionKey::Increase);
+    assert_eq!(first.quantity, RequestQuantity::Delta(amount(weth_one)));
+
+    world.set_observed("usdc", "amount", observed_amount(9_000_000));
+    world.set_observed("weth", "amount", observed_amount(9 * weth_one + 1));
+    let set2 = world.run();
+    assert_eq!(set2.unchanged, vec![position("weth")]);
+    assert_eq!(set2.requests.len(), 1);
+    let second = set2.requests.first().expect("one increase request");
+    assert_eq!(second.resource, position("usdc"));
+    assert_eq!(second.quantity, RequestQuantity::Delta(amount(1_000_000)));
+}
+
+#[test]
 fn an_unavailable_identity_value_blocks_the_position() {
     let mut world = World::new();
     world.range();
@@ -2233,7 +2483,7 @@ fn amounts_beyond_128_bits_that_need_no_change_do_not_block() {
                 AttrRole::Target,
                 AttrKind::Quantity {
                     tolerance_bps: bps(10),
-                    min_change: U256::from(u128::MAX) + U256::from(1_u8),
+                    min_change: MinChange::Raw(U256::from(u128::MAX) + U256::from(1_u8)),
                     accrual: Accrual::None,
                 },
             ),

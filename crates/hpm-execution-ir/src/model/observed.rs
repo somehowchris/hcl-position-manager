@@ -75,14 +75,18 @@ impl<T> From<Observed<T>> for Known<T> {
     }
 }
 
-/// `0` and the value, or `1`. The unavailability reason is diagnostic and not written: every
-/// unavailable value plans the same way (fail closed).
+/// `0` and the value, `2` for a failed code pin (`E6101`), or `1` for any other unavailability
+/// reason (`E6001`). Distinguishing [`UnavailableReason::CodePin`] preserves INV-DS-10 because
+/// the blocked diagnostic code enters the intent id (design §4.2, R5-15).
 impl<T: WriteCanonical> WriteCanonical for Observed<T> {
     fn write_canonical(&self, w: &mut CanonicalWriter) {
         match self {
             Self::Known(value) => {
                 w.write_u8(0);
                 value.write_canonical(w);
+            }
+            Self::Unavailable(UnavailableReason::CodePin) => {
+                w.write_u8(2);
             }
             Self::Unavailable(_) => {
                 w.write_u8(1);
@@ -98,6 +102,9 @@ fn write_observed_set<T: CanonicalKey>(w: &mut CanonicalWriter, set: &Observed<V
         Observed::Known(items) => {
             w.write_u8(0);
             write_sorted(w, items);
+        }
+        Observed::Unavailable(UnavailableReason::CodePin) => {
+            w.write_u8(2);
         }
         Observed::Unavailable(_) => {
             w.write_u8(1);
@@ -1053,6 +1060,39 @@ mod tests {
             golden_observed().digest(),
             b256!("0x4e456ad2ad91eb148e385800ad1cb2b568f2555496f2b577ae2774a4debac0c5")
         );
+    }
+
+    #[test]
+    fn model_observed_code_pin_changes_digest_from_other_unavailability() {
+        let mut rpc_timeout = golden_observed();
+        let mut code_pin = golden_observed();
+        if let Some(base) = rpc_timeout.chains.get_mut(&Chain::Base)
+            && let Some(res) = base.resources.values_mut().next()
+        {
+            res.present = Observed::Unavailable(UnavailableReason::RpcTimeout);
+        }
+        if let Some(base) = code_pin.chains.get_mut(&Chain::Base)
+            && let Some(res) = base.resources.values_mut().next()
+        {
+            res.present = Observed::Unavailable(UnavailableReason::CodePin);
+        }
+        assert_ne!(
+            rpc_timeout.digest(),
+            code_pin.digest(),
+            "CodePin (tag 2) must hash differently from other UnavailableReason variants (tag 1)"
+        );
+
+        let mut set_other = CanonicalWriter::new("t");
+        write_observed_set::<Address>(
+            &mut set_other,
+            &Observed::Unavailable(UnavailableReason::RpcTimeout),
+        );
+        let mut set_code_pin = CanonicalWriter::new("t");
+        write_observed_set::<Address>(
+            &mut set_code_pin,
+            &Observed::Unavailable(UnavailableReason::CodePin),
+        );
+        assert_ne!(set_other.finalize(), set_code_pin.finalize());
     }
 
     /// A collection and a permutation of it.
