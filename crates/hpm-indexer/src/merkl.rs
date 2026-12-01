@@ -122,6 +122,9 @@ pub enum MerklError {
     /// The returned on-chain ID differs from the requested campaign.
     #[error("Merkl campaign response contains a different on-chain ID")]
     CampaignIdMismatch,
+    /// Campaign parameters contain a zero campaign ID, creator, or reward token.
+    #[error("invalid Merkl campaign parameters: {0}")]
+    InvalidCampaignParameters(&'static str),
     /// The campaign contract points to a different Distributor than the registry.
     #[error("Merkl campaign contract points to an unpinned Distributor")]
     DistributorMismatch,

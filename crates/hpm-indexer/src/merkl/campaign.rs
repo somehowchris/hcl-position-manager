@@ -94,6 +94,11 @@ pub async fn observe_merkl_campaign(
     header: &SnapshotHeader,
     campaign_id: B256,
 ) -> Result<ObservedMerklCampaign, MerklError> {
+    if campaign_id.is_zero() {
+        return Err(MerklError::InvalidCampaignParameters(
+            "campaign_id must be non-zero",
+        ));
+    }
     let (id, creator) = merkl_contract(registry, header.chain, MerklContract::DistributionCreator)?;
     let (_, distributor) = merkl_contract(registry, header.chain, MerklContract::Distributor)?;
     verify_merkl_proxy(rpc, header, id, creator).await?;
@@ -113,6 +118,16 @@ pub async fn observe_merkl_campaign(
     }
     if configuration.campaignId != campaign_id {
         return Err(MerklError::CampaignIdMismatch);
+    }
+    if configuration.creator.is_zero() {
+        return Err(MerklError::InvalidCampaignParameters(
+            "campaign creator address must be non-zero",
+        ));
+    }
+    if configuration.rewardToken.is_zero() {
+        return Err(MerklError::InvalidCampaignParameters(
+            "campaign reward_token address must be non-zero",
+        ));
     }
     rpc.verify_header_canonical(header).await?;
 
