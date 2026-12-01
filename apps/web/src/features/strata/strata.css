@@ -1,3 +1,5 @@
+/* Position Strata stylesheet — 100% canonical OKLCH tokens, open editorial paper calm. */
+
 /* Keep explanatory text readable on the selected fill and retain a non-color selection cue. */
 .portfolio-claims .viz-strata-row[aria-selected="true"] {
   --ink-3: var(--ink-2);
@@ -19,6 +21,11 @@
   }
 }
 
+.portfolio-claims-action {
+  min-block-size: 1.75rem;
+  min-inline-size: 1.75rem;
+}
+
 .portfolio-claims-pnl > div {
   flex-wrap: wrap;
   row-gap: .25rem;
@@ -36,9 +43,26 @@
   display: none;
 }
 
+.strata-mobile-metrics {
+  display: none;
+}
+
 @media (width < 48rem) {
   .portfolio-claims-action {
-    min-block-size: 2.25rem;
+    min-block-size: 2.75rem;
+    min-inline-size: 2.75rem;
+  }
+
+  .strata-mobile-metrics {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .35rem .5rem;
+    margin-block-start: .25rem;
+  }
+
+  .strata-composition-legend {
+    display: none;
   }
 
   .portfolio-claims,
@@ -80,45 +104,50 @@
   }
 }
 
+/* Harmonized open Glacier paper editorial header (no bolted-on dark slab on light pages). */
 .strata-overview {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, .9fr);
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: end;
   gap: clamp(1rem, 3vw, 3rem);
-  padding: clamp(1rem, 3vw, 2.1rem);
-  color-scheme: dark;
+  padding-block: clamp(.35rem, 1.15vw, 1rem) clamp(1rem, 2vw, 1.5rem);
+  border-block-end: 1px solid var(--rule);
   color: var(--ink);
-  background:
-    radial-gradient(ellipse at 100% 8%, color-mix(in oklab, var(--viz-coral) 17%, var(--sheet)), transparent 78%),
-    var(--paper);
+  background: transparent;
 }
 
 .strata-overview h1 {
   color: var(--ink);
-  font-size: clamp(2.6rem, 4.5vw, 4.75rem);
-  line-height: .96;
+  font-size: clamp(2.4rem, 4.1vw, 3.75rem);
+  line-height: .98;
   text-wrap: balance;
 }
 
 .strata-overview p {
-  max-inline-size: 55ch;
-  margin-block-start: .7rem;
+  max-inline-size: 56ch;
+  margin-block-start: .65rem;
   color: var(--ink-2);
   font-size: .875rem;
 }
 
+.strata-owned-summary {
+  padding-inline-start: clamp(1rem, 2.2vw, 2rem);
+  border-inline-start: 1px solid var(--rule);
+}
+
 .strata-owned-summary h2 {
-  color: var(--ink);
-  font-family: var(--font-display);
-  font-size: clamp(1.7rem, 2.5vw, 2.45rem);
-  line-height: 1.1;
+  color: var(--ink-2);
+  font-family: var(--font-sans);
+  font-size: .8125rem;
+  font-weight: 500;
+  line-height: 1.3;
 }
 
 .strata-owned-summary dl {
   display: flex;
   flex-wrap: wrap;
-  gap: .5rem clamp(1.4rem, 3vw, 3rem);
-  margin-block-start: .5rem;
+  gap: .5rem clamp(1.4rem, 3vw, 2.75rem);
+  margin-block-start: .45rem;
 }
 
 .strata-owned-summary dt {
@@ -127,13 +156,15 @@
 }
 
 .strata-owned-summary dd {
-  margin-block-start: .2rem;
+  margin-block-start: .15rem;
 }
 
 .strata-owned-summary bdi {
-  font-size: clamp(.95rem, 1.75vw, 1.55rem);
-  font-weight: 550;
-  letter-spacing: -.025em;
+  font-family: var(--font-sans);
+  font-size: clamp(1.15rem, 1.8vw, 1.55rem);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums lining-nums;
+  letter-spacing: -.02em;
 }
 
 .strata-analysis {
@@ -147,12 +178,16 @@
 .strata-detail {
   min-inline-size: 0;
   padding-block-start: .9rem;
+}
+
+.strata-detail {
   border-block-start: 1px solid var(--rule);
 }
 
 .strata-plate-heading {
-  color: var(--viz-plum);
-  font: 400 clamp(1.65rem, 2.35vw, 2.3rem)/1.05 var(--font-display);
+  color: var(--ink);
+  font: 500 1.0625rem/1.4 var(--font-sans);
+  letter-spacing: -.01em;
   text-wrap: balance;
 }
 
@@ -161,7 +196,7 @@
   flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: .1rem .9rem;
+  gap: .15rem .9rem;
   padding-block: .45rem;
 }
 
@@ -191,7 +226,7 @@
   align-items: center;
   gap: .32rem;
   min-block-size: 2.25rem;
-  padding-inline: .15rem;
+  padding-inline: .2rem;
   color: var(--ink-2);
   font-size: .8125rem;
   text-align: start;
@@ -213,7 +248,7 @@
 
 .strata-branch button[aria-pressed="true"],
 .strata-branch button:hover {
-  color: var(--signal-ink);
+  color: var(--glacier);
   text-decoration-line: underline;
   text-underline-offset: .2em;
 }
@@ -248,30 +283,41 @@
 }
 
 .strata-ownership-label[data-owned="true"] {
-  color: var(--signal-ink);
+  color: var(--glacier);
 }
 
 @media (width >= 80rem) {
   .strata-analysis {
-    grid-template-columns: minmax(43rem, 1fr) minmax(13rem, .37fr);
+    grid-template-columns: minmax(44rem, 1fr) minmax(17rem, .38fr);
   }
 
   .strata-detail {
+    border-block-start: 0;
     border-inline-start: 1px solid var(--rule);
-    padding-inline-start: clamp(.8rem, 1.65vw, 1.5rem);
+    padding-inline-start: clamp(1rem, 1.8vw, 1.75rem);
   }
 }
 
 @media (width < 48rem) {
   .strata-overview {
     grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
+  }
+
+  .strata-owned-summary {
+    padding-inline-start: 0;
+    padding-block-start: .85rem;
+    border-inline-start: 0;
+    border-block-start: 1px solid var(--rule);
+  }
+
+  .strata-branch button {
+    min-block-size: 2.75rem;
   }
 }
 
 @media (forced-colors: active) {
   .strata-overview {
-    color-scheme: light dark;
-    background: Canvas;
-    border-block: 1px solid ButtonBorder;
+    border-block-end: 1px solid ButtonBorder;
   }
 }

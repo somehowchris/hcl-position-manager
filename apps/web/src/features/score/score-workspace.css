@@ -1,3 +1,4 @@
+/* Strategy Score Editor stylesheet — 100% canonical OKLCH tokens, zero empty card void. */
 .score-workbench {
   container-type: inline-size;
   min-inline-size: 0;
@@ -8,8 +9,8 @@
 }
 
 .score-heading h1 {
-  color: var(--viz-plum, var(--ink));
-  font-size: clamp(2.55rem, 5.5cqi, 4.375rem);
+  color: var(--ink);
+  font-size: clamp(2.4rem, 4.1vw, 3.75rem);
   line-height: .98;
   text-wrap: balance;
 }
@@ -24,14 +25,16 @@
   --score-inset: clamp(.75rem, 2.05cqi, 1.5rem);
   background: var(--sheet);
   border: 1px solid var(--rule);
-  border-radius: .75rem;
+  border-radius: 1rem;
+  box-shadow: var(--shadow-card);
+  overflow: clip;
 }
 
 .score-toolbar {
   display: grid;
-  gap: .25rem .9rem;
+  gap: .4rem .9rem;
   align-items: center;
-  padding: .55rem var(--score-inset);
+  padding: .65rem var(--score-inset);
   border-block-end: 1px solid var(--rule);
 }
 
@@ -39,12 +42,12 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .1rem .25rem;
+  gap: .25rem .35rem;
   min-inline-size: 0;
 }
 
 .score-actions .score-action {
-  padding: .35rem .8rem;
+  padding: .35rem .9rem;
   min-block-size: 2.75rem;
   font-size: .8125rem;
   line-height: 1.25;
@@ -102,17 +105,23 @@
   min-inline-size: 0;
 }
 
-.score-source-label {
+.score-source-header {
   min-block-size: 2.75rem;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
+  gap: .35rem .75rem;
   padding-inline: var(--score-inset);
   border-block-end: 1px solid var(--rule);
+}
+
+.score-source-label {
   color: var(--ink);
 }
 
 .score-workbench .score-source .glacier-cm-host {
-  block-size: clamp(15.5rem, 38svh, 24rem);
+  block-size: clamp(16.5rem, 38svh, 25rem);
   border: 0;
   border-radius: 0;
   box-shadow: none;
@@ -131,7 +140,7 @@
 }
 
 .score-source .cm-editor .cm-gutters {
-  background: color-mix(in srgb, var(--paper) 46%, var(--sheet));
+  background: color-mix(in oklch, var(--paper) 46%, var(--sheet));
 }
 
 @layer components {
@@ -147,24 +156,26 @@
 
 .score-results {
   grid-area: results;
+  display: flex;
+  flex-direction: column;
   border-block-start: 1px solid var(--rule);
   min-inline-size: 0;
-  padding: .9rem var(--score-inset) 1.1rem;
+  padding: .9rem var(--score-inset) 1rem;
 }
 
 .score-section-title {
   color: var(--ink);
-  font-size: 1.15rem;
-  line-height: 1.2;
-  font-weight: 600;
-  letter-spacing: -.025em;
+  font-size: 1.0625rem;
+  line-height: 1.3;
+  font-weight: 500;
+  letter-spacing: -.01em;
 }
 
 .score-result-tabs,
 .score-catalog-filters {
   display: flex;
   flex-wrap: wrap;
-  gap: 0 .8rem;
+  gap: 0 .65rem;
   border-block-end: 1px solid var(--rule);
 }
 
@@ -172,13 +183,62 @@
   margin-block-start: .35rem;
 }
 
+/* Enforce WCAG 2.5.8 >= 24px width/height on short tab labels like "All". */
 .score-workbench .score-tab {
   min-block-size: 2.75rem;
+  min-inline-size: 2.75rem;
+  padding-inline: .45rem;
 }
 
 .score-result-panel {
+  flex: 1 1 auto;
   padding-block-start: .85rem;
   overflow-wrap: anywhere;
+}
+
+.score-diag-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  min-block-size: 1.75rem;
+  padding-inline: .45rem;
+  border-radius: .375rem;
+  border: 1px solid var(--rule);
+  background: var(--well);
+  color: var(--ink);
+  transition: background-color 120ms var(--ease-enter), border-color 120ms var(--ease-enter);
+}
+
+.score-diag-jump:hover {
+  background: var(--viz-selection);
+  border-color: var(--glacier);
+}
+
+.score-pipeline {
+  margin-block: .65rem .2rem;
+  padding: .6rem .75rem;
+  border: 1px solid var(--rule);
+  border-radius: .65rem;
+  background: color-mix(in oklch, var(--paper) 65%, var(--sheet));
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .45rem .75rem;
+  list-style: none;
+}
+
+.score-pipeline-step {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  min-inline-size: 0;
+  color: var(--ink-2);
+  font-size: .78rem;
+  line-height: 1.3;
+}
+
+.score-pipeline-step[data-active='true'] {
+  color: var(--ink);
+  font-weight: 500;
 }
 
 .score-catalog {
@@ -213,10 +273,10 @@
   inline-size: 100%;
   min-block-size: 2.75rem;
   border: 1px solid var(--line-control);
-  border-radius: .375rem;
+  border-radius: .5rem;
   background: var(--sheet);
   color: var(--ink);
-  padding: .35rem .6rem;
+  padding: .35rem .65rem;
 }
 
 .score-catalog-search::placeholder {
@@ -236,7 +296,7 @@
 
 .score-workbench .score-inline-action {
   min-block-size: 2.75rem;
-  padding-inline: .4rem;
+  padding-inline: .45rem;
 }
 
 @container (min-width: 52rem) {
@@ -248,10 +308,12 @@
     justify-self: end;
   }
 
+  /* Row 1 (`1fr`) absorbs height cleanly so a collapsed Protocol Modules drawer leaves ZERO dead void. */
   .score-layout {
-    grid-template-columns: minmax(0, 1fr) minmax(19rem, .47fr);
-    grid-template-rows: auto 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(20rem, .47fr);
+    grid-template-rows: 1fr auto;
     grid-template-areas: 'source results' 'source catalog';
+    align-items: stretch;
   }
 
   .score-source {
@@ -268,7 +330,7 @@
   }
 
   .score-result-panel {
-    max-block-size: 19rem;
+    max-block-size: 22rem;
     overflow-y: auto;
   }
 }

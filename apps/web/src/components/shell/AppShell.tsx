@@ -258,7 +258,11 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
             source: "mouse",
           })
         }
-        className="h-8 border-0 border-b border-rule bg-transparent px-1 type-caption font-medium text-ink"
+        className={
+          isMobileDrawer
+            ? "min-h-11 border-0 border-b border-rule bg-transparent px-2 type-caption font-medium text-ink"
+            : "min-h-8 border-0 border-b border-rule bg-transparent px-1.5 type-caption font-medium text-ink"
+        }
       >
         <option value="en-US">en-US</option>
         <option value="de-CH">de-CH</option>

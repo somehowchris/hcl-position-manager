@@ -545,8 +545,16 @@ export function HairlineWaterfall({
   const points = [0, ...spans.map((s) => s.to)];
   const lo = Math.min(...points);
   const hi = Math.max(...points);
-  const range = hi - lo > 0 ? hi - lo : 1;
-  const pct = (v: number) => ((v - lo) / range) * 100;
+  // Deduction-only bridges (e.g. Review Proceeds Bridge where all running totals <= 0) flow
+  // naturally left-to-right from an explicit 0 baseline instead of floating right-to-left.
+  const isDeductionCascade = hi <= 0 && lo < 0;
+  const norm = (v: number) => (isDeductionCascade ? -v : v);
+  const normPoints = points.map(norm);
+  const normLo = Math.min(...normPoints);
+  const normHi = Math.max(...normPoints);
+  const range = normHi - normLo > 0 ? normHi - normLo : 1;
+  const pct = (v: number) => ((norm(v) - normLo) / range) * 100;
+  const zeroPct = pct(0);
 
   return (
     <div className="viz-waterfall" data-slot="hairline-waterfall" data-testid={testId} aria-label={ariaLabel} role={ariaLabel ? "group" : undefined}>
@@ -557,8 +565,10 @@ export function HairlineWaterfall({
       <ul className="divide-y divide-rule">
         {steps.map((step, idx) => {
           const span = spans[idx] ?? { from: 0, to: 0 };
-          const start = pct(Math.min(span.from, span.to));
-          const width = Math.abs(pct(span.to) - pct(span.from));
+          const pFrom = pct(span.from);
+          const pTo = pct(span.to);
+          const start = Math.min(pFrom, pTo);
+          const width = Math.abs(pTo - pFrom);
           const tone = step.tone ?? (step.delta < 0 ? "cost" : "gain");
           return (
             <li
@@ -573,6 +583,10 @@ export function HairlineWaterfall({
               <div className="col-span-8 sm:col-span-5" aria-hidden="true">
                 <div className="viz-waterfall-track relative h-3.5">
                   <span className="absolute inset-x-0 top-1/2 h-px bg-rule" />
+                  <span
+                    className="absolute inset-y-0 w-0.5 bg-line-control"
+                    style={{ insetInlineStart: `${zeroPct}%` }}
+                  />
                   {step.delta !== 0 && Number.isFinite(step.delta) && (
                     <span
                       className={`absolute inset-y-0 rounded-sm border ${WATERFALL_TONES[tone]}`}
@@ -668,7 +682,10 @@ export function HairlineRows({
   readonly ariaLabel?: string;
 }) {
   return (
-    <dl aria-label={ariaLabel} className={`divide-y divide-rule ${className}`.trim()}>
+    <dl
+      aria-label={ariaLabel}
+      className={`${layout === "stack" ? "firn-rows-container " : ""}divide-y divide-rule ${className}`.trim()}
+    >
       {rows.map((row) => {
         const toneClass =
           row.tone === "garnet"
@@ -685,9 +702,9 @@ export function HairlineRows({
             <dd className={`${valueClass} text-end`}>{row.detail}</dd>
           </div>
         ) : (
-          <div key={row.id} className="grid grid-cols-1 gap-1 py-2.5 sm:grid-cols-12 sm:gap-4">
-            <dt className="type-caption text-ink-2 sm:col-span-4 sm:pt-0.5">{row.term}</dt>
-            <dd className={`${valueClass} sm:col-span-8`}>{row.detail}</dd>
+          <div key={row.id} className="firn-row-stack">
+            <dt className="type-caption text-ink-2 min-w-0 break-words">{row.term}</dt>
+            <dd className={valueClass}>{row.detail}</dd>
           </div>
         );
       })}

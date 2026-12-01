@@ -147,12 +147,14 @@ test("Fleet exposes readable values and sorting in the compact ledger", async ({
   await openPortfolio(page, "/fleet");
 
   const grid = page.getByTestId("fleet-virtual-list");
-  const order = page.getByRole("button", { name: "Ascending order" });
+  const order = page.getByTestId("fleet-mobile-sort-dir");
   await expect(grid.getByRole("row", { selected: true })).toContainText("Realizable exit (USDC)");
   await page.getByRole("combobox", { name: "Sort by" }).selectOption("markBase");
   await expect(order).toHaveAttribute("aria-pressed", "false");
+  await expect(order).toContainText(/Descending/i);
   await order.click();
   await expect(order).toHaveAttribute("aria-pressed", "true");
+  await expect(order).toContainText(/Ascending/i);
   expect(await grid.evaluate((element) => element.scrollWidth)).toBe(await grid.evaluate((element) => element.clientWidth));
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });
