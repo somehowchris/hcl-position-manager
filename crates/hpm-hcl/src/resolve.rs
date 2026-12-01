@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, U256};
 use hpm_domain::{
-    BlockRef, Bps, Chain, ContractId, DiagCode, MandateV2, MetamorphicPolicy, ResourceAddress,
+    BlockRef, Bps, Chain, DiagCode, MandateV2, MetamorphicPolicy, ResourceAddress,
     UnavailableReason,
 };
 use hpm_execution_ir::model::{
@@ -26,11 +26,13 @@ use hpm_execution_ir::model::{
 };
 
 use crate::observe::{
-    ActionScopeCtx, asset_address, build_contract_maps, collect_provider_call_quote_deps,
-    copy_attr_name, copy_read_map, copy_transition_key, copy_type_ref, decode_call_outcome,
-    desired_attrs_to_recipe, expr_uses_plan_var, holder_address, prepare_provider_call,
+    ActionScopeCtx, PinRequirement, PinStepOutcome, VerifiedPinKey, asset_address,
+    build_contract_maps, collect_provider_call_quote_deps, copy_attr_name, copy_read_map,
+    copy_transition_key, copy_type_ref, decode_call_outcome, desired_attrs_to_recipe,
+    enqueue_pin_reads_or_record, evaluate_pin_step, expr_uses_plan_var, holder_address,
+    lookup_verified_pin, prepare_call_and_pin, prepare_provider_eth_call,
     primary_observed_quantity, read_entry_unavailable_reason, recipe_error_to_unavailable,
-    validate_and_dedup_results, verify_call_pin,
+    record_verified_pin, validate_and_dedup_results,
 };
 use crate::provider::{CompiledProvider, CompiledResource, ProviderAction, YieldEnforcementMode};
 use crate::recipe::{
@@ -154,7 +156,7 @@ pub struct TransitionResolver<'a> {
     ordered_chains: Vec<Chain>,
     items: Vec<RequestItem<'a>>,
     answered: BTreeMap<ReadCallId, ReadOutcome>,
-    verified_code: BTreeMap<(Chain, Address), CodeIdentity>,
+    verified_pins: BTreeMap<VerifiedPinKey, CodeIdentity>,
     in_flight: Option<InFlightQuoteBatch>,
 }
 
@@ -170,9 +172,8 @@ struct PendingQuoteEntry {
     item_idx: usize,
     quote_idx: usize,
     target: Address,
+    requirement: PinRequirement,
     eth_call_id: ReadCallId,
-    code_call_id: Option<ReadCallId>,
-    impl_check: Option<(Address, ContractId, ReadCallId)>,
 }
 
 #[derive(Debug)]
@@ -247,7 +248,7 @@ impl<'a> TransitionResolver<'a> {
             ordered_chains,
             items,
             answered: BTreeMap::new(),
-            verified_code: BTreeMap::new(),
+            verified_pins: BTreeMap::new(),
             in_flight: None,
         }
     }
@@ -390,12 +391,12 @@ impl<'a> TransitionResolver<'a> {
         let Some(quote_spec) = active.action.quotes.get(quote_idx) else {
             return;
         };
-        active.remaining_quotes.retain(|&idx| idx != quote_idx);
 
         // If any quote dependency is already unavailable, propagate it immediately.
         if let Some(reason) =
             unavailable_quote_dependency(&quote_spec.call, &active.resolved_quotes)
         {
+            active.remaining_quotes.retain(|&idx| idx != quote_idx);
             active.resolved_quotes.insert(
                 String::from(quote_spec.name.as_str()),
                 ReadEntry::Single(Observed::Unavailable(reason)),
@@ -419,63 +420,70 @@ impl<'a> TransitionResolver<'a> {
             plan: active.plan,
         };
         let scope = ctx.to_scope();
-        match prepare_provider_call(
+        let (target, eth_call, requirement) = match prepare_call_and_pin(
             &quote_spec.call,
             active.provider,
             chain,
             &scope,
             &active.res_obs.reads,
-            None,
+            &active.read_call_ids,
         ) {
+            Ok(triple) => triple,
             Err(reason) => {
+                active.remaining_quotes.retain(|&idx| idx != quote_idx);
                 active.resolved_quotes.insert(
                     String::from(quote_spec.name.as_str()),
                     ReadEntry::Single(Observed::Unavailable(reason)),
                 );
                 *resolved_inline = true;
+                return;
             }
-            Ok(prep) => {
-                let already_pinned = self
-                    .obs
-                    .chains
-                    .get(&chain)
-                    .is_some_and(|co| co.code.contains_key(&prep.target))
-                    || self.verified_code.contains_key(&(chain, prep.target));
+        };
 
-                if !self.answered.contains_key(&prep.eth_call.id) {
-                    batch_calls.entry(prep.eth_call.id).or_insert(prep.eth_call);
-                }
-                let code_call_id = if !already_pinned && let Some(code_call) = prep.code_call {
-                    let id = code_call.id;
-                    if !self.answered.contains_key(&id) {
-                        batch_calls.entry(id).or_insert(code_call);
-                    }
-                    Some(id)
-                } else {
-                    None
-                };
-                let impl_check = if !already_pinned
-                    && let Some((impl_addr, impl_id, impl_code_call)) = prep.impl_code_call
-                {
-                    let id = impl_code_call.id;
-                    if !self.answered.contains_key(&id) {
-                        batch_calls.entry(id).or_insert(impl_code_call);
-                    }
-                    Some((impl_addr, impl_id, id))
-                } else {
-                    None
-                };
+        let already_pinned = lookup_verified_pin(
+            self.obs,
+            &self.verified_pins,
+            &active.block,
+            target,
+            &requirement,
+            active.provider,
+        )
+        .is_some();
 
-                entries.push(PendingQuoteEntry {
-                    item_idx,
-                    quote_idx,
-                    target: prep.target,
-                    eth_call_id: prep.eth_call_id,
-                    code_call_id,
-                    impl_check,
-                });
-            }
+        if !already_pinned
+            && !enqueue_pin_reads_or_record(
+                &active.block,
+                target,
+                &requirement,
+                active.provider,
+                &self.answered,
+                self.metamorphic,
+                &mut self.verified_pins,
+                None,
+                batch_calls,
+            )
+        {
+            active.remaining_quotes.retain(|&idx| idx != quote_idx);
+            active.resolved_quotes.insert(
+                String::from(quote_spec.name.as_str()),
+                ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
+            );
+            *resolved_inline = true;
+            return;
         }
+
+        let eth_call_id = eth_call.id;
+        if !self.answered.contains_key(&eth_call_id) {
+            batch_calls.entry(eth_call_id).or_insert(eth_call);
+        }
+
+        entries.push(PendingQuoteEntry {
+            item_idx,
+            quote_idx,
+            target,
+            requirement,
+            eth_call_id,
+        });
     }
 
     fn apply_quote_entries(&mut self, chain: Chain, entries: &[PendingQuoteEntry]) {
@@ -487,51 +495,52 @@ impl<'a> TransitionResolver<'a> {
                 continue;
             };
 
-            let already_pinned = self
-                .obs
-                .chains
-                .get(&chain)
-                .is_some_and(|co| co.code.contains_key(&entry.target))
-                || self.verified_code.contains_key(&(chain, entry.target));
+            let already_pinned = lookup_verified_pin(
+                self.obs,
+                &self.verified_pins,
+                &active.block,
+                entry.target,
+                &entry.requirement,
+                active.provider,
+            )
+            .is_some();
 
             if !already_pinned {
-                let quotes_val = ReadValues::from(copy_read_map(&active.resolved_quotes));
-                let ctx = ActionScopeCtx {
-                    holder: active.holder,
-                    block: &active.block,
-                    max_slippage_bps: self.max_slippage_bps,
-                    desired: active.desired,
-                    attrs: &active.attrs,
-                    contracts: &active.contracts,
-                    deployments: &active.deployments,
-                    reads: &active.res_obs.reads,
-                    quotes: Some(&quotes_val),
-                    vars: None,
-                    plan: active.plan,
-                };
-                let scope = ctx.to_scope();
-                let ok = verify_call_pin(
-                    &quote_spec.call,
+                match evaluate_pin_step(
+                    &entry.requirement,
                     active.provider,
                     chain,
                     entry.target,
-                    entry.code_call_id,
-                    entry.impl_check.as_ref(),
                     &self.answered,
-                    &scope,
-                    &active.read_call_ids,
                     self.metamorphic,
-                    &mut self.verified_code,
-                );
-                if !ok {
-                    active.resolved_quotes.insert(
-                        String::from(quote_spec.name.as_str()),
-                        ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
-                    );
-                    continue;
+                ) {
+                    PinStepOutcome::NeedReads(_) => continue,
+                    PinStepOutcome::Failed => {
+                        active
+                            .remaining_quotes
+                            .retain(|&idx| idx != entry.quote_idx);
+                        active.resolved_quotes.insert(
+                            String::from(quote_spec.name.as_str()),
+                            ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
+                        );
+                        continue;
+                    }
+                    PinStepOutcome::Verified(verified) => {
+                        record_verified_pin(
+                            &active.block,
+                            entry.target,
+                            &entry.requirement,
+                            *verified,
+                            &mut self.verified_pins,
+                            None,
+                        );
+                    }
                 }
             }
 
+            active
+                .remaining_quotes
+                .retain(|&idx| idx != entry.quote_idx);
             let decoded =
                 decode_call_outcome(self.answered.get(&entry.eth_call_id), &quote_spec.call.call);
             active.resolved_quotes.insert(
@@ -672,7 +681,13 @@ pub(crate) fn recompute_read_call_ids(
     };
     let scope = ctx.to_scope();
     for read_spec in &obs_recipe.reads {
-        if let Ok(prep) = prepare_provider_call(
+        if !matches!(
+            reads.get(read_spec.name.as_str()),
+            Some(ReadEntry::Single(Observed::Known(_)))
+        ) {
+            continue;
+        }
+        if let Ok((_, eth_call)) = prepare_provider_eth_call(
             &read_spec.call,
             provider,
             desired.chain,
@@ -680,7 +695,7 @@ pub(crate) fn recompute_read_call_ids(
             reads,
             None,
         ) {
-            out.insert(String::from(read_spec.name.as_str()), prep.eth_call_id);
+            out.insert(String::from(read_spec.name.as_str()), eth_call.id);
         }
     }
     out
