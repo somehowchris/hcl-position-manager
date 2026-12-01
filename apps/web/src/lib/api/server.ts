@@ -227,7 +227,13 @@ const KIND_ORDER: Record<ProtocolModuleEntry["kind"], number> = {
   archetype: 0,
   protocol: 1,
   catalog: 2,
+  provider: 3,
 };
+
+function parseProtocolModuleKind(raw: unknown): ProtocolModuleEntry["kind"] {
+  if (raw === "archetype" || raw === "catalog" || raw === "provider") return raw;
+  return "protocol";
+}
 
 export function sortModulesCanonically(
   list: readonly ProtocolModuleEntry[],
@@ -250,9 +256,7 @@ export async function loadInitialProtocolCatalog(): Promise<
   if (res && res.ok && Array.isArray(res.body.modules)) {
     const mapped = (res.body.modules as readonly Record<string, unknown>[]).map((m) => ({
       id: String(m.id ?? ""),
-      kind: (m.kind === "archetype" || m.kind === "catalog"
-        ? m.kind
-        : "protocol") as ProtocolModuleEntry["kind"],
+      kind: parseProtocolModuleKind(m.kind),
       path: String(m.path ?? ""),
       version: String(m.version ?? "1.0.0"),
       sha256: String(m.sha256 ?? ""),
@@ -271,9 +275,7 @@ export async function loadInitialProtocolCatalog(): Promise<
   if (cat && Array.isArray(cat.modules)) {
     const mapped = (cat.modules as readonly Record<string, unknown>[]).map((m) => ({
       id: String(m.id ?? ""),
-      kind: (m.kind === "archetype" || m.kind === "catalog"
-        ? m.kind
-        : "protocol") as ProtocolModuleEntry["kind"],
+      kind: parseProtocolModuleKind(m.kind),
       path: String(m.path ?? ""),
       version: String(m.version ?? "1.0.0"),
       sha256: String(m.sha256 ?? ""),

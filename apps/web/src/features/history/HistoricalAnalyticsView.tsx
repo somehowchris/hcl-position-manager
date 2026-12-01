@@ -1050,7 +1050,7 @@ export function HistoricalAnalyticsView({
           {/* The timestamp scale stays common to the equity curve and the exit gap strip. */}
           {payload.checkpoints.length > 0 && activeCheckpoint && pinnedCheckpoint && (
             <section aria-labelledby="history-chart-title" className="history-timeline">
-              <figure ref={plot.ref} className="history-timeline-figure">
+              <figure className="history-timeline-figure">
                 <div className="history-timeline-heading">
                   <div>
                     <h2 id="history-chart-title" className="history-section-title">
@@ -1093,13 +1093,15 @@ export function HistoricalAnalyticsView({
                   )}
                 </div>
 
-                <svg
-                  viewBox={`0 0 ${chartGeometry.width} ${chartGeometry.height}`}
-                  className="history-equity-plot w-full h-auto block"
-                  data-testid="history-nav-svg"
-                  role="img"
-                  aria-label={t(curveMode === "twr" ? "history.chartTwrAria" : "history.chartAria")}
-                >
+                <div className="history-plot-stack">
+                  <div ref={plot.ref} className="min-w-0">
+                  <svg
+                    viewBox={`0 0 ${chartGeometry.width} ${chartGeometry.height}`}
+                    className="history-equity-plot w-full h-auto block"
+                    data-testid="history-nav-svg"
+                    role="img"
+                    aria-label={t(curveMode === "twr" ? "history.chartTwrAria" : "history.chartAria")}
+                  >
                   {/* Checkpoints before the requested window: shaded + labeled */}
                   {chartGeometry.outsideUntilX !== null && (
                     <g aria-hidden="true">
@@ -1362,6 +1364,8 @@ export function HistoricalAnalyticsView({
                       );
                     })}
                   </svg>
+                </div>
+                </div>
                 </div>
                 {/* Keyboard-focusable checkpoint selector (Left/Right arrows + Enter updates inspector) */}
                 <div className="history-checkpoint-control">

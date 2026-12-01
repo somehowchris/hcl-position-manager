@@ -74,7 +74,10 @@ export const scoreResult: ApiResult<readonly ProtocolModuleEntry[]> = {
     id: entry.id,
     path: entry.path,
     version: entry.version,
-    kind: entry.kind === "archetype" || entry.kind === "catalog" ? entry.kind : "protocol",
+    kind:
+      entry.kind === "archetype" || entry.kind === "catalog" || entry.kind === "provider"
+        ? entry.kind
+        : "protocol",
     sha256: entry.sha256,
     dependsOn: entry.depends_on,
     protocols: entry.protocols,
@@ -117,14 +120,19 @@ export async function planHclSource(): Promise<ApiResult<PlanApiResult>> {
   };
 }
 
-export async function simulateHclSource(): Promise<ApiResult<SimulateApiResult>> {
+export async function simulateHclSource(
+  _hcl?: string,
+  _chain?: "base" | "mainnet",
+  _signal?: AbortSignal,
+  planId?: string | null,
+): Promise<ApiResult<SimulateApiResult>> {
   const simulation = review.tier_1_clean;
   return {
     ok: true,
     source: "demo",
     data: {
       passed: simulation.report.success,
-      planId: simulation.plan_id,
+      planId: planId ?? simulation.plan_id,
       executionId: simulation.execution_id,
       approvalDigest: simulation.approval_digest,
       gasUsed: simulation.report.gas_breakdown.tx_gas_used,

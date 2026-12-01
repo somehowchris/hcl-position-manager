@@ -889,6 +889,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                           {hasChildren ? (
                             <button
                               type="button"
+                              tabIndex={-1}
                               data-testid={`strata-toggle-${node.positionId}`}
                               aria-label={`${isExpanded ? t("strata.collapseRow") : t("strata.expandRow")} ${node.label}`}
                               aria-expanded={isExpanded}
@@ -896,6 +897,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                                 ev.stopPropagation();
                                 toggleExpand(node.positionId);
                               }}
+                              onKeyDown={(ev) => onTreeKeyDown(ev, rowIndex, node)}
                               className="portfolio-claims-action relative z-10 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-rule bg-sheet text-ink hover:bg-well"
                             >
                               <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
@@ -917,6 +919,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                               <button
                                 type="button"
                                 id={treeControlId(node.positionId)}
+                                tabIndex={isSelected ? 0 : -1}
                                 data-testid={`strata-select-${node.positionId}`}
                                 aria-pressed={isSelected}
                                 title={node.label.replace(/\s*->\s*/g, " → ")}

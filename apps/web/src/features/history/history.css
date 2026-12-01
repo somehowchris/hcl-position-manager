@@ -235,20 +235,23 @@
   margin-block-end: .5rem;
 }
 
-.history-equity-plot {
+.history-plot-stack {
   min-inline-size: 0;
   border: 1px solid var(--rule);
-  border-block-end: 0;
-  border-radius: .75rem .75rem 0 0;
+  border-radius: .75rem;
+  overflow: hidden;
+  background: var(--sheet);
+}
+
+.history-equity-plot {
+  min-inline-size: 0;
   background: linear-gradient(0deg, var(--sheet), color-mix(in oklch, var(--sheet) 92%, var(--well)));
   -webkit-tap-highlight-color: transparent;
 }
 
 .history-gap-plot {
   background: var(--sheet);
-  border: 1px solid var(--rule);
   border-block-start: 1px solid var(--rule);
-  border-radius: 0 0 .75rem .75rem;
 }
 
 .history-gap-plot > p {

@@ -204,3 +204,69 @@ test("the workspace keeps its results in view and advances the primary check", a
   await page.screenshot({ path: screenshot, animations: "disabled", scale: "css" });
   await testInfo.attach("score-simulated-workspace", { path: screenshot, contentType: "image/png" });
 });
+
+test("replanning invalidates prior simulation handoff, simulates the active plan_id, and disables v2 provider insert", async ({ page }) => {
+  const PLAN_B = `0x${"c".repeat(64)}`;
+  const EXEC_B = `0x${"d".repeat(64)}`;
+  await installCatalogFixture(page);
+
+  let planCalls = 0;
+  await page.route("**/api/hpm/v1/plan", (route) => {
+    planCalls += 1;
+    const planId = planCalls === 1 ? PLAN_ID : PLAN_B;
+    return route.fulfill({
+      json: { plan_id: planId, wave_count: planCalls, dag: { atomic_bundles: [{}] } },
+    });
+  });
+
+  const simRequests: Array<{ plan_id?: string; source?: string; chain?: string }> = [];
+  await page.route("**/api/hpm/v1/simulate", (route) => {
+    const body = route.request().postDataJSON() as { plan_id?: string; source?: string; chain?: string };
+    simRequests.push(body);
+    const activePlan = body.plan_id ?? PLAN_ID;
+    const execId = activePlan === PLAN_B ? EXEC_B : EXECUTION_ID;
+    return route.fulfill({
+      json: {
+        passed: true,
+        can_approve: true,
+        plan_id: activePlan,
+        execution_id: execId,
+        simulation_mode: "local_revm",
+        report: { gas_breakdown: { tx_gas_used: 184_220 } },
+      },
+    });
+  });
+
+  await openScore(page);
+  const planBtn = page.getByTestId("score-plan-btn");
+  const simBtn = page.getByTestId("score-simulate-btn");
+  const reviewLink = page.getByTestId("score-open-review-link");
+
+  // 1. Plan A -> Simulate A (must send plan_id=PLAN_ID without source)
+  await planBtn.click();
+  await expect(page.getByRole("tabpanel", { name: "Stages" })).toContainText(PLAN_ID.slice(0, 18));
+  await simBtn.click();
+  await expect(reviewLink).toHaveAttribute("href", `/?plan=${PLAN_ID}&execution=${EXECUTION_ID}`);
+  expect(simRequests[0]?.plan_id).toBe(PLAN_ID);
+  expect(simRequests[0]?.source).toBeUndefined();
+
+  // 2. Replan -> Plan B MUST clear stale Plan A Review handoff and return primary CTA to Simulate
+  await planBtn.click();
+  await expect(page.getByRole("tabpanel", { name: "Stages" })).toContainText(PLAN_B.slice(0, 18));
+  await expect(reviewLink).toHaveCount(0);
+  await expect(simBtn).toHaveAttribute("data-variant", "primary");
+
+  // 3. Simulate Plan B -> sends plan_id=PLAN_B and updates Review handoff to Plan B
+  await simBtn.click();
+  await expect(reviewLink).toHaveAttribute("href", `/?plan=${PLAN_B}&execution=${EXEC_B}`);
+  expect(simRequests[1]?.plan_id).toBe(PLAN_B);
+  expect(simRequests[1]?.source).toBeUndefined();
+
+  // 4. Schema-v2 providers are badged as Schema v2 and cannot be inserted into v1 drafts
+  await page.getByTestId("adr025-catalog-drawer").locator("summary").click();
+  await page.getByRole("button", { name: "Provider (v2)" }).click();
+  await expect(page.getByTestId("module-v2-badge-provider_aave_v3")).toBeVisible();
+  await expect(page.getByTestId("insert-module-provider_aave_v3")).toBeDisabled();
+  await expect(page.getByTestId("module-v2-badge-provider_erc4626")).toBeVisible();
+  await expect(page.getByTestId("insert-module-provider_erc4626")).toBeDisabled();
+});
