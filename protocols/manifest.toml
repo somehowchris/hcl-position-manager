@@ -336,3 +336,31 @@ version = "2.0.0"
 sha256 = "af9e2ec5e5f6e3c18d652272210d575990fa7d3a221c58790222f7488e22fe74"
 depends_on = []
 protocols = ["erc4626"]
+
+[[modules]]
+id = "provider_aero"
+kind = "provider"
+path = "protocols/aero/provider.hcl"
+version = "1.0.0"
+sha256 = "a9b9bddb9e1136568e90f044cb7c535964c021f855292a4db840842487463500"
+depends_on = []
+protocols = ["aero"]
+
+[[modules]]
+id = "provider_uniswap_v3"
+kind = "provider"
+path = "protocols/uniswap_v3/provider.hcl"
+version = "2.0.0"
+sha256 = "e20bb7a06d28f19e701afd3f070fedd2d170bf75e4f4bef7ecb7d3743d280d8a"
+depends_on = []
+protocols = ["uniswap_v3"]
+
+[[modules]]
+id = "provider_weth"
+kind = "provider"
+path = "protocols/weth/provider.hcl"
+version = "2.0.0"
+sha256 = "b6824a84fe4462c9317cc8c78d349a835b40a6318191c39cb08abf5bd633e50a"
+depends_on = []
+protocols = ["weth"]
+
