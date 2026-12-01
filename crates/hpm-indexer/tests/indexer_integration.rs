@@ -23,19 +23,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use alloy_primitives::{Address, B256, I256, Signed, U256, Uint, address, keccak256};
-use alloy_sol_types::{SolCall, SolEvent};
+use alloy_primitives::{Address, B256, I256, Signed, U256, Uint, address, b256, keccak256};
+use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use hpm_accounting::{
     HistoricalCheckpointInput, build_historical_analytics_export, export_historical_csv,
     export_historical_json,
 };
 use hpm_domain::{
-    AssetId, Chain, CostBasisMethod, DiagCode, Known, ProtocolId, UnavailableReason, UnixMs,
-    UnknownReason, ValuationCompleteness,
+    AssetId, Chain, ContractId, CostBasisMethod, DiagCode, Known, ProtocolId, UnavailableReason,
+    UnixMs, UnknownReason, ValuationCompleteness,
 };
 use hpm_indexer::abi_ext::{
     balancer_ext, curve_ng_ext, pendle_ext, rewards_ext, slipstream_ext, solidly_v2_ext, univ2_ext,
     univ3_ext,
+};
+use hpm_indexer::merkl::{
+    ImportedMerklProof, MerklError, MerklRewardScope, observe_merkl_campaign,
+    verify_merkl_entitlement,
 };
 use hpm_indexer::{
     AssetBasePrice, BalancerVaultBinding, BytecodeCheckPolicy, CacheOrigin, CashflowDirection,
@@ -57,7 +61,7 @@ use hpm_protocols::abi::{
     uniswap_v2 as uni_v2_abi, uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi, weth as weth_abi,
 };
 use hpm_protocols::math::quote_pool_swap;
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, EIP1967_IMPLEMENTATION_SLOT, ManifestFile};
 use hpm_rpc::multicall::{Result3, aggregate3Call};
 use hpm_rpc::{
     ErpcClient, ErpcConfig, ErpcEndpointPolicy, MULTICALL3_ADDRESS, PathValidationMode, RpcError,
@@ -167,6 +171,7 @@ struct MockRpcState {
     latest_block: u64,
     blocks: BTreeMap<u64, MockBlock>,
     code_by_addr: BTreeMap<Address, Vec<u8>>,
+    storage: BTreeMap<(B256, Address, U256), B256>,
     /// Per-`(block_hash, target, calldata)` -> `Result3` (fallback to `(B256::ZERO, target, calldata)`).
     call_responses: CallResponseMap,
     /// Per-`(block_hash, address)` native balance (fallback to `(B256::ZERO, address)`).
@@ -308,6 +313,34 @@ fn handle_mock_rpc(state: &MockRpcState, id: &Value, method: &str, params: &[Val
                 .unwrap_or(Address::ZERO);
             let code = state.code_by_addr.get(&addr).map_or(&[][..], Vec::as_slice);
             json!({ "jsonrpc": "2.0", "id": id, "result": format!("0x{}", hex_encode(code)) })
+        }
+        "eth_getStorageAt" => {
+            let Some(block_hash) = parse_eip1898_hash(params.get(2)) else {
+                state.unpinned_rejections.fetch_add(1, Ordering::SeqCst);
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "unpinned storage read rejected" }
+                });
+            };
+            let address = params
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<Address>().ok());
+            let slot = params
+                .get(1)
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<U256>().ok());
+            let Some((address, slot)) = address.zip(slot) else {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "invalid storage address or slot" }
+                });
+            };
+            let key = (block_hash, address, slot);
+            json!({ "jsonrpc": "2.0", "id": id,
+                "result": state.storage.get(&key).copied().unwrap_or_default() })
         }
         "eth_getBalance" => {
             let Some(block_hash) = parse_eip1898_hash(params.get(1)) else {
@@ -641,12 +674,15 @@ async fn spawn_mock_erpc(
     ErpcClient::new(config).map_err(|e| e.to_string())
 }
 
+fn repo_contracts_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("contracts")
+}
+
 fn load_workspace_registry() -> Result<ContractRegistry, String> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("contracts");
-    ContractRegistry::load_from_dir(&manifest_dir).map_err(|e| e.to_string())
+    ContractRegistry::load_from_dir(&repo_contracts_dir()).map_err(|e| e.to_string())
 }
 
 const fn synthetic_block(
@@ -663,6 +699,256 @@ const fn synthetic_block(
         timestamp,
         base_fee: 1_000_000_000,
     }
+}
+
+fn merkl_fixture(
+    block: &MockBlock,
+    contract_ids: &[&str],
+) -> Result<(ContractRegistry, MockRpcState), String> {
+    let dir = repo_contracts_dir();
+    let manifest_file =
+        std::fs::read_to_string(dir.join("manifest.toml")).map_err(|err| err.to_string())?;
+    let mut manifest =
+        ManifestFile::from_toml_str(&manifest_file).map_err(|err| err.to_string())?;
+    manifest
+        .contracts
+        .retain(|entry| contract_ids.contains(&entry.id.as_str()));
+    let mut state = MockRpcState::default();
+    state.put_block(block.clone());
+    let slot = U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0);
+    for entry in &mut manifest.contracts {
+        let proxy = entry
+            .address
+            .parse::<Address>()
+            .map_err(|err| err.to_string())?;
+        let implementation = entry
+            .implementation
+            .as_deref()
+            .ok_or("missing test implementation")?
+            .parse::<Address>()
+            .map_err(|err| err.to_string())?;
+        let proxy_code = vec![0x60, 0x01, 0x00];
+        let implementation_code = vec![0x60, 0x02, 0x00];
+        entry.codehash = format!("{:#x}", keccak256(&proxy_code));
+        entry.implementation_codehash = Some(format!("{:#x}", keccak256(&implementation_code)));
+        state.code_by_addr.insert(proxy, proxy_code);
+        state
+            .code_by_addr
+            .insert(implementation, implementation_code);
+        state
+            .storage
+            .insert((block.hash, proxy, slot), implementation.into_word());
+    }
+    let registry =
+        ContractRegistry::from_manifest(&dir, &manifest).map_err(|err| err.to_string())?;
+    Ok((registry, state))
+}
+
+#[tokio::test]
+async fn merkl_entitlement_uses_the_canonical_root_and_reconciles_the_onchain_counter() {
+    let block = synthetic_block(90, 0x72, B256::repeat_byte(0x71), 1200);
+    let (registry, mut state) = merkl_fixture(&block, &["merkl_distributor_base"]).unwrap();
+    let distributor = registry
+        .get_by_id(&ContractId::new("merkl_distributor_base").unwrap())
+        .unwrap();
+    let proxy = distributor.address;
+    let implementation = distributor.implementation.unwrap();
+    let proof = ImportedMerklProof {
+        scope: MerklRewardScope {
+            chain: Chain::Base,
+            beneficiary: Address::repeat_byte(0x14),
+            token: Address::repeat_byte(0x24),
+        },
+        cumulative_amount: U256::from(100),
+        siblings: &[B256::repeat_byte(0x11), B256::repeat_byte(0xef)],
+    };
+    // Reference computed with cast ABI encoding followed by two sorted pair hashes.
+    let effective_root = b256!("7f59d1d32e55a28439bc3c4ec5cc10328ab43f7517251bfbff08e0f09ef97ff2");
+    let previous_root = B256::repeat_byte(0x77);
+    let root_call = hex_decode("49590657");
+    let mut claimed_call = hex_decode("0c9cbf0e");
+    claimed_call.extend((proof.scope.beneficiary, proof.scope.token).abi_encode_params());
+    let claim_response =
+        |amount: u64| (U256::from(amount), U256::from(123), previous_root).abi_encode_params();
+    let storage_key = (
+        block.hash,
+        proxy,
+        U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0),
+    );
+    state.set_call_ok(
+        block.hash,
+        proxy,
+        root_call.clone(),
+        effective_root.to_vec(),
+    );
+    state.set_call_ok(block.hash, proxy, claimed_call.clone(), claim_response(30));
+    let state = Arc::new(RwLock::new(state));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let header = client
+        .fetch_snapshot_header(
+            Chain::Base,
+            alloy_eips::BlockNumberOrTag::Number(block.number),
+        )
+        .await
+        .unwrap();
+    let verify = || verify_merkl_entitlement(&client, &registry, &header, &proof);
+    let entitlement = verify().await.unwrap();
+    assert_eq!(entitlement.scope(), proof.scope);
+    assert_eq!(entitlement.distributor(), proxy);
+    assert_eq!(entitlement.block(), header.to_block_ref());
+    assert_eq!(entitlement.effective_root(), effective_root);
+    assert_eq!(entitlement.cumulative_amount(), U256::from(100));
+    assert_eq!(entitlement.claimed_amount(), U256::from(30));
+    assert_eq!(entitlement.outstanding_amount(), U256::from(70));
+
+    state
+        .write()
+        .set_call_ok(block.hash, proxy, root_call.clone(), previous_root.to_vec());
+    assert!(matches!(verify().await, Err(MerklError::InvalidProof)));
+    state
+        .write()
+        .set_call_ok(block.hash, proxy, root_call.clone(), B256::ZERO.to_vec());
+    assert!(matches!(verify().await, Err(MerklError::EmptyRoot)));
+    state
+        .write()
+        .set_call_ok(block.hash, proxy, root_call, effective_root.to_vec());
+
+    state
+        .write()
+        .set_call_ok(block.hash, proxy, claimed_call.clone(), claim_response(101));
+    assert!(matches!(verify().await, Err(MerklError::Overclaimed)));
+    state
+        .write()
+        .set_call_ok(block.hash, proxy, claimed_call.clone(), vec![0xff; 96]);
+    assert!(matches!(verify().await, Err(MerklError::Decode(_))));
+    state
+        .write()
+        .set_call_ok(block.hash, proxy, claimed_call, claim_response(100));
+    assert_eq!(verify().await.unwrap().outstanding_amount(), U256::ZERO);
+
+    state
+        .write()
+        .storage
+        .insert(storage_key, Address::repeat_byte(0x44).into_word());
+    assert!(matches!(
+        verify().await,
+        Err(MerklError::ImplementationMismatch)
+    ));
+    state
+        .write()
+        .storage
+        .insert(storage_key, implementation.into_word());
+    let original_code = state
+        .write()
+        .code_by_addr
+        .insert(implementation, vec![0xff]);
+    assert!(matches!(verify().await, Err(MerklError::Registry(_))));
+    state
+        .write()
+        .code_by_addr
+        .insert(implementation, original_code.unwrap());
+
+    // The mock still answers hash-pinned state reads. The closing header check detects reorgs.
+    state.write().put_block(synthetic_block(
+        block.number,
+        0x73,
+        block.parent_hash,
+        block.timestamp,
+    ));
+    assert!(matches!(
+        verify().await,
+        Err(MerklError::Rpc(RpcError::ReorgDetected { .. }))
+    ));
+}
+
+#[tokio::test]
+async fn merkl_campaign_reads_the_pinned_configuration_without_assigning_wallet_rewards() {
+    let block = synthetic_block(90, 0x72, B256::repeat_byte(0x71), 1200);
+    let (registry, mut state) =
+        merkl_fixture(&block, &["merkl_creator_base", "merkl_distributor_base"]).unwrap();
+    let creator = registry
+        .get_by_id(&ContractId::new("merkl_creator_base").unwrap())
+        .unwrap()
+        .address;
+    let distributor = registry
+        .get_by_id(&ContractId::new("merkl_distributor_base").unwrap())
+        .unwrap()
+        .address;
+    let campaign_id = B256::repeat_byte(0x93);
+    let reward_token = Address::repeat_byte(0x24);
+    let payload = alloy_primitives::Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]);
+    let campaign_response = |id: B256| {
+        ((
+            id,
+            Address::repeat_byte(0x14),
+            reward_token,
+            U256::from(1_000_000),
+            0x1234_u32,
+            900_u32,
+            300_u32,
+            &payload,
+        ),)
+            .abi_encode_params()
+    };
+    let mut campaign_call = hex_decode("9414de3a");
+    campaign_call.extend_from_slice(campaign_id.as_slice());
+    let distributor_call = hex_decode("bfe10928");
+    state.set_call_ok(
+        block.hash,
+        creator,
+        campaign_call.clone(),
+        campaign_response(campaign_id),
+    );
+    state.set_call_ok(
+        block.hash,
+        creator,
+        distributor_call.clone(),
+        distributor.into_word().to_vec(),
+    );
+    let state = Arc::new(RwLock::new(state));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let header = client
+        .fetch_snapshot_header(
+            Chain::Base,
+            alloy_eips::BlockNumberOrTag::Number(block.number),
+        )
+        .await
+        .unwrap();
+    let read = || observe_merkl_campaign(&client, &registry, &header, campaign_id);
+    let observed = read().await.unwrap();
+    assert_eq!(observed.block(), header.to_block_ref());
+    assert_eq!(observed.distribution_creator(), creator);
+    assert_eq!(observed.distributor(), distributor);
+    let config = observed.parameters();
+    assert_eq!(config.id, campaign_id);
+    assert_eq!(config.reward_token, reward_token);
+    assert_eq!(config.reward_amount, U256::from(1_000_000));
+    assert_eq!(config.campaign_type, 0x1234);
+    assert_eq!(config.starts_at, 900);
+    assert_eq!(config.duration, 300);
+    assert_eq!(config.payload.as_ref(), payload.as_ref());
+
+    state.write().set_call_ok(
+        block.hash,
+        creator,
+        campaign_call.clone(),
+        campaign_response(B256::ZERO),
+    );
+    assert!(matches!(read().await, Err(MerklError::CampaignIdMismatch)));
+    state.write().set_call_ok(
+        block.hash,
+        creator,
+        campaign_call,
+        campaign_response(campaign_id),
+    );
+    state
+        .write()
+        .set_call_ok(block.hash, creator, distributor_call, B256::ZERO.to_vec());
+    assert!(matches!(read().await, Err(MerklError::DistributorMismatch)));
 }
 
 // ============================================================================

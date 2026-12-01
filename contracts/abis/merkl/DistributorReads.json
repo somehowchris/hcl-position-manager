@@ -1,0 +1,20 @@
+[
+  {
+    "type": "function",
+    "name": "getMerkleRoot",
+    "inputs": [],
+    "outputs": [{ "name": "", "type": "bytes32" }],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "claimed",
+    "inputs": [{ "name": "", "type": "address" }, { "name": "", "type": "address" }],
+    "outputs": [
+      { "name": "amount", "type": "uint208" },
+      { "name": "timestamp", "type": "uint48" },
+      { "name": "merkleRoot", "type": "bytes32" }
+    ],
+    "stateMutability": "view"
+  }
+]

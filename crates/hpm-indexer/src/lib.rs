@@ -18,6 +18,7 @@ pub mod discovery;
 pub mod error;
 pub mod history;
 pub mod hydration;
+pub mod merkl;
 pub mod store;
 
 pub use delta_sync::{

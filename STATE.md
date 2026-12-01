@@ -79,6 +79,14 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 - [Task 19.1](openspec/changes/declarative-desired-state/tasks.md#19-pr-19--ds-1--pinned-rpc-checks-and-the-observation-executor) is implemented locally on `feat/ds-19-observe` at `ffe1033`. The shared client checks block context on every checked aggregate, revalidates receipts and log scans, scans bounded nonce ranges, and returns the latest block on an equal-timestamp plateau. The bridge and broadcaster use the canonical receipt API. Workspace Clippy, 1,112 nextest cases, doctests, generated docs, OpenGrep and the allocation budget passed.
 - Continue the versioned observation and planning dependencies (PR-13, PR-18, tasks 19.2–19.4, PR-22 and PR-27 to PR-31), then the Safe and policy implementation in PR-32 to PR-34 and PR-44 to PR-47. Tasks 49.1 and 57.3 still need the real-EOA fork proofs for the pinned producers and the Safe runtime. The guard regression establishes the snapshot mechanism on a fixture batch.
 
+#### Strategy returns and Merkl
+
+- **Worktree:** `.worktrees/ds-strategy-returns` on `feat/ds-strategy-returns`, based on policy revision 5.5.
+- [RET-1 through RET-5](openspec/changes/declarative-desired-state/tasks.md#strategy-return-allocation-and-merkl) track the production sequence. The [allocation experiment](examples/strategy-returns/README.md) passed seven tests and reproduced all eight scenarios. Its HCL is a semantic fixture for the v2 compiler work.
+- [Merkl RPC reads](crates/hpm-indexer/src/merkl.rs) verify imported wallet/token entitlement and read the recorded configuration of a known campaign. Finalized block `26531146` on Ethereum and `64438209` on Base pinned both Distributor and DistributionCreator through independent PublicNode and Nodies reads via eRPC. Tests exercise effective root changes, claimed counters, proxy drift, reorgs and campaign identity.
+- A live run reached proof validation and rejected a synthetic leaf on each chain. The campaign reader decoded the recorded Base campaign and its linkage to the Distributor. Workspace nextest passed 1,107 tests with six skips. Strict Clippy, doctests, OpenSpec, OpenGrep, registry integrity and full docs build, Markdown audit and assembly passed.
+- Strategy policy, receipt-backed funding and signed fork exits depend on the v2 observation, planning and settlement stack, PR-44 through PR-47, and the DS-5 debt model. Merkl event discovery and attribution still need exact campaign decoders, nested position lineage and receipt reconciliation. Catalogue and wallet API enrichment remain subject to the proposed ADR-001 exception.
+
 #### `CP-6-00` — DS-0 Specification, ADRs & Ledger (PR-01, `feat/ds-0-spec`)
 - **Status:** **IN REVIEW** (tasks 1.1–1.8 done; design revision 4 folds the Wave 0 errata; owner action O1 confirmed and O2 declined on 2026-11-30).
 - **Completed:**

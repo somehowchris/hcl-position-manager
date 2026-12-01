@@ -4,6 +4,23 @@ Defines what a protocol provider must declare so the engine can observe and chan
 
 ## ADDED Requirements
 
+### Requirement: Merkl target matching preserves exact action and layer
+
+Merkl discovery SHALL distinguish public listing, wallet eligibility, reported accrual, and verified entitlement. Matching SHALL use the exact chain, action, and typed market or vault key. Opportunity and campaign aliases SHALL preserve their original identities and join to on-chain IDs only with verified mapping evidence. Forwarded rewards SHALL follow complete, unambiguous source-to-destination paths.
+
+#### Scenario: Several pools share a manager with a suffixed listing
+- **WHEN** opportunities share a manager address and only one matching listing identifies the held pool and action
+- **THEN** discovery attaches the listing to that pool and does not infer an allocation to any other pool or NFT
+
+### Requirement: Merkl attribution reconciles each reward without minting spendable credit
+
+Unmatched rewards SHALL remain unassigned if attribution cannot be uniquely verified or fails integer reconciliation against both earned and claimed totals. A Merkl claim SHALL require the canonical receipt and matched actual delivery before its proceeds are available for allocation.
+
+#### Scenario: A forwarded subcampaign uses a decimal alias
+- **WHEN** a forwarded row has a decimal alias and unresolved beneficiary-level attribution
+- **THEN** it can describe a public forwarding edge with separate evidence, while the aggregate verified reward remains unassigned for that position
+
+
 ### Requirement: Transitions declare flows, yields and their enforcement
 Every provider action SHALL declare the assets it consumes and yields, each yield's class (`market` or `protocol_rate`, or discovered from the receipt), whether a protocol rate is fixed by code, how it is enforced on-chain (`min_out`, `exact_out` or `none`), its approvals, its completion (`immediate` or `deferred`), its reversibility as an expression committed in the intent id, and a gas hint. The engine SHALL derive custody, approvals and enforcement from these declarations.
 

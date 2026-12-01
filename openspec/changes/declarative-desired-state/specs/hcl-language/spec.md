@@ -4,6 +4,19 @@ Defines the HCL dialect `hpm` compiles: schema 2.0.0 strategies that declare onl
 
 ## ADDED Requirements
 
+### Requirement: Strategy return policies have typed funding and triggers
+
+The compiler SHALL resolve stable strategy and leg identities and type-check the policy's earning sources, funding, destinations, financing limits and versioned Boolean trigger. It SHALL reject incompatible units and predicates requiring I/O or transactions. A satisfied trigger SHALL authorize evaluation against fresh observations. Funding and approval SHALL use existing account enforcement rules.
+
+#### Scenario: A threshold is used with the wrong asset
+- **WHEN** a reward threshold uses USDC units for a native reward amount with no explicit valuation step
+- **THEN** compilation fails with a typed diagnostic before any observations or actions
+
+#### Scenario: A trigger becomes due during a stale observation
+- **WHEN** the trigger is due but a required risk or price observation is stale
+- **THEN** the policy defers allocation and keeps the settled lots available for a future round
+
+
 ### Requirement: Schema version selects the compiler
 `hpm-hcl` SHALL read `workspace.schema_version` before anything else. `"2.0.0"` MUST select the desired-state compiler and any `1.x` MUST select the schema 1.x compiler unchanged. A desired-state construct (`account`, `recipient`, `policy`, or a `position` with `type`) in a 1.x file, or a 1.x-only construct in a 2.0.0 file, MUST fail with `E1203`.
 

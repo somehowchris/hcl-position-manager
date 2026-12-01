@@ -4,7 +4,7 @@
 //! - `check-signer-isolation`: inspects `cargo metadata` ensuring signing primitives appear ONLY
 //!   in `crates/hpm-exec` (and test-only `hpm-fork-proofs`), zero `secp256k1` / hardware-wallet
 //!   SDKs anywhere, and canonical crate DAG invariants (`hpm-kernel -> ∅`, `hpm-routing` RPC-free).
-//! - `verify-contracts`: verifies 118/118 TOML/JSON manifest parity, EIP-55 addresses, and 80/80
+//! - `verify-contracts`: verifies TOML/JSON manifest parity, EIP-55 addresses, and
 //!   ABI SHA-256 hashes + `JsonAbi` parsing on disk.
 //! - `verify-protocols`: verifies 100% disk/manifest parity, SHA-256 pins, acyclic dependency DAG,
 //!   and zero-error `hpm-hcl` compilation of every declarative `.hcl` module under `protocols/`.

@@ -4,6 +4,27 @@ Defines how `hpm` turns a declared end state into executable rounds: pinned obse
 
 ## ADDED Requirements
 
+### Requirement: Strategy allocation compares funded alternatives after costs
+
+The policy SHALL evaluate waiting alongside eligible allocations using a common reporting denomination, time horizon, and observation set. It SHALL deduct route costs, market impact, gas and downside costs, and compare marginal leverage against the comparable collateral-only allocation. It SHALL admit only an admissible alternative that clears the configured post-cost threshold.
+
+#### Scenario: Collateral is the best use of the proceeds
+- **WHEN** posting more collateral clears the policy threshold but adding debt for a carry strategy fails it after funding costs
+- **THEN** the selected candidate posts only collateral and its lowering contains no borrow
+
+#### Scenario: Routes cost more than their expected gain
+- **WHEN** no executable alternative clears the threshold after final costs and downside
+- **THEN** the round waits and releases its tentative reservations
+
+### Requirement: Allocation reserves shared account capacity
+
+Admission SHALL reserve shared account capacity and inventory across competing strategies and recheck caps after repricing. Batching SHALL preserve priorities and integer use of settled proceeds. Projected funding SHALL satisfy the existing per-leg inclusion coverage contract or wait for receipt-backed credit.
+
+#### Scenario: Two strategies compete for one borrowing cap
+- **WHEN** simultaneous eligible proposals exceed the same account's remaining risk and inventory capacity
+- **THEN** the admitted reservations in aggregate remain within both caps and the other proposal is deferred or resized and evaluated again
+
+
 ### Requirement: Plans carry exact simulated bytes
 For a schema 2.0.0 strategy, `hpm plan` SHALL produce a plan artefact whose executables are lowered to exact bytes before they are simulated and before approval is requested, and SHALL attach each step's simulation outcome, gas and enforcement modes. A step whose simulation fails MUST NOT be offered for approval.
 

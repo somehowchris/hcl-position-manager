@@ -4,6 +4,23 @@ Defines the RPC behaviour the desired-state engine relies on: reads pinned to on
 
 ## ADDED Requirements
 
+### Requirement: Merkl entitlement uses a pinned Distributor and imported proof
+
+The RPC verifier SHALL verify the imported wallet/token/cumulative-amount leaf against the effective root of the registry-pinned Distributor proxy and implementation at one canonical block. It SHALL deduct the cumulative claimed counter at that same block and reject an invalid proof, noncanonical read, or counter greater than the proven amount. Entitlement SHALL remain separate from campaign attribution, pending estimates, delivery asset, and spendable credit.
+
+#### Scenario: The effective root changes or enters dispute
+- **WHEN** a proof matches a published root but fails to match the canonical Distributor's effective root at the selected block
+- **THEN** entitlement verification fails and the planner does not admit the reward as funding
+
+### Requirement: Merkl lookup preserves the RPC default and beneficiary scope
+
+Any future ADR-001 exception SHALL keep catalogue and wallet lookup separately disabled by default. Catalogue lookup SHALL send only public targets, and wallet lookup SHALL require explicit distribution-chain and beneficiary scope. API data SHALL remain untrusted and API-derived proofs SHALL pass the same RPC verification as imports. An unavailable or incomplete lookup SHALL report unknown coverage.
+
+#### Scenario: A lookup is unavailable
+- **WHEN** catalogue evidence is partial or no wallet lookup is authorized
+- **THEN** the result preserves unknown catalogue or wallet coverage and retains any independently verified aggregate entitlement
+
+
 ### Requirement: Pinned batches verify their block context
 Every pinned multicall batch SHALL also return the block number, timestamp and last block hash from inside the call, and MUST fail with `E6100` unless they equal the pinned header's number, timestamp and parent hash. Native balances SHALL be read in the same batch.
 
