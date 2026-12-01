@@ -20,14 +20,16 @@ use hpm_domain::{
     AssetId, BlockRef, Bps, Chain, DiagCode, MetamorphicPolicy, ResourceAddress, UnavailableReason,
 };
 use hpm_execution_ir::model::{
-    AccountDecl, ApprovalSpec, ArgPath, BalanceCheckSpec, BoundCall, BoundKind, BoundSource,
-    BucketId, CodeIdentity, CommandField, DeclaredBound, DesiredResource, Intent, IntentIndex,
-    IntentKind, IntentSet, LegKind, Observed, ObservedState, PerLegSpec, PoolKindSlug,
-    ReadBackSpec, ReadBatch, ReadCall, ReadCallId, ReadEntry, ReadOutcome, ReadResult, ReadValues,
-    RequestQuantity, ResolvedTransition, ResourceObservation, RoundPlan, SwapBatchSpec, SwapGroup,
-    SwapIntent, SwapLegSpec, TokenStandard, TransitionKey, VenueKind, YieldClass,
+    AbiScalar, AbiShape, AbiValue, AccountDecl, ApprovalSpec, ArgPath, BalanceCheckSpec, BoundCall,
+    BoundKind, BoundSource, BucketId, CodeIdentity, CommandField, DeclaredBound, DesiredResource,
+    Intent, IntentIndex, IntentKind, IntentSet, LegKind, Observed, ObservedState, PerLegSpec,
+    PoolKindSlug, ReadBackSpec, ReadBatch, ReadCall, ReadCallId, ReadEntry, ReadKind, ReadOutcome,
+    ReadResult, ReadValues, RequestQuantity, ResolvedTransition, ResourceObservation, RoundPlan,
+    SwapBatchSpec, SwapGroup, SwapIntent, SwapLegSpec, TokenStandard, TransitionKey, VenueKind,
+    YieldClass,
 };
 
+use crate::abi_shape::decode_outputs;
 use crate::observe::{
     ActionScopeCtx, ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_SELECTOR, PinRequirement,
     PinStepOutcome, VerifiedPinKey, asset_address, build_contract_maps,
@@ -41,7 +43,7 @@ use crate::observe::{
 };
 use crate::provider::{
     ActionBoundKind, ActionBoundSpec, BoundBySpec, CallNamespace, CompiledProvider, CompiledVenue,
-    ProviderAction, VerifyExpectation, copy_venue_spec,
+    PackedPathTemplate, ProviderAction, VerifyExpectation, copy_venue_spec,
 };
 use crate::recipe::{PlanValues, RecipeError, RecipeValue, Scope, eval};
 use crate::resolve::recompute_read_call_ids;
@@ -237,6 +239,7 @@ pub struct CallBinder<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BindPhase {
     Quotes,
+    SwapPaths,
     WritePins,
     Done,
 }
@@ -247,6 +250,9 @@ enum InFlightBindBatch {
         chain: Chain,
         expected: BTreeSet<ReadCallId>,
         entries: Vec<PendingBindQuote>,
+    },
+    SwapPaths {
+        expected: BTreeSet<ReadCallId>,
     },
     WritePins {
         chain: Chain,
@@ -426,6 +432,18 @@ impl<'a> CallBinder<'a> {
                             return Some(batch);
                         }
                     }
+                    self.phase = BindPhase::SwapPaths;
+                }
+                BindPhase::SwapPaths => {
+                    let chains_len = self.ordered_chains.len();
+                    for idx in 0..chains_len {
+                        let Some(&chain) = self.ordered_chains.get(idx) else {
+                            break;
+                        };
+                        if let Some(batch) = self.plan_swap_path_batch_for_chain(chain) {
+                            return Some(batch);
+                        }
+                    }
                     self.phase = BindPhase::WritePins;
                 }
                 BindPhase::WritePins => {
@@ -461,6 +479,7 @@ impl<'a> CallBinder<'a> {
         };
         let expected = match &batch {
             InFlightBindBatch::Quotes { expected, .. }
+            | InFlightBindBatch::SwapPaths { expected }
             | InFlightBindBatch::WritePins { expected, .. } => expected,
         };
         let ingested = validate_and_dedup_results(expected, results).map_err(|err| match err {
@@ -482,6 +501,7 @@ impl<'a> CallBinder<'a> {
             InFlightBindBatch::Quotes { chain, entries, .. } => {
                 self.apply_quote_entries(chain, &entries);
             }
+            InFlightBindBatch::SwapPaths { .. } => {}
             InFlightBindBatch::WritePins { chain, entries, .. } => {
                 self.apply_write_pin_entries(chain, &entries);
             }
@@ -1411,6 +1431,58 @@ impl<'a> CallBinder<'a> {
         }
     }
 
+    fn plan_swap_path_batch_for_chain(&mut self, chain: Chain) -> Option<ReadBatch> {
+        let mut batch_calls: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
+        let mut chain_block: Option<BlockRef> = None;
+
+        for group in &self.swap_groups {
+            if group.chain != chain {
+                continue;
+            }
+            let Some(tpl) = &group.venue.per_leg_packed_path else {
+                continue;
+            };
+            chain_block = Some(group.block);
+            for &leg_idx in &group.legs {
+                let Some(intent) = self.set.intents.iter().find(|i| i.index == leg_idx) else {
+                    continue;
+                };
+                let IntentKind::Swap(swap) = &intent.kind else {
+                    continue;
+                };
+                let LegKind::Pool { pools, .. } = &swap.leg.kind else {
+                    continue;
+                };
+                for &pool_addr in pools {
+                    for sel in [tpl.token0_selector, tpl.token1_selector, tpl.fee_selector] {
+                        let call = ReadCall::new(
+                            chain,
+                            ReadKind::EthCall {
+                                target: pool_addr,
+                                calldata: Bytes::copy_from_slice(&sel),
+                            },
+                        );
+                        if !self.answered.contains_key(&call.id) {
+                            batch_calls.entry(call.id).or_insert(call);
+                        }
+                    }
+                }
+            }
+        }
+
+        if batch_calls.is_empty() {
+            return None;
+        }
+        let block = chain_block?;
+        let expected: BTreeSet<ReadCallId> = batch_calls.keys().copied().collect();
+        self.in_flight = Some(InFlightBindBatch::SwapPaths { expected });
+        Some(ReadBatch {
+            chain,
+            block,
+            calls: batch_calls.into_values().collect(),
+        })
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "binds one swap group into SwapBatchSpec or per-leg BoundCalls without cloning tables"
@@ -1465,9 +1537,11 @@ impl<'a> CallBinder<'a> {
                 self.deadline,
                 intent_map,
                 approval_call_indices,
+                &self.answered,
                 calls,
                 order,
                 coverage,
+                blocked_map,
             ),
         }
     }
@@ -2279,9 +2353,11 @@ fn bind_per_leg_group(
     deadline: u64,
     intent_map: &BTreeMap<IntentIndex, &Intent>,
     approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
     calls: &mut Vec<BoundCall>,
     order: &mut Vec<BoundUnit>,
     coverage: &mut Vec<BoundLegCoverage>,
+    blocked_map: &mut BTreeMap<IntentIndex, (DiagCode, String)>,
 ) -> Result<(), BindError> {
     for &leg_idx in &group.legs {
         let Some(&intent) = intent_map.get(&leg_idx) else {
@@ -2293,16 +2369,25 @@ fn bind_per_leg_group(
             });
         };
         let call_idx = next_staged_call_index(calls.len(), 0)?;
-        let (value, calldata, bounds) = encode_per_leg_call(
+        let encoded = match encode_per_leg_call(
             per_leg,
             &group.venue.per_leg_bounds,
+            group.venue.per_leg_packed_path.as_ref(),
             &swap.leg,
             group.holder,
             deadline,
             call_idx,
             group.chain,
             approval_call_indices,
-        )?;
+            answered,
+        )? {
+            Ok(encoded) => encoded,
+            Err((code, reason)) => {
+                blocked_map.insert(leg_idx, (code, reason));
+                continue;
+            }
+        };
+        let (value, calldata, bounds) = encoded;
         calls.push(BoundCall {
             index: call_idx,
             chain: group.chain,
@@ -2476,6 +2561,8 @@ fn validate_swap_leg_for_venue(venue: &CompiledVenue, leg: &SwapLegSpec) -> Resu
     Ok(())
 }
 
+type EncodedPerLegCall = Result<(U256, Bytes, Vec<DeclaredBound>), (DiagCode, String)>;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "encodes one per-leg swap or wrap call and its declared bounds"
@@ -2483,13 +2570,15 @@ fn validate_swap_leg_for_venue(venue: &CompiledVenue, leg: &SwapLegSpec) -> Resu
 fn encode_per_leg_call(
     per_leg: &PerLegSpec,
     per_leg_bounds: &[(String, ArgPath)],
+    packed_path: Option<&PackedPathTemplate>,
     leg: &SwapLegSpec,
     holder: Address,
     deadline: u64,
     call_idx: u16,
     chain: Chain,
     approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
-) -> Result<(U256, Bytes, Vec<DeclaredBound>), BindError> {
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+) -> Result<EncodedPerLegCall, BindError> {
     let value = if is_native_asset(leg.token_in) {
         leg.amount_in
     } else {
@@ -2498,7 +2587,20 @@ fn encode_per_leg_call(
 
     let inner_calldata = match &leg.kind {
         LegKind::WrapNative => Bytes::copy_from_slice(&per_leg.selector),
-        LegKind::Pool { pools, .. } => encode_per_leg_pool_calldata(per_leg, leg, pools, holder)?,
+        LegKind::Pool { pools, .. } => {
+            match encode_per_leg_pool_calldata(
+                per_leg,
+                packed_path,
+                leg,
+                pools,
+                holder,
+                chain,
+                answered,
+            )? {
+                Ok(bytes) => bytes,
+                Err(block_err) => return Ok(Err(block_err)),
+            }
+        }
     };
 
     let calldata = if let Some(wrapper_sel) = per_leg.deadline_wrapper {
@@ -2528,17 +2630,20 @@ fn encode_per_leg_call(
         approval_call_indices,
     )?;
 
-    Ok((value, calldata, bounds))
+    Ok(Ok((value, calldata, bounds)))
 }
 
 fn encode_per_leg_pool_calldata(
     per_leg: &PerLegSpec,
+    packed_path: Option<&PackedPathTemplate>,
     leg: &SwapLegSpec,
     pools: &[Address],
     holder: Address,
-) -> Result<Bytes, BindError> {
+    chain: Chain,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+) -> Result<Result<Bytes, (DiagCode, String)>, BindError> {
     if per_leg.fields.is_empty() {
-        return Ok(Bytes::copy_from_slice(&per_leg.selector));
+        return Ok(Ok(Bytes::copy_from_slice(&per_leg.selector)));
     }
     let parsed = DynSolType::parse(&per_leg.input).map_err(|_| BindError::InvalidBound {
         field: "per_leg.input",
@@ -2551,11 +2656,35 @@ fn encode_per_leg_pool_calldata(
 
     let encoded_args = match outer.as_slice() {
         [DynSolType::Tuple(inner)] => {
-            let vals = encode_per_leg_fields(inner, &per_leg.fields, leg, pools, holder)?;
+            let vals = match encode_per_leg_fields(
+                inner,
+                &per_leg.fields,
+                packed_path,
+                leg,
+                pools,
+                holder,
+                chain,
+                answered,
+            )? {
+                Ok(v) => v,
+                Err(block_err) => return Ok(Err(block_err)),
+            };
             DynSolValue::Tuple(vec![DynSolValue::Tuple(vals)]).abi_encode_params()
         }
         elems => {
-            let vals = encode_per_leg_fields(elems, &per_leg.fields, leg, pools, holder)?;
+            let vals = match encode_per_leg_fields(
+                elems,
+                &per_leg.fields,
+                packed_path,
+                leg,
+                pools,
+                holder,
+                chain,
+                answered,
+            )? {
+                Ok(v) => v,
+                Err(block_err) => return Ok(Err(block_err)),
+            };
             DynSolValue::Tuple(vals).abi_encode_params()
         }
     };
@@ -2563,16 +2692,23 @@ fn encode_per_leg_pool_calldata(
     let mut out = Vec::with_capacity(4_usize.saturating_add(encoded_args.len()));
     out.extend_from_slice(&per_leg.selector);
     out.extend_from_slice(&encoded_args);
-    Ok(Bytes::from(out))
+    Ok(Ok(Bytes::from(out)))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "encodes per-leg call fields including declarative packed swap paths"
+)]
 fn encode_per_leg_fields(
     types: &[DynSolType],
     fields: &[CommandField],
+    packed_path: Option<&PackedPathTemplate>,
     leg: &SwapLegSpec,
     pools: &[Address],
     holder: Address,
-) -> Result<Vec<DynSolValue>, BindError> {
+    chain: Chain,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+) -> Result<Result<Vec<DynSolValue>, (DiagCode, String)>, BindError> {
     if types.len() != fields.len() {
         return Err(BindError::InvalidBound {
             field: "per_leg.fields",
@@ -2583,18 +2719,15 @@ fn encode_per_leg_fields(
         let val = match field {
             CommandField::Pools => match ty {
                 DynSolType::Bytes => {
-                    let mut path =
-                        Vec::with_capacity(pools.len().saturating_add(2).saturating_mul(20));
-                    if let Some(t_in) = asset_address(leg.token_in) {
-                        path.extend_from_slice(t_in.as_slice());
+                    let Some(tpl) = packed_path else {
+                        return Err(BindError::InvalidBound {
+                            field: "per_leg.packed_path",
+                        });
+                    };
+                    match encode_packed_token_fee_path(tpl, leg, pools, chain, answered) {
+                        Ok(path) => DynSolValue::Bytes(path),
+                        Err(reason) => return Ok(Err((DiagCode::E6001, reason))),
                     }
-                    for pool in pools {
-                        path.extend_from_slice(pool.as_slice());
-                    }
-                    if let Some(t_out) = asset_address(leg.token_out) {
-                        path.extend_from_slice(t_out.as_slice());
-                    }
-                    DynSolValue::Bytes(path)
                 }
                 DynSolType::Array(_) => {
                     DynSolValue::Array(pools.iter().copied().map(DynSolValue::Address).collect())
@@ -2622,7 +2755,132 @@ fn encode_per_leg_fields(
         };
         vals.push(val);
     }
-    Ok(vals)
+    Ok(Ok(vals))
+}
+
+/// Encodes a packed multi-hop swap path (`token_in[20] || u24_be(fee_0)[3] || token_1[20] || ...
+/// || u24_be(fee_{n-1})[3] || token_out[20]`, length `20 + 23 * N`) from pinned per-pool
+/// `token0`/`token1`/`fee` view reads. Fails closed if any pool read is unavailable, a fee exceeds
+/// `u24::MAX`, or the pool hops do not form a connected path from `token_in` to `token_out`.
+fn encode_packed_token_fee_path(
+    tpl: &PackedPathTemplate,
+    leg: &SwapLegSpec,
+    pools: &[Address],
+    chain: Chain,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+) -> Result<Vec<u8>, String> {
+    if pools.is_empty() {
+        return Err(String::from("packed swap path requires at least one pool"));
+    }
+    let Some(token_in) = asset_address(leg.token_in) else {
+        return Err(String::from(
+            "packed swap path requires an ERC-20 token_in address",
+        ));
+    };
+    let Some(token_out) = asset_address(leg.token_out) else {
+        return Err(String::from(
+            "packed swap path requires an ERC-20 token_out address",
+        ));
+    };
+
+    let expected_len = 20_usize.saturating_add(pools.len().saturating_mul(23));
+    let mut path = Vec::with_capacity(expected_len);
+    path.extend_from_slice(token_in.as_slice());
+    let mut cur = token_in;
+
+    for &pool_addr in pools {
+        let token0 = decode_pool_address_read(chain, pool_addr, tpl.token0_selector, answered)?;
+        let token1 = decode_pool_address_read(chain, pool_addr, tpl.token1_selector, answered)?;
+        if token0 == token1 || token0.is_zero() || token1.is_zero() {
+            return Err(format!(
+                "pool {pool_addr} returned invalid token pair ({token0}, {token1})"
+            ));
+        }
+        let next = if token0 == cur {
+            token1
+        } else if token1 == cur {
+            token0
+        } else {
+            return Err(format!(
+                "pool {pool_addr} tokens ({token0}, {token1}) do not contain hop input {cur}"
+            ));
+        };
+        let fee_u24 = decode_pool_u24_read(
+            chain,
+            pool_addr,
+            tpl.fee_selector,
+            &tpl.fee_output,
+            answered,
+        )?;
+        let [hi, b1, b2, b3] = fee_u24.to_be_bytes();
+        if hi != 0 {
+            return Err(format!("pool {pool_addr} fee {fee_u24} exceeds uint24"));
+        }
+        path.extend_from_slice(&[b1, b2, b3]);
+        path.extend_from_slice(next.as_slice());
+        cur = next;
+    }
+
+    if cur != token_out {
+        return Err(format!(
+            "packed swap path terminated at {cur}, expected token_out {token_out}"
+        ));
+    }
+    Ok(path)
+}
+
+fn decode_pool_address_read(
+    chain: Chain,
+    pool_addr: Address,
+    selector: [u8; 4],
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+) -> Result<Address, String> {
+    let id = ReadCallId::of(
+        chain,
+        &ReadKind::EthCall {
+            target: pool_addr,
+            calldata: Bytes::copy_from_slice(&selector),
+        },
+    );
+    let Some(ReadOutcome::Returned(bytes)) = answered.get(&id) else {
+        return Err(format!("unavailable token read on pool {pool_addr}"));
+    };
+    let shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Address))]);
+    match decode_outputs(bytes.as_ref(), &shape) {
+        Ok(AbiValue::Address(addr)) => Ok(addr),
+        _ => Err(format!("invalid ABI address return from pool {pool_addr}")),
+    }
+}
+
+fn decode_pool_u24_read(
+    chain: Chain,
+    pool_addr: Address,
+    selector: [u8; 4],
+    fee_output: &AbiShape,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+) -> Result<u32, String> {
+    let id = ReadCallId::of(
+        chain,
+        &ReadKind::EthCall {
+            target: pool_addr,
+            calldata: Bytes::copy_from_slice(&selector),
+        },
+    );
+    let Some(ReadOutcome::Returned(bytes)) = answered.get(&id) else {
+        return Err(format!("unavailable fee read on pool {pool_addr}"));
+    };
+    let shape = AbiShape::Tuple(vec![(None, crate::provider::copy_abi_shape(fee_output))]);
+    match decode_outputs(bytes.as_ref(), &shape) {
+        Ok(AbiValue::Uint(v, _)) => {
+            let fee =
+                u32::try_from(v).map_err(|_| format!("pool {pool_addr} fee {v} exceeds uint24"))?;
+            if fee > 0x00FF_FFFF {
+                return Err(format!("pool {pool_addr} fee {fee} exceeds uint24"));
+            }
+            Ok(fee)
+        }
+        _ => Err(format!("invalid ABI fee return from pool {pool_addr}")),
+    }
 }
 
 #[expect(

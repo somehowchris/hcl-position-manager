@@ -12,23 +12,28 @@ use hpm_domain::{
 };
 use hpm_execution_ir::model::{
     AbiScalar, AbiShape, AbiValue, ArgPath, AttrValue, CodeIdentity, CommandBatchSpec,
-    CommandField, CommandLayout, DesiredState, EligibilityPredicate, EligibilityTemplate, Observed,
-    PerLegSpec, PoolKindSlug, ReadBatch, ReadCall, ReadCallId, ReadKind, ReadOutcome, ReadResult,
-    ReadTemplate, VenueKind, VenueSeeds, VenueSpec,
+    CommandField, CommandLayout, DesiredState, EligibilityPredicate, EligibilityTemplate,
+    ManifestProxyEvidence, Observed, PerLegSpec, PoolKindSlug, ReadBatch, ReadCall, ReadCallId,
+    ReadKind, ReadOutcome, ReadResult, ReadTemplate, VenueKind, VenueSeeds, VenueSpec,
 };
 
 use super::receipt::resolve_contract_or_deployment;
 use super::resource::{chain_set, children, label, required_text, string_list, validate_fields};
-use super::{CallNamespace, ProviderNamespaces, contract_ref, error, required_attr, string};
+use super::{
+    CallNamespace, CompiledProvider, ProviderNamespaces, contract_ref, error, required_attr, string,
+};
 use crate::abi_shape::{AbiFunction, decode_outputs, output_value_shape, project_shape};
-use crate::ast::{AstArena, BlockKind, BlockNode, ExprId, ExprKind};
+use crate::ast::{AstArena, BlockKind, BlockNode, ExprId, ExprKind, ObjectKeyKind};
 use crate::contracts::{CompiledContract, ContractSource};
 use hpm_registry::extract_eip1167_clone_target;
 
-use crate::observe::{bytecode_is_clean, copy_unavailable_reason};
+use crate::observe::{
+    OutcomeLookup, PinStepOutcome, copy_manifest_proxy_evidence, copy_unavailable_reason,
+    expected_manifest_proxy_evidence, manifest_prefetched_pin_reads, verify_manifest_contract_step,
+};
 use crate::recipe::{
-    self, BinaryOp, BuiltinId, Namespace, Node, PoolValues, RecipeExpr, RecipeValue, Scope, Site,
-    TypedExpr, eval,
+    self, BinaryOp, BuiltinId, Literal, Namespace, Node, PoolValues, RecipeExpr, RecipeValue,
+    Scope, Site, TypedExpr, eval,
 };
 
 /// Allow-revert bit on command-batch venue command bytes (`0x80`): must be forbidden so a
@@ -51,20 +56,36 @@ pub struct VenueFacts {
 /// Internal pin requirement attached to a venue read template (eligibility, TWAP, or fee cap).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum VenueReadPin {
-    /// Static manifest contract (address + expected codehash).
+    /// Static manifest contract verified via full live manifest/proxy/beacon/facet pin checks.
     Manifest {
         contract_id: String,
         address: Address,
         expected_codehash: B256,
+        proxy: Option<ManifestProxyEvidence>,
     },
     /// EIP-1167 minimal proxy clone of a manifest-pinned implementation (rev 5.1: reads both pool
-    /// and implementation bytecode at the same block).
+    /// and implementation bytecode/proxy evidence at the same block).
     CloneOf {
+        impl_contract_id: String,
         impl_address: Address,
         impl_expected_codehash: B256,
     },
     /// Observed bytecode (no manifest pin).
     Observed,
+}
+
+/// Declarative per-hop pool read template for packed `bytes` swap paths
+/// (`token_in[20] || u24_be(fee)[3] || token_1[20] || ... || token_out[20]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedPathTemplate {
+    /// ABI selector for reading a pool's `token0` (`address`).
+    pub token0_selector: [u8; 4],
+    /// ABI selector for reading a pool's `token1` (`address`).
+    pub token1_selector: [u8; 4],
+    /// ABI selector for reading a pool's hop fee (`uint<=24`, big-endian 3 bytes).
+    pub fee_selector: [u8; 4],
+    /// Decoded ABI return shape of the hop fee view call.
+    pub fee_output: AbiShape,
 }
 
 /// Compiled runtime template for one per-pool venue read.
@@ -118,6 +139,9 @@ pub struct CompiledVenue {
     pub target_contract_id: ContractId,
     /// Declared `bound` `(kind, arg_path)` specs on `per_leg` venues (empty on `batch` venues).
     pub per_leg_bounds: Vec<(String, ArgPath)>,
+    /// Declarative packed-path pool read template for `per_leg` venues whose `path` argument is
+    /// packed `bytes` (`token_in[20] || u24_be(fee)[3] || token_out[20]`).
+    pub per_leg_packed_path: Option<PackedPathTemplate>,
     /// Compiled eligibility read metadata.
     pub(super) eligibility: Option<CompiledEligibility>,
     /// Compiled TWAP read metadata.
@@ -238,19 +262,21 @@ pub(super) fn compile_venue(
     let fee_cap_attr = arena.find_attr(block, "fee_cap_ppm");
     let mut compiled = Vec::with_capacity(chains.len());
     for chain in chains {
-        let (kind, target_contract_id, per_leg_bounds) = if let Some(batch) = blocks.batch {
-            let (spec, id) = compile_batch(arena, batch, &pool_kinds, namespaces, chain)?;
-            (VenueKind::CommandBatch(spec), id, Vec::new())
-        } else if let Some(per_leg) = blocks.per_leg {
-            let (spec, id, bounds) = compile_per_leg(arena, per_leg, namespaces, chain)?;
-            (VenueKind::PerLeg(spec), id, bounds)
-        } else {
-            return Err(error(
-                DiagCode::E1001,
-                block.ident_span,
-                "venue missing `batch` or `per_leg`",
-            ));
-        };
+        let (kind, target_contract_id, per_leg_bounds, per_leg_packed_path) =
+            if let Some(batch) = blocks.batch {
+                let (spec, id) = compile_batch(arena, batch, &pool_kinds, namespaces, chain)?;
+                (VenueKind::CommandBatch(spec), id, Vec::new(), None)
+            } else if let Some(per_leg) = blocks.per_leg {
+                let (spec, id, bounds, packed_path) =
+                    compile_per_leg(arena, per_leg, namespaces, chain)?;
+                (VenueKind::PerLeg(spec), id, bounds, packed_path)
+            } else {
+                return Err(error(
+                    DiagCode::E1001,
+                    block.ident_span,
+                    "venue missing `batch` or `per_leg`",
+                ));
+            };
 
         let (elig_spec, elig_compiled) = match blocks.eligibility {
             Some(eb) => {
@@ -298,6 +324,7 @@ pub(super) fn compile_venue(
             },
             target_contract_id,
             per_leg_bounds,
+            per_leg_packed_path,
             eligibility: elig_compiled,
             twap: twap_compiled,
             fee_cap: fee_compiled,
@@ -555,7 +582,12 @@ fn compile_batch(
     ))
 }
 
-type CompiledPerLeg = (PerLegSpec, ContractId, Vec<(String, ArgPath)>);
+type CompiledPerLeg = (
+    PerLegSpec,
+    ContractId,
+    Vec<(String, ArgPath)>,
+    Option<PackedPathTemplate>,
+);
 
 fn compile_per_leg(
     arena: &AstArena,
@@ -578,7 +610,8 @@ fn compile_per_leg(
         })?;
 
     let call_expr_id = required_attr(arena, block, "call")?;
-    let call_expr = recipe::lower(arena, call_expr_id)?;
+    let (call_expr, packed_path) =
+        lower_per_leg_call(arena, call_expr_id, namespaces, chain, block.ident_span)?;
     let RecipeExpr::Call {
         namespace,
         span: call_span,
@@ -604,6 +637,22 @@ fn compile_per_leg(
     };
 
     let (input_tuple, fields) = derive_per_leg_layout(function, typed_call.span)?;
+    let has_bytes_path = per_leg_has_bytes_pools_field(&input_tuple, &fields);
+    if has_bytes_path && packed_path.is_none() {
+        return Err(error(
+            DiagCode::E3107,
+            typed_call.span,
+            "`per_leg` call with a `bytes` path parameter must declare `packed_path(<pool>::token0(), <pool>::token1(), <pool>::fee())`",
+        ));
+    }
+    if !has_bytes_path && packed_path.is_some() {
+        return Err(error(
+            DiagCode::E3107,
+            typed_call.span,
+            "`packed_path(...)` is only valid for a `bytes` `path` parameter in `per_leg.call`",
+        ));
+    }
+
     let (deadline_wrapper, per_leg_bounds) =
         compile_per_leg_bounds(arena, block, function, target_contract)?;
 
@@ -617,7 +666,246 @@ fn compile_per_leg(
         },
         target_id,
         per_leg_bounds,
+        packed_path,
     ))
+}
+
+/// Lowers `per_leg.call`, extracting an optional declarative
+/// `packed_path(<pool>::token0(), <pool>::token1(), <pool>::fee())` template and substituting an
+/// empty `bytes("")` placeholder for outer ABI typechecking.
+fn lower_per_leg_call(
+    arena: &AstArena,
+    call_expr_id: ExprId,
+    namespaces: &ProviderNamespaces,
+    chain: Chain,
+    fallback: SourceSpan,
+) -> Result<(RecipeExpr, Option<PackedPathTemplate>), Diagnostic> {
+    let expr = arena.get_expr(call_expr_id).ok_or_else(|| {
+        error(
+            DiagCode::E3102,
+            fallback,
+            "`per_leg.call` requires `<namespace>::<function>(...)`",
+        )
+    })?;
+    let ExprKind::FuncCall {
+        ns: Some(ns_sym),
+        name: fn_sym,
+        args,
+        ..
+    } = expr.kind
+    else {
+        return Ok((recipe::lower(arena, call_expr_id)?, None));
+    };
+    let namespace = String::from(arena.resolve(ns_sym).unwrap_or_default());
+    let function = String::from(arena.resolve(fn_sym).unwrap_or_default());
+    let arg_ids = arena.expr_list(args);
+    let mut lowered_args = Vec::with_capacity(arg_ids.len());
+    let mut packed_path: Option<PackedPathTemplate> = None;
+
+    for &arg_id in arg_ids {
+        if let Some(tpl) = try_compile_packed_path(arena, arg_id, namespaces, chain)? {
+            if packed_path.replace(tpl).is_some() {
+                return Err(error(
+                    DiagCode::E3107,
+                    expr.span,
+                    "`per_leg.call` may declare at most one `packed_path(...)` argument",
+                ));
+            }
+            let arg_span = arena.get_expr(arg_id).map_or(expr.span, |e| e.span);
+            lowered_args.push(empty_bytes_recipe_expr(arg_span));
+            continue;
+        }
+        if let Some(arg_node) = arena.get_expr(arg_id)
+            && let ExprKind::Object(entries) = arg_node.kind
+        {
+            let entry_slice = arena.object_entries(entries);
+            let mut fields = Vec::with_capacity(entry_slice.len());
+            for entry in entry_slice {
+                let key = match entry.key {
+                    ObjectKeyKind::Ident(sym) => {
+                        String::from(arena.resolve(sym).unwrap_or_default())
+                    }
+                    ObjectKeyKind::Expr(k) => match arena.get_expr(k).map(|e| e.kind) {
+                        Some(ExprKind::String(sym)) => {
+                            String::from(arena.resolve(sym).unwrap_or_default())
+                        }
+                        _ => {
+                            return Err(error(
+                                DiagCode::E3107,
+                                entry.key_span,
+                                "object keys in `per_leg.call` must be identifiers or string literals",
+                            ));
+                        }
+                    },
+                };
+                if let Some(tpl) = try_compile_packed_path(arena, entry.value, namespaces, chain)? {
+                    if packed_path.replace(tpl).is_some() {
+                        return Err(error(
+                            DiagCode::E3107,
+                            entry.key_span,
+                            "`per_leg.call` may declare at most one `packed_path(...)` argument",
+                        ));
+                    }
+                    let val_span = arena
+                        .get_expr(entry.value)
+                        .map_or(entry.key_span, |e| e.span);
+                    fields.push((key, empty_bytes_recipe_expr(val_span)));
+                } else {
+                    fields.push((key, recipe::lower(arena, entry.value)?));
+                }
+            }
+            lowered_args.push(RecipeExpr::Object {
+                fields,
+                span: arg_node.span,
+            });
+            continue;
+        }
+        lowered_args.push(recipe::lower(arena, arg_id)?);
+    }
+
+    Ok((
+        RecipeExpr::Call {
+            namespace,
+            function,
+            args: lowered_args,
+            span: expr.span,
+        },
+        packed_path,
+    ))
+}
+
+fn empty_bytes_recipe_expr(span: SourceSpan) -> RecipeExpr {
+    RecipeExpr::Builtin {
+        id: BuiltinId::Bytes,
+        args: vec![RecipeExpr::Literal {
+            value: Literal::Text(String::new()),
+            span,
+        }],
+        span,
+    }
+}
+
+fn try_compile_packed_path(
+    arena: &AstArena,
+    expr_id: ExprId,
+    namespaces: &ProviderNamespaces,
+    chain: Chain,
+) -> Result<Option<PackedPathTemplate>, Diagnostic> {
+    let Some(expr) = arena.get_expr(expr_id) else {
+        return Ok(None);
+    };
+    let ExprKind::FuncCall {
+        ns: None,
+        name,
+        args,
+        ..
+    } = expr.kind
+    else {
+        return Ok(None);
+    };
+    if arena.resolve(name) != Some("packed_path") {
+        return Ok(None);
+    }
+    let arg_ids = arena.expr_list(args);
+    let [t0_id, t1_id, fee_id] = arg_ids else {
+        return Err(error(
+            DiagCode::E3107,
+            expr.span,
+            "`packed_path(...)` requires 3 zero-arg pool view calls: `packed_path(pool::token0(), pool::token1(), pool::fee())`",
+        ));
+    };
+
+    let (token0_selector, _) =
+        compile_packed_path_pool_call(arena, *t0_id, namespaces, chain, PackedPoolField::Address)?;
+    let (token1_selector, _) =
+        compile_packed_path_pool_call(arena, *t1_id, namespaces, chain, PackedPoolField::Address)?;
+    let (fee_selector, fee_output) =
+        compile_packed_path_pool_call(arena, *fee_id, namespaces, chain, PackedPoolField::FeeU24)?;
+
+    Ok(Some(PackedPathTemplate {
+        token0_selector,
+        token1_selector,
+        fee_selector,
+        fee_output,
+    }))
+}
+
+#[derive(Clone, Copy)]
+enum PackedPoolField {
+    Address,
+    FeeU24,
+}
+
+fn compile_packed_path_pool_call(
+    arena: &AstArena,
+    arg_id: ExprId,
+    namespaces: &ProviderNamespaces,
+    chain: Chain,
+    expect: PackedPoolField,
+) -> Result<([u8; 4], AbiShape), Diagnostic> {
+    let lowered = recipe::lower(arena, arg_id)?;
+    let RecipeExpr::Call {
+        namespace,
+        args,
+        span,
+        ..
+    } = &lowered
+    else {
+        return Err(error(
+            DiagCode::E3107,
+            lowered.span(),
+            "`packed_path(...)` arguments must be `<interface>::<view_fn>()` calls",
+        ));
+    };
+    if !args.is_empty() {
+        return Err(error(
+            DiagCode::E3107,
+            *span,
+            "`packed_path(...)` pool view calls must take zero arguments",
+        ));
+    }
+    let env = namespaces.recipe_env(chain, Site::Eligibility);
+    let (_, compiled) =
+        compile_venue_call_expr(&lowered, namespace, *span, None, namespaces, chain, &env)?;
+    if compiled.static_target.is_some() {
+        return Err(error(
+            DiagCode::E3107,
+            *span,
+            "`packed_path(...)` calls must target a per-pool `interface`, not a static `contract`",
+        ));
+    }
+    match (expect, &compiled.output) {
+        (PackedPoolField::Address, AbiShape::Scalar(AbiScalar::Address)) => {
+            Ok((compiled.selector, compiled.output))
+        }
+        (PackedPoolField::FeeU24, AbiShape::Scalar(AbiScalar::Uint(bits))) if *bits <= 24 => {
+            Ok((compiled.selector, compiled.output))
+        }
+        (PackedPoolField::Address, _) => Err(error(
+            DiagCode::E3107,
+            *span,
+            "`packed_path(...)` token read must return `address`",
+        )),
+        (PackedPoolField::FeeU24, _) => Err(error(
+            DiagCode::E3107,
+            *span,
+            "`packed_path(...)` fee read must return `uint24` (or narrower unsigned integer)",
+        )),
+    }
+}
+
+fn per_leg_has_bytes_pools_field(input_tuple: &str, fields: &[CommandField]) -> bool {
+    let Ok(DynSolType::Tuple(outer)) = DynSolType::parse(input_tuple) else {
+        return false;
+    };
+    let elem_types: &[DynSolType] = match outer.as_slice() {
+        [DynSolType::Tuple(inner)] => inner.as_slice(),
+        other => other,
+    };
+    elem_types
+        .iter()
+        .zip(fields)
+        .any(|(ty, field)| matches!((ty, field), (DynSolType::Bytes, CommandField::Pools)))
 }
 
 type PerLegBoundsResult = (Option<[u8; 4]>, Vec<(String, ArgPath)>);
@@ -1001,6 +1289,7 @@ fn compile_venue_call_expr(
                     contract_id: String::from(contract_id.as_str()),
                     address: c.address,
                     expected_codehash: *expected_codehash,
+                    proxy: expected_manifest_proxy_evidence(c),
                 },
             )
         }
@@ -1077,7 +1366,9 @@ fn compile_venue_pin(
                 ));
             }
             let ContractSource::VerifiedHash {
-                expected_codehash, ..
+                contract_id,
+                expected_codehash,
+                ..
             } = &contract.source
             else {
                 return Err(error(
@@ -1087,6 +1378,7 @@ fn compile_venue_pin(
                 ));
             };
             Ok(VenueReadPin::CloneOf {
+                impl_contract_id: String::from(contract_id.as_str()),
                 impl_address: contract.address,
                 impl_expected_codehash: *expected_codehash,
             })
@@ -1107,6 +1399,7 @@ fn compile_venue_pin(
                 contract_id: String::from(cid.as_str()),
                 address: addr,
                 expected_codehash: *expected_codehash,
+                proxy: expected_manifest_proxy_evidence(contract),
             })
         }
         (Some("observed"), []) => Ok(VenueReadPin::Observed),
@@ -1161,10 +1454,10 @@ pub(super) fn build_venue_seeds(
 }
 
 /// Builds one deduplicated [`ReadBatch`] for `eligibility`, `twap`, and `fee_cap_ppm` across all
-/// matching venues on `block.chain`, including same-block `Code` pin reads (rev 5.1: `clone_of(c)`
-/// emits `ReadKind::Code` for BOTH the pool AND `c`!).
+/// matching venues on `block.chain`, including full same-block manifest proxy/beacon/facet pin
+/// reads and `clone_of(c)` pool+implementation pin reads (rev 5.1).
 pub(super) fn build_venue_reads(
-    venues: &[&CompiledVenue],
+    venues: &[(&CompiledVenue, &CompiledProvider)],
     block: BlockRef,
     pools: &[(Address, PoolKindSlug)],
     window_secs: u32,
@@ -1177,9 +1470,10 @@ pub(super) fn build_venue_reads(
     };
 
     for (pool_addr, pool_kind) in pools {
-        let Some(venue) = venues
+        let Some((venue, provider)) = venues
             .iter()
-            .find(|v| v.spec.chain == chain && v.spec.pool_kinds.contains(pool_kind))
+            .find(|(v, _)| v.spec.chain == chain && v.spec.pool_kinds.contains(pool_kind))
+            .copied()
         else {
             continue;
         };
@@ -1189,14 +1483,14 @@ pub(super) fn build_venue_reads(
                 eval_venue_call(&elig.read, *pool_addr, pool_kind, &block)
         {
             push(ReadKind::EthCall { target, calldata });
-            emit_pin_code_reads(&elig.read.pin, target, &mut push);
+            emit_pin_code_reads(&elig.read.pin, provider, chain, target, &mut push);
         }
 
         if let Some(twap) = &venue.twap {
             let target = twap.static_target.unwrap_or(*pool_addr);
             let calldata = encode_twap_observe(twap.selector, window_secs);
             push(ReadKind::EthCall { target, calldata });
-            emit_pin_code_reads(&twap.pin, target, &mut push);
+            emit_pin_code_reads(&twap.pin, provider, chain, target, &mut push);
         }
 
         if let Some(fee_cap) = &venue.fee_cap
@@ -1204,7 +1498,7 @@ pub(super) fn build_venue_reads(
                 eval_venue_call(&fee_cap.read, *pool_addr, pool_kind, &block)
         {
             push(ReadKind::EthCall { target, calldata });
-            emit_pin_code_reads(&fee_cap.read.pin, target, &mut push);
+            emit_pin_code_reads(&fee_cap.read.pin, provider, chain, target, &mut push);
         }
     }
 
@@ -1215,14 +1509,74 @@ pub(super) fn build_venue_reads(
     }
 }
 
-/// Decodes raw [`ReadResult`]s produced for [`build_venue_reads`] into [`VenueFacts`].
+/// Returns any follow-up [`ReadBatch`] required to complete multi-step dynamic proxy/beacon/facet
+/// verification against `prior_results` (e.g. manifest proxies whose live implementation address
+/// is discovered from storage/call outputs in round 1).
+pub(super) fn build_venue_reads_followup(
+    venues: &[(&CompiledVenue, &CompiledProvider)],
+    block: BlockRef,
+    pools: &[(Address, PoolKindSlug)],
+    _window_secs: u32,
+    prior_results: &[ReadResult],
+) -> Option<ReadBatch> {
+    let chain = block.chain;
+    let answered: BTreeMap<ReadCallId, &ReadOutcome> =
+        prior_results.iter().map(|r| (r.id, &r.outcome)).collect();
+    let lookup = OutcomeLookup::Borrowed(&answered);
+    let mut by_id: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
+
+    for (pool_addr, pool_kind) in pools {
+        let Some((venue, provider)) = venues
+            .iter()
+            .find(|(v, _)| v.spec.chain == chain && v.spec.pool_kinds.contains(pool_kind))
+            .copied()
+        else {
+            continue;
+        };
+
+        if let Some(elig) = &venue.eligibility
+            && let Some((target, _)) = eval_venue_call(&elig.read, *pool_addr, pool_kind, &block)
+        {
+            collect_pin_followup_reads(&elig.read.pin, provider, chain, target, lookup, &mut by_id);
+        }
+        if let Some(twap) = &venue.twap {
+            let target = twap.static_target.unwrap_or(*pool_addr);
+            collect_pin_followup_reads(&twap.pin, provider, chain, target, lookup, &mut by_id);
+        }
+        if let Some(fee_cap) = &venue.fee_cap
+            && let Some((target, _)) = eval_venue_call(&fee_cap.read, *pool_addr, pool_kind, &block)
+        {
+            collect_pin_followup_reads(
+                &fee_cap.read.pin,
+                provider,
+                chain,
+                target,
+                lookup,
+                &mut by_id,
+            );
+        }
+    }
+
+    if by_id.is_empty() {
+        None
+    } else {
+        Some(ReadBatch {
+            chain,
+            block,
+            calls: by_id.into_values().collect(),
+        })
+    }
+}
+
+/// Decodes raw [`ReadResult`]s produced for [`build_venue_reads`] (and any
+/// [`build_venue_reads_followup`]) into [`VenueFacts`].
 ///
-/// Reverts become [`Observed::Unavailable(UnavailableReason::ViewCallReverted)`], failed code
-/// pins (including `clone_of(c)` pool or implementation mismatch) become
+/// Reverts become [`Observed::Unavailable(UnavailableReason::ViewCallReverted)`], failed or
+/// incomplete manifest/proxy/beacon/facet or `clone_of` code pins become
 /// [`Observed::Unavailable(UnavailableReason::CodePin)`], and `eligible` applies each venue's
 /// [`EligibilityPredicate`].
 pub(super) fn decode_venue_read_results(
-    venues: &[&CompiledVenue],
+    venues: &[(&CompiledVenue, &CompiledProvider)],
     chain: Chain,
     pools: &[(Address, PoolKindSlug)],
     window_secs: u32,
@@ -1230,6 +1584,7 @@ pub(super) fn decode_venue_read_results(
 ) -> VenueFacts {
     let answered: BTreeMap<ReadCallId, &ReadOutcome> =
         results.iter().map(|r| (r.id, &r.outcome)).collect();
+    let lookup = OutcomeLookup::Borrowed(&answered);
     let dummy_block = BlockRef {
         chain,
         number: 0,
@@ -1242,9 +1597,10 @@ pub(super) fn decode_venue_read_results(
     let mut facts = VenueFacts::default();
 
     for (pool_addr, pool_kind) in pools {
-        let Some(venue) = venues
+        let Some((venue, provider)) = venues
             .iter()
-            .find(|v| v.spec.chain == chain && v.spec.pool_kinds.contains(pool_kind))
+            .find(|(v, _)| v.spec.chain == chain && v.spec.pool_kinds.contains(pool_kind))
+            .copied()
         else {
             continue;
         };
@@ -1253,7 +1609,7 @@ pub(super) fn decode_venue_read_results(
             let verdict = match eval_venue_call(&elig.read, *pool_addr, pool_kind, &dummy_block) {
                 None => Observed::Unavailable(UnavailableReason::MissingWitness),
                 Some((target, calldata)) => {
-                    if verify_venue_pin(&elig.read.pin, target, chain, &answered) {
+                    if verify_venue_pin(&elig.read.pin, provider, target, chain, lookup) {
                         let id = ReadCallId::of(chain, &ReadKind::EthCall { target, calldata });
                         decode_eligibility_outcome(
                             answered.get(&id).copied(),
@@ -1271,7 +1627,7 @@ pub(super) fn decode_venue_read_results(
 
         if let Some(twap) = &venue.twap {
             let target = twap.static_target.unwrap_or(*pool_addr);
-            let tick = if verify_venue_pin(&twap.pin, target, chain, &answered) {
+            let tick = if verify_venue_pin(&twap.pin, provider, target, chain, lookup) {
                 let calldata = encode_twap_observe(twap.selector, window_secs);
                 let id = ReadCallId::of(chain, &ReadKind::EthCall { target, calldata });
                 decode_twap_outcome(answered.get(&id).copied(), &twap.output, window_secs)
@@ -1285,7 +1641,7 @@ pub(super) fn decode_venue_read_results(
             let cap = match eval_venue_call(&fee_cap.read, *pool_addr, pool_kind, &dummy_block) {
                 None => Observed::Unavailable(UnavailableReason::MissingWitness),
                 Some((target, calldata)) => {
-                    if verify_venue_pin(&fee_cap.read.pin, target, chain, &answered) {
+                    if verify_venue_pin(&fee_cap.read.pin, provider, target, chain, lookup) {
                         let id = ReadCallId::of(chain, &ReadKind::EthCall { target, calldata });
                         decode_fee_cap_outcome(
                             answered.get(&id).copied(),
@@ -1304,67 +1660,137 @@ pub(super) fn decode_venue_read_results(
     facts
 }
 
-fn emit_pin_code_reads(pin: &VenueReadPin, target: Address, push: &mut impl FnMut(ReadKind)) {
+fn emit_pin_code_reads(
+    pin: &VenueReadPin,
+    provider: &CompiledProvider,
+    chain: Chain,
+    target: Address,
+    push: &mut impl FnMut(ReadKind),
+) {
     match pin {
-        VenueReadPin::Manifest { address, .. } => {
-            push(ReadKind::Code { address: *address });
+        VenueReadPin::Manifest { contract_id, .. } => {
+            if let Some(contract) = provider
+                .namespaces
+                .contract_by_id_str(contract_id.as_str(), chain)
+            {
+                for rc in manifest_prefetched_pin_reads(contract, chain) {
+                    push(rc.kind);
+                }
+            }
         }
-        VenueReadPin::CloneOf { impl_address, .. } => {
-            // Rev 5.1 (P2-2): read BOTH the pool clone bytecode AND the pinned implementation
-            // bytecode at the same block.
+        VenueReadPin::CloneOf {
+            impl_contract_id, ..
+        } => {
+            // Rev 5.1 (P2-2): read BOTH the pool clone bytecode AND full manifest pin reads for
+            // the pinned implementation contract at the same block.
             push(ReadKind::Code { address: target });
-            push(ReadKind::Code {
-                address: *impl_address,
-            });
+            if let Some(impl_contract) = provider
+                .namespaces
+                .contract_by_id_str(impl_contract_id.as_str(), chain)
+            {
+                for rc in manifest_prefetched_pin_reads(impl_contract, chain) {
+                    push(rc.kind);
+                }
+            }
         }
         VenueReadPin::Observed => {}
     }
 }
 
+fn collect_pin_followup_reads(
+    pin: &VenueReadPin,
+    provider: &CompiledProvider,
+    chain: Chain,
+    target: Address,
+    lookup: OutcomeLookup<'_>,
+    by_id: &mut BTreeMap<ReadCallId, ReadCall>,
+) {
+    let metamorphic = MetamorphicPolicy::RejectSelfDestruct;
+    let (contract_id, verify_target) = match pin {
+        VenueReadPin::Manifest { contract_id, .. } => (contract_id.as_str(), target),
+        VenueReadPin::CloneOf {
+            impl_contract_id,
+            impl_address,
+            ..
+        } => {
+            let pool_code = ReadCall::new(chain, ReadKind::Code { address: target });
+            if !lookup.contains_key(&pool_code.id) {
+                by_id.entry(pool_code.id).or_insert(pool_code);
+            }
+            (impl_contract_id.as_str(), *impl_address)
+        }
+        VenueReadPin::Observed => return,
+    };
+    let Some(contract) = provider.namespaces.contract_by_id_str(contract_id, chain) else {
+        return;
+    };
+    if let PinStepOutcome::NeedReads(missing) =
+        verify_manifest_contract_step(contract, verify_target, chain, lookup, metamorphic)
+    {
+        for rc in missing {
+            if !lookup.contains_key(&rc.id) {
+                by_id.entry(rc.id).or_insert(rc);
+            }
+        }
+    }
+}
+
 fn verify_venue_pin(
     pin: &VenueReadPin,
+    provider: &CompiledProvider,
     target: Address,
     chain: Chain,
-    answered: &BTreeMap<ReadCallId, &ReadOutcome>,
+    lookup: OutcomeLookup<'_>,
 ) -> bool {
     let metamorphic = MetamorphicPolicy::RejectSelfDestruct;
     match pin {
         VenueReadPin::Manifest {
+            contract_id,
             address,
-            expected_codehash,
             ..
         } => {
             if *address != target {
                 return false;
             }
-            let id = ReadCallId::of(chain, &ReadKind::Code { address: *address });
-            let Some(ReadOutcome::Returned(bytes)) = answered.get(&id).copied() else {
+            let Some(contract) = provider
+                .namespaces
+                .contract_by_id_str(contract_id.as_str(), chain)
+            else {
                 return false;
             };
-            bytecode_is_clean(bytes.as_ref(), metamorphic)
-                && keccak256(bytes.as_ref()) == *expected_codehash
+            matches!(
+                verify_manifest_contract_step(contract, target, chain, lookup, metamorphic),
+                PinStepOutcome::Verified(_)
+            )
         }
         VenueReadPin::CloneOf {
+            impl_contract_id,
             impl_address,
-            impl_expected_codehash,
             ..
         } => {
             let pool_code_id = ReadCallId::of(chain, &ReadKind::Code { address: target });
-            let impl_code_id = ReadCallId::of(
-                chain,
-                &ReadKind::Code {
-                    address: *impl_address,
-                },
-            );
-            let (Some(ReadOutcome::Returned(pool_code)), Some(ReadOutcome::Returned(impl_code))) = (
-                answered.get(&pool_code_id).copied(),
-                answered.get(&impl_code_id).copied(),
-            ) else {
+            let Some(ReadOutcome::Returned(pool_code)) = lookup.get(&pool_code_id) else {
                 return false;
             };
-            extract_eip1167_clone_target(pool_code.as_ref()) == Some(*impl_address)
-                && bytecode_is_clean(impl_code.as_ref(), metamorphic)
-                && keccak256(impl_code.as_ref()) == *impl_expected_codehash
+            if extract_eip1167_clone_target(pool_code.as_ref()) != Some(*impl_address) {
+                return false;
+            }
+            let Some(impl_contract) = provider
+                .namespaces
+                .contract_by_id_str(impl_contract_id.as_str(), chain)
+            else {
+                return false;
+            };
+            matches!(
+                verify_manifest_contract_step(
+                    impl_contract,
+                    *impl_address,
+                    chain,
+                    lookup,
+                    metamorphic
+                ),
+                PinStepOutcome::Verified(_)
+            )
         }
         VenueReadPin::Observed => true,
     }
@@ -1739,7 +2165,7 @@ fn resolve_static_addr_expr(
 fn substitute_window_local(expr: RecipeExpr) -> RecipeExpr {
     match expr {
         RecipeExpr::Local { name, span } if name == "window" => RecipeExpr::Literal {
-            value: recipe::Literal::Uint(U256::from(1_800_u32)),
+            value: Literal::Uint(U256::from(1_800_u32)),
             span,
         },
         RecipeExpr::List { items, span } => RecipeExpr::List {
@@ -1816,11 +2242,14 @@ fn venue_pin_to_code_identity(pin: &VenueReadPin) -> CodeIdentity {
         VenueReadPin::Manifest {
             contract_id,
             expected_codehash,
+            proxy,
             ..
         } => CodeIdentity::Manifest {
             id: String::from(contract_id.as_str()),
             codehash: *expected_codehash,
-            proxy: None,
+            proxy: proxy
+                .as_ref()
+                .map(|ev| Box::new(copy_manifest_proxy_evidence(ev))),
         },
         VenueReadPin::CloneOf { impl_address, .. } => CodeIdentity::Clone {
             implementation: *impl_address,
@@ -1835,15 +2264,19 @@ fn copy_venue_pin(pin: &VenueReadPin) -> VenueReadPin {
             contract_id,
             address,
             expected_codehash,
+            proxy,
         } => VenueReadPin::Manifest {
             contract_id: String::from(contract_id.as_str()),
             address: *address,
             expected_codehash: *expected_codehash,
+            proxy: proxy.as_ref().map(copy_manifest_proxy_evidence),
         },
         VenueReadPin::CloneOf {
+            impl_contract_id,
             impl_address,
             impl_expected_codehash,
         } => VenueReadPin::CloneOf {
+            impl_contract_id: String::from(impl_contract_id.as_str()),
             impl_address: *impl_address,
             impl_expected_codehash: *impl_expected_codehash,
         },

@@ -31,7 +31,7 @@ pub use resource::{
     ClmmPairFunding, CompiledAbsorbs, CompiledResource, FundingRecipe, QuantityUnit,
     ResourceHeader, SchemaField,
 };
-pub use venue::{CompiledVenue, VenueFacts};
+pub use venue::{CompiledVenue, PackedPathTemplate, VenueFacts};
 
 pub(crate) fn copy_event(event: &alloy_json_abi::Event) -> alloy_json_abi::Event {
     receipt::copy_event(event)
@@ -39,6 +39,12 @@ pub(crate) fn copy_event(event: &alloy_json_abi::Event) -> alloy_json_abi::Event
 
 pub(crate) fn copy_venue_spec(spec: &VenueSpec) -> VenueSpec {
     venue::copy_venue_spec(spec)
+}
+
+pub(crate) fn copy_abi_shape(
+    shape: &hpm_execution_ir::model::AbiShape,
+) -> hpm_execution_ir::model::AbiShape {
+    venue::copy_abi_shape(shape)
 }
 
 use std::collections::btree_map::Entry;
@@ -250,13 +256,13 @@ impl ProviderLibrary {
         None
     }
 
-    /// Collects all compiled venues on `chain` in canonical module order.
-    fn compiled_venues_on(&self, chain: Chain) -> Vec<&CompiledVenue> {
+    /// Collects all compiled venues and their owning providers on `chain` in canonical module order.
+    fn compiled_venues_on(&self, chain: Chain) -> Vec<(&CompiledVenue, &CompiledProvider)> {
         let mut out = Vec::new();
         for provider in self.providers_by_source.values() {
             for ((c, _), v) in &provider.venues {
                 if *c == chain {
-                    out.push(v);
+                    out.push((v, provider));
                 }
             }
         }
@@ -266,12 +272,16 @@ impl ProviderLibrary {
     /// Returns candidate pool seeds for the pool-state snapshot on `chain` (design §5.1).
     #[must_use]
     pub fn venue_seeds(&self, chain: Chain, desired: &DesiredState) -> VenueSeeds {
-        let venues = self.compiled_venues_on(chain);
+        let venues: Vec<&CompiledVenue> = self
+            .compiled_venues_on(chain)
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
         venue::build_venue_seeds(&venues, chain, desired)
     }
 
     /// Builds a deduplicated [`ReadBatch`] for eligibility, TWAP, fee caps, and same-block
-    /// code pins (`clone_of` reads both pool and implementation bytecode) for `pools` at `block`.
+    /// manifest/proxy/beacon/facet and `clone_of` code pins for `pools` at `block`.
     #[must_use]
     pub fn venue_reads(
         &self,
@@ -283,7 +293,25 @@ impl ProviderLibrary {
         venue::build_venue_reads(&venues, block, pools, window_secs)
     }
 
-    /// Decodes [`ReadResult`]s produced for [`Self::venue_reads`] into [`VenueFacts`].
+    /// Returns any follow-up [`ReadBatch`] required to complete dynamic proxy/beacon/facet
+    /// verification against `prior_results` (for manifest proxies whose implementation address is
+    /// discovered dynamically at runtime), or `None` when all pin reads are satisfied or failed.
+    #[must_use]
+    pub fn venue_reads_followup(
+        &self,
+        block: BlockRef,
+        pools: &[(Address, PoolKindSlug)],
+        window_secs: u32,
+        prior_results: &[ReadResult],
+    ) -> Option<ReadBatch> {
+        let venues = self.compiled_venues_on(block.chain);
+        venue::build_venue_reads_followup(&venues, block, pools, window_secs, prior_results)
+    }
+
+    /// Decodes [`ReadResult`]s produced for [`Self::venue_reads`] (and any
+    /// [`Self::venue_reads_followup`]) into [`VenueFacts`], failing closed with
+    /// [`hpm_domain::UnavailableReason::CodePin`] whenever manifest proxy/beacon/facet or
+    /// `clone_of` verification fails or is incomplete.
     #[must_use]
     pub fn decode_venue_reads(
         &self,

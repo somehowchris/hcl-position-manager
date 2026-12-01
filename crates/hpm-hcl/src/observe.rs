@@ -2226,6 +2226,151 @@ pub(crate) fn enqueue_pin_reads_or_record(
     }
 }
 
+/// Zero-clone lookup over either owned or borrowed answered [`ReadOutcome`] maps.
+#[derive(Clone, Copy)]
+pub(crate) enum OutcomeLookup<'a> {
+    Owned(&'a BTreeMap<ReadCallId, ReadOutcome>),
+    Borrowed(&'a BTreeMap<ReadCallId, &'a ReadOutcome>),
+}
+
+impl<'a> OutcomeLookup<'a> {
+    #[must_use]
+    pub(crate) fn get(self, id: &ReadCallId) -> Option<&'a ReadOutcome> {
+        match self {
+            Self::Owned(map) => map.get(id),
+            Self::Borrowed(map) => map.get(id).copied(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn contains_key(self, id: &ReadCallId) -> bool {
+        self.get(id).is_some()
+    }
+}
+
+/// Builds the expected static [`ManifestProxyEvidence`] committed for a manifest contract.
+#[must_use]
+pub(crate) fn expected_manifest_proxy_evidence(
+    contract: &CompiledContract,
+) -> Option<ManifestProxyEvidence> {
+    let ContractSource::VerifiedHash { proxy_mode, .. } = &contract.source else {
+        return None;
+    };
+    match proxy_mode {
+        ProxyVerificationMode::None | ProxyVerificationMode::NativePrecompile { .. } => None,
+        ProxyVerificationMode::Eip1967 {
+            expected_impl_codehash,
+        }
+        | ProxyVerificationMode::Eip1167Clone {
+            expected_impl_codehash,
+        }
+        | ProxyVerificationMode::CompoundMTokenDelegator {
+            expected_impl_codehash,
+        }
+        | ProxyVerificationMode::CompoundUnitroller {
+            expected_impl_codehash,
+        } => contract.implementation_address.map(|implementation| {
+            ManifestProxyEvidence::SingleImpl {
+                implementation,
+                implementation_codehash: *expected_impl_codehash,
+            }
+        }),
+        ProxyVerificationMode::Eip7702DelegatedEoa {
+            expected_delegate_codehash,
+        } => contract.implementation_address.map(|implementation| {
+            ManifestProxyEvidence::SingleImpl {
+                implementation,
+                implementation_codehash: *expected_delegate_codehash,
+            }
+        }),
+        ProxyVerificationMode::Eip1967Beacon {
+            expected_impl_codehash,
+        } => {
+            let beacon = contract.beacon_address?;
+            let beacon_codehash = contract.beacon_codehash?;
+            let implementation = contract.implementation_address?;
+            Some(ManifestProxyEvidence::Beacon {
+                beacon,
+                beacon_codehash,
+                implementation,
+                implementation_codehash: *expected_impl_codehash,
+            })
+        }
+        ProxyVerificationMode::Eip2535Diamond { selector_facets } => {
+            if selector_facets.is_empty() {
+                return None;
+            }
+            let mut facets: Vec<VerifiedDiamondFacet> = selector_facets
+                .iter()
+                .map(|pin| VerifiedDiamondFacet {
+                    selector: pin.selector,
+                    facet_address: pin.expected_facet_address,
+                    facet_codehash: pin.expected_facet_codehash,
+                })
+                .collect();
+            facets.sort();
+            Some(ManifestProxyEvidence::Diamond { facets })
+        }
+    }
+}
+
+/// Emits every known round-1 and manifest-pinned follow-up read required to verify `contract`
+/// (outer proxy shell, proxy/beacon/unitroller/diamond probes, plus statically pinned beacon,
+/// implementation, and facet runtime bytecode).
+#[must_use]
+pub(crate) fn manifest_prefetched_pin_reads(
+    contract: &CompiledContract,
+    chain: Chain,
+) -> Vec<ReadCall> {
+    let ContractSource::VerifiedHash { proxy_mode, .. } = &contract.source else {
+        return Vec::new();
+    };
+    let mut reads = manifest_round1_reads(contract.address, chain, proxy_mode);
+    match proxy_mode {
+        ProxyVerificationMode::None | ProxyVerificationMode::NativePrecompile { .. } => {}
+        ProxyVerificationMode::Eip1967 { .. }
+        | ProxyVerificationMode::Eip1167Clone { .. }
+        | ProxyVerificationMode::CompoundMTokenDelegator { .. }
+        | ProxyVerificationMode::CompoundUnitroller { .. }
+        | ProxyVerificationMode::Eip7702DelegatedEoa { .. } => {
+            if let Some(impl_addr) = contract.implementation_address {
+                reads.push(ReadCall::new(chain, ReadKind::Code { address: impl_addr }));
+            }
+        }
+        ProxyVerificationMode::Eip1967Beacon { .. } => {
+            if let Some(beacon_addr) = contract.beacon_address {
+                reads.push(ReadCall::new(
+                    chain,
+                    ReadKind::Code {
+                        address: beacon_addr,
+                    },
+                ));
+                reads.push(ReadCall::new(
+                    chain,
+                    ReadKind::EthCall {
+                        target: beacon_addr,
+                        calldata: Bytes::copy_from_slice(&IMPLEMENTATION_SELECTOR),
+                    },
+                ));
+            }
+            if let Some(impl_addr) = contract.implementation_address {
+                reads.push(ReadCall::new(chain, ReadKind::Code { address: impl_addr }));
+            }
+        }
+        ProxyVerificationMode::Eip2535Diamond { selector_facets } => {
+            for pin in selector_facets {
+                reads.push(ReadCall::new(
+                    chain,
+                    ReadKind::Code {
+                        address: pin.expected_facet_address,
+                    },
+                ));
+            }
+        }
+    }
+    reads
+}
+
 pub(crate) fn evaluate_pin_step(
     req: &PinRequirement,
     provider: &CompiledProvider,
@@ -2239,7 +2384,13 @@ pub(crate) fn evaluate_pin_step(
             .namespaces
             .contract_by_id_str(id.as_str(), chain)
             .map_or(PinStepOutcome::Failed, |contract| {
-                verify_manifest_contract_step(contract, target, chain, answered, metamorphic)
+                verify_manifest_contract_step(
+                    contract,
+                    target,
+                    chain,
+                    OutcomeLookup::Owned(answered),
+                    metamorphic,
+                )
             }),
         PinRequirement::CloneOf {
             impl_address,
@@ -2322,8 +2473,13 @@ fn verify_clone_pin_step(
     };
     let target_code_call = ReadCall::new(chain, ReadKind::Code { address: target });
     let target_outcome = answered.get(&target_code_call.id);
-    let impl_step =
-        verify_manifest_contract_step(impl_contract, impl_address, chain, answered, metamorphic);
+    let impl_step = verify_manifest_contract_step(
+        impl_contract,
+        impl_address,
+        chain,
+        OutcomeLookup::Owned(answered),
+        metamorphic,
+    );
 
     let mut missing = Vec::new();
     if target_outcome.is_none() {
@@ -2362,11 +2518,11 @@ fn verify_clone_pin_step(
     }))
 }
 
-fn verify_manifest_contract_step(
+pub(crate) fn verify_manifest_contract_step(
     contract: &CompiledContract,
     target: Address,
     chain: Chain,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    answered: OutcomeLookup<'_>,
     metamorphic: MetamorphicPolicy,
 ) -> PinStepOutcome {
     if target != contract.address {
@@ -2537,7 +2693,7 @@ fn verify_single_impl_proxy_step(
     proxy_mode: &ProxyVerificationMode,
     proxy_bytes: &[u8],
     chain: Chain,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    answered: OutcomeLookup<'_>,
     metamorphic: MetamorphicPolicy,
 ) -> PinStepOutcome {
     let addr = contract.address;
@@ -2641,7 +2797,7 @@ fn verify_beacon_proxy_step(
     proxy_mode: &ProxyVerificationMode,
     proxy_bytes: &[u8],
     chain: Chain,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    answered: OutcomeLookup<'_>,
     metamorphic: MetamorphicPolicy,
 ) -> PinStepOutcome {
     if !bytecode_is_clean(proxy_bytes, metamorphic) || keccak256(proxy_bytes) != expected_codehash {
@@ -2733,7 +2889,7 @@ fn verify_impl_and_finalize(
     proxy_mode: &ProxyVerificationMode,
     proxy_bytes: &[u8],
     chain: Chain,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    answered: OutcomeLookup<'_>,
     metamorphic: MetamorphicPolicy,
     impl_addr: Address,
     unitroller_slot2: Option<Address>,
@@ -2781,7 +2937,7 @@ fn verify_diamond_proxy_step(
     selector_facets: &[hpm_registry::DiamondFacetPin],
     proxy_bytes: &[u8],
     chain: Chain,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    answered: OutcomeLookup<'_>,
     metamorphic: MetamorphicPolicy,
 ) -> PinStepOutcome {
     if selector_facets.is_empty()
@@ -4294,7 +4450,7 @@ pub(crate) fn copy_code_identity(id: &CodeIdentity) -> CodeIdentity {
     }
 }
 
-fn copy_manifest_proxy_evidence(ev: &ManifestProxyEvidence) -> ManifestProxyEvidence {
+pub(crate) fn copy_manifest_proxy_evidence(ev: &ManifestProxyEvidence) -> ManifestProxyEvidence {
     match ev {
         ManifestProxyEvidence::SingleImpl {
             implementation,

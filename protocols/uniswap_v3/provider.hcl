@@ -70,7 +70,7 @@ venue "swap_router02" {
   per_leg {
     target = deployment.swap_router02
     call = swap_router02::exactInput({
-      path             = bytes("")
+      path             = packed_path(pool::token0(), pool::token1(), pool::fee())
       recipient        = zero_address()
       amountIn         = 0
       amountOutMinimum = 0
