@@ -466,11 +466,36 @@ pub fn quote_pendle_exact_in_with_reserve_fee(
             }
 
             let net_pt_out = lo;
-            let (_, fee_asset) = if net_pt_out.is_zero() {
+            let (req_sy_at_lo, fee_asset) = if net_pt_out.is_zero() {
                 (U256::ZERO, U256::ZERO)
             } else {
                 required_sy_for_exact_pt_out(&params, state.py_index_stored, net_pt_out)?
             };
+            // Verify the binary search actually absorbed `amount_in` up to 1 PT unit of discrete
+            // rounding rather than halting early at the pool's proportion or logit domain ceiling.
+            if req_sy_at_lo < amount_in {
+                let Some(next_pt) = net_pt_out.checked_add(one) else {
+                    return Err(ProtocolError::InsufficientLiquidity {
+                        pool_id: None,
+                        detail: "Pendle SY->PT swap exceeds removable PT proportion bound",
+                    });
+                };
+                if next_pt > max_pt_out {
+                    return Err(ProtocolError::InsufficientLiquidity {
+                        pool_id: None,
+                        detail: "Pendle SY->PT swap exceeds removable PT proportion bound",
+                    });
+                }
+                match required_sy_for_exact_pt_out(&params, state.py_index_stored, next_pt) {
+                    Ok((req_sy_next, _)) if req_sy_next > amount_in => {}
+                    _ => {
+                        return Err(ProtocolError::InsufficientLiquidity {
+                            pool_id: None,
+                            detail: "Pendle SY->PT swap hits logit domain / proportion limit before consuming amount_in",
+                        });
+                    }
+                }
+            }
             // Match `MarketMathCore.sol:203-244`: apply treasury split in ASSET units BEFORE
             // converting to SY via `PYIndexLib.assetToSy` (`R2-M5`).
             let treasury_fee_asset = mul_div_down(fee_asset, reserve_pct, hundred)?;
@@ -574,5 +599,36 @@ fn div_signed_by_u256(signed_wad: I256, denom_wad: U256) -> Result<I256, Protoco
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))
     } else {
         Ok(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sy_for_pt_over_capacity_returns_insufficient_liquidity_instead_of_swallowing_sy() {
+        let now = 1_750_000_000u64;
+        let expiry = now + (IMPLIED_RATE_TIME / 2);
+        let state = PendleMarketState {
+            total_pt: 1_000_000_000_000_000_000_000_000i128,
+            total_sy: 1_000_000_000_000_000_000_000_000i128,
+            total_lp: 1_000_000_000_000_000_000_000_000i128,
+            expiry,
+            scalar_root: 50_000_000_000_000_000_000i128,
+            initial_anchor: 1_050_000_000_000_000_000i128,
+            ln_fee_rate_root: 10_000_000_000_000_000u64,
+            last_ln_implied_rate: 100_000_000_000_000_000u64,
+            py_index_stored: WAD,
+        };
+        let huge_sy = U256::from(10_000_000u64) * WAD;
+        let err = quote_pendle_exact_in(&state, PendleSwapDirection::SyForPt, huge_sy, now)
+            .expect_err(
+                "10M SY into 1M/1M Pendle market MUST fail closed with InsufficientLiquidity",
+            );
+        assert!(
+            matches!(err, ProtocolError::InsufficientLiquidity { .. }),
+            "expected InsufficientLiquidity, got {err:?}"
+        );
     }
 }
