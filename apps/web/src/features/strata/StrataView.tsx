@@ -454,7 +454,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
 
   if (!result.ok) {
     return (
-      <div key="strata-offline" className="space-y-6">
+      <div key="strata-offline" className="workbench-content workbench-route-content space-y-6">
         <OfflineStateCard
           onRetry={refresh}
           status={result.status}
@@ -467,7 +467,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
 
   if (tree.length === 0 || !selectedNode) {
     return (
-      <div key="strata-empty" className="space-y-6">
+      <div key="strata-empty" className="workbench-content workbench-route-content space-y-6">
         {isDemo && <DemoModeBanner />}
         <EmptyStateCard
           title={t("strata.emptyTitle")}
@@ -695,85 +695,98 @@ export function StrataView({ initialResult }: StrataViewProps) {
   ];
 
   return (
-    <div key="strata-live" className="space-y-6">
-      {isDemo && <DemoModeBanner />}
-
-      <header className="strata-overview">
-        <div>
-          <h1 className="type-page-title">{t("strata.titleLead")}</h1>
-          <p>{t("strata.overviewDescription")}</p>
-        </div>
-        <div className="strata-owned-summary" data-testid="strata-owned-summary">
-          <h2>{t("fin.ownedClaimsOnly")} · {formatInteger(ownedTotals.count, locale)}</h2>
-          <dl>
-            <div>
-              <dt>{t("strata.colMark")}</dt>
-              <dd><Amount value={valuation.markBase} denom={baseCurrency} /></dd>
-            </div>
-            <div>
-              <dt>{t("strata.colExit")}</dt>
-              <dd><Amount value={valuation.exitBase} denom={baseCurrency} /></dd>
-            </div>
-          </dl>
+    <div key="strata-live" className="strata-workbench">
+      <header className="operate-hero-band strata-overview">
+        <div className="workbench-content operate-hero-inner strata-overview-inner">
+          <div className="min-w-0">
+            <h1 className="type-page-title">{t("strata.titleLead")}</h1>
+            <p className="operate-hero-subtitle">{t("strata.overviewDescription")}</p>
+          </div>
+          <div className="strata-owned-summary operate-glass-tray" data-testid="strata-owned-summary">
+            <h2 className="strata-owned-heading">
+              {t("fin.ownedClaimsOnly")} · {formatInteger(ownedTotals.count, locale)}
+            </h2>
+            <dl>
+              <div>
+                <dt>{t("strata.colMark")}</dt>
+                <dd><Amount value={valuation.markBase} denom={baseCurrency} /></dd>
+              </div>
+              <div>
+                <dt>{t("strata.colExit")}</dt>
+                <dd><Amount value={valuation.exitBase} denom={baseCurrency} /></dd>
+              </div>
+              <div>
+                <dt>{t("strata.colGap")}</dt>
+                <dd data-ui-number="true" className="strata-summary-gap">
+                  {valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 0 })}
+                </dd>
+              </div>
+            </dl>
+          </div>
         </div>
       </header>
-      {valuation.unvaluedCount > 0 && (
-        <p className="flex items-start gap-2 type-body-sm text-ink-2" data-testid="strata-unvalued">
-          <StatusGlyph state="incomplete" size={16} decorative />
-          <span>{t("fleet.fig.unvalued")} · {formatInteger(valuation.unvaluedCount, locale)}</span>
-        </p>
-      )}
 
-      <div className="strata-analysis">
-        <section aria-labelledby="strata-claims-heading" className="strata-claim-field min-w-0">
-          <h2 id="strata-claims-heading" className="strata-plate-heading">{t("strata.claimsTitle")}</h2>
-          <nav aria-label={t("strata.claimPath")} className="strata-branch">
-            <ol>
-              {claimPath.map((node) => {
-                const current = node.positionId === selectedNode.positionId;
-                return (
-                  <li key={node.positionId} data-owned={!node.isLookThroughOnly}>
-                    <button
-                      type="button"
-                      title={node.label}
-                      aria-label={node.label}
-                      aria-pressed={current}
-                      data-testid={`strata-branch-${node.positionId}`}
-                      onClick={() => followClaimPath(node.positionId)}
-                    >
-                      {node.layerKind === "funding_root" ? t("strata.pathFunding") : humanizeIdentifier(node.protocol)}
-                    </button>
-                  </li>
-                );
-              })}
-            </ol>
-            <p className="strata-branch-ownership">
-              {isOwned ? t("strata.custodyOwned") : t("strata.custodyLookThrough")}
-            </p>
-          </nav>
-          <div
-            tabIndex={0}
-            role="region"
-            aria-label={t("strata.treeLabel")}
-            className="strata-claim-scroll firn-scroll-y-cue overflow-x-auto max-h-144"
-          >
-            <table
-              role="treegrid"
+      <div className="workbench-content workbench-route-content space-y-5">
+        {isDemo && <DemoModeBanner />}
+        {valuation.unvaluedCount > 0 && (
+          <p className="flex items-start gap-2 type-body-sm text-ink-2" data-testid="strata-unvalued">
+            <StatusGlyph state="incomplete" size={16} decorative />
+            <span>{t("fleet.fig.unvalued")} · {formatInteger(valuation.unvaluedCount, locale)}</span>
+          </p>
+        )}
+
+        <div className="strata-analysis">
+          <section aria-labelledby="strata-claims-heading" className="strata-claim-field min-w-0">
+            <div className="strata-claim-head">
+              <h2 id="strata-claims-heading" className="strata-plate-heading">{t("strata.claimsTitle")}</h2>
+              <nav aria-label={t("strata.claimPath")} className="strata-branch">
+                <ol>
+                  {claimPath.map((node) => {
+                    const current = node.positionId === selectedNode.positionId;
+                    return (
+                      <li key={node.positionId} data-owned={!node.isLookThroughOnly}>
+                        <button
+                          type="button"
+                          title={node.label}
+                          aria-label={node.label}
+                          aria-pressed={current}
+                          data-testid={`strata-branch-${node.positionId}`}
+                          onClick={() => followClaimPath(node.positionId)}
+                        >
+                          {node.layerKind === "funding_root" ? t("strata.pathFunding") : humanizeIdentifier(node.protocol)}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ol>
+                <p className="strata-branch-ownership">
+                  {isOwned ? t("strata.custodyOwned") : t("strata.custodyLookThrough")}
+                </p>
+              </nav>
+            </div>
+            <div
+              tabIndex={0}
+              role="region"
               aria-label={t("strata.treeLabel")}
-              data-testid="strata-treegrid"
-              className="portfolio-claims w-full md:min-w-176 table-fixed border-collapse text-start"
+              className="strata-claim-scroll firn-scroll-y-cue overflow-x-auto max-h-144"
             >
-              <colgroup>
-                {/* Label column: minmax(20rem, 36%) intent — roomy columns with clear numeric gutters. */}
-                <col style={{ width: "max(20rem, 36%)" }} />
-                <col style={{ width: "12%" }} />
-                <col style={{ width: "14%" }} />
-                <col style={{ width: "7%" }} />
-                <col style={{ width: "10%" }} />
-                <col style={{ width: "9%" }} />
-                <col style={{ width: "12%" }} />
-              </colgroup>
-              <thead className="sticky top-0 z-20 bg-paper">
+              <table
+                role="treegrid"
+                aria-label={t("strata.treeLabel")}
+                data-testid="strata-treegrid"
+                className="portfolio-claims w-full md:min-w-176 table-fixed border-collapse text-start"
+              >
+                <colgroup>
+                  {/* Label column: minmax(20rem, 36%) intent — roomy columns with clear numeric gutters. */}
+                  <col style={{ width: "max(20rem, 36%)" }} />
+                  <col style={{ width: "12%" }} />
+                  <col style={{ width: "14%" }} />
+                  <col style={{ width: "7%" }} />
+                  <col style={{ width: "10%" }} />
+                  <col style={{ width: "9%" }} />
+                  <col style={{ width: "12%" }} />
+                </colgroup>
+                <thead className="strata-table-head sticky top-0 z-20">
                 <tr className="border-b border-rule">
                   <th className="py-2.5 ps-3 pe-2 type-th text-start">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1144,7 +1157,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
               </tbody>
 
               {/* Sticky Anti-Double-Counting Footer */}
-              <tfoot className="sticky bottom-0 z-20 bg-paper">
+              <tfoot className="strata-table-foot sticky bottom-0 z-20">
                 <tr className="border-t-2 border-line-control">
                   <td className="py-3 ps-3 pe-2">
                     <div className="flex items-center gap-1.5 min-w-0">
@@ -1218,79 +1231,92 @@ export function StrataView({ initialResult }: StrataViewProps) {
           </ul>
         </section>
 
-        <aside id="strata-layer-inspector" tabIndex={-1} aria-labelledby="strata-layer-heading" className="strata-detail scroll-mt-16">
-          <header className="strata-detail-header">
-            <h2 id="strata-layer-heading" className="strata-plate-heading">{t("strata.inspectorTitle")}</h2>
-            <p className="strata-selected-label">{selectedNode.label}</p>
-            <p className="strata-ownership-label" data-owned={isOwned}>
-              {isOwned ? t("strata.custodyOwned") : t("strata.custodyLookThrough")} ·{" "}
-              {t("strata.layerLabel")} {formatInteger(selectedNode.layerDepth, locale)}
-            </p>
-          </header>
-
-          <div className="space-y-4">
-            <HairlineRows rows={attributionRows} className="portfolio-claims-pnl" />
-
-            <section aria-labelledby="strata-pnl-heading" className="space-y-1.5 border-t border-line-control pt-3">
-              <div className="flex items-baseline justify-between gap-3">
-                <h3 id="strata-pnl-heading" className="type-body-sm font-medium text-ink">
-                  {t("strata.pnlTitle")}
-                </h3>
-                {isOwned ? (
-                  ownedPnl !== null ? (
-                    <Amount
-                      value={ownedPnl.toFixed(2)}
-                      denom={selectedNode.baseCurrency}
-                      signed
-                      className="type-body-medium"
-                    />
-                  ) : (
-                    <span className="type-body-sm text-ink-3">—</span>
-                  )
-                ) : (
-                  <span className="type-body-sm text-ink-2 text-end">{t("strata.pnlLookThrough")}</span>
-                )}
+          <aside id="strata-layer-inspector" tabIndex={-1} aria-labelledby="strata-layer-heading" className="strata-detail scroll-mt-16">
+            <header className="strata-detail-header">
+              <div className="strata-detail-eyebrow">
+                <h2 id="strata-layer-heading" className="strata-plate-heading">{t("strata.inspectorTitle")}</h2>
+                <span className="strata-ownership-label" data-owned={isOwned}>
+                  {isOwned ? t("strata.custodyOwned") : t("strata.custodyLookThrough")} ·{" "}
+                  {t("strata.layerLabel")} {formatInteger(selectedNode.layerDepth, locale)}
+                </span>
               </div>
-              {isOwned ? (
-                <>
-                  <HairlineRows rows={pnlRows} className="portfolio-claims-pnl" />
-                  <p className="type-caption text-ink-3">{t("strata.pnlSinceOpen")}</p>
-                </>
-              ) : (
-                <p className="type-caption text-ink-3">{t("strata.pnlLookThroughNote")}</p>
-              )}
-            </section>
+              <p className="strata-selected-label">{selectedNode.label}</p>
+              <div className="strata-detail-exit">
+                <span className="type-caption">{t("strata.colExit")}</span>
+                <div className="strata-detail-exit-value">
+                  <Amount
+                    value={selectedExit}
+                    outcome={selectedNode.unwindOutcome}
+                    denom={selectedNode.baseCurrency}
+                  />
+                </div>
+              </div>
+            </header>
 
-            {selectedLayerFlags.length > 0 && (
-              <section
-                aria-labelledby="strata-flags-heading"
-                className="space-y-1 border-t-2 border-saffron-mark pt-3"
-              >
-                <h3
-                  id="strata-flags-heading"
-                  className="flex items-center gap-1.5 type-caption font-medium text-saffron-ink"
-                >
-                  <StatusGlyph state="caution" size={14} decorative />
-                  <span>{t("strata.riskFlagsTitle")}</span>
-                </h3>
-                <ul className="divide-y divide-rule">
-                  {selectedLayerFlags.map((flag) => (
-                    <li key={flag} className="py-1.5 type-body-sm text-ink">
-                      {humanizeFlag(flag, t, locale)}
-                    </li>
-                  ))}
-                </ul>
+            <div className="strata-detail-body space-y-4">
+              <HairlineRows rows={attributionRows} className="portfolio-claims-pnl" />
+
+              <section aria-labelledby="strata-pnl-heading" className="space-y-1.5 border-t border-line-control pt-3">
+                <div className="flex items-baseline justify-between gap-3">
+                  <h3 id="strata-pnl-heading" className="type-body-sm font-medium text-ink">
+                    {t("strata.pnlTitle")}
+                  </h3>
+                  {isOwned ? (
+                    ownedPnl !== null ? (
+                      <Amount
+                        value={ownedPnl.toFixed(2)}
+                        denom={selectedNode.baseCurrency}
+                        signed
+                        className="type-body-medium"
+                      />
+                    ) : (
+                      <span className="type-body-sm text-ink-3">—</span>
+                    )
+                  ) : (
+                    <span className="type-body-sm text-ink-2 text-end">{t("strata.pnlLookThrough")}</span>
+                  )}
+                </div>
+                {isOwned ? (
+                  <>
+                    <HairlineRows rows={pnlRows} className="portfolio-claims-pnl" />
+                    <p className="type-caption text-ink-3">{t("strata.pnlSinceOpen")}</p>
+                  </>
+                ) : (
+                  <p className="type-caption text-ink-3">{t("strata.pnlLookThroughNote")}</p>
+                )}
               </section>
-            )}
 
-            <section aria-labelledby="strata-prov-heading" className="space-y-1 border-t border-rule pt-3">
-              <h3 id="strata-prov-heading" className="type-caption font-medium text-ink-2">
-                {t("fin.provenanceTitle")}
-              </h3>
-              <HairlineRows rows={provenanceRows} layout="stack" />
-            </section>
-          </div>
-        </aside>
+              {selectedLayerFlags.length > 0 && (
+                <section
+                  aria-labelledby="strata-flags-heading"
+                  className="space-y-1 border-t-2 border-saffron-mark pt-3"
+                >
+                  <h3
+                    id="strata-flags-heading"
+                    className="flex items-center gap-1.5 type-caption font-medium text-saffron-ink"
+                  >
+                    <StatusGlyph state="caution" size={14} decorative />
+                    <span>{t("strata.riskFlagsTitle")}</span>
+                  </h3>
+                  <ul className="divide-y divide-rule">
+                    {selectedLayerFlags.map((flag) => (
+                      <li key={flag} className="py-1.5 type-body-sm text-ink">
+                        {humanizeFlag(flag, t, locale)}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+
+              <section aria-labelledby="strata-prov-heading" className="space-y-1 border-t border-rule pt-3">
+                <h3 id="strata-prov-heading" className="type-caption font-medium text-ink-2">
+                  {t("fin.provenanceTitle")}
+                </h3>
+                <HairlineRows rows={provenanceRows} layout="stack" />
+              </section>
+            </div>
+          </aside>
+        </div>
       </div>
     </div>
   );

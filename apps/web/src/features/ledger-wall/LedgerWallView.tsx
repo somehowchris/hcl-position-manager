@@ -493,7 +493,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
 
   if (!result.ok) {
     return (
-      <div key="fleet-offline" className="space-y-6">
+      <div key="fleet-offline" className="workbench-content workbench-route-content space-y-6">
         <OfflineStateCard
           onRetry={refresh}
           status={result.status}
@@ -506,7 +506,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
 
   if (allRows.length === 0) {
     return (
-      <div key="fleet-empty" className="space-y-6">
+      <div key="fleet-empty" className="workbench-content workbench-route-content space-y-6">
         {isDemo && <DemoModeBanner />}
         <EmptyStateCard
           title={t("strata.emptyTitle")}
@@ -568,51 +568,57 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           : "text-lagoon-ink";
 
   return (
-    <div key="fleet-live" className="space-y-5">
-      {isDemo && <DemoModeBanner />}
-
-      <header className="fleet-overview">
-        <div className="fleet-overview-heading">
-          <h1 className="type-page-title">{t("fleet.titleLead")}</h1>
-          <p>
-            {formatInteger(allRows.length, locale)} {t("fleet.subtitlePositions")} {t("fleet.subtitleOn")}{" "}
-            {formatInteger(uniqueChains.length, locale)} {t("fleet.subtitleChains")}
-          </p>
-        </div>
-        <div className="fleet-overview-values" role="group" aria-label={t("fleet.figuresLabel")}>
-          <dl className="fleet-primary-value" data-testid="fleet-fig-realizable">
-            <dt>{t("fleet.fig.realizable")}</dt>
-            <dd>
-              <Amount value={valuation.exitBase} denom={baseCurrency} compact />
-            </dd>
-          </dl>
-          <dl className="fleet-valuation-comparison">
-            <div>
-              <dt>{t("fleet.fig.mark")}</dt>
-              <dd>{valuation.markBase === null ? t("fin.unpriced") : `${compact(valuation.markBase)} ${baseCurrency}`}</dd>
-            </div>
-            <div>
-              <dt>{t("fleet.fig.gap")}</dt>
+    <div key="fleet-live" className="fleet-workbench">
+      <header className="operate-hero-band fleet-overview">
+        <div className="workbench-content operate-hero-inner fleet-overview-inner">
+          <div className="fleet-overview-heading min-w-0">
+            <h1 className="type-page-title">{t("fleet.titleLead")}</h1>
+            <p className="operate-hero-subtitle">
+              {formatInteger(allRows.length, locale)} {t("fleet.subtitlePositions")} {t("fleet.subtitleOn")}{" "}
+              {formatInteger(uniqueChains.length, locale)} {t("fleet.subtitleChains")}
+            </p>
+          </div>
+          <div className="fleet-overview-values operate-glass-tray" role="group" aria-label={t("fleet.figuresLabel")}>
+            <dl className="fleet-primary-value" data-testid="fleet-fig-realizable">
+              <dt>{t("fleet.fig.realizable")}</dt>
               <dd>
-                {valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 1 })}
-                <span className="fleet-gap-detail">{gapDetail}</span>
+                <Amount value={valuation.exitBase} denom={baseCurrency} compact />
               </dd>
-            </div>
-          </dl>
+            </dl>
+            <dl className="fleet-valuation-comparison">
+              <div>
+                <dt>{t("fleet.fig.mark")}</dt>
+                <dd>{valuation.markBase === null ? t("fin.unpriced") : `${compact(valuation.markBase)} ${baseCurrency}`}</dd>
+              </div>
+              <div>
+                <dt>{t("fleet.fig.gap")}</dt>
+                <dd>
+                  {valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 1 })}
+                  <span className="fleet-gap-detail">{gapDetail}</span>
+                </dd>
+              </div>
+            </dl>
+          </div>
         </div>
       </header>
-      {valuation.unvaluedCount > 0 && (
-        <p className="flex items-start gap-2 type-body-sm text-ink-2" data-testid="fleet-unvalued">
-          <StatusGlyph state="incomplete" size={16} decorative />
-          <span>{t("fleet.fig.unvalued")} · {formatInteger(valuation.unvaluedCount, locale)}</span>
-        </p>
-      )}
 
-      <div className="fleet-analysis">
-        {/* Gap Map: fitted x-domain, outliers labeled by position name, zero-count legend bands hidden */}
-        <section aria-labelledby="fleet-gap-heading" className="fleet-gap-field min-w-0">
-          <h2 id="fleet-gap-heading" className="fleet-plate-heading">{t("fleet.gapMap.title")}</h2>
-          <figure ref={plot.ref} className="m-0">
+      <div className="workbench-content workbench-route-content fleet-body space-y-3.5">
+        {isDemo && <DemoModeBanner />}
+        {valuation.unvaluedCount > 0 && (
+          <p className="flex items-start gap-2 type-body-sm text-ink-2" data-testid="fleet-unvalued">
+            <StatusGlyph state="incomplete" size={16} decorative />
+            <span>{t("fleet.fig.unvalued")} · {formatInteger(valuation.unvaluedCount, locale)}</span>
+          </p>
+        )}
+
+        <div className="fleet-analysis">
+          {/* Gap Map: fitted x-domain, outliers labeled by position name, zero-count legend bands hidden */}
+          <section aria-labelledby="fleet-gap-heading" className="fleet-gap-field min-w-0">
+            <div className="fleet-card-head">
+              <h2 id="fleet-gap-heading" className="fleet-plate-heading">{t("fleet.gapMap.title")}</h2>
+            </div>
+            <div className="fleet-card-body">
+            <figure ref={plot.ref} className="m-0">
             {gapMap.plottedCount === 0 ? (
               <p data-testid="fleet-plot-empty" className="fleet-plot-empty px-4 py-8 type-body-sm text-ink-2">
                 {t("fleet.gapMap.empty")}
@@ -654,7 +660,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                     y={gapMap.yFor(RISK_THRESHOLDS.spreadCapBps) - 5}
                     textAnchor="start"
                     fill="var(--saffron-ink)"
-                    stroke="var(--canvas)"
+                    stroke="var(--sheet)"
                     strokeWidth="4"
                     strokeLinejoin="round"
                     paintOrder="stroke"
@@ -737,7 +743,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                           y={o.ly}
                           textAnchor={o.anchor}
                           fill="var(--ink)"
-                          stroke="var(--canvas)"
+                          stroke="var(--sheet)"
                           strokeWidth="4"
                           strokeLinejoin="round"
                           paintOrder="stroke"
@@ -818,46 +824,50 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
               </button>
             </div>
           )}
-        </section>
+            </div>
+          </section>
 
         {/* Exception queue: full count, top 4 compact rows, band label at full ink contrast beside glyph */}
         <EditorialSheet
           as="section"
           aria-labelledby="fleet-queue-title"
-          className="fleet-exceptions space-y-1.5"
+          className="fleet-exceptions"
         >
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 id="fleet-queue-title" className="type-title text-ink">
-              {t("fleet.needsYou")} <span className="fleet-exception-count">{formatInteger(exceptionTotal, locale)}</span>
-            </h2>
-            {exceptionTotal > 0 && (
-              <button
-                type="button"
-                data-testid="fleet-queue-view-all"
-                onClick={applyExceptionFilter}
-                className="inline-flex min-h-7 items-center gap-1 rounded-md px-1.5 py-1 type-caption text-ink-2 hover:text-ink whitespace-nowrap max-lg:min-h-11"
-              >
-                <span data-ui-number="true">
-                  {formatInteger(queuePreview.length, locale)} {t("fleet.queueOf")}{" "}
-                  {formatInteger(exceptionTotal, locale)}
-                </span>
-                <span aria-hidden="true"> · </span>
-                <span className="font-medium text-glacier underline-offset-4 hover:underline">
-                  {t("fleet.queueViewAll")}
-                </span>
-              </button>
-            )}
+          <div className="fleet-exceptions-head">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 id="fleet-queue-title" className="fleet-plate-heading">
+                {t("fleet.needsYou")} <span className="fleet-exception-count">{formatInteger(exceptionTotal, locale)}</span>
+              </h2>
+              {exceptionTotal > 0 && (
+                <button
+                  type="button"
+                  data-testid="fleet-queue-view-all"
+                  onClick={applyExceptionFilter}
+                  className="inline-flex min-h-7 items-center gap-1 rounded-md px-1.5 py-1 type-caption text-ink-2 hover:text-ink whitespace-nowrap max-lg:min-h-11"
+                >
+                  <span data-ui-number="true">
+                    {formatInteger(queuePreview.length, locale)} {t("fleet.queueOf")}{" "}
+                    {formatInteger(exceptionTotal, locale)}
+                  </span>
+                  <span aria-hidden="true"> · </span>
+                  <span className="font-medium text-glacier underline-offset-4 hover:underline">
+                    {t("fleet.queueViewAll")}
+                  </span>
+                </button>
+              )}
+            </div>
+            <p className="fleet-health type-caption">
+              {t("fleet.fig.minHealth")}{" "}
+              {minHf !== null
+                ? formatDecimalString((minHf / 10_000).toFixed(2), { locale })
+                : t("fleet.fig.minHealthNone")}
+            </p>
           </div>
-          <p className="fleet-health type-caption">
-            {t("fleet.fig.minHealth")}{" "}
-            {minHf !== null
-              ? formatDecimalString((minHf / 10_000).toFixed(2), { locale })
-              : t("fleet.fig.minHealthNone")}
-          </p>
+          <div className="fleet-exceptions-body">
           {queuePreview.length === 0 ? (
             <p className="type-body-sm text-ink-2 py-2">{t("fleet.queueEmpty")}</p>
           ) : (
-            <ul className="divide-y divide-rule border-t border-rule" data-testid="fleet-exception-queue">
+            <ul className="divide-y divide-rule" data-testid="fleet-exception-queue">
               {queuePreview.map((item) => {
                 const primaryReason = rowReasons(item)[0];
                 return (
@@ -898,15 +908,17 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
               })}
             </ul>
           )}
+          </div>
         </EditorialSheet>
 
       </div>
 
       {/* Filter bar + viewport-filling virtualized dense ledger visible in the first viewport */}
-      <EditorialSheet as="section" aria-labelledby="fleet-ledger-title" className="fleet-ledger-section pt-4 space-y-2.5">
+      <EditorialSheet as="section" aria-labelledby="fleet-ledger-title" className="fleet-ledger-section">
         <span ref={ledgerRef} aria-hidden="true" className="block" />
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2.5">
-          <h2 id="fleet-ledger-title" className="type-title text-ink me-2">
+        <div className="fleet-ledger-toolbar space-y-1.5">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2">
+          <h2 id="fleet-ledger-title" className="fleet-plate-heading me-2">
             {t("fleet.allPositions")}
           </h2>
           <div className="flex-1 min-w-56">
@@ -920,7 +932,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
               value={search}
               onChange={(ev) => setSearch(ev.target.value)}
               placeholder={t("fleet.searchPlaceholder2")}
-              className="w-full rounded-full border border-line-control bg-sheet px-4 py-1.5 type-body-sm text-ink placeholder:text-ink-3 min-h-10 max-lg:min-h-11"
+              className="fleet-control w-full px-3.5 py-1.5 type-body-sm text-ink placeholder:text-ink-3 min-h-10 max-lg:min-h-11"
             />
           </div>
 
@@ -929,7 +941,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             data-testid="fleet-chain-filter"
             value={chainFilter}
             onChange={(ev) => setChainFilter(ev.target.value)}
-            className="rounded-full border border-line-control bg-sheet px-3 py-1.5 type-caption font-medium text-ink min-h-10 max-lg:min-h-11"
+            className="fleet-control px-3 py-1.5 type-caption font-medium text-ink min-h-10 max-lg:min-h-11"
           >
             <option value="all">
               {t("fleet.chainFilter")}: {t("fleet.allOption")}
@@ -946,7 +958,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             data-testid="fleet-protocol-filter"
             value={protocolFilter}
             onChange={(ev) => setProtocolFilter(ev.target.value)}
-            className="rounded-full border border-line-control bg-sheet px-3 py-1.5 type-caption font-medium text-ink min-h-10 max-lg:min-h-11"
+            className="fleet-control px-3 py-1.5 type-caption font-medium text-ink min-h-10 max-lg:min-h-11"
           >
             <option value="all">
               {t("fleet.protocolFilter")}: {t("fleet.allOption")}
@@ -963,7 +975,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             data-testid="fleet-risk-filter"
             value={riskFilter}
             onChange={(ev) => setRiskFilter(ev.target.value)}
-            className="rounded-full border border-line-control bg-sheet px-3 py-1.5 type-caption font-medium text-ink min-h-10 max-lg:min-h-11"
+            className="fleet-control px-3 py-1.5 type-caption font-medium text-ink min-h-10 max-lg:min-h-11"
           >
             <option value="all">
               {t("fleet.riskFilter")}: {t("fleet.allOption")}
@@ -1042,7 +1054,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             <select
               value={sortKey}
               onChange={(event) => handleSort(event.target.value as SortKey)}
-              className="rounded-full border border-line-control bg-sheet px-3 py-1.5 text-ink min-h-11"
+              className="fleet-control px-3 py-1.5 text-ink min-h-11"
             >
               <option value="label">{t("fleet.col.position")}</option>
               <option value="markBase">{t("fleet.col.mark")}</option>
@@ -1055,11 +1067,12 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             type="button"
             data-testid="fleet-mobile-sort-dir"
             aria-pressed={sortDir === "asc"}
-            className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-line-control bg-sheet px-3.5 py-1.5 type-caption font-medium text-ink hover:bg-well"
+            className="fleet-control inline-flex min-h-11 items-center gap-1.5 px-3.5 py-1.5 type-caption font-medium text-ink hover:bg-well"
             onClick={() => handleSort(sortKey)}
           >
             {sortDir === "asc" ? t("fleet.sortAscDir") : t("fleet.sortDesc")}
           </button>
+        </div>
         </div>
 
         {/* The selected row stays mounted as the grid's virtual focus target. */}
@@ -1073,10 +1086,10 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           aria-activedescendant={activeRowMounted && activeRow ? rowId(activeRow.positionId) : undefined}
           data-testid="fleet-virtual-list"
           onKeyDown={handleTableKeyDown}
-          className="portfolio-ledger overflow-auto scroll-mt-16 border-y border-rule focus-visible:outline-signal-ink"
+          className="portfolio-ledger overflow-auto scroll-mt-16 border-t border-rule focus-visible:outline-signal-ink"
           style={{ height: "max(24rem, calc(100dvh - 18rem))", "--ledger-columns": GRID_TEMPLATE } as React.CSSProperties}
         >
-          <div role="rowgroup" className="portfolio-ledger-head sticky top-0 z-10 border-b border-rule bg-paper">
+          <div role="rowgroup" className="portfolio-ledger-head sticky top-0 z-10 border-b border-rule">
             <div
               role="row"
               aria-rowindex={1}
@@ -1198,6 +1211,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           </div>
         </div>
       </EditorialSheet>
+      </div>
     </div>
   );
 }

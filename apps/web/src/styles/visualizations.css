@@ -53,27 +53,250 @@
 
 .viz-page-header {
   position: relative;
-  padding-block: clamp(.35rem, 1.15vw, 1rem) clamp(.9rem, 2vw, 1.65rem);
-  border-block-end: 1px solid var(--rule);
 }
 
 .viz-page-header .type-page-title {
   font-family: var(--font-sans);
-  font-size: clamp(2.15rem, 3.6vw, 3.25rem);
+  font-size: clamp(1.9rem, 3.1vw, 2.7rem);
   font-weight: 400;
-  letter-spacing: -0.032em;
-  line-height: 1.04;
+  letter-spacing: -0.03em;
+  line-height: 1.06;
   text-wrap: balance;
   color: var(--ink);
 }
 
-.viz-page-header p {
-  margin-block-start: .65rem;
+.viz-page-header .operate-hero-subtitle {
+  color: var(--ink-2);
   text-wrap: pretty;
 }
 
 .viz-page-actions {
   align-self: end;
+}
+
+/* Unified Operate-mode Velvet Dusk-Plum Atmospheric Header Band across all 5 secondary routes. */
+.operate-hero-band {
+  position: relative;
+  isolation: isolate;
+  overflow: clip;
+  padding-block: clamp(1.1rem, 2vw, 1.7rem) clamp(1.25rem, 2.2vw, 1.85rem);
+  border-block-end: 1px solid var(--rule);
+}
+
+.operate-hero-inner {
+  position: relative;
+  z-index: 1;
+}
+
+.operate-hero-band :focus-visible {
+  outline: 2px solid var(--ember-mark);
+  outline-offset: 2px;
+}
+
+[data-scheme="dark"] .operate-hero-band :focus-visible {
+  outline-color: var(--glacier);
+}
+
+@media (forced-colors: none) {
+  .operate-hero-band {
+    --ink: var(--field-ink);
+    --ink-2: var(--field-ink-2);
+    --ink-3: var(--field-ink-3);
+    --rule: var(--field-rule);
+    --line-control: color-mix(in oklch, var(--on-glacier) 44%, var(--glacier-field));
+    --sheet: var(--glacier-field);
+    --well: var(--field-wash);
+    --viz-selection: color-mix(in oklch, var(--on-glacier) 14%, transparent);
+    color: var(--field-ink);
+    background:
+      radial-gradient(
+        ellipse 62% 85% at 76% 112%,
+        color-mix(in oklch, var(--ember-mark) 18%, transparent),
+        transparent 70%
+      ),
+      radial-gradient(
+        ellipse 48% 64% at 14% 0%,
+        color-mix(in oklch, var(--glacier) 22%, transparent),
+        transparent 72%
+      ),
+      var(--glacier-field);
+    border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
+    box-shadow: 0 12px 28px -18px color-mix(in oklch, var(--glacier-field) 70%, transparent);
+  }
+
+  .operate-hero-band::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    opacity: .04;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+    background-repeat: repeat;
+  }
+
+  .operate-glass-tray {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .5rem .85rem;
+    padding: .5rem .75rem;
+    border-radius: .625rem;
+    border: 1px solid color-mix(in oklch, var(--on-glacier) 20%, transparent);
+    background: color-mix(in oklch, var(--on-glacier) 7%, var(--glacier-field) 72%);
+    backdrop-filter: blur(14px) saturate(135%);
+    -webkit-backdrop-filter: blur(14px) saturate(135%);
+    box-shadow:
+      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 20%, transparent),
+      0 10px 24px -14px color-mix(in oklch, var(--glacier-field) 82%, transparent);
+  }
+
+  .operate-glass-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: 2.5rem;
+    padding: .35rem .75rem;
+    border-radius: .375rem;
+    border: 1px solid transparent;
+    color: var(--field-ink-2);
+    font-size: .8125rem;
+    font-weight: 500;
+    line-height: 1.25;
+    white-space: nowrap;
+    transition: background-color 140ms var(--ease-enter), color 140ms var(--ease-enter), border-color 140ms var(--ease-enter);
+  }
+
+  .operate-glass-tab:hover:not(:disabled) {
+    color: var(--field-ink);
+    background: color-mix(in oklch, var(--on-glacier) 10%, transparent);
+  }
+
+  .operate-glass-tab[aria-pressed="true"] {
+    color: var(--field-ink);
+    background: color-mix(in oklch, var(--on-glacier) 15%, transparent);
+    border-color: color-mix(in oklch, var(--ember-mark) 58%, var(--on-glacier) 22%);
+    box-shadow: inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 24%, transparent);
+  }
+
+  [data-scheme="dark"] .operate-glass-tab[aria-pressed="true"] {
+    border-color: color-mix(in oklch, var(--glacier) 64%, var(--on-glacier) 18%);
+  }
+
+  .operate-glass-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: .4rem;
+    min-block-size: 2.5rem;
+    padding: .4rem .9rem;
+    border-radius: .375rem;
+    border: 1px solid color-mix(in oklch, var(--on-glacier) 22%, transparent);
+    background: color-mix(in oklch, var(--on-glacier) 9%, transparent);
+    color: var(--field-ink);
+    font-size: .8125rem;
+    font-weight: 500;
+    line-height: 1.25;
+    white-space: nowrap;
+    box-shadow: inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 18%, transparent);
+    transition: background-color 140ms var(--ease-enter), border-color 140ms var(--ease-enter), transform 140ms var(--ease-enter);
+  }
+
+  .operate-glass-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: color-mix(in oklch, var(--on-glacier) 16%, transparent);
+    border-color: color-mix(in oklch, var(--on-glacier) 38%, transparent);
+  }
+
+  .operate-glass-btn:is(:disabled, [aria-disabled="true"]) {
+    opacity: .52;
+    cursor: not-allowed;
+  }
+
+  /* Lonser boxy tactile Poppy-Vermilion (Light) / Poppy-Coral (Dark) CTA matching Review Desk hero. */
+  .operate-poppy-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: .4rem;
+    min-block-size: 2.5rem;
+    padding: .4rem 1.05rem;
+    border-radius: .375rem;
+    border: 1px solid color-mix(in oklch, var(--on-glacier) 32%, transparent);
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklch, var(--ember-ink) 86%, var(--ember-mark)),
+      var(--ember-ink)
+    );
+    color: var(--on-glacier);
+    font-size: .8125rem;
+    font-weight: 500;
+    line-height: 1.25;
+    white-space: nowrap;
+    box-shadow:
+      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 28%, transparent),
+      0 10px 22px -12px color-mix(in oklch, var(--ember-mark) 60%, transparent);
+    transition: transform 140ms var(--ease-enter), border-color 140ms var(--ease-enter), box-shadow 140ms var(--ease-enter);
+  }
+
+  .operate-poppy-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+    transform: translateY(-1px);
+    border-color: color-mix(in oklch, var(--on-glacier) 52%, transparent);
+  }
+
+  .operate-poppy-btn:is(:disabled, [aria-disabled="true"]) {
+    opacity: .56;
+    cursor: not-allowed;
+  }
+
+  [data-scheme="dark"] .operate-poppy-btn {
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklch, var(--glacier) 90%, var(--on-glacier) 10%),
+      var(--glacier)
+    );
+    color: var(--canvas);
+    border-color: color-mix(in oklch, var(--on-glacier) 36%, transparent);
+    box-shadow:
+      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 44%, transparent),
+      0 10px 24px -12px color-mix(in oklch, var(--glacier) 56%, transparent);
+  }
+
+  .operate-glass-divider {
+    inline-size: 1px;
+    block-size: 1.4rem;
+    background: color-mix(in oklch, var(--on-glacier) 20%, transparent);
+    flex-shrink: 0;
+  }
+
+  .operate-eyebrow-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    padding: .2rem .55rem;
+    border-radius: .375rem;
+    border: 1px solid color-mix(in oklch, var(--on-glacier) 22%, transparent);
+    background: color-mix(in oklch, var(--on-glacier) 9%, transparent);
+    color: var(--field-ink);
+    font-size: .75rem;
+    font-weight: 500;
+    line-height: 1.3;
+  }
+}
+
+/* Storybook renders views inside `main.max-w-6xl` rather than full-bleed `.workbench-canvas`. */
+main:not(.workbench-canvas) .operate-hero-band {
+  border-radius: .75rem;
+  border: 1px solid var(--field-rule);
+  margin-block-end: 1.25rem;
+}
+
+main:not(.workbench-canvas) .operate-hero-band > .workbench-content {
+  padding-inline: clamp(1rem, 2.5vw, 1.75rem);
+}
+
+main:not(.workbench-canvas) .workbench-route-content {
+  padding-inline: 0;
+  padding-block: 0 1.5rem;
 }
 
 .viz-verdict[data-tone="glacier"] {
@@ -240,8 +463,12 @@
 }
 
 @media (max-width: 40rem) {
+  .operate-hero-band {
+    padding-block: .9rem 1.05rem;
+  }
+
   .viz-page-header .type-page-title {
-    font-size: clamp(2.25rem, 7.5vw, 3rem);
+    font-size: clamp(1.65rem, 6.2vw, 2.2rem);
   }
 
   .viz-page-actions {
@@ -361,7 +588,7 @@
 }
 
 .workbench-route-content {
-  padding-block: clamp(1.35rem, 2.8vw, 2.6rem) clamp(1.75rem, 4vw, 4rem);
+  padding-block: clamp(1.15rem, 2.2vw, 2rem) clamp(1.75rem, 4vw, 3.75rem);
 }
 
 .workbench-footer {
@@ -375,20 +602,12 @@
     padding: .15rem .45rem;
     border-radius: .45rem;
     border: 1px solid var(--rule);
-    background: color-mix(in oklch, var(--raised) 82%, transparent);
     backdrop-filter: blur(14px) saturate(135%);
     -webkit-backdrop-filter: blur(14px) saturate(135%);
-    box-shadow: inset 0 1px 0 color-mix(in oklch, var(--raised) 80%, transparent), var(--shadow-card);
   }
 }
 
 @media (min-width: 64rem) {
-  .workbench-header {
-    background-color: color-mix(in oklch, var(--sheet) 86%, transparent);
-    backdrop-filter: blur(14px) saturate(130%);
-    -webkit-backdrop-filter: blur(14px) saturate(130%);
-  }
-
   .workbench-desktop-nav {
     display: block;
     grid-column: 1 / -1;
@@ -413,18 +632,9 @@
     gap: .2rem;
     padding: .25rem .45rem;
     border-radius: 9999px;
-    border: 1px solid color-mix(in oklch, var(--glacier) 15%, var(--rule));
-    background: color-mix(in oklch, var(--raised) 76%, transparent);
+    border: 1px solid var(--rule);
     backdrop-filter: blur(16px) saturate(135%);
     -webkit-backdrop-filter: blur(16px) saturate(135%);
-    box-shadow: inset 0 1px 0 color-mix(in oklch, var(--raised) 85%, transparent), var(--shadow-card);
-  }
-
-  [data-scheme="dark"] .workbench-nav-groups,
-  [data-scheme="dark"] .workbench-utilities [data-slot="toolbar"] {
-    background: color-mix(in oklch, var(--surface) 82%, transparent);
-    border-color: color-mix(in oklch, var(--on-glacier) 14%, var(--rule));
-    box-shadow: inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 10%, transparent), var(--shadow-card);
   }
 
   .workbench-nav-groups ul {
@@ -459,9 +669,9 @@
   }
 }
 
-/* Review panorama: Gonuova Velvet Dusk-Plum field seamlessly meets the frosted glass topbar, horizon & card. */
+/* Unified Gonuova Velvet Dusk-Plum glass topbar across ALL 6 routes — zero jarring shift between tabs. */
 @media (forced-colors: none) {
-  .workbench-header:has(+ main .review-opening) {
+  .workbench-header {
     color-scheme: dark;
     --ink: var(--field-ink);
     --ink-2: var(--field-ink-2);
@@ -474,15 +684,20 @@
     --rule: var(--field-rule);
     --viz-selection: color-mix(in oklch, var(--on-glacier) 12%, transparent);
     color: var(--field-ink);
-    background: color-mix(in oklch, var(--glacier-field) 88%, transparent);
+    background: color-mix(in oklch, var(--glacier-field) 92%, transparent);
     backdrop-filter: blur(16px) saturate(135%);
     -webkit-backdrop-filter: blur(16px) saturate(135%);
+    border-block-end-color: color-mix(in oklch, var(--ember-mark) 24%, var(--field-rule));
+  }
+
+  .workbench-header:has(+ main .review-opening),
+  .workbench-header:has(+ main .operate-hero-band) {
     border-block-end-color: transparent;
   }
 
-  /* Smoked Dusk-Plum frosted glass pill capsule & boxy right utility tray over the panorama sky. */
-  .workbench-header:has(+ main .review-opening) .workbench-nav-groups,
-  .workbench-header:has(+ main .review-opening) .workbench-utilities [data-slot="toolbar"] {
+  /* Smoked Dusk-Plum frosted glass pill capsule & boxy right utility tray across all 6 routes. */
+  .workbench-header .workbench-nav-groups,
+  .workbench-header .workbench-utilities [data-slot="toolbar"] {
     background: color-mix(in oklch, var(--on-glacier) 8%, var(--glacier-field) 78%);
     border-color: color-mix(in oklch, var(--on-glacier) 20%, transparent);
     box-shadow:
@@ -490,29 +705,35 @@
       0 10px 26px -12px color-mix(in oklch, var(--glacier-field) 75%, transparent);
   }
 
-  .workbench-header:has(+ main .review-opening) .workbench-route[aria-current="page"] {
+  .workbench-header .workbench-menu {
+    background-color: color-mix(in oklch, var(--glacier-field) 96%, transparent);
+    border-block-end-color: var(--field-rule);
+  }
+
+  .workbench-header .workbench-route[aria-current="page"] {
     background-color: color-mix(in oklch, var(--on-glacier) 15%, transparent);
     box-shadow: inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 24%, transparent);
     color: var(--field-ink);
   }
 
-  .workbench-header:has(+ main .review-opening) .workbench-route:hover {
+  .workbench-header .workbench-route:hover {
     background-color: color-mix(in oklch, var(--on-glacier) 10%, transparent);
   }
 
-  .workbench-header:has(+ main .review-opening) .workbench-route[aria-current="page"] .firn-nav-label {
+  .workbench-header .workbench-route[aria-current="page"] .firn-nav-label {
     border-block-end-color: transparent;
   }
 
-  .workbench-header:has(+ main .review-opening) .firn-nav-link[aria-current="page"] .firn-nav-icon {
+  .workbench-header .firn-nav-link[aria-current="page"] .firn-nav-icon {
     color: var(--ember-mark);
   }
 
-  .workbench-header:has(+ main .review-opening) .workbench-utilities .firn-toggle[aria-pressed="true"] {
+  .workbench-header .workbench-utilities .firn-toggle[aria-pressed="true"],
+  .workbench-header .workbench-menu .firn-toggle[aria-pressed="true"] {
     border-block-end-color: var(--ember-mark);
   }
 
-  .workbench-header:has(+ main .review-opening) select {
+  .workbench-header select {
     color-scheme: dark;
     background-color: var(--glacier-field);
     color: var(--field-ink);
@@ -1524,10 +1745,33 @@
   .review-cobalt-pill,
   .review-card-cta,
   .review-horizon-link,
-  .viz-verdict[data-layout="panorama"] .review-horizon-action {
+  .viz-verdict[data-layout="panorama"] .review-horizon-action,
+  .operate-glass-btn,
+  .operate-poppy-btn,
+  .operate-glass-tab {
     color: ButtonText;
     background: ButtonFace;
     border: 1px solid ButtonBorder;
+  }
+
+  .operate-hero-band {
+    background: Canvas;
+    color: CanvasText;
+    border-block-end: 1px solid ButtonBorder;
+  }
+
+  .operate-hero-band::after {
+    display: none;
+  }
+
+  .operate-glass-tray {
+    background: Canvas;
+    border: 1px solid ButtonBorder;
+  }
+
+  .operate-glass-tab[aria-pressed="true"] {
+    border-color: Highlight;
+    outline: 1px solid Highlight;
   }
 
   .review-verdict-expiry[data-warning="true"],

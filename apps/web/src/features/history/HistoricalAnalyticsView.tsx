@@ -708,52 +708,55 @@ export function HistoricalAnalyticsView({
       <span>{methodLabel}</span>
     </p>
   );
-  const exports = payload && (
-    <div className="history-exports">
-      <button
-        type="button"
-        data-testid="history-export-csv"
-        onClick={handleDownloadCsv}
-        disabled={exportDisabled}
-        aria-describedby={exportDescription}
-        className="history-quiet-action"
-      >
-        {t("history.exportCsv2")}
-      </button>
-      <button
-        type="button"
-        data-testid="history-export-json"
-        onClick={handleDownloadJson}
-        disabled={exportDisabled}
-        aria-describedby={exportDescription}
-        className="history-quiet-action"
-      >
-        {t("history.exportJson")}
-      </button>
-    </div>
-  );
+  const exports = (inHero: boolean) =>
+    payload && (
+      <div className="history-exports">
+        <button
+          type="button"
+          data-testid="history-export-csv"
+          onClick={handleDownloadCsv}
+          disabled={exportDisabled}
+          aria-describedby={exportDescription}
+          className={inHero ? "operate-glass-btn" : "history-quiet-action"}
+        >
+          {t("history.exportCsv2")}
+        </button>
+        <button
+          type="button"
+          data-testid="history-export-json"
+          onClick={handleDownloadJson}
+          disabled={exportDisabled}
+          aria-describedby={exportDescription}
+          className={inHero ? "operate-glass-btn" : "history-quiet-action"}
+        >
+          {t("history.exportJson")}
+        </button>
+      </div>
+    );
 
   return (
     <div className="history-workbench">
-      {isDemo && <DemoModeBanner />}
-
-      <div className="history-setup">
-        <header className="history-header">
-          <h1 className="type-page-title">{t("history.heading")}</h1>
-          {!payload && (
-            <p
-              className="type-body text-ink-2"
-              data-testid={!failure && !loading ? "history-ready-state" : undefined}
+      <header className="operate-hero-band history-header">
+        <div className="workbench-content operate-hero-inner history-header-inner">
+          <div className="min-w-0">
+            <h1 className="type-page-title">{t("history.heading")}</h1>
+            {!payload && (
+              <p
+                className="operate-hero-subtitle type-body"
+                data-testid={!failure && !loading ? "history-ready-state" : undefined}
+              >
+                {t("history.description")}
+              </p>
+            )}
+            {payload && !editingQuery && (
+              <div className="mt-2">{loadedScope}</div>
+            )}
+          </div>
+          {payload && !editingQuery && (
+            <div
+              data-testid="history-query-summary"
+              className="operate-glass-tray history-header-tray"
             >
-              {t("history.description")}
-            </p>
-          )}
-        </header>
-
-        {payload && !editingQuery ? (
-          <section data-testid="history-query-summary" className="history-query-scope">
-            {loadedScope}
-            <div className="history-query-actions">
               <button
                 type="button"
                 data-testid="history-edit-query-btn"
@@ -761,14 +764,21 @@ export function HistoricalAnalyticsView({
                   focusEditedQuery.current = true;
                   setEditingQuery(true);
                 }}
-                className="history-quiet-action history-edit-action"
+                className="operate-poppy-btn"
               >
                 {t("history.editQuery")}
               </button>
-              {exports}
+              <span aria-hidden="true" className="operate-glass-divider hidden sm:block" />
+              {exports(true)}
             </div>
-          </section>
-        ) : (
+          )}
+        </div>
+      </header>
+
+      <div className="workbench-content workbench-route-content history-body">
+        {isDemo && <DemoModeBanner />}
+
+        {(!payload || editingQuery) && (
           <section className="history-query-editor" aria-label={t("history.runAnalysis")}>
             <form
               id="history-query"
@@ -930,7 +940,6 @@ export function HistoricalAnalyticsView({
             </form>
           </section>
         )}
-      </div>
 
       {failure && (
         <section className="history-query-failure" data-testid="backend-offline-state">
@@ -972,7 +981,7 @@ export function HistoricalAnalyticsView({
           {/* Honesty & drift notices (provenance already lives in the compact summary bar when collapsed) */}
           {(editingQuery || exportDisabled) && (
             <div className="space-y-2" data-testid="history-provenance">
-              {editingQuery && <div className="history-query-scope">{loadedScope}{exports}</div>}
+              {editingQuery && <div className="history-query-scope">{loadedScope}{exports(false)}</div>}
 
               {(loading || failure) && (
                 <p
@@ -1211,7 +1220,7 @@ export function HistoricalAnalyticsView({
                           y={labelY}
                           textAnchor={labelAnchor}
                           fill={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
-                          stroke="var(--canvas)"
+                          stroke="var(--sheet)"
                           strokeWidth="4"
                           strokeLinejoin="round"
                           paintOrder="stroke"
@@ -1535,7 +1544,7 @@ export function HistoricalAnalyticsView({
           </section>
 
           {/* PnL attribution: hairline waterfall from final cumulative values, closing to Window PnL */}
-          <EditorialSheet as="section" aria-labelledby="history-attr-title" className="history-attribution space-y-4">
+          <EditorialSheet as="section" aria-labelledby="history-attr-title" className="history-card history-attribution space-y-4">
             <div className="flex flex-wrap items-end justify-between gap-3">
               <h2 id="history-attr-title" className="history-section-title">
                 {t("history.attrTitle")}
@@ -1693,7 +1702,7 @@ export function HistoricalAnalyticsView({
           </EditorialSheet>
 
           {/* Bottom tabs: Lot ledger | browser-local CSV reconcile */}
-          <EditorialSheet as="section" aria-label={t("history.ledgerViews")} className="space-y-4">
+          <EditorialSheet as="section" aria-label={t("history.ledgerViews")} className="history-card space-y-4">
             <div
               role="tablist"
               aria-label={t("history.ledgerViews")}
@@ -1917,6 +1926,7 @@ export function HistoricalAnalyticsView({
           </EditorialSheet>
         </>
       )}
+      </div>
     </div>
   );
 }

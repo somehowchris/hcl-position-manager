@@ -17,7 +17,6 @@ import {
   EditorialSheet,
   HairlineRows,
   PageHeader,
-  QuietToggleGroup,
   ToggleDivider,
   type HairlineRow,
 } from "@/components/glacier/Surfaces";
@@ -523,7 +522,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
   if (!result.ok) {
     return (
-      <div key="rails-offline" className="space-y-6">
+      <div key="rails-offline" className="workbench-content workbench-route-content space-y-6">
         <OfflineStateCard
           onRetry={refresh}
           status={result.status}
@@ -536,7 +535,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
   if (!dag || activeNodes.length === 0 || !selectedNode) {
     return (
-      <div key="rails-empty" className="space-y-6">
+      <div key="rails-empty" className="workbench-content workbench-route-content space-y-6">
         {isDemo && <DemoModeBanner />}
         <EmptyStateCard
           title={t("rails.emptyTitle")}
@@ -781,21 +780,40 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   })();
 
   return (
-    <div key={`rails-${dag.planId}`} className="rail-workbench space-y-5">
-      {isDemo && <DemoModeBanner />}
-
+    <div key={`rails-${dag.planId}`} className="rail-workbench">
       <PageHeader
         title={t("rails.titleLead")}
         subtitle={t("rails.titleContext")}
         rightSlot={
-          <div className="flex flex-wrap items-center gap-4">
-            <div role="group" aria-label={t("rails.modeLabel")} className="inline-flex gap-4">
+          <div className="operate-glass-tray">
+            <div role="group" aria-label={t("rails.strategyLabel")} className="inline-flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                data-testid="async-mode-parallel"
+                aria-pressed={strategy === "parallel_pre_async"}
+                onClick={() => setStrategyOverride({ planId: dag.planId, strategy: "parallel_pre_async" })}
+                className="operate-glass-tab"
+              >
+                {t("rails.strategyParallel")}
+              </button>
+              <button
+                type="button"
+                data-testid="async-mode-sequential"
+                aria-pressed={strategy === "sequential_source_first"}
+                onClick={() => setStrategyOverride({ planId: dag.planId, strategy: "sequential_source_first" })}
+                className="operate-glass-tab"
+              >
+                {t("rails.strategySequential")}
+              </button>
+            </div>
+            <span aria-hidden="true" className="operate-glass-divider hidden sm:block" />
+            <div role="group" aria-label={t("rails.modeLabel")} className="inline-flex items-center gap-1">
               <button
                 type="button"
                 data-testid="rails-view-canvas"
                 aria-pressed={viewMode === "canvas"}
                 onClick={() => setViewOverride("canvas")}
-                className="firn-tab min-h-11 type-caption whitespace-nowrap"
+                className="operate-glass-tab"
               >
                 {t("rails.viewCanvas")}
               </button>
@@ -804,7 +822,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 data-testid="rails-view-steps"
                 aria-pressed={viewMode === "steps"}
                 onClick={() => setViewOverride("steps")}
-                className="firn-tab min-h-11 type-caption whitespace-nowrap"
+                className="operate-glass-tab"
               >
                 {t("rails.viewSteps")}
               </button>
@@ -817,32 +835,16 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         }
       />
 
-      <div className="rail-workspace" data-view={viewMode}>
-        <div className="rail-schedule flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-            <span className="type-caption text-ink-2">{t("rails.schedule")}</span>
-            <QuietToggleGroup<AsyncStrategy>
-              label={t("rails.strategyLabel")}
-              value={strategy}
-              onChange={(next) => setStrategyOverride({ planId: dag.planId, strategy: next })}
-              options={[
-                {
-                  value: "parallel_pre_async",
-                  label: t("rails.strategyParallel"),
-                  testId: "async-mode-parallel",
-                },
-                {
-                  value: "sequential_source_first",
-                  label: t("rails.strategySequential"),
-                  testId: "async-mode-sequential",
-                },
-              ]}
-            />
-          </div>
+      <div className="workbench-content workbench-route-content space-y-4">
+        {isDemo && <DemoModeBanner />}
+
+        <div className="rail-workspace" data-view={viewMode}>
           {isStrategyPreview && (
-            <div data-testid="rail-scheduling-preview" role="status" className="flex flex-wrap items-center gap-2 type-caption text-saffron-ink">
-              <StatusGlyph state="caution" size={14} decorative />
-              <span>{t("rails.previewBadge")} · {t("rails.certifiedLabel")}: {certifiedStrategyShort}</span>
+            <div data-testid="rail-scheduling-preview" role="status" className="rail-schedule rail-preview-banner flex flex-wrap items-center justify-between gap-2 type-caption text-saffron-ink">
+              <span className="inline-flex items-center gap-2">
+                <StatusGlyph state="caution" size={14} decorative />
+                <span>{t("rails.previewBadge")} · {t("rails.certifiedLabel")}: {certifiedStrategyShort}</span>
+              </span>
               <button
                 type="button"
                 className="firn-ghost-btn min-h-11 type-caption"
@@ -852,59 +854,61 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               </button>
             </div>
           )}
-        </div>
 
-        <section
-          className="rail-selection"
-          aria-labelledby="rail-selected-step"
-        >
-          <div className="min-w-0">
-            <p className="rail-selection-meta type-caption">
-              <span>
-                {t("rails.step")} {selectedNode.stepIndex} {t("rails.of")} {activeNodes.length}
-                {" · "}{selectedNode.chain}{" · "}{t("rails.wave")} {selectedNode.wave}
-              </span>
-            </p>
-            <h2 id="rail-selected-step" tabIndex={-1} className="rail-selection-title">
-              {softBreakLabel(selectedNode.label)}
-            </h2>
-          </div>
-          <div className="rail-selection-actions">
-            <StatusBadge
-              state={selectedNode.status}
-              label={t(STATUS_GLYPH_META[selectedNode.status].labelKey as MessageKey)}
-              tone={statusToneFor(selectedNode.status)}
-            />
-            <button
-              type="button"
-              aria-label={t("rails.previousStep")}
-              className="firn-ghost-btn min-h-11 min-w-11 disabled:opacity-50"
-              disabled={selectedIndex < 1}
-              onClick={() => selectStepAt(selectedIndex - 1)}
-            >
-              <ChevronIcon direction="left" />
-            </button>
-            <button
-              type="button"
-              aria-label={t("rails.nextStep")}
-              className="firn-ghost-btn min-h-11 min-w-11 disabled:opacity-50"
-              disabled={selectedIndex >= activeNodes.length - 1}
-              onClick={() => selectStepAt(selectedIndex + 1)}
-            >
-              <ChevronIcon direction="right" />
-            </button>
-            <a
-              href="#rail-detail-heading"
-              className="rail-selection-link firn-ghost-btn min-h-11 type-caption"
-              onClick={(ev) => {
-                ev.preventDefault();
-                focusRailEvidence("rail-detail-heading");
-              }}
-            >
-              {t("rails.detailLink")}
-            </a>
-          </div>
-        </section>
+          <section
+            className="rail-selection"
+            aria-labelledby="rail-selected-step"
+          >
+            <div className="rail-selection-chrome">
+              <p className="rail-selection-meta type-caption">
+                <span>
+                  {t("rails.step")} {selectedNode.stepIndex} {t("rails.of")} {activeNodes.length}
+                  {" · "}{selectedNode.chain}{" · "}{t("rails.wave")} {selectedNode.wave}
+                  {selectedNode.bundleId ? ` · ${selectedNode.bundleId}` : ""}
+                </span>
+              </p>
+              <StatusBadge
+                state={selectedNode.status}
+                label={t(STATUS_GLYPH_META[selectedNode.status].labelKey as MessageKey)}
+                tone={statusToneFor(selectedNode.status)}
+              />
+            </div>
+            <div className="rail-selection-body">
+              <h2 id="rail-selected-step" tabIndex={-1} className="rail-selection-title">
+                {softBreakLabel(selectedNode.label)}
+              </h2>
+              <div className="rail-selection-actions">
+                <button
+                  type="button"
+                  aria-label={t("rails.previousStep")}
+                  className="firn-ghost-btn min-h-11 min-w-11 disabled:opacity-50"
+                  disabled={selectedIndex < 1}
+                  onClick={() => selectStepAt(selectedIndex - 1)}
+                >
+                  <ChevronIcon direction="left" />
+                </button>
+                <button
+                  type="button"
+                  aria-label={t("rails.nextStep")}
+                  className="firn-ghost-btn min-h-11 min-w-11 disabled:opacity-50"
+                  disabled={selectedIndex >= activeNodes.length - 1}
+                  onClick={() => selectStepAt(selectedIndex + 1)}
+                >
+                  <ChevronIcon direction="right" />
+                </button>
+                <a
+                  href="#rail-detail-heading"
+                  className="rail-selection-link firn-ghost-btn min-h-11 type-caption"
+                  onClick={(ev) => {
+                    ev.preventDefault();
+                    focusRailEvidence("rail-detail-heading");
+                  }}
+                >
+                  {t("rails.detailLink")}
+                </a>
+              </div>
+            </div>
+          </section>
 
         <div className="rail-map-pane">
           <p id="rail-step-keys" className="sr-only">{t("rails.stepKeys")}</p>
@@ -1262,18 +1266,18 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             </div>
           ) : (
             /* Synchronized accessible Steps grid */
-            <EditorialSheet>
+            <EditorialSheet className="rail-steps-card">
               <div className="overflow-x-auto">
                 <table role="grid" aria-label={t("rails.grid.aria")} aria-describedby="rail-step-keys" className="w-full table-auto border-collapse text-start">
-                  <thead>
+                  <thead className="rail-steps-head">
                     <tr className="border-b border-rule">
-                      <th className="py-2.5 pe-3 type-th text-start">{t("rails.grid.step")}</th>
+                      <th className="py-2.5 ps-4 pe-3 type-th text-start">{t("rails.grid.step")}</th>
                       <th className="py-2.5 pe-3 type-th text-start">{t("rails.grid.operation")}</th>
                       <th className="hidden py-2.5 pe-3 type-th text-start xl:table-cell">{t("rails.grid.chainWave")}</th>
                       <th className="hidden py-2.5 pe-3 type-th text-start xl:table-cell">{t("rails.grid.bundle")}</th>
                       <th className="hidden py-2.5 pe-3 type-th text-start xl:table-cell">{t("rails.dependencies")}</th>
                       <th className="py-2.5 pe-3 type-th text-start">{t("rails.grid.status")}</th>
-                      <th className="hidden py-2.5 type-th text-end sm:table-cell">{t("rails.grid.value")}</th>
+                      <th className="hidden py-2.5 pe-4 type-th text-end sm:table-cell">{t("rails.grid.value")}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-rule">
@@ -1285,7 +1289,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                           aria-selected={active}
                           className="rail-step-row"
                         >
-                          <td className="py-3 pe-3 type-caption text-ink-2" data-ui-number="true">
+                          <td className="relative py-3 ps-4 pe-3 type-caption text-ink-2" data-ui-number="true">
                             #{node.stepIndex}
                           </td>
                           <td className="min-w-0 py-1 pe-3">
@@ -1316,7 +1320,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                           <td className="py-3 pe-3">
                             <StatusGlyph state={node.status} />
                           </td>
-                          <td className="hidden py-3 text-end type-body-sm text-ink whitespace-nowrap sm:table-cell" data-ui-number="true">
+                          <td className="hidden py-3 pe-4 text-end type-body-sm text-ink whitespace-nowrap sm:table-cell" data-ui-number="true">
                             {formatValue(node)}
                           </td>
                         </tr>
@@ -1360,10 +1364,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         </div>
 
         <aside className="rail-inspector" aria-label={t("rails.inspectorTitle")} data-testid="rail-node-inspector">
-          <div className="rail-inspector-heading flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-rule">
+          <div className="rail-inspector-heading">
             <div className="min-w-0 space-y-0.5">
-              <h2 id="rail-detail-heading" tabIndex={-1} className="type-title break-words text-ink">{softBreakLabel(selectedNode.label)}</h2>
-              <p className="type-caption text-ink-2">
+              <h2 id="rail-detail-heading" tabIndex={-1} className="type-title break-words">{softBreakLabel(selectedNode.label)}</h2>
+              <p className="type-caption rail-inspector-sub">
                 {t("rails.step")} {selectedNode.stepIndex} · {selectedNode.chain} · {t("rails.wave")}{" "}
                 {selectedNode.wave}
                 {selectedNode.bundleId ? ` · ${selectedNode.bundleId}` : ""}
@@ -1377,7 +1381,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               />
               <a
                 href="#rail-selected-step"
-                className="firn-ghost-btn min-h-11 type-caption"
+                className="operate-glass-btn type-caption"
                 onClick={(ev) => {
                   ev.preventDefault();
                   focusRailEvidence("rail-selected-step");
@@ -1388,6 +1392,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             </div>
           </div>
 
+          <div className="rail-inspector-body">
           {(relationships.inbound.size > 0 || relationships.outbound.size > 0) && (
             <div data-testid="rail-relationships" className="rail-relationships">
               {(["inbound", "outbound"] as const).map((direction) => {
@@ -1488,7 +1493,9 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               )}
             </div>
           </div>
+          </div>
         </aside>
+        </div>
       </div>
     </div>
   );
