@@ -8,7 +8,7 @@
       "file": "openapi.json",
       "scenario": "OpenAPI 3.1.0 specification generated via utoipa 5",
       "bytes": 165705,
-      "sha256": "3c20e942b5f01a8742ade1636d5277beef06605bfff62e58ac9e521f72c71e0f"
+      "sha256": "3a04f1516c48225fe8c60b2c1cea90ef213cded4f0212a6cecd1d31d05ec78b1"
     },
     {
       "file": "01-review-desk-dual-valuation.json",
@@ -38,7 +38,7 @@
       "file": "05-historical-analytics-reconcile.json",
       "scenario": "Historical Analytics 90-day multi-chain TWR/MWR/lots + RFC 4180 CSV/JSON reconciliation",
       "bytes": 72726,
-      "sha256": "47d3ab4ccc7ba8be7d4e36b52492e275a2eb3d0b8ce74b60e5d2ce0e56246566"
+      "sha256": "8a80d98256ca68611517aafa52546522336480873fcc2e0cd0ee4b467d142f70"
     },
     {
       "file": "06-hazard-slab-guard-anomaly.json",
@@ -49,26 +49,26 @@
     {
       "file": "07-score-editor-catalog.json",
       "scenario": "Score Editor ADR-025 35-module protocol catalog, 58+ protocols, compiled 4-layer strategy & diagnostics",
-      "bytes": 122060,
-      "sha256": "7f045b2cb66a03cda9860af3b114399ae514a0b42d78c1441cc307e4080a7e8d"
+      "bytes": 123169,
+      "sha256": "80c40080eab5c049f25e71023a3d6b39e117bb3f6b949810300375d4e91cd9af"
     },
     {
       "file": "08-empty-onboarding.json",
       "scenario": "Clean empty & onboarding state with verified starter HCL strategy",
       "bytes": 2843,
-      "sha256": "4057bc1f870ba2a3723601e66e681d2d946249c9d363dfe2c377c5ed3db78933"
+      "sha256": "da4017ae309c7c76e91e7c83b981b25b135a634ffad1076b48942e11020f3840"
     },
     {
       "file": "09-degraded-rpc-quorum.json",
       "scenario": "Degraded RPC/quorum warning, Unpriced/Locked exits & expired SimulationCertificate",
       "bytes": 5370,
-      "sha256": "d33100f43b1af4a9c6806f7aa1b9645da3b6c6be4cf813c46ed4ac0608c98218"
+      "sha256": "08a7dcfcbc592e18eae12f09c9161bd2bd642fbd2266ccbef33409ab7d7eb170"
     },
     {
       "file": "10-live-sse-transcript.json",
       "scenario": "Live SSE event transcript with Last-Event-ID cursors, stream.resync_required & WS frames",
       "bytes": 6131,
-      "sha256": "be9dda66eae09d5d327ee8678790983d382ad93663a6f7b9bd4bfc0327ee196c"
+      "sha256": "65baba435219d05fcec58227ff85163f0bcda340bc467b1501b06eaedd8e4fb3"
     }
   ]
 }

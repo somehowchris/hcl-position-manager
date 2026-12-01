@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "HCL Position Manager API (hpm-api)",
-    "description": "Zero-custody, strictly RPC-only DeFi position compilation, 5-pass Flow DAG planning, local REVM 42 certification, ADR-025 protocol module catalog, cross-chain saga inspection, and historical wallet analytics API (SPEC-09).",
+    "description": "Zero-custody, strictly RPC-only DeFi position compilation, 5-pass Flow DAG planning, local REVM 43 certification, ADR-025 protocol module catalog, cross-chain saga inspection, and historical wallet analytics API (SPEC-09).",
     "license": {
       "name": "MIT OR Apache-2.0",
       "identifier": "MIT OR Apache-2.0"
@@ -798,8 +798,8 @@
         "tags": [
           "strategy"
         ],
-        "summary": "Concrete lowering & local REVM 42 certification endpoint (`POST /v1/simulate`).",
-        "description": "Lowers a strategy into concrete executable bytes with a mandatory terminal\n`HpmPostConditionGuard` (`FC-10`), executes 100% local REVM 42 via\n`HpmRuntime::lower_and_simulate`, computes `ClaimGraph` deduplicated NAV and `DualValuation`,\nand caches the sealed unsigned EIP-1559 payloads for `POST /v1/execute`.\n\n# Errors\n\nReturns [`ApiError::BadRequest`] on invalid parameters, [`ApiError::NotFound`] if `plan_id`\nis unknown, or [`ApiError::Unprocessable`] when compilation, lowering, or simulation fails.",
+        "summary": "Concrete lowering & local REVM 43 certification endpoint (`POST /v1/simulate`).",
+        "description": "Lowers a strategy into concrete executable bytes with a mandatory terminal\n`HpmPostConditionGuard` (`FC-10`), executes 100% local REVM 43 via\n`HpmRuntime::lower_and_simulate`, computes `ClaimGraph` deduplicated NAV and `DualValuation`,\nand caches the sealed unsigned EIP-1559 payloads for `POST /v1/execute`.\n\n# Errors\n\nReturns [`ApiError::BadRequest`] on invalid parameters, [`ApiError::NotFound`] if `plan_id`\nis unknown, or [`ApiError::Unprocessable`] when compilation, lowering, or simulation fails.",
         "operationId": "post_simulate",
         "requestBody": {
           "content": {
@@ -813,7 +813,7 @@
         },
         "responses": {
           "200": {
-            "description": "Local REVM 42 SimulationReport, SimulationCertificate, ClaimGraph, DualValuation, and guard pin receipts",
+            "description": "Local REVM 43 SimulationReport, SimulationCertificate, ClaimGraph, DualValuation, and guard pin receipts",
             "content": {
               "application/json": {
                 "schema": {
@@ -2509,7 +2509,7 @@
           "tx_gas_used": {
             "type": "integer",
             "format": "int64",
-            "description": "Exact `tx_gas_used()` from REVM 42.",
+            "description": "Exact `tx_gas_used()` from REVM 43.",
             "minimum": 0
           }
         }
@@ -4132,7 +4132,7 @@
           },
           "report": {
             "$ref": "#/components/schemas/SimulationReportDto",
-            "description": "Full local REVM 42 simulation report."
+            "description": "Full local REVM 43 simulation report."
           },
           "schema_version": {
             "type": "string",
@@ -4195,7 +4195,7 @@
       },
       "SimulationReportDto": {
         "type": "object",
-        "description": "Complete local REVM 42 [`SimulationReport`] DTO (`SPEC-03 §3.3`).",
+        "description": "Complete local REVM 43 [`SimulationReport`] DTO (`SPEC-03 §3.3`).",
         "required": [
           "schema_version",
           "plan_id",
@@ -4971,7 +4971,7 @@
     },
     {
       "name": "strategy",
-      "description": "HCL compilation, Flow DAG planning, local REVM 42 certification, diffing, and strictly unsigned EIP-1559 payload assembly (INV-CLI-06)"
+      "description": "HCL compilation, Flow DAG planning, local REVM 43 certification, diffing, and strictly unsigned EIP-1559 payload assembly (INV-CLI-06)"
     },
     {
       "name": "portfolio",

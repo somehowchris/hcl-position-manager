@@ -1,5 +1,5 @@
 {
-  "about": "HCL Position Manager — Terraform-style multi-chain DeFi compiler, local REVM 42 simulator, and RPC-only historical analytics CLI",
+  "about": "HCL Position Manager — Terraform-style multi-chain DeFi compiler, local REVM 43 simulator, and RPC-only historical analytics CLI",
   "banned_non_rpc_hosts": [
     "defillama",
     "llama.fi",
@@ -53,7 +53,7 @@
     },
     {
       "code": 3,
-      "description": "Local REVM 42 simulation reverted or post-condition assertion failed.",
+      "description": "Local REVM 43 simulation reverted or post-condition assertion failed.",
       "name": "EXIT_SIMULATION_REVERT"
     },
     {
@@ -673,13 +673,13 @@
       "subcommands": []
     },
     {
-      "about": "Lower concrete bytes + run local REVM 42 certification + 6-Zone Pre-Execution Safety Screen",
+      "about": "Lower concrete bytes + run local REVM 43 certification + 6-Zone Pre-Execution Safety Screen",
       "args": [
         {
           "defaults": [],
           "env": null,
           "global": false,
-          "help": "Path to the `.hcl` strategy file to lower and simulate in local REVM 42",
+          "help": "Path to the `.hcl` strategy file to lower and simulate in local REVM 43",
           "id": "file",
           "long": null,
           "positional": true,
@@ -891,7 +891,7 @@
           "defaults": [],
           "env": null,
           "global": false,
-          "help": "Explicit 32-byte `0x...` `approval_digest` matching the fresh local REVM 42 `SimulationReport.approval_digest` (`INV-CLI-07`: never self-approves!)",
+          "help": "Explicit 32-byte `0x...` `approval_digest` matching the fresh local REVM 43 `SimulationReport.approval_digest` (`INV-CLI-07`: never self-approves!)",
           "id": "approve_digest",
           "long": "--approve-digest",
           "positional": false,
