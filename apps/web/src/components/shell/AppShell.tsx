@@ -382,7 +382,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
           </header>
 
           <main id="main-content" data-app-ready="true" className="workbench-canvas">
-            {pathname === "/" ? children : <div className="workbench-content workbench-route-content">{children}</div>}
+            {children}
           </main>
           {pathname !== "/" && (
             <footer className="workbench-content workbench-footer type-caption text-ink-2">
