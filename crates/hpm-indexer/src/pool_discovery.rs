@@ -2003,9 +2003,10 @@ pub(crate) async fn probe_factory_creations_to_seeds(
         );
     }
     for (factory, events_in_block) in curve_factory_event_counts {
-        // CurveNG deploy events omit the new pool address; read enough tail entries from
-        // `pool_count()` / `pool_list(i)` pinned at `header.block_hash` to cover ALL `N` creation
-        // events emitted in this block (never capping at 4 when `N > 4`).
+        // CurveNG deploy events omit the new pool address; read strictly the last
+        // `events_in_block` tail entries (`pool_count - events_in_block .. pool_count`) pinned at
+        // `header.block_hash` — ONLY the current block's creation slots, so an older previously-
+        // unindexed pool can NEVER be counted toward this block's creation quota!
         let count_res = client
             .multicall3_pinned(
                 header,
@@ -2021,9 +2022,8 @@ pub(crate) async fn probe_factory_creations_to_seeds(
             .and_then(|r| curve_ng_ext::pool_countCall::abi_decode_returns(&r.return_data).ok())
             .and_then(|v| usize::try_from(v).ok())
             .unwrap_or(0);
-        if total > 0 {
-            let probe_window = events_in_block.saturating_add(4).max(4);
-            let start = total.saturating_sub(probe_window);
+        if total > 0 && events_in_block > 0 {
+            let start = total.saturating_sub(events_in_block);
             let reqs: Vec<MulticallRequest> = (start..total)
                 .map(|idx| {
                     mc_allow(
