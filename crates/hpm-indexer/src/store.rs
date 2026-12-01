@@ -1213,6 +1213,9 @@ impl IndexerStore {
                 }
             }
         }
+        // Durably persist all directory-entry unlinks on disk before clearing `history_cache.redb`
+        // or `index.redb`, so sudden power loss can NEVER resurrect an unlinked `.rkyv` snapshot.
+        sync_directory(&self.snapshot_dir)?;
 
         // 2. Clear all 9 per-chain discovery/cache/metadata tables in `meta_db` in ONE ACID write
         //    transaction SECOND (before clearing `RedbJournal`).
@@ -2618,6 +2621,20 @@ fn remove_file_if_exists(path: &Path) -> Result<(), IndexerError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(IndexerError::Io(err)),
     }
+}
+
+#[cfg(unix)]
+fn sync_directory(dir: &Path) -> Result<(), IndexerError> {
+    if dir.is_dir() {
+        let handle = fs::File::open(dir)?;
+        handle.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_dir: &Path) -> Result<(), IndexerError> {
+    Ok(())
 }
 
 fn clear_meta_range_table<K>(
