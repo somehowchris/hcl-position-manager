@@ -830,4 +830,8 @@ pub enum ProtocolArchetype {
     SolverBridge,
     /// Native rollup standard bridge (OP Stack / Superchain).
     NativeRollupBridge,
+    /// `HpmPostConditionGuard`, the first-party inclusion-time post-condition guard (design §11.5).
+    PostConditionGuard,
+    /// Deterministic `CREATE2` deployment proxy (`0x4e59…956C`), the guard's factory.
+    DeterministicDeployer,
 }

@@ -104,19 +104,19 @@ pub const FACET_ADDRESS_SELECTOR: [u8; 4] = [0xcd, 0xff, 0xac, 0xc6];
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ProxyKind {
-    /// Direct non-proxy deployment (`80/118` in manifest).
+    /// Direct non-proxy deployment.
     None,
-    /// EIP-1967 transparent / UUPS proxy (`22/118`).
+    /// EIP-1967 transparent / UUPS proxy.
     Eip1967,
-    /// EIP-1967 beacon proxy (`7/118`).
+    /// EIP-1967 beacon proxy.
     Eip1967Beacon,
-    /// EIP-1167 minimal clone proxy (`4/118`).
+    /// EIP-1167 minimal clone proxy.
     Eip1167Clone,
-    /// EIP-2535 Diamond proxy (`2/118`, e.g., Pendle Router v4).
+    /// EIP-2535 Diamond proxy (e.g., Pendle Router v4).
     Eip2535Diamond,
-    /// Compound/Moonwell `Unitroller` (`1/118`).
+    /// Compound/Moonwell `Unitroller`.
     CompoundUnitroller,
-    /// Compound/Moonwell `MErc20Delegator` (`2/118`).
+    /// Compound/Moonwell `MErc20Delegator`.
     CompoundMTokenDelegator,
 }
 

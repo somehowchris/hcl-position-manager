@@ -24,6 +24,7 @@ pub mod clock;
 pub mod error;
 pub mod fixtures;
 pub mod gateway;
+pub mod guard;
 pub mod harness;
 pub mod link;
 pub mod node;
@@ -38,10 +39,13 @@ pub use clock::{
 };
 pub use error::ForkProofError;
 pub use fixtures::{
-    ERC4626_VAULT_CREATION_HEX, HPM_POST_CONDITION_GUARD_CREATION_HEX,
-    HPM_POST_CONDITION_GUARD_RUNTIME_HEX, MULTICALL3_CREATION_HEX, MULTICALL3_RUNTIME_HEX,
+    ERC4626_VAULT_CREATION_HEX, MULTICALL3_CREATION_HEX, MULTICALL3_RUNTIME_HEX,
     WETH9_CREATION_HEX, WETH9_RUNTIME_HEX, build_erc4626_vault_initcode, decode_hex_bytecode,
-    load_guard_creation_bytecode, runtime_codehash_from_hex,
+    runtime_codehash_from_hex,
+};
+pub use guard::{
+    EnsuredGuard, GuardPin, GuardPinRefusal, GuardProvenance, ensure_guard, guard_create2_recipe,
+    guard_deployment_calldata, guard_pin,
 };
 pub use harness::{
     CANONICAL_BASE_WETH9, CANONICAL_MAINNET_WETH9, CANONICAL_MULTICALL3, DeployedProofSuite,

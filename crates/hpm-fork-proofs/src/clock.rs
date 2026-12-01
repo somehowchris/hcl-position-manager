@@ -1195,9 +1195,9 @@ mod tests {
     use alloy_sol_types::{SolCall, sol};
     use hpm_lowering::assertDeadlineCall;
 
+    use hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_CREATION_CODE;
+
     use super::*;
-    use crate::fixtures::load_guard_creation_bytecode;
-    use crate::harness::workspace_root_dir;
     use crate::node::{ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilLaunchConfig, ProofRole};
 
     sol! {
@@ -1355,7 +1355,7 @@ mod tests {
         let guard = deploy(
             &fx,
             "HpmPostConditionGuard",
-            load_guard_creation_bytecode(&workspace_root_dir()).unwrap(),
+            Bytes::from_static(HPM_POST_CONDITION_GUARD_CREATION_CODE),
         )
         .await;
         let deadline = clock.head().await.unwrap().timestamp.saturating_add(600);

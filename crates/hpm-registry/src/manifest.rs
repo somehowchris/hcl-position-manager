@@ -64,12 +64,69 @@ pub struct ContractEntry {
     /// Optional `0x`-prefixed `keccak256` hash of runtime bytecode at `beacon_address`.
     #[serde(default)]
     pub beacon_codehash: Option<String>,
-    /// Block number at which bytecode and proxy slots were live-verified.
+    /// Block number at which bytecode and proxy slots were live-verified; for a
+    /// [`DeploymentStatus::Predicted`] entry, the block at which its address was seen without code.
     pub verified_at_block: u64,
     /// RPC endpoint used during development-time manifest verification.
     pub verified_rpc: String,
     /// Upstream source repository identifier.
     pub source_repo: String,
+    /// Whether the contract is on chain (`"deployed"`, the default) or only predicted
+    /// (`"predicted"`, design §5.11).
+    #[serde(default, skip_serializing_if = "DeploymentStatus::is_deployed")]
+    pub status: DeploymentStatus,
+    /// How anyone can deploy the contract at `address` (the guard's CREATE2 recipe, design §11.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<DeploymentRecipe>,
+    /// First block of an ERC-721 collection that holds bound resources: where the operator scan
+    /// starts (DD-45).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_block: Option<u64>,
+}
+
+/// Whether a manifest contract exists on chain yet (design §5.11).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed lifecycle of a manifest pin: on chain, or predicted until someone deploys it"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentStatus {
+    /// Live-verified on chain at `verified_at_block`.
+    #[default]
+    Deployed,
+    /// The address follows from `deployment`, but no code is there yet: every use verifies the
+    /// address live first and fails closed without code.
+    Predicted,
+}
+
+impl DeploymentStatus {
+    /// `true` for [`Self::Deployed`] (the manifest leaves it unstated).
+    #[must_use]
+    pub const fn is_deployed(&self) -> bool {
+        matches!(self, Self::Deployed)
+    }
+}
+
+/// A recipe that deploys a manifest contract at its address on every chain where the factory
+/// exists (`deployment = { kind = "create2", ... }`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed deployment kinds of the manifest; CREATE2 through a factory is the only one"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeploymentRecipe {
+    /// `CREATE2` by `factory` with `salt` over an init code whose `keccak256` is
+    /// `initcode_keccak`: the address is `keccak256(0xff ‖ factory ‖ salt ‖ initcode_keccak)[12:]`.
+    Create2 {
+        /// EIP-55 checksummed factory address (the deterministic deployment proxy).
+        factory: String,
+        /// `0x`-prefixed 32-byte CREATE2 salt.
+        salt: String,
+        /// `0x`-prefixed `keccak256` of the init code.
+        initcode_keccak: String,
+    },
 }
 
 /// Root manifest document shared verbatim by `contracts/manifest.toml` and `contracts/manifest.json`.
@@ -88,7 +145,7 @@ pub struct ManifestFile {
     pub verified_blocks: BTreeMap<String, u64>,
     /// Canonical standard ABIs (`erc20`, `erc4626`, `erc721`).
     pub standards: Vec<StandardEntry>,
-    /// All live-verified contracts (`118` entries).
+    /// Every pinned contract, live-verified or predicted.
     pub contracts: Vec<ContractEntry>,
 }
 

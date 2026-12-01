@@ -24,10 +24,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use hpm_domain::DiagCode;
 use serde_json::json;
 
 use super::sha256_hex;
 use crate::heldout::{self, HeldOut};
+use crate::verify_contracts::{ManifestCounts, manifest_counts};
 
 const DEFAULT_BASE_PATH: &str = "/hcl-position-manager";
 const DEFAULT_SITE_ORIGIN: &str = "https://somehowchris.github.io";
@@ -123,7 +125,11 @@ pub(super) fn run(
     assert_no_unexpanded_includes_in_html(&dist_public)?;
 
     // 4. Emit curated /llms.txt (strict cap <= 4,000 tokens) + 4 topic shards
-    let llms_tokens = emit_llms_files(&dist_public, &canonical_prefix, &md_mirrors)?;
+    let counts = CorpusCounts {
+        diagnostics: DiagCode::ALL.len(),
+        manifest: manifest_counts(workspace_root)?,
+    };
+    let llms_tokens = emit_llms_files(&dist_public, &canonical_prefix, &md_mirrors, counts)?;
 
     // 5. Emit /docs-manifest.json and .nojekyll
     let manifest_entries = emit_docs_manifest(workspace_root, &dist_public, &canonical_prefix)?;
@@ -435,6 +441,15 @@ fn mirror_markdown_files(dist_public: &Path) -> Result<BTreeMap<String, String>,
     Ok(mirrored)
 }
 
+/// Counts `/llms.txt` quotes, computed from their sources so they cannot go stale.
+#[derive(Clone, Copy, Debug)]
+struct CorpusCounts {
+    /// `DiagCode::ALL.len()`.
+    diagnostics: usize,
+    /// What `contracts/manifest.toml` pins.
+    manifest: ManifestCounts,
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "emits curated llms.txt task router plus 4 topic shards from Vocs assets/md"
@@ -443,6 +458,7 @@ fn emit_llms_files(
     dist_public: &Path,
     canonical_prefix: &str,
     md_mirrors: &BTreeMap<String, String>,
+    counts: CorpusCounts,
 ) -> Result<usize, String> {
     // 1. Build topic-sharded bundles directly from Vocs's rendered assets/md/
     let shards: [(&str, &str, &[&str]); 4] = [
@@ -532,7 +548,7 @@ fn emit_llms_files(
          - [Getting Started & Safety Model]({canonical_prefix}/guides/getting-started.md): Offline quickstart, dual valuation, and approval tiers.\n\
          - [CLI Operator Guide]({canonical_prefix}/guides/cli.md): 11 subcommands, 6-Zone Safety Screen, signing custody, and recipes.\n\
          - [Glacier Ledger Web UI]({canonical_prefix}/guides/web-ui.md): All 6 Next.js routes, `X-HPM-Session` auth, and EIP-1559 receipt verification.\n\
-         - [HCL Language & Compiler]({canonical_prefix}/guides/hcl.md): 3-stage compilation, 19 pure Stage-0 builtins, Modes A/B/C, and 56 diagnostics.\n\
+         - [HCL Language & Compiler]({canonical_prefix}/guides/hcl.md): 3-stage compilation, 19 pure Stage-0 builtins, Modes A/B/C, and {diagnostics} diagnostics.\n\
          - [Built-in Protocols (ADR-025)]({canonical_prefix}/guides/protocols.md): 35 modules, 58 protocols, 130 verified bindings, and receipt composition.\n\
          - [Authoring a Custom Protocol]({canonical_prefix}/guides/custom-protocol.md): Zero-Rust ERC-4626 walkthrough, `RegistryOnly`, and Rust math boundary.\n\
          - [Remote Git HCL Modules]({canonical_prefix}/guides/remote-hcl.md): Supported Today (submodules/vendoring + SHA-256) vs Planned Roadmap (`hpm.lock.toml`).\n\
@@ -544,9 +560,9 @@ fn emit_llms_files(
          - [CLI Command Tree JSON]({canonical_prefix}/data/commands.json): Complete `clap` flags, env vars, exit codes, and defaults.\n\
          - [Workspace Crates API Index]({canonical_prefix}/data/crates-index.json): Compact `cargo metadata` + `syn` index for all 19 crates.\n\
          - [HCL JSON Schema]({canonical_prefix}/schemas/hcl.schema.json): Blocks, actions, attributes, 19 builtins, and limits.\n\
-         - [Diagnostics Catalog JSON]({canonical_prefix}/schemas/diagnostics.json): All 56 `DiagCode` entries.\n\
+         - [Diagnostics Catalog JSON]({canonical_prefix}/schemas/diagnostics.json): All {diagnostics} `DiagCode` entries.\n\
          - [Protocols Catalog JSON]({canonical_prefix}/schemas/protocols-catalog.json): All 35 ADR-025 modules and SHA-256 pins.\n\
-         - [Contracts Manifest JSON]({canonical_prefix}/schemas/contracts-manifest.json): All 118 verified contracts and 80 ABIs.\n\
+         - [Contracts Manifest JSON]({canonical_prefix}/schemas/contracts-manifest.json): All {contracts} pinned contracts ({predicted} predicted, not yet deployed) and {abis} ABIs.\n\
          - [Docs Inventory Manifest]({canonical_prefix}/docs-manifest.json): SHA-256, bytes, and approximate token counts for every asset.\n\n\
          ## Optional\n\
          - [Full Concatenated Corpus]({canonical_prefix}/llms-full.txt): Complete site Markdown (~{llms_full_tok} tokens; prefer topic shards above to preserve context window).\n\
@@ -555,6 +571,10 @@ fn emit_llms_files(
         hcl_t = shard_tokens.get("llms-hcl.txt").copied().unwrap_or(0),
         proto_t = shard_tokens.get("llms-protocols.txt").copied().unwrap_or(0),
         crate_t = shard_tokens.get("llms-crates.txt").copied().unwrap_or(0),
+        diagnostics = counts.diagnostics,
+        contracts = counts.manifest.contracts,
+        predicted = counts.manifest.predicted,
+        abis = counts.manifest.abis,
     );
 
     let tokens = approx_tokens(&llms);

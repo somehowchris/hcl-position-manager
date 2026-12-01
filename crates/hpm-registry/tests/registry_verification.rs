@@ -1,4 +1,4 @@
-//! Integration tests verifying `contracts/manifest.toml` loading (118 contracts, 80 ABIs) and
+//! Integration tests verifying `contracts/manifest.toml` loading (every contract and ABI) and
 //! all 6 proxy verification modes plus `E3031`..`E3034` guards.
 
 use std::path::PathBuf;
@@ -7,8 +7,8 @@ use alloy_primitives::{Address, B256, KECCAK256_EMPTY, address, keccak256};
 use bytes::Bytes;
 use hpm_domain::{AbiId, ChainId, ContractId, DiagCode, MetamorphicPolicy};
 use hpm_registry::{
-    ContractRef, ContractRegistry, DiamondFacetPin, LiveContractObservation, MutableProxyPolicy,
-    ObservedDiamondFacet, ProxyKind, ProxyVerificationMode, RegistryError,
+    ContractRef, ContractRegistry, DiamondFacetPin, LiveContractObservation, ManifestFile,
+    MutableProxyPolicy, ObservedDiamondFacet, ProxyKind, ProxyVerificationMode, RegistryError,
     eip7702_designator_bytes, eip7702_designator_codehash, extract_eip1167_clone_target,
     extract_eip7702_delegate, scan_evm_bytecode_for_selfdestruct, verify_beacon_runtime_bytecode,
     verify_live_contract,
@@ -21,10 +21,18 @@ fn repo_contracts_dir() -> PathBuf {
 }
 
 #[test]
-fn loads_and_verifies_all_118_manifest_contracts_and_80_abis() {
+fn loads_and_verifies_every_manifest_contract_and_abi() {
     let registry = ContractRegistry::load_from_dir(&repo_contracts_dir()).unwrap();
     assert_eq!(registry.schema_version(), "1.0.0");
-    assert_eq!(registry.contract_count(), 118);
+    let manifest = ManifestFile::from_toml_str(
+        &std::fs::read_to_string(repo_contracts_dir().join("manifest.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(registry.contract_count(), manifest.contracts.len());
+    assert!(
+        registry.contract_count() >= 118,
+        "the pre-desired-state pins are kept"
+    );
 
     // Spot-check WETH Mainnet, Pendle Router v4 Diamond, Moonwell Unitroller, Beefy Clone.
     let weth_id = ContractId::new("weth_eth").unwrap();

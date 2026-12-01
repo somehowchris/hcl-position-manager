@@ -840,7 +840,7 @@ fn safe_execution_from_module_failure_prevents_false_success() {
 fn fc10_real_compiled_hpm_post_condition_guard_reverts_and_decodes_custom_errors() {
     let mandate = default_mandate(500);
     let hdr = mainnet_header();
-    let guard_code = common::decode_bytecode(common::HPM_POST_CONDITION_GUARD_HEX);
+    let guard_code = common::guard_runtime_code();
     let erc20_code = common::decode_bytecode(common::MOCK_ERC20_HEX);
 
     let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
@@ -2775,7 +2775,7 @@ fn build_fc10_guarded_mc3_bundle(
 fn fc10_mandatory_postcondition_guard_blocks_unguarded_and_certifies_atomic_guarded_bundle() {
     let mandate = default_mandate(500);
     let hdr = mainnet_header();
-    let guard_code = common::decode_bytecode(common::HPM_POST_CONDITION_GUARD_HEX);
+    let guard_code = common::guard_runtime_code();
     let guard_hash = runtime_codehash(&guard_code);
     let guard_calldata = build_real_assert_postconditions_calldata(&hdr, guard_hash);
     let checks_digest = PostConditionCommitment::compute_checks_digest(&guard_calldata);
@@ -2917,7 +2917,7 @@ fn fc10_rejects_eoa_or_empty_bytecode_guard() {
 fn fc10_rejects_pre_state_non_terminal_guard_and_post_guard_call() {
     let mandate = default_mandate(500);
     let hdr = mainnet_header();
-    let guard_code = common::decode_bytecode(common::HPM_POST_CONDITION_GUARD_HEX);
+    let guard_code = common::guard_runtime_code();
     let post_guard_callee = vec![0x60, 0x00, 0x60, 0x00, 0xF3];
     let guard_calldata = assertDeadlineCall {
         deadline: U256::from(hdr.timestamp + 60),
@@ -2987,7 +2987,7 @@ fn fc10_rejects_pre_state_non_terminal_guard_and_post_guard_call() {
 fn reverted_parent_clears_child_committed_flag_for_guard_and_eth_recipient() {
     let mandate = default_mandate(500);
     let hdr = mainnet_header();
-    let guard_code = common::decode_bytecode(common::HPM_POST_CONDITION_GUARD_HEX);
+    let guard_code = common::guard_runtime_code();
     let guard_calldata = assertDeadlineCall {
         deadline: U256::from(hdr.timestamp + 60),
     }
@@ -3231,7 +3231,7 @@ fn fc02_manifest_proxy_cannot_be_downgraded_via_sealed_code_pins_or_verified_cod
 fn fc10_rejects_assert_deadline_spoof_when_outputs_declared() {
     let mandate = default_mandate(500);
     let hdr = mainnet_header();
-    let guard_code = common::decode_bytecode(common::HPM_POST_CONDITION_GUARD_HEX);
+    let guard_code = common::guard_runtime_code();
     let guard_hash = runtime_codehash(&guard_code);
 
     // Invoking `assertDeadline` alone while declaring `min_output_check_count = 1` MUST FAIL!
@@ -3284,7 +3284,7 @@ fn fc10_rejects_assert_deadline_spoof_when_outputs_declared() {
 fn fc10_rejects_placeholder_digest_and_missing_output_coverage() {
     let mandate = default_mandate(500);
     let hdr = mainnet_header();
-    let guard_code = common::decode_bytecode(common::HPM_POST_CONDITION_GUARD_HEX);
+    let guard_code = common::guard_runtime_code();
     let guard_hash = runtime_codehash(&guard_code);
     let full_cd = build_real_assert_postconditions_calldata(&hdr, guard_hash);
     let mc3_full = build_mc3_forwarding_bytecode(GUARD, &full_cd, None, 1);
@@ -3942,7 +3942,7 @@ fn minor2_multicall3_optional_claim_allow_failure_does_not_block() {
 fn minor3_extended_two_word_weiroll_terminal_staticcall_guard_certifies() {
     let hdr = mainnet_header();
     let mandate = default_mandate(500);
-    let guard_code = common::decode_bytecode(common::HPM_POST_CONDITION_GUARD_HEX);
+    let guard_code = common::guard_runtime_code();
     let guard_hash = runtime_codehash(&guard_code);
     let guard_cd = build_real_assert_postconditions_calldata(&hdr, guard_hash);
     let weiroll_vm_stub = build_mc3_forwarding_bytecode(GUARD, &guard_cd, None, 1);
@@ -4082,7 +4082,7 @@ fn run_b3_guard_case(
 fn b3_pre_balance_floor_and_delta_baseline_spoofs_rejected() {
     let hdr = mainnet_header();
     let mandate = default_mandate(500);
-    let guard_code = common::decode_bytecode(common::HPM_POST_CONDITION_GUARD_HEX);
+    let guard_code = common::guard_runtime_code();
     assert_eq!(
         runtime_codehash(&guard_code),
         CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
