@@ -23,7 +23,7 @@ pub mod store;
 
 pub use delta_sync::{
     DEFAULT_MAX_REORG_DEPTH, DeltaSyncConfig, DeltaSyncEngine, DeltaSyncReport,
-    ReorgRecoveryReport, delta_sync_topic0s,
+    ReorgRecoveryReport, WatchedFactory, delta_sync_topic0s, factory_creation_topic0s,
 };
 pub use discovery::{
     ClmmPositionObservation, DiscoveredInteraction, DiscoveredPosition, DiscoveredPositionKind,
@@ -46,8 +46,9 @@ pub use hydration::{
     univ4_pool_id_fee_cap_address,
 };
 pub use store::{
-    AeroV2AuxDelta, BalancerAuxDelta, CachedHeaderRecord, CachedTimestampBracket,
-    ClmmTickNetAuxDelta, CurveNgAuxDelta, Erc4626AuxDelta, IndexerStore, PendleAuxDelta,
+    AeroV2AuxDelta, ArchivedPoolSeedPayload, BalancerAuxDelta, CachedHeaderRecord,
+    CachedTimestampBracket, ClmmTickNetAuxDelta, CurveNgAuxDelta, Erc4626AuxDelta, IndexerStore,
+    PendleAuxDelta, PersistedDiscoveredPool, PersistedDiscoveredToken, PersistedFactoryCreation,
     ReversibleAuxiliaryDelta,
 };
 
