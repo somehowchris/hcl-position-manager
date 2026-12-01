@@ -569,7 +569,8 @@ fn lower_top_body(
     for structure in body {
         match structure {
             Structure::Block(block) => {
-                if let Some(block_id) = lower_block(source, block, base_offset, arena, diagnostics)
+                if let Some(block_id) =
+                    lower_block(source, block, None, base_offset, arena, diagnostics)
                 {
                     arena.top_blocks.push(block_id);
                 }
@@ -583,9 +584,11 @@ fn lower_top_body(
     }
 }
 
+/// Lowers one block; its kind is resolved by its keyword and `parent` (`None` at the top level).
 fn lower_block(
     source: &SourceFile,
     block: &Block,
+    parent: Option<BlockKind>,
     base_offset: usize,
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
@@ -598,7 +601,7 @@ fn lower_block(
             return None;
         }
     };
-    let kind = BlockKind::from_ident(ident_str, ident_sym);
+    let kind = BlockKind::resolve(ident_str, ident_sym, parent);
     let block_span = translate_span(source.id(), block.span(), base_offset);
     let ident_span = translate_span(source.id(), block.ident.span(), base_offset);
 
@@ -633,7 +636,9 @@ fn lower_block(
                 }
             }
             Structure::Block(nested) => {
-                if let Some(id) = lower_block(source, nested, base_offset, arena, diagnostics) {
+                if let Some(id) =
+                    lower_block(source, nested, Some(kind), base_offset, arena, diagnostics)
+                {
                     child_block_buf.push(id);
                 }
             }
@@ -848,6 +853,11 @@ fn lower_number_expr(
         arena.intern(&num.value().to_string()).ok()?
     };
 
+    // hcl-edit reports an integral float (`1.0`, `1e3`) as an integer; it is still a float
+    // literal, which the evaluators refuse (`E0104`).
+    if raw_slice.is_some_and(is_float_lexeme) {
+        return Some(ExprKind::Float { raw: raw_sym });
+    }
     if let Some(value) = num.value().as_u64() {
         return Some(ExprKind::Int {
             value,
@@ -879,6 +889,11 @@ fn lower_number_expr(
     Some(ExprKind::Float { raw: raw_sym })
 }
 
+/// Whether a number lexeme is written as a float: with a fraction or an exponent.
+fn is_float_lexeme(raw: &str) -> bool {
+    raw.contains(['.', 'e', 'E'])
+}
+
 fn lower_func_call(
     source: &SourceFile,
     fc: &hcl_edit::expr::FuncCall,
@@ -886,10 +901,25 @@ fn lower_func_call(
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ExprKind> {
-    let ns = if let Some(first_ns) = fc.name.namespace.first() {
-        Some(arena.intern(first_ns.as_str()).ok()?)
-    } else {
-        None
+    let ns = match fc.name.namespace.as_slice() {
+        [] => None,
+        [single] => Some(arena.intern(single.as_str()).ok()?),
+        segments => {
+            // `E1210`. The namespace keeps the full path instead of being truncated to its first
+            // segment, so any later diagnostic names the call as written.
+            let path = segments
+                .iter()
+                .map(|segment| segment.as_str())
+                .collect::<Vec<_>>()
+                .join("::");
+            let call_span = translate_span(source.id(), fc.span(), base_offset);
+            diagnostics.push(multi_segment_namespace_diag(
+                &path,
+                fc.name.name.as_str(),
+                call_span,
+            ));
+            Some(arena.intern(&path).ok()?)
+        }
     };
     let name = arena.intern(fc.name.name.as_str()).ok()?;
     let name_span = translate_span(source.id(), fc.name.name.span(), base_offset);
@@ -904,6 +934,30 @@ fn lower_func_call(
         name_span,
         args,
     })
+}
+
+/// Whether `namespace` is the multi-segment path of a call the parser already refused with
+/// `E1210`; later passes skip such a call instead of reporting it again.
+pub(crate) fn is_refused_namespace(namespace: &str) -> bool {
+    namespace.contains("::")
+}
+
+/// `E1210`: `a::b::f()` names a function through more than one namespace segment, which no HCL
+/// namespace (`contract`, `deployment` or `interface` label) can resolve.
+fn multi_segment_namespace_diag(path: &str, name: &str, span: SourceSpan) -> Diagnostic {
+    Diagnostic::new(
+        DiagCode::E1210,
+        format!("call `{path}::{name}(...)` has more than one namespace segment"),
+    )
+    .with_span(span)
+    .with_label(DiagnosticLabel {
+        span,
+        message: format!("`{path}` is not a single namespace"),
+        is_primary: true,
+    })
+    .with_help(
+        "call through one `contract`, `deployment` or `interface` label: `<namespace>::<function>(...)`",
+    )
 }
 
 fn lower_for_expr(

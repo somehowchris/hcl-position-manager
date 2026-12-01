@@ -410,3 +410,234 @@ pub const fn attach_sealed_to_atomic_bundle(atomic: &mut AtomicBundle, sealed: &
     atomic.calldata_hash = sealed.calldata_hash;
     atomic.approval_digest = sealed.approval_digest;
 }
+
+pub mod v2 {
+    //! Executable id and plan approval digest of the schema 2.0.0 path (design §5.8
+    //! "Executable id", §7.1, DD-05).
+    //!
+    //! Both are BLAKE3 digests over a [`CanonicalWriter`] with a domain tag, counts as `u32` and
+    //! chains as numeric ids. Neither commits fees or a gas limit: the approval commits per-chain
+    //! fee ceilings and per-executable gas ceilings instead, so a stuck transaction can be
+    //! re-priced within them without a fresh approval, and the runtime can set each gas ceiling
+    //! from simulation after lowering without changing any id.
+
+    #![deny(clippy::arithmetic_side_effects)]
+
+    use std::collections::BTreeMap;
+
+    use hpm_domain::{BlockRef, CanonicalWriter, Chain, ExecutableId, RunId};
+    use hpm_execution_ir::model::{
+        BoundKind, EnforcementMode, Envelope, EoaTx, FeeCeiling, GuardSection, PlanApproval,
+        SafeExecutable, SafeTx, SealedExecutable, SimOnlyReason, StepBound, WriteCanonical,
+        YieldClass,
+    };
+
+    /// Domain tag of an EOA executable id.
+    pub const EOA_EXECUTABLE_DOMAIN: &str = "hpm.dev/v2/executable/eoa";
+    /// Domain tag of a Safe executable id.
+    pub const SAFE_EXECUTABLE_DOMAIN: &str = "hpm.dev/v2/executable/safe";
+    /// Domain tag of the plan approval digest.
+    pub const APPROVAL_DOMAIN: &str = "hpm.dev/v2/approval";
+
+    /// The id of one executable at `plan_block` (DD-05).
+    ///
+    /// EOA ([`EOA_EXECUTABLE_DOMAIN`]): chain id, sender, nonce, target, value, calldata. Safe
+    /// ([`SAFE_EXECUTABLE_DOMAIN`]): chain id, the Safe pin (its nonce included), submitter, the
+    /// Safe transaction, its hash, and the inner calls, which carry the guard's snapshot and
+    /// post-condition calls. Both then: plan block number and hash, deadline, step bounds with
+    /// their modes, sealed code pins, the last two in sealed order. The step index, gas
+    /// ceiling, read-backs and intent indexes are not committed.
+    #[must_use]
+    pub fn compute_executable_id(
+        executable: &SealedExecutable,
+        plan_block: &BlockRef,
+    ) -> ExecutableId {
+        let mut w = match &executable.envelope {
+            Envelope::Eoa(tx) => eoa_header(executable.chain, tx),
+            Envelope::Safe(safe) => safe_header(executable.chain, safe),
+        };
+        w.write_u64(plan_block.number)
+            .write_b256(plan_block.hash)
+            .write_u64(executable.deadline);
+        w.write_len(executable.bounds.len());
+        for bound in &executable.bounds {
+            write_step_bound(&mut w, bound);
+        }
+        w.write_len(executable.code_pins.len());
+        for pin in &executable.code_pins {
+            pin.write_canonical(&mut w);
+        }
+        ExecutableId(w.finalize())
+    }
+
+    /// The approval digest of a plan, which is its run id (§7.1, DD-38).
+    ///
+    /// Intent id, executable ids in order, fee ceilings by ascending chain id, gas ceilings in
+    /// order, cancel fee ceilings by ascending chain id, expiry. [`PlanApproval::digest`] itself
+    /// is not read: `apply` recomputes the digest and compares (DD-36).
+    #[must_use]
+    pub fn compute_approval_digest(approval: &PlanApproval) -> RunId {
+        let mut w = CanonicalWriter::new(APPROVAL_DOMAIN);
+        w.write_b256(approval.intent_id.0);
+        w.write_len(approval.executables.len());
+        for executable in &approval.executables {
+            w.write_b256(executable.id.0);
+        }
+        write_fee_ceilings(&mut w, &approval.fee_ceilings);
+        w.write_len(approval.executables.len());
+        for executable in &approval.executables {
+            w.write_u64(executable.gas_ceiling);
+        }
+        write_fee_ceilings(&mut w, &approval.cancel_fee_ceilings);
+        w.write_u64(approval.expires_at_unix);
+        RunId(w.finalize())
+    }
+
+    /// Chain id, sender, nonce, target, value, calldata.
+    fn eoa_header(chain: Chain, tx: &EoaTx) -> CanonicalWriter {
+        let mut w = CanonicalWriter::new(EOA_EXECUTABLE_DOMAIN);
+        chain.write_canonical(&mut w);
+        w.write_address(tx.from)
+            .write_u64(tx.nonce)
+            .write_address(tx.to)
+            .write_u256(tx.value)
+            .write_bytes(&tx.data);
+        w
+    }
+
+    /// Chain id, Safe pin, submitter, Safe transaction, its hash, inner calls.
+    fn safe_header(chain: Chain, safe: &SafeExecutable) -> CanonicalWriter {
+        let mut w = CanonicalWriter::new(SAFE_EXECUTABLE_DOMAIN);
+        chain.write_canonical(&mut w);
+        safe.safe.write_canonical(&mut w);
+        w.write_address(safe.submitter);
+        match &safe.tx {
+            SafeTx::Batch { multisend, data } => {
+                w.write_u8(0).write_address(*multisend).write_bytes(data);
+            }
+            SafeTx::Rejection => {
+                w.write_u8(1);
+            }
+        }
+        w.write_b256(safe.safe_tx_hash);
+        w.write_len(safe.inner.len());
+        for call in &safe.inner {
+            w.write_address(call.to)
+                .write_u256(call.value)
+                .write_bytes(&call.data);
+        }
+        w
+    }
+
+    /// Per chain in ascending numeric id ([`Chain::ALL`]'s order): chain id, `maxFeePerGas`,
+    /// `maxPriorityFeePerGas`.
+    fn write_fee_ceilings(w: &mut CanonicalWriter, ceilings: &BTreeMap<Chain, FeeCeiling>) {
+        w.write_len(ceilings.len());
+        for (chain, ceiling) in Chain::ALL
+            .iter()
+            .filter_map(|chain| ceilings.get(chain).map(|ceiling| (chain, ceiling)))
+        {
+            chain.write_canonical(w);
+            w.write_u128(ceiling.max_fee_per_gas)
+                .write_u128(ceiling.max_priority_fee_per_gas);
+        }
+    }
+
+    /// The bound (tag and fields), then its mode (tag and fields).
+    fn write_step_bound(w: &mut CanonicalWriter, step_bound: &StepBound) {
+        write_bound_kind(w, &step_bound.bound);
+        write_mode(w, &step_bound.mode);
+    }
+
+    /// Fixed wire tags, never renumbered: `0` max spent, `1` min received, `2` deadline, `3`
+    /// recipient, `4` code identity.
+    fn write_bound_kind(w: &mut CanonicalWriter, bound: &BoundKind) {
+        match bound {
+            BoundKind::MaxSpent { asset, amount } => {
+                w.write_u8(0);
+                asset.write_canonical(w);
+                w.write_u256(*amount);
+            }
+            BoundKind::MinReceived {
+                asset,
+                amount,
+                class,
+            } => {
+                w.write_u8(1);
+                asset.write_canonical(w);
+                w.write_u256(*amount).write_u8(yield_class_tag(*class));
+            }
+            BoundKind::Deadline { unix } => {
+                w.write_u8(2).write_u64(*unix);
+            }
+            BoundKind::Recipient { address } => {
+                w.write_u8(3).write_address(*address);
+            }
+            BoundKind::CodeIdentity { address, pin } => {
+                w.write_u8(4).write_address(*address);
+                pin.write_canonical(w);
+            }
+        }
+    }
+
+    /// Fixed wire tags, never renumbered: `0` guard, `1` native argument, `2` native check, `3`
+    /// allowance, `4` simulation only.
+    fn write_mode(w: &mut CanonicalWriter, mode: &EnforcementMode) {
+        match mode {
+            EnforcementMode::BatchGuard { guard_call, check } => {
+                w.write_u8(0)
+                    .write_u16(*guard_call)
+                    .write_u8(guard_section_tag(check.section))
+                    .write_u16(check.index);
+            }
+            EnforcementMode::NativeArg { call, path } => {
+                w.write_u8(1).write_u16(*call).write_str(path.as_str());
+            }
+            EnforcementMode::NativeCheck { call, command } => {
+                w.write_u8(2).write_u16(*call).write_u16(*command);
+            }
+            EnforcementMode::Allowance { approval_call } => {
+                w.write_u8(3).write_u16(*approval_call);
+            }
+            EnforcementMode::SimulationGateOnly(reason) => {
+                w.write_u8(4).write_u8(sim_only_tag(*reason));
+            }
+        }
+    }
+
+    /// Fixed wire tags, never renumbered: `0` market, `1` protocol rate, `2` discovered.
+    const fn yield_class_tag(class: YieldClass) -> u8 {
+        match class {
+            YieldClass::Market => 0,
+            YieldClass::ProtocolRate => 1,
+            YieldClass::Discovered => 2,
+        }
+    }
+
+    /// Fixed wire tags of [`SimOnlyReason`], never renumbered (today its declaration order).
+    const fn sim_only_tag(reason: SimOnlyReason) -> u8 {
+        match reason {
+            SimOnlyReason::CodeIdentityOnEoa => 0,
+            SimOnlyReason::ProxyImplementationSlot => 1,
+            SimOnlyReason::NativePrecompile => 2,
+            SimOnlyReason::NonTokenReceipt => 3,
+            SimOnlyReason::ProtocolRateOnEoa => 4,
+            SimOnlyReason::NoDeadlineArg => 5,
+        }
+    }
+
+    /// Fixed wire tags of [`GuardSection`], never renumbered (today its declaration order).
+    const fn guard_section_tag(section: GuardSection) -> u8 {
+        match section {
+            GuardSection::Deadline => 0,
+            GuardSection::Codehash => 1,
+            GuardSection::Beacon => 2,
+            GuardSection::BalanceFloor => 3,
+            GuardSection::ZeroAllowance => 4,
+            GuardSection::MaxSpend => 5,
+            GuardSection::BalanceDelta => 6,
+            GuardSection::SnapshotMaxSpend => 7,
+            GuardSection::SnapshotBalanceDelta => 8,
+        }
+    }
+}

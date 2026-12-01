@@ -70,6 +70,14 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 
 Structured resumption snapshots so any agent or fresh conversation can pick up cleanly without re-discovering context:
 
+### Atomic strategy transitions
+
+- Branch `feat/ds-atomic-strategies` preserves the specification, HCL, standalone receiver source, signed-fork runner, receipt summaries and SMT model from the handoff. The source baseline is `origin/main` at `64a2366`. The original handoff files remain in the primary worktree.
+- The atomic branch incorporates the local schema-v2 model, grammar and recipe work, typed diff, EOA lowering and execution gate, and receipt-backed state store. It adds provider resource declarations and dependency-ordered observations against the verified ABI registry. The [integration map](plan/ATOMIC_STRATEGY_IMPLEMENTATION.md#production-dependencies) records each source branch and the remaining connection points.
+- D1 confines first-party Solidity to the post-condition guard. Admit a flash candidate only when pinned account and provider capabilities already supply its callback authority. The existing Safe MultiSend path and Makina encoder each need their own account-specific proof before admission. [Authority boundaries](plan/ATOMIC_STRATEGY_IMPLEMENTATION.md#account-authority)
+- [Prototype evidence](examples/atomic-strategies/README.md) covers opening and closing two topologies on Ethereum and Base. The combined branch passed 1,540 workspace tests with six skipped. A slower Ethereum replay still hit public archive rate limits.
+- Resume at provider action binding and schema-v2 strategy admission. Both are needed to drive the integrated diff, lowering and state APIs from HCL. Safe and Makina callback authority and the signed production REVM and fork round trips still require verification.
+
 ### Phase 6 — Active Checkpoints (`declarative-desired-state`, from `main` `6002a32`)
 
 #### Safe projected debit coverage

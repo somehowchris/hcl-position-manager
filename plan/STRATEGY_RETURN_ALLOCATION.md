@@ -2,6 +2,8 @@
 
 **Status** · Implementation proposal with a runnable [HCL experiment](../examples/strategy-returns/README.md). NVDAc collateral financing a USDC yield sleeve is one acceptance case. The same primitives cover unlevered, nested, leveraged and cross-chain strategies.
 
+For the execution semantics of leveraged opens and unwinds, see the [atomic strategy specification](ATOMIC_STRATEGY_SPEC.md) and [implementation plan](ATOMIC_STRATEGY_IMPLEMENTATION.md).
+
 ## Strategy and policy model
 
 Reuse HPM’s observed ownership and liability graph, desired-state planner, and versioned policy model. A strategy groups named legs over chain-qualified position and asset identities. A leg can hold or supply assets, post collateral, borrow, deploy capital, or own a downstream exposure. A policy declares what returns may fund, which assets and accounts may receive them, and when a change is worth making. Each round lowers into a finite action DAG. A feedback loop carries state from one confirmed round to a later evaluation. Recursive same-round strategies require an explicit bound and a finite expansion whose intermediate operations are valid. [Position accounting](../docs/specs/04-position-accounting.md) · [Versioned policies](../docs/specs/12-versioned-policy-and-autocompounding.md)

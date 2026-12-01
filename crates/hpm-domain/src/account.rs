@@ -20,7 +20,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::canonical::CanonicalWriter;
 use crate::diag::DiagCode;
-use crate::policy::{deserialize_unique_set, write_len};
+use crate::policy::deserialize_unique_set;
 
 /// Code at an account address, observed at the pinned block and at every gate.
 #[expect(
@@ -254,7 +254,7 @@ impl SafePin {
             .write_address(self.singleton)
             .write_b256(self.singleton_codehash)
             .write_b256(self.proxy_codehash);
-        write_len(w, self.owners.len());
+        w.write_len(self.owners.len());
         for (&owner, code) in &self.owners {
             w.write_address(owner);
             code.write_canonical(w);
@@ -268,7 +268,7 @@ impl SafePin {
 
 /// Writes a `u32` count, then the addresses in ascending order.
 fn write_addresses(w: &mut CanonicalWriter, addresses: &BTreeSet<Address>) {
-    write_len(w, addresses.len());
+    w.write_len(addresses.len());
     for &address in addresses {
         w.write_address(address);
     }

@@ -3023,10 +3023,13 @@ dependencies = [
 name = "hpm-execution-ir"
 version = "0.1.0"
 dependencies = [
+ "alloy-json-abi",
  "alloy-primitives",
  "bytes",
  "hpm-domain",
+ "proptest",
  "serde",
+ "serde_json",
  "smallvec",
  "thiserror 2.0.21",
 ]
@@ -3313,6 +3316,9 @@ dependencies = [
  "hpm-rpc",
  "hpm-sim",
  "parking_lot",
+ "proptest",
+ "redb",
+ "serde",
  "serde_json",
  "smallvec",
  "tempfile",

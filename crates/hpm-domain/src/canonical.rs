@@ -45,6 +45,17 @@ impl CanonicalWriter {
         self
     }
 
+    /// Writes a collection count as a little-endian `u32`, the width of every count in the v1
+    /// mandate hash and the v2 intent id (design §5.4.4).
+    ///
+    /// A count above `u32::MAX` saturates to `u32::MAX`, so two such counts would share an
+    /// encoding. No type bounds its collections that tightly; the saturation is unreachable in
+    /// practice only because no digested value (a mandate, an observation, an intent set) holds
+    /// four billion elements.
+    pub fn write_len(&mut self, len: usize) -> &mut Self {
+        self.write_u32(u32::try_from(len).unwrap_or(u32::MAX))
+    }
+
     /// Writes a little-endian `u128`.
     pub fn write_u128(&mut self, v: u128) -> &mut Self {
         self.hasher.update(&v.to_le_bytes());

@@ -46,5 +46,22 @@ pub use signer::{
     sign_sealed_tx_to_raw_rlp, verify_signed_tx_matches_sealed,
 };
 
+// Desired-state execution (design §5.10): the executable gate, per-executable submission and
+// encrypted keystores.
+pub use broadcaster::SubmitOutcome;
+pub use error::{
+    ApprovalMismatchReason, CeilingBreach, EnvelopeField, ExpiryWitness, FeeKind,
+    GateFailureReason, OrderFailureReason,
+};
+pub use gate::{
+    AuthorisedAttempt, ExecutableAuthorization, MAX_GATE_AGE_SECS, ReplacementAuthorization,
+    verify_cancel, verify_executable_gate, verify_reprice,
+};
+pub use journal::{AttemptKind, ExecutableRecord, ReceiptLog, SupersededAttempt, executable_row};
+pub use signer::{
+    CANCEL_GAS_LIMIT, SignedEnvelope, TxFees, cancel_tx, sign_cancel, sign_eoa_executable,
+    write_encrypted_keystore,
+};
+
 /// Canonical schema version for execution receipts.
 pub const EXEC_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;

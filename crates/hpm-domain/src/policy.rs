@@ -725,12 +725,12 @@ impl MandateV2 {
 
         let mut chain_ids: Vec<u64> = parts.chains.iter().map(|c| c.chain_id().0).collect();
         chain_ids.sort_unstable();
-        write_len(&mut w, chain_ids.len());
+        w.write_len(chain_ids.len());
         for id in chain_ids {
             w.write_u64(id);
         }
 
-        write_len(&mut w, parts.protocols.len());
+        w.write_len(parts.protocols.len());
         for slug in &parts.protocols {
             w.write_str(slug);
         }
@@ -750,7 +750,7 @@ impl MandateV2 {
             }
         }
 
-        write_len(&mut w, parts.recipients.len());
+        w.write_len(parts.recipients.len());
         for (name, recipient) in &parts.recipients {
             w.write_str(name);
             recipient.write_canonical(&mut w);
@@ -758,7 +758,7 @@ impl MandateV2 {
 
         let mut caps: Vec<&OutflowCap> = parts.outflow_caps.iter().collect();
         caps.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-        write_len(&mut w, caps.len());
+        w.write_len(caps.len());
         for cap in caps {
             cap.write_canonical(&mut w);
         }
@@ -893,12 +893,6 @@ const fn token_of(asset: AssetId) -> Option<Address> {
         AssetKind::Native => None,
         AssetKind::Erc20(address) => Some(address),
     }
-}
-
-/// Writes a collection count as a `u32`, the width of every count in the v1 mandate hash and
-/// the intent id (design §5.4.4).
-pub(crate) fn write_len(w: &mut CanonicalWriter, len: usize) {
-    w.write_u32(u32::try_from(len).unwrap_or(u32::MAX));
 }
 
 /// Writes the chain id, then `0` for the native asset or `1` and the token address.

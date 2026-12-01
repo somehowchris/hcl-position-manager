@@ -1,0 +1,152 @@
+{
+  "chain": 8453,
+  "pin": {
+    "block": 64432506,
+    "hash": "0x2b0588010af9decee41d25d42241aa5b3736579246b804655e73f82ffc420d65",
+    "aave": "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5",
+    "weth": "0x4200000000000000000000000000000000000006",
+    "usdc": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "router": "0x2626664c2603336E57B271c5C0b26F421741e481",
+    "market": "0x8793cf302b8ffd655ab97bd1c695dbd967807e8367a65cb2f4edaf1380ba1bda"
+  },
+  "results": {
+    "one_venue": {
+      "deployment": {
+        "hash": "0x23a56165a801fcb02a85f4b46afafbf6b9ecef69cc95a0e5f846c3127455753c",
+        "block_hash": "0xda9615df39cb26e958f677c4fbbc628f11be27b95cde121c3afefe2dd1aafad9",
+        "input_hash": "0x2c9bf4a0572327dba27290d88413a1067689d7070394a37065d134bdb34f8d37",
+        "gas": 3479365,
+        "status": 1,
+        "logs": 0
+      },
+      "opening": {
+        "hash": "0x54f894981e47d177188dd114f87600d689a9504c59806d3207e346bdfd8f7105",
+        "block_hash": "0xcd5d78e167e11724929ec38973d63e1d5070685694590e93ddb7f71b1a9834b7",
+        "input_hash": "0xfccafb3ba7b219debfd4e37700ec0647754e413170ca836af5188ce9a7937c36",
+        "gas": 442924,
+        "status": 1,
+        "logs": 19
+      },
+      "closing": {
+        "hash": "0xc5d05762dc1ad1cb549a390dd793dfbb60a4e4cfee1555c0ef6bdac9e8fbbcfe",
+        "block_hash": "0x743fe0f7cf304c2c43739648e7d8940f5819490478e35dc3394aa3822fe06821",
+        "input_hash": "0xde54c73837f6032c8b21e9a83d4fcc70fde98a6e2caaa5f461eaf2bb91f61e1a",
+        "gas": 370037,
+        "status": 1,
+        "logs": 20
+      },
+      "opened_balances": [
+        1499999999999999999,
+        0,
+        500250000000000001,
+        0,
+        0
+      ],
+      "owner_output": [
+        999492500302275484,
+        0
+      ],
+      "reverted_open": {
+        "hash": "0xc20cf3e422320eb4ab987f1b41fec714c978e7bf58a5274a380be740eb34f189",
+        "block_hash": "0x10efd568cfad75d28a14d0b1b970afcef4f3bfefede28b77e81b4f2ed86fdf28",
+        "input_hash": "0xe37d34a8d368a0e8285512e6d66dc2981cb9350e5bb1a5339ac71918b4d38df2",
+        "gas": 523814,
+        "status": 0,
+        "logs": 0
+      },
+      "reverted_repay": {
+        "hash": "0x8d0c2a25125d3acc26863a680d1e4d2dda7ddfc9c967619c429b827f6eec0e22",
+        "block_hash": "0xff724397b333fbbc47194c82518494b21368296d048838feed2a419364ce2bc6",
+        "input_hash": "0x934decc0aa4c522425c8c61acf925339e8d383c803948acf668bb42d59225f0b",
+        "gas": 169926,
+        "status": 0,
+        "logs": 0
+      },
+      "reverted_unwind": {
+        "hash": "0x080411862b207e4e3eba565903182872f244501c62afb9d45d4e412ea05400d3",
+        "block_hash": "0xcfe6e616fe403bd6cb8e86ac28bea304ff6206ab192e23465560a4f0acceaf46",
+        "input_hash": "0xd97c3644d884ce0c6364c37b1a0ee28728d9b57a6964e6011f51b06985733d58",
+        "gas": 413988,
+        "status": 0,
+        "logs": 0
+      },
+      "reverted_callback": {
+        "hash": "0xa0e6b223be5cd58ca077788571df8cc1c00323a55935aa91fb488ca1c98b0b1b",
+        "block_hash": "0x88c8dae14d70e80d88cee304d81e0fe71d50896a7731ed3592ea3bfe7fac91b3",
+        "input_hash": "0x382e034c6098128de2d1f2c922b8a157040d0b6eaefc459ccd67c7569d0dd1f6",
+        "gas": 23770,
+        "status": 0,
+        "logs": 0
+      }
+    },
+    "two_venues": {
+      "deployment": {
+        "hash": "0xa11f551a60f24f8328c0fa9daacb6135eec7e029ed6901b915f5b42b7731824e",
+        "block_hash": "0x03e581c0effc7fc9a2e41c268d180c80fc4971f6735804bf179375568efb9cd8",
+        "input_hash": "0xffd4ec8c8d010c7e24596eb8f92aed0eb26d6ee9ef65945771042a7acb7cd551",
+        "gas": 3604681,
+        "status": 1,
+        "logs": 0
+      },
+      "opening": {
+        "hash": "0xad6af254796cc3fc9995c4201133d585ba17bd45a617e024349a7a7375635633",
+        "block_hash": "0x14f4e769e0281c58840f13d0c47fabd98a3d8368cfaec0d3784eddba9eca4b5c",
+        "input_hash": "0x0f412b2db29205ecc08f3f633683a3fea850da60ff8e634561021ec69aa5e8d7",
+        "gas": 845980,
+        "status": 1,
+        "logs": 36
+      },
+      "closing": {
+        "hash": "0x5273b669f62c7809d29447c84060e14b52c35156581072c1895800118da6ff23",
+        "block_hash": "0xe88e4657af48c76464f9c7805682d18334eac5600add297af0bf661a16c9d840",
+        "input_hash": "0x46b7363795a9647b6587aba02b7e9395e96917774135e1743b121360bec7ff24",
+        "gas": 534775,
+        "status": 1,
+        "logs": 33
+      },
+      "opened_balances": [
+        399999999999999999,
+        499999999,
+        200000000000000001,
+        436777041188348,
+        800000000000000000
+      ],
+      "owner_output": [
+        1000000000039576467,
+        8252245
+      ],
+      "reverted_open": {
+        "hash": "0xe7b4ece2f3e7f556f845ef93e281f12f6d41a18ab0093da43e386d14329279c2",
+        "block_hash": "0xa09df8f2afb8d7681cfc599b1abcd5c6eb3c327397117a6c5c6f519cb4918d37",
+        "input_hash": "0x105ecc9744fa79df4a08a5ec7f42220582a1fb6695a539e08511260e59ec53ba",
+        "gas": 946847,
+        "status": 0,
+        "logs": 0
+      },
+      "reverted_repay": {
+        "hash": "0x590bcbd158cc072bce1fc5236857c8d8e498c4536e6d81ac1ecfb430fb2dca70",
+        "block_hash": "0xb3260366b20d7397b6140abf8029cb0d74a1a51bacc4ee12f31bc9d44f649632",
+        "input_hash": "0x9d544697164faeaf57f0cbe971851d91544265c6f87e87313a3c55ad8b328136",
+        "gas": 244066,
+        "status": 0,
+        "logs": 0
+      },
+      "reverted_unwind": {
+        "hash": "0x0a14c9d1d0b860d2fa161bc27c37d93a67d5b31a9bd55cf4b510e1321b638f51",
+        "block_hash": "0x8983d598fb51e327ec5539e4ffbbb8125ab03bd58a43405e45fff70fa3c5211e",
+        "input_hash": "0x508f1f5e48617c22b89776748272f1fd0400d8f3b4b71bf3f23fbe108344e48f",
+        "gas": 585871,
+        "status": 0,
+        "logs": 0
+      },
+      "reverted_callback": {
+        "hash": "0xf6975f056e0e399aa9797778f8e85f56eee82e1d70d6d339778fab66d3e8448a",
+        "block_hash": "0x8459ede2cb38e06459485a15ae675d67d1977a8401fbf72485481732d6bdff54",
+        "input_hash": "0x398ea9283995a3980de66302297c9a695c59d56e51d0e587e34844591c783710",
+        "gas": 22150,
+        "status": 0,
+        "logs": 0
+      }
+    }
+  }
+}
