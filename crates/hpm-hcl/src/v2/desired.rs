@@ -5,10 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{
-    AssetId, CanonicalWriter, Chain, DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel,
-    FileId, ResourceAddress, ResourceTypeRef, SourceFile, SourceSpan,
+    AssetId, AssetKind, CanonicalWriter, Chain, DiagCode, Diagnostic, DiagnosticEnvelope,
+    DiagnosticLabel, FileId, ResourceAddress, ResourceTypeRef, SourceFile, SourceSpan,
 };
 use hpm_execution_ir::model::{
     AccountDecl, AttrName, AttrRole, AttrValue, DesiredResource, DesiredState, InitialFunding,
@@ -1102,8 +1102,268 @@ fn compile_non_quantity_attr(
             }
             Some(AttrValue::Enum(s))
         }
+        SchemaField::PoolKey => {
+            compile_pool_key_attr(arena, key, expr_id, span, chain, env, diagnostics)
+        }
+        SchemaField::TickRange => {
+            compile_tick_range_attr(arena, key, expr_id, span, env, diagnostics)
+        }
         SchemaField::Quantity { .. } => None,
     }
+}
+
+fn push_e3107(diagnostics: &mut DiagnosticEnvelope, span: SourceSpan, msg: impl Into<String>) {
+    diagnostics.push(Diagnostic::new(DiagCode::E3107, msg.into()).with_span(span));
+}
+
+fn compile_pool_key_attr(
+    arena: &AstArena,
+    key: &str,
+    expr_id: ExprId,
+    span: SourceSpan,
+    chain: Chain,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<AttrValue> {
+    let expr = arena.get_expr(expr_id)?;
+    let ExprKind::Object(entries) = expr.kind else {
+        push_e3107(
+            diagnostics,
+            span,
+            format!(
+                "attribute `{key}` expects a pool_key object `{{ token0 = asset.<a0>, token1 = asset.<a1>, tick_spacing = <int> }}`"
+            ),
+        );
+        return None;
+    };
+    let (mut token0_id, mut token1_id, mut spacing_id) = (None, None, None);
+    for entry in arena.object_entries(entries) {
+        let field_name = match entry.key {
+            ObjectKeyKind::Ident(sym) => arena.resolve(sym),
+            ObjectKeyKind::Expr(k) => arena.get_expr(k).and_then(|e| match e.kind {
+                ExprKind::String(sym) => arena.resolve(sym),
+                _ => None,
+            }),
+        };
+        match field_name {
+            Some("token0") => token0_id = Some(entry.value),
+            Some("token1") => token1_id = Some(entry.value),
+            Some("tick_spacing") => spacing_id = Some(entry.value),
+            Some(other) => {
+                push_e3107(
+                    diagnostics,
+                    entry.key_span,
+                    format!("unknown field `{other}` in pool_key attribute `{key}`"),
+                );
+                return None;
+            }
+            None => {
+                push_e3107(diagnostics, entry.key_span, "invalid field key in pool_key");
+                return None;
+            }
+        }
+    }
+    let (Some(tok0_expr), Some(tok1_expr), Some(spacing_expr)) = (token0_id, token1_id, spacing_id)
+    else {
+        push_e3107(
+            diagnostics,
+            span,
+            format!("pool_key attribute `{key}` requires `token0`, `token1`, and `tick_spacing`"),
+        );
+        return None;
+    };
+    let token0 =
+        resolve_erc20_pool_token(arena, tok0_expr, span, chain, "token0", env, diagnostics)?;
+    let token1 =
+        resolve_erc20_pool_token(arena, tok1_expr, span, chain, "token1", env, diagnostics)?;
+    if token0 == token1 {
+        push_e3107(
+            diagnostics,
+            span,
+            format!(
+                "pool_key attribute `{key}` cannot use the same token for `token0` and `token1`"
+            ),
+        );
+        return None;
+    }
+    if token0 > token1 {
+        push_e3107(
+            diagnostics,
+            span,
+            format!(
+                "pool_key attribute `{key}` requires canonical address order (`token0 < token1`)"
+            ),
+        );
+        return None;
+    }
+    let tick_spacing = eval_i32_field(arena, spacing_expr, span, "tick_spacing", env, diagnostics)?;
+    if tick_spacing <= 0 || tick_spacing > 8_388_607 {
+        push_e3107(
+            diagnostics,
+            span,
+            format!("`tick_spacing` in `{key}` must be a positive int24, got {tick_spacing}"),
+        );
+        return None;
+    }
+    Some(AttrValue::PoolKey {
+        token0,
+        token1,
+        tick_spacing,
+    })
+}
+
+fn resolve_erc20_pool_token(
+    arena: &AstArena,
+    expr_id: ExprId,
+    span: SourceSpan,
+    chain: Chain,
+    field: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Address> {
+    let val = eval_const(arena, expr_id, env, diagnostics)?;
+    let ConstValue::AssetRef { asset_id, .. } = val else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3107,
+                format!("pool_key `{field}` must reference an `asset.<name>`"),
+            )
+            .with_span(span),
+        );
+        return None;
+    };
+    if asset_id.chain != chain {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3020,
+                format!(
+                    "pool_key `{field}` asset `{asset_id}` is on `{}` instead of position chain `{}`",
+                    asset_id.chain.slug(),
+                    chain.slug()
+                ),
+            )
+            .with_span(span),
+        );
+        return None;
+    }
+    match asset_id.kind {
+        AssetKind::Erc20(addr) => Some(addr),
+        AssetKind::Native => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3107,
+                    format!("pool_key `{field}` must be an ERC-20 token, not native asset"),
+                )
+                .with_span(span),
+            );
+            None
+        }
+    }
+}
+
+fn compile_tick_range_attr(
+    arena: &AstArena,
+    key: &str,
+    expr_id: ExprId,
+    span: SourceSpan,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<AttrValue> {
+    let expr = arena.get_expr(expr_id)?;
+    let ExprKind::Object(entries) = expr.kind else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3107,
+                format!("attribute `{key}` expects a tick_range object `{{ lower = <int>, upper = <int> }}`"),
+            )
+            .with_span(span),
+        );
+        return None;
+    };
+    let mut lower_id: Option<ExprId> = None;
+    let mut upper_id: Option<ExprId> = None;
+    for entry in arena.object_entries(entries) {
+        let field_name = match entry.key {
+            ObjectKeyKind::Ident(sym) => arena.resolve(sym),
+            ObjectKeyKind::Expr(k) => arena.get_expr(k).and_then(|e| match e.kind {
+                ExprKind::String(sym) => arena.resolve(sym),
+                _ => None,
+            }),
+        };
+        match field_name {
+            Some("lower") => lower_id = Some(entry.value),
+            Some("upper") => upper_id = Some(entry.value),
+            Some(other) => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3107,
+                        format!("unknown field `{other}` in tick_range attribute `{key}`"),
+                    )
+                    .with_span(entry.key_span),
+                );
+                return None;
+            }
+            None => {
+                diagnostics.push(
+                    Diagnostic::new(DiagCode::E3107, "invalid field key in tick_range")
+                        .with_span(entry.key_span),
+                );
+                return None;
+            }
+        }
+    }
+    let (Some(lo_id), Some(hi_id)) = (lower_id, upper_id) else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3107,
+                format!("tick_range attribute `{key}` requires both `lower` and `upper`"),
+            )
+            .with_span(span),
+        );
+        return None;
+    };
+    let lower = eval_i32_field(arena, lo_id, span, "lower", env, diagnostics)?;
+    let upper = eval_i32_field(arena, hi_id, span, "upper", env, diagnostics)?;
+    if lower >= upper || lower < -8_388_608 || upper > 8_388_607 {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3107,
+                format!(
+                    "tick_range attribute `{key}` requires int24 bounds with `lower < upper`, got [{lower}, {upper}]"
+                ),
+            )
+            .with_span(span),
+        );
+        return None;
+    }
+    Some(AttrValue::TickRange { lower, upper })
+}
+
+fn eval_i32_field(
+    arena: &AstArena,
+    expr_id: ExprId,
+    span: SourceSpan,
+    field: &str,
+    env: &EvalEnv,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<i32> {
+    let val = eval_const(arena, expr_id, env, diagnostics)?;
+    let parsed = match val {
+        ConstValue::Int256(n) => i32::try_from(n).ok(),
+        ConstValue::Uint256(u) => i32::try_from(u).ok(),
+        _ => None,
+    };
+    if let Some(v) = parsed {
+        return Some(v);
+    }
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E3107,
+            format!("field `{field}` must be an integer fitting in int24"),
+        )
+        .with_span(span),
+    );
+    None
 }
 
 #[expect(

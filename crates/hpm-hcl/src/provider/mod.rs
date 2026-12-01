@@ -8,10 +8,13 @@
 
 mod action;
 mod calls;
+mod discover;
 mod import;
 mod namespaces;
 mod observe;
+mod receipt;
 mod resource;
+mod venue;
 
 pub use action::{
     ActionBoundKind, ActionBoundSpec, ActionCallSpec, ApproveRecipe, BoundBySpec, FlowRecipe,
@@ -19,21 +22,36 @@ pub use action::{
     YieldEnforcementMode, YieldRecipe,
 };
 pub use calls::{ProviderCall, ProviderPin};
+pub use discover::ProviderDiscover;
 pub use import::{ImportRefuse, ProviderImport, ProviderValuation};
 pub use namespaces::{CallNamespace, ProviderNamespaces};
-pub use observe::{ProviderObservation, ProviderRead, ReadRequirement};
-pub use resource::{CompiledResource, QuantityUnit, ResourceHeader, SchemaField};
+pub use observe::{ProviderObservation, ProviderRead, ProviderReadKind, ReadRequirement};
+pub use receipt::{BindsSpec, YieldAssetForm, YieldsDiscoveredSpec};
+pub use resource::{
+    ClmmPairFunding, CompiledAbsorbs, CompiledResource, FundingRecipe, QuantityUnit,
+    ResourceHeader, SchemaField,
+};
+pub use venue::{CompiledVenue, VenueFacts};
+
+pub(crate) fn copy_event(event: &alloy_json_abi::Event) -> alloy_json_abi::Event {
+    receipt::copy_event(event)
+}
+
+pub(crate) fn copy_venue_spec(spec: &VenueSpec) -> VenueSpec {
+    venue::copy_venue_spec(spec)
+}
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256};
 use hpm_domain::{
-    CanonicalWriter, Chain, DiagCode, Diagnostic, DiagnosticEnvelope, ResourceTypeRef, SourceFile,
-    SourceSpan,
+    BlockRef, CanonicalWriter, Chain, DiagCode, Diagnostic, DiagnosticEnvelope, ResourceTypeRef,
+    SourceFile, SourceSpan,
 };
 use hpm_execution_ir::model::{
-    AttrName, AttrSpec, ResourceSpec, ResourceSpecs, TransitionKey, VenueSpec,
+    AttrName, AttrSpec, DesiredState, PoolKindSlug, ReadBatch, ReadResult, ResourceSpec,
+    ResourceSpecs, TransitionKey, VenueSeeds, VenueSpec,
 };
 use hpm_registry::ContractRegistry;
 use sha2::{Digest, Sha256};
@@ -74,6 +92,8 @@ pub struct CompiledProvider {
     pub namespaces: ProviderNamespaces,
     /// Compiled resource declarations keyed by resource name.
     pub resources: BTreeMap<String, CompiledResource>,
+    /// Compiled swap venues keyed by `(chain, venue_name)`.
+    pub venues: BTreeMap<(Chain, String), CompiledVenue>,
 }
 
 /// Immutable, order-invariant library of compiled provider modules (design §5.1).
@@ -88,6 +108,7 @@ pub struct ProviderLibrary {
     digest: B256,
     providers_by_source: BTreeMap<String, CompiledProvider>,
     alias_to_source: BTreeMap<String, String>,
+    venues_by_chain: BTreeMap<Chain, Vec<VenueSpec>>,
 }
 
 const EMPTY_VENUES: &[VenueSpec] = &[];
@@ -112,6 +133,7 @@ impl ProviderLibrary {
 
         let mut specs = ResourceSpecs::new();
         let mut module_hashes = Vec::with_capacity(providers_by_source.len());
+        let mut venues_by_chain: BTreeMap<Chain, Vec<VenueSpec>> = BTreeMap::new();
         let mut writer = CanonicalWriter::new("hpm.dev/v2/providers");
         writer.write_len(providers_by_source.len());
 
@@ -124,6 +146,12 @@ impl ProviderLibrary {
                 let key = copy_type_ref(&compiled_res.header.spec.type_ref);
                 specs.insert(key, spec_copy);
             }
+            for ((chain, _), compiled_venue) in &provider.venues {
+                venues_by_chain
+                    .entry(*chain)
+                    .or_default()
+                    .push(copy_venue_spec(&compiled_venue.spec));
+            }
         }
 
         Self {
@@ -132,6 +160,7 @@ impl ProviderLibrary {
             digest: writer.finalize(),
             providers_by_source,
             alias_to_source,
+            venues_by_chain,
         }
     }
 
@@ -194,9 +223,77 @@ impl ProviderLibrary {
         self.providers_by_source.get(source)
     }
 
-    /// Returns compiled swap venues for `chain` (empty until PR-37).
-    pub fn venues(&self, _chain: Chain) -> core::slice::Iter<'_, VenueSpec> {
-        EMPTY_VENUES.iter()
+    /// Returns compiled swap venues for `chain`.
+    pub fn venues(&self, chain: Chain) -> core::slice::Iter<'_, VenueSpec> {
+        self.venues_by_chain
+            .get(&chain)
+            .map_or_else(|| EMPTY_VENUES.iter(), |v| v.iter())
+    }
+
+    /// Looks up a compiled venue and its owning provider on `chain` by venue name.
+    #[must_use]
+    pub fn compiled_venue_with_provider(
+        &self,
+        chain: Chain,
+        venue_name: &str,
+    ) -> Option<(&CompiledVenue, &CompiledProvider)> {
+        for provider in self.providers_by_source.values() {
+            if let Some(v) = provider
+                .venues
+                .iter()
+                .find(|((c, n), _)| *c == chain && n.as_str() == venue_name)
+                .map(|(_, v)| v)
+            {
+                return Some((v, provider));
+            }
+        }
+        None
+    }
+
+    /// Collects all compiled venues on `chain` in canonical module order.
+    fn compiled_venues_on(&self, chain: Chain) -> Vec<&CompiledVenue> {
+        let mut out = Vec::new();
+        for provider in self.providers_by_source.values() {
+            for ((c, _), v) in &provider.venues {
+                if *c == chain {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns candidate pool seeds for the pool-state snapshot on `chain` (design §5.1).
+    #[must_use]
+    pub fn venue_seeds(&self, chain: Chain, desired: &DesiredState) -> VenueSeeds {
+        let venues = self.compiled_venues_on(chain);
+        venue::build_venue_seeds(&venues, chain, desired)
+    }
+
+    /// Builds a deduplicated [`ReadBatch`] for eligibility, TWAP, fee caps, and same-block
+    /// code pins (`clone_of` reads both pool and implementation bytecode) for `pools` at `block`.
+    #[must_use]
+    pub fn venue_reads(
+        &self,
+        block: BlockRef,
+        pools: &[(Address, PoolKindSlug)],
+        window_secs: u32,
+    ) -> ReadBatch {
+        let venues = self.compiled_venues_on(block.chain);
+        venue::build_venue_reads(&venues, block, pools, window_secs)
+    }
+
+    /// Decodes [`ReadResult`]s produced for [`Self::venue_reads`] into [`VenueFacts`].
+    #[must_use]
+    pub fn decode_venue_reads(
+        &self,
+        chain: Chain,
+        pools: &[(Address, PoolKindSlug)],
+        window_secs: u32,
+        results: &[ReadResult],
+    ) -> VenueFacts {
+        let venues = self.compiled_venues_on(chain);
+        venue::decode_venue_read_results(&venues, chain, pools, window_secs, results)
     }
 }
 
@@ -231,6 +328,7 @@ pub fn compile_provider(
 
     let mut protocol: Option<ProtocolMetadata> = None;
     let mut resources = BTreeMap::new();
+    let mut venues = BTreeMap::new();
 
     for block in arena.blocks(&arena.top_blocks) {
         match block.kind {
@@ -270,15 +368,35 @@ pub fn compile_provider(
                     Err(diag) => diagnostics.push(diag),
                 }
             }
+            BlockKind::Venue => match venue::compile_venue(arena, block, &namespaces) {
+                Ok(compiled_venues) => {
+                    for compiled in compiled_venues {
+                        let key = (
+                            compiled.spec.chain,
+                            String::from(compiled.spec.name.as_str()),
+                        );
+                        match venues.entry(key) {
+                            Entry::Vacant(entry) => {
+                                entry.insert(compiled);
+                            }
+                            Entry::Occupied(entry) => diagnostics.push(error(
+                                DiagCode::E2105,
+                                block.ident_span,
+                                format!(
+                                    "provider venue `{}` is declared more than once on {}",
+                                    entry.key().1,
+                                    entry.key().0
+                                ),
+                            )),
+                        }
+                    }
+                }
+                Err(diag) => diagnostics.push(diag),
+            },
             BlockKind::Object => diagnostics.push(error(
                 DiagCode::E1212,
                 block.ident_span,
                 "provider `object` blocks are not supported in this release",
-            )),
-            BlockKind::Venue => diagnostics.push(error(
-                DiagCode::E1212,
-                block.ident_span,
-                "provider `venue` blocks are not supported in this release",
             )),
             _ => {}
         }
@@ -295,6 +413,7 @@ pub fn compile_provider(
         protocol,
         namespaces,
         resources,
+        venues,
     })
 }
 

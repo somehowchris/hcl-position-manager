@@ -2,9 +2,9 @@
 //! dispatched by a `match` on [`BuiltinId`].
 //!
 //! The kernel-backed builtins (`weights_to_amounts`, `weights_observed`, `week_floor`,
-//! `ve_extension_weeks`, `ve_end_for_weeks`, `term_weeks`) land in PR-50 and `erc721_minted`
-//! with the receipt rules of PR-37; until then they are [`RESERVED_BUILTINS`], refused with
-//! `E1212`. Numeric builtins call `hpm-kernel`.
+//! `ve_extension_weeks`, `ve_end_for_weeks`, `term_weeks`) land in PR-50; until then they are
+//! [`RESERVED_BUILTINS`], refused with `E1212`. `erc721_minted` is a receipt expression allowed
+//! only inside a `binds` block (`E4102` elsewhere). Numeric builtins call `hpm-kernel`.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,14 +86,13 @@ pub enum BuiltinId {
 }
 
 /// Builtins of the design's table that later PRs implement; a recipe naming one is `E1212`.
-pub const RESERVED_BUILTINS: [&str; 7] = [
+pub const RESERVED_BUILTINS: [&str; 6] = [
     "term_weeks",
     "weights_to_amounts",
     "weights_observed",
     "week_floor",
     "ve_extension_weeks",
     "ve_end_for_weeks",
-    "erc721_minted",
 ];
 
 impl BuiltinId {

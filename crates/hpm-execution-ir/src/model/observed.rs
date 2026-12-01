@@ -523,6 +523,95 @@ impl WriteCanonical for PriceSource {
     }
 }
 
+/// Verified EIP-2535 Diamond facet entry committed inside [`ManifestProxyEvidence::Diamond`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedDiamondFacet {
+    /// Invoked 4-byte function selector.
+    pub selector: [u8; 4],
+    /// Verified live facet contract address.
+    pub facet_address: Address,
+    /// Verified live runtime bytecode `keccak256` at `facet_address`.
+    pub facet_codehash: B256,
+}
+
+impl WriteCanonical for VerifiedDiamondFacet {
+    fn write_canonical(&self, w: &mut CanonicalWriter) {
+        w.write_bytes(&self.selector)
+            .write_address(self.facet_address)
+            .write_b256(self.facet_codehash);
+    }
+}
+
+/// Live-verified proxy, beacon, delegate, or diamond facet evidence carried by
+/// [`CodeIdentity::Manifest`].
+///
+/// Legacy serialized observations without this field deserialize with `proxy: None` and fail
+/// closed whenever the manifest entry is a proxy, beacon, diamond, or EIP-7702 delegate.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed verified proxy evidence kinds covering single-impl proxies, beacons, and diamonds"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManifestProxyEvidence {
+    /// Verified single-implementation proxy or delegate (EIP-1967, EIP-1167 clone,
+    /// Compound `MTokenDelegator`, Compound Unitroller, or EIP-7702 delegated EOA).
+    SingleImpl {
+        /// Verified live implementation or delegate address.
+        implementation: Address,
+        /// Verified live runtime codehash of `implementation`.
+        implementation_codehash: B256,
+    },
+    /// Verified EIP-1967 Beacon proxy with pinned beacon and active implementation evidence.
+    Beacon {
+        /// Verified live beacon address from the EIP-1967 beacon slot.
+        beacon: Address,
+        /// Verified live runtime codehash of `beacon`.
+        beacon_codehash: B256,
+        /// Verified live implementation address returned by `beacon.implementation()`.
+        implementation: Address,
+        /// Verified live runtime codehash of `implementation`.
+        implementation_codehash: B256,
+    },
+    /// Verified EIP-2535 Diamond proxy facets (canonicalized in ascending order when digested).
+    Diamond {
+        /// Verified `(selector, facet_address, facet_codehash)` commitments.
+        facets: Vec<VerifiedDiamondFacet>,
+    },
+}
+
+impl WriteCanonical for ManifestProxyEvidence {
+    fn write_canonical(&self, w: &mut CanonicalWriter) {
+        match self {
+            Self::SingleImpl {
+                implementation,
+                implementation_codehash,
+            } => {
+                w.write_u8(0)
+                    .write_address(*implementation)
+                    .write_b256(*implementation_codehash);
+            }
+            Self::Beacon {
+                beacon,
+                beacon_codehash,
+                implementation,
+                implementation_codehash,
+            } => {
+                w.write_u8(1)
+                    .write_address(*beacon)
+                    .write_b256(*beacon_codehash)
+                    .write_address(*implementation)
+                    .write_b256(*implementation_codehash);
+            }
+            Self::Diamond { facets } => {
+                w.write_u8(2);
+                write_sorted(w, facets);
+            }
+        }
+    }
+}
+
 /// How the code at an address was identified.
 #[expect(
     clippy::exhaustive_enums,
@@ -531,12 +620,17 @@ impl WriteCanonical for PriceSource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CodeIdentity {
-    /// A contracts-manifest entry and its pinned code hash.
+    /// A contracts-manifest entry, its pinned outer code hash, and live-verified proxy/beacon/facet
+    /// evidence whenever the manifest entry delegates execution.
     Manifest {
         /// Manifest id.
         id: String,
         /// Pinned code hash.
         codehash: B256,
+        /// Live-verified proxy, beacon, or diamond facet evidence (`None` for non-proxy contracts
+        /// or legacy serialized observations that predate proxy evidence).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy: Option<Box<ManifestProxyEvidence>>,
     },
     /// An EIP-1167 clone of a pinned implementation.
     Clone {
@@ -562,8 +656,20 @@ pub enum CodeIdentity {
 impl WriteCanonical for CodeIdentity {
     fn write_canonical(&self, w: &mut CanonicalWriter) {
         match self {
-            Self::Manifest { id, codehash } => {
+            Self::Manifest {
+                id,
+                codehash,
+                proxy: None,
+            } => {
                 w.write_u8(0).write_str(id).write_b256(*codehash);
+            }
+            Self::Manifest {
+                id,
+                codehash,
+                proxy: Some(evidence),
+            } => {
+                w.write_u8(5).write_str(id).write_b256(*codehash);
+                evidence.write_canonical(w);
             }
             Self::Clone { implementation } => {
                 w.write_u8(1).write_address(*implementation);
@@ -882,6 +988,7 @@ mod tests {
                 CodeIdentity::Manifest {
                     id: "base.pool".into(),
                     codehash: B256::repeat_byte(0x0c),
+                    proxy: None,
                 },
             ),
             (
@@ -1421,5 +1528,84 @@ mod tests {
         let weights = WeightMap::new(vec![(POOL, hpm_domain::Bps::FULL)]).expect("valid");
         let exact = ObservedAttr::Exact(AttrValue::Weights(weights));
         assert_eq!(round_trip(&exact), exact);
+    }
+
+    #[test]
+    fn model_observed_manifest_proxy_evidence_round_trip_and_digest() {
+        // Legacy JSON lacking `proxy` deserializes cleanly with `proxy: None`.
+        let legacy_json = format!(
+            r#"{{"manifest":{{"id":"aave_v3_pool_base","codehash":"{}"}}}}"#,
+            B256::repeat_byte(0x0c)
+        );
+        let legacy: CodeIdentity =
+            serde_json::from_str(&legacy_json).expect("legacy manifest identity parses");
+        assert_eq!(
+            legacy,
+            CodeIdentity::Manifest {
+                id: "aave_v3_pool_base".into(),
+                codehash: B256::repeat_byte(0x0c),
+                proxy: None,
+            }
+        );
+
+        let single = CodeIdentity::Manifest {
+            id: "aave_v3_pool_base".into(),
+            codehash: B256::repeat_byte(0x0c),
+            proxy: Some(Box::new(ManifestProxyEvidence::SingleImpl {
+                implementation: POOL,
+                implementation_codehash: B256::repeat_byte(0x11),
+            })),
+        };
+        let beacon = CodeIdentity::Manifest {
+            id: "makina_yaaplc_machine_base".into(),
+            codehash: B256::repeat_byte(0x0c),
+            proxy: Some(Box::new(ManifestProxyEvidence::Beacon {
+                beacon: NFT,
+                beacon_codehash: B256::repeat_byte(0x22),
+                implementation: POOL,
+                implementation_codehash: B256::repeat_byte(0x11),
+            })),
+        };
+        let facet_a = VerifiedDiamondFacet {
+            selector: [0xaa, 0xbb, 0xcc, 0xdd],
+            facet_address: POOL,
+            facet_codehash: B256::repeat_byte(0x33),
+        };
+        let facet_b = VerifiedDiamondFacet {
+            selector: [0x11, 0x22, 0x33, 0x44],
+            facet_address: TOKEN,
+            facet_codehash: B256::repeat_byte(0x44),
+        };
+        let diamond_ab = CodeIdentity::Manifest {
+            id: "diamond_router".into(),
+            codehash: B256::repeat_byte(0x0c),
+            proxy: Some(Box::new(ManifestProxyEvidence::Diamond {
+                facets: vec![facet_a, facet_b],
+            })),
+        };
+        let diamond_ba = CodeIdentity::Manifest {
+            id: "diamond_router".into(),
+            codehash: B256::repeat_byte(0x0c),
+            proxy: Some(Box::new(ManifestProxyEvidence::Diamond {
+                facets: vec![facet_b, facet_a],
+            })),
+        };
+
+        for id in [&legacy, &single, &beacon, &diamond_ab] {
+            assert_eq!(&round_trip(id), id);
+        }
+
+        let digest_of = |id: &CodeIdentity| {
+            let mut w = CanonicalWriter::new("t");
+            id.write_canonical(&mut w);
+            w.finalize()
+        };
+        assert_ne!(digest_of(&legacy), digest_of(&single));
+        assert_ne!(digest_of(&single), digest_of(&beacon));
+        assert_eq!(
+            digest_of(&diamond_ab),
+            digest_of(&diamond_ba),
+            "diamond facet digest must be independent of input ordering"
+        );
     }
 }
