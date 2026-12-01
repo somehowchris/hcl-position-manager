@@ -131,6 +131,13 @@ pub struct GuardEvalContext<'a> {
     pub allowed_recipients: &'a BTreeSet<Address>,
     /// Verified runtime codehashes for called targets (`address -> expected codehash`).
     pub verified_codehashes: &'a BTreeMap<Address, B256>,
+    /// Verified EIP-7702 delegated EOA runtime delegate codehashes
+    /// (`eoa_address -> expected_delegate_runtime_codehash`) so REVM frames targeting an EIP-7702
+    /// EOA validate against the delegate bytecode hash rather than the 23-byte designator hash.
+    pub verified_eip7702_delegates: &'a BTreeMap<Address, B256>,
+    /// When `true` (e.g. under `RegistryEnforcement::RequireManifestForCertification`), an empty
+    /// `verified_codehashes` map NEVER skips `CALL`/`STATICCALL` frame verification.
+    pub require_all_contract_frames_verified: bool,
     /// Captured REVM call frames.
     pub call_frames: &'a [CallFrame],
     /// Detected Gnosis Safe `ExecutionFromModuleFailure` logs.
@@ -170,6 +177,10 @@ pub struct GuardEvalContext<'a> {
     /// Custody ERC-20 `balanceOf` verification failures on tokens touched by committed `Transfer`
     /// logs (`M14`: fail closed, never substitute log totals!).
     pub balance_of_failures: &'a [(Address, Address, String)],
+    /// Custody ERC-20 `allowance` verification failures on `(owner, token, spender)` triples
+    /// touched by committed `Approval` logs or `approve`/`increaseAllowance`/`permit` frames
+    /// (fail closed, never fall back to `0` or `last_logged`!).
+    pub allowance_failures: &'a [(Address, Address, Address, String)],
     /// Whether the simulation state DB carries an explicit pinned header (`FC-08` / `M13`).
     pub witness_pinning: WitnessPinningStatus,
 }
@@ -185,6 +196,7 @@ pub fn evaluate_all_guards(ctx: &GuardEvalContext<'_>) -> Result<Vec<AnomalyAler
 
     check_witness_pinning(ctx, &mut alerts, &mut alert_seq);
     check_balance_of_failures(ctx, &mut alerts, &mut alert_seq);
+    check_allowance_failures(ctx, &mut alerts, &mut alert_seq);
     check_net_base_drain(ctx, &mut alerts, &mut alert_seq)?;
     check_unpriced_custody_assets(ctx, &mut alerts, &mut alert_seq);
     check_postcondition_enforcement(ctx, &mut alerts, &mut alert_seq);
@@ -197,6 +209,29 @@ pub fn evaluate_all_guards(ctx: &GuardEvalContext<'_>) -> Result<Vec<AnomalyAler
     check_expected_output_slippage(ctx, &mut alerts, &mut alert_seq)?;
 
     Ok(alerts)
+}
+
+fn check_allowance_failures(
+    ctx: &GuardEvalContext<'_>,
+    alerts: &mut Vec<AnomalyAlert>,
+    seq: &mut u32,
+) {
+    for (owner, token, spender, detail) in ctx.allowance_failures {
+        alerts.push(AnomalyAlert {
+            alert_id: next_id("E5010-ALLOWANCE-FAILED", seq),
+            severity: AlertSeverity::Critical,
+            kind: AnomalyKind::UnexpectedApproval {
+                token: AssetId::erc20(ctx.chain, *token),
+                spender: *spender,
+                allowance_raw: U256::MAX.to_string(),
+                is_unlimited: true,
+            },
+            summary: format!(
+                "ERC-20 allowance({owner}, {spender}) failed on token {token} ({detail}); refusing fail-open fallback"
+            ),
+            blocks_approval: true,
+        });
+    }
 }
 
 fn check_balance_of_failures(
@@ -371,6 +406,9 @@ fn check_unexpected_approvals(
     seq: &mut u32,
 ) {
     for delta in ctx.approval_deltas {
+        if !ctx.custody_accounts.contains(&delta.owner) {
+            continue;
+        }
         let next_val = U256::from_str_radix(&delta.next_raw, 10).unwrap_or(U256::MAX);
         if next_val.is_zero() {
             continue;
@@ -499,12 +537,24 @@ fn check_call_frame_codehashes(
             frame.kind,
             CallFrameKind::DelegateCall | CallFrameKind::CallCode
         );
-        if ctx.verified_codehashes.is_empty() && !is_delegate {
+        if !ctx.require_all_contract_frames_verified
+            && ctx.verified_codehashes.is_empty()
+            && ctx.verified_eip7702_delegates.is_empty()
+            && !is_delegate
+        {
             continue;
         }
-        match ctx.verified_codehashes.get(&frame.bytecode_address) {
-            Some(&expected) if expected == frame.codehash => {}
-            Some(&expected) => {
+        // For verified EIP-7702 delegated EOAs, REVM sets `bytecode_address = eoa` and
+        // `codehash = keccak256(delegate_runtime_code)`, so validate against the delegate
+        // runtime hash rather than the 23-byte `0xef0100 || delegate` designator hash.
+        let expected_hash = ctx
+            .verified_eip7702_delegates
+            .get(&frame.bytecode_address)
+            .or_else(|| ctx.verified_codehashes.get(&frame.bytecode_address))
+            .copied();
+        match expected_hash {
+            Some(expected) if expected == frame.codehash => {}
+            Some(expected) => {
                 alerts.push(AnomalyAlert {
                     alert_id: next_id("E3031-DRIFT", seq),
                     severity: AlertSeverity::Critical,

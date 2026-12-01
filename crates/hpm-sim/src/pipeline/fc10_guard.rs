@@ -2,6 +2,8 @@
 //! [`PostConditionCommitment`], the request's expected outputs and its health probes.
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::collections::BTreeSet;
+
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::SolCall;
 use hpm_domain::{AssetId, ProtocolArchetype};
@@ -20,7 +22,7 @@ use super::request::{
 };
 use crate::chain_rules::ChainSimulator;
 use crate::db::SimBackendDb;
-use crate::inspector::{CallFrame, HpmInspector};
+use crate::inspector::{CallFrame, CallFrameKind, HpmInspector};
 
 /// Exact canonical Solidity ABI definitions for `contracts/src/HpmPostConditionGuard.sol:114-286`
 /// used to verify actual executed guard calldata against `PostConditionCommitment` (`FC-10`).
@@ -85,6 +87,17 @@ mod guard_abi {
             address account;
             uint256 maxDebtBalance;
         }
+        struct SnapshotMaxSpendCheck {
+            address token;
+            address account;
+            uint256 maxSpend;
+        }
+        struct SnapshotBalanceDeltaCheck {
+            address token;
+            address account;
+            uint256 minIncrease;
+            uint256 maxDecrease;
+        }
         struct PostConditionBundle {
             uint256 deadline;
             CodehashCheck[] codeChecks;
@@ -98,7 +111,21 @@ mod guard_abi {
             CompoundLiquidityCheck[] compoundLiquidityChecks;
             DebtTokenCapCheck[] debtTokenCaps;
         }
+        struct SnapshotPostConditionBundle {
+            uint256 deadline;
+            CodehashCheck[] codeChecks;
+            BeaconCodehashCheck[] beaconChecks;
+            DiamondFacetCheck[] diamondChecks;
+            BalanceFloorCheck[] balanceFloors;
+            SnapshotMaxSpendCheck[] snapshotMaxSpends;
+            SnapshotBalanceDeltaCheck[] snapshotBalanceDeltas;
+            ZeroAllowanceCheck[] zeroAllowances;
+            AaveHealthCheck[] aaveHealthChecks;
+            CompoundLiquidityCheck[] compoundLiquidityChecks;
+            DebtTokenCapCheck[] debtTokenCaps;
+        }
 
+        function snapshotBalances(address account, address[] calldata tokens) external;
         function assertDeadline(uint256 deadline) external view;
         function assertCodehashes(
             CodehashCheck[] calldata codeChecks,
@@ -108,6 +135,8 @@ mod guard_abi {
         function assertBalanceFloors(BalanceFloorCheck[] calldata checks) external view;
         function assertMaxSpends(MaxSpendCheck[] calldata checks) external view;
         function assertBalanceDeltas(BalanceDeltaCheck[] calldata checks) external view;
+        function assertSnapshotMaxSpends(SnapshotMaxSpendCheck[] calldata checks) external view;
+        function assertSnapshotBalanceDeltas(SnapshotBalanceDeltaCheck[] calldata checks) external view;
         function assertZeroAllowances(ZeroAllowanceCheck[] calldata checks) external view;
         function assertLendingInvariants(
             AaveHealthCheck[] calldata aaveChecks,
@@ -115,6 +144,7 @@ mod guard_abi {
             DebtTokenCapCheck[] calldata debtCaps
         ) external view;
         function assertPostConditions(PostConditionBundle calldata bundle) external view;
+        function assertSnapshotPostConditions(SnapshotPostConditionBundle calldata bundle) external view;
     }
 }
 
@@ -146,6 +176,12 @@ struct DecodedGuardCall {
     balance_floors: Vec<(Address, Address, U256)>,
     /// `(token, account, pre_balance, min_increase, max_decrease)` from `BalanceDeltaCheck` entries.
     balance_deltas: Vec<(Address, Address, U256, U256, U256)>,
+    /// `(token, account, max_spend)` from `SnapshotMaxSpendCheck` entries (EIP-1153 `DD-19`).
+    snapshot_max_spends: Vec<(Address, Address, U256)>,
+    /// `(token, account, min_increase, max_decrease)` from `SnapshotBalanceDeltaCheck` entries.
+    snapshot_balance_deltas: Vec<(Address, Address, U256, U256)>,
+    /// Whether this guard call relies on EIP-1153 `snapshotBalances` transient state.
+    uses_snapshot: bool,
     aave_checks: Vec<(Address, Address, U256)>,
     compound_checks: Vec<(Address, Address, U256)>,
 }
@@ -199,27 +235,72 @@ fn decode_assert_postconditions_bundle(calldata: &[u8]) -> Result<DecodedGuardCa
         deadline: Some(b.deadline),
         balance_floors,
         balance_deltas,
+        snapshot_max_spends: Vec::new(),
+        snapshot_balance_deltas: Vec::new(),
+        uses_snapshot: false,
         aave_checks,
         compound_checks,
     })
 }
 
-fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
-    let sel = extract_selector(calldata)
-        .ok_or_else(|| "FC-10: guard calldata shorter than 4-byte selector".to_owned())?;
-    if sel == guard_abi::assertPostConditionsCall::SELECTOR {
-        return decode_assert_postconditions_bundle(calldata);
-    }
-    let mut decoded = DecodedGuardCall {
-        min_output_check_count: 0,
-        health_check_count: 0,
-        codehash_pin_count: 0,
-        deadline: None,
-        balance_floors: Vec::new(),
+fn decode_assert_snapshot_postconditions_bundle(
+    calldata: &[u8],
+) -> Result<DecodedGuardCall, String> {
+    let call = guard_abi::assertSnapshotPostConditionsCall::abi_decode(calldata)
+        .map_err(|e| format!("FC-10: failed to ABI-decode assertSnapshotPostConditions: {e}"))?;
+    let b = call.bundle;
+    let balance_floors = b
+        .balanceFloors
+        .iter()
+        .map(|c| (c.token, c.account, c.minPostBal))
+        .collect();
+    let snapshot_max_spends: Vec<_> = b
+        .snapshotMaxSpends
+        .iter()
+        .map(|c| (c.token, c.account, c.maxSpend))
+        .collect();
+    let snapshot_balance_deltas: Vec<_> = b
+        .snapshotBalanceDeltas
+        .iter()
+        .map(|c| (c.token, c.account, c.minIncrease, c.maxDecrease))
+        .collect();
+    let uses_snapshot = !snapshot_max_spends.is_empty() || !snapshot_balance_deltas.is_empty();
+    let aave_checks = b
+        .aaveHealthChecks
+        .iter()
+        .map(|c| (c.pool, c.account, c.minHealthFactor))
+        .collect();
+    let compound_checks = b
+        .compoundLiquidityChecks
+        .iter()
+        .map(|c| (c.comptroller, c.account, c.maxShortfall))
+        .collect();
+    Ok(DecodedGuardCall {
+        min_output_check_count: len_u32(b.balanceFloors.len())
+            .saturating_add(len_u32(snapshot_max_spends.len()))
+            .saturating_add(len_u32(snapshot_balance_deltas.len())),
+        health_check_count: len_u32(b.aaveHealthChecks.len())
+            .saturating_add(len_u32(b.compoundLiquidityChecks.len()))
+            .saturating_add(len_u32(b.debtTokenCaps.len())),
+        codehash_pin_count: len_u32(b.codeChecks.len())
+            .saturating_add(len_u32(b.beaconChecks.len()))
+            .saturating_add(len_u32(b.diamondChecks.len())),
+        deadline: Some(b.deadline),
+        balance_floors,
         balance_deltas: Vec::new(),
-        aave_checks: Vec::new(),
-        compound_checks: Vec::new(),
-    };
+        snapshot_max_spends,
+        snapshot_balance_deltas,
+        uses_snapshot,
+        aave_checks,
+        compound_checks,
+    })
+}
+
+fn decode_modular_balance_guard(
+    sel: [u8; 4],
+    calldata: &[u8],
+    decoded: &mut DecodedGuardCall,
+) -> Result<bool, String> {
     if sel == guard_abi::assertBalanceFloorsCall::SELECTOR {
         let call = guard_abi::assertBalanceFloorsCall::abi_decode(calldata)
             .map_err(|e| format!("FC-10: failed to ABI-decode assertBalanceFloors: {e}"))?;
@@ -229,13 +310,13 @@ fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
                 .balance_floors
                 .push((c.token, c.account, c.minPostBal));
         }
-        return Ok(decoded);
+        return Ok(true);
     }
     if sel == guard_abi::assertMaxSpendsCall::SELECTOR {
         let call = guard_abi::assertMaxSpendsCall::abi_decode(calldata)
             .map_err(|e| format!("FC-10: failed to ABI-decode assertMaxSpends: {e}"))?;
         decoded.min_output_check_count = len_u32(call.checks.len());
-        return Ok(decoded);
+        return Ok(true);
     }
     if sel == guard_abi::assertBalanceDeltasCall::SELECTOR {
         let call = guard_abi::assertBalanceDeltasCall::abi_decode(calldata)
@@ -250,6 +331,61 @@ fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
                 c.maxDecrease,
             ));
         }
+        return Ok(true);
+    }
+    if sel == guard_abi::assertSnapshotMaxSpendsCall::SELECTOR {
+        let call = guard_abi::assertSnapshotMaxSpendsCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertSnapshotMaxSpends: {e}"))?;
+        decoded.min_output_check_count = len_u32(call.checks.len());
+        decoded.uses_snapshot = !call.checks.is_empty();
+        for c in &call.checks {
+            decoded
+                .snapshot_max_spends
+                .push((c.token, c.account, c.maxSpend));
+        }
+        return Ok(true);
+    }
+    if sel == guard_abi::assertSnapshotBalanceDeltasCall::SELECTOR {
+        let call = guard_abi::assertSnapshotBalanceDeltasCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertSnapshotBalanceDeltas: {e}"))?;
+        decoded.min_output_check_count = len_u32(call.checks.len());
+        decoded.uses_snapshot = !call.checks.is_empty();
+        for c in &call.checks {
+            decoded.snapshot_balance_deltas.push((
+                c.token,
+                c.account,
+                c.minIncrease,
+                c.maxDecrease,
+            ));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
+    let sel = extract_selector(calldata)
+        .ok_or_else(|| "FC-10: guard calldata shorter than 4-byte selector".to_owned())?;
+    if sel == guard_abi::assertPostConditionsCall::SELECTOR {
+        return decode_assert_postconditions_bundle(calldata);
+    }
+    if sel == guard_abi::assertSnapshotPostConditionsCall::SELECTOR {
+        return decode_assert_snapshot_postconditions_bundle(calldata);
+    }
+    let mut decoded = DecodedGuardCall {
+        min_output_check_count: 0,
+        health_check_count: 0,
+        codehash_pin_count: 0,
+        deadline: None,
+        balance_floors: Vec::new(),
+        balance_deltas: Vec::new(),
+        snapshot_max_spends: Vec::new(),
+        snapshot_balance_deltas: Vec::new(),
+        uses_snapshot: false,
+        aave_checks: Vec::new(),
+        compound_checks: Vec::new(),
+    };
+    if decode_modular_balance_guard(sel, calldata, &mut decoded)? {
         return Ok(decoded);
     }
     if sel == guard_abi::assertLendingInvariantsCall::SELECTOR {
@@ -303,8 +439,63 @@ const fn asset_to_guard_token_address(asset: AssetId) -> Address {
     }
 }
 
-fn verify_guard_frame_calldata(
+/// Collects every `(token, account)` pair snapshotted by a committed batch-start
+/// `snapshotBalances(account, tokens)` frame preceding `guard_pos` from the same `caller`
+/// targeting canonical `pc.guard_address` (`DD-19`).
+fn collect_valid_preceding_snapshots(
+    call_frames: &[CallFrame],
+    guard_pos: usize,
     guard_frame: &CallFrame,
+    guard_address: Address,
+    trusted_guard_hash: B256,
+) -> BTreeSet<(Address, Address)> {
+    let mut valid_snapshots = BTreeSet::new();
+    let Some(preceding) = call_frames.get(..guard_pos) else {
+        return valid_snapshots;
+    };
+    for (idx, frame) in preceding.iter().enumerate() {
+        if !frame.committed
+            || frame.kind != CallFrameKind::Call
+            || frame.target != guard_address
+            || frame.bytecode_address != guard_address
+            || frame.codehash != trusted_guard_hash
+            || frame.caller != guard_frame.caller
+        {
+            continue;
+        }
+        if extract_selector(frame.input.as_ref()) != Some(guard_abi::snapshotBalancesCall::SELECTOR)
+        {
+            continue;
+        }
+        let Ok(call) = guard_abi::snapshotBalancesCall::abi_decode(frame.input.as_ref()) else {
+            continue;
+        };
+        // Ensure no committed non-guard state-changing sibling ran before this snapshotBalances
+        // frame (enclosing ancestors at lower depth are permitted). If a caller re-snapshots after
+        // a state mutation, it overwrites the batch-start transient slot, so invalidate that pair!
+        let mutated_before = preceding.get(..idx).into_iter().flatten().any(|earlier| {
+            earlier.committed
+                && earlier.depth >= frame.depth
+                && earlier.target != guard_address
+                && !earlier.kind.is_read_only()
+        });
+        if mutated_before {
+            for token in call.tokens {
+                valid_snapshots.remove(&(token, call.account));
+            }
+            continue;
+        }
+        for token in call.tokens {
+            valid_snapshots.insert((token, call.account));
+        }
+    }
+    valid_snapshots
+}
+
+fn verify_guard_frame_calldata(
+    guard_pos: usize,
+    guard_frame: &CallFrame,
+    trusted_guard_hash: B256,
     input: &EconomicsInput<'_>,
     pc: &PostConditionCommitment,
     failures: &mut Vec<String>,
@@ -365,10 +556,42 @@ fn verify_guard_frame_calldata(
         ));
     }
 
+    // 3b. When the terminal guard uses EIP-1153 snapshot checks (`DD-19`), verify a committed
+    //     batch-start `snapshotBalances` frame from the same caller captured every checked pair.
+    let valid_snapshots = if decoded.uses_snapshot {
+        let snaps = collect_valid_preceding_snapshots(
+            &input.executed.call_frames,
+            guard_pos,
+            guard_frame,
+            pc.guard_address,
+            trusted_guard_hash,
+        );
+        for &(token, account, _) in &decoded.snapshot_max_spends {
+            if !snaps.contains(&(token, account)) {
+                failures.push(format!(
+                    "FC-10: SnapshotMaxSpendCheck for (token={token}, account={account}) lacks a valid preceding batch-start snapshotBalances frame from {}",
+                    guard_frame.caller
+                ));
+            }
+        }
+        for &(token, account, _, _) in &decoded.snapshot_balance_deltas {
+            if !snaps.contains(&(token, account)) {
+                failures.push(format!(
+                    "FC-10: SnapshotBalanceDeltaCheck for (token={token}, account={account}) lacks a valid preceding batch-start snapshotBalances frame from {}",
+                    guard_frame.caller
+                ));
+            }
+        }
+        snaps
+    } else {
+        BTreeSet::new()
+    };
+
     // 4. Reconcile executed guard assertions against required expected outputs (using actual
     //    pre-state balances!) & live lending probes (`FC-10` / `B3`).
     verify_guard_coverage(
         &decoded,
+        &valid_snapshots,
         req,
         input.chain_sim,
         input.pre_overlay,
@@ -409,6 +632,7 @@ fn lookup_pre_execution_balance(
 
 fn verify_guard_coverage(
     decoded: &DecodedGuardCall,
+    valid_snapshots: &BTreeSet<(Address, Address)>,
     req: &SimulationRequest<'_>,
     chain_sim: &ChainSimulator,
     pre_overlay: &CacheDB<SimBackendDb>,
@@ -466,13 +690,32 @@ fn verify_guard_coverage(
                             .checked_add(min_inc)
                             .is_some_and(|bound| bound >= required_post)
                 });
-        if !floor_covers && !delta_covers {
+        let snapshot_delta_covers = valid_snapshots.contains(&(token_addr, exp.recipient))
+            && decoded
+                .snapshot_balance_deltas
+                .iter()
+                .any(|&(tok, acct, min_inc, max_dec)| {
+                    tok == token_addr
+                        && acct == exp.recipient
+                        && max_dec.is_zero()
+                        && !min_inc.is_zero()
+                        && min_inc >= min_gain
+                });
+        if !floor_covers && !delta_covers && !snapshot_delta_covers {
             failures.push(format!(
                 "FC-10: executed guard does not enforce non-vacuous post-balance >= {required_post} (pre={pre_balance}, min_gain={min_gain}) for asset {} on recipient {}",
                 exp.asset, exp.recipient
             ));
         }
     }
+    verify_guard_health_coverage(decoded, req, failures);
+}
+
+fn verify_guard_health_coverage(
+    decoded: &DecodedGuardCall,
+    req: &SimulationRequest<'_>,
+    failures: &mut Vec<String>,
+) {
     let final_floor_bps = req
         .mandate
         .health
@@ -673,43 +916,67 @@ pub(super) fn verify_mandatory_postcondition_guard(
         failures.push(idx_err);
     }
     if outcome == EffectiveOutcome::Succeeded {
-        let last_guard_pos = executed.call_frames.iter().rposition(|f| {
-            f.committed
-                && f.target == pc.guard_address
-                && f.bytecode_address == pc.guard_address
-                && f.codehash == trusted_guard_hash
-                && expected_guard_hash == Some(trusted_guard_hash)
-        });
-        match last_guard_pos {
-            None => {
-                failures.push(format!(
-                    "FC-10: sealed postcondition guard {} did not execute committed canonical HpmPostConditionGuard bytecode ({trusted_guard_hash}) inside the atomic transaction",
-                    pc.guard_address
-                ));
-            }
-            Some(guard_pos) => {
-                if let Some(guard_frame) = executed.call_frames.get(guard_pos) {
-                    verify_guard_frame_calldata(guard_frame, input, pc, &mut failures);
-                }
-                let post_guard_mut = executed
-                    .call_frames
-                    .get(guard_pos.saturating_add(1)..)
-                    .into_iter()
-                    .flatten()
-                    .find(|f| f.committed && !f.kind.is_read_only());
-                if let Some(mut_frame) = post_guard_mut {
-                    failures.push(format!(
-                        "FC-10: committed non-read-only {} frame to {} started after terminal postcondition guard {}",
-                        mut_frame.kind.as_str(),
-                        mut_frame.target,
-                        pc.guard_address
-                    ));
-                }
-            }
-        }
+        verify_executed_guard_frame(
+            input,
+            pc,
+            trusted_guard_hash,
+            expected_guard_hash,
+            &mut failures,
+        );
     }
 
     failures
+}
+
+fn verify_executed_guard_frame(
+    input: &EconomicsInput<'_>,
+    pc: &PostConditionCommitment,
+    trusted_guard_hash: B256,
+    expected_guard_hash: Option<B256>,
+    failures: &mut Vec<String>,
+) {
+    let executed = input.executed;
+    let last_guard_pos = executed.call_frames.iter().rposition(|f| {
+        f.committed
+            && f.target == pc.guard_address
+            && f.bytecode_address == pc.guard_address
+            && f.codehash == trusted_guard_hash
+            && expected_guard_hash == Some(trusted_guard_hash)
+    });
+    match last_guard_pos {
+        None => {
+            failures.push(format!(
+                "FC-10: sealed postcondition guard {} did not execute committed canonical HpmPostConditionGuard bytecode ({trusted_guard_hash}) inside the atomic transaction",
+                pc.guard_address
+            ));
+        }
+        Some(guard_pos) => {
+            if let Some(guard_frame) = executed.call_frames.get(guard_pos) {
+                verify_guard_frame_calldata(
+                    guard_pos,
+                    guard_frame,
+                    trusted_guard_hash,
+                    input,
+                    pc,
+                    failures,
+                );
+            }
+            let post_guard_mut = executed
+                .call_frames
+                .get(guard_pos.saturating_add(1)..)
+                .into_iter()
+                .flatten()
+                .find(|f| f.committed && !f.kind.is_read_only());
+            if let Some(mut_frame) = post_guard_mut {
+                failures.push(format!(
+                    "FC-10: committed non-read-only {} frame to {} started after terminal postcondition guard {}",
+                    mut_frame.kind.as_str(),
+                    mut_frame.target,
+                    pc.guard_address
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
