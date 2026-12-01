@@ -18,8 +18,9 @@ use hpm_domain::{
 use hpm_execution_ir::model::{
     AccountObservation, ApprovalSpec, BalanceCheckSpec, BoundKind, BoundSource, BucketId,
     BucketInput, ChainObservation, ChainRulesProbe, CodeIdentity, Intent, IntentIndex, IntentKind,
-    IntentSet, IntentStatus, LegKind, ObservedState, PoolKindSlug, ReadOutcome, ReadResult,
-    RoundPlan, SwapGroup, SwapIntent, SwapLegSpec, TokenStandard, VenueKind, YieldClass,
+    IntentSet, IntentStatus, LegKind, ObservedState, PoolKindSlug, ReadKind, ReadOutcome,
+    ReadResult, RoundPlan, SwapGroup, SwapIntent, SwapLegSpec, TokenStandard, VenueKind,
+    YieldClass,
 };
 use hpm_hcl::bind::{BindError, BoundLegCoverage, BoundUnit, CallBinder};
 use hpm_hcl::provider::{ProviderLibrary, compile_provider};
@@ -27,10 +28,12 @@ use hpm_hcl::{CompileMode, CompileOptions, CompiledFile, CompiledStrategy, compi
 use hpm_registry::ContractRegistry;
 
 const HOLDER: Address = address!("0x1111111111111111111111111111111111111111");
+const WETH_BASE: Address = address!("0x4200000000000000000000000000000000000006");
 const USDC_BASE: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
 const AERO_BASE: Address = address!("0x940181a94A35A4569E4529A3CDfB74e38FD98631");
 const POOL_CL: Address = address!("0x2222222222222222222222222222222222222222");
 const POOL_UNI: Address = address!("0x3333333333333333333333333333333333333333");
+const POOL_UNI_HOP2: Address = address!("0x4444444444444444444444444444444444444444");
 
 #[expect(
     clippy::expect_used,
@@ -148,7 +151,7 @@ fn strategy_with_venues() -> CompiledStrategy {
           per_leg {{
             target = contract.swap_router02
             call   = swap_router02::exactInput({{
-              path             = bytes("")
+              path             = packed_path(uni_pool::token0(), uni_pool::token1(), uni_pool::fee())
               recipient        = zero_address()
               amountIn         = 0
               amountOutMinimum = 0
@@ -462,6 +465,40 @@ fn per_leg_venue_binds_wrapped_multicall_with_bounds_and_pins() {
 
     let deadline = 1_750_000_900_u64;
     let mut binder = CallBinder::new(&strategy, &obs, &set, &round, deadline);
+    let path_batch = binder
+        .next_batch()
+        .expect("packed_path venue must request pool token0/token1/fee reads");
+    let token0_sel = selector_of("token0()");
+    let token1_sel = selector_of("token1()");
+    let fee_sel = selector_of("fee()");
+    let path_results: Vec<ReadResult> = path_batch
+        .calls
+        .iter()
+        .map(|c| ReadResult {
+            id: c.id,
+            outcome: match &c.kind {
+                ReadKind::EthCall { target, calldata } if *target == POOL_UNI => {
+                    if calldata.as_ref() == token0_sel {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Address(USDC_BASE).abi_encode(),
+                        ))
+                    } else if calldata.as_ref() == token1_sel {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Address(AERO_BASE).abi_encode(),
+                        ))
+                    } else if calldata.as_ref() == fee_sel {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Uint(U256::from(500_u32), 24).abi_encode(),
+                        ))
+                    } else {
+                        ReadOutcome::Reverted(Bytes::new())
+                    }
+                }
+                _ => ReadOutcome::Reverted(Bytes::new()),
+            },
+        })
+        .collect();
+    binder.ingest(path_results).expect("ingest pool path reads");
     assert!(binder.next_batch().is_none());
     let bound = binder.finish().expect("per-leg swap binds cleanly");
     assert_eq!(bound.blocked, Vec::new());
@@ -477,7 +514,8 @@ fn per_leg_venue_binds_wrapped_multicall_with_bounds_and_pins() {
         swap_call.calldata.starts_with(&multicall_sel),
         "expected multicall(uint256,bytes[]) wrapper"
     );
-    // Decode outer multicall(deadline, [inner]) and verify inner exactInput selector.
+    // Decode outer multicall(deadline, [inner]) and verify inner exactInput selector AND
+    // byte-for-byte 43-byte Path.sol packed path (tokenIn[20] || u24_be(500)[3] || tokenOut[20]).
     let outer_ty = DynSolType::parse("(uint256,bytes[])").expect("tuple type");
     let decoded = outer_ty
         .abi_decode_params(swap_call.calldata.get(4..).expect("params"))
@@ -503,6 +541,29 @@ fn per_leg_venue_binds_wrapped_multicall_with_bounds_and_pins() {
     }
     .expect("inner call bytes");
     assert!(inner_bytes.starts_with(&exact_input_sel));
+    let exact_ty = DynSolType::parse("((bytes,address,uint256,uint256))").expect("exactInput ty");
+    let decoded_exact = exact_ty
+        .abi_decode_params(inner_bytes.get(4..).expect("exactInput params"))
+        .expect("decodes exactInput");
+    let inner_fields = match decoded_exact {
+        DynSolValue::Tuple(outer_t) => match outer_t.into_iter().next() {
+            Some(DynSolValue::Tuple(fields)) => Some(fields),
+            _ => None,
+        },
+        _ => None,
+    }
+    .expect("exactInput struct tuple");
+    let packed_path = match inner_fields.first() {
+        Some(DynSolValue::Bytes(b)) => Some(b),
+        _ => None,
+    }
+    .expect("packed path bytes");
+    let mut expected_1hop = Vec::with_capacity(43);
+    expected_1hop.extend_from_slice(AERO_BASE.as_slice());
+    expected_1hop.extend_from_slice(&[0x00, 0x01, 0xf4]);
+    expected_1hop.extend_from_slice(USDC_BASE.as_slice());
+    assert_eq!(packed_path.len(), 43, "1-hop UniV3 path MUST be 43 bytes");
+    assert_eq!(packed_path.as_slice(), expected_1hop.as_slice());
 
     assert!(swap_call.bounds.iter().any(|b| {
         matches!(
@@ -716,4 +777,261 @@ fn swap_group_blocks_with_e6101_on_failed_router_pin_and_rejects_bad_pool_kind()
         }
     );
     assert_eq!(err.diag_code(), DiagCode::E3107);
+}
+
+#[test]
+fn shipped_univ3_provider_encodes_43b_one_hop_66b_two_hop_and_blocks_bad_hops() {
+    // Load the verbatim shipped `protocols/uniswap_v3/provider.hcl` module!
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let uni_src = std::fs::read_to_string(repo_root.join("protocols/uniswap_v3/provider.hcl"))
+        .expect("read shipped uniswap_v3 provider");
+    let uni_file = SourceFile::new(FileId(1), "protocols/uniswap_v3/provider.hcl", uni_src)
+        .expect("provider source");
+    let compiled_uni = compile_provider(&uni_file, registry()).expect("shipped uni v3 compiles");
+
+    let mut strategy = strategy_with_venues();
+    strategy.providers =
+        ProviderLibrary::from_modules(vec![(String::from("uniswap_v3"), compiled_uni)]);
+    let obs = observed_with_verified_router(&["uniswap_v3_swap_router02_base"]);
+
+    let usdc = AssetId::erc20(Chain::Base, USDC_BASE);
+    let aero = AssetId::erc20(Chain::Base, AERO_BASE);
+    let slug = PoolKindSlug::new("uni_v3").expect("slug");
+    let deadline = 1_750_000_900_u64;
+
+    let token0_sel = selector_of("token0()");
+    let token1_sel = selector_of("token1()");
+    let fee_sel = selector_of("fee()");
+
+    let decode_packed_path = |calldata: &[u8]| -> Vec<u8> {
+        let outer_ty = DynSolType::parse("(uint256,bytes[])").expect("outer");
+        let parts = match outer_ty
+            .abi_decode_params(calldata.get(4..).expect("params"))
+            .expect("decode multicall")
+        {
+            DynSolValue::Tuple(parts) => Some(parts),
+            _ => None,
+        }
+        .expect("multicall tuple");
+        let inners = match parts.get(1) {
+            Some(DynSolValue::Array(inners)) => Some(inners),
+            _ => None,
+        }
+        .expect("inner calls");
+        let inner = match inners.first() {
+            Some(DynSolValue::Bytes(inner)) => Some(inner),
+            _ => None,
+        }
+        .expect("inner call bytes");
+        let exact_ty = DynSolType::parse("((bytes,address,uint256,uint256))").expect("exact");
+        let outer_t = match exact_ty
+            .abi_decode_params(inner.get(4..).expect("exact params"))
+            .expect("decode exact")
+        {
+            DynSolValue::Tuple(outer_t) => Some(outer_t),
+            _ => None,
+        }
+        .expect("exact outer tuple");
+        let fields = match outer_t.into_iter().next() {
+            Some(DynSolValue::Tuple(fields)) => Some(fields),
+            _ => None,
+        }
+        .expect("exact struct tuple");
+        match fields.into_iter().next() {
+            Some(DynSolValue::Bytes(path)) => Some(path),
+            _ => None,
+        }
+        .expect("packed path bytes")
+    };
+
+    // 1. Two-hop swap: AERO --(fee 3000 = 0x000bb8)--> WETH --(fee 500 = 0x0001f4)--> USDC.
+    let two_hop_intent = Intent {
+        index: IntentIndex(0),
+        kind: IntentKind::Swap(SwapIntent {
+            venue: String::from("swap_router02"),
+            leg: SwapLegSpec {
+                kind: LegKind::Pool {
+                    pool_kind: slug.clone(),
+                    pools: vec![POOL_UNI, POOL_UNI_HOP2],
+                },
+                token_in: aero,
+                token_out: usdc,
+                amount_in: U256::from(1_000_000_u64),
+                min_out: U256::from(980_000_u64),
+            },
+            bucket: None,
+        }),
+        status: IntentStatus::Executable,
+        inputs: Vec::new(),
+    };
+    let set2 = IntentSet {
+        intents: vec![two_hop_intent],
+        buckets: Vec::new(),
+        spend_ceilings: BTreeMap::new(),
+    };
+    let round2 = RoundPlan {
+        order: vec![IntentIndex(0)],
+        bucket_amounts: BTreeMap::new(),
+        coupled_increase: BTreeMap::new(),
+        swap_groups: vec![SwapGroup {
+            venue: String::from("swap_router02"),
+            legs: vec![IntentIndex(0)],
+            checks: Vec::new(),
+        }],
+    };
+    let mut binder2 = CallBinder::new(&strategy, &obs, &set2, &round2, deadline);
+    let batch2 = binder2
+        .next_batch()
+        .expect("2-hop must request token0/token1/fee for both pools");
+    assert_eq!(batch2.calls.len(), 6, "3 reads per pool across 2 hops");
+    let ans2: Vec<ReadResult> = batch2
+        .calls
+        .iter()
+        .map(|c| ReadResult {
+            id: c.id,
+            outcome: match &c.kind {
+                ReadKind::EthCall { target, calldata } if *target == POOL_UNI => {
+                    if calldata.as_ref() == token0_sel {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Address(WETH_BASE).abi_encode(),
+                        ))
+                    } else if calldata.as_ref() == token1_sel {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Address(AERO_BASE).abi_encode(),
+                        ))
+                    } else if calldata.as_ref() == fee_sel {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Uint(U256::from(3_000_u32), 24).abi_encode(),
+                        ))
+                    } else {
+                        ReadOutcome::Reverted(Bytes::new())
+                    }
+                }
+                ReadKind::EthCall { target, calldata } if *target == POOL_UNI_HOP2 => {
+                    if calldata.as_ref() == token0_sel {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Address(WETH_BASE).abi_encode(),
+                        ))
+                    } else if calldata.as_ref() == token1_sel {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Address(USDC_BASE).abi_encode(),
+                        ))
+                    } else if calldata.as_ref() == fee_sel {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Uint(U256::from(500_u32), 24).abi_encode(),
+                        ))
+                    } else {
+                        ReadOutcome::Reverted(Bytes::new())
+                    }
+                }
+                _ => ReadOutcome::Reverted(Bytes::new()),
+            },
+        })
+        .collect();
+    binder2.ingest(ans2).expect("ingest 2-hop reads");
+    assert!(binder2.next_batch().is_none());
+    let bound2 = binder2.finish().expect("2-hop binds cleanly");
+    assert_eq!(bound2.blocked, Vec::new());
+    assert_eq!(bound2.calls.len(), 1);
+    let path2 = decode_packed_path(bound2.calls.first().expect("call").calldata.as_ref());
+    let mut expected_2hop = Vec::with_capacity(66);
+    expected_2hop.extend_from_slice(AERO_BASE.as_slice());
+    expected_2hop.extend_from_slice(&[0x00, 0x0b, 0xb8]);
+    expected_2hop.extend_from_slice(WETH_BASE.as_slice());
+    expected_2hop.extend_from_slice(&[0x00, 0x01, 0xf4]);
+    expected_2hop.extend_from_slice(USDC_BASE.as_slice());
+    assert_eq!(path2.len(), 66, "2-hop UniV3 path MUST be 66 bytes");
+    assert_eq!(path2.as_slice(), expected_2hop.as_slice());
+
+    // 2. Disconnected hop (POOL_UNI_HOP2 ends at AERO instead of USDC) -> fail closed E6001!
+    let mut binder_bad = CallBinder::new(&strategy, &obs, &set2, &round2, deadline);
+    let batch_bad = binder_bad.next_batch().expect("path batch");
+    let ans_bad: Vec<ReadResult> = batch_bad
+        .calls
+        .iter()
+        .map(|c| ReadResult {
+            id: c.id,
+            outcome: match &c.kind {
+                ReadKind::EthCall { calldata, .. } if calldata.as_ref() == token0_sel => {
+                    ReadOutcome::Returned(Bytes::from(DynSolValue::Address(WETH_BASE).abi_encode()))
+                }
+                ReadKind::EthCall { calldata, .. } if calldata.as_ref() == token1_sel => {
+                    ReadOutcome::Returned(Bytes::from(DynSolValue::Address(AERO_BASE).abi_encode()))
+                }
+                ReadKind::EthCall { calldata, .. } if calldata.as_ref() == fee_sel => {
+                    ReadOutcome::Returned(Bytes::from(
+                        DynSolValue::Uint(U256::from(3_000_u32), 24).abi_encode(),
+                    ))
+                }
+                _ => ReadOutcome::Reverted(Bytes::new()),
+            },
+        })
+        .collect();
+    binder_bad.ingest(ans_bad).expect("ingest bad hop reads");
+    assert!(binder_bad.next_batch().is_none());
+    let bound_bad = binder_bad.finish().expect("finish blocks bad hop");
+    assert_eq!(bound_bad.calls, Vec::new());
+    assert_eq!(
+        bound_bad.blocked.first().map(|b| (b.0, b.1)),
+        Some((IntentIndex(0), DiagCode::E6001))
+    );
+
+    // 3. Single-hop swap against shipped provider -> strictly 43 bytes!
+    let one_hop_intent = Intent {
+        index: IntentIndex(0),
+        kind: IntentKind::Swap(SwapIntent {
+            venue: String::from("swap_router02"),
+            leg: SwapLegSpec {
+                kind: LegKind::Pool {
+                    pool_kind: slug,
+                    pools: vec![POOL_UNI],
+                },
+                token_in: aero,
+                token_out: usdc,
+                amount_in: U256::from(500_000_u64),
+                min_out: U256::from(490_000_u64),
+            },
+            bucket: None,
+        }),
+        status: IntentStatus::Executable,
+        inputs: Vec::new(),
+    };
+    let set1 = IntentSet {
+        intents: vec![one_hop_intent],
+        buckets: Vec::new(),
+        spend_ceilings: BTreeMap::new(),
+    };
+    let mut binder1 = CallBinder::new(&strategy, &obs, &set1, &round2, deadline);
+    let batch1 = binder1.next_batch().expect("1-hop path batch");
+    let ans1: Vec<ReadResult> = batch1
+        .calls
+        .iter()
+        .map(|c| ReadResult {
+            id: c.id,
+            outcome: match &c.kind {
+                ReadKind::EthCall { calldata, .. } if calldata.as_ref() == token0_sel => {
+                    ReadOutcome::Returned(Bytes::from(DynSolValue::Address(USDC_BASE).abi_encode()))
+                }
+                ReadKind::EthCall { calldata, .. } if calldata.as_ref() == token1_sel => {
+                    ReadOutcome::Returned(Bytes::from(DynSolValue::Address(AERO_BASE).abi_encode()))
+                }
+                ReadKind::EthCall { calldata, .. } if calldata.as_ref() == fee_sel => {
+                    ReadOutcome::Returned(Bytes::from(
+                        DynSolValue::Uint(U256::from(500_u32), 24).abi_encode(),
+                    ))
+                }
+                _ => ReadOutcome::Reverted(Bytes::new()),
+            },
+        })
+        .collect();
+    binder1.ingest(ans1).expect("ingest 1-hop");
+    assert!(binder1.next_batch().is_none());
+    let bound1 = binder1.finish().expect("1-hop binds");
+    let path1 = decode_packed_path(bound1.calls.first().expect("call").calldata.as_ref());
+    let mut expected_1hop = Vec::with_capacity(43);
+    expected_1hop.extend_from_slice(AERO_BASE.as_slice());
+    expected_1hop.extend_from_slice(&[0x00, 0x01, 0xf4]);
+    expected_1hop.extend_from_slice(USDC_BASE.as_slice());
+    assert_eq!(path1.len(), 43, "1-hop UniV3 path MUST be 43 bytes");
+    assert_eq!(path1.as_slice(), expected_1hop.as_slice());
 }
