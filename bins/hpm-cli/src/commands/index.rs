@@ -100,7 +100,11 @@ pub async fn run(
     let chain = parse_chain_arg(&args.chain)?;
     let regs = WorkspaceRegistries::load(workspace_root)?;
     let indexer_dir = data_dir.join("indexer");
-    let store = IndexerStore::open(&indexer_dir)?;
+    let store = if args.full_rehydrate && !args.status {
+        IndexerStore::open_resetting_chain(&indexer_dir, chain)?
+    } else {
+        IndexerStore::open(&indexer_dir)?
+    };
     let json_mode = if args.json {
         JsonMode::ForceJson
     } else {
@@ -151,7 +155,13 @@ pub async fn run(
 
     // Prefer incremental DeltaSyncEngine whenever an active snapshot exists and no full rehydrate
     // or explicit log-scan start block was requested; fall back to full discovery on deep reorg.
-    let mut needs_chain_reset = args.full_rehydrate;
+    let mut needs_chain_reset = args.full_rehydrate
+        || (store.active_snapshot(chain).is_none()
+            && store
+                .journal()
+                .latest_block(chain)
+                .map_err(IndexerError::PoolState)?
+                .is_some());
     if !args.full_rehydrate && args.from_block.is_none() && store.active_snapshot(chain).is_some() {
         let engine = DeltaSyncEngine::new(erpc.as_ref(), &store, DeltaSyncConfig::default())
             .with_registry_factories(regs.contracts.as_ref(), chain);

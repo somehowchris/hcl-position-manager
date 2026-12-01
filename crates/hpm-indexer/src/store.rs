@@ -985,6 +985,29 @@ impl IndexerStore {
     ///
     /// Returns [`IndexerError`] on filesystem, `redb`, or snapshot validation failure.
     pub fn open(data_dir: &Path) -> Result<Self, IndexerError> {
+        let store = Self::open_without_recovery(data_dir)?;
+        store.recover_published_snapshots()?;
+        Ok(store)
+    }
+
+    /// Opens (or initializes) an [`IndexerStore`] rooted at `data_dir` and atomically resets
+    /// `chain`'s snapshot files, `RedbJournal` entries, and discovery metadata **BEFORE**
+    /// `recover_published_snapshots` runs, leaving all other chains intact.
+    ///
+    /// Required by `hpm index --full-rehydrate` so a pre-existing `JournalIntegrity` mismatch on
+    /// `chain` can NEVER block full rehydration from recovering cleanly!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError`] on filesystem, `redb`, or remaining-chain recovery failure.
+    pub fn open_resetting_chain(data_dir: &Path, chain: Chain) -> Result<Self, IndexerError> {
+        let store = Self::open_without_recovery(data_dir)?;
+        store.reset_chain_state_for_rehydrate(chain)?;
+        store.recover_published_snapshots()?;
+        Ok(store)
+    }
+
+    fn open_without_recovery(data_dir: &Path) -> Result<Self, IndexerError> {
         fs::create_dir_all(data_dir)?;
         let snapshot_dir = data_dir.join("snapshots");
         fs::create_dir_all(&snapshot_dir)?;
@@ -1036,16 +1059,14 @@ impl IndexerStore {
 
         let active_snapshots = scc::HashMap::new();
         let chain_sync_locks = scc::HashMap::new();
-        let store = Self {
+        Ok(Self {
             data_dir: data_dir.to_path_buf(),
             snapshot_dir,
             journal,
             meta_db,
             active_snapshots,
             chain_sync_locks,
-        };
-        store.recover_published_snapshots()?;
-        Ok(store)
+        })
     }
 
     /// Returns the per-chain async synchronization lock serializing delta sync, journal
@@ -1158,11 +1179,38 @@ impl IndexerStore {
     pub fn reset_chain_state_for_rehydrate(&self, chain: Chain) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
 
-        // 1. Atomically clear `RedbJournal` (`blocks`, `block_deltas`, `aux_deltas`,
+        // 1. Crash-safe order (Wave-7b): evict the active in-memory snapshot and unlink ALL
+        //    on-disk `.rkyv` snapshot files for `chain` FIRST (`latest-chain-{cid}.rkyv`, any
+        //    committed generation snapshot file, and versioned `chain-{cid}-block-*.rkyv` files)
+        //    so a crash mid-reset can NEVER reactivate an old snapshot via `no_journal_fallback`!
+        let _ = self.active_snapshots.remove_sync(&chain);
+        let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
+        remove_file_if_exists(&latest_path)?;
+        if let Ok(Some(generation)) = self.journal.current_generation(chain) {
+            remove_file_if_exists(&self.snapshot_dir.join(&generation.snapshot_file))?;
+        }
+        let versioned_prefix = format!("chain-{cid}-block-");
+        if self.snapshot_dir.is_dir() {
+            for entry in fs::read_dir(&self.snapshot_dir)? {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                if let Some(name) = file_name.to_str()
+                    && name.starts_with(&versioned_prefix)
+                    && Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("rkyv"))
+                {
+                    remove_file_if_exists(&entry.path())?;
+                }
+            }
+        }
+
+        // 2. Atomically clear `RedbJournal` (`blocks`, `block_deltas`, `aux_deltas`,
         //    `ts_to_block`, `generations`) for `chain` in ONE ACID write transaction.
         self.journal.reset_chain(chain)?;
 
-        // 2. Atomically clear all 9 per-chain discovery/cache/metadata tables in `meta_db`.
+        // 3. Atomically clear all 9 per-chain discovery/cache/metadata tables in `meta_db` in ONE
+        //    ACID write transaction.
         let write_txn = self
             .meta_db
             .begin_write()
@@ -1218,14 +1266,6 @@ impl IndexerStore {
             .commit()
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit chain reset txn: {e}"))))?;
 
-        // 3. Evict active in-memory snapshot & remove stale `latest-chain-{cid}.rkyv` file.
-        let _ = self.active_snapshots.remove_sync(&chain);
-        let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
-        match fs::remove_file(&latest_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(IndexerError::Io(err)),
-        }
         Ok(())
     }
 
@@ -2510,6 +2550,14 @@ impl IndexerStore {
             }
         }
         Ok(())
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), IndexerError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(IndexerError::Io(err)),
     }
 }
 

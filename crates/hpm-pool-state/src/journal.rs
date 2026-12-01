@@ -657,6 +657,48 @@ impl RedbJournal {
     }
 
     /// Atomically clears ALL journaled headers, primary deltas, auxiliary deltas, timestamp index
+    /// entries, and committed generation records for `chain` inside an existing `redb`
+    /// `WriteTransaction`, leaving all other chains untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::Journal`] on storage failure.
+    pub fn reset_chain_in_txn(
+        write_txn: &redb::WriteTransaction,
+        chain: Chain,
+    ) -> Result<(), PoolStateError> {
+        let cid = chain.chain_id().0;
+        clear_chain_u64_table(write_txn, BLOCKS_TABLE, cid)?;
+        clear_chain_u64_table(write_txn, DELTAS_TABLE, cid)?;
+        clear_chain_u64_table(write_txn, AUX_DELTAS_TABLE, cid)?;
+
+        let mut ts_table = write_txn
+            .open_table(TS_TO_BLOCK_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let mut ts_keys: Vec<(u64, u64)> = Vec::new();
+        for entry in ts_table
+            .range((cid, 0u64)..=(cid, u64::MAX))
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?
+        {
+            let (k, _) = entry.map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            ts_keys.push(k.value());
+        }
+        for k in ts_keys {
+            let _ = ts_table
+                .remove(k)
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        }
+
+        let mut gen_table = write_txn
+            .open_table(GENERATION_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let _ = gen_table
+            .remove(cid)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Atomically clears ALL journaled headers, primary deltas, auxiliary deltas, timestamp index
     /// entries, and committed generation records for `chain` in ONE ACID `redb` write transaction,
     /// leaving all other chains untouched.
     ///
@@ -667,40 +709,11 @@ impl RedbJournal {
     ///
     /// Returns [`PoolStateError::Journal`] on storage failure.
     pub fn reset_chain(&self, chain: Chain) -> Result<(), PoolStateError> {
-        let cid = chain.chain_id().0;
         let write_txn = self
             .db
             .begin_write()
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        {
-            clear_chain_u64_table(&write_txn, BLOCKS_TABLE, cid)?;
-            clear_chain_u64_table(&write_txn, DELTAS_TABLE, cid)?;
-            clear_chain_u64_table(&write_txn, AUX_DELTAS_TABLE, cid)?;
-
-            let mut ts_table = write_txn
-                .open_table(TS_TO_BLOCK_TABLE)
-                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-            let mut ts_keys: Vec<(u64, u64)> = Vec::new();
-            for entry in ts_table
-                .range((cid, 0u64)..=(cid, u64::MAX))
-                .map_err(|e| PoolStateError::Journal(e.to_string()))?
-            {
-                let (k, _) = entry.map_err(|e| PoolStateError::Journal(e.to_string()))?;
-                ts_keys.push(k.value());
-            }
-            for k in ts_keys {
-                let _ = ts_table
-                    .remove(k)
-                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-            }
-
-            let mut gen_table = write_txn
-                .open_table(GENERATION_TABLE)
-                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-            let _ = gen_table
-                .remove(cid)
-                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        }
+        Self::reset_chain_in_txn(&write_txn, chain)?;
         write_txn
             .commit()
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;

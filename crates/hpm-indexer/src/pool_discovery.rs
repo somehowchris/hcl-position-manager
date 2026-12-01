@@ -1893,7 +1893,7 @@ pub(crate) async fn probe_factory_creations_to_seeds(
     let mut aerocl_by_factory: BTreeMap<Address, Vec<Address>> = BTreeMap::new();
     let mut bal_v3_by_vault: BTreeMap<Address, Vec<Address>> = BTreeMap::new();
     let mut pendle_by_factory: BTreeMap<Address, Vec<(Address, i128, u64)>> = BTreeMap::new();
-    let mut curve_factories: BTreeSet<Address> = BTreeSet::new();
+    let mut curve_factory_event_counts: BTreeMap<Address, usize> = BTreeMap::new();
     let mut out: Vec<PersistedDiscoveredPool> = Vec::new();
     let effective_window = tick_window.max(1);
 
@@ -1954,7 +1954,7 @@ pub(crate) async fn probe_factory_creations_to_seeds(
                 }
             }
             PoolKindTag::CurveNg if !factory.is_zero() => {
-                curve_factories.insert(factory);
+                *curve_factory_event_counts.entry(factory).or_insert(0) += 1;
             }
             PoolKindTag::Balancer if !pool_addr.is_zero() && ev.pool_id.is_none() => {
                 bal_v3_by_vault.entry(factory).or_default().push(pool_addr);
@@ -2002,9 +2002,10 @@ pub(crate) async fn probe_factory_creations_to_seeds(
             .await?,
         );
     }
-    for factory in curve_factories {
-        // CurveNG deploy events omit the new pool address; read the latest deployed pool(s) from
-        // `pool_count()` / `pool_list(i)` pinned at `header.block_hash`.
+    for (factory, events_in_block) in curve_factory_event_counts {
+        // CurveNG deploy events omit the new pool address; read enough tail entries from
+        // `pool_count()` / `pool_list(i)` pinned at `header.block_hash` to cover ALL `N` creation
+        // events emitted in this block (never capping at 4 when `N > 4`).
         let count_res = client
             .multicall3_pinned(
                 header,
@@ -2021,7 +2022,8 @@ pub(crate) async fn probe_factory_creations_to_seeds(
             .and_then(|v| usize::try_from(v).ok())
             .unwrap_or(0);
         if total > 0 {
-            let start = total.saturating_sub(4);
+            let probe_window = events_in_block.saturating_add(4).max(4);
+            let start = total.saturating_sub(probe_window);
             let reqs: Vec<MulticallRequest> = (start..total)
                 .map(|idx| {
                     mc_allow(

@@ -11013,3 +11013,198 @@ fn w7_reset_chain_state_for_rehydrate_clears_journal_and_discovery_cleanly_acros
         .expect("untouched Arbitrum snapshot must survive reopen");
     assert_eq!(arb_snap.header.block_number, 2_000);
 }
+
+#[test]
+fn w7b_open_resetting_chain_recovers_from_journal_integrity_mismatch_and_unlinks_snapshots_first() {
+    use hpm_pool_state::{
+        PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolLocator, PoolSnapshotHeader, TokenId,
+        TokenMeta,
+    };
+    let dir = TempDir::new().unwrap();
+    let base_b1000 = synthetic_block(1_000, 0x10, B256::repeat_byte(0x09), 1_750_000_000);
+    let base_b1001 = synthetic_block(1_001, 0x11, base_b1000.hash, 1_750_000_002);
+    let base_corrupt_b1001 = synthetic_block(1_001, 0xEE, base_b1000.hash, 1_750_000_002);
+    let base_rehydrated_b1050 =
+        synthetic_block(1_050, 0x50, B256::repeat_byte(0x4F), 1_750_000_100);
+    let arb_b2000 = synthetic_block(2_000, 0x20, B256::repeat_byte(0x1F), 1_750_000_000);
+
+    let make_snap = |blk: &MockBlock, cid: u64, r0: u128| -> PoolSnapshot {
+        let asset_a = address!("1111111111111111111111111111111111111111");
+        let asset_b = address!("2222222222222222222222222222222222222222");
+        let pool_addr = address!("3333333333333333333333333333333333333333");
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(asset_a),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(asset_b),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let csr = PoolGraphCsr::build(
+            2,
+            &[&[TokenId(0), TokenId(1)]],
+            vec![PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags: PoolFlags::new(
+                    PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+                ),
+                row_index: 0,
+            }],
+        )
+        .unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader {
+            chain_id: cid,
+            block_number: blk.number,
+            block_hash: B256Bytes::from(blk.hash),
+            parent_hash: B256Bytes::from(blk.parent_hash),
+            state_root: B256Bytes::from(blk.state_root),
+            timestamp: blk.timestamp,
+        };
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        snap.uni_v2.pool_ids.push(PoolId(0));
+        snap.uni_v2.addresses.push(AddressBytes::from(pool_addr));
+        snap.uni_v2.reserve0.push(r0);
+        snap.uni_v2.reserve1.push(r0);
+        snap.uni_v2.fee_bps.push(30);
+        snap.uni_v2.gas_overhead.push(90_000);
+        snap.validate_invariants().unwrap();
+        snap
+    };
+
+    {
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let _ = store
+            .publish_snapshot(
+                Chain::Base,
+                make_snap(&base_b1000, Chain::Base.chain_id().0, 1_000),
+            )
+            .unwrap();
+        let _ = store
+            .publish_snapshot(
+                Chain::ArbitrumOne,
+                make_snap(&arb_b2000, Chain::ArbitrumOne.chain_id().0, 2_000),
+            )
+            .unwrap();
+
+        for (chain, blk) in [
+            (Chain::Base, &base_b1000),
+            (Chain::Base, &base_b1001),
+            (Chain::ArbitrumOne, &arb_b2000),
+        ] {
+            let hdr = BlockHeaderRecord {
+                block_number: blk.number,
+                block_hash: B256Bytes::from(blk.hash),
+                parent_hash: B256Bytes::from(blk.parent_hash),
+                state_root: B256Bytes::from(blk.state_root),
+                timestamp: blk.timestamp,
+                base_fee_per_gas: 1,
+            };
+            let delta = ReversibleBlockDelta {
+                block_number: blk.number,
+                block_hash: B256Bytes::from(blk.hash),
+                parent_hash: B256Bytes::from(blk.parent_hash),
+                uni_v2_deltas: Vec::new(),
+                clmm_deltas: Vec::new(),
+            };
+            let aux = ReversibleAuxiliaryDelta {
+                block_number: blk.number,
+                block_hash: B256Bytes::from(blk.hash),
+                aero_v2_deltas: Vec::new(),
+                erc4626_deltas: Vec::new(),
+                clmm_tick_net_deltas: Vec::new(),
+                curve_ng_deltas: Vec::new(),
+                balancer_deltas: Vec::new(),
+                pendle_deltas: Vec::new(),
+                structural_swap: None,
+            };
+            store
+                .append_block_delta_atomic(chain, hdr, &delta, &aux)
+                .unwrap();
+        }
+
+        // Induce a real `JournalIntegrity` mismatch on disk: overwrite `latest-chain-8453.rkyv`
+        // with a conflicting fork snapshot at block 1001 (hash 0xEE != journal tip 0x11).
+        let corrupt_snap = make_snap(&base_corrupt_b1001, Chain::Base.chain_id().0, 9_999);
+        let latest_base_path = store
+            .snapshot_dir()
+            .join(format!("latest-chain-{}.rkyv", Chain::Base.chain_id().0));
+        corrupt_snap.write_rkyv_file(&latest_base_path).unwrap();
+    }
+
+    // 1. Normal `IndexerStore::open` MUST fail closed with `JournalIntegrity`!
+    let normal_open_err = IndexerStore::open(dir.path()).unwrap_err();
+    assert!(
+        matches!(
+            normal_open_err,
+            IndexerError::PoolState(hpm_pool_state::PoolStateError::JournalIntegrity(_))
+        ),
+        "expected JournalIntegrity from normal open on mismatched snapshot/journal, got: {normal_open_err:?}"
+    );
+
+    // 2. `IndexerStore::open_resetting_chain` (used by `hpm index --full-rehydrate`) MUST recover
+    //    cleanly BEFORE recovery runs, wiping ALL Base `.rkyv` files while keeping Arbitrum intact!
+    {
+        let recovered = IndexerStore::open_resetting_chain(dir.path(), Chain::Base).unwrap();
+        assert!(recovered.active_snapshot(Chain::Base).is_none());
+        assert!(
+            recovered
+                .journal()
+                .latest_block(Chain::Base)
+                .unwrap()
+                .is_none()
+        );
+        let base_prefix = format!("chain-{}-block-", Chain::Base.chain_id().0);
+        let remaining_base_files: Vec<String> = std::fs::read_dir(recovered.snapshot_dir())
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|name| {
+                name.starts_with(&base_prefix)
+                    || name == &format!("latest-chain-{}.rkyv", Chain::Base.chain_id().0)
+            })
+            .collect();
+        assert!(
+            remaining_base_files.is_empty(),
+            "all Base snapshot .rkyv files must be unlinked during reset, found: {remaining_base_files:?}"
+        );
+        // Arbitrum remains 100% intact!
+        assert_eq!(
+            recovered
+                .active_snapshot(Chain::ArbitrumOne)
+                .unwrap()
+                .header
+                .block_number,
+            2_000
+        );
+
+        // Publish brand-new rehydrated Base baseline snapshot at block 1050.
+        let _ = recovered
+            .publish_snapshot(
+                Chain::Base,
+                make_snap(&base_rehydrated_b1050, Chain::Base.chain_id().0, 7_777),
+            )
+            .unwrap();
+    }
+
+    // 3. Subsequent normal `IndexerStore::open` MUST succeed cleanly for BOTH chains!
+    let reopened = IndexerStore::open(dir.path()).unwrap();
+    let base_snap = reopened
+        .reconcile_snapshot_with_journal(Chain::Base)
+        .unwrap()
+        .expect("rehydrated Base snapshot must load cleanly after recovery");
+    assert_eq!(base_snap.header.block_number, 1_050);
+    assert_eq!(base_snap.uni_v2.reserve0.first().copied(), Some(7_777));
+    let arb_snap = reopened
+        .reconcile_snapshot_with_journal(Chain::ArbitrumOne)
+        .unwrap()
+        .expect("sibling Arbitrum snapshot must survive Base recovery");
+    assert_eq!(arb_snap.header.block_number, 2_000);
+}
