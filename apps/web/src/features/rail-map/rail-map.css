@@ -30,9 +30,11 @@
   min-inline-size: 0;
   padding: .85rem 1.15rem;
   border: 1px solid var(--rule);
-  border-inline-start: 3px solid var(--signal-ink);
-  border-radius: .75rem;
-  background: var(--rail-focus-surface);
+  border-inline-start: 3px solid var(--glacier);
+  border-radius: .625rem;
+  background: color-mix(in oklch, var(--rail-focus-surface) 92%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   color: var(--rail-focus-ink);
   box-shadow: var(--shadow-card);
 }
@@ -90,7 +92,7 @@
   padding: .25rem .45rem .25rem .85rem;
   border: 1px solid var(--rule);
   border-block-end: 0;
-  border-radius: .75rem .75rem 0 0;
+  border-radius: .625rem .625rem 0 0;
   background: var(--sheet);
 }
 
@@ -107,7 +109,7 @@
   isolation: isolate;
   user-select: none;
   border: 1px solid var(--rule);
-  border-radius: 0 0 .75rem .75rem;
+  border-radius: 0 0 .625rem .625rem;
   background: var(--rail-stage);
 }
 

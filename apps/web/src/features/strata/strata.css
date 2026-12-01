@@ -118,8 +118,11 @@
 
 .strata-overview h1 {
   color: var(--ink);
-  font-size: clamp(2.4rem, 4.1vw, 3.75rem);
-  line-height: .98;
+  font-family: var(--font-sans);
+  font-size: clamp(2.15rem, 3.6vw, 3.25rem);
+  font-weight: 400;
+  letter-spacing: -0.032em;
+  line-height: 1.04;
   text-wrap: balance;
 }
 
