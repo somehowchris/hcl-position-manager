@@ -4,15 +4,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Address, B256, U256, address};
-use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
+use alloy_primitives::{Address, B256, U256, address, hex};
+use alloy_rpc_types_eth::{Filter, TransactionInput, TransactionRequest};
 use alloy_sol_types::SolCall;
 use bytes::Bytes;
-use hpm_domain::Chain;
-use hpm_rpc::multicall::{Result3, aggregate3Call};
+use hpm_domain::{Chain, DiagCode, UnavailableReason};
+use hpm_rpc::multicall::{
+    Result3, aggregate3Call, getBlockNumberCall, getCurrentBlockTimestampCall, getLastBlockHashCall,
+};
 use hpm_rpc::{
     AdaptiveRangeCursor, ErpcClient, ErpcConfig, ErpcEndpointPolicy, LogScanRequest,
     MulticallFailurePolicy, MulticallRequest, PathValidationMode, PinnedCallOutcome, RpcError,
@@ -20,7 +22,7 @@ use hpm_rpc::{
     redact_url_for_debug, validate_erpc_url,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use url::Url;
 
@@ -326,50 +328,88 @@ fn build_mock_rpc_response(id: &Value, method: &str, params: &[Value]) -> Value 
 
 /// Spawns a tiny single-file loopback mock JSON-RPC server validating wire payloads.
 async fn spawn_mock_erpc() -> Result<(Url, Arc<AtomicUsize>), String> {
+    spawn_scripted_erpc(Chain::EthereumMainnet, build_mock_rpc_response).await
+}
+
+async fn spawn_scripted_erpc(
+    chain: Chain,
+    respond: impl Fn(&Value, &str, &[Value]) -> Value + Send + Sync + 'static,
+) -> Result<(Url, Arc<AtomicUsize>), String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .map_err(|e| e.to_string())?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        .map_err(|error| error.to_string())?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| error.to_string())?
+        .port();
     let call_counter = Arc::new(AtomicUsize::new(0));
     let counter_clone = Arc::clone(&call_counter);
+    let respond = Arc::new(respond);
 
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let counter = Arc::clone(&counter_clone);
+            let respond = Arc::clone(&respond);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65_536];
-                let Ok(n) = stream.read(&mut buf).await else {
+                let mut read = BufReader::new(&mut stream);
+                let mut line = String::new();
+                let mut content_length = None;
+                while let Ok(size) = read.read_line(&mut line).await {
+                    if size == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse::<usize>().ok();
+                    }
+                    line.clear();
+                }
+                let Some(length) = content_length else {
                     return;
                 };
-                if n == 0 {
+                let mut body = vec![0; length];
+                if read.read_exact(&mut body).await.is_err() {
                     return;
                 }
-                let raw_req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
-                let body = raw_req.split("\r\n\r\n").nth(1).unwrap_or("{}");
-                let req_json: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
-                let id = req_json.get("id").cloned().unwrap_or_else(|| json!(1));
-                let method = req_json.get("method").and_then(Value::as_str).unwrap_or("");
-                let params = req_json
+                let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+                    return;
+                };
+                let id = request.get("id").unwrap_or(&Value::Null);
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let params = request
                     .get("params")
                     .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-
+                    .map_or(&[][..], Vec::as_slice);
                 counter.fetch_add(1, Ordering::SeqCst);
-                let resp_body = build_mock_rpc_response(&id, method, &params).to_string();
-                let http_resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    resp_body.len(),
-                    resp_body
+                let response = respond(id, method, params).to_string();
+                let http_response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
                 );
-                let _ = stream.write_all(http_resp.as_bytes()).await;
+                let _ = stream.write_all(http_response.as_bytes()).await;
             });
         }
     });
 
-    let url =
-        Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1")).map_err(|e| e.to_string())?;
+    let url = Url::parse(&format!(
+        "http://127.0.0.1:{port}/main/evm/{}",
+        chain.chain_id().0
+    ))
+    .map_err(|error| error.to_string())?;
     Ok((url, call_counter))
+}
+
+fn test_client(chain: Chain, url: Url) -> Result<ErpcClient, RpcError> {
+    let config = ErpcConfig::from_endpoints(
+        BTreeMap::from([(chain, url)]),
+        ErpcEndpointPolicy::LoopbackOrClusterInternal,
+        PathValidationMode::RequireErpcChainPath,
+    )?;
+    ErpcClient::new(config)
 }
 
 #[tokio::test]
@@ -553,8 +593,6 @@ async fn erpc_client_refuses_http_redirects_to_unapproved_origins() {
 
 #[tokio::test]
 async fn cached_get_code_pinned_revalidates_canonicality_and_detects_reorg() {
-    use std::sync::atomic::AtomicBool;
-
     let reorged = Arc::new(AtomicBool::new(false));
     let get_code_hits = Arc::new(AtomicUsize::new(0));
     let reorged_srv = Arc::clone(&reorged);
@@ -650,4 +688,424 @@ async fn cached_get_code_pinned_revalidates_canonicality_and_detects_reorg() {
     reorged.store(true, Ordering::SeqCst);
     let err = client.get_code_pinned(&hdr, weth).await.unwrap_err();
     assert!(matches!(err, RpcError::ReorgDetected { .. }));
+}
+
+fn rpc_result(id: &Value, result: Value) -> Value {
+    Value::Object(
+        [
+            ("jsonrpc".to_owned(), json!("2.0")),
+            ("id".to_owned(), id.clone()),
+            ("result".to_owned(), result),
+        ]
+        .into_iter()
+        .collect(),
+    )
+}
+
+fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn set_block_field(response: &mut Value, field: &str, value: Value) {
+    if let Some(block) = response.get_mut("result").and_then(Value::as_object_mut) {
+        block.insert(field.to_owned(), value);
+    }
+}
+
+fn indexed_block(id: &Value, height: u64, timestamp: u64) -> Value {
+    let mut response = build_mock_rpc_response(id, "eth_getBlockByNumber", &[]);
+    set_block_field(&mut response, "number", json!(format!("0x{height:x}")));
+    set_block_field(
+        &mut response,
+        "timestamp",
+        json!(format!("0x{timestamp:x}")),
+    );
+    response
+}
+
+#[tokio::test]
+async fn checked_multicall_adds_context_to_every_split_and_rejects_mismatched_context() {
+    let chain = Chain::EthereumMainnet;
+    let (url, requests) = spawn_scripted_erpc(chain, |id, method, params| {
+        if method != "eth_call" {
+            return build_mock_rpc_response(id, method, params);
+        }
+        assert!(has_eip1898_canonical_pin(params));
+        let data = hex::decode(
+            params
+                .first()
+                .and_then(|tx| tx.get("input"))
+                .and_then(Value::as_str)
+                .unwrap(),
+        )
+        .unwrap();
+        let batch = aggregate3Call::abi_decode(&data).unwrap();
+        let [calls @ .., number, timestamp, parent] = batch.calls.as_slice() else {
+            return rpc_error(id, -32602, "context probes are absent");
+        };
+        assert_eq!(number.callData.as_ref(), &getBlockNumberCall::SELECTOR);
+        assert_eq!(
+            timestamp.callData.as_ref(),
+            &getCurrentBlockTimestampCall::SELECTOR
+        );
+        assert_eq!(parent.callData.as_ref(), &getLastBlockHashCall::SELECTOR);
+        if calls.len() > 2 {
+            return rpc_error(id, -32005, "payload too large");
+        }
+        let mut results = calls
+            .iter()
+            .map(|call| Result3 {
+                success: true,
+                returnData: call.callData.clone(),
+            })
+            .collect::<Vec<_>>();
+        results.extend(
+            [
+                U256::from(21_000_000).to_be_bytes::<32>(),
+                U256::from(0x6700_0000).to_be_bytes::<32>(),
+                B256::repeat_byte(0x22).0,
+            ]
+            .map(|word| Result3 {
+                success: true,
+                returnData: word.to_vec().into(),
+            }),
+        );
+        rpc_result(
+            id,
+            json!(format!(
+                "0x{}",
+                hex::encode(aggregate3Call::abi_encode_returns(&results))
+            )),
+        )
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let mut header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    let calls = (1..=4)
+        .map(|byte| MulticallRequest {
+            target: Address::repeat_byte(1),
+            call_data: Bytes::from(vec![byte; 4]),
+            failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+        })
+        .collect::<Vec<_>>();
+    let result = client
+        .multicall3_pinned_checked(&header, &calls)
+        .await
+        .unwrap();
+    assert!(result.iter().all(|item| item.succeeded));
+    assert_eq!(
+        result
+            .iter()
+            .map(|item| &item.return_data)
+            .collect::<Vec<_>>(),
+        calls.iter().map(|call| &call.call_data).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        4,
+        "1 header, 1 limit, 2 halves"
+    );
+
+    header.parent_hash = B256::repeat_byte(0xff);
+    let error = client
+        .multicall3_pinned_checked(&header, calls.get(..1).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(error.diag_code(), DiagCode::E6100);
+    assert!(matches!(
+        error,
+        RpcError::BlockContextMismatch {
+            detail: "parent block hash",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn pinned_reads_retry_header_lag_but_never_retry_or_split_a_noncanonical_pin() {
+    let chain = Chain::EthereumMainnet;
+    let (url, requests) = spawn_scripted_erpc(chain, {
+        let lag = AtomicUsize::new(0);
+        move |id, method, params| match method {
+            "eth_getCode" if lag.fetch_add(1, Ordering::SeqCst) < 3 => {
+                assert!(has_eip1898_canonical_pin(params));
+                rpc_error(id, -32000, "header not found")
+            }
+            "eth_call" => rpc_error(
+                id,
+                -32005,
+                "unknown block after reorg: block is not canonical",
+            ),
+            _ => build_mock_rpc_response(id, method, params),
+        }
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .get_code_pinned_uncached(&header, Address::ZERO)
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        5,
+        "one read and three retries"
+    );
+
+    let calls = [Address::repeat_byte(1), Address::repeat_byte(2)].map(|target| MulticallRequest {
+        target,
+        call_data: Bytes::new(),
+        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+    });
+    let error = client
+        .multicall3_pinned_checked(&header, &calls)
+        .await
+        .unwrap_err();
+    assert!(!error.is_payload_limit());
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        6,
+        "one canonicality failure"
+    );
+}
+
+#[tokio::test]
+async fn canonical_receipts_preserve_reverts_and_reject_bad_identity_and_reorgs() {
+    let chain = Chain::EthereumMainnet;
+    let tx_hash = B256::repeat_byte(0x77);
+    let reorged = Arc::new(AtomicBool::new(false));
+    let (url, _) = spawn_scripted_erpc(chain, {
+        let reorged = Arc::clone(&reorged);
+        move |id, method, params| {
+            if method == "eth_getTransactionReceipt" {
+                if params.first() == Some(&json!(B256::repeat_byte(0xff))) {
+                    return rpc_result(id, Value::Null);
+                }
+                return rpc_result(
+                    id,
+                    json!({
+                        "transactionHash": tx_hash,
+                        "transactionIndex": "0x0",
+                        "blockHash": B256::repeat_byte(0x11),
+                        "blockNumber": "0x1406f40",
+                        "from": Address::repeat_byte(1),
+                        "to": Address::repeat_byte(2),
+                        "cumulativeGasUsed": "0x5208",
+                        "gasUsed": "0x5208",
+                        "effectiveGasPrice": "0x1",
+                        "contractAddress": null,
+                        "logs": [],
+                        "logsBloom": format!("0x{}", "00".repeat(256)),
+                        "status": "0x0",
+                        "type": "0x2"
+                    }),
+                );
+            }
+            let mut response = build_mock_rpc_response(id, method, params);
+            if method == "eth_getBlockByNumber" && reorged.load(Ordering::SeqCst) {
+                set_block_field(&mut response, "hash", json!(B256::repeat_byte(0x99)));
+            }
+            response
+        }
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let canonical = client
+        .get_receipt_canonical(chain, tx_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!canonical.receipt.status());
+    assert_eq!(canonical.header.block_number, 21_000_000);
+    assert!(
+        client
+            .get_receipt_canonical(chain, B256::repeat_byte(0xff))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        client
+            .get_receipt_canonical(chain, B256::repeat_byte(0x66))
+            .await,
+        Err(RpcError::InvalidReceipt { .. })
+    ));
+    reorged.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client.get_receipt_canonical(chain, tx_hash).await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+}
+
+#[tokio::test]
+async fn checked_log_ranges_page_and_detect_reorgs_after_the_final_page() {
+    let chain = Chain::Base;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let emitter = Address::repeat_byte(0x42);
+    let topic = B256::repeat_byte(0xaa);
+    let (url, _) = spawn_scripted_erpc(chain, {
+        let requests = Arc::clone(&requests);
+        move |id, method, params| {
+            if method == "eth_getLogs" {
+                let filter = params.first().unwrap();
+                assert_eq!(filter.get("address"), Some(&json!(emitter)));
+                assert_eq!(filter.get("topics"), Some(&json!([topic])));
+                let (from, to) = if requests.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+                    ("0xa", "0x2719")
+                } else {
+                    ("0x271a", "0x271b")
+                };
+                assert_eq!(filter.get("fromBlock").and_then(Value::as_str), Some(from));
+                assert_eq!(filter.get("toBlock").and_then(Value::as_str), Some(to));
+                return rpc_result(id, json!([]));
+            }
+            let mut result = indexed_block(id, 10_011, 12_000);
+            if requests.load(Ordering::SeqCst) == 4 {
+                set_block_field(&mut result, "hash", json!(B256::repeat_byte(0xcc)));
+            }
+            result
+        }
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    let filter = Filter::new()
+        .address(emitter)
+        .event_signature(topic)
+        .from_block(1);
+    let logs = client
+        .get_logs_range_checked(&header, filter.clone(), 10)
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 0);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        client.get_logs_range_checked(&header, filter, 10).await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+}
+
+#[tokio::test]
+async fn nonce_search_ignores_base_deposits_and_checks_block_ancestry() {
+    let chain = Chain::Base;
+    let from = Address::repeat_byte(0x77);
+    let mined_hash = B256::repeat_byte(0x66);
+    let broken_parent = Arc::new(AtomicBool::new(false));
+    let (url, _) = spawn_scripted_erpc(chain, {
+        let broken_parent = Arc::clone(&broken_parent);
+        move |id, method, params| {
+            assert_eq!(method, "eth_getBlockByNumber");
+            let is_latest = params.first().and_then(Value::as_str) == Some("0xa");
+            let mut response = indexed_block(id, if is_latest { 10 } else { 9 }, 200);
+            set_block_field(
+                &mut response,
+                "hash",
+                json!(B256::repeat_byte(if is_latest { 0x11 } else { 0x22 })),
+            );
+            if is_latest && broken_parent.load(Ordering::SeqCst) {
+                set_block_field(&mut response, "parentHash", json!(B256::repeat_byte(0x99)));
+            }
+            if params.get(1).and_then(Value::as_bool) == Some(true) {
+                let (hash, kind) = if is_latest {
+                    (B256::repeat_byte(0x55), "0x7e")
+                } else {
+                    (mined_hash, "0x2")
+                };
+                set_block_field(
+                    &mut response,
+                    "transactions",
+                    json!([{"hash": hash, "type": kind, "from": from, "nonce": "0x7"}]),
+                );
+            }
+            response
+        }
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    assert_eq!(
+        client
+            .find_tx_by_nonce(chain, from, 7, 9..=10)
+            .await
+            .unwrap(),
+        Some(mined_hash)
+    );
+    assert_eq!(
+        client
+            .find_tx_by_nonce(chain, from, 8, 9..=10)
+            .await
+            .unwrap(),
+        None
+    );
+    broken_parent.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client.find_tx_by_nonce(chain, from, 7, 9..=10).await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+}
+
+#[tokio::test]
+async fn timestamp_search_returns_the_last_block_on_an_equal_timestamp_plateau() {
+    let chain = Chain::ArbitrumOne;
+    let (url, _) = spawn_scripted_erpc(chain, |id, method, params| {
+        assert_eq!(method, "eth_getBlockByNumber");
+        let number = u64::from_str_radix(
+            params
+                .first()
+                .and_then(Value::as_str)
+                .unwrap()
+                .trim_start_matches("0x"),
+            16,
+        )
+        .unwrap();
+        indexed_block(id, number, if number <= 8 { 1_000 } else { 1_005 })
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .resolve_block_by_timestamp(chain, 1_000, 5, 11)
+        .await
+        .unwrap();
+    assert_eq!(header.block_number, 8);
+}
+
+#[test]
+fn unavailable_rpc_observations_keep_their_distinct_reasons() {
+    let error = |detail: &str| RpcError::RpcCallFailed {
+        chain: Chain::Base,
+        method: "eth_call",
+        detail: detail.to_owned(),
+    };
+    assert_eq!(
+        error("missing trie node").unavailable_reason(),
+        Some(UnavailableReason::ArchiveUnavailable)
+    );
+    assert_eq!(
+        error("execution reverted").unavailable_reason(),
+        Some(UnavailableReason::ViewCallReverted)
+    );
+    assert_eq!(
+        error("read timed out").unavailable_reason(),
+        Some(UnavailableReason::RpcTimeout)
+    );
+    assert!(error("request payload too large").is_payload_limit());
+    assert!(!error("invalid calldata includes address 0x413").is_payload_limit());
 }

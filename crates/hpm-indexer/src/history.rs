@@ -39,8 +39,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use crate::discovery::{
     DiscoveredInteraction, DiscoveredPosition, DiscoveredPositionKind, InteractionDirection,
     PositionActivityStatus, TxLogKey, WalletLogFootprint, WalletLogScanBounds,
-    classify_rpc_unavailable, execute_pinned_discovery_probes, interaction_tx_key,
-    scan_wallet_log_footprint,
+    execute_pinned_discovery_probes, interaction_tx_key, scan_wallet_log_footprint,
 };
 use crate::error::IndexerError;
 use crate::store::IndexerStore;
@@ -2406,7 +2405,8 @@ const fn u8_to_yield(v: u8) -> YieldComponentKind {
 #[doc(hidden)]
 #[must_use]
 pub fn classify_archive_error(err: &RpcError) -> UnavailableReason {
-    classify_rpc_unavailable(err)
+    err.unavailable_reason()
+        .unwrap_or(UnavailableReason::RpcTimeout)
 }
 
 #[cfg(test)]

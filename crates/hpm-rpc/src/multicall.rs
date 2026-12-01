@@ -1,11 +1,11 @@
 //! Canonical `Multicall3` (`0xcA11bde05977b3631167028862bE2a173976CA11`) `aggregate3` encoder,
 //! decoder, and size-bounded batch partitioner (`SPEC-08 §3.1`).
 
-use alloy_primitives::{Address, address};
+use alloy_primitives::{Address, U256, address};
 use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
 
-use crate::types::RpcError;
+use crate::types::{RpcError, SnapshotHeader};
 
 /// Canonical `Multicall3` deployment address across Mainnet, Base, Optimism, and Arbitrum.
 pub const MULTICALL3_ADDRESS: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");
@@ -32,6 +32,15 @@ sol! {
 
     /// Canonical `Multicall3.aggregate3` call interface.
     function aggregate3(Call3[] calldata calls) external payable returns (Result3[] memory returnData);
+
+    /// Returns the block height observed by the aggregate call.
+    function getBlockNumber() external view returns (uint256);
+    /// Returns the block timestamp observed by the aggregate call.
+    function getCurrentBlockTimestamp() external view returns (uint256);
+    /// Returns the parent block hash observed by the aggregate call.
+    function getLastBlockHash() external view returns (bytes32);
+    /// Returns the native balance of an account in the aggregate's block context.
+    function getEthBalance(address addr) external view returns (uint256 balance);
 }
 
 /// Per-call failure policy inside a `Multicall3` batch (enum, zero bool parameters).
@@ -71,16 +80,24 @@ pub struct MulticallResult {
 /// [`MAX_MULTICALL_CALLDATA_BYTES`] (`128 KiB`) without cloning any calldata buffers.
 #[must_use]
 pub fn partition_multicall_batches(calls: &[MulticallRequest]) -> Vec<&[MulticallRequest]> {
+    partition_with_suffix(calls, &[])
+}
+
+pub(crate) fn partition_with_suffix<'a>(
+    calls: &'a [MulticallRequest],
+    suffix: &[MulticallRequest],
+) -> Vec<&'a [MulticallRequest]> {
     let mut batches = Vec::new();
     let mut start: usize = 0;
+    let reserved_bytes = suffix.iter().map(|call| call.call_data.len()).sum();
 
     while start < calls.len() {
         let mut end = start;
-        let mut bytes_acc: usize = 0;
+        let mut bytes_acc: usize = reserved_bytes;
 
         while end < calls.len() {
             let count = end.saturating_sub(start);
-            if count >= MAX_MULTICALL_BATCH_SIZE {
+            if count.saturating_add(suffix.len()) >= MAX_MULTICALL_BATCH_SIZE && count > 0 {
                 break;
             }
             let call_len = calls.get(end).map_or(0, |c| c.call_data.len());
@@ -104,8 +121,13 @@ pub fn partition_multicall_batches(calls: &[MulticallRequest]) -> Vec<&[Multical
 /// ABI-encodes a slice of [`MulticallRequest`]s into `Multicall3.aggregate3` calldata.
 #[must_use]
 pub fn encode_aggregate3_call(calls: &[MulticallRequest]) -> Bytes {
+    encode_with_suffix(calls, &[])
+}
+
+pub(crate) fn encode_with_suffix(calls: &[MulticallRequest], suffix: &[MulticallRequest]) -> Bytes {
     let encoded_calls: Vec<Call3> = calls
         .iter()
+        .chain(suffix)
         .map(|req| Call3 {
             target: req.target,
             allowFailure: req.failure_policy == MulticallFailurePolicy::AllowIndividualFailure,
@@ -118,6 +140,51 @@ pub fn encode_aggregate3_call(calls: &[MulticallRequest]) -> Bytes {
         }
         .abi_encode(),
     )
+}
+
+pub(crate) fn block_context_calls() -> [MulticallRequest; 3] {
+    [
+        getBlockNumberCall::SELECTOR,
+        getCurrentBlockTimestampCall::SELECTOR,
+        getLastBlockHashCall::SELECTOR,
+    ]
+    .map(|selector| MulticallRequest {
+        target: MULTICALL3_ADDRESS,
+        call_data: Bytes::copy_from_slice(&selector),
+        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+    })
+}
+
+pub(crate) fn verify_block_context(
+    header: &SnapshotHeader,
+    probes: &[MulticallResult],
+) -> Result<(), RpcError> {
+    let mismatch = |detail| RpcError::BlockContextMismatch {
+        chain: header.chain,
+        block: header.block_number,
+        detail,
+    };
+    let [number, timestamp, parent] = probes else {
+        return Err(mismatch("expected three block context results"));
+    };
+    for (result, expected, name) in [
+        (
+            number,
+            U256::from(header.block_number).to_be_bytes::<32>(),
+            "block number",
+        ),
+        (
+            timestamp,
+            U256::from(header.timestamp).to_be_bytes::<32>(),
+            "block timestamp",
+        ),
+        (parent, header.parent_hash.0, "parent block hash"),
+    ] {
+        if !result.succeeded || result.return_data.as_ref() != expected {
+            return Err(mismatch(name));
+        }
+    }
+    Ok(())
 }
 
 /// ABI-decodes raw `eth_call` return bytes from `Multicall3.aggregate3`.

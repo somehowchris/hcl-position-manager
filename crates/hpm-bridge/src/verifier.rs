@@ -10,12 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, address};
-use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::{Log, TransactionReceipt};
 use hpm_domain::{AssetId, AssetKind, Chain};
-use hpm_rpc::{
-    ErpcClient, LogScanRequest, RpcError, SnapshotHeader, build_strict_erpc_http_client,
-};
+use hpm_rpc::{CanonicalReceipt, ErpcClient, LogScanRequest, RpcError, SnapshotHeader};
 use serde::{Deserialize, Serialize};
 
 use crate::abi::{
@@ -2373,63 +2370,23 @@ pub(crate) async fn fetch_verified_canonical_receipt(
     chain: Chain,
     tx_hash: B256,
 ) -> Result<(TransactionReceipt, SnapshotHeader), BridgeError> {
-    if tx_hash.is_zero() {
-        return Err(BridgeError::Storage(
-            "cannot verify zero transaction hash".into(),
-        ));
-    }
-    let url = erpc
-        .config()
-        .endpoints()
-        .get(&chain)
-        .ok_or(RpcError::UnconfiguredChain(chain))?;
-    let parsed_url = url.as_str().parse().map_err(|_| RpcError::RpcCallFailed {
-        chain,
-        method: "eth_getTransactionReceipt",
-        detail: "invalid configured eRPC endpoint URL".into(),
-    })?;
-    let http = build_strict_erpc_http_client()?;
-    let client = RpcClient::new_http_with_client(http, parsed_url);
-    let maybe_receipt: Option<TransactionReceipt> = client
-        .request("eth_getTransactionReceipt", (tx_hash,))
+    let CanonicalReceipt { receipt, header } = erpc
+        .get_receipt_canonical(chain, tx_hash)
         .await
-        .map_err(|e| RpcError::RpcCallFailed {
-            chain,
-            method: "eth_getTransactionReceipt",
-            detail: format!("{e}"),
+        .map_err(|error| match error {
+            RpcError::InvalidReceipt { .. } => BridgeError::Storage(error.to_string()),
+            _ => error.into(),
+        })?
+        .ok_or_else(|| {
+            BridgeError::Storage(format!(
+                "transaction receipt {tx_hash} not found on {chain}"
+            ))
         })?;
-    let receipt = maybe_receipt.ok_or_else(|| {
-        BridgeError::Storage(format!(
-            "transaction receipt {tx_hash} not found on {chain}"
-        ))
-    })?;
-    if receipt.transaction_hash != tx_hash {
-        return Err(BridgeError::Storage(format!(
-            "receipt tx_hash {} disagrees with requested {tx_hash}",
-            receipt.transaction_hash
-        )));
-    }
     if !receipt.status() {
         return Err(BridgeError::Storage(format!(
             "transaction {tx_hash} reverted onchain (status == 0)"
         )));
     }
-    let block_hash = receipt
-        .block_hash
-        .filter(|h| !h.is_zero())
-        .ok_or_else(|| BridgeError::Storage(format!("receipt {tx_hash} missing block_hash")))?;
-    let block_number = receipt
-        .block_number
-        .ok_or_else(|| BridgeError::Storage(format!("receipt {tx_hash} missing block_number")))?;
-    let header = erpc.fetch_block_by_hash(chain, block_hash).await?;
-    if header.block_number != block_number {
-        return Err(BridgeError::DestinationReorgDetected {
-            chain,
-            expected_block_hash: block_hash,
-            observed_block_hash: header.block_hash,
-        });
-    }
-    erpc.verify_header_canonical(&header).await?;
     Ok((receipt, header))
 }
 

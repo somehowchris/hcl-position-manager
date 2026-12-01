@@ -817,7 +817,10 @@ pub(crate) async fn execute_pinned_discovery_probes(
     let native_balance = match client.get_balance_pinned(header, spec.owner).await {
         Ok(bal) => Known::Known(bal),
         Err(err @ RpcError::ReorgDetected { .. }) => return Err(IndexerError::Rpc(err)),
-        Err(err) => Known::Unavailable(classify_rpc_unavailable(&err)),
+        Err(err) => Known::Unavailable(
+            err.unavailable_reason()
+                .unwrap_or(UnavailableReason::RpcTimeout),
+        ),
     };
 
     // 2. Combine manifest probes + log-discovered ERC-20/vault contracts + extra tokens + NFTs.
@@ -901,7 +904,9 @@ pub(crate) async fn execute_pinned_discovery_probes(
         Err(err) => {
             // Whole-batch failure (e.g., archive state unavailable at historical block):
             // return honest Known::Unavailable for every tracked position instead of fabricating 0!
-            let reason = classify_rpc_unavailable(&err);
+            let reason = err
+                .unavailable_reason()
+                .unwrap_or(UnavailableReason::RpcTimeout);
             let unavailable_positions =
                 build_unavailable_positions(&probes, footprint, &reason, &nft_probe_token_ids);
             return Ok((native_balance, unavailable_positions, probes.len()));
@@ -957,31 +962,6 @@ pub(crate) async fn execute_pinned_discovery_probes(
     positions.extend(closed_nfts);
 
     Ok((native_balance, positions, failed_probe_count))
-}
-
-/// Classifies an [`RpcError`] into the most honest [`UnavailableReason`] (never silent zero).
-#[must_use]
-pub(crate) fn classify_rpc_unavailable(err: &RpcError) -> UnavailableReason {
-    match err {
-        RpcError::BlockNotFound { .. } => UnavailableReason::ArchiveUnavailable,
-        RpcError::RpcCallFailed { detail, .. } => {
-            let lower = detail.to_ascii_lowercase();
-            if lower.contains("missing trie node")
-                || lower.contains("pruned")
-                || lower.contains("archive")
-                || lower.contains("state not available")
-                || lower.contains("historical state")
-                || lower.contains("header not found")
-            {
-                UnavailableReason::ArchiveUnavailable
-            } else if lower.contains("revert") || lower.contains("execution reverted") {
-                UnavailableReason::ViewCallReverted
-            } else {
-                UnavailableReason::RpcTimeout
-            }
-        }
-        _ => UnavailableReason::RpcTimeout,
-    }
 }
 
 struct PositionAccumulator {

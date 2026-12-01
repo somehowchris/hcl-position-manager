@@ -15,7 +15,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes};
 use alloy_rpc_client::RpcClient;
-use alloy_rpc_types_eth::TransactionReceipt;
 use bytes::Bytes;
 use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore, SagaRecord};
 use hpm_domain::{BoundaryId, Chain, ExecutionId};
@@ -430,14 +429,10 @@ impl Broadcaster {
         // R6-M1: Check onchain receipt AND sender nonce BEFORE binding any unbound persisted claim
         // so a nonce already consumed during the outage fails closed WITHOUT stranding credit!
         let rpc_client = self.tx_client_for(entry.chain)?;
-        let maybe_receipt: Option<TransactionReceipt> = rpc_client
-            .request("eth_getTransactionReceipt", (entry.raw_tx_digest,))
-            .await
-            .map_err(|e| RpcError::RpcCallFailed {
-                chain: entry.chain,
-                method: "eth_getTransactionReceipt",
-                detail: e.to_string(),
-            })?;
+        let maybe_receipt = self
+            .erpc
+            .get_receipt_canonical(entry.chain, entry.raw_tx_digest)
+            .await?;
         if maybe_receipt.is_some() {
             return Err(ExecError::JournalTransitionError {
                 execution_id,
@@ -899,32 +894,28 @@ impl Broadcaster {
         entry: &JournalEntry,
         now_unix_secs: u64,
     ) -> Result<ReconciliationOutcome, ExecError> {
-        let rpc_client = self.tx_client_for(entry.chain)?;
-        let maybe_receipt: Option<TransactionReceipt> = rpc_client
-            .request("eth_getTransactionReceipt", (entry.raw_tx_digest,))
+        let canonical = self
+            .erpc
+            .get_receipt_canonical(entry.chain, entry.raw_tx_digest)
             .await
-            .map_err(|e| RpcError::RpcCallFailed {
-                chain: entry.chain,
-                method: "eth_getTransactionReceipt",
-                detail: e.to_string(),
-            })?;
-
-        if let Some(receipt) = maybe_receipt {
-            let (block_hash, block_number) = validate_receipt_identity(&receipt, entry)?;
-
-            let header = self
-                .erpc
-                .fetch_block_by_hash(entry.chain, block_hash)
-                .await?;
-            if header.block_number != block_number {
-                return Err(ExecError::Rpc(RpcError::ReorgDetected {
+            .map_err(|error| match error {
+                RpcError::InvalidReceipt { .. } => ExecError::BroadcastFailed {
                     chain: entry.chain,
-                    expected: block_hash,
-                    observed: header.block_hash,
-                }));
+                    tx_index: entry.tx_index,
+                    detail: error.to_string(),
+                },
+                _ => error.into(),
+            })?;
+        if let Some(canonical) = canonical {
+            let receipt = canonical.receipt;
+            if receipt.from != entry.sender {
+                return Err(ExecError::SenderMismatch {
+                    expected: entry.sender,
+                    signer: receipt.from,
+                });
             }
-            self.erpc.verify_header_canonical(&header).await?;
-
+            let block_hash = canonical.header.block_hash;
+            let block_number = canonical.header.block_number;
             let execution_status = if receipt.status() {
                 ReceiptExecutionStatus::Succeeded
             } else {
@@ -1006,43 +997,6 @@ async fn send_raw_tx_and_verify_hash(
         });
     }
     Ok(rpc_tx_hash)
-}
-
-fn validate_receipt_identity(
-    receipt: &TransactionReceipt,
-    entry: &JournalEntry,
-) -> Result<(B256, u64), ExecError> {
-    if receipt.transaction_hash != entry.raw_tx_digest {
-        return Err(ExecError::BroadcastFailed {
-            chain: entry.chain,
-            tx_index: entry.tx_index,
-            detail: format!(
-                "receipt transaction_hash {} disagrees with journaled digest {}",
-                receipt.transaction_hash, entry.raw_tx_digest
-            ),
-        });
-    }
-    if receipt.from != entry.sender {
-        return Err(ExecError::SenderMismatch {
-            expected: entry.sender,
-            signer: receipt.from,
-        });
-    }
-    let block_hash = receipt
-        .block_hash
-        .ok_or_else(|| ExecError::BroadcastFailed {
-            chain: entry.chain,
-            tx_index: entry.tx_index,
-            detail: "receipt missing block_hash".to_owned(),
-        })?;
-    let block_number = receipt
-        .block_number
-        .ok_or_else(|| ExecError::BroadcastFailed {
-            chain: entry.chain,
-            tx_index: entry.tx_index,
-            detail: "receipt missing block_number".to_owned(),
-        })?;
-    Ok((block_hash, block_number))
 }
 
 fn validate_resumable_entry(entry: &JournalEntry) -> Result<(), ExecError> {
