@@ -33,8 +33,8 @@ use crate::error::{
     GateFailureReason, OrderFailureReason,
 };
 use crate::journal::{
-    AttemptKind, ExecutionJournal, PersistedBoundaryClaimRef, TxJournalState, executable_row,
-    min_replacement_fee_bump,
+    AttemptKind, ExecutionJournal, PersistedBoundaryClaimRef, SupersededAttempt, TxJournalState,
+    executable_row, min_replacement_fee_bump,
 };
 use crate::signer::{CANCEL_GAS_LIMIT, SignedEnvelope, TxFees, cancel_tx, eoa_tx};
 
@@ -364,7 +364,7 @@ pub fn verify_pre_broadcast_gate(
 /// to already have bound signed envelope hashes for a specific `(tx_index, expected_tx_hash)`
 /// (`R4-M1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaimBindingCheck {
+pub(crate) enum ClaimBindingCheck<'a> {
     /// Used immediately BEFORE atomic journaling + authenticated envelope binding inside
     /// `Broadcaster::broadcast_bundle`.
     AllowUnbound,
@@ -375,6 +375,18 @@ pub(crate) enum ClaimBindingCheck {
         tx_index: u32,
         /// Exact expected `keccak256(raw_eip2718)` hash bound onto the claim at `tx_index`.
         expected_tx_hash: B256,
+    },
+    /// Used BEFORE re-binding a crash-interrupted `ReservedPendingBroadcast` fee-bump replacement
+    /// in `Broadcaster::replace_unconfirmed_entry`: accepts the claim as pre-authenticated when
+    /// EITHER `expected_tx_hash` OR a persisted `superseded_attempts` hash is already bound at
+    /// `tx_index`. Post-bind verification STILL enforces strict [`Self::RequireBoundTx`].
+    RequireBoundTxOrSuperseded {
+        /// Zero-based transaction index within the bundle.
+        tx_index: u32,
+        /// Currently staged `keccak256(raw_eip2718)` hash in the journal entry.
+        expected_tx_hash: B256,
+        /// Previously attempted hashes superseded by `expected_tx_hash` on the same `(sender, nonce)`.
+        superseded_attempts: &'a [SupersededAttempt],
     },
 }
 
@@ -393,7 +405,7 @@ pub(crate) fn verify_persisted_claims_live(
     claim_refs: &[PersistedBoundaryClaimRef],
     saga_store: Option<&CrossChainSagaStore>,
     now_unix_secs: u64,
-    binding_check: ClaimBindingCheck,
+    binding_check: ClaimBindingCheck<'_>,
 ) -> Result<(), ExecError> {
     if wave == 0 && required_boundaries.is_empty() && claim_refs.is_empty() {
         return Ok(());
@@ -451,18 +463,39 @@ pub(crate) fn verify_persisted_claims_live(
                 ),
             });
         }
-        if let ClaimBindingCheck::RequireBoundTx {
-            tx_index,
-            expected_tx_hash,
-        } = binding_check
-            && !live.is_tx_hash_bound_at(tx_index, expected_tx_hash)
-        {
-            return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id: req_b,
-                detail: Cow::Borrowed(
-                    "Wave 1+ submission claim is not cryptographically bound to this exact signed envelope hash; bind or reauthenticate envelopes before sending/resuming",
-                ),
-            });
+        match binding_check {
+            ClaimBindingCheck::AllowUnbound => {}
+            ClaimBindingCheck::RequireBoundTx {
+                tx_index,
+                expected_tx_hash,
+            } => {
+                if !live.is_tx_hash_bound_at(tx_index, expected_tx_hash) {
+                    return Err(ExecError::InvalidBoundaryReservation {
+                        boundary_id: req_b,
+                        detail: Cow::Borrowed(
+                            "Wave 1+ submission claim is not cryptographically bound to this exact signed envelope hash; bind or reauthenticate envelopes before sending/resuming",
+                        ),
+                    });
+                }
+            }
+            ClaimBindingCheck::RequireBoundTxOrSuperseded {
+                tx_index,
+                expected_tx_hash,
+                superseded_attempts,
+            } => {
+                let bound = live.is_tx_hash_bound_at(tx_index, expected_tx_hash)
+                    || superseded_attempts
+                        .iter()
+                        .any(|prev| live.is_tx_hash_bound_at(tx_index, prev.tx_hash));
+                if !bound {
+                    return Err(ExecError::InvalidBoundaryReservation {
+                        boundary_id: req_b,
+                        detail: Cow::Borrowed(
+                            "Wave 1+ submission claim is not bound to the staged replacement or any superseded attempt hash",
+                        ),
+                    });
+                }
+            }
         }
     }
     Ok(())
