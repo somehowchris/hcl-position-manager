@@ -178,7 +178,19 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     // Verify zero public scenario switcher exists in production UI (Opus 5.5 Blocker 3)
     await expect(page.locator('[data-testid^="scenario-"]')).toHaveCount(0);
 
-    // 2. Navigate to LIVE /score: SSR-first 35/35 ADR-025 catalog + honest "Not yet compiled" state + Geist Mono CodeMirror
+    // 2. Navigate to LIVE /score: SSR-first ADR-025 catalog (>=37 modules incl. v2 providers) + honest "Not yet compiled" state + Geist Mono CodeMirror
+    const protocolsResp = await page.request.get(`${baseUrl}/api/hpm/v1/protocols`);
+    expect(protocolsResp.ok(), "live /api/hpm/v1/protocols must return 200").toBe(true);
+    const protocolsBody = (await protocolsResp.json()) as {
+      modules?: readonly { id: string; kind: string }[];
+    };
+    const liveModules = protocolsBody.modules ?? [];
+    expect(liveModules.length).toBeGreaterThanOrEqual(37);
+    const liveProviderIds = liveModules
+      .filter((m) => m.kind === "provider")
+      .map((m) => m.id);
+    expect(liveProviderIds.length).toBeGreaterThanOrEqual(2);
+
     await page.goto("/score", { waitUntil: "domcontentloaded" });
     await page.locator('[data-app-ready="true"]').waitFor();
     await waitForStableRender(page);
@@ -188,7 +200,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       page.getByTestId("score-codemirror-editor").locator(".cm-content"),
     ).toBeVisible();
     await expect(page.getByTestId("adr025-catalog-drawer")).toContainText(
-      /35\s*\/\s*35/,
+      new RegExp(`${liveModules.length}\\s*\\/\\s*${liveModules.length}`),
     );
     // Astra P1-8: NEVER claim "Clean Stage 1 compile" before compiling!
     await expect(page.getByTestId("score-status-banner")).toContainText(/Catalog loaded/i);
@@ -262,6 +274,11 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     });
     await page.getByTestId("score-simulate-btn").click();
     await page.getByTestId("adr025-catalog-drawer").locator("summary").click();
+    // Verify schema-v2 provider modules are surfaced cleanly with Schema v2 badge & disabled Insert
+    for (const providerId of liveProviderIds) {
+      await expect(page.getByTestId(`module-v2-badge-${providerId}`)).toBeVisible();
+      await expect(page.getByTestId(`insert-module-${providerId}`)).toBeDisabled();
+    }
     await page.getByTestId("catalog-search-input").fill("morpho");
     const insertBtn = page.locator('[data-testid^="insert-module-"]').first();
     await expect(insertBtn).toBeVisible();
@@ -313,7 +330,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       }
     }
 
-    metrics.interactions.liveEndToEndFlow = `PASS: Live hpm serve GET /v1/protocols (35/35) -> POST /v1/compile (200) -> POST /v1/plan (200) -> POST /v1/simulate (200) -> GET /v1/review/latest (status=${latestBody.status}, signable=${String(latestBody.signable)}) + Geist Mono CodeMirror verified`;
+    metrics.interactions.liveEndToEndFlow = `PASS: Live hpm serve GET /v1/protocols (${liveModules.length}/${liveModules.length}, ${liveProviderIds.length} v2 providers guarded) -> POST /v1/compile (200) -> POST /v1/plan (200) -> POST /v1/simulate (200) -> GET /v1/review/latest (status=${latestBody.status}, signable=${String(latestBody.signable)}) + Geist Mono CodeMirror verified`;
 
     expect(diag.consoleErrors).toEqual([]);
     expect(diag.hydrationWarnings).toEqual([]);

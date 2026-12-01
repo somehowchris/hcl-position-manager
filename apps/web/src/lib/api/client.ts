@@ -149,7 +149,10 @@ export async function fetchProtocolCatalog(): Promise<
     const list = Array.isArray(body.modules) ? body.modules : [];
     const mapped: ProtocolModuleEntry[] = list.map((m) => ({
       id: m.id,
-      kind: m.kind === "archetype" || m.kind === "catalog" ? m.kind : "protocol",
+      kind:
+        m.kind === "archetype" || m.kind === "catalog" || m.kind === "provider"
+          ? m.kind
+          : "protocol",
       path: m.path,
       version: m.version,
       sha256: m.sha256,
@@ -294,12 +297,19 @@ export async function simulateHclSource(
   hcl: string,
   chain: "base" | "mainnet" = "base",
   signal?: AbortSignal,
+  planId?: string | null,
 ): Promise<ApiResult<SimulateApiResult>> {
   try {
+    // When a non-stale cached `plan_id` is active, simulate that exact plan_id (omitting `source`,
+    // since `POST /v1/simulate` prioritizes `source` over `plan_id` when both are supplied).
+    const payload =
+      planId && /^0x[0-9a-f]{64}$/i.test(planId)
+        ? { plan_id: planId, chain }
+        : { path: "strategy.hcl", source: hcl, chain };
     const res = await fetch("/api/hpm/v1/simulate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: "strategy.hcl", source: hcl, chain }),
+      body: JSON.stringify(payload),
       signal,
     });
     if (!res.ok) return parseErrorResult(res);
