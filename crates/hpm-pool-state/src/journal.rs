@@ -1034,9 +1034,37 @@ fn delete_unwound_rows(
             .map_err(|e| PoolStateError::Journal(e.to_string()))?
             .is_some_and(|g| g.value() > common_ancestor_block);
         if should_remove {
-            let _ = ts_idx
-                .remove((cid, ts))
-                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            // Multiple blocks on L2s (e.g., Arbitrum 250ms blocks) frequently share a single Unix
+            // second `ts`. Before removing `(cid, ts)`, scan surviving ancestor blocks (`<=
+            // common_ancestor_block`) in descending order so any surviving ancestor with
+            // `hdr.timestamp == ts` is restored instead of leaving a hole in `TS_TO_BLOCK_TABLE`!
+            let mut restored_ancestor: Option<u64> = None;
+            {
+                let rev_iter = blocks
+                    .range((cid, 0u64)..=(cid, common_ancestor_block))
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?
+                    .rev();
+                for entry_res in rev_iter {
+                    let (k, v) = entry_res.map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                    let hdr = decode_header(v.value())?;
+                    if hdr.timestamp == ts {
+                        restored_ancestor = Some(k.value().1);
+                        break;
+                    }
+                    if hdr.timestamp < ts {
+                        break;
+                    }
+                }
+            }
+            if let Some(ancestor_blk) = restored_ancestor {
+                let _ = ts_idx
+                    .insert((cid, ts), ancestor_blk)
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            } else {
+                let _ = ts_idx
+                    .remove((cid, ts))
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            }
         }
     }
     Ok(())
