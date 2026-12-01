@@ -2442,9 +2442,10 @@ fn state_store_drop_reorged_removes_what_the_block_created() {
         (
             restored.spent.len(),
             restored.state,
+            restored.reserved,
             remaining(&restored).expect("conserved")
         ),
-        (0, EarmarkState::Spendable, 900)
+        (0, EarmarkState::Spendable, Some((run.run, 900)), 0)
     );
     assert_eq!(
         pending_state(&store, executable_id(run.run, 0)),
@@ -2476,6 +2477,98 @@ fn state_store_drop_reorged_removes_what_the_block_created() {
     store
         .settle(executable_id(run.run, 0), &again)
         .expect("settled again");
+    store.verify_invariants().expect("invariants hold");
+}
+
+#[test]
+fn state_store_drop_reorged_reopens_finished_run_and_avoids_inventory_double_count() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let harvest_run = run_id(0xb0);
+    let source = earmark_key_of(harvest_run, 0, 1, 0);
+    harvest(
+        &store,
+        harvest_run,
+        HOLDER,
+        PLAN_BLOCK + 1,
+        vec![earmark(source, "compound", PLAN_BLOCK + 1, 1_000)],
+    );
+
+    let reorged = PLAN_BLOCK + 5;
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    store
+        .reserve_earmarks(run.run, &[(source, 1_000)])
+        .expect("reserved");
+    land(
+        &store,
+        &run,
+        0,
+        swap(),
+        &SettleOutcome {
+            spends: vec![(source, spend(run.run, 0, reorged, 1_000))],
+            ..outcome(reorged)
+        },
+    );
+    store
+        .advance_run(run.run, 1, RunState::Finished)
+        .expect("run finishes");
+
+    // Reorg removes the spending block of a `Finished` run.
+    store
+        .drop_reorged(Chain::Base, block_hash(reorged))
+        .expect("dropped");
+    store.verify_invariants().expect("invariants hold");
+
+    // Run MUST re-open to Active with next_step rewound to 0.
+    let reopened = snapshot(&store)
+        .runs
+        .into_iter()
+        .find(|r| r.run == run.run)
+        .expect("run present");
+    assert_eq!(reopened.state, RunState::Active);
+    assert_eq!(reopened.next_step, 0);
+
+    // Starting a competing run for the same holder MUST fail while the reorged tx is in flight.
+    let competing = apply_run(run_id(0xc2), HOLDER, 1);
+    assert!(matches!(
+        store.begin_run(&competing),
+        Err(StateError::RunActive { active, .. }) if active == run.run
+    ));
+
+    // Earmark reservation MUST be restored to the reopened run so remaining == 0 and inventory
+    // does NOT double-count between the re-broadcast InFlight hold (1000) and earmarked remaining.
+    let restored = earmark_of(&store, &source);
+    assert_eq!(restored.spent.len(), 0);
+    assert_eq!(restored.state, EarmarkState::Spendable);
+    assert_eq!(restored.reserved, Some((run.run, 1_000)));
+    assert_eq!(remaining(&restored).expect("conserved"), 0);
+    assert_eq!(
+        usdc_inventory(&store, reorged, 1_000),
+        (
+            U256::ZERO,
+            U256::from(1_000_u32),
+            Free::Available(U256::ZERO)
+        ),
+        "reorged earmark spend must not double-count against InFlight hold"
+    );
+
+    // Re-inclusion, re-settlement, and finishing the reopened run all succeed cleanly.
+    store
+        .mark_pending(executable_id(run.run, 0), included(run.run, 0, reorged + 1))
+        .expect("re-included");
+    store
+        .settle(
+            executable_id(run.run, 0),
+            &SettleOutcome {
+                spends: vec![(source, spend(run.run, 0, reorged + 1, 1_000))],
+                ..outcome(reorged + 1)
+            },
+        )
+        .expect("settled again");
+    store
+        .advance_run(run.run, 1, RunState::Finished)
+        .expect("re-finished");
     store.verify_invariants().expect("invariants hold");
 }
 

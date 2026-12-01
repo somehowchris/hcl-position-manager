@@ -4,7 +4,7 @@
 //! 1. `compile_hcl` (`hpm-hcl` + `hpm-registry`)
 //! 2. `plan_and_route` (`hpm-flow` 5-pass DAG planner + `hpm-routing` convex optimizer over
 //!    `hpm-indexer` active `Arc<PoolSnapshot>`)
-//! 3. `lower_and_simulate` (`hpm-lowering` + `hpm-sim` local REVM 42 + `hpm-accounting` dual
+//! 3. `lower_and_simulate` (`hpm-lowering` + `hpm-sim` local REVM 43 + `hpm-accounting` dual
 //!    valuation / `ClaimGraph` + `hpm-flow::recompute_plan_output_approval_eligibility`, never
 //!    self-approving!)
 //! 4. `execute_approved` (explicit `ApprovalGrant` + `BoundaryProofEnvelope` -> `hpm-exec::Broadcaster`)
@@ -20,27 +20,34 @@ use std::fmt;
 use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, U256};
+#[cfg(feature = "execution")]
 use bytes::Bytes;
 use hpm_accounting::{
     AcquisitionRequest, CashFlowKind, ClaimGraph, DeduplicatedNavSummary, DisposalRequest,
     DualValuationPolicy, LotLedger, UnwindValuationInput, build_historical_analytics_export,
     compute_dual_valuation, export_historical_csv, export_historical_json,
 };
+#[cfg(feature = "execution")]
+use hpm_bridge::BoundarySubmissionClaim;
 use hpm_bridge::{
     ApprovePostAsyncRequest, ArrivalCheckOutcome, ArrivalScanWindow, ArrivalVerificationRequest,
-    ArrivalVerifier, BoundaryProofEnvelope, BoundarySubmissionClaim, CrossChainSagaStore,
-    ReservationCasOutcome, ReservationGrant, SagaRecord, SagaState,
+    ArrivalVerifier, BoundaryProofEnvelope, CrossChainSagaStore, ReservationCasOutcome,
+    ReservationGrant, SagaRecord, SagaState,
     validate_arrival_request_against_saga as bridge_validate_arrival_request_against_saga,
 };
+#[cfg(feature = "execution")]
+use hpm_domain::SimulationCertificate;
 use hpm_domain::{
     AssetId, AssetKind, BundleSimulationRef, Chain, CostBasisMethod, Diagnostic, DualValuation,
     ExecutionId, ExecutionTarget, HistoricalAnalyticsExport, Known, PlanId, PositionId,
-    RiskMandate, SimulationCertificate,
+    RiskMandate,
 };
+#[cfg(feature = "execution")]
 use hpm_exec::{
     BroadcastAuthorization, BroadcastReceipt, BroadcastedTx, Broadcaster, ExecutionMode,
     ExecutionSigner, ReconciliationOutcome,
 };
+#[cfg(feature = "execution")]
 use hpm_execution_ir::LoweredBundle;
 use hpm_flow::{
     FlowDagArena, FlowPlanOutput, FlowPlanner, FlowPlannerConfig, VerifiedBundleAttestation,
@@ -219,7 +226,7 @@ pub struct LowerAndSimulateRequest<'a> {
 pub struct LowerAndSimulateOutput {
     /// Immutable sealed lowered execution bundle with canonical `ExecutionId`.
     pub sealed: SealedBundle,
-    /// Complete local REVM 42 simulation report, call frames, access list, and receipts.
+    /// Complete local REVM 43 simulation report, call frames, access list, and receipts.
     pub simulation: SimulationOutput,
     /// Explicit `hpm-accounting` dual valuation when [`AccountingEvaluationInput`] was supplied
     /// (`None` when the simulation's canonical `report.dual_valuation` is authoritative — avoids
@@ -245,7 +252,7 @@ impl LowerAndSimulateOutput {
 
 /// Request payload for [`HpmRuntime::simulate_and_compare_external_quote`] (`M18` / `SPEC-06 §5.5`).
 ///
-/// Runs actual local REVM 42 simulation over the external quote's concrete `(target, calldata)`
+/// Runs actual local REVM 43 simulation over the external quote's concrete `(target, calldata)`
 /// pinned at `snapshot_block_hash`, verifies the committed call frame executed those exact bytes,
 /// derives a bound [`VerifiedExternalQuoteReceipt`], and compares apples-to-apples against the
 /// REVM-verified local convex route candidate.
@@ -263,9 +270,9 @@ pub struct ExternalQuoteCompareRequest<'a> {
     pub external_lowering_request: &'a LoweringRequest,
     /// Optional lowering policy override.
     pub lowering_policy: Option<&'a LoweringPolicy>,
-    /// Local REVM 42 state backend pinned at `external_submission.snapshot_block_hash`.
+    /// Local REVM 43 state backend pinned at `external_submission.snapshot_block_hash`.
     pub backend: SimBackendDb,
-    /// Local REVM 42 simulation context pinned at `external_submission.snapshot_block_hash`.
+    /// Local REVM 43 simulation context pinned at `external_submission.snapshot_block_hash`.
     pub sim_context: SimulationContextInput,
     /// Recipient address whose REVM `token_out` balance delta measures `revm_amount_out`.
     pub recipient: Address,
@@ -284,9 +291,9 @@ pub struct ExternalQuoteCompareRequest<'a> {
 pub struct ExternalQuoteCompareOutput {
     /// Stage-5 apples-to-apples winner selection comparing local convex vs external REVM net output.
     pub comparison: ExternalQuoteComparison,
-    /// Bound local REVM 42 verification receipt proving `(target, calldata_hash, snapshot_block_hash)`.
+    /// Bound local REVM 43 verification receipt proving `(target, calldata_hash, snapshot_block_hash)`.
     pub receipt: VerifiedExternalQuoteReceipt,
-    /// Full local REVM 42 simulation output for the external quote transaction.
+    /// Full local REVM 43 simulation output for the external quote transaction.
     pub simulation: LowerAndSimulateOutput,
 }
 
@@ -294,6 +301,7 @@ pub struct ExternalQuoteCompareOutput {
 ///
 /// Forces the caller to pass both `execution_id` and `expected_approval_digest` explicitly out of
 /// band (NEVER synthesized internally from `SimulationCertificate`).
+#[cfg(feature = "execution")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApprovalGrant {
     /// Approved canonical [`ExecutionId`] of the lowered bundle.
@@ -308,6 +316,7 @@ pub struct ApprovalGrant {
 
 /// Closed signing material input for [`HpmRuntime::execute_approved`] (strictly isolated through
 /// `hpm-exec` — zero `alloy-signer-local` imports in `hpm-runtime`!).
+#[cfg(feature = "execution")]
 #[expect(
     clippy::exhaustive_enums,
     reason = "closed signing dispatch ontology delegating exclusively to hpm-exec"
@@ -327,13 +336,14 @@ pub enum ExecutionSigningInput<'a> {
 /// debit amounts: it mints a sealed [`hpm_sim::CertifiedWaveSpendAttestation`] directly from
 /// `simulation` (`SimulationOutput::certify_wave_spend_for_recipient`) and acquires an exclusive
 /// linear [`BoundarySubmissionClaim`] from [`CrossChainSagaStore`] (`R3-B2`).
+#[cfg(feature = "execution")]
 #[derive(Debug)]
 pub struct ExecuteApprovedRequest<'a> {
     /// Concrete lowered bundle to verify byte-for-byte and broadcast.
     pub bundle: &'a LoweredBundle,
     /// Concrete REVM [`SimulationCertificate`] (`None` is rejected fail-closed!).
     pub certificate: Option<&'a SimulationCertificate>,
-    /// Full local REVM 42 [`SimulationOutput`] corresponding to `certificate` (mandatory for
+    /// Full local REVM 43 [`SimulationOutput`] corresponding to `certificate` (mandatory for
     /// Wave 1+ bundles so `execute_approved` mints a sealed
     /// [`hpm_sim::CertifiedWaveSpendAttestation`] authenticating actual bundle spend debit before
     /// acquiring an exclusive live [`BoundarySubmissionClaim`], `R3-B2`).
@@ -453,7 +463,7 @@ pub enum SagaAdvanceOutcome {
     },
     /// Fresh post-arrival destination snapshot, fresh REVM re-simulation, and explicit operator
     /// re-approval all passed; authenticated [`BoundaryProofEnvelope`] is ready for
-    /// [`HpmRuntime::execute_approved`].
+    /// `HpmRuntime::execute_approved`.
     PostAsyncApproved {
         /// Updated saga record in [`SagaState::PostAsyncApproved`].
         saga: SagaRecord,
@@ -508,7 +518,7 @@ pub struct WalletAnalyticsBundle {
 /// Zero-`dyn` end-to-end runtime orchestrator (`SPEC-02`, `SPEC-03`, `SPEC-07`, `SPEC-08`).
 ///
 /// Ties together compilation, 5-pass DAG planning, convex CFMM routing, concrete lowering, local
-/// REVM 42 simulation, dual-valuation / `ClaimGraph` accounting, `ExecutionId`-gated broadcasting,
+/// REVM 43 simulation, dual-valuation / `ClaimGraph` accounting, `ExecutionId`-gated broadcasting,
 /// cross-chain saga progression, and generalized arbitrary-wallet historical analytics.
 pub struct HpmRuntime {
     config: RuntimeConfig,
@@ -517,20 +527,22 @@ pub struct HpmRuntime {
     fork_erpc: Option<Arc<ErpcClient>>,
     indexer_store: Option<Arc<IndexerStore>>,
     saga_store: Option<Arc<CrossChainSagaStore>>,
+    #[cfg(feature = "execution")]
     broadcaster: Option<Arc<Broadcaster>>,
     router: Mutex<ConvexRouter>,
 }
 
 impl fmt::Debug for HpmRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HpmRuntime")
-            .field("config", &self.config)
+        let mut dbg = f.debug_struct("HpmRuntime");
+        dbg.field("config", &self.config)
             .field("has_erpc", &self.erpc.is_some())
             .field("has_fork_erpc", &self.fork_erpc.is_some())
             .field("has_indexer_store", &self.indexer_store.is_some())
-            .field("has_saga_store", &self.saga_store.is_some())
-            .field("has_broadcaster", &self.broadcaster.is_some())
-            .finish_non_exhaustive()
+            .field("has_saga_store", &self.saga_store.is_some());
+        #[cfg(feature = "execution")]
+        dbg.field("has_broadcaster", &self.broadcaster.is_some());
+        dbg.finish_non_exhaustive()
     }
 }
 
@@ -545,6 +557,7 @@ impl HpmRuntime {
             fork_erpc: None,
             indexer_store: None,
             saga_store: None,
+            #[cfg(feature = "execution")]
             broadcaster: None,
             router: Mutex::new(ConvexRouter::new()),
         }
@@ -580,6 +593,7 @@ impl HpmRuntime {
     }
 
     /// Attaches an `ExecutionId`-gated, journal-before-broadcast [`Broadcaster`].
+    #[cfg(feature = "execution")]
     #[must_use]
     pub fn with_broadcaster(mut self, broadcaster: Arc<Broadcaster>) -> Self {
         self.broadcaster = Some(broadcaster);
@@ -617,6 +631,7 @@ impl HpmRuntime {
     }
 
     /// Borrows the configured [`Broadcaster`], if present.
+    #[cfg(feature = "execution")]
     #[must_use]
     pub fn broadcaster(&self) -> Option<&Broadcaster> {
         self.broadcaster.as_deref()
@@ -789,10 +804,11 @@ impl HpmRuntime {
         Ok(PlanAndRouteOutput { plan, route })
     }
 
-    /// Lowers a concrete [`LoweredBundle`] via `hpm-lowering` (enforcing mandatory terminal
-    /// `HpmPostConditionGuard`), executes local REVM 42 via `hpm-sim`, computes `hpm-accounting`
-    /// dual-valuation and optional `ClaimGraph` deduplicated NAV, and binds the result into
-    /// [`hpm_flow::recompute_plan_output_approval_eligibility`] without EVER self-approving!
+    /// Lowers a concrete [`hpm_execution_ir::LoweredBundle`] via `hpm-lowering` (enforcing
+    /// mandatory terminal `HpmPostConditionGuard`), executes local REVM 43 via `hpm-sim`, computes
+    /// `hpm-accounting` dual-valuation and optional `ClaimGraph` deduplicated NAV, and binds the
+    /// result into [`hpm_flow::recompute_plan_output_approval_eligibility`] without EVER
+    /// self-approving!
     ///
     /// # Errors
     ///
@@ -896,7 +912,7 @@ impl HpmRuntime {
     }
 
     /// Simulates a single external swap quote `(target, calldata)` strictly inside `hpm-sim`'s
-    /// sealed local REVM 42 verifier ([`simulate_verified_external_quote`]) against the pinned
+    /// sealed local REVM 43 verifier ([`simulate_verified_external_quote`]) against the pinned
     /// `snapshot_block_hash`, mints a sealed [`VerifiedExternalQuoteReceipt`] (zero caller-forged
     /// reports or attribution), and compares apples-to-apples against `local_candidate` via
     /// [`compare_local_vs_external_quote`] (`M18` / `R3-M7` / `SPEC-06 §5.5`).
@@ -1048,6 +1064,7 @@ impl HpmRuntime {
     /// Returns [`RuntimeError::MissingComponent`], [`RuntimeError::ApprovalRejected`],
     /// [`RuntimeError::Bridge`], or [`RuntimeError::Exec`] on any gate, tampering, expiry,
     /// missing live reservation, spend mismatch, custody, or RPC broadcast failure.
+    #[cfg(feature = "execution")]
     pub async fn execute_approved(
         &self,
         req: ExecuteApprovedRequest<'_>,
@@ -1084,6 +1101,14 @@ impl HpmRuntime {
             recomputed_exec_id,
             live_now,
         )?;
+        let pre_existing_tx0 = if boundary_claims.is_empty() {
+            false
+        } else {
+            matches!(
+                broadcaster.journal().load_entry(recomputed_exec_id, 0),
+                Ok(Some(_))
+            )
+        };
 
         let result = {
             let auth = BroadcastAuthorization {
@@ -1110,18 +1135,30 @@ impl HpmRuntime {
         match result {
             Ok(receipt) => Ok(receipt),
             Err(err) => {
-                // If pre-broadcast validation failed BEFORE journaling tx 0, consume and release
-                // the newly acquired linear submission claims so custody holds or re-approvals are
-                // not blocked (`R3-B2`).
+                // Release every newly acquired unbound linear submission claim that was NOT newly
+                // persisted into tx 0 of the execution journal by this call (handles pre-journal
+                // failures AND retries against an already-journaled execution without releasing
+                // bound claims or claims newly persisted for crash-between-journal-and-bind
+                // recovery).
                 if !boundary_claims.is_empty()
-                    && matches!(
-                        broadcaster.journal().load_entry(recomputed_exec_id, 0),
-                        Ok(None)
-                    )
                     && let Some(saga_store) = self.saga_store.as_deref()
+                    && let Ok(after_tx0) = broadcaster.journal().load_entry(recomputed_exec_id, 0)
                 {
+                    let newly_persisted_claim_ids: BTreeSet<B256> = if pre_existing_tx0 {
+                        BTreeSet::new()
+                    } else {
+                        after_tx0.map_or_default(|entry| {
+                            entry
+                                .boundary_claim_refs
+                                .iter()
+                                .map(|claim_ref| claim_ref.claim_id)
+                                .collect()
+                        })
+                    };
                     for claim in boundary_claims {
-                        let _ = saga_store.release_submission_claim(claim);
+                        if !newly_persisted_claim_ids.contains(&claim.claim_id()) {
+                            let _ = saga_store.release_submission_claim(claim);
+                        }
                     }
                 }
                 Err(RuntimeError::Exec(err))
@@ -1143,6 +1180,7 @@ impl HpmRuntime {
     /// Returns [`RuntimeError::MissingComponent`] or [`RuntimeError::Exec`] if the broadcaster is
     /// missing, the journal entry is absent/unresumable, any persisted deadline expired, or live
     /// saga authorization is no longer active.
+    #[cfg(feature = "execution")]
     pub async fn resume_pending_execution(
         &self,
         execution_id: ExecutionId,
@@ -1165,6 +1203,7 @@ impl HpmRuntime {
             .await?)
     }
 
+    #[cfg(feature = "execution")]
     fn resolve_live_submission_claims(
         &self,
         bundle: &LoweredBundle,
@@ -1243,6 +1282,7 @@ impl HpmRuntime {
     /// # Errors
     ///
     /// Returns [`RuntimeError::MissingComponent`] or [`RuntimeError::Exec`].
+    #[cfg(feature = "execution")]
     pub async fn reconcile_execution(
         &self,
         execution_id: ExecutionId,
@@ -1267,7 +1307,7 @@ impl HpmRuntime {
     ///   cleanly to `DuplicateSuperseded`).
     /// - Entering `PostAsyncApproved` requires a fresh destination snapshot (`block_number >=
     ///   saga.dst_block_number`), fresh local REVM re-simulation producing a valid
-    ///   [`SimulationCertificate`], and explicit caller [`PostAsyncReapproval`].
+    ///   [`hpm_domain::SimulationCertificate`], and explicit caller [`PostAsyncReapproval`].
     ///
     /// # Errors
     ///
@@ -1427,6 +1467,7 @@ impl HpmRuntime {
     ///
     /// Returns [`RuntimeError::MissingComponent`] or [`RuntimeError::Exec`] if any required
     /// envelope is missing/unconfirmed/reverted/reorged or saga settlement invariants fail.
+    #[cfg(feature = "execution")]
     pub async fn commit_post_async_settlement(
         &self,
         saga_id: B256,
@@ -1638,7 +1679,7 @@ impl HpmRuntime {
         let reapproval = resim.reapproval;
         let mut sim_context = resim.sim_context;
         // R5-B1: Always ensure `saga.recipient` and `(saga.recipient, expected_dst_asset)` are
-        // explicitly observed in local REVM 42 so post-arrival wave spend attestation never misses
+        // explicitly observed in local REVM 43 so post-arrival wave spend attestation never misses
         // custody balance deltas.
         sim_context.managed_accounts.insert(saga.recipient);
         if let AssetKind::Erc20(dst_token) = saga.expected_dst_asset.kind {
@@ -1767,6 +1808,7 @@ fn bind_single_simulation_to_plan(
     }
 }
 
+#[cfg(feature = "execution")]
 fn find_unique_approved_saga(
     active_sagas: &[SagaRecord],
     boundary_id: hpm_domain::BoundaryId,

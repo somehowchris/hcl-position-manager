@@ -161,10 +161,12 @@ fn hold_block(
             exported_at_block, ..
         } => Some(exported_at_block),
         PendingState::Written { .. } | PendingState::Broadcast { .. } => Some(plan_block()),
-        PendingState::Included { block, .. } => {
-            let reflected = observed
-                .block(record.chain)
-                .is_some_and(|pinned| block <= pinned.number);
+        PendingState::Included {
+            block, block_hash, ..
+        } => {
+            let reflected = observed.block(record.chain).is_some_and(|pinned| {
+                block < pinned.number || (block == pinned.number && block_hash == pinned.hash)
+            });
             (!reflected).then(plan_block)
         }
         PendingState::Settled { .. }
