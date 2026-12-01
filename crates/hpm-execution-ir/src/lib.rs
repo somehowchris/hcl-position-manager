@@ -8,9 +8,12 @@
 
 pub mod capabilities;
 pub mod graph;
+pub mod guard_artifact;
 pub mod ir;
 pub mod lowered;
+pub mod model;
 
+pub use capabilities::holder_capabilities;
 pub use capabilities::{BackendCapFlags, BackendCapabilities, backend_capabilities};
 pub use graph::{ActionGraph, IrEdge, IrError, NodeId, ValueId};
 pub use ir::{

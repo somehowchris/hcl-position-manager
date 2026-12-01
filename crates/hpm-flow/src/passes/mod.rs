@@ -3,6 +3,7 @@
 pub mod cross_chain;
 pub mod netting;
 pub mod pooling;
+pub mod residual;
 pub mod serialization;
 pub mod swap_merge;
 
@@ -370,6 +371,11 @@ pub struct FlowPlannerConfig {
     pub pinned_vault_rates: BTreeMap<(Chain, Address), PinnedVaultRate>,
     /// Conservative assumed DEX fee/impact saved (in bps) on Pass 2 netted volume.
     pub assumed_netting_fee_bps: u32,
+    /// Optional exact rational conversion prices `(base_smallest_units_num, asset_smallest_units_den)`
+    /// for pricing non-`base_currency` Pass 2 netted volumes into `base_currency` smallest units.
+    /// Assets absent from this map (when `asset != base_currency`) contribute `0` rather than
+    /// summing raw heterogeneous native units into `estimated_slippage_saved_base`.
+    pub asset_base_prices: BTreeMap<AssetId, (u128, u128)>,
     /// Pass 3 swap merge quote evaluation policy (defaults to fail-closed `ExplicitQuotes`).
     pub swap_merge_policy: SwapMergePolicy,
     /// Optional explicit primary source chain for `SequentialSourceFirst` & multi-hop bridges.
@@ -395,6 +401,7 @@ impl FlowPlannerConfig {
             min_pre_async_gas_reserve_wei: DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI,
             pinned_vault_rates: BTreeMap::new(),
             assumed_netting_fee_bps: 30,
+            asset_base_prices: BTreeMap::new(),
             swap_merge_policy: SwapMergePolicy::default(),
             primary_source_chain: None,
         }

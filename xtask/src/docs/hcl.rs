@@ -23,16 +23,53 @@ pub(super) fn generate(files: &mut GeneratedFiles) -> Result<(), String> {
     Ok(())
 }
 
+/// Current compiler availability status for one HCL block kind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockStatus {
+    Supported,
+    Partial(DiagCode),
+    Reserved(DiagCode),
+}
+
+fn block_status(kind: &str) -> BlockStatus {
+    match kind {
+        "account" => BlockStatus::Partial(DiagCode::E1208),
+        "recipient" | "policy" | "compound" | "trigger" | "distribute" | "outflow_cap"
+        | "object" | "gate" | "yields_discovered" | "binds" | "settle" | "estimate" | "venue"
+        | "eligibility" | "twap" | "batch" | "per_leg" | "command" => {
+            BlockStatus::Reserved(DiagCode::E1212)
+        }
+        _ => BlockStatus::Supported,
+    }
+}
+
 fn emit_hcl_schema_json(files: &mut GeneratedFiles) -> Result<(), String> {
     let blocks: Vec<Value> = BLOCK_SCHEMAS
         .iter()
-        .map(|spec| {
-            json!({
+        .map(|spec| match block_status(spec.kind) {
+            BlockStatus::Supported => json!({
                 "kind": spec.kind,
                 "category": spec.category,
+                "status": "supported",
                 "summary": spec.summary,
                 "allowed_attrs": spec.allowed_attrs,
-            })
+            }),
+            BlockStatus::Partial(code) => json!({
+                "kind": spec.kind,
+                "category": spec.category,
+                "status": "partial",
+                "reserved_rejected_code": code.as_str(),
+                "summary": spec.summary,
+                "allowed_attrs": spec.allowed_attrs,
+            }),
+            BlockStatus::Reserved(code) => json!({
+                "kind": spec.kind,
+                "category": spec.category,
+                "status": "reserved",
+                "rejected_code": code.as_str(),
+                "summary": spec.summary,
+                "allowed_attrs": spec.allowed_attrs,
+            }),
         })
         .collect();
 
@@ -59,10 +96,28 @@ fn emit_hcl_schema_json(files: &mut GeneratedFiles) -> Result<(), String> {
             "max_comprehension_items": MAX_COMPREHENSION_ITEMS,
         },
         "chains": ["mainnet", "base", "optimism", "arbitrum"],
-        "execution_backends": ["weiroll", "makina", "makina-core-v2", "makina-medici", "makina-x", "multicall3", "raw_calldata"],
+        "execution_backends": [
+            "weiroll",
+            "makina",
+            "makina_core_v2",
+            "makina_medici_v1",
+            "makina_x",
+            "multicall3",
+            "raw",
+            "raw_calldata",
+        ],
         "async_strategies": ["parallel_pre_async", "sequential_source_first"],
         "contract_binding_modes": ["JsonAbi (Mode A)", "RawBytecode (Mode B)", "VerifiedHash (Mode C)"],
-        "proxy_kinds": ["none", "eip1967_transparent", "eip1967_uups", "eip1967_beacon", "eip1167_clone", "eip2535_diamond", "compound_unitroller"],
+        "proxy_kinds": [
+            "none",
+            "eip1967",
+            "eip1967_beacon",
+            "eip1167_clone",
+            "compound_mtoken_delegator",
+            "compound_unitroller",
+            "eip2535_diamond",
+            "eip7702_delegated_eoa",
+        ],
         "blocks": blocks,
         "builtins": builtins,
     });
@@ -70,10 +125,11 @@ fn emit_hcl_schema_json(files: &mut GeneratedFiles) -> Result<(), String> {
     let mut json_str = serde_json::to_string_pretty(&schema)
         .map_err(|e| format!("failed encoding hcl.schema.json: {e}"))?;
     json_str.push('\n');
-    files.insert(
+    super::insert_unique(
+        files,
         String::from("docs/public/schemas/hcl.schema.json"),
         json_str,
-    );
+    )?;
     Ok(())
 }
 
@@ -121,10 +177,16 @@ fn group_thousands(n: usize) -> String {
 
 /// Block categories in page order: (`BlockSchemaSpec::category`, section heading, noun used in
 /// the section intro).
-const BLOCK_SECTIONS: [(&str, &str, &str); 3] = [
+const BLOCK_SECTIONS: [(&str, &str, &str); 5] = [
     ("top_level", "Top-level blocks", "top-level"),
     ("nested", "Nested blocks", "nested"),
     ("action", "Action blocks", "action"),
+    (
+        "desired_state",
+        "Schema 2.0.0 strategy blocks",
+        "schema 2.0.0 strategy",
+    ),
+    ("provider", "Provider module blocks", "provider module"),
 ];
 
 /// Reader-facing block summaries keyed by `BlockSchemaSpec::kind`.
@@ -210,6 +272,34 @@ const BLOCK_SUMMARIES: &[(&str, &str)] = &[
     (
         "call",
         "Typed ABI contract call such as `contract::fn(...)`, or a policy-gated raw calldata call.",
+    ),
+    (
+        "account",
+        "Schema 2.0.0 holder account. EOA accounts (`kind = \"eoa\"`) are supported; Safe accounts (`kind = \"safe\"`, `submitter`) and other non-EOA kinds are **Reserved / Planned** (rejected by current compiler with `E1208`).",
+    ),
+    (
+        "recipient",
+        "**Reserved / Planned** (rejected by current compiler with `E1212`). Schema 2.0.0 external address a compound policy may pay when listed with an outflow cap.",
+    ),
+    (
+        "policy",
+        "**Reserved / Planned** (rejected by current compiler with `E1212`). Schema 2.0.0 top-level compound policy (`policy \"compound\" \"name\"`) attached to positions via `compound`.",
+    ),
+    (
+        "compound",
+        "**Reserved / Planned** (rejected by current compiler with `E1212`). Nested inside a schema 2.0.0 `position` to attach a compound policy by reference or declare one inline.",
+    ),
+    (
+        "trigger",
+        "**Reserved / Planned** (rejected by current compiler with `E1212` as part of `policy` or `compound`). Defines when a compound policy is due (`mode = \"threshold_optimal\"`).",
+    ),
+    (
+        "distribute",
+        "**Reserved / Planned** (rejected by current compiler with `E1212` as part of `policy` or `compound`). One leg of a compound policy: a share of proceeds and its destination.",
+    ),
+    (
+        "outflow_cap",
+        "**Reserved / Planned** (rejected by current compiler with `E1212`). Caps what a `risk_mandate` lets a policy pay one recipient in one asset per period.",
     ),
 ];
 
@@ -1238,5 +1328,85 @@ mod tests {
         assert_eq!(group_thousands(4_096), "4,096", "four digits");
         assert_eq!(group_thousands(65_536), "65,536", "five digits");
         assert_eq!(group_thousands(1_234_567), "1,234,567", "seven digits");
+    }
+
+    #[test]
+    fn reserved_v2_blocks_are_explicitly_labeled_in_mdx_and_schema() {
+        let files = render();
+        let page = files
+            .get("docs/pages/reference/hcl/index.mdx")
+            .expect("blocks page generated");
+        let schema: Value = serde_json::from_str(
+            files
+                .get("docs/public/schemas/hcl.schema.json")
+                .expect("hcl.schema.json generated"),
+        )
+        .expect("valid hcl.schema.json");
+        let blocks = schema
+            .get("blocks")
+            .and_then(Value::as_array)
+            .expect("blocks array");
+
+        // `account` supports EOA while explicitly marking Safe / non-EOA as Reserved / Planned (E1208).
+        let account_sec = section(page, "account");
+        assert!(
+            account_sec.contains("Reserved / Planned") && account_sec.contains("`E1208`"),
+            "account MDX section must label Safe / non-EOA as Reserved / Planned (E1208): {account_sec}"
+        );
+        let account_json = blocks
+            .iter()
+            .find(|b| b.get("kind") == Some(&json!("account")))
+            .expect("account schema entry");
+        assert_eq!(account_json.get("status"), Some(&json!("partial")));
+        assert_eq!(
+            account_json.get("reserved_rejected_code"),
+            Some(&json!("E1208"))
+        );
+        let account_summary = account_json
+            .get("summary")
+            .and_then(Value::as_str)
+            .expect("account summary");
+        assert!(
+            account_summary.contains("Reserved / Planned") && account_summary.contains("E1208"),
+            "account JSON summary must mark Safe as Reserved / Planned (E1208): {account_summary}"
+        );
+
+        // `recipient`, `policy`, `compound`, `trigger`, `distribute`, `outflow_cap` are Reserved / Planned (E1212).
+        for kind in [
+            "recipient",
+            "policy",
+            "compound",
+            "trigger",
+            "distribute",
+            "outflow_cap",
+        ] {
+            let sec = section(page, kind);
+            assert!(
+                sec.contains("Reserved / Planned") && sec.contains("`E1212`"),
+                "MDX section for `{kind}` must mark Reserved / Planned (`E1212`): {sec}"
+            );
+            let entry = blocks
+                .iter()
+                .find(|b| b.get("kind") == Some(&json!(kind)))
+                .expect("schema entry");
+            assert_eq!(
+                entry.get("status"),
+                Some(&json!("reserved")),
+                "`{kind}` status"
+            );
+            assert_eq!(
+                entry.get("rejected_code"),
+                Some(&json!("E1212")),
+                "`{kind}` rejected_code"
+            );
+            let summary = entry
+                .get("summary")
+                .and_then(Value::as_str)
+                .expect("summary");
+            assert!(
+                summary.contains("Reserved / Planned") && summary.contains("E1212"),
+                "JSON summary for `{kind}` must mark Reserved / Planned (E1212): {summary}"
+            );
+        }
     }
 }

@@ -229,10 +229,10 @@ impl ApiMetrics {
              # HELP hpm_plan_requests_total Total DAG planning requests processed.\n\
              # TYPE hpm_plan_requests_total counter\n\
              hpm_plan_requests_total {plan_cnt}\n\
-             # HELP hpm_revm_sim_duration_seconds Cumulative local REVM 42 simulation duration in seconds.\n\
+             # HELP hpm_revm_sim_duration_seconds Cumulative local REVM 43 simulation duration in seconds.\n\
              # TYPE hpm_revm_sim_duration_seconds counter\n\
              hpm_revm_sim_duration_seconds {}\n\
-             # HELP hpm_revm_sim_requests_total Total local REVM 42 simulation requests processed.\n\
+             # HELP hpm_revm_sim_requests_total Total local REVM 43 simulation requests processed.\n\
              # TYPE hpm_revm_sim_requests_total counter\n\
              hpm_revm_sim_requests_total {sim_cnt}\n\
              # HELP hpm_history_backfill_duration_seconds Cumulative RPC-only historical wallet analysis duration in seconds.\n\

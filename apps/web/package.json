@@ -9,7 +9,12 @@
     "typecheck": "tsc --noEmit",
     "lint": "oxlint --deny-warnings src",
     "test:e2e": "playwright test",
-    "verify:palette": "bash ../../scripts/verify-palette.sh"
+    "verify:palette": "bash ../../scripts/verify-palette.sh",
+    "storybook": "storybook dev --host 127.0.0.1 --port 6006",
+    "build-storybook": "storybook build --output-dir dist/storybook",
+    "check:storybook": "tsc --noEmit -p tsconfig.storybook.json && oxlint --deny-warnings .storybook stories",
+    "test:storybook": "npm run build-storybook && playwright test --config .storybook/playwright.config.ts",
+    "test:cuj": "playwright test workbench-journey.spec.ts score-continuity.spec.ts rail-interaction.spec.ts history-integrity.spec.ts portfolio-integrity.spec.ts workbench-visual.spec.ts"
   },
   "dependencies": {
     "@codemirror/commands": "^6.8.1",
@@ -26,15 +31,22 @@
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
     "@playwright/test": "^1.65.1",
+    "@storybook/addon-a11y": "10.6.9",
+    "@storybook/nextjs-vite": "10.6.9",
     "@tailwindcss/postcss": "^4.1.4",
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "oxlint": "^0.16.12",
+    "storybook": "10.6.9",
     "tailwindcss": "^4.1.4",
-    "typescript": "^5.8.3"
+    "typescript": "^5.8.3",
+    "vite": "8.4.0"
   },
   "overrides": {
-    "postcss": ">=8.5.18"
+    "postcss": ">=8.5.18",
+    "glob": {
+      "minimatch": "11.0.1"
+    }
   }
 }

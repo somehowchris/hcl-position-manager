@@ -271,8 +271,18 @@ impl<'a> Tokenizer<'a> {
             // Foreign elements have no special content.
         } else if name == b"noscript" {
             let content = self.content_until_end_tag(name);
-            let text = self.rest().get(..content).unwrap_or_default();
-            self.out.apart.push((self.line, text.to_vec()));
+            let raw = self.rest().get(..content).unwrap_or_default();
+            // When scripting is disabled a browser parses `<noscript>` content as HTML, so
+            // tokenize and decode it recursively rather than pushing raw un-decoded bytes.
+            let nested = page_text(raw);
+            let base_line = self.line;
+            if !nested.visible.is_empty() {
+                self.out.apart.push((base_line, nested.visible));
+            }
+            for (nested_line, nested_text) in nested.apart {
+                let shifted = base_line.saturating_add(nested_line.saturating_sub(1));
+                self.out.apart.push((shifted, nested_text));
+            }
             self.skip(content);
         } else if name == b"xmp" {
             let content = self.content_until_end_tag(name);

@@ -1,0 +1,45 @@
+# Atomic strategy implementation plan
+
+**Status** · The atomic-strategy branch integrates schema-v2 compiler and execution foundations at the `64a2366` baseline. Strategy admission and production fork proof are still open.
+
+Start from the [review specification](ATOMIC_STRATEGY_SPEC.md), [HCL fixtures](../examples/atomic-strategies/strategies.hcl) and [fork evidence](../examples/atomic-strategies/README.md). Establish capability and identity boundaries before adding new executor surface area.
+
+| Order | Deliverable | Acceptance |
+| --- | --- | --- |
+| 1 · HCL and provider capabilities | Add versioned funding, close-state and cash-reserve terms to desired state and policy. Resolve targets and owners through canonical provider resources. Extend registry with pinned flash ABI, fee and liquidity readers, risk and debt-unit semantics, supported authority and lock domains. | Compile non-special-cased test strategies with equivalent one-venue and cross-venue declarations. Reject incompatible units, zero LTV as borrow collateral, cross-chain atomic requests, invalid owners and ambiguous repayment caps. |
+| 2 · Typed planning | Keep callback-local resources and durable claims separate. Expand selected looping transitions to a finite graph. Generate prefunded, existing provider-native batch and approved flash candidates. Watermark resources at each prefix, including guards for uncertain output. Use conservative integer sizing and existing routing search with exact quote replay. | Unit and property tests compare prefix certificates with an independent integer oracle. Cover share rounding, same-asset inventory, multiple caps, protocol lock conflicts, two strategies sharing an account and cash deficit despite positive equity. Size to the smallest permitted working flash principal where possible. |
+| 3 · Lowering and authority | Bind a scoped continuation into an existing, pinned account executor where it supports the lender's callback and the intended position owner. Start with Aave V3 simple and Morpho Blue capability checks. If the authority cannot realize the continuation, evaluate eligible prefunded and native-batch candidates or report the missing capability during planning. | Decode exact bytes and verify authority, nonce, expected callback, repayment, recipient, allowances and post-condition commitments. Prove that malformed or bypassed continuations fail and critical action failures propagate to the transaction root. |
+| 4 · Simulation and settlement | Feed exact signed transaction data to HPM REVM, using configured archive eRPC and matching Base chain rules. Persist the position/account identity and settlement proof. Attribute flash fees, swaps, financing and funding separately. Refresh and replan on stale pins. Keep confirmed bridge or asynchronous proceeds behind existing receipt gates. | Match REVM traces and receipts to fresh signed fork runs for Aave-only and Aave–Morpho with a DEX funding conversion. Verify full and partial exits, positive residual, dust edges, bounds/fee changes, capped gas, recovered state after a rejected late guard and correct reorg/retry handling. |
+| 5 · Extensions | Add adapters behind capability and test gates for multi-asset Aave, native refinance, ERC-3156, Balancer and Euler. Enable nested flash frames only with per-adapter lock and scope witnesses. Add real-position acceptance for representative assets, such as stake-and-loop or tokenized collateral, after validating deployments and restrictions. | Exercise fee and price changes, onboarding and exit for each supported authority, nested obligations and same-lender incompatible schedules. Surface simulated pre/post balances, fee and risk attribution, trigger choice and rejected candidates in CLI/API. Run workspace policy, docs and contract gates. |
+
+## Production dependencies
+
+PR numbers in this table are task numbers in the [desired-state program](../openspec/changes/declarative-desired-state/tasks.md). The routing core and fork harness are already on `main` at `64a2366`.
+
+The integration branch incorporates the existing model (`08d57b3`), grammar (`740ab3b`), recipe checker (`72a23b0`), diff (`214fd0f`), EOA lowering (`9d9aa15`), execution gate (`8a9ca94`) and state store (`2781bdc`). The [provider declaration pass](../crates/hpm-hcl/src/provider/mod.rs) binds resource headers to their SHA-256 source identity and compiles observations for each declared chain. The observation compiler resolves exact ABI overloads, orders dependent reads, and checks the present predicate and observed target types. Transaction recipes and strategy admission still need to connect this pass to the planning and execution APIs.
+
+| Integration seam | Required production dependency |
+| --- | --- |
+| Strategy vocabulary and providers | PR-13 through PR-18 establish typed model, provider library, strategy compiler and bind sessions. Extend that schema and the canonical provider capabilities together. |
+| Observation and resource proof | PR-19 through PR-22 supply pinned reads, inventory, typed diff and intent planning. Reuse the inventory identity for durable balances and bind temporary obligations to their callback scope. PR-39 through PR-41 connect exact executable routes where a conversion supplies repayment. |
+| Execution and recovery | PR-23 through PR-31 supply round lowering, signing, exact REVM replay, receipt-backed apply and the CLI/fork proof paths. Reuse those boundaries for approval and recovery. |
+| Safe and Makina | PR-32 through PR-34 supply the Safe path. DS-2b adds the Makina account, pinning and enforcement path. Their capabilities must cover the exact continuation and owner for the proposed strategy. |
+| Same-round projected proceeds | Use the policy binding, enforcement and settlement requirements in PR-45 through PR-47 when a selected action consumes projected proceeds. Cash already settled and held in inventory can fund a later approved round. |
+
+## Account authority
+
+The [D1 decision](../openspec/changes/declarative-desired-state/IMPLEMENTATION_PLAN.md#9-decisions) keeps the existing `HpmPostConditionGuard` as the sole first-party contract. The experiment's owner-controlled receiver establishes protocol feasibility. Production candidates must fit the account's approved existing contracts.
+
+- An EOA submits one approved call at a time and rechecks the mandate after its canonical receipt. A provider-native transition can qualify as a single EOA call only if it preserves the intended owner and enforces every mandatory bound. A flash candidate needs an existing authorized actor that receives the callback and completes the exact obligation.
+- The Safe tasks define CALL-only MultiSend, refuse enabled modules under the account admission rule, and establish the signature and nonce lifecycle. A one-transaction Safe batch alone demonstrates no authority for an arbitrary loan continuation. Verify support under the admitted Safe configuration before advertising the candidate.
+- The [Makina lowering code](../crates/hpm-lowering/src/makina.rs) can encode `manageFlashLoan` and explicitly rejects standalone dispatch. Start from a pinned authorized `managePosition` instruction, verify its permitted callback, and prove that the inner operation and guard retain the Caliber as actor.
+
+Keep collateral target and credited-balance floor separate. An explicit lender choice or allowed lender set constrains planning. Seal the selected lender, exact bound calls and measured settlement. Retain deployment pins, signed bytes, receipts and production replay evidence at each account-mode exit.
+
+## Validation at the handoff
+
+The [saved receipts](../examples/atomic-strategies/README.md#acceptance-evidence) cover eight opens and closes and sixteen reverts. Their recorded debt and recipient values were checked against the compiled HCL. A fresh Base replay pinned to block 64,432,506 reproduced four successful opens or closes and eight expected reverts, including the rollback and zero-allowance checks. The Ethereum replay pinned to block 26,531,114 could not complete. Nodies returned HTTP 429 and PublicNode required an archive token. The saved Ethereum run remains the evidence for that chain.
+
+The two standalone Rust tests, strict Clippy, formatting and all three SMT outcomes passed. The baseline passed 1,105 workspace tests with six skipped, 12 doctests, strict workspace Clippy, 30 Foundry guard tests, the contract and protocol pin checks, generated docs, signer isolation, OpenGrep and strict validation of the existing OpenSpec change. The existing OpenSpec archive prerequisites remain open. Production acceptance still requires the exact HPM lowering, signed REVM parity and canonical settlement in the account modes above.
+
+The integrated branch passed 1,540 workspace tests with six skipped. Its eight provider tests cover ABI pins, resource units, chain selection, read dependencies and diagnostic failures. The later throttled Ethereum replay also received HTTP 429 while reading pinned state.

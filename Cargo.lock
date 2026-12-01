@@ -2886,7 +2886,6 @@ dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
- "alloy-rpc-client",
  "alloy-rpc-types-eth",
  "alloy-sol-types",
  "bytes",
@@ -3024,10 +3023,13 @@ dependencies = [
 name = "hpm-execution-ir"
 version = "0.1.0"
 dependencies = [
+ "alloy-json-abi",
  "alloy-primitives",
  "bytes",
  "hpm-domain",
+ "proptest",
  "serde",
+ "serde_json",
  "smallvec",
  "thiserror 2.0.21",
 ]
@@ -3079,8 +3081,10 @@ dependencies = [
  "hpm-hcl",
  "hpm-indexer",
  "hpm-lowering",
+ "hpm-pool-state",
  "hpm-protocols",
  "hpm-registry",
+ "hpm-routing",
  "hpm-rpc",
  "hpm-runtime",
  "hpm-sim",
@@ -3314,6 +3318,9 @@ dependencies = [
  "hpm-rpc",
  "hpm-sim",
  "parking_lot",
+ "proptest",
+ "redb",
+ "serde",
  "serde_json",
  "smallvec",
  "tempfile",

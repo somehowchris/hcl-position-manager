@@ -24,7 +24,7 @@ hpm-hcl.workspace = true
 hpm-lowering.workspace = true
 hpm-registry.workspace = true
 hpm-rpc.workspace = true
-hpm-runtime.workspace = true
+hpm-runtime = { workspace = true, features = ["execution"] }
 hpm-sim.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
@@ -40,7 +40,9 @@ url.workspace = true
 alloy-rpc-client.workspace = true
 hpm-bridge.workspace = true
 hpm-indexer.workspace = true
+hpm-pool-state.workspace = true
 hpm-protocols.workspace = true
+hpm-routing.workspace = true
 
 [lints]
 workspace = true

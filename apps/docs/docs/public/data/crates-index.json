@@ -62,6 +62,7 @@
       "key_enums": [
         "ApiError",
         "ApiInitError",
+        "ProtocolModuleKindDto",
         "ReplayResult",
         "RpcOverridePolicy",
         "SessionAuthMode",
@@ -100,7 +101,7 @@
       "name": "hpm-api",
       "public_api_counts": {
         "consts": 15,
-        "enums": 8,
+        "enums": 9,
         "functions": 68,
         "structs": 83,
         "traits": 0,
@@ -145,14 +146,14 @@
         "across_refund_event_topics",
         "address_to_b256",
         "b256_to_address_strict",
+        "canonical_usdc",
         "canonical_wrapped_native",
         "ccip_chain_selector",
         "ccip_execution_state_changed_topic",
         "ccip_execution_state_changed_topics",
         "ccip_v16_execution_state_changed_topic",
         "cctp_domain",
-        "cctp_message_received_topic",
-        "cctp_mint_and_withdraw_topic"
+        "cctp_message_received_topic"
       ],
       "key_structs": [
         "AcrossV3DepositParams",
@@ -170,9 +171,9 @@
       ],
       "name": "hpm-bridge",
       "public_api_counts": {
-        "consts": 22,
+        "consts": 23,
         "enums": 17,
-        "functions": 84,
+        "functions": 90,
         "structs": 44,
         "traits": 0,
         "type_aliases": 0
@@ -203,6 +204,7 @@
       ],
       "key_functions": [
         "build_evaluated_outputs_json",
+        "canonical_erc20_base_metadata",
         "canonical_weth_for_chain",
         "chain_slug",
         "connect_chain_rpc",
@@ -212,8 +214,7 @@
         "current_unix_secs",
         "digest_suffix_6",
         "dispatch",
-        "effective_output_format",
-        "execution_target_label"
+        "effective_output_format"
       ],
       "key_structs": [
         "AnalyzeArgs",
@@ -231,7 +232,7 @@
       ],
       "name": "hpm-cli",
       "public_api_counts": {
-        "consts": 33,
+        "consts": 35,
         "enums": 12,
         "functions": 46,
         "structs": 26,
@@ -275,8 +276,11 @@
         "Availability"
       ],
       "key_functions": [
+        "compute_merkle_root_from_proof",
+        "hash_sorted_pair",
         "mul_div_u256",
-        "parse_eip55_address"
+        "parse_eip55_address",
+        "verify_merkle_proof"
       ],
       "key_structs": [
         "AbiId",
@@ -296,7 +300,7 @@
       "public_api_counts": {
         "consts": 2,
         "enums": 48,
-        "functions": 2,
+        "functions": 5,
         "structs": 80,
         "traits": 0,
         "type_aliases": 0
@@ -310,31 +314,33 @@
     },
     {
       "key_enums": [
+        "ApprovalMismatchReason",
+        "AttemptKind",
         "BroadcastClock",
+        "CeilingBreach",
+        "EnvelopeField",
         "ExecError",
         "ExecutionMode",
         "ExecutionSigner",
-        "ExternalWalletMode",
-        "KeystorePassphraseSource",
-        "LeaseStatus",
-        "ReceiptExecutionStatus",
-        "ReconciliationOutcome",
-        "TxJournalState"
+        "ExpiryWitness",
+        "ExternalWalletMode"
       ],
       "key_functions": [
         "assemble_externally_signed_eip1559_tx",
         "build_eip1559_from_sealed",
         "build_unsigned_eip1559_envelope",
+        "cancel_tx",
+        "compute_gate_certificate_digest",
         "decode_and_recover_eip1559_raw_rlp",
+        "executable_row",
         "min_replacement_fee_bump",
+        "sign_cancel",
+        "sign_eoa_executable",
         "sign_eoa_tx_to_raw_rlp",
-        "sign_sealed_tx_to_raw_rlp",
-        "verify_broadcast_authorization",
-        "verify_broadcast_authorization_at",
-        "verify_pre_broadcast_gate",
-        "verify_signed_tx_matches_sealed"
+        "sign_sealed_tx_to_raw_rlp"
       ],
       "key_structs": [
+        "AuthorisedAttempt",
         "BackfillLegacyBroadcastRequest",
         "BackfillPendingTxRequest",
         "BroadcastAuthorization",
@@ -342,18 +348,17 @@
         "BroadcastedTx",
         "Broadcaster",
         "Eip1559FeeParams",
+        "ExecutableAuthorization",
+        "ExecutableRecord",
         "ExecutionJournal",
-        "JournalEntry",
-        "KeystoreSigner",
-        "LocalPrivateKeySigner",
-        "NonceLease"
+        "JournalEntry"
       ],
       "name": "hpm-exec",
       "public_api_counts": {
-        "consts": 2,
-        "enums": 10,
-        "functions": 11,
-        "structs": 20,
+        "consts": 4,
+        "enums": 18,
+        "functions": 21,
+        "structs": 29,
         "traits": 0,
         "type_aliases": 0
       },
@@ -370,42 +375,51 @@
     },
     {
       "key_enums": [
+        "AbiScalar",
+        "AbiShape",
+        "AbiValue",
+        "AbsorbTarget",
+        "AbsorbsDecl",
         "AccessMode",
-        "DebtDirection",
-        "EntitlementEffect",
-        "IrError",
-        "IrOp",
-        "IrType",
-        "LoweredPayload",
-        "ResourceKey",
-        "SealedProxyExpectation"
+        "AccountDecl",
+        "Accrual",
+        "AmountSource",
+        "ArgStep"
       ],
       "key_functions": [
+        "asset_order",
         "backend_capabilities",
-        "holder_capabilities"
+        "decode_logs",
+        "deserialize",
+        "holder_capabilities",
+        "serialize",
+        "write_chain_set",
+        "write_map",
+        "write_map_by",
+        "write_sorted"
       ],
       "key_structs": [
+        "AccountObservation",
         "ActionGraph",
-        "BackendCapFlags",
-        "BackendCapabilities",
-        "CustodyDomain",
-        "IrEdge",
-        "IrNode",
-        "IrValue",
-        "LoweredBundle",
-        "Multicall3Call",
-        "NodeId",
-        "PostConditionCommitment",
-        "ProgramIr"
+        "ApplyRun",
+        "ApprovalSpec",
+        "ApprovedExecutable",
+        "ArgPath",
+        "ArgPathError",
+        "ArgSteps",
+        "AttrName",
+        "AttrNameError",
+        "AttrSpec",
+        "BackendCapFlags"
       ],
       "name": "hpm-execution-ir",
       "public_api_counts": {
-        "consts": 0,
-        "enums": 9,
-        "functions": 2,
-        "structs": 18,
-        "traits": 0,
-        "type_aliases": 0
+        "consts": 10,
+        "enums": 97,
+        "functions": 10,
+        "structs": 124,
+        "traits": 3,
+        "type_aliases": 1
       },
       "rustdoc_path": "/rustdoc/hpm_execution_ir/index.html",
       "summary": "Typed SSA Execution IR, arena-backed `ActionGraph` with custody/entitlement/resource effects, `BackendCapFlags`, `LoweredBundle` envelopes, and strictly separated `ProgramId` vs. `ExecutionId` BLAKE3 commitments.",
@@ -430,37 +444,37 @@
       "key_functions": [
         "compute_plan_id",
         "compute_strongest_child_aggregate_floor",
+        "diff",
+        "extract_residual_queries_from_arena",
+        "extract_residual_route_queries",
+        "fill_routed_queries",
         "mark_borrow_cap_enforced_by_guard",
         "recompute_plan_output_approval_eligibility",
         "reconcile_positions",
         "run_pass1_pooling",
         "run_pass2_netting",
-        "run_pass3_swap_merge",
-        "run_pass4_serialization",
-        "run_pass5_cross_chain",
-        "validate_rewrite_witness",
-        "validate_rewrite_witness_against_nodes"
+        "run_pass3_swap_merge"
       ],
       "key_structs": [
+        "BucketSupply",
         "BundleGuardRequirement",
         "DesiredPositionSpec",
+        "DiffSet",
+        "DustPolicy",
+        "FilledRouteRecord",
         "FlowDagArena",
         "FlowGraphEdge",
         "FlowPlanOutput",
         "FlowPlanner",
         "FlowPlannerConfig",
-        "FlowVertex",
-        "ObservedPositionState",
-        "OptimizationAccumulator",
-        "PinnedVaultRate",
-        "PlannedBundle"
+        "FlowVertex"
       ],
       "name": "hpm-flow",
       "public_api_counts": {
         "consts": 4,
         "enums": 14,
-        "functions": 12,
-        "structs": 20,
+        "functions": 16,
+        "structs": 31,
         "traits": 0,
         "type_aliases": 0
       },
@@ -479,47 +493,47 @@
         "AnvilNode",
         "BaseUpgradeName",
         "BinaryRefusal",
+        "CallOutcome",
         "ClockRefusal",
         "ForkProofError",
         "ForkScenario",
         "ForkSource",
-        "GateDirection",
-        "GateExpectation"
+        "FundingLeg"
       ],
       "key_functions": [
         "admit_account",
+        "balance_check_input",
         "base_anvil_bin_dir",
         "base_fork_url",
         "build_authorised_proof_mandate",
         "build_erc4626_vault_initcode",
         "decode_hex_bytecode",
-        "launch_args",
-        "load_guard_creation_bytecode",
-        "run_live_rpc_fork_proof",
-        "runtime_codehash_from_hex",
-        "workspace_root_dir",
-        "zero_l1_fee_base_config"
+        "ensure_guard",
+        "fee_yield",
+        "fund",
+        "guard_create2_recipe",
+        "guard_deployment_calldata"
       ],
       "key_structs": [
+        "AccrualReport",
         "AnvilLaunchConfig",
+        "AppendixA7Pool",
         "BlockReads",
         "BlockStamp",
         "CallProbe",
         "ChainClock",
         "ChainTime",
+        "ClCompoundFixture",
         "ClockAdvance",
         "DeployedProofSuite",
-        "EphemeralAnvilHarness",
-        "GateEvidence",
-        "GateMismatch",
-        "GateReading"
+        "EnsuredGuard"
       ],
       "name": "hpm-fork-proofs",
       "public_api_counts": {
-        "consts": 19,
-        "enums": 20,
-        "functions": 12,
-        "structs": 23,
+        "consts": 76,
+        "enums": 26,
+        "functions": 22,
+        "structs": 36,
         "traits": 1,
         "type_aliases": 0
       },
@@ -541,51 +555,51 @@
     },
     {
       "key_enums": [
+        "AbiShapeError",
+        "ActionBoundKind",
         "ActionKind",
+        "ActionPart",
+        "BinaryOp",
         "BinaryOpKind",
+        "BindError",
         "BlockKind",
-        "CallContext",
-        "CompileMode",
-        "CompiledCallArgValue",
-        "CompoundMathError",
-        "CompoundSweepError",
-        "CompoundSweepMode",
-        "ConstMapKey"
+        "BoundBySpec",
+        "BoundUnit"
       ],
       "key_functions": [
+        "check_block_tree",
+        "check_call_provenance",
+        "compile_any",
+        "compile_any_str",
         "compile_bytes",
+        "compile_provider",
+        "compile_provider_declarations",
+        "compile_provider_namespaces",
         "compile_source",
         "compile_str",
         "compound_apy_bps",
-        "const_value_to_dyn_sol_value",
-        "diagnostic_to_miette_report",
-        "extract_module_import_sources",
-        "ir_type_matches_sol_type",
-        "optimal_compound_cadence",
-        "parse_decimal_to_u256",
-        "parse_raw_u256",
-        "parse_source"
+        "const_value_to_dyn_sol_value"
       ],
       "key_structs": [
+        "AbiFunction",
+        "ActionBoundSpec",
+        "ActionCallSpec",
         "ActionOutputSlot",
+        "ApproveRecipe",
         "AssetDef",
         "AstArena",
         "AttrId",
         "AttrNode",
+        "BindsSpec",
         "BlockId",
-        "BlockNode",
-        "BlockSchemaSpec",
-        "BuiltinSpec",
-        "CompileOptions",
-        "CompileOutcome",
-        "CompiledCallArg"
+        "BlockNode"
       ],
       "name": "hpm-hcl",
       "public_api_counts": {
-        "consts": 9,
-        "enums": 22,
-        "functions": 19,
-        "structs": 33,
+        "consts": 13,
+        "enums": 62,
+        "functions": 40,
+        "structs": 81,
         "traits": 0,
         "type_aliases": 0
       },
@@ -601,6 +615,7 @@
     },
     {
       "key_enums": [
+        "ArchivedPoolSeedPayload",
         "BalancerVaultBinding",
         "BytecodeCheckPolicy",
         "CacheOrigin",
@@ -609,8 +624,7 @@
         "CheckpointCacheMode",
         "CheckpointCadence",
         "DiscoveredPositionKind",
-        "HistoricalPriceFallbackPolicy",
-        "HubTokenClass"
+        "HistoricalPriceFallbackPolicy"
       ],
       "key_functions": [
         "bracket_archive_block_range",
@@ -618,13 +632,13 @@
         "classify_archive_error",
         "compute_univ4_pool_id",
         "delta_sync_topic0s",
+        "discover_chain_pools",
         "discover_wallet_positions",
+        "factory_creation_topic0s",
+        "fee_caps_from_keys",
         "fetch_canonical_block_pricing",
         "hydrate_latest_pool_snapshot",
-        "hydrate_pool_snapshot",
-        "reconstruct_wallet_history",
-        "resolve_block_by_timestamp_cached",
-        "resolve_checkpoint_schedule"
+        "hydrate_pool_snapshot"
       ],
       "key_structs": [
         "AeroV2AuxDelta",
@@ -642,10 +656,10 @@
       ],
       "name": "hpm-indexer",
       "public_api_counts": {
-        "consts": 6,
-        "enums": 15,
-        "functions": 13,
-        "structs": 33,
+        "consts": 10,
+        "enums": 19,
+        "functions": 22,
+        "structs": 46,
         "traits": 0,
         "type_aliases": 0
       },
@@ -717,22 +731,22 @@
         "CallFailureMode",
         "CallKind",
         "CallerContextRequirement",
-        "DebtPositionKind",
-        "GuardBoundTarget"
+        "ChainSubject",
+        "DebtPositionKind"
       ],
       "key_functions": [
         "abi_encode_weiroll_dynamic_bytes",
+        "approval_allowance",
+        "assign_balance_check",
+        "assign_enforcement",
         "attach_sealed_to_atomic_bundle",
         "build_assert_deadline_guard_spec",
         "build_assert_lending_invariants_call",
         "build_assert_post_conditions_call",
+        "build_cancel",
         "build_post_condition_guard_spec",
         "compile_weiroll_program",
-        "compile_weiroll_program_for_dialect",
-        "compute_approval_digest",
-        "compute_caliber_masked_state_hash",
-        "compute_commands_hash",
-        "compute_makina_core_v2_leaf"
+        "compile_weiroll_program_for_dialect"
       ],
       "key_structs": [
         "DecodedGuardChecks",
@@ -750,10 +764,10 @@
       ],
       "name": "hpm-lowering",
       "public_api_counts": {
-        "consts": 18,
-        "enums": 23,
-        "functions": 52,
-        "structs": 16,
+        "consts": 35,
+        "enums": 32,
+        "functions": 60,
+        "structs": 23,
         "traits": 0,
         "type_aliases": 0
       },
@@ -770,6 +784,7 @@
       "key_enums": [
         "AuxDeltaPresencePolicy",
         "CustodyKind",
+        "FeeCapViolation",
         "HookPolicy",
         "PoolKindTag",
         "PoolStateError",
@@ -779,7 +794,10 @@
       ],
       "key_functions": [
         "apply_forward_delta",
-        "apply_reverse_deltas"
+        "apply_reverse_deltas",
+        "bps_to_ppm",
+        "curve_fee_to_ppm_ceil",
+        "wad_fee_to_ppm_ceil"
       ],
       "key_structs": [
         "AddressBytes",
@@ -791,16 +809,16 @@
         "ClmmSoA",
         "CurveNgSoA",
         "Erc4626EdgeSoA",
+        "FeeCaps",
         "JournalGeneration",
-        "PendleLogitSoA",
-        "PlannedBlockUnwind"
+        "PendleLogitSoA"
       ],
       "name": "hpm-pool-state",
       "public_api_counts": {
-        "consts": 0,
-        "enums": 8,
-        "functions": 2,
-        "structs": 33,
+        "consts": 3,
+        "enums": 9,
+        "functions": 5,
+        "structs": 34,
         "traits": 0,
         "type_aliases": 0
       },
@@ -854,10 +872,10 @@
       ],
       "name": "hpm-protocols",
       "public_api_counts": {
-        "consts": 37,
+        "consts": 38,
         "enums": 16,
-        "functions": 101,
-        "structs": 42,
+        "functions": 105,
+        "structs": 43,
         "traits": 0,
         "type_aliases": 0
       },
@@ -875,7 +893,11 @@
     {
       "key_enums": [
         "ContractRef",
+        "DeploymentInconsistency",
+        "DeploymentRecipe",
+        "DeploymentStatus",
         "MutableProxyPolicy",
+        "PrecompileClass",
         "ProxyKind",
         "ProxyVerificationMode",
         "RegistryError"
@@ -894,6 +916,7 @@
       "key_structs": [
         "ContractEntry",
         "ContractRegistry",
+        "Create2Deployment",
         "DiamondFacetPin",
         "LiveContractObservation",
         "LiveVerificationReceipt",
@@ -904,10 +927,10 @@
       ],
       "name": "hpm-registry",
       "public_api_counts": {
-        "consts": 7,
-        "enums": 5,
+        "consts": 9,
+        "enums": 9,
         "functions": 9,
-        "structs": 9,
+        "structs": 10,
         "traits": 0,
         "type_aliases": 0
       },
@@ -988,6 +1011,7 @@
       ],
       "key_functions": [
         "build_strict_erpc_http_client",
+        "build_strict_erpc_http_client_with_timeouts",
         "decode_aggregate3_output",
         "encode_aggregate3_call",
         "is_log_limit_error",
@@ -997,6 +1021,7 @@
       ],
       "key_structs": [
         "AdaptiveRangeCursor",
+        "CanonicalReceipt",
         "ErpcClient",
         "ErpcConfig",
         "LogScanRequest",
@@ -1006,10 +1031,10 @@
       ],
       "name": "hpm-rpc",
       "public_api_counts": {
-        "consts": 6,
+        "consts": 9,
         "enums": 5,
-        "functions": 7,
-        "structs": 7,
+        "functions": 8,
+        "structs": 8,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1023,12 +1048,27 @@
     {
       "key_enums": [
         "ExecutionSigningInput",
+        "PendingMove",
         "PlanInput",
         "RuntimeError",
-        "SagaAdvanceOutcome"
+        "SagaAdvanceOutcome",
+        "StateError",
+        "StoreItem",
+        "Table"
       ],
       "key_functions": [
-        "populate_wallet_lot_ledger"
+        "binding_key",
+        "binding_prefix",
+        "chain_prefix",
+        "compute_inventory",
+        "default_gas_reserve",
+        "derive_holds",
+        "earmark_chain_bounds",
+        "earmark_key",
+        "final_key",
+        "is_open",
+        "pending_key",
+        "pending_move"
       ],
       "key_structs": [
         "AccountingEvaluationInput",
@@ -1038,18 +1078,18 @@
         "ExecuteApprovedRequest",
         "ExternalQuoteCompareOutput",
         "ExternalQuoteCompareRequest",
+        "HolderEarmarks",
         "HpmRuntime",
         "LowerAndSimulateOutput",
         "LowerAndSimulateRequest",
-        "PlanAndRouteOutput",
-        "PlanAndRouteRequest"
+        "PlanAndRouteOutput"
       ],
       "name": "hpm-runtime",
       "public_api_counts": {
-        "consts": 3,
-        "enums": 4,
-        "functions": 1,
-        "structs": 17,
+        "consts": 11,
+        "enums": 8,
+        "functions": 17,
+        "structs": 21,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1065,6 +1105,7 @@
         "hpm-flow",
         "hpm-hcl",
         "hpm-indexer",
+        "hpm-kernel",
         "hpm-lowering",
         "hpm-pool-state",
         "hpm-registry",
@@ -1116,7 +1157,7 @@
       ],
       "name": "hpm-sim",
       "public_api_counts": {
-        "consts": 23,
+        "consts": 22,
         "enums": 13,
         "functions": 29,
         "structs": 30,
@@ -1137,6 +1178,6 @@
       ]
     }
   ],
-  "first_party_pub_traits": 1,
+  "first_party_pub_traits": 4,
   "schema_version": "1.0.0"
 }

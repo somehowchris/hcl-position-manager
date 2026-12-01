@@ -324,6 +324,7 @@ impl ArgDoc {
 const GLOBAL: &str = "";
 const ANY: &str = "*";
 const CHAINS: &[&str] = &["mainnet", "base"];
+const INDEX_CHAINS: &[&str] = &["mainnet", "base", "optimism", "arbitrum"];
 const BACKENDS: &[&str] = &["weiroll", "makina", "multicall3", "raw_calldata"];
 const ASYNC_MODES: &[&str] = &["parallel_pre_async", "sequential_source_first"];
 const GUARD: &str = "Address of a deployed `HpmPostConditionGuard`";
@@ -367,7 +368,7 @@ const ARG_DOCS: &[ArgDoc] = &[
     ArgDoc::new("protocols", "verify", "Verify digests and compile every module").note(
         "Checks SHA-256 digests and that the module graph is acyclic, then compiles every `.hcl` module.",
     ),
-    ArgDoc::new("index", "chain", "Target chain").values(CHAINS),
+    ArgDoc::new("index", "chain", "Target chain").values(INDEX_CHAINS),
     ArgDoc::new("index", "rpc_url", "Explicit RPC URL"),
     ArgDoc::new("index", "status", "Show local snapshot status without RPC calls"),
     ArgDoc::new("plan", "backend", "Execution backend override").values(BACKENDS),

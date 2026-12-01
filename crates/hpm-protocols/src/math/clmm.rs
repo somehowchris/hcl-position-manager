@@ -750,3 +750,112 @@ fn div_ceil(a: U256, b: U256) -> Result<U256, ProtocolError> {
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::U256;
+    use hpm_pool_state::ClmmSoA;
+    use proptest::prelude::{
+        Just, ProptestConfig, prop_assert, prop_assert_eq, prop_oneof, proptest,
+    };
+
+    use super::{ClmmPoolView, SwapDirection, get_sqrt_ratio_at_tick, quote_clmm_exact_in};
+
+    const LIQUIDITY: u128 = 1_000_000_000_000_000_000;
+    const TICKS: [i32; 4] = [-200, -100, 100, 200];
+    const LIQUIDITY_NET: [i128; 4] = [
+        500_000_000_000_000_000,
+        500_000_000_000_000_000,
+        -500_000_000_000_000_000,
+        -500_000_000_000_000_000,
+    ];
+
+    fn view(fee_ppm: u32) -> ClmmPoolView<'static> {
+        ClmmPoolView {
+            sqrt_price_x96: get_sqrt_ratio_at_tick(0).unwrap(),
+            tick: 0,
+            liquidity: LIQUIDITY,
+            fee_ppm,
+            tick_spacing: 10,
+            ticks: &TICKS,
+            liquidity_net: &LIQUIDITY_NET,
+        }
+    }
+
+    /// Input that walks the pool from tick 0 past its last initialized tick at zero fee is about
+    /// `7.53e15` either way (`5.01e15` to the first tick, `2.52e15` more to the second), so every
+    /// input below this bound fills, and an input above `5.02e15` crosses a tick at a low fee.
+    const FILLABLE_INPUT: u128 = 7_500_000_000_000_000;
+
+    /// The cap a capped row's replay fee resolves to quotes below the row's pinned fee. This is
+    /// the fee arithmetic only; which fee the router's replay reads is `math::mod`'s.
+    #[test]
+    fn a_capped_fee_quotes_below_the_pinned_fee() {
+        let table = ClmmSoA {
+            fee_ppm: vec![500],
+            fee_cap_ppm: vec![10_000],
+            ..ClmmSoA::default()
+        };
+        let amount_in = U256::from(10u64).pow(U256::from(15u64));
+        let replay_fee = table.replay_fee_ppm(0).unwrap();
+        assert_eq!(replay_fee, 10_000);
+        let capped =
+            quote_clmm_exact_in(&view(replay_fee), SwapDirection::ZeroForOne, amount_in).unwrap();
+        let pinned = quote_clmm_exact_in(&view(500), SwapDirection::ZeroForOne, amount_in).unwrap();
+        assert!(
+            capped.amount_out < pinned.amount_out,
+            "the cap's floor sits below the pinned fee's: {} vs {}",
+            capped.amount_out,
+            pinned.amount_out
+        );
+        assert!(capped.fee_paid > pinned.fee_paid);
+    }
+
+    #[test]
+    fn a_higher_fee_never_outputs_more_across_a_tick() {
+        let amount_in = U256::from(6_000_000_000_000_000_u128);
+        for side in [SwapDirection::ZeroForOne, SwapDirection::OneForZero] {
+            let lo = quote_clmm_exact_in(&view(500), side, amount_in).unwrap();
+            let hi = quote_clmm_exact_in(&view(10_000), side, amount_in).unwrap();
+            assert!(
+                lo.crossed_ticks >= 1 && hi.crossed_ticks >= 1,
+                "{side:?}: both quotes walk the tick list ({} and {} crossings)",
+                lo.crossed_ticks,
+                hi.crossed_ticks
+            );
+            assert!(hi.amount_out < lo.amount_out, "{side:?}");
+            let largest = U256::from(FILLABLE_INPUT - 1);
+            assert!(
+                quote_clmm_exact_in(&view(0), side, largest).is_ok_and(|q| q.crossed_ticks >= 1),
+                "{side:?}: the proptest's largest input fills at zero fee"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Floors replayed at a pool's fee cap hold under any lower fee: a CLMM exact-input swap
+        /// never yields more output at a higher fee, inside one tick or across the tick list.
+        #[test]
+        fn clmm_output_never_rises_with_the_fee(
+            fee_a in 0u32..1_000_000,
+            fee_b in 0u32..1_000_000,
+            amount_in in 1u128..FILLABLE_INPUT,
+            side in prop_oneof![Just(SwapDirection::ZeroForOne), Just(SwapDirection::OneForZero)],
+        ) {
+            let (fee_lo, fee_hi) = (fee_a.min(fee_b), fee_a.max(fee_b));
+            let amount_in = U256::from(amount_in);
+            match (
+                quote_clmm_exact_in(&view(fee_lo), side, amount_in),
+                quote_clmm_exact_in(&view(fee_hi), side, amount_in),
+            ) {
+                (Ok(lo), Ok(hi)) => {
+                    prop_assert!(hi.amount_out <= lo.amount_out, "fee {fee_hi} out {} > fee {fee_lo} out {}", hi.amount_out, lo.amount_out);
+                    prop_assert_eq!(hi.amount_in, lo.amount_in);
+                }
+                (lo, hi) => prop_assert!(false, "every fillable input quotes at both fees: {lo:?} vs {hi:?}"),
+            }
+        }
+    }
+}

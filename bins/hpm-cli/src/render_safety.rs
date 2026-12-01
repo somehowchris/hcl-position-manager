@@ -27,7 +27,7 @@ use crate::workspace::{ResolvedBaseCurrency, chain_slug};
 /// Simulation provenance and post-condition guard verification status surfaced on the safety screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SafetyScreenProvenance {
-    /// Whether local REVM 42 ran on a live RPC fork or an offline witness database.
+    /// Whether local REVM 43 ran on a live RPC fork or an offline witness database.
     pub simulation_mode: SimulationMode,
     /// Whether the terminal `HpmPostConditionGuard` was verified onchain at the pinned block.
     pub guard_status: GuardVerificationStatus,
@@ -92,11 +92,11 @@ pub fn render_safety_screen(
 
     let sim_badge = if report.success {
         match provenance.simulation_mode {
-            SimulationMode::LiveFork => style.signal("[SIMULATED: LIVE RPC FORK · REVM 42]"),
-            SimulationMode::OfflineWitness => style.warn("[SIMULATED: OFFLINE WITNESS · REVM 42]"),
+            SimulationMode::LiveFork => style.signal("[SIMULATED: LIVE RPC FORK · REVM 43]"),
+            SimulationMode::OfflineWitness => style.warn("[SIMULATED: OFFLINE WITNESS · REVM 43]"),
         }
     } else {
-        style.critical("[REVERTED: LOCAL REVM 42]")
+        style.critical("[REVERTED: LOCAL REVM 43]")
     };
 
     let strategy_str = match async_strategy {
@@ -237,7 +237,7 @@ pub fn render_safety_screen(
     );
     let _ = writeln!(
         out,
-        "│  [{} PASS] Simulation Purity           : 100% local REVM 42 (0 external sim APIs)",
+        "│  [{} PASS] Simulation Purity           : 100% local REVM 43 (0 external sim APIs)",
         glyphs::PASS
     );
     let _ = writeln!(

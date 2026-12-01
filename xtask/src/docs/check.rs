@@ -6,7 +6,7 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use hpm_hcl::{CompileMode, compile_str};
+use hpm_hcl::{CompileMode, compile_any_str};
 use hpm_protocols::ProtocolModuleRegistry;
 use hpm_registry::ContractRegistry;
 
@@ -286,10 +286,10 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     let hcl_stats = check_fenced_hcl_blocks(workspace_root, &mut violations)?;
 
     // 4. 1:1 Glacier Web UI route parity vs apps/web/src/app/**/page.tsx.
-    check_web_ui_routes(workspace_root, &mut violations)?;
+    let web_ui_routes = check_web_ui_routes(workspace_root, &mut violations)?;
 
-    // 5. All 19 workspace crates have README.md + #![doc = include_str!("../README.md")].
-    check_crate_readmes(workspace_root, &mut violations)?;
+    // 5. All workspace crates have README.md + #![doc = include_str!("../README.md")].
+    let crate_readmes = check_crate_readmes(workspace_root, &mut violations)?;
 
     // 6. Root AGENTS.md exists and referenced relative paths exist on disk.
     check_agents_md(workspace_root, &mut violations);
@@ -318,7 +318,7 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "xtask docs check PASS: {} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), 6 Web UI routes synced, 19 crate READMEs wired, AGENTS.md & public-docs hygiene clean, Ask AI off on {ask_ai_pages} pages, {token_refs} Glacier token references resolve, inline literals fit a phone line, docs theme native",
+        "xtask docs check PASS: {} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), {web_ui_routes} Web UI routes synced, {crate_readmes} crate READMEs wired, AGENTS.md & public-docs hygiene clean, Ask AI off on {ask_ai_pages} pages, {token_refs} Glacier token references resolve, inline literals fit a phone line, docs theme native",
         expected.len(),
         hcl_stats.total(),
         hcl_stats.valid,
@@ -361,10 +361,144 @@ impl HclCheckStats {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass fenced hcl extractor verifying valid, expect-error, and roadmap blocks"
-)]
+/// Parses a `CommonMark` fenced code opener (` ``` `, ` ```` `, `~~~`, etc.) returning
+/// `(fence_char, fence_len, info_string)`.
+fn parse_fence_open(line: &str) -> Option<(char, usize, &str)> {
+    let trimmed = line.trim_start();
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = trimmed.get(count..).unwrap_or("");
+    // Backtick fences cannot contain backticks in their info string (CommonMark §4.5).
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, count, info))
+}
+
+fn is_fence_close(line: &str, fence_char: char, min_len: usize) -> bool {
+    let trimmed = line.trim_start();
+    let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+    count >= min_len && trimmed.get(count..).unwrap_or("").trim().is_empty()
+}
+
+fn check_fenced_hcl_blocks_in_source(
+    rel: &str,
+    raw: &str,
+    contracts: &ContractRegistry,
+    compile_opts: &hpm_hcl::CompileOptions,
+    stats: &mut HclCheckStats,
+    violations: &mut Vec<String>,
+) {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut idx = 0usize;
+    while let Some(&line) = lines.get(idx) {
+        let Some((fence_char, fence_len, info)) = parse_fence_open(line) else {
+            idx = idx.saturating_add(1);
+            continue;
+        };
+        let info_trimmed = info.trim();
+        let mut info_tokens = info_trimmed.split_whitespace();
+        let lang = info_tokens.next().unwrap_or("");
+        let is_hcl = lang.eq_ignore_ascii_case("hcl");
+        let fence_line_idx = idx;
+        let start_line = fence_line_idx.saturating_add(1);
+
+        let mut body = String::new();
+        let mut closed = false;
+        idx = idx.saturating_add(1);
+        while let Some(&inner) = lines.get(idx) {
+            if is_fence_close(inner, fence_char, fence_len) {
+                closed = true;
+                break;
+            }
+            if is_hcl {
+                body.push_str(inner);
+                body.push('\n');
+            }
+            idx = idx.saturating_add(1);
+        }
+
+        if !closed && is_hcl {
+            violations.push(format!(
+                "{rel}:{start_line}: unclosed fenced `hcl` code block"
+            ));
+            break;
+        }
+
+        if is_hcl {
+            let rest_tokens: Vec<&str> = info_tokens.collect();
+            if rest_tokens
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("roadmap"))
+            {
+                stats.roadmap = stats.roadmap.saturating_add(1);
+                // Strictly BEFORE the fence line (`fence_line_idx`), fixing the off-by-one bug
+                // where `start_line = fence_line_idx + 1` included the fence line itself (`#582` #9)!
+                let window_start = fence_line_idx.saturating_sub(14);
+                let has_banner = lines
+                    .get(window_start..fence_line_idx)
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|l| {
+                        let lower = l.to_ascii_lowercase();
+                        lower.contains("roadmap")
+                            || lower.contains("planned")
+                            || lower.contains("not yet implemented")
+                    });
+                if !has_banner {
+                    violations.push(format!(
+                        "{rel}:{start_line}: `hcl roadmap` block must be preceded within 14 lines by a Roadmap/Planned callout"
+                    ));
+                }
+            } else if let Some(expected_code) = rest_tokens
+                .iter()
+                .find_map(|tok| tok.strip_prefix("expect-error="))
+            {
+                stats.expect_error = stats.expect_error.saturating_add(1);
+                let outcome = compile_any_str(rel, body, Some(contracts), compile_opts);
+                let matched = outcome
+                    .diagnostics
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code.as_str() == expected_code);
+                if !matched {
+                    let actual_codes: Vec<&str> = outcome
+                        .diagnostics
+                        .diagnostics
+                        .iter()
+                        .map(|d| d.code.as_str())
+                        .collect();
+                    violations.push(format!(
+                        "{rel}:{start_line}: expected HCL diagnostic `{expected_code}`, got {actual_codes:?}"
+                    ));
+                }
+            } else {
+                stats.valid = stats.valid.saturating_add(1);
+                let outcome = compile_any_str(rel, body, Some(contracts), compile_opts);
+                if outcome.diagnostics.has_errors() || outcome.file.is_none() {
+                    let errs: Vec<String> = outcome
+                        .diagnostics
+                        .diagnostics
+                        .iter()
+                        .map(|d| format!("{}: {}", d.code.as_str(), d.message))
+                        .collect();
+                    violations.push(format!(
+                        "{rel}:{start_line}: fenced ```hcl block failed to compile: {}",
+                        errs.join("; ")
+                    ));
+                }
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+}
+
 fn check_fenced_hcl_blocks(
     workspace_root: &Path,
     violations: &mut Vec<String>,
@@ -394,95 +528,23 @@ fn check_fenced_hcl_blocks(
             .to_string();
         let raw = fs::read_to_string(&file)
             .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
-        let lines: Vec<&str> = raw.lines().collect();
-
-        let mut idx = 0usize;
-        while let Some(&line) = lines.get(idx) {
-            let trimmed = line.trim_start();
-            if let Some(info) = trimmed.strip_prefix("```hcl") {
-                let info_trimmed = info.trim();
-                // Ignore languages like ```hcl2-something only if not whitespace/end
-                if !info.is_empty() && !info.starts_with(char::is_whitespace) {
-                    idx = idx.saturating_add(1);
-                    continue;
-                }
-                let start_line = idx.saturating_add(1);
-                let mut body = String::new();
-                idx = idx.saturating_add(1);
-                while let Some(&inner) = lines.get(idx) {
-                    if inner.trim_start().starts_with("```") {
-                        break;
-                    }
-                    body.push_str(inner);
-                    body.push('\n');
-                    idx = idx.saturating_add(1);
-                }
-
-                if info_trimmed.split_whitespace().any(|t| t == "roadmap") {
-                    stats.roadmap = stats.roadmap.saturating_add(1);
-                    let window_start = start_line.saturating_sub(14);
-                    let has_banner = lines
-                        .get(window_start..start_line)
-                        .unwrap_or(&[])
-                        .iter()
-                        .any(|l| {
-                            let lower = l.to_ascii_lowercase();
-                            lower.contains("roadmap")
-                                || lower.contains("planned")
-                                || lower.contains("not yet implemented")
-                        });
-                    if !has_banner {
-                        violations.push(format!(
-                            "{rel}:{start_line}: `hcl roadmap` block must be preceded within 14 lines by a Roadmap/Planned callout"
-                        ));
-                    }
-                } else if let Some(expected_code) = info_trimmed
-                    .split_whitespace()
-                    .find_map(|tok| tok.strip_prefix("expect-error="))
-                {
-                    stats.expect_error = stats.expect_error.saturating_add(1);
-                    let outcome = compile_str(&rel, body, Some(&contracts), &compile_opts);
-                    let matched = outcome
-                        .diagnostics
-                        .diagnostics
-                        .iter()
-                        .any(|d| d.code.as_str() == expected_code);
-                    if !matched {
-                        let actual_codes: Vec<&str> = outcome
-                            .diagnostics
-                            .diagnostics
-                            .iter()
-                            .map(|d| d.code.as_str())
-                            .collect();
-                        violations.push(format!(
-                            "{rel}:{start_line}: expected HCL diagnostic `{expected_code}`, got {actual_codes:?}"
-                        ));
-                    }
-                } else {
-                    stats.valid = stats.valid.saturating_add(1);
-                    let outcome = compile_str(&rel, body, Some(&contracts), &compile_opts);
-                    if outcome.diagnostics.has_errors() || outcome.program.is_none() {
-                        let errs: Vec<String> = outcome
-                            .diagnostics
-                            .diagnostics
-                            .iter()
-                            .map(|d| format!("{}: {}", d.code.as_str(), d.message))
-                            .collect();
-                        violations.push(format!(
-                            "{rel}:{start_line}: fenced ```hcl block failed to compile: {}",
-                            errs.join("; ")
-                        ));
-                    }
-                }
-            }
-            idx = idx.saturating_add(1);
-        }
+        check_fenced_hcl_blocks_in_source(
+            &rel,
+            &raw,
+            &contracts,
+            &compile_opts,
+            &mut stats,
+            violations,
+        );
     }
 
     Ok(stats)
 }
 
-fn check_web_ui_routes(workspace_root: &Path, violations: &mut Vec<String>) -> Result<(), String> {
+fn check_web_ui_routes(
+    workspace_root: &Path,
+    violations: &mut Vec<String>,
+) -> Result<usize, String> {
     let web_app_dir = workspace_root.join("apps/web/src/app");
     let mut page_files = Vec::new();
     collect_files_by_name(&web_app_dir, "page.tsx", &mut page_files)?;
@@ -504,7 +566,7 @@ fn check_web_ui_routes(workspace_root: &Path, violations: &mut Vec<String>) -> R
         violations.push(String::from(
             "missing apps/docs/docs/pages/guides/web-ui.mdx",
         ));
-        return Ok(());
+        return Ok(real_routes.len());
     };
 
     for route in &real_routes {
@@ -524,32 +586,74 @@ fn check_web_ui_routes(workspace_root: &Path, violations: &mut Vec<String>) -> R
         }
     }
 
-    Ok(())
+    Ok(real_routes.len())
 }
 
-fn check_crate_readmes(workspace_root: &Path, violations: &mut Vec<String>) -> Result<(), String> {
+fn lib_has_readme_doc_attr(src: &str) -> Result<bool, String> {
+    let parsed = syn::parse_file(src).map_err(|e| format!("failed parsing lib.rs: {e}"))?;
+    Ok(parsed.attrs.iter().any(|attr| {
+        if !matches!(attr.style, syn::AttrStyle::Inner(_)) || !attr.path().is_ident("doc") {
+            return false;
+        }
+        let syn::Meta::NameValue(nv) = &attr.meta else {
+            return false;
+        };
+        let syn::Expr::Macro(m) = &nv.value else {
+            return false;
+        };
+        let is_include_str = m
+            .mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "include_str");
+        if !is_include_str {
+            return false;
+        }
+        syn::parse2::<syn::LitStr>(m.mac.tokens.clone())
+            .is_ok_and(|lit| lit.value() == "../README.md")
+    }))
+}
+
+fn check_crate_readmes(
+    workspace_root: &Path,
+    violations: &mut Vec<String>,
+) -> Result<usize, String> {
     let crates_dir = workspace_root.join("crates");
     let entries = fs::read_dir(&crates_dir).map_err(|e| format!("failed reading crates/: {e}"))?;
+    let mut checked = 0usize;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let path = entry.path();
-        if !path.is_dir() {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("metadata error at {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            violations.push(format!("symlink forbidden in crates/: {}", path.display()));
             continue;
         }
+        if !meta.is_dir() {
+            continue;
+        }
+        checked = checked.saturating_add(1);
         let name = entry.file_name().to_string_lossy().into_owned();
         if !path.join("README.md").is_file() {
             violations.push(format!("missing crates/{name}/README.md"));
         }
         let lib_rs = path.join("src/lib.rs");
-        if let Ok(src) = fs::read_to_string(&lib_rs)
-            && !src.contains("#![doc = include_str!(\"../README.md\")]")
-        {
-            violations.push(format!(
-                "crates/{name}/src/lib.rs missing `#![doc = include_str!(\"../README.md\")]`"
-            ));
+        match fs::read_to_string(&lib_rs) {
+            Ok(src) => match lib_has_readme_doc_attr(&src) {
+                Ok(true) => {}
+                Ok(false) => violations.push(format!(
+                    "crates/{name}/src/lib.rs missing active `#![doc = include_str!(\"../README.md\")]`"
+                )),
+                Err(err) => violations.push(format!("crates/{name}/src/lib.rs: {err}")),
+            },
+            Err(err) => violations.push(format!(
+                "missing or unreadable crates/{name}/src/lib.rs: {err}"
+            )),
         }
     }
-    Ok(())
+    Ok(checked)
 }
 
 fn check_agents_md(workspace_root: &Path, violations: &mut Vec<String>) {
@@ -688,12 +792,28 @@ fn public_doc_violations(rel: &str, bytes: &[u8], held_out: &[HeldOut]) -> Vec<S
     found
 }
 
-/// `content` with the path spellings that name the same file collapsed (`a/./b` and `a//b` read
-/// `a/b`), so `examples//desired-state/./04-…` is still a pointer at example 04.
+/// `content` with path spellings collapsed (`a/./b`, `a//b`, and `a/x/../b` all normalize to
+/// `a/b`), so `examples/desired-state/x/../04-…` and `docs/specs/../reviews/…` still trip
+/// `FORBIDDEN_ON_SITE` (`#582` #10).
 fn collapsed_paths(content: &str) -> String {
     let mut collapsed = content.replace('\\', "/");
     loop {
-        let next = collapsed.replace("/./", "/").replace("//", "/");
+        let mut next = collapsed.replace("/./", "/").replace("//", "/");
+        // Collapse one `seg/../` pair per pass where `seg` is a path segment (no delimiters).
+        while let Some(dotdot) = next.find("/../") {
+            let prefix = &next[..dotdot];
+            let seg_start = prefix
+                .rfind(|c: char| {
+                    c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | '[')
+                })
+                .map_or(0, |i| i.saturating_add(1));
+            let seg = &prefix[seg_start..];
+            if seg.is_empty() || seg == "." || seg == ".." {
+                break;
+            }
+            let suffix = &next[dotdot.saturating_add(4)..];
+            next = format!("{}{suffix}", &next[..seg_start]);
+        }
         if next == collapsed {
             return collapsed;
         }
@@ -701,27 +821,50 @@ fn collapsed_paths(content: &str) -> String {
     }
 }
 
-/// Every `[!include ~/<path>]` target in `content` whose `..` segments climb above the docs root
-/// (`apps/docs/docs`, which `~/` names), wherever it stands, a comment included.
+fn path_stays_within_root(target: &str) -> bool {
+    target
+        .split(['/', '\\'])
+        .try_fold(0usize, |depth, segment| match segment {
+            "" | "." => Some(depth),
+            ".." => depth.checked_sub(1),
+            _ => Some(depth.saturating_add(1)),
+        })
+        .is_some()
+}
+
+/// Every `[!include <target>]` in `content` (whether `~/...`, relative `../../../...`, or
+/// absolute `/...`) that escapes `apps/docs/docs`, wherever it stands (`#582` #10).
 fn escaping_includes(content: &str) -> Vec<&str> {
     content
         .match_indices("[!include")
         .filter_map(|(start, _)| {
             let rest = content.get(start.saturating_add("[!include".len())..)?;
-            let target = rest.trim_start().strip_prefix("~/")?;
-            let end = target
+            // Vocs directives require whitespace between `[!include` and the target path;
+            // skipping non-whitespace avoids matching regex literals like `\[!include\s+...`.
+            if !rest.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let trimmed = rest.trim_start();
+            let end = trimmed
                 .find(|c: char| c.is_whitespace() || c == ']')
-                .unwrap_or(target.len());
-            let target = target.get(..end)?;
-            let stays = target
-                .split(['/', '\\'])
-                .try_fold(0usize, |depth, segment| match segment {
-                    "" | "." => Some(depth),
-                    ".." => depth.checked_sub(1),
-                    _ => Some(depth.saturating_add(1)),
-                })
-                .is_some();
-            (!stays).then_some(target)
+                .unwrap_or(trimmed.len());
+            let raw_target = trimmed.get(..end)?;
+            if raw_target.is_empty() {
+                return None;
+            }
+            raw_target.strip_prefix("~/").map_or_else(
+                || {
+                    if raw_target.starts_with('/')
+                        || raw_target.starts_with('\\')
+                        || !path_stays_within_root(raw_target)
+                    {
+                        Some(raw_target)
+                    } else {
+                        None
+                    }
+                },
+                |target| (!path_stays_within_root(target)).then_some(target),
+            )
         })
         .collect()
 }
@@ -899,8 +1042,9 @@ fn check_docs_theme(workspace_root: &Path, violations: &mut Vec<String>) -> Resu
     let root_css = theme::strip_comments(&root_css).map_err(|e| format!("{ROOT_CSS}: {e}"))?;
     let vocs_config = fs::read_to_string(workspace_root.join(VOCS_CONFIG))
         .map_err(|e| format!("failed reading {VOCS_CONFIG}: {e}"))?;
-    violations.extend(docs_theme_violations(&root_css, &vocs_config));
-    violations.extend(shiki_config_violations(&vocs_config));
+    let vocs_config_no_comments = openapi::strip_ts_comments(&vocs_config);
+    violations.extend(docs_theme_violations(&root_css, &vocs_config_no_comments));
+    violations.extend(shiki_config_violations(&vocs_config_no_comments));
     violations.extend(
         openapi::vocs_config_violations(&vocs_config)
             .into_iter()
@@ -963,23 +1107,57 @@ fn starts_word(text: &str, idx: usize) -> bool {
         .is_none_or(|c| !is_ident_char(c))
 }
 
-/// Every declaration in `css` as its property and value: the text before a `:` back to the
-/// previous `;`, `{` or `}`, and after it up to the next `;` or `}`. A `:` that runs into a `{`
-/// first belongs to a selector (a pseudo-class) or a media query and is skipped.
+/// Every declaration in `css` as its property and value, parsed with a string-aware tokenizer so
+/// `:` / `;` / `{` / `}` inside quoted CSS strings (e.g. `url("data:image/svg+xml;...") red`)
+/// never truncate the value or skip subsequent tokens (`#582` #10).
 fn declarations(css: &str) -> Vec<(&str, &str)> {
-    css.match_indices(':')
-        .filter_map(|(idx, _)| {
-            let rest = css.get(idx.saturating_add(1)..)?;
-            let end = rest.find([';', '}', '{']).unwrap_or(rest.len());
-            let opens_block = rest.get(end..).is_some_and(|tail| tail.starts_with('{'));
-            let before = css.get(..idx)?;
-            let start = before
-                .rfind([';', '{', '}'])
-                .map_or(0, |at| at.saturating_add(1));
-            let property = before.get(start..)?.trim();
-            (!opens_block).then(|| rest.get(..end).map(|value| (property, value)))?
-        })
-        .collect()
+    let mut out = Vec::new();
+    let mut stmt_start = 0usize;
+    let mut colon_idx: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for (idx, ch) in css.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            ':' if colon_idx.is_none() => colon_idx = Some(idx),
+            '{' => {
+                // Any preceding `:` belonged to a selector pseudo-class or at-rule prelude.
+                stmt_start = idx.saturating_add(1);
+                colon_idx = None;
+            }
+            ';' | '}' => {
+                if let Some(c_idx) = colon_idx {
+                    let property = css.get(stmt_start..c_idx).unwrap_or("").trim();
+                    let value = css.get(c_idx.saturating_add(1)..idx).unwrap_or("");
+                    if !property.is_empty() {
+                        out.push((property, value));
+                    }
+                }
+                stmt_start = idx.saturating_add(1);
+                colon_idx = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(c_idx) = colon_idx {
+        let property = css.get(stmt_start..c_idx).unwrap_or("").trim();
+        let value = css.get(c_idx.saturating_add(1)..).unwrap_or("");
+        if !property.is_empty() {
+            out.push((property, value));
+        }
+    }
+    out
 }
 
 /// True for a property whose value may hold a colour (custom properties included).
@@ -1003,14 +1181,23 @@ fn takes_colour(property: &str) -> bool {
         .any(|prefix| property.starts_with(prefix))
 }
 
-/// `value` without its quoted strings, which hold text, not colours.
+/// `value` without its quoted strings (respecting `\"` / `\'` / `\\` escapes), which hold text,
+/// not colours (`#582` #10).
 fn without_strings(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for ch in value.chars() {
         match quote {
-            Some(open) if ch == open => quote = None,
-            Some(_) => {}
+            Some(open) => {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == open {
+                    quote = None;
+                }
+            }
             None if matches!(ch, '"' | '\'') => quote = Some(ch),
             None => out.push(ch),
         }
@@ -1324,7 +1511,7 @@ fn check_inline_literals(
 ) -> Result<(), String> {
     let pages_dir = workspace_root.join("apps/docs/docs/pages");
     let mut pages = Vec::new();
-    collect_files_by_ext(&pages_dir, &["mdx"], &mut pages)?;
+    collect_files_by_ext(&pages_dir, &["md", "mdx"], &mut pages)?;
     pages.sort();
     for page in pages {
         let rel = page
@@ -1623,11 +1810,24 @@ fn code_spans(line: &str) -> Vec<(Range<usize>, &str)> {
 }
 
 fn collect_files_by_ext(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let dir_meta =
+        fs::symlink_metadata(dir).map_err(|e| format!("metadata {}: {e}", dir.display()))?;
+    if dir_meta.file_type().is_symlink() {
+        return Err(format!("symlink forbidden in docs tree: {}", dir.display()));
+    }
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let path = entry.path();
-        if path.is_dir() {
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink forbidden in docs tree: {}",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
             collect_files_by_ext(&path, exts, out)?;
         } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
             && exts.contains(&ext)
@@ -1639,14 +1839,27 @@ fn collect_files_by_ext(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) -> Re
 }
 
 fn collect_files_by_name(dir: &Path, target: &str, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    if !dir.is_dir() {
+    let dir_meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("metadata {}: {e}", dir.display())),
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(format!("symlink forbidden in app tree: {}", dir.display()));
+    }
+    if !dir_meta.is_dir() {
         return Ok(());
     }
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let path = entry.path();
-        if path.is_dir() {
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlink forbidden in app tree: {}", path.display()));
+        }
+        if meta.is_dir() {
             collect_files_by_name(&path, target, out)?;
         } else if entry.file_name().to_string_lossy() == target {
             out.push(path);

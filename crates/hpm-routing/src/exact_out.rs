@@ -21,14 +21,11 @@
 //! input grows: the least covering input, or [`RoutingError::CoverUnreachable`] with the largest
 //! output any input buys. That holds for one path through pools whose exact-input replay is
 //! monotone (property-tested per pool kind) and for a split over pool-disjoint paths, whose
-//! highest-averages allocation never shrinks a leg. Three regimes are known exceptions, each
+//! highest-averages allocation never shrinks a leg. Two regimes are known exceptions, each
 //! pinned by a counterexample test:
 //!
 //! - a stable-swap pool with a dynamic off-peg fee, once an input several times its input
 //!   balance drains it to within about 0.01 % of its output balance;
-//! - a fixed-maturity yield market swapping its yield token into its principal token near the
-//!   market's proportion bound, where more input first buys no more and then buys less (by up
-//!   to about 2 %);
 //! - a stable-curve pool of the second constant-function family with reserves below one
 //!   18-decimal token, where the curve math loses precision.
 //!

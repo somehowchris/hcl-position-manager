@@ -7,8 +7,8 @@
     {
       "file": "openapi.json",
       "scenario": "OpenAPI 3.1.0 specification generated via utoipa 5",
-      "bytes": 165705,
-      "sha256": "3c20e942b5f01a8742ade1636d5277beef06605bfff62e58ac9e521f72c71e0f"
+      "bytes": 166181,
+      "sha256": "634b7225823cc09a337f4f07762eab21a76bc83f25eda514718d73d62e35b3ee"
     },
     {
       "file": "01-review-desk-dual-valuation.json",
@@ -38,7 +38,7 @@
       "file": "05-historical-analytics-reconcile.json",
       "scenario": "Historical Analytics 90-day multi-chain TWR/MWR/lots + RFC 4180 CSV/JSON reconciliation",
       "bytes": 72726,
-      "sha256": "47d3ab4ccc7ba8be7d4e36b52492e275a2eb3d0b8ce74b60e5d2ce0e56246566"
+      "sha256": "8a80d98256ca68611517aafa52546522336480873fcc2e0cd0ee4b467d142f70"
     },
     {
       "file": "06-hazard-slab-guard-anomaly.json",
@@ -48,27 +48,27 @@
     },
     {
       "file": "07-score-editor-catalog.json",
-      "scenario": "Score Editor ADR-025 35-module protocol catalog, 58+ protocols, compiled 4-layer strategy & diagnostics",
-      "bytes": 92666,
-      "sha256": "bd7efdbdede80a538040803c82334bbf468730c30c33a7becc950d61c4af8973"
+      "scenario": "Score Editor ADR-025 40-module protocol catalog, 60 protocols, compiled 4-layer strategy & diagnostics",
+      "bytes": 124773,
+      "sha256": "54e26efafe741ba8c30c68b67879cd1d9cdb912d75525bf317afbc5758591b46"
     },
     {
       "file": "08-empty-onboarding.json",
       "scenario": "Clean empty & onboarding state with verified starter HCL strategy",
       "bytes": 2843,
-      "sha256": "6507478c2b8b9da3787a2740988ef5a87a0d24d33f05def34930c70f41b9e84b"
+      "sha256": "70bd51c7124d931be94fea607ad6bbf9ac66af7b3a5e619b5cf89fb1532026e9"
     },
     {
       "file": "09-degraded-rpc-quorum.json",
       "scenario": "Degraded RPC/quorum warning, Unpriced/Locked exits & expired SimulationCertificate",
       "bytes": 5370,
-      "sha256": "601bfa157623a4c0a512da56663bd297368702cdfbb92ffa86897bfdb54bb971"
+      "sha256": "c0041b1ad376f58df69c09870da73d6da9f3e9dd36e39591ed18a410183f7367"
     },
     {
       "file": "10-live-sse-transcript.json",
       "scenario": "Live SSE event transcript with Last-Event-ID cursors, stream.resync_required & WS frames",
       "bytes": 6131,
-      "sha256": "be9dda66eae09d5d327ee8678790983d382ad93663a6f7b9bd4bfc0327ee196c"
+      "sha256": "65baba435219d05fcec58227ff85163f0bcda340bc467b1501b06eaedd8e4fb3"
     }
   ]
 }

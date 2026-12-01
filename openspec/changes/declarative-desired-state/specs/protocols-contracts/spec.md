@@ -4,6 +4,23 @@ Defines what a protocol provider must declare so the engine can observe and chan
 
 ## ADDED Requirements
 
+### Requirement: Merkl target matching preserves exact action and layer
+
+Merkl discovery SHALL distinguish public listing, wallet eligibility, reported accrual, and verified entitlement. Matching SHALL use the exact chain, action, and typed market or vault key. Opportunity and campaign aliases SHALL preserve their original identities and join to on-chain IDs only with verified mapping evidence. Forwarded rewards SHALL follow complete, unambiguous source-to-destination paths.
+
+#### Scenario: Several pools share a manager with a suffixed listing
+- **WHEN** opportunities share a manager address and only one matching listing identifies the held pool and action
+- **THEN** discovery attaches the listing to that pool and does not infer an allocation to any other pool or NFT
+
+### Requirement: Merkl attribution reconciles each reward without minting spendable credit
+
+Unmatched rewards SHALL remain unassigned if attribution cannot be uniquely verified or fails integer reconciliation against both earned and claimed totals. A Merkl claim SHALL require the canonical receipt and matched actual delivery before its proceeds are available for allocation.
+
+#### Scenario: A forwarded subcampaign uses a decimal alias
+- **WHEN** a forwarded row has a decimal alias and unresolved beneficiary-level attribution
+- **THEN** it can describe a public forwarding edge with separate evidence, while the aggregate verified reward remains unassigned for that position
+
+
 ### Requirement: Transitions declare flows, yields and their enforcement
 Every provider action SHALL declare the assets it consumes and yields, each yield's class (`market` or `protocol_rate`, or discovered from the receipt), whether a protocol rate is fixed by code, how it is enforced on-chain (`min_out`, `exact_out` or `none`), its approvals, its completion (`immediate` or `deferred`), its reversibility as an expression committed in the intent id, and a gas hint. The engine SHALL derive custody, approvals and enforcement from these declarations.
 
@@ -40,11 +57,15 @@ A provider's `import` block SHALL decide whether the holder owns the observed re
 - **THEN** it refuses with `E6108` and the provider's reason, and writes no binding
 
 ### Requirement: Dynamic call targets are code-pinned
-Every call target that is not a static manifest contract SHALL carry one pin, checked at the pinned block during observation and again in simulation: `manifest(c)` (address and codehash match the manifest), `clone_of(c)` (the 45-byte EIP-1167 clone of a manifest-pinned implementation), `attested_by(read)`, `precompile("b20")` or `observed()`. A failed pin MUST make its dependent values unavailable (`E6101`).
+Every call target that is not a static manifest contract SHALL carry one pin, checked at the pinned block during observation and again in simulation: `manifest(c)` (address and codehash match the manifest), `clone_of(c)` (the 45-byte EIP-1167 clone of a manifest-pinned implementation, whose code SHALL be read at the same pinned block as the clone's), `attested_by(read)`, `precompile("b20")` or `observed()`. A failed pin MUST make its dependent values unavailable (`E6101`).
 
 #### Scenario: Gauge is not a clone of the pinned implementation
 - **WHEN** a CL gauge address returned by the factory registry has code other than the EIP-1167 clone of the pinned gauge implementation
 - **THEN** every read through that gauge is unavailable and the position is blocked with `E6101`
+
+#### Scenario: Clone of an implementation that fails its pin
+- **WHEN** a pool's code is exactly the EIP-1167 clone of `cl_pool_impl`, but the code at `cl_pool_impl` differs from its manifest pin at the plan block
+- **THEN** the pin fails and every value that depends on the pool is unavailable with `E6101`
 
 ### Requirement: Attested and precompile pins
 `attested_by(read)` SHALL require that the target equals the address a manifest-pinned contract returned at the same block, has code, carries no EIP-7702 delegation and no metamorphic pattern. `precompile("b20")` SHALL require code exactly `0xef` at an address with the B20 prefix, and the approval SHALL commit the active Base upgrade. `observed()` SHALL record the codehash; on a Safe it becomes a guard codehash check.
@@ -84,6 +105,34 @@ The `aero` module SHALL pin the post-merger aero.xyz contracts on Base (AERO, th
 #### Scenario: Strategy targets a pre-merger module
 - **WHEN** a schema 2.0.0 position declares `type = aerodrome_cl.position`
 - **THEN** compilation fails with `E2100`, because the pre-merger module declares no resource
+
+### Requirement: Named Aero pools
+The `aero` provider SHALL publish the pools a strategy may allocate to by name as `object "pool"` blocks, exported as `aero.pool.<name>`, whose `address` is a `contract` pinned in the contracts manifest as an EIP-1167 clone of the pool implementation it was deployed from. At every plan the observation SHALL check each named pool used as a weights key against its pin (`E6101` blocks that stake's allocation); the pinned address is the pool's identity.
+
+#### Scenario: Named pool with unexpected code
+- **WHEN** the code at a named pool's address differs from its manifest pin at the plan block
+- **THEN** the stake's allocation update is blocked with `E6101`
+
+### Requirement: A named pool's pin gates every allocation request
+A named pool's pin SHALL include the implementation it clones, read at the same block. A failed pin SHALL block every request that writes the stake's allocation: the allocation update, and the increase and term extension whose follow-up would re-apply it, and a create of the stake; the policy bucket that would fund the increase SHALL carry, and the stake's harvest SHALL be blocked too, as for every blocked entry of a source other than `E6103`.
+
+#### Scenario: Pin fails while a compounding increase is due
+- **WHEN** a stake's policy bucket would increase it and one of its named pools fails its pin at the plan block
+- **THEN** the allocation update, the increase and the term extension are blocked with `E6101`, the bucket carries, and the stake's harvest is blocked with `E6101`, so its revenue stays unclaimed until the pin matches again
+
+### Requirement: Pool names follow their tokens
+A pool name SHALL be the lowercased `symbol()` of the pool's two tokens, in either order, joined by `_`. When the provider publishes more than one pool of a pair, every pool of that pair SHALL carry the suffix `_<tickSpacing()>`, introduced in a major provider version so an old bare name fails with `E2101`. The pin task SHALL check every name against those reads at the pin block.
+
+#### Scenario: Second pool of a pair
+- **WHEN** the provider publishes a second USDC / USDT pool next to `aero.pool.usdc_usdt`
+- **THEN** both are published as `aero.pool.usdc_usdt_<tick spacing>` in a new major provider version, and a strategy that still names `aero.pool.usdc_usdt` fails with `E2101`
+
+### Requirement: Unlisted pools by address
+A pool the `aero` provider does not publish MAY be given by address; `hpm check` SHALL check only the address literal. It has no code pin and SHALL be accepted only when pinned registry reads at the plan block show a gauge for it that is activated with a non-zero emission cap, the same gauge checks every named pool passes too.
+
+#### Scenario: Unlisted pool without a gauge
+- **WHEN** an allocation gives a raw pool address for which the factory registry returns no gauge
+- **THEN** the stake's allocation update is blocked with `E6103` and the reason names the pool
 
 ### Requirement: Safe contracts are pinned
 The contracts manifest SHALL pin Safe v1.4.1 on Base (the SafeL2 singleton, SafeProxyFactory, MultiSendCallOnly, CompatibilityFallbackHandler and SimulateTxAccessor) with their canonical codehashes, and Safe plans SHALL use only these.

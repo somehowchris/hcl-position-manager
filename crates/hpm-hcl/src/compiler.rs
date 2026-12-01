@@ -36,17 +36,19 @@ use crate::contracts::{
 use crate::eval::{
     ActionOutputIndex, ActionOutputSlot, AssetDef, ConstValue, EvalEnv, EvalPayload, EvalScope,
     SsaEvalSink, TypedValue, asset_mismatch_diag, dep_kind_for_provenance, eval_expr_in_scope,
-    eval_expr_ssa_in_scope, join_provenance, materialize_value_in_graph, parse_decimal_to_u256,
-    parse_raw_u256,
+    eval_expr_ssa_in_scope, is_descriptor_ref, is_null_const, join_provenance,
+    materialize_value_in_graph, parse_decimal_to_u256, parse_raw_u256,
 };
-use crate::parser::parse_source;
+use crate::parser::{ParseOutput, parse_source};
 use crate::schema::{
     allowed_attrs_for_block, check_allowed_attributes, check_legacy_string_call,
     default_receipt_standard_for_protocol, parse_chain_slug, parse_checked_address,
     parse_execution_target, parse_protocol_archetype, parse_protocol_slug, parse_receipt_standard,
-    parse_yield_component_kind, protocol_requires_fungible_input, require_single_label,
+    parse_yield_component_kind, protocol_requires_fungible_input, report_stray_top_level_attrs,
+    require_single_label,
 };
 use crate::template::{ScheduledBlock, expand_uses_pass, load_modules_pass};
+use crate::v2::{SchemaGeneration, compile_v2};
 
 /// Compilation mode determining whether unbound `input`/`var` parameters emit warning `W2005`
 /// (`Check`) or hard error `E2006` (`Plan`).
@@ -370,32 +372,37 @@ impl CompileOutcome {
     }
 }
 
-/// Runs the full 6-pass Stage-1 HCL compiler over `source`.
+/// Compiles `source` and returns the schema 1.x outcome.
+///
+/// The file's `workspace.schema_version` selects the compiler (design §2.3). A schema 2.0.0
+/// strategy yields its diagnostics and never a program here; [`crate::compile_any`] returns both
+/// kinds.
 #[must_use]
 pub fn compile_source(
     source: &SourceFile,
     registry: Option<&ContractRegistry>,
     options: &CompileOptions,
 ) -> CompileOutcome {
-    // Pass 1 & 2: Span-preserving parse with multi-block recovery -> flat-arena AST.
     let parsed = parse_source(source);
+    match SchemaGeneration::of(&parsed.arena) {
+        SchemaGeneration::V1 => compile_parsed(parsed, registry, options),
+        SchemaGeneration::V2 { version_span } => {
+            compile_v2(parsed, version_span, registry, options).into_v1_outcome()
+        }
+    }
+}
+
+/// Runs the full 6-pass Stage-1 HCL compiler over a parsed schema 1.x file.
+pub(crate) fn compile_parsed(
+    parsed: ParseOutput,
+    registry: Option<&ContractRegistry>,
+    options: &CompileOptions,
+) -> CompileOutcome {
+    // Pass 1 & 2 (span-preserving parse with multi-block recovery) produced `parsed`.
     let mut diagnostics = parsed.diagnostics;
 
     // Report any stray top-level attributes cleanly as schema errors (`E1001`).
-    for &attr_id in &parsed.arena.top_attrs {
-        if let Some(attr) = parsed.arena.get_attr(attr_id) {
-            let key = parsed.arena.resolve(attr.key).unwrap_or("");
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E1001,
-                    format!(
-                        "unexpected top-level attribute `{key}`; wrap attributes inside a block"
-                    ),
-                )
-                .with_span(attr.span),
-            );
-        }
-    }
+    report_stray_top_level_attrs(&parsed.arena, &mut diagnostics);
 
     // Pre-pass: gather assets from root so `use`/`module` parameter expressions can reference `asset.*`.
     let mut state = CompilerState::new(registry, options);
@@ -1114,6 +1121,16 @@ impl<'a> CompilerState<'a> {
         for (name, mandate) in &self.mandates {
             w.write_str(name).write_b256(mandate.canonical_hash());
         }
+        if !self.mandate_custom_protocols.is_empty() {
+            w.write_u32(u32::try_from(self.mandate_custom_protocols.len()).unwrap_or(u32::MAX));
+            for (name, custom) in &self.mandate_custom_protocols {
+                w.write_str(name)
+                    .write_u32(u32::try_from(custom.len()).unwrap_or(u32::MAX));
+                for slug in custom {
+                    w.write_str(slug);
+                }
+            }
+        }
         w.finalize()
     }
 
@@ -1224,10 +1241,15 @@ impl<'a> CompilerState<'a> {
             };
             match block.kind {
                 BlockKind::Workspace | BlockKind::Portfolio => {
+                    let prev = self.swap_block_scope(sb);
                     self.compile_workspace_block(arena, block, &mut workspace_state, diagnostics);
+                    self.restore_block_scope(prev);
                 }
                 BlockKind::RiskMandate => {
+                    let prev = self.swap_block_scope(sb);
                     self.compile_risk_mandate_block(arena, block, diagnostics);
+                    self.restore_block_scope(prev);
+                    crate::v2::refuse_in_v1(arena, block, diagnostics);
                 }
                 BlockKind::Unknown(sym) => {
                     let bad_kw = arena.resolve(sym).unwrap_or("<unknown>");
@@ -1244,8 +1266,11 @@ impl<'a> CompilerState<'a> {
                         }),
                     );
                 }
-                _ => {}
+                _ => crate::v2::refuse_in_v1(arena, block, diagnostics),
             }
+        }
+        for arena in arenas {
+            crate::v2::refuse_nested_compounds_in_v1(arena, diagnostics);
         }
     }
 
@@ -1279,14 +1304,17 @@ impl<'a> CompilerState<'a> {
         }
         *workspace_state = WorkspacePresence::Seen;
         self.workspace.name = name.to_owned();
-        if let Some((ver, _)) = attr_string(
+        if let Some((ver, span)) = attr_string(
             arena,
             block,
             "schema_version",
             self.eval_scope(),
             diagnostics,
         ) {
-            self.workspace.schema_version = ver;
+            match crate::v2::foreign_schema_version(&ver, span) {
+                Some(refusal) => diagnostics.push(refusal),
+                None => self.workspace.schema_version = ver,
+            }
         }
         if let Some((backend_s, sp)) = attr_string(
             arena,
@@ -1432,7 +1460,9 @@ impl<'a> CompilerState<'a> {
             if !matches!(block.kind, BlockKind::Input | BlockKind::Var) {
                 continue;
             }
+            let prev = self.swap_block_scope(sb);
             self.compile_single_input(arena, block, sb, diagnostics);
+            self.restore_block_scope(prev);
         }
     }
 
@@ -1471,14 +1501,26 @@ impl<'a> CompilerState<'a> {
             ));
             return;
         };
-        let Some(declared_ty) = parse_input_type_expr(&type_str, sp, &self.env, diagnostics) else {
+        let Some(declared_ty) =
+            parse_input_type_expr(&type_str, sp, self.eval_scope(), diagnostics)
+        else {
             return;
+        };
+        let bytes_mode = if type_str.trim() == "bytes" {
+            BytesBindingMode::HexBytes
+        } else {
+            BytesBindingMode::Utf8String
         };
 
         if let Some(bound_raw) = self.options.input_bindings.get(&name) {
-            if let Some(val) =
-                parse_bound_input_value(bound_raw, declared_ty, label_span, &self.env, diagnostics)
-            {
+            if let Some(val) = parse_bound_input_value(
+                bound_raw,
+                declared_ty,
+                bytes_mode,
+                label_span,
+                &self.env,
+                diagnostics,
+            ) {
                 self.env.inputs.insert(name, val);
             }
             return;
@@ -1489,13 +1531,7 @@ impl<'a> CompilerState<'a> {
             .as_deref()
             .and_then(|bindings| bindings.get(raw_name))
         {
-            if check_type_compat(
-                declared_ty,
-                tpl_bound.ty,
-                label_span,
-                tpl_bound.span,
-                diagnostics,
-            ) {
+            if check_type_compat_val(declared_ty, tpl_bound, label_span, diagnostics) {
                 self.env.inputs.insert(name, tpl_bound.clone());
             }
             return;
@@ -1504,7 +1540,7 @@ impl<'a> CompilerState<'a> {
         if let Some(def_attr) = arena.find_attr(block, "default") {
             if let Some(val) =
                 eval_expr_in_scope(arena, def_attr.value, self.eval_scope(), diagnostics)
-                && check_type_compat(declared_ty, val.ty, label_span, val.span, diagnostics)
+                && check_type_compat_val(declared_ty, &val, label_span, diagnostics)
             {
                 self.env.inputs.insert(name, val);
             }
@@ -1752,6 +1788,10 @@ impl<'a> CompilerState<'a> {
         seen: &mut BTreeMap<String, SourceSpan>,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<RawPosition> {
+        if arena.find_attr(block, "type").is_some() {
+            // A schema 2.0.0 position: `refuse_in_v1` reports it once (`E1203`).
+            return None;
+        }
         let (raw_name, label_span) = require_single_label(arena, block, "position", diagnostics)?;
         let name = prefix_name(sb.instance_prefix.as_deref(), raw_name);
         check_allowed_attributes(
@@ -1946,6 +1986,13 @@ impl<'a> CompilerState<'a> {
             }
 
             let Ok(id) = PositionId::new(pos.name.as_str()) else {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        format!("invalid position identifier `{}`", pos.name),
+                    )
+                    .with_span(pos.span),
+                );
                 continue;
             };
             let parent = resolved_parents
@@ -2260,6 +2307,9 @@ impl<'a> CompilerState<'a> {
         };
 
         let contract_alias = arena.resolve(ns_sym).unwrap_or("");
+        if crate::parser::is_refused_namespace(contract_alias) {
+            return None;
+        }
         if self.resolve_contract_scoped(contract_alias).is_none() {
             diagnostics.push(
                 Diagnostic::new(
@@ -2880,7 +2930,22 @@ impl<'a> CompilerState<'a> {
         resources: &mut SmallVec<[ResourceAccess; 4]>,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> bool {
-        if let Some(assets_attr) = arena.find_attr(block, "assets") {
+        let assets_attr_opt = arena.find_attr(block, "assets");
+        let amount_attr_opt = arena.find_attr(block, "amount");
+        if let (Some(_), Some(amount_attr)) = (assets_attr_opt, amount_attr_opt) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E1004,
+                    format!(
+                        "`deposit \"{}\"` cannot specify both `assets` and `amount`",
+                        dep.action.name
+                    ),
+                )
+                .with_span(amount_attr.span),
+            );
+            return false;
+        }
+        if let Some(assets_attr) = assets_attr_opt {
             return self.collect_deposit_assets_map(
                 arena,
                 assets_attr.value,
@@ -2890,60 +2955,16 @@ impl<'a> CompilerState<'a> {
                 diagnostics,
             );
         }
-        if let Some(amount_attr) = arena.find_attr(block, "amount") {
-            let Some(val) = self.eval_ssa(arena, amount_attr.value, dep.chain, diagnostics) else {
-                return false;
-            };
-            if let Some((expected_asset, expected_std)) =
-                resolve_asset_attr(arena, block, "asset", self.eval_scope(), diagnostics)
-            {
-                if expected_asset.chain != dep.chain {
-                    diagnostics.push(asset_mismatch_diag(
-                        AssetId::native(dep.chain),
-                        expected_asset,
-                        block.ident_span,
-                        amount_attr.span,
-                    ));
-                    return false;
-                }
-                if !check_quantity_or_share_asset(
-                    &val,
-                    expected_asset,
-                    block.ident_span,
-                    diagnostics,
-                ) {
-                    return false;
-                }
-                if !check_deposit_receipt_standard(
-                    dep,
-                    expected_asset,
-                    expected_std,
-                    None,
-                    &val,
-                    block.ident_span,
-                    diagnostics,
-                ) {
-                    return false;
-                }
-                push_deposit_asset_resources(dep, expected_asset, resources);
-            } else if dep.requires_fungible_input && matches!(val.ty, IrType::ReceiptNft { .. }) {
-                diagnostics.push(incompatible_receipt_standard_diag_label(
-                    dep.action.name,
-                    dep.protocol_label,
-                    "amount",
-                    ReceiptStandard::Erc721Nft,
-                    val.span,
-                    block.ident_span,
-                ));
-                return false;
-            }
-            if !self.check_input_availability(&val, dep.batch_id, dep.action, diagnostics) {
-                return false;
-            }
-            if let Some(vid) = self.materialize_input_value(&val, dep.chain, diagnostics) {
-                inputs.push(vid);
-            }
-            return true;
+        if let Some(amount_attr) = amount_attr_opt {
+            return self.collect_deposit_single_amount(
+                arena,
+                block,
+                amount_attr,
+                dep,
+                inputs,
+                resources,
+                diagnostics,
+            );
         }
         diagnostics.push(missing_attr_diag(
             "assets",
@@ -2951,6 +2972,80 @@ impl<'a> CompilerState<'a> {
             block.ident_span,
         ));
         false
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-amount deposit validation checks asset chain, quantity type, receipt standard, availability, and resources"
+    )]
+    fn collect_deposit_single_amount(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        amount_attr: &crate::ast::AttrNode,
+        dep: &DepositInputCtx<'_>,
+        inputs: &mut SmallVec<[ValueId; 4]>,
+        resources: &mut SmallVec<[ResourceAccess; 4]>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> bool {
+        let Some(val) = self.eval_ssa(arena, amount_attr.value, dep.chain, diagnostics) else {
+            return false;
+        };
+        if is_descriptor_ref(&val) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "`amount` on `deposit \"{}\"` must be a typed quantity, not an asset/position reference",
+                        dep.action.name
+                    ),
+                )
+                .with_span(val.span),
+            );
+            return false;
+        }
+        if let Some((expected_asset, expected_std)) =
+            resolve_asset_attr(arena, block, "asset", self.eval_scope(), diagnostics)
+        {
+            if expected_asset.chain != dep.chain {
+                diagnostics.push(asset_mismatch_diag(
+                    AssetId::native(dep.chain),
+                    expected_asset,
+                    block.ident_span,
+                    amount_attr.span,
+                ));
+                return false;
+            }
+            if !check_quantity_or_share_asset(&val, expected_asset, block.ident_span, diagnostics)
+                || !check_deposit_receipt_standard(
+                    dep,
+                    expected_asset,
+                    expected_std,
+                    None,
+                    &val,
+                    block.ident_span,
+                    diagnostics,
+                )
+            {
+                return false;
+            }
+            push_deposit_asset_resources(dep, expected_asset, resources);
+        } else if !check_untagged_deposit_amount(
+            &val,
+            dep,
+            block.ident_span,
+            resources,
+            diagnostics,
+        ) {
+            return false;
+        }
+        if !self.check_input_availability(&val, dep.batch_id, dep.action, diagnostics) {
+            return false;
+        }
+        if let Some(vid) = self.materialize_input_value(&val, dep.chain, diagnostics) {
+            inputs.push(vid);
+        }
+        true
     }
 
     fn collect_deposit_assets_map(
@@ -2975,7 +3070,18 @@ impl<'a> CompilerState<'a> {
             );
             return false;
         };
-        for entry in arena.object_entries(entries_range) {
+        let entries = arena.object_entries(entries_range);
+        if entries.is_empty() {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "`deposit.assets` map must declare at least one asset amount",
+                )
+                .with_span(assets_expr.span),
+            );
+            return false;
+        }
+        for entry in entries {
             let Some((key_asset, key_std, key_pos_name)) = resolve_asset_map_key(
                 arena,
                 entry.key,
@@ -3085,16 +3191,22 @@ impl<'a> CompilerState<'a> {
         else {
             return;
         };
+        let scope = self.eval_scope();
+        let slip = attr_bps_with_span(arena, block, "max_slippage_bps", scope, diagnostics);
         if matches!(
             self.enforce_action_mandate(
                 arena,
                 block,
                 ActionMandateCheck::new(ctx.verb, ctx.name, pos.chain)
-                    .with_resolved_protocol(&resolved_proto),
+                    .with_resolved_protocol(&resolved_proto)
+                    .with_slippage(slip),
                 diagnostics,
             ),
             MandateCheckOutcome::Denied
         ) {
+            return;
+        }
+        if !validate_update_attrs(arena, block, ctx.name, scope, diagnostics) {
             return;
         }
         let Some(protocol) = resolve_builtin_or_reject_custom(
@@ -3208,19 +3320,11 @@ impl<'a> CompilerState<'a> {
         let target = pos.pool_address.unwrap_or(Address::ZERO);
         let batch_id = self.alloc_batch_id(pos.chain, ctx.explicit_batch.unwrap_or("default"));
 
-        let mut inputs = SmallVec::new();
-        if let Some(a) = arena
-            .find_attr(block, "amount")
-            .or_else(|| arena.find_attr(block, "shares"))
-            && let Some(val) = self.eval_ssa(arena, a.value, pos.chain, diagnostics)
-        {
-            if !self.check_input_availability(&val, batch_id, ctx, diagnostics) {
-                return;
-            }
-            if let Some(vid) = self.materialize_input_value(&val, pos.chain, diagnostics) {
-                inputs.push(vid);
-            }
-        }
+        let Some(inputs) =
+            self.collect_withdraw_inputs(arena, block, pos, batch_id, ctx, diagnostics)
+        else {
+            return;
+        };
 
         let mut entitlements = SmallVec::new();
         entitlements.push(EntitlementEffect::Dispose {
@@ -3276,6 +3380,46 @@ impl<'a> CompilerState<'a> {
             receipt_standard: Some(pos.receipt_standard),
             producer_span: block.span,
         });
+    }
+
+    fn collect_withdraw_inputs(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        pos: PositionView,
+        batch_id: BatchId,
+        ctx: &ActionBuildCtx<'_>,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<SmallVec<[ValueId; 4]>> {
+        let mut inputs = SmallVec::new();
+        let amount_attr = arena.find_attr(block, "amount");
+        let shares_attr = arena.find_attr(block, "shares");
+        if let (Some(_), Some(s_attr)) = (amount_attr, shares_attr) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E1004,
+                    format!(
+                        "`withdraw \"{}\"` cannot specify both `amount` and `shares`",
+                        ctx.name
+                    ),
+                )
+                .with_span(s_attr.span),
+            );
+            return None;
+        }
+        if let Some(a) = amount_attr.or(shares_attr) {
+            let val = self.eval_ssa(arena, a.value, pos.chain, diagnostics)?;
+            if !validate_withdraw_amount(&val, pos.chain, ctx.name, block.ident_span, diagnostics) {
+                return None;
+            }
+            if !self.check_input_availability(&val, batch_id, ctx, diagnostics) {
+                return None;
+            }
+            if let Some(vid) = self.materialize_input_value(&val, pos.chain, diagnostics) {
+                inputs.push(vid);
+            }
+        }
+        Some(inputs)
     }
 
     fn lower_claim(
@@ -4216,11 +4360,12 @@ impl<'a> CompilerState<'a> {
             return Some((U256::ZERO, None));
         };
         let val = self.eval_ssa(arena, val_attr.value, val_ctx.chain, diagnostics)?;
-        let valid_type = match val.ty {
-            IrType::Uint256 => true,
-            IrType::Quantity { asset } => asset == AssetId::native(val_ctx.chain),
-            _ => false,
-        };
+        let valid_type = !is_descriptor_ref(&val)
+            && match val.ty {
+                IrType::Uint256 => true,
+                IrType::Quantity { asset } => asset == AssetId::native(val_ctx.chain),
+                _ => false,
+            };
         if !valid_type {
             diagnostics.push(
                 Diagnostic::new(
@@ -4382,17 +4527,7 @@ impl<'a> CompilerState<'a> {
         else {
             return;
         };
-        if data_val.ty != IrType::Bytes {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3004,
-                    format!(
-                        "`raw_data` on `call \"{}\"` must evaluate to `bytes(...)` (`IrType::Bytes`), got `{:?}`",
-                        ctx.name, data_val.ty
-                    ),
-                )
-                .with_span(data_val.span),
-            );
+        if !validate_raw_calldata_value(&data_val, ctx.name, diagnostics) {
             return;
         }
         let batch_id = self.alloc_batch_id(contract_chain, ctx.explicit_batch.unwrap_or("default"));
@@ -4498,9 +4633,12 @@ impl<'a> CompilerState<'a> {
         block: &BlockNode,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        let Some((name, _)) = require_single_label(arena, block, "output", diagnostics) else {
+        let Some((raw_name, label_span)) =
+            require_single_label(arena, block, "output", diagnostics)
+        else {
             return;
         };
+        let name = prefix_name(self.active_prefix.as_deref(), raw_name);
         check_allowed_attributes(
             arena,
             block,
@@ -4508,6 +4646,10 @@ impl<'a> CompilerState<'a> {
             allowed_attrs_for_block(BlockKind::Output),
             diagnostics,
         );
+        if let Some(prev) = self.outputs.get(&name) {
+            diagnostics.push(duplicate_decl_diag("output", &name, label_span, prev.span));
+            return;
+        }
         if let Some(val_attr) = arena.find_attr(block, "value") {
             let default_chain = self.default_chain();
             let description =
@@ -4520,11 +4662,11 @@ impl<'a> CompilerState<'a> {
                     EvalPayload::Const(c) => Some(c),
                     EvalPayload::ParamHole { .. } | EvalPayload::Symbolic { .. } => None,
                 };
-                let key = String::from(name);
+                let out_name = String::from(name.as_str());
                 let _ = self.outputs.insert(
-                    key,
+                    name,
                     CompiledOutput {
-                        name: String::from(name),
+                        name: out_name,
                         description,
                         ty: evaluated.ty,
                         const_value,
@@ -5572,16 +5714,35 @@ fn parse_mandate_chains(
     diagnostics: &mut DiagnosticEnvelope,
 ) -> BTreeSet<Chain> {
     let mut chains = BTreeSet::new();
-    if let Some(ch_attr) = arena.find_attr(block, "chains")
-        && let Some(val) = eval_expr_in_scope(arena, ch_attr.value, scope, diagnostics)
-        && let Some(ConstValue::List(items)) = val.as_const()
-    {
-        for item in items {
-            if let ConstValue::String(s) = item
-                && let Some(c) = parse_chain_slug(s, val.span, diagnostics)
-            {
-                chains.insert(c);
-            }
+    let Some(ch_attr) = arena.find_attr(block, "chains") else {
+        return chains;
+    };
+    let Some(val) = eval_expr_in_scope(arena, ch_attr.value, scope, diagnostics) else {
+        return chains;
+    };
+    let Some(ConstValue::List(items)) = val.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "risk_mandate `chains` must be a list of chain slug strings",
+            )
+            .with_span(val.span),
+        );
+        return chains;
+    };
+    for item in items {
+        let ConstValue::String(s) = item else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "each entry in risk_mandate `chains` must be a chain slug string",
+                )
+                .with_span(val.span),
+            );
+            continue;
+        };
+        if let Some(c) = parse_chain_slug(s, val.span, diagnostics) {
+            chains.insert(c);
         }
     }
     chains
@@ -5596,22 +5757,41 @@ fn parse_mandate_protocols(
 ) -> (BTreeSet<ProtocolId>, BTreeSet<String>) {
     let mut protocols = BTreeSet::new();
     let mut custom = BTreeSet::new();
-    if let Some(p_attr) = arena.find_attr(block, "protocols")
-        && let Some(val) = eval_expr_in_scope(arena, p_attr.value, scope, diagnostics)
-        && let Some(ConstValue::List(items)) = val.as_const()
-    {
-        for item in items {
-            if let ConstValue::String(s) = item {
-                if let Some(declared) = declared_protocols.get(s) {
-                    if let Some(id) = declared.builtin_id {
-                        protocols.insert(id);
-                    } else {
-                        custom.insert(String::from(s.as_str()));
-                    }
-                } else if let Some(p) = parse_protocol_slug(s, val.span, diagnostics) {
-                    protocols.insert(p);
-                }
+    let Some(p_attr) = arena.find_attr(block, "protocols") else {
+        return (protocols, custom);
+    };
+    let Some(val) = eval_expr_in_scope(arena, p_attr.value, scope, diagnostics) else {
+        return (protocols, custom);
+    };
+    let Some(ConstValue::List(items)) = val.as_const() else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "risk_mandate `protocols` must be a list of protocol slug strings",
+            )
+            .with_span(val.span),
+        );
+        return (protocols, custom);
+    };
+    for item in items {
+        let ConstValue::String(s) = item else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "each entry in risk_mandate `protocols` must be a protocol slug string",
+                )
+                .with_span(val.span),
+            );
+            continue;
+        };
+        if let Some(declared) = declared_protocols.get(s) {
+            if let Some(id) = declared.builtin_id {
+                protocols.insert(id);
+            } else {
+                custom.insert(String::from(s.as_str()));
             }
+        } else if let Some(p) = parse_protocol_slug(s, val.span, diagnostics) {
+            protocols.insert(p);
         }
     }
     (protocols, custom)
@@ -6162,21 +6342,19 @@ fn build_compiled_call_arg(
     sol_ty: &alloy_dyn_abi::DynSolType,
     value_id: ValueId,
 ) -> CompiledCallArg {
-    let value = match val.as_const() {
-        Some(ConstValue::Address(addr)) => CompiledCallArgValue::Address(*addr),
-        Some(ConstValue::Uint256(u)) => CompiledCallArgValue::Uint256(*u),
-        Some(ConstValue::Quantity(q)) => CompiledCallArgValue::Uint256(q.raw()),
-        Some(ConstValue::Bps(b)) => CompiledCallArgValue::Uint256(U256::from(b.raw())),
-        Some(ConstValue::Int256(i)) => CompiledCallArgValue::Int256(*i),
-        Some(ConstValue::Tick(t)) => {
-            CompiledCallArgValue::Int256(I256::try_from(*t).unwrap_or(I256::ZERO))
-        }
-        Some(ConstValue::Bool(b)) => CompiledCallArgValue::Bool(*b),
-        Some(ConstValue::Bytes32(w)) => CompiledCallArgValue::Bytes32(*w),
-        Some(ConstValue::Bytes(b)) => CompiledCallArgValue::Bytes(b.to_vec()),
-        Some(ConstValue::String(s)) => CompiledCallArgValue::Bytes(s.as_bytes().to_vec()),
-        _ => CompiledCallArgValue::Dynamic(value_id),
-    };
+    let value = val
+        .as_const()
+        .and_then(|cv| const_value_to_dyn_sol_value(cv, sol_ty))
+        .map_or(CompiledCallArgValue::Dynamic(value_id), |dv| match dv {
+            DynSolValue::Address(addr) => CompiledCallArgValue::Address(addr),
+            DynSolValue::Uint(u, _) => CompiledCallArgValue::Uint256(u),
+            DynSolValue::Int(i, _) => CompiledCallArgValue::Int256(i),
+            DynSolValue::Bool(b) => CompiledCallArgValue::Bool(b),
+            DynSolValue::FixedBytes(w, _) => CompiledCallArgValue::Bytes32(w),
+            DynSolValue::Bytes(b) => CompiledCallArgValue::Bytes(b),
+            DynSolValue::String(s) => CompiledCallArgValue::Bytes(s.into_bytes()),
+            _ => CompiledCallArgValue::Dynamic(value_id),
+        });
     CompiledCallArg {
         abi_type: sol_ty.sol_type_name().into_owned(),
         value_id,
@@ -6372,7 +6550,18 @@ fn attr_u64(
         );
         return None;
     };
-    u64::try_from(*u).ok().map(|n| (n, val.span))
+    if let Ok(n) = u64::try_from(*u) {
+        Some((n, val.span))
+    } else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!("attribute `{key}` value `{u}` exceeds u64::MAX"),
+            )
+            .with_span(val.span),
+        );
+        None
+    }
 }
 
 fn attr_bool(
@@ -6418,10 +6607,20 @@ fn attr_bps_with_span(
     let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
     match val.as_const() {
         Some(ConstValue::Bps(b)) => Some((*b, val.span)),
-        Some(ConstValue::Uint256(u)) => u32::try_from(*u)
-            .ok()
-            .and_then(|n| Bps::new(n).ok())
-            .map(|b| (b, val.span)),
+        Some(ConstValue::Uint256(u)) => {
+            if let Some(b) = u32::try_from(*u).ok().and_then(|n| Bps::new(n).ok()) {
+                Some((b, val.span))
+            } else {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        format!("attribute `{key}` value `{u}` exceeds maximum 10000 bps (100%)"),
+                    )
+                    .with_span(val.span),
+                );
+                None
+            }
+        }
         _ => {
             diagnostics.push(
                 Diagnostic::new(
@@ -6528,7 +6727,7 @@ fn resolve_asset_map_key(
         }
         ObjectKeyKind::Ident(sym) => {
             let name = arena.resolve(sym)?;
-            let Some(def) = scope.env().assets.get(name) else {
+            let Some((_, def)) = scope.lookup_scoped(&scope.env().assets, name) else {
                 diagnostics.push(
                     Diagnostic::new(DiagCode::E2002, format!("unknown asset key `{name}`"))
                         .with_span(key_span),
@@ -6730,10 +6929,94 @@ fn parse_borrow_authority(
     }
 }
 
+fn validate_update_attrs(
+    arena: &AstArena,
+    block: &BlockNode,
+    action_name: &str,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    let mut ok = true;
+    let mut lower_tick: Option<(i32, SourceSpan)> = None;
+    let mut upper_tick: Option<(i32, SourceSpan)> = None;
+    for (attr_name, slot) in [
+        ("tick_lower", &mut lower_tick),
+        ("tick_upper", &mut upper_tick),
+    ] {
+        if let Some(attr) = arena.find_attr(block, attr_name) {
+            let Some(val) = eval_expr_in_scope(arena, attr.value, scope, diagnostics) else {
+                return false;
+            };
+            if val.ty != IrType::Tick {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        format!(
+                            "`{attr_name}` on `update \"{action_name}\"` must be a `tick(...)` value, got `{:?}`",
+                            val.ty
+                        ),
+                    )
+                    .with_span(val.span),
+                );
+                ok = false;
+            } else if let Some(ConstValue::Tick(t)) = val.as_const() {
+                *slot = Some((*t, val.span));
+            }
+        }
+    }
+    if let (Some((lo, lo_span)), Some((hi, _))) = (lower_tick, upper_tick)
+        && lo >= hi
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "`update \"{action_name}\"` requires `tick_lower` ({lo}) < `tick_upper` ({hi})"
+                ),
+            )
+            .with_span(lo_span),
+        );
+        ok = false;
+    }
+    if arena.find_attr(block, "collect_fees").is_some()
+        && attr_bool(arena, block, "collect_fees", scope, diagnostics).is_none()
+    {
+        ok = false;
+    }
+    if arena.find_attr(block, "compound").is_some()
+        && attr_bool(arena, block, "compound", scope, diagnostics).is_none()
+    {
+        ok = false;
+    }
+    if arena.find_attr(block, "rebalance_mode").is_some()
+        && attr_string(arena, block, "rebalance_mode", scope, diagnostics).is_none()
+    {
+        ok = false;
+    }
+    if let Some(params_attr) = arena.find_attr(block, "params") {
+        let Some(val) = eval_expr_in_scope(arena, params_attr.value, scope, diagnostics) else {
+            return false;
+        };
+        if !matches!(val.as_const(), Some(ConstValue::Map(_))) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "`params` on `update \"{action_name}\"` must evaluate to an object map"
+                    ),
+                )
+                .with_span(val.span),
+            );
+            ok = false;
+        }
+    }
+    ok
+}
+
 fn parse_input_type_expr(
     raw: &str,
     span: SourceSpan,
-    env: &EvalEnv,
+    scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<IrType> {
     let trimmed = raw.trim();
@@ -6760,7 +7043,7 @@ fn parse_input_type_expr(
                 let asset_name = inner_trimmed
                     .strip_prefix("asset.")
                     .unwrap_or(inner_trimmed);
-                let Some(def) = env.assets.get(asset_name) else {
+                let Some((_, def)) = scope.lookup_scoped(&scope.env().assets, asset_name) else {
                     diagnostics.push(
                         Diagnostic::new(
                             DiagCode::E2002,
@@ -6789,7 +7072,7 @@ fn parse_input_type_expr(
                 let asset_name = inner_trimmed
                     .strip_prefix("asset.")
                     .unwrap_or(inner_trimmed);
-                let Some(def) = env.assets.get(asset_name) else {
+                let Some((_, def)) = scope.lookup_scoped(&scope.env().assets, asset_name) else {
                     diagnostics.push(
                         Diagnostic::new(
                             DiagCode::E2002,
@@ -6827,10 +7110,13 @@ fn parse_bound_int256(
                 .and_then(|u| I256::try_from(u).ok())
         },
         |unsigned| {
-            parse_raw_u256(unsigned)
-                .ok()
-                .and_then(|u| I256::try_from(u).ok())
-                .and_then(I256::checked_neg)
+            parse_raw_u256(unsigned).ok().and_then(|u| {
+                if u == I256::MIN.unsigned_abs() {
+                    Some(I256::MIN)
+                } else {
+                    I256::try_from(u).ok().and_then(I256::checked_neg)
+                }
+            })
         },
     );
     let Some(i) = parsed else {
@@ -6878,9 +7164,202 @@ fn parse_bound_tick(
     ))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BytesBindingMode {
+    HexBytes,
+    Utf8String,
+}
+
+fn check_untagged_deposit_amount(
+    val: &TypedValue,
+    dep: &DepositInputCtx<'_>,
+    ident_span: SourceSpan,
+    resources: &mut SmallVec<[ResourceAccess; 4]>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    match val.ty {
+        IrType::Quantity { asset } | IrType::Shares { vault: asset } => {
+            if asset.chain != dep.chain {
+                diagnostics.push(asset_mismatch_diag(
+                    AssetId::native(dep.chain),
+                    asset,
+                    ident_span,
+                    val.span,
+                ));
+                return false;
+            }
+            push_deposit_asset_resources(dep, asset, resources);
+            true
+        }
+        IrType::ReceiptNft { .. } if dep.requires_fungible_input => {
+            diagnostics.push(incompatible_receipt_standard_diag_label(
+                dep.action.name,
+                dep.protocol_label,
+                "amount",
+                ReceiptStandard::Erc721Nft,
+                val.span,
+                ident_span,
+            ));
+            false
+        }
+        IrType::ReceiptNft { chain, .. } => {
+            if chain != dep.chain {
+                diagnostics.push(asset_mismatch_diag(
+                    AssetId::native(dep.chain),
+                    AssetId::native(chain),
+                    ident_span,
+                    val.span,
+                ));
+                return false;
+            }
+            true
+        }
+        other => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "`amount` on `deposit \"{}\"` must evaluate to `Quantity<Asset>` or `Shares`, got `{other:?}`",
+                        dep.action.name
+                    ),
+                )
+                .with_span(val.span),
+            );
+            false
+        }
+    }
+}
+
+fn validate_withdraw_amount(
+    val: &TypedValue,
+    pos_chain: Chain,
+    action_name: &str,
+    ident_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    if is_descriptor_ref(val) {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "`withdraw \"{action_name}\"` amount/shares cannot be an asset or position reference"
+                ),
+            )
+            .with_span(val.span),
+        );
+        return false;
+    }
+    match val.ty {
+        IrType::Quantity { asset } | IrType::Shares { vault: asset } => {
+            if asset.chain != pos_chain {
+                diagnostics.push(asset_mismatch_diag(
+                    AssetId::native(pos_chain),
+                    asset,
+                    ident_span,
+                    val.span,
+                ));
+                return false;
+            }
+            true
+        }
+        IrType::Uint256 => true,
+        other => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "`withdraw \"{action_name}\"` amount/shares must be `Quantity`, `Shares`, or `Uint256`, got `{other:?}`"
+                    ),
+                )
+                .with_span(val.span),
+            );
+            false
+        }
+    }
+}
+
+fn validate_raw_calldata_value(
+    data_val: &TypedValue,
+    action_name: &str,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    let bad_const_raw = matches!(
+        data_val.as_const(),
+        Some(c) if !matches!(c, ConstValue::Bytes(_))
+    );
+    if data_val.ty != IrType::Bytes || bad_const_raw {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "`raw_data` on `call \"{action_name}\"` must evaluate to `bytes(...)` (`IrType::Bytes`), got `{:?}`",
+                    data_val.ty
+                ),
+            )
+            .with_span(data_val.span),
+        );
+        return false;
+    }
+    true
+}
+
+fn parse_bound_bytes_or_word(
+    raw: &str,
+    expected_ty: IrType,
+    bytes_mode: BytesBindingMode,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+    match expected_ty {
+        IrType::Bytes32 => {
+            let mut buf = [0u8; 32];
+            if hex::decode_to_slice(stripped, &mut buf).is_err() {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        format!("invalid 32-byte hex bytes32 binding `{raw}`"),
+                    )
+                    .with_span(span),
+                );
+                return None;
+            }
+            Some(TypedValue::constant(
+                ConstValue::Bytes32(B256::from(buf)),
+                IrType::Bytes32,
+                span,
+            ))
+        }
+        IrType::Bytes if bytes_mode == BytesBindingMode::HexBytes => {
+            let Ok(bytes) = hex::decode(stripped) else {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        format!("invalid hex bytes binding `{raw}`"),
+                    )
+                    .with_span(span),
+                );
+                return None;
+            };
+            Some(TypedValue::constant(
+                ConstValue::Bytes(bytes::Bytes::from(bytes)),
+                IrType::Bytes,
+                span,
+            ))
+        }
+        _ => Some(TypedValue::constant(
+            ConstValue::String(raw.to_owned()),
+            expected_ty,
+            span,
+        )),
+    }
+}
+
 fn parse_bound_input_value(
     raw: &str,
     expected_ty: IrType,
+    bytes_mode: BytesBindingMode,
     span: SourceSpan,
     env: &EvalEnv,
     diagnostics: &mut DiagnosticEnvelope,
@@ -6958,12 +7437,39 @@ fn parse_bound_input_value(
                 None
             }
         },
-        _ => Some(TypedValue::constant(
-            ConstValue::String(raw.to_owned()),
-            expected_ty,
-            span,
-        )),
+        _ => parse_bound_bytes_or_word(raw, expected_ty, bytes_mode, span, diagnostics),
     }
+}
+
+fn check_type_compat_val(
+    expected: IrType,
+    val: &TypedValue,
+    expected_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    if is_descriptor_ref(val) {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "expected `{expected:?}`, got descriptor reference (`asset.*`/`position.*`)"
+                ),
+            )
+            .with_span(val.span),
+        );
+        return false;
+    }
+    if is_null_const(val) {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!("expected `{expected:?}`, got `null`"),
+            )
+            .with_span(val.span),
+        );
+        return false;
+    }
+    check_type_compat(expected, val.ty, expected_span, val.span, diagnostics)
 }
 
 fn check_type_compat(
@@ -7006,6 +7512,18 @@ fn check_quantity_asset(
     expected_span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> bool {
+    if is_descriptor_ref(val) {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "expected `Quantity<{expected}>`, got descriptor reference (`asset.*`/`position.*`)"
+                ),
+            )
+            .with_span(val.span),
+        );
+        return false;
+    }
     match val.ty {
         IrType::Quantity { asset } if asset == expected => true,
         IrType::Quantity { asset } => {
@@ -7072,10 +7590,12 @@ fn expr_references_read(arena: &AstArena, expr_id: ExprId) -> bool {
                     matches!(op.kind, crate::ast::TraversalOpKind::Index(idx) if expr_references_read(arena, idx))
                 })
         }
-        ExprKind::Array(r) | ExprKind::FuncCall { args: r, .. } => arena
-            .expr_list(r)
-            .iter()
-            .any(|&child| expr_references_read(arena, child)),
+        ExprKind::Array(r) | ExprKind::FuncCall { args: r, .. } | ExprKind::TemplateParts(r) => {
+            arena
+                .expr_list(r)
+                .iter()
+                .any(|&child| expr_references_read(arena, child))
+        }
         ExprKind::Object(r) => arena.object_entries(r).iter().any(|entry| {
             let key_hit =
                 matches!(entry.key, ObjectKeyKind::Expr(ke) if expr_references_read(arena, ke));
@@ -7132,7 +7652,7 @@ fn collect_local_refs<'a>(arena: &'a AstArena, expr_id: ExprId, out: &mut Vec<&'
                 }
             }
         }
-        ExprKind::Array(r) | ExprKind::FuncCall { args: r, .. } => {
+        ExprKind::Array(r) | ExprKind::FuncCall { args: r, .. } | ExprKind::TemplateParts(r) => {
             for &child in arena.expr_list(r) {
                 collect_local_refs(arena, child, out);
             }
@@ -7186,7 +7706,7 @@ enum LocalVisit {
 }
 
 fn dfs_locals<'a>(
-    name: &'a str,
+    root: &'a str,
     deps: &BTreeMap<&'a str, Vec<&'a str>>,
     pending: &'a BTreeMap<String, PendingLocal>,
     visit: &mut BTreeMap<&'a str, LocalVisit>,
@@ -7194,41 +7714,55 @@ fn dfs_locals<'a>(
     order: &mut Vec<&'a str>,
     diagnostics: &mut DiagnosticEnvelope,
 ) {
-    visit.insert(name, LocalVisit::Visiting);
-    stack.push(name);
+    visit.insert(root, LocalVisit::Visiting);
+    stack.push(root);
+    let mut frames: Vec<(&'a str, usize)> = vec![(root, 0)];
 
-    if let Some(children) = deps.get(name) {
-        for &dep in children {
-            let Some((dep_key, _)) = pending.get_key_value(dep) else {
-                continue;
-            };
-            let dep_key_str = dep_key.as_str();
-            match visit.get(dep_key_str).copied() {
-                Some(LocalVisit::Visiting) => {
-                    let start = stack.iter().position(|&n| n == dep_key_str).unwrap_or(0);
-                    let mut path: Vec<&str> = stack.get(start..).unwrap_or(&[]).to_vec();
-                    path.push(dep_key_str);
-                    let span = pending.get(name).map(|p| p.key_span);
-                    let mut diag = Diagnostic::new(
-                        DiagCode::E2003,
-                        format!("cyclic `locals` dependency detected: {}", path.join(" -> ")),
-                    );
-                    if let Some(sp) = span {
-                        diag = diag.with_span(sp);
-                    }
-                    diagnostics.push(diag);
+    while let Some((name, child_idx)) = frames.last_mut() {
+        let cur_name = *name;
+        let next_dep = deps.get(cur_name).and_then(|children| {
+            let idx = *child_idx;
+            if idx < children.len() {
+                *child_idx = idx.saturating_add(1);
+                children.get(idx).copied()
+            } else {
+                None
+            }
+        });
+        let Some(dep) = next_dep else {
+            frames.pop();
+            stack.pop();
+            visit.insert(cur_name, LocalVisit::Done);
+            order.push(cur_name);
+            continue;
+        };
+        let Some((dep_key, _)) = pending.get_key_value(dep) else {
+            continue;
+        };
+        let dep_key_str = dep_key.as_str();
+        match visit.get(dep_key_str).copied() {
+            Some(LocalVisit::Visiting) => {
+                let start = stack.iter().position(|&n| n == dep_key_str).unwrap_or(0);
+                let mut path: Vec<&str> = stack.get(start..).unwrap_or(&[]).to_vec();
+                path.push(dep_key_str);
+                let span = pending.get(cur_name).map(|p| p.key_span);
+                let mut diag = Diagnostic::new(
+                    DiagCode::E2003,
+                    format!("cyclic `locals` dependency detected: {}", path.join(" -> ")),
+                );
+                if let Some(sp) = span {
+                    diag = diag.with_span(sp);
                 }
-                Some(LocalVisit::Done) => {}
-                None => {
-                    dfs_locals(dep_key_str, deps, pending, visit, stack, order, diagnostics);
-                }
+                diagnostics.push(diag);
+            }
+            Some(LocalVisit::Done) => {}
+            None => {
+                visit.insert(dep_key_str, LocalVisit::Visiting);
+                stack.push(dep_key_str);
+                frames.push((dep_key_str, 0));
             }
         }
     }
-
-    stack.pop();
-    visit.insert(name, LocalVisit::Done);
-    order.push(name);
 }
 
 struct StackStrBuf {

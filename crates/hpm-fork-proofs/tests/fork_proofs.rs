@@ -36,7 +36,7 @@ use hpm_domain::{
 use hpm_exec::{ExecutionMode, ReconciliationOutcome};
 use hpm_execution_ir::{IrOp, SealedCodePin, SealedProxyExpectation};
 use hpm_flow::{FlowPlannerConfig, VerifiedBundleAttestation};
-use hpm_fork_proofs::harness::{approveCall, deposit_0Call, deposit_1Call, transferCall};
+use hpm_fork_proofs::abi::{approveCall, deposit_0Call, deposit_1Call, transferCall};
 use hpm_fork_proofs::{
     AnvilLaunchConfig, DeployedProofSuite, EphemeralAnvilHarness, build_authorised_proof_mandate,
     run_live_rpc_fork_proof, workspace_root_dir,
@@ -470,7 +470,7 @@ async fn e2e_mainnet_real_eoa_compile_lower_revm_broadcast_parity() {
     );
     let bundle_id = planned.plan.response.dag.atomic_bundles[0].bundle_id;
 
-    // 2. Lower with HpmPostConditionGuard and simulate in local REVM 42 over live ErpcForkDb.
+    // 2. Lower with HpmPostConditionGuard and simulate in local revm 43 over live ErpcForkDb.
 
     // Setting max_fee_per_gas == max_priority_fee_per_gas fixes effective_gas_price exactly across
     // REVM and Anvil regardless of 12.5% EIP-1559 child-block base-fee step!
@@ -597,7 +597,7 @@ async fn e2e_mainnet_real_eoa_compile_lower_revm_broadcast_parity() {
         "journal reconciliation must confirm evm_succeeded=true, got {recon:?}"
     );
 
-    // 4. SIM-002: Assert EXACT 0-wei parity between local REVM 42 prediction and live Anvil state!
+    // 4. SIM-002: Assert EXACT 0-wei parity between local revm 43 prediction and live Anvil state!
     let post_header = harness.latest_header().await.expect("post header");
     let anvil_post_eth = harness
         .erpc()
@@ -624,7 +624,7 @@ async fn e2e_mainnet_real_eoa_compile_lower_revm_broadcast_parity() {
     let revm_gas = sim_out.simulation.report.gas_breakdown.tx_gas_used;
     assert_eq!(
         revm_gas, receipt.gas_used,
-        "SIM-002 exact 0-gas parity between REVM 42 and live Anvil"
+        "SIM-002 exact 0-gas parity between revm 43 and live Anvil"
     );
 
     let revm_post_eth = apply_revm_signed_delta(
@@ -644,11 +644,11 @@ async fn e2e_mainnet_real_eoa_compile_lower_revm_broadcast_parity() {
 
     assert_eq!(
         anvil_post_eth, revm_post_eth,
-        "SIM-002 exact 0-wei ETH parity between REVM 42 and live Anvil"
+        "SIM-002 exact 0-wei ETH parity between revm 43 and live Anvil"
     );
     assert_eq!(
         anvil_post_vault_shares, revm_post_shares,
-        "SIM-002 exact 0-wei ERC-4626 vault shares parity between REVM 42 and live Anvil"
+        "SIM-002 exact 0-wei ERC-4626 vault shares parity between revm 43 and live Anvil"
     );
     assert_eq!(anvil_post_vault_shares, ONE_ETH);
     assert_eq!(anvil_post_vault_weth, ONE_ETH);
@@ -1423,7 +1423,7 @@ async fn e2e_wallet_history_analytics_arbitrary_fresh_eoa_on_anvil() {
     );
     discovery.snapshot_header = Some(h2);
     // Protocol with zero Base manifest contracts keeps local Anvil proof 100% pure RPC without
-    // requiring Multicall3 at 0xcA11... (no cheatcodes!).
+    // requiring Multicall3 at 0xcA11... (no impersonation or state cheats).
     discovery.protocols = vec![ProtocolId::EtherFi];
 
     let mut history = WalletHistoryRequest::new(
@@ -2416,7 +2416,7 @@ use "wrap_eth" {{
 
     // 3. Translate `compiled.contract_calls` 1:1 directly from `hpm-hcl` IR into `LoweringRequest`
     //    (preserving exact target, selector, payable `native_value`, and typed arguments!) plus
-    //    mandatory terminal `HpmPostConditionGuard`, and simulate in local REVM 42 over Anvil.
+    //    mandatory terminal `HpmPostConditionGuard`, and simulate in local revm 43 over Anvil.
     let fixed_gas_price: u128 = 2_000_000_000;
     let expires_at = pre_header.timestamp + 600;
     let ir_target_weth = compiled.contract_calls[0].target;
@@ -2593,7 +2593,7 @@ use "wrap_eth" {{
             expected_approval_digest: None,
             now_unix_secs: pre_header.timestamp + 1,
         })
-        .expect("lower and simulate HCL protocol-module WETH wrap in REVM 42");
+        .expect("lower and simulate HCL protocol-module WETH wrap in revm 43");
     assert!(
         sim_out.simulation.report.success,
         "REVM simulation must certify guarded HCL module wrap; alerts={:?} revert={:?}",
@@ -2698,16 +2698,16 @@ use "wrap_eth" {{
 
     assert_eq!(
         anvil_native_post, revm_native_post,
-        "HCL module dogfooding 0-wei ETH parity between REVM 42 and live Anvil"
+        "HCL module dogfooding 0-wei ETH parity between revm 43 and live Anvil"
     );
     assert_eq!(
         anvil_weth_post, revm_weth_post,
-        "HCL module dogfooding 0-wei WETH parity between REVM 42 and live Anvil"
+        "HCL module dogfooding 0-wei WETH parity between revm 43 and live Anvil"
     );
     assert_eq!(anvil_weth_post, ONE_ETH);
     assert_eq!(
         revm_gas, receipt.gas_used,
-        "HCL module dogfooding 0-gas parity between REVM 42 and live Anvil"
+        "HCL module dogfooding 0-gas parity between revm 43 and live Anvil"
     );
     harness
         .finish()
@@ -2718,8 +2718,15 @@ use "wrap_eth" {{
 #[tokio::test]
 #[ignore = "live network RPC fork"]
 async fn live_mainnet_rpc_fork_real_eoa_weth_wrap_and_guard() {
+    // No public default: the only Ethereum endpoints that run a whole fork proof are archive
+    // providers that need a key, and publicnode answers forwarded receipt polls with HTTP 403
+    // (design §11.2). CI filters this proof out when the variable is unset.
     let fork_url = std::env::var("HPM_MAINNET_FORK_URL")
-        .unwrap_or_else(|_| String::from("https://ethereum-rpc.publicnode.com"));
+        .ok()
+        .filter(|v| !v.is_empty())
+        .expect(
+            "HPM_MAINNET_FORK_URL must name a non-empty archive-capable Ethereum RPC; there is no public default",
+        );
     let report = run_live_rpc_fork_proof(Chain::EthereumMainnet, fork_url, POINT_ONE_ETH)
         .await
         .expect("live Mainnet fork WETH9 wrap + HpmPostConditionGuard proof");
@@ -2738,8 +2745,7 @@ async fn live_mainnet_rpc_fork_real_eoa_weth_wrap_and_guard() {
 #[tokio::test]
 #[ignore = "live network RPC fork"]
 async fn live_base_rpc_fork_real_eoa_weth_wrap_and_guard() {
-    let fork_url = std::env::var("HPM_BASE_FORK_URL")
-        .unwrap_or_else(|_| String::from("https://base-rpc.publicnode.com"));
+    let fork_url = hpm_fork_proofs::base_fork_url().expect("HPM_BASE_FORK_URL is valid UTF-8");
     let report = run_live_rpc_fork_proof(Chain::Base, fork_url, POINT_ONE_ETH)
         .await
         .expect("live Base fork WETH9 wrap + HpmPostConditionGuard proof");

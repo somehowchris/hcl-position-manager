@@ -169,12 +169,93 @@ const POSITION_ATTRS: &[&str] = &[
 const OUTPUT_ATTRS: &[&str] = &["value", "base_currency", "description"];
 const FACET_ATTRS: &[&str] = &["selector", "address", "codehash"];
 
+// Schema 2.0.0 strategy blocks (design §3.2).
+const ACCOUNT_ATTRS: &[&str] = &[
+    "kind",
+    "address",
+    "submitter",
+    "chains",
+    "gas_reserve",
+    "reserves",
+];
+const RECIPIENT_ATTRS: &[&str] = &["chain", "address"];
+const POLICY_ATTRS: &[&str] = &["version", "risk_mandate"];
+const COMPOUND_ATTRS: &[&str] = &["policy", "version", "risk_mandate"];
+const TRIGGER_ATTRS: &[&str] = &["mode", "max_fee_drag_bps", "min_interval_secs"];
+const DISTRIBUTE_ATTRS: &[&str] = &["share", "to", "as", "weights", "unmatched", "basis", "min"];
+const OUTFLOW_CAP_ATTRS: &[&str] = &["recipient", "asset", "amount", "period_secs"];
+
+// Provider module blocks (design §3.3).
+const INTERFACE_ATTRS: &[&str] = &["abi", "abi_sha256"];
+const DEPLOYMENT_ATTRS: &[&str] = &["mainnet", "base", "optimism", "arbitrum"];
+const RESOURCE_ATTRS: &[&str] = &[
+    "identity",
+    "id_type",
+    "chains",
+    "fungible",
+    "absorbs",
+    "destroy",
+    "unmanage_ends_at",
+    "funding",
+];
+const OBSERVE_ATTRS: &[&str] = &["present"];
+const PROVIDER_READ_ATTRS: &[&str] = &[
+    "call",
+    "owned_ids",
+    "target",
+    "pin",
+    "for_each",
+    "optional",
+    "static",
+];
+const DRIFT_ATTRS: &[&str] = &["due", "blocked", "reason"];
+const DISCOVER_ATTRS: &[&str] = &["ids"];
+const IMPORT_ATTRS: &[&str] = &["owned"];
+const REFUSE_ATTRS: &[&str] = &["when", "reason"];
+const TRANSITION_ATTRS: &[&str] = &[
+    "consumes",
+    "yields",
+    "approve",
+    "followed_by",
+    "completion",
+    "reversibility",
+    "gas_hint",
+];
+const PROVIDER_CALL_ATTRS: &[&str] = &["call", "target", "pin", "value"];
+const BOUND_ATTRS: &[&str] = &["asset", "amount", "at", "address", "by"];
+const PRECONDITION_ATTRS: &[&str] = &["for_each", "holds", "reason"];
+const GATE_ATTRS: &[&str] = &["not_before", "reason"];
+const QUOTE_ATTRS: &[&str] = &["call", "target", "pin", "static"];
+const YIELDS_DISCOVERED_ATTRS: &[&str] = &[
+    "event",
+    "emitters",
+    "filter",
+    "asset",
+    "amount",
+    "origin_assets",
+];
+const BINDS_ATTRS: &[&str] = &["id"];
+const VERIFY_ATTRS: &[&str] = &[
+    "for_each", "call", "target", "pin", "field", "equals", "at_least", "reason",
+];
+const ESTIMATE_ATTRS: &[&str] = &["yields"];
+const VALUATION_ATTRS: &[&str] = &["holdings"];
+const VENUE_ATTRS: &[&str] = &["chains", "pool_kinds", "fee_cap_ppm"];
+const ELIGIBILITY_ATTRS: &[&str] = &["pool_registered"];
+const TWAP_ATTRS: &[&str] = &["call", "pin"];
+const BATCH_ATTRS: &[&str] = &["target", "selector", "forbidden_flags", "payer"];
+const PER_LEG_ATTRS: &[&str] = &["target", "call"];
+const COMMAND_ATTRS: &[&str] = &["id", "role", "pool_kind", "input", "fields"];
+
 /// Machine-readable schema specification for a single HCL block kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockSchemaSpec {
-    /// Canonical HCL block keyword (e.g., `"contract"`, `"deposit"`).
+    /// Canonical HCL block keyword (e.g., `"contract"`, `"deposit"`). A keyword whose meaning
+    /// depends on its parent is qualified by that parent: `"observe.read"` and `"action.call"` are
+    /// the provider `read` and `call` blocks, `"read"` and `"call"` the schema 1.x ones.
     pub kind: &'static str,
-    /// Schema grouping (`"top_level"`, `"nested"`, `"action"`).
+    /// Schema grouping: `"top_level"`, `"nested"` and `"action"` for schema 1.x strategies,
+    /// `"desired_state"` for schema 2.0.0 strategy blocks, `"provider"` for provider module blocks.
     pub category: &'static str,
     /// Concise description of the block's role in an HPM strategy.
     pub summary: &'static str,
@@ -247,7 +328,7 @@ pub const BLOCK_SCHEMAS: &[BlockSchemaSpec] = &[
     BlockSchemaSpec {
         kind: "health",
         category: "nested",
-        summary: "Lending health-factor band and borrow cap nested inside a `risk_mandate` or `position`.",
+        summary: "Lending health-factor band and borrow cap nested inside a `risk_mandate`.",
         allowed_attrs: HEALTH_ATTRS,
     },
     BlockSchemaSpec {
@@ -334,9 +415,241 @@ pub const BLOCK_SCHEMAS: &[BlockSchemaSpec] = &[
         summary: "Explicit typed ABI contract call (`contract::fn(...)`) or policy-gated raw calldata call.",
         allowed_attrs: CALL_ATTRS,
     },
+    BlockSchemaSpec {
+        kind: "account",
+        category: "desired_state",
+        summary: "Schema 2.0.0 holder account: EOA (`kind = \"eoa\"`) is supported; Safe accounts (`kind = \"safe\"`, `submitter`) and other non-EOA kinds are Reserved / Planned (rejected by current compiler with `E1208`).",
+        allowed_attrs: ACCOUNT_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "recipient",
+        category: "desired_state",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Schema 2.0.0 external address a compound policy may pay when the mandate lists it with an outflow cap.",
+        allowed_attrs: RECIPIENT_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "policy",
+        category: "desired_state",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Schema 2.0.0 policy, written `policy \"compound\" \"name\"`, that positions attach with a `compound` block.",
+        allowed_attrs: POLICY_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "compound",
+        category: "desired_state",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Nested in a schema 2.0.0 `position`: attaches a compound policy by reference or declares one inline.",
+        allowed_attrs: COMPOUND_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "trigger",
+        category: "desired_state",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `policy` or `compound`). When a compound policy is due (`mode = \"threshold_optimal\"`).",
+        allowed_attrs: TRIGGER_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "distribute",
+        category: "desired_state",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `policy` or `compound`). One leg of a compound policy: a share of proceeds and its destination.",
+        allowed_attrs: DISTRIBUTE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "outflow_cap",
+        category: "desired_state",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Caps what a `risk_mandate` lets a policy pay one recipient in one asset per period.",
+        allowed_attrs: OUTFLOW_CAP_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "interface",
+        category: "provider",
+        summary: "Provider interface: an ABI from `contracts/abis` called on a dynamic, pinned target.",
+        allowed_attrs: INTERFACE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "deployment",
+        category: "provider",
+        summary: "Provider deployment: the pinned `contract` that serves each chain.",
+        allowed_attrs: DEPLOYMENT_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "object",
+        category: "provider",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Provider object, written `object \"kind\" \"name\"`: named constants and contract references, exported as `module.kind.name`.",
+        allowed_attrs: &[],
+    },
+    BlockSchemaSpec {
+        kind: "resource",
+        category: "provider",
+        summary: "Provider resource type: its identity, chains, schema, observation, import rule, actions and valuation.",
+        allowed_attrs: RESOURCE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "schema",
+        category: "provider",
+        summary: "Attributes of a provider `resource`, one attribute spec per name.",
+        allowed_attrs: &[],
+    },
+    BlockSchemaSpec {
+        kind: "observe",
+        category: "provider",
+        summary: "How a provider `resource` is observed at the pinned block: reads, vars, presence, state and drift.",
+        allowed_attrs: OBSERVE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "observe.read",
+        category: "provider",
+        summary: "Provider read inside `observe`: a namespaced view call or an ERC-721 `owned_ids` scan, pinned when its target is dynamic.",
+        allowed_attrs: PROVIDER_READ_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "state",
+        category: "provider",
+        summary: "Observed value of every target attribute of a provider `resource`.",
+        allowed_attrs: &[],
+    },
+    BlockSchemaSpec {
+        kind: "drift",
+        category: "provider",
+        summary: "When an attribute of a provider `resource` is due, or blocked, for an update.",
+        allowed_attrs: DRIFT_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "discover",
+        category: "provider",
+        summary: "Ids the holder owns or has staked that match a bound `resource`'s identity.",
+        allowed_attrs: DISCOVER_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "import",
+        category: "provider",
+        summary: "When an existing position of a provider `resource` counts as owned and may be imported.",
+        allowed_attrs: IMPORT_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "refuse",
+        category: "provider",
+        summary: "A condition that refuses an import, with its reason.",
+        allowed_attrs: REFUSE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "action",
+        category: "provider",
+        summary: "Provider resource transition, written `action \"kind\"` (`update` takes the attribute as a second label): flows, approvals, reversibility and calls.",
+        allowed_attrs: TRANSITION_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "action.call",
+        category: "provider",
+        summary: "Provider call inside `action` or `settle`: one namespaced contract call with its bounds.",
+        allowed_attrs: PROVIDER_CALL_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "bound",
+        category: "provider",
+        summary: "An on-chain bound of a provider call (`max_spent`, `min_received`, `deadline`, `recipient`) and the argument that enforces it.",
+        allowed_attrs: BOUND_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "precondition",
+        category: "provider",
+        summary: "A condition a provider action checks before it runs, with its reason.",
+        allowed_attrs: PRECONDITION_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "gate",
+        category: "provider",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Earliest time a provider action or settle step may run, with its reason.",
+        allowed_attrs: GATE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "vars",
+        category: "provider",
+        summary: "Named values of a provider `observe` or `action` block, evaluated in order.",
+        allowed_attrs: &[],
+    },
+    BlockSchemaSpec {
+        kind: "quote",
+        category: "provider",
+        summary: "A view call a provider action runs at the pinned block before binding its calls.",
+        allowed_attrs: QUOTE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "yields_discovered",
+        category: "provider",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Yields a provider action discovers from receipt events.",
+        allowed_attrs: YIELDS_DISCOVERED_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "binds",
+        category: "provider",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). The id a provider action binds from its receipt (`erc721_minted(...)`).",
+        allowed_attrs: BINDS_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "verify",
+        category: "provider",
+        summary: "A read-back after apply that must match the intent of a provider action.",
+        allowed_attrs: VERIFY_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "settle",
+        category: "provider",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Second step of a deferred provider action: one `gate` block and one `call` block.",
+        allowed_attrs: &[],
+    },
+    BlockSchemaSpec {
+        kind: "estimate",
+        category: "provider",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Expected yields of a provider `harvest` action.",
+        allowed_attrs: ESTIMATE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "valuation",
+        category: "provider",
+        summary: "Holdings that mark the value of a provider `resource`.",
+        allowed_attrs: VALUATION_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "venue",
+        category: "provider",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Provider swap venue: chains, pool kinds, eligibility, TWAP and fee-cap reads, and a batch or per-leg executor.",
+        allowed_attrs: VENUE_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "eligibility",
+        category: "provider",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). The view call that says whether a pool may be routed through a `venue`.",
+        allowed_attrs: ELIGIBILITY_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "twap",
+        category: "provider",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). The tick-cumulative read a `venue` uses for its time-weighted reference price.",
+        allowed_attrs: TWAP_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "batch",
+        category: "provider",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). Batch executor of a `venue`: target, entry point, forbidden command flags and commands.",
+        allowed_attrs: BATCH_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "per_leg",
+        category: "provider",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). Per-leg executor of a `venue`: one call per swap leg with its bounds.",
+        allowed_attrs: PER_LEG_ATTRS,
+    },
+    BlockSchemaSpec {
+        kind: "command",
+        category: "provider",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). One command of a venue `batch`: its id, role, pool kind and input tuple.",
+        allowed_attrs: COMMAND_ATTRS,
+    },
 ];
 
-/// Returns the allowed attribute names for a top-level HCL block kind.
+/// Returns the allowed attribute names for an HCL block kind.
+///
+/// An empty list means either that attribute names are free (`locals`, `vars`, `schema`, `state`,
+/// `object`, `template`, `use`, `params`) or that the block takes none (`settle`); a caller that
+/// validates such a block decides which.
 #[must_use]
 pub(crate) const fn allowed_attrs_for_block(kind: BlockKind) -> &'static [&'static str] {
     match kind {
@@ -354,10 +667,48 @@ pub(crate) const fn allowed_attrs_for_block(kind: BlockKind) -> &'static [&'stat
         BlockKind::Action(action) => allowed_attrs_for_action(action),
         BlockKind::Output => OUTPUT_ATTRS,
         BlockKind::Facet => FACET_ATTRS,
+        BlockKind::Account => ACCOUNT_ATTRS,
+        BlockKind::Recipient => RECIPIENT_ATTRS,
+        BlockKind::Policy => POLICY_ATTRS,
+        BlockKind::Compound => COMPOUND_ATTRS,
+        BlockKind::Trigger => TRIGGER_ATTRS,
+        BlockKind::Distribute => DISTRIBUTE_ATTRS,
+        BlockKind::OutflowCap => OUTFLOW_CAP_ATTRS,
+        BlockKind::Interface => INTERFACE_ATTRS,
+        BlockKind::Deployment => DEPLOYMENT_ATTRS,
+        BlockKind::Resource => RESOURCE_ATTRS,
+        BlockKind::Observe => OBSERVE_ATTRS,
+        BlockKind::ReadV2 => PROVIDER_READ_ATTRS,
+        BlockKind::Drift => DRIFT_ATTRS,
+        BlockKind::Discover => DISCOVER_ATTRS,
+        BlockKind::Import => IMPORT_ATTRS,
+        BlockKind::Refuse => REFUSE_ATTRS,
+        BlockKind::Transition => TRANSITION_ATTRS,
+        BlockKind::Call => PROVIDER_CALL_ATTRS,
+        BlockKind::Bound => BOUND_ATTRS,
+        BlockKind::Precondition => PRECONDITION_ATTRS,
+        BlockKind::Gate => GATE_ATTRS,
+        BlockKind::Quote => QUOTE_ATTRS,
+        BlockKind::YieldsDiscovered => YIELDS_DISCOVERED_ATTRS,
+        BlockKind::Binds => BINDS_ATTRS,
+        BlockKind::Verify => VERIFY_ATTRS,
+        BlockKind::Estimate => ESTIMATE_ATTRS,
+        BlockKind::Valuation => VALUATION_ATTRS,
+        BlockKind::Venue => VENUE_ATTRS,
+        BlockKind::Eligibility => ELIGIBILITY_ATTRS,
+        BlockKind::Twap => TWAP_ATTRS,
+        BlockKind::Batch => BATCH_ATTRS,
+        BlockKind::PerLeg => PER_LEG_ATTRS,
+        BlockKind::Command => COMMAND_ATTRS,
         BlockKind::Locals
         | BlockKind::Template
         | BlockKind::Use
         | BlockKind::Params
+        | BlockKind::Object
+        | BlockKind::Schema
+        | BlockKind::State
+        | BlockKind::Vars
+        | BlockKind::Settle
         | BlockKind::Unknown(_) => &[],
     }
 }
@@ -520,6 +871,397 @@ const fn allowed_attrs_for_action(action: ActionKind) -> &'static [&'static str]
         ActionKind::Bridge => BRIDGE_ATTRS,
         ActionKind::Call => CALL_ATTRS,
     }
+}
+
+/// The kinds of schema 2.0.0 file whose block tree [`check_block_tree`] validates. Schema 1.x
+/// strategies and `protocol.hcl` modules keep the schema 1.x compiler's own checks.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of schema 2.0.0 file kinds (design §3.1)"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    /// A desired-state strategy (`workspace.schema_version = "2.0.0"`).
+    Strategy,
+    /// A provider module (`protocols/**/provider.hcl`, manifest `kind = "provider"`).
+    Provider,
+}
+
+/// The top-level blocks of a schema 2.0.0 strategy (DD-22), in the order diagnostics list them.
+const STRATEGY_TOP_LEVEL: &[BlockKind] = &[
+    BlockKind::Workspace,
+    BlockKind::Account,
+    BlockKind::Module,
+    BlockKind::Asset,
+    BlockKind::RiskMandate,
+    BlockKind::Recipient,
+    BlockKind::Locals,
+    BlockKind::Position,
+    BlockKind::Policy,
+];
+
+/// The top-level blocks of a provider module (design §3.1), in the order diagnostics list them.
+const PROVIDER_TOP_LEVEL: &[BlockKind] = &[
+    BlockKind::Protocol,
+    BlockKind::Contract,
+    BlockKind::Interface,
+    BlockKind::Deployment,
+    BlockKind::Object,
+    BlockKind::Resource,
+    BlockKind::Venue,
+];
+
+impl FileKind {
+    /// Reader-facing name of the file kind, used in diagnostics.
+    const fn describe(self) -> &'static str {
+        match self {
+            Self::Strategy => "a schema 2.0.0 strategy",
+            Self::Provider => "a provider module",
+        }
+    }
+
+    /// The top-level blocks this kind of file holds.
+    const fn top_level_kinds(self) -> &'static [BlockKind] {
+        match self {
+            Self::Strategy => STRATEGY_TOP_LEVEL,
+            Self::Provider => PROVIDER_TOP_LEVEL,
+        }
+    }
+
+    /// `None` if this kind of file holds a top-level block of `kind`, else why it refuses it
+    /// (design §3.1, §3.6, DD-22).
+    fn top_level_verdict(self, kind: BlockKind) -> Option<TopLevelRefusal> {
+        if self.top_level_kinds().contains(&kind) {
+            return None;
+        }
+        let refusal = match (self, kind) {
+            (_, BlockKind::Unknown(_)) => TopLevelRefusal::Unknown,
+            (Self::Strategy, BlockKind::Action(_) | BlockKind::Template | BlockKind::Use) => {
+                TopLevelRefusal::VerbInStrategy
+            }
+            (
+                Self::Strategy,
+                BlockKind::Interface
+                | BlockKind::Deployment
+                | BlockKind::Object
+                | BlockKind::Resource
+                | BlockKind::Venue,
+            ) => TopLevelRefusal::ProviderBlockInStrategy,
+            (Self::Strategy, _) => TopLevelRefusal::NotInStrategy,
+            (Self::Provider, _) => TopLevelRefusal::NotInProvider,
+        };
+        Some(refusal)
+    }
+
+    /// The help line naming the top-level blocks this kind of file holds.
+    fn top_level_help(self) -> String {
+        let keywords: Vec<&str> = self
+            .top_level_kinds()
+            .iter()
+            .filter_map(|kind| kind.keyword())
+            .collect();
+        let list = match keywords.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => keywords.concat(),
+        };
+        format!("{} holds only {list} blocks", self.describe())
+    }
+}
+
+/// Why a file refuses a block at its top level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopLevelRefusal {
+    /// An action verb, `call`, `use` or `template` in a schema 2.0.0 strategy (INV-DS-01).
+    VerbInStrategy,
+    /// Another block a schema 2.0.0 strategy does not hold (DD-22).
+    NotInStrategy,
+    /// A provider block in a strategy.
+    ProviderBlockInStrategy,
+    /// A block a provider module does not hold (`template`, `use`, `module`, ...).
+    NotInProvider,
+    /// A word that names no block kind.
+    Unknown,
+}
+
+impl TopLevelRefusal {
+    const fn diag_code(self) -> DiagCode {
+        match self {
+            Self::VerbInStrategy => DiagCode::E1200,
+            Self::NotInStrategy => DiagCode::E1201,
+            Self::ProviderBlockInStrategy | Self::NotInProvider => DiagCode::E1211,
+            Self::Unknown => DiagCode::E1001,
+        }
+    }
+
+    /// The diagnostic refusing a `keyword` block at `span` at the top of a `file`.
+    fn diagnostic(self, keyword: &str, span: SourceSpan, file: FileKind) -> Diagnostic {
+        let (message, label) = match self {
+            Self::ProviderBlockInStrategy => return provider_block_in_strategy(keyword, span),
+            Self::VerbInStrategy => (
+                format!(
+                    "`{keyword}` block in a schema 2.0.0 strategy: a desired-state strategy \
+                     declares end state, never actions, calls or templates"
+                ),
+                "declare the end state with a `position` instead",
+            ),
+            Self::NotInStrategy | Self::NotInProvider => (
+                format!("`{keyword}` block is not allowed in {}", file.describe()),
+                "not allowed at the top of this file",
+            ),
+            Self::Unknown => (
+                format!("unknown top-level block `{keyword}` in {}", file.describe()),
+                "not a block keyword here",
+            ),
+        };
+        Diagnostic::new(self.diag_code(), message)
+            .with_span(span)
+            .with_label(DiagnosticLabel {
+                span,
+                message: label.to_owned(),
+                is_primary: true,
+            })
+            .with_help(file.top_level_help())
+    }
+}
+
+/// How many labels a block kind takes (`E1209` on a mismatch, design §3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LabelArity {
+    /// `scope { ... }`
+    Zero,
+    /// `account "<name>" { ... }`
+    One,
+    /// `policy "<kind>" "<name>" { ... }`, `object "<kind>" "<name>" { ... }`
+    Two,
+    /// `action "<kind>" { ... }`, or `action "update" "<attribute>" { ... }`
+    TransitionKind,
+}
+
+impl LabelArity {
+    /// How many labels the block takes, given its first label (`action "update" "<attribute>"`
+    /// takes two).
+    fn expected(self, first_label: Option<&str>) -> usize {
+        match self {
+            Self::Zero => 0,
+            Self::Two => 2,
+            Self::TransitionKind if first_label == Some("update") => 2,
+            Self::One | Self::TransitionKind => 1,
+        }
+    }
+
+    /// The block's written form, for the diagnostic.
+    fn form(self, keyword: &str, first_label: Option<&str>) -> String {
+        match self {
+            Self::Zero => format!("{keyword} {{ ... }}"),
+            Self::One => format!("{keyword} \"<name>\" {{ ... }}"),
+            Self::Two => format!("{keyword} \"<kind>\" \"<name>\" {{ ... }}"),
+            Self::TransitionKind if first_label == Some("update") => {
+                format!("{keyword} \"update\" \"<attribute>\" {{ ... }}")
+            }
+            Self::TransitionKind => format!("{keyword} \"<kind>\" {{ ... }}"),
+        }
+    }
+}
+
+/// The label table: how many labels each block kind takes.
+const fn label_arity(kind: BlockKind) -> LabelArity {
+    match kind {
+        BlockKind::Locals
+        | BlockKind::Discovery
+        | BlockKind::Health
+        | BlockKind::Params
+        | BlockKind::Facet
+        | BlockKind::Compound
+        | BlockKind::Trigger
+        | BlockKind::Distribute
+        | BlockKind::OutflowCap
+        | BlockKind::Schema
+        | BlockKind::Observe
+        | BlockKind::State
+        | BlockKind::Discover
+        | BlockKind::Import
+        | BlockKind::Vars
+        | BlockKind::Binds
+        | BlockKind::Estimate
+        | BlockKind::Valuation
+        | BlockKind::Eligibility
+        | BlockKind::Twap
+        | BlockKind::Batch
+        | BlockKind::PerLeg
+        | BlockKind::Unknown(_) => LabelArity::Zero,
+        BlockKind::Policy | BlockKind::Object => LabelArity::Two,
+        BlockKind::Transition => LabelArity::TransitionKind,
+        BlockKind::Workspace
+        | BlockKind::Portfolio
+        | BlockKind::Module
+        | BlockKind::Input
+        | BlockKind::Var
+        | BlockKind::Asset
+        | BlockKind::Contract
+        | BlockKind::Protocol
+        | BlockKind::RiskMandate
+        | BlockKind::Read
+        | BlockKind::Position
+        | BlockKind::Template
+        | BlockKind::Use
+        | BlockKind::Output
+        | BlockKind::Action(_)
+        | BlockKind::Account
+        | BlockKind::Recipient
+        | BlockKind::Resource
+        | BlockKind::ReadV2
+        | BlockKind::Drift
+        | BlockKind::Refuse
+        | BlockKind::Call
+        | BlockKind::Bound
+        | BlockKind::Precondition
+        | BlockKind::Gate
+        | BlockKind::Quote
+        | BlockKind::YieldsDiscovered
+        | BlockKind::Verify
+        | BlockKind::Settle
+        | BlockKind::Interface
+        | BlockKind::Deployment
+        | BlockKind::Venue
+        | BlockKind::Command => LabelArity::One,
+    }
+}
+
+/// Validates the block tree of a schema 2.0.0 file of kind `file` (design §3.1).
+///
+/// Checks the blocks the file holds at its top level (`E1200`, `E1201`, `E1211`), every nested
+/// block at every level (`E1001` for one its parent does not hold), each block's label count
+/// (`E1209`) and stray top-level attributes (`E1001`). A refused block is reported once and not
+/// descended into; every independent block is still checked.
+pub fn check_block_tree(arena: &AstArena, file: FileKind, diagnostics: &mut DiagnosticEnvelope) {
+    report_stray_top_level_attrs(arena, diagnostics);
+    for block in arena.blocks(&arena.top_blocks) {
+        match file.top_level_verdict(top_level_kind(arena, block, file)) {
+            None => check_nested_tree(arena, block, diagnostics),
+            Some(refusal) => diagnostics.push(refusal.diagnostic(
+                block_keyword(arena, block),
+                block.ident_span,
+                file,
+            )),
+        }
+    }
+}
+
+/// `E1001` for every attribute at the top of a file, outside any block.
+pub(crate) fn report_stray_top_level_attrs(arena: &AstArena, diagnostics: &mut DiagnosticEnvelope) {
+    for attr in arena.top_attrs.iter().filter_map(|&id| arena.get_attr(id)) {
+        let key = arena.resolve(attr.key).unwrap_or("");
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E1001,
+                format!("unexpected top-level attribute `{key}`; wrap attributes inside a block"),
+            )
+            .with_span(attr.span),
+        );
+    }
+}
+
+/// The kind a top-level block is judged as. In a schema 2.0.0 strategy a nested-only keyword at
+/// the top (`discovery`, `health`, `scope`, ...) is a known block in the wrong place, refused with
+/// `E1201` like every other block DD-22 lists; only a word that names no block kind is `E1001`.
+fn top_level_kind(arena: &AstArena, block: &BlockNode, file: FileKind) -> BlockKind {
+    match (file, block.kind) {
+        (FileKind::Strategy, BlockKind::Unknown(_)) => {
+            BlockKind::misplaced(block_keyword(arena, block)).unwrap_or(block.kind)
+        }
+        (FileKind::Strategy | FileKind::Provider, kind) => kind,
+    }
+}
+
+/// Checks `block`'s labels, then every nested block below it.
+fn check_nested_tree(arena: &AstArena, block: &BlockNode, diagnostics: &mut DiagnosticEnvelope) {
+    check_label_count(arena, block, diagnostics);
+    for child in arena.blocks(arena.child_blocks(block.blocks)) {
+        if matches!(child.kind, BlockKind::Unknown(_)) {
+            diagnostics.push(unknown_nested_block(arena, block, child));
+        } else {
+            check_nested_tree(arena, child, diagnostics);
+        }
+    }
+}
+
+fn block_keyword<'a>(arena: &'a AstArena, block: &BlockNode) -> &'a str {
+    arena.resolve(block.ident).unwrap_or("<block>")
+}
+
+/// `E1211`: a provider block (`interface`, `deployment`, `object`, `resource`, `venue`) in a
+/// strategy of either schema.
+pub(crate) fn provider_block_in_strategy(keyword: &str, span: SourceSpan) -> Diagnostic {
+    Diagnostic::new(
+        DiagCode::E1211,
+        format!("`{keyword}` is a provider block and is accepted only in a provider module"),
+    )
+    .with_span(span)
+    .with_label(DiagnosticLabel {
+        span,
+        message: "provider block in a strategy".to_owned(),
+        is_primary: true,
+    })
+    .with_help("declare it in a provider module (`provider.hcl`) and import that module")
+}
+
+fn unknown_nested_block(arena: &AstArena, parent: &BlockNode, child: &BlockNode) -> Diagnostic {
+    let keyword = block_keyword(arena, child);
+    let parent_keyword = block_keyword(arena, parent);
+    let nested: Vec<&str> = parent
+        .kind
+        .nested_kinds()
+        .iter()
+        .filter_map(|kind| kind.keyword())
+        .collect();
+    let help = if nested.is_empty() {
+        format!("`{parent_keyword}` holds no nested blocks")
+    } else {
+        format!("`{parent_keyword}` holds only: {}", nested.join(", "))
+    };
+    Diagnostic::new(
+        DiagCode::E1001,
+        format!("unknown block `{keyword}` inside `{parent_keyword}`"),
+    )
+    .with_span(child.ident_span)
+    .with_label(DiagnosticLabel {
+        span: child.ident_span,
+        message: format!("`{parent_keyword}` does not hold a `{keyword}` block"),
+        is_primary: true,
+    })
+    .with_help(help)
+}
+
+/// Emits `E1209` when `block` has more or fewer labels than its kind takes.
+fn check_label_count(arena: &AstArena, block: &BlockNode, diagnostics: &mut DiagnosticEnvelope) {
+    let labels = arena.labels(block.labels);
+    let arity = label_arity(block.kind);
+    let first_label = labels.first().and_then(|label| arena.resolve(label.value));
+    let expected = arity.expected(first_label);
+    if labels.len() == expected {
+        return;
+    }
+    let keyword = block_keyword(arena, block);
+    let span = labels
+        .get(expected)
+        .or_else(|| labels.last())
+        .map_or(block.ident_span, |label| label.span);
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E1209,
+            format!(
+                "`{keyword}` block takes {expected} label{}, found {}",
+                if expected == 1 { "" } else { "s" },
+                labels.len()
+            ),
+        )
+        .with_span(span)
+        .with_label(DiagnosticLabel {
+            span,
+            message: format!("expected `{}`", arity.form(keyword, first_label)),
+            is_primary: true,
+        }),
+    );
 }
 
 /// Strictly parses an EIP-55 address string, emitting `E3013` with a machine-applicable checksum
@@ -953,4 +1695,173 @@ pub(crate) fn parse_yield_component_kind(
         }
     };
     Some(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{
+        BLOCK_SCHEMAS, DEPLOYMENT_ATTRS, FileKind, LabelArity, allowed_attrs_for_block, label_arity,
+    };
+    use crate::ast::{ALL_KNOWN_KINDS, ActionKind, BlockKind};
+    use hpm_domain::{Chain, DiagCode};
+
+    /// The `BLOCK_SCHEMAS` key of a kind; `None` for the aliases documented under their canonical
+    /// block (`portfolio`, `var`) and for `params`, which has no row.
+    fn schema_key(kind: BlockKind) -> Option<&'static str> {
+        match kind {
+            BlockKind::Portfolio | BlockKind::Var | BlockKind::Params | BlockKind::Unknown(_) => {
+                None
+            }
+            BlockKind::ReadV2 => Some("observe.read"),
+            BlockKind::Call => Some("action.call"),
+            other => other.keyword(),
+        }
+    }
+
+    #[test]
+    fn every_block_kind_has_one_schema_row_with_its_attributes() {
+        for kind in ALL_KNOWN_KINDS {
+            let Some(key) = schema_key(kind) else {
+                continue;
+            };
+            let rows: Vec<_> = BLOCK_SCHEMAS.iter().filter(|row| row.kind == key).collect();
+            assert_eq!(rows.len(), 1, "`{key}` needs exactly one BLOCK_SCHEMAS row");
+            let row = rows.first().map(|row| row.allowed_attrs);
+            assert_eq!(
+                row,
+                Some(allowed_attrs_for_block(kind)),
+                "`{key}`: the docs row and the compiler allowlist differ"
+            );
+        }
+        let keys: BTreeSet<&str> = ALL_KNOWN_KINDS
+            .iter()
+            .filter_map(|&k| schema_key(k))
+            .collect();
+        for row in BLOCK_SCHEMAS {
+            assert!(
+                keys.contains(row.kind),
+                "row `{}` names no block kind",
+                row.kind
+            );
+        }
+        assert_eq!(
+            keys.len(),
+            BLOCK_SCHEMAS.len(),
+            "BLOCK_SCHEMAS repeats a key"
+        );
+    }
+
+    #[test]
+    fn schema_rows_group_v2_blocks_by_file_kind() {
+        let category = |kind: &str| {
+            BLOCK_SCHEMAS
+                .iter()
+                .find(|row| row.kind == kind)
+                .map(|row| row.category)
+        };
+        for kind in [
+            "account",
+            "recipient",
+            "policy",
+            "compound",
+            "trigger",
+            "distribute",
+            "outflow_cap",
+        ] {
+            assert_eq!(category(kind), Some("desired_state"), "`{kind}`");
+        }
+        for kind in [
+            "resource",
+            "observe.read",
+            "action",
+            "action.call",
+            "settle",
+            "venue",
+            "command",
+        ] {
+            assert_eq!(category(kind), Some("provider"), "`{kind}`");
+        }
+        assert_eq!(category("read"), Some("top_level"), "schema 1.x read");
+        assert_eq!(category("call"), Some("action"), "schema 1.x call");
+    }
+
+    #[test]
+    fn a_deployment_names_exactly_the_supported_chains() {
+        let slugs: BTreeSet<&str> = Chain::ALL.iter().map(|chain| chain.slug()).collect();
+        let attrs: BTreeSet<&str> = DEPLOYMENT_ATTRS.iter().copied().collect();
+        assert_eq!(attrs, slugs, "one `deployment` attribute per chain slug");
+        assert_eq!(attrs.len(), DEPLOYMENT_ATTRS.len(), "no slug twice");
+    }
+
+    #[test]
+    fn label_table_follows_the_grammar() {
+        let cases = [
+            (BlockKind::Policy, LabelArity::Two),
+            (BlockKind::Object, LabelArity::Two),
+            (BlockKind::Transition, LabelArity::TransitionKind),
+            (BlockKind::Account, LabelArity::One),
+            (BlockKind::Drift, LabelArity::One),
+            (BlockKind::Bound, LabelArity::One),
+            (BlockKind::Settle, LabelArity::One),
+            (BlockKind::Action(ActionKind::Swap), LabelArity::One),
+            (BlockKind::Compound, LabelArity::Zero),
+            (BlockKind::OutflowCap, LabelArity::Zero),
+            (BlockKind::Observe, LabelArity::Zero),
+            (BlockKind::Locals, LabelArity::Zero),
+            (BlockKind::Health, LabelArity::Zero),
+        ];
+        for (kind, arity) in cases {
+            assert_eq!(label_arity(kind), arity, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn top_level_verdicts_follow_dd_22_and_the_provider_rule() {
+        let code = |file: FileKind, kind: BlockKind| {
+            file.top_level_verdict(kind)
+                .map(super::TopLevelRefusal::diag_code)
+        };
+        let unknown = BlockKind::Unknown(hpm_domain::Sym(0));
+        let cases = [
+            (FileKind::Strategy, BlockKind::Position, None),
+            (FileKind::Strategy, BlockKind::Policy, None),
+            (
+                FileKind::Strategy,
+                BlockKind::Action(ActionKind::Call),
+                Some(DiagCode::E1200),
+            ),
+            (FileKind::Strategy, BlockKind::Input, Some(DiagCode::E1201)),
+            (
+                FileKind::Strategy,
+                BlockKind::Discovery,
+                Some(DiagCode::E1201),
+            ),
+            (FileKind::Strategy, BlockKind::Venue, Some(DiagCode::E1211)),
+            (FileKind::Strategy, unknown, Some(DiagCode::E1001)),
+            (FileKind::Provider, BlockKind::Venue, None),
+            (FileKind::Provider, BlockKind::Module, Some(DiagCode::E1211)),
+            (FileKind::Provider, unknown, Some(DiagCode::E1001)),
+        ];
+        for (file, kind, expected) in cases {
+            assert_eq!(code(file, kind), expected, "{kind:?} in {file:?}");
+        }
+    }
+
+    #[test]
+    fn the_top_level_help_names_the_blocks_each_file_holds() {
+        assert_eq!(
+            FileKind::Strategy.top_level_help(),
+            "a schema 2.0.0 strategy holds only workspace, account, module, asset, risk_mandate, \
+             recipient, locals, position and policy blocks",
+            "DD-22"
+        );
+        assert_eq!(
+            FileKind::Provider.top_level_help(),
+            "a provider module holds only protocol, contract, interface, deployment, object, \
+             resource and venue blocks",
+            "design §3.1"
+        );
+    }
 }

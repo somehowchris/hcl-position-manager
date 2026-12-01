@@ -648,27 +648,14 @@ pub fn fast_pool_depth_score(snapshot: &PoolSnapshot, pid: PoolId) -> u64 {
             }
             compress_u256_depth(r0.min(r1))
         }
-        PoolKindTag::UniV3 => {
-            let liq = snapshot.uni_v3.liquidity.get(row).copied().unwrap_or(0);
-            compress_u128_depth(liq)
-        }
-        PoolKindTag::AeroCl => {
-            let liq = snapshot.aero_cl.liquidity.get(row).copied().unwrap_or(0);
-            compress_u128_depth(liq)
-        }
+        PoolKindTag::UniV3 => clmm_depth_score(&snapshot.uni_v3, row),
+        PoolKindTag::AeroCl => clmm_depth_score(&snapshot.aero_cl, row),
         PoolKindTag::UniV4 => {
             let policy = snapshot.uni_v4.hook_policy.get(row).copied();
             if matches!(policy, Some(hpm_pool_state::HookPolicy::Denied) | None) {
                 return 0;
             }
-            let liq = snapshot
-                .uni_v4
-                .clmm
-                .liquidity
-                .get(row)
-                .copied()
-                .unwrap_or(0);
-            compress_u128_depth(liq)
+            clmm_depth_score(&snapshot.uni_v4.clmm, row)
         }
         PoolKindTag::CurveNg => {
             let Some(&range) = snapshot.curve_ng.coin_range.get(row) else {
@@ -745,12 +732,56 @@ pub fn fast_pool_depth_score(snapshot: &PoolSnapshot, pid: PoolId) -> u64 {
                 .total_assets
                 .get(row)
                 .map_or(alloy_primitives::U256::ZERO, |v| v.to_u256());
-            if assets.is_zero() {
-                return 0;
+            if !assets.is_zero() {
+                return compress_u256_depth(assets);
             }
-            compress_u256_depth(assets)
+            // Empty / newly launched ERC-4626 vaults with active deposits (`max_deposit > 0`)
+            // remain routable on the deposit edge and MUST NOT be pruned as dead pools!
+            if pause != Some(hpm_pool_state::VaultPauseState::DepositsPaused) {
+                let max_dep = snapshot
+                    .erc4626
+                    .max_deposit
+                    .get(row)
+                    .map_or(alloy_primitives::U256::ZERO, |v| v.to_u256());
+                if !max_dep.is_zero() {
+                    return compress_u256_depth(max_dep);
+                }
+            }
+            0
         }
     }
+}
+
+/// Computes CLMM depth score, preserving active tick-gap pools (`liquidity == 0`) that carry
+/// nonzero liquidity across hydrated adjacent initialized ticks!
+fn clmm_depth_score(clmm: &hpm_pool_state::ClmmSoA, row: usize) -> u64 {
+    let liq = clmm.liquidity.get(row).copied().unwrap_or(0);
+    if liq > 0 {
+        return compress_u128_depth(liq);
+    }
+    let Some(&range) = clmm.tick_page_range.get(row) else {
+        return 0;
+    };
+    let Ok(start) = usize::try_from(range.start) else {
+        return 0;
+    };
+    let Ok(len) = usize::try_from(range.len) else {
+        return 0;
+    };
+    let Some(end) = start.checked_add(len) else {
+        return 0;
+    };
+    let Some(liq_net_slice) = clmm.ticks.liquidity_net.get(start..end) else {
+        return 0;
+    };
+    let mut max_adj: u128 = 0;
+    for &dn in liq_net_slice {
+        let mag = dn.unsigned_abs();
+        if mag > max_adj {
+            max_adj = mag;
+        }
+    }
+    compress_u128_depth(max_adj)
 }
 
 /// Monotone log-mantissa compression (`u128 -> u64`) preserving ordering for pruning scores.

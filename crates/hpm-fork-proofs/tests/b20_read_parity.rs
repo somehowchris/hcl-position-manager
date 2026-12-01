@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, sol};
 use base_common_evm::BaseUpgrade;
 use hpm_domain::{
@@ -41,6 +41,7 @@ use hpm_domain::{
     MetamorphicPolicy, PlanId, ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate,
 };
 use hpm_execution_ir::{LoweredBundle, LoweredPayload, RawCallTx, SealedTxEnvelope};
+use hpm_fork_proofs::pins::base;
 use hpm_fork_proofs::{
     DEFAULT_BASE_FORK_URL, EphemeralAnvilHarness, ForkScenario, zero_l1_fee_base_config,
 };
@@ -54,11 +55,11 @@ use url::Url;
 /// The Base block every pin of the design was read at (design Appendix A).
 const PIN_BLOCK: u64 = 64_184_800;
 /// Makina yNVDAc machine on Base (design Appendix A.5).
-const YNVDAC_MACHINE: Address = address!("0x473aD980F67487C03A8cf2A50C2a501C488bF9a3");
+const YNVDAC_MACHINE: Address = base::YNVDAC_MACHINE.address;
 /// Makina yNVDAc redeemer on Base (design Appendix A.5).
-const YNVDAC_REDEEMER: Address = address!("0x4026E6fBaB698F338046ef86007aE5936aDDa1a7");
+const YNVDAC_REDEEMER: Address = base::YNVDAC_REDEEMER.address;
 /// yNVDAc accounting token `NVDAc`, a B20 precompile token (design Appendix A.5).
-const NVDAC: Address = address!("0xb20000000000000000000078ee7ce2fE4908108C");
+const NVDAC: Address = base::NVDAC.address;
 
 /// Names the eRPC gateway that serves the independent upstream reads.
 const ERPC_URL_ENV: &str = "HPM_ERPC_URL";

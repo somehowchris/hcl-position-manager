@@ -87,12 +87,19 @@ pub enum NodeMethod {
     GetStorageAt,
     /// `eth_getTransactionCount`.
     GetTransactionCount,
+    /// `eth_getTransactionByHash`.
+    GetTransactionByHash,
     /// `eth_getTransactionReceipt`.
     GetTransactionReceipt,
+    /// `eth_maxPriorityFeePerGas`.
+    MaxPriorityFeePerGas,
     /// `eth_getLogs`.
     GetLogs,
     /// `eth_call`.
     Call,
+    /// `debug_traceTransaction` (internal read-only `callTracer` for native payout measurement;
+    /// never exposed to handed-out clients).
+    DebugTraceTransaction,
     /// `eth_sendRawTransaction`: a transaction signed through `hpm-exec`.
     SendRawTransaction,
     /// `evm_increaseTime`: the first half of a [`crate::ChainClock`] advance.
@@ -103,7 +110,7 @@ pub enum NodeMethod {
 
 impl NodeMethod {
     /// Every method, in declaration order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 18] = [
         Self::ClientVersion,
         Self::ChainId,
         Self::BlockNumber,
@@ -113,9 +120,12 @@ impl NodeMethod {
         Self::GetCode,
         Self::GetStorageAt,
         Self::GetTransactionCount,
+        Self::GetTransactionByHash,
         Self::GetTransactionReceipt,
+        Self::MaxPriorityFeePerGas,
         Self::GetLogs,
         Self::Call,
+        Self::DebugTraceTransaction,
         Self::SendRawTransaction,
         Self::IncreaseTime,
         Self::Mine,
@@ -134,9 +144,12 @@ impl NodeMethod {
             Self::GetCode => "eth_getCode",
             Self::GetStorageAt => "eth_getStorageAt",
             Self::GetTransactionCount => "eth_getTransactionCount",
+            Self::GetTransactionByHash => "eth_getTransactionByHash",
             Self::GetTransactionReceipt => "eth_getTransactionReceipt",
+            Self::MaxPriorityFeePerGas => "eth_maxPriorityFeePerGas",
             Self::GetLogs => "eth_getLogs",
             Self::Call => "eth_call",
+            Self::DebugTraceTransaction => "debug_traceTransaction",
             Self::SendRawTransaction => "eth_sendRawTransaction",
             Self::IncreaseTime => crate::clock::INCREASE_TIME,
             Self::Mine => crate::clock::MINE,
@@ -153,13 +166,19 @@ impl NodeMethod {
     }
 
     /// The method a client the harness handed out may call, by name: every read and
-    /// `eth_sendRawTransaction`, never a clock RPC (only [`crate::ChainClock`] moves the clock)
-    /// and nothing outside [`Self::ALL`].
+    /// `eth_sendRawTransaction`, never a clock RPC (only [`crate::ChainClock`] moves the clock),
+    /// never `debug_traceTransaction` (internal to the harness), and nothing outside
+    /// [`Self::ALL`].
     pub(crate) fn handed_out(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|method| method.name() == name)
-            .filter(|method| !matches!(method, Self::IncreaseTime | Self::Mine))
+            .filter(|method| {
+                !matches!(
+                    method,
+                    Self::IncreaseTime | Self::Mine | Self::DebugTraceTransaction
+                )
+            })
     }
 }
 
@@ -685,9 +704,12 @@ mod tests {
                 "eth_getCode",
                 "eth_getStorageAt",
                 "eth_getTransactionCount",
+                "eth_getTransactionByHash",
                 "eth_getTransactionReceipt",
+                "eth_maxPriorityFeePerGas",
                 "eth_getLogs",
                 "eth_call",
+                "debug_traceTransaction",
                 "eth_sendRawTransaction",
                 INCREASE_TIME,
                 MINE,
@@ -712,8 +734,14 @@ mod tests {
     fn link_hands_out_reads_and_signed_sends_only() {
         for method in NodeMethod::ALL {
             let handed_out = NodeMethod::handed_out(method.name());
-            if matches!(method, NodeMethod::IncreaseTime | NodeMethod::Mine) {
-                assert_eq!(handed_out, None, "{method} is the clock's alone");
+            if matches!(
+                method,
+                NodeMethod::IncreaseTime | NodeMethod::Mine | NodeMethod::DebugTraceTransaction
+            ) {
+                assert_eq!(
+                    handed_out, None,
+                    "{method} is internal to the clock/harness"
+                );
             } else {
                 assert_eq!(handed_out, Some(method), "{method}");
             }

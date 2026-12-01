@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Fail-closed verification gate for the Glacier Ledger OKLCH/WCAG/APCA/CVD color system.
-# Zero out-of-gamut allow-lists. Validates SPEC-10's embedded tokens.css (and apps/web/src/styles/tokens.css
-# automatically once Phase 4 lands), plus structured --json output parity.
+# Zero out-of-gamut allow-lists and zero unverified raw hex/rgb/hsl overrides in apps/web/src/**/*.css.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,6 +8,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 VALIDATOR="${REPO_ROOT}/docs/reviews/palette-validator.py"
 SPEC10="${REPO_ROOT}/docs/specs/10-ui-ux-design-system.md"
 WEB_TOKENS="${REPO_ROOT}/apps/web/src/styles/tokens.css"
+WEB_SRC="${REPO_ROOT}/apps/web/src"
 
 if [[ ! -f "${VALIDATOR}" ]]; then
   echo "ERROR: Missing palette validator at ${VALIDATOR}" >&2
@@ -23,7 +23,7 @@ fi
 # 1. Validate canonical tokens extracted directly from SPEC-10 §3.5 tokens.css (with parity check)
 python3 "${VALIDATOR}" --check --check-parity --from-spec "${SPEC10}"
 
-# 2. Verify structured --json output parses cleanly with zero violations
+# 2. Verify structured --json output parses cleanly with zero violations & Lagoon/Ember dE_OK >= 0.23
 python3 "${VALIDATOR}" --check --check-parity --json --from-spec "${SPEC10}" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
@@ -35,12 +35,69 @@ for scheme in ("light", "dark"):
     tokens = data["themes"][scheme]["tokens"]
     assert len(tokens) == 33, f"Expected 33 tokens in {scheme}, got {len(tokens)}"
     assert all(t["in_gamut"] for t in tokens.values()), f"Out-of-gamut token found in {scheme}"
-print("OK: Structured --json output verified (66/66 sRGB in-gamut tokens, 0 violations).")
+    de = data["themes"][scheme]["key_cvd_pairs"]["lagoon-mark vs ember-mark"]["normal"]
+    assert de >= 0.23, f"Expected lagoon-mark vs ember-mark dE_OK >= 0.23 in {scheme}, got {de}"
+print("OK: Structured --json output verified (66/66 sRGB in-gamut tokens, Lagoon/Ember dE_OK >= 0.23, 0 violations).")
 '
 
-# 3. Once Phase 4 creates apps/web/src/styles/tokens.css, validate the live CSS file directly too
+# 3. Validate live apps/web/src/styles/tokens.css with strict canonical parity
 if [[ -f "${WEB_TOKENS}" ]]; then
   echo ""
-  echo "Validating live Phase 4 tokens.css at ${WEB_TOKENS}..."
-  python3 "${VALIDATOR}" --check "${WEB_TOKENS}"
+  echo "Validating live tokens.css at ${WEB_TOKENS}..."
+  python3 "${VALIDATOR}" --check --check-parity "${WEB_TOKENS}"
+fi
+
+# 4. Fail closed if ANY raw #hex, rgb(), rgba(), hsl(), or hsla() color literal appears in
+#    apps/web/src/**/*.css OR apps/web/src/components/affectui/*.tsx (preventing inline-CSS bypass),
+#    or if any stylesheet outside tokens.css overrides .firn-fill-ice.
+if [[ -d "${WEB_SRC}" ]]; then
+  echo ""
+  echo "Auditing all stylesheets & Affect UI components under ${WEB_SRC} for zero raw hex/rgb/hsl overrides..."
+  python3 - "${WEB_SRC}" <<'PYEOF'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+css_files = sorted(root.rglob("*.css"))
+affectui_dir = root / "components" / "affectui"
+affectui_tsx = sorted(affectui_dir.glob("*.tsx")) if affectui_dir.is_dir() else []
+violations: list[str] = []
+
+block_comment_re = re.compile(r"/\*.*?\*/", re.DOTALL)
+line_comment_re = re.compile(r"(?m)//.*$")
+raw_color_re = re.compile(r"(#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(|\bhsla?\s*\()", re.IGNORECASE)
+ice_override_re = re.compile(r"\.firn-fill-ice\s*\{[^}]*\}", re.DOTALL)
+
+def strip_keep_lines(match: re.Match[str]) -> str:
+    return "\n" * match.group(0).count("\n")
+
+for path in css_files:
+    rel = path.relative_to(root.parent.parent.parent)
+    text = path.read_text(encoding="utf-8")
+    cleaned = block_comment_re.sub(strip_keep_lines, text)
+    for lineno, line in enumerate(cleaned.splitlines(), start=1):
+        for m in raw_color_re.finditer(line):
+            violations.append(f"{rel}:{lineno}: raw color literal '{m.group(0)}' forbidden (route through tokens.css OKLCH variables)")
+    if path.name != "tokens.css":
+        for m in ice_override_re.finditer(cleaned):
+            violations.append(f"{rel}: overriding .firn-fill-ice outside tokens.css is forbidden (breaks Lagoon Ice vs Ember Cost separation)")
+
+for path in affectui_tsx:
+    rel = path.relative_to(root.parent.parent.parent)
+    text = path.read_text(encoding="utf-8")
+    cleaned = line_comment_re.sub("", block_comment_re.sub(strip_keep_lines, text))
+    for lineno, line in enumerate(cleaned.splitlines(), start=1):
+        for m in raw_color_re.finditer(line):
+            violations.append(f"{rel}:{lineno}: raw color literal '{m.group(0)}' forbidden in Affect UI component (route through tokens.css / affectui.css OKLCH variables)")
+
+if violations:
+    print("PALETTE AUDIT FAILED:", file=sys.stderr)
+    for v in violations:
+        print(f"  - {v}", file=sys.stderr)
+    sys.exit(1)
+
+print(
+    f"OK: Audited {len(css_files)} CSS files and {len(affectui_tsx)} Affect UI TSX files under apps/web/src "
+    "— 0 raw hex/rgb/hsl literals, 0 .firn-fill-ice overrides."
+)
+PYEOF
 fi

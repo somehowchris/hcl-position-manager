@@ -1,0 +1,485 @@
+/* Execution Rail Map stylesheet — 100% canonical OKLCH tokens (zero raw hex/rgb). */
+.rail-workbench {
+  --rail-stage: color-mix(in oklch, var(--paper) 62%, var(--sheet));
+  --rail-focus-surface: var(--sheet);
+  --rail-focus-ink: var(--ink);
+  --rail-focus-meta: var(--ink-2);
+  --rail-line: color-mix(in oklch, var(--line-control) 52%, var(--rule));
+  container: rail-workbench / inline-size;
+}
+
+.rail-workspace {
+  display: grid;
+  grid-template-areas: "schedule" "selection" "map" "inspector";
+  gap: .95rem;
+  align-items: start;
+}
+
+.rail-schedule {
+  grid-area: schedule;
+}
+
+.rail-preview-banner {
+  padding: .65rem 1rem;
+  border: 1px solid var(--saffron-ink);
+  border-radius: .625rem;
+  background: var(--saffron-wash);
+}
+
+/* Boxy Alpine Sunset Glass selected-step bar with Velvet Dusk-Plum top accent chrome. */
+.rail-selection {
+  grid-area: selection;
+  min-inline-size: 0;
+  border: 1px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
+  border-radius: .625rem;
+  background: var(--rail-focus-surface);
+  color: var(--rail-focus-ink);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.rail-selection-chrome {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem 1rem;
+  padding: .45rem 1.15rem;
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, var(--glacier) 72%, var(--glacier-field)),
+    var(--glacier-field)
+  );
+  color: var(--field-ink);
+  border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
+}
+
+[data-scheme="dark"] .rail-selection-chrome {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
+    var(--glacier-field)
+  );
+}
+
+.rail-selection-meta {
+  color: var(--field-ink-2);
+}
+
+.rail-selection-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .5rem 1.25rem;
+  padding: .75rem 1.15rem;
+}
+
+.rail-selection-title {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: clamp(1.0625rem, 1.65vw, 1.3125rem);
+  font-weight: 500;
+  line-height: 1.28;
+  letter-spacing: -.018em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+
+.rail-selection-actions,
+.rail-camera-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .25rem;
+}
+
+.rail-selection-actions :where(button, a) {
+  color: var(--rail-focus-ink);
+}
+
+.rail-selection-actions :where(button, a):hover:not(:disabled) {
+  background-color: var(--well);
+}
+
+.rail-selection :focus-visible {
+  outline-color: var(--ring);
+}
+
+.rail-map-pane {
+  grid-area: map;
+  min-inline-size: 0;
+}
+
+.rail-map-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  column-gap: .4rem;
+  padding: .3rem .55rem .3rem .95rem;
+  border: 1px solid color-mix(in oklch, var(--glacier) 20%, var(--rule));
+  border-block-end: 0;
+  border-radius: .625rem .625rem 0 0;
+  background: color-mix(in oklch, var(--well) 56%, var(--sheet));
+}
+
+.rail-map-help {
+  flex: 1 0 10rem;
+}
+
+.rail-stage {
+  position: relative;
+  inline-size: 100%;
+  min-block-size: 21rem;
+  max-block-size: 34rem;
+  overflow: clip;
+  isolation: isolate;
+  user-select: none;
+  border: 1px solid color-mix(in oklch, var(--glacier) 20%, var(--rule));
+  border-radius: 0 0 .625rem .625rem;
+  background: var(--rail-stage);
+  box-shadow: var(--shadow-card);
+}
+
+.rail-stage:focus-visible {
+  outline-offset: -3px;
+}
+
+.rail-stage svg {
+  -webkit-tap-highlight-color: transparent;
+}
+
+.rail-lane {
+  border-block-end: 1px solid var(--rail-line);
+}
+
+.rail-lane[data-active="true"] {
+  background-color: color-mix(in oklch, var(--viz-selection) 40%, transparent);
+}
+
+.rail-lane-name {
+  color: var(--ink-2);
+}
+
+.rail-lane[data-active="true"] .rail-lane-name {
+  color: var(--glacier);
+  font-weight: 600;
+}
+
+.rail-focus-field {
+  position: absolute;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(
+    ellipse,
+    color-mix(in oklch, var(--glacier) 11%, transparent),
+    color-mix(in oklch, var(--lagoon-mark) 6%, transparent) 48%,
+    transparent 74%
+  );
+}
+
+.rail-bundle {
+  color: var(--line-control);
+}
+
+.rail-bundle[data-selected="true"] {
+  color: var(--glacier);
+}
+
+.rail-edge {
+  --rail-edge-color: var(--ink-2);
+  color: var(--rail-edge-color);
+}
+
+.rail-edge[data-kind="guard"] {
+  --rail-edge-color: var(--lagoon-ink);
+}
+
+.rail-edge:is([data-kind="async_bridge"], [data-kind="order"]) {
+  --rail-edge-color: var(--glacier);
+}
+
+.rail-edge[data-rail-direction="context"] {
+  color: color-mix(in oklch, var(--rail-edge-color) 62%, var(--rail-stage));
+}
+
+.rail-edge-line,
+.rail-edge-arrow {
+  stroke-width: 2.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.rail-edge[data-rail-direction="context"] :is(.rail-edge-line, .rail-edge-arrow) {
+  stroke-width: 1.25;
+}
+
+.rail-edge[data-kind="async_bridge"] .rail-edge-line {
+  stroke-dasharray: 5 4;
+}
+
+.rail-edge[data-kind="order"] .rail-edge-line {
+  stroke-dasharray: 2 4;
+}
+
+.rail-node {
+  border: 1px solid var(--rail-line);
+  border-radius: .625rem;
+  background-color: var(--sheet);
+  color: var(--ink);
+  transition: border-color 120ms var(--ease-enter), background-color 120ms var(--ease-enter);
+}
+
+.rail-node[data-relation="remote"] {
+  border-color: var(--rule);
+  background-color: color-mix(in oklch, var(--rail-stage) 66%, var(--sheet));
+}
+
+.rail-node:is([data-relation="inbound"], [data-relation="outbound"]) {
+  border-color: var(--line-control);
+}
+
+.rail-node:is(:hover, :focus-visible),
+.rail-node[data-relation="selected"] {
+  border-color: var(--glacier);
+}
+
+.rail-node:focus-visible {
+  outline-offset: 3px;
+}
+
+.rail-node[data-relation="selected"] {
+  border-width: 2px;
+  background-color: var(--viz-selection);
+  box-shadow:
+    0 0 0 3px color-mix(in oklch, var(--ember-mark) 18%, transparent),
+    var(--shadow-card);
+}
+
+.rail-node[data-glow="true"] {
+  box-shadow: var(--glow-shadow);
+}
+
+.rail-boundary {
+  border: 1px solid var(--glacier);
+  border-radius: .375rem;
+  background-color: var(--signal-wash);
+}
+
+.rail-legend {
+  padding-block: .7rem .15rem;
+}
+
+.rail-steps-card {
+  border: 1px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
+  border-radius: .625rem;
+  background: var(--sheet);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.rail-steps-head {
+  background: color-mix(in oklch, var(--glacier) 9%, var(--well));
+}
+
+.rail-step-row[aria-selected="true"] > td:first-child::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  border-inline-start: 3px solid var(--ember-ink);
+  pointer-events: none;
+}
+
+[data-scheme="dark"] .rail-step-row[aria-selected="true"] > td:first-child::before {
+  border-inline-start-color: var(--glacier);
+}
+
+.rail-step-row[aria-selected="true"],
+.rail-relationship-button:hover {
+  background-color: var(--viz-selection);
+}
+
+.rail-step-row:not([aria-selected="true"]):hover {
+  background-color: color-mix(in oklch, var(--well) 45%, var(--sheet));
+}
+
+/* Full-width balanced boxy Inspector card with Velvet Dusk-Plum architectural header strip. */
+.rail-inspector {
+  grid-area: inspector;
+  min-inline-size: 0;
+  border: 1px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
+  border-radius: .625rem;
+  background-color: var(--sheet);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.rail-inspector-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem 1.25rem;
+  padding: .95rem 1.25rem;
+  background: linear-gradient(
+    145deg,
+    color-mix(in oklch, var(--glacier) 72%, var(--glacier-field)),
+    var(--glacier-field)
+  );
+  color: var(--field-ink);
+  border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
+}
+
+[data-scheme="dark"] .rail-inspector-heading {
+  background: linear-gradient(
+    145deg,
+    color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
+    var(--glacier-field)
+  );
+}
+
+.rail-inspector-heading h2 {
+  color: var(--field-ink);
+}
+
+.rail-inspector-sub {
+  color: var(--field-ink-2);
+}
+
+.rail-inspector-body {
+  display: grid;
+  gap: 1rem;
+  padding: 1.25rem;
+  min-inline-size: 0;
+}
+
+.rail-inspector-evidence,
+.rail-relationships {
+  display: grid;
+  gap: 1.25rem;
+  min-inline-size: 0;
+}
+
+.rail-relationships {
+  padding-block-end: .95rem;
+  border-block-end: 1px solid var(--rule);
+}
+
+.rail-relationship-title {
+  margin-block-end: .25rem;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.rail-relationship-button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .65rem;
+  min-block-size: 2.75rem;
+  inline-size: 100%;
+  padding: .4rem .45rem;
+  border-radius: .375rem;
+  border-block-end: 1px solid var(--rule);
+  text-align: start;
+  transition: background-color 120ms var(--ease-enter);
+}
+
+.rail-relationship-number {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+@container rail-workbench (min-width: 48rem) {
+  .rail-inspector-evidence,
+  .rail-relationships {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.75rem;
+  }
+
+  .rail-inspector-evidence > :last-child {
+    border-inline-start: 1px solid var(--rule);
+    padding-inline-start: 1.5rem;
+  }
+
+  .rail-stage {
+    min-block-size: 23.5rem;
+  }
+}
+
+.rail-map-reset svg {
+  display: none;
+}
+
+@container rail-workbench (max-width: 34rem) {
+  .rail-map-help {
+    flex-basis: 100%;
+    padding-block-start: .55rem;
+  }
+
+  .rail-map-reset svg {
+    display: block;
+  }
+
+  .rail-map-reset span,
+  .rail-camera-controls .rail-camera-divider[data-orientation] {
+    display: none;
+  }
+
+  .rail-map-fit {
+    padding-inline: .5rem;
+  }
+
+  .rail-zoom-readout {
+    min-inline-size: 2rem;
+  }
+
+  .rail-selection-link {
+    padding-inline: .5rem;
+  }
+
+  .rail-selection-actions [data-slot="status-badge"] {
+    margin-inline-end: 0;
+  }
+
+  .rail-stage {
+    min-block-size: 18rem;
+  }
+}
+
+@media (forced-colors: active) {
+  .rail-node[data-relation="selected"],
+  .rail-selection {
+    border: 2px solid Highlight;
+  }
+
+  .rail-selection-chrome,
+  .rail-inspector-heading {
+    background: Canvas;
+    color: CanvasText;
+    border-block-end: 1px solid ButtonBorder;
+  }
+
+  .rail-selection-meta,
+  .rail-inspector-heading h2,
+  .rail-inspector-sub {
+    color: CanvasText;
+  }
+
+  .rail-step-row[aria-selected="true"] > td:first-child::before {
+    border-color: Highlight;
+    forced-color-adjust: none;
+  }
+
+  .rail-edge,
+  .rail-edge[data-rail-direction="context"] {
+    color: CanvasText;
+  }
+
+  .rail-edge[data-rail-direction="inbound"],
+  .rail-edge[data-rail-direction="outbound"] {
+    color: Highlight;
+  }
+}

@@ -10,19 +10,106 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, Bytes, U256};
 use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore};
-use hpm_domain::{BoundaryId, Chain, ExecutionId, SimulationCertificate};
+use hpm_domain::{BoundaryId, Chain, ExecutableId, ExecutionId, IntentId, SimulationCertificate};
 use hpm_execution_ir::LoweredBundle;
+use hpm_execution_ir::model::FeeCeiling;
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
-use crate::error::ExecError;
-use crate::gate::{VerifiedExecutionTicket, verify_pre_broadcast_gate};
-use crate::signer::{Eip1559FeeParams, verify_signed_tx_matches_sealed};
+use crate::error::{ExecError, FeeKind};
+use crate::gate::{AuthorisedAttempt, VerifiedExecutionTicket, verify_pre_broadcast_gate};
+use crate::signer::{Eip1559FeeParams, SignedEnvelope, TxFees, verify_signed_tx_matches_sealed};
 
-/// Current durable schema version persisted in [`JournalEntry::schema_version`] (`R2-M10`).
-pub const CURRENT_JOURNAL_SCHEMA_VERSION: u32 = 2;
+/// Current durable schema version persisted in [`JournalEntry::schema_version`].
+///
+/// Version 2 (`R2-M10`) added the raw signed bytes and the persisted deadlines. Version 3 (design
+/// §5.10) adds [`JournalEntry::executable`] and the receipt logs of [`TxJournalState::Confirmed`].
+/// [`ExecutionJournal::open`] migrates every version-2 row to version 3 (with no executable
+/// record and no logs: only bundle rows existed before); rows below version 2 still need an
+/// authorized backfill.
+pub const CURRENT_JOURNAL_SCHEMA_VERSION: u32 = 3;
+
+/// The schema version [`ExecutionJournal::open`] migrates to [`CURRENT_JOURNAL_SCHEMA_VERSION`].
+const MIGRATED_JOURNAL_SCHEMA_VERSION: u32 = 2;
+
+/// One log of a confirmed receipt: what the runtime decodes proceeds and bound ids from
+/// (design §5.3.5).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptLog {
+    /// Index of the log in its block.
+    pub log_index: u64,
+    /// Emitting contract.
+    pub address: Address,
+    /// Topics, `topic0` first.
+    pub topics: Vec<B256>,
+    /// Unindexed data.
+    pub data: Bytes,
+}
+
+/// What the signed bytes of one attempt at an executable's nonce are.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "an executable is submitted, re-priced or cancelled (design §5.10, DD-42)"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptKind {
+    /// The approved bytes, as first submitted.
+    Submit,
+    /// The same bytes and nonce with higher fees within the approval's ceiling.
+    Reprice,
+    /// A zero-value self-send at the nonce, after the approval expired.
+    Cancel,
+}
+
+/// An attempt a later one replaced at the same nonce; it can still be the one that lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupersededAttempt {
+    /// Its transaction hash.
+    pub tx_hash: B256,
+    /// What it was.
+    pub kind: AttemptKind,
+    /// Its `maxFeePerGas`.
+    pub max_fee_per_gas: u128,
+    /// Its `maxPriorityFeePerGas`.
+    pub max_priority_fee_per_gas: u128,
+}
+
+/// What a schema-3 row of one sealed executable records beyond a bundle row (design §5.10).
+///
+/// An executable has exactly one row, keyed `executable_id ‖ 0`, and one nonce lease. A re-price
+/// or a cancel replaces the row's signed bytes at the same nonce in one write transaction and
+/// keeps every hash it replaced, so reconciliation still finds an earlier attempt that wins the
+/// race.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutableRecord {
+    /// The intent id of the approved plan.
+    pub intent_id: IntentId,
+    /// The executable's step in its run.
+    pub step: u16,
+    /// What the row's current signed bytes are.
+    pub attempt: AttemptKind,
+    /// Attempts the current one replaced, oldest first.
+    pub superseded: Vec<SupersededAttempt>,
+}
+
+impl ExecutableRecord {
+    /// Whether a cancel was ever sent at the executable's nonce. A cancel is one-way: the
+    /// approved bytes are never re-priced after it (DD-42).
+    #[must_use]
+    pub fn was_cancelled(&self) -> bool {
+        self.attempt == AttemptKind::Cancel
+            || self
+                .superseded
+                .iter()
+                .any(|attempt| attempt.kind == AttemptKind::Cancel)
+    }
+}
 
 /// Persisted store-backed boundary submission claim reference inside [`JournalEntry`] (`R2-B1`).
 ///
@@ -129,7 +216,7 @@ impl ReceiptExecutionStatus {
 }
 
 /// Verified onchain confirmation metadata passed to [`ExecutionJournal::mark_confirmed`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TxConfirmation {
     /// Canonical EIP-2718 transaction hash.
     pub tx_hash: B256,
@@ -141,6 +228,8 @@ pub struct TxConfirmation {
     pub execution_status: ReceiptExecutionStatus,
     /// Reconciliation Unix timestamp in seconds.
     pub now_unix_secs: u64,
+    /// Every log of the receipt, in block order.
+    pub logs: Vec<ReceiptLog>,
 }
 
 /// Closed lifecycle states of a journaled transaction entry.
@@ -148,7 +237,7 @@ pub struct TxConfirmation {
     clippy::exhaustive_enums,
     reason = "closed execution journal transaction lifecycle ontology"
 )]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TxJournalState {
     /// Persisted atomically with an active [`NonceLease`] BEFORE calling `eth_sendRawTransaction`.
@@ -168,6 +257,10 @@ pub enum TxJournalState {
         block_number: u64,
         /// Persisted EIP-658 EVM receipt execution status (`Succeeded` or `Reverted`).
         execution_status: ReceiptExecutionStatus,
+        /// Every log of the receipt, in block order (schema 3). A row confirmed before schema 3
+        /// carries none; such a row is always a bundle row, never an executable row.
+        #[serde(default)]
+        logs: Vec<ReceiptLog>,
     },
     /// Previously confirmed block was evicted by a chain reorg; nonce lease remains locked until
     /// re-confirmed or explicitly replaced!
@@ -191,7 +284,7 @@ pub enum TxJournalState {
 impl TxJournalState {
     /// Returns `true` iff this entry requires reconciliation on crash recovery.
     #[must_use]
-    pub const fn is_pending_reconciliation(self) -> bool {
+    pub const fn is_pending_reconciliation(&self) -> bool {
         matches!(
             self,
             Self::ReservedPendingBroadcast | Self::Broadcasted { .. } | Self::Reorged { .. }
@@ -218,7 +311,7 @@ pub enum LeaseStatus {
 /// Durable transaction journal record persisted in `redb` BEFORE broadcast.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEntry {
-    /// Durable record schema version (`CURRENT_JOURNAL_SCHEMA_VERSION == 2`; legacy v1 rows
+    /// Durable record schema version ([`CURRENT_JOURNAL_SCHEMA_VERSION`]; legacy v1 rows
     /// deserialize as `0` and require authorized backfill before recovery, `R2-M10`).
     #[serde(default)]
     pub schema_version: u32,
@@ -262,12 +355,59 @@ pub struct JournalEntry {
     pub max_fee_per_gas: u128,
     /// EIP-1559 `maxPriorityFeePerGas` in wei.
     pub max_priority_fee_per_gas: u128,
+    /// Approved EIP-1559 fee ceiling persisted at initial reservation (`R2-P0-#4`).
+    ///
+    /// Legacy rows serialized before this field existed deserialize as `None` and fail closed on
+    /// replacement (`replace_unconfirmed_entry`) so a caller can never supply an uncapped ceiling.
+    #[serde(default)]
+    pub approved_fee_ceiling: Option<FeeCeiling>,
     /// Creation Unix timestamp in seconds.
     pub created_at_unix_secs: u64,
     /// Last state update Unix timestamp in seconds.
     pub updated_at_unix_secs: u64,
     /// Current durable journal state.
     pub state: TxJournalState,
+    /// The executable this row sends (schema 3); `None` for a bundle row.
+    #[serde(default)]
+    pub executable: Option<ExecutableRecord>,
+    /// Prior bundle attempts replaced at the exact same `(chain, sender, nonce)` (oldest first),
+    /// retained across repricing so reconciliation confirms whichever attempt lands onchain and
+    /// the nonce lease stays `Active` until a canonical outcome is verified.
+    #[serde(default)]
+    pub superseded_attempts: Vec<SupersededAttempt>,
+}
+
+impl JournalEntry {
+    /// What the attempt that sent `tx_hash` was: the row's current signed bytes or an attempt they
+    /// replaced (for either an executable row or a repriced bundle row).
+    #[must_use]
+    pub fn attempt_of(&self, tx_hash: B256) -> Option<AttemptKind> {
+        let record = self.executable.as_ref();
+        if tx_hash == self.raw_tx_digest {
+            return Some(record.map_or_else(
+                || {
+                    if self.superseded_attempts.is_empty() {
+                        AttemptKind::Submit
+                    } else {
+                        AttemptKind::Reprice
+                    }
+                },
+                |rec| rec.attempt,
+            ));
+        }
+        if let Some(kind) = record.and_then(|rec| {
+            rec.superseded
+                .iter()
+                .find(|attempt| attempt.tx_hash == tx_hash)
+                .map(|attempt| attempt.kind)
+        }) {
+            return Some(kind);
+        }
+        self.superseded_attempts
+            .iter()
+            .find(|attempt| attempt.tx_hash == tx_hash)
+            .map(|attempt| attempt.kind)
+    }
 }
 
 /// Durable nonce lease record enforcing strict mutual exclusion per `(chain, sender, nonce)`.
@@ -320,6 +460,7 @@ pub(crate) struct SealedTxReservation {
     pub raw_tx_digest: B256,
     pub raw_eip2718: Vec<u8>,
     pub fees: Eip1559FeeParams,
+    pub approved_fee_ceiling: FeeCeiling,
     pub now_unix_secs: u64,
 }
 
@@ -342,7 +483,26 @@ struct ReserveTxRequest {
     boundary_claim_refs: Vec<PersistedBoundaryClaimRef>,
     max_fee_per_gas: u128,
     max_priority_fee_per_gas: u128,
+    approved_fee_ceiling: Option<FeeCeiling>,
     now_unix_secs: u64,
+    executable: Option<ExecutableRecord>,
+}
+
+/// Crate-private reservation of one attempt at a sealed executable's nonce (design §5.10).
+///
+/// Only the broadcaster builds one, from the [`AuthorisedAttempt`] of a sealed
+/// `ExecutableAuthorization` or `ReplacementAuthorization` (`R3-B1`: no public journal
+/// insertion).
+pub(crate) struct ExecutableReservation<'a> {
+    pub attempt: &'a AuthorisedAttempt,
+    pub signed: &'a SignedEnvelope,
+    pub now_unix_secs: u64,
+}
+
+/// The journal key of an executable's row (`executable_id ‖ 0`), as a bundle id and index.
+#[must_use]
+pub const fn executable_row(executable: ExecutableId) -> (ExecutionId, u32) {
+    (ExecutionId(executable.0), 0)
 }
 
 /// Durable ACID `redb` store managing [`NonceLease`] locks and Journal-Before-Broadcast records.
@@ -373,12 +533,13 @@ impl ExecutionJournal {
             .set_durability(Durability::Immediate)
             .map_err(|e| ExecError::JournalStorage(format!("set_durability failed: {e}")))?;
         {
-            let _ = write_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
+            let mut journal = write_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
                 ExecError::JournalStorage(format!("open execution_journal table failed: {e}"))
             })?;
             let _ = write_txn.open_table(NONCE_LEASES_TABLE).map_err(|e| {
                 ExecError::JournalStorage(format!("open nonce_leases table failed: {e}"))
             })?;
+            migrate_v2_rows(&mut journal)?;
         }
         write_txn.commit().map_err(|e| {
             ExecError::JournalStorage(format!("initial journal commit failed: {e}"))
@@ -401,7 +562,227 @@ impl ExecutionJournal {
         txs: Vec<SealedTxReservation>,
     ) -> Result<Vec<NonceLease>, ExecError> {
         let (reqs, leases_out) = build_bundle_reserve_requests(ticket, txs)?;
+        self.commit_reservations(reqs)?;
+        Ok(leases_out)
+    }
 
+    /// Journals one attempt at a sealed executable's nonce (design §5.10), durably, before it is
+    /// sent: the executable's single row (`executable_id ‖ 0`) and its nonce lease.
+    ///
+    /// A first `Submit`, or a `Cancel` of a nonce that was only exported, inserts the row; an
+    /// identical `Submit` of a row still `ReservedPendingBroadcast` resumes it. A `Reprice` or a
+    /// `Cancel` of an unconfirmed row replaces its signed bytes in place, keeping the replaced
+    /// hash, and needs both fees bumped by [`min_replacement_fee_bump`].
+    pub(crate) fn reserve_attempt(&self, res: &ExecutableReservation<'_>) -> Result<(), ExecError> {
+        let (execution_id, tx_index) = executable_row(res.attempt.executable());
+        let existing = self.load_entry(execution_id, tx_index)?;
+        match (res.attempt.kind(), existing) {
+            (AttemptKind::Reprice, None) => Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("nothing was submitted at this executable's nonce"),
+            }),
+            (AttemptKind::Submit, _) | (AttemptKind::Cancel, None) => {
+                self.commit_reservations(vec![executable_reserve_request(res)?])
+            }
+            (AttemptKind::Reprice | AttemptKind::Cancel, Some(_)) => self.replace_attempt(res),
+        }
+    }
+
+    /// Replaces the signed bytes of an executable's unconfirmed row with a re-price or a cancel.
+    fn replace_attempt(&self, res: &ExecutableReservation<'_>) -> Result<(), ExecError> {
+        let attempt = res.attempt;
+        let (execution_id, tx_index) = executable_row(attempt.executable());
+        let raw = res.signed.raw_eip2718();
+        let fees = res.signed.fees();
+        self.update_entry_atomic(execution_id, tx_index, |entry, _lease| {
+            let fail = |detail| ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed(detail),
+            };
+            if entry.chain != attempt.chain()
+                || entry.sender != attempt.sender()
+                || entry.nonce != attempt.nonce()
+            {
+                return Err(fail(
+                    "replacement disagrees with the journaled chain, sender or nonce",
+                ));
+            }
+            let Some(record) = entry.executable.as_mut() else {
+                return Err(fail("only an executable row can be re-priced or cancelled"));
+            };
+            if record.intent_id != attempt.intent() || record.step != attempt.step() {
+                return Err(fail(
+                    "replacement disagrees with the journaled intent or step",
+                ));
+            }
+            if attempt.kind() == AttemptKind::Reprice && record.was_cancelled() {
+                return Err(fail("a cancelled nonce is never re-priced"));
+            }
+            if entry.raw_tx_digest == res.signed.tx_hash()
+                && record.attempt == attempt.kind()
+                && entry.state == TxJournalState::ReservedPendingBroadcast
+            {
+                return Ok(());
+            }
+            if !matches!(
+                entry.state,
+                TxJournalState::ReservedPendingBroadcast
+                    | TxJournalState::Broadcasted { .. }
+                    | TxJournalState::Reorged { .. }
+            ) {
+                return Err(fail("only an unconfirmed attempt can be replaced"));
+            }
+            if attempt.kind() == AttemptKind::Reprice
+                && let Some(persisted_ceiling) = entry.approved_fee_ceiling
+            {
+                fees.within(&persisted_ceiling)
+                    .map_err(|breach| ExecError::AboveCeiling {
+                        executable: attempt.executable(),
+                        breach,
+                    })?;
+            }
+            check_fee_bump(
+                TxFees {
+                    max_fee_per_gas: entry.max_fee_per_gas,
+                    max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
+                },
+                fees,
+            )?;
+            record.superseded.push(SupersededAttempt {
+                tx_hash: entry.raw_tx_digest,
+                kind: record.attempt,
+                max_fee_per_gas: entry.max_fee_per_gas,
+                max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
+            });
+            record.attempt = attempt.kind();
+            entry.raw_tx_digest = res.signed.tx_hash();
+            entry.raw_eip2718 = raw.to_vec();
+            entry.max_fee_per_gas = fees.max_fee_per_gas;
+            entry.max_priority_fee_per_gas = fees.max_priority_fee_per_gas;
+            entry.state = TxJournalState::ReservedPendingBroadcast;
+            entry.updated_at_unix_secs = res.now_unix_secs;
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// Stages a fee-bumped re-price of an unconfirmed bundle row in a recoverable pending state
+    /// (`ReservedPendingBroadcast`) BEFORE calling `eth_sendRawTransaction`, keeping the nonce
+    /// lease `Active` and retaining every superseded attempt hash so reconciliation confirms
+    /// whichever attempt wins onchain and RPC failures never strand the row or leak the lease.
+    pub(crate) fn stage_bundle_replacement(
+        &self,
+        execution_id: ExecutionId,
+        tx_index: u32,
+        replacement: &SignedEnvelope,
+        now_unix_secs: u64,
+    ) -> Result<JournalEntry, ExecError> {
+        let fees = replacement.fees();
+        let replacement_hash = replacement.tx_hash();
+        let raw = replacement.raw_eip2718();
+        self.update_entry_atomic(execution_id, tx_index, |entry, lease| {
+            let fail = |detail| ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed(detail),
+            };
+            if entry.executable.is_some() {
+                return Err(fail(
+                    "executable rows must be replaced via submit_replacement with a ReplacementAuthorization",
+                ));
+            }
+            if entry.chain != replacement.chain()
+                || entry.sender != replacement.sender()
+                || entry.nonce != replacement.nonce()
+            {
+                return Err(fail(
+                    "replacement disagrees with the journaled chain, sender or nonce",
+                ));
+            }
+            if lease.status != LeaseStatus::Active {
+                return Err(fail(
+                    "cannot stage bundle replacement when nonce lease is not Active",
+                ));
+            }
+            if entry.raw_tx_digest == replacement_hash
+                && entry.state == TxJournalState::ReservedPendingBroadcast
+                && let Some(prev) = entry.superseded_attempts.last()
+            {
+                let Some(persisted_ceiling) = entry.approved_fee_ceiling else {
+                    return Err(fail(
+                        "legacy journal entry lacks persisted approved_fee_ceiling; refusing uncapped fee replacement",
+                    ));
+                };
+                fees.within(&persisted_ceiling)
+                    .map_err(|breach| ExecError::AboveCeiling {
+                        executable: ExecutableId(entry.execution_id.0),
+                        breach,
+                    })?;
+                check_fee_bump(
+                    TxFees {
+                        max_fee_per_gas: prev.max_fee_per_gas,
+                        max_priority_fee_per_gas: prev.max_priority_fee_per_gas,
+                    },
+                    fees,
+                )?;
+                return Ok(());
+            }
+            if !entry.state.is_pending_reconciliation() {
+                return Err(fail("cannot replace Confirmed or already-Replaced tx"));
+            }
+            if replacement_hash == entry.raw_tx_digest
+                || entry
+                    .superseded_attempts
+                    .iter()
+                    .any(|prev| prev.tx_hash == replacement_hash)
+            {
+                return Err(fail(
+                    "replacement_tx_hash cannot self-replace an existing attempt hash",
+                ));
+            }
+            let Some(persisted_ceiling) = entry.approved_fee_ceiling else {
+                return Err(fail(
+                    "legacy journal entry lacks persisted approved_fee_ceiling; refusing uncapped fee replacement",
+                ));
+            };
+            fees.within(&persisted_ceiling)
+                .map_err(|breach| ExecError::AboveCeiling {
+                    executable: ExecutableId(entry.execution_id.0),
+                    breach,
+                })?;
+            check_fee_bump(
+                TxFees {
+                    max_fee_per_gas: entry.max_fee_per_gas,
+                    max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
+                },
+                fees,
+            )?;
+            let prev_kind = if entry.superseded_attempts.is_empty() {
+                AttemptKind::Submit
+            } else {
+                AttemptKind::Reprice
+            };
+            entry.superseded_attempts.push(SupersededAttempt {
+                tx_hash: entry.raw_tx_digest,
+                kind: prev_kind,
+                max_fee_per_gas: entry.max_fee_per_gas,
+                max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
+            });
+            entry.raw_tx_digest = replacement_hash;
+            entry.raw_eip2718 = raw.to_vec();
+            entry.max_fee_per_gas = fees.max_fee_per_gas;
+            entry.max_priority_fee_per_gas = fees.max_priority_fee_per_gas;
+            entry.state = TxJournalState::ReservedPendingBroadcast;
+            entry.updated_at_unix_secs = now_unix_secs;
+            Ok(())
+        })
+    }
+
+    /// Commits the leases and `ReservedPendingBroadcast` rows of `reqs` in one
+    /// `Durability::Immediate` write transaction; an identical pending row is resumed.
+    fn commit_reservations(&self, reqs: Vec<ReserveTxRequest>) -> Result<(), ExecError> {
         let mut write_txn = self
             .db
             .begin_write()
@@ -455,8 +836,7 @@ impl ExecutionJournal {
                 .abort()
                 .map_err(|e| ExecError::JournalStorage(format!("reserve abort failed: {e}")))?;
         }
-
-        Ok(leases_out)
+        Ok(())
     }
 
     /// Transitions a journaled entry from `ReservedPendingBroadcast` to `Broadcasted(tx_hash)`.
@@ -490,6 +870,13 @@ impl ExecutionJournal {
                     entry.updated_at_unix_secs = now_unix_secs;
                     Ok(())
                 }
+                TxJournalState::Reorged {
+                    tx_hash: existing, ..
+                } if entry.attempt_of(existing).is_some() => {
+                    entry.state = TxJournalState::Broadcasted { tx_hash };
+                    entry.updated_at_unix_secs = now_unix_secs;
+                    Ok(())
+                }
                 TxJournalState::Broadcasted { tx_hash: existing } if existing == tx_hash => Ok(()),
                 _ => Err(ExecError::JournalTransitionError {
                     execution_id,
@@ -500,11 +887,13 @@ impl ExecutionJournal {
         })
     }
 
-    /// Transitions a journaled entry to `Confirmed(block_hash, block_number)` and updates the
-    /// associated nonce lease to [`LeaseStatus::ReleasedConfirmed`].
+    /// Transitions a journaled entry to `Confirmed(block_hash, block_number, logs)` and updates
+    /// the associated nonce lease to [`LeaseStatus::ReleasedConfirmed`].
     ///
     /// Allowed from `ReservedPendingBroadcast` (crash immediately after send before marking
-    /// broadcasted), `Broadcasted`, or `Reorged` (re-included on canonical branch).
+    /// broadcasted), `Broadcasted`, or `Reorged` (re-included on canonical branch). The confirmed
+    /// hash is the row's current attempt or, for an executable row, an attempt it superseded that
+    /// won the race ([`JournalEntry::attempt_of`]).
     ///
     /// # Errors
     ///
@@ -523,7 +912,7 @@ impl ExecutionJournal {
             });
         }
         self.update_entry_atomic(execution_id, tx_index, |entry, lease| {
-            if confirmation.tx_hash != entry.raw_tx_digest {
+            if entry.attempt_of(confirmation.tx_hash).is_none() {
                 return Err(ExecError::JournalTransitionError {
                     execution_id,
                     tx_index,
@@ -532,37 +921,26 @@ impl ExecutionJournal {
                     ),
                 });
             }
-            match entry.state {
-                TxJournalState::ReservedPendingBroadcast
-                | TxJournalState::Broadcasted { .. }
-                | TxJournalState::Reorged { .. } => {
-                    entry.state = TxJournalState::Confirmed {
-                        tx_hash: confirmation.tx_hash,
-                        block_hash: confirmation.block_hash,
-                        block_number: confirmation.block_number,
-                        execution_status: confirmation.execution_status,
-                    };
-                    entry.updated_at_unix_secs = confirmation.now_unix_secs;
-                    lease.status = LeaseStatus::ReleasedConfirmed;
-                    Ok(())
-                }
-                TxJournalState::Confirmed {
-                    tx_hash: existing_tx,
-                    block_hash: existing_blk,
-                    block_number: existing_num,
-                    execution_status: existing_status,
-                } if existing_tx == confirmation.tx_hash
-                    && existing_blk == confirmation.block_hash
-                    && existing_num == confirmation.block_number
-                    && existing_status == confirmation.execution_status =>
-                {
-                    Ok(())
-                }
-                _ => Err(ExecError::JournalTransitionError {
+            let confirmed = TxJournalState::Confirmed {
+                tx_hash: confirmation.tx_hash,
+                block_hash: confirmation.block_hash,
+                block_number: confirmation.block_number,
+                execution_status: confirmation.execution_status,
+                logs: confirmation.logs,
+            };
+            if entry.state.is_pending_reconciliation() {
+                entry.state = confirmed;
+                entry.updated_at_unix_secs = confirmation.now_unix_secs;
+                lease.status = LeaseStatus::ReleasedConfirmed;
+                Ok(())
+            } else if entry.state == confirmed {
+                Ok(())
+            } else {
+                Err(ExecError::JournalTransitionError {
                     execution_id,
                     tx_index,
                     detail: Cow::Borrowed("cannot mark_confirmed from current state"),
-                }),
+                })
             }
         })
     }
@@ -606,9 +984,10 @@ impl ExecutionJournal {
     }
 
     /// Transitions an unconfirmed (`ReservedPendingBroadcast` | `Broadcasted` | `Reorged`) entry
-    /// to `Replaced`, strictly enforcing the `>= 12.5%` checked integer EIP-1559 fee bump rule
-    /// (`replacement_max_fee_per_gas * 8 >= current_max_fee_per_gas * 9`) and releasing the lease
-    /// as [`LeaseStatus::ReleasedReplaced`].
+    /// to `Replaced`, strictly enforcing non-self-replacement (`replacement_tx_hash` differs from
+    /// the current and any superseded attempt hashes) and the `>= 12.5%` checked integer EIP-1559
+    /// fee bump rule on BOTH `max_fee_per_gas` AND `max_priority_fee_per_gas`, and releasing the
+    /// lease as [`LeaseStatus::ReleasedReplaced`].
     ///
     /// # Errors
     ///
@@ -619,6 +998,7 @@ impl ExecutionJournal {
         tx_index: u32,
         replacement_tx_hash: B256,
         replacement_max_fee_per_gas: u128,
+        replacement_max_priority_fee_per_gas: u128,
         now_unix_secs: u64,
     ) -> Result<JournalEntry, ExecError> {
         if replacement_tx_hash.is_zero() {
@@ -641,14 +1021,35 @@ impl ExecutionJournal {
                     detail: Cow::Borrowed("cannot replace Confirmed or already-Replaced tx"),
                 });
             }
-            let min_required = min_replacement_fee_bump(entry.max_fee_per_gas)?;
-            if replacement_max_fee_per_gas < min_required {
-                return Err(ExecError::FeeBumpInsufficient {
-                    current_max_fee: entry.max_fee_per_gas,
-                    replacement_max_fee: replacement_max_fee_per_gas,
-                    min_required,
+            if replacement_tx_hash == entry.raw_tx_digest
+                || entry.executable.as_ref().is_some_and(|rec| {
+                    rec.superseded
+                        .iter()
+                        .any(|prev| prev.tx_hash == replacement_tx_hash)
+                })
+                || entry
+                    .superseded_attempts
+                    .iter()
+                    .any(|prev| prev.tx_hash == replacement_tx_hash)
+            {
+                return Err(ExecError::JournalTransitionError {
+                    execution_id,
+                    tx_index,
+                    detail: Cow::Borrowed(
+                        "replacement_tx_hash cannot self-replace an existing attempt hash",
+                    ),
                 });
             }
+            check_fee_bump(
+                TxFees {
+                    max_fee_per_gas: entry.max_fee_per_gas,
+                    max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
+                },
+                TxFees {
+                    max_fee_per_gas: replacement_max_fee_per_gas,
+                    max_priority_fee_per_gas: replacement_max_priority_fee_per_gas,
+                },
+            )?;
             let original_tx_hash = entry.raw_tx_digest;
             entry.state = TxJournalState::Replaced {
                 original_tx_hash,
@@ -737,13 +1138,15 @@ impl ExecutionJournal {
         let table = read_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
             ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
         })?;
+        let start_key = encode_journal_key(execution_id, 0);
+        let end_key = encode_journal_key(execution_id, u32::MAX);
         let mut out = Vec::new();
         for row in table
-            .iter()
-            .map_err(|e| ExecError::JournalStorage(format!("journal iter failed: {e}")))?
+            .range(&start_key..=&end_key)
+            .map_err(|e| ExecError::JournalStorage(format!("journal range failed: {e}")))?
         {
             let (_k, v) = row.map_err(|e| {
-                ExecError::JournalStorage(format!("journal iter entry failed: {e}"))
+                ExecError::JournalStorage(format!("journal range entry failed: {e}"))
             })?;
             let entry: JournalEntry = serde_json::from_slice(v.value())
                 .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?;
@@ -861,6 +1264,12 @@ impl ExecutionJournal {
             entry.wave = ticket.wave();
             entry.required_boundaries = req_boundaries;
             entry.boundary_claim_refs = claim_refs;
+            if entry.approved_fee_ceiling.is_none() {
+                entry.approved_fee_ceiling = Some(FeeCeiling {
+                    max_fee_per_gas: req.bundle.max_fee_per_gas,
+                    max_priority_fee_per_gas: req.bundle.max_priority_fee_per_gas,
+                });
+            }
             entry.updated_at_unix_secs = req.now_unix_secs;
             Ok(())
         })
@@ -956,6 +1365,12 @@ impl ExecutionJournal {
             entry.wave = req.bundle.wave;
             entry.required_boundaries = req_boundaries;
             entry.boundary_claim_refs = claim_refs;
+            if entry.approved_fee_ceiling.is_none() {
+                entry.approved_fee_ceiling = Some(FeeCeiling {
+                    max_fee_per_gas: req.bundle.max_fee_per_gas,
+                    max_priority_fee_per_gas: req.bundle.max_priority_fee_per_gas,
+                });
+            }
             entry.updated_at_unix_secs = req.now_unix_secs;
 
             let new_entry_bytes = serde_json::to_vec(&entry).map_err(|e| {
@@ -1185,13 +1600,113 @@ fn serialize_initial_reserve_records(
         boundary_claim_refs: req.boundary_claim_refs,
         max_fee_per_gas: req.max_fee_per_gas,
         max_priority_fee_per_gas: req.max_priority_fee_per_gas,
+        approved_fee_ceiling: req.approved_fee_ceiling,
         created_at_unix_secs: req.now_unix_secs,
         updated_at_unix_secs: req.now_unix_secs,
         state: TxJournalState::ReservedPendingBroadcast,
+        executable: req.executable,
+        superseded_attempts: Vec::new(),
     };
     let entry_bytes = serde_json::to_vec(&entry)
         .map_err(|e| ExecError::JournalStorage(format!("serialize journal entry failed: {e}")))?;
     Ok((lease_bytes, entry_bytes))
+}
+
+/// The reservation request of the first attempt at an executable's nonce: one row
+/// (`executable_id ‖ 0`, one transaction, wave 0, no boundaries) whose envelope hash is the
+/// executable id and whose deadlines are the approval's expiry.
+fn executable_reserve_request(
+    res: &ExecutableReservation<'_>,
+) -> Result<ReserveTxRequest, ExecError> {
+    let attempt = res.attempt;
+    let (execution_id, tx_index) = executable_row(attempt.executable());
+    let fees = res.signed.fees();
+    let req = ReserveTxRequest {
+        execution_id,
+        tx_index,
+        total_bundle_txs: 1,
+        chain: attempt.chain(),
+        sender: attempt.sender(),
+        nonce: attempt.nonce(),
+        tx_envelope_hash: attempt.executable().0,
+        raw_tx_digest: res.signed.tx_hash(),
+        raw_eip2718: res.signed.raw_eip2718().to_vec(),
+        bundle_expires_at_unix_secs: attempt.expires_at_unix(),
+        approval_expires_at_unix_secs: attempt.expires_at_unix(),
+        wave: 0,
+        required_boundaries: Vec::new(),
+        boundary_claim_refs: Vec::new(),
+        max_fee_per_gas: fees.max_fee_per_gas,
+        max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+        approved_fee_ceiling: Some(attempt.approved_fee_ceiling()),
+        now_unix_secs: res.now_unix_secs,
+        executable: Some(ExecutableRecord {
+            intent_id: attempt.intent(),
+            step: attempt.step(),
+            attempt: attempt.kind(),
+            superseded: Vec::new(),
+        }),
+    };
+    validate_reserve_tx_request(&req)?;
+    Ok(req)
+}
+
+/// Checks that `offered` bumps both fees of `current` by [`min_replacement_fee_bump`], which a
+/// node requires to replace a pending transaction at the same nonce.
+pub(crate) fn check_fee_bump(current: TxFees, offered: TxFees) -> Result<(), ExecError> {
+    for (fee, current, replacement) in [
+        (
+            FeeKind::MaxFee,
+            current.max_fee_per_gas,
+            offered.max_fee_per_gas,
+        ),
+        (
+            FeeKind::PriorityFee,
+            current.max_priority_fee_per_gas,
+            offered.max_priority_fee_per_gas,
+        ),
+    ] {
+        let min_required = min_replacement_fee_bump(current)?;
+        if replacement < min_required {
+            return Err(ExecError::FeeBumpInsufficient {
+                fee,
+                current,
+                replacement,
+                min_required,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites every row of schema [`MIGRATED_JOURNAL_SCHEMA_VERSION`] as
+/// [`CURRENT_JOURNAL_SCHEMA_VERSION`]: its new fields default to no executable record and no
+/// logs. Rows that do not parse are left as they are, so reading them still reports them.
+fn migrate_v2_rows(journal: &mut redb::Table<'_, &[u8; 36], &[u8]>) -> Result<(), ExecError> {
+    let mut migrated: Vec<([u8; 36], Vec<u8>)> = Vec::new();
+    for row in journal
+        .iter()
+        .map_err(|e| ExecError::JournalStorage(format!("journal iter failed: {e}")))?
+    {
+        let (key, value) =
+            row.map_err(|e| ExecError::JournalStorage(format!("journal iter entry failed: {e}")))?;
+        let Ok(mut entry) = serde_json::from_slice::<JournalEntry>(value.value()) else {
+            continue;
+        };
+        if entry.schema_version == MIGRATED_JOURNAL_SCHEMA_VERSION {
+            entry.schema_version = CURRENT_JOURNAL_SCHEMA_VERSION;
+            let bytes = serde_json::to_vec(&entry).map_err(|e| {
+                ExecError::JournalStorage(format!("serialize journal entry failed: {e}"))
+            })?;
+            migrated.push((*key.value(), bytes));
+        }
+    }
+    for (key, bytes) in migrated {
+        journal
+            .insert(&key, bytes.as_slice())
+            .map_err(|e| ExecError::JournalStorage(format!("journal migration failed: {e}")))?;
+    }
+    Ok(())
 }
 
 fn check_reserve_conflicts(
@@ -1269,7 +1784,9 @@ fn check_same_execution_resume(
         && existing_entry.raw_eip2718 == req.raw_eip2718
         && existing_entry.bundle_expires_at_unix_secs == req.bundle_expires_at_unix_secs
         && existing_entry.approval_expires_at_unix_secs == req.approval_expires_at_unix_secs
-        && existing_entry.boundary_claim_refs == req.boundary_claim_refs;
+        && existing_entry.boundary_claim_refs == req.boundary_claim_refs
+        && existing_entry.approved_fee_ceiling == req.approved_fee_ceiling
+        && existing_entry.executable == req.executable;
     if identical_pending {
         return Ok(ReserveDecision::ResumeExistingPending);
     }
@@ -1438,7 +1955,9 @@ fn build_bundle_reserve_requests(
             boundary_claim_refs: Vec::from(ticket.boundary_claim_refs()),
             max_fee_per_gas: tx.fees.max_fee_per_gas,
             max_priority_fee_per_gas: tx.fees.max_priority_fee_per_gas,
+            approved_fee_ceiling: Some(tx.approved_fee_ceiling),
             now_unix_secs: tx.now_unix_secs,
+            executable: None,
         };
         validate_reserve_tx_request(&req)?;
         leases_out.push(NonceLease {
@@ -1646,4 +2165,527 @@ fn encode_nonce_key(chain: Chain, sender: Address, nonce: u64) -> [u8; 36] {
     sender_slice.copy_from_slice(sender.as_slice());
     nonce_slice.copy_from_slice(&nonce.to_be_bytes());
     key
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "fixtures shared with the gate and broadcaster tests; `pub` would trip unreachable_pub"
+)]
+pub(crate) mod tests {
+    use alloy_primitives::{address, bytes};
+    use hpm_execution_ir::model::SealedExecutable;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::gate::tests::attempt;
+    use crate::signer::tests::{FEES, eoa_executable, local_signer};
+    use crate::signer::{ExecutionSigner, sign_cancel, sign_eoa_executable};
+
+    const SENDER: Address = address!("0x1111111111111111111111111111111111111111");
+    const ORIGINAL: B256 = B256::repeat_byte(0x0a);
+    const REPRICED: B256 = B256::repeat_byte(0x0b);
+
+    fn journal() -> (tempfile::TempDir, ExecutionJournal) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = ExecutionJournal::open(dir.path().join("journal.redb")).expect("open");
+        (dir, journal)
+    }
+
+    /// A re-priced executable row: `REPRICED` replaced `ORIGINAL` at nonce 4.
+    pub(crate) fn executable_entry() -> JournalEntry {
+        JournalEntry {
+            schema_version: CURRENT_JOURNAL_SCHEMA_VERSION,
+            execution_id: ExecutionId(B256::repeat_byte(0xe1)),
+            tx_index: 0,
+            total_bundle_txs: 1,
+            chain: Chain::Base,
+            sender: SENDER,
+            nonce: 4,
+            tx_envelope_hash: B256::repeat_byte(0xe1),
+            raw_tx_digest: REPRICED,
+            raw_eip2718: vec![0x02, 0x01],
+            bundle_expires_at_unix_secs: 1_794_001_800,
+            approval_expires_at_unix_secs: 1_794_001_800,
+            wave: 0,
+            required_boundaries: Vec::new(),
+            boundary_claim_refs: Vec::new(),
+            max_fee_per_gas: 3_000_000_000,
+            max_priority_fee_per_gas: 2_000_000,
+            approved_fee_ceiling: None,
+            created_at_unix_secs: 1_794_000_000,
+            updated_at_unix_secs: 1_794_000_100,
+            state: TxJournalState::Broadcasted { tx_hash: REPRICED },
+            executable: Some(ExecutableRecord {
+                intent_id: IntentId(B256::repeat_byte(0x1d)),
+                step: 1,
+                attempt: AttemptKind::Reprice,
+                superseded: vec![SupersededAttempt {
+                    tx_hash: ORIGINAL,
+                    kind: AttemptKind::Submit,
+                    max_fee_per_gas: 2_000_000_000,
+                    max_priority_fee_per_gas: 1_000_000,
+                }],
+            }),
+            superseded_attempts: Vec::new(),
+        }
+    }
+
+    /// Writes `entry` and an active lease for it straight into the tables.
+    pub(crate) fn put_entry(journal: &ExecutionJournal, entry: &JournalEntry) {
+        put_row(journal, entry, &serde_json::to_value(entry).expect("json"));
+    }
+
+    /// Writes `row` (any JSON) and an active lease for `entry` straight into the tables.
+    fn put_row(journal: &ExecutionJournal, entry: &JournalEntry, row: &Value) {
+        let lease = NonceLeaseRecord {
+            chain: entry.chain,
+            sender: entry.sender,
+            nonce: entry.nonce,
+            execution_id: entry.execution_id,
+            tx_index: entry.tx_index,
+            tx_envelope_hash: entry.tx_envelope_hash,
+            status: LeaseStatus::Active,
+            leased_at_unix_secs: entry.created_at_unix_secs,
+        };
+        let write = journal.db.begin_write().expect("write");
+        {
+            let mut rows = write.open_table(EXECUTION_JOURNAL_TABLE).expect("rows");
+            let bytes = serde_json::to_vec(row).expect("row json");
+            let _ = rows
+                .insert(
+                    &encode_journal_key(entry.execution_id, entry.tx_index),
+                    bytes.as_slice(),
+                )
+                .expect("insert row");
+            let mut leases = write.open_table(NONCE_LEASES_TABLE).expect("leases");
+            let bytes = serde_json::to_vec(&lease).expect("lease json");
+            let _ = leases
+                .insert(
+                    &encode_nonce_key(entry.chain, entry.sender, entry.nonce),
+                    bytes.as_slice(),
+                )
+                .expect("insert lease");
+        }
+        write.commit().expect("commit");
+    }
+
+    fn log(index: u64) -> ReceiptLog {
+        ReceiptLog {
+            log_index: index,
+            address: address!("0x00000000000000000000000000000000000000a1"),
+            topics: vec![B256::repeat_byte(0xdd), B256::with_last_byte(1)],
+            data: bytes!("0x000000000000000000000000000000000000000000000000000000000000002a"),
+        }
+    }
+
+    fn confirmation(tx_hash: B256, logs: Vec<ReceiptLog>) -> TxConfirmation {
+        TxConfirmation {
+            tx_hash,
+            block_hash: B256::repeat_byte(0xb1),
+            block_number: 25_000_010,
+            execution_status: ReceiptExecutionStatus::Succeeded,
+            now_unix_secs: 1_794_000_200,
+            logs,
+        }
+    }
+
+    /// The JSON of `entry` as schema 2 wrote it: no executable record and no receipt logs.
+    fn as_v2_row(entry: &JournalEntry) -> Value {
+        let mut row = serde_json::to_value(entry).expect("json");
+        let object = row.as_object_mut().expect("object");
+        let _ = object.insert("schema_version".into(), Value::from(2_u32));
+        let _ = object.remove("executable");
+        if let Some(confirmed) = object
+            .get_mut("state")
+            .and_then(|state| state.get_mut("confirmed"))
+            .and_then(Value::as_object_mut)
+        {
+            let _ = confirmed.remove("logs");
+        }
+        row
+    }
+
+    #[test]
+    fn journal_v2_rows_migrate_to_v3_on_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("journal.redb");
+        let pending = JournalEntry {
+            executable: None,
+            state: TxJournalState::ReservedPendingBroadcast,
+            ..executable_entry()
+        };
+        let confirmed = JournalEntry {
+            execution_id: ExecutionId(B256::repeat_byte(0xe2)),
+            nonce: 5,
+            state: TxJournalState::Confirmed {
+                tx_hash: REPRICED,
+                block_hash: B256::repeat_byte(0xb1),
+                block_number: 25_000_010,
+                execution_status: ReceiptExecutionStatus::Succeeded,
+                logs: Vec::new(),
+            },
+            ..pending.clone()
+        };
+        let legacy = JournalEntry {
+            schema_version: 0,
+            execution_id: ExecutionId(B256::repeat_byte(0xe3)),
+            nonce: 6,
+            ..pending.clone()
+        };
+        {
+            let journal = ExecutionJournal::open(&path).expect("create");
+            put_row(&journal, &pending, &as_v2_row(&pending));
+            put_row(&journal, &confirmed, &as_v2_row(&confirmed));
+            put_row(
+                &journal,
+                &legacy,
+                &serde_json::to_value(&legacy).expect("json"),
+            );
+        }
+
+        let journal = ExecutionJournal::open(&path).expect("reopen migrates");
+        for expected in [&pending, &confirmed] {
+            let migrated = journal
+                .load_entry(expected.execution_id, 0)
+                .expect("load")
+                .expect("row");
+            assert_eq!(
+                &migrated, expected,
+                "a v2 row reads back as v3, nothing else changes"
+            );
+        }
+        let untouched = journal
+            .load_entry(legacy.execution_id, 0)
+            .expect("load")
+            .expect("row");
+        assert_eq!(
+            untouched.schema_version, 0,
+            "a pre-v2 row still needs its backfill"
+        );
+        assert_eq!(
+            journal.list_pending_entries().expect("list").len(),
+            2,
+            "both pending rows are still listed for recovery"
+        );
+    }
+
+    #[test]
+    fn journal_confirmed_rows_carry_receipt_logs() {
+        let (_dir, journal) = journal();
+        let entry = executable_entry();
+        put_entry(&journal, &entry);
+        let logs = vec![log(3), log(4)];
+
+        let confirmed = journal
+            .mark_confirmed(entry.execution_id, 0, confirmation(REPRICED, logs.clone()))
+            .expect("confirm");
+        let reloaded = journal
+            .load_entry(entry.execution_id, 0)
+            .expect("load")
+            .expect("row");
+        assert_eq!(reloaded, confirmed, "the confirmation is durable");
+        assert!(
+            matches!(&reloaded.state, TxJournalState::Confirmed { logs: kept, .. } if *kept == logs),
+            "{reloaded:?}"
+        );
+        let lease = journal
+            .load_nonce_lease(Chain::Base, SENDER, 4)
+            .expect("load lease")
+            .expect("lease");
+        assert_eq!(
+            lease.status,
+            LeaseStatus::ReleasedConfirmed,
+            "the nonce is spent"
+        );
+
+        journal
+            .mark_confirmed(entry.execution_id, 0, confirmation(REPRICED, logs))
+            .expect("the same confirmation again is idempotent");
+        let other_logs = journal
+            .mark_confirmed(entry.execution_id, 0, confirmation(REPRICED, vec![log(9)]))
+            .expect_err("other logs for the same receipt are refused");
+        assert!(
+            matches!(other_logs, ExecError::JournalTransitionError { .. }),
+            "{other_logs:?}"
+        );
+    }
+
+    #[test]
+    fn journal_confirms_a_superseded_attempt_that_won_the_race() {
+        let (_dir, journal) = journal();
+        let entry = executable_entry();
+        put_entry(&journal, &entry);
+        assert_eq!(entry.attempt_of(REPRICED), Some(AttemptKind::Reprice));
+        assert_eq!(entry.attempt_of(ORIGINAL), Some(AttemptKind::Submit));
+        assert_eq!(entry.attempt_of(B256::repeat_byte(0x0c)), None);
+
+        let stranger = journal
+            .mark_confirmed(
+                entry.execution_id,
+                0,
+                confirmation(B256::repeat_byte(0x0c), Vec::new()),
+            )
+            .expect_err("a hash no attempt sent is refused");
+        assert!(
+            matches!(stranger, ExecError::JournalTransitionError { .. }),
+            "{stranger:?}"
+        );
+        let confirmed = journal
+            .mark_confirmed(entry.execution_id, 0, confirmation(ORIGINAL, vec![log(0)]))
+            .expect("the original attempt landed first");
+        assert!(
+            matches!(confirmed.state, TxJournalState::Confirmed { tx_hash, .. } if tx_hash == ORIGINAL),
+            "{confirmed:?}"
+        );
+
+        let bundle_row = JournalEntry {
+            executable: None,
+            ..executable_entry()
+        };
+        assert_eq!(bundle_row.attempt_of(REPRICED), Some(AttemptKind::Submit));
+        assert_eq!(
+            bundle_row.attempt_of(ORIGINAL),
+            None,
+            "a bundle row has one attempt"
+        );
+    }
+
+    /// The executable of the reservation tests.
+    const EXECUTABLE: ExecutableId = ExecutableId(B256::repeat_byte(0xe1));
+
+    /// Reserves attempt `kind` sending `signed` for `executable` at step 0.
+    fn reserve(
+        store: &ExecutionJournal,
+        executable: ExecutableId,
+        signed: &SignedEnvelope,
+        kind: AttemptKind,
+    ) -> Result<(), ExecError> {
+        store.reserve_attempt(&ExecutableReservation {
+            attempt: &attempt(executable, kind, signed),
+            signed,
+            now_unix_secs: 1_794_000_100,
+        })
+    }
+
+    /// The durable row of `EXECUTABLE`.
+    fn row(store: &ExecutionJournal) -> JournalEntry {
+        let (id, index) = executable_row(EXECUTABLE);
+        store.load_entry(id, index).expect("load").expect("row")
+    }
+
+    #[test]
+    fn journal_reserves_one_row_and_one_lease_per_executable() {
+        let (_dir, journal) = journal();
+        let key = local_signer(6);
+        let exe = eoa_executable(key.address(), 0, 4);
+        let signed = sign_eoa_executable(&key, &exe, &FEES, 90_000).expect("sign");
+
+        reserve(&journal, EXECUTABLE, &signed, AttemptKind::Submit).expect("reserve");
+        let reserved = row(&journal);
+        let (id, index) = executable_row(EXECUTABLE);
+        assert_eq!((reserved.execution_id, reserved.tx_index), (id, index));
+        assert_eq!(
+            reserved.raw_eip2718.as_slice(),
+            signed.raw_eip2718().as_ref()
+        );
+        assert_eq!(reserved.raw_tx_digest, signed.tx_hash());
+        assert_eq!(reserved.state, TxJournalState::ReservedPendingBroadcast);
+        assert_eq!(
+            reserved.executable.as_ref().map(|record| record.attempt),
+            Some(AttemptKind::Submit)
+        );
+        let lease = journal
+            .load_nonce_lease(Chain::Base, key.address(), 4)
+            .expect("load")
+            .expect("lease");
+        assert_eq!(
+            (lease.execution_id, lease.status),
+            (id, LeaseStatus::Active)
+        );
+
+        reserve(&journal, EXECUTABLE, &signed, AttemptKind::Submit)
+            .expect("the same reservation again resumes it");
+        assert_eq!(row(&journal), reserved, "resuming rewrites nothing");
+        assert_eq!(
+            journal.load_entries_for_execution(id).expect("rows").len(),
+            1,
+            "one row per executable"
+        );
+        let rival = ExecutableId(B256::repeat_byte(0xe2));
+        assert!(
+            matches!(
+                reserve(&journal, rival, &signed, AttemptKind::Submit),
+                Err(ExecError::NonceLeaseConflict { .. })
+            ),
+            "another executable cannot take the nonce"
+        );
+    }
+
+    /// Submits and broadcasts `exe` with `FEES`, signed by `key`, as `EXECUTABLE`.
+    fn submitted(
+        store: &ExecutionJournal,
+        key: &ExecutionSigner,
+        exe: &SealedExecutable,
+    ) -> SignedEnvelope {
+        let original = sign_eoa_executable(key, exe, &FEES, 90_000).expect("sign");
+        let (id, index) = executable_row(EXECUTABLE);
+        assert!(
+            matches!(
+                reserve(store, EXECUTABLE, &original, AttemptKind::Reprice),
+                Err(ExecError::JournalTransitionError { .. })
+            ),
+            "nothing to re-price yet"
+        );
+        reserve(store, EXECUTABLE, &original, AttemptKind::Submit).expect("submit");
+        let _sent = store
+            .mark_broadcasted(id, index, original.tx_hash(), 1_794_000_101)
+            .expect("broadcast");
+        original
+    }
+
+    #[test]
+    fn journal_replacement_needs_both_fees_bumped_and_names_the_one_that_is_not() {
+        let (_dir, store) = journal();
+        let key = local_signer(6);
+        let exe = eoa_executable(key.address(), 0, 4);
+        let _original = submitted(&store, &key, &exe);
+        let reprice = |fees: TxFees| sign_eoa_executable(&key, &exe, &fees, 90_000);
+
+        let timid = reprice(TxFees {
+            max_fee_per_gas: 2_100_000_000,
+            ..FEES
+        })
+        .expect("sign");
+        assert!(
+            matches!(
+                reserve(&store, EXECUTABLE, &timid, AttemptKind::Reprice),
+                Err(ExecError::FeeBumpInsufficient {
+                    fee: FeeKind::MaxFee,
+                    current: 2_000_000_000,
+                    replacement: 2_100_000_000,
+                    min_required: 2_250_000_000,
+                })
+            ),
+            "a 5% bump is too small"
+        );
+        let tip_only = reprice(TxFees {
+            max_fee_per_gas: 2_250_000_000,
+            ..FEES
+        })
+        .expect("sign");
+        let tip_refused = reserve(&store, EXECUTABLE, &tip_only, AttemptKind::Reprice)
+            .expect_err("the priority fee must rise too");
+        assert!(
+            matches!(
+                tip_refused,
+                ExecError::FeeBumpInsufficient {
+                    fee: FeeKind::PriorityFee,
+                    current: 1_000_000,
+                    replacement: 1_000_000,
+                    min_required: 1_125_000,
+                }
+            ),
+            "the refusal names the priority fee: {tip_refused:?}"
+        );
+        assert_eq!(
+            tip_refused.to_string(),
+            "replacement max priority fee per gas 1000000 below the 12.5% bump (1125000) over \
+             1000000"
+        );
+    }
+
+    #[test]
+    fn journal_replacement_keeps_superseded_attempts() {
+        let (_dir, store) = journal();
+        let key = local_signer(6);
+        let exe = eoa_executable(key.address(), 0, 4);
+        let original = submitted(&store, &key, &exe);
+        let (id, index) = executable_row(EXECUTABLE);
+        let reprice = |fees: TxFees| sign_eoa_executable(&key, &exe, &fees, 90_000);
+
+        let bumped = reprice(TxFees {
+            max_fee_per_gas: 2_250_000_000,
+            max_priority_fee_per_gas: 1_125_000,
+        })
+        .expect("sign");
+        reserve(&store, EXECUTABLE, &bumped, AttemptKind::Reprice).expect("re-price");
+        let repriced = row(&store);
+        assert_eq!(repriced.raw_tx_digest, bumped.tx_hash());
+        assert_eq!(repriced.state, TxJournalState::ReservedPendingBroadcast);
+        assert_eq!(
+            repriced.attempt_of(original.tx_hash()),
+            Some(AttemptKind::Submit)
+        );
+        assert_eq!(
+            repriced.attempt_of(bumped.tx_hash()),
+            Some(AttemptKind::Reprice)
+        );
+        assert_eq!(
+            store.load_entries_for_execution(id).expect("rows").len(),
+            1,
+            "a re-price keeps the one row"
+        );
+
+        let cancel = sign_cancel(
+            &key,
+            &exe,
+            &TxFees {
+                max_fee_per_gas: 2_600_000_000,
+                max_priority_fee_per_gas: 1_300_000,
+            },
+        )
+        .expect("sign");
+        reserve(&store, EXECUTABLE, &cancel, AttemptKind::Cancel).expect("cancel");
+        let superseded: Vec<AttemptKind> = row(&store)
+            .executable
+            .iter()
+            .flat_map(|record| record.superseded.iter().map(|attempt| attempt.kind))
+            .collect();
+        assert_eq!(superseded, [AttemptKind::Submit, AttemptKind::Reprice]);
+        let late = reprice(TxFees {
+            max_fee_per_gas: 2_950_000_000,
+            max_priority_fee_per_gas: 1_500_000,
+        })
+        .expect("sign");
+        assert!(
+            matches!(
+                reserve(&store, EXECUTABLE, &late, AttemptKind::Reprice),
+                Err(ExecError::JournalTransitionError { .. })
+            ),
+            "a cancel is one-way: the approved bytes never replace it"
+        );
+        let _confirmed = store
+            .mark_confirmed(id, index, confirmation(original.tx_hash(), Vec::new()))
+            .expect("the original won the race");
+        assert!(
+            matches!(
+                reserve(&store, EXECUTABLE, &cancel, AttemptKind::Cancel),
+                Err(ExecError::JournalTransitionError { .. })
+            ),
+            "a confirmed nonce is never replaced"
+        );
+
+        let (_other_dir, fresh) = journal();
+        reserve(&fresh, EXECUTABLE, &cancel, AttemptKind::Cancel)
+            .expect("an exported nonce is cancelled without a row");
+        assert_eq!(
+            row(&fresh).executable.map(|record| record.attempt),
+            Some(AttemptKind::Cancel)
+        );
+    }
+
+    #[test]
+    fn journal_v3_rows_round_trip_through_json() {
+        let entry = executable_entry();
+        let text = serde_json::to_string(&entry).expect("serialise");
+        let back: JournalEntry = serde_json::from_str(&text).expect("deserialise");
+        assert_eq!(back, entry, "{text}");
+        let crafted = text.replacen(r#""step":1"#, r#""step":1,"extra":0"#, 1);
+        assert_ne!(crafted, text, "the crafted text differs");
+        assert!(
+            serde_json::from_str::<JournalEntry>(&crafted).is_err(),
+            "an executable record refuses unknown fields"
+        );
+    }
 }

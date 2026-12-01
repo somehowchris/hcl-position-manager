@@ -4,11 +4,25 @@ out = "out"
 libs = ["lib"]
 test = "test"
 cache_path = "cache"
-auto_detect_solc = true
+# First-party proof fixtures live in `fixtures/` (`ProofErc4626Vault.sol`, design §11.7), outside
+# `src`, so the deployable surface stays the guard alone. `test/ProofErc4626Vault.t.sol` imports
+# them, so `forge build` compiles them with the settings below into `out/ProofErc4626Vault.sol/`,
+# which `crates/hpm-fork-proofs/src/fixtures.rs` holds its embedded creation code to.
+# Reproducible build (design §11.5, DD-19): the guard's runtime codehash is pinned in
+# `crates/hpm-execution-ir/src/guard_artifact.rs` and `manifest.toml`, and its CREATE2 address
+# follows from the creation code, so the bytecode must not depend on the machine, the solc found
+# on it, the source's comments or its file paths.
+solc_version = "0.8.39"
+auto_detect_solc = false
+bytecode_hash = "none"
+cbor_metadata = false
 evm_version = "cancun"
 optimizer = true
 optimizer_runs = 200
 via_ir = false
+# Every top-level call of a test is its own transaction, so EIP-1153 transient storage (the guard's
+# batch snapshot) is cleared between them exactly as on chain.
+isolate = true
 ffi = false
 fs_permissions = []
 

@@ -42,9 +42,10 @@ use hpm_domain::{
     PositionId, ProtocolId, ReceiptStandard,
 };
 use hpm_exec::{
-    BroadcastClock, Broadcaster, ExecutionJournal, ExecutionMode, ExecutionSigner,
-    LocalPrivateKeySigner,
+    BroadcastClock, Broadcaster, Eip1559FeeParams, ExecutionJournal, ExecutionMode,
+    ExecutionSigner, LocalPrivateKeySigner, sign_sealed_tx_to_raw_rlp,
 };
+use hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_RUNTIME_CODE;
 use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
 use hpm_flow::{FlowPlannerConfig, VerifiedBundleAttestation};
 use hpm_hcl::{CompileMode, CompileOptions};
@@ -501,21 +502,6 @@ fn load_workspace_registry() -> Arc<ContractRegistry> {
     Arc::new(ContractRegistry::load_from_dir(&dir).expect("load workspace contracts/manifest.toml"))
 }
 
-fn load_guard_runtime_bytes() -> Vec<u8> {
-    let artifact = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../contracts/out/HpmPostConditionGuard.sol/HpmPostConditionGuard.json");
-    if artifact.exists() {
-        let raw = std::fs::read_to_string(&artifact).expect("read guard artifact");
-        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse guard json");
-        let hex_str = parsed["deployedBytecode"]["object"]
-            .as_str()
-            .expect("deployedBytecode.object");
-        return hex::decode(hex_str.strip_prefix("0x").unwrap_or(hex_str))
-            .expect("decode guard runtime hex");
-    }
-    hex::decode(FALLBACK_GUARD_RUNTIME_HEX).expect("decode embedded fallback guard runtime hex")
-}
-
 /// Minimal Multicall3 + `MockERC20` runtime bytecode fixtures (reads `contracts/out/` when present,
 /// falling back to exact embedded Solc-compiled runtime bytecode so `hpm-runtime` tests pass even
 /// without running `forge build` first, `R3-CI`).
@@ -538,9 +524,6 @@ fn minimal_multicall3_and_mintable_erc20() -> (Vec<u8>, Vec<u8>) {
         erc20_bytes,
     )
 }
-
-// Embedded Solc-compiled runtime bytecode fallback of HpmPostConditionGuard (`R3-CI`).
-const FALLBACK_GUARD_RUNTIME_HEX: &str = "608060405234801561000f575f5ffd5b50600436106100a6575f3560e01c806373fd0fbc1161006e57806373fd0fbc1461012457806381047eb414610137578063adb01de91461014a578063b60e950b1461017f578063b6514d5614610192578063f2a0d427146101a5575f5ffd5b8063047aae35146100aa578063121d8c02146100bf57806319e01d43146100d257806329364b22146100fe57806337086faf14610111575b5f5ffd5b6100bd6100b8366004611665565b6101b8565b005b6100bd6100cd36600461172f565b6101de565b6100e063059659e960e41b81565b6040516001600160e01b031990911681526020015b60405180910390f35b6100bd61010c36600461176d565b6101ec565b6100bd61011f36600461181c565b6101f6565b6100bd61013236600461184e565b610200565b6100bd61014536600461172f565b61021e565b6101717fc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a47081565b6040519081526020016100f5565b61017161018d3660046118c2565b610228565b6100bd6101a03660046118f9565b61023c565b6100bd6101b3366004611937565b61031e565b6101c28686610327565b6101cc84846103c8565b6101d682826106c3565b505050505050565b6101e882826108dd565b5050565b6101e88282610aa4565b6101e88282610c97565b61020a8686610d48565b6102148484610f0a565b6101d68282611123565b6101e8828261128e565b5f6102338383611320565b90505b92915050565b61024681356113d4565b61025b610256602083018361194e565b610327565b61027061026b6040830183611993565b6103c8565b61028561028060608301836119d7565b6106c3565b61029a61029560808301836119d7565b61128e565b6102af6102aa60a0830183611a1b565b610c97565b6102c46102bf60c0830183611a60565b610aa4565b6102d96102d460e08301836119d7565b6108dd565b6102ef6102ea610100830183611a1b565b610d48565b610305610300610120830183611a1b565b610f0a565b61031b6103166101408301836119d7565b611123565b50565b61031b816113d4565b805f5b818110156103c2573684848381811061034557610345611aa4565b6040029190910191505f905061035e6020830183611ab8565b6001600160a01b031603610385576040516342bcdf7f60e11b815260040160405180910390fd5b61039f6103956020830183611ab8565b82602001356113fe565b6103b96103af6020830183611ab8565b8260200135611453565b5060010161032a565b50505050565b805f5b818110156103c257368484838181106103e6576103e6611aa4565b60c0029190910191505f90506103ff6020830183611ab8565b6001600160a01b0316148061042b57505f6104206080830160608401611ab8565b6001600160a01b0316145b15610449576040516342bcdf7f60e11b815260040160405180910390fd5b6104596103956020830183611ab8565b61047661046c6080830160608401611ab8565b82608001356113fe565b6104936104896080830160608401611ab8565b8260a001356113fe565b5f6104a46060830160408401611ad3565b6001600160e01b031916036104f4576104c06020820182611ab8565b6104d06060830160408401611ad3565b6040516355b0d6fb60e01b81526004016104eb929190611afa565b60405180910390fd5b6105046103af6020830183611ab8565b5f61052a6105156020840184611ab8565b6105256060850160408601611ad3565b6114d1565b905061053c6080830160608401611ab8565b6001600160a01b0316816001600160a01b0316146105a6576105616020830183611ab8565b6105716080840160608501611ab8565b6040516327c8cd2b60e11b81526001600160a01b039283166004820152908216602482015290821660448201526064016104eb565b6105c36105b96080840160608501611ab8565b8360800135611453565b5f6105d46080840160608501611ab8565b6001600160a01b0316635c60da1b6040518163ffffffff1660e01b8152600401602060405180830381865afa15801561060f573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906106339190611b1d565b9050806001600160a01b03163b5f0361066a5760405163d54797cf60e01b81526001600160a01b03821660048201526024016104eb565b6001600160a01b0381163f60a084013581146106b4576106906080850160608601611ab8565b828560a00135836040516301122a5d60e61b81526004016104eb9493929190611b38565b846001019450505050506103cb565b805f5b818110156103c257368484838181106106e1576106e1611aa4565b6060029190910191505f90506106fa6020830183611ab8565b6001600160a01b031603610721576040516342bcdf7f60e11b815260040160405180910390fd5b61073b6107316020830183611ab8565b82604001356113fe565b6107486020820182611ab8565b6001600160a01b03163b5f0361078a576107656020820182611ab8565b60405163d54797cf60e01b81526001600160a01b0390911660048201526024016104eb565b5f6107986020830183611ab8565b6001600160a01b031663cdffacc66107b66040850160208601611ad3565b6040516001600160e01b031960e084901b81168252919091166004820152602401602060405180830381865afa1580156107f2573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906108169190611b1d565b9050806001600160a01b03163b5f0361084d5760405163d54797cf60e01b81526001600160a01b03821660048201526024016104eb565b6001600160a01b0381163f604083013581146108cf576108706020840184611ab8565b6108806040850160208601611ad3565b60408051630d76350b60e01b81526001600160a01b0393841660048201526001600160e01b0319909216602483015291841660448201529084013560648201526084810182905260a4016104eb565b8360010193505050506106c6565b805f5b818110156103c257368484838181106108fb576108fb611aa4565b6060029190910191505f90506109146020830183611ab8565b6001600160a01b0316148061094057505f6109356040830160208401611ab8565b6001600160a01b0316145b8061096257505f6109576060830160408401611ab8565b6001600160a01b0316145b15610980576040516342bcdf7f60e11b815260040160405180910390fd5b5f61098e6020830183611ab8565b6001600160a01b031663dd62ed3e6109ac6040850160208601611ab8565b6109bc6060860160408701611ab8565b6040516001600160e01b031960e085901b1681526001600160a01b03928316600482015291166024820152604401602060405180830381865afa158015610a05573d5f5f3e3d5ffd5b505050506040513d601f19601f82011682018060405250810190610a299190611b61565b90508015610a9a57610a3e6020830183611ab8565b610a4e6040840160208501611ab8565b610a5e6060850160408601611ab8565b60405163514a9dcb60e11b81526001600160a01b03938416600482015291831660248301529091166044820152606481018290526084016104eb565b50506001016108e0565b805f5b818110156103c25736848483818110610ac257610ac2611aa4565b905060a0020190505f8160600135118015610ae057505f8160800135115b15610b2957610af26020820182611ab8565b610b026040830160208401611ab8565b82606001358360800135604051630459708960e01b81526004016104eb9493929190611b38565b5f610b4f610b3a6020840184611ab8565b610b4a6040850160208601611ab8565b611320565b905081604001358110610bbf575f610b6b604084013583611b78565b90508260600135811015610bb957610b866020840184611ab8565b610b966040850160208601611ab8565b84606001358360405163021aa0ab60e51b81526004016104eb9493929190611b38565b50610c8d565b606082013515610c2e57610bd66020830183611ab8565b610be66040840160208501611ab8565b6040805163e9979eb560e01b81526001600160a01b0393841660048201529290911660248301528301356044820152606481018290526060830135608482015260a4016104eb565b5f610c3d826040850135611b78565b90508260800135811115610c8b57610c586020840184611ab8565b610c686040850160208601611ab8565b8460800135836040516345927ce160e11b81526004016104eb9493929190611b38565b505b5050600101610aa7565b805f5b818110156103c25736848483818110610cb557610cb5611aa4565b6080029190910191505f9050610cd1610b3a6020840184611ab8565b90508160400135811015610d3e575f610cee826040850135611b78565b90508260600135811115610d3c57610d096020840184611ab8565b610d196040850160208601611ab8565b8460600135836040516345927ce160e11b81526004016104eb9493929190611b38565b505b5050600101610c9a565b805f5b818110156103c25736848483818110610d6657610d66611aa4565b6080029190910191505f9050610d7f6020830183611ab8565b6001600160a01b03161480610dab57505f610da06040830160208401611ab8565b6001600160a01b0316145b15610dc9576040516342bcdf7f60e11b815260040160405180910390fd5b5f80610dd86020840184611ab8565b6001600160a01b031663bf92857c610df66040860160208701611ab8565b6040516001600160e01b031960e084901b1681526001600160a01b03909116600482015260240160c060405180830381865afa158015610e38573d5f5f3e3d5ffd5b505050506040513d601f19601f82011682018060405250810190610e5c9190611b97565b95505050509250508260400135811015610eb057610e7d6020840184611ab8565b610e8d6040850160208601611ab8565b84604001358360405163d29bf3c760e01b81526004016104eb9493929190611b38565b8260600135821115610efc57610ec96020840184611ab8565b610ed96040850160208601611ab8565b846060013584604051633de0d94f60e21b81526004016104eb9493929190611b38565b836001019350505050610d4b565b805f5b818110156103c25736848483818110610f2857610f28611aa4565b6080029190910191505f9050610f416020830183611ab8565b6001600160a01b03161480610f6d57505f610f626040830160208401611ab8565b6001600160a01b0316145b15610f8b576040516342bcdf7f60e11b815260040160405180910390fd5b5f8080610f9b6020850185611ab8565b6001600160a01b0316635ec88c79610fb96040870160208801611ab8565b6040516001600160e01b031960e084901b1681526001600160a01b039091166004820152602401606060405180830381865afa158015610ffb573d5f5f3e3d5ffd5b505050506040513d601f19601f8201168201806040525081019061101f9190611bdd565b925092509250825f1461107c576110396020850185611ab8565b6110496040860160208701611ab8565b60405163c71865e360e01b81526001600160a01b03928316600482015291166024820152604481018490526064016104eb565b83606001358111156110c8576110956020850185611ab8565b6110a56040860160208701611ab8565b856060013583604051630ef5403360e11b81526004016104eb9493929190611b38565b8360400135821015611114576110e16020850185611ab8565b6110f16040860160208701611ab8565b85604001358460405163850c84a760e01b81526004016104eb9493929190611b38565b84600101945050505050610f0d565b805f5b818110156103c2573684848381811061114157611141611aa4565b6060029190910191505f905061115a6020830183611ab8565b6001600160a01b0316148061118657505f61117b6040830160208401611ab8565b6001600160a01b0316145b156111a4576040516342bcdf7f60e11b815260040160405180910390fd5b5f6111b26020830183611ab8565b6001600160a01b03166370a082316111d06040850160208601611ab8565b6040516001600160e01b031960e084901b1681526001600160a01b039091166004820152602401602060405180830381865afa158015611212573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906112369190611b61565b90508160400135811115611284576112516020830183611ab8565b6112616040840160208501611ab8565b836040013583604051633de0d94f60e21b81526004016104eb9493929190611b38565b5050600101611126565b805f5b818110156103c257368484838181106112ac576112ac611aa4565b6060029190910191505f90506112c8610b3a6020840184611ab8565b90508160400135811015611316576112e36020830183611ab8565b6112f36040840160208501611ab8565b8360400135836040516379454b1960e11b81526004016104eb9493929190611b38565b5050600101611291565b5f6001600160a01b038216611348576040516342bcdf7f60e11b815260040160405180910390fd5b6001600160a01b038316156113c4576040516370a0823160e01b81526001600160a01b0383811660048301528416906370a0823190602401602060405180830381865afa15801561139b573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906113bf9190611b61565b610233565b506001600160a01b031631919050565b8042111561031b576040516302a07ebf60e31b8152426004820152602481018290526044016104eb565b80158061142a57507fc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a47081145b156101e85760405163cb0492bd60e01b81526001600160a01b03831660048201526024016104eb565b816001600160a01b03163b5f036114885760405163d54797cf60e01b81526001600160a01b03831660048201526024016104eb565b6001600160a01b0382163f8181146114cc5760405163d470790560e01b81526001600160a01b038416600482015260248101839052604481018290526064016104eb565b505050565b60408051600481526024810182526020810180516001600160e01b03166001600160e01b0319851617905290515f91829182916001600160a01b038716916115199190611c08565b5f60405180830381855afa9150503d805f8114611551576040519150601f19603f3d011682016040523d82523d5f602084013e611556565b606091505b509150915081158061156a57508051602014155b1561158c5784846040516355b0d6fb60e01b81526004016104eb929190611afa565b5f818060200190518101906115a19190611b61565b90508015806115b3575060a081901c15155b156115d55785856040516355b0d6fb60e01b81526004016104eb929190611afa565b95945050505050565b5f5f83601f8401126115ee575f5ffd5b5081356001600160401b03811115611604575f5ffd5b60208301915083602060c08302850101111561161e575f5ffd5b9250929050565b5f5f83601f840112611635575f5ffd5b5081356001600160401b0381111561164b575f5ffd5b60208301915083602060608302850101111561161e575f5ffd5b5f5f5f5f5f5f6060878903121561167a575f5ffd5b86356001600160401b0381111561168f575f5ffd5b8701601f8101891361169f575f5ffd5b80356001600160401b038111156116b4575f5ffd5b8960208260061b84010111156116c8575f5ffd5b6020918201975095508701356001600160401b038111156116e7575f5ffd5b6116f389828a016115de565b90955093505060408701356001600160401b03811115611711575f5ffd5b61171d89828a01611625565b979a9699509497509295939492505050565b5f5f60208385031215611740575f5ffd5b82356001600160401b03811115611755575f5ffd5b61176185828601611625565b90969095509350505050565b5f5f6020838503121561177e575f5ffd5b82356001600160401b03811115611793575f5ffd5b8301601f810185136117a3575f5ffd5b80356001600160401b038111156117b8575f5ffd5b85602060a0830284010111156117cc575f5ffd5b6020919091019590945092505050565b5f5f83601f8401126117ec575f5ffd5b5081356001600160401b03811115611802575f5ffd5b6020830191508360208260071b850101111561161e575f5ffd5b5f5f6020838503121561182d575f5ffd5b82356001600160401b03811115611842575f5ffd5b611761858286016117dc565b5f5f5f5f5f5f60608789031215611863575f5ffd5b86356001600160401b03811115611878575f5ffd5b61188489828a016117dc565b90975095505060208701356001600160401b038111156118a2575f5ffd5b6116f389828a016117dc565b6001600160a01b038116811461031b575f5ffd5b5f5f604083850312156118d3575f5ffd5b82356118de816118ae565b915060208301356118ee816118ae565b809150509250929050565b5f60208284031215611909575f5ffd5b81356001600160401b0381111561191e575f5ffd5b82016101608185031215611930575f5ffd5b9392505050565b5f60208284031215611947575f5ffd5b5035919050565b5f5f8335601e19843603018112611963575f5ffd5b8301803591506001600160401b0382111561197c575f5ffd5b6020019150600681901b360382131561161e575f5ffd5b5f5f8335601e198436030181126119a8575f5ffd5b8301803591506001600160401b038211156119c1575f5ffd5b602001915060c08102360382131561161e575f5ffd5b5f5f8335601e198436030181126119ec575f5ffd5b8301803591506001600160401b03821115611a05575f5ffd5b602001915060608102360382131561161e575f5ffd5b5f5f8335601e19843603018112611a30575f5ffd5b8301803591506001600160401b03821115611a49575f5ffd5b6020019150600781901b360382131561161e575f5ffd5b5f5f8335601e19843603018112611a75575f5ffd5b8301803591506001600160401b03821115611a8e575f5ffd5b602001915060a08102360382131561161e575f5ffd5b634e487b7160e01b5f52603260045260245ffd5b5f60208284031215611ac8575f5ffd5b8135611930816118ae565b5f60208284031215611ae3575f5ffd5b81356001600160e01b031981168114611930575f5ffd5b6001600160a01b039290921682526001600160e01b031916602082015260400190565b5f60208284031215611b2d575f5ffd5b8151611930816118ae565b6001600160a01b0394851681529290931660208301526040820152606081019190915260800190565b5f60208284031215611b71575f5ffd5b5051919050565b8181038181111561023657634e487b7160e01b5f52601160045260245ffd5b5f5f5f5f5f5f60c08789031215611bac575f5ffd5b50508451602086015160408701516060880151608089015160a090990151939a929950909790965094509092509050565b5f5f5f60608486031215611bef575f5ffd5b5050815160208301516040909301519094929350919050565b5f82518060208501845e5f92019182525091905056fea264697066735822122048450fbce3d9329f73f97c5fe466a21f7f560ea5f2add15ac8f6f4956eb82efa64736f6c63430008270033";
 
 // Embedded Solc-compiled runtime bytecode fallback of MockERC20 (`R3-CI`).
 const FALLBACK_MOCK_ERC20_RUNTIME_HEX: &str = "608060405234801561000f575f5ffd5b5060043610610055575f3560e01c80630b0a49c81461005957806370a082311461006e578063da46098c146100a8578063dd62ed3e146100e1578063e30443bc146100f4575b5f5ffd5b61006c6100673660046101f2565b61011d565b005b61009661007c366004610231565b6001600160a01b03165f9081526020819052604090205490565b60405190815260200160405180910390f35b61006c6100b6366004610251565b6001600160a01b039283165f9081526001602090815260408083209490951682529290925291902055565b6100966100ef36600461028b565b6101ab565b61006c6101023660046102bc565b6001600160a01b039091165f90815260208190526040902055565b5f61271061012b83856102f8565b610135919061030f565b9050825f5f876001600160a01b03166001600160a01b031681526020019081526020015f205f828254610168919061032e565b909155506101789050818461032e565b6001600160a01b0385165f908152602081905260408120805490919061019f908490610341565b90915550505050505050565b6001600160a01b038083165f908152600160209081526040808320938516835292905220545b92915050565b80356001600160a01b03811681146101ed575f5ffd5b919050565b5f5f5f5f60808587031215610205575f5ffd5b61020e856101d7565b935061021c602086016101d7565b93969395505050506040820135916060013590565b5f60208284031215610241575f5ffd5b61024a826101d7565b9392505050565b5f5f5f60608486031215610263575f5ffd5b61026c846101d7565b925061027a602085016101d7565b929592945050506040919091013590565b5f5f6040838503121561029c575f5ffd5b6102a5836101d7565b91506102b3602084016101d7565b90509250929050565b5f5f604083850312156102cd575f5ffd5b6102d6836101d7565b946020939093013593505050565b634e487b7160e01b5f52601160045260245ffd5b80820281158282048414176101d1576101d16102e4565b5f8261032957634e487b7160e01b5f52601260045260245ffd5b500490565b818103818111156101d1576101d16102e4565b808201808211156101d1576101d16102e456fea2646970667358221220809c8f2bc9cae59657b52512b70612a49700bd1486b8cf7e983dde963dbf50ee64736f6c63430008270033";
@@ -778,7 +761,7 @@ fn lower_and_simulate_enforces_guard_accounting_and_never_self_approves() {
     let header = mainnet_header();
 
     let (mc3_bytes, erc20_bytes) = minimal_multicall3_and_mintable_erc20();
-    let guard_bytes = load_guard_runtime_bytes();
+    let guard_bytes = HPM_POST_CONDITION_GUARD_RUNTIME_CODE.to_vec();
     assert_eq!(
         keccak256(&guard_bytes),
         CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
@@ -1349,7 +1332,7 @@ fn advance_cross_chain_saga_enforces_fc07_fresh_snapshot_resim_and_reapproval() 
 
     // Prepare a real Base Wave-1 destination bundle with HpmPostConditionGuard.
     let (mc3_bytes, erc20_bytes) = minimal_multicall3_and_mintable_erc20();
-    let guard_bytes = load_guard_runtime_bytes();
+    let guard_bytes = HPM_POST_CONDITION_GUARD_RUNTIME_CODE.to_vec();
     let mc3_hash = keccak256(&mc3_bytes);
     let erc20_hash = keccak256(&erc20_bytes);
     let set_balance_selector: [u8; 4] = [0xe3, 0x04, 0x43, 0xbc];
@@ -1691,6 +1674,428 @@ fn advance_cross_chain_saga_enforces_fc07_fresh_snapshot_resim_and_reapproval() 
         ),
         "R2-M1: settlement without verified broadcaster/journal MUST fail closed, got {unverified_settle:?}"
     );
+}
+
+#[test]
+fn execute_approved_releases_unpersisted_claim_on_already_journaled_retry() {
+    let local_signer = LocalPrivateKeySigner::random_ephemeral().expect("ephemeral signer");
+    let sender = local_signer.address();
+    let signer = ExecutionSigner::LocalPrivateKey(local_signer);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let saga_store_1 = Arc::new(
+        CrossChainSagaStore::open(tmp.path().join("saga1.redb")).expect("open saga_store_1"),
+    );
+    let saga_store_2 = Arc::new(
+        CrossChainSagaStore::open(tmp.path().join("saga2.redb")).expect("open saga_store_2"),
+    );
+
+    let make_erpc = || {
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert(
+            Chain::Base,
+            Url::parse("http://127.0.0.1:18549").expect("loopback"),
+        );
+        ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                endpoints,
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::AllowLocalForkPath,
+            )
+            .expect("erpc config"),
+        )
+        .expect("erpc client")
+    };
+
+    let base_currency = AssetId::native(Chain::Base);
+    let mut config = RuntimeConfig::strict_defaults(base_currency).expect("config");
+    config.lowering_policy.erc20_return_policy =
+        SafeErc20ReturnPolicy::RecordManifestForPostVerification;
+
+    let saga_id = B256::repeat_byte(0xB1);
+    let boundary_id = BoundaryId(9);
+    let delivered = U256::from(1_000_000_000_000_000_000u128);
+    let arrived_block: u64 = 50_000;
+    let arrival_hdr = base_header(arrived_block, 0xC1);
+    let fresh_hdr = base_header(arrived_block + 5, 0xC2);
+    let spoke_pool = address!("0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64");
+    let dst_asset = AssetId::erc20(Chain::Base, TOKEN_ADDR);
+    let source_bridge_id = SourceBridgeCorrelationId::AcrossDepositId(U256::from(77u64));
+
+    let arrival = verify_across_arrival_via_mock_rpc(
+        Chain::EthereumMainnet,
+        Chain::Base,
+        spoke_pool,
+        77,
+        dst_asset,
+        sender,
+        delivered,
+        arrival_hdr,
+        B256::repeat_byte(0x93),
+    );
+
+    for store in [&saga_store_1, &saga_store_2] {
+        let _ = store
+            .create_saga(CreateSagaRequest {
+                saga_id,
+                boundary_id,
+                protocol: BridgeProtocol::AcrossV3,
+                strategy: AsyncExecutionStrategy::ParallelPreAsync,
+                src_chain: Chain::EthereumMainnet,
+                dst_chain: Chain::Base,
+                sender,
+                recipient: sender,
+                expected_src_emitter: SRC_SPOKE_POOL,
+                expected_dst_asset: dst_asset,
+                expected_dst_emitter: spoke_pool,
+                expected_source_bridge_id: Some(source_bridge_id),
+                amount_in: delivered,
+                min_amount_out: delivered,
+                fill_deadline_unix_secs: arrival_hdr.timestamp + 3_600,
+                sla_timeout_unix_secs: arrival_hdr.timestamp + 7_200,
+                now_unix_secs: arrival_hdr.timestamp,
+            })
+            .expect("create saga");
+        let _ = store
+            .record_source_broadcasted(
+                saga_id,
+                SourceBroadcastRecord {
+                    source_exec_id: ExecutionId(B256::repeat_byte(0x65)),
+                    approval_expires_at_unix_secs: arrival_hdr.timestamp + 600,
+                    source_nonce_lease_digest: B256::repeat_byte(0x66),
+                    source_tx_hash: B256::repeat_byte(0x67),
+                    now_unix_secs: arrival_hdr.timestamp + 1,
+                },
+            )
+            .expect("record broadcast");
+        confirm_across_source_via_mock_rpc(
+            store,
+            saga_id,
+            77,
+            TOKEN_ADDR,
+            delivered,
+            25_000_000,
+            B256::repeat_byte(0x68),
+            arrival_hdr.timestamp + 2,
+        );
+        let cas = store
+            .finalize_and_reserve_credit(saga_id, &arrival, arrival_hdr.timestamp + 10)
+            .expect("reserve credit");
+        assert!(matches!(cas, ReservationCasOutcome::Reserved(_)));
+    }
+
+    let (mc3_bytes, erc20_bytes) = minimal_multicall3_and_mintable_erc20();
+    let guard_bytes = HPM_POST_CONDITION_GUARD_RUNTIME_CODE.to_vec();
+    let mc3_hash = keccak256(&mc3_bytes);
+    let erc20_hash = keccak256(&erc20_bytes);
+    let set_balance_selector: [u8; 4] = [0xe3, 0x04, 0x43, 0xbc];
+
+    let build_inputs = || {
+        let mut snap = OfflineWitnessSnapshot::pinned_to(fresh_hdr);
+        snap.insert_eoa(sender, U256::from(100_000_000_000_000_000_000u128), 0);
+        snap.insert_eoa(COINBASE, U256::ZERO, 0);
+        let _ = snap.insert_contract(MULTICALL3, &mc3_bytes, U256::ZERO, 1);
+        let _ = snap.insert_contract(TOKEN_ADDR, &erc20_bytes, U256::ZERO, 1);
+        let _ = snap.insert_contract(GUARD_ADDR, &guard_bytes, U256::ZERO, 1);
+        let mut slot_key = [0u8; 64];
+        slot_key[12..32].copy_from_slice(sender.as_slice());
+        let sender_bal_slot = U256::from_be_bytes(keccak256(slot_key).0);
+        snap.insert_storage(TOKEN_ADDR, sender_bal_slot, delivered * U256::from(2u64));
+
+        let guard_bundle = PostConditionBundle {
+            deadline: U256::from(fresh_hdr.timestamp + 600),
+            codeChecks: vec![CodehashCheck {
+                target: TOKEN_ADDR,
+                expectedHash: erc20_hash,
+            }],
+            balanceFloors: vec![BalanceFloorCheck {
+                token: TOKEN_ADDR,
+                account: sender,
+                minPostBal: delivered,
+            }],
+            ..PostConditionBundle::default()
+        };
+        let mut verified_codehashes = BTreeMap::new();
+        verified_codehashes.insert(MULTICALL3, mc3_hash);
+        verified_codehashes.insert(TOKEN_ADDR, erc20_hash);
+        verified_codehashes.insert(GUARD_ADDR, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH);
+
+        let lowering_req = LoweringRequest {
+            bundle_id: 3,
+            program_id: hpm_domain::ProgramId(B256::repeat_byte(0xDD)),
+            wave: 1,
+            required_boundaries: vec![boundary_id],
+            chain: Chain::Base,
+            target: ExecutionTarget::Multicall3,
+            sender,
+            executor: MULTICALL3,
+            target_address: MULTICALL3,
+            native_value: U256::ZERO,
+            nonce: 0,
+            max_fee_per_gas: 10_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+            gas_limit: 500_000,
+            block_ref: fresh_hdr.to_block_ref(),
+            verified_codehashes,
+            verified_impl_codehashes: BTreeMap::new(),
+            sealed_code_pins: vec![
+                SealedCodePin {
+                    address: MULTICALL3,
+                    expected_runtime_codehash: mc3_hash,
+                    invoked_selectors: Vec::new(),
+                    proxy: SealedProxyExpectation::None,
+                },
+                SealedCodePin {
+                    address: TOKEN_ADDR,
+                    expected_runtime_codehash: erc20_hash,
+                    invoked_selectors: vec![set_balance_selector],
+                    proxy: SealedProxyExpectation::None,
+                },
+                SealedCodePin {
+                    address: GUARD_ADDR,
+                    expected_runtime_codehash: CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+                    invoked_selectors: Vec::new(),
+                    proxy: SealedProxyExpectation::None,
+                },
+            ],
+            mandate_hash: config.mandate.canonical_hash(),
+            expires_at_unix_secs: fresh_hdr.timestamp + 600,
+            atomicity: AtomicityRequirement::AtomicSingleTx,
+            calls: vec![LoweringCall {
+                target: TOKEN_ADDR,
+                selector: Some(set_balance_selector),
+                raw_calldata_override: None,
+                call_kind: CallKind::Call,
+                native_value: U256::ZERO,
+                args: vec![
+                    CallArg::pinned_address(sender, CallArgRole::Recipient),
+                    CallArg::u256(delivered, CallArgRole::BoundedAmount, ArgMutability::Pinned),
+                ],
+                return_mode: ReturnCaptureMode::Discard,
+                caller_context: CallerContextRequirement::ContextAgnostic,
+                failure_mode: CallFailureMode::MustSucceed,
+            }],
+            post_condition_guard: Some(build_post_condition_guard_spec(GUARD_ADDR, &guard_bundle)),
+            makina: None,
+        };
+        let mut asset_prices = BTreeMap::new();
+        asset_prices.insert(base_currency, AssetBasePrice::one());
+        asset_prices.insert(dst_asset, AssetBasePrice::one());
+        let mut allowed_recipients = BTreeSet::new();
+        allowed_recipients.insert(sender);
+        allowed_recipients.insert(TOKEN_ADDR);
+
+        let sim_ctx = SimulationContextInput {
+            plan_id: hpm_domain::PlanId(B256::repeat_byte(0xEF)),
+            header: fresh_hdr,
+            block_mode: SimulationBlockMode::HistoricalReplay,
+            beneficiary: COINBASE,
+            prevrandao: fresh_hdr.prevrandao.expect("prevrandao"),
+            base_l1_fee_config: BaseL1FeeConfig::realistic_offline_post_jovian(
+                fresh_hdr.block_number,
+            ),
+            mandate: config.mandate.clone(),
+            base_currency: Some(base_currency),
+            postcondition_enforcement: Some(PostConditionEnforcement::MandatoryForStateChanging),
+            registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
+            contract_checks: Vec::new(),
+            tracked_balances: vec![TrackedBalanceQuery {
+                account: sender,
+                token: TOKEN_ADDR,
+            }],
+            tracked_allowances: Vec::new(),
+            allowed_spenders: BTreeSet::new(),
+            allowed_recipients,
+            managed_accounts: BTreeSet::new(),
+            void_return_erc20_allowlist: BTreeSet::new(),
+            expected_safe_module: None,
+            asset_prices,
+            realizable_unwind_override_base: None,
+            health_readings: Vec::new(),
+            health_probes: Vec::new(),
+            expected_outputs: Vec::new(),
+            max_call_frames: None,
+        };
+        (
+            lowering_req,
+            SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+                snap,
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            )),
+            sim_ctx,
+        )
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    let helper_rt = HpmRuntime::new(config.clone(), load_workspace_registry());
+    let (lr_preview, db_preview, ctx_preview) = build_inputs();
+    let preview = helper_rt
+        .lower_and_simulate(LowerAndSimulateRequest {
+            lowering_request: &lr_preview,
+            lowering_policy: None,
+            backend: db_preview,
+            sim_context: ctx_preview,
+            accounting: None,
+            plan_output: None,
+            expected_approval_digest: None,
+            now_unix_secs: fresh_hdr.timestamp + 5,
+        })
+        .expect("preview sim");
+    let approval_digest = preview.simulation.report.approval_digest;
+    let cert = preview
+        .simulation
+        .report
+        .certificate
+        .as_ref()
+        .expect("certified");
+
+    let dummy_arrival_req = ArrivalVerificationRequest {
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        dst_asset,
+        recipient: sender,
+        min_amount_out: delivered,
+        probe: ArrivalProtocolProbe::AcrossV3 {
+            spoke_pool: POOL_ADDR,
+            deposit_id: U256::from(77u64),
+        },
+    };
+    let dummy_window = ArrivalScanWindow {
+        from_block: arrived_block,
+        to_block: arrived_block + 10,
+        policy: ConfirmationPolicy::Finalized,
+    };
+
+    for store in [&saga_store_1, &saga_store_2] {
+        let rt_store = HpmRuntime::new(config.clone(), load_workspace_registry())
+            .with_erpc(Arc::new(make_erpc()))
+            .with_saga_store(Arc::clone(store));
+        let (lr, db, ctx) = build_inputs();
+        let outcome = rt
+            .block_on(rt_store.advance_cross_chain_saga(AdvanceSagaRequest {
+                saga_id,
+                arrival_request: dummy_arrival_req,
+                scan_window: dummy_window,
+                now_unix_secs: fresh_hdr.timestamp + 10,
+                post_async_resim: Some(PostAsyncResimAndApproval {
+                    lowering_request: &lr,
+                    lowering_policy: None,
+                    backend: db,
+                    sim_context: ctx,
+                    accounting: None,
+                    reapproval: PostAsyncReapproval {
+                        expected_approval_digest: approval_digest,
+                        approved_spend_amount: delivered,
+                        expires_at_unix_secs: fresh_hdr.timestamp + 600,
+                        now_unix_secs: fresh_hdr.timestamp + 10,
+                    },
+                }),
+            }))
+            .expect("approve post-async");
+        assert!(matches!(
+            outcome,
+            SagaAdvanceOutcome::PostAsyncApproved { .. }
+        ));
+    }
+
+    let signed_tx = sign_sealed_tx_to_raw_rlp(
+        &signer,
+        Chain::Base,
+        &preview.sealed.bundle.transactions[0],
+        Eip1559FeeParams {
+            max_fee_per_gas: 10_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+            gas_limit: 500_000,
+        },
+    )
+    .expect("sign sealed tx");
+
+    let shared_journal =
+        ExecutionJournal::open(tmp.path().join("shared_exec.redb")).expect("open shared journal");
+    let broadcaster = Arc::new(
+        Broadcaster::with_clock(
+            make_erpc(),
+            shared_journal,
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(fresh_hdr.timestamp + 15))),
+        )
+        .expect("broadcaster"),
+    );
+
+    // Attempt 1: journals tx 0 with `claim_1` before dead-loopback RPC fails.
+    // `claim_1` IS persisted in tx 0's `boundary_claim_refs`, so it MUST stay held in `saga_store_1`.
+    let runtime_1 = HpmRuntime::new(config.clone(), load_workspace_registry())
+        .with_saga_store(Arc::clone(&saga_store_1))
+        .with_broadcaster(Arc::clone(&broadcaster));
+    let attempt_1 = rt.block_on(runtime_1.execute_approved(ExecuteApprovedRequest {
+        bundle: &preview.sealed.bundle,
+        certificate: Some(cert),
+        simulation: Some(&preview.simulation),
+        grant: ApprovalGrant {
+            execution_id: preview.sealed.execution_id,
+            expected_approval_digest: approval_digest,
+            now_unix_secs: fresh_hdr.timestamp + 15,
+            mode: ExecutionMode::LiveBroadcast,
+        },
+        signing: ExecutionSigningInput::ExternallySignedRawTxs(std::slice::from_ref(
+            &signed_tx.raw_eip2718,
+        )),
+    }));
+    assert!(
+        matches!(attempt_1, Err(RuntimeError::Exec(_))),
+        "attempt 1 must fail at dead-loopback RPC after journaling tx 0, got {attempt_1:?}"
+    );
+    let tx0 = broadcaster
+        .journal()
+        .load_entry(preview.sealed.execution_id, 0)
+        .expect("load tx0")
+        .expect("tx0 must be persisted in journal");
+    assert_eq!(tx0.boundary_claim_refs.len(), 1);
+    let attestation = preview
+        .simulation
+        .certify_wave_spend_for_recipient(&preview.sealed.bundle, dst_asset, sender)
+        .expect("certify wave spend");
+    assert!(
+        saga_store_1
+            .acquire_submission_claim(boundary_id, &attestation, fresh_hdr.timestamp + 15)
+            .is_err(),
+        "persisted claim_1 must remain held in saga_store_1 for resume recovery"
+    );
+
+    // Attempt 2: retries against the SAME journal (tx 0 already exists with `claim_1`) while
+    // acquiring a brand-new `claim_2` from `saga_store_2`, and fails pre-binding (empty raw tx
+    // slice). Because `tx 0` already exists in the journal, the old `matches!(load_entry(..), Ok(None))`
+    // check leaked `claim_2`; our fix checks `tx0.boundary_claim_refs` and releases `claim_2`!
+    let runtime_2 = HpmRuntime::new(config, load_workspace_registry())
+        .with_saga_store(Arc::clone(&saga_store_2))
+        .with_broadcaster(broadcaster);
+    let attempt_2 = rt.block_on(runtime_2.execute_approved(ExecuteApprovedRequest {
+        bundle: &preview.sealed.bundle,
+        certificate: Some(cert),
+        simulation: Some(&preview.simulation),
+        grant: ApprovalGrant {
+            execution_id: preview.sealed.execution_id,
+            expected_approval_digest: approval_digest,
+            now_unix_secs: fresh_hdr.timestamp + 15,
+            mode: ExecutionMode::LiveBroadcast,
+        },
+        signing: ExecutionSigningInput::ExternallySignedRawTxs(&[]),
+    }));
+    assert!(
+        matches!(attempt_2, Err(RuntimeError::Exec(_))),
+        "attempt 2 must fail on already-journaled tx 0, got {attempt_2:?}"
+    );
+    let fresh_claim = saga_store_2
+        .acquire_submission_claim(boundary_id, &attestation, fresh_hdr.timestamp + 15)
+        .expect(
+            "unpersisted claim_2 must be released immediately on failed already-journaled retry",
+        );
+    saga_store_2
+        .release_submission_claim(fresh_claim)
+        .expect("cleanup check claim");
 }
 
 #[test]
@@ -2040,7 +2445,7 @@ fn simulate_and_compare_external_quote_binds_revm_evidence_and_rejects_inflated_
         0x5b, 0x60, 0x04, 0x35, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00,
         0xf3, // return sload(acct)
     ];
-    let guard_bytes = load_guard_runtime_bytes();
+    let guard_bytes = HPM_POST_CONDITION_GUARD_RUNTIME_CODE.to_vec();
     let mc3_hash = keccak256(&mc3_bytes);
     let erc20_hash = keccak256(&payable_erc20_bytes);
     let set_balance_selector: [u8; 4] = [0xe3, 0x04, 0x43, 0xbc];
@@ -2367,12 +2772,10 @@ fn simulate_and_compare_external_quote_binds_revm_evidence_and_rejects_inflated_
 
 #[test]
 fn r3_ci_fallback_bytecodes_decode_and_match_canonical_guard_codehash() {
-    let guard_bytes =
-        hex::decode(FALLBACK_GUARD_RUNTIME_HEX).expect("decode embedded fallback guard runtime");
     assert_eq!(
-        keccak256(&guard_bytes),
+        keccak256(HPM_POST_CONDITION_GUARD_RUNTIME_CODE),
         CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
-        "R3-CI: embedded HpmPostConditionGuard fallback MUST match canonical runtime codehash"
+        "R3-CI: the HpmPostConditionGuard artifact MUST match the canonical runtime codehash"
     );
     let erc20_bytes = hex::decode(FALLBACK_MOCK_ERC20_RUNTIME_HEX)
         .expect("decode embedded fallback MockERC20 runtime");

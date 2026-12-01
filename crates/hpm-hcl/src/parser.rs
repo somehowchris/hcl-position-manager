@@ -4,6 +4,7 @@
 use hcl_edit::Span as HclSpan;
 use hcl_edit::expr::{BinaryOperator, Expression, ObjectKey, TraversalOperator, UnaryOperator};
 use hcl_edit::structure::{Attribute, Block, BlockLabel, Body, Structure};
+use hcl_edit::template::Element as TemplateElement;
 use hpm_domain::{
     DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel, FileId, FixApplicability,
     Remediation, SourceFile, SourceSpan, TextEdit,
@@ -242,30 +243,53 @@ fn advance_past_block_comment(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
+/// Maximum nested `"${...}"` string-template stack depth in the recovery scanner before failing
+/// safely to EOF without stack recursion.
+const MAX_STRING_RECOVERY_DEPTH: usize = 256;
+
 fn advance_past_string(bytes: &[u8], start: usize) -> usize {
     let mut pos = start.saturating_add(1);
-    let mut interp_depth = 0u32;
+    let mut depths: SmallVec<[u32; 8]> = SmallVec::new();
+    depths.push(0);
+
     while let Some(&b) = bytes.get(pos) {
-        if b == b'\\' {
-            pos = pos.saturating_add(2);
-            continue;
-        }
-        if interp_depth == 0 {
-            if b == b'"' {
-                return pos.saturating_add(1);
+        let Some(depth) = depths.last_mut() else {
+            return pos;
+        };
+        if *depth == 0 {
+            if b == b'\\' {
+                pos = pos.saturating_add(2);
+                continue;
             }
-            if b == b'$' && bytes.get(pos.saturating_add(1)) == Some(&b'{') {
-                interp_depth = interp_depth.saturating_add(1);
+            if b == b'"' {
+                depths.pop();
+                pos = pos.saturating_add(1);
+                if depths.is_empty() {
+                    return pos;
+                }
+                continue;
+            }
+            let next = bytes.get(pos.saturating_add(1)).copied();
+            // Escaped template introducers `$$` and `%%` consume both characters as literals.
+            if (b == b'$' && next == Some(b'$')) || (b == b'%' && next == Some(b'%')) {
+                pos = pos.saturating_add(2);
+                continue;
+            }
+            // Template interpolation `${...}` or directive `%{...}`.
+            if (b == b'$' || b == b'%') && next == Some(b'{') {
+                *depth = depth.saturating_add(1);
                 pos = pos.saturating_add(2);
                 continue;
             }
         } else if b == b'{' {
-            interp_depth = interp_depth.saturating_add(1);
+            *depth = depth.saturating_add(1);
         } else if b == b'}' {
-            interp_depth = interp_depth.saturating_sub(1);
+            *depth = depth.saturating_sub(1);
         } else if b == b'"' {
-            pos = advance_past_string(bytes, pos);
-            continue;
+            if depths.len() >= MAX_STRING_RECOVERY_DEPTH {
+                return bytes.len();
+            }
+            depths.push(0);
         }
         pos = pos.saturating_add(1);
     }
@@ -449,7 +473,7 @@ fn make_syntax_error_diag(
 /// Splits a chunk that had an unclosed `{` along column-0 top-level block headers so subsequent
 /// blocks still parse cleanly.
 fn split_unclosed_top_blocks(chunk_text: &str) -> Vec<(usize, usize)> {
-    const TOP_KEYWORDS: [&str; 22] = [
+    const TOP_KEYWORDS: [&str; 33] = [
         "workspace ",
         "portfolio ",
         "module ",
@@ -459,7 +483,16 @@ fn split_unclosed_top_blocks(chunk_text: &str) -> Vec<(usize, usize)> {
         "locals{",
         "asset ",
         "contract ",
+        "protocol ",
         "risk_mandate ",
+        "account ",
+        "recipient ",
+        "policy ",
+        "interface ",
+        "deployment ",
+        "object ",
+        "resource ",
+        "venue ",
         "read ",
         "position ",
         "template ",
@@ -472,8 +505,9 @@ fn split_unclosed_top_blocks(chunk_text: &str) -> Vec<(usize, usize)> {
         "claim ",
         "borrow ",
         "repay ",
+        "bridge ",
+        "call ",
     ];
-    const EXTRA_KEYWORDS: [&str; 2] = ["bridge ", "call "];
 
     let mut cut_points = vec![0usize];
     let bytes = chunk_text.as_bytes();
@@ -482,8 +516,7 @@ fn split_unclosed_top_blocks(chunk_text: &str) -> Vec<(usize, usize)> {
         if bytes.get(i) == Some(&b'\n') {
             let line_start = i.saturating_add(1);
             if let Some(rest) = chunk_text.get(line_start..) {
-                let starts_top = TOP_KEYWORDS.iter().any(|kw| rest.starts_with(kw))
-                    || EXTRA_KEYWORDS.iter().any(|kw| rest.starts_with(kw));
+                let starts_top = TOP_KEYWORDS.iter().any(|kw| rest.starts_with(kw));
                 if starts_top {
                     cut_points.push(line_start);
                 }
@@ -528,6 +561,13 @@ fn find_oversized_unquoted_integers(chunk_text: &str) -> Vec<(usize, usize)> {
             pos = advance_past_string(bytes, pos);
             continue;
         }
+        if b == b'<'
+            && bytes.get(pos.saturating_add(1)) == Some(&b'<')
+            && let Some(next) = try_advance_heredoc(bytes, pos)
+        {
+            pos = next;
+            continue;
+        }
         if b.is_ascii_digit() {
             // Ensure not immediately preceded by identifier char, hex `0x`, or decimal `.`.
             let prev = pos.checked_sub(1).and_then(|p| bytes.get(p).copied());
@@ -569,7 +609,8 @@ fn lower_top_body(
     for structure in body {
         match structure {
             Structure::Block(block) => {
-                if let Some(block_id) = lower_block(source, block, base_offset, arena, diagnostics)
+                if let Some(block_id) =
+                    lower_block(source, block, None, base_offset, arena, diagnostics)
                 {
                     arena.top_blocks.push(block_id);
                 }
@@ -583,9 +624,11 @@ fn lower_top_body(
     }
 }
 
+/// Lowers one block; its kind is resolved by its keyword and `parent` (`None` at the top level).
 fn lower_block(
     source: &SourceFile,
     block: &Block,
+    parent: Option<BlockKind>,
     base_offset: usize,
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
@@ -598,7 +641,7 @@ fn lower_block(
             return None;
         }
     };
-    let kind = BlockKind::from_ident(ident_str, ident_sym);
+    let kind = BlockKind::resolve(ident_str, ident_sym, parent);
     let block_span = translate_span(source.id(), block.span(), base_offset);
     let ident_span = translate_span(source.id(), block.ident.span(), base_offset);
 
@@ -633,7 +676,9 @@ fn lower_block(
                 }
             }
             Structure::Block(nested) => {
-                if let Some(id) = lower_block(source, nested, base_offset, arena, diagnostics) {
+                if let Some(id) =
+                    lower_block(source, nested, Some(kind), base_offset, arena, diagnostics)
+                {
                     child_block_buf.push(id);
                 }
             }
@@ -691,10 +736,10 @@ fn lower_expr(
         Expression::Number(num) => lower_number_expr(source, num, span, arena)?,
         Expression::String(s) => ExprKind::String(arena.intern(s.value()).ok()?),
         Expression::StringTemplate(t) => {
-            ExprKind::TemplateString(arena.intern(&t.to_string()).ok()?)
+            lower_template_expr(source, t, base_offset, arena, diagnostics)?
         }
         Expression::HeredocTemplate(h) => {
-            ExprKind::TemplateString(arena.intern(&h.template.to_string()).ok()?)
+            lower_template_expr(source, &h.template, base_offset, arena, diagnostics)?
         }
         Expression::Parenthesis(p) => {
             return lower_expr(source, p.inner(), base_offset, arena, diagnostics);
@@ -848,6 +893,36 @@ fn lower_number_expr(
         arena.intern(&num.value().to_string()).ok()?
     };
 
+    // hcl-edit reports an integral float (`1.0`, `1e3`, `9007199254740993.0`) as an integer via
+    // `f64::from_str`; inspect the raw source lexeme first so every float hits `E0104` and exact
+    // integers are never rounded through IEEE-754.
+    if raw_slice.is_some_and(is_float_lexeme) {
+        return Some(ExprKind::Float { raw: raw_sym });
+    }
+    if let Some(raw) = raw_slice {
+        if let Some(mag_str) = raw.strip_prefix('-') {
+            if let Ok(mag) = mag_str.parse::<u64>() {
+                let inner = arena
+                    .push_expr(ExprNode {
+                        kind: ExprKind::Int {
+                            value: mag,
+                            raw: raw_sym,
+                        },
+                        span,
+                    })
+                    .ok()?;
+                return Some(ExprKind::Unary {
+                    op: UnaryOpKind::Neg,
+                    expr: inner,
+                });
+            }
+        } else if let Ok(exact) = raw.parse::<u64>() {
+            return Some(ExprKind::Int {
+                value: exact,
+                raw: raw_sym,
+            });
+        }
+    }
     if let Some(value) = num.value().as_u64() {
         return Some(ExprKind::Int {
             value,
@@ -879,6 +954,11 @@ fn lower_number_expr(
     Some(ExprKind::Float { raw: raw_sym })
 }
 
+/// Whether a number lexeme is written as a float: with a fraction or an exponent.
+fn is_float_lexeme(raw: &str) -> bool {
+    raw.contains(['.', 'e', 'E'])
+}
+
 fn lower_func_call(
     source: &SourceFile,
     fc: &hcl_edit::expr::FuncCall,
@@ -886,13 +966,41 @@ fn lower_func_call(
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ExprKind> {
-    let ns = if let Some(first_ns) = fc.name.namespace.first() {
-        Some(arena.intern(first_ns.as_str()).ok()?)
-    } else {
-        None
+    let ns = match fc.name.namespace.as_slice() {
+        [] => None,
+        [single] => Some(arena.intern(single.as_str()).ok()?),
+        segments => {
+            // `E1210`. The namespace keeps the full path instead of being truncated to its first
+            // segment, so any later diagnostic names the call as written.
+            let path = segments
+                .iter()
+                .map(|segment| segment.as_str())
+                .collect::<Vec<_>>()
+                .join("::");
+            let call_span = translate_span(source.id(), fc.span(), base_offset);
+            diagnostics.push(multi_segment_namespace_diag(
+                &path,
+                fc.name.name.as_str(),
+                call_span,
+            ));
+            Some(arena.intern(&path).ok()?)
+        }
     };
     let name = arena.intern(fc.name.name.as_str()).ok()?;
     let name_span = translate_span(source.id(), fc.name.name.span(), base_offset);
+    if fc.args.expand_final() {
+        let call_span = translate_span(source.id(), fc.span(), base_offset);
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "variadic argument expansion (`...`) in call `{}(...)` is not supported",
+                    fc.name.name.as_str()
+                ),
+            )
+            .with_span(call_span),
+        );
+    }
     let mut arg_ids: SmallVec<[ExprId; 4]> = SmallVec::new();
     for arg in &fc.args {
         arg_ids.push(lower_expr(source, arg, base_offset, arena, diagnostics)?);
@@ -906,6 +1014,80 @@ fn lower_func_call(
     })
 }
 
+/// Whether `namespace` is the multi-segment path of a call the parser already refused with
+/// `E1210`; later passes skip such a call instead of reporting it again.
+pub(crate) fn is_refused_namespace(namespace: &str) -> bool {
+    namespace.contains("::")
+}
+
+/// `E1210`: `a::b::f()` names a function through more than one namespace segment, which no HCL
+/// namespace (`contract`, `deployment` or `interface` label) can resolve.
+fn multi_segment_namespace_diag(path: &str, name: &str, span: SourceSpan) -> Diagnostic {
+    Diagnostic::new(
+        DiagCode::E1210,
+        format!("call `{path}::{name}(...)` has more than one namespace segment"),
+    )
+    .with_span(span)
+    .with_label(DiagnosticLabel {
+        span,
+        message: format!("`{path}` is not a single namespace"),
+        is_primary: true,
+    })
+    .with_help(
+        "call through one `contract`, `deployment` or `interface` label: `<namespace>::<function>(...)`",
+    )
+}
+
+fn lower_template_expr(
+    source: &SourceFile,
+    template: &hcl_edit::template::Template,
+    base_offset: usize,
+    arena: &mut AstArena,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ExprKind> {
+    if template.iter().all(TemplateElement::is_literal) {
+        let mut plain = String::new();
+        for elem in template {
+            if let Some(lit) = elem.as_literal() {
+                plain.push_str(lit.as_str());
+            }
+        }
+        return Some(ExprKind::TemplateString(arena.intern(&plain).ok()?));
+    }
+    let mut parts: SmallVec<[ExprId; 4]> = SmallVec::new();
+    for elem in template {
+        match elem {
+            TemplateElement::Literal(lit) => {
+                let sym = arena.intern(lit.as_str()).ok()?;
+                let lit_span = translate_span(source.id(), lit.span(), base_offset);
+                let id = arena
+                    .push_expr(ExprNode {
+                        kind: ExprKind::String(sym),
+                        span: lit_span,
+                    })
+                    .ok()?;
+                parts.push(id);
+            }
+            TemplateElement::Interpolation(interp) => {
+                let expr_id = lower_expr(source, &interp.expr, base_offset, arena, diagnostics)?;
+                parts.push(expr_id);
+            }
+            TemplateElement::Directive(dir) => {
+                let dir_span = translate_span(source.id(), dir.span(), base_offset);
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        "HCL template directives (`%{if ...}` / `%{for ...}`) are not supported",
+                    )
+                    .with_span(dir_span),
+                );
+                return Some(ExprKind::TemplateString(arena.intern("").ok()?));
+            }
+        }
+    }
+    Some(ExprKind::TemplateParts(arena.push_expr_list(&parts).ok()?))
+}
+
 fn lower_for_expr(
     source: &SourceFile,
     fe: &hcl_edit::expr::ForExpr,
@@ -913,6 +1095,16 @@ fn lower_for_expr(
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ExprKind> {
+    if fe.grouping {
+        let fe_span = translate_span(source.id(), fe.span(), base_offset);
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "`for` comprehension grouping mode (`...`) is not supported",
+            )
+            .with_span(fe_span),
+        );
+    }
     let key_var = match &fe.intro.key_var {
         Some(k) => Some(arena.intern(k.as_str()).ok()?),
         None => None,

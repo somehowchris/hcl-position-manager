@@ -1,0 +1,172 @@
+import { expect, test, type Page } from "@playwright/test";
+import { buildStrataPositionsFixture, installFixtureRoutes } from "./fixtures/scenarios";
+
+async function openPortfolio(page: Page, route: "/fleet" | "/positions") {
+  await page.goto(route, { waitUntil: "domcontentloaded" });
+  await page.locator('[data-app-ready="true"]').waitFor();
+}
+
+test("Fleet preserves the position ID through sorting, filtering and keyboard jumps", async ({ page }) => {
+  await installFixtureRoutes(page, { positionsKind: "fleet" });
+  await openPortfolio(page, "/fleet");
+
+  const grid = page.getByTestId("fleet-virtual-list");
+  const filter = page.getByTestId("fleet-search-input");
+  const selected = grid.getByRole("row", { selected: true });
+  const locate = page.getByRole("button", { name: /locate position in the ledger/i }).first();
+  await filter.fill("no matching position");
+  await expect(grid).not.toHaveAttribute("aria-activedescendant", /.+/);
+
+  await locate.press("Enter");
+  await expect(grid).toBeFocused();
+  await expect(filter).toHaveValue("");
+  await expect(selected).toBeInViewport();
+  const chosen = await selected.getAttribute("id");
+  expect(chosen).toBeTruthy();
+  if (!chosen) throw new Error("The focused grid must identify its selected row");
+
+  await grid.getByRole("button", { name: "Position" }).click();
+  await expect(grid).toHaveAttribute("aria-activedescendant", chosen);
+  await filter.fill("no matching position");
+  await expect(grid).not.toHaveAttribute("aria-activedescendant", /.+/);
+  await filter.clear();
+  await expect(selected).toHaveAttribute("id", chosen);
+
+  await grid.press("End");
+  await expect(selected).toHaveAttribute("aria-rowindex", "521");
+  const last = await selected.getAttribute("id");
+  expect(last).not.toBe(chosen);
+  if (!last) throw new Error("The end key must mount its target row");
+  await expect(grid).toHaveAttribute("aria-activedescendant", last);
+  await expect(selected).toBeInViewport();
+});
+
+test.describe("Touch portfolio controls", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test("Fleet picks a plotted position and opens the exact ledger row on touch screens", async ({ page }) => {
+    await installFixtureRoutes(page);
+    await openPortfolio(page, "/fleet");
+
+    const plottedAave = page.locator('[data-position-id="lending.aave_v3_wsteth"]');
+    await plottedAave.tap();
+    const selection = page.getByTestId("fleet-selected-point");
+    await expect(selection).toContainText("Aave v3 Base");
+    await selection.getByRole("button", { name: "Show selected row" }).tap();
+    const grid = page.getByTestId("fleet-virtual-list");
+    await expect(grid).toBeFocused();
+    await expect(grid.getByRole("row", { selected: true })).toContainText("Aave v3 Base");
+  });
+});
+
+test("Fleet and Strata keep an unavailable exit unknown and exclude explanatory leaves from owned counts", async ({ page }) => {
+  await installFixtureRoutes(page);
+  const fixture = buildStrataPositionsFixture();
+  const portfolio = fixture.portfolio as { positions: Record<string, unknown>[] };
+  const position = portfolio.positions.find((node) => node.position_id === "lending.aave_v3_wsteth");
+  if (!position) throw new Error("The fixture must include the Aave position");
+  position.children = [{
+    ...structuredClone(position),
+    position_id: "strata.explanatory_leaf",
+    label: "Explanation only",
+    is_look_through_only: true,
+    children: [],
+  }];
+  Object.assign(position.dual_valuation as Record<string, unknown>, {
+    swap_realizable_base: null,
+    unwind_outcome: "no_executable_route",
+    inefficiency_gap_bps: 900,
+  });
+  position.risk_flags = [];
+  position.health_factor_bps = null;
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({ json: fixture }));
+
+  await openPortfolio(page, "/fleet");
+  await expect(page.getByTestId("fleet-unvalued")).toContainText("Owned positions with missing valuations · 1");
+  await expect(page.getByTestId("fleet-fig-realizable")).toContainText("unpriced");
+  await expect(page.getByTestId("fleet-row-count")).toHaveText(/^2\b/);
+  const grid = page.getByTestId("fleet-virtual-list");
+  const missing = grid.getByRole("row").filter({ hasText: "Aave v3 Base" });
+  await expect(missing).toContainText(/exit unavailable/i);
+  await expect(missing).toContainText("Unassessed");
+  await expect(missing).not.toContainText("900");
+  await expect(grid.getByText("Explanation only")).toHaveCount(0);
+  await expect(page.getByText("Positions plotted · 1", { exact: true })).toBeVisible();
+  await page.getByTestId("fleet-search-input").fill("gap>0");
+  await expect(missing).toHaveCount(0);
+
+  await openPortfolio(page, "/positions");
+  await expect(page.getByTestId("strata-total-exit")).toContainText("unpriced");
+  await expect(page.getByTestId("strata-total-mark")).not.toContainText("unpriced");
+  await expect(page.getByRole("treegrid").getByText("Explanation only")).toBeVisible();
+});
+
+test("Strata reveals the selected layer detail on a phone and falls back to the nearest visible ancestor", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installFixtureRoutes(page);
+  await openPortfolio(page, "/positions");
+
+  for (const control of [
+    "strata-expand-all",
+    "strata-collapse-all",
+    "strata-toggle-strata.weth_base",
+    "strata-select-strata.weth_base",
+  ]) {
+    const button = page.getByTestId(control);
+    await expect(button).toBeVisible();
+    expect(await button.evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(36);
+  }
+
+  const selectedLeaf = page.getByTestId("strata-select-strata.pendle_v4_pt");
+  await selectedLeaf.click();
+  const claimPath = page.getByRole("navigation", { name: "Selected claim path" });
+  await expect(claimPath).toContainText("Owned claim");
+  await claimPath.getByTestId("strata-branch-strata.weth_base").click();
+  const weth = page.getByTestId("strata-select-strata.weth_base");
+  await expect(weth).toBeFocused();
+  await expect(weth).toHaveAttribute("aria-pressed", "true");
+  await expect(claimPath).toContainText("Look-through exposure");
+  await selectedLeaf.click();
+  const inspector = page.locator("#strata-layer-inspector");
+  await page.getByRole("button", { name: "Inspect selected layer" }).click();
+  await expect(inspector).toBeFocused();
+  await expect(inspector.getByText(/Pendle v4 PT-mooAeroCLM/).first()).toBeVisible();
+
+  const ancestor = page.getByTestId("strata-select-strata.beefy_clm");
+  await page.getByTestId("strata-toggle-strata.beefy_clm").click();
+  await expect(selectedLeaf).toHaveCount(0);
+  await expect(ancestor).toHaveAttribute("aria-pressed", "true");
+  await expect(inspector.getByText(/Beefy CLM ERC-20 Wrapper/).first()).toBeVisible();
+
+  // WAI-ARIA treegrid roving tabIndex: strictly ONE row tab stop in tbody; toggles stay tabindex="-1"
+  const treeBody = page.getByTestId("strata-treegrid").locator("tbody");
+  await expect(treeBody.locator('[data-testid^="strata-select-"][tabindex="0"]')).toHaveCount(1);
+  await expect(treeBody.locator('[data-testid^="strata-toggle-"][tabindex="0"]')).toHaveCount(0);
+  await ancestor.focus();
+  await ancestor.press("ArrowRight");
+  await expect(selectedLeaf).toBeVisible();
+  await ancestor.press("ArrowDown");
+  await expect(selectedLeaf).toBeFocused();
+  await expect(selectedLeaf).toHaveAttribute("tabindex", "0");
+  await expect(ancestor).toHaveAttribute("tabindex", "-1");
+
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});
+
+test("Fleet exposes readable values and sorting in the compact ledger", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 756 });
+  await installFixtureRoutes(page, { positionsKind: "fleet" });
+  await openPortfolio(page, "/fleet");
+
+  const grid = page.getByTestId("fleet-virtual-list");
+  const order = page.getByTestId("fleet-mobile-sort-dir");
+  await expect(grid.getByRole("row", { selected: true })).toContainText("Realizable exit (USDC)");
+  await page.getByRole("combobox", { name: "Sort by" }).selectOption("markBase");
+  await expect(order).toHaveAttribute("aria-pressed", "false");
+  await expect(order).toContainText(/Descending/i);
+  await order.click();
+  await expect(order).toHaveAttribute("aria-pressed", "true");
+  await expect(order).toContainText(/Ascending/i);
+  expect(await grid.evaluate((element) => element.scrollWidth)).toBe(await grid.evaluate((element) => element.clientWidth));
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+});

@@ -1,0 +1,524 @@
+[
+  {
+    "name": "01-grow-backing-and-redeploy",
+    "strategy": "grow_backing",
+    "snapshot": {
+      "horizon_seconds": 2592000,
+      "fresh": true,
+      "seconds_since_settlement": 604800,
+      "piggyback": false,
+      "conversion_fee_bps": 10,
+      "execution_cost": 4000,
+      "markets": {
+        "nvdac": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 1
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 1
+          }
+        },
+        "usdc": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 100
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 100
+          }
+        }
+      },
+      "legs": {
+        "backing": {
+          "balance": 140000000,
+          "horizon_return_bps": 300
+        },
+        "credit": {
+          "balance": 5050000000,
+          "horizon_return_bps": 50,
+          "unreserved_interest": 50000000
+        },
+        "carry": {
+          "balance": 5200000000,
+          "horizon_return_bps": 150,
+          "undistributed_yield": 200000000,
+          "withdrawable": 200000000
+        }
+      },
+      "financing": {
+        "oracle_debt_per_collateral": {
+          "numerator": 100,
+          "denominator": 1
+        },
+        "stressed_debt_per_collateral": {
+          "numerator": 80,
+          "denominator": 1
+        },
+        "liquidation_threshold_bps": 7800,
+        "available_borrow_and_deploy": 100000000,
+        "max_post_debt": 6000000000,
+        "incremental_cost": 500
+      }
+    }
+  },
+  {
+    "name": "02-grow-backing-only-negative-spread",
+    "strategy": "grow_backing",
+    "snapshot": {
+      "horizon_seconds": 2592000,
+      "fresh": true,
+      "seconds_since_settlement": 604800,
+      "piggyback": false,
+      "conversion_fee_bps": 10,
+      "execution_cost": 4000,
+      "markets": {
+        "nvdac": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 1
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 1
+          }
+        },
+        "usdc": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 100
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 100
+          }
+        }
+      },
+      "legs": {
+        "backing": {
+          "balance": 140000000,
+          "horizon_return_bps": 300
+        },
+        "credit": {
+          "balance": 5050000000,
+          "horizon_return_bps": 250,
+          "unreserved_interest": 50000000
+        },
+        "carry": {
+          "balance": 5200000000,
+          "horizon_return_bps": 150,
+          "undistributed_yield": 200000000,
+          "withdrawable": 200000000
+        }
+      },
+      "financing": {
+        "oracle_debt_per_collateral": {
+          "numerator": 100,
+          "denominator": 1
+        },
+        "stressed_debt_per_collateral": {
+          "numerator": 80,
+          "denominator": 1
+        },
+        "liquidation_threshold_bps": 7800,
+        "available_borrow_and_deploy": 100000000,
+        "max_post_debt": 6000000000,
+        "incremental_cost": 500
+      }
+    }
+  },
+  {
+    "name": "03-grow-backing-only-stressed-health",
+    "strategy": "grow_backing",
+    "snapshot": {
+      "horizon_seconds": 2592000,
+      "fresh": true,
+      "seconds_since_settlement": 604800,
+      "piggyback": false,
+      "conversion_fee_bps": 10,
+      "execution_cost": 4000,
+      "markets": {
+        "nvdac": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 1
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 1
+          }
+        },
+        "usdc": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 100
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 100
+          }
+        }
+      },
+      "legs": {
+        "backing": {
+          "balance": 140000000,
+          "horizon_return_bps": 300
+        },
+        "credit": {
+          "balance": 5050000000,
+          "horizon_return_bps": 50,
+          "unreserved_interest": 50000000
+        },
+        "carry": {
+          "balance": 5200000000,
+          "horizon_return_bps": 150,
+          "undistributed_yield": 200000000,
+          "withdrawable": 200000000
+        }
+      },
+      "financing": {
+        "oracle_debt_per_collateral": {
+          "numerator": 100,
+          "denominator": 1
+        },
+        "stressed_debt_per_collateral": {
+          "numerator": 60,
+          "denominator": 1
+        },
+        "liquidation_threshold_bps": 7800,
+        "available_borrow_and_deploy": 100000000,
+        "max_post_debt": 6000000000,
+        "incremental_cost": 500
+      }
+    }
+  },
+  {
+    "name": "04-trigger-not-due",
+    "strategy": "grow_backing",
+    "snapshot": {
+      "horizon_seconds": 2592000,
+      "fresh": true,
+      "seconds_since_settlement": 21600,
+      "piggyback": false,
+      "conversion_fee_bps": 10,
+      "execution_cost": 4000,
+      "markets": {
+        "nvdac": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 1
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 1
+          }
+        },
+        "usdc": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 100
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 100
+          }
+        }
+      },
+      "legs": {
+        "backing": {
+          "balance": 140000000,
+          "horizon_return_bps": 300
+        },
+        "credit": {
+          "balance": 5050000000,
+          "horizon_return_bps": 50,
+          "unreserved_interest": 50000000
+        },
+        "carry": {
+          "balance": 5200000000,
+          "horizon_return_bps": 150,
+          "undistributed_yield": 200000000,
+          "withdrawable": 200000000
+        }
+      },
+      "financing": {
+        "oracle_debt_per_collateral": {
+          "numerator": 100,
+          "denominator": 1
+        },
+        "stressed_debt_per_collateral": {
+          "numerator": 80,
+          "denominator": 1
+        },
+        "liquidation_threshold_bps": 7800,
+        "available_borrow_and_deploy": 100000000,
+        "max_post_debt": 6000000000,
+        "incremental_cost": 500
+      }
+    }
+  },
+  {
+    "name": "05-trigger-due-but-wait-wins",
+    "strategy": "grow_backing",
+    "snapshot": {
+      "horizon_seconds": 2592000,
+      "fresh": true,
+      "seconds_since_settlement": 604800,
+      "piggyback": false,
+      "conversion_fee_bps": 10,
+      "execution_cost": 32000,
+      "markets": {
+        "nvdac": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 1
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 1
+          }
+        },
+        "usdc": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 100
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 100
+          }
+        }
+      },
+      "legs": {
+        "backing": {
+          "balance": 140000000,
+          "horizon_return_bps": 300
+        },
+        "credit": {
+          "balance": 5050000000,
+          "horizon_return_bps": 50,
+          "unreserved_interest": 50000000
+        },
+        "carry": {
+          "balance": 5200000000,
+          "horizon_return_bps": 150,
+          "undistributed_yield": 200000000,
+          "withdrawable": 200000000
+        }
+      },
+      "financing": {
+        "oracle_debt_per_collateral": {
+          "numerator": 100,
+          "denominator": 1
+        },
+        "stressed_debt_per_collateral": {
+          "numerator": 80,
+          "denominator": 1
+        },
+        "liquidation_threshold_bps": 7800,
+        "available_borrow_and_deploy": 100000000,
+        "max_post_debt": 6000000000,
+        "incremental_cost": 500
+      }
+    }
+  },
+  {
+    "name": "06-piggyback-reduces-cost",
+    "strategy": "grow_backing",
+    "snapshot": {
+      "horizon_seconds": 2592000,
+      "fresh": true,
+      "seconds_since_settlement": 21600,
+      "piggyback": true,
+      "conversion_fee_bps": 10,
+      "execution_cost": 1000,
+      "markets": {
+        "nvdac": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 1
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 1
+          }
+        },
+        "usdc": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 100
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 100
+          }
+        }
+      },
+      "legs": {
+        "backing": {
+          "balance": 140000000,
+          "horizon_return_bps": 300
+        },
+        "credit": {
+          "balance": 5050000000,
+          "horizon_return_bps": 50,
+          "unreserved_interest": 50000000
+        },
+        "carry": {
+          "balance": 5200000000,
+          "horizon_return_bps": 150,
+          "undistributed_yield": 200000000,
+          "withdrawable": 200000000
+        }
+      },
+      "financing": {
+        "oracle_debt_per_collateral": {
+          "numerator": 100,
+          "denominator": 1
+        },
+        "stressed_debt_per_collateral": {
+          "numerator": 80,
+          "denominator": 1
+        },
+        "liquidation_threshold_bps": 7800,
+        "available_borrow_and_deploy": 100000000,
+        "max_post_debt": 6000000000,
+        "incremental_cost": 500
+      }
+    }
+  },
+  {
+    "name": "07-layered-fills-conserve-proceeds",
+    "strategy": "split_layer_returns",
+    "snapshot": {
+      "horizon_seconds": 2592000,
+      "fresh": true,
+      "seconds_since_settlement": 604800,
+      "piggyback": false,
+      "conversion_fee_bps": 20,
+      "execution_cost": 1000000000000000,
+      "markets": {
+        "weth": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 1
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 1
+          }
+        },
+        "wsteth": {
+          "mark": {
+            "numerator": 5,
+            "denominator": 4
+          },
+          "horizon_mark": {
+            "numerator": 5,
+            "denominator": 4
+          }
+        },
+        "reward": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 100
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 100
+          }
+        }
+      },
+      "legs": {
+        "lp": {
+          "balance": 5000000000000000000,
+          "horizon_return_bps": 25,
+          "undistributed_yield": 2000000000000000000,
+          "withdrawable": 2000000000000000000,
+          "rewards": [
+            {
+              "receipt": "lp#1",
+              "asset": "reward",
+              "amount": 2000000000000000000,
+              "status": "settled"
+            },
+            {
+              "receipt": "merkl-pending",
+              "asset": "reward",
+              "amount": 12000000000000000000,
+              "status": "pending"
+            }
+          ]
+        },
+        "tranche": {
+          "balance": 1000000000000000000,
+          "horizon_return_bps": 20,
+          "undistributed_yield": 500000000000000000,
+          "withdrawable": 500000000000000000,
+          "rewards": [
+            {
+              "receipt": "tranche#1",
+              "asset": "reward",
+              "amount": 1000000000000000000,
+              "status": "settled"
+            },
+            {
+              "receipt": "merkl-reported",
+              "asset": "reward",
+              "amount": 8000000000000000000,
+              "status": "reported"
+            }
+          ]
+        },
+        "staking": {
+          "balance": 0,
+          "horizon_return_bps": 200
+        },
+        "reserve": {
+          "balance": 0,
+          "horizon_return_bps": 0
+        }
+      }
+    }
+  },
+  {
+    "name": "08-borrow-incentive-pays-debt",
+    "strategy": "repay_from_rewards",
+    "snapshot": {
+      "horizon_seconds": 2592000,
+      "fresh": true,
+      "seconds_since_settlement": 86400,
+      "piggyback": false,
+      "conversion_fee_bps": 25,
+      "execution_cost": 1000000,
+      "markets": {
+        "usdc": {
+          "mark": {
+            "numerator": 1,
+            "denominator": 1
+          },
+          "horizon_mark": {
+            "numerator": 1,
+            "denominator": 1
+          }
+        }
+      },
+      "legs": {
+        "borrow": {
+          "balance": 3000000000,
+          "horizon_return_bps": 200,
+          "rewards": [
+            {
+              "receipt": "borrow#1",
+              "asset": "usdc",
+              "amount": 100000000,
+              "status": "settled"
+            }
+          ]
+        }
+      }
+    }
+  }
+]

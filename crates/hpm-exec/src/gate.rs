@@ -1,22 +1,45 @@
-//! Pre-Broadcast Safety Gate enforcing `FC-01` and `FC-07` (`R2-B2`).
+//! Pre-Broadcast Safety Gate enforcing `FC-01` and `FC-07` (`R2-B2`), and the executable gate of
+//! the desired-state engine (design §5.10, §7.3).
 //!
 //! Verifies `ExecutionId` byte-identity, live `SimulationCertificate` freshness, and store-backed
-//! serialized [`BoundarySubmissionClaim`] handles live against [`CrossChainSagaStore`].
+//! serialized [`BoundarySubmissionClaim`] handles live against [`CrossChainSagaStore`]. For a
+//! sealed executable of an approved plan, [`verify_executable_gate`] builds the
+//! [`ExecutableAuthorization`] that `Broadcaster::submit_executable` requires, and
+//! [`verify_reprice`] and [`verify_cancel`] build the [`ReplacementAuthorization`] of a re-price
+//! or a cancel at the same nonce.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, B256, U256};
 use hpm_bridge::{ActiveSubmissionClaimRecord, BoundarySubmissionClaim, CrossChainSagaStore};
-use hpm_domain::{AssetKind, BoundaryId, Chain, ExecutionId, SimulationCertificate};
+use hpm_domain::{
+    AssetKind, BlockRef, BoundaryId, CanonicalWriter, Chain, ExecutableId, ExecutionId, IntentId,
+    RunId, SimulationCertificate,
+};
+use hpm_execution_ir::model::{
+    ApprovedExecutable, EoaTx, ExportNonce, FeeCeiling, GateCertificate, PendingRecord,
+    PendingState, PlanApproval, SealedExecutable,
+};
 use hpm_execution_ir::{LoweredBundle, LoweredPayload};
-use hpm_kernel::{ApprovalCheckResult, ReceiptGate, evaluate_approval_gate};
+use hpm_kernel::{
+    ApprovalCheckResult, GateFreshness, ReceiptGate, evaluate_approval_gate,
+    evaluate_gate_freshness,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::error::ExecError;
-use crate::journal::PersistedBoundaryClaimRef;
+use crate::error::{
+    ApprovalMismatchReason, CeilingBreach, EnvelopeField, ExecError, ExpiryWitness, FeeKind,
+    GateFailureReason, OrderFailureReason,
+};
+use crate::journal::{
+    AttemptKind, ExecutionJournal, PersistedBoundaryClaimRef, SupersededAttempt, TxJournalState,
+    executable_row, min_replacement_fee_bump,
+};
+use crate::signer::{CANCEL_GAS_LIMIT, SignedEnvelope, TxFees, cancel_tx, eoa_tx};
 
 const ERC20_APPROVE_SELECTOR: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
+const ERC20_INCREASE_ALLOWANCE_SELECTOR: [u8; 4] = [0x39, 0x50, 0x93, 0x51];
 const ERC20_TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
 const ERC20_TRANSFER_FROM_SELECTOR: [u8; 4] = [0x23, 0xb8, 0x72, 0xdd];
 
@@ -47,6 +70,7 @@ pub struct VerifiedExecutionTicket {
     tx_count: u32,
     expires_at_unix_secs: u64,
     min_boundary_approval_expires_at: Option<u64>,
+    min_expiring_boundary_id: Option<BoundaryId>,
     required_boundaries: Vec<BoundaryId>,
     boundary_claim_refs: Vec<PersistedBoundaryClaimRef>,
 }
@@ -139,8 +163,12 @@ impl VerifiedExecutionTicket {
         if let Some(boundary_exp) = self.min_boundary_approval_expires_at
             && now_unix_secs >= boundary_exp
         {
+            let boundary_id = match self.min_expiring_boundary_id {
+                Some(id) => id,
+                None => BoundaryId(0),
+            };
             return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id: BoundaryId(0),
+                boundary_id,
                 detail: Cow::Borrowed(
                     "post-async saga approval expired before transaction submission",
                 ),
@@ -267,7 +295,7 @@ pub fn verify_pre_broadcast_gate(
         });
     }
 
-    let (receipt_gate, min_boundary_approval_expires_at, claim_refs) =
+    let (receipt_gate, min_boundary_approval_expires_at, min_expiring_boundary_id, claim_refs) =
         if bundle.wave > 0 || !bundle.required_boundaries.is_empty() {
             let Some(store) = saga_store else {
                 let first_b = bundle
@@ -279,7 +307,7 @@ pub fn verify_pre_broadcast_gate(
                     boundary_id: first_b,
                 });
             };
-            let (min_exp, refs) = verify_required_boundaries_live(
+            let verified = verify_required_boundaries_live(
                 bundle,
                 cert,
                 exec_id,
@@ -287,9 +315,13 @@ pub fn verify_pre_broadcast_gate(
                 store,
                 boundary_claims,
             )?;
-            (ReceiptGate::Settled, min_exp, refs)
+            let (exp_ts, exp_id) = match verified.min_expiry {
+                Some((id, ts)) => (Some(ts), Some(id)),
+                None => (None, None),
+            };
+            (ReceiptGate::Settled, exp_ts, exp_id, verified.claim_refs)
         } else {
-            (ReceiptGate::NotRequired, None, Vec::new())
+            (ReceiptGate::NotRequired, None, None, Vec::new())
         };
 
     let kernel_result = evaluate_approval_gate(
@@ -317,6 +349,7 @@ pub fn verify_pre_broadcast_gate(
         tx_count,
         expires_at_unix_secs: cert.expires_at_unix_secs,
         min_boundary_approval_expires_at,
+        min_expiring_boundary_id,
         required_boundaries: Vec::from(bundle.required_boundaries.as_slice()),
         boundary_claim_refs: claim_refs,
     })
@@ -331,7 +364,7 @@ pub fn verify_pre_broadcast_gate(
 /// to already have bound signed envelope hashes for a specific `(tx_index, expected_tx_hash)`
 /// (`R4-M1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaimBindingCheck {
+pub(crate) enum ClaimBindingCheck<'a> {
     /// Used immediately BEFORE atomic journaling + authenticated envelope binding inside
     /// `Broadcaster::broadcast_bundle`.
     AllowUnbound,
@@ -342,6 +375,18 @@ pub(crate) enum ClaimBindingCheck {
         tx_index: u32,
         /// Exact expected `keccak256(raw_eip2718)` hash bound onto the claim at `tx_index`.
         expected_tx_hash: B256,
+    },
+    /// Used BEFORE re-binding a crash-interrupted `ReservedPendingBroadcast` fee-bump replacement
+    /// in `Broadcaster::replace_unconfirmed_entry`: accepts the claim as pre-authenticated when
+    /// EITHER `expected_tx_hash` OR a persisted `superseded_attempts` hash is already bound at
+    /// `tx_index`. Post-bind verification STILL enforces strict [`Self::RequireBoundTx`].
+    RequireBoundTxOrSuperseded {
+        /// Zero-based transaction index within the bundle.
+        tx_index: u32,
+        /// Currently staged `keccak256(raw_eip2718)` hash in the journal entry.
+        expected_tx_hash: B256,
+        /// Previously attempted hashes superseded by `expected_tx_hash` on the same `(sender, nonce)`.
+        superseded_attempts: &'a [SupersededAttempt],
     },
 }
 
@@ -360,7 +405,7 @@ pub(crate) fn verify_persisted_claims_live(
     claim_refs: &[PersistedBoundaryClaimRef],
     saga_store: Option<&CrossChainSagaStore>,
     now_unix_secs: u64,
-    binding_check: ClaimBindingCheck,
+    binding_check: ClaimBindingCheck<'_>,
 ) -> Result<(), ExecError> {
     if wave == 0 && required_boundaries.is_empty() && claim_refs.is_empty() {
         return Ok(());
@@ -418,25 +463,47 @@ pub(crate) fn verify_persisted_claims_live(
                 ),
             });
         }
-        if let ClaimBindingCheck::RequireBoundTx {
-            tx_index,
-            expected_tx_hash,
-        } = binding_check
-        {
-            let idx = usize::try_from(tx_index).unwrap_or(usize::MAX);
-            if !live.envelopes_authenticated
-                || live.bound_tx_hashes.get(idx) != Some(&expected_tx_hash)
-            {
-                return Err(ExecError::InvalidBoundaryReservation {
-                    boundary_id: req_b,
-                    detail: Cow::Borrowed(
-                        "Wave 1+ submission claim is not cryptographically bound to this exact signed envelope hash; bind or reauthenticate envelopes before sending/resuming",
-                    ),
-                });
+        match binding_check {
+            ClaimBindingCheck::AllowUnbound => {}
+            ClaimBindingCheck::RequireBoundTx {
+                tx_index,
+                expected_tx_hash,
+            } => {
+                if !live.is_tx_hash_bound_at(tx_index, expected_tx_hash) {
+                    return Err(ExecError::InvalidBoundaryReservation {
+                        boundary_id: req_b,
+                        detail: Cow::Borrowed(
+                            "Wave 1+ submission claim is not cryptographically bound to this exact signed envelope hash; bind or reauthenticate envelopes before sending/resuming",
+                        ),
+                    });
+                }
+            }
+            ClaimBindingCheck::RequireBoundTxOrSuperseded {
+                tx_index,
+                expected_tx_hash,
+                superseded_attempts,
+            } => {
+                let bound = live.is_tx_hash_bound_at(tx_index, expected_tx_hash)
+                    || superseded_attempts
+                        .iter()
+                        .any(|prev| live.is_tx_hash_bound_at(tx_index, prev.tx_hash));
+                if !bound {
+                    return Err(ExecError::InvalidBoundaryReservation {
+                        boundary_id: req_b,
+                        detail: Cow::Borrowed(
+                            "Wave 1+ submission claim is not bound to the staged replacement or any superseded attempt hash",
+                        ),
+                    });
+                }
             }
         }
     }
     Ok(())
+}
+
+struct VerifiedBoundaryClaims {
+    min_expiry: Option<(BoundaryId, u64)>,
+    claim_refs: Vec<PersistedBoundaryClaimRef>,
 }
 
 fn verify_required_boundaries_live(
@@ -446,7 +513,7 @@ fn verify_required_boundaries_live(
     now_unix_secs: u64,
     saga_store: &CrossChainSagaStore,
     boundary_claims: &[BoundarySubmissionClaim],
-) -> Result<(Option<u64>, Vec<PersistedBoundaryClaimRef>), ExecError> {
+) -> Result<VerifiedBoundaryClaims, ExecError> {
     if bundle.required_boundaries.is_empty() {
         return Err(ExecError::InvalidBoundaryReservation {
             boundary_id: BoundaryId(0),
@@ -466,7 +533,7 @@ fn verify_required_boundaries_live(
         }
     }
 
-    let mut min_expiry: Option<u64> = None;
+    let mut min_expiry: Option<(BoundaryId, u64)> = None;
     let mut live_claims: Vec<ActiveSubmissionClaimRecord> =
         Vec::with_capacity(bundle.required_boundaries.len());
     let mut claim_refs: Vec<PersistedBoundaryClaimRef> =
@@ -517,7 +584,10 @@ fn verify_required_boundaries_live(
             });
         }
         let exp = live.approval_expires_at_unix_secs;
-        min_expiry = Some(min_expiry.map_or(exp, |cur| cur.min(exp)));
+        min_expiry = Some(match min_expiry {
+            Some((cur_id, cur_exp)) if cur_exp <= exp => (cur_id, cur_exp),
+            _ => (required_id, exp),
+        });
         claim_refs.push(PersistedBoundaryClaimRef {
             boundary_id: required_id,
             saga_id: live.saga_id,
@@ -529,7 +599,10 @@ fn verify_required_boundaries_live(
     }
 
     verify_bundle_debits_within_approved_spend(bundle, &live_claims)?;
-    Ok((min_expiry, claim_refs))
+    Ok(VerifiedBoundaryClaims {
+        min_expiry,
+        claim_refs,
+    })
 }
 
 fn verify_bundle_debits_within_approved_spend(
@@ -589,43 +662,62 @@ fn verify_bundle_debits_within_approved_spend(
 }
 
 fn compute_bundle_native_debit(bundle: &LoweredBundle) -> Result<U256, ExecError> {
-    let mut tx_sum = U256::ZERO;
-    for tx in &bundle.transactions {
-        tx_sum = tx_sum
-            .checked_add(tx.value)
+    let tx_sum = sum_native(
+        bundle.transactions.iter().map(|tx| tx.value),
+        "bundle transaction native value sum overflow",
+    )?;
+    Ok(tx_sum.max(payload_native_value(&bundle.payload)?))
+}
+
+/// Native value the calls of a sealed payload forward.
+///
+/// Every payload kind is named, so a new kind cannot skip the debit check (design §5.10). The
+/// commands of a program payload run inside one contract call and their values are not decoded
+/// here; the transaction values still count in [`compute_bundle_native_debit`].
+#[deny(clippy::wildcard_enum_match_arm)]
+fn payload_native_value(payload: &LoweredPayload) -> Result<U256, ExecError> {
+    match payload {
+        LoweredPayload::Multicall3 { calls } => sum_native(
+            calls.iter().map(|call| call.value),
+            "bundle multicall native value sum overflow",
+        ),
+        LoweredPayload::RawCalldata { txs } => sum_native(
+            txs.iter().map(|tx| tx.value),
+            "bundle raw tx native value sum overflow",
+        ),
+        LoweredPayload::Weiroll { .. } | LoweredPayload::Makina { .. } => Ok(U256::ZERO),
+    }
+}
+
+/// Calls `visit` with the target and calldata of every call of a sealed payload; every payload
+/// kind is named, as in [`payload_native_value`].
+#[deny(clippy::wildcard_enum_match_arm)]
+fn for_each_payload_call(
+    payload: &LoweredPayload,
+    mut visit: impl FnMut(Address, &[u8]) -> Result<(), ExecError>,
+) -> Result<(), ExecError> {
+    match payload {
+        LoweredPayload::Multicall3 { calls } => calls
+            .iter()
+            .try_for_each(|call| visit(call.target, call.call_data.as_ref())),
+        LoweredPayload::RawCalldata { txs } => txs
+            .iter()
+            .try_for_each(|tx| visit(tx.to, tx.call_data.as_ref())),
+        LoweredPayload::Weiroll { .. } | LoweredPayload::Makina { .. } => Ok(()),
+    }
+}
+
+fn sum_native(
+    mut values: impl Iterator<Item = U256>,
+    overflow: &'static str,
+) -> Result<U256, ExecError> {
+    values.try_fold(U256::ZERO, |acc, value| {
+        acc.checked_add(value)
             .ok_or(ExecError::InvalidBoundaryReservation {
                 boundary_id: BoundaryId(0),
-                detail: Cow::Borrowed("bundle transaction native value sum overflow"),
-            })?;
-    }
-    let payload_sum = match &bundle.payload {
-        LoweredPayload::Multicall3 { calls } => {
-            let mut acc = U256::ZERO;
-            for call in calls {
-                acc = acc
-                    .checked_add(call.value)
-                    .ok_or(ExecError::InvalidBoundaryReservation {
-                        boundary_id: BoundaryId(0),
-                        detail: Cow::Borrowed("bundle multicall native value sum overflow"),
-                    })?;
-            }
-            acc
-        }
-        LoweredPayload::RawCalldata { txs } => {
-            let mut acc = U256::ZERO;
-            for tx in txs {
-                acc = acc
-                    .checked_add(tx.value)
-                    .ok_or(ExecError::InvalidBoundaryReservation {
-                        boundary_id: BoundaryId(0),
-                        detail: Cow::Borrowed("bundle raw tx native value sum overflow"),
-                    })?;
-            }
-            acc
-        }
-        _ => U256::ZERO,
-    };
-    Ok(tx_sum.max(payload_sum))
+                detail: Cow::Borrowed(overflow),
+            })
+    })
 }
 
 fn verify_bundle_erc20_debits(
@@ -643,36 +735,192 @@ fn verify_bundle_erc20_debits(
     }
     let mut payload_debits: BTreeMap<Address, U256> = BTreeMap::new();
     match &bundle.payload {
-        LoweredPayload::Multicall3 { calls } => {
-            for call in calls {
-                check_single_erc20_call(
-                    call.target,
-                    call.call_data.as_ref(),
-                    approved_erc20,
-                    &mut payload_debits,
+        LoweredPayload::Multicall3 { .. } | LoweredPayload::RawCalldata { .. } => {
+            for_each_payload_call(&bundle.payload, |target, calldata| {
+                check_single_erc20_call(target, calldata, approved_erc20, &mut payload_debits)
+            })
+        }
+        LoweredPayload::Weiroll { commands, state }
+        | LoweredPayload::Makina {
+            commands, state, ..
+        } => verify_weiroll_erc20_commands(commands, state, approved_erc20, &mut payload_debits),
+    }
+}
+
+fn verify_weiroll_erc20_commands(
+    commands: &[B256],
+    state: &[bytes::Bytes],
+    approved_erc20: &BTreeMap<Address, (BoundaryId, U256)>,
+    cumulative_debits: &mut BTreeMap<Address, U256>,
+) -> Result<(), ExecError> {
+    const WEIROLL_FORBIDDEN_UNPINNED_BITS_MASK: u8 = 0x3C;
+    const WEIROLL_EXTENDED_FLAG: u8 = 0x40;
+    const WEIROLL_NO_OUTPUT: u8 = 0xFF;
+
+    let default_boundary = approved_erc20
+        .values()
+        .next()
+        .map_or(BoundaryId(0), |&(id, _)| id);
+    let mut mutated_slots_mask: u128 = 0;
+    let mut cmd_idx = 0usize;
+
+    while let Some(cmd) = commands.get(cmd_idx) {
+        let raw = cmd.as_slice();
+        let flags = raw.get(4).copied().unwrap_or(0);
+        let is_extended = (flags & WEIROLL_EXTENDED_FLAG) != 0;
+        let next_idx = if is_extended {
+            cmd_idx.saturating_add(2)
+        } else {
+            cmd_idx.saturating_add(1)
+        };
+        if (flags & WEIROLL_FORBIDDEN_UNPINNED_BITS_MASK) != 0 {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: default_boundary,
+                detail: Cow::Borrowed(
+                    "Weiroll/Makina command sets forbidden unpinned-calldata flag bits (0x3C)",
+                ),
+            });
+        }
+        if is_extended && commands.get(cmd_idx.saturating_add(1)).is_none() {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: default_boundary,
+                detail: Cow::Borrowed(
+                    "extended Weiroll/Makina command is missing its trailing descriptor word",
+                ),
+            });
+        }
+
+        if let (Some(sel), Some(target_bytes)) = (raw.get(0..4), raw.get(12..32)) {
+            let target = Address::from_slice(target_bytes);
+            if let Some(&(boundary_id, max_approved)) = approved_erc20.get(&target)
+                && let Some(abi_amount_arg_index) = erc20_amount_arg_index(sel)
+            {
+                let amount = decode_weiroll_erc20_amount(
+                    raw,
+                    flags,
+                    abi_amount_arg_index,
+                    mutated_slots_mask,
+                    state,
+                    boundary_id,
+                )?;
+                accumulate_erc20_debit(
+                    target,
+                    boundary_id,
+                    amount,
+                    max_approved,
+                    cumulative_debits,
+                    "bundle Weiroll/Makina ERC-20 debit exceeds approved boundary spend",
                 )?;
             }
         }
-        LoweredPayload::RawCalldata { txs } => {
-            for tx in txs {
-                check_single_erc20_call(
-                    tx.to,
-                    tx.call_data.as_ref(),
-                    approved_erc20,
-                    &mut payload_debits,
-                )?;
+
+        let out_slot = raw.get(11).copied().unwrap_or(WEIROLL_NO_OUTPUT);
+        if out_slot != WEIROLL_NO_OUTPUT {
+            let slot_index = out_slot & 0x7F;
+            if slot_index < 127 {
+                mutated_slots_mask |= 1u128 << slot_index;
             }
         }
-        _ => {}
+        cmd_idx = next_idx;
     }
     Ok(())
+}
+
+fn decode_weiroll_erc20_amount(
+    raw: &[u8],
+    flags: u8,
+    abi_amount_arg_index: usize,
+    mutated_slots_mask: u128,
+    state: &[bytes::Bytes],
+    boundary_id: BoundaryId,
+) -> Result<U256, ExecError> {
+    const WEIROLL_CALLTYPE_MASK: u8 = 0x03;
+    const WEIROLL_CALLTYPE_CALL_WITH_VALUE: u8 = 0x03;
+    const WEIROLL_EXTENDED_FLAG: u8 = 0x40;
+    const WEIROLL_DYNAMIC_FLAG: u8 = 0x80;
+    const WEIROLL_END_OF_ARGS: u8 = 0xFF;
+    const WEIROLL_RESERVED_SLOT: u8 = 0x7F;
+    const INLINE_ARGS_OFFSET: usize = 5;
+
+    if (flags & WEIROLL_EXTENDED_FLAG) != 0 {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id,
+            detail: Cow::Borrowed(
+                "extended Weiroll/Makina ERC-20 debit command cannot be statically bounded",
+            ),
+        });
+    }
+    // Match `hpm-lowering/src/weiroll.rs::encode_weiroll_call_args`: `CallWithValue` (`0x03`)
+    // prepends a native-value slot descriptor at descriptor index 0 (byte 5), shifting every ABI
+    // argument descriptor right by 1 byte (`Call`/`DelegateCall`/`StaticCall` do not).
+    let value_slot_offset =
+        usize::from((flags & WEIROLL_CALLTYPE_MASK) == WEIROLL_CALLTYPE_CALL_WITH_VALUE);
+    let amount_arg_byte = INLINE_ARGS_OFFSET
+        .saturating_add(value_slot_offset)
+        .saturating_add(abi_amount_arg_index);
+    let slot_byte = raw
+        .get(amount_arg_byte)
+        .copied()
+        .unwrap_or(WEIROLL_END_OF_ARGS);
+    if slot_byte == WEIROLL_END_OF_ARGS || slot_byte == WEIROLL_RESERVED_SLOT {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id,
+            detail: Cow::Borrowed(
+                "Weiroll/Makina ERC-20 debit command is missing its amount argument slot",
+            ),
+        });
+    }
+    if (slot_byte & WEIROLL_DYNAMIC_FLAG) != 0 {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id,
+            detail: Cow::Borrowed(
+                "dynamic Weiroll/Makina ERC-20 debit slot cannot be statically bounded",
+            ),
+        });
+    }
+    if (mutated_slots_mask & (1u128 << slot_byte)) != 0 {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id,
+            detail: Cow::Borrowed("Weiroll/Makina ERC-20 debit reads runtime-mutated return slot"),
+        });
+    }
+    let Some(slot_bytes) = state.get(usize::from(slot_byte)) else {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id,
+            detail: Cow::Borrowed(
+                "Weiroll/Makina ERC-20 debit references out-of-bounds state slot",
+            ),
+        });
+    };
+    let Ok(word): Result<[u8; 32], _> = slot_bytes.as_ref().try_into() else {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id,
+            detail: Cow::Borrowed(
+                "Weiroll/Makina ERC-20 debit state slot is not a 32-byte U256 word",
+            ),
+        });
+    };
+    Ok(U256::from_be_bytes(word))
+}
+
+fn erc20_amount_arg_index(sel: &[u8]) -> Option<usize> {
+    if sel == ERC20_APPROVE_SELECTOR
+        || sel == ERC20_INCREASE_ALLOWANCE_SELECTOR
+        || sel == ERC20_TRANSFER_SELECTOR
+    {
+        Some(1)
+    } else if sel == ERC20_TRANSFER_FROM_SELECTOR {
+        Some(2)
+    } else {
+        None
+    }
 }
 
 fn check_single_erc20_call(
     target: Address,
     calldata: &[u8],
     approved_erc20: &BTreeMap<Address, (BoundaryId, U256)>,
-    cumulative_transfers: &mut BTreeMap<Address, U256>,
+    cumulative_debits: &mut BTreeMap<Address, U256>,
 ) -> Result<(), ExecError> {
     let Some(&(boundary_id, max_approved)) = approved_erc20.get(&target) else {
         return Ok(());
@@ -680,53 +928,76 @@ fn check_single_erc20_call(
     let Some(sel) = calldata.get(..4) else {
         return Ok(());
     };
-    if sel == ERC20_APPROVE_SELECTOR {
-        if let Some(amt) = decode_abi_u256_word(calldata, 36)
-            && amt > max_approved
-        {
+    if sel == ERC20_APPROVE_SELECTOR || sel == ERC20_INCREASE_ALLOWANCE_SELECTOR {
+        let Some(amt) = decode_abi_u256_word(calldata, 36) else {
             return Err(ExecError::InvalidBoundaryReservation {
                 boundary_id,
                 detail: Cow::Borrowed(
-                    "bundle ERC-20 approve amount exceeds approved boundary spend",
+                    "truncated ERC-20 approve/increaseAllowance calldata (< 68 bytes)",
                 ),
             });
-        }
+        };
+        accumulate_erc20_debit(
+            target,
+            boundary_id,
+            amt,
+            max_approved,
+            cumulative_debits,
+            "bundle ERC-20 approve/debit exceeds approved boundary spend",
+        )?;
     } else if sel == ERC20_TRANSFER_SELECTOR {
-        if let Some(amt) = decode_abi_u256_word(calldata, 36) {
-            accumulate_erc20_transfer(
-                target,
+        let Some(amt) = decode_abi_u256_word(calldata, 36) else {
+            return Err(ExecError::InvalidBoundaryReservation {
                 boundary_id,
-                amt,
-                max_approved,
-                cumulative_transfers,
-            )?;
-        }
-    } else if sel == ERC20_TRANSFER_FROM_SELECTOR
-        && let Some(amt) = decode_abi_u256_word(calldata, 68)
-    {
-        accumulate_erc20_transfer(target, boundary_id, amt, max_approved, cumulative_transfers)?;
+                detail: Cow::Borrowed("truncated ERC-20 transfer calldata (< 68 bytes)"),
+            });
+        };
+        accumulate_erc20_debit(
+            target,
+            boundary_id,
+            amt,
+            max_approved,
+            cumulative_debits,
+            "bundle ERC-20 transfer debit exceeds approved boundary spend",
+        )?;
+    } else if sel == ERC20_TRANSFER_FROM_SELECTOR {
+        let Some(amt) = decode_abi_u256_word(calldata, 68) else {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id,
+                detail: Cow::Borrowed("truncated ERC-20 transferFrom calldata (< 100 bytes)"),
+            });
+        };
+        accumulate_erc20_debit(
+            target,
+            boundary_id,
+            amt,
+            max_approved,
+            cumulative_debits,
+            "bundle ERC-20 transfer debit exceeds approved boundary spend",
+        )?;
     }
     Ok(())
 }
 
-fn accumulate_erc20_transfer(
+fn accumulate_erc20_debit(
     token: Address,
     boundary_id: BoundaryId,
     amount: U256,
     max_approved: U256,
-    cumulative_transfers: &mut BTreeMap<Address, U256>,
+    cumulative_debits: &mut BTreeMap<Address, U256>,
+    exceeded_detail: &'static str,
 ) -> Result<(), ExecError> {
-    let entry = cumulative_transfers.entry(token).or_insert(U256::ZERO);
+    let entry = cumulative_debits.entry(token).or_insert(U256::ZERO);
     *entry = entry
         .checked_add(amount)
         .ok_or(ExecError::InvalidBoundaryReservation {
             boundary_id,
-            detail: Cow::Borrowed("bundle ERC-20 transfer sum overflow"),
+            detail: Cow::Borrowed("bundle ERC-20 spend/approval sum overflow"),
         })?;
     if *entry > max_approved {
         return Err(ExecError::InvalidBoundaryReservation {
             boundary_id,
-            detail: Cow::Borrowed("bundle ERC-20 transfer debit exceeds approved boundary spend"),
+            detail: Cow::Borrowed(exceeded_detail),
         });
     }
     Ok(())
@@ -737,4 +1008,2345 @@ fn decode_abi_u256_word(calldata: &[u8], offset: usize) -> Option<U256> {
     let slice = calldata.get(offset..end)?;
     let arr: [u8; 32] = slice.try_into().ok()?;
     Some(U256::from_be_bytes(arr))
+}
+
+/// Most seconds a gate block's timestamp may be away from the clock, on either side (design §7.3
+/// step 3).
+pub const MAX_GATE_AGE_SECS: u64 = 120;
+
+/// One transaction at an approved executable's nonce that a gate authorised (design §5.10): what
+/// `Broadcaster::submit_executable` and `Broadcaster::submit_replacement` journal and send.
+///
+/// The fields are private and only the gates of this module build one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthorisedAttempt {
+    run: RunId,
+    intent: IntentId,
+    executable: ExecutableId,
+    step: u16,
+    chain: Chain,
+    sender: Address,
+    nonce: u64,
+    kind: AttemptKind,
+    expires_at_unix: u64,
+    signed_tx_hash: B256,
+    approved_fee_ceiling: FeeCeiling,
+}
+
+impl AuthorisedAttempt {
+    /// Attempt `kind` at `tx`'s nonce, sending `signed`, for `exe` of `approval`.
+    const fn new(
+        approval: &PlanApproval,
+        exe: &SealedExecutable,
+        tx: &EoaTx,
+        kind: AttemptKind,
+        signed: &SignedEnvelope,
+        approved_fee_ceiling: FeeCeiling,
+    ) -> Self {
+        Self {
+            run: approval.digest,
+            intent: approval.intent_id,
+            executable: exe.id,
+            step: exe.step,
+            chain: exe.chain,
+            sender: tx.from,
+            nonce: tx.nonce,
+            kind,
+            expires_at_unix: approval.expires_at_unix,
+            signed_tx_hash: signed.tx_hash(),
+            approved_fee_ceiling,
+        }
+    }
+
+    /// Approved EIP-1559 fee ceiling persisted alongside this attempt.
+    #[must_use]
+    pub const fn approved_fee_ceiling(&self) -> FeeCeiling {
+        self.approved_fee_ceiling
+    }
+
+    /// The run: the approval digest (DD-38).
+    #[must_use]
+    pub const fn run(&self) -> RunId {
+        self.run
+    }
+
+    /// The intent id of the approved plan.
+    #[must_use]
+    pub const fn intent(&self) -> IntentId {
+        self.intent
+    }
+
+    /// The executable.
+    #[must_use]
+    pub const fn executable(&self) -> ExecutableId {
+        self.executable
+    }
+
+    /// Its step in the run.
+    #[must_use]
+    pub const fn step(&self) -> u16 {
+        self.step
+    }
+
+    /// Its chain.
+    #[must_use]
+    pub const fn chain(&self) -> Chain {
+        self.chain
+    }
+
+    /// Its sender.
+    #[must_use]
+    pub const fn sender(&self) -> Address {
+        self.sender
+    }
+
+    /// Its account nonce.
+    #[must_use]
+    pub const fn nonce(&self) -> u64 {
+        self.nonce
+    }
+
+    /// A submit, a re-price or a cancel.
+    #[must_use]
+    pub const fn kind(&self) -> AttemptKind {
+        self.kind
+    }
+
+    /// When the approval expires.
+    #[must_use]
+    pub const fn expires_at_unix(&self) -> u64 {
+        self.expires_at_unix
+    }
+
+    /// Hash of the signed bytes authorised.
+    #[must_use]
+    pub const fn signed_tx_hash(&self) -> B256 {
+        self.signed_tx_hash
+    }
+
+    /// The time at or after which the attempt is not sent: the expiry for a submit or a
+    /// re-price; none for a cancel, which is only ever sent after it (DD-42).
+    #[must_use]
+    pub const fn send_before(&self) -> Option<u64> {
+        match self.kind {
+            AttemptKind::Submit | AttemptKind::Reprice => Some(self.expires_at_unix),
+            AttemptKind::Cancel => None,
+        }
+    }
+}
+
+/// Computes the canonical domain-separated BLAKE3 digest committing every field of a
+/// [`GateCertificate`] (`executable`, `intent`, `plan_block`, `gate_block`, `signed_tx_hash`,
+/// `gas_used`, and `outcome_digest`).
+#[must_use]
+pub fn compute_gate_certificate_digest(cert: &GateCertificate) -> B256 {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/gate-certificate-digest");
+    w.write_b256(cert.executable.0)
+        .write_b256(cert.intent.0)
+        .write_u64(cert.plan_block.chain.chain_id().0)
+        .write_u64(cert.plan_block.number)
+        .write_b256(cert.plan_block.hash)
+        .write_b256(cert.plan_block.parent_hash)
+        .write_b256(cert.plan_block.state_root)
+        .write_u64(cert.plan_block.timestamp)
+        .write_u64(cert.gate_block.chain.chain_id().0)
+        .write_u64(cert.gate_block.number)
+        .write_b256(cert.gate_block.hash)
+        .write_b256(cert.gate_block.parent_hash)
+        .write_b256(cert.gate_block.state_root)
+        .write_u64(cert.gate_block.timestamp)
+        .write_u64(u64::from(cert.signed_tx_hash.is_some()))
+        .write_b256(cert.signed_tx_hash.unwrap_or(B256::ZERO))
+        .write_u64(cert.gas_used)
+        .write_b256(cert.outcome_digest);
+    w.finalize()
+}
+
+/// Proof that one approved EOA executable passed its gate with these exact signed bytes (design
+/// §5.10, §7.3 step 7).
+///
+/// Only [`verify_executable_gate`] builds one, so `Broadcaster::submit_executable` journals and
+/// sends nothing the gate did not authorise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutableAuthorization {
+    attempt: AuthorisedAttempt,
+    gate_block: u64,
+    gate_timestamp: u64,
+    certificate_digest: B256,
+}
+
+impl ExecutableAuthorization {
+    /// The submit authorised.
+    #[must_use]
+    pub const fn attempt(&self) -> &AuthorisedAttempt {
+        &self.attempt
+    }
+
+    /// Number of the gate block.
+    #[must_use]
+    pub const fn gate_block(&self) -> u64 {
+        self.gate_block
+    }
+
+    /// Timestamp of the gate block. `Broadcaster::submit_executable` refuses to send once the
+    /// clock is more than [`MAX_GATE_AGE_SECS`] from it, as the gate did.
+    #[must_use]
+    pub const fn gate_timestamp(&self) -> u64 {
+        self.gate_timestamp
+    }
+
+    /// Authenticated BLAKE3 digest over all [`GateCertificate`] fields bound by the gate.
+    #[must_use]
+    pub const fn certificate_digest(&self) -> B256 {
+        self.certificate_digest
+    }
+}
+
+/// Proof that a re-price or a cancel may replace an executable's transaction at its nonce
+/// (design §5.10, DD-42), built only by [`verify_reprice`] and [`verify_cancel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplacementAuthorization {
+    attempt: AuthorisedAttempt,
+}
+
+impl ReplacementAuthorization {
+    /// The replacement authorised: an [`AttemptKind::Reprice`] or an [`AttemptKind::Cancel`],
+    /// never a submit.
+    #[must_use]
+    pub const fn attempt(&self) -> &AuthorisedAttempt {
+        &self.attempt
+    }
+}
+
+/// What replaces an executable's transaction at its nonce, so a [`ReplacementAuthorization`]
+/// cannot hold a submit.
+enum ReplacementKind {
+    Reprice,
+    Cancel,
+}
+
+impl ReplacementKind {
+    const fn attempt_kind(self) -> AttemptKind {
+        match self {
+            Self::Reprice => AttemptKind::Reprice,
+            Self::Cancel => AttemptKind::Cancel,
+        }
+    }
+}
+
+/// The gate before the signature of executable `exe` of an approved run takes effect (design
+/// §5.10, §7.3).
+///
+/// `signed` is the envelope `cert` certifies (`simulate_signed` of §7.3 step 6). The gate checks,
+/// refusing with:
+/// - `E8100`: `exe` is the approval's executable at its step, every approved id is unique, `exe`
+///   has the approved gas ceiling and the approval's expiry as its deadline; `cert` certifies
+///   `exe` for the approved intent on `exe`'s chain; `signed` carries `exe`'s exact bytes; the
+///   chain has a fee ceiling and a cancel fee ceiling;
+/// - `E8101`: neither `now_secs` nor the gate block's timestamp reached the approval's expiry;
+/// - `E8103`: `exe` was never submitted, and every earlier executable of the run is confirmed in
+///   `journal` by a successful receipt of its own bytes (not its cancel), at or before the gate
+///   block when it runs on `exe`'s chain;
+/// - `E8102`: the gate block is at or after the plan block and within [`MAX_GATE_AGE_SECS`] of
+///   `now_secs` (`evaluate_gate_freshness`), and `cert` certifies `signed`'s hash;
+/// - `E8104`: `signed`'s fees are within the chain's fee ceiling and leave a cancel room within
+///   its cancel fee ceiling (DD-42); its gas limit and the gate's gas used are within the
+///   executable's gas ceiling, and the gas used within the signed gas limit.
+///
+/// It does not recompute the executable ids or the approval digest (`hpm-exec` does not depend on
+/// `hpm-lowering`): `apply` recomputes them from the artefact first (DD-36). Nor does it read the
+/// chain: `apply` reconciles earlier executables until they are canonical and
+/// `proceed_confirmations` deep before it gates the next (§7.3 step 2), and this gate re-checks
+/// what the journal holds.
+///
+/// # Errors
+///
+/// Returns [`ExecError::ApprovalMismatch`], [`ExecError::ApprovalExpired`],
+/// [`ExecError::GateFailed`], [`ExecError::OutOfOrder`] or [`ExecError::AboveCeiling`] as listed,
+/// and [`ExecError::JournalStorage`] if the journal cannot be read.
+pub fn verify_executable_gate(
+    approval: &PlanApproval,
+    exe: &SealedExecutable,
+    cert: &GateCertificate,
+    journal: &ExecutionJournal,
+    now_secs: u64,
+    signed: &SignedEnvelope,
+) -> Result<ExecutableAuthorization, ExecError> {
+    let tx = eoa_tx(exe)?;
+    let gas_ceiling = approved_slot(approval, exe)?.gas_ceiling;
+    check_certificate_binding(approval, exe, cert)?;
+    check_signed_bytes(exe, tx, signed)?;
+    let fee_ceiling = fee_ceiling(approval, exe)?;
+    let cancel_ceiling = cancel_fee_ceiling(approval, exe)?;
+    check_not_expired(approval, exe, now_secs, ExpiryWitness::LocalClock)?;
+    check_not_expired(
+        approval,
+        exe,
+        cert.gate_block.timestamp,
+        ExpiryWitness::GateBlock,
+    )?;
+    check_run_order(approval, exe, journal, cert.gate_block.number)?;
+    check_gate_fresh(exe, cert, now_secs)?;
+    check_certified_bytes(exe, cert, signed)?;
+    check_ceilings(exe, signed, fee_ceiling, gas_ceiling)?;
+    check_cancel_headroom(exe, signed.fees(), cancel_ceiling)?;
+    check_gas_used(exe, cert.gas_used, gas_ceiling, signed.gas_limit())?;
+    let certificate_digest = compute_gate_certificate_digest(cert);
+    Ok(ExecutableAuthorization {
+        attempt: AuthorisedAttempt::new(
+            approval,
+            exe,
+            tx,
+            AttemptKind::Submit,
+            signed,
+            *fee_ceiling,
+        ),
+        gate_block: cert.gate_block.number,
+        gate_timestamp: cert.gate_block.timestamp,
+        certificate_digest,
+    })
+}
+
+/// Runs [`verify_executable_gate`] and additionally authenticates `cert` against an externally
+/// held `expected_certificate_digest` computed by [`compute_gate_certificate_digest`].
+///
+/// # Errors
+///
+/// Returns every error of [`verify_executable_gate`], plus [`ExecError::GateFailed`] with
+/// [`GateFailureReason::CertificateDigestMismatch`] if `cert` was tampered with.
+pub fn verify_executable_gate_with_digest(
+    approval: &PlanApproval,
+    exe: &SealedExecutable,
+    cert: &GateCertificate,
+    expected_certificate_digest: B256,
+    journal: &ExecutionJournal,
+    now_secs: u64,
+    signed: &SignedEnvelope,
+) -> Result<ExecutableAuthorization, ExecError> {
+    let auth = verify_executable_gate(approval, exe, cert, journal, now_secs, signed)?;
+    if auth.certificate_digest() != expected_certificate_digest {
+        return Err(gate_failed(
+            exe,
+            GateFailureReason::CertificateDigestMismatch {
+                expected: expected_certificate_digest,
+                observed: auth.certificate_digest(),
+            },
+        ));
+    }
+    Ok(auth)
+}
+
+/// The gate of a re-price: the same bytes and nonce as `exe`, sent with higher fees within the
+/// approval's ceilings and without a fresh approval (design §5.10, DD-05).
+///
+/// `exe`'s row in `journal` must hold an unconfirmed submit or re-price and no cancel; `signed`
+/// keeps its gas limit, and the journal itself requires both fees to rise by
+/// `min_replacement_fee_bump`.
+///
+/// # Errors
+///
+/// [`ExecError::ApprovalMismatch`] (`E8100`) when `exe` is not approved at its step or `signed`
+/// changes its bytes or gas limit, [`ExecError::ApprovalExpired`] (`E8101`) at or after the
+/// expiry by `now_secs`, [`ExecError::GateFailed`] (`E8102`) when nothing of `exe` is
+/// outstanding or it was cancelled, [`ExecError::AboveCeiling`] (`E8104`) for fees above the
+/// ceiling or without room for a cancel, and the decoding errors of [`SignedEnvelope::decode`]
+/// for journaled bytes that do not decode.
+pub fn verify_reprice(
+    approval: &PlanApproval,
+    exe: &SealedExecutable,
+    journal: &ExecutionJournal,
+    now_secs: u64,
+    signed: &SignedEnvelope,
+) -> Result<ReplacementAuthorization, ExecError> {
+    let tx = eoa_tx(exe)?;
+    let gas_ceiling = approved_slot(approval, exe)?.gas_ceiling;
+    check_signed_bytes(exe, tx, signed)?;
+    let fee_ceiling = fee_ceiling(approval, exe)?;
+    let cancel_ceiling = cancel_fee_ceiling(approval, exe)?;
+    check_not_expired(approval, exe, now_secs, ExpiryWitness::LocalClock)?;
+    let (id, index) = executable_row(exe.id);
+    let Some(gated) = journal.load_entry(id, index)?.filter(|entry| {
+        entry.state.is_pending_reconciliation()
+            && entry
+                .executable
+                .as_ref()
+                .is_some_and(|record| !record.was_cancelled())
+    }) else {
+        return Err(gate_failed(exe, GateFailureReason::NotOutstanding));
+    };
+    let gated = SignedEnvelope::decode(exe.chain, bytes::Bytes::from(gated.raw_eip2718))?;
+    if signed.gas_limit() != gated.gas_limit() {
+        return Err(mismatch(
+            exe,
+            ApprovalMismatchReason::Bytes {
+                field: EnvelopeField::GasLimit,
+            },
+        ));
+    }
+    check_ceilings(exe, signed, fee_ceiling, gas_ceiling)?;
+    check_cancel_headroom(exe, signed.fees(), cancel_ceiling)?;
+    Ok(replacement(
+        approval,
+        exe,
+        tx,
+        ReplacementKind::Reprice,
+        signed,
+        *fee_ceiling,
+    ))
+}
+
+/// The gate of the zero-value self-send that cancels `exe` at its nonce once its approval
+/// expired (design §5.10 "EOA cancel", DD-42).
+///
+/// A cancel moves nothing, so it needs no fresh approval; it is authorised only when `head`'s
+/// timestamp (chain time) has passed the expiry, only while `pending`, `exe`'s pending record in
+/// this run, is `Broadcast` or `Exported` at its nonce, and only within the approval's cancel fee
+/// ceiling and [`CANCEL_GAS_LIMIT`]. The journal then requires both fees to rise by
+/// `min_replacement_fee_bump` over the attempt it replaces; the gate keeps that room for every
+/// submit and re-price.
+///
+/// # Errors
+///
+/// [`ExecError::ApprovalMismatch`] (`E8100`) when `exe` is not approved at its step, `pending`
+/// is another executable's record, `head` is on another chain, `signed` is not the self-send or
+/// the chain has no cancel fee ceiling; [`ExecError::GateFailed`] (`E8102`) before the expiry or
+/// when nothing is outstanding; and [`ExecError::AboveCeiling`] (`E8104`) above the cancel
+/// ceilings.
+pub fn verify_cancel(
+    approval: &PlanApproval,
+    exe: &SealedExecutable,
+    pending: &PendingRecord,
+    head: &BlockRef,
+    signed: &SignedEnvelope,
+) -> Result<ReplacementAuthorization, ExecError> {
+    let tx = eoa_tx(exe)?;
+    approved_slot(approval, exe)?;
+    check_pending_record(approval, exe, pending)?;
+    if head.chain != exe.chain {
+        return Err(mismatch(
+            exe,
+            ApprovalMismatchReason::Chain {
+                expected: exe.chain,
+                found: head.chain,
+            },
+        ));
+    }
+    check_signed_bytes(exe, &cancel_tx(tx), signed)?;
+    let cancel_ceiling = cancel_fee_ceiling(approval, exe)?;
+    if head.timestamp <= approval.expires_at_unix {
+        return Err(gate_failed(
+            exe,
+            GateFailureReason::CancelBeforeExpiry {
+                chain_unix: head.timestamp,
+                expires_at_unix: approval.expires_at_unix,
+            },
+        ));
+    }
+    if !is_outstanding(&pending.state, tx.nonce) {
+        return Err(gate_failed(exe, GateFailureReason::NotOutstanding));
+    }
+    check_ceilings(exe, signed, cancel_ceiling, CANCEL_GAS_LIMIT)?;
+    Ok(replacement(
+        approval,
+        exe,
+        tx,
+        ReplacementKind::Cancel,
+        signed,
+        *cancel_ceiling,
+    ))
+}
+
+/// `pending` is `exe`'s pending record in the run `approval` approved.
+fn check_pending_record(
+    approval: &PlanApproval,
+    exe: &SealedExecutable,
+    pending: &PendingRecord,
+) -> Result<(), ExecError> {
+    let ours = pending.executable == exe.id
+        && pending.run == approval.digest
+        && pending.intent == approval.intent_id
+        && pending.step == exe.step
+        && pending.chain == exe.chain;
+    if ours {
+        Ok(())
+    } else {
+        Err(mismatch(exe, ApprovalMismatchReason::PendingRecord))
+    }
+}
+
+/// Whether `pending` holds a transaction at `nonce` that may still land: sent (`Broadcast`) or
+/// handed to an external wallet (`Exported`).
+const fn is_outstanding(pending: &PendingState, nonce: u64) -> bool {
+    match *pending {
+        PendingState::Broadcast {
+            nonce: pending_nonce,
+            ..
+        }
+        | PendingState::Exported {
+            nonce: ExportNonce::Eoa(pending_nonce),
+            ..
+        } => pending_nonce == nonce,
+        PendingState::Exported {
+            nonce: ExportNonce::Safe(_),
+            ..
+        }
+        | PendingState::Written { .. }
+        | PendingState::Included { .. }
+        | PendingState::Settled { .. }
+        | PendingState::Reverted { .. }
+        | PendingState::Dropped { .. }
+        | PendingState::Abandoned => false,
+    }
+}
+
+const fn replacement(
+    approval: &PlanApproval,
+    exe: &SealedExecutable,
+    tx: &EoaTx,
+    kind: ReplacementKind,
+    signed: &SignedEnvelope,
+    approved_fee_ceiling: FeeCeiling,
+) -> ReplacementAuthorization {
+    ReplacementAuthorization {
+        attempt: AuthorisedAttempt::new(
+            approval,
+            exe,
+            tx,
+            kind.attempt_kind(),
+            signed,
+            approved_fee_ceiling,
+        ),
+    }
+}
+
+const fn mismatch(exe: &SealedExecutable, reason: ApprovalMismatchReason) -> ExecError {
+    ExecError::ApprovalMismatch {
+        executable: exe.id,
+        reason,
+    }
+}
+
+const fn gate_failed(exe: &SealedExecutable, reason: GateFailureReason) -> ExecError {
+    ExecError::GateFailed {
+        executable: exe.id,
+        reason,
+    }
+}
+
+const fn out_of_order(exe: &SealedExecutable, reason: OrderFailureReason) -> ExecError {
+    ExecError::OutOfOrder {
+        executable: exe.id,
+        step: exe.step,
+        reason,
+    }
+}
+
+const fn above_ceiling(exe: &SealedExecutable, breach: CeilingBreach) -> ExecError {
+    ExecError::AboveCeiling {
+        executable: exe.id,
+        breach,
+    }
+}
+
+/// The approval's slot of `exe`, once `exe` is the approval's executable at its step, no approved
+/// id repeats (so no slot of the run can be skipped), and `exe` is sealed with the slot's gas
+/// ceiling and the approval's expiry as its deadline.
+fn approved_slot<'a>(
+    approval: &'a PlanApproval,
+    exe: &SealedExecutable,
+) -> Result<&'a ApprovedExecutable, ExecError> {
+    let Some(slot) = approval
+        .executables
+        .get(usize::from(exe.step))
+        .filter(|slot| slot.id == exe.id)
+    else {
+        return Err(mismatch(
+            exe,
+            ApprovalMismatchReason::NotAtStep { step: exe.step },
+        ));
+    };
+    let unique: BTreeSet<ExecutableId> = approval
+        .executables
+        .iter()
+        .map(|approved| approved.id)
+        .collect();
+    if unique.len() != approval.executables.len() {
+        return Err(mismatch(exe, ApprovalMismatchReason::Duplicated));
+    }
+    if slot.gas_ceiling != exe.gas_ceiling {
+        return Err(mismatch(
+            exe,
+            ApprovalMismatchReason::GasCeiling {
+                sealed: exe.gas_ceiling,
+                approved: slot.gas_ceiling,
+            },
+        ));
+    }
+    if exe.deadline != approval.expires_at_unix {
+        return Err(mismatch(
+            exe,
+            ApprovalMismatchReason::Deadline {
+                sealed: exe.deadline,
+                approved: approval.expires_at_unix,
+            },
+        ));
+    }
+    Ok(slot)
+}
+
+/// `cert` certifies `exe`, for the approved intent, at pinned non-zero blocks of `exe`'s chain
+/// with a non-zero `outcome_digest`.
+fn check_certificate_binding(
+    approval: &PlanApproval,
+    exe: &SealedExecutable,
+    cert: &GateCertificate,
+) -> Result<(), ExecError> {
+    if cert.executable != exe.id {
+        return Err(mismatch(
+            exe,
+            ApprovalMismatchReason::CertificateExecutable {
+                certified: cert.executable,
+            },
+        ));
+    }
+    if cert.intent != approval.intent_id {
+        return Err(mismatch(
+            exe,
+            ApprovalMismatchReason::CertificateIntent {
+                certified: cert.intent,
+            },
+        ));
+    }
+    if cert.outcome_digest.is_zero() {
+        return Err(gate_failed(exe, GateFailureReason::EmptyOutcomeDigest));
+    }
+    if cert.plan_block.hash.is_zero() || cert.gate_block.hash.is_zero() {
+        return Err(gate_failed(exe, GateFailureReason::EmptyBlockHash));
+    }
+    [cert.plan_block.chain, cert.gate_block.chain]
+        .into_iter()
+        .find(|&chain| chain != exe.chain)
+        .map_or(Ok(()), |found| {
+            Err(mismatch(
+                exe,
+                ApprovalMismatchReason::Chain {
+                    expected: exe.chain,
+                    found,
+                },
+            ))
+        })
+}
+
+/// `signed` carries `expected`'s exact bytes on `exe`'s chain (INV-DS-11).
+fn check_signed_bytes(
+    exe: &SealedExecutable,
+    expected: &EoaTx,
+    signed: &SignedEnvelope,
+) -> Result<(), ExecError> {
+    signed
+        .differs_from(exe.chain, expected)
+        .map_or(Ok(()), |field| {
+            Err(mismatch(exe, ApprovalMismatchReason::Bytes { field }))
+        })
+}
+
+/// The approval's fee ceiling on `exe`'s chain.
+fn fee_ceiling<'a>(
+    approval: &'a PlanApproval,
+    exe: &SealedExecutable,
+) -> Result<&'a FeeCeiling, ExecError> {
+    approval.fee_ceilings.get(&exe.chain).ok_or_else(|| {
+        mismatch(
+            exe,
+            ApprovalMismatchReason::NoFeeCeiling { chain: exe.chain },
+        )
+    })
+}
+
+/// The approval's cancel fee ceiling on `exe`'s chain (DD-42).
+fn cancel_fee_ceiling<'a>(
+    approval: &'a PlanApproval,
+    exe: &SealedExecutable,
+) -> Result<&'a FeeCeiling, ExecError> {
+    approval.cancel_fee_ceilings.get(&exe.chain).ok_or_else(|| {
+        mismatch(
+            exe,
+            ApprovalMismatchReason::NoCancelFeeCeiling { chain: exe.chain },
+        )
+    })
+}
+
+/// `at_unix` has not reached the approval's expiry (§7.2).
+const fn check_not_expired(
+    approval: &PlanApproval,
+    exe: &SealedExecutable,
+    at_unix: u64,
+    witness: ExpiryWitness,
+) -> Result<(), ExecError> {
+    if at_unix >= approval.expires_at_unix {
+        return Err(ExecError::ApprovalExpired {
+            executable: exe.id,
+            expires_at_unix: approval.expires_at_unix,
+            observed_unix: at_unix,
+            witness,
+        });
+    }
+    Ok(())
+}
+
+/// `exe` has no journal row yet and every earlier executable of the run is confirmed at or before
+/// `gate_block` (§7.3 step 2).
+fn check_run_order(
+    approval: &PlanApproval,
+    exe: &SealedExecutable,
+    journal: &ExecutionJournal,
+    gate_block: u64,
+) -> Result<(), ExecError> {
+    let (id, index) = executable_row(exe.id);
+    if journal.load_entry(id, index)?.is_some() {
+        return Err(out_of_order(exe, OrderFailureReason::AlreadySubmitted));
+    }
+    for (earlier, step) in approval.executables.iter().zip(0..exe.step) {
+        check_predecessor(exe, journal, earlier.id, step, gate_block)?;
+    }
+    Ok(())
+}
+
+/// Earlier executable `earlier`, at `step`, is confirmed by a successful receipt of its own bytes
+/// (not its cancel), in a block at or before `gate_block` when it runs on `exe`'s chain. Block
+/// numbers of two chains do not compare: a predecessor on another chain is ordered by its
+/// confirmation alone, and `apply` waits for its depth on its own chain (§7.3 step 2).
+fn check_predecessor(
+    exe: &SealedExecutable,
+    journal: &ExecutionJournal,
+    earlier: ExecutableId,
+    step: u16,
+    gate_block: u64,
+) -> Result<(), ExecError> {
+    let (id, index) = executable_row(earlier);
+    let Some(entry) = journal
+        .load_entry(id, index)?
+        .filter(|entry| entry.executable.is_some())
+    else {
+        return Err(out_of_order(
+            exe,
+            OrderFailureReason::PredecessorNotSent { step },
+        ));
+    };
+    let TxJournalState::Confirmed {
+        tx_hash,
+        block_number,
+        execution_status,
+        ..
+    } = entry.state
+    else {
+        return Err(out_of_order(
+            exe,
+            OrderFailureReason::PredecessorPending { step },
+        ));
+    };
+    let reason = if entry.attempt_of(tx_hash) == Some(AttemptKind::Cancel) {
+        OrderFailureReason::PredecessorCancelled { step }
+    } else if !execution_status.is_succeeded() {
+        OrderFailureReason::PredecessorReverted { step }
+    } else if entry.chain == exe.chain && block_number > gate_block {
+        OrderFailureReason::PredecessorAfterGate {
+            step,
+            block: block_number,
+        }
+    } else {
+        return Ok(());
+    };
+    Err(out_of_order(exe, reason))
+}
+
+/// The gate block is at or after the plan block and within [`MAX_GATE_AGE_SECS`] of `now_secs`.
+const fn check_gate_fresh(
+    exe: &SealedExecutable,
+    cert: &GateCertificate,
+    now_secs: u64,
+) -> Result<(), ExecError> {
+    let (plan_block, gate_block) = (cert.plan_block.number, cert.gate_block.number);
+    let gate_unix = cert.gate_block.timestamp;
+    match evaluate_gate_freshness(
+        plan_block,
+        gate_block,
+        gate_unix,
+        now_secs,
+        MAX_GATE_AGE_SECS,
+    ) {
+        GateFreshness::Fresh => Ok(()),
+        GateFreshness::BeforePlanBlock => Err(gate_failed(
+            exe,
+            GateFailureReason::GateBeforePlanBlock {
+                plan_block,
+                gate_block,
+            },
+        )),
+        GateFreshness::Stale => Err(gate_failed(
+            exe,
+            GateFailureReason::GateStale {
+                gate_unix,
+                now_unix: now_secs,
+                max_age_secs: MAX_GATE_AGE_SECS,
+            },
+        )),
+    }
+}
+
+/// `cert` certifies the signed bytes of `signed`.
+fn check_certified_bytes(
+    exe: &SealedExecutable,
+    cert: &GateCertificate,
+    signed: &SignedEnvelope,
+) -> Result<(), ExecError> {
+    match cert.signed_tx_hash {
+        None => Err(gate_failed(exe, GateFailureReason::UnsignedCertificate)),
+        Some(certified) if certified != signed.tx_hash() => Err(gate_failed(
+            exe,
+            GateFailureReason::CertifiedOtherBytes {
+                certified,
+                signed: signed.tx_hash(),
+            },
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// `signed`'s fees are within `fee_ceiling` and its gas limit within `gas_ceiling`.
+fn check_ceilings(
+    exe: &SealedExecutable,
+    signed: &SignedEnvelope,
+    fee_ceiling: &FeeCeiling,
+    gas_ceiling: u64,
+) -> Result<(), ExecError> {
+    signed
+        .fees()
+        .within(fee_ceiling)
+        .map_err(|breach| above_ceiling(exe, breach))?;
+    if signed.gas_limit() > gas_ceiling {
+        return Err(above_ceiling(
+            exe,
+            CeilingBreach::GasLimit {
+                offered: signed.gas_limit(),
+                ceiling: gas_ceiling,
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// A cancel within `cancel_ceiling` can still replace a transaction offering `fees`: both fees
+/// bumped by [`min_replacement_fee_bump`] fit it (DD-42).
+fn check_cancel_headroom(
+    exe: &SealedExecutable,
+    fees: TxFees,
+    cancel_ceiling: &FeeCeiling,
+) -> Result<(), ExecError> {
+    for (fee, offered, ceiling) in [
+        (
+            FeeKind::MaxFee,
+            fees.max_fee_per_gas,
+            cancel_ceiling.max_fee_per_gas,
+        ),
+        (
+            FeeKind::PriorityFee,
+            fees.max_priority_fee_per_gas,
+            cancel_ceiling.max_priority_fee_per_gas,
+        ),
+    ] {
+        let bumped = min_replacement_fee_bump(offered)?;
+        if bumped > ceiling {
+            return Err(above_ceiling(
+                exe,
+                CeilingBreach::NoCancelHeadroom {
+                    fee,
+                    bumped,
+                    ceiling,
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The gate simulation's `used` gas is within the executable's `gas_ceiling` and the signed
+/// `gas_limit`.
+const fn check_gas_used(
+    exe: &SealedExecutable,
+    used: u64,
+    gas_ceiling: u64,
+    gas_limit: u64,
+) -> Result<(), ExecError> {
+    if used > gas_ceiling {
+        return Err(above_ceiling(
+            exe,
+            CeilingBreach::GasUsed {
+                used,
+                ceiling: gas_ceiling,
+            },
+        ));
+    }
+    if used > gas_limit {
+        return Err(above_ceiling(
+            exe,
+            CeilingBreach::GasUsedAboveLimit { used, gas_limit },
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "fixtures shared with the journal tests; `pub` would trip unreachable_pub"
+)]
+pub(crate) mod tests {
+    use alloy_primitives::{Bytes, address};
+    use hpm_domain::{DiagCode, MakinaDialect};
+    use hpm_execution_ir::model::{Envelope, PendingKind, RECORD_SCHEMA_VERSION, ReceiptRules};
+    use hpm_execution_ir::{Multicall3Call, RawCallTx};
+
+    use super::*;
+    use crate::error::EnvelopeField;
+    use crate::journal::tests::{executable_entry, put_entry};
+    use crate::journal::{ExecutableRecord, JournalEntry, ReceiptExecutionStatus};
+    use crate::signer::tests::{FEES, eoa_executable, local_signer};
+    use crate::signer::{ExecutionSigner, TxFees, sign_cancel, sign_eoa_executable};
+
+    const INTENT: IntentId = IntentId(B256::repeat_byte(0x1d));
+    const PLAN_TS: u64 = 1_794_000_000;
+    /// The deadline `eoa_executable` seals.
+    const EXPIRES: u64 = 1_794_001_800;
+    const NOW: u64 = PLAN_TS + 600;
+    const GAS_LIMIT: u64 = 160_000;
+
+    struct Run {
+        signer: ExecutionSigner,
+        exes: Vec<SealedExecutable>,
+        approval: PlanApproval,
+        journal: ExecutionJournal,
+        _dir: tempfile::TempDir,
+    }
+
+    fn ceiling(max_fee_per_gas: u128, max_priority_fee_per_gas: u128) -> FeeCeiling {
+        FeeCeiling {
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+        }
+    }
+
+    /// A two-step EOA run (an approve, then a supply) with an empty journal.
+    fn run() -> Run {
+        let signer = local_signer(5);
+        let exes = vec![
+            eoa_executable(signer.address(), 0, 9),
+            eoa_executable(signer.address(), 1, 10),
+        ];
+        let approval = PlanApproval {
+            intent_id: INTENT,
+            executables: exes
+                .iter()
+                .map(|exe| ApprovedExecutable {
+                    id: exe.id,
+                    gas_ceiling: exe.gas_ceiling,
+                })
+                .collect(),
+            fee_ceilings: BTreeMap::from([(Chain::Base, ceiling(3_000_000_000, 2_000_000))]),
+            cancel_fee_ceilings: BTreeMap::from([(Chain::Base, ceiling(6_000_000_000, 4_000_000))]),
+            expires_at_unix: EXPIRES,
+            digest: RunId(B256::repeat_byte(0xa9)),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = ExecutionJournal::open(dir.path().join("journal.redb")).expect("open");
+        Run {
+            signer,
+            exes,
+            approval,
+            journal,
+            _dir: dir,
+        }
+    }
+
+    /// Attempt `kind` sending `signed` for `executable` at step 0 of a run of `INTENT` that
+    /// expires at `EXPIRES`.
+    pub(crate) const fn attempt(
+        executable: ExecutableId,
+        kind: AttemptKind,
+        signed: &SignedEnvelope,
+    ) -> AuthorisedAttempt {
+        AuthorisedAttempt {
+            run: RunId(B256::repeat_byte(0xa9)),
+            intent: INTENT,
+            executable,
+            step: 0,
+            chain: signed.chain(),
+            sender: signed.sender(),
+            nonce: signed.nonce(),
+            kind,
+            expires_at_unix: EXPIRES,
+            signed_tx_hash: signed.tx_hash(),
+            approved_fee_ceiling: FeeCeiling {
+                max_fee_per_gas: 5_000_000_000,
+                max_priority_fee_per_gas: 5_000_000,
+            },
+        }
+    }
+
+    fn block(number: u64, timestamp: u64) -> BlockRef {
+        BlockRef {
+            chain: Chain::Base,
+            number,
+            hash: B256::with_last_byte(1),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp,
+        }
+    }
+
+    impl Run {
+        fn exe(&self, step: usize) -> &SealedExecutable {
+            self.exes.get(step).expect("step")
+        }
+
+        fn sign(&self, exe: &SealedExecutable) -> SignedEnvelope {
+            sign_eoa_executable(&self.signer, exe, &FEES, GAS_LIMIT).expect("sign")
+        }
+
+        /// The gate certificate of `signed` at block 110, ten seconds before `NOW`.
+        fn certificate(exe: &SealedExecutable, signed: &SignedEnvelope) -> GateCertificate {
+            GateCertificate {
+                executable: exe.id,
+                intent: INTENT,
+                plan_block: block(100, PLAN_TS),
+                gate_block: block(110, NOW - 10),
+                signed_tx_hash: Some(signed.tx_hash()),
+                gas_used: 150_000,
+                outcome_digest: B256::repeat_byte(0x0d),
+            }
+        }
+
+        fn gate(
+            &self,
+            exe: &SealedExecutable,
+            cert: &GateCertificate,
+            now: u64,
+            signed: &SignedEnvelope,
+        ) -> Result<ExecutableAuthorization, ExecError> {
+            verify_executable_gate(&self.approval, exe, cert, &self.journal, now, signed)
+        }
+
+        /// Gates step `step` with its own signed bytes and certificate, adjusted by `edit`.
+        fn gate_step(
+            &self,
+            step: usize,
+            edit: impl FnOnce(&mut GateCertificate),
+        ) -> Result<ExecutableAuthorization, ExecError> {
+            let exe = self.exe(step);
+            let signed = self.sign(exe);
+            let mut cert = Self::certificate(exe, &signed);
+            edit(&mut cert);
+            self.gate(exe, &cert, NOW, &signed)
+        }
+
+        /// Journals step `step` in `state`, sent by attempt `attempt`.
+        fn journal_step(
+            &self,
+            step: usize,
+            state: TxJournalState,
+            attempt: AttemptKind,
+        ) -> JournalEntry {
+            let exe = self.exe(step);
+            let tx = eoa_tx(exe).expect("EOA");
+            let signed = self.sign(exe);
+            let tx_hash = signed.tx_hash();
+            let state = match state {
+                TxJournalState::Confirmed {
+                    block_hash,
+                    block_number,
+                    execution_status,
+                    logs,
+                    ..
+                } => TxJournalState::Confirmed {
+                    tx_hash,
+                    block_hash,
+                    block_number,
+                    execution_status,
+                    logs,
+                },
+                other => other,
+            };
+            let (execution_id, tx_index) = executable_row(exe.id);
+            let entry = JournalEntry {
+                execution_id,
+                tx_index,
+                sender: tx.from,
+                nonce: tx.nonce,
+                tx_envelope_hash: exe.id.0,
+                raw_tx_digest: tx_hash,
+                raw_eip2718: signed.raw_eip2718().to_vec(),
+                state,
+                executable: Some(ExecutableRecord {
+                    intent_id: INTENT,
+                    step: exe.step,
+                    attempt,
+                    superseded: Vec::new(),
+                }),
+                ..executable_entry()
+            };
+            put_entry(&self.journal, &entry);
+            entry
+        }
+    }
+
+    impl Run {
+        /// The pending record of step `step` of this run in `state`.
+        fn pending(&self, step: usize, state: PendingState) -> PendingRecord {
+            let exe = self.exe(step);
+            PendingRecord {
+                schema_version: RECORD_SCHEMA_VERSION,
+                executable: exe.id,
+                run: self.approval.digest,
+                intent: INTENT,
+                step: exe.step,
+                chain: exe.chain,
+                holder: self.signer.address(),
+                kind: PendingKind::Approval,
+                rules: ReceiptRules::default(),
+                spends: Vec::new(),
+                state,
+            }
+        }
+    }
+
+    fn confirmed(block_number: u64, execution_status: ReceiptExecutionStatus) -> TxJournalState {
+        TxJournalState::Confirmed {
+            tx_hash: B256::ZERO,
+            block_hash: B256::repeat_byte(0xb1),
+            block_number,
+            execution_status,
+            logs: Vec::new(),
+        }
+    }
+
+    fn assert_code(result: &Result<ExecutableAuthorization, ExecError>, code: DiagCode) {
+        let err = result.as_ref().expect_err("refused");
+        assert_eq!(err.diag_code(), code, "{err}");
+    }
+
+    #[test]
+    fn executable_gate_authorises_the_certified_signed_bytes_in_run_order() {
+        let run = run();
+        let first = run
+            .gate_step(0, |_| {})
+            .expect("step 0 needs no predecessor");
+        let attempt = first.attempt();
+        assert_eq!(attempt.run(), run.approval.digest);
+        assert_eq!(attempt.intent(), INTENT);
+        assert_eq!(attempt.executable(), run.exe(0).id);
+        assert_eq!(
+            (attempt.step(), attempt.nonce(), first.gate_block()),
+            (0, 9, 110)
+        );
+        assert_eq!(first.gate_timestamp(), NOW - 10);
+        assert_eq!(attempt.chain(), Chain::Base);
+        assert_eq!(attempt.sender(), run.signer.address());
+        assert_eq!(attempt.kind(), AttemptKind::Submit);
+        assert_eq!(attempt.send_before(), Some(EXPIRES));
+        assert_eq!(attempt.signed_tx_hash(), run.sign(run.exe(0)).tx_hash());
+
+        let _row = run.journal_step(
+            0,
+            confirmed(108, ReceiptExecutionStatus::Succeeded),
+            AttemptKind::Submit,
+        );
+        let second = run
+            .gate_step(1, |_| {})
+            .expect("step 1 after a confirmed step 0");
+        assert_eq!(second.attempt().step(), 1);
+    }
+
+    #[test]
+    fn executable_gate_refuses_with_e8100_when_the_approval_does_not_match() {
+        let run = run();
+        let exe = run.exe(1);
+        let signed = run.sign(exe);
+        let cert = Run::certificate(exe, &signed);
+        let refused = |result: Result<ExecutableAuthorization, ExecError>| match result {
+            Err(ExecError::ApprovalMismatch { reason, .. }) => Some(reason),
+            Ok(_) | Err(_) => None,
+        };
+
+        let mut misplaced = exe.clone();
+        misplaced.step = 0;
+        assert_eq!(
+            refused(run.gate(&misplaced, &cert, NOW, &signed)),
+            Some(ApprovalMismatchReason::NotAtStep { step: 0 })
+        );
+        let mut duplicated = run.approval.clone();
+        let copy = *duplicated.executables.get(1).expect("step 1");
+        duplicated.executables.push(copy);
+        assert_eq!(
+            refused(verify_executable_gate(
+                &duplicated,
+                exe,
+                &cert,
+                &run.journal,
+                NOW,
+                &signed
+            )),
+            Some(ApprovalMismatchReason::Duplicated)
+        );
+        let mut heavier = exe.clone();
+        heavier.gas_ceiling = 1;
+        assert!(matches!(
+            refused(run.gate(&heavier, &cert, NOW, &signed)),
+            Some(ApprovalMismatchReason::GasCeiling { sealed: 1, .. })
+        ));
+        let mut later = exe.clone();
+        later.deadline = EXPIRES + 1;
+        assert!(matches!(
+            refused(run.gate(&later, &cert, NOW, &signed)),
+            Some(ApprovalMismatchReason::Deadline { .. })
+        ));
+        let other_exe = GateCertificate {
+            executable: run.exe(0).id,
+            ..cert
+        };
+        assert!(matches!(
+            refused(run.gate(exe, &other_exe, NOW, &signed)),
+            Some(ApprovalMismatchReason::CertificateExecutable { .. })
+        ));
+        let other_intent = GateCertificate {
+            intent: IntentId(B256::ZERO),
+            ..cert
+        };
+        assert!(matches!(
+            refused(run.gate(exe, &other_intent, NOW, &signed)),
+            Some(ApprovalMismatchReason::CertificateIntent { .. })
+        ));
+        let other_chain = GateCertificate {
+            gate_block: BlockRef {
+                chain: Chain::Optimism,
+                ..cert.gate_block
+            },
+            ..cert
+        };
+        assert!(matches!(
+            refused(run.gate(exe, &other_chain, NOW, &signed)),
+            Some(ApprovalMismatchReason::Chain {
+                found: Chain::Optimism,
+                ..
+            })
+        ));
+        let mut moved = exe.clone();
+        if let Envelope::Eoa(tx) = &mut moved.envelope {
+            tx.value = U256::from(8_u8);
+        }
+        let edited = sign_eoa_executable(&run.signer, &moved, &FEES, GAS_LIMIT).expect("sign");
+        assert_eq!(
+            refused(run.gate(exe, &cert, NOW, &edited)),
+            Some(ApprovalMismatchReason::Bytes {
+                field: EnvelopeField::Value
+            })
+        );
+        let mut no_ceiling = run.approval.clone();
+        no_ceiling.fee_ceilings.clear();
+        assert_eq!(
+            refused(verify_executable_gate(
+                &no_ceiling,
+                exe,
+                &cert,
+                &run.journal,
+                NOW,
+                &signed
+            )),
+            Some(ApprovalMismatchReason::NoFeeCeiling { chain: Chain::Base })
+        );
+        assert_code(&run.gate(&misplaced, &cert, NOW, &signed), DiagCode::E8100);
+    }
+
+    #[test]
+    fn executable_gate_refuses_with_e8101_at_expiry_by_either_clock() {
+        let run = run();
+        let exe = run.exe(0);
+        let signed = run.sign(exe);
+        let cert = Run::certificate(exe, &signed);
+        let local = run.gate(exe, &cert, EXPIRES, &signed);
+        assert_code(&local, DiagCode::E8101);
+        assert!(
+            matches!(
+                local,
+                Err(ExecError::ApprovalExpired {
+                    executable,
+                    witness: ExpiryWitness::LocalClock,
+                    ..
+                }) if executable == exe.id
+            ),
+            "the refusal names the executable: {local:?}"
+        );
+        let gate_block = run.gate_step(0, |cert| cert.gate_block.timestamp = EXPIRES);
+        assert_code(&gate_block, DiagCode::E8101);
+        assert!(matches!(
+            gate_block,
+            Err(ExecError::ApprovalExpired {
+                witness: ExpiryWitness::GateBlock,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn executable_gate_refuses_with_e8102_when_the_gate_or_its_certificate_fails() {
+        let run = run();
+        let failure = |result: Result<ExecutableAuthorization, ExecError>| {
+            assert_code(&result, DiagCode::E8102);
+            match result {
+                Err(ExecError::GateFailed { reason, .. }) => Some(reason),
+                Ok(_) | Err(_) => None,
+            }
+        };
+        assert_eq!(
+            failure(run.gate_step(0, |cert| cert.gate_block.number = 99)),
+            Some(GateFailureReason::GateBeforePlanBlock {
+                plan_block: 100,
+                gate_block: 99
+            })
+        );
+        assert_eq!(
+            failure(run.gate_step(0, |cert| cert.gate_block.timestamp =
+                NOW - MAX_GATE_AGE_SECS - 1)),
+            Some(GateFailureReason::GateStale {
+                gate_unix: NOW - MAX_GATE_AGE_SECS - 1,
+                now_unix: NOW,
+                max_age_secs: MAX_GATE_AGE_SECS
+            })
+        );
+        assert_eq!(
+            failure(run.gate_step(0, |cert| cert.gate_block.timestamp =
+                NOW + MAX_GATE_AGE_SECS + 1)),
+            Some(GateFailureReason::GateStale {
+                gate_unix: NOW + MAX_GATE_AGE_SECS + 1,
+                now_unix: NOW,
+                max_age_secs: MAX_GATE_AGE_SECS
+            }),
+            "a gate block from the future fails closed too"
+        );
+        assert_eq!(
+            failure(run.gate_step(0, |cert| cert.signed_tx_hash = None)),
+            Some(GateFailureReason::UnsignedCertificate)
+        );
+        assert!(matches!(
+            failure(run.gate_step(0, |cert| cert.signed_tx_hash = Some(B256::ZERO))),
+            Some(GateFailureReason::CertifiedOtherBytes { .. })
+        ));
+    }
+
+    #[test]
+    fn executable_gate_refuses_with_e8103_until_every_earlier_step_is_confirmed() {
+        let order = |run: &Run| match run.gate_step(1, |_| {}) {
+            Err(ExecError::OutOfOrder { reason, step, .. }) => {
+                assert_eq!(step, 1, "the refused step is reported");
+                Some(reason)
+            }
+            Ok(_) | Err(_) => None,
+        };
+        let never_sent = run();
+        assert_eq!(
+            order(&never_sent),
+            Some(OrderFailureReason::PredecessorNotSent { step: 0 })
+        );
+        assert_code(&never_sent.gate_step(1, |_| {}), DiagCode::E8103);
+
+        let cases = [
+            (
+                TxJournalState::Broadcasted {
+                    tx_hash: B256::ZERO,
+                },
+                AttemptKind::Submit,
+                OrderFailureReason::PredecessorPending { step: 0 },
+            ),
+            (
+                confirmed(108, ReceiptExecutionStatus::Reverted),
+                AttemptKind::Submit,
+                OrderFailureReason::PredecessorReverted { step: 0 },
+            ),
+            (
+                confirmed(108, ReceiptExecutionStatus::Succeeded),
+                AttemptKind::Cancel,
+                OrderFailureReason::PredecessorCancelled { step: 0 },
+            ),
+            (
+                confirmed(111, ReceiptExecutionStatus::Succeeded),
+                AttemptKind::Submit,
+                OrderFailureReason::PredecessorAfterGate {
+                    step: 0,
+                    block: 111,
+                },
+            ),
+        ];
+        for (state, attempt, expected) in cases {
+            let run = run();
+            let _row = run.journal_step(0, state, attempt);
+            assert_eq!(order(&run), Some(expected));
+        }
+
+        let resent = run();
+        let _row = resent.journal_step(
+            0,
+            TxJournalState::ReservedPendingBroadcast,
+            AttemptKind::Submit,
+        );
+        assert!(matches!(
+            resent.gate_step(0, |_| {}),
+            Err(ExecError::OutOfOrder {
+                reason: OrderFailureReason::AlreadySubmitted,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn executable_gate_compares_receipt_blocks_only_on_the_same_chain() {
+        let mut run = run();
+        let on_mainnet = |block: BlockRef| BlockRef {
+            chain: Chain::EthereumMainnet,
+            ..block
+        };
+        if let Some(exe) = run.exes.get_mut(1) {
+            exe.chain = Chain::EthereumMainnet;
+        }
+        for ceilings in [
+            &mut run.approval.fee_ceilings,
+            &mut run.approval.cancel_fee_ceilings,
+        ] {
+            let base = *ceilings.get(&Chain::Base).expect("a Base ceiling");
+            let _none = ceilings.insert(Chain::EthereumMainnet, base);
+        }
+        let _row = run.journal_step(
+            0,
+            confirmed(26_515_168, ReceiptExecutionStatus::Succeeded),
+            AttemptKind::Submit,
+        );
+        let exe = run.exe(1);
+        let signed = run.sign(exe);
+        let cert = Run::certificate(exe, &signed);
+        let cert = GateCertificate {
+            plan_block: on_mainnet(cert.plan_block),
+            gate_block: on_mainnet(cert.gate_block),
+            ..cert
+        };
+        let auth = run
+            .gate(exe, &cert, NOW, &signed)
+            .expect("a Base receipt block does not order a mainnet gate block");
+        assert_eq!(auth.attempt().chain(), Chain::EthereumMainnet);
+    }
+
+    #[test]
+    fn executable_gate_refuses_with_e8104_above_the_fee_and_gas_ceilings() {
+        let run = run();
+        let exe = run.exe(0);
+        let breach = |fees: TxFees, gas_limit: u64, gas_used: u64| {
+            let signed = sign_eoa_executable(&run.signer, exe, &fees, gas_limit).expect("sign");
+            let cert = GateCertificate {
+                gas_used,
+                ..Run::certificate(exe, &signed)
+            };
+            let result = run.gate(exe, &cert, NOW, &signed);
+            assert_code(&result, DiagCode::E8104);
+            match result {
+                Err(ExecError::AboveCeiling { breach, .. }) => Some(breach),
+                Ok(_) | Err(_) => None,
+            }
+        };
+        let dear = TxFees {
+            max_fee_per_gas: 3_000_000_001,
+            ..FEES
+        };
+        assert!(matches!(
+            breach(dear, GAS_LIMIT, 1),
+            Some(CeilingBreach::MaxFee { .. })
+        ));
+        let eager = TxFees {
+            max_priority_fee_per_gas: 2_000_001,
+            ..FEES
+        };
+        assert!(matches!(
+            breach(eager, GAS_LIMIT, 1),
+            Some(CeilingBreach::PriorityFee { .. })
+        ));
+        assert_eq!(
+            breach(FEES, 180_001, 1),
+            Some(CeilingBreach::GasLimit {
+                offered: 180_001,
+                ceiling: 180_000
+            })
+        );
+        assert_eq!(
+            breach(FEES, GAS_LIMIT, 180_001),
+            Some(CeilingBreach::GasUsed {
+                used: 180_001,
+                ceiling: 180_000
+            })
+        );
+        assert_eq!(
+            breach(FEES, 21_000, 150_000),
+            Some(CeilingBreach::GasUsedAboveLimit {
+                used: 150_000,
+                gas_limit: 21_000
+            }),
+            "the certified run does not fit the signed gas limit"
+        );
+    }
+
+    #[test]
+    fn executable_gate_keeps_room_for_a_cancel_above_every_submit_and_reprice() {
+        let mut run = run();
+        let exe = run.exe(0).clone();
+        let signed = run.sign(&exe);
+        let cert = Run::certificate(&exe, &signed);
+        let cases = [
+            (
+                ceiling(2_200_000_000, 4_000_000),
+                CeilingBreach::NoCancelHeadroom {
+                    fee: FeeKind::MaxFee,
+                    bumped: 2_250_000_000,
+                    ceiling: 2_200_000_000,
+                },
+            ),
+            (
+                ceiling(6_000_000_000, 1_100_000),
+                CeilingBreach::NoCancelHeadroom {
+                    fee: FeeKind::PriorityFee,
+                    bumped: 1_125_000,
+                    ceiling: 1_100_000,
+                },
+            ),
+        ];
+        for (cancel_ceiling, expected) in cases {
+            let _old = run
+                .approval
+                .cancel_fee_ceilings
+                .insert(Chain::Base, cancel_ceiling);
+            let refused = run.gate(&exe, &cert, NOW, &signed);
+            assert_code(&refused, DiagCode::E8104);
+            assert!(
+                matches!(refused, Err(ExecError::AboveCeiling { breach, .. }) if breach == expected),
+                "{refused:?}"
+            );
+        }
+        let _row = run.journal_step(
+            0,
+            TxJournalState::Broadcasted {
+                tx_hash: B256::ZERO,
+            },
+            AttemptKind::Submit,
+        );
+        let repriced = sign_eoa_executable(
+            &run.signer,
+            &exe,
+            &TxFees {
+                max_fee_per_gas: 2_250_000_000,
+                max_priority_fee_per_gas: 1_125_000,
+            },
+            GAS_LIMIT,
+        )
+        .expect("sign");
+        assert!(
+            matches!(
+                verify_reprice(&run.approval, &exe, &run.journal, NOW, &repriced),
+                Err(ExecError::AboveCeiling {
+                    breach: CeilingBreach::NoCancelHeadroom {
+                        fee: FeeKind::PriorityFee,
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "a re-price keeps the same room"
+        );
+
+        run.approval.cancel_fee_ceilings.clear();
+        assert!(matches!(
+            run.gate(&exe, &cert, NOW, &signed),
+            Err(ExecError::ApprovalMismatch {
+                reason: ApprovalMismatchReason::NoCancelFeeCeiling { chain: Chain::Base },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn executable_gate_refuses_an_approval_that_repeats_any_id() {
+        let mut run = run();
+        let later = eoa_executable(run.signer.address(), 2, 11);
+        let first = *run.approval.executables.first().expect("step 0");
+        run.approval.executables = vec![
+            first,
+            first,
+            ApprovedExecutable {
+                id: later.id,
+                gas_ceiling: later.gas_ceiling,
+            },
+        ];
+        let _row = run.journal_step(
+            0,
+            confirmed(108, ReceiptExecutionStatus::Succeeded),
+            AttemptKind::Submit,
+        );
+        let signed = run.sign(&later);
+        let refused = run.gate(&later, &Run::certificate(&later, &signed), NOW, &signed);
+        assert!(
+            matches!(
+                refused,
+                Err(ExecError::ApprovalMismatch {
+                    reason: ApprovalMismatchReason::Duplicated,
+                    ..
+                })
+            ),
+            "step 1 never ran, so step 2 is refused: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn executable_gate_authorises_a_cancel_only_after_expiry_for_an_outstanding_nonce() {
+        let run = run();
+        let exe = run.exe(0);
+        let cancel = sign_cancel(&run.signer, exe, &FEES).expect("sign cancel");
+        let after = block(140, EXPIRES + 1);
+        let broadcast = run.pending(
+            0,
+            PendingState::Broadcast {
+                tx_hash: B256::ZERO,
+                nonce: 9,
+            },
+        );
+        let exported = run.pending(
+            0,
+            PendingState::Exported {
+                nonce: ExportNonce::Eoa(9),
+                exported_at_block: 105,
+            },
+        );
+        for pending in [&broadcast, &exported] {
+            let auth = verify_cancel(&run.approval, exe, pending, &after, &cancel)
+                .expect("an outstanding nonce after expiry is cancelled");
+            let attempt = auth.attempt();
+            assert_eq!(attempt.kind(), AttemptKind::Cancel);
+            assert_eq!(attempt.send_before(), None, "a cancel has no send deadline");
+            assert_eq!((attempt.nonce(), attempt.step()), (9, 0));
+            assert_eq!(attempt.signed_tx_hash(), cancel.tx_hash());
+        }
+
+        let at_expiry = block(139, EXPIRES);
+        assert!(matches!(
+            verify_cancel(&run.approval, exe, &broadcast, &at_expiry, &cancel),
+            Err(ExecError::GateFailed {
+                reason: GateFailureReason::CancelBeforeExpiry { .. },
+                ..
+            })
+        ));
+        for idle in [
+            PendingState::Written {
+                signed_tx_hash: None,
+            },
+            PendingState::Broadcast {
+                tx_hash: B256::ZERO,
+                nonce: 8,
+            },
+            PendingState::Exported {
+                nonce: ExportNonce::Safe(U256::from(9_u8)),
+                exported_at_block: 105,
+            },
+            PendingState::Included {
+                tx_hash: B256::ZERO,
+                block: 120,
+                block_hash: B256::ZERO,
+                success: true,
+            },
+            PendingState::Abandoned,
+        ] {
+            let refused = verify_cancel(&run.approval, exe, &run.pending(0, idle), &after, &cancel);
+            assert!(
+                matches!(
+                    refused,
+                    Err(ExecError::GateFailed {
+                        reason: GateFailureReason::NotOutstanding,
+                        ..
+                    })
+                ),
+                "{idle:?}: {refused:?}"
+            );
+        }
+
+        let elsewhere = BlockRef {
+            chain: Chain::Optimism,
+            ..after
+        };
+        assert!(matches!(
+            verify_cancel(&run.approval, exe, &broadcast, &elsewhere, &cancel),
+            Err(ExecError::ApprovalMismatch {
+                reason: ApprovalMismatchReason::Chain { .. },
+                ..
+            })
+        ));
+        let other_step = run.pending(1, broadcast.state);
+        assert!(
+            matches!(
+                verify_cancel(&run.approval, exe, &other_step, &after, &cancel),
+                Err(ExecError::ApprovalMismatch {
+                    reason: ApprovalMismatchReason::PendingRecord,
+                    ..
+                })
+            ),
+            "another executable's record at the same nonce authorises nothing"
+        );
+        let earlier_run = PendingRecord {
+            run: RunId(B256::repeat_byte(0x01)),
+            ..broadcast
+        };
+        assert!(matches!(
+            verify_cancel(&run.approval, exe, &earlier_run, &after, &cancel),
+            Err(ExecError::ApprovalMismatch {
+                reason: ApprovalMismatchReason::PendingRecord,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn executable_gate_cancel_stays_within_the_cancel_ceiling_and_the_self_send() {
+        let run = run();
+        let exe = run.exe(0);
+        let after = block(140, EXPIRES + 1);
+        let broadcast = run.pending(
+            0,
+            PendingState::Broadcast {
+                tx_hash: B256::ZERO,
+                nonce: 9,
+            },
+        );
+        let cancel_with = |fees: TxFees| {
+            let cancel = sign_cancel(&run.signer, exe, &fees).expect("sign cancel");
+            verify_cancel(&run.approval, exe, &broadcast, &after, &cancel)
+        };
+        let breach = |result: Result<ReplacementAuthorization, ExecError>| match result {
+            Err(ExecError::AboveCeiling { breach, .. }) => Some(breach),
+            Ok(_) | Err(_) => None,
+        };
+
+        let above_fee_ceiling = cancel_with(TxFees {
+            max_fee_per_gas: 5_000_000_000,
+            max_priority_fee_per_gas: 3_000_000,
+        });
+        assert!(
+            above_fee_ceiling.is_ok(),
+            "a cancel is held to the cancel ceiling, not the fee ceiling: {above_fee_ceiling:?}"
+        );
+        assert_eq!(
+            breach(cancel_with(TxFees {
+                max_fee_per_gas: 6_000_000_001,
+                ..FEES
+            })),
+            Some(CeilingBreach::MaxFee {
+                offered: 6_000_000_001,
+                ceiling: 6_000_000_000
+            })
+        );
+        assert_eq!(
+            breach(cancel_with(TxFees {
+                max_fee_per_gas: 5_000_000_000,
+                max_priority_fee_per_gas: 4_000_001,
+            })),
+            Some(CeilingBreach::PriorityFee {
+                offered: 4_000_001,
+                ceiling: 4_000_000
+            })
+        );
+
+        let mut cancel_exe = exe.clone();
+        cancel_exe.envelope = Envelope::Eoa(cancel_tx(eoa_tx(exe).expect("EOA")));
+        let heavy = sign_eoa_executable(&run.signer, &cancel_exe, &FEES, 21_001).expect("sign");
+        assert_eq!(
+            breach(verify_cancel(
+                &run.approval,
+                exe,
+                &broadcast,
+                &after,
+                &heavy
+            )),
+            Some(CeilingBreach::GasLimit {
+                offered: 21_001,
+                ceiling: CANCEL_GAS_LIMIT
+            })
+        );
+        let not_a_cancel = run.sign(exe);
+        let refused = verify_cancel(&run.approval, exe, &broadcast, &after, &not_a_cancel);
+        assert!(
+            matches!(
+                refused,
+                Err(ExecError::ApprovalMismatch {
+                    reason: ApprovalMismatchReason::Bytes {
+                        field: EnvelopeField::To
+                    },
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn executable_gate_reprice_keeps_the_bytes_within_the_ceiling() {
+        let run = run();
+        let exe = run.exe(0);
+        let dear = TxFees {
+            max_fee_per_gas: 2_500_000_000,
+            max_priority_fee_per_gas: 1_500_000,
+        };
+        let repriced = sign_eoa_executable(&run.signer, exe, &dear, GAS_LIMIT).expect("sign");
+        assert!(
+            matches!(
+                verify_reprice(&run.approval, exe, &run.journal, NOW, &repriced),
+                Err(ExecError::GateFailed {
+                    reason: GateFailureReason::NotOutstanding,
+                    ..
+                })
+            ),
+            "nothing submitted, nothing to re-price"
+        );
+        let _row = run.journal_step(
+            0,
+            TxJournalState::Broadcasted {
+                tx_hash: B256::ZERO,
+            },
+            AttemptKind::Submit,
+        );
+        let auth = verify_reprice(&run.approval, exe, &run.journal, NOW, &repriced)
+            .expect("a stuck submit is re-priced");
+        assert_eq!(auth.attempt().kind(), AttemptKind::Reprice);
+        assert_eq!(
+            auth.attempt().executable(),
+            exe.id,
+            "the executable id is unchanged"
+        );
+        assert_eq!(auth.attempt().expires_at_unix(), EXPIRES);
+
+        assert!(matches!(
+            verify_reprice(&run.approval, exe, &run.journal, EXPIRES, &repriced),
+            Err(ExecError::ApprovalExpired { .. })
+        ));
+        let over = sign_eoa_executable(
+            &run.signer,
+            exe,
+            &TxFees {
+                max_fee_per_gas: 3_000_000_001,
+                ..dear
+            },
+            GAS_LIMIT,
+        )
+        .expect("sign");
+        assert!(matches!(
+            verify_reprice(&run.approval, exe, &run.journal, NOW, &over),
+            Err(ExecError::AboveCeiling { .. })
+        ));
+        let mut moved = exe.clone();
+        if let Envelope::Eoa(tx) = &mut moved.envelope {
+            tx.data = Bytes::from_static(&[0x01]);
+        }
+        let edited = sign_eoa_executable(&run.signer, &moved, &dear, GAS_LIMIT).expect("sign");
+        assert!(matches!(
+            verify_reprice(&run.approval, exe, &run.journal, NOW, &edited),
+            Err(ExecError::ApprovalMismatch {
+                reason: ApprovalMismatchReason::Bytes {
+                    field: EnvelopeField::Input
+                },
+                ..
+            })
+        ));
+        let shorter = sign_eoa_executable(&run.signer, exe, &dear, 21_000).expect("sign");
+        assert!(
+            matches!(
+                verify_reprice(&run.approval, exe, &run.journal, NOW, &shorter),
+                Err(ExecError::ApprovalMismatch {
+                    reason: ApprovalMismatchReason::Bytes {
+                        field: EnvelopeField::GasLimit
+                    },
+                    ..
+                })
+            ),
+            "a re-price keeps the gas limit the gate certified"
+        );
+
+        let _row = run.journal_step(
+            0,
+            TxJournalState::Broadcasted {
+                tx_hash: B256::ZERO,
+            },
+            AttemptKind::Cancel,
+        );
+        assert!(
+            matches!(
+                verify_reprice(&run.approval, exe, &run.journal, NOW, &repriced),
+                Err(ExecError::GateFailed {
+                    reason: GateFailureReason::NotOutstanding,
+                    ..
+                })
+            ),
+            "a cancelled nonce is never re-priced"
+        );
+    }
+
+    #[test]
+    fn executable_gate_refuses_safe_executables_until_the_safe_flow_lands() {
+        let run = run();
+        let mut safe = run.exe(0).clone();
+        safe.envelope = Envelope::Safe(Box::new(hpm_execution_ir::model::SafeExecutable {
+            safe: hpm_domain::SafePin {
+                address: address!("0x3333333333333333333333333333333333333333"),
+                version: hpm_domain::SafeVersion::V1_4_1,
+                singleton: Address::ZERO,
+                singleton_codehash: B256::ZERO,
+                proxy_codehash: B256::ZERO,
+                owners: BTreeMap::new(),
+                threshold: 1,
+                tx_guard: Address::ZERO,
+                modules: BTreeSet::new(),
+                fallback_handler: Address::ZERO,
+                nonce: U256::ZERO,
+            },
+            submitter: run.signer.address(),
+            tx: hpm_execution_ir::model::SafeTx::Rejection,
+            safe_tx_hash: B256::ZERO,
+            inner: Vec::new(),
+        }));
+        let signed = run.sign(run.exe(0));
+        let cert = Run::certificate(&safe, &signed);
+        assert!(matches!(
+            run.gate(&safe, &cert, NOW, &signed),
+            Err(ExecError::ApprovalMismatch {
+                reason: ApprovalMismatchReason::SafeEnvelope,
+                ..
+            })
+        ));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn executable_gate_authorises_exactly_the_envelopes_within_every_ceiling(
+            max_fee in 2_999_999_998_u128..=3_000_000_002,
+            priority in 1_999_998_u128..=2_000_002,
+            gas_limit in 179_998_u64..=180_002,
+            gas_used in 179_998_u64..=180_002,
+        ) {
+            let run = run();
+            let exe = run.exe(0);
+            let fees = TxFees { max_fee_per_gas: max_fee, max_priority_fee_per_gas: priority };
+            let signed = sign_eoa_executable(&run.signer, exe, &fees, gas_limit).expect("sign");
+            let cert = GateCertificate { gas_used, ..Run::certificate(exe, &signed) };
+            let within = max_fee <= 3_000_000_000
+                && priority <= 2_000_000
+                && gas_limit <= 180_000
+                && gas_used <= 180_000
+                && gas_used <= gas_limit;
+            let result = run.gate(exe, &cert, NOW, &signed);
+            proptest::prop_assert_eq!(result.is_ok(), within, "{:?}", result);
+            if let Err(err) = result {
+                proptest::prop_assert_eq!(err.diag_code(), DiagCode::E8104);
+            }
+        }
+
+        #[test]
+        fn executable_gate_expiry_precedes_freshness_and_both_bound_the_clock(
+            now in EXPIRES - 200..EXPIRES + 10,
+            gate_ts in EXPIRES - 400..EXPIRES + 10,
+        ) {
+            let run = run();
+            let exe = run.exe(0);
+            let signed = run.sign(exe);
+            let cert = GateCertificate {
+                gate_block: block(110, gate_ts),
+                ..Run::certificate(exe, &signed)
+            };
+            let expected = if now >= EXPIRES || gate_ts >= EXPIRES {
+                Some(DiagCode::E8101)
+            } else if now.abs_diff(gate_ts) > MAX_GATE_AGE_SECS {
+                Some(DiagCode::E8102)
+            } else {
+                None
+            };
+            let result = run.gate(exe, &cert, now, &signed);
+            proptest::prop_assert_eq!(result.err().map(|err| err.diag_code()), expected);
+        }
+    }
+
+    #[test]
+    fn executable_gate_debit_checks_cover_every_payload_variant() {
+        let token = address!("0x00000000000000000000000000000000000000a1");
+        let transfer = Bytes::from_static(&[0xa9, 0x05, 0x9c, 0xbb]);
+        let payloads = [
+            LoweredPayload::Weiroll {
+                commands: Vec::new(),
+                state: Vec::new(),
+            },
+            LoweredPayload::Makina {
+                dialect: MakinaDialect::MakinaCoreV2,
+                commands: Vec::new(),
+                state: Vec::new(),
+                checked_bitmap: 0,
+                merkle_leaf: B256::ZERO,
+                merkle_proof: Vec::new(),
+                expected_root: B256::ZERO,
+            },
+            LoweredPayload::Multicall3 {
+                calls: vec![Multicall3Call {
+                    target: token,
+                    allow_failure: false,
+                    value: U256::from(3_u8),
+                    call_data: Bytes::clone(&transfer).into(),
+                }],
+            },
+            LoweredPayload::RawCalldata {
+                txs: vec![
+                    RawCallTx {
+                        to: token,
+                        value: U256::from(4_u8),
+                        call_data: Bytes::clone(&transfer).into(),
+                    },
+                    RawCallTx {
+                        to: token,
+                        value: U256::from(5_u8),
+                        call_data: transfer.into(),
+                    },
+                ],
+            },
+        ];
+        let mut seen = Vec::new();
+        for payload in &payloads {
+            let mut calls = 0_u8;
+            for_each_payload_call(payload, |target, calldata| {
+                assert_eq!(target, token, "every call's target is visited");
+                assert_eq!(calldata.get(..4), Some(&[0xa9, 0x05, 0x9c, 0xbb][..]));
+                calls = calls.saturating_add(1);
+                Ok(())
+            })
+            .expect("visit");
+            seen.push((payload_native_value(payload).expect("sum"), calls));
+        }
+        assert_eq!(
+            seen,
+            [
+                (U256::ZERO, 0),
+                (U256::ZERO, 0),
+                (U256::from(3_u8), 1),
+                (U256::from(9_u8), 2)
+            ]
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers approve/increaseAllowance/transfer accumulation, truncated calldata, and Weiroll/Makina checks"
+    )]
+    fn wave1_erc20_static_gate_accumulates_approvals_rejects_short_calldata_and_weiroll() {
+        let token = address!("0x00000000000000000000000000000000000000a1");
+        let spender = address!("0x00000000000000000000000000000000000000b2");
+        let max_approved = U256::from(1_000u64);
+        let approved = BTreeMap::from([(token, (BoundaryId(7), max_approved))]);
+
+        let encode_2arg = |sel: [u8; 4], amt: U256| -> Vec<u8> {
+            let mut cd = Vec::with_capacity(68);
+            cd.extend_from_slice(&sel);
+            cd.extend_from_slice(&[0u8; 12]);
+            cd.extend_from_slice(spender.as_slice());
+            cd.extend_from_slice(&amt.to_be_bytes::<32>());
+            cd
+        };
+
+        // 1. Multiple approve() calls summing above max_approved MUST fail closed!
+        let mut cum = BTreeMap::new();
+        check_single_erc20_call(
+            token,
+            &encode_2arg(ERC20_APPROVE_SELECTOR, U256::from(600u64)),
+            &approved,
+            &mut cum,
+        )
+        .expect("first approve <= 1000");
+        assert!(
+            check_single_erc20_call(
+                token,
+                &encode_2arg(ERC20_APPROVE_SELECTOR, U256::from(500u64)),
+                &approved,
+                &mut cum,
+            )
+            .is_err(),
+            "split approve(600) + approve(500) must exceed 1000 cap"
+        );
+
+        // 2. approve(600) + transfer(500) MUST accumulate together and fail closed!
+        let mut cum2 = BTreeMap::new();
+        check_single_erc20_call(
+            token,
+            &encode_2arg(ERC20_APPROVE_SELECTOR, U256::from(600u64)),
+            &approved,
+            &mut cum2,
+        )
+        .expect("approve 600");
+        assert!(
+            check_single_erc20_call(
+                token,
+                &encode_2arg(ERC20_TRANSFER_SELECTOR, U256::from(500u64)),
+                &approved,
+                &mut cum2,
+            )
+            .is_err(),
+            "approve(600) + transfer(500) must accumulate and exceed 1000 cap"
+        );
+
+        // 3. increaseAllowance (0x39509351) MUST accumulate and fail closed above cap!
+        let mut cum3 = BTreeMap::new();
+        assert!(
+            check_single_erc20_call(
+                token,
+                &encode_2arg(ERC20_INCREASE_ALLOWANCE_SELECTOR, U256::from(1_001u64)),
+                &approved,
+                &mut cum3,
+            )
+            .is_err(),
+            "increaseAllowance(1001) must exceed 1000 cap"
+        );
+
+        // 4. Truncated <68B approve/transfer/increaseAllowance & <100B transferFrom MUST fail closed!
+        for short_cd in [
+            vec![0x09, 0x5e, 0xa7, 0xb3, 0x00, 0x01],
+            vec![0x39, 0x50, 0x93, 0x51, 0x00],
+            vec![0xa9, 0x05, 0x9c, 0xbb, 0x00],
+            vec![0x23, 0xb8, 0x72, 0xdd, 0x00, 0x01, 0x02],
+        ] {
+            let mut c = BTreeMap::new();
+            assert!(
+                check_single_erc20_call(token, &short_cd, &approved, &mut c).is_err(),
+                "truncated ERC-20 calldata must fail closed"
+            );
+        }
+
+        // 5. Benign zero-reset approve(0) + approve(1000) passes cleanly!
+        let mut cum_ok = BTreeMap::new();
+        check_single_erc20_call(
+            token,
+            &encode_2arg(ERC20_APPROVE_SELECTOR, U256::ZERO),
+            &approved,
+            &mut cum_ok,
+        )
+        .expect("approve(0)");
+        check_single_erc20_call(
+            token,
+            &encode_2arg(ERC20_APPROVE_SELECTOR, U256::from(1_000u64)),
+            &approved,
+            &mut cum_ok,
+        )
+        .expect("approve(1000)");
+
+        // 6. Weiroll/Makina ERC-20 static command > cap AND dynamic slot BOTH fail closed!
+        let mut cmd_bytes = [0xffu8; 32];
+        cmd_bytes[0..4].copy_from_slice(&ERC20_APPROVE_SELECTOR);
+        cmd_bytes[4] = 0x01; // plain CALL
+        cmd_bytes[5] = 0; // arg0 = state[0] (spender)
+        cmd_bytes[6] = 1; // arg1 = state[1] (amount)
+        cmd_bytes[12..32].copy_from_slice(token.as_slice());
+        let state_over = vec![
+            bytes::Bytes::from(vec![0u8; 32]),
+            bytes::Bytes::copy_from_slice(&U256::from(1_500u64).to_be_bytes::<32>()),
+        ];
+        let mut w_cum = BTreeMap::new();
+        assert!(
+            verify_weiroll_erc20_commands(
+                &[B256::from(cmd_bytes)],
+                &state_over,
+                &approved,
+                &mut w_cum,
+            )
+            .is_err(),
+            "Weiroll ERC-20 approve(1500) must fail closed"
+        );
+        let mut dyn_cmd = cmd_bytes;
+        dyn_cmd[6] = 0x81; // dynamic slot
+        assert!(
+            verify_weiroll_erc20_commands(
+                &[B256::from(dyn_cmd)],
+                &state_over,
+                &approved,
+                &mut BTreeMap::new(),
+            )
+            .is_err(),
+            "Weiroll dynamic ERC-20 amount slot must fail closed"
+        );
+    }
+
+    #[test]
+    fn executable_gate_rejects_zero_outcome_digest_zero_block_hash_and_tampered_digest() {
+        let run = run();
+        let exe = run.exe(0);
+        let signed = run.sign(exe);
+
+        // Zero outcome_digest MUST fail closed with EmptyOutcomeDigest.
+        let zero_outcome = run.gate_step(0, |cert| cert.outcome_digest = B256::ZERO);
+        assert!(matches!(
+            zero_outcome,
+            Err(ExecError::GateFailed {
+                reason: GateFailureReason::EmptyOutcomeDigest,
+                ..
+            })
+        ));
+
+        // Zero plan/gate block hash MUST fail closed with EmptyBlockHash.
+        let zero_block = run.gate_step(0, |cert| cert.gate_block.hash = B256::ZERO);
+        assert!(matches!(
+            zero_block,
+            Err(ExecError::GateFailed {
+                reason: GateFailureReason::EmptyBlockHash,
+                ..
+            })
+        ));
+
+        // Valid certificate binds canonical BLAKE3 digest; tampering fails verify_executable_gate_with_digest.
+        let cert = Run::certificate(exe, &signed);
+        let expected_digest = compute_gate_certificate_digest(&cert);
+        assert!(!expected_digest.is_zero());
+        let auth = verify_executable_gate_with_digest(
+            &run.approval,
+            exe,
+            &cert,
+            expected_digest,
+            &run.journal,
+            NOW,
+            &signed,
+        )
+        .expect("matching digest passes");
+        assert_eq!(auth.certificate_digest(), expected_digest);
+
+        let mut tampered = cert;
+        tampered.outcome_digest = B256::repeat_byte(0xee);
+        let mismatch = verify_executable_gate_with_digest(
+            &run.approval,
+            exe,
+            &tampered,
+            expected_digest,
+            &run.journal,
+            NOW,
+            &signed,
+        );
+        assert!(matches!(
+            mismatch,
+            Err(ExecError::GateFailed {
+                reason: GateFailureReason::CertificateDigestMismatch { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn w5_weiroll_call_with_value_reads_amount_slot_not_recipient_slot() {
+        let token = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        let mut approved = BTreeMap::new();
+        approved.insert(token, (BoundaryId(1), U256::from(1_000u64)));
+
+        // Build a CallWithValue (flags = 0x03) calling ERC20::transfer(recipient, amount) with
+        // native value = 0 prepended at byte 5 (slot 0), recipient at byte 6 (slot 1), and amount
+        // at byte 7 (slot 2) — matching `hpm-lowering/src/weiroll.rs::encode_weiroll_call_args`.
+        let mut cwv_transfer = [0xffu8; 32];
+        cwv_transfer[0..4].copy_from_slice(&ERC20_TRANSFER_SELECTOR);
+        cwv_transfer[4] = 0x03; // CallWithValue
+        cwv_transfer[5] = 0; // native value slot (= 0)
+        cwv_transfer[6] = 1; // arg0 = recipient
+        cwv_transfer[7] = 2; // arg1 = amount
+        cwv_transfer[12..32].copy_from_slice(token.as_slice());
+
+        // Case 1: Numerically small recipient (1 <= 1000) + over-cap amount (5000 > 1000) MUST FAIL!
+        let state_over_cap = vec![
+            bytes::Bytes::copy_from_slice(&U256::ZERO.to_be_bytes::<32>()),
+            bytes::Bytes::copy_from_slice(&U256::from(1u64).to_be_bytes::<32>()),
+            bytes::Bytes::copy_from_slice(&U256::from(5_000u64).to_be_bytes::<32>()),
+        ];
+        assert!(
+            verify_weiroll_erc20_commands(
+                &[B256::from(cwv_transfer)],
+                &state_over_cap,
+                &approved,
+                &mut BTreeMap::new(),
+            )
+            .is_err(),
+            "CallWithValue ERC20::transfer with small recipient and over-cap amount must fail closed"
+        );
+
+        // Case 2: Numerically huge recipient (0xfff...fff >> 1000) + in-cap amount (500 <= 1000) MUST PASS!
+        let mut large_recipient_word = [0u8; 32];
+        large_recipient_word[12..32].fill(0xff);
+        let state_in_cap = vec![
+            bytes::Bytes::copy_from_slice(&U256::ZERO.to_be_bytes::<32>()),
+            bytes::Bytes::copy_from_slice(&large_recipient_word),
+            bytes::Bytes::copy_from_slice(&U256::from(500u64).to_be_bytes::<32>()),
+        ];
+        let mut cum = BTreeMap::new();
+        verify_weiroll_erc20_commands(
+            &[B256::from(cwv_transfer)],
+            &state_in_cap,
+            &approved,
+            &mut cum,
+        )
+        .expect("CallWithValue ERC20::transfer with large recipient and in-cap amount must pass");
+        assert_eq!(cum.get(&token), Some(&U256::from(500u64)));
+
+        // Case 3: CallWithValue ERC20::transferFrom(from, to, amount) reads byte 8 (slot 3).
+        let mut cwv_transfer_from = [0xffu8; 32];
+        cwv_transfer_from[0..4].copy_from_slice(&ERC20_TRANSFER_FROM_SELECTOR);
+        cwv_transfer_from[4] = 0x03; // CallWithValue
+        cwv_transfer_from[5] = 0; // native value
+        cwv_transfer_from[6] = 1; // from
+        cwv_transfer_from[7] = 2; // to (small)
+        cwv_transfer_from[8] = 3; // amount (over cap)
+        cwv_transfer_from[12..32].copy_from_slice(token.as_slice());
+        let state_tf_over = vec![
+            bytes::Bytes::copy_from_slice(&U256::ZERO.to_be_bytes::<32>()),
+            bytes::Bytes::copy_from_slice(&U256::from(1u64).to_be_bytes::<32>()),
+            bytes::Bytes::copy_from_slice(&U256::from(2u64).to_be_bytes::<32>()),
+            bytes::Bytes::copy_from_slice(&U256::from(1_001u64).to_be_bytes::<32>()),
+        ];
+        assert!(
+            verify_weiroll_erc20_commands(
+                &[B256::from(cwv_transfer_from)],
+                &state_tf_over,
+                &approved,
+                &mut BTreeMap::new(),
+            )
+            .is_err(),
+            "CallWithValue ERC20::transferFrom over cap must fail closed"
+        );
+
+        // Case 4: Preceding non-ERC20 extended command (flags = 0x41) + descriptor word does not
+        // desync command scanning for a subsequent CallWithValue over-cap ERC20::transfer.
+        let mut ext_non_erc20 = [0xffu8; 32];
+        ext_non_erc20[0..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        ext_non_erc20[4] = 0x41; // CALL + EXTENDED
+        ext_non_erc20[12..32]
+            .copy_from_slice(address!("0x000000000000000000000000000000000000cafe").as_slice());
+        let ext_descriptor = B256::repeat_byte(0xff);
+        assert!(
+            verify_weiroll_erc20_commands(
+                &[
+                    B256::from(ext_non_erc20),
+                    ext_descriptor,
+                    B256::from(cwv_transfer)
+                ],
+                &state_over_cap,
+                &approved,
+                &mut BTreeMap::new(),
+            )
+            .is_err(),
+            "over-cap CallWithValue ERC20::transfer after extended command must fail closed"
+        );
+    }
 }

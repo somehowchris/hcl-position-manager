@@ -1,0 +1,1661 @@
+//! [`StateStore`]: the seam over `state.redb` (design §5.3.4), with the pending state machine
+//! (§8.2), bindings (§8.3), runs (DD-38) and earmarks (§8.4).
+//!
+//! Every method is one redb transaction, so a method either happens completely or not at all;
+//! [`StateStore::settle`] in particular writes the pending state, the binding, the basis, the
+//! new earmarks and the spends of one receipt together. Every write repeats safely: writing the
+//! same record or state again changes nothing, which makes recovery idempotent (§8.1).
+
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use alloy_primitives::{Address, B256, U256};
+use hpm_domain::{Chain, EarmarkKey, ExecutableId, PolicyId, ResourceAddress, RunId};
+use hpm_execution_ir::model::{
+    ApplyRun, BindingOrigin, BindingRecord, CompiledPolicy, DropReason, EarmarkRecord,
+    EarmarkSpend, EarmarkState, ExportNonce, Finality, Management, PendingKind, PendingRecord,
+    PendingState, ReleaseReason, RunState, SpendDestination, StateOp, StateSnapshot,
+};
+use redb::{
+    Database, DatabaseError, Durability, Key, ReadTransaction, ReadableDatabase, ReadableTable,
+    WriteTransaction,
+};
+use serde::de::DeserializeOwned;
+
+use super::codec::{
+    EARMARK_KEY_LEN, EarmarkRow, ID_KEY_LEN, PendingRow, SCHEMA_VERSION_KEY, STORE_SCHEMA_VERSION,
+    WorkspaceEntry, binding_key, binding_prefix, chain_prefix, check_version, decode,
+    earmark_chain_bounds, earmark_key, encode, pending_key, run_key, workspace_key,
+};
+use super::tables::{BINDINGS, EARMARKS, META, PENDING, RUNS, create_all};
+use super::{
+    ConservationBreach, PendingStateKind, PolicyRefusal, RecordRefusal, RunRefusal, StateError,
+    StoreItem, Table,
+};
+
+/// The records a receipt settles, written in one transaction with the pending record's
+/// `Settled` state (§8.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettleOutcome {
+    /// Block of the receipt.
+    pub block: u64,
+    /// Hash of that block.
+    pub block_hash: B256,
+    /// Timestamp of that block.
+    pub timestamp: u64,
+    /// The binding a create writes, or the updated binding of an existing position.
+    pub binding: Option<BindingRecord>,
+    /// The new cost basis of a position's accruing quantity.
+    pub basis: Option<(ResourceAddress, U256)>,
+    /// Earmarks the receipt's proceeds create.
+    pub earmarks: Vec<EarmarkRecord>,
+    /// Spends of existing earmarks by this executable.
+    pub spends: Vec<(EarmarkKey, EarmarkSpend)>,
+}
+
+/// The durable store of one data directory (`<data-dir>/state.redb`).
+#[derive(Debug)]
+pub struct StateStore {
+    db: Database,
+}
+
+impl StateStore {
+    /// Opens or creates the store at `path`.
+    ///
+    /// A file without tables gets the five tables and `meta.schema_version = 1` in one
+    /// transaction, so a store never exists without its version.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::Locked`] when another process (or another handle) holds the file,
+    /// [`StateError::VersionMismatch`] (`E8105`) when the store has another schema version, or
+    /// holds tables but no version (reported as version 0: another program's redb file), and
+    /// [`StateError::Storage`] or [`StateError::Corrupt`] when it cannot be read.
+    pub fn open(path: &Path) -> Result<Self, StateError> {
+        let db = Database::create(path).map_err(|error| match error {
+            DatabaseError::DatabaseAlreadyOpen => StateError::Locked {
+                path: path.to_path_buf(),
+            },
+            other => other.into(),
+        })?;
+        let store = Self { db };
+        store.write(|txn| {
+            let fresh =
+                txn.list_tables()?.next().is_none() && txn.list_multimap_tables()?.next().is_none();
+            create_all(txn)?;
+            let mut meta = txn.open_table(META)?;
+            match stored_version(&meta)? {
+                Some(version) => check_version(StoreItem::Store, version),
+                None if fresh => put(
+                    &mut meta,
+                    Table::Meta,
+                    SCHEMA_VERSION_KEY,
+                    &STORE_SCHEMA_VERSION,
+                ),
+                None => check_version(StoreItem::Store, 0),
+            }
+        })?;
+        Ok(store)
+    }
+
+    /// The records of `holder` on `chain`: its bindings, its pending records, its earmarks on
+    /// `chain`, and its runs that touch `chain`.
+    ///
+    /// # Errors
+    ///
+    /// Storage, decoding and version failures.
+    pub fn snapshot(&self, chain: Chain, holder: Address) -> Result<StateSnapshot, StateError> {
+        self.read(|txn| {
+            let pending = all_rows::<_, PendingRow>(&txn.open_table(PENDING)?)?
+                .into_iter()
+                .map(|row| row.record)
+                .filter(|record| record.chain == chain && record.holder == holder)
+                .collect();
+            let earmarks = chain_earmarks(&txn.open_table(EARMARKS)?, chain)?
+                .into_iter()
+                .filter(|row| row.holder == holder)
+                .map(|row| row.record)
+                .collect();
+            let runs = all_rows::<_, ApplyRun>(&txn.open_table(RUNS)?)?
+                .into_iter()
+                .filter(|run| run_holder(run) == holder && run.artifact.blocks.contains_key(&chain))
+                .collect();
+            Ok(StateSnapshot {
+                bindings: holder_bindings(&txn.open_table(BINDINGS)?, chain, holder)?,
+                pending,
+                earmarks,
+                runs,
+            })
+        })
+    }
+
+    /// Records an approved run before its first step (`runs: Written`, §8.1).
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::InvalidRecord`] unless the run is new (step 0, active), of this schema
+    /// version and keyed by its approval digest; [`StateError::RunExists`] when another run is
+    /// stored under its id; [`StateError::RunActive`] (`E6106`) when its holder already has a run
+    /// that has not finished or aborted.
+    pub fn begin_run(&self, run: &ApplyRun) -> Result<(), StateError> {
+        check_new_run(run)?;
+        self.write(|txn| {
+            let mut runs = txn.open_table(RUNS)?;
+            if let Some(stored) = get_row::<_, ApplyRun>(&runs, &run_key(&run.run))? {
+                return if stored == *run {
+                    Ok(())
+                } else {
+                    Err(StateError::RunExists(run.run))
+                };
+            }
+            let holder = run_holder(run);
+            if let Some(active) = all_rows::<_, ApplyRun>(&runs)?
+                .into_iter()
+                .find(|stored| run_holder(stored) == holder && is_open(&stored.state))
+            {
+                return Err(StateError::RunActive {
+                    holder,
+                    active: active.run,
+                });
+            }
+            put(&mut runs, Table::Runs, &run_key(&run.run), run)
+        })
+    }
+
+    /// Moves a run to `next_step` and `state`.
+    ///
+    /// A run passes a step once that step's executable is included (§5.3.8: the next executable
+    /// waits only for `proceed_confirmations`), and finishes once every executable has settled.
+    /// A run that finishes or aborts releases every earmark reservation it still holds in the
+    /// same transaction (§8.4), so no reservation outlives its run. Moving to the step and
+    /// state it already has is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::RunNotFound`], and [`StateError::RunTransition`] (`E8103`) when the run has
+    /// ended, the step goes back or past the last executable, a step it passes has no included
+    /// executable, or it would finish before every executable has settled.
+    pub fn advance_run(
+        &self,
+        run: RunId,
+        next_step: u16,
+        state: RunState,
+    ) -> Result<(), StateError> {
+        self.write(|txn| {
+            let mut runs = txn.open_table(RUNS)?;
+            let mut stored = get_row::<_, ApplyRun>(&runs, &run_key(&run))?
+                .ok_or(StateError::RunNotFound(run))?;
+            if stored.next_step == next_step && stored.state == state {
+                return Ok(());
+            }
+            check_run_advance(&stored, next_step, &state)?;
+            check_steps_landed(&txn.open_table(PENDING)?, &stored, next_step, &state)?;
+            let ended = !is_open(&state);
+            stored.next_step = next_step;
+            stored.state = state;
+            put(&mut runs, Table::Runs, &run_key(&run), &stored)?;
+            if ended {
+                release_held(&mut txn.open_table(EARMARKS)?, run)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Writes an executable's pending record before it is signed, sent or exported (INV-DS-09).
+    ///
+    /// The record must be `Written` or `Exported` and be the next step of its open run. Writing
+    /// the same record again is a no-op; an `Abandoned` record is replaced, because a step that
+    /// recovery abandoned resumes in the same run with a fresh gate (§8.5).
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::PendingTransition`] for another state, [`StateError::InvalidRecord`] when the
+    /// record contradicts its run, [`StateError::RunNotFound`],
+    /// [`StateError::RunTransition`] when the run has ended, and [`StateError::PendingExists`]
+    /// when the executable already has a live record.
+    pub fn write_pending(&self, rec: &PendingRecord) -> Result<(), StateError> {
+        if !matches!(
+            rec.state,
+            PendingState::Written { .. } | PendingState::Exported { .. }
+        ) {
+            return Err(StateError::PendingTransition {
+                executable: rec.executable,
+                from: PendingStateKind::Absent,
+                to: PendingStateKind::of(&rec.state),
+            });
+        }
+        check_record_version(Table::Pending, rec.schema_version)?;
+        self.write(|txn| {
+            let run = get_row::<_, ApplyRun>(&txn.open_table(RUNS)?, &run_key(&rec.run))?
+                .ok_or(StateError::RunNotFound(rec.run))?;
+            check_pending_in_run(rec, &run)?;
+            let mut pending = txn.open_table(PENDING)?;
+            let key = pending_key(&rec.executable);
+            match get_row::<_, PendingRow>(&pending, &key)? {
+                Some(stored) if stored.record == *rec => Ok(()),
+                Some(stored) if stored.record.state != PendingState::Abandoned => {
+                    Err(StateError::PendingExists(rec.executable))
+                }
+                Some(_) | None => put(&mut pending, Table::Pending, &key, &PendingRow::new(rec)),
+            }
+        })
+    }
+
+    /// Moves a pending record along §8.2.
+    ///
+    /// Marking the state it already has is a no-op. `Settled` is written only by
+    /// [`Self::settle`] and left only through [`Self::drop_reorged`]; `Exported` is written only
+    /// by [`Self::write_pending`] and returned to only through [`Self::drop_reorged`].
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::PendingNotFound`], and [`StateError::PendingTransition`] for a move §8.2
+    /// does not have.
+    pub fn mark_pending(&self, exec: ExecutableId, state: PendingState) -> Result<(), StateError> {
+        self.write(|txn| {
+            let mut pending = txn.open_table(PENDING)?;
+            let key = pending_key(&exec);
+            let mut row = get_row::<_, PendingRow>(&pending, &key)?
+                .ok_or(StateError::PendingNotFound(exec))?;
+            if row.record.state == state {
+                return Ok(());
+            }
+            let settled = |state: &PendingState| matches!(state, PendingState::Settled { .. });
+            if settled(&row.record.state)
+                || settled(&state)
+                || matches!(state, PendingState::Exported { .. })
+                || pending_move(&row.record.state, &state) != PendingMove::Allowed
+            {
+                return Err(StateError::PendingTransition {
+                    executable: exec,
+                    from: PendingStateKind::of(&row.record.state),
+                    to: PendingStateKind::of(&state),
+                });
+            }
+            row.trail = row.trail.follow(&state);
+            row.record.state = state;
+            put(&mut pending, Table::Pending, &key, &row)
+        })
+    }
+
+    /// Settles an included executable: its pending record becomes `Settled`, and the binding,
+    /// the basis, the new earmarks and the spends of `outcome` are written in the same
+    /// transaction. A destroy removes its position's binding and keeps it in the pending row, so
+    /// a reorg of the destroy's block restores it.
+    ///
+    /// Settling an executable that is already settled at `outcome`'s block is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::PendingNotFound`]; [`StateError::PendingTransition`] unless the record is
+    /// `Included` successfully in `outcome`'s block; [`StateError::InvalidRecord`] when a record
+    /// of `outcome` contradicts the executable or its receipt; earmark errors from the spends.
+    /// Nothing is written on error.
+    pub fn settle(&self, exec: ExecutableId, outcome: &SettleOutcome) -> Result<(), StateError> {
+        self.write(|txn| {
+            let mut pending = txn.open_table(PENDING)?;
+            let key = pending_key(&exec);
+            let mut row = get_row::<_, PendingRow>(&pending, &key)?
+                .ok_or(StateError::PendingNotFound(exec))?;
+            let to = PendingState::Settled {
+                block: outcome.block,
+            };
+            let tx_hash = match row.record.state {
+                PendingState::Settled { .. }
+                    if row.record.state == to
+                        && row.trail.block_hash == Some(outcome.block_hash) =>
+                {
+                    return Ok(());
+                }
+                PendingState::Included {
+                    tx_hash,
+                    block_hash,
+                    ..
+                } if block_hash == outcome.block_hash
+                    && pending_move(&row.record.state, &to) == PendingMove::Allowed =>
+                {
+                    tx_hash
+                }
+                other => {
+                    return Err(StateError::PendingTransition {
+                        executable: exec,
+                        from: PendingStateKind::of(&other),
+                        to: PendingStateKind::of(&to),
+                    });
+                }
+            };
+            let receipt = Receipt {
+                record: &row.record,
+                tx_hash,
+                outcome,
+            };
+            row.destroyed = settle_bindings(txn, &receipt)?;
+            settle_earmarks(&mut txn.open_table(EARMARKS)?, &receipt)?;
+            row.record.state = to;
+            row.trail.block_hash = Some(outcome.block_hash);
+            put(&mut pending, Table::Pending, &key, &row)
+        })
+    }
+
+    /// Binds a position that `hpm import` verified on chain (§5.3.9).
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::InvalidRecord`] unless the record is of this version and imported;
+    /// [`StateError::BindingExists`] (`E6108`) when the position is already bound otherwise.
+    pub fn import_binding(&self, rec: &BindingRecord) -> Result<(), StateError> {
+        check_record_version(Table::Bindings, rec.schema_version)?;
+        if !matches!(rec.origin, BindingOrigin::Imported { .. }) {
+            return Err(invalid(RecordRefusal::NotImported));
+        }
+        self.write(|txn| {
+            let mut bindings = txn.open_table(BINDINGS)?;
+            let key = binding_key(rec.chain, rec.holder, &rec.address);
+            match get_row::<_, BindingRecord>(&bindings, key.as_slice())? {
+                Some(stored) if stored == *rec => Ok(()),
+                Some(_) => Err(StateError::BindingExists {
+                    chain: rec.chain,
+                    holder: rec.holder,
+                    address: rec.address.to_string(),
+                }),
+                None => {
+                    put(&mut bindings, Table::Bindings, key.as_slice(), rec)?;
+                    register_workspace(txn, &rec.workspace)
+                }
+            }
+        })
+    }
+
+    /// Sets whether `hpm` manages a bound position (§8.3).
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::BindingNotFound`] (`E6102`).
+    pub fn set_managed(
+        &self,
+        chain: Chain,
+        holder: Address,
+        addr: &ResourceAddress,
+        management: Management,
+    ) -> Result<(), StateError> {
+        self.write(|txn| {
+            set_management(
+                &mut txn.open_table(BINDINGS)?,
+                chain,
+                holder,
+                addr,
+                management,
+            )
+        })
+    }
+
+    /// Drops a position's binding; dropping an absent binding is a no-op.
+    ///
+    /// A binding that an executable in flight may still settle is kept: its settlement needs it.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::BindingInFlight`] (`E6106`) while a pending record of `holder` on `chain`
+    /// that is written, exported, broadcast or included may touch the position; storage
+    /// failures.
+    pub fn forget(
+        &self,
+        chain: Chain,
+        holder: Address,
+        addr: &ResourceAddress,
+    ) -> Result<(), StateError> {
+        self.write(|txn| drop_binding(txn, chain, holder, addr))
+    }
+
+    /// Reserves the exact earmark amounts a run consumes, when it starts (§8.4).
+    ///
+    /// Reserving what the run already holds is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::RunNotFound`] or [`StateError::RunTransition`] for an unknown or ended
+    /// run; [`StateError::InvalidRecord`] for a zero amount or a key listed twice;
+    /// [`StateError::EarmarkNotFound`] for an earmark of another holder;
+    /// [`StateError::EarmarkUnsettled`]; [`StateError::EarmarkReserved`] and
+    /// [`StateError::EarmarkOvercommitted`] (`E6105`). Nothing is reserved on error.
+    pub fn reserve_earmarks(
+        &self,
+        run: RunId,
+        take: &[(EarmarkKey, u128)],
+    ) -> Result<(), StateError> {
+        let mut keys = BTreeSet::new();
+        if take
+            .iter()
+            .any(|&(key, amount)| amount == 0 || !keys.insert(key))
+        {
+            return Err(invalid(RecordRefusal::ReservationShape));
+        }
+        self.write(|txn| {
+            let holder = open_run_holder(txn, run)?;
+            let mut earmarks = txn.open_table(EARMARKS)?;
+            for &(key, amount) in take {
+                let mut row = holder_earmark(&earmarks, holder, &key)?;
+                row.record = reserve(row.record, run, amount)?;
+                put_earmark(&mut earmarks, &row)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Releases every reservation `run` holds, and no other (§8.4: an aborted run releases only
+    /// its own).
+    ///
+    /// # Errors
+    ///
+    /// Storage, decoding and version failures.
+    pub fn release_reservations(&self, run: RunId) -> Result<(), StateError> {
+        self.write(|txn| release_held(&mut txn.open_table(EARMARKS)?, run))
+    }
+
+    /// Applies a run's state-only operations in one transaction (DD-39): `Unmanage` marks a
+    /// binding unmanaged, `Forget` drops it (as [`Self::forget`]), `ResplitEarmarks` re-splits a
+    /// policy's unspent earmarks by the legs of its current version in `policies`, and
+    /// `ReleaseEarmarks` releases them to free inventory: every unspent earmark of a removed
+    /// policy, or of a policy whose `scope` no longer holds the earmark's source. Every earmark
+    /// change is a recorded spend of the
+    /// unreserved remainder, stamped with the run's pinned block time, so conservation holds
+    /// across policy edits and the run's own reservations stay as they are; a re-split
+    /// creates one earmark per new leg with a positive share, keyed by the same receipt log and
+    /// the next free part of that leg.
+    ///
+    /// `policies` is the desired state's policy table: a `ResplitEarmarks` carries no shares.
+    /// Applying the same operations again is a no-op, because nothing they touch stays unspent.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::RunNotFound`] or [`StateError::RunTransition`]; [`StateError::BindingNotFound`]
+    /// for an `Unmanage` of an unbound position; [`StateError::BindingInFlight`] for a `Forget`
+    /// of a position in flight; [`StateError::PolicyOp`] (`E5038`) when the desired state does not
+    /// hold the target version, still holds a policy released as removed, or no longer holds a
+    /// policy released for a removed source; [`StateError::InvalidRecord`] when the run has no
+    /// pinned block on an earmark's chain. Nothing is written on error.
+    pub fn apply_state_ops(
+        &self,
+        run: RunId,
+        ops: &[StateOp],
+        policies: &BTreeMap<String, CompiledPolicy>,
+    ) -> Result<(), StateError> {
+        self.write(|txn| {
+            let stored = get_row::<_, ApplyRun>(&txn.open_table(RUNS)?, &run_key(&run))?
+                .ok_or(StateError::RunNotFound(run))?;
+            check_open(&stored)?;
+            let scope = OpScope::of(&stored);
+            for op in ops {
+                apply_op(txn, &scope, op, policies)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Runs `f` in one write transaction committed with `Durability::Immediate`; on error the
+    /// transaction is dropped, so nothing it wrote is kept.
+    pub(super) fn write<T>(
+        &self,
+        f: impl FnOnce(&WriteTransaction) -> Result<T, StateError>,
+    ) -> Result<T, StateError> {
+        let mut txn = self.db.begin_write()?;
+        txn.set_durability(Durability::Immediate)?;
+        let value = f(&txn)?;
+        txn.commit()?;
+        Ok(value)
+    }
+
+    /// Runs `f` in one read transaction.
+    pub(super) fn read<T>(
+        &self,
+        f: impl FnOnce(&ReadTransaction) -> Result<T, StateError>,
+    ) -> Result<T, StateError> {
+        let txn = self.db.begin_read()?;
+        f(&txn)
+    }
+}
+
+/// Where a pending record may go from its current state (§8.2).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a move repeats, is allowed or is refused"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PendingMove {
+    /// The record is already in the state; marking it again changes nothing.
+    Repeat,
+    /// §8.2 has this transition.
+    Allowed,
+    /// §8.2 has no such transition.
+    Refused,
+}
+
+/// The pending state machine of design §8.2, as one closed function.
+///
+/// Where a row names the same transaction on both sides, the transaction must be the same:
+/// a signed `Written` record is broadcast under its signed hash, an included or reverted record
+/// is the broadcast one, a record that returns to `Broadcast` from `Included` keeps its hash, and
+/// an exported EOA envelope is sent or found at its exported nonce. A failed receipt is
+/// `Reverted`, never `Included`, so `Included { success: false }` has no move in or out;
+/// `Included` settles only in its own block. Leaving `Settled`
+/// (a reorg before `safe`) is checked against the stored trail by
+/// [`StateStore::drop_reorged`].
+///
+/// Two rows extend §8.2 for exported transactions: `Included` and `Settled` may return to
+/// `Exported` when their block is reorganised, because a Safe transaction that was exported
+/// and found by its `ExecutionSuccess` log has no account nonce to return to `Broadcast` with
+/// (§8.5: it is watched for again from its export block). Only [`StateStore::drop_reorged`]
+/// makes these moves, from the stored export.
+#[must_use]
+pub fn pending_move(from: &PendingState, to: &PendingState) -> PendingMove {
+    use PendingState::{
+        Abandoned, Broadcast, Dropped, Exported, Included, Reverted, Settled, Written,
+    };
+    if from == to {
+        return PendingMove::Repeat;
+    }
+    let allowed = match (*from, *to) {
+        (Written { signed_tx_hash }, Broadcast { tx_hash, .. }) => {
+            signed_tx_hash.is_none_or(|signed| signed == tx_hash)
+        }
+        (Written { .. }, Abandoned)
+        | (Settled { .. } | Included { success: true, .. }, Exported { .. })
+        | (Settled { .. }, Broadcast { .. })
+        | (Broadcast { .. }, Dropped { .. }) => true,
+        (Exported { nonce, .. }, Broadcast { nonce: sent, .. }) => exported_at(nonce, sent),
+        (Exported { .. }, Included { success, .. }) => success,
+        (Exported { .. }, Dropped { reason }) => reason != DropReason::ReorgedOut,
+        (
+            Broadcast { tx_hash, .. },
+            Included {
+                tx_hash: included,
+                success,
+                ..
+            },
+        ) => success && included == tx_hash,
+        (
+            Broadcast { tx_hash, .. },
+            Reverted {
+                tx_hash: reverted, ..
+            },
+        )
+        | (
+            Included {
+                tx_hash,
+                success: true,
+                ..
+            },
+            Broadcast {
+                tx_hash: reverted, ..
+            },
+        ) => reverted == tx_hash,
+        (
+            Included {
+                block,
+                success: true,
+                ..
+            },
+            Settled { block: settled },
+        ) => settled == block,
+        _ => false,
+    };
+    if allowed {
+        PendingMove::Allowed
+    } else {
+        PendingMove::Refused
+    }
+}
+
+/// Whether a record exported at `nonce` may be sent at account nonce `sent`: an EOA envelope
+/// only at its own nonce; a Safe transaction's submitter nonce is not known at export.
+const fn exported_at(nonce: ExportNonce, sent: u64) -> bool {
+    match nonce {
+        ExportNonce::Eoa(exported) => exported == sent,
+        ExportNonce::Safe(_) => true,
+    }
+}
+
+// --- Rows ---------------------------------------------------------------------------------
+
+/// A value type of one table.
+pub(super) trait Row: DeserializeOwned {
+    /// Its table.
+    const TABLE: Table;
+
+    /// The `schema_version` of the row and of the model record inside it.
+    fn versions(&self) -> [u16; 2];
+}
+
+impl Row for BindingRecord {
+    const TABLE: Table = Table::Bindings;
+
+    fn versions(&self) -> [u16; 2] {
+        [self.schema_version; 2]
+    }
+}
+
+impl Row for ApplyRun {
+    const TABLE: Table = Table::Runs;
+
+    fn versions(&self) -> [u16; 2] {
+        [self.schema_version; 2]
+    }
+}
+
+impl Row for PendingRow {
+    const TABLE: Table = Table::Pending;
+
+    fn versions(&self) -> [u16; 2] {
+        [self.schema_version, self.record.schema_version]
+    }
+}
+
+impl Row for EarmarkRow {
+    const TABLE: Table = Table::Earmarks;
+
+    fn versions(&self) -> [u16; 2] {
+        [self.schema_version, self.record.schema_version]
+    }
+}
+
+/// Decodes a row and refuses a row, or a model record inside it, of another version.
+pub(super) fn decode_row<R: Row>(bytes: &[u8]) -> Result<R, StateError> {
+    let row: R = decode(R::TABLE, bytes)?;
+    row.versions()
+        .into_iter()
+        .try_for_each(|version| check_record_version(R::TABLE, version))?;
+    Ok(row)
+}
+
+/// The row under `key`, if any.
+pub(super) fn get_row<'k, K: Key + 'static, R: Row>(
+    table: &impl ReadableTable<K, &'static [u8]>,
+    key: impl Borrow<K::SelfType<'k>>,
+) -> Result<Option<R>, StateError> {
+    table
+        .get(key)?
+        .map(|value| decode_row(value.value()))
+        .transpose()
+}
+
+/// Every row of a table, in key order.
+pub(super) fn all_rows<K: Key + 'static, R: Row>(
+    table: &impl ReadableTable<K, &'static [u8]>,
+) -> Result<Vec<R>, StateError> {
+    table
+        .iter()?
+        .map(|entry| {
+            let (_, value) = entry?;
+            decode_row(value.value())
+        })
+        .collect()
+}
+
+/// Encodes `value` and stores it under `key`.
+pub(super) fn put<'k, K: Key + 'static, T: serde::Serialize>(
+    table: &mut redb::Table<'_, K, &'static [u8]>,
+    which: Table,
+    key: impl Borrow<K::SelfType<'k>>,
+    value: &T,
+) -> Result<(), StateError> {
+    table.insert(key, encode(which, value)?.as_slice())?;
+    Ok(())
+}
+
+/// Stores an earmark row after checking its record's conservation and state.
+pub(super) fn put_earmark<R: Borrow<EarmarkRecord> + serde::Serialize>(
+    table: &mut redb::Table<'_, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    row: &EarmarkRow<R>,
+) -> Result<(), StateError> {
+    let record = row.record.borrow();
+    check_earmark(record)?;
+    put(table, Table::Earmarks, &earmark_key(&record.key), row)
+}
+
+/// Every earmark row on `chain`, in key order.
+pub(super) fn chain_earmarks(
+    table: &impl ReadableTable<&'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    chain: Chain,
+) -> Result<Vec<EarmarkRow>, StateError> {
+    let (first, last) = earmark_chain_bounds(chain);
+    table
+        .range(&first..=&last)?
+        .map(|entry| {
+            let (_, value) = entry?;
+            decode_row(value.value())
+        })
+        .collect()
+}
+
+/// The bindings of `holder` on `chain`, by address.
+fn holder_bindings(
+    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    chain: Chain,
+    holder: Address,
+) -> Result<BTreeMap<ResourceAddress, BindingRecord>, StateError> {
+    let prefix = binding_prefix(chain, holder);
+    let mut bindings = BTreeMap::new();
+    for entry in table.range(prefix.as_slice()..)? {
+        let (key, value) = entry?;
+        let Some(text) = key.value().strip_prefix(prefix.as_slice()) else {
+            break;
+        };
+        let record: BindingRecord = decode_row(value.value())?;
+        bindings.insert(keyed_address(text, &record)?, record);
+    }
+    Ok(bindings)
+}
+
+/// The address a binding key names after its prefix, which must be its record's.
+pub(super) fn keyed_address(
+    text: &[u8],
+    record: &BindingRecord,
+) -> Result<ResourceAddress, StateError> {
+    core::str::from_utf8(text)
+        .ok()
+        .and_then(|text| text.parse::<ResourceAddress>().ok())
+        .filter(|address| *address == record.address)
+        .ok_or_else(|| StateError::Misfiled {
+            table: Table::Bindings,
+        })
+}
+
+/// Every binding on `chain`, in key order.
+pub(super) fn chain_bindings(
+    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    chain: Chain,
+) -> Result<Vec<BindingRecord>, StateError> {
+    let prefix = chain_prefix(chain);
+    let mut bindings = Vec::new();
+    for entry in table.range(prefix.as_slice()..)? {
+        let (key, value) = entry?;
+        if !key.value().starts_with(&prefix) {
+            break;
+        }
+        bindings.push(decode_row(value.value())?);
+    }
+    Ok(bindings)
+}
+
+/// The store's `meta.schema_version`, if it has one.
+pub(super) fn stored_version(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<Option<u16>, StateError> {
+    meta.get(SCHEMA_VERSION_KEY)?
+        .map(|stored| {
+            serde_json::from_slice(stored.value()).map_err(|source| StateError::Corrupt {
+                table: Table::Meta,
+                source,
+            })
+        })
+        .transpose()
+}
+
+/// Refuses a model record of another version inside a row of `table` (`E8105`).
+pub(super) const fn check_record_version(table: Table, found: u16) -> Result<(), StateError> {
+    check_version(StoreItem::Record(table), found)
+}
+
+/// A [`StateError::InvalidRecord`] for `reason`.
+pub(super) const fn invalid(reason: RecordRefusal) -> StateError {
+    StateError::InvalidRecord { reason }
+}
+
+/// Records that `workspace` wrote a binding.
+fn register_workspace(txn: &WriteTransaction, workspace: &str) -> Result<(), StateError> {
+    let entry = encode(Table::Meta, &WorkspaceEntry::CURRENT)?;
+    txn.open_table(META)?
+        .insert(workspace_key(workspace).as_str(), entry.as_slice())?;
+    Ok(())
+}
+
+// --- Runs ---------------------------------------------------------------------------------
+
+/// The holder of a run's account.
+pub(super) const fn run_holder(run: &ApplyRun) -> Address {
+    run.artifact.account.holder()
+}
+
+/// Whether a run in `state` has neither finished nor aborted: it is `Active` or
+/// `AwaitingSignatures`, holds its holder's one open-run slot and keeps its `ActiveRun` holds.
+#[must_use]
+pub const fn is_open(state: &RunState) -> bool {
+    matches!(state, RunState::Active | RunState::AwaitingSignatures)
+}
+
+/// Refuses a run that has finished or aborted.
+const fn check_open(run: &ApplyRun) -> Result<(), StateError> {
+    if is_open(&run.state) {
+        Ok(())
+    } else {
+        Err(StateError::RunTransition {
+            run: run.run,
+            reason: RunRefusal::Ended,
+        })
+    }
+}
+
+/// The holder of `run`, which must be stored and open.
+fn open_run_holder(txn: &WriteTransaction, run: RunId) -> Result<Address, StateError> {
+    let stored = get_row::<_, ApplyRun>(&txn.open_table(RUNS)?, &run_key(&run))?
+        .ok_or(StateError::RunNotFound(run))?;
+    check_open(&stored)?;
+    Ok(run_holder(&stored))
+}
+
+/// A run [`StateStore::begin_run`] accepts: this version, keyed by its approval digest, open,
+/// at step 0.
+fn check_new_run(run: &ApplyRun) -> Result<(), StateError> {
+    check_record_version(Table::Runs, run.schema_version)?;
+    let reason = if run.run != run.artifact.approval.digest {
+        RecordRefusal::RunNotKeyedByDigest
+    } else if !is_open(&run.state) || run.next_step != 0 {
+        RecordRefusal::RunNotNew
+    } else {
+        return Ok(());
+    };
+    Err(invalid(reason))
+}
+
+/// Refuses moving `run` to `next_step` and `state`.
+fn check_run_advance(run: &ApplyRun, next_step: u16, state: &RunState) -> Result<(), StateError> {
+    let steps = run.artifact.executables.len();
+    let reason = if !is_open(&run.state) {
+        RunRefusal::Ended
+    } else if next_step < run.next_step {
+        RunRefusal::Backwards
+    } else if usize::from(next_step) > steps {
+        RunRefusal::PastLastStep
+    } else if *state == RunState::Finished && usize::from(next_step) != steps {
+        RunRefusal::FinishBeforeLast
+    } else {
+        return Ok(());
+    };
+    Err(StateError::RunTransition {
+        run: run.run,
+        reason,
+    })
+}
+
+/// Refuses moving `run` past a step whose executable is not included, and finishing it before
+/// every executable has settled.
+fn check_steps_landed(
+    pending: &impl ReadableTable<&'static [u8; ID_KEY_LEN], &'static [u8]>,
+    run: &ApplyRun,
+    next_step: u16,
+    state: &RunState,
+) -> Result<(), StateError> {
+    let finishing = *state == RunState::Finished;
+    for sealed in &run.artifact.executables {
+        let passed = (run.next_step..next_step).contains(&sealed.step);
+        if !passed && !finishing {
+            continue;
+        }
+        let landed = get_row::<_, PendingRow>(pending, &pending_key(&sealed.id))?
+            .map(|row| row.record.state);
+        let reason = match landed {
+            Some(PendingState::Settled { .. }) => continue,
+            Some(PendingState::Included { success: true, .. }) if !finishing => continue,
+            _ if finishing => RunRefusal::NotAllSettled,
+            _ => RunRefusal::StepNotIncluded,
+        };
+        return Err(StateError::RunTransition {
+            run: run.run,
+            reason,
+        });
+    }
+    Ok(())
+}
+
+/// Refuses a pending record that is not the next executable of its open run, at its step, on
+/// its chain and for its holder.
+fn check_pending_in_run(rec: &PendingRecord, run: &ApplyRun) -> Result<(), StateError> {
+    check_open(run)?;
+    let sealed = run
+        .artifact
+        .executables
+        .iter()
+        .find(|sealed| sealed.id == rec.executable);
+    let reason = match sealed {
+        None => RecordRefusal::NotInRun,
+        Some(sealed) if sealed.step != run.next_step => {
+            return Err(StateError::RunTransition {
+                run: run.run,
+                reason: RunRefusal::NotNextStep,
+            });
+        }
+        Some(_) if rec.intent != run.intent => RecordRefusal::IntentDiffers,
+        Some(sealed) if sealed.step != rec.step || sealed.chain != rec.chain => {
+            RecordRefusal::StepOrChainDiffers
+        }
+        Some(_) if rec.holder != run_holder(run) => RecordRefusal::HolderDiffers,
+        Some(_) => return Ok(()),
+    };
+    Err(invalid(reason))
+}
+
+// --- Bindings -----------------------------------------------------------------------------
+
+/// What one included executable settles.
+struct Receipt<'a> {
+    /// Its pending record.
+    record: &'a PendingRecord,
+    /// The included transaction.
+    tx_hash: B256,
+    /// What it settles.
+    outcome: &'a SettleOutcome,
+}
+
+impl Receipt<'_> {
+    /// Whether `spend` is this executable's, in its run and transaction, towards a bucket (a
+    /// re-split or a release is a state operation, never a receipt's).
+    fn owns(&self, spend: &EarmarkSpend) -> bool {
+        spend.run == self.record.run
+            && spend.executable == self.record.executable
+            && spend.tx_hash == self.tx_hash
+            && matches!(spend.destination, SpendDestination::Bucket(_))
+    }
+}
+
+/// Writes the binding and the basis of a settled receipt, and drops a destroyed binding, which
+/// it returns.
+fn settle_bindings(
+    txn: &WriteTransaction,
+    receipt: &Receipt<'_>,
+) -> Result<Option<BindingRecord>, StateError> {
+    let Receipt {
+        record, outcome, ..
+    } = *receipt;
+    let mut bindings = txn.open_table(BINDINGS)?;
+    if let Some(binding) = &outcome.binding {
+        let key = binding_key(record.chain, record.holder, &binding.address);
+        let stored = get_row::<_, BindingRecord>(&bindings, key.as_slice())?;
+        check_settled_binding(binding, stored.as_ref(), receipt)?;
+        put(&mut bindings, Table::Bindings, key.as_slice(), binding)?;
+        register_workspace(txn, &binding.workspace)?;
+    }
+    let destroyed = match &record.kind {
+        PendingKind::Destroy { resource } => bindings
+            .remove(binding_key(record.chain, record.holder, resource).as_slice())?
+            .map(|removed| decode_row::<BindingRecord>(removed.value()))
+            .transpose()?,
+        _ => None,
+    };
+    if let Some((address, basis)) = &outcome.basis {
+        if !may_touch(&record.kind, address) {
+            return Err(invalid(RecordRefusal::BasisNotNamed));
+        }
+        let key = binding_key(record.chain, record.holder, address);
+        let mut binding =
+            get_row::<_, BindingRecord>(&bindings, key.as_slice())?.ok_or_else(|| {
+                StateError::BindingNotFound {
+                    chain: record.chain,
+                    holder: record.holder,
+                    address: address.to_string(),
+                }
+            })?;
+        binding.basis = Some(*basis);
+        binding.last_intent = Some(record.intent);
+        binding.updated_at_block = outcome.block;
+        put(&mut bindings, Table::Bindings, key.as_slice(), &binding)?;
+    }
+    Ok(destroyed)
+}
+
+/// Refuses a settled binding of another holder, chain or version, or of a position its
+/// executable does not name; a new binding must be created by this executable's transaction
+/// and settled in the receipt's block, and an update must keep where the binding came from.
+fn check_settled_binding(
+    binding: &BindingRecord,
+    stored: Option<&BindingRecord>,
+    receipt: &Receipt<'_>,
+) -> Result<(), StateError> {
+    check_record_version(Table::Bindings, binding.schema_version)?;
+    let record = receipt.record;
+    let settled_here = Finality::Settled {
+        block: receipt.outcome.block,
+        block_hash: receipt.outcome.block_hash,
+    };
+    let created_here = BindingOrigin::Created {
+        tx_hash: receipt.tx_hash,
+    };
+    let reason = if binding.chain != record.chain || binding.holder != record.holder {
+        RecordRefusal::OtherAccount
+    } else if !may_touch(&record.kind, &binding.address) {
+        RecordRefusal::BindingNotNamed
+    } else {
+        match stored {
+            None if binding.finality != settled_here => RecordRefusal::NewBindingElsewhere,
+            None if binding.origin != created_here || !creates(&record.kind, &binding.address) => {
+                RecordRefusal::NewBindingNotCreated
+            }
+            Some(stored)
+                if stored.identity != binding.identity
+                    || stored.origin != binding.origin
+                    || stored.finality != binding.finality =>
+            {
+                RecordRefusal::BindingChanged
+            }
+            None | Some(_) => return Ok(()),
+        }
+    };
+    Err(invalid(reason))
+}
+
+/// Marks a binding managed or unmanaged.
+fn set_management(
+    bindings: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
+    chain: Chain,
+    holder: Address,
+    addr: &ResourceAddress,
+    management: Management,
+) -> Result<(), StateError> {
+    let key = binding_key(chain, holder, addr);
+    let mut binding = get_row::<_, BindingRecord>(bindings, key.as_slice())?.ok_or_else(|| {
+        StateError::BindingNotFound {
+            chain,
+            holder,
+            address: addr.to_string(),
+        }
+    })?;
+    if binding.management == management {
+        return Ok(());
+    }
+    binding.management = management;
+    put(bindings, Table::Bindings, key.as_slice(), &binding)
+}
+
+/// Drops the binding of `addr`, unless an executable in flight may still settle it.
+fn drop_binding(
+    txn: &WriteTransaction,
+    chain: Chain,
+    holder: Address,
+    addr: &ResourceAddress,
+) -> Result<(), StateError> {
+    let in_flight = all_rows::<_, PendingRow>(&txn.open_table(PENDING)?)?
+        .into_iter()
+        .map(|row| row.record)
+        .find(|record| {
+            record.chain == chain
+                && record.holder == holder
+                && in_flight(&record.state)
+                && may_touch(&record.kind, addr)
+        });
+    if let Some(record) = in_flight {
+        return Err(StateError::BindingInFlight {
+            chain,
+            holder,
+            address: addr.to_string(),
+            executable: record.executable,
+        });
+    }
+    txn.open_table(BINDINGS)?
+        .remove(binding_key(chain, holder, addr).as_slice())?;
+    Ok(())
+}
+
+/// Whether a pending record in `state` may still settle: it is written, exported, broadcast or
+/// included.
+pub(super) const fn in_flight(state: &PendingState) -> bool {
+    matches!(
+        state,
+        PendingState::Written { .. }
+            | PendingState::Exported { .. }
+            | PendingState::Broadcast { .. }
+            | PendingState::Included { .. }
+    )
+}
+
+/// Whether an executable of `kind` may create the binding of `address`: a create of it, or a
+/// Safe batch, which names none of its positions.
+fn creates(kind: &PendingKind, address: &ResourceAddress) -> bool {
+    match kind {
+        PendingKind::Create { resource } => resource == address,
+        PendingKind::SafeBatch { .. } => true,
+        PendingKind::Update { .. }
+        | PendingKind::Destroy { .. }
+        | PendingKind::DeferredRequest { .. }
+        | PendingKind::Harvest { .. }
+        | PendingKind::Swap { .. }
+        | PendingKind::Approval
+        | PendingKind::Revoke
+        | PendingKind::Transfer { .. }
+        | PendingKind::ApproveHash { .. } => false,
+    }
+}
+
+/// Whether an executable of `kind` may settle a binding or basis of `address`. A Safe batch
+/// names none of its positions, so it may touch any (fail closed).
+pub(super) fn may_touch(kind: &PendingKind, address: &ResourceAddress) -> bool {
+    match kind {
+        PendingKind::Create { resource }
+        | PendingKind::Update { resource }
+        | PendingKind::Destroy { resource }
+        | PendingKind::DeferredRequest { resource } => resource == address,
+        PendingKind::Harvest { resources } => resources.contains(address),
+        PendingKind::SafeBatch { .. } => true,
+        PendingKind::Swap { .. }
+        | PendingKind::Approval
+        | PendingKind::Revoke
+        | PendingKind::Transfer { .. }
+        | PendingKind::ApproveHash { .. } => false,
+    }
+}
+
+// --- Earmarks -----------------------------------------------------------------------------
+
+/// Writes the earmarks a receipt creates and the spends it makes.
+fn settle_earmarks(
+    earmarks: &mut redb::Table<'_, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    receipt: &Receipt<'_>,
+) -> Result<(), StateError> {
+    let holder = receipt.record.holder;
+    for created in &receipt.outcome.earmarks {
+        check_created_earmark(created, receipt)?;
+        if get_row::<_, EarmarkRow>(earmarks, &earmark_key(&created.key))?.is_some() {
+            return Err(StateError::EarmarkExists(created.key));
+        }
+        put_earmark(earmarks, &EarmarkRow::new(holder, None, created))?;
+    }
+    for (key, spend) in &receipt.outcome.spends {
+        if !receipt.owns(spend) {
+            return Err(invalid(RecordRefusal::SpendNotOwned));
+        }
+        let mut row = holder_earmark(earmarks, holder, key)?;
+        row.record = spent(row.record, spend.clone())?;
+        put_earmark(earmarks, &row)?;
+    }
+    Ok(())
+}
+
+/// Refuses an earmark that is not a fresh record of this receipt.
+fn check_created_earmark(created: &EarmarkRecord, receipt: &Receipt<'_>) -> Result<(), StateError> {
+    check_record_version(Table::Earmarks, created.schema_version)?;
+    let outcome = receipt.outcome;
+    let reason =
+        if created.key.chain != receipt.record.chain || created.key.tx_hash != receipt.tx_hash {
+            RecordRefusal::EarmarkNotOfReceipt
+        } else if (created.block, created.block_hash, created.timestamp)
+            != (outcome.block, outcome.block_hash, outcome.timestamp)
+        {
+            RecordRefusal::EarmarkNotInBlock
+        } else if created.reserved.is_some() {
+            RecordRefusal::NewEarmarkReserved
+        } else if !created.spent.iter().all(|spend| receipt.owns(spend)) {
+            RecordRefusal::NewEarmarkSpentElsewhere
+        } else {
+            return Ok(());
+        };
+    Err(invalid(reason))
+}
+
+/// The earmark under `key` if `holder` owns it.
+pub(super) fn holder_earmark(
+    table: &impl ReadableTable<&'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    holder: Address,
+    key: &EarmarkKey,
+) -> Result<EarmarkRow, StateError> {
+    get_row::<_, EarmarkRow>(table, &earmark_key(key))?
+        .filter(|row| row.holder == holder)
+        .ok_or(StateError::EarmarkNotFound(*key))
+}
+
+/// Releases every reservation `run` holds.
+pub(super) fn release_held(
+    earmarks: &mut redb::Table<'_, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    run: RunId,
+) -> Result<(), StateError> {
+    let held = all_rows::<_, EarmarkRow>(&*earmarks)?
+        .into_iter()
+        .filter(|row| matches!(row.record.reserved, Some((by, _)) if by == run));
+    for mut row in held {
+        row.record.reserved = None;
+        row.record = normalized(row.record)?;
+        put_earmark(earmarks, &row)?;
+    }
+    Ok(())
+}
+
+/// What an earmark has left for a new reservation or spend: `received − reserved − Σ spent`.
+///
+/// # Errors
+///
+/// [`StateError::Conservation`] when the claims exceed what it received.
+pub fn remaining(record: &EarmarkRecord) -> Result<u128, StateError> {
+    record
+        .spent
+        .iter()
+        .map(|spend| spend.amount)
+        .chain(record.reserved.map(|(_, amount)| amount))
+        .try_fold(record.received, u128::checked_sub)
+        .ok_or(StateError::Conservation {
+            key: record.key,
+            reason: ConservationBreach::ClaimsExceedReceived,
+        })
+}
+
+/// Checks `received = remaining + reserved + Σ spent` with the kernel, and that the state says
+/// what remains: an earmark is `Exhausted` exactly when nothing remains and nothing is reserved,
+/// and a reservation holds a positive amount.
+pub(super) fn check_earmark(record: &EarmarkRecord) -> Result<(), StateError> {
+    let left = remaining(record)?;
+    let moved: Vec<u128> = record
+        .reserved
+        .map(|(_, amount)| amount)
+        .into_iter()
+        .chain(record.spent.iter().map(|spend| spend.amount))
+        .collect();
+    let broken = |reason| StateError::Conservation {
+        key: record.key,
+        reason,
+    };
+    hpm_kernel::verify_round_conservation(record.received, &moved, left)
+        .map_err(|_| broken(ConservationBreach::KernelMismatch))?;
+    let drained = left == 0 && record.reserved.is_none();
+    if matches!(record.reserved, Some((_, 0))) {
+        Err(broken(ConservationBreach::EmptyReservation))
+    } else if drained != (record.state == EarmarkState::Exhausted) {
+        Err(broken(ConservationBreach::StateMismatch))
+    } else {
+        Ok(())
+    }
+}
+
+/// `record` with an empty reservation dropped and its state matching what remains: exhausted
+/// when nothing remains or is reserved, spendable again when an exhausted earmark regains an
+/// amount. Only a spendable earmark is ever spent or reserved (an unsettled one is refused), so
+/// an exhausted earmark that regains an amount was spendable.
+pub(super) fn normalized(mut record: EarmarkRecord) -> Result<EarmarkRecord, StateError> {
+    if matches!(record.reserved, Some((_, 0))) {
+        record.reserved = None;
+    }
+    let drained = remaining(&record)? == 0 && record.reserved.is_none();
+    record.state = match record.state {
+        _ if drained => EarmarkState::Exhausted,
+        EarmarkState::Exhausted => EarmarkState::Spendable,
+        live => live,
+    };
+    Ok(record)
+}
+
+/// `record` reserved by `run` for `amount`.
+fn reserve(
+    mut record: EarmarkRecord,
+    run: RunId,
+    amount: u128,
+) -> Result<EarmarkRecord, StateError> {
+    match record.reserved {
+        Some((by, held)) if by == run && held == amount => return Ok(record),
+        Some((by, _)) => {
+            return Err(StateError::EarmarkReserved {
+                key: record.key,
+                by,
+            });
+        }
+        None => {}
+    }
+    if record.state == EarmarkState::Unsettled {
+        return Err(StateError::EarmarkUnsettled(record.key));
+    }
+    let available = remaining(&record)?;
+    if amount > available {
+        return Err(StateError::EarmarkOvercommitted {
+            key: record.key,
+            wanted: amount,
+            available,
+        });
+    }
+    record.reserved = Some((run, amount));
+    normalized(record)
+}
+
+/// `record` after `spend`, taken first from the spending run's reservation, then from what
+/// remains. An unsettled earmark is not spent: its receipt is not yet `settle_confirmations`
+/// deep (§8.4).
+fn spent(mut record: EarmarkRecord, spend: EarmarkSpend) -> Result<EarmarkRecord, StateError> {
+    if record.state == EarmarkState::Unsettled {
+        return Err(StateError::EarmarkUnsettled(record.key));
+    }
+    let wanted = spend.amount;
+    let own = match record.reserved {
+        Some((by, held)) if by == spend.run => held,
+        _ => 0,
+    };
+    let from_reservation = own.min(wanted);
+    let available = own.saturating_add(remaining(&record)?);
+    if wanted > available {
+        return Err(StateError::EarmarkOvercommitted {
+            key: record.key,
+            wanted,
+            available,
+        });
+    }
+    if let Some((_, held)) = record.reserved.as_mut()
+        && from_reservation > 0
+    {
+        *held = held.saturating_sub(from_reservation);
+    }
+    record.spent.push(spend);
+    normalized(record)
+}
+
+/// `record` after a state-only `spend` of what remains, leaving every reservation as it is: a
+/// re-split or a release moves only the unreserved part, so a run's own reservation survives
+/// the state operations it applies.
+fn drawn(mut record: EarmarkRecord, spend: EarmarkSpend) -> Result<EarmarkRecord, StateError> {
+    let available = remaining(&record)?;
+    if spend.amount > available {
+        return Err(StateError::EarmarkOvercommitted {
+            key: record.key,
+            wanted: spend.amount,
+            available,
+        });
+    }
+    record.spent.push(spend);
+    normalized(record)
+}
+
+// --- State-only operations ----------------------------------------------------------------
+
+/// The executable a state-only spend names: it has none.
+const STATE_ONLY_EXECUTABLE: ExecutableId = ExecutableId(B256::ZERO);
+
+/// The transaction a state-only spend names: it has none.
+const STATE_ONLY_TX: B256 = B256::ZERO;
+
+/// The run a state-only operation belongs to.
+struct OpScope<'a> {
+    run: &'a ApplyRun,
+    holder: Address,
+}
+
+impl<'a> OpScope<'a> {
+    const fn of(run: &'a ApplyRun) -> Self {
+        Self {
+            run,
+            holder: run_holder(run),
+        }
+    }
+
+    /// The chains the run pinned, in key order.
+    fn chains(&self) -> impl Iterator<Item = Chain> + '_ {
+        self.run.artifact.blocks.keys().copied()
+    }
+
+    /// A state-only spend of `amount` towards `destination`, stamped with the run's pinned
+    /// block time on `chain`. It has no executable and no transaction, so both are zero.
+    fn spend(
+        &self,
+        chain: Chain,
+        amount: u128,
+        destination: SpendDestination,
+    ) -> Result<EarmarkSpend, StateError> {
+        let block = self
+            .run
+            .artifact
+            .blocks
+            .get(&chain)
+            .ok_or_else(|| invalid(RecordRefusal::NoPinnedBlock))?;
+        Ok(EarmarkSpend {
+            run: self.run.run,
+            executable: STATE_ONLY_EXECUTABLE,
+            amount,
+            tx_hash: STATE_ONLY_TX,
+            timestamp: block.timestamp,
+            destination,
+        })
+    }
+}
+
+/// Applies one state-only operation.
+fn apply_op(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    op: &StateOp,
+    policies: &BTreeMap<String, CompiledPolicy>,
+) -> Result<(), StateError> {
+    match op {
+        StateOp::Unmanage { resource, .. } => unmanage(txn, scope, resource),
+        StateOp::Forget { resource } => scope
+            .chains()
+            .try_for_each(|chain| drop_binding(txn, chain, scope.holder, resource)),
+        StateOp::ResplitEarmarks { policy, from, to } => {
+            let target = policies
+                .get(policy)
+                .ok_or_else(|| policy_refused(policy, PolicyRefusal::NotDesired))?;
+            resplit(txn, scope, target, *from, *to)
+        }
+        StateOp::ReleaseEarmarks { policy, reason } => {
+            let released = released_sources(policy, reason, policies)?;
+            release(txn, scope, policy, released)
+        }
+    }
+}
+
+/// Marks the run's binding of `resource` unmanaged, on whichever of its chains holds it.
+fn unmanage(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    resource: &ResourceAddress,
+) -> Result<(), StateError> {
+    let mut bindings = txn.open_table(BINDINGS)?;
+    let mut bound = None;
+    for chain in scope.chains() {
+        let key = binding_key(chain, scope.holder, resource);
+        if bindings.get(key.as_slice())?.is_some() {
+            bound = Some(chain);
+            break;
+        }
+    }
+    // Unbound everywhere: refuse it on the first pinned chain.
+    let chain = bound
+        .or_else(|| scope.chains().next())
+        .ok_or(invalid(RecordRefusal::NoPinnedChain))?;
+    set_management(
+        &mut bindings,
+        chain,
+        scope.holder,
+        resource,
+        Management::Unmanaged,
+    )
+}
+
+/// The run holder's earmark rows on the run's chains that `keep` selects and that have
+/// something left, with what they have left.
+fn unspent_earmarks(
+    table: &impl ReadableTable<&'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    scope: &OpScope<'_>,
+    keep: impl Fn(&EarmarkRecord) -> bool,
+) -> Result<Vec<(EarmarkRow, u128)>, StateError> {
+    let mut found = Vec::new();
+    for chain in scope.chains() {
+        for row in chain_earmarks(table, chain)? {
+            if row.holder != scope.holder || !keep(&row.record) {
+                continue;
+            }
+            let left = remaining(&row.record)?;
+            if left > 0 {
+                found.push((row, left));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Which earmarks of a policy a release frees.
+#[derive(Clone, Copy)]
+enum Released<'a> {
+    /// Every earmark: the policy is removed.
+    All,
+    /// Earmarks of the named source that was removed or detached from the policy.
+    Source(&'a ResourceAddress),
+}
+
+impl Released<'_> {
+    /// Whether an earmark of the policy is released.
+    fn covers(self, record: &EarmarkRecord) -> bool {
+        match self {
+            Self::All => true,
+            Self::Source(source) => &record.source == source,
+        }
+    }
+}
+
+/// The earmarks of `policy` a release for `reason` frees, checked against the desired policies:
+/// a removed policy must be gone from them, and the policy of a removed or detached source must
+/// still be in them without listing that source.
+fn released_sources<'a>(
+    policy: &str,
+    reason: &'a ReleaseReason,
+    policies: &BTreeMap<String, CompiledPolicy>,
+) -> Result<Released<'a>, StateError> {
+    match (reason, policies.get(policy)) {
+        (ReleaseReason::PolicyRemoved, None) => Ok(Released::All),
+        (ReleaseReason::PolicyRemoved, Some(_)) => {
+            Err(policy_refused(policy, PolicyRefusal::StillDesired))
+        }
+        (ReleaseReason::SourceRemoved { source }, Some(desired)) => {
+            if desired.sources.contains(source) {
+                return Err(policy_refused(policy, PolicyRefusal::SourceStillAttached));
+            }
+            Ok(Released::Source(source))
+        }
+        (ReleaseReason::SourceRemoved { .. }, None) => {
+            Err(policy_refused(policy, PolicyRefusal::NotDesired))
+        }
+    }
+}
+
+/// Releases the unspent earmarks of `policy` that `released` covers to free inventory
+/// (`W6114`).
+fn release(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    policy: &str,
+    released: Released<'_>,
+) -> Result<(), StateError> {
+    let mut earmarks = txn.open_table(EARMARKS)?;
+    let selected = unspent_earmarks(&earmarks, scope, |record| {
+        record.policy == policy && released.covers(record)
+    })?;
+    for (mut row, left) in selected {
+        let spend = scope.spend(row.record.key.chain, left, SpendDestination::Released)?;
+        row.record = drawn(row.record, spend)?;
+        put_earmark(&mut earmarks, &row)?;
+    }
+    Ok(())
+}
+
+/// Re-splits the unspent earmarks of `target`'s policy written by version `from` across the legs
+/// of `target`, which must be version `to` (DD-39). Each child row names its parent, so
+/// [`StateStore::verify_invariants`] checks that the children received what the parent re-split.
+fn resplit(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    target: &CompiledPolicy,
+    from: PolicyId,
+    to: PolicyId,
+) -> Result<(), StateError> {
+    let refused = |reason| policy_refused(&target.name, reason);
+    if target.id != to {
+        return Err(refused(PolicyRefusal::OtherVersion));
+    }
+    if from == to {
+        return Err(refused(PolicyRefusal::SameVersion));
+    }
+    let shares: Vec<u128> = target
+        .legs
+        .iter()
+        .map(|leg| u128::from(leg.share.raw()))
+        .collect();
+    let mut earmarks = txn.open_table(EARMARKS)?;
+    let selected = unspent_earmarks(&earmarks, scope, |record| {
+        record.policy == target.name && record.policy_id == from
+    })?;
+    let mut parts = vec![0_u128; shares.len()];
+    for (mut row, left) in selected {
+        parts.fill(0);
+        hpm_kernel::split_exact_u128(left, &shares, &mut parts)
+            .map_err(|_| refused(PolicyRefusal::SharesCannotSplit))?;
+        // The children copy the parent's receipt fields, never its spends or reservation.
+        let spends = core::mem::take(&mut row.record.spent);
+        let reserved = row.record.reserved.take();
+        for (leg, &amount) in target.legs.iter().zip(&parts) {
+            if amount > 0 {
+                let child = resplit_child(&earmarks, &row.record, leg.index, amount, to)?;
+                let child_row = EarmarkRow::new(scope.holder, Some(row.record.key), &child);
+                put_earmark(&mut earmarks, &child_row)?;
+            }
+        }
+        row.record.spent = spends;
+        row.record.reserved = reserved;
+        let spend = scope.spend(row.record.key.chain, left, SpendDestination::Resplit { to })?;
+        row.record = drawn(row.record, spend)?;
+        put_earmark(&mut earmarks, &row)?;
+    }
+    Ok(())
+}
+
+/// A [`StateError::PolicyOp`] of `policy`.
+fn policy_refused(policy: &str, reason: PolicyRefusal) -> StateError {
+    StateError::PolicyOp {
+        policy: policy.to_owned(),
+        reason,
+    }
+}
+
+/// The earmark a re-split gives leg `leg`: the same receipt log, policy and source, the next
+/// free part of that leg, `amount` received, version `to`, nothing reserved or spent, and no
+/// destination lock: the new leg decides where it goes, so a locked residual becomes an
+/// ordinary residual of its new leg.
+fn resplit_child(
+    table: &impl ReadableTable<&'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    parent: &EarmarkRecord,
+    leg: u16,
+    amount: u128,
+    to: PolicyId,
+) -> Result<EarmarkRecord, StateError> {
+    let first = EarmarkKey {
+        leg,
+        part: 0,
+        ..parent.key
+    };
+    let last = EarmarkKey {
+        part: u16::MAX,
+        ..first
+    };
+    let next_part = match table
+        .range(&earmark_key(&first)..=&earmark_key(&last))?
+        .next_back()
+    {
+        None => Some(0),
+        Some(entry) => {
+            let (_, value) = entry?;
+            decode_row::<EarmarkRow>(value.value())?
+                .record
+                .key
+                .part
+                .checked_add(1)
+        }
+    }
+    .ok_or_else(|| invalid(RecordRefusal::LegFull))?;
+    let state = match parent.state {
+        EarmarkState::Unsettled => EarmarkState::Unsettled,
+        EarmarkState::Spendable | EarmarkState::Exhausted => EarmarkState::Spendable,
+    };
+    Ok(EarmarkRecord {
+        key: EarmarkKey {
+            part: next_part,
+            ..first
+        },
+        policy_id: to,
+        received: amount,
+        leg,
+        locked_to: None,
+        reserved: None,
+        spent: Vec::new(),
+        state,
+        ..parent.clone()
+    })
+}

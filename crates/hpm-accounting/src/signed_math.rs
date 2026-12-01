@@ -174,8 +174,12 @@ impl SignedU256 {
         match self.sign {
             Sign::Positive => i128::try_from(mag_u128).ok(),
             Sign::Negative => {
-                let pos = i128::try_from(mag_u128).ok()?;
-                pos.checked_neg()
+                if mag_u128 == i128::MIN.unsigned_abs() {
+                    Some(i128::MIN)
+                } else {
+                    let pos = i128::try_from(mag_u128).ok()?;
+                    pos.checked_neg()
+                }
             }
         }
     }

@@ -1,5 +1,5 @@
 {
-  "count": 146,
+  "count": 148,
   "diagnostics": [
     {
       "category": "Parse & Lex",
@@ -636,7 +636,7 @@
       "code": "E3107",
       "severity": "error",
       "since_schema": "2.0.0",
-      "summary": "Recipe type error."
+      "summary": "Type error in a recipe expression or attribute value."
     },
     {
       "category": "Types, ABI & Contracts",
@@ -678,7 +678,7 @@
       "code": "E5023",
       "severity": "error",
       "since_schema": "2.0.0",
-      "summary": "Scoped position's chain or protocol is outside the risk mandate's chains or protocols."
+      "summary": "Policy source's chain or protocol is outside the policy mandate's chains or protocols."
     },
     {
       "category": "Risk Mandate & Policy",
@@ -699,7 +699,7 @@
       "code": "E5032",
       "severity": "error",
       "since_schema": "2.0.0",
-      "summary": "Scoped position cannot be harvested."
+      "summary": "Policy source cannot be harvested."
     },
     {
       "category": "Risk Mandate & Policy",
@@ -713,7 +713,7 @@
       "code": "E5034",
       "severity": "error",
       "since_schema": "2.0.0",
-      "summary": "`by_origin` needs a position set whose resources declare `absorbs`."
+      "summary": "`by_origin` needs a position set whose resources each absorb one asset."
     },
     {
       "category": "Risk Mandate & Policy",
@@ -727,7 +727,7 @@
       "code": "E5036",
       "severity": "error",
       "since_schema": "2.0.0",
-      "summary": "Invalid `as` asset or `hold` without `as`."
+      "summary": "Invalid `as` asset, or a `hold` or recipient leg without `as`."
     },
     {
       "category": "Risk Mandate & Policy",
@@ -741,7 +741,7 @@
       "code": "E5038",
       "severity": "error",
       "since_schema": "2.0.0",
-      "summary": "Invalid policy version or position in two policies."
+      "summary": "Invalid policy version or compound attachment."
     },
     {
       "category": "Risk Mandate & Policy",
@@ -787,10 +787,24 @@
     },
     {
       "category": "Risk Mandate & Policy",
+      "code": "W5048",
+      "severity": "warning",
+      "since_schema": "2.0.0",
+      "summary": "Compound policy has no sources; it harvests nothing."
+    },
+    {
+      "category": "Risk Mandate & Policy",
       "code": "E5049",
       "severity": "error",
       "since_schema": "2.0.0",
       "summary": "An outflow cap's period must be at least one second."
+    },
+    {
+      "category": "Risk Mandate & Policy",
+      "code": "E5050",
+      "severity": "error",
+      "since_schema": "2.0.0",
+      "summary": "A desired-state strategy must declare exactly one risk mandate."
     },
     {
       "category": "Offchain Runtime & Routing",
@@ -895,7 +909,7 @@
       "code": "W6114",
       "severity": "warning",
       "since_schema": "2.0.0",
-      "summary": "Earmarks released to free inventory (policy or source removed)."
+      "summary": "Earmarks released to free inventory (policy removed, or a source removed or detached)."
     },
     {
       "category": "Simulation & Fork Proofs",

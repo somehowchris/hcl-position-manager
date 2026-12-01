@@ -10,7 +10,7 @@
  * - <SvgPatternsDefs>: Firn stipple + Ice solid + all 8 mandatory CVD+ chart patterns.
  */
 
-import React, { useCallback, useId, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   formatDecimalString,
   truncateAddress,
@@ -53,7 +53,43 @@ export function Amount({
 }: AmountProps) {
   const { locale, t } = usePreferences();
   const [open, setOpen] = useState(false);
+  const [alignEnd, setAlignEnd] = useState(false);
+  const containerRef = useRef<HTMLSpanElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverId = useId();
+
+  const togglePopover = useCallback(() => {
+    setOpen((prev) => {
+      const next = !prev;
+      if (next && triggerRef.current && typeof window !== "undefined") {
+        const rect = triggerRef.current.getBoundingClientRect();
+        // Flip alignment to `end-0` whenever a 18rem (288px) popover would clip the right edge.
+        setAlignEnd(rect.left + 296 > window.innerWidth - 16);
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (ev.target instanceof Node && !containerRef.current?.contains(ev.target)) {
+        setOpen(false);
+      }
+    };
+    const onEscape = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      ev.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus();
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onEscape);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onEscape);
+    };
+  }, [open]);
 
   const isUnpriced = outcome === "unpriced" || value === null || value === undefined;
   const isUnavailable = outcome === "locked" || outcome === "no_executable_route";
@@ -73,12 +109,12 @@ export function Amount({
     (ev: React.KeyboardEvent<HTMLButtonElement>) => {
       if (ev.key === "i" || ev.key === "I") {
         ev.preventDefault();
-        setOpen((prev) => !prev);
+        togglePopover();
       } else if (ev.key === "Escape") {
         setOpen(false);
       }
     },
-    [],
+    [togglePopover],
   );
 
   const innerContent = (
@@ -108,16 +144,17 @@ export function Amount({
   }
 
   return (
-    <span className="relative inline-flex items-baseline">
+    <span ref={containerRef} className="relative inline-flex items-baseline">
       <button
+        ref={triggerRef}
         type="button"
         data-testid={testId}
         aria-expanded={open}
         aria-controls={popoverId}
         title={t("fin.provenanceTitle")}
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={togglePopover}
         onKeyDown={onKeyDown}
-        className="inline-flex items-baseline rounded-md px-1 -mx-1 hover:bg-well transition-colors transition-quick"
+        className="inline-flex min-h-6 min-w-6 items-baseline rounded-md px-1.5 py-0.5 -mx-1.5 hover:bg-well transition-colors transition-quick"
       >
         {innerContent}
       </button>
@@ -126,14 +163,17 @@ export function Amount({
           id={popoverId}
           role="dialog"
           aria-label={t("fin.provenanceTitle")}
-          className="firn-popover absolute start-0 top-full z-40 mt-2 w-72 p-4 text-start"
+          className={`firn-popover absolute ${alignEnd ? "end-0" : "start-0"} top-full z-40 mt-2 w-72 p-4 text-start`}
         >
           <div className="flex items-center justify-between gap-2 pb-2 border-b border-rule">
             <span className="type-body-sm font-medium text-ink">{t("fin.provenanceTitle")}</span>
             <button
               type="button"
-              onClick={() => setOpen(false)}
-              className="rounded-md px-1.5 py-0.5 type-caption text-ink-2 hover:bg-well hover:text-ink"
+              onClick={() => {
+                setOpen(false);
+                triggerRef.current?.focus();
+              }}
+              className="inline-flex min-h-7 min-w-7 items-center justify-center rounded-md px-2 py-1 type-caption text-ink-2 hover:bg-well hover:text-ink"
             >
               {t("fin.close")}
             </button>
@@ -214,7 +254,7 @@ export function AddressChip({
         onClick={handleCopy}
         aria-label={`${t("fin.copyAddress")}: ${address}`}
         title={address}
-        className="rounded px-1.5 py-0.5 type-caption text-ink-2 hover:bg-sheet hover:text-ink transition-colors transition-quick"
+        className="inline-flex min-h-6 min-w-6 items-center justify-center rounded px-2 py-0.5 type-caption text-ink-2 hover:bg-sheet hover:text-ink transition-colors transition-quick max-lg:min-h-11 max-lg:px-3"
       >
         {copied ? t("fin.copied") : t("fin.copy")}
       </button>

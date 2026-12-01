@@ -832,7 +832,7 @@ pub fn solve_dual_decomposition(
                 let Some(res1) = snapshot.aero_v2.reserve1.get(row).map(|v| v.to_u256()) else {
                     continue;
                 };
-                let fee_ppm = snapshot.aero_v2.fee_ppm.get(row).copied().unwrap_or(3_000);
+                let fee_ppm = snapshot.aero_v2.replay_fee_ppm(row).unwrap_or(3_000);
                 if res0.is_zero() || res1.is_zero() || fee_ppm >= 1_000_000 {
                     continue;
                 }
@@ -1397,6 +1397,102 @@ fn compute_token_scales(
     scales
 }
 
+fn clmm_virtual_reserve_f64(clmm: &hpm_pool_state::ClmmSoA, row: usize, pos: usize) -> Option<f64> {
+    let q96_f64 = u128_to_f64(1u128 << 96);
+    let liq = u128_to_f64(*clmm.liquidity.get(row)?);
+    if liq <= 0.0 {
+        return None;
+    }
+    let sqrt_p = u256_to_f64(clmm.sqrt_price_x96.get(row)?.to_u256());
+    if !sqrt_p.is_finite() || sqrt_p <= 0.0 {
+        return None;
+    }
+    let p_sqrt = sqrt_p / q96_f64;
+    if !p_sqrt.is_finite() || p_sqrt <= 0.0 {
+        return None;
+    }
+    let res = if pos == 0 { liq / p_sqrt } else { liq * p_sqrt };
+    (res.is_finite() && res > 0.0).then_some(res)
+}
+
+fn pool_token_reserve_f64(
+    snapshot: &PoolSnapshot,
+    tag: PoolKindTag,
+    row: usize,
+    pos: usize,
+    tid: TokenId,
+) -> Option<f64> {
+    match tag {
+        PoolKindTag::UniV2 => {
+            if pos == 0 {
+                snapshot.uni_v2.reserve0.get(row).copied().map(u128_to_f64)
+            } else {
+                snapshot.uni_v2.reserve1.get(row).copied().map(u128_to_f64)
+            }
+        }
+        PoolKindTag::AeroV2 => {
+            let v = if pos == 0 {
+                snapshot.aero_v2.reserve0.get(row)
+            } else {
+                snapshot.aero_v2.reserve1.get(row)
+            };
+            v.map(|x| u256_to_f64(x.to_u256()))
+        }
+        PoolKindTag::UniV3 => clmm_virtual_reserve_f64(&snapshot.uni_v3, row, pos),
+        PoolKindTag::AeroCl => clmm_virtual_reserve_f64(&snapshot.aero_cl, row, pos),
+        PoolKindTag::UniV4 => {
+            if matches!(
+                snapshot.uni_v4.hook_policy.get(row).copied(),
+                Some(hpm_pool_state::HookPolicy::Denied) | None
+            ) {
+                None
+            } else {
+                clmm_virtual_reserve_f64(&snapshot.uni_v4.clmm, row, pos)
+            }
+        }
+        PoolKindTag::CurveNg => snapshot
+            .curve_ng
+            .coin_range
+            .get(row)
+            .and_then(|r| usize::try_from(r.start).ok()?.checked_add(pos))
+            .and_then(|idx| snapshot.curve_ng.balances.get(idx))
+            .map(|v| u256_to_f64(v.to_u256())),
+        PoolKindTag::Balancer => snapshot
+            .balancer
+            .token_range
+            .get(row)
+            .and_then(|r| usize::try_from(r.start).ok()?.checked_add(pos))
+            .and_then(|idx| snapshot.balancer.balances.get(idx))
+            .map(|v| u256_to_f64(v.to_u256())),
+        PoolKindTag::Pendle => {
+            let raw = if pos == 0 {
+                snapshot.pendle.total_pt.get(row).copied()
+            } else {
+                snapshot.pendle.total_sy.get(row).copied()
+            };
+            raw.filter(|&v| v > 0)
+                .map(|v| u128_to_f64(v.unsigned_abs()))
+        }
+        PoolKindTag::Erc4626 => {
+            if snapshot.erc4626.asset_token.get(row).copied() == Some(tid) {
+                snapshot
+                    .erc4626
+                    .total_assets
+                    .get(row)
+                    .map(|v| u256_to_f64(v.to_u256()))
+            } else if snapshot.erc4626.share_token.get(row).copied() == Some(tid) {
+                snapshot
+                    .erc4626
+                    .total_supply
+                    .get(row)
+                    .map(|v| u256_to_f64(v.to_u256()))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn typical_token_reserve_f64(
     snapshot: &PoolSnapshot,
     pools: &[PoolId],
@@ -1416,32 +1512,7 @@ fn typical_token_reserve_f64(
         let Ok(row) = usize::try_from(loc.row_index) else {
             continue;
         };
-        let res = match loc.protocol_tag {
-            PoolKindTag::UniV2 => {
-                if pos == 0 {
-                    snapshot.uni_v2.reserve0.get(row).copied().map(u128_to_f64)
-                } else {
-                    snapshot.uni_v2.reserve1.get(row).copied().map(u128_to_f64)
-                }
-            }
-            PoolKindTag::AeroV2 => {
-                if pos == 0 {
-                    snapshot
-                        .aero_v2
-                        .reserve0
-                        .get(row)
-                        .map(|v| u256_to_f64(v.to_u256()))
-                } else {
-                    snapshot
-                        .aero_v2
-                        .reserve1
-                        .get(row)
-                        .map(|v| u256_to_f64(v.to_u256()))
-                }
-            }
-            _ => None,
-        };
-        if let Some(r) = res
+        if let Some(r) = pool_token_reserve_f64(snapshot, loc.protocol_tag, row, pos, tid)
             && r > max_res
         {
             max_res = r;
@@ -1495,7 +1566,7 @@ fn build_pool_cone_model(
         }
         PoolKindTag::AeroV2 => {
             let kind = *snapshot.aero_v2.curve_kind.get(row)?;
-            let fee_ppm = *snapshot.aero_v2.fee_ppm.get(row)?;
+            let fee_ppm = snapshot.aero_v2.replay_fee_ppm(row)?;
             if fee_ppm >= 1_000_000 {
                 return None;
             }
@@ -1697,7 +1768,7 @@ fn build_clmm_hypograph(
     let sqrt_p = clmm.sqrt_price_x96.get(row)?.to_u256();
     let tick = *clmm.tick.get(row)?;
     let liq = *clmm.liquidity.get(row)?;
-    let fee_ppm = *clmm.fee_ppm.get(row)?;
+    let fee_ppm = clmm.replay_fee_ppm(row)?;
     let tick_spacing = *clmm.tick_spacing.get(row)?;
     let tick_range = *clmm.tick_page_range.get(row)?;
     let (tick_idx, liq_net) = clmm.ticks.page(tick_range)?;

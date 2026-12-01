@@ -1,0 +1,607 @@
+//! Recovery and invariants (design §8.4 to §8.6): which blocks to re-verify, what a reorged
+//! block leaves behind, finality, and the store-wide invariants.
+//!
+//! Every plan re-verifies the blocks [`StateStore::unsettled_sources`] lists against the
+//! canonical chain; for a block that is no longer canonical it calls
+//! [`StateStore::drop_reorged`], and for blocks at or below the chain's `safe` head it calls
+//! [`StateStore::mark_final`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use alloy_primitives::{Address, B256};
+use hpm_domain::{Chain, EarmarkKey, PolicyId, RunId};
+use hpm_execution_ir::model::{
+    ApplyRun, BindingRecord, EarmarkState, Finality, PendingState, RunState, SpendDestination,
+};
+use redb::{ReadableTable, Table as RedbTable};
+
+use super::codec::{
+    EARMARK_KEY_LEN, EarmarkRow, FinalEntry, ID_KEY_LEN, PendingRow, STORE_SCHEMA_VERSION,
+    binding_key, binding_prefix, check_version, decode, earmark_key, final_key, pending_key,
+    run_key,
+};
+use super::store::{
+    PendingMove, all_rows, chain_bindings, chain_earmarks, check_earmark, decode_row, get_row,
+    in_flight, is_open, keyed_address, normalized, pending_move, put, put_earmark, release_held,
+    run_holder, stored_version,
+};
+use super::tables::{BINDINGS, EARMARKS, META, PENDING, RUNS};
+use super::{ConservationBreach, PendingStateKind, StateError, StateStore, StoreItem, Table};
+
+impl StateStore {
+    /// `(chain, block hash, block number)` of every record whose block may still be
+    /// reorganised: bindings not yet final, included and settled transactions, and earmarks
+    /// that still hold something, each above the highest block [`Self::mark_final`] was given
+    /// on its chain. Sorted by chain id, then number and hash, without repeats.
+    ///
+    /// The caller re-verifies each hash, calls [`Self::drop_reorged`] for one that is no longer
+    /// canonical, and [`Self::mark_final`] once the chain's `safe` head passes it.
+    ///
+    /// # Errors
+    ///
+    /// Storage, decoding and version failures.
+    pub fn unsettled_sources(&self) -> Result<Vec<(Chain, B256, u64)>, StateError> {
+        self.read(|txn| {
+            let mut sources = Vec::new();
+            for binding in all_rows::<_, BindingRecord>(&txn.open_table(BINDINGS)?)? {
+                if let Finality::Settled { block, block_hash } = binding.finality {
+                    sources.push((binding.chain, block_hash, block));
+                }
+            }
+            for row in all_rows::<_, PendingRow>(&txn.open_table(PENDING)?)? {
+                sources.extend(landed_at(&row));
+            }
+            for row in all_rows::<_, EarmarkRow>(&txn.open_table(EARMARKS)?)? {
+                let earmark = row.record;
+                if earmark.state != EarmarkState::Exhausted {
+                    sources.push((earmark.key.chain, earmark.block_hash, earmark.block));
+                }
+            }
+            let meta = txn.open_table(META)?;
+            let mut finals = BTreeMap::new();
+            for chain in Chain::ALL {
+                if let Some(entry) = final_entry(&meta, chain)? {
+                    finals.insert(chain, entry.block);
+                }
+            }
+            sources.retain(|(chain, _, number)| finals.get(chain).is_none_or(|safe| number > safe));
+            sources.sort_by_key(|&(chain, hash, number)| (chain.chain_id().0, number, hash));
+            sources.dedup();
+            Ok(sources)
+        })
+    }
+
+    /// Undoes what block `block_hash` of `chain` settled, after a reorg removed it (§8.2's last
+    /// row, §8.6), in one transaction:
+    ///
+    /// - every pending record included or settled in it returns to `Broadcast` with the
+    ///   transaction hash and nonce it was sent with, since the same transaction may land again
+    ///   (a Safe transaction exported without an account nonce returns to its `Exported` state,
+    ///   to be watched for again from its export block, §8.5);
+    /// - every run whose pending records were reorged rewinds `next_step` to the earliest reorged
+    ///   step, and if a `Finished` run now has in-flight transactions (and no other higher-priority
+    ///   open run holds the holder's active slot), it re-opens to `Active` deterministically so
+    ///   reorged branch drops remain order-independent and preserve the at-most-one-open-run
+    ///   invariant;
+    /// - a binding that one of those records destroyed is written back;
+    /// - every spend those transactions recorded is removed, and spends belonging to an open run
+    ///   are restored back into `reserved` for that run (preventing double-counting between the
+    ///   re-broadcast `InFlight` hold and unreserved earmark `remaining`);
+    /// - every earmark the block created is removed, with whatever spends it holds: a
+    ///   transaction that spent it sits in a later block of the same reorganised branch, whose
+    ///   own drop returns that transaction to `Broadcast`, and the receipt that lands again
+    ///   creates the earmark afresh;
+    /// - every binding settled or imported in the block is removed.
+    ///
+    /// Blocks of one reorganised branch can therefore be dropped in any order. A basis that a
+    /// reorged update or withdrawal moved is not restored: the diff lowers a basis to
+    /// `min(basis, observed)` at every plan (§8.3). Dropping a block that left nothing is a
+    /// no-op.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::ReorgUntracked`] for a record whose transaction hash, nonce and export the
+    /// store never saw; storage, decoding and version failures. Nothing is written on error.
+    pub fn drop_reorged(&self, chain: Chain, block_hash: B256) -> Result<(), StateError> {
+        self.write(|txn| {
+            let mut pending = txn.open_table(PENDING)?;
+            let reorged: Vec<PendingRow> = all_rows::<_, PendingRow>(&pending)?
+                .into_iter()
+                .filter(|row| row.record.chain == chain && landed_in(row, block_hash))
+                .collect();
+            let txs: BTreeSet<B256> = reorged.iter().filter_map(|row| row.trail.tx_hash).collect();
+            let mut reorged_min_step: BTreeMap<RunId, u16> = BTreeMap::new();
+            let mut bindings = txn.open_table(BINDINGS)?;
+            for mut row in reorged {
+                let state = rebroadcast(&row)?;
+                if pending_move(&row.record.state, &state) != PendingMove::Allowed {
+                    return Err(StateError::PendingTransition {
+                        executable: row.record.executable,
+                        from: PendingStateKind::of(&row.record.state),
+                        to: PendingStateKind::of(&state),
+                    });
+                }
+                if let Some(destroyed) = row.destroyed.take() {
+                    restore_binding(&mut bindings, &destroyed)?;
+                }
+                reorged_min_step
+                    .entry(row.record.run)
+                    .and_modify(|step| *step = (*step).min(row.record.step))
+                    .or_insert(row.record.step);
+                row.trail = row.trail.follow(&state);
+                row.record.state = state;
+                put(
+                    &mut pending,
+                    Table::Pending,
+                    &pending_key(&row.record.executable),
+                    &row,
+                )?;
+            }
+            let mut earmarks = txn.open_table(EARMARKS)?;
+            let open_runs = if reorged_min_step.is_empty() {
+                all_rows::<_, ApplyRun>(&txn.open_table(RUNS)?)?
+                    .into_iter()
+                    .filter(|run| is_open(&run.state))
+                    .map(|run| run.run)
+                    .collect()
+            } else {
+                let runs_with_inflight: BTreeSet<RunId> = all_rows::<_, PendingRow>(&pending)?
+                    .into_iter()
+                    .filter(|row| in_flight(&row.record.state))
+                    .map(|row| row.record.run)
+                    .collect();
+                reconcile_reorged_runs(
+                    &mut txn.open_table(RUNS)?,
+                    &mut earmarks,
+                    &reorged_min_step,
+                    &runs_with_inflight,
+                )?
+            };
+            drop_earmarks(&mut earmarks, chain, block_hash, &txs, &open_runs)?;
+            drop_bindings(&mut bindings, chain, block_hash)
+        })
+    }
+
+    /// Marks every binding on `chain` settled at or below `safe_block` as `Final`, and records
+    /// `safe_block` as the chain's final block (`meta` key [`final_key`], never lowered): from
+    /// then on no record of the chain at or below it is re-verified (§8.3, §8.6).
+    ///
+    /// # Errors
+    ///
+    /// Storage, decoding and version failures.
+    pub fn mark_final(&self, chain: Chain, safe_block: u64) -> Result<(), StateError> {
+        self.write(|txn| {
+            let mut meta = txn.open_table(META)?;
+            let known = final_entry(&meta, chain)?.map_or(0, |entry| entry.block);
+            let entry = FinalEntry {
+                schema_version: STORE_SCHEMA_VERSION,
+                block: known.max(safe_block),
+            };
+            put(&mut meta, Table::Meta, final_key(chain).as_str(), &entry)?;
+            let mut bindings = txn.open_table(BINDINGS)?;
+            let settled = chain_bindings(&bindings, chain)?
+                .into_iter()
+                .filter(|binding| {
+                    matches!(binding.finality, Finality::Settled { block, .. } if block <= safe_block)
+                });
+            for mut binding in settled {
+                binding.finality = Finality::Final;
+                let key = binding_key(binding.chain, binding.holder, &binding.address);
+                put(&mut bindings, Table::Bindings, key.as_slice(), &binding)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Checks the whole store: its version; every key against its record; every earmark's
+    /// `received = remaining + reserved + Σ spent` with `hpm_kernel::verify_round_conservation`,
+    /// its state against what remains, and that its reservation is held by an open run; for
+    /// every earmark that was re-split, that its children received exactly what it re-split
+    /// (again with `verify_round_conservation`, across records); every pending record's run; and
+    /// at most one open run per holder.
+    ///
+    /// # Errors
+    ///
+    /// The first violation found: [`StateError::VersionMismatch`] (a store without a version
+    /// reports version 0), [`StateError::InvalidRecord`], [`StateError::Conservation`],
+    /// [`StateError::RunNotFound`] or [`StateError::RunActive`].
+    pub fn verify_invariants(&self) -> Result<(), StateError> {
+        self.read(|txn| {
+            let version = stored_version(&txn.open_table(META)?)?.unwrap_or(0);
+            check_version(StoreItem::Store, version)?;
+            let runs = verify_runs(&txn.open_table(RUNS)?)?;
+            verify_bindings(&txn.open_table(BINDINGS)?)?;
+            verify_pending(&txn.open_table(PENDING)?, &runs)?;
+            verify_earmarks(&txn.open_table(EARMARKS)?, &runs)
+        })
+    }
+}
+
+/// The final block of `chain` that [`StateStore::mark_final`] recorded, if any.
+fn final_entry(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+    chain: Chain,
+) -> Result<Option<FinalEntry>, StateError> {
+    let entry: Option<FinalEntry> = meta
+        .get(final_key(chain).as_str())?
+        .map(|stored| decode(Table::Meta, stored.value()))
+        .transpose()?;
+    if let Some(entry) = entry {
+        check_version(StoreItem::Record(Table::Meta), entry.schema_version)?;
+    }
+    Ok(entry)
+}
+
+/// `(chain, block hash, number)` of the block a pending record is included or settled in.
+fn landed_at(row: &PendingRow) -> Option<(Chain, B256, u64)> {
+    match row.record.state {
+        PendingState::Included {
+            block, block_hash, ..
+        } => Some((row.record.chain, block_hash, block)),
+        PendingState::Settled { block } => row
+            .trail
+            .block_hash
+            .map(|block_hash| (row.record.chain, block_hash, block)),
+        PendingState::Written { .. }
+        | PendingState::Exported { .. }
+        | PendingState::Broadcast { .. }
+        | PendingState::Reverted { .. }
+        | PendingState::Dropped { .. }
+        | PendingState::Abandoned => None,
+    }
+}
+
+/// Whether a pending record was included or settled in block `block_hash`.
+fn landed_in(row: &PendingRow, block_hash: B256) -> bool {
+    landed_at(row).is_some_and(|(_, landed, _)| landed == block_hash)
+}
+
+/// The state a reorged record returns to: `Broadcast` with the transaction and nonce it was
+/// sent with, or the `Exported` state of a transaction that was exported without an account
+/// nonce.
+const fn rebroadcast(row: &PendingRow) -> Result<PendingState, StateError> {
+    match (row.trail.tx_hash, row.trail.nonce, row.trail.export) {
+        (Some(tx_hash), Some(nonce), _) => Ok(PendingState::Broadcast { tx_hash, nonce }),
+        (_, _, Some(export)) => Ok(export.state()),
+        _ => Err(StateError::ReorgUntracked {
+            executable: row.record.executable,
+        }),
+    }
+}
+
+/// Writes back a binding a reorged destroy removed, unless the position is bound again.
+fn restore_binding(
+    bindings: &mut RedbTable<'_, &'static [u8], &'static [u8]>,
+    destroyed: &BindingRecord,
+) -> Result<(), StateError> {
+    let key = binding_key(destroyed.chain, destroyed.holder, &destroyed.address);
+    if get_row::<_, BindingRecord>(&*bindings, key.as_slice())?.is_none() {
+        put(bindings, Table::Bindings, key.as_slice(), destroyed)?;
+    }
+    Ok(())
+}
+
+/// Rewinds `next_step` for runs whose pending rows were reorged, and deterministically keeps at
+/// most one open run per holder across all currently open runs and `Finished` runs that now have
+/// in-flight pending records. Returns the set of open `RunId`s after reconciliation.
+fn reconcile_reorged_runs(
+    runs_table: &mut RedbTable<'_, &'static [u8; ID_KEY_LEN], &'static [u8]>,
+    earmarks: &mut RedbTable<'_, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    reorged_min_step: &BTreeMap<RunId, u16>,
+    runs_with_inflight: &BTreeSet<RunId>,
+) -> Result<BTreeSet<RunId>, StateError> {
+    let mut all = all_rows::<_, ApplyRun>(&*runs_table)?;
+    let mut modified: BTreeSet<RunId> = BTreeSet::new();
+
+    for run in &mut all {
+        if let Some(&earliest_step) = reorged_min_step.get(&run.run)
+            && earliest_step < run.next_step
+        {
+            run.next_step = earliest_step;
+            modified.insert(run.run);
+        }
+    }
+
+    // Group candidate indices per holder: every already-open run plus every `Finished` run that
+    // currently has at least one in-flight pending record.
+    let mut candidates_by_holder: BTreeMap<Address, Vec<usize>> = BTreeMap::new();
+    for (idx, run) in all.iter().enumerate() {
+        let candidate = is_open(&run.state)
+            || (run.state == RunState::Finished && runs_with_inflight.contains(&run.run));
+        if candidate {
+            candidates_by_holder
+                .entry(run_holder(run))
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    let mut closed_runs: Vec<RunId> = Vec::new();
+    for indices in candidates_by_holder.values() {
+        let Some(&winner_idx) = indices.iter().max_by_key(|&&idx| {
+            all.get(idx).map(|run| {
+                // A non-reopened open run (either in a non-Active open state like
+                // AwaitingSignatures or an Active run with no in-flight tx) strictly outranks
+                // reorg-reopened candidates; among competing reorged runs, immutable
+                // `(max_plan_block, run_id)` guarantees drop-order independence!
+                let non_reopen_open = is_open(&run.state)
+                    && (run.state != RunState::Active || !runs_with_inflight.contains(&run.run));
+                let max_plan_block = run
+                    .artifact
+                    .blocks
+                    .values()
+                    .map(|block| block.number)
+                    .max()
+                    .unwrap_or(0);
+                (non_reopen_open, max_plan_block, run.run)
+            })
+        }) else {
+            continue;
+        };
+
+        for &idx in indices {
+            let Some(run) = all.get_mut(idx) else {
+                continue;
+            };
+            if idx == winner_idx {
+                if run.state == RunState::Finished {
+                    run.state = RunState::Active;
+                    modified.insert(run.run);
+                }
+            } else if run.state == RunState::Active {
+                run.state = RunState::Finished;
+                closed_runs.push(run.run);
+                modified.insert(run.run);
+            }
+        }
+    }
+
+    let mut open_runs = BTreeSet::new();
+    for run in &all {
+        if is_open(&run.state) {
+            open_runs.insert(run.run);
+        }
+        if modified.contains(&run.run) {
+            put(runs_table, Table::Runs, &run_key(&run.run), run)?;
+        }
+    }
+
+    for closed in closed_runs {
+        release_held(earmarks, closed)?;
+    }
+
+    Ok(open_runs)
+}
+
+/// Removes the spends of the reorged transactions `txs`, restoring removed spends belonging to an
+/// open run back into `reserved` so re-broadcast `InFlight` holds and earmark `remaining` never
+/// double-count, and removes every earmark block `block_hash` created (a re-split or release of
+/// tokens that never arrived keeps no earmark, and a transaction that spent one sits in a later
+/// block of the same branch: the receipt that lands again recreates it).
+fn drop_earmarks(
+    earmarks: &mut RedbTable<'_, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    chain: Chain,
+    block_hash: B256,
+    txs: &BTreeSet<B256>,
+    open_runs: &BTreeSet<RunId>,
+) -> Result<(), StateError> {
+    for mut row in chain_earmarks(&*earmarks, chain)? {
+        if row.record.block_hash == block_hash {
+            earmarks.remove(&earmark_key(&row.record.key))?;
+            continue;
+        }
+        let mut removed_by_run: BTreeMap<RunId, u128> = BTreeMap::new();
+        let mut removed_any = false;
+        let mut kept = Vec::with_capacity(row.record.spent.len());
+        for spend in row.record.spent.drain(..) {
+            if txs.contains(&spend.tx_hash) {
+                removed_any = true;
+                let entry = removed_by_run.entry(spend.run).or_default();
+                *entry = entry
+                    .checked_add(spend.amount)
+                    .ok_or(StateError::Conservation {
+                        key: row.record.key,
+                        reason: ConservationBreach::ClaimsExceedReceived,
+                    })?;
+            } else {
+                kept.push(spend);
+            }
+        }
+        row.record.spent = kept;
+        if removed_any {
+            for (spend_run, amt) in removed_by_run {
+                if amt == 0 || !open_runs.contains(&spend_run) {
+                    continue;
+                }
+                match row.record.reserved {
+                    None => {
+                        row.record.reserved = Some((spend_run, amt));
+                    }
+                    Some((by, held)) if by == spend_run => {
+                        let total = held.checked_add(amt).ok_or(StateError::Conservation {
+                            key: row.record.key,
+                            reason: ConservationBreach::ClaimsExceedReceived,
+                        })?;
+                        row.record.reserved = Some((by, total));
+                    }
+                    Some(_) => {}
+                }
+            }
+            row.record = normalized(row.record)?;
+            put_earmark(earmarks, &row)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the bindings settled or imported in block `block_hash` of `chain`.
+fn drop_bindings(
+    bindings: &mut RedbTable<'_, &'static [u8], &'static [u8]>,
+    chain: Chain,
+    block_hash: B256,
+) -> Result<(), StateError> {
+    let reorged = chain_bindings(&*bindings, chain)?
+        .into_iter()
+        .filter(|binding| {
+            matches!(binding.finality, Finality::Settled { block_hash: settled, .. } if settled == block_hash)
+        });
+    for binding in reorged {
+        bindings.remove(binding_key(binding.chain, binding.holder, &binding.address).as_slice())?;
+    }
+    Ok(())
+}
+
+/// Checks every run's key and approval digest and that no holder has two open runs; returns
+/// every run id and whether that run is open.
+fn verify_runs(
+    runs: &impl ReadableTable<&'static [u8; ID_KEY_LEN], &'static [u8]>,
+) -> Result<BTreeMap<RunId, bool>, StateError> {
+    let mut ids = BTreeMap::new();
+    let mut open_by_holder = BTreeMap::new();
+    for entry in runs.iter()? {
+        let (key, value) = entry?;
+        let run: ApplyRun = decode_row(value.value())?;
+        if *key.value() != run_key(&run.run) || run.run != run.artifact.approval.digest {
+            return Err(StateError::Misfiled { table: Table::Runs });
+        }
+        let open = is_open(&run.state);
+        if open && let Some(&active) = open_by_holder.get(&run_holder(&run)) {
+            return Err(StateError::RunActive {
+                holder: run_holder(&run),
+                active,
+            });
+        }
+        if open {
+            open_by_holder.insert(run_holder(&run), run.run);
+        }
+        ids.insert(run.run, open);
+    }
+    Ok(ids)
+}
+
+/// Checks every binding's key against its chain, holder and address.
+fn verify_bindings(
+    bindings: &impl ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<(), StateError> {
+    for entry in bindings.iter()? {
+        let (key, value) = entry?;
+        let binding: BindingRecord = decode_row(value.value())?;
+        let prefix = binding_prefix(binding.chain, binding.holder);
+        let text = key
+            .value()
+            .strip_prefix(prefix.as_slice())
+            .ok_or(StateError::Misfiled {
+                table: Table::Bindings,
+            })?;
+        keyed_address(text, &binding)?;
+    }
+    Ok(())
+}
+
+/// Checks every pending record's key and run.
+fn verify_pending(
+    pending: &impl ReadableTable<&'static [u8; ID_KEY_LEN], &'static [u8]>,
+    runs: &BTreeMap<RunId, bool>,
+) -> Result<(), StateError> {
+    for entry in pending.iter()? {
+        let (key, value) = entry?;
+        let row: PendingRow = decode_row(value.value())?;
+        if *key.value() != pending_key(&row.record.executable) {
+            return Err(StateError::Misfiled {
+                table: Table::Pending,
+            });
+        }
+        if !runs.contains_key(&row.record.run) {
+            return Err(StateError::RunNotFound(row.record.run));
+        }
+    }
+    Ok(())
+}
+
+/// Checks every earmark's key, conservation and reservation, and every re-split family.
+fn verify_earmarks(
+    earmarks: &impl ReadableTable<&'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    runs: &BTreeMap<RunId, bool>,
+) -> Result<(), StateError> {
+    let mut families = Families::default();
+    for entry in earmarks.iter()? {
+        let (key, value) = entry?;
+        let row: EarmarkRow = decode_row(value.value())?;
+        if *key.value() != earmark_key(&row.record.key) {
+            return Err(StateError::Misfiled {
+                table: Table::Earmarks,
+            });
+        }
+        check_earmark(&row.record)?;
+        if let Some((by, _)) = row.record.reserved
+            && runs.get(&by) != Some(&true)
+        {
+            return Err(StateError::Conservation {
+                key: row.record.key,
+                reason: ConservationBreach::ReservedByEndedRun,
+            });
+        }
+        families.add(&row)?;
+    }
+    families.verify()
+}
+
+/// What each re-split parent moved to a version, and what its children of that version
+/// received: `ResplitEarmarks` spends a parent's remainder to version `to` and gives the same
+/// amount to its children of version `to`, split by the legs.
+#[derive(Default)]
+struct Families {
+    /// Σ of a parent's `Resplit { to }` spends, per parent and `to`.
+    split: BTreeMap<(EarmarkKey, PolicyId), u128>,
+    /// What each child received, per parent and the child's version.
+    children: BTreeMap<(EarmarkKey, PolicyId), Vec<u128>>,
+}
+
+impl Families {
+    /// Adds an earmark row as a parent of its re-split spends and as a child of its parent.
+    fn add(&mut self, row: &EarmarkRow) -> Result<(), StateError> {
+        let record = &row.record;
+        for spend in &record.spent {
+            if let SpendDestination::Resplit { to } = spend.destination {
+                let total = self.split.entry((record.key, to)).or_default();
+                *total = total
+                    .checked_add(spend.amount)
+                    .ok_or(StateError::Conservation {
+                        key: record.key,
+                        reason: ConservationBreach::ResplitOverflow,
+                    })?;
+            }
+        }
+        if let Some(parent) = row.resplit_from {
+            self.children
+                .entry((parent, record.policy_id))
+                .or_default()
+                .push(record.received);
+        }
+        Ok(())
+    }
+
+    /// Checks with the kernel that every parent's children received exactly what it re-split.
+    fn verify(self) -> Result<(), StateError> {
+        let Self {
+            split,
+            mut children,
+        } = self;
+        for ((parent, to), total) in split {
+            let received = children.remove(&(parent, to)).unwrap_or_default();
+            hpm_kernel::verify_round_conservation(total, &received, 0).map_err(|_| {
+                StateError::Conservation {
+                    key: parent,
+                    reason: ConservationBreach::ResplitChildren,
+                }
+            })?;
+        }
+        match children.into_keys().next() {
+            Some((parent, _)) => Err(StateError::Conservation {
+                key: parent,
+                reason: ConservationBreach::OrphanChildren,
+            }),
+            None => Ok(()),
+        }
+    }
+}

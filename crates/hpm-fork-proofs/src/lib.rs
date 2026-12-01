@@ -20,16 +20,25 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+pub mod abi;
+pub mod accounts;
+pub mod accrual;
 pub mod clock;
 pub mod error;
 pub mod fixtures;
+pub mod funding;
 pub mod gateway;
+pub mod guard;
 pub mod harness;
 pub mod link;
 pub mod node;
 pub mod pins;
 pub mod writes;
 
+pub use accounts::{ANVIL_DEV_ACCOUNTS, AccountRefusal, ProofRole, admit_account};
+pub use accrual::{
+    AccrualReport, FeeYield, GaugeFees, QuoteToken, TradeRoute, fee_yield, quote_value, trade,
+};
 pub use clock::{
     BlockReads, BlockStamp, CallProbe, ChainClock, ChainTime, ClockAdvance, ClockRefusal,
     GateDirection, GateEvidence, GateExpectation, GateMismatch, GateObservation, GateProbe,
@@ -38,11 +47,18 @@ pub use clock::{
 };
 pub use error::ForkProofError;
 pub use fixtures::{
-    ERC4626_VAULT_CREATION_HEX, HPM_POST_CONDITION_GUARD_CREATION_HEX,
-    HPM_POST_CONDITION_GUARD_RUNTIME_HEX, MULTICALL3_CREATION_HEX, MULTICALL3_RUNTIME_HEX,
+    ERC4626_VAULT_CREATION_HEX, MULTICALL3_CREATION_HEX, MULTICALL3_RUNTIME_HEX,
     WETH9_CREATION_HEX, WETH9_RUNTIME_HEX, build_erc4626_vault_initcode, decode_hex_bytecode,
-    load_guard_creation_bytecode, runtime_codehash_from_hex,
+    runtime_codehash_from_hex,
 };
+pub use funding::{
+    FUNDING_GAS_LIMIT, FreshKey, FundedAccount, FundingLeg, LegReceipt, Spend, fund,
+};
+pub use guard::{
+    EnsuredGuard, GuardPin, GuardPinRefusal, GuardProvenance, ensure_guard, guard_create2_recipe,
+    guard_deployment_calldata, guard_pin,
+};
+pub use harness::CallOutcome;
 pub use harness::{
     CANONICAL_BASE_WETH9, CANONICAL_MAINNET_WETH9, CANONICAL_MULTICALL3, DeployedProofSuite,
     EphemeralAnvilHarness, LiveForkProofReport, build_authorised_proof_mandate,
@@ -50,9 +66,10 @@ pub use harness::{
 };
 pub use link::{LinkError, NodeLink, NodeMethod, Retirement};
 pub use node::{
-    ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilLaunchConfig, AnvilNode, BaseUpgradeName, ForkSource,
-    LaunchRefusal, PinnedForkBlock, ProofRole, admit_account, launch_args,
+    AnvilLaunchConfig, AnvilNode, BaseUpgradeName, ForkSource, LaunchRefusal, PinnedForkBlock,
+    launch_args,
 };
+pub use pins::PinnedContract;
 pub use pins::{
     BASE_ANVIL_BUILD, BASE_DENIM_PIN, BinaryRefusal, CHECKED_COPY_ENV, DEFAULT_BASE_FORK_URL,
     ForkScenario, NodeBuildPin, NodeExecutable, PlatformDigest, RootProblem, base_anvil_bin_dir,

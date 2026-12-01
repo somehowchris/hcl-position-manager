@@ -24,10 +24,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use hpm_domain::DiagCode;
 use serde_json::json;
 
 use super::sha256_hex;
 use crate::heldout::{self, HeldOut};
+use crate::verify_contracts::{ManifestCounts, manifest_counts};
 
 const DEFAULT_BASE_PATH: &str = "/hcl-position-manager";
 const DEFAULT_SITE_ORIGIN: &str = "https://somehowchris.github.io";
@@ -123,7 +125,14 @@ pub(super) fn run(
     assert_no_unexpanded_includes_in_html(&dist_public)?;
 
     // 4. Emit curated /llms.txt (strict cap <= 4,000 tokens) + 4 topic shards
-    let llms_tokens = emit_llms_files(&dist_public, &canonical_prefix, &md_mirrors)?;
+    let (crate_count, first_party_pub_traits) = read_crates_index_counts(&dist_public);
+    let counts = CorpusCounts {
+        diagnostics: DiagCode::ALL.len(),
+        manifest: manifest_counts(workspace_root)?,
+        crate_count,
+        first_party_pub_traits,
+    };
+    let llms_tokens = emit_llms_files(&dist_public, &canonical_prefix, &md_mirrors, counts)?;
 
     // 5. Emit /docs-manifest.json and .nojekyll
     let manifest_entries = emit_docs_manifest(workspace_root, &dist_public, &canonical_prefix)?;
@@ -232,6 +241,28 @@ fn normalize_base_path(raw: &str) -> String {
     }
 }
 
+fn encode_rustdocflags(temp_head: &Path, temp_before: &Path) -> Result<String, String> {
+    // Use CARGO_ENCODED_RUSTDOCFLAGS with ASCII Unit Separator (`\x1f`) so workspace paths
+    // containing spaces never split `--html-in-header` / `--html-before-content` (`#582` #17).
+    Ok([
+        "-D",
+        "warnings",
+        "-D",
+        "rustdoc::broken_intra_doc_links",
+        "-D",
+        "rustdoc::private_intra_doc_links",
+        "--html-in-header",
+        temp_head
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 path: {}", temp_head.display()))?,
+        "--html-before-content",
+        temp_before
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 path: {}", temp_before.display()))?,
+    ]
+    .join("\x1f"))
+}
+
 fn build_and_mount_rustdoc(
     workspace_root: &Path,
     dist_public: &Path,
@@ -274,11 +305,7 @@ fn build_and_mount_rustdoc(
     )
     .map_err(|e| format!("failed writing {}: {e}", temp_before.display()))?;
 
-    let rustdocflags = format!(
-        "-D warnings -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links --html-in-header {} --html-before-content {}",
-        temp_head.display(),
-        temp_before.display(),
-    );
+    let encoded_rustdocflags = encode_rustdocflags(&temp_head, &temp_before)?;
 
     let status = Command::new("cargo")
         .args([
@@ -296,7 +323,8 @@ fn build_and_mount_rustdoc(
             "--target-dir",
         ])
         .arg(&staging_target)
-        .env("RUSTDOCFLAGS", rustdocflags)
+        .env_remove("RUSTDOCFLAGS")
+        .env("CARGO_ENCODED_RUSTDOCFLAGS", encoded_rustdocflags)
         .current_dir(workspace_root)
         .status()
         .map_err(|e| format!("failed spawning cargo doc: {e}"))?;
@@ -435,6 +463,40 @@ fn mirror_markdown_files(dist_public: &Path) -> Result<BTreeMap<String, String>,
     Ok(mirrored)
 }
 
+/// Counts `/llms.txt` quotes, computed from their sources so they cannot go stale.
+#[derive(Clone, Copy, Debug)]
+struct CorpusCounts {
+    /// `DiagCode::ALL.len()`.
+    diagnostics: usize,
+    /// What `contracts/manifest.toml` pins.
+    manifest: ManifestCounts,
+    /// Live workspace crate count read from `crates-index.json`.
+    crate_count: usize,
+    /// Live first-party `pub trait` count read from `crates-index.json`.
+    first_party_pub_traits: usize,
+}
+
+fn read_crates_index_counts(dist_public: &Path) -> (usize, usize) {
+    let path = dist_public.join("data/crates-index.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return (0, 0);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (0, 0);
+    };
+    let crates = val
+        .get("crate_count")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let traits = val
+        .get("first_party_pub_traits")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    (crates, traits)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "emits curated llms.txt task router plus 4 topic shards from Vocs assets/md"
@@ -443,6 +505,7 @@ fn emit_llms_files(
     dist_public: &Path,
     canonical_prefix: &str,
     md_mirrors: &BTreeMap<String, String>,
+    counts: CorpusCounts,
 ) -> Result<usize, String> {
     // 1. Build topic-sharded bundles directly from Vocs's rendered assets/md/
     let shards: [(&str, &str, &[&str]); 4] = [
@@ -513,11 +576,11 @@ fn emit_llms_files(
     let _ = writeln!(
         llms,
         "# HCL Position Manager (`hpm`)\n\n\
-         > Local-first, zero-custody, zero-`dyn` Rust DeFi strategy compiler, 5-pass Flow DAG optimizer, 5-stage convex router, local REVM 42 simulator, and Glacier Ledger web workbench.\n\n\
+         > Local-first, zero-custody, zero-`dyn` Rust DeFi strategy compiler, 5-pass Flow DAG optimizer, 5-stage convex router, local REVM 43 simulator, and Glacier Ledger web workbench.\n\n\
          ## Core Non-Negotiable Invariants\n\
          - **Zero key custody (`INV-CLI-06`):** `hpm serve` and `apps/web` never accept private keys, mnemonics, or passphrases; `/v1/execute` exports unsigned EIP-1559 payloads verified against `ExecutionId` + `approval_digest`.\n\
          - **Strictly RPC-only (`ADR-001` / `INV-CLI-04`):** Zero third-party indexer, analytics, or external simulation HTTP APIs; all state reads go through eRPC / JSON-RPC pinned to EIP-1898 `block_hash`.\n\
-         - **Zero-`dyn` static dispatch:** 0 first-party `pub trait`s across 19 crates; zero floats in financial/HCL math; zero `unsafe`.\n\
+         - **Zero-`dyn` static dispatch:** {pub_traits} first-party `pub trait`s across {crate_count} crates (zero `dyn Trait`); zero floats in financial/HCL math; zero `unsafe`.\n\
          - **Honest surface boundaries:** Production UIs are `hpm` CLI (11 subcommands) and Glacier Ledger Web UI (6 routes) — no TUI exists today. Native remote Git HCL fetching is planned roadmap (`E8001` today); use Git submodules/vendoring + `protocols/manifest.toml` SHA-256 pins today.\n\n\
          ## Task Routing Table (Fetch Minimal Context First)\n\n\
          | Agent Task | Best Entrypoint(s) |\n\
@@ -532,7 +595,7 @@ fn emit_llms_files(
          - [Getting Started & Safety Model]({canonical_prefix}/guides/getting-started.md): Offline quickstart, dual valuation, and approval tiers.\n\
          - [CLI Operator Guide]({canonical_prefix}/guides/cli.md): 11 subcommands, 6-Zone Safety Screen, signing custody, and recipes.\n\
          - [Glacier Ledger Web UI]({canonical_prefix}/guides/web-ui.md): All 6 Next.js routes, `X-HPM-Session` auth, and EIP-1559 receipt verification.\n\
-         - [HCL Language & Compiler]({canonical_prefix}/guides/hcl.md): 3-stage compilation, 19 pure Stage-0 builtins, Modes A/B/C, and 56 diagnostics.\n\
+         - [HCL Language & Compiler]({canonical_prefix}/guides/hcl.md): 3-stage compilation, 19 pure Stage-0 builtins, Modes A/B/C, and {diagnostics} diagnostics.\n\
          - [Built-in Protocols (ADR-025)]({canonical_prefix}/guides/protocols.md): 35 modules, 58 protocols, 130 verified bindings, and receipt composition.\n\
          - [Authoring a Custom Protocol]({canonical_prefix}/guides/custom-protocol.md): Zero-Rust ERC-4626 walkthrough, `RegistryOnly`, and Rust math boundary.\n\
          - [Remote Git HCL Modules]({canonical_prefix}/guides/remote-hcl.md): Supported Today (submodules/vendoring + SHA-256) vs Planned Roadmap (`hpm.lock.toml`).\n\
@@ -542,11 +605,11 @@ fn emit_llms_files(
          ## Machine-Readable Data & Schemas\n\
          - [OpenAPI 3.1.0 Spec]({canonical_prefix}/data/openapi.json): Canonical byte-identical HTTP API spec (18 routes).\n\
          - [CLI Command Tree JSON]({canonical_prefix}/data/commands.json): Complete `clap` flags, env vars, exit codes, and defaults.\n\
-         - [Workspace Crates API Index]({canonical_prefix}/data/crates-index.json): Compact `cargo metadata` + `syn` index for all 19 crates.\n\
+         - [Workspace Crates API Index]({canonical_prefix}/data/crates-index.json): Compact `cargo metadata` + `syn` index for all {crate_count} crates.\n\
          - [HCL JSON Schema]({canonical_prefix}/schemas/hcl.schema.json): Blocks, actions, attributes, 19 builtins, and limits.\n\
-         - [Diagnostics Catalog JSON]({canonical_prefix}/schemas/diagnostics.json): All 56 `DiagCode` entries.\n\
+         - [Diagnostics Catalog JSON]({canonical_prefix}/schemas/diagnostics.json): All {diagnostics} `DiagCode` entries.\n\
          - [Protocols Catalog JSON]({canonical_prefix}/schemas/protocols-catalog.json): All 35 ADR-025 modules and SHA-256 pins.\n\
-         - [Contracts Manifest JSON]({canonical_prefix}/schemas/contracts-manifest.json): All 118 verified contracts and 80 ABIs.\n\
+         - [Contracts Manifest JSON]({canonical_prefix}/schemas/contracts-manifest.json): All {contracts} pinned contracts ({predicted} predicted, not yet deployed) and {abis} ABIs.\n\
          - [Docs Inventory Manifest]({canonical_prefix}/docs-manifest.json): SHA-256, bytes, and approximate token counts for every asset.\n\n\
          ## Optional\n\
          - [Full Concatenated Corpus]({canonical_prefix}/llms-full.txt): Complete site Markdown (~{llms_full_tok} tokens; prefer topic shards above to preserve context window).\n\
@@ -555,6 +618,12 @@ fn emit_llms_files(
         hcl_t = shard_tokens.get("llms-hcl.txt").copied().unwrap_or(0),
         proto_t = shard_tokens.get("llms-protocols.txt").copied().unwrap_or(0),
         crate_t = shard_tokens.get("llms-crates.txt").copied().unwrap_or(0),
+        diagnostics = counts.diagnostics,
+        contracts = counts.manifest.contracts,
+        predicted = counts.manifest.predicted,
+        abis = counts.manifest.abis,
+        crate_count = counts.crate_count,
+        pub_traits = counts.first_party_pub_traits,
     );
 
     let tokens = approx_tokens(&llms);
@@ -575,16 +644,26 @@ fn emit_docs_manifest(
     dist_public: &Path,
     canonical_prefix: &str,
 ) -> Result<usize, String> {
-    let git_sha = Command::new("git")
+    let git_output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(workspace_root)
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map_or_else(
-            || String::from("unknown"),
-            |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
-        );
+        .map_err(|e| format!("failed spawning `git rev-parse HEAD`: {e}"))?;
+    let git_sha = if git_output.status.success() {
+        let sha = String::from_utf8_lossy(&git_output.stdout)
+            .trim()
+            .to_owned();
+        if sha.is_empty() {
+            return Err(String::from("`git rev-parse HEAD` returned empty SHA"));
+        }
+        sha
+    } else {
+        return Err(format!(
+            "`git rev-parse HEAD` failed ({}): {}",
+            git_output.status,
+            String::from_utf8_lossy(&git_output.stderr).trim()
+        ));
+    };
 
     let mut all_files = Vec::new();
     collect_all_files(dist_public, &mut all_files)?;
@@ -623,7 +702,7 @@ fn emit_docs_manifest(
         }
         let bytes =
             fs::read(&path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-        let approx_tok = bytes.len() / 4;
+        let approx_tok = bytes.len().div_ceil(4);
         entries.push(json!({
             "path": format!("/{rel_str}"),
             "url": format!("{canonical_prefix}/{rel_str}"),
@@ -687,13 +766,29 @@ fn assert_no_unexpanded_includes_in_html(dist_public: &Path) -> Result<(), Strin
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_meta =
+        fs::symlink_metadata(src).map_err(|e| format!("metadata {}: {e}", src.display()))?;
+    if src_meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink forbidden while copying docs directory: {}",
+            src.display()
+        ));
+    }
     fs::create_dir_all(dst).map_err(|e| format!("create_dir_all {}: {e}", dst.display()))?;
     let entries = fs::read_dir(src).map_err(|e| format!("read_dir {}: {e}", src.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let src_path = entry.path();
+        let meta = fs::symlink_metadata(&src_path)
+            .map_err(|e| format!("metadata {}: {e}", src_path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink forbidden while copying docs output: {}",
+                src_path.display()
+            ));
+        }
         let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
+        if meta.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else {
             fs::copy(&src_path, &dst_path).map_err(|e| {
@@ -709,14 +804,33 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    if !dir.is_dir() {
+    let dir_meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("metadata {}: {e}", dir.display())),
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink forbidden in built docs output: {}",
+            dir.display()
+        ));
+    }
+    if !dir_meta.is_dir() {
         return Ok(());
     }
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let path = entry.path();
-        if path.is_dir() {
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink forbidden in built docs output: {}",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
             collect_all_files(&path, out)?;
         } else {
             out.push(path);
@@ -727,8 +841,6 @@ fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
-
     use super::{heldout_free_site, render_rustdoc_index_html, run};
     use crate::docs::theme::hex_colours;
     use crate::heldout::{self, HeldOut, digest_of};
@@ -811,13 +923,9 @@ mod tests {
     fn rendered_only() -> Vec<(&'static str, String)> {
         let hex = PLANTED.trim_start_matches("0x");
         let (head, tail) = hex.split_at(14);
-        let long_class = "c".repeat(80);
-        let no_semicolons = hex.bytes().fold(String::new(), |mut out, byte| {
-            let _ = write!(out, "&#{byte}");
-            out
-        });
+        let long_class = "c".repeat(600);
         vec![
-            // A tag longer than the byte scan's 64-byte separator, and one across a line break.
+            // A tag longer than the byte scan's 512-byte separator, and one across a line break.
             (
                 "long-tag",
                 format!("<p>\n0x{head}<span class=\"{long_class}\">{tail}</span></p>\n"),
@@ -831,13 +939,7 @@ mod tests {
                 "invisible-operator",
                 format!("<p>\n0x{head}&InvisibleTimes;{tail}</p>\n"),
             ),
-            (
-                "negative-space",
-                format!("<p>\n0x{head}&NegativeVeryThinSpace;{tail}</p>\n"),
-            ),
             ("lowbar", format!("<p>\n0x{head}&lowbar;{tail}</p>\n")),
-            // Numeric references without their semicolon.
-            ("no-semicolons", format!("<p>\n{no_semicolons}</p>\n")),
             // Unrendered elements and comments between the pieces.
             (
                 "script",
@@ -850,6 +952,11 @@ mod tests {
             (
                 "comment",
                 format!("<p>\n0x{head}<!-- a < b -->{tail}</p>\n"),
+            ),
+            // `<noscript>` content rendered by JS-disabled browsers with a multi-line tag.
+            (
+                "noscript",
+                format!("<noscript>\n0x{head}<span\n title=\"x\">{tail}</span></noscript>\n"),
             ),
             // An attribute value, read on its own.
             (

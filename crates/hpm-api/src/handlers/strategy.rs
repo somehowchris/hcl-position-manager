@@ -1,7 +1,7 @@
 //! Strategy lifecycle endpoints (`SPEC-09`):
 //! - `POST /v1/compile` (Stage-1 HCL compile via `ProtocolModuleRegistry` + `hpm-hcl`)
 //! - `POST /v1/plan` (Flow DAG 5-pass planner + optional convex router via `HpmRuntime::plan_and_route`)
-//! - `POST /v1/simulate` (concrete lowering + local REVM 42 certification via `HpmRuntime::lower_and_simulate`)
+//! - `POST /v1/simulate` (concrete lowering + local REVM 43 certification via `HpmRuntime::lower_and_simulate`)
 //! - `POST /v1/diff` (Terraform-style live vs target position diff via `hpm_flow::reconcile_positions`)
 //! - `POST /v1/execute` (**STRICTLY ZERO KEY CUSTODY `INV-CLI-06`**: validates `execution_id`,
 //!   `approval_digest`, and unexpired `SimulationCertificate`; rejects ANY private key/mnemonic/
@@ -16,12 +16,16 @@ use alloy_primitives::{Address, B256, U256, address, b256, keccak256};
 use axum::Json;
 use axum::extract::{Extension, State};
 use hpm_domain::{
-    AssetId, AsyncExecutionStrategy, BlockRef, BorrowAuthority, Bps, Chain, DiagCode, DomainError,
-    DualValuation, ExecutionTarget, FileId, FrictionBreakdown, HealthBand, InefficiencyStatus,
-    Known, MandateMode, MetamorphicPolicy, PositionId, ProtocolId, RawCalldataPolicy, RiskMandate,
-    SCHEMA_VERSION, SimulationCertificate, SourceFile, ValuationCompleteness, ValuationOutcome,
+    AssetId, AssetKind, AsyncExecutionStrategy, AtomicBundle, BlockRef, BorrowAuthority, Bps,
+    Chain, DiagCode, DomainError, DualValuation, ExecutionTarget, FileId, FrictionBreakdown,
+    HealthBand, InefficiencyStatus, Known, MandateMode, MetamorphicPolicy, PositionId, ProtocolId,
+    RawCalldataPolicy, RiskMandate, SCHEMA_VERSION, SimulationCertificate, SourceFile,
+    ValuationCompleteness, ValuationOutcome,
 };
-use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
+use hpm_execution_ir::guard_artifact::{
+    CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, HPM_POST_CONDITION_GUARD_RUNTIME_CODE,
+};
+use hpm_execution_ir::{IrOp, NodeId, SealedCodePin, SealedProxyExpectation, ValueId};
 use hpm_flow::{
     DesiredPositionSpec, FlowPlannerConfig, ObservedPositionState, PositionChangeKind,
     reconcile_positions,
@@ -31,10 +35,9 @@ use hpm_hcl::{
 };
 use hpm_indexer::history::fetch_canonical_block_pricing;
 use hpm_lowering::{
-    ArgMutability, AtomicityRequirement, BalanceFloorCheck, CallArg, CallArgRole, CallFailureMode,
-    CallKind, CallerContextRequirement, CodehashCheck, LoweringCall, LoweringPolicy,
-    LoweringRequest, PostConditionBundle, ReturnCaptureMode, SafeErc20ReturnPolicy,
-    build_post_condition_guard_spec,
+    ArgMutability, AtomicityRequirement, CallArg, CallArgRole, CallFailureMode, CallKind,
+    CallerContextRequirement, CodehashCheck, LoweringCall, LoweringPolicy, LoweringRequest,
+    PostConditionBundle, ReturnCaptureMode, SafeErc20ReturnPolicy, build_post_condition_guard_spec,
 };
 use hpm_registry::ContractRegistry;
 use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, SnapshotHeader};
@@ -42,8 +45,7 @@ use hpm_runtime::{
     HpmRuntime, LowerAndSimulateRequest, PlanAndRouteRequest, PlanInput, SimulationContextInput,
 };
 use hpm_sim::{
-    AssetBasePrice, BASE_BERYL_TIMESTAMP, BaseL1FeeConfig,
-    CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, ErpcForkDb, MAINNET_BPO2_TIMESTAMP,
+    AssetBasePrice, BASE_BERYL_TIMESTAMP, BaseL1FeeConfig, ErpcForkDb, MAINNET_BPO2_TIMESTAMP,
     OfflineWitnessDb, OfflineWitnessSnapshot, PostConditionEnforcement, RegistryEnforcement,
     SimBackendDb, SimulationBlockMode, TrackedBalanceQuery, WitnessMissPolicy,
 };
@@ -371,6 +373,11 @@ pub async fn post_plan(
             path: String::from(path),
             source: req.source,
             input_bindings: req.input_bindings,
+            sender,
+            executor,
+            backend: target.unwrap_or(program.workspace.default_backend),
+            async_strategy,
+            base_currency,
             response: Arc::clone(&response),
         },
     );
@@ -392,10 +399,10 @@ pub async fn post_plan(
     Ok(Json(response))
 }
 
-/// Concrete lowering & local REVM 42 certification endpoint (`POST /v1/simulate`).
+/// Concrete lowering & local REVM 43 certification endpoint (`POST /v1/simulate`).
 ///
 /// Lowers a strategy into concrete executable bytes with a mandatory terminal
-/// `HpmPostConditionGuard` (`FC-10`), executes 100% local REVM 42 via
+/// `HpmPostConditionGuard` (`FC-10`), executes 100% local REVM 43 via
 /// `HpmRuntime::lower_and_simulate`, computes `ClaimGraph` deduplicated NAV and `DualValuation`,
 /// and caches the sealed unsigned EIP-1559 payloads for `POST /v1/execute`.
 ///
@@ -409,7 +416,7 @@ pub async fn post_plan(
     tag = "strategy",
     request_body = SimulateRequest,
     responses(
-        (status = 200, description = "Local REVM 42 SimulationReport, SimulationCertificate, ClaimGraph, DualValuation, and guard pin receipts", body = SimulateResponse),
+        (status = 200, description = "Local REVM 43 SimulationReport, SimulationCertificate, ClaimGraph, DualValuation, and guard pin receipts", body = SimulateResponse),
         (status = 400, description = "Invalid simulation request", body = ProblemDetailsDto),
         (status = 404, description = "Referenced plan_id not found", body = ProblemDetailsDto),
         (status = 422, description = "Compilation, lowering, or simulation failure", body = ProblemDetailsDto)
@@ -417,7 +424,7 @@ pub async fn post_plan(
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "orchestrates full compile -> plan -> lower with HpmPostConditionGuard -> local REVM 42 -> ClaimGraph -> cache unsigned EIP-1559 payload"
+    reason = "orchestrates full compile -> plan -> lower with HpmPostConditionGuard -> local REVM 43 -> ClaimGraph -> cache unsigned EIP-1559 payload"
 )]
 pub async fn post_simulate(
     State(state): State<ApiState>,
@@ -431,36 +438,11 @@ pub async fn post_simulate(
         session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
     let instance = String::from("/v1/simulate");
 
-    // 1. Honor explicit lowering backend override strictly (never silently substitute Multicall3!).
-    let effective_target = if let Some(raw_backend) = req.backend.as_deref() {
-        match parse_execution_target_label(raw_backend) {
-            Some(ExecutionTarget::Multicall3) => ExecutionTarget::Multicall3,
-            Some(other) => {
-                return Err(ApiError::BadRequest {
-                    diag_code: DiagCode::E1003,
-                    title: "Unsupported Concrete Lowering Backend",
-                    detail: format!(
-                        "POST /v1/simulate concrete lowering currently supports `multicall3`; requested `{other:?}`"
-                    ),
-                    instance,
-                    trace_id,
-                });
-            }
-            None => {
-                return Err(ApiError::BadRequest {
-                    diag_code: DiagCode::E1003,
-                    title: "Unrecognized Execution Backend",
-                    detail: format!("unrecognized backend `{raw_backend}`"),
-                    instance,
-                    trace_id,
-                });
-            }
-        }
-    } else {
-        ExecutionTarget::Multicall3
-    };
-
-    let (path_owned, source_owned, effective_bindings) = if let Some(src) = req.source.as_deref() {
+    // 1. Resolve source/plan inputs first so cached plan parameters (backend, sender, executor,
+    //    async_strategy, base_currency) are preserved verbatim when simulating by `plan_id`.
+    let (path_owned, source_owned, effective_bindings, cached_plan) = if let Some(src) =
+        req.source.as_deref()
+    {
         if src.trim().is_empty() {
             return Err(ApiError::BadRequest {
                 diag_code: DiagCode::E0001,
@@ -474,6 +456,7 @@ pub async fn post_simulate(
             String::from(req.path.as_deref().unwrap_or("strategy.hcl")),
             String::from(src),
             req.input_bindings,
+            None,
         )
     } else if let Some(plan_id) = req.plan_id.as_deref() {
         let Some(cached) = state.get_plan(session_key.as_str(), plan_id) else {
@@ -502,6 +485,7 @@ pub async fn post_simulate(
             String::from(cached.path.as_str()),
             String::from(cached.source.as_str()),
             restored_bindings,
+            Some(cached),
         )
     } else {
         return Err(ApiError::BadRequest {
@@ -553,6 +537,53 @@ pub async fn post_simulate(
         });
     };
 
+    // 2. Honor explicit backend override, cached plan backend, or workspace `default_backend`
+    //    strictly (never silently substitute Multicall3!).
+    let requested_target = if let Some(raw_backend) = req.backend.as_deref() {
+        let Some(parsed) = parse_execution_target_label(raw_backend) else {
+            return Err(ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Unrecognized Execution Backend",
+                detail: format!("unrecognized backend `{raw_backend}`"),
+                instance,
+                trace_id,
+            });
+        };
+        if let Some(ref cached) = cached_plan
+            && cached.backend != parsed
+        {
+            return Err(ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Conflicting Simulation Backend",
+                detail: format!(
+                    "requested backend `{parsed:?}` conflicts with cached plan backend `{:?}`",
+                    cached.backend
+                ),
+                instance,
+                trace_id,
+            });
+        }
+        parsed
+    } else if let Some(ref cached) = cached_plan {
+        cached.backend
+    } else {
+        program.workspace.default_backend
+    };
+    let effective_target = match requested_target {
+        ExecutionTarget::Multicall3 => ExecutionTarget::Multicall3,
+        other => {
+            return Err(ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Unsupported Concrete Lowering Backend",
+                detail: format!(
+                    "POST /v1/simulate concrete lowering currently supports `multicall3`; requested `{other:?}`"
+                ),
+                instance,
+                trace_id,
+            });
+        }
+    };
+
     let target_chain = if let Some(raw_chain) = req.chain.as_deref() {
         let Some(parsed) = parse_chain_param(raw_chain) else {
             return Err(ApiError::BadRequest {
@@ -577,7 +608,7 @@ pub async fn post_simulate(
             diag_code: DiagCode::E1003,
             title: "Unsupported Local REVM Chain Rules",
             detail: format!(
-                "local REVM 42 chain rules currently support `mainnet` and `base`, got `{}`",
+                "local REVM 43 chain rules currently support `mainnet` and `base`, got `{}`",
                 target_chain.slug()
             ),
             instance,
@@ -601,28 +632,80 @@ pub async fn post_simulate(
     )?;
 
     let sender = if let Some(raw_sender) = req.sender.as_deref() {
-        parse_evm_address(raw_sender, "sender", &instance, &trace_id)?
+        let parsed = parse_evm_address(raw_sender, "sender", &instance, &trace_id)?;
+        if let Some(ref cached) = cached_plan
+            && cached.sender != parsed
+        {
+            return Err(ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Conflicting Simulation Sender",
+                detail: format!(
+                    "requested sender `{parsed:#x}` conflicts with cached plan sender `{:#x}`",
+                    cached.sender
+                ),
+                instance,
+                trace_id,
+            });
+        }
+        parsed
+    } else if let Some(ref cached) = cached_plan {
+        cached.sender
     } else {
         program
             .workspace
             .default_owner
             .unwrap_or(DEFAULT_SIM_SENDER)
     };
-    let base_currency = AssetId::native(sim_chain);
+    let executor = cached_plan
+        .as_ref()
+        .map_or(CANONICAL_MULTICALL3, |cached| cached.executor);
+    let async_strategy = cached_plan
+        .as_ref()
+        .map_or(program.workspace.async_strategy, |cached| {
+            cached.async_strategy
+        });
+    let plan_base_currency = cached_plan
+        .as_ref()
+        .map(|cached| cached.base_currency)
+        .or(program.workspace.base_currency)
+        .unwrap_or_else(|| state.runtime().config().base_currency);
+    let base_currency = if plan_base_currency.chain == sim_chain {
+        plan_base_currency
+    } else {
+        AssetId::native(sim_chain)
+    };
+    let base_decimals = program
+        .assets
+        .values()
+        .find(|a| a.asset_id == base_currency)
+        .map(|a| a.decimals)
+        .or_else(|| crate::handlers::portfolio::canonical_token_decimals(sim_chain, base_currency))
+        .unwrap_or(18);
 
-    // Translate ACTUAL compiled strategy `call` blocks 1:1 into LoweringCalls (`Blocker 1`):
-    // fails closed on empty call lists, cross-chain calls, missing selectors, or dynamic SSA args!
-    let translated = translate_compiled_calls(&program, sim_chain, &instance, &trace_id)?;
-    let lowering_calls = translated.calls;
-    let target_selectors = translated.target_selectors;
-    let total_native_value = translated.total_native_value;
+    if program.contract_calls.is_empty() {
+        return Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E1003,
+            title: "Strategy Contains Zero Lowerable Calls",
+            detail: String::from(
+                "strategy declares zero concrete `call` blocks; refusing to fabricate synthetic value-moving transactions",
+            ),
+            instance,
+            trace_id,
+            diagnostics: Vec::new(),
+        });
+    }
 
-    // Plan via HpmRuntime::plan_and_route to obtain a canonical content-addressed PlanId.
-    let mut planner_cfg = FlowPlannerConfig::new(base_currency);
+    // Plan via HpmRuntime::plan_and_route preserving identical cached parameters so `plan_id`
+    // reproduces deterministically when invoked by `plan_id`.
+    let mut planner_cfg = FlowPlannerConfig::new(plan_base_currency);
+    planner_cfg.async_strategy = async_strategy;
     for c in Chain::ALL {
         let _ = planner_cfg
             .observed_balances
             .insert((c, sender, AssetId::native(c)), u128::MAX / 4);
+        let _ = planner_cfg
+            .observed_balances
+            .insert((c, sender, plan_base_currency), u128::MAX / 4);
     }
     for asset_def in program.assets.values() {
         let _ = planner_cfg.observed_balances.insert(
@@ -637,10 +720,10 @@ pub async fn post_simulate(
                 program: &program,
                 default_target: Some(effective_target),
                 default_sender: sender,
-                default_executor: CANONICAL_MULTICALL3,
+                default_executor: executor,
             },
             planner_config: Some(planner_cfg),
-            initial_diagnostics: Vec::new(),
+            initial_diagnostics: outcome.diagnostics.diagnostics,
             route_request: None,
             pool_snapshot: None,
         })
@@ -652,13 +735,34 @@ pub async fn post_simulate(
             )
         })?;
 
-    let bundle_id = planned
-        .plan
-        .response
-        .dag
-        .atomic_bundles
-        .first()
-        .map_or(0, |b| b.bundle_id);
+    // Require a single unambiguous Wave 0 bundle on `sim_chain` and reject multi-bundle Wave 0,
+    // multi-chain, or Wave 1+ plans fail-closed so extra calls can NEVER be collapsed into Wave 0
+    // bundle 0 (`FC-07`).
+    let selected_bundle = select_single_wave0_bundle(
+        &planned.plan.response.dag.atomic_bundles,
+        sim_chain,
+        &instance,
+        &trace_id,
+    )?;
+    let bundle_id = selected_bundle.bundle_id;
+    let bundle_wave = selected_bundle.wave;
+    let mut required_boundaries = Vec::with_capacity(selected_bundle.required_boundaries.len());
+    for &bid in &selected_bundle.required_boundaries {
+        required_boundaries.push(bid);
+    }
+
+    // Translate ONLY the selected Wave 0 bundle's member calls (in exact bundle node order),
+    // failing closed on empty call lists, cross-chain calls, missing selectors, or dynamic SSA args!
+    let translated = translate_bundle_compiled_calls(
+        &program,
+        selected_bundle,
+        sim_chain,
+        &instance,
+        &trace_id,
+    )?;
+    let lowering_calls = translated.calls;
+    let target_selectors = translated.target_selectors;
+    let total_native_value = translated.total_native_value;
     let plan_id = planned.plan.response.plan_id;
 
     let explicit_guard_addr = if let Some(raw_guard) = req.guard_address.as_deref() {
@@ -676,8 +780,9 @@ pub async fn post_simulate(
     let now_secs = state.current_unix_secs();
     let validity_secs = req.validity_secs.unwrap_or(120).clamp(15, 600);
     let bytecodes = decode_embedded_local_sim_bytecodes(&instance, &trace_id)?;
-    let guard_bytes = bytecodes.guard;
-    let guard_hash = keccak256(&guard_bytes);
+    // The guard's runtime is the one guard artifact; its codehash is pinned beside it (§11.5).
+    let guard_bytes: &'static [u8] = HPM_POST_CONDITION_GUARD_RUNTIME_CODE;
+    let guard_hash = CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH;
 
     // Resolve optional live RPC client (explicit loopback override gated by RpcOverridePolicy +
     // SSRF guard, or server-configured eRPC endpoint for `sim_chain`).
@@ -697,11 +802,12 @@ pub async fn post_simulate(
         chain: sim_chain,
         sender,
         base_currency,
+        base_decimals,
         registry: state.runtime().registry(),
         nonce_override: req.nonce,
         guard_address,
         explicit_guard: explicit_guard_addr.is_some(),
-        guard_bytes: &guard_bytes,
+        guard_bytes,
         guard_hash,
         multicall3_bytes: &bytecodes.multicall3,
         weth9_bytes: &bytecodes.weth9,
@@ -735,24 +841,13 @@ pub async fn post_simulate(
     let simulation_mode = sim_env.simulation_mode;
     let guard_verified_onchain = sim_env.guard_verified_onchain;
 
-    let weth_for_chain = canonical_weth_for_chain(sim_chain);
-    let balance_floors = if total_native_value > U256::ZERO
-        && sim_env.verified_codehashes.contains_key(&weth_for_chain)
-        && lowering_calls.len() >= 2
-    {
-        vec![BalanceFloorCheck {
-            token: weth_for_chain,
-            account: sender,
-            minPostBal: total_native_value,
-        }]
-    } else {
-        Vec::new()
-    };
-
+    // Emit BalanceFloorChecks ONLY from explicit HCL post-conditions or swap min-outs — NEVER
+    // inject a blanket `WETH >= total_native_value` floor on >=2-call bundles, which reverts any
+    // wrap-and-supply/swap bundle that forwards its WETH (`#588` P0 #4).
     let guard_bundle = PostConditionBundle {
         deadline: U256::from(expires_at),
         codeChecks: sim_env.guard_code_checks,
-        balanceFloors: balance_floors,
+        balanceFloors: Vec::new(),
         ..PostConditionBundle::default()
     };
 
@@ -770,15 +865,21 @@ pub async fn post_simulate(
         1_000_000_000u128.min(max_fee)
     };
 
-    // B1: Insert ONLY the base-currency identity price (`1:1`) plus verified onchain AaveV3Oracle
-    // quotes fetched at the pinned block (`sim_env.canonical_prices`). NEVER assign arbitrary
-    // tracked ERC-20 targets a raw `1:1` price in native currency; omit unpriced non-base ERC-20s
-    // so REVM leaves them honestly unpriced (`Known::Unknown` / `E5010-UNPRICED`).
+    // B1: Insert ONLY the base-currency identity price (`1:1`), exact mathematical 1:1 ETH/WETH
+    // identity when `base_currency` is canonical WETH on `sim_chain`, plus verified onchain
+    // AaveV3Oracle quotes fetched at the pinned block (`sim_env.canonical_prices`). NEVER assign
+    // arbitrary tracked ERC-20 targets a fabricated `1:1` price in base currency!
+    let weth_for_chain = canonical_weth_for_chain(sim_chain);
     let mut asset_prices = sim_env.canonical_prices;
     let _ = asset_prices.insert(base_currency, AssetBasePrice::one());
+    if base_currency == AssetId::erc20(sim_chain, weth_for_chain) {
+        let _ = asset_prices
+            .entry(AssetId::native(sim_chain))
+            .or_insert_with(AssetBasePrice::one);
+    }
     let mut allowed_recipients = BTreeSet::new();
     let _ = allowed_recipients.insert(sender);
-    let _ = allowed_recipients.insert(CANONICAL_MULTICALL3);
+    let _ = allowed_recipients.insert(executor);
     let _ = allowed_recipients.insert(guard_address);
     let mut tracked_balances = Vec::new();
     for &addr in sim_env.verified_codehashes.keys() {
@@ -789,27 +890,28 @@ pub async fn post_simulate(
                 token: addr,
             });
             tracked_balances.push(TrackedBalanceQuery {
-                account: CANONICAL_MULTICALL3,
+                account: executor,
                 token: addr,
             });
         }
     }
 
+    let gas_limit = estimate_bundle_gas_limit(&lowering_calls);
     let lowering_req = LoweringRequest {
         bundle_id,
         program_id: planned.plan.program_id,
-        wave: 0,
-        required_boundaries: Vec::new(),
+        wave: bundle_wave,
+        required_boundaries,
         chain: sim_chain,
         target: effective_target,
         sender,
-        executor: CANONICAL_MULTICALL3,
-        target_address: CANONICAL_MULTICALL3,
+        executor,
+        target_address: executor,
         native_value: total_native_value,
         nonce: sim_env.nonce,
         max_fee_per_gas: max_fee,
         max_priority_fee_per_gas: max_priority,
-        gas_limit: 500_000,
+        gas_limit,
         block_ref: header.to_block_ref(),
         verified_codehashes: sim_env.verified_codehashes,
         verified_impl_codehashes: BTreeMap::new(),
@@ -1309,10 +1411,10 @@ pub async fn post_diff(
         }
     }
 
+    let desired_targets = derive_desired_position_targets(&program);
     let mut desired_specs: Vec<DesiredPositionSpec> = Vec::with_capacity(program.positions.len());
     let mut desired_ids: BTreeSet<String> = BTreeSet::new();
     let mut desired_meta: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let default_target_qty = U256::from(1_000_000_000_000_000_000u128);
 
     for pos in &program.positions {
         let proto = pos.protocol.unwrap_or(ProtocolId::Weth);
@@ -1323,6 +1425,10 @@ pub async fn post_diff(
         let Ok(pid) = PositionId::new(pos.id.as_str()) else {
             continue;
         };
+        let target_amount = desired_targets
+            .get(pos.id.as_str())
+            .copied()
+            .unwrap_or(U256::ZERO);
         let _ = desired_ids.insert(String::from(pos.id.as_str()));
         let _ = desired_meta.insert(
             String::from(pos.id.as_str()),
@@ -1333,7 +1439,7 @@ pub async fn post_diff(
             chain: pos.chain,
             protocol: proto,
             asset: pos.receipt_asset,
-            target_amount: default_target_qty,
+            target_amount,
             hysteresis_amount: U256::ZERO,
             params_hash: B256::ZERO,
         });
@@ -1913,18 +2019,33 @@ fn map_compiled_call_arg(
     }
 }
 
-fn translate_compiled_calls(
-    program: &CompiledProgram,
-    chain: Chain,
+fn select_single_wave0_bundle<'a>(
+    atomic_bundles: &'a [AtomicBundle],
+    sim_chain: Chain,
     instance: &str,
     trace_id: &str,
-) -> Result<TranslatedCalls, ApiError> {
-    if program.contract_calls.is_empty() {
+) -> Result<&'a AtomicBundle, ApiError> {
+    if atomic_bundles.iter().any(|b| b.wave > 0) {
+        return Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E5002,
+            title: "Multi-Wave Plan Requires Post-Async Saga Re-Simulation",
+            detail: String::from(
+                "planned DAG contains Wave 1+ bundles; `/v1/simulate` certifies only a single unambiguous Wave 0 bundle and refuses to collapse multi-wave calls into Wave 0 (FC-07)",
+            ),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+            diagnostics: Vec::new(),
+        });
+    }
+    if let Some(other) = atomic_bundles.iter().find(|b| b.chain != sim_chain) {
         return Err(ApiError::Unprocessable {
             diag_code: DiagCode::E1003,
-            title: "Strategy Contains Zero Lowerable Calls",
-            detail: String::from(
-                "strategy declares zero concrete `call` blocks; refusing to fabricate synthetic value-moving transactions",
+            title: "Cross-Chain Call Mixing Rejected",
+            detail: format!(
+                "planned bundle #{} targets chain `{}` which disagrees with simulation chain `{}`; cross-chain bundles cannot be collapsed into a single-chain atomic bundle",
+                other.bundle_id,
+                other.chain.slug(),
+                sim_chain.slug()
             ),
             instance: String::from(instance),
             trace_id: String::from(trace_id),
@@ -1932,11 +2053,54 @@ fn translate_compiled_calls(
         });
     }
 
-    let mut calls = Vec::with_capacity(program.contract_calls.len());
+    let wave0_bundles: Vec<&AtomicBundle> = atomic_bundles
+        .iter()
+        .filter(|b| b.chain == sim_chain && b.wave == 0)
+        .collect();
+    match wave0_bundles.as_slice() {
+        [] => Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E5002,
+            title: "No Simulatable Wave 0 Bundle on Target Chain",
+            detail: format!(
+                "planned DAG produced zero Wave 0 atomic bundles on chain `{}`",
+                sim_chain.slug()
+            ),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+            diagnostics: Vec::new(),
+        }),
+        [only] => Ok(*only),
+        many => Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E5002,
+            title: "Ambiguous Multi-Bundle Wave 0 Plan",
+            detail: format!(
+                "planned DAG produced {} distinct Wave 0 atomic bundles on chain `{}`; `/v1/simulate` requires a single unambiguous Wave 0 bundle and refuses to collapse multiple bundles into bundle #{}",
+                many.len(),
+                sim_chain.slug(),
+                many.first().map_or(0, |b| b.bundle_id)
+            ),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+            diagnostics: Vec::new(),
+        }),
+    }
+}
+
+fn translate_bundle_compiled_calls(
+    program: &CompiledProgram,
+    selected_bundle: &AtomicBundle,
+    chain: Chain,
+    instance: &str,
+    trace_id: &str,
+) -> Result<TranslatedCalls, ApiError> {
+    let mut calls = Vec::with_capacity(selected_bundle.node_indices.len());
     let mut target_selectors: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
     let mut total_value = U256::ZERO;
 
-    for cc in &program.contract_calls {
+    for &g_idx in &selected_bundle.node_indices {
+        let Some(cc) = program.contract_call_for_node(NodeId(g_idx.0)) else {
+            continue;
+        };
         if cc.chain != chain {
             return Err(ApiError::Unprocessable {
                 diag_code: DiagCode::E1003,
@@ -2006,6 +2170,20 @@ fn translate_compiled_calls(
             return_mode: ReturnCaptureMode::Discard,
             caller_context: CallerContextRequirement::ContextAgnostic,
             failure_mode: CallFailureMode::MustSucceed,
+        });
+    }
+
+    if calls.is_empty() {
+        return Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E1003,
+            title: "Selected Wave 0 Bundle Contains Zero Lowerable Calls",
+            detail: format!(
+                "selected Wave 0 bundle #{} contains zero concrete `call` nodes; refusing to lower unrelated calls",
+                selected_bundle.bundle_id
+            ),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+            diagnostics: Vec::new(),
         });
     }
 
@@ -2094,6 +2272,7 @@ struct SimEnvParams<'a> {
     chain: Chain,
     sender: Address,
     base_currency: AssetId,
+    base_decimals: u8,
     registry: &'a ContractRegistry,
     nonce_override: Option<u64>,
     guard_address: Address,
@@ -2218,9 +2397,14 @@ async fn prepare_live_or_offline_sim_env(
 
     // Fetch verified canonical-block onchain AaveV3Oracle prices at `live_header` (`B1`).
     // Unpriced tokens are strictly omitted so REVM leaves them honestly `Known::Unknown`.
-    let canonical_prices =
-        fetch_pinned_block_asset_prices(erpc, params.registry, live_header, params.base_currency)
-            .await;
+    let canonical_prices = fetch_pinned_block_asset_prices(
+        erpc,
+        params.registry,
+        live_header,
+        params.base_currency,
+        params.base_decimals,
+    )
+    .await;
 
     if guard_matches_onchain && !mc3_code.is_empty() && all_targets_have_live_code {
         assemble_live_fork_env(
@@ -2246,13 +2430,168 @@ async fn prepare_live_or_offline_sim_env(
     }
 }
 
+/// Estimates a conservative EIP-1559 bundle gas limit scaling with call count and calldata bytes,
+/// clamped within `[500_000, 15_000_000]` so multi-call strategies never OOG on a fixed 500k cap.
+fn estimate_bundle_gas_limit(calls: &[LoweringCall]) -> u64 {
+    let call_overhead = u64::try_from(calls.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(250_000);
+    let mut calldata_bytes: u64 = 0;
+    for call in calls {
+        if let Some(ref raw) = call.raw_calldata_override {
+            calldata_bytes =
+                calldata_bytes.saturating_add(u64::try_from(raw.len()).unwrap_or(u64::MAX));
+        } else {
+            let arg_bytes = u64::try_from(call.args.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(32);
+            calldata_bytes = calldata_bytes.saturating_add(4u64.saturating_add(arg_bytes));
+        }
+    }
+    let intrinsic_and_guard = 250_000u64.saturating_add(calldata_bytes.saturating_mul(16));
+    intrinsic_and_guard
+        .saturating_add(call_overhead)
+        .clamp(500_000, 15_000_000)
+}
+
+/// Decodes a canonical `U256` constant literal from `IrOp::ConstLiteral::canonical_bytes`.
+fn decode_const_literal_u256(canonical_bytes: &[u8]) -> Option<U256> {
+    if canonical_bytes.first() == Some(&2)
+        && canonical_bytes.len() == 33
+        && let Some(slice) = canonical_bytes.get(1..33)
+    {
+        return Some(U256::from_be_slice(slice));
+    }
+    if canonical_bytes.first() == Some(&11)
+        && canonical_bytes.len() >= 34
+        && let Some(colon_idx) = canonical_bytes.len().checked_sub(33)
+        && canonical_bytes.get(colon_idx) == Some(&b':')
+        && let Some(slice) = canonical_bytes.get(colon_idx.saturating_add(1)..)
+        && slice.len() == 32
+    {
+        return Some(U256::from_be_slice(slice));
+    }
+    if !canonical_bytes.is_empty() && canonical_bytes.iter().all(u8::is_ascii_digit) {
+        return core::str::from_utf8(canonical_bytes)
+            .ok()
+            .and_then(|s| U256::from_str_radix(s, 10).ok());
+    }
+    None
+}
+
+/// Derives per-position target quantities strictly from compiled HCL IR actions (`Deposit`,
+/// `Withdraw`, `Swap`, `Bridge`) and concrete `CompiledContractCall` amounts instead of a
+/// hardcoded `1e18` stub (`#588` P0 #3).
+fn derive_desired_position_targets(program: &CompiledProgram) -> BTreeMap<String, U256> {
+    let mut const_u256: BTreeMap<ValueId, U256> = BTreeMap::new();
+    for ir_node in program.ir.graph.nodes() {
+        if let IrOp::ConstLiteral { canonical_bytes } = &ir_node.op
+            && let Some(val) = decode_const_literal_u256(canonical_bytes)
+            && let Some(&out_val) = ir_node.outputs.first()
+        {
+            let _ = const_u256.insert(out_val, val);
+        }
+    }
+
+    let mut targets: BTreeMap<String, U256> = BTreeMap::new();
+    for pos in &program.positions {
+        let mut net_target = U256::ZERO;
+        let receipt_addr = match pos.receipt_asset.kind {
+            AssetKind::Native => None,
+            AssetKind::Erc20(addr) => Some(addr),
+        };
+        let matches_addr =
+            |target: Address| pos.pool_address == Some(target) || receipt_addr == Some(target);
+
+        // 1. Accumulate explicit IR action amounts (`Deposit`/`Swap`/`Bridge` add, `Withdraw` subtracts).
+        for ir_node in program.ir.graph.nodes() {
+            if ir_node.chain != pos.chain {
+                continue;
+            }
+            let ir_amount = ir_node
+                .inputs
+                .iter()
+                .find_map(|vid| const_u256.get(vid).copied());
+            match &ir_node.op {
+                IrOp::Deposit { protocol, target }
+                    if matches_addr(*target) || pos.protocol == Some(*protocol) =>
+                {
+                    if let Some(amt) = ir_amount {
+                        net_target = net_target.saturating_add(amt);
+                    }
+                }
+                IrOp::Withdraw { protocol, target }
+                    if matches_addr(*target) || pos.protocol == Some(*protocol) =>
+                {
+                    if let Some(amt) = ir_amount {
+                        net_target = net_target.saturating_sub(amt);
+                    }
+                }
+                IrOp::Swap { asset_out, .. } if pos.receipt_asset == *asset_out => {
+                    if let Some(amt) = ir_amount {
+                        net_target = net_target.saturating_add(amt);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. If no IR high-level action matched, derive directly from concrete compiled `call`s.
+        if net_target.is_zero() {
+            for call in &program.contract_calls {
+                if call.chain != pos.chain {
+                    continue;
+                }
+                if matches_addr(call.target) {
+                    let call_amt = if call.native_value.is_zero() {
+                        call.args
+                            .iter()
+                            .find_map(|a| match a.value {
+                                CompiledCallArgValue::Uint256(v) => Some(v),
+                                _ => None,
+                            })
+                            .unwrap_or(U256::ZERO)
+                    } else {
+                        call.native_value
+                    };
+                    net_target = net_target.saturating_add(call_amt);
+                } else if pos.layer_depth == 0
+                    && matches!(pos.receipt_asset.kind, AssetKind::Native)
+                    && !call.native_value.is_zero()
+                {
+                    net_target = net_target.saturating_add(call.native_value);
+                }
+            }
+        }
+
+        let _ = targets.insert(String::from(pos.id.as_str()), net_target);
+    }
+
+    // 3. Propagate non-zero parent targets to child wrapper layers that declare no direct action.
+    for pos in &program.positions {
+        let cur = targets.get(pos.id.as_str()).copied().unwrap_or(U256::ZERO);
+        if cur.is_zero()
+            && let Some(parent_id) = pos.parent.as_ref()
+            && let Some(&parent_amt) = targets.get(parent_id.as_str())
+            && !parent_amt.is_zero()
+        {
+            let _ = targets.insert(String::from(pos.id.as_str()), parent_amt);
+        }
+    }
+
+    targets
+}
+
 async fn fetch_pinned_block_asset_prices(
     erpc: &ErpcClient,
     registry: &ContractRegistry,
     header: SnapshotHeader,
     base_currency: AssetId,
+    base_decimals: u8,
 ) -> BTreeMap<AssetId, AssetBasePrice> {
-    let report = fetch_canonical_block_pricing(erpc, registry, &[header], base_currency, 18).await;
+    let report =
+        fetch_canonical_block_pricing(erpc, registry, &[header], base_currency, base_decimals)
+            .await;
     let wad = U256::from(1_000_000_000_000_000_000u128);
     let mut prices = BTreeMap::new();
     for (&(blk, token_addr), price_known) in &report.table.by_block_and_token {
@@ -2271,6 +2610,20 @@ async fn fetch_pinned_block_asset_prices(
                 },
             );
         }
+    }
+    if let Some(Known::Known(native_quote)) = report.table.native_by_block.get(&header.block_number)
+        && let Some(native_unit) = U256::from(10u64).checked_pow(U256::from(native_quote.decimals))
+        && let Some(den) = native_unit.checked_mul(wad)
+        && !den.is_zero()
+        && !native_quote.price_base_e18.is_zero()
+    {
+        let _ = prices.insert(
+            AssetId::native(header.chain),
+            AssetBasePrice {
+                num: native_quote.price_base_e18,
+                den,
+            },
+        );
     }
     prices
 }
@@ -2600,7 +2953,6 @@ fn build_offline_witness_db(
 struct LocalSimBytecodes {
     multicall3: Vec<u8>,
     weth9: Vec<u8>,
-    guard: Vec<u8>,
 }
 
 fn decode_embedded_local_sim_bytecodes(
@@ -2620,32 +2972,8 @@ fn decode_embedded_local_sim_bytecodes(
         instance: String::from(instance),
         trace_id: String::from(trace_id),
     })?;
-    let guard = hex::decode(CANONICAL_GUARD_RUNTIME_HEX).map_err(|err| ApiError::Internal {
-        diag_code: DiagCode::E7002,
-        detail: format!("failed decoding HpmPostConditionGuard witness bytecode: {err}"),
-        instance: String::from(instance),
-        trace_id: String::from(trace_id),
-    })?;
-    if keccak256(&guard) != CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH {
-        return Err(ApiError::Internal {
-            diag_code: DiagCode::E3031,
-            detail: String::from(
-                "embedded HpmPostConditionGuard runtime bytecode codehash mismatch",
-            ),
-            instance: String::from(instance),
-            trace_id: String::from(trace_id),
-        });
-    }
-    Ok(LocalSimBytecodes {
-        multicall3,
-        weth9,
-        guard,
-    })
+    Ok(LocalSimBytecodes { multicall3, weth9 })
 }
-
-// Solc-compiled runtime bytecode of HpmPostConditionGuard matching
-// `hpm_sim::CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`.
-const CANONICAL_GUARD_RUNTIME_HEX: &str = "608060405234801561000f575f5ffd5b50600436106100a6575f3560e01c806373fd0fbc1161006e57806373fd0fbc1461012457806381047eb414610137578063adb01de91461014a578063b60e950b1461017f578063b6514d5614610192578063f2a0d427146101a5575f5ffd5b8063047aae35146100aa578063121d8c02146100bf57806319e01d43146100d257806329364b22146100fe57806337086faf14610111575b5f5ffd5b6100bd6100b8366004611665565b6101b8565b005b6100bd6100cd36600461172f565b6101de565b6100e063059659e960e41b81565b6040516001600160e01b031990911681526020015b60405180910390f35b6100bd61010c36600461176d565b6101ec565b6100bd61011f36600461181c565b6101f6565b6100bd61013236600461184e565b610200565b6100bd61014536600461172f565b61021e565b6101717fc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a47081565b6040519081526020016100f5565b61017161018d3660046118c2565b610228565b6100bd6101a03660046118f9565b61023c565b6100bd6101b3366004611937565b61031e565b6101c28686610327565b6101cc84846103c8565b6101d682826106c3565b505050505050565b6101e882826108dd565b5050565b6101e88282610aa4565b6101e88282610c97565b61020a8686610d48565b6102148484610f0a565b6101d68282611123565b6101e8828261128e565b5f6102338383611320565b90505b92915050565b61024681356113d4565b61025b610256602083018361194e565b610327565b61027061026b6040830183611993565b6103c8565b61028561028060608301836119d7565b6106c3565b61029a61029560808301836119d7565b61128e565b6102af6102aa60a0830183611a1b565b610c97565b6102c46102bf60c0830183611a60565b610aa4565b6102d96102d460e08301836119d7565b6108dd565b6102ef6102ea610100830183611a1b565b610d48565b610305610300610120830183611a1b565b610f0a565b61031b6103166101408301836119d7565b611123565b50565b61031b816113d4565b805f5b818110156103c2573684848381811061034557610345611aa4565b6040029190910191505f905061035e6020830183611ab8565b6001600160a01b031603610385576040516342bcdf7f60e11b815260040160405180910390fd5b61039f6103956020830183611ab8565b82602001356113fe565b6103b96103af6020830183611ab8565b8260200135611453565b5060010161032a565b50505050565b805f5b818110156103c257368484838181106103e6576103e6611aa4565b60c0029190910191505f90506103ff6020830183611ab8565b6001600160a01b0316148061042b57505f6104206080830160608401611ab8565b6001600160a01b0316145b15610449576040516342bcdf7f60e11b815260040160405180910390fd5b6104596103956020830183611ab8565b61047661046c6080830160608401611ab8565b82608001356113fe565b6104936104896080830160608401611ab8565b8260a001356113fe565b5f6104a46060830160408401611ad3565b6001600160e01b031916036104f4576104c06020820182611ab8565b6104d06060830160408401611ad3565b6040516355b0d6fb60e01b81526004016104eb929190611afa565b60405180910390fd5b6105046103af6020830183611ab8565b5f61052a6105156020840184611ab8565b6105256060850160408601611ad3565b6114d1565b905061053c6080830160608401611ab8565b6001600160a01b0316816001600160a01b0316146105a6576105616020830183611ab8565b6105716080840160608501611ab8565b6040516327c8cd2b60e11b81526001600160a01b039283166004820152908216602482015290821660448201526064016104eb565b6105c36105b96080840160608501611ab8565b8360800135611453565b5f6105d46080840160608501611ab8565b6001600160a01b0316635c60da1b6040518163ffffffff1660e01b8152600401602060405180830381865afa15801561060f573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906106339190611b1d565b9050806001600160a01b03163b5f0361066a5760405163d54797cf60e01b81526001600160a01b03821660048201526024016104eb565b6001600160a01b0381163f60a084013581146106b4576106906080850160608601611ab8565b828560a00135836040516301122a5d60e61b81526004016104eb9493929190611b38565b846001019450505050506103cb565b805f5b818110156103c257368484838181106106e1576106e1611aa4565b6060029190910191505f90506106fa6020830183611ab8565b6001600160a01b031603610721576040516342bcdf7f60e11b815260040160405180910390fd5b61073b6107316020830183611ab8565b82604001356113fe565b6107486020820182611ab8565b6001600160a01b03163b5f0361078a576107656020820182611ab8565b60405163d54797cf60e01b81526001600160a01b0390911660048201526024016104eb565b5f6107986020830183611ab8565b6001600160a01b031663cdffacc66107b66040850160208601611ad3565b6040516001600160e01b031960e084901b81168252919091166004820152602401602060405180830381865afa1580156107f2573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906108169190611b1d565b9050806001600160a01b03163b5f0361084d5760405163d54797cf60e01b81526001600160a01b03821660048201526024016104eb565b6001600160a01b0381163f604083013581146108cf576108706020840184611ab8565b6108806040850160208601611ad3565b60408051630d76350b60e01b81526001600160a01b0393841660048201526001600160e01b0319909216602483015291841660448201529084013560648201526084810182905260a4016104eb565b8360010193505050506106c6565b805f5b818110156103c257368484838181106108fb576108fb611aa4565b6060029190910191505f90506109146020830183611ab8565b6001600160a01b0316148061094057505f6109356040830160208401611ab8565b6001600160a01b0316145b8061096257505f6109576060830160408401611ab8565b6001600160a01b0316145b15610980576040516342bcdf7f60e11b815260040160405180910390fd5b5f61098e6020830183611ab8565b6001600160a01b031663dd62ed3e6109ac6040850160208601611ab8565b6109bc6060860160408701611ab8565b6040516001600160e01b031960e085901b1681526001600160a01b03928316600482015291166024820152604401602060405180830381865afa158015610a05573d5f5f3e3d5ffd5b505050506040513d601f19601f82011682018060405250810190610a299190611b61565b90508015610a9a57610a3e6020830183611ab8565b610a4e6040840160208501611ab8565b610a5e6060850160408601611ab8565b60405163514a9dcb60e11b81526001600160a01b03938416600482015291831660248301529091166044820152606481018290526084016104eb565b50506001016108e0565b805f5b818110156103c25736848483818110610ac257610ac2611aa4565b905060a0020190505f8160600135118015610ae057505f8160800135115b15610b2957610af26020820182611ab8565b610b026040830160208401611ab8565b82606001358360800135604051630459708960e01b81526004016104eb9493929190611b38565b5f610b4f610b3a6020840184611ab8565b610b4a6040850160208601611ab8565b611320565b905081604001358110610bbf575f610b6b604084013583611b78565b90508260600135811015610bb957610b866020840184611ab8565b610b966040850160208601611ab8565b84606001358360405163021aa0ab60e51b81526004016104eb9493929190611b38565b50610c8d565b606082013515610c2e57610bd66020830183611ab8565b610be66040840160208501611ab8565b6040805163e9979eb560e01b81526001600160a01b0393841660048201529290911660248301528301356044820152606481018290526060830135608482015260a4016104eb565b5f610c3d826040850135611b78565b90508260800135811115610c8b57610c586020840184611ab8565b610c686040850160208601611ab8565b8460800135836040516345927ce160e11b81526004016104eb9493929190611b38565b505b5050600101610aa7565b805f5b818110156103c25736848483818110610cb557610cb5611aa4565b6080029190910191505f9050610cd1610b3a6020840184611ab8565b90508160400135811015610d3e575f610cee826040850135611b78565b90508260600135811115610d3c57610d096020840184611ab8565b610d196040850160208601611ab8565b8460600135836040516345927ce160e11b81526004016104eb9493929190611b38565b505b5050600101610c9a565b805f5b818110156103c25736848483818110610d6657610d66611aa4565b6080029190910191505f9050610d7f6020830183611ab8565b6001600160a01b03161480610dab57505f610da06040830160208401611ab8565b6001600160a01b0316145b15610dc9576040516342bcdf7f60e11b815260040160405180910390fd5b5f80610dd86020840184611ab8565b6001600160a01b031663bf92857c610df66040860160208701611ab8565b6040516001600160e01b031960e084901b1681526001600160a01b03909116600482015260240160c060405180830381865afa158015610e38573d5f5f3e3d5ffd5b505050506040513d601f19601f82011682018060405250810190610e5c9190611b97565b95505050509250508260400135811015610eb057610e7d6020840184611ab8565b610e8d6040850160208601611ab8565b84604001358360405163d29bf3c760e01b81526004016104eb9493929190611b38565b8260600135821115610efc57610ec96020840184611ab8565b610ed96040850160208601611ab8565b846060013584604051633de0d94f60e21b81526004016104eb9493929190611b38565b836001019350505050610d4b565b805f5b818110156103c25736848483818110610f2857610f28611aa4565b6080029190910191505f9050610f416020830183611ab8565b6001600160a01b03161480610f6d57505f610f626040830160208401611ab8565b6001600160a01b0316145b15610f8b576040516342bcdf7f60e11b815260040160405180910390fd5b5f8080610f9b6020850185611ab8565b6001600160a01b0316635ec88c79610fb96040870160208801611ab8565b6040516001600160e01b031960e084901b1681526001600160a01b039091166004820152602401606060405180830381865afa158015610ffb573d5f5f3e3d5ffd5b505050506040513d601f19601f8201168201806040525081019061101f9190611bdd565b925092509250825f1461107c576110396020850185611ab8565b6110496040860160208701611ab8565b60405163c71865e360e01b81526001600160a01b03928316600482015291166024820152604481018490526064016104eb565b83606001358111156110c8576110956020850185611ab8565b6110a56040860160208701611ab8565b856060013583604051630ef5403360e11b81526004016104eb9493929190611b38565b8360400135821015611114576110e16020850185611ab8565b6110f16040860160208701611ab8565b85604001358460405163850c84a760e01b81526004016104eb9493929190611b38565b84600101945050505050610f0d565b805f5b818110156103c2573684848381811061114157611141611aa4565b6060029190910191505f905061115a6020830183611ab8565b6001600160a01b0316148061118657505f61117b6040830160208401611ab8565b6001600160a01b0316145b156111a4576040516342bcdf7f60e11b815260040160405180910390fd5b5f6111b26020830183611ab8565b6001600160a01b03166370a082316111d06040850160208601611ab8565b6040516001600160e01b031960e084901b1681526001600160a01b039091166004820152602401602060405180830381865afa158015611212573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906112369190611b61565b90508160400135811115611284576112516020830183611ab8565b6112616040840160208501611ab8565b836040013583604051633de0d94f60e21b81526004016104eb9493929190611b38565b5050600101611126565b805f5b818110156103c257368484838181106112ac576112ac611aa4565b6060029190910191505f90506112c8610b3a6020840184611ab8565b90508160400135811015611316576112e36020830183611ab8565b6112f36040840160208501611ab8565b8360400135836040516379454b1960e11b81526004016104eb9493929190611b38565b5050600101611291565b5f6001600160a01b038216611348576040516342bcdf7f60e11b815260040160405180910390fd5b6001600160a01b038316156113c4576040516370a0823160e01b81526001600160a01b0383811660048301528416906370a0823190602401602060405180830381865afa15801561139b573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906113bf9190611b61565b610233565b506001600160a01b031631919050565b8042111561031b576040516302a07ebf60e31b8152426004820152602481018290526044016104eb565b80158061142a57507fc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a47081145b156101e85760405163cb0492bd60e01b81526001600160a01b03831660048201526024016104eb565b816001600160a01b03163b5f036114885760405163d54797cf60e01b81526001600160a01b03831660048201526024016104eb565b6001600160a01b0382163f8181146114cc5760405163d470790560e01b81526001600160a01b038416600482015260248101839052604481018290526064016104eb565b505050565b60408051600481526024810182526020810180516001600160e01b03166001600160e01b0319851617905290515f91829182916001600160a01b038716916115199190611c08565b5f60405180830381855afa9150503d805f8114611551576040519150601f19603f3d011682016040523d82523d5f602084013e611556565b606091505b509150915081158061156a57508051602014155b1561158c5784846040516355b0d6fb60e01b81526004016104eb929190611afa565b5f818060200190518101906115a19190611b61565b90508015806115b3575060a081901c15155b156115d55785856040516355b0d6fb60e01b81526004016104eb929190611afa565b95945050505050565b5f5f83601f8401126115ee575f5ffd5b5081356001600160401b03811115611604575f5ffd5b60208301915083602060c08302850101111561161e575f5ffd5b9250929050565b5f5f83601f840112611635575f5ffd5b5081356001600160401b0381111561164b575f5ffd5b60208301915083602060608302850101111561161e575f5ffd5b5f5f5f5f5f5f6060878903121561167a575f5ffd5b86356001600160401b0381111561168f575f5ffd5b8701601f8101891361169f575f5ffd5b80356001600160401b038111156116b4575f5ffd5b8960208260061b84010111156116c8575f5ffd5b6020918201975095508701356001600160401b038111156116e7575f5ffd5b6116f389828a016115de565b90955093505060408701356001600160401b03811115611711575f5ffd5b61171d89828a01611625565b979a9699509497509295939492505050565b5f5f60208385031215611740575f5ffd5b82356001600160401b03811115611755575f5ffd5b61176185828601611625565b90969095509350505050565b5f5f6020838503121561177e575f5ffd5b82356001600160401b03811115611793575f5ffd5b8301601f810185136117a3575f5ffd5b80356001600160401b038111156117b8575f5ffd5b85602060a0830284010111156117cc575f5ffd5b6020919091019590945092505050565b5f5f83601f8401126117ec575f5ffd5b5081356001600160401b03811115611802575f5ffd5b6020830191508360208260071b850101111561161e575f5ffd5b5f5f6020838503121561182d575f5ffd5b82356001600160401b03811115611842575f5ffd5b611761858286016117dc565b5f5f5f5f5f5f60608789031215611863575f5ffd5b86356001600160401b03811115611878575f5ffd5b61188489828a016117dc565b90975095505060208701356001600160401b038111156118a2575f5ffd5b6116f389828a016117dc565b6001600160a01b038116811461031b575f5ffd5b5f5f604083850312156118d3575f5ffd5b82356118de816118ae565b915060208301356118ee816118ae565b809150509250929050565b5f60208284031215611909575f5ffd5b81356001600160401b0381111561191e575f5ffd5b82016101608185031215611930575f5ffd5b9392505050565b5f60208284031215611947575f5ffd5b5035919050565b5f5f8335601e19843603018112611963575f5ffd5b8301803591506001600160401b0382111561197c575f5ffd5b6020019150600681901b360382131561161e575f5ffd5b5f5f8335601e198436030181126119a8575f5ffd5b8301803591506001600160401b038211156119c1575f5ffd5b602001915060c08102360382131561161e575f5ffd5b5f5f8335601e198436030181126119ec575f5ffd5b8301803591506001600160401b03821115611a05575f5ffd5b602001915060608102360382131561161e575f5ffd5b5f5f8335601e19843603018112611a30575f5ffd5b8301803591506001600160401b03821115611a49575f5ffd5b6020019150600781901b360382131561161e575f5ffd5b5f5f8335601e19843603018112611a75575f5ffd5b8301803591506001600160401b03821115611a8e575f5ffd5b602001915060a08102360382131561161e575f5ffd5b634e487b7160e01b5f52603260045260245ffd5b5f60208284031215611ac8575f5ffd5b8135611930816118ae565b5f60208284031215611ae3575f5ffd5b81356001600160e01b031981168114611930575f5ffd5b6001600160a01b039290921682526001600160e01b031916602082015260400190565b5f60208284031215611b2d575f5ffd5b8151611930816118ae565b6001600160a01b0394851681529290931660208301526040820152606081019190915260800190565b5f60208284031215611b71575f5ffd5b5051919050565b8181038181111561023657634e487b7160e01b5f52601160045260245ffd5b5f5f5f5f5f5f60c08789031215611bac575f5ffd5b50508451602086015160408701516060880151608089015160a090990151939a929950909790965094509092509050565b5f5f5f60608486031215611bef575f5ffd5b5050815160208301516040909301519094929350919050565b5f82518060208501845e5f92019182525091905056fea264697066735822122048450fbce3d9329f73f97c5fe466a21f7f560ea5f2add15ac8f6f4956eb82efa64736f6c63430008270033";
 
 /// Solc-compiled runtime bytecode for canonical `WETH9` (used ONLY in non-signable offline witness mode).
 const WETH9_RUNTIME_HEX: &str = "60806040526004361061009d575f3560e01c8063313ce56711610062578063313ce5671461018757806370a08231146101ad57806395d89b41146101d8578063a9059cbb14610207578063d0e30db014610226578063dd62ed3e1461022e575f80fd5b806306fdde03146100b0578063095ea7b3146100fe57806318160ddd1461012d57806323b872dd146101495780632e1a7d4d14610168575f80fd5b366100ac576100aa610264565b005b5f80fd5b3480156100bb575f80fd5b506100e86040518060400160405280600d81526020016c2bb930b83832b21022ba3432b960991b81525081565b6040516100f5919061075b565b60405180910390f35b348015610109575f80fd5b5061011d6101183660046107c2565b6102f5565b60405190151581526020016100f5565b348015610138575f80fd5b50475b6040519081526020016100f5565b348015610154575f80fd5b5061011d6101633660046107ea565b610361565b348015610173575f80fd5b506100aa610182366004610823565b6105c2565b348015610192575f80fd5b5061019b601281565b60405160ff90911681526020016100f5565b3480156101b8575f80fd5b5061013b6101c736600461083a565b5f6020819052908152604090205481565b3480156101e3575f80fd5b506100e8604051806040016040528060048152602001630ae8aa8960e31b81525081565b348015610212575f80fd5b5061011d6102213660046107c2565b610748565b6100aa610264565b348015610239575f80fd5b5061013b610248366004610853565b600160209081525f928352604080842090915290825290205481565b335f9081526020819052604081208054349290610282908490610898565b909155505060405134815233907fe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c9060200160405180910390a260405134815233905f907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a3565b335f8181526001602090815260408083206001600160a01b038716808552925280832085905551919290917f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b9259061034f9086815260200190565b60405180910390a35060015b92915050565b6001600160a01b0383165f908152602081905260408120548211156103cd5760405162461bcd60e51b815260206004820152601a60248201527f574554483a20696e73756666696369656e742062616c616e636500000000000060448201526064015b60405180910390fd5b6001600160a01b038416331480159061040957506001600160a01b0384165f9081526001602090815260408083203384529091529020545f1914155b15610511576001600160a01b0384165f9081526001602090815260408083203384529091529020548211156104805760405162461bcd60e51b815260206004820152601c60248201527f574554483a20696e73756666696369656e7420616c6c6f77616e63650000000060448201526064016103c4565b6001600160a01b0384165f908152600160209081526040808320338452909152812080548492906104b29084906108ab565b90915550506001600160a01b0384165f81815260016020908152604080832033808552908352928190205490519081529192917f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925910160405180910390a35b6001600160a01b0384165f90815260208190526040812080548492906105389084906108ab565b90915550506001600160a01b0383165f9081526020819052604081208054849290610564908490610898565b92505081905550826001600160a01b0316846001600160a01b03167fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef846040516105b091815260200190565b60405180910390a35060019392505050565b335f908152602081905260409020548111156106205760405162461bcd60e51b815260206004820152601a60248201527f574554483a20696e73756666696369656e742062616c616e636500000000000060448201526064016103c4565b335f908152602081905260408120805483929061063e9084906108ab565b909155505060405181815233907f7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b659060200160405180910390a26040518181525f9033907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a36040515f90339083908381818185875af1925050503d805f81146106ee576040519150601f19603f3d011682016040523d82523d5f602084013e6106f3565b606091505b50509050806107445760405162461bcd60e51b815260206004820152601960248201527f574554483a20455448207472616e73666572206661696c65640000000000000060448201526064016103c4565b5050565b5f610754338484610361565b9392505050565b5f602080835283518060208501525f5b818110156107875785810183015185820160400152820161076b565b505f604082860101526040601f19601f8301168501019250505092915050565b80356001600160a01b03811681146107bd575f80fd5b919050565b5f80604083850312156107d3575f80fd5b6107dc836107a7565b946020939093013593505050565b5f805f606084860312156107fc575f80fd5b610805846107a7565b9250610813602085016107a7565b9150604084013590509250925092565b5f60208284031215610833575f80fd5b5035919050565b5f6020828403121561084a575f80fd5b610754826107a7565b5f8060408385031215610864575f80fd5b61086d836107a7565b915061087b602084016107a7565b90509250929050565b634e487b7160e01b5f52601160045260245ffd5b8082018082111561035b5761035b610884565b8181038181111561035b5761035b61088456fea2646970667358221220b50f36e54788d1d88fa2bb143e3a19dfadc406c4a893f51dcc33c63530cc701c64736f6c63430008180033";

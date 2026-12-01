@@ -16,11 +16,11 @@ use crate::dto::{
     HistoricalPerformanceSummaryDto, LatestReviewResponse, LivenessResponse, ModuleDagEdgeDto,
     NettedFlowRecordDto, ObservedPositionInput, OptimizationSummaryDto, PlanApiResponse,
     PlanRequest, PortfolioSnapshotDto, PositionDiffEntryDto, PositionNodeDto,
-    ProtocolCatalogResponse, ProtocolModuleDto, ReadinessResponse, RemediationDto,
-    SagaListResponse, SagaRecordDto, SignedBaseAmountWire, SimulateRequest, SimulateResponse,
-    SimulationCertificateDto, SimulationReportDto, SourceSpanDto, StateDiffSummaryDto, TaxLotDto,
-    TextEditDto, TokenAmountWire, TokenDeltaWire, UnsignedEip1559TxDto, VerifiedContractBindingDto,
-    WorkspaceMetadataDto, YieldBreakdownItemDto,
+    ProtocolCatalogResponse, ProtocolModuleDto, ProtocolModuleKindDto, ReadinessResponse,
+    RemediationDto, SagaListResponse, SagaRecordDto, SignedBaseAmountWire, SimulateRequest,
+    SimulateResponse, SimulationCertificateDto, SimulationReportDto, SourceSpanDto,
+    StateDiffSummaryDto, TaxLotDto, TextEditDto, TokenAmountWire, TokenDeltaWire,
+    UnsignedEip1559TxDto, VerifiedContractBindingDto, WorkspaceMetadataDto, YieldBreakdownItemDto,
 };
 use crate::error::ProblemDetailsDto;
 use crate::events::StreamEventEnvelope;
@@ -32,7 +32,7 @@ use crate::handlers::{portfolio, strategy, streaming, system};
     info(
         title = "HCL Position Manager API (hpm-api)",
         version = "1.0.0",
-        description = "Zero-custody, strictly RPC-only DeFi position compilation, 5-pass Flow DAG planning, local REVM 42 certification, ADR-025 protocol module catalog, cross-chain saga inspection, and historical wallet analytics API (SPEC-09)."
+        description = "Zero-custody, strictly RPC-only DeFi position compilation, 5-pass Flow DAG planning, local REVM 43 certification, ADR-025 protocol module catalog, cross-chain saga inspection, and historical wallet analytics API (SPEC-09)."
     ),
     paths(
         system::healthz,
@@ -111,6 +111,7 @@ use crate::handlers::{portfolio, strategy, streaming, system};
         UnsignedEip1559TxDto,
         ApprovalVerificationMetadataDto,
         ExecuteUnsignedResponse,
+        ProtocolModuleKindDto,
         ProtocolModuleDto,
         ModuleDagEdgeDto,
         VerifiedContractBindingDto,
@@ -129,7 +130,7 @@ use crate::handlers::{portfolio, strategy, streaming, system};
     )),
     tags(
         (name = "system", description = "Kubernetes liveness/readiness probes, Prometheus metrics, and OpenAPI 3.1 document"),
-        (name = "strategy", description = "HCL compilation, Flow DAG planning, local REVM 42 certification, diffing, and strictly unsigned EIP-1559 payload assembly (INV-CLI-06)"),
+        (name = "strategy", description = "HCL compilation, Flow DAG planning, local REVM 43 certification, diffing, and strictly unsigned EIP-1559 payload assembly (INV-CLI-06)"),
         (name = "portfolio", description = "Live recursive claim-graph nested positions (FC-09)"),
         (name = "protocols", description = "ADR-025 content-addressed SHA-256 .hcl protocol module registry and verified contract bindings"),
         (name = "sagas", description = "Cross-chain durable saga state inspection (CrossChainSagaStore / FC-07)"),

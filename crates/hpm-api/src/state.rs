@@ -8,9 +8,9 @@ use std::time::Instant;
 
 use alloy_primitives::Address;
 use hpm_domain::{
-    AssetId, Chain, DualValuation, FrictionBreakdown, InefficiencyStatus, PortfolioSnapshot,
-    SCHEMA_VERSION, SignedBaseAmountDto, SimulationCertificate, ValuationCompleteness,
-    ValuationOutcome,
+    AssetId, AsyncExecutionStrategy, Chain, DualValuation, ExecutionTarget, FrictionBreakdown,
+    InefficiencyStatus, PortfolioSnapshot, SCHEMA_VERSION, SignedBaseAmountDto,
+    SimulationCertificate, ValuationCompleteness, ValuationOutcome,
 };
 use hpm_protocols::{ProtocolError, ProtocolModuleKind, ProtocolModuleRegistry};
 use hpm_registry::{ContractRegistry, RegistryError};
@@ -50,6 +50,16 @@ pub struct CachedPlan {
     pub source: String,
     /// HCL `input` variable bindings supplied when compiling this plan.
     pub input_bindings: BTreeMap<String, String>,
+    /// Sender EOA used when building this plan.
+    pub sender: Address,
+    /// Onchain executor address used when building this plan.
+    pub executor: Address,
+    /// Execution backend target used when building this plan.
+    pub backend: ExecutionTarget,
+    /// Cross-chain async orchestration strategy used when building this plan.
+    pub async_strategy: AsyncExecutionStrategy,
+    /// Base denominator currency used when building this plan.
+    pub base_currency: AssetId,
     /// Planned response payload (shared zero-copy via `Arc`).
     pub response: Arc<PlanApiResponse>,
 }
@@ -72,7 +82,7 @@ pub struct CachedExecution {
     pub guard_verified_onchain: bool,
     /// Non-reversible BLAKE3 session key owning this cached execution.
     pub session_key: String,
-    /// Authenticated `SimulationCertificate` minted by local REVM 42.
+    /// Authenticated `SimulationCertificate` minted by local REVM 43.
     pub certificate: SimulationCertificate,
     /// Defense-in-depth flag confirming the simulation passed without blocking alerts (`FC-01`).
     pub can_approve: bool,
@@ -156,7 +166,10 @@ struct ApiStateInner {
     unverified_executions: Mutex<BoundedMap<String>>,
     /// Session-scoped latest review snapshots keyed by non-reversible BLAKE3 session slot key.
     latest_reviews: Mutex<BoundedMap<LatestReviewRecord>>,
-    portfolio: Mutex<Arc<PortfolioSnapshotDto>>,
+    portfolio: Mutex<(
+        Arc<PortfolioSnapshotDto>,
+        Option<Arc<hpm_accounting::ClaimGraph>>,
+    )>,
 }
 
 /// Statically typed, zero-`dyn` Axum application state (`SPEC-09 §4.1`).
@@ -221,7 +234,7 @@ impl ApiState {
                 executions: Mutex::new(BoundedMap::new(cache_cap)),
                 unverified_executions: Mutex::new(BoundedMap::new(cache_cap)),
                 latest_reviews: Mutex::new(BoundedMap::new(cache_cap)),
-                portfolio: Mutex::new(default_portfolio),
+                portfolio: Mutex::new((default_portfolio, None)),
             }),
         }
     }
@@ -243,10 +256,23 @@ impl ApiState {
         Ok(Self::new(config, runtime, protocol_modules))
     }
 
-    /// Replaces the active in-memory [`PortfolioSnapshotDto`] served by `GET /v1/positions`.
+    /// Replaces the active in-memory [`PortfolioSnapshotDto`] served by `GET /v1/positions`,
+    /// clearing any previously attached accounting [`hpm_accounting::ClaimGraph`].
     pub fn set_portfolio(&self, snapshot: PortfolioSnapshotDto) {
         let mut guard = self.inner.portfolio.lock();
-        *guard = Arc::new(snapshot);
+        *guard = (Arc::new(snapshot), None);
+    }
+
+    /// Atomically replaces the active in-memory [`PortfolioSnapshotDto`] together with its
+    /// backing accounting [`hpm_accounting::ClaimGraph`] so filtered `GET /v1/positions` queries
+    /// recompute scoped liabilities and net NAV directly from accounting claims.
+    pub fn set_portfolio_with_claim_graph(
+        &self,
+        snapshot: PortfolioSnapshotDto,
+        claim_graph: hpm_accounting::ClaimGraph,
+    ) {
+        let mut guard = self.inner.portfolio.lock();
+        *guard = (Arc::new(snapshot), Some(Arc::new(claim_graph)));
     }
 
     /// Atomically updates the latest simulated review snapshot for `session_key` served by
@@ -295,7 +321,20 @@ impl ApiState {
     #[must_use]
     pub fn portfolio(&self) -> Arc<PortfolioSnapshotDto> {
         let guard = self.inner.portfolio.lock();
-        Arc::clone(&guard)
+        Arc::clone(&guard.0)
+    }
+
+    /// Returns a zero-copy `Arc` handle to the active [`PortfolioSnapshotDto`] and its optional
+    /// backing accounting [`hpm_accounting::ClaimGraph`].
+    #[must_use]
+    pub fn portfolio_with_claim_graph(
+        &self,
+    ) -> (
+        Arc<PortfolioSnapshotDto>,
+        Option<Arc<hpm_accounting::ClaimGraph>>,
+    ) {
+        let guard = self.inner.portfolio.lock();
+        (Arc::clone(&guard.0), guard.1.as_ref().map(Arc::clone))
     }
 
     /// Borrows the server [`ApiConfig`].
@@ -453,9 +492,9 @@ fn scoped_artifact_key(session_key: &str, artifact_id: &str) -> String {
 
 /// Builds the complete live `ADR-025` [`ProtocolCatalogResponse`].
 ///
-/// Compiles and summarizes all 35 SHA-256 `.hcl` modules, 58+ protocols, 130+ verified contract
-/// bindings, and the acyclic `depends_on` DAG from [`ProtocolModuleRegistry`] and
-/// [`ContractRegistry`].
+/// Compiles and summarizes all SHA-256 `.hcl` modules (v1 protocol modules + schema-v2 providers),
+/// 58+ protocols, 130+ verified contract bindings, and the acyclic `depends_on` DAG from
+/// [`ProtocolModuleRegistry`] and [`ContractRegistry`].
 #[must_use]
 pub fn build_protocol_catalog(
     protocol_modules: &ProtocolModuleRegistry,
@@ -480,6 +519,7 @@ pub fn build_protocol_catalog(
             ProtocolModuleKind::Catalog => {
                 catalog_module_count = catalog_module_count.saturating_add(1);
             }
+            ProtocolModuleKind::Provider => {}
         }
         for slug in &entry.protocols {
             let _ = protocol_slugs.insert(String::from(slug.as_str()));

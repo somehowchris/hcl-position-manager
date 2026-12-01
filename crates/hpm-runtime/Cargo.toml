@@ -6,6 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["execution"]
+# Enables custody-bearing broadcast/signing orchestration (`hpm-exec`). Workspace root declares
+# `hpm-runtime` with `default-features = false` so zero-custody crates such as `hpm-api` inherit
+# non-custody mode by default (`INV-CLI-06`).
+execution = ["dep:hpm-exec"]
+
 [dependencies]
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
@@ -13,7 +20,7 @@ bytes.workspace = true
 hpm-accounting.workspace = true
 hpm-bridge.workspace = true
 hpm-domain.workspace = true
-hpm-exec.workspace = true
+hpm-exec = { workspace = true, optional = true }
 hpm-execution-ir.workspace = true
 hpm-flow.workspace = true
 hpm-hcl.workspace = true
@@ -28,6 +35,10 @@ parking_lot.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 url.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hpm-kernel.workspace = true
 
 [dev-dependencies]
 alloy-sol-types.workspace = true
@@ -37,6 +48,11 @@ serde_json.workspace = true
 smallvec.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "runtime_lifecycle"
+required-features = ["execution"]

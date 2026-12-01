@@ -10,7 +10,7 @@ verification_policy = "rpc-only-codehash-plus-sourcify-abi"
 [verified_blocks]
 "1" = 26514793
 "10" = 160141453
-"8453" = 63456538
+"8453" = 64184800
 "42161" = 528320845
 
 [[standards]]
@@ -2344,3 +2344,1512 @@ implementation_codehash = "0x381c6b506f70864df587d73e630df5094aba7594503b07a54d9
 verified_at_block = 26514793
 verified_rpc = "https://ethereum-rpc.publicnode.com"
 source_repo = "ethereum-optimism/optimism"
+
+[[contracts]]
+id = "deterministic_deployment_proxy_base"
+protocol = "deterministic-deployment-proxy"
+version = "1"
+tier = 1
+archetype = "DeterministicDeployer"
+chain_id = 8453
+chain_name = "base"
+address = "0x4e59b44847b379578588920cA78FbF26c0B4956C"
+abi_path = "abis/standards/DeterministicDeploymentProxy.json"
+abi_sha256 = "7e7c85cbfe1686903688e084266af1760ef352de8fdf79680b14a1d9a9066de2"
+abi_entries = 1
+abi_source = "hand-written:fallback"
+codehash = "0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "Arachnid/deterministic-deployment-proxy"
+
+[[contracts]]
+id = "deterministic_deployment_proxy_eth"
+protocol = "deterministic-deployment-proxy"
+version = "1"
+tier = 1
+archetype = "DeterministicDeployer"
+chain_id = 1
+chain_name = "ethereum"
+address = "0x4e59b44847b379578588920cA78FbF26c0B4956C"
+abi_path = "abis/standards/DeterministicDeploymentProxy.json"
+abi_sha256 = "7e7c85cbfe1686903688e084266af1760ef352de8fdf79680b14a1d9a9066de2"
+abi_entries = 1
+abi_source = "hand-written:fallback"
+codehash = "0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989"
+proxy_kind = "None"
+verified_at_block = 26526922
+verified_rpc = "https://ethereum-rpc.publicnode.com"
+source_repo = "Arachnid/deterministic-deployment-proxy"
+
+[[contracts]]
+id = "hpm_post_condition_guard_v1_base"
+protocol = "hpm"
+version = "1"
+tier = 1
+archetype = "PostConditionGuard"
+chain_id = 8453
+chain_name = "base"
+address = "0x73cE92D1CF18Df85c4CfD3a46Bb6c2a035914B77"
+abi_path = "abis/hpm/HpmPostConditionGuard.json"
+abi_sha256 = "08c014d85c800de3a9863ed3a70fd066c8e7a65a77a754dd5d495c187ae15492"
+abi_entries = 37
+abi_source = "first-party:jq -S .abi of the contracts/foundry.toml build"
+codehash = "0x000e0da4622187999eb4ed59d5b1fd1df7bf9cbcf194c35103a9d7ca215aefd0"
+proxy_kind = "None"
+verified_at_block = 64308764
+verified_rpc = "https://mainnet.base.org"
+source_repo = "somehowchris/hcl-position-manager"
+status = "predicted"
+deployment = { kind = "create2", factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C", salt = "0x1c9fbe69ebaa879b701c4d9cd74f2a14784e251ef8d9e642849a91e44faa3b0e", initcode_keccak = "0xab5f1889e27e630ad13e78b5882547bcc47148048a5d1f948dead3cb50fc6968" }
+
+[[contracts]]
+id = "hpm_post_condition_guard_v1_eth"
+protocol = "hpm"
+version = "1"
+tier = 1
+archetype = "PostConditionGuard"
+chain_id = 1
+chain_name = "ethereum"
+address = "0x73cE92D1CF18Df85c4CfD3a46Bb6c2a035914B77"
+abi_path = "abis/hpm/HpmPostConditionGuard.json"
+abi_sha256 = "08c014d85c800de3a9863ed3a70fd066c8e7a65a77a754dd5d495c187ae15492"
+abi_entries = 37
+abi_source = "first-party:jq -S .abi of the contracts/foundry.toml build"
+codehash = "0x000e0da4622187999eb4ed59d5b1fd1df7bf9cbcf194c35103a9d7ca215aefd0"
+proxy_kind = "None"
+verified_at_block = 26528958
+verified_rpc = "https://ethereum-rpc.publicnode.com"
+source_repo = "somehowchris/hcl-position-manager"
+status = "predicted"
+deployment = { kind = "create2", factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C", salt = "0x1c9fbe69ebaa879b701c4d9cd74f2a14784e251ef8d9e642849a91e44faa3b0e", initcode_keccak = "0xab5f1889e27e630ad13e78b5882547bcc47148048a5d1f948dead3cb50fc6968" }
+
+# aero.xyz on Base (design Appendix A.1): dromos-labs/metadex-public@2ce1816 and metadex-slipstream-public@f99f209,
+# read at Base block 64184800. None is a proxy; the Metarouter's libraries run by DELEGATECALL.
+
+[[contracts]]
+id = "aero_token_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "VoteEscrowStake"
+chain_id = 8453
+chain_name = "base"
+address = "0x3f5bF3EdAc59d650D8fDf9657a71F2f904A3a4Ee"
+abi_path = "abis/aero/IToken.json"
+abi_sha256 = "96e66214c652f92a86da46b64a4b56a1a16032c85094fcf89e681459d6a5e7c2"
+abi_entries = 23
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/token/IToken.sol"
+codehash = "0x4a7a844a493b672816a8adadf8500083dd100dd25976803f3964c079a819d0b9"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_staking_escrow_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "VoteEscrowStake"
+chain_id = 8453
+chain_name = "base"
+address = "0xBF7977E1521e9a3032bf7243Ee4712f311f13915"
+abi_path = "abis/aero/IVotingEscrow.json"
+abi_sha256 = "e981961488acb369201d0c29c8857a3589fdeccacbc3ba81cd88d06192b55cb2"
+abi_entries = 105
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/core/IVotingEscrow.sol"
+codehash = "0x1474067e90b379bf030a4b67292648a6873bb2c5ce0ae1eb64b4e3b21b5be87e"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+first_block = 52688150
+
+[[contracts]]
+id = "aero_voter_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "Ve33GaugeVoter"
+chain_id = 8453
+chain_name = "base"
+address = "0x49d7d4f17Ec56Ef8fA04E464AF5D1A4942CC31e6"
+abi_path = "abis/aero/IVoter.json"
+abi_sha256 = "99d2688d51f36e820dd5ce10dfc6748039536ef1105c9e8b807a5409c9cd5a7d"
+abi_entries = 119
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/voter/IVoter.sol"
+codehash = "0x8a5513b4047058fcc5d8b6ae28f46a1ba03d95e31855ab202fa5e4a9f2e01b1b"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_leaf_voter_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "Ve33GaugeVoter"
+chain_id = 8453
+chain_name = "base"
+address = "0x382409fad8503FbCdbB27A4211551fa03e884078"
+abi_path = "abis/aero/ILeafVoter.json"
+abi_sha256 = "a4ba377267de233bcebb9544c47a9a649227372eecef40d3ebd104aa2c8d70f5"
+abi_entries = 116
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/voter/ILeafVoter.sol"
+codehash = "0x363145d181429cc6f7b7c55a7b332fedb5a06b44da5371acee8a94d34d140f35"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_factory_registry_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "SolidlyFactoryRegistry"
+chain_id = 8453
+chain_name = "base"
+address = "0x7b2A2c12dC5Ea2a31455952a05031C3E4BB28F3E"
+abi_path = "abis/aero/IFactoryRegistry.json"
+abi_sha256 = "6b06f0f55d1bdc8444be41bd94ee452f3b837cb775c2409ccd4d4e19ab5bd6d9"
+abi_entries = 68
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/factories/IFactoryRegistry.sol"
+codehash = "0xcd0b88f96b36edf4d58c6b41119653e25d12bf52d1ea1cd7f636eab29cdb0bd1"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_metarouter_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "CommandRouter"
+chain_id = 8453
+chain_name = "base"
+address = "0x0fEf9e88A7b76BCDBF451780C6774FE32965Ee98"
+abi_path = "abis/aero/IMetarouter.json"
+abi_sha256 = "39229ebeb2cd22ecf0cc4aa4f39eb9b2c18c57b6a497462b0d442102a008f8fa"
+abi_entries = 85
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/metarouter/IMetarouter.sol"
+codehash = "0x73b6a400a151c2609fdfdb73dc282e8273c84943feb37662176e2b7ade2a70d9"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_metarouter_cl_position_lib_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "CommandRouter"
+chain_id = 8453
+chain_name = "base"
+address = "0x96FA373A6D7930D67AccF441529CCF3477405493"
+abi_path = "abis/aero/MetarouterLibrary.json"
+abi_sha256 = "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+abi_entries = 0
+abi_source = "hand-written:none (linked library, reached only by DELEGATECALL)"
+codehash = "0xe2c604acd05ebcced323f47325f6dacdd35b27613bf49f70c98ed89e72fe34a5"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_metarouter_claims_lib_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "CommandRouter"
+chain_id = 8453
+chain_name = "base"
+address = "0x8EdA4655Fd8E6bB3afF3D3f36610B1efeC24aa22"
+abi_path = "abis/aero/MetarouterLibrary.json"
+abi_sha256 = "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+abi_entries = 0
+abi_source = "hand-written:none (linked library, reached only by DELEGATECALL)"
+codehash = "0xb118d0762776884b5511f6a1aac1876702bc19f2ff4bc707944fb274cf66369d"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_metarouter_crosschain_lib_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "CommandRouter"
+chain_id = 8453
+chain_name = "base"
+address = "0x47A3b182d028d503a6e6CD2BD1b4c11960D12113"
+abi_path = "abis/aero/MetarouterLibrary.json"
+abi_sha256 = "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+abi_entries = 0
+abi_source = "hand-written:none (linked library, reached only by DELEGATECALL)"
+codehash = "0xb7bf13b3509612e23e859a0eca68cad31a269c3f7d8e9c9cdc2110ea7927f679"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_metarouter_liquidity_lib_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "CommandRouter"
+chain_id = 8453
+chain_name = "base"
+address = "0x0028A78d20d2D5D230cc4B2A23b90793a95CB691"
+abi_path = "abis/aero/MetarouterLibrary.json"
+abi_sha256 = "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+abi_entries = 0
+abi_source = "hand-written:none (linked library, reached only by DELEGATECALL)"
+codehash = "0x90b0ac5fb7f8319be2a2c22fd68ce76a763f55d50b0afccedbd655c15079d641"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_metarouter_payments_lib_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "CommandRouter"
+chain_id = 8453
+chain_name = "base"
+address = "0xa37042E33c31E41b74Bf18F0c1B27000f10e9e13"
+abi_path = "abis/aero/MetarouterLibrary.json"
+abi_sha256 = "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+abi_entries = 0
+abi_source = "hand-written:none (linked library, reached only by DELEGATECALL)"
+codehash = "0x23e0d44098d912335e4f4d2c2c257cd9133f0b544e5ce2e0023461bb18b1f046"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_metarouter_stake_relay_lib_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "CommandRouter"
+chain_id = 8453
+chain_name = "base"
+address = "0xFF89B14b2f26F2afB27FA65c9Ff97F6CBBeDdA6E"
+abi_path = "abis/aero/MetarouterLibrary.json"
+abi_sha256 = "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+abi_entries = 0
+abi_source = "hand-written:none (linked library, reached only by DELEGATECALL)"
+codehash = "0x09eff8e6a6d904f1ea49c69611a55db9fd48294a45ae7b7b115228566d1086c4"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_metarouter_staking_lib_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "CommandRouter"
+chain_id = 8453
+chain_name = "base"
+address = "0xe463e88DF582C0B7a6d530f85C2c6954Fb4F3C00"
+abi_path = "abis/aero/MetarouterLibrary.json"
+abi_sha256 = "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+abi_entries = 0
+abi_source = "hand-written:none (linked library, reached only by DELEGATECALL)"
+codehash = "0xc36865cf57ece1586edeeff2d36982fe9ed2a913effc7665369def1bf52ccd8e"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_metaquoter_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "CommandRouter"
+chain_id = 8453
+chain_name = "base"
+address = "0x1dDfeC5058180C207F55BB77D95AcDd0d8227868"
+abi_path = "abis/aero-cl/IMetaquoter.json"
+abi_sha256 = "7c379e555bfd1d589e3c7c4ae46ca69ffaabd573c58b26f9feb07f44eb140cfd"
+abi_entries = 12
+abi_source = "interface-build:metadex-slipstream-public@f99f2095 contracts/periphery/interfaces/IMetaquoter.sol"
+codehash = "0x8f9a9051a4509af163d400db3221d612d37656bb07753d71dfe78bf2016259b0"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-slipstream-public"
+
+[[contracts]]
+id = "aero_cl_factory_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "ClmmSolidly"
+chain_id = 8453
+chain_name = "base"
+address = "0x9CB220581b91b0C83223012FE69688b92aD07a76"
+abi_path = "abis/aero-cl/ICLFactory.json"
+abi_sha256 = "9a5655151b108693103e708971bf020c362fd2fdb1d92247d8e6bc2826cd7d10"
+abi_entries = 53
+abi_source = "interface-build:metadex-slipstream-public@f99f2095 contracts/core/interfaces/ICLFactory.sol"
+codehash = "0x6c09090837ace0aefe6bfa24a3bc772d13a9775b7e3109c9fece534a0ce053a6"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-slipstream-public"
+
+[[contracts]]
+id = "aero_cl_nfpm_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "ClmmSolidly"
+chain_id = 8453
+chain_name = "base"
+address = "0x4857DB576eE0e45F10525eC59527BfD10beeC60b"
+abi_path = "abis/aero-cl/INonfungiblePositionManager.json"
+abi_sha256 = "ae3c73d10474045856fb64e563e76bc1b106ad82fc7d2e8a18a3f83ef81a053c"
+abi_entries = 44
+abi_source = "interface-build:metadex-slipstream-public@f99f2095 contracts/periphery/interfaces/INonfungiblePositionManager.sol"
+codehash = "0xb2d0d8278354542651e2db288b71292635d9fd7bd28784f736373da801974599"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-slipstream-public"
+first_block = 52881675
+
+[[contracts]]
+id = "aero_cl_pool_impl_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "ClmmSolidlyPool"
+chain_id = 8453
+chain_name = "base"
+address = "0x1642634C8CB1C9f1B84c9a1a08534F8c3F4E89f8"
+abi_path = "abis/aero-cl/ICLPool.json"
+abi_sha256 = "8b102ac7e237739136f41ec8a18042a7d5c4a8233b418931c8821964d6cb32e4"
+abi_entries = 57
+abi_source = "interface-build:metadex-slipstream-public@f99f2095 contracts/core/interfaces/ICLPool.sol"
+codehash = "0x041172c7cbffc45627f9dd52727a0124cd6eeb2b5830ab392df54f71a6948693"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-slipstream-public"
+
+[[contracts]]
+id = "aero_cl_gauge_factory_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "Ve33Gauge"
+chain_id = 8453
+chain_name = "base"
+address = "0xf437f62053ACB121665b8fDBfeA8F214FB8E589d"
+abi_path = "abis/aero-cl/ICLGaugeFactory.json"
+abi_sha256 = "5f5e7519993d7b589ee33b520bfecf32d831089ae4ad16221fe8b87c21e8e2d0"
+abi_entries = 57
+abi_source = "interface-build:metadex-slipstream-public@f99f2095 contracts/gauge/interfaces/ICLGaugeFactory.sol"
+codehash = "0x321cba18f09e874bd9558a2d7fccf8ae041bdb48dd152f200abe0e71a781fe07"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-slipstream-public"
+
+[[contracts]]
+id = "aero_cl_gauge_impl_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "Ve33Gauge"
+chain_id = 8453
+chain_name = "base"
+address = "0x89E91A960154b1ed6c093039a8F0725ab67D14E0"
+abi_path = "abis/aero-cl/ICLGauge.json"
+abi_sha256 = "7d19714836c0ef9c9f84f4a8a4cfe20b93f21591225a24d9281e204d5e74c809"
+abi_entries = 53
+abi_source = "interface-build:metadex-slipstream-public@f99f2095 contracts/gauge/interfaces/ICLGauge.sol"
+codehash = "0xfdb516e0cf5b1c3f42789c4d7607a16e16b0ae5e73894e21e52a29c93b1ecee3"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-slipstream-public"
+
+[[contracts]]
+id = "aero_cl_dynamic_swap_fee_hook_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "ClmmSolidly"
+chain_id = 8453
+chain_name = "base"
+address = "0xC0ed888AfE87ed1AcF01D9f19bB850159e3ce434"
+abi_path = "abis/aero-cl/IDynamicSwapFeeHook.json"
+abi_sha256 = "452e013fa4f6f420d7922362bb1dcc350830f60b4c743ae1ee3a2e02324bd76d"
+abi_entries = 44
+abi_source = "interface-build:metadex-slipstream-public@f99f2095 contracts/core/interfaces/hook/IDynamicSwapFeeHook.sol"
+codehash = "0x198b45ce022f423a9852526890d236531333e97861078501357e1c72f0eeecbd"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-slipstream-public"
+
+[[contracts]]
+id = "aero_v2_volatile_pool_factory_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "SolidlyAmm"
+chain_id = 8453
+chain_name = "base"
+address = "0x8E6a9FCd1d638CC760Ffba397605Fe3355dE76D2"
+abi_path = "abis/aero/IPoolFactory.json"
+abi_sha256 = "c34935dc9acbdbb02b1958e8215c053200d1036a4d08479adab860da9ec63091"
+abi_entries = 71
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/factories/IPoolFactory.sol"
+codehash = "0x975417bdbc8e5df051479a271f5a03582df5f09f179771c68e2708dddeb56ef0"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_v2_stable_pool_factory_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "SolidlyAmm"
+chain_id = 8453
+chain_name = "base"
+address = "0x78589E876edcEbdce72ee3436ab3c9AD3a7cEF2D"
+abi_path = "abis/aero/IPoolFactory.json"
+abi_sha256 = "c34935dc9acbdbb02b1958e8215c053200d1036a4d08479adab860da9ec63091"
+abi_entries = 71
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/factories/IPoolFactory.sol"
+codehash = "0x3b34cd7ed303be01986b097c49f1a29d211783ef63f5e920db0ffb9291396cc2"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_v2_volatile_pool_impl_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "SolidlyAmmPool"
+chain_id = 8453
+chain_name = "base"
+address = "0x0526cF035C1156b5C598b0d3c2445e38af2e8bDE"
+abi_path = "abis/aero/IPool.json"
+abi_sha256 = "b855637a2edc96a7a0b253a2e440b2ea65ed69950e54cd9e3c9752d3a42c68f7"
+abi_entries = 62
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/pools/IPool.sol"
+codehash = "0x15269fbb3aca4305485be2669a8394ec6a14c75181e1eb4c2d46c5b1ee2a7782"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_v2_stable_pool_impl_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "SolidlyAmmPool"
+chain_id = 8453
+chain_name = "base"
+address = "0xf525988f88B7D8b64631D86070FEC5BFDc50C174"
+abi_path = "abis/aero/IPool.json"
+abi_sha256 = "b855637a2edc96a7a0b253a2e440b2ea65ed69950e54cd9e3c9752d3a42c68f7"
+abi_entries = 62
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/pools/IPool.sol"
+codehash = "0x9d1476a920eac769acf23251d79fd656f5566538080c06fc05573e5946b64a91"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+# aero.xyz pins beyond Appendix A.1 that give two interface ABIs of design §5.11 a pinned deployment: the V2 gauge
+# implementations (IGauge) and one voting-rewards manager (IVotingRewardsManager; each gauge's manager has its own
+# codehash, so providers pin managers by attestation, design Appendix A.2, and this entry is a sample).
+
+[[contracts]]
+id = "aero_v2_volatile_gauge_impl_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "Ve33Gauge"
+chain_id = 8453
+chain_name = "base"
+address = "0xbCE3a68F9c22d18ddFff308Eb77Ce32C31853b03"
+abi_path = "abis/aero/IGauge.json"
+abi_sha256 = "d851382b81ec9315052681f847bbf26e263ca30ed8df3894048b3ecda10f2d77"
+abi_entries = 27
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/gauges/IGauge.sol"
+codehash = "0x594ca89dc9bbd1aca1d5a5404737fa88f443aeb54f2ad33a60db4f6fc161ac7d"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_v2_stable_gauge_impl_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "Ve33Gauge"
+chain_id = 8453
+chain_name = "base"
+address = "0x1Be83b2a6B5a967DD9080D4202DC88B068aD4684"
+abi_path = "abis/aero/IGauge.json"
+abi_sha256 = "d851382b81ec9315052681f847bbf26e263ca30ed8df3894048b3ecda10f2d77"
+abi_entries = 27
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/gauges/IGauge.sol"
+codehash = "0xa2e76967719629993cfce6eaee74e6bef4d0cbba1b35b24f422308416f7b7ccc"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+[[contracts]]
+id = "aero_voting_rewards_manager_sample_base"
+protocol = "aero"
+version = "1.1.0"
+tier = 1
+archetype = "IncentiveDistributor"
+chain_id = 8453
+chain_name = "base"
+address = "0x95353C63852e85402eb93A73F7076D3E3d83f027"
+abi_path = "abis/aero/IVotingRewardsManager.json"
+abi_sha256 = "59b26b5f2decb3c222c5c3c2ac5dfbbf812dfdfe866627cd99488f559c060d09"
+abi_entries = 81
+abi_source = "interface-build:metadex-public@2ce1816b V3/src/interfaces/rewards/IVotingRewardsManager.sol"
+codehash = "0xfdd5a5808b264dc2b254710de4c50f7d7c568e14106910219c922e2a07594f6d"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "dromos-labs/metadex-public"
+
+# Safe v1.4.1 canonical deployment on Base (design Appendix A.3): safe-global/safe-deployments@7dcfd95,
+# every codehash equal to the recorded codeHash.
+
+[[contracts]]
+id = "safe_l2_singleton_base"
+protocol = "safe"
+version = "1.4.1"
+tier = 1
+archetype = "SmartAccount"
+chain_id = 8453
+chain_name = "base"
+address = "0x29fcB43b46531BcA003ddC8FCB67FFE91900C762"
+abi_path = "abis/safe/SafeL2.json"
+abi_sha256 = "5a3eadce91ece80dd0800663c55bf1f15009c61c931b6d2a54cd966938d41363"
+abi_entries = 49
+abi_source = "safe-deployments@7dcfd957 src/assets/v1.4.1/safe_l2.json"
+codehash = "0xb1f926978a0f44a2c0ec8fe822418ae969bd8c3f18d61e5103100339894f81ff"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "safe-global/safe-smart-account"
+
+[[contracts]]
+id = "safe_proxy_factory_base"
+protocol = "safe"
+version = "1.4.1"
+tier = 1
+archetype = "SmartAccountFactory"
+chain_id = 8453
+chain_name = "base"
+address = "0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67"
+abi_path = "abis/safe/SafeProxyFactory.json"
+abi_sha256 = "dcd46ca6a3a40291b5f9db8e440b25e0f99c48f977fab4cf312f6a3884d03f60"
+abi_entries = 6
+abi_source = "safe-deployments@7dcfd957 src/assets/v1.4.1/safe_proxy_factory.json"
+codehash = "0x50c3cdc4074750a7a974204a716c999edd37482f907608d960b2b025ee0b3317"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "safe-global/safe-smart-account"
+
+[[contracts]]
+id = "safe_multi_send_call_only_base"
+protocol = "safe"
+version = "1.4.1"
+tier = 1
+archetype = "MultiSendCallOnly"
+chain_id = 8453
+chain_name = "base"
+address = "0x9641d764fc13c8B624c04430C7356C1C7C8102e2"
+abi_path = "abis/safe/MultiSendCallOnly.json"
+abi_sha256 = "95fa41b4a24b3bed412958f1bdc0cc05acf46debc9fc7e66407639b12dd8fd26"
+abi_entries = 1
+abi_source = "safe-deployments@7dcfd957 src/assets/v1.4.1/multi_send_call_only.json"
+codehash = "0xecd5bd14a08c5d2122379900b2f272bdf107a7e92423c10dd5fe3254386c9939"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "safe-global/safe-smart-account"
+
+[[contracts]]
+id = "safe_compatibility_fallback_handler_base"
+protocol = "safe"
+version = "1.4.1"
+tier = 1
+archetype = "SmartAccount"
+chain_id = 8453
+chain_name = "base"
+address = "0xfd0732Dc9E303f09fCEf3a7388Ad10A83459Ec99"
+abi_path = "abis/safe/CompatibilityFallbackHandler.json"
+abi_sha256 = "bd977f93c983bfff1d7f60d1362b2cd0a590b87adfc2793f937a8f0b9405c020"
+abi_entries = 12
+abi_source = "safe-deployments@7dcfd957 src/assets/v1.4.1/compatibility_fallback_handler.json"
+codehash = "0x7c6007a5d711cea8dfd5d91f5940ec29c7f200fe511eb1fc1397b367af3c42f9"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "safe-global/safe-smart-account"
+
+[[contracts]]
+id = "safe_simulate_tx_accessor_base"
+protocol = "safe"
+version = "1.4.1"
+tier = 1
+archetype = "SmartAccount"
+chain_id = 8453
+chain_name = "base"
+address = "0x3d4BA2E0884aa488718476ca2FB8Efc291A46199"
+abi_path = "abis/safe/SimulateTxAccessor.json"
+abi_sha256 = "03879fa3aa937f03227558f8342053db29029601aa0a08c44fc20ca44677e38f"
+abi_entries = 2
+abi_source = "safe-deployments@7dcfd957 src/assets/v1.4.1/simulate_tx_accessor.json"
+codehash = "0x91f82615581fc73b190b83d72e883608b25e392f72322035df1b13d51766cf8d"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "safe-global/safe-smart-account"
+
+# Base predeploys read at the pin (design §5.9 "Upgrades the pin does not know"): the codehashes every Base
+# observation and gate compares. The B20 factory (0xB20F000000000000000000000000000000000000) has no code at the pin, so it has no entry.
+
+[[contracts]]
+id = "l1_block_base"
+protocol = "base"
+version = "op-stack"
+tier = 1
+archetype = "BasePredeploy"
+chain_id = 8453
+chain_name = "base"
+address = "0x4200000000000000000000000000000000000015"
+abi_path = "abis/base/L1Block.json"
+abi_sha256 = "6f4e9d43756d22140a28df95ed4128c23c5f8ea9647bf2c56a7dd8b358a753c0"
+abi_entries = 5
+abi_source = "hand-written:views answered by eth_call at the pin"
+codehash = "0x1f958654ab06a152993e7a0ae7b6dbb0d4b19265cc9337b8789fe1353bd9dc35"
+proxy_kind = "Eip1967"
+implementation = "0x8BDE8F549F56D405f07e1aA15Df9e1FC69839881"
+implementation_codehash = "0x3828c878b385799d77f7a600108743e04ec8f049bfc778ecd3941c86cf0164bb"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "ethereum-optimism/optimism"
+
+[[contracts]]
+id = "gas_price_oracle_base"
+protocol = "base"
+version = "op-stack"
+tier = 1
+archetype = "BasePredeploy"
+chain_id = 8453
+chain_name = "base"
+address = "0x420000000000000000000000000000000000000F"
+abi_path = "abis/base/GasPriceOracle.json"
+abi_sha256 = "586503580e46c3066f943b2b27e84329290c293d80f33275bd18fc20214bcfaa"
+abi_entries = 2
+abi_source = "hand-written:views answered by eth_call at the pin"
+codehash = "0x1f958654ab06a152993e7a0ae7b6dbb0d4b19265cc9337b8789fe1353bd9dc35"
+proxy_kind = "Eip1967"
+implementation = "0x4f1db3c6AbD250ba86E0928471A8F7DB3AFd88F1"
+implementation_codehash = "0xe9fc7c96c4db0d6078e3d359d7e8c982c350a513cb2c31121adf5e1e8a446614"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "ethereum-optimism/optimism"
+
+[[contracts]]
+id = "activation_registry_base"
+protocol = "base"
+version = "denim"
+tier = 1
+archetype = "BasePredeploy"
+chain_id = 8453
+chain_name = "base"
+address = "0x8453000000000000000000000000000000000001"
+abi_path = "abis/base/ActivationRegistry.json"
+abi_sha256 = "a24eb81cec02d5226543360b86df5771ff785246ab576dc94831c0155366a4d2"
+abi_entries = 2
+abi_source = "hand-written:views answered by eth_call at the pin"
+codehash = "0x309b8896ee4c1ff7ec1966155373dee42663b6b40c3fedc70ba501684848d2a3"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "base/base"
+
+[[contracts]]
+id = "policy_registry_base"
+protocol = "base"
+version = "denim"
+tier = 1
+archetype = "BasePredeploy"
+chain_id = 8453
+chain_name = "base"
+address = "0x8453000000000000000000000000000000000002"
+abi_path = "abis/base/PolicyRegistry.json"
+abi_sha256 = "387a1af34323fb8630c15c925ccbcfd38e7c3e83f350de7200255f95aa41fa11"
+abi_entries = 2
+abi_source = "hand-written:views answered by eth_call at the pin"
+codehash = "0x309b8896ee4c1ff7ec1966155373dee42663b6b40c3fedc70ba501684848d2a3"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "base/base"
+
+# Makina on Base (design Appendix A.5): MakinaHQ/docs@7f4e7a4 (src/pages/strategies/deployments.mdx, Base hub),
+# read at Base block 64184800 and re-read on base.drpc.org; wiring checked on chain (machine.depositor(),
+# redeemer(), shareToken(), depositor.machine(), redeemer.machine(): 7/7 each). Machines, depositors and
+# redeemers are EIP-1967 beacon proxies (one proxy codehash per role); share tokens are plain code. The
+# accounting tokens are B20 precompiles, pinned by precompile("b20") and not here (design §5.11). The
+# sanctions oracle is what every depositor and redeemer reads from sanctionsOracle().
+
+[[contracts]]
+id = "makina_yaaplc_machine_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0x2ad7de46614FefEE6702b626dACa480538132510"
+abi_path = "abis/makina/Machine.json"
+abi_sha256 = "55e4410a1498d780424a003c3c6f2153ba3365bbdff5d9c63feddf459716a26d"
+abi_entries = 165
+abi_source = "sourcify-v2:match (Ethereum build; 87/87 selectors in the Base implementation at the pin)"
+codehash = "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x9117Aaf6759d5bc160553c9887E826Bd8fc5dEAe"
+implementation_codehash = "0x0ac31728b02f7991c3483a04fe0f9a7741385c35fa120ff4455568f20de409f5"
+beacon_address = "0x27637175E624938ADbA174c1d88F10B880938382"
+beacon_codehash = "0x0a4e17063d34c795845c8c225c925456f9d860dee9bdaba87ab93d3f358dbd79"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_yaaplc_depositor_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0x26Bdb065602dA3525B3a98B2c598650b97C8AB60"
+abi_path = "abis/makina/Depositor.json"
+abi_sha256 = "79fb5ca104d7b85ce6e44b85ff50b2828177716e5948b5f26fb781a581cc4b50"
+abi_entries = 27
+abi_source = "sourcify-v2:match (Ethereum build; 12/12 selectors in the Base implementation at the pin)"
+codehash = "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x5e993bA959086259747b63421cDC9fc04f9Faa3e"
+implementation_codehash = "0x2aea25de1a71ba302b5d1e8e5af11da55f3e717c91415ecc93c37b7fa0c298c8"
+beacon_address = "0x8843B9eA936744Bc4c7A22636897e07CFFF1e722"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_yaaplc_redeemer_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0x2A996c09fc5cd48e0688a234F41177875e0b6C51"
+abi_path = "abis/makina/Redeemer.json"
+abi_sha256 = "dd0ab9c114824d88d6cfac43200d6669188e3365d53d4da91635df4a8af3b221"
+abi_entries = 73
+abi_source = "sourcify-v2:match (Ethereum build; 36/36 selectors in the Base implementation at the pin)"
+codehash = "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017"
+proxy_kind = "Eip1967Beacon"
+implementation = "0xfEB4E0d8c0cB2366f09A52E89376d1B18aB6CB26"
+implementation_codehash = "0xd1d772c62d228d4c7b1dd960f65a1d676f9a74d867944b04bee166df5f0e8e35"
+beacon_address = "0xAeEC616DEBF8Dc09F00238BE00dD6e8788Aa450E"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_yaaplc_share_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0x91Faa9a75aED4CcF3e96f84C50BB9C2A5f3E6d1d"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "fe2b039dbbc74093efa0b46b7d1d9826e4db2ba0a3c9f1645b63db218ae16d4a"
+abi_entries = 11
+abi_source = "standard:erc20 (9/9 selectors in the share token's code at the pin)"
+codehash = "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_yamznc_machine_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0x55f1B3CB53d2bfbC67F7cb01D3D84d240Af7c2c4"
+abi_path = "abis/makina/Machine.json"
+abi_sha256 = "55e4410a1498d780424a003c3c6f2153ba3365bbdff5d9c63feddf459716a26d"
+abi_entries = 165
+abi_source = "sourcify-v2:match (Ethereum build; 87/87 selectors in the Base implementation at the pin)"
+codehash = "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x9117Aaf6759d5bc160553c9887E826Bd8fc5dEAe"
+implementation_codehash = "0x0ac31728b02f7991c3483a04fe0f9a7741385c35fa120ff4455568f20de409f5"
+beacon_address = "0x27637175E624938ADbA174c1d88F10B880938382"
+beacon_codehash = "0x0a4e17063d34c795845c8c225c925456f9d860dee9bdaba87ab93d3f358dbd79"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_yamznc_depositor_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0xD91E7e63DCA7899c72646a6d0FB145C167cdd18B"
+abi_path = "abis/makina/Depositor.json"
+abi_sha256 = "79fb5ca104d7b85ce6e44b85ff50b2828177716e5948b5f26fb781a581cc4b50"
+abi_entries = 27
+abi_source = "sourcify-v2:match (Ethereum build; 12/12 selectors in the Base implementation at the pin)"
+codehash = "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x5e993bA959086259747b63421cDC9fc04f9Faa3e"
+implementation_codehash = "0x2aea25de1a71ba302b5d1e8e5af11da55f3e717c91415ecc93c37b7fa0c298c8"
+beacon_address = "0x8843B9eA936744Bc4c7A22636897e07CFFF1e722"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_yamznc_redeemer_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0x21d6569a214646c3267d089D806d570f2168Eb50"
+abi_path = "abis/makina/Redeemer.json"
+abi_sha256 = "dd0ab9c114824d88d6cfac43200d6669188e3365d53d4da91635df4a8af3b221"
+abi_entries = 73
+abi_source = "sourcify-v2:match (Ethereum build; 36/36 selectors in the Base implementation at the pin)"
+codehash = "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017"
+proxy_kind = "Eip1967Beacon"
+implementation = "0xfEB4E0d8c0cB2366f09A52E89376d1B18aB6CB26"
+implementation_codehash = "0xd1d772c62d228d4c7b1dd960f65a1d676f9a74d867944b04bee166df5f0e8e35"
+beacon_address = "0xAeEC616DEBF8Dc09F00238BE00dD6e8788Aa450E"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_yamznc_share_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0x2864E4da1e818aAE5982C2D9B7634e459c4e2E86"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "fe2b039dbbc74093efa0b46b7d1d9826e4db2ba0a3c9f1645b63db218ae16d4a"
+abi_entries = 11
+abi_source = "standard:erc20 (9/9 selectors in the share token's code at the pin)"
+codehash = "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_ygooglc_machine_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0x82FC5772a6fd76D308444963359c796954Ff3651"
+abi_path = "abis/makina/Machine.json"
+abi_sha256 = "55e4410a1498d780424a003c3c6f2153ba3365bbdff5d9c63feddf459716a26d"
+abi_entries = 165
+abi_source = "sourcify-v2:match (Ethereum build; 87/87 selectors in the Base implementation at the pin)"
+codehash = "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x9117Aaf6759d5bc160553c9887E826Bd8fc5dEAe"
+implementation_codehash = "0x0ac31728b02f7991c3483a04fe0f9a7741385c35fa120ff4455568f20de409f5"
+beacon_address = "0x27637175E624938ADbA174c1d88F10B880938382"
+beacon_codehash = "0x0a4e17063d34c795845c8c225c925456f9d860dee9bdaba87ab93d3f358dbd79"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_ygooglc_depositor_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0x26B50023Bd7e3618020a18bC7F9C6d2A777418AD"
+abi_path = "abis/makina/Depositor.json"
+abi_sha256 = "79fb5ca104d7b85ce6e44b85ff50b2828177716e5948b5f26fb781a581cc4b50"
+abi_entries = 27
+abi_source = "sourcify-v2:match (Ethereum build; 12/12 selectors in the Base implementation at the pin)"
+codehash = "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x5e993bA959086259747b63421cDC9fc04f9Faa3e"
+implementation_codehash = "0x2aea25de1a71ba302b5d1e8e5af11da55f3e717c91415ecc93c37b7fa0c298c8"
+beacon_address = "0x8843B9eA936744Bc4c7A22636897e07CFFF1e722"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_ygooglc_redeemer_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0x2c42830Da2eF0c240CE599381d5D5483aE1327A6"
+abi_path = "abis/makina/Redeemer.json"
+abi_sha256 = "dd0ab9c114824d88d6cfac43200d6669188e3365d53d4da91635df4a8af3b221"
+abi_entries = 73
+abi_source = "sourcify-v2:match (Ethereum build; 36/36 selectors in the Base implementation at the pin)"
+codehash = "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017"
+proxy_kind = "Eip1967Beacon"
+implementation = "0xfEB4E0d8c0cB2366f09A52E89376d1B18aB6CB26"
+implementation_codehash = "0xd1d772c62d228d4c7b1dd960f65a1d676f9a74d867944b04bee166df5f0e8e35"
+beacon_address = "0xAeEC616DEBF8Dc09F00238BE00dD6e8788Aa450E"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_ygooglc_share_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0x4fAce8A423fc7C99E10c0dfe92fBd9633aA863fD"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "fe2b039dbbc74093efa0b46b7d1d9826e4db2ba0a3c9f1645b63db218ae16d4a"
+abi_entries = 11
+abi_source = "standard:erc20 (9/9 selectors in the share token's code at the pin)"
+codehash = "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_ymetac_machine_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0xc4aD7A9146bFEC1E0ce71345199172CA8824A220"
+abi_path = "abis/makina/Machine.json"
+abi_sha256 = "55e4410a1498d780424a003c3c6f2153ba3365bbdff5d9c63feddf459716a26d"
+abi_entries = 165
+abi_source = "sourcify-v2:match (Ethereum build; 87/87 selectors in the Base implementation at the pin)"
+codehash = "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x9117Aaf6759d5bc160553c9887E826Bd8fc5dEAe"
+implementation_codehash = "0x0ac31728b02f7991c3483a04fe0f9a7741385c35fa120ff4455568f20de409f5"
+beacon_address = "0x27637175E624938ADbA174c1d88F10B880938382"
+beacon_codehash = "0x0a4e17063d34c795845c8c225c925456f9d860dee9bdaba87ab93d3f358dbd79"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_ymetac_depositor_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0x06cC7569b7708D3557B9af9A5E752Decb1AE7bf0"
+abi_path = "abis/makina/Depositor.json"
+abi_sha256 = "79fb5ca104d7b85ce6e44b85ff50b2828177716e5948b5f26fb781a581cc4b50"
+abi_entries = 27
+abi_source = "sourcify-v2:match (Ethereum build; 12/12 selectors in the Base implementation at the pin)"
+codehash = "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x5e993bA959086259747b63421cDC9fc04f9Faa3e"
+implementation_codehash = "0x2aea25de1a71ba302b5d1e8e5af11da55f3e717c91415ecc93c37b7fa0c298c8"
+beacon_address = "0x8843B9eA936744Bc4c7A22636897e07CFFF1e722"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_ymetac_redeemer_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0xac2c363D5bbD9B3C00a3aF013Db89aa1C8322F8C"
+abi_path = "abis/makina/Redeemer.json"
+abi_sha256 = "dd0ab9c114824d88d6cfac43200d6669188e3365d53d4da91635df4a8af3b221"
+abi_entries = 73
+abi_source = "sourcify-v2:match (Ethereum build; 36/36 selectors in the Base implementation at the pin)"
+codehash = "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017"
+proxy_kind = "Eip1967Beacon"
+implementation = "0xfEB4E0d8c0cB2366f09A52E89376d1B18aB6CB26"
+implementation_codehash = "0xd1d772c62d228d4c7b1dd960f65a1d676f9a74d867944b04bee166df5f0e8e35"
+beacon_address = "0xAeEC616DEBF8Dc09F00238BE00dD6e8788Aa450E"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_ymetac_share_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0x34Ee32b53E8F167240a16b771B54F4D96d454ACD"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "fe2b039dbbc74093efa0b46b7d1d9826e4db2ba0a3c9f1645b63db218ae16d4a"
+abi_entries = 11
+abi_source = "standard:erc20 (9/9 selectors in the share token's code at the pin)"
+codehash = "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_ymsftc_machine_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0x073d562A17815e0266be74CAF15FbBD9D0f9B9a1"
+abi_path = "abis/makina/Machine.json"
+abi_sha256 = "55e4410a1498d780424a003c3c6f2153ba3365bbdff5d9c63feddf459716a26d"
+abi_entries = 165
+abi_source = "sourcify-v2:match (Ethereum build; 87/87 selectors in the Base implementation at the pin)"
+codehash = "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x9117Aaf6759d5bc160553c9887E826Bd8fc5dEAe"
+implementation_codehash = "0x0ac31728b02f7991c3483a04fe0f9a7741385c35fa120ff4455568f20de409f5"
+beacon_address = "0x27637175E624938ADbA174c1d88F10B880938382"
+beacon_codehash = "0x0a4e17063d34c795845c8c225c925456f9d860dee9bdaba87ab93d3f358dbd79"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_ymsftc_depositor_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0xD72DB733a9D4b90Cf71060a45C2b87aB61400B04"
+abi_path = "abis/makina/Depositor.json"
+abi_sha256 = "79fb5ca104d7b85ce6e44b85ff50b2828177716e5948b5f26fb781a581cc4b50"
+abi_entries = 27
+abi_source = "sourcify-v2:match (Ethereum build; 12/12 selectors in the Base implementation at the pin)"
+codehash = "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x5e993bA959086259747b63421cDC9fc04f9Faa3e"
+implementation_codehash = "0x2aea25de1a71ba302b5d1e8e5af11da55f3e717c91415ecc93c37b7fa0c298c8"
+beacon_address = "0x8843B9eA936744Bc4c7A22636897e07CFFF1e722"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_ymsftc_redeemer_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0xe547f9F14af41f25C2Cb705404ADCE1a8061f3Ba"
+abi_path = "abis/makina/Redeemer.json"
+abi_sha256 = "dd0ab9c114824d88d6cfac43200d6669188e3365d53d4da91635df4a8af3b221"
+abi_entries = 73
+abi_source = "sourcify-v2:match (Ethereum build; 36/36 selectors in the Base implementation at the pin)"
+codehash = "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017"
+proxy_kind = "Eip1967Beacon"
+implementation = "0xfEB4E0d8c0cB2366f09A52E89376d1B18aB6CB26"
+implementation_codehash = "0xd1d772c62d228d4c7b1dd960f65a1d676f9a74d867944b04bee166df5f0e8e35"
+beacon_address = "0xAeEC616DEBF8Dc09F00238BE00dD6e8788Aa450E"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_ymsftc_share_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0xAA27E79974EFa53276A866697FFF626f1cd0C7B4"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "fe2b039dbbc74093efa0b46b7d1d9826e4db2ba0a3c9f1645b63db218ae16d4a"
+abi_entries = 11
+abi_source = "standard:erc20 (9/9 selectors in the share token's code at the pin)"
+codehash = "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_ynvdac_machine_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0x473aD980F67487C03A8cf2A50C2a501C488bF9a3"
+abi_path = "abis/makina/Machine.json"
+abi_sha256 = "55e4410a1498d780424a003c3c6f2153ba3365bbdff5d9c63feddf459716a26d"
+abi_entries = 165
+abi_source = "sourcify-v2:match (Ethereum build; 87/87 selectors in the Base implementation at the pin)"
+codehash = "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x9117Aaf6759d5bc160553c9887E826Bd8fc5dEAe"
+implementation_codehash = "0x0ac31728b02f7991c3483a04fe0f9a7741385c35fa120ff4455568f20de409f5"
+beacon_address = "0x27637175E624938ADbA174c1d88F10B880938382"
+beacon_codehash = "0x0a4e17063d34c795845c8c225c925456f9d860dee9bdaba87ab93d3f358dbd79"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_ynvdac_depositor_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0xC35dc5e4a2BeF3295E8C7d7b62Be12306000a3f8"
+abi_path = "abis/makina/Depositor.json"
+abi_sha256 = "79fb5ca104d7b85ce6e44b85ff50b2828177716e5948b5f26fb781a581cc4b50"
+abi_entries = 27
+abi_source = "sourcify-v2:match (Ethereum build; 12/12 selectors in the Base implementation at the pin)"
+codehash = "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x5e993bA959086259747b63421cDC9fc04f9Faa3e"
+implementation_codehash = "0x2aea25de1a71ba302b5d1e8e5af11da55f3e717c91415ecc93c37b7fa0c298c8"
+beacon_address = "0x8843B9eA936744Bc4c7A22636897e07CFFF1e722"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_ynvdac_redeemer_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0x4026E6fBaB698F338046ef86007aE5936aDDa1a7"
+abi_path = "abis/makina/Redeemer.json"
+abi_sha256 = "dd0ab9c114824d88d6cfac43200d6669188e3365d53d4da91635df4a8af3b221"
+abi_entries = 73
+abi_source = "sourcify-v2:match (Ethereum build; 36/36 selectors in the Base implementation at the pin)"
+codehash = "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017"
+proxy_kind = "Eip1967Beacon"
+implementation = "0xfEB4E0d8c0cB2366f09A52E89376d1B18aB6CB26"
+implementation_codehash = "0xd1d772c62d228d4c7b1dd960f65a1d676f9a74d867944b04bee166df5f0e8e35"
+beacon_address = "0xAeEC616DEBF8Dc09F00238BE00dD6e8788Aa450E"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_ynvdac_share_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0xB862067aa005bE1530cB0CEDFdF33658f9Bb1E01"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "fe2b039dbbc74093efa0b46b7d1d9826e4db2ba0a3c9f1645b63db218ae16d4a"
+abi_entries = 11
+abi_source = "standard:erc20 (9/9 selectors in the share token's code at the pin)"
+codehash = "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_ytslac_machine_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0x584BEC800e3C0AE5B12FC329C9bCb30fD424f758"
+abi_path = "abis/makina/Machine.json"
+abi_sha256 = "55e4410a1498d780424a003c3c6f2153ba3365bbdff5d9c63feddf459716a26d"
+abi_entries = 165
+abi_source = "sourcify-v2:match (Ethereum build; 87/87 selectors in the Base implementation at the pin)"
+codehash = "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x9117Aaf6759d5bc160553c9887E826Bd8fc5dEAe"
+implementation_codehash = "0x0ac31728b02f7991c3483a04fe0f9a7741385c35fa120ff4455568f20de409f5"
+beacon_address = "0x27637175E624938ADbA174c1d88F10B880938382"
+beacon_codehash = "0x0a4e17063d34c795845c8c225c925456f9d860dee9bdaba87ab93d3f358dbd79"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_ytslac_depositor_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0x5611666e40798cf7046Adf01D7A60F89299Aaf57"
+abi_path = "abis/makina/Depositor.json"
+abi_sha256 = "79fb5ca104d7b85ce6e44b85ff50b2828177716e5948b5f26fb781a581cc4b50"
+abi_entries = 27
+abi_source = "sourcify-v2:match (Ethereum build; 12/12 selectors in the Base implementation at the pin)"
+codehash = "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98"
+proxy_kind = "Eip1967Beacon"
+implementation = "0x5e993bA959086259747b63421cDC9fc04f9Faa3e"
+implementation_codehash = "0x2aea25de1a71ba302b5d1e8e5af11da55f3e717c91415ecc93c37b7fa0c298c8"
+beacon_address = "0x8843B9eA936744Bc4c7A22636897e07CFFF1e722"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_ytslac_redeemer_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0x3F5666d4d73A4d300bf85aA52c51Aa2243511E0B"
+abi_path = "abis/makina/Redeemer.json"
+abi_sha256 = "dd0ab9c114824d88d6cfac43200d6669188e3365d53d4da91635df4a8af3b221"
+abi_entries = 73
+abi_source = "sourcify-v2:match (Ethereum build; 36/36 selectors in the Base implementation at the pin)"
+codehash = "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017"
+proxy_kind = "Eip1967Beacon"
+implementation = "0xfEB4E0d8c0cB2366f09A52E89376d1B18aB6CB26"
+implementation_codehash = "0xd1d772c62d228d4c7b1dd960f65a1d676f9a74d867944b04bee166df5f0e8e35"
+beacon_address = "0xAeEC616DEBF8Dc09F00238BE00dD6e8788Aa450E"
+beacon_codehash = "0x8805016280895ab34b71affd9e47a447e21fec2f0d956eb81bc07bc42531e581"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-periphery"
+
+[[contracts]]
+id = "makina_ytslac_share_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaMachineVault"
+chain_id = 8453
+chain_name = "base"
+address = "0x0dE17a4Ec93e389A501925139E5FeEF30BE3d368"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "fe2b039dbbc74093efa0b46b7d1d9826e4db2ba0a3c9f1645b63db218ae16d4a"
+abi_entries = 11
+abi_source = "standard:erc20 (9/9 selectors in the share token's code at the pin)"
+codehash = "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "MakinaHQ/makina-core"
+
+[[contracts]]
+id = "makina_sanctions_oracle_base"
+protocol = "makina"
+version = "v1"
+tier = 1
+archetype = "MakinaPeriphery"
+chain_id = 8453
+chain_name = "base"
+address = "0x3A91A31cB3dC49b4db9Ce721F50a9D076c8D739B"
+abi_path = "abis/makina/SanctionsList.json"
+abi_sha256 = "ee7069a0a4b8326a149e746f9823f0874ce3359572988e9a211fb8a2f06b1e94"
+abi_entries = 1
+abi_source = "interface-build:makina-periphery@275ec1a9 src/interfaces/IChainalysisSanctionsList.sol (1/1 selector in the oracle's code at the pin)"
+codehash = "0x7f071e09da8c4dd74a602df8a02b94c1f79b4e8a16c23b87d64326dcde3aa79a"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "chainalysis (source unpublished; interface from MakinaHQ/makina-periphery)"
+
+[[contracts]]
+id = "merkl_distributor_eth"
+protocol = "merkl"
+version = "distributor"
+tier = 3
+archetype = "IncentiveDistributor"
+chain_id = 1
+chain_name = "ethereum"
+address = "0x3Ef3D8bA38EBe18DB133cEc108f4D14CE00Dd9Ae"
+abi_path = "abis/merkl/DistributorReads.json"
+abi_sha256 = "bf328ff94c3a1c419f43e0ab0a3588cccc70bd401b79db7519bb8c02e51c8b19"
+abi_entries = 2
+abi_source = "upstream-interface:93ebd3df6cdf0dee993e87c7d631c01362843970"
+codehash = "0x45a8f258094615c6b45b6fec0fab1bf25c6f28244b6c33a303d9ba952ec10d2d"
+proxy_kind = "Eip1967"
+implementation = "0x33CC998Fd4AF3b6be42BaC9a67fe97e9e275d2aE"
+implementation_codehash = "0x86c9090609b4bbddb98864b0eeb866e73d740904d312c7655ab6101246f8f3ea"
+verified_at_block = 26531146
+verified_rpc = "https://ethereum-rpc.publicnode.com"
+source_repo = "AngleProtocol/merkl-contracts"
+
+[[contracts]]
+id = "merkl_distributor_base"
+protocol = "merkl"
+version = "distributor"
+tier = 3
+archetype = "IncentiveDistributor"
+chain_id = 8453
+chain_name = "base"
+address = "0x3Ef3D8bA38EBe18DB133cEc108f4D14CE00Dd9Ae"
+abi_path = "abis/merkl/DistributorReads.json"
+abi_sha256 = "bf328ff94c3a1c419f43e0ab0a3588cccc70bd401b79db7519bb8c02e51c8b19"
+abi_entries = 2
+abi_source = "upstream-interface:93ebd3df6cdf0dee993e87c7d631c01362843970"
+codehash = "0xd26657d1944cb8c21e542285573d39cf37f7dcb70cb8e9d9fc71aec3875e19fc"
+proxy_kind = "Eip1967"
+implementation = "0x64455A45d85D872Bfd7F833E367686108d13D6E6"
+implementation_codehash = "0xe2b8b259c681e55f0c264fcd7150ea5e21b05a20da26a12f0f02406be9bbd360"
+verified_at_block = 64438209
+verified_rpc = "https://base-rpc.publicnode.com"
+source_repo = "AngleProtocol/merkl-contracts"
+
+[[contracts]]
+id = "merkl_creator_eth"
+protocol = "merkl"
+version = "distribution-creator"
+tier = 3
+archetype = "IncentiveDistributor"
+chain_id = 1
+chain_name = "ethereum"
+address = "0x8BB4C975Ff3c250e0ceEA271728547f3802B36Fd"
+abi_path = "abis/merkl/DistributionCreatorReads.json"
+abi_sha256 = "82d7be27b387300a14531dd2bd9df65eba594b3e9a8be19666520fb4d3de7140"
+abi_entries = 2
+abi_source = "upstream-interface:93ebd3df6cdf0dee993e87c7d631c01362843970"
+codehash = "0x45a8f258094615c6b45b6fec0fab1bf25c6f28244b6c33a303d9ba952ec10d2d"
+proxy_kind = "Eip1967"
+implementation = "0xe9DAc26794C857982455BC7e69f22573b0E9E492"
+implementation_codehash = "0x84703beedfc03d6693d05a8f18637ea6f947ed2daec0c8786fab8b0bcb47abc8"
+verified_at_block = 26531146
+verified_rpc = "https://ethereum-rpc.publicnode.com"
+source_repo = "AngleProtocol/merkl-contracts"
+
+[[contracts]]
+id = "merkl_creator_base"
+protocol = "merkl"
+version = "distribution-creator"
+tier = 3
+archetype = "IncentiveDistributor"
+chain_id = 8453
+chain_name = "base"
+address = "0x8BB4C975Ff3c250e0ceEA271728547f3802B36Fd"
+abi_path = "abis/merkl/DistributionCreatorReads.json"
+abi_sha256 = "82d7be27b387300a14531dd2bd9df65eba594b3e9a8be19666520fb4d3de7140"
+abi_entries = 2
+abi_source = "upstream-interface:93ebd3df6cdf0dee993e87c7d631c01362843970"
+codehash = "0xd26657d1944cb8c21e542285573d39cf37f7dcb70cb8e9d9fc71aec3875e19fc"
+proxy_kind = "Eip1967"
+implementation = "0x8880C188B0C8193D12766Dde89926fCcecEDFd55"
+implementation_codehash = "0x3f1400a64690d6f8dbfae0e19026842e107a69d07aa14c0d08c3f8c7bcd75955"
+verified_at_block = 64438209
+verified_rpc = "https://base-rpc.publicnode.com"
+source_repo = "AngleProtocol/merkl-contracts"

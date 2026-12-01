@@ -1312,7 +1312,7 @@ impl ApprovalDeltaWire {
 pub struct GasBreakdownDto {
     /// Network slug.
     pub chain: String,
-    /// Exact `tx_gas_used()` from REVM 42.
+    /// Exact `tx_gas_used()` from REVM 43.
     pub tx_gas_used: u64,
     /// Transaction gas limit.
     pub gas_limit: u64,
@@ -1480,7 +1480,7 @@ impl SimulationCertificateDto {
     }
 }
 
-/// Complete local REVM 42 [`SimulationReport`] DTO (`SPEC-03 §3.3`).
+/// Complete local REVM 43 [`SimulationReport`] DTO (`SPEC-03 §3.3`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct SimulationReportDto {
     /// Canonical JSON schema version (`"1.0.0"`).
@@ -1864,7 +1864,7 @@ pub struct SimulateResponse {
     /// Strictly fail-closed signing eligibility (`true` ONLY when `simulation_mode == "live_fork"`,
     /// `guard_verified_onchain == true`, AND `can_approve == true`!).
     pub signable: bool,
-    /// Full local REVM 42 simulation report.
+    /// Full local REVM 43 simulation report.
     pub report: SimulationReportDto,
     /// Cryptographically bound simulation certificate (`None` if simulation reverted or blocked).
     pub certificate: Option<SimulationCertificateDto>,
@@ -2101,15 +2101,34 @@ pub struct ExecuteUnsignedResponse {
 }
 
 // ============================================================================
-// GET /v1/protocols DTOs (ADR-025 35-Module HCL Protocol Registry)
+// GET /v1/protocols DTOs (ADR-025 HCL Protocol & Provider Registry)
 // ============================================================================
+
+/// Closed `OpenAPI` schema enumeration for [`ProtocolModuleDto::kind`] (`ADR-025`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed ADR-025 protocol module kind taxonomy matching hpm_protocols::ProtocolModuleKind"
+)]
+pub enum ProtocolModuleKindDto {
+    /// Reusable protocol archetype module.
+    Archetype,
+    /// Protocol-specific schema v1 binding module.
+    Protocol,
+    /// Root catalog aggregator module.
+    Catalog,
+    /// Schema v2 declarative desired-state provider module.
+    Provider,
+}
 
 /// Single content-addressed `.hcl` module entry in `GET /v1/protocols` (`ADR-025`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ProtocolModuleDto {
     /// Unique stable module identifier (e.g., `"protocol_pendle_v4"`).
     pub id: String,
-    /// Module classification (`"archetype"`, `"protocol"`, `"catalog"`).
+    /// Module classification (`"archetype"`, `"protocol"`, `"catalog"`, `"provider"`).
+    #[schema(value_type = ProtocolModuleKindDto)]
     pub kind: String,
     /// Canonical forward-slash workspace-relative path (e.g., `"protocols/pendle_v4/protocol.hcl"`).
     pub path: String,
@@ -2133,6 +2152,7 @@ impl ProtocolModuleDto {
             ProtocolModuleKind::Archetype => "archetype",
             ProtocolModuleKind::Protocol => "protocol",
             ProtocolModuleKind::Catalog => "catalog",
+            ProtocolModuleKind::Provider => "provider",
         };
         let label = entry
             .protocols
@@ -2200,7 +2220,7 @@ pub struct VerifiedContractBindingDto {
 pub struct ProtocolCatalogResponse {
     /// Canonical JSON schema version (`"1.0.0"`).
     pub schema_version: String,
-    /// Total verified `.hcl` modules (`35`).
+    /// Total verified `.hcl` modules (archetypes, protocols, catalog, and schema-v2 providers).
     pub module_count: usize,
     /// Archetype module count (`13`).
     pub archetype_count: usize,

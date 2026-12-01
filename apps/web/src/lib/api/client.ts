@@ -10,6 +10,7 @@ import {
   normalizeAnalyzeResponse,
   normalizeLatestReviewResponse,
   normalizePortfolioResponse,
+  type HistoryResponse,
 } from "@/lib/api/adapters";
 import {
   MAX_UINT64,
@@ -22,7 +23,6 @@ import type {
   CostBasisMethod,
   DataSourceKind,
   HclDiagnosticItem,
-  HistoricalAnalyticsPayload,
   LatestReviewPayload,
   PortfolioData,
   ProtocolModuleEntry,
@@ -149,7 +149,10 @@ export async function fetchProtocolCatalog(): Promise<
     const list = Array.isArray(body.modules) ? body.modules : [];
     const mapped: ProtocolModuleEntry[] = list.map((m) => ({
       id: m.id,
-      kind: m.kind === "archetype" || m.kind === "catalog" ? m.kind : "protocol",
+      kind:
+        m.kind === "archetype" || m.kind === "catalog" || m.kind === "provider"
+          ? m.kind
+          : "protocol",
       path: m.path,
       version: m.version,
       sha256: m.sha256,
@@ -294,12 +297,19 @@ export async function simulateHclSource(
   hcl: string,
   chain: "base" | "mainnet" = "base",
   signal?: AbortSignal,
+  planId?: string | null,
 ): Promise<ApiResult<SimulateApiResult>> {
   try {
+    // When a non-stale cached `plan_id` is active, simulate that exact plan_id (omitting `source`,
+    // since `POST /v1/simulate` prioritizes `source` over `plan_id` when both are supplied).
+    const payload =
+      planId && /^0x[0-9a-f]{64}$/i.test(planId)
+        ? { plan_id: planId, chain }
+        : { path: "strategy.hcl", source: hcl, chain };
     const res = await fetch("/api/hpm/v1/simulate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: "strategy.hcl", source: hcl, chain }),
+      body: JSON.stringify(payload),
       signal,
     });
     if (!res.ok) return parseErrorResult(res);
@@ -935,20 +945,36 @@ function normalizeChainSlug(chainLabel: string): "mainnet" | "base" | "optimism"
   return "base";
 }
 
-function dateToUnixSecs(isoDate: string, fallback: number): number {
-  const parsed = Date.parse(`${isoDate}T00:00:00Z`);
-  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : fallback;
+/** Convert a calendar date into an inclusive UTC endpoint without accepting rolled-over dates. */
+export function historyDateUnix(isoDate: string, endpoint: "start" | "end"): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return null;
+  const midnight = Date.parse(`${isoDate}T00:00:00Z`);
+  if (!Number.isFinite(midnight) || midnight < 0) return null;
+  if (new Date(midnight).toISOString().slice(0, 10) !== isoDate) return null;
+  return midnight / 1000 + (endpoint === "end" ? 86_399 : 0);
 }
 
-export async function analyzeWalletHistory(params: {
+export interface HistoryQuery {
   readonly address: string;
   readonly chain: string;
   readonly fromDate: string;
   readonly toDate: string;
   readonly costBasisMethod: CostBasisMethod;
-}): Promise<ApiResult<HistoricalAnalyticsPayload>> {
-  const fromUnix = dateToUnixSecs(params.fromDate, 1788220800);
-  const toUnix = Math.max(fromUnix + 86400, dateToUnixSecs(params.toDate, 1795824000));
+}
+
+export async function analyzeWalletHistory(params: HistoryQuery): Promise<ApiResult<HistoryResponse>> {
+  const fromUnix = historyDateUnix(params.fromDate, "start");
+  const toUnix = historyDateUnix(params.toDate, "end");
+  if (fromUnix === null || toUnix === null || fromUnix > toUnix) {
+    return {
+      ok: false,
+      offline: false,
+      status: 400,
+      code: "HPM-INVALID-ANALYZE-WINDOW",
+      title: "Invalid historical analytics window",
+      detail: "Enter valid UTC calendar dates in chronological order.",
+    };
+  }
   // 1:1 wire mapping (`fifo` | `weighted_average` | `specific_id`) — never relabel methods.
   const apiCostBasis: CostBasisMethod = params.costBasisMethod;
 

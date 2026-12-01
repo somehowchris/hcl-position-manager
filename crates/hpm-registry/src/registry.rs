@@ -1,6 +1,7 @@
 //! Content-addressed [`ContractRegistry`] resolving [`ContractRef`] -> [`VerifiedContract`].
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -9,15 +10,18 @@ use alloy_json_abi::JsonAbi;
 use alloy_primitives::{Address, B256};
 use bytes::Bytes;
 use hpm_domain::{
-    AbiId, Chain, ChainId, ContractId, DiagCode, DomainError, ProtocolArchetype,
+    AbiId, Chain, ChainId, ContractId, DiagCode, DomainError, MetamorphicPolicy, ProtocolArchetype,
     parse_eip55_address,
 };
 use serde::Deserialize;
 use serde::de::{IgnoredAny, IntoDeserializer};
 use sha2::{Digest, Sha256};
 
-use crate::manifest::{ContractEntry, ManifestFile};
-use crate::verify::{DiamondFacetPin, ProxyKind, ProxyVerificationMode, is_empty_or_zero_codehash};
+use crate::manifest::{ContractEntry, DeploymentRecipe, DeploymentStatus, ManifestFile};
+use crate::verify::{
+    DiamondFacetPin, LiveContractObservation, LiveVerificationReceipt, MutableProxyPolicy,
+    ProxyKind, ProxyVerificationMode, is_empty_or_zero_codehash, verify_live_contract,
+};
 
 /// Typed error returned by [`ContractRegistry`] loading and verification operations.
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +81,14 @@ pub enum RegistryError {
     /// Referenced contract ID or ABI ID was not found in registry.
     #[error("unknown registry reference: {0}")]
     NotFound(String),
+    /// A manifest entry whose deployment fields contradict each other (design §5.11).
+    #[error("manifest entry {id}: {reason}")]
+    InconsistentDeployment {
+        /// Contract id.
+        id: ContractId,
+        /// The contradiction.
+        reason: DeploymentInconsistency,
+    },
     /// Live bytecode, proxy, metamorphic (`E3033`), or EIP-7702 (`E3034`) verification failure.
     #[error("[{code}] verification failed for {address}: {detail}")]
     VerificationFailed {
@@ -87,6 +99,69 @@ pub enum RegistryError {
         /// Human-readable reason.
         detail: String,
     },
+}
+
+/// How a manifest entry's `status`, `deployment` and `first_block` contradict each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of contradictions between the deployment fields of design §5.11"
+)]
+pub enum DeploymentInconsistency {
+    /// The CREATE2 recipe deploys to another address than the entry names.
+    #[error("its CREATE2 recipe deploys to {predicted}, not {address}")]
+    Create2Address {
+        /// Where the recipe deploys.
+        predicted: Address,
+        /// The entry's address.
+        address: Address,
+    },
+    /// A predicted entry must say how its address comes about.
+    #[error("it is predicted but names no deployment recipe")]
+    PredictedWithoutRecipe,
+    /// A predicted entry is a plain contract: its codehash pins everything it runs.
+    #[error("it is predicted but is a {0:?} proxy")]
+    PredictedProxy(ProxyKind),
+    /// A predicted entry has no history yet, so it has no first block to scan from.
+    #[error("it is predicted but names a first block")]
+    PredictedWithFirstBlock,
+    /// A collection cannot start after the block its pin was verified at.
+    #[error("its first block {first_block} is after its verification block {verified_at_block}")]
+    FirstBlockAfterVerification {
+        /// The entry's `first_block`.
+        first_block: u64,
+        /// The entry's `verified_at_block`.
+        verified_at_block: u64,
+    },
+}
+
+/// A manifest contract's checked CREATE2 recipe (`deployment = { kind = "create2", ... }`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Create2Deployment {
+    /// The CREATE2 factory (the deterministic deployment proxy).
+    pub factory: Address,
+    /// The CREATE2 salt.
+    pub salt: B256,
+    /// `keccak256` of the init code.
+    pub initcode_keccak: B256,
+}
+
+impl Create2Deployment {
+    /// The address the recipe deploys to: `keccak256(0xff ‖ factory ‖ salt ‖ initcode_keccak)[12:]`.
+    #[must_use]
+    pub fn address(&self) -> Address {
+        self.factory.create2(self.salt, self.initcode_keccak)
+    }
+}
+
+impl fmt::Display for Create2Deployment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "factory {}, salt {}, init code {}",
+            self.factory, self.salt, self.initcode_keccak
+        )
+    }
 }
 
 /// HCL contract reference variants (`SPEC-01` & `SPEC-05 §2.1`).
@@ -157,6 +232,12 @@ pub struct VerifiedContract {
     pub beacon_codehash: Option<B256>,
     /// Block height at which the manifest entry was verified (`0` for ad-hoc refs).
     pub verified_at_block: u64,
+    /// Whether the contract is on chain or only predicted (design §5.11).
+    pub status: DeploymentStatus,
+    /// The CREATE2 recipe that deploys the contract at `address`, when the manifest records one.
+    pub deployment: Option<Create2Deployment>,
+    /// First block of an ERC-721 collection that holds bound resources (DD-45).
+    pub first_block: Option<u64>,
     /// Parsed `alloy_json_abi::JsonAbi`.
     pub abi: JsonAbi,
 }
@@ -166,6 +247,60 @@ impl VerifiedContract {
     #[must_use]
     pub const fn abi_ref(&self) -> &JsonAbi {
         &self.abi
+    }
+
+    /// Verifies the runtime code observed at this plain (non-proxy) contract's address against
+    /// its pinned codehash (`FC-02`).
+    ///
+    /// A [`DeploymentStatus::Predicted`] entry fails closed until its code is there: an empty
+    /// account means "not deployed" (`E6101`, design §11.5), and any code must be exactly the
+    /// pinned code.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::VerificationFailed`] with [`DiagCode::E6101`] for a predicted
+    /// entry without code, [`DiagCode::E3032`] for a proxy entry (whose implementation needs its
+    /// own observation), and otherwise the codes of [`verify_live_contract`] (`E3031` for empty
+    /// or other code, `E3033`, `E3034`).
+    pub fn verify_live_code(
+        &self,
+        runtime_bytecode: &[u8],
+        metamorphic_policy: MetamorphicPolicy,
+    ) -> Result<LiveVerificationReceipt, RegistryError> {
+        if self.proxy_kind != ProxyKind::None {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: self.address,
+                detail: format!(
+                    "{} is a {:?} proxy; verify it with its implementation observation",
+                    self.id, self.proxy_kind
+                ),
+            });
+        }
+        if runtime_bytecode.is_empty() && self.status == DeploymentStatus::Predicted {
+            return Err(RegistryError::VerificationFailed {
+                code: DiagCode::E6101,
+                address: self.address,
+                detail: format!(
+                    "{} is predicted and not deployed: no code at its address",
+                    self.id
+                ),
+            });
+        }
+        verify_live_contract(
+            &ProxyVerificationMode::None,
+            &LiveContractObservation {
+                address: self.address,
+                expected_codehash: self.codehash,
+                runtime_bytecode,
+                observed_implementation: None,
+                implementation_runtime_bytecode: None,
+                unitroller_slot2_address: None,
+                diamond_facets: &[],
+            },
+            metamorphic_policy,
+            MutableProxyPolicy::PinImplementationStrict,
+        )
     }
 
     /// Derives the mandatory fail-closed [`ProxyVerificationMode`] required by this manifest
@@ -235,6 +370,17 @@ impl VerifiedContract {
                 }
                 Ok(ProxyVerificationMode::Eip2535Diamond { selector_facets })
             }
+            ProxyKind::NativePrecompile => ProxyVerificationMode::native_precompile_at(
+                self.address,
+            )
+            .ok_or_else(|| RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: self.address,
+                detail: format!(
+                    "manifest native precompile {} is at an address where the node runs no precompile",
+                    self.id
+                ),
+            }),
         }
     }
 
@@ -324,6 +470,11 @@ impl VerifiedContract {
                         ),
                     });
                 }
+                Ok(())
+            }
+            (ProxyKind::NativePrecompile, ProxyVerificationMode::NativePrecompile { class })
+                if class.contains(self.address) =>
+            {
                 Ok(())
             }
             (manifest_kind, other) => Err(RegistryError::VerificationFailed {
@@ -738,6 +889,9 @@ fn build_synthetic_verified(
         beacon_address: manifest_entry.and_then(|m| m.beacon_address),
         beacon_codehash: manifest_entry.and_then(|m| m.beacon_codehash),
         verified_at_block: manifest_entry.map_or(0, |m| m.verified_at_block),
+        status: manifest_entry.map_or(DeploymentStatus::Deployed, |m| m.status),
+        deployment: manifest_entry.and_then(|m| m.deployment),
+        first_block: manifest_entry.and_then(|m| m.first_block),
         abi,
     }
 }
@@ -893,6 +1047,14 @@ fn verify_contract_entry(
     }
     let archetype = parse_archetype(&entry.archetype)?;
     let pins = parse_manifest_proxy_pins(entry, address)?;
+    let deployment = entry
+        .deployment
+        .as_ref()
+        .map(parse_deployment_recipe)
+        .transpose()?;
+    if let Err(reason) = deployment_consistency(entry, address, deployment) {
+        return Err(RegistryError::InconsistentDeployment { id, reason });
+    }
 
     let (abi_sha256, abi_arc, _count) = load_and_verify_abi(
         contracts_dir,
@@ -919,9 +1081,70 @@ fn verify_contract_entry(
         beacon_address: pins.beacon_address,
         beacon_codehash: pins.beacon_codehash,
         verified_at_block: entry.verified_at_block,
+        status: entry.status,
+        deployment,
+        first_block: entry.first_block,
         abi: abi_arc.as_ref().clone(),
     };
     Ok((verified, abi_arc))
+}
+
+/// Checks an entry's parsed CREATE2 recipe against its address, status, proxy kind and first
+/// block (design §5.11).
+fn deployment_consistency(
+    entry: &ContractEntry,
+    address: Address,
+    deployment: Option<Create2Deployment>,
+) -> Result<(), DeploymentInconsistency> {
+    if let Some(recipe) = deployment {
+        let predicted = recipe.address();
+        if predicted != address {
+            return Err(DeploymentInconsistency::Create2Address { predicted, address });
+        }
+    }
+    match entry.status {
+        DeploymentStatus::Predicted => predicted_consistency(entry, deployment),
+        DeploymentStatus::Deployed => match entry.first_block {
+            Some(first_block) if first_block > entry.verified_at_block => {
+                Err(DeploymentInconsistency::FirstBlockAfterVerification {
+                    first_block,
+                    verified_at_block: entry.verified_at_block,
+                })
+            }
+            _ => Ok(()),
+        },
+    }
+}
+
+/// A predicted entry says how its address comes about, is a plain contract and has no history.
+fn predicted_consistency(
+    entry: &ContractEntry,
+    deployment: Option<Create2Deployment>,
+) -> Result<(), DeploymentInconsistency> {
+    if deployment.is_none() {
+        return Err(DeploymentInconsistency::PredictedWithoutRecipe);
+    }
+    if entry.proxy_kind != ProxyKind::None {
+        return Err(DeploymentInconsistency::PredictedProxy(entry.proxy_kind));
+    }
+    if entry.first_block.is_some() {
+        return Err(DeploymentInconsistency::PredictedWithFirstBlock);
+    }
+    Ok(())
+}
+
+fn parse_deployment_recipe(recipe: &DeploymentRecipe) -> Result<Create2Deployment, RegistryError> {
+    match recipe {
+        DeploymentRecipe::Create2 {
+            factory,
+            salt,
+            initcode_keccak,
+        } => Ok(Create2Deployment {
+            factory: parse_eip55_address(factory)?,
+            salt: parse_b256_hex("deployment.salt", salt)?,
+            initcode_keccak: parse_nonzero_b256_hex("deployment.initcode_keccak", initcode_keccak)?,
+        }),
+    }
 }
 
 fn load_and_verify_abi(
@@ -1012,13 +1235,28 @@ fn safe_join_relative(base: &Path, rel: &str) -> Result<PathBuf, RegistryError> 
 }
 
 fn parse_b256_hex(field: &'static str, raw: &str) -> Result<B256, RegistryError> {
+    decode_b256_hex(raw).ok_or_else(|| invalid_digest(field, raw))
+}
+
+/// A digest that is neither zero nor the hash of empty input (an init-code hash).
+fn parse_nonzero_b256_hex(field: &'static str, raw: &str) -> Result<B256, RegistryError> {
+    decode_b256_hex(raw)
+        .filter(|digest| !is_empty_or_zero_codehash(*digest))
+        .ok_or_else(|| invalid_digest(field, raw))
+}
+
+fn decode_b256_hex(raw: &str) -> Option<B256> {
     let stripped = raw.strip_prefix("0x").unwrap_or(raw);
     let mut out = [0u8; 32];
-    hex::decode_to_slice(stripped, &mut out).map_err(|_| RegistryError::InvalidDigest {
+    hex::decode_to_slice(stripped, &mut out).ok()?;
+    Some(B256::from(out))
+}
+
+fn invalid_digest(field: &'static str, raw: &str) -> RegistryError {
+    RegistryError::InvalidDigest {
         field,
         value: raw.to_owned(),
-    })?;
-    Ok(B256::from(out))
+    }
 }
 
 fn parse_archetype(raw: &str) -> Result<ProtocolArchetype, RegistryError> {
@@ -1026,4 +1264,336 @@ fn parse_archetype(raw: &str) -> Result<ProtocolArchetype, RegistryError> {
         raw.into_deserializer();
     ProtocolArchetype::deserialize(deserializer)
         .map_err(|_| RegistryError::Domain(DomainError::UnknownArchetype(raw.to_owned())))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{address, b256, keccak256};
+
+    use super::*;
+
+    const FACTORY: Address = address!("4e59b44847b379578588920cA78FbF26c0B4956C");
+    const SALT: B256 = b256!("1c9fbe69ebaa879b701c4d9cd74f2a14784e251ef8d9e642849a91e44faa3b0e");
+
+    /// Runtime code of a synthetic first-party contract, and its creation code: a copy-and-return
+    /// stub (`PUSH1 6 DUP1 PUSH1 12 PUSH0 CODECOPY PUSH0 RETURN`, padded) in front of it.
+    const RUNTIME: [u8; 6] = [0x60, 0x2a, 0x60, 0x00, 0x52, 0x00];
+    const INITCODE: [u8; 18] = [
+        0x60, 0x06, 0x80, 0x60, 0x0c, 0x5f, 0x39, 0x5f, 0xf3, 0xfe, 0xfe, 0xfe, 0x60, 0x2a, 0x60,
+        0x00, 0x52, 0x00,
+    ];
+
+    fn contracts_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts")
+    }
+
+    fn predicted_address() -> Address {
+        FACTORY.create2(SALT, keccak256(INITCODE))
+    }
+
+    /// A manifest holding one predicted CREATE2 entry for the synthetic contract, with `extra`
+    /// lines appended to the entry.
+    fn manifest_toml(address: Address, extra: &str) -> String {
+        format!(
+            r#"
+schema_version = "1.0.0"
+hash_algorithm = "sha256"
+codehash_algorithm = "keccak256"
+verification_policy = "rpc-only-codehash-plus-sourcify-abi"
+standards = []
+
+[verified_blocks]
+"8453" = 64184800
+
+[[contracts]]
+id = "synthetic_guard_base"
+protocol = "hpm"
+version = "1"
+tier = 1
+archetype = "PostConditionGuard"
+chain_id = 8453
+chain_name = "base"
+address = "{address}"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "fe2b039dbbc74093efa0b46b7d1d9826e4db2ba0a3c9f1645b63db218ae16d4a"
+abi_entries = 11
+abi_source = "first-party:test"
+codehash = "{codehash}"
+proxy_kind = "None"
+verified_at_block = 64184800
+verified_rpc = "https://mainnet.base.org"
+source_repo = "test/test"
+{extra}
+"#,
+            address = address.to_checksum(None),
+            codehash = keccak256(RUNTIME),
+        )
+    }
+
+    fn create2_recipe() -> String {
+        format!(
+            r#"deployment = {{ kind = "create2", factory = "{FACTORY}", salt = "{SALT}", initcode_keccak = "{initcode}" }}"#,
+            initcode = keccak256(INITCODE),
+        )
+    }
+
+    fn predicted_entry() -> String {
+        format!("status = \"predicted\"\n{}", create2_recipe())
+    }
+
+    fn load(toml_src: &str) -> Result<ContractRegistry, RegistryError> {
+        let manifest = ManifestFile::from_toml_str(toml_src)?;
+        ContractRegistry::from_manifest(&contracts_dir(), &manifest)
+    }
+
+    fn synthetic(registry: &ContractRegistry) -> &VerifiedContract {
+        registry
+            .get_by_id(&ContractId::new("synthetic_guard_base").unwrap())
+            .unwrap()
+    }
+
+    fn inconsistency(err: &RegistryError) -> Option<DeploymentInconsistency> {
+        match err {
+            RegistryError::InconsistentDeployment { reason, .. } => Some(*reason),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn deployment_parses_into_a_checked_create2_recipe() {
+        let registry = load(&manifest_toml(predicted_address(), &predicted_entry())).unwrap();
+        let entry = synthetic(&registry);
+        assert_eq!(entry.status, DeploymentStatus::Predicted);
+        let recipe = entry.deployment.unwrap();
+        assert_eq!(recipe.factory, FACTORY);
+        assert_eq!(recipe.salt, SALT);
+        assert_eq!(recipe.initcode_keccak, keccak256(INITCODE));
+        assert_eq!(
+            recipe.address(),
+            entry.address,
+            "the recipe deploys to the entry"
+        );
+        assert_eq!(entry.first_block, None);
+    }
+
+    #[test]
+    fn deployment_status_defaults_to_deployed_and_round_trips() {
+        let manifest =
+            ManifestFile::from_toml_str(&manifest_toml(predicted_address(), "")).unwrap();
+        let entry = manifest.contracts.first().unwrap();
+        assert_eq!(entry.status, DeploymentStatus::Deployed);
+        assert_eq!(entry.deployment, None);
+        let json = serde_json::to_string(entry).unwrap();
+        assert!(
+            !json.contains("status")
+                && !json.contains("deployment")
+                && !json.contains("first_block"),
+            "unstated fields stay unstated: {json}"
+        );
+
+        let predicted =
+            ManifestFile::from_toml_str(&manifest_toml(predicted_address(), &predicted_entry()))
+                .unwrap();
+        let json = serde_json::to_string(&predicted).unwrap();
+        assert!(json.contains(r#""status":"predicted""#), "{json}");
+        assert!(
+            json.contains(r#""deployment":{"kind":"create2","#),
+            "{json}"
+        );
+        assert_eq!(ManifestFile::from_json_str(&json).unwrap(), predicted);
+    }
+
+    #[test]
+    fn deployment_refuses_unknown_kinds_fields_and_statuses() {
+        let unknown_kind = manifest_toml(
+            predicted_address(),
+            &create2_recipe().replace("\"create2\"", "\"create3\""),
+        );
+        assert!(ManifestFile::from_toml_str(&unknown_kind).is_err());
+        let unknown_field = manifest_toml(
+            predicted_address(),
+            &create2_recipe().replace(" }", ", nonce = 1 }"),
+        );
+        assert!(ManifestFile::from_toml_str(&unknown_field).is_err());
+        let unknown_status = manifest_toml(predicted_address(), "status = \"pending\"");
+        assert!(ManifestFile::from_toml_str(&unknown_status).is_err());
+    }
+
+    #[test]
+    fn deployment_recipe_must_deploy_to_the_entry_address() {
+        let elsewhere = address!("1111111111111111111111111111111111111111");
+        let reason =
+            inconsistency(&load(&manifest_toml(elsewhere, &predicted_entry())).unwrap_err());
+        assert_eq!(
+            reason,
+            Some(DeploymentInconsistency::Create2Address {
+                predicted: predicted_address(),
+                address: elsewhere,
+            })
+        );
+    }
+
+    #[test]
+    fn deployment_refuses_an_empty_init_code_hash() {
+        let empty = create2_recipe().replace(
+            &keccak256(INITCODE).to_string(),
+            &alloy_primitives::KECCAK256_EMPTY.to_string(),
+        );
+        assert!(matches!(
+            load(&manifest_toml(predicted_address(), &empty)),
+            Err(RegistryError::InvalidDigest {
+                field: "deployment.initcode_keccak",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn deployment_predicted_entries_need_a_recipe_and_no_proxy() {
+        let bare = manifest_toml(predicted_address(), "status = \"predicted\"");
+        assert_eq!(
+            inconsistency(&load(&bare).unwrap_err()),
+            Some(DeploymentInconsistency::PredictedWithoutRecipe)
+        );
+
+        let proxied = manifest_toml(predicted_address(), &predicted_entry()).replace(
+            "proxy_kind = \"None\"",
+            &format!(
+                "proxy_kind = \"Eip1967\"\nimplementation = \"{}\"\nimplementation_codehash = \"{}\"",
+                FACTORY,
+                keccak256(RUNTIME)
+            ),
+        );
+        assert_eq!(
+            inconsistency(&load(&proxied).unwrap_err()),
+            Some(DeploymentInconsistency::PredictedProxy(ProxyKind::Eip1967))
+        );
+    }
+
+    #[test]
+    fn deployment_first_block_cannot_follow_the_verification_block() {
+        let first_block = |block: u64| {
+            load(&manifest_toml(
+                predicted_address(),
+                &format!("first_block = {block}"),
+            ))
+        };
+        assert_eq!(
+            synthetic(&first_block(64_184_800).unwrap()).first_block,
+            Some(64_184_800)
+        );
+        assert_eq!(
+            inconsistency(&first_block(64_184_801).unwrap_err()),
+            Some(DeploymentInconsistency::FirstBlockAfterVerification {
+                first_block: 64_184_801,
+                verified_at_block: 64_184_800,
+            })
+        );
+        let predicted = manifest_toml(
+            predicted_address(),
+            &format!("{}\nfirst_block = 64184800", predicted_entry()),
+        );
+        assert_eq!(
+            inconsistency(&load(&predicted).unwrap_err()),
+            Some(DeploymentInconsistency::PredictedWithFirstBlock),
+            "a predicted entry has no first block, not even one before its verification block"
+        );
+    }
+
+    #[test]
+    fn deployment_inconsistency_names_the_entry_and_the_recipe() {
+        let elsewhere = Address::repeat_byte(0x11);
+        let err = load(&manifest_toml(elsewhere, &predicted_entry())).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "manifest entry synthetic_guard_base: its CREATE2 recipe deploys to {}, not {elsewhere}",
+                predicted_address()
+            )
+        );
+        let recipe = Create2Deployment {
+            factory: FACTORY,
+            salt: SALT,
+            initcode_keccak: keccak256(INITCODE),
+        };
+        assert_eq!(
+            recipe.to_string(),
+            format!(
+                "factory {FACTORY}, salt {SALT}, init code {}",
+                keccak256(INITCODE)
+            )
+        );
+    }
+
+    #[test]
+    fn predicted_entry_fails_closed_without_code() {
+        let registry = load(&manifest_toml(predicted_address(), &predicted_entry())).unwrap();
+        let err = synthetic(&registry)
+            .verify_live_code(&[], MetamorphicPolicy::RejectSelfDestruct)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RegistryError::VerificationFailed {
+                    code: DiagCode::E6101,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn predicted_entry_passes_with_the_pinned_code_only() {
+        let registry = load(&manifest_toml(predicted_address(), &predicted_entry())).unwrap();
+        let entry = synthetic(&registry);
+        let receipt = entry
+            .verify_live_code(&RUNTIME, MetamorphicPolicy::RejectSelfDestruct)
+            .unwrap();
+        assert_eq!(receipt.verified_codehash, keccak256(RUNTIME));
+        assert!(matches!(
+            entry.verify_live_code(&[0x60, 0x00, 0x00], MetamorphicPolicy::RejectSelfDestruct),
+            Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3031,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn deployed_entry_without_code_is_a_codehash_failure() {
+        let registry = load(&manifest_toml(predicted_address(), "")).unwrap();
+        assert!(matches!(
+            synthetic(&registry).verify_live_code(&[], MetamorphicPolicy::RejectSelfDestruct),
+            Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3031,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn workspace_guard_entries_are_predicted_create2_pins() {
+        let registry = ContractRegistry::load_from_dir(&contracts_dir()).unwrap();
+        let guards: Vec<&VerifiedContract> = registry
+            .iter_contracts()
+            .filter(|c| c.archetype == ProtocolArchetype::PostConditionGuard)
+            .collect();
+        let chains: Vec<ChainId> = guards.iter().map(|c| c.chain_id).collect();
+        assert_eq!(
+            chains,
+            vec![ChainId(8453), ChainId(1)],
+            "one guard on Base and Ethereum"
+        );
+        for guard in guards {
+            assert_eq!(guard.status, DeploymentStatus::Predicted, "{}", guard.id);
+            let recipe = guard.deployment.unwrap();
+            assert_eq!(recipe.address(), guard.address, "{}", guard.id);
+            let factory = registry
+                .get_by_address(guard.chain_id, recipe.factory)
+                .unwrap();
+            assert_eq!(factory.archetype, ProtocolArchetype::DeterministicDeployer);
+            assert_eq!(factory.status, DeploymentStatus::Deployed);
+        }
+    }
 }

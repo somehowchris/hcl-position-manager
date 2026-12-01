@@ -10,14 +10,22 @@
 //! - ZERO `rhai`, ZERO floating-point amounts, ZERO panics / `unwrap` / `expect` / `as` casts
 //! - Checked 256-bit math backed by `hpm-kernel`
 
+pub mod abi_shape;
 pub mod ast;
+pub mod bind;
 pub mod compiler;
 pub mod contracts;
 pub mod eval;
+pub mod import;
+pub mod observe;
 pub mod parser;
+pub mod provider;
+pub mod recipe;
 pub mod render;
+pub mod resolve;
 pub mod schema;
 pub mod template;
+pub mod v2;
 
 use hpm_domain::{DiagnosticEnvelope, FileId, SourceFile};
 use hpm_registry::ContractRegistry;
@@ -27,6 +35,7 @@ pub use ast::{
     ExprKind, ExprNode, LabelKind, LabelNode, ObjectEntry, ObjectKeyKind, RangeSlice,
     TraversalOpKind, TraversalOpNode, UnaryOpKind,
 };
+pub use bind::{BindError, BoundLegCoverage, BoundRound, BoundUnit, CallBinder};
 pub use compiler::{
     CompileMode, CompileOptions, CompileOutcome, CompiledCallArg, CompiledCallArgValue,
     CompiledContractCall, CompiledOutput, CompiledPosition, CompiledProgram, CompiledProtocol,
@@ -45,10 +54,16 @@ pub use eval::{
     optimal_compound_cadence, parse_decimal_to_u256, parse_raw_u256, plan_compound_sweep,
     u256_isqrt,
 };
+pub use import::{ImportVerdict, evaluate_import};
+pub use observe::{ObservationParts, ObservationSession, ObserveError};
 pub use parser::{ParseOutput, parse_source, source_file_from_bytes};
+pub use provider::{CompiledVenue, VenueFacts};
 pub use render::{RenderTheme, diagnostic_to_miette_report, render_diagnostic, render_envelope};
+pub use resolve::{ResolveError, TransitionResolver};
 pub use schema::{BLOCK_SCHEMAS, BlockSchemaSpec};
+pub use schema::{FileKind, check_block_tree};
 pub use template::extract_module_import_sources;
+pub use v2::{CompileOutcomeAny, CompiledFile, CompiledStrategy, compile_any};
 
 /// Canonical schema version supported by the HCL compiler frontend.
 pub const COMPILER_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
@@ -63,18 +78,21 @@ pub fn compile_str(
 ) -> CompileOutcome {
     match SourceFile::new(FileId(0), path, text) {
         Ok(source) => compile_source(&source, registry, options),
-        Err(err) => {
-            let mut env = DiagnosticEnvelope::new();
-            env.push(hpm_domain::Diagnostic::new(
-                hpm_domain::DiagCode::E8003,
-                err.to_string(),
-            ));
-            CompileOutcome {
-                program: None,
-                diagnostics: env,
-            }
-        }
+        Err(err) => CompileOutcome {
+            program: None,
+            diagnostics: source_error(&err),
+        },
     }
+}
+
+/// `E8003`: the in-memory source could not be indexed.
+fn source_error(err: &impl core::fmt::Display) -> DiagnosticEnvelope {
+    let mut env = DiagnosticEnvelope::new();
+    env.push(hpm_domain::Diagnostic::new(
+        hpm_domain::DiagCode::E8003,
+        err.to_string(),
+    ));
+    env
 }
 
 /// Convenience entrypoint validating raw bytes as UTF-8 (`E8003` on invalid UTF-8) before
@@ -96,5 +114,23 @@ pub fn compile_bytes(
                 diagnostics: env,
             }
         }
+    }
+}
+
+/// Convenience entrypoint compiling an in-memory UTF-8 HCL string with the compiler its
+/// `workspace.schema_version` selects ([`compile_any`]).
+#[must_use]
+pub fn compile_any_str(
+    path: impl Into<String>,
+    text: impl Into<String>,
+    registry: Option<&ContractRegistry>,
+    options: &CompileOptions,
+) -> CompileOutcomeAny {
+    match SourceFile::new(FileId(0), path, text) {
+        Ok(source) => compile_any(&source, registry, options),
+        Err(err) => CompileOutcomeAny {
+            file: None,
+            diagnostics: source_error(&err),
+        },
     }
 }

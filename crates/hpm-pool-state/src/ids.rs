@@ -360,6 +360,34 @@ impl PoolKindTag {
         Self::Pendle,
         Self::Erc4626,
     ];
+
+    /// Text form of this pool kind: the snake-case variant name.
+    ///
+    /// This is the only provider-facing text form of a pool kind; its serde form is a different
+    /// one, the variant name (`AeroCl`), and is left as it is. Provider modules name the
+    /// kinds a venue serves by these slugs, and code outside this crate compares slugs as data
+    /// instead of matching on a variant.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::UniV2 => "uni_v2",
+            Self::AeroV2 => "aero_v2",
+            Self::UniV3 => "uni_v3",
+            Self::AeroCl => "aero_cl",
+            Self::UniV4 => "uni_v4",
+            Self::CurveNg => "curve_ng",
+            Self::Balancer => "balancer",
+            Self::Pendle => "pendle",
+            Self::Erc4626 => "erc4626",
+        }
+    }
+
+    /// Parses a slug that [`Self::slug`] returns. Any other text, including another case or
+    /// surrounding whitespace, is `None`.
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.slug() == slug)
+    }
 }
 
 /// Compact 8-bit pool eligibility bitflags.
@@ -502,4 +530,95 @@ pub enum PoolStateError {
     /// Underlying domain validation error.
     #[error("domain error: {0}")]
     Domain(#[from] hpm_domain::DomainError),
+    /// A table records fee caps for some of its pools but not all ([`crate::soa::FeeCaps`]).
+    #[error("{} records {caps} fee caps for {pools} pools", .kind.slug())]
+    FeeCapColumnLength {
+        /// The table's pool kind.
+        kind: PoolKindTag,
+        /// Rows of the fee-cap column.
+        caps: usize,
+        /// Rows of the fee column.
+        pools: usize,
+    },
+    /// A row's fee cap is below the fee its pool charges at the snapshot's block.
+    #[error(
+        "{} row {row}: fee cap {fee_cap_ppm} ppm is below the pinned fee {fee_ppm} ppm",
+        .kind.slug()
+    )]
+    FeeCapBelowFee {
+        /// The table's pool kind.
+        kind: PoolKindTag,
+        /// The row.
+        row: usize,
+        /// The row's fee cap.
+        fee_cap_ppm: u32,
+        /// The row's pinned fee.
+        fee_ppm: u32,
+    },
+    /// A row's fee cap is 100 % or more ([`crate::soa::PPM_DENOMINATOR`]).
+    #[error(
+        "{} row {row}: fee cap {fee_cap_ppm} ppm is not below {} ppm",
+        .kind.slug(),
+        crate::soa::PPM_DENOMINATOR
+    )]
+    FeeCapOutOfRange {
+        /// The table's pool kind.
+        kind: PoolKindTag,
+        /// The row.
+        row: usize,
+        /// The row's fee cap.
+        fee_cap_ppm: u32,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PoolKindTag;
+
+    #[test]
+    fn slug_round_trips_every_pool_kind() {
+        for kind in PoolKindTag::ALL {
+            assert_eq!(
+                PoolKindTag::from_slug(kind.slug()),
+                Some(kind),
+                "slug {} must parse back to {kind:?}",
+                kind.slug()
+            );
+        }
+    }
+
+    #[test]
+    fn slugs_are_distinct_snake_case_and_match_the_documented_forms() {
+        let slugs = PoolKindTag::ALL.map(PoolKindTag::slug);
+        assert_eq!(
+            slugs,
+            [
+                "uni_v2", "aero_v2", "uni_v3", "aero_cl", "uni_v4", "curve_ng", "balancer",
+                "pendle", "erc4626",
+            ],
+            "slugs are the provider-facing contract (design §2.2) and must not drift"
+        );
+        let unique: std::collections::BTreeSet<&str> = slugs.iter().copied().collect();
+        assert_eq!(unique.len(), PoolKindTag::COUNT, "slugs must be distinct");
+        assert!(
+            slugs.iter().all(|slug| slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')),
+            "slugs are lowercase snake case"
+        );
+    }
+
+    #[test]
+    fn unknown_slug_is_refused() {
+        for text in [
+            "", "aero", "AERO_CL", "Aero_Cl", "aero-cl", " aero_cl", "aero_cl ", "AeroCl",
+            "uni_v5", "erc_4626", "pool", "uni_v3\0",
+        ] {
+            assert_eq!(
+                PoolKindTag::from_slug(text),
+                None,
+                "{text:?} is not a pool-kind slug"
+            );
+        }
+    }
 }

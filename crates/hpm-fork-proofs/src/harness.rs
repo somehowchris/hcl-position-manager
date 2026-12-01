@@ -26,11 +26,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alloy_consensus::TxEip1559;
-use alloy_eips::BlockNumberOrTag;
 use alloy_eips::eip2930::AccessList;
+use alloy_eips::{BlockId, BlockNumberOrTag, RpcBlockHash};
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256, address, keccak256};
-use alloy_rpc_types_eth::TransactionReceipt;
-use alloy_sol_types::{SolCall, sol};
+use alloy_rpc_types_eth::{TransactionInput, TransactionReceipt, TransactionRequest};
+use alloy_sol_types::SolCall;
 use base_common_evm::L1BlockInfo;
 use hpm_domain::{
     AssetId, BorrowAuthority, Bps, Chain, ExecutionTarget, HealthBand, MandateMode,
@@ -56,33 +56,47 @@ use hpm_runtime::{
     LowerAndSimulateRequest, RuntimeConfig, SimulationContextInput,
 };
 use hpm_sim::{
-    AssetBasePrice, BASE_L1_BLOCK_PREDEPLOY, BaseL1FeeConfig, BaseSimContext,
-    CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, EnvelopeFeeInput, PostConditionEnforcement,
-    RegistryEnforcement, SimulationBlockMode, TrackedBalanceQuery,
+    AssetBasePrice, BASE_L1_BLOCK_PREDEPLOY, BaseL1FeeConfig, BaseSimContext, EnvelopeFeeInput,
+    PostConditionEnforcement, RegistryEnforcement, SimulationBlockMode, TrackedBalanceQuery,
     encode_placeholder_eip1559_envelope,
 };
 use tempfile::TempDir;
 use url::Url;
 
-use crate::clock::ChainTime;
+use crate::abi::{allowanceCall, balanceOfCall, deposit_0Call, transferCall};
+use crate::accounts::{ANVIL_GENESIS_ACCOUNT0_KEY_HEX, ProofRole, admit_account};
+use crate::clock::{BlockStamp, ChainTime};
 use crate::error::ForkProofError;
 use crate::fixtures::{
     MULTICALL3_CREATION_HEX, WETH9_CREATION_HEX, build_erc4626_vault_initcode, decode_hex_bytecode,
-    load_guard_creation_bytecode,
 };
 use crate::gateway::Gateway;
+use crate::guard::ensure_guard;
 use crate::link::{
     LinkError, NodeLink, NodeMethod, Retirement, decode, listener_inspection_available,
 };
 use crate::node::{
-    ANVIL_GENESIS_ACCOUNT0_KEY_HEX, AnvilLaunchConfig, ForkSource, Frozen, NodeProcess,
-    PinnedForkBlock, ProofRole, Stopped, admit_account, lost_port_race,
+    AnvilLaunchConfig, ForkSource, Frozen, NodeProcess, PinnedForkBlock, Stopped, lost_port_race,
 };
 use crate::pins::NodeExecutable;
 use crate::writes::{ChainWrites, WritePermit, WriteRefusal, WriteTurn, submit};
 
 /// Ports tried before the harness gives up on the loopback port race.
 const PORT_ATTEMPTS: u8 = 5;
+
+/// Gas limit of every proof transaction [`EphemeralAnvilHarness::send_ok`] sends.
+///
+/// Funding transactions use it too (design §11.3): node estimates for router swaps came out too
+/// low in the DS-0 spike, and a low estimate fails as out of gas.
+pub const PROOF_TX_GAS_LIMIT: u64 = 5_000_000;
+
+/// How long the harness waits for a receipt from a node without an upstream.
+const LOCAL_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the harness waits for a receipt from a fork, where each account and slot a
+/// transaction touches first is an upstream read (one router swap took 14 s on a cold RPC cache in
+/// the DS-0 spike).
+const FORK_RECEIPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Canonical Ethereum Mainnet WETH9 address (`contracts/manifest.toml`).
 pub const CANONICAL_MAINNET_WETH9: Address = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
@@ -93,28 +107,12 @@ pub const CANONICAL_BASE_WETH9: Address = address!("0x42000000000000000000000000
 /// Canonical Multicall3 address deployed identically across Ethereum Mainnet and Base.
 pub const CANONICAL_MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
 
-sol! {
-    /// Standard ERC-20 `balanceOf(address)` view call.
-    function balanceOf(address account) external view returns (uint256);
-    /// Standard ERC-20 `allowance(address,address)` view call.
-    function allowance(address owner, address spender) external view returns (uint256);
-    /// Standard ERC-20 `approve(address,uint256)` mutating call.
-    function approve(address spender, uint256 amount) external returns (bool);
-    /// Standard ERC-20 `transfer(address,uint256)` mutating call.
-    function transfer(address to, uint256 amount) external returns (bool);
-    /// Standard WETH9 `deposit()` payable call.
-    function deposit() external payable;
-    /// Standard ERC-4626 `deposit(uint256,address)` mutating call.
-    function deposit(uint256 assets, address receiver) external returns (uint256 shares);
-    /// Standard ERC-4626 `totalAssets()` view call.
-    function totalAssets() external view returns (uint256);
-}
-
 /// Deployed on-chain contract addresses & pinned runtime `keccak256` codehashes for the
 /// deterministic real-EOA fork proof environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeployedProofSuite {
-    /// Deployed real compiled `HpmPostConditionGuard.sol` address.
+    /// `HpmPostConditionGuard` at its CREATE2 address
+    /// ([`hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_ADDRESS`]).
     pub guard: Address,
     /// Verified runtime codehash of `guard` (`== CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`).
     pub guard_codehash: B256,
@@ -174,6 +172,7 @@ pub struct EphemeralAnvilHarness {
     writes: Arc<ChainWrites>,
     chain: Chain,
     chain_time: ChainTime,
+    receipt_timeout: Duration,
     erpc: Arc<ErpcClient>,
     genesis_signer: ExecutionSigner,
 }
@@ -244,7 +243,11 @@ impl EphemeralAnvilHarness {
         port: u16,
     ) -> Result<Option<Self>, ForkProofError> {
         let node = NodeProcess::start(cfg, executable, port)?;
-        let harness = Self::connect(node, cfg.chain, port)?;
+        let receipt_timeout = match cfg.source {
+            ForkSource::Local { .. } => LOCAL_RECEIPT_TIMEOUT,
+            ForkSource::Remote { .. } | ForkSource::Unpinned { .. } => FORK_RECEIPT_TIMEOUT,
+        };
+        let harness = Self::connect(node, cfg.chain, port, receipt_timeout)?;
         match harness.wait_until_ready(port, cfg.startup_timeout).await? {
             Readiness::Ready => {
                 harness.check_fork_pin(&cfg.source).await?;
@@ -257,7 +260,12 @@ impl EphemeralAnvilHarness {
 
     /// Builds the link to `node` listening on `port`, the gateway in front of it, the gateway's
     /// client and the genesis funder.
-    fn connect(node: NodeProcess, chain: Chain, port: u16) -> Result<Self, ForkProofError> {
+    fn connect(
+        node: NodeProcess,
+        chain: Chain,
+        port: u16,
+        receipt_timeout: Duration,
+    ) -> Result<Self, ForkProofError> {
         let link = Arc::new(NodeLink::new(node.child(), port));
         let writes = Arc::new(ChainWrites::default());
         let gateway = Gateway::start(Arc::clone(&link), Arc::clone(&writes))?;
@@ -282,6 +290,7 @@ impl EphemeralAnvilHarness {
             writes,
             chain,
             chain_time: ChainTime::starting_at(0),
+            receipt_timeout,
             erpc,
             genesis_signer,
         })
@@ -514,7 +523,27 @@ impl EphemeralAnvilHarness {
         amount_wei: U256,
     ) -> Result<ExecutionSigner, ForkProofError> {
         let fresh = ExecutionSigner::LocalPrivateKey(LocalPrivateKeySigner::random_ephemeral()?);
-        let recipient = fresh.address();
+        self.fund_native(fresh.address(), amount_wei, 21_000)
+            .await?;
+        Ok(fresh)
+    }
+
+    /// Sends `amount_wei` to `recipient` by a **real signed EIP-1559 transfer** with `gas_limit`
+    /// from anvil's genesis account #0, the one permitted funder (ADR-003), and returns its
+    /// successful receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::AccountRefused`] when `recipient` is an anvil dev account,
+    /// [`ForkProofError::AssertionFailed`] when the transfer reverts, and [`ForkProofError`] on
+    /// signing, broadcast, or receipt failure.
+    pub async fn fund_native(
+        &self,
+        recipient: Address,
+        amount_wei: U256,
+        gas_limit: u64,
+    ) -> Result<TransactionReceipt, ForkProofError> {
+        admit_account(recipient, ProofRole::Recipient)?;
         // The one place dev #0 signs: `connect` admitted it as the funder.
         let receipt = self
             .send_signed(
@@ -522,15 +551,19 @@ impl EphemeralAnvilHarness {
                 TxKind::Call(recipient),
                 amount_wei,
                 AlloyBytes::new(),
-                21_000,
+                gas_limit,
             )
             .await?;
-        if !receipt.status() {
-            return Err(ForkProofError::AssertionFailed {
-                detail: format!("funding transfer to fresh EOA {recipient} reverted"),
-            });
+        if receipt.status() {
+            Ok(receipt)
+        } else {
+            Err(ForkProofError::AssertionFailed {
+                detail: format!(
+                    "native funding transfer {} to {recipient} reverted",
+                    receipt.transaction_hash
+                ),
+            })
         }
-        Ok(fresh)
     }
 
     /// Signs and submits any concrete EIP-1559 transaction (`Call` or `Create`) strictly through
@@ -560,6 +593,37 @@ impl EphemeralAnvilHarness {
             admit_account(callee, ProofRole::Recipient)?;
         }
         self.send_signed(signer, to, value, input, gas_limit).await
+    }
+
+    /// Signs and sends one call from `signer` to `to` with [`PROOF_TX_GAS_LIMIT`], under the
+    /// account rule of [`Self::send_signed_eip1559_tx`], and returns its receipt once it
+    /// succeeded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::AssertionFailed`] when the transaction reverts, and the errors
+    /// of [`Self::send_signed_eip1559_tx`].
+    pub async fn send_ok(
+        &self,
+        signer: &ExecutionSigner,
+        to: Address,
+        input: AlloyBytes,
+        value: U256,
+    ) -> Result<TransactionReceipt, ForkProofError> {
+        let receipt = self
+            .send_signed_eip1559_tx(signer, TxKind::Call(to), value, input, PROOF_TX_GAS_LIMIT)
+            .await?;
+        if receipt.status() {
+            Ok(receipt)
+        } else {
+            Err(ForkProofError::AssertionFailed {
+                detail: format!(
+                    "transaction {} from {} to {to} reverted",
+                    receipt.transaction_hash,
+                    signer.address()
+                ),
+            })
+        }
     }
 
     /// Signs, submits and awaits one EIP-1559 transaction without the account rule; callers admit
@@ -622,8 +686,7 @@ impl EphemeralAnvilHarness {
                 ),
             });
         }
-        self.wait_for_receipt(tx_hash, Duration::from_secs(15))
-            .await
+        self.wait_for_receipt(tx_hash, self.receipt_timeout).await
     }
 
     /// Deploys a contract via a real signed EIP-1559 `CREATE` transaction from `deployer` and
@@ -673,38 +736,26 @@ impl EphemeralAnvilHarness {
         Ok((deployed_addr, codehash))
     }
 
-    /// Deploys the complete deterministic proof suite (`HpmPostConditionGuard`, `Multicall3`,
-    /// `WETH9`, and `ERC-4626` vault over `WETH9`) via real signed EIP-1559 deployment
+    /// Deploys the complete deterministic proof suite: `HpmPostConditionGuard` by
+    /// [`ensure_guard`] against the manifest in `workspace_root`'s `contracts/`, then `Multicall3`,
+    /// `WETH9` and the `ERC-4626` fixture vault over `WETH9` via real signed EIP-1559 deployment
     /// transactions from a freshly funded deployer EOA.
     ///
     /// # Errors
     ///
-    /// Returns [`ForkProofError`] if any deployment fails or `HpmPostConditionGuard` runtime
-    /// codehash deviates from [`CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`].
+    /// Returns [`ForkProofError::Registry`] when the manifest does not load, the errors of
+    /// [`ensure_guard`] when the guard is not the pinned artifact, and [`ForkProofError`] if any
+    /// other deployment fails.
     pub async fn deploy_proof_suite(
         &self,
         workspace_root: &Path,
     ) -> Result<DeployedProofSuite, ForkProofError> {
+        let registry = ContractRegistry::load_from_dir(&workspace_root.join("contracts"))?;
+        let guard = ensure_guard(self, &registry).await?;
+
         let deployer = self
             .create_funded_eoa(U256::from(2_000_000_000_000_000_000u128))
             .await?;
-
-        let guard_initcode = load_guard_creation_bytecode(workspace_root)?;
-        let (guard, guard_codehash) = self
-            .deploy_contract_signed(
-                &deployer,
-                "HpmPostConditionGuard",
-                guard_initcode,
-                3_000_000,
-            )
-            .await?;
-        if guard_codehash != CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH {
-            return Err(ForkProofError::AssertionFailed {
-                detail: format!(
-                    "deployed HpmPostConditionGuard codehash {guard_codehash} != canonical {CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH}"
-                ),
-            });
-        }
 
         let mc3_initcode = AlloyBytes::from(decode_hex_bytecode(MULTICALL3_CREATION_HEX)?);
         let (multicall3, multicall3_codehash) = self
@@ -722,8 +773,8 @@ impl EphemeralAnvilHarness {
             .await?;
 
         Ok(DeployedProofSuite {
-            guard,
-            guard_codehash,
+            guard: guard.address,
+            guard_codehash: guard.codehash,
             multicall3,
             multicall3_codehash,
             weth,
@@ -749,21 +800,36 @@ impl EphemeralAnvilHarness {
         self.writes.require_usable()?;
         let start = Instant::now();
         loop {
-            let maybe: Result<Option<TransactionReceipt>, LinkError> = self
-                .link
-                .request(NodeMethod::GetTransactionReceipt, (tx_hash,))
-                .await;
+            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+                return Err(ForkProofError::Timeout {
+                    detail: format!("timed out waiting for receipt of tx {tx_hash}"),
+                });
+            };
+            let Ok(maybe) = tokio::time::timeout(
+                remaining,
+                self.link.request::<_, Option<TransactionReceipt>>(
+                    NodeMethod::GetTransactionReceipt,
+                    (tx_hash,),
+                ),
+            )
+            .await
+            else {
+                self.node.require_running()?;
+                return Err(ForkProofError::Timeout {
+                    detail: format!("timed out waiting for receipt of tx {tx_hash}"),
+                });
+            };
             self.node.require_running()?;
             if let Some(receipt) = maybe? {
                 self.writes.settled(tx_hash);
                 return Ok(receipt);
             }
-            if start.elapsed() >= timeout {
+            let Some(sleep_rem) = timeout.checked_sub(start.elapsed()) else {
                 return Err(ForkProofError::Timeout {
                     detail: format!("timed out waiting for receipt of tx {tx_hash}"),
                 });
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            tokio::time::sleep(Duration::from_millis(25).min(sleep_rem)).await;
         }
     }
 
@@ -820,6 +886,185 @@ impl EphemeralAnvilHarness {
             }
         })?;
         Ok(decoded)
+    }
+
+    /// `eth_call`s `input` from `from` to `to` with `value` at the latest block. A revert is an
+    /// outcome ([`CallOutcome::Reverted`]), not an error; nothing is mined.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::NodeRpc`] when the node fails the call for another reason.
+    pub async fn call(
+        &self,
+        from: Address,
+        to: Address,
+        input: AlloyBytes,
+        value: U256,
+    ) -> Result<CallOutcome, ForkProofError> {
+        self.call_at(from, to, input, value, BlockId::latest())
+            .await
+    }
+
+    /// [`Self::call`] at `block`.
+    async fn call_at(
+        &self,
+        from: Address,
+        to: Address,
+        input: AlloyBytes,
+        value: U256,
+        block: BlockId,
+    ) -> Result<CallOutcome, ForkProofError> {
+        self.writes.require_usable()?;
+        let request = TransactionRequest::default()
+            .from(from)
+            .to(to)
+            .value(value)
+            .input(TransactionInput::new(input));
+        let outcome: Result<AlloyBytes, LinkError> =
+            self.link.request(NodeMethod::Call, (request, block)).await;
+        self.node.require_running()?;
+        match outcome {
+            Ok(output) => Ok(CallOutcome::Returned(output)),
+            Err(LinkError::Rpc {
+                code,
+                message,
+                data,
+                ..
+            }) => revert_data(code, data)
+                .map(CallOutcome::Reverted)
+                .ok_or_else(|| ForkProofError::NodeRpc {
+                    method: NodeMethod::Call.name(),
+                    detail: format!("error {code}: {message}"),
+                }),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// A view read: `eth_call`s `call` from the zero address at the latest block and decodes
+    /// what it returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::AssertionFailed`] when the call reverts or its output does not
+    /// decode, and [`ForkProofError::NodeRpc`] when the node fails the call.
+    pub async fn read<C: SolCall + Sync>(
+        &self,
+        to: Address,
+        call: &C,
+    ) -> Result<C::Return, ForkProofError> {
+        self.read_in(to, call, BlockId::latest()).await
+    }
+
+    /// [`Self::read`] at block `at`, named by its hash (EIP-1898, canonical only), so a probe
+    /// reads exactly the block a [`crate::ChainClock`] observes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`].
+    pub async fn read_at<C: SolCall + Sync>(
+        &self,
+        to: Address,
+        call: &C,
+        at: BlockStamp,
+    ) -> Result<C::Return, ForkProofError> {
+        let block = BlockId::Hash(RpcBlockHash::from_hash(at.hash, Some(true)));
+        self.read_in(to, call, block).await
+    }
+
+    async fn read_in<C: SolCall + Sync>(
+        &self,
+        to: Address,
+        call: &C,
+        block: BlockId,
+    ) -> Result<C::Return, ForkProofError> {
+        let input = AlloyBytes::from(call.abi_encode());
+        match self
+            .call_at(Address::ZERO, to, input, U256::ZERO, block)
+            .await?
+        {
+            CallOutcome::Returned(output) => {
+                C::abi_decode_returns(&output).map_err(|e| ForkProofError::AssertionFailed {
+                    detail: format!("{} of {to} does not decode: {e}", C::SIGNATURE),
+                })
+            }
+            CallOutcome::Reverted(data) => Err(ForkProofError::AssertionFailed {
+                detail: format!("{} of {to} reverted with {data}", C::SIGNATURE),
+            }),
+        }
+    }
+
+    /// The calldata of mined transaction `tx_hash` (`eth_getTransactionByHash`), for sizing its
+    /// L1 data fee.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::NodeRpc`] when the node cannot return the transaction, and
+    /// [`ForkProofError::AssertionFailed`] when it does not know it.
+    pub async fn transaction_input(&self, tx_hash: B256) -> Result<AlloyBytes, ForkProofError> {
+        self.writes.require_usable()?;
+        let found: Result<Option<MinedInput>, LinkError> = self
+            .link
+            .request(NodeMethod::GetTransactionByHash, (tx_hash,))
+            .await;
+        self.node.require_running()?;
+        found?
+            .map(|tx| tx.input)
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: format!("the node does not know transaction {tx_hash}"),
+            })
+    }
+
+    /// The priority fee per gas the node suggests (`eth_maxPriorityFeePerGas`), the default of
+    /// design DD-28's fee ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::Link`] or [`ForkProofError::NodeRpc`] when the node does not
+    /// answer or the fee does not fit `u128`.
+    pub async fn max_priority_fee_per_gas(&self) -> Result<u128, ForkProofError> {
+        self.writes.require_usable()?;
+        let fee: Result<U256, LinkError> = self
+            .link
+            .request(NodeMethod::MaxPriorityFeePerGas, [(); 0])
+            .await;
+        self.node.require_running()?;
+        let fee = fee?;
+        u128::try_from(fee).map_err(|e| ForkProofError::NodeRpc {
+            method: NodeMethod::MaxPriorityFeePerGas.name(),
+            detail: format!("{fee} does not fit u128: {e}"),
+        })
+    }
+
+    /// The native wei the internal calls of mined transaction `tx_hash` sent to `account`, read
+    /// from the node's call trace (`debug_traceTransaction` with `callTracer`).
+    ///
+    /// base-anvil receipts carry no `l1Fee`, so a balance difference cannot tell a native payout
+    /// from the gas the account paid (design §11.6); the trace can. The top-level call is the
+    /// sender's own and is not counted, and a reverted frame counts nothing, its subcalls
+    /// included, since its transfers were rolled back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::Link`] when the node cannot trace the transaction, and
+    /// [`ForkProofError::AssertionFailed`] when the sum overflows.
+    pub async fn native_inflow(
+        &self,
+        tx_hash: B256,
+        account: Address,
+    ) -> Result<U256, ForkProofError> {
+        self.writes.require_usable()?;
+        let trace: Result<CallFrame, LinkError> = self
+            .link
+            .request(
+                NodeMethod::DebugTraceTransaction,
+                (tx_hash, serde_json::json!({ "tracer": "callTracer" })),
+            )
+            .await;
+        self.node.require_running()?;
+        let trace = trace?;
+        inflow_from_subcalls(&trace, account).ok_or_else(|| ForkProofError::AssertionFailed {
+            detail: format!("native inflow to {account} in {tx_hash} overflows"),
+        })
     }
 
     /// Builds an [`HpmRuntime`] configured against this ephemeral Anvil node, workspace
@@ -1012,7 +1257,7 @@ impl EphemeralAnvilHarness {
         })
     }
 
-    /// Verifies exact 0-wei native ETH parity between REVM 42 and live Anvil (`SIM-002`, `R2-m1`).
+    /// Verifies exact 0-wei native ETH parity between revm 43 and live Anvil (`SIM-002`, `R2-m1`).
     ///
     /// On Ethereum Mainnet, asserts `anvil_post_eth == revm_post_eth` directly. On Base Mainnet,
     /// verifies that REVM `LoadFromPredeploy` charged the exact pinned `L1Block` predeploy Fjord
@@ -1207,10 +1452,23 @@ impl EphemeralAnvilHarness {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         loop {
-            if let Ok(head) = self
-                .erpc
-                .fetch_snapshot_header(self.chain, BlockNumberOrTag::Latest)
-                .await
+            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+                if let Some(status) = self.node.exit_status()? {
+                    return self.exited_early(status);
+                }
+                return Err(ForkProofError::Timeout {
+                    detail: format!(
+                        "ephemeral anvil pid {} on port {port} listens but did not serve a header within {timeout:?}",
+                        self.node.pid()
+                    ),
+                });
+            };
+            if let Ok(Ok(head)) = tokio::time::timeout(
+                remaining,
+                self.erpc
+                    .fetch_snapshot_header(self.chain, BlockNumberOrTag::Latest),
+            )
+            .await
             {
                 if let Some(status) = self.node.exit_status()? {
                     return self.exited_early(status);
@@ -1221,15 +1479,15 @@ impl EphemeralAnvilHarness {
             if let Some(status) = self.node.exit_status()? {
                 return self.exited_early(status);
             }
-            if start.elapsed() >= timeout {
+            let Some(sleep_rem) = timeout.checked_sub(start.elapsed()) else {
                 return Err(ForkProofError::Timeout {
                     detail: format!(
                         "ephemeral anvil pid {} on port {port} listens but did not serve a header within {timeout:?}",
                         self.node.pid()
                     ),
                 });
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            tokio::time::sleep(Duration::from_millis(20).min(sleep_rem)).await;
         }
     }
 
@@ -1263,6 +1521,103 @@ enum Readiness {
     Ready,
     /// Another process bound the port first; retry on a new one.
     LostPortRace,
+}
+
+/// What an `eth_call` at the latest block did ([`EphemeralAnvilHarness::call`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "an EVM call either returns or reverts"
+)]
+pub enum CallOutcome {
+    /// The call returned these bytes.
+    Returned(AlloyBytes),
+    /// The call reverted with this data (selector and arguments; empty for a bare `revert()`).
+    Reverted(AlloyBytes),
+}
+
+impl CallOutcome {
+    /// Whether the call reverted with a custom error whose selector is `selector`.
+    #[must_use]
+    pub fn reverted_with(&self, selector: [u8; 4]) -> bool {
+        matches!(self, Self::Reverted(data) if data.starts_with(&selector))
+    }
+}
+
+/// The revert data of a failed `eth_call` whose error has JSON-RPC `code` and carries `data`
+/// as revert data (alloy's `as_revert_data`), or `None` when the node failed for another
+/// reason: code 3 is an execution revert (empty data for a bare `revert()`), and any other
+/// error is one only when it carries revert data.
+fn revert_data(code: i64, data: Option<AlloyBytes>) -> Option<AlloyBytes> {
+    data.or_else(|| (code == 3).then(AlloyBytes::new))
+}
+
+/// The one field of an `eth_getTransactionByHash` result the harness reads.
+#[derive(Debug, serde::Deserialize)]
+struct MinedInput {
+    input: AlloyBytes,
+}
+
+/// What a `callTracer` frame did, as far as native value goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum FrameKind {
+    /// A `CALL`: moves its value to its callee.
+    Call,
+    /// A `SELFDESTRUCT`: moves the contract's balance to its beneficiary.
+    Selfdestruct,
+    /// Every other frame: a `DELEGATECALL` reports its parent's value without moving it, and a
+    /// static call or a create sends nothing to an existing account.
+    #[serde(other)]
+    Other,
+}
+
+/// One frame of a `callTracer` trace: only the fields that move native value.
+#[derive(Debug, serde::Deserialize)]
+struct CallFrame {
+    #[serde(rename = "type")]
+    kind: FrameKind,
+    /// The frame's callee (absent for a failed create).
+    to: Option<Address>,
+    /// Native value of the frame (absent when zero).
+    value: Option<U256>,
+    /// Why the frame reverted; its whole subtree was rolled back.
+    #[serde(default)]
+    error: Option<String>,
+    /// Frames this one called.
+    #[serde(default)]
+    calls: Vec<Self>,
+}
+
+impl CallFrame {
+    /// Native wei this frame and its subframes sent to `account`. Only a `CALL` or a
+    /// `SELFDESTRUCT` that did not revert moves value. `None` on overflow.
+    fn value_sent_to(&self, account: Address) -> Option<U256> {
+        if self.error.is_some() {
+            return Some(U256::ZERO);
+        }
+        let moves_value = matches!(self.kind, FrameKind::Call | FrameKind::Selfdestruct);
+        let own = if moves_value && self.to == Some(account) {
+            self.value.unwrap_or(U256::ZERO)
+        } else {
+            U256::ZERO
+        };
+        self.calls.iter().try_fold(own, |sum, frame| {
+            sum.checked_add(frame.value_sent_to(account)?)
+        })
+    }
+}
+
+/// Native wei the subcalls of transaction trace `trace` sent to `account`: the top-level frame is
+/// the sender's own call and is not counted, and a reverted transaction moved nothing. `None` on
+/// overflow.
+fn inflow_from_subcalls(trace: &CallFrame, account: Address) -> Option<U256> {
+    if trace.error.is_some() {
+        return Some(U256::ZERO);
+    }
+    trace.calls.iter().try_fold(U256::ZERO, |sum, frame| {
+        sum.checked_add(frame.value_sent_to(account)?)
+    })
 }
 
 fn verify_fork_pin(pin: PinnedForkBlock, head: &SnapshotHeader) -> Result<(), ForkProofError> {
@@ -1358,10 +1713,12 @@ pub fn workspace_root_dir() -> PathBuf {
 /// Steps:
 /// 1. Spawns ephemeral `anvil --fork-url <fork_url> --chain-id <chain_id>` (NO impersonation flags).
 /// 2. Funds a freshly generated local EOA via a real signed EIP-1559 ETH transfer from genesis #0.
-/// 3. Deploys real compiled `HpmPostConditionGuard.sol` via a real signed EIP-1559 deployment tx.
+/// 3. Ensures the pinned `HpmPostConditionGuard` at its CREATE2 address ([`ensure_guard`]): the
+///    chain's own deployment when the fork has one, else a signed deployment through the
+///    deterministic deployment proxy from a fresh funded key.
 /// 4. Lowers & simulates a `Multicall3.aggregate3Value` bundle wrapping `wrap_amount_wei` into
 ///    canonical WETH9 + transferring WETH9 to the fresh EOA + asserting terminal
-///    `HpmPostConditionGuard.assertPostConditions` in local REVM 42 over live `ErpcForkDb`.
+///    `HpmPostConditionGuard.assertPostConditions` in local revm 43 over live `ErpcForkDb`.
 /// 5. Broadcasts strictly through `HpmRuntime::execute_approved` (`hpm-exec::Broadcaster`) and
 ///    verifies receipt `status == 1` and exact 0-wei WETH balance parity on the live fork!
 ///
@@ -1405,19 +1762,10 @@ pub async fn run_live_rpc_fork_proof(
     let user_signer = harness.create_funded_eoa(funding_wei).await?;
     let user_eoa = user_signer.address();
 
-    // Deploy real compiled HpmPostConditionGuard.sol onto the live fork via real signed CREATE tx.
-    let deployer = harness
-        .create_funded_eoa(U256::from(500_000_000_000_000_000u128))
-        .await?;
-    let guard_initcode = load_guard_creation_bytecode(&ws_root)?;
-    let (guard_address, guard_codehash) = harness
-        .deploy_contract_signed(
-            &deployer,
-            "HpmPostConditionGuard",
-            guard_initcode,
-            3_000_000,
-        )
-        .await?;
+    // The pinned guard at its CREATE2 address: found on the fork once deployed on the chain (owner
+    // action O3), deployed on the fork from a fresh funded key until then.
+    let guard = ensure_guard(&harness, runtime.registry()).await?;
+    let (guard_address, guard_codehash) = (guard.address, guard.codehash);
 
     let pre_header = harness.latest_header().await?;
     let pre_native_balance = harness
@@ -1808,9 +2156,8 @@ mod tests {
     use hpm_rpc::build_strict_erpc_http_client;
 
     use super::*;
-    use crate::node::{
-        ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilNode, BaseUpgradeName, LaunchRefusal,
-    };
+    use crate::accounts::{ANVIL_DEV_ACCOUNTS, AccountRefusal};
+    use crate::node::{AnvilNode, BaseUpgradeName, LaunchRefusal};
     use crate::writes::WriteRefusal;
 
     fn header(number: u64, hash: B256) -> SnapshotHeader {
@@ -1820,11 +2167,131 @@ mod tests {
             block_hash: hash,
             parent_hash: B256::ZERO,
             state_root: B256::ZERO,
-            timestamp: 1_796_027_335,
+            timestamp: crate::pins::BASE_DENIM_PIN_TIMESTAMP,
             base_fee_per_gas: 1,
             excess_blob_gas: None,
             prevrandao: None,
         }
+    }
+
+    /// A `callTracer` trace of a fee claim paying native ETH: the rewards manager unwraps WETH
+    /// (WETH9 sends it the ETH) and forwards it to the holder; a delegate call reports value it
+    /// does not move; a frame that reverted after paying the holder, and its subcalls, moved
+    /// nothing.
+    const CLAIM_TRACE: &str = r#"{
+        "type": "CALL", "from": "0x1111111111111111111111111111111111111111",
+        "to": "0x2222222222222222222222222222222222222222", "value": "0x0",
+        "calls": [
+            { "type": "CALL", "from": "0x2222222222222222222222222222222222222222",
+              "to": "0x3333333333333333333333333333333333333333",
+              "calls": [
+                { "type": "CALL", "from": "0x4200000000000000000000000000000000000006",
+                  "to": "0x3333333333333333333333333333333333333333", "value": "0x6b5404cb2c" },
+                { "type": "CALL", "from": "0x3333333333333333333333333333333333333333",
+                  "to": "0x1111111111111111111111111111111111111111", "value": "0x6b5404cb2c" },
+                { "type": "DELEGATECALL", "from": "0x3333333333333333333333333333333333333333",
+                  "to": "0x1111111111111111111111111111111111111111", "value": "0x10" },
+                { "type": "STATICCALL", "from": "0x3333333333333333333333333333333333333333",
+                  "to": "0x1111111111111111111111111111111111111111" },
+                { "type": "CALL", "from": "0x3333333333333333333333333333333333333333",
+                  "to": "0x1111111111111111111111111111111111111111", "value": "0x5",
+                  "error": "execution reverted",
+                  "calls": [
+                    { "type": "CALL", "from": "0x1111111111111111111111111111111111111111",
+                      "to": "0x1111111111111111111111111111111111111111", "value": "0x7" }
+                  ] }
+              ] },
+            { "type": "SELFDESTRUCT", "from": "0x5555555555555555555555555555555555555555",
+              "to": "0x1111111111111111111111111111111111111111", "value": "0x2" }
+        ]
+    }"#;
+
+    #[test]
+    fn native_inflow_counts_calls_and_selfdestructs_to_the_account() {
+        let trace: CallFrame = serde_json::from_str(CLAIM_TRACE).unwrap();
+        let holder = Address::repeat_byte(0x11);
+        assert_eq!(
+            inflow_from_subcalls(&trace, holder),
+            Some(U256::from(0x6b_5404_cb2c_u64 + 2)),
+            "the forwarded ETH and the self-destruct; never the delegate call's reported value, \
+             the reverted frame's or its subcall's"
+        );
+        assert_eq!(
+            trace.value_sent_to(Address::repeat_byte(0x33)),
+            Some(U256::from(0x6b_5404_cb2c_u64)),
+            "the manager received the unwrapped WETH"
+        );
+    }
+
+    #[test]
+    fn native_inflow_of_a_reverted_transaction_is_zero() {
+        let reverted: CallFrame = serde_json::from_str(
+            r#"{ "type": "CALL", "to": "0x2222222222222222222222222222222222222222",
+                 "error": "execution reverted",
+                 "calls": [ { "type": "CALL", "value": "0x9",
+                              "to": "0x1111111111111111111111111111111111111111" } ] }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inflow_from_subcalls(&reverted, Address::repeat_byte(0x11)),
+            Some(U256::ZERO)
+        );
+    }
+
+    #[test]
+    fn native_inflow_overflow_is_none() {
+        let frame = |value: U256| CallFrame {
+            kind: FrameKind::Call,
+            to: Some(Address::repeat_byte(0x11)),
+            value: Some(value),
+            error: None,
+            calls: Vec::new(),
+        };
+        let root = CallFrame {
+            calls: vec![frame(U256::MAX), frame(U256::from(1_u8))],
+            ..frame(U256::ZERO)
+        };
+        assert_eq!(
+            inflow_from_subcalls(&root, Address::repeat_byte(0x11)),
+            None
+        );
+    }
+
+    #[test]
+    fn call_outcome_matches_the_revert_selector() {
+        let cooldown = CallOutcome::Reverted(AlloyBytes::from(vec![0xaa, 0x9a, 0x98, 0xdf]));
+        assert!(cooldown.reverted_with([0xaa, 0x9a, 0x98, 0xdf]));
+        assert!(!cooldown.reverted_with([0xd8, 0xaf, 0x40, 0xc5]));
+        assert!(
+            !CallOutcome::Returned(AlloyBytes::from(vec![0xaa, 0x9a, 0x98, 0xdf]))
+                .reverted_with([0xaa, 0x9a, 0x98, 0xdf])
+        );
+        assert!(!CallOutcome::Reverted(AlloyBytes::new()).reverted_with([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn call_revert_needs_code_three_or_revert_data() {
+        let data = AlloyBytes::from(vec![0xaa, 0x9a, 0x98, 0xdf]);
+        assert_eq!(
+            revert_data(3, Some(data.clone())),
+            Some(data.clone()),
+            "a revert with data"
+        );
+        assert_eq!(
+            revert_data(3, None),
+            Some(AlloyBytes::new()),
+            "a bare revert()"
+        );
+        assert_eq!(
+            revert_data(-32_000, Some(data.clone())),
+            Some(data),
+            "another code that carries revert data"
+        );
+        assert_eq!(
+            revert_data(-32_000, None),
+            None,
+            "a node failure, even one whose message says \"revert\", is not a revert"
+        );
     }
 
     #[test]

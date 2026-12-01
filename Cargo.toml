@@ -53,7 +53,7 @@ hpm-sim = { path = "crates/hpm-sim" }
 hpm-accounting = { path = "crates/hpm-accounting" }
 hpm-bridge = { path = "crates/hpm-bridge" }
 hpm-exec = { path = "crates/hpm-exec" }
-hpm-runtime = { path = "crates/hpm-runtime" }
+hpm-runtime = { path = "crates/hpm-runtime", default-features = false }
 hpm-api = { path = "crates/hpm-api" }
 
 # === Qualified EVM / REVM / Alloy / Base Stack (Single Family, Zero secp256k1) ===

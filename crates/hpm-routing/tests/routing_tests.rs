@@ -670,6 +670,7 @@ fn clmm_hydrated_tick_window_cap_and_50_tick_crossing_stress() {
         &mut tick,
         &mut liq,
         500,
+        10,
         &tick_idx,
         &liq_net,
         SwapDirection::ZeroForOne,
@@ -694,6 +695,7 @@ fn clmm_hydrated_tick_window_cap_and_50_tick_crossing_stress() {
         &mut tick2,
         &mut liq2,
         500,
+        10,
         &tick_idx,
         &liq_net,
         SwapDirection::ZeroForOne,
@@ -850,7 +852,7 @@ fn balancer_power_cone_and_all_nine_pool_families_exact_math() {
         PoolId(11),
         &mut c_bals,
         &c_rates,
-        2_000,
+        2_000 * 100,    // A * A_PRECISION
         4_000_000,      // 4 bps (1e10 scale)
         20_000_000_000, // 2x offpeg multiplier
         5_000_000_000,  // 50% admin fee
@@ -4969,7 +4971,7 @@ fn curve_quote(balances: (u128, u128), amp: u64) -> impl Fn(U256) -> Result<U256
             PoolId(0),
             &mut bals,
             &rates,
-            amp,
+            amp.saturating_mul(100),
             4_000_000,
             20_000_000_000,
             5_000_000_000,
@@ -5061,7 +5063,7 @@ proptest! {
         let quote = |amount| {
             let (mut sqrt, mut tick, mut liq) = (sqrt0, 0i32, liquidity);
             clmm_swap_exact_in(
-                PoolId(0), &mut sqrt, &mut tick, &mut liq, 500, &[-100, 100], &[net, -net],
+                PoolId(0), &mut sqrt, &mut tick, &mut liq, 500, 10, &[-100, 100], &[net, -net],
                 direction, amount,
             ).map(|o| o.amount_out)
         };
@@ -5152,7 +5154,6 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "known non-monotone: near the market's proportion bound the SY -> PT exact-input replay stops buying more PT and then buys less (by up to about 2 %); pinned by pendle_sy_to_pt_output_stops_growing_then_falls_near_the_proportion_bound"]
     fn prop_pendle_sy_to_pt_replay_is_monotone(
         reserves in (100_000_000_000_000_000_000u128..10_000_000_000_000_000_000_000_000u128, 100_000_000_000_000_000_000u128..10_000_000_000_000_000_000_000_000u128),
         x in 1u128..u128::MAX >> 8,
@@ -5180,15 +5181,23 @@ fn curve_ng_output_falls_once_an_input_drains_the_pool() {
 }
 
 #[test]
-fn pendle_sy_to_pt_output_stops_growing_then_falls_near_the_proportion_bound() {
-    // From one to about 1.87 times the PT reserve, more SY buys no more PT; beyond that it buys
-    // less (here by 0.003 %; the review found drops of up to about 2 % at other reserves).
+fn pendle_sy_to_pt_rejects_over_capacity_near_proportion_bound() {
+    // Previously, over-capacity inputs near the proportion bound silently plateaued and then fell
+    // while swallowing unconsumed SY. Now Pendle SY -> PT fails closed with InsufficientLiquidity.
     let quote = pendle_quote((38_670 * WAD, 3_433_000 * WAD), SwapDirection::OneForZero);
-    let at_reserve = quote(U256::from(38_670 * WAD)).expect("replays");
-    let plateau = quote(U256::from(72_312_900 * WAD / 1_000)).expect("replays");
-    let beyond = quote(U256::from(73_473 * WAD)).expect("replays");
-    assert_eq!(at_reserve, plateau, "plateau");
-    assert!(beyond < plateau, "{plateau} -> {beyond}");
+    for over_cap in [
+        U256::from(38_670 * WAD),
+        U256::from(72_312_900 * WAD / 1_000),
+        U256::from(73_473 * WAD),
+    ] {
+        assert!(
+            matches!(
+                quote(over_cap),
+                Err(RoutingError::InsufficientLiquidity { .. })
+            ),
+            "over-capacity SY -> PT input {over_cap} MUST return InsufficientLiquidity"
+        );
+    }
 }
 
 #[test]
@@ -5294,4 +5303,958 @@ proptest! {
             ),
         }
     }
+}
+
+#[test]
+fn stage1_depth_preserves_clmm_tick_gap_and_empty_erc4626_with_max_deposit() {
+    let header = PoolSnapshotHeader::from_block_ref(sample_block(Chain::Base));
+    let tokens = vec![
+        make_token(synth_addr(0x01), 18, 2_000u128 * WAD, CustodyKind::Native),
+        make_token(synth_addr(0x02), 6, WAD, CustodyKind::FungibleErc20),
+        make_token(synth_addr(0x03), 6, WAD, CustodyKind::FungibleErc20),
+    ];
+    let locators = vec![
+        PoolLocator {
+            protocol_tag: PoolKindTag::UniV3,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::Erc4626,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+    ];
+    let csr = PoolGraphCsr::build(
+        3,
+        &[&[TokenId(0), TokenId(1)], &[TokenId(1), TokenId(2)]],
+        locators,
+    )
+    .expect("csr");
+    let bitmaps = PoolBitmaps::from_csr(&csr);
+    let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+
+    // Pool 0: CLMM currently inside a zero-liquidity tick gap, with deep hydrated adjacent ticks.
+    snap.uni_v3.pool_ids.push(PoolId(0));
+    snap.uni_v3
+        .addresses
+        .push(AddressBytes::from(synth_addr(0x10)));
+    snap.uni_v3
+        .sqrt_price_x96
+        .push(U256Bytes::from(clmm_sqrt_ratio_at_tick(0).expect("sqrt")));
+    snap.uni_v3.tick.push(0);
+    snap.uni_v3.liquidity.push(0);
+    snap.uni_v3.fee_ppm.push(500);
+    snap.uni_v3.tick_spacing.push(10);
+    snap.uni_v3
+        .tick_page_range
+        .push(RangeU32 { start: 0, len: 2 });
+    snap.uni_v3
+        .hydrated_word_bounds
+        .push(TickWordCoverage::inclusive(-10, 10));
+    snap.uni_v3.ticks.tick_idx.extend([-100, 100]);
+    snap.uni_v3
+        .ticks
+        .liquidity_net
+        .extend([500_000_000_000_000_000i128, -500_000_000_000_000_000i128]);
+
+    // Pool 1: Newly launched empty ERC-4626 vault (`total_assets == 0`) with `max_deposit > 0`.
+    snap.erc4626.pool_ids.push(PoolId(1));
+    snap.erc4626
+        .vault_addresses
+        .push(AddressBytes::from(synth_addr(0x20)));
+    snap.erc4626.asset_token.push(TokenId(1));
+    snap.erc4626.share_token.push(TokenId(2));
+    snap.erc4626.total_assets.push(U256Bytes::from(U256::ZERO));
+    snap.erc4626.total_supply.push(U256Bytes::from(U256::ZERO));
+    snap.erc4626
+        .max_deposit
+        .push(U256Bytes::from(U256::from(1_000_000_000_000u64)));
+    snap.erc4626.max_redeem.push(U256Bytes::from(U256::ZERO));
+    snap.erc4626.entry_fee_bps.push(0);
+    snap.erc4626.exit_fee_bps.push(0);
+    snap.erc4626.pause_state.push(VaultPauseState::Active);
+
+    assert!(
+        hpm_routing::fast_pool_depth_score(&snap, PoolId(0)) > 0,
+        "CLMM tick-gap pool with hydrated adjacent ticks MUST NOT be pruned"
+    );
+    assert!(
+        hpm_routing::fast_pool_depth_score(&snap, PoolId(1)) > 0,
+        "empty ERC-4626 vault with max_deposit > 0 MUST NOT be pruned"
+    );
+}
+
+#[test]
+fn gas_pool_fallback_filters_verified_deep_pools_and_rounds_small_l2_gas_up_to_at_least_one() {
+    let header = PoolSnapshotHeader::from_block_ref(sample_block(Chain::Base));
+    // Zero price hints to force pool-fallback pricing path.
+    let tokens = vec![
+        make_token(synth_addr(0x01), 18, 0, CustodyKind::Native),
+        make_token(synth_addr(0x02), 6, 0, CustodyKind::FungibleErc20),
+    ];
+    let locators = vec![
+        // Pool 0: unverified / unsafe hook pool with manipulated 1:1_000_000_000 price!
+        PoolLocator {
+            protocol_tag: PoolKindTag::UniV2,
+            flags: PoolFlags::new(PoolFlags::ACTIVE),
+            row_index: 0,
+        },
+        // Pool 1: verified, hook-safe deep ETH/USDC pool (~3000 USDC/ETH).
+        PoolLocator {
+            protocol_tag: PoolKindTag::UniV2,
+            flags: default_pool_flags(),
+            row_index: 1,
+        },
+    ];
+    let csr = PoolGraphCsr::build(
+        2,
+        &[&[TokenId(0), TokenId(1)], &[TokenId(0), TokenId(1)]],
+        locators,
+    )
+    .expect("csr");
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    bitmaps.active_pools.insert(0);
+    bitmaps.liquid_tier_pools.insert(1);
+    let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+
+    // Pool 0 (unverified): wildly distorted price (1 ETH -> 1_000_000_000 USDC)
+    snap.uni_v2.pool_ids.push(PoolId(0));
+    snap.uni_v2
+        .addresses
+        .push(AddressBytes::from(synth_addr(0x31)));
+    snap.uni_v2.reserve0.push(1_000_000_000_000_000_000u128);
+    snap.uni_v2.reserve1.push(1_000_000_000_000_000u128);
+    snap.uni_v2.fee_bps.push(30);
+
+    // Pool 1 (verified & hook-safe): 100 ETH / 300,000 USDC
+    snap.uni_v2.pool_ids.push(PoolId(1));
+    snap.uni_v2
+        .addresses
+        .push(AddressBytes::from(synth_addr(0x32)));
+    snap.uni_v2.reserve0.push(100_000_000_000_000_000_000u128);
+    snap.uni_v2.reserve1.push(300_000_000_000u128);
+    snap.uni_v2.fee_bps.push(30);
+
+    // Tiny L2 gas fee (0.1 gwei = 1e8 wei -> ~0.3 raw USDC units) quotes to 0 USDC under floor
+    // rounding, so conservative ceiling MUST return >= 1 instead of failing with GasUnpriced!
+    let tiny_l2_fee_wei = U256::from(100_000_000u64);
+    let tiny_usdc = convert_wei_fee_to_token_units_ceil(&snap, tiny_l2_fee_wei, TokenId(1))
+        .expect("tiny L2 gas fee MUST round up to >= 1 instead of GasUnpriced");
+    assert_eq!(tiny_usdc, U256::from(1u64));
+
+    // Normal 0.01 ETH gas fee must use verified Pool 1 (~30 USDC = 30_000_000), NOT unverified Pool 0!
+    let normal_fee_wei = U256::from(10_000_000_000_000_000u64);
+    let normal_usdc = convert_wei_fee_to_token_units_ceil(&snap, normal_fee_wei, TokenId(1))
+        .expect("normal gas conversion");
+    assert!(
+        normal_usdc >= U256::from(29_000_000u64) && normal_usdc <= U256::from(31_000_000u64),
+        "must price from verified Pool 1 (~30 USDC), got {normal_usdc}"
+    );
+}
+
+#[test]
+fn curve_ng_swap_uses_exact_ramped_amp_precise_without_100x_reinflation() {
+    let ramped = hpm_routing::curve_ramped_a(20_000, 20_000, 0, 0, 0); // A = 200 -> A * 100 = 20_000
+    let amp_precise = u64::try_from(ramped).expect("fits u64");
+    assert_eq!(amp_precise, 20_000);
+
+    let mut bals_direct = [
+        U256::from(1_000_000u128 * WAD),
+        U256::from(500_000u128 * WAD),
+    ];
+    let rates = [U256::from(WAD), U256::from(WAD)];
+    let out_direct = curve_ng_swap_exact_in(
+        PoolId(1),
+        &mut bals_direct,
+        &rates,
+        amp_precise,
+        4_000_000,
+        0,
+        0,
+        0,
+        1,
+        U256::from(100_000u128 * WAD),
+    )
+    .expect("curve direct");
+
+    let bals_ref = [
+        U256::from(1_000_000u128 * WAD),
+        U256::from(500_000u128 * WAD),
+    ];
+    let q_ref = hpm_protocols::math::curve_ng::quote_curve_ng_exchange(
+        &hpm_protocols::math::curve_ng::CurveNgPoolView {
+            balances: &bals_ref,
+            stored_rates: &rates,
+            initial_a: amp_precise,
+            future_a: amp_precise,
+            initial_a_time: 0,
+            future_a_time: 0,
+            fee: 4_000_000,
+            offpeg_fee_multiplier: 0,
+            admin_fee: 0,
+            now_timestamp: 0,
+        },
+        0,
+        1,
+        U256::from(100_000u128 * WAD),
+    )
+    .expect("protocol reference");
+    assert_eq!(
+        out_direct.amount_out, q_ref.amount_out,
+        "curve_ng_swap_exact_in must pass amp_precise directly matching curve_ramped_a"
+    );
+}
+
+const fn wad_i128(units: i128) -> i128 {
+    units.saturating_mul(1_000_000_000_000_000_000)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "self-contained CLMM SoA row builder for 9-family parity integration tests"
+)]
+fn push_clmm_row(
+    clmm: &mut hpm_pool_state::ClmmSoA,
+    pid: PoolId,
+    addr: Address,
+    liquidity: u128,
+    fee_ppm: u32,
+    fee_cap_ppm: u32,
+    tick_spacing: i32,
+    ticks: &[(i32, i128)],
+) -> Option<()> {
+    let start = u32::try_from(clmm.ticks.tick_idx.len()).ok()?;
+    for &(t, ln) in ticks {
+        clmm.ticks.tick_idx.push(t);
+        clmm.ticks.liquidity_net.push(ln);
+        clmm.ticks.liquidity_gross.push(ln.unsigned_abs().max(1));
+    }
+    let len = u32::try_from(ticks.len()).ok()?;
+    let sqrt_p0 = clmm_sqrt_ratio_at_tick(0).ok()?;
+    clmm.pool_ids.push(pid);
+    clmm.addresses.push(AddressBytes::from(addr));
+    clmm.sqrt_price_x96.push(U256Bytes::from(sqrt_p0));
+    clmm.tick.push(0);
+    clmm.liquidity.push(liquidity);
+    clmm.fee_ppm.push(fee_ppm);
+    clmm.fee_cap_ppm.push(fee_cap_ppm);
+    clmm.tick_spacing.push(tick_spacing);
+    clmm.tick_page_range.push(RangeU32 { start, len });
+    clmm.hydrated_word_bounds
+        .push(TickWordCoverage::inclusive(-16, 16));
+    Some(())
+}
+
+#[test]
+fn nine_family_hydrated_snapshot_routes_every_protocol_cleanly_without_panics() {
+    let chain = Chain::Base;
+    let block = sample_block(chain);
+    let header = PoolSnapshotHeader::from_block_ref(block);
+
+    // 10 ERC-20 tokens chained across all 9 protocol families + native ETH (TokenId(10)) for gas.
+    let mut tokens = Vec::with_capacity(11);
+    for i in 0u8..10 {
+        tokens.push(make_token(
+            synth_addr(0x40 + i),
+            18,
+            WAD,
+            CustodyKind::FungibleErc20,
+        ));
+    }
+    tokens.push(make_token(Address::ZERO, 18, WAD, CustodyKind::Native));
+
+    let locators = vec![
+        PoolLocator {
+            protocol_tag: PoolKindTag::UniV2,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::AeroV2,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::UniV3,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::AeroCl,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::UniV4,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::CurveNg,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::Balancer,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::Pendle,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::Erc4626,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+    ];
+    let pair_tokens: [&[TokenId]; 9] = [
+        &[TokenId(0), TokenId(1)],
+        &[TokenId(1), TokenId(2)],
+        &[TokenId(2), TokenId(3)],
+        &[TokenId(3), TokenId(4)],
+        &[TokenId(4), TokenId(5)],
+        &[TokenId(5), TokenId(6)],
+        &[TokenId(6), TokenId(7)],
+        &[TokenId(7), TokenId(8)],
+        &[TokenId(8), TokenId(9)],
+    ];
+    let csr = PoolGraphCsr::build(11, &pair_tokens, locators).expect("9-family csr");
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    for pid in 0u32..9 {
+        bitmaps.liquid_tier_pools.insert(pid);
+    }
+    let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+
+    // 0: UniV2
+    snap.uni_v2.pool_ids.push(PoolId(0));
+    snap.uni_v2
+        .addresses
+        .push(AddressBytes::from(synth_addr(0x80)));
+    snap.uni_v2.reserve0.push(10_000u128 * WAD);
+    snap.uni_v2.reserve1.push(10_000u128 * WAD);
+    snap.uni_v2.fee_bps.push(30);
+    snap.uni_v2.gas_overhead.push(110_000);
+
+    // 1: AeroV2 Stable with explicit fee cap > fee_ppm
+    snap.aero_v2.pool_ids.push(PoolId(1));
+    snap.aero_v2
+        .addresses
+        .push(AddressBytes::from(synth_addr(0x81)));
+    snap.aero_v2.curve_kind.push(SolidlyCurveKind::Stable);
+    snap.aero_v2
+        .reserve0
+        .push(U256Bytes::from(U256::from(10_000u128 * WAD)));
+    snap.aero_v2
+        .reserve1
+        .push(U256Bytes::from(U256::from(10_000u128 * WAD)));
+    snap.aero_v2
+        .dec0_scale
+        .push(U256Bytes::from(U256::from(WAD)));
+    snap.aero_v2
+        .dec1_scale
+        .push(U256Bytes::from(U256::from(WAD)));
+    snap.aero_v2.fee_ppm.push(100);
+    snap.aero_v2.fee_cap_ppm.push(500);
+
+    // 2: UniV3 CLMM with hydrated ticks
+    let clmm_ticks = [
+        (-600, wad_i128(5_000)),
+        (-200, wad_i128(10_000)),
+        (200, -wad_i128(10_000)),
+        (600, -wad_i128(5_000)),
+    ];
+    push_clmm_row(
+        &mut snap.uni_v3,
+        PoolId(2),
+        synth_addr(0x82),
+        15_000u128 * WAD,
+        500,
+        500,
+        10,
+        &clmm_ticks,
+    );
+
+    // 3: AeroCl CLMM with hydrated ticks + explicit fee cap
+    push_clmm_row(
+        &mut snap.aero_cl,
+        PoolId(3),
+        synth_addr(0x83),
+        15_000u128 * WAD,
+        100,
+        1_000,
+        10,
+        &clmm_ticks,
+    );
+
+    // 4: UniV4 hookless CLMM with hydrated ticks + explicit fee cap
+    snap.uni_v4.pool_keys.push(UniV4PoolKey {
+        currency0: AddressBytes::from(synth_addr(0x44)),
+        currency1: AddressBytes::from(synth_addr(0x45)),
+        fee: 500,
+        tick_spacing: 10,
+        hooks: AddressBytes::from(Address::ZERO),
+    });
+    snap.uni_v4.hook_policy.push(HookPolicy::Hookless);
+    push_clmm_row(
+        &mut snap.uni_v4.clmm,
+        PoolId(4),
+        synth_addr(0x84),
+        15_000u128 * WAD,
+        500,
+        1_500,
+        10,
+        &clmm_ticks,
+    );
+
+    // 5: CurveNg StableSwap-NG
+    snap.curve_ng.pool_ids.push(PoolId(5));
+    snap.curve_ng
+        .addresses
+        .push(AddressBytes::from(synth_addr(0x85)));
+    snap.curve_ng.coin_range.push(RangeU32 { start: 0, len: 2 });
+    snap.curve_ng
+        .balances
+        .push(U256Bytes::from(U256::from(10_000u128 * WAD)));
+    snap.curve_ng
+        .balances
+        .push(U256Bytes::from(U256::from(10_000u128 * WAD)));
+    snap.curve_ng
+        .stored_rates
+        .push(U256Bytes::from(U256::from(WAD)));
+    snap.curve_ng
+        .stored_rates
+        .push(U256Bytes::from(U256::from(WAD)));
+    snap.curve_ng.initial_a.push(20_000);
+    snap.curve_ng.future_a.push(20_000);
+    snap.curve_ng.initial_a_time.push(0);
+    snap.curve_ng.future_a_time.push(0);
+    snap.curve_ng.fee.push(4_000_000);
+    snap.curve_ng.offpeg_fee_multiplier.push(0);
+    snap.curve_ng.admin_fee.push(0);
+
+    // 6: Balancer Weighted 50/50
+    snap.balancer.pool_ids.push(PoolId(6));
+    snap.balancer
+        .addresses
+        .push(AddressBytes::from(synth_addr(0x86)));
+    snap.balancer
+        .token_range
+        .push(RangeU32 { start: 0, len: 2 });
+    snap.balancer
+        .balances
+        .push(U256Bytes::from(U256::from(10_000u128 * WAD)));
+    snap.balancer
+        .balances
+        .push(U256Bytes::from(U256::from(10_000u128 * WAD)));
+    snap.balancer
+        .weights_wad
+        .push(U256Bytes::from(U256::from(WAD / 2)));
+    snap.balancer
+        .weights_wad
+        .push(U256Bytes::from(U256::from(WAD / 2)));
+    snap.balancer
+        .scaling_factors
+        .push(U256Bytes::from(U256::from(WAD)));
+    snap.balancer
+        .scaling_factors
+        .push(U256Bytes::from(U256::from(WAD)));
+    snap.balancer.swap_fee_wad.push(3_000_000_000_000_000);
+    snap.balancer.amplification.push(0);
+
+    // 7: Pendle pre-maturity logit market (T7 = PT, T8 = SY)
+    snap.pendle.pool_ids.push(PoolId(7));
+    snap.pendle
+        .addresses
+        .push(AddressBytes::from(synth_addr(0x87)));
+    snap.pendle.total_pt.push(wad_i128(10_000));
+    snap.pendle.total_sy.push(wad_i128(10_000));
+    snap.pendle.total_lp.push(wad_i128(10_000));
+    snap.pendle.expiry.push(block.timestamp + 30 * 86_400);
+    snap.pendle.scalar_root.push(wad_i128(50));
+    snap.pendle
+        .initial_anchor
+        .push(1_050_000_000_000_000_000i128);
+    snap.pendle.ln_fee_rate_root.push(1_000_000_000_000_000);
+    snap.pendle.reserve_fee_percent.push(50);
+    snap.pendle
+        .last_ln_implied_rate
+        .push(50_000_000_000_000_000);
+    snap.pendle
+        .py_index_stored
+        .push(U256Bytes::from(U256::from(WAD)));
+    snap.pendle.py_index_last_updated.push(block.timestamp);
+
+    // 8: ERC-4626 Vault (T8 = asset, T9 = share)
+    snap.erc4626.pool_ids.push(PoolId(8));
+    snap.erc4626
+        .vault_addresses
+        .push(AddressBytes::from(synth_addr(0x88)));
+    snap.erc4626.asset_token.push(TokenId(8));
+    snap.erc4626.share_token.push(TokenId(9));
+    snap.erc4626
+        .total_assets
+        .push(U256Bytes::from(U256::from(10_000u128 * WAD)));
+    snap.erc4626
+        .total_supply
+        .push(U256Bytes::from(U256::from(10_000u128 * WAD)));
+    snap.erc4626
+        .max_deposit
+        .push(U256Bytes::from(U256::from(5_000u128 * WAD)));
+    snap.erc4626
+        .max_redeem
+        .push(U256Bytes::from(U256::from(5_000u128 * WAD)));
+    snap.erc4626.entry_fee_bps.push(0);
+    snap.erc4626.exit_fee_bps.push(0);
+    snap.erc4626.pause_state.push(VaultPauseState::Active);
+
+    snap.validate_invariants()
+        .expect("9-family hydrated snapshot must pass all structural invariants");
+
+    let mut router = ConvexRouter::new();
+    let expected_tags = [
+        PoolKindTag::UniV2,
+        PoolKindTag::AeroV2,
+        PoolKindTag::UniV3,
+        PoolKindTag::AeroCl,
+        PoolKindTag::UniV4,
+        PoolKindTag::CurveNg,
+        PoolKindTag::Balancer,
+        PoolKindTag::Pendle,
+        PoolKindTag::Erc4626,
+    ];
+
+    for (idx, expected_tag) in expected_tags.iter().copied().enumerate() {
+        let idx_u8 = u8::try_from(idx).expect("fits u8");
+        let t_in = AssetId::erc20(chain, synth_addr(0x40 + idx_u8));
+        let t_out = AssetId::erc20(chain, synth_addr(0x41 + idx_u8));
+        let amount_in = U256::from(10u128 * WAD);
+        let demand = TokenDemand::simple(t_in, t_out, amount_in, U256::from(1u64));
+        let mut req = RouteRequest::single_swap(block, demand.clone(), t_out, 1_000_000);
+        req.max_hops = 2;
+        req.max_splits = 2;
+        req.top_m_candidates = 2;
+        req.budget = SolveBudget::DETERMINISTIC;
+
+        let res = router.route(&snap, &req);
+        assert!(
+            res.is_ok(),
+            "family {expected_tag:?} route failed: {:?}",
+            res.as_ref().err()
+        );
+        let Ok(res) = res else { return };
+        assert_eq!(res.best.legs.len(), 1);
+        let leg = res.best.legs.first().expect("single leg");
+        assert_eq!(leg.protocol_tag, expected_tag);
+        assert!(leg.expected_amount_out > U256::ZERO);
+
+        // Verify exact bit-for-bit Stage-4 parity with canonical protocol math!
+        let pid = PoolId(u32::try_from(idx).expect("pid"));
+        let direct = hpm_protocols::math::quote_pool_swap(
+            &snap,
+            pid,
+            TokenId(u32::try_from(idx).expect("tid")),
+            TokenId(u32::try_from(idx + 1).expect("tid+1")),
+            amount_in,
+        )
+        .expect("direct quote");
+        assert_eq!(leg.expected_amount_out, direct.amount_out);
+
+        // Also verify `route_v2` routes cleanly on the same 9-family snapshot!
+        let v2_req = v2_request(block, t_out, &[demand]).expect("v2 req");
+        let v2 = router.route_v2(&snap, &v2_req);
+        assert!(
+            v2.is_ok(),
+            "family {expected_tag:?} route_v2 failed: {:?}",
+            v2.as_ref().err()
+        );
+        let Ok(v2) = v2 else { return };
+        assert_eq!(v2.trades.len(), 1);
+        assert!(
+            matches!(v2.trades.first(), Some(TradeOutcome::Routed(_))),
+            "route_v2 must route {expected_tag:?}"
+        );
+    }
+}
+
+#[test]
+fn clmm_multi_tick_window_traversal_and_exact_fee_cap_parity() {
+    let chain = Chain::Base;
+    let block = sample_block(chain);
+    let header = PoolSnapshotHeader::from_block_ref(block);
+    let tok0_addr = synth_addr(0x60);
+    let tok1_addr = synth_addr(0x61);
+    let tokens = vec![
+        make_token(tok0_addr, 18, WAD, CustodyKind::FungibleErc20),
+        make_token(tok1_addr, 18, WAD, CustodyKind::FungibleErc20),
+        make_token(Address::ZERO, 18, WAD, CustodyKind::Native),
+    ];
+    let locators = vec![PoolLocator {
+        protocol_tag: PoolKindTag::AeroCl,
+        flags: default_pool_flags(),
+        row_index: 0,
+    }];
+    let csr = PoolGraphCsr::build(3, &[&[TokenId(0), TokenId(1)]], locators).expect("csr");
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    bitmaps.liquid_tier_pools.insert(0);
+    let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+
+    // Multi-tick ladder crossing ticks -100, -200, -400 with fee_ppm=500 and fee_cap_ppm=2_500!
+    let ticks = [
+        (-600, wad_i128(100)),
+        (-400, wad_i128(100)),
+        (-200, wad_i128(100)),
+        (-100, wad_i128(100)),
+        (100, -wad_i128(100)),
+        (200, -wad_i128(100)),
+        (400, -wad_i128(100)),
+        (600, -wad_i128(100)),
+    ];
+    push_clmm_row(
+        &mut snap.aero_cl,
+        PoolId(0),
+        synth_addr(0x90),
+        400u128 * WAD,
+        500,
+        2_500,
+        10,
+        &ticks,
+    );
+
+    // Swap 5 WAD (large enough to push sqrtPriceX96 across initialized tick -100!)
+    let amount_in = U256::from(5u128 * WAD);
+    let a0 = AssetId::erc20(chain, tok0_addr);
+    let a1 = AssetId::erc20(chain, tok1_addr);
+    let mut req = RouteRequest::single_swap(
+        block,
+        TokenDemand::simple(a0, a1, amount_in, U256::from(1u64)),
+        a1,
+        1_000_000,
+    );
+    req.max_hops = 1;
+    req.max_splits = 1;
+    req.top_m_candidates = 1;
+    req.budget = SolveBudget::DETERMINISTIC;
+
+    let mut router = ConvexRouter::new();
+    let res = router.route(&snap, &req).expect("route aero_cl");
+    let leg = res.best.legs.first().expect("leg");
+    assert!(
+        leg.crossed_ticks >= 1,
+        "swap must cross >= 1 initialized CLMM tick boundary, got {}",
+        leg.crossed_ticks
+    );
+
+    // Compare against explicit clmm_swap_exact_in at fee_cap_ppm = 2_500 vs uncapped fee_ppm = 500
+    let tick_idx: Vec<i32> = ticks.iter().map(|&(t, _)| t).collect();
+    let liq_net: Vec<i128> = ticks.iter().map(|&(_, l)| l).collect();
+    let mut sp_cap = clmm_sqrt_ratio_at_tick(0).expect("t0");
+    let mut tk_cap = 0i32;
+    let mut lq_cap = 400u128 * WAD;
+    let out_at_cap = clmm_swap_exact_in(
+        PoolId(0),
+        &mut sp_cap,
+        &mut tk_cap,
+        &mut lq_cap,
+        2_500,
+        10,
+        &tick_idx,
+        &liq_net,
+        SwapDirection::ZeroForOne,
+        amount_in,
+    )
+    .expect("clmm at cap");
+
+    let mut sp_low = clmm_sqrt_ratio_at_tick(0).expect("t0");
+    let mut tk_low = 0i32;
+    let mut lq_low = 400u128 * WAD;
+    let out_at_low = clmm_swap_exact_in(
+        PoolId(0),
+        &mut sp_low,
+        &mut tk_low,
+        &mut lq_low,
+        500,
+        10,
+        &tick_idx,
+        &liq_net,
+        SwapDirection::ZeroForOne,
+        amount_in,
+    )
+    .expect("clmm at raw fee");
+
+    assert_eq!(
+        leg.expected_amount_out, out_at_cap.amount_out,
+        "Stage-4 replay MUST charge fee_cap_ppm (2500), matching clmm_swap_exact_in exactly"
+    );
+    assert!(
+        leg.expected_amount_out < out_at_low.amount_out,
+        "fee_cap_ppm replay must never underprice fees vs raw fee_ppm"
+    );
+}
+
+#[test]
+fn mixed_family_multihop_split_route_and_stage0_non_cp_cow_netting() {
+    let chain = Chain::Base;
+    let block = sample_block(chain);
+    let header = PoolSnapshotHeader::from_block_ref(block);
+    let t0 = synth_addr(0x70);
+    let t1 = synth_addr(0x71);
+    let t2 = synth_addr(0x72);
+    // Zero price hints on T0/T1/T2 to exercise 9-family reserve scaling AND Stage-0 CoW spot probing!
+    let tokens = vec![
+        make_token(t0, 18, 0, CustodyKind::FungibleErc20),
+        make_token(t1, 18, 0, CustodyKind::FungibleErc20),
+        make_token(t2, 18, 0, CustodyKind::FungibleErc20),
+        make_token(Address::ZERO, 18, WAD, CustodyKind::Native),
+    ];
+
+    // Parallel split T0->T1 via UniV3 (Pool 0) + AeroCl (Pool 1) + CurveNg (Pool 2),
+    // then hop T1->T2 via Balancer (Pool 3) + Erc4626 (Pool 4).
+    let locators = vec![
+        PoolLocator {
+            protocol_tag: PoolKindTag::UniV3,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::AeroCl,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::CurveNg,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::Balancer,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+        PoolLocator {
+            protocol_tag: PoolKindTag::Erc4626,
+            flags: default_pool_flags(),
+            row_index: 0,
+        },
+    ];
+    let pair_tokens: [&[TokenId]; 5] = [
+        &[TokenId(0), TokenId(1)],
+        &[TokenId(0), TokenId(1)],
+        &[TokenId(0), TokenId(1)],
+        &[TokenId(1), TokenId(2)],
+        &[TokenId(1), TokenId(2)],
+    ];
+    let csr = PoolGraphCsr::build(4, &pair_tokens, locators).expect("csr");
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    for pid in 0u32..5 {
+        bitmaps.liquid_tier_pools.insert(pid);
+    }
+    let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+
+    let ticks = [(-2000, wad_i128(1_500)), (2000, -wad_i128(1_500))];
+    push_clmm_row(
+        &mut snap.uni_v3,
+        PoolId(0),
+        synth_addr(0x91),
+        1_500u128 * WAD,
+        500,
+        500,
+        10,
+        &ticks,
+    );
+    push_clmm_row(
+        &mut snap.aero_cl,
+        PoolId(1),
+        synth_addr(0x92),
+        1_500u128 * WAD,
+        500,
+        500,
+        10,
+        &ticks,
+    );
+
+    snap.curve_ng.pool_ids.push(PoolId(2));
+    snap.curve_ng
+        .addresses
+        .push(AddressBytes::from(synth_addr(0x93)));
+    snap.curve_ng.coin_range.push(RangeU32 { start: 0, len: 2 });
+    snap.curve_ng
+        .balances
+        .push(U256Bytes::from(U256::from(2_000u128 * WAD)));
+    snap.curve_ng
+        .balances
+        .push(U256Bytes::from(U256::from(2_000u128 * WAD)));
+    snap.curve_ng
+        .stored_rates
+        .push(U256Bytes::from(U256::from(WAD)));
+    snap.curve_ng
+        .stored_rates
+        .push(U256Bytes::from(U256::from(WAD)));
+    snap.curve_ng.initial_a.push(10_000);
+    snap.curve_ng.future_a.push(10_000);
+    snap.curve_ng.initial_a_time.push(0);
+    snap.curve_ng.future_a_time.push(0);
+    snap.curve_ng.fee.push(4_000_000);
+    snap.curve_ng.offpeg_fee_multiplier.push(0);
+    snap.curve_ng.admin_fee.push(0);
+
+    snap.balancer.pool_ids.push(PoolId(3));
+    snap.balancer
+        .addresses
+        .push(AddressBytes::from(synth_addr(0x94)));
+    snap.balancer
+        .token_range
+        .push(RangeU32 { start: 0, len: 2 });
+    snap.balancer
+        .balances
+        .push(U256Bytes::from(U256::from(5_000u128 * WAD)));
+    snap.balancer
+        .balances
+        .push(U256Bytes::from(U256::from(5_000u128 * WAD)));
+    snap.balancer
+        .weights_wad
+        .push(U256Bytes::from(U256::from(WAD / 2)));
+    snap.balancer
+        .weights_wad
+        .push(U256Bytes::from(U256::from(WAD / 2)));
+    snap.balancer
+        .scaling_factors
+        .push(U256Bytes::from(U256::from(WAD)));
+    snap.balancer
+        .scaling_factors
+        .push(U256Bytes::from(U256::from(WAD)));
+    snap.balancer.swap_fee_wad.push(3_000_000_000_000_000);
+    snap.balancer.amplification.push(0);
+
+    snap.erc4626.pool_ids.push(PoolId(4));
+    snap.erc4626
+        .vault_addresses
+        .push(AddressBytes::from(synth_addr(0x95)));
+    snap.erc4626.asset_token.push(TokenId(1));
+    snap.erc4626.share_token.push(TokenId(2));
+    snap.erc4626
+        .total_assets
+        .push(U256Bytes::from(U256::from(5_000u128 * WAD)));
+    snap.erc4626
+        .total_supply
+        .push(U256Bytes::from(U256::from(5_000u128 * WAD)));
+    snap.erc4626
+        .max_deposit
+        .push(U256Bytes::from(U256::from(300u128 * WAD)));
+    snap.erc4626
+        .max_redeem
+        .push(U256Bytes::from(U256::from(300u128 * WAD)));
+    snap.erc4626.entry_fee_bps.push(0);
+    snap.erc4626.exit_fee_bps.push(0);
+    snap.erc4626.pause_state.push(VaultPauseState::Active);
+
+    // 1. Multi-hop mixed-family split route T0 -> T1 -> T2 (gas_price = 0 to test pure split synergy)
+    let amount_in = U256::from(200u128 * WAD);
+    let a0 = AssetId::erc20(chain, t0);
+    let a1 = AssetId::erc20(chain, t1);
+    let a2 = AssetId::erc20(chain, t2);
+    let mut req = RouteRequest::single_swap(
+        block,
+        TokenDemand::simple(a0, a2, amount_in, U256::from(1u64)),
+        a2,
+        0,
+    );
+    req.max_hops = 3;
+    req.max_splits = 3;
+    req.top_m_candidates = 2;
+    req.budget = SolveBudget::DETERMINISTIC;
+
+    let mut router = ConvexRouter::new();
+    let res = router
+        .route(&snap, &req)
+        .expect("mixed-family multi-hop split route must succeed");
+    assert!(
+        res.best.legs.len() >= 2,
+        "T0 -> T1 -> T2 must span at least 2 hops, got {}",
+        res.best.legs.len()
+    );
+    let root_in_sum = res
+        .best
+        .legs
+        .iter()
+        .filter(|l| l.token_in == a0)
+        .fold(U256::ZERO, |acc, l| acc.saturating_add(l.amount_in));
+    assert_eq!(root_in_sum, amount_in, "exact root input conservation");
+    assert!(
+        res.best.legs.iter().any(|l| l.token_out == a2),
+        "must deliver terminal asset T2"
+    );
+
+    // 2. Stage-0 CoW netting on non-CP pools (UniV3 + AeroCl + CurveNg, zero price hints!)
+    let domain = [0x44u8; 32];
+    let mut cow_req = RouteRequest::single_swap(
+        block,
+        TokenDemand {
+            position_id: PositionId::new("cow_buy").ok(),
+            token_in: a0,
+            token_out: a1,
+            amount_in: U256::from(50u128 * WAD),
+            min_amount_out: U256::from(45u128 * WAD),
+            kind: SwapDemandKind::SpendBucket,
+            custody_domain: domain,
+            checkpoint: CheckpointAttestation::NotSensitive,
+        },
+        a1,
+        0,
+    );
+    cow_req.demands.push(TokenDemand {
+        position_id: PositionId::new("cow_sell").ok(),
+        token_in: a1,
+        token_out: a0,
+        amount_in: U256::from(50u128 * WAD),
+        min_amount_out: U256::from(45u128 * WAD),
+        kind: SwapDemandKind::SpendBucket,
+        custody_domain: domain,
+        checkpoint: CheckpointAttestation::NotSensitive,
+    });
+    cow_req.budget = SolveBudget::DETERMINISTIC;
+
+    let cow_outcome = router
+        .route(&snap, &cow_req)
+        .expect("Stage-0 CoW over non-CP pools must succeed");
+    assert!(
+        !cow_outcome.best.cow_netting.is_empty(),
+        "Stage-0 CoW netting MUST clear opposing flows using non-CP CurveNg/CLMM spot probing"
+    );
+    let cow_alloc_a = cow_outcome
+        .best
+        .position_allocations
+        .first()
+        .expect("cow alloc A");
+    let cow_alloc_b = cow_outcome
+        .best
+        .position_allocations
+        .get(1)
+        .expect("cow alloc B");
+    // Symmetric round-trip zero-fee geometric mid-price over CurveNg clears >= 99.99% of 50 WAD
+    // (zero directional swap-fee bias!).
+    let min_cleared = U256::from(49_999u128 * (WAD / 1_000));
+    assert!(
+        cow_alloc_a.cow_netted_in >= min_cleared && cow_alloc_b.cow_netted_in >= min_cleared,
+        "symmetric CurveNg round-trip mid-price must clear >= 49.999 WAD on both sides, got A={}, B={}",
+        cow_alloc_a.cow_netted_in,
+        cow_alloc_b.cow_netted_in
+    );
+
+    // When CLMM (exact sqrt_price_x96 mid-price) is deepest, equal 50/50 opposing flows clear
+    // 100% internally with ZERO external AMM legs!
+    for bal in &mut snap.curve_ng.balances {
+        *bal = U256Bytes::from(U256::from(1_000u128 * WAD));
+    }
+    let clmm_cow = router
+        .route(&snap, &cow_req)
+        .expect("Stage-0 CoW over CLMM sqrt_price_x96 must succeed");
+    assert_eq!(
+        clmm_cow.best.telemetry.solver_backend,
+        Some(ConvexBackendUsed::CowOnlyZeroExternal),
+        "exact CLMM sqrt_price_x96 1:1 mid-price must clear equal opposing flows with zero external AMM legs"
+    );
 }

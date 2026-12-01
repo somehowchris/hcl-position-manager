@@ -20,6 +20,11 @@ pub mod seal;
 pub mod spec;
 pub mod weiroll;
 
+pub mod enforcement;
+pub mod eoa;
+pub mod swap_batch;
+pub mod v2;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -27,6 +32,7 @@ use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
 use hpm_domain::{DiagCode, ExecutionTarget};
+use hpm_execution_ir::model::{ApprovalSpec, TokenStandard};
 use hpm_execution_ir::{
     IrError, LoweredBundle, LoweredPayload, PostConditionCommitment, SealedCodePin,
     SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope, backend_capabilities,
@@ -94,6 +100,24 @@ pub use weiroll::{
     encode_weiroll_command_word, validate_weiroll_command_word,
     validate_weiroll_command_word_for_dialect, validate_weiroll_program,
     validate_weiroll_program_for_dialect,
+};
+
+pub use enforcement::{Unenforceable, assign_balance_check, assign_enforcement};
+pub use eoa::build_cancel;
+pub use swap_batch::{
+    AEROCL_EXACT_INPUT_SINGLE_SELECTOR, AEROV2_SWAP_EXACT_TOKENS_SELECTOR,
+    BALANCER_V3_SWAP_SINGLE_EXACT_IN_SELECTOR, CURVE_NG_EXCHANGE_5ARG_SELECTOR,
+    DEFAULT_SWAP_BATCH_EXECUTOR, ERC4626_DEPOSIT_SELECTOR, ERC4626_REDEEM_SELECTOR,
+    EncodedSwapBatch, PENDLE_SWAP_EXACT_PT_FOR_SY_SELECTOR,
+    PENDLE_SWAP_EXACT_SY_FOR_PT_SIMPLE_SELECTOR, SwapApprovalPlan, SwapBatchError, SwapBatchLeg,
+    SwapBatchLowering, SwapBatchPlan, SwapOutputFloor, SwapVenueEncoding,
+    UNIV2_SWAP_EXACT_TOKENS_SELECTOR, UNIV3_EXACT_INPUT_SINGLE_SELECTOR,
+    UNIV4_UNIVERSAL_ROUTER_EXECUTE_SELECTOR, encode_lowering_call_calldata,
+    encode_route_plan_calls, encode_swap_leg_call, resolve_manifest_router,
+};
+pub use v2::{
+    ChainSubject, Layering, LoweredRound, PolicyRule, RoundLoweringError, RoundLoweringRequest,
+    lower_round,
 };
 
 sol! {
@@ -432,10 +456,8 @@ enum DerivedCallTarget {
 }
 
 const PERMIT2_APPROVE_SELECTOR: [u8; 4] = [0x87, 0x51, 0x7c, 0x45];
-const ERC4626_DEPOSIT_SELECTOR: [u8; 4] = [0x6e, 0x55, 0x3f, 0x65];
 const ERC4626_MINT_SELECTOR: [u8; 4] = [0x94, 0xbf, 0x80, 0x4d];
 const ERC4626_WITHDRAW_SELECTOR: [u8; 4] = [0xb4, 0x60, 0xaf, 0x94];
-const ERC4626_REDEEM_SELECTOR: [u8; 4] = [0xba, 0x08, 0x76, 0x52];
 const AAVE_SUPPLY_SELECTOR: [u8; 4] = [0x61, 0x7b, 0xa0, 0x37];
 const AAVE_WITHDRAW_SELECTOR: [u8; 4] = [0x69, 0x32, 0x8d, 0xec];
 const AAVE_REPAY_SELECTOR: [u8; 4] = [0x57, 0x3a, 0xde, 0x81];
@@ -476,6 +498,8 @@ fn derive_call_economic_target(
             from: extract_pinned_address_arg(call, 0)?,
             recipient: extract_pinned_address_arg(call, 1)?,
         }),
+        // A schema 1.x `LoweringCall` carries no token standard and approves ERC-20 allowances
+        // only; the schema 2.0.0 rule, which reads the declared standard, is `approval_allowance`.
         (ERC20_APPROVE_SELECTOR, 1) => Some(DerivedCallTarget::Approve {
             token: call.target,
             spender: extract_pinned_address_arg(call, 0)?,
@@ -521,6 +545,19 @@ fn derive_call_economic_target(
             on_behalf_of: extract_pinned_address_arg(call, 4)?,
         }),
         _ => derive_pinned_arg_target(call, selector, policy, effective_caller),
+    }
+}
+
+/// What `approve(address,uint256)` grants: an allowance amount for an ERC-20 token, a single
+/// token id for an ERC-721 collection (design §5.8 "Approve standard").
+///
+/// The two standards share the selector and the encoding, so only the declared standard tells
+/// them apart, and an ERC-721 approval is never read as an amount: `None`.
+#[must_use]
+pub const fn approval_allowance(spec: &ApprovalSpec) -> Option<U256> {
+    match spec.standard {
+        TokenStandard::Erc20 => Some(spec.amount),
+        TokenStandard::Erc721 => None,
     }
 }
 
@@ -1415,5 +1452,17 @@ fn build_sealed_proxy_expectation(
             }),
             _ => Ok(None),
         },
+        // A schema-1.x sealed pin has no native-precompile expectation; refuse like a diamond
+        // without facets rather than seal it as plain code.
+        ProxyKind::NativePrecompile if mode == PinDiamondMode::FailClosed => {
+            Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: format!(
+                    "native precompile {} has no schema-1.x sealed code pin (FC-02)",
+                    verified.address
+                ),
+            })
+        }
+        ProxyKind::NativePrecompile => Ok(None),
     }
 }

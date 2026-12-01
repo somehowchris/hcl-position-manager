@@ -19,6 +19,10 @@ use crate::error::CliError;
 pub const MAINNET_USDC: Address = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
 /// Canonical Base Mainnet USDC address (`6` decimals).
 pub const BASE_USDC: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+/// Canonical Optimism Mainnet native USDC address (`6` decimals).
+pub const OP_USDC: Address = address!("0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85");
+/// Canonical Arbitrum One native USDC address (`6` decimals).
+pub const ARB_USDC: Address = address!("0xaf88d065e77c8cC2239327C5EDb3A432268e5831");
 /// Canonical Ethereum Mainnet WETH9 address (`18` decimals).
 pub const MAINNET_WETH: Address = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
 /// Canonical Base & Optimism OP-Stack WETH9 predeploy address (`18` decimals).
@@ -39,6 +43,128 @@ pub const fn canonical_weth_for_chain(chain: Chain) -> Address {
 pub const MAINNET_CBBTC: Address = address!("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
 /// Canonical Base Mainnet cbBTC address (`8` decimals).
 pub const BASE_CBBTC: Address = address!("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
+
+const MAINNET_CANONICAL_ERC20S: &[(Address, &str, u8)] = &[
+    (MAINNET_USDC, "USDC", 6),
+    (
+        address!("0xdAC17F958D2ee523a2206206994597C13D831ec7"),
+        "USDT",
+        6,
+    ),
+    (MAINNET_WETH, "WETH", 18),
+    (
+        address!("0x6B175474E89094C44Da98b954EedeAC495271d0F"),
+        "DAI",
+        18,
+    ),
+    (
+        address!("0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0"),
+        "wstETH",
+        18,
+    ),
+    (MAINNET_CBBTC, "cbBTC", 8),
+    (
+        address!("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"),
+        "WBTC",
+        8,
+    ),
+];
+
+const BASE_CANONICAL_ERC20S: &[(Address, &str, u8)] = &[
+    (BASE_USDC, "USDC", 6),
+    (
+        address!("0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA"),
+        "USDbC",
+        6,
+    ),
+    (BASE_WETH, "WETH", 18),
+    (
+        address!("0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb"),
+        "DAI",
+        18,
+    ),
+    (
+        address!("0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452"),
+        "wstETH",
+        18,
+    ),
+    (BASE_CBBTC, "cbBTC", 8),
+];
+
+const OP_CANONICAL_ERC20S: &[(Address, &str, u8)] = &[
+    (OP_USDC, "USDC", 6),
+    (
+        address!("0x7F5c764cBc14f9669B88837ca1490cCa17c31607"),
+        "USDC.e",
+        6,
+    ),
+    (
+        address!("0x94b008aA00579c1307B0EF2c499aD98a8ce58e58"),
+        "USDT",
+        6,
+    ),
+    (BASE_WETH, "WETH", 18),
+    (
+        address!("0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1"),
+        "DAI",
+        18,
+    ),
+    (
+        address!("0x1F32b1c2345538c0c6f582fCB022739c4A194Ebb"),
+        "wstETH",
+        18,
+    ),
+    (
+        address!("0x68f180fcCe6836688e9084f035309E29Bf0A2095"),
+        "WBTC",
+        8,
+    ),
+];
+
+const ARB_CANONICAL_ERC20S: &[(Address, &str, u8)] = &[
+    (ARB_USDC, "USDC", 6),
+    (
+        address!("0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8"),
+        "USDC.e",
+        6,
+    ),
+    (
+        address!("0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9"),
+        "USDT",
+        6,
+    ),
+    (ARBITRUM_WETH, "WETH", 18),
+    (
+        address!("0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1"),
+        "DAI",
+        18,
+    ),
+    (
+        address!("0x5979D7b546E38E414F7E9822514be443A4800529"),
+        "wstETH",
+        18,
+    ),
+    (
+        address!("0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f"),
+        "WBTC",
+        8,
+    ),
+];
+
+/// Looks up canonical `(symbol, decimals)` for a known ERC-20 denominator on `chain`.
+#[must_use]
+pub fn canonical_erc20_base_metadata(chain: Chain, addr: Address) -> Option<(&'static str, u8)> {
+    let table = match chain {
+        Chain::EthereumMainnet => MAINNET_CANONICAL_ERC20S,
+        Chain::Base => BASE_CANONICAL_ERC20S,
+        Chain::Optimism => OP_CANONICAL_ERC20S,
+        Chain::ArbitrumOne => ARB_CANONICAL_ERC20S,
+    };
+    table
+        .iter()
+        .find(|(known, _, _)| *known == addr)
+        .map(|(_, sym, dec)| (*sym, *dec))
+}
 
 /// Project-level `hpm.toml` configuration file (`SPEC-09 §3.2`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,8 +422,10 @@ pub fn resolve_base_currency(raw: &str, chain: Chain) -> Result<ResolvedBaseCurr
     match trimmed.to_ascii_uppercase().as_str() {
         "USDC" => {
             let addr = match chain {
+                Chain::EthereumMainnet => MAINNET_USDC,
                 Chain::Base => BASE_USDC,
-                Chain::EthereumMainnet | Chain::Optimism | Chain::ArbitrumOne => MAINNET_USDC,
+                Chain::Optimism => OP_USDC,
+                Chain::ArbitrumOne => ARB_USDC,
             };
             Ok(ResolvedBaseCurrency {
                 asset_id: AssetId::erc20(chain, addr),
@@ -317,8 +445,14 @@ pub fn resolve_base_currency(raw: &str, chain: Chain) -> Result<ResolvedBaseCurr
         }),
         "CBBTC" => {
             let addr = match chain {
+                Chain::EthereumMainnet => MAINNET_CBBTC,
                 Chain::Base => BASE_CBBTC,
-                Chain::EthereumMainnet | Chain::Optimism | Chain::ArbitrumOne => MAINNET_CBBTC,
+                Chain::Optimism | Chain::ArbitrumOne => {
+                    return Err(CliError::usage(format!(
+                        "cbBTC does not have a canonical deployment registered on chain '{}'; use USDC, ETH, WETH, or a canonical ERC-20 address on that chain",
+                        chain_slug(chain)
+                    )));
+                }
             };
             Ok(ResolvedBaseCurrency {
                 asset_id: AssetId::erc20(chain, addr),
@@ -329,13 +463,19 @@ pub fn resolve_base_currency(raw: &str, chain: Chain) -> Result<ResolvedBaseCurr
         _ => {
             let addr = Address::from_str(trimmed).map_err(|_| {
                 CliError::usage(format!(
-                    "unsupported base currency '{trimmed}'; expected USDC, ETH, WETH, cbBTC, or a 0x-prefixed EVM address"
+                    "unsupported base currency '{trimmed}'; expected USDC, ETH, WETH, cbBTC, or a canonical 0x-prefixed ERC-20 address"
                 ))
             })?;
+            let Some((symbol, decimals)) = canonical_erc20_base_metadata(chain, addr) else {
+                return Err(CliError::usage(format!(
+                    "unrecognized ERC-20 base currency '{addr:#x}' on chain '{}' (cannot safely infer decimals without fabricating 18); use USDC, ETH, WETH, cbBTC, or a canonical base token on that chain",
+                    chain_slug(chain)
+                )));
+            };
             Ok(ResolvedBaseCurrency {
                 asset_id: AssetId::erc20(chain, addr),
-                symbol: "BASE",
-                decimals: 18,
+                symbol,
+                decimals,
             })
         }
     }
@@ -365,4 +505,39 @@ pub fn parse_var_bindings(
         out.insert(String::from(key), String::from(v.trim()));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_base_currency_maps_optimism_and_arbitrum_usdc_and_rejects_unknown_erc20()
+    -> Result<(), String> {
+        let op = resolve_base_currency("USDC", Chain::Optimism)
+            .map_err(|e| format!("OP USDC failed: {e}"))?;
+        if op.asset_id != AssetId::erc20(Chain::Optimism, OP_USDC) || op.decimals != 6 {
+            return Err(format!("unexpected OP USDC resolution: {op:?}"));
+        }
+        let arb = resolve_base_currency("USDC", Chain::ArbitrumOne)
+            .map_err(|e| format!("ARB USDC failed: {e}"))?;
+        if arb.asset_id != AssetId::erc20(Chain::ArbitrumOne, ARB_USDC) || arb.decimals != 6 {
+            return Err(format!("unexpected ARB USDC resolution: {arb:?}"));
+        }
+        let arb_by_addr = resolve_base_currency(
+            "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            Chain::ArbitrumOne,
+        )
+        .map_err(|e| format!("ARB USDC explicit addr failed: {e}"))?;
+        if arb_by_addr.decimals != 6 || arb_by_addr.symbol != "USDC" {
+            return Err(format!("unexpected ARB explicit USDC: {arb_by_addr:?}"));
+        }
+        if resolve_base_currency("0x1111111111111111111111111111111111111111", Chain::Base).is_ok()
+        {
+            return Err(String::from(
+                "unknown arbitrary ERC-20 base currency must fail closed instead of fabricating 18 decimals",
+            ));
+        }
+        Ok(())
+    }
 }

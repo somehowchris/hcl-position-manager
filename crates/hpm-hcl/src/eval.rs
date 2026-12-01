@@ -18,7 +18,8 @@ use hpm_kernel::{Rounding, apply_bps_u256, checked_mul_div_u256};
 use smallvec::SmallVec;
 
 use crate::ast::{
-    AstArena, BinaryOpKind, ExprId, ExprKind, ObjectKeyKind, TraversalOpKind, UnaryOpKind,
+    AstArena, BinaryOpKind, ExprId, ExprKind, ObjectKeyKind, TraversalOpKind, TraversalOpNode,
+    UnaryOpKind,
 };
 use crate::schema::parse_checked_address;
 
@@ -105,14 +106,14 @@ pub const BUILTIN_SPECS: &[BuiltinSpec] = &[
     },
     BuiltinSpec {
         name: "apply_bps_down",
-        signature: "apply_bps_down(amount: Uint256 | Quantity, rate: Bps | uint)",
+        signature: "apply_bps_down(amount: Uint256 | Quantity, rate: Bps)",
         return_type: "Uint256 | Quantity",
         stage: "Stage 0 (Const)",
         summary: "Applies a basis-point multiplier rounded down (`floor(amount * bps / 10_000)`).",
     },
     BuiltinSpec {
         name: "apply_bps_up",
-        signature: "apply_bps_up(amount: Uint256 | Quantity, rate: Bps | uint)",
+        signature: "apply_bps_up(amount: Uint256 | Quantity, rate: Bps)",
         return_type: "Uint256 | Quantity",
         stage: "Stage 0 (Const)",
         summary: "Applies a basis-point multiplier rounded up (`ceil(amount * bps / 10_000)`).",
@@ -238,7 +239,7 @@ pub fn parse_decimal_to_u256(raw: &str, decimals: u8) -> Result<U256, DecimalPar
 
     let (int_part, frac_part) = match unsigned.split_once('.') {
         Some((i, f)) => {
-            if f.contains('.') {
+            if i.is_empty() || f.is_empty() || f.contains('.') {
                 return Err(DecimalParseError::InvalidSyntax(trimmed.to_owned()));
             }
             (i, f)
@@ -246,7 +247,7 @@ pub fn parse_decimal_to_u256(raw: &str, decimals: u8) -> Result<U256, DecimalPar
         None => (unsigned, ""),
     };
 
-    if int_part.is_empty() && frac_part.is_empty() {
+    if int_part.is_empty() {
         return Err(DecimalParseError::InvalidSyntax(trimmed.to_owned()));
     }
     if !int_part.bytes().all(|b| b.is_ascii_digit())
@@ -573,6 +574,7 @@ pub(crate) struct EvalScope<'a> {
     active_prefix: Option<&'a str>,
     active_module_ns: Option<&'a str>,
     overlay: ScopeOverlay<'a>,
+    budget: Option<&'a core::cell::Cell<usize>>,
 }
 
 impl<'a> EvalScope<'a> {
@@ -586,6 +588,7 @@ impl<'a> EvalScope<'a> {
             active_prefix: None,
             active_module_ns: None,
             overlay: ScopeOverlay::None,
+            budget: None,
         }
     }
 
@@ -606,6 +609,21 @@ impl<'a> EvalScope<'a> {
             active_prefix,
             active_module_ns,
             overlay: ScopeOverlay::None,
+            budget: None,
+        }
+    }
+
+    /// Attaches a shared step budget cell to bound nested `for` / expression evaluation (`E2013`).
+    #[must_use]
+    const fn with_budget(&self, budget: &'a core::cell::Cell<usize>) -> Self {
+        Self {
+            env: self.env,
+            action_output_index: self.action_output_index,
+            base_overlay: self.base_overlay,
+            active_prefix: self.active_prefix,
+            active_module_ns: self.active_module_ns,
+            overlay: self.overlay,
+            budget: Some(budget),
         }
     }
 
@@ -628,6 +646,7 @@ impl<'a> EvalScope<'a> {
                 bindings,
                 parent: &self.overlay,
             },
+            budget: self.budget,
         }
     }
 
@@ -653,10 +672,11 @@ impl<'a> EvalScope<'a> {
                 key,
                 parent: &self.overlay,
             },
+            budget: self.budget,
         }
     }
 
-    fn lookup_scoped<'m, V>(
+    pub(crate) fn lookup_scoped<'m, V>(
         &self,
         map: &'m BTreeMap<String, V>,
         raw: &str,
@@ -730,7 +750,13 @@ pub(crate) fn eval_expr_in_scope(
     scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    eval_expr_inner(arena, expr_id, scope, None, diagnostics)
+    if scope.budget.is_some() {
+        eval_expr_inner(arena, expr_id, scope, None, diagnostics)
+    } else {
+        let local_budget = core::cell::Cell::new(MAX_EXPANDED_NODES);
+        let scoped = scope.with_budget(&local_budget);
+        eval_expr_inner(arena, expr_id, scoped, None, diagnostics)
+    }
 }
 
 /// Evaluates an AST expression node with an active SSA sink and borrowed [`EvalScope`] so symbolic
@@ -743,7 +769,46 @@ pub(crate) fn eval_expr_ssa_in_scope(
     sink: &mut SsaEvalSink<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    eval_expr_inner(arena, expr_id, scope, Some(sink), diagnostics)
+    if scope.budget.is_some() {
+        eval_expr_inner(arena, expr_id, scope, Some(sink), diagnostics)
+    } else {
+        let local_budget = core::cell::Cell::new(MAX_EXPANDED_NODES);
+        let scoped = scope.with_budget(&local_budget);
+        eval_expr_inner(arena, expr_id, scoped, Some(sink), diagnostics)
+    }
+}
+
+/// Consumes one step from the shared evaluation budget, emitting `E2013` on exhaustion.
+fn charge_eval_step(
+    scope: EvalScope<'_>,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    let Some(budget) = scope.budget else {
+        return true;
+    };
+    let remaining = budget.get();
+    if remaining == 0 {
+        // Only emit one E2013 per budget exhaustion to avoid flooding diagnostics.
+        if !diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E2013)
+        {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E2013,
+                    format!(
+                        "expression evaluation exceeded compile-time step budget ({MAX_EXPANDED_NODES})"
+                    ),
+                )
+                .with_span(span),
+            );
+        }
+        return false;
+    }
+    budget.set(remaining.saturating_sub(1));
+    true
 }
 
 fn eval_expr_inner(
@@ -755,6 +820,9 @@ fn eval_expr_inner(
 ) -> Option<TypedValue> {
     let node = arena.get_expr(expr_id)?;
     let span = node.span;
+    if !charge_eval_step(scope, span, diagnostics) {
+        return None;
+    }
 
     match node.kind {
         ExprKind::Null => Some(TypedValue::constant(ConstValue::Null, IrType::Bool, span)),
@@ -769,13 +837,13 @@ fn eval_expr_inner(
             span,
         )),
         ExprKind::Float { raw } => reject_float_literal(arena, raw, span, diagnostics),
-        ExprKind::String(sym) | ExprKind::TemplateString(sym) => {
-            let s = arena.resolve(sym)?.to_owned();
-            Some(TypedValue::constant(
-                ConstValue::String(s),
-                IrType::Bytes,
-                span,
-            ))
+        ExprKind::String(sym) | ExprKind::TemplateString(sym) => Some(TypedValue::constant(
+            ConstValue::String(arena.resolve(sym)?.to_owned()),
+            IrType::Bytes,
+            span,
+        )),
+        ExprKind::TemplateParts(range) => {
+            eval_template_parts(arena, range, span, scope, diagnostics)
         }
         ExprKind::Var(sym) => eval_var(arena, sym, span, scope, diagnostics),
         ExprKind::Array(range) => eval_array(arena, range, span, scope, sink, diagnostics),
@@ -802,34 +870,32 @@ fn eval_expr_inner(
             diagnostics,
         ),
         ExprKind::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-        } => eval_conditional(
-            arena,
-            &CondExprArgs {
-                cond_id: cond,
-                then_id: then_expr,
-                else_id: else_expr,
+            cond: cond_id,
+            then_expr: then_id,
+            else_expr: else_id,
+        } => {
+            let args = CondExprArgs {
+                cond_id,
+                then_id,
+                else_id,
                 span,
-            },
-            scope,
-            sink,
-            diagnostics,
-        ),
+            };
+            eval_conditional(arena, &args, scope, sink, diagnostics)
+        }
         ExprKind::Unary { op, expr } => eval_unary(arena, op, expr, span, scope, sink, diagnostics),
-        ExprKind::Binary { op, lhs, rhs } => eval_binary(
-            arena,
-            &BinExprArgs {
+        ExprKind::Binary {
+            op,
+            lhs: lhs_id,
+            rhs: rhs_id,
+        } => {
+            let args = BinExprArgs {
                 op,
-                lhs_id: lhs,
-                rhs_id: rhs,
+                lhs_id,
+                rhs_id,
                 span,
-            },
-            scope,
-            sink,
-            diagnostics,
-        ),
+            };
+            eval_binary(arena, &args, scope, sink, diagnostics)
+        }
         ExprKind::ForExpr {
             key_var,
             value_var,
@@ -1063,47 +1129,306 @@ fn eval_traversal(
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let root_node = arena.get_expr(root)?;
-    let ops = arena.traversal_ops(ops_range);
+    let steps = arena
+        .traversal_ops(ops_range)
+        .iter()
+        .map(|op| traversal_step(arena, op, diagnostics))
+        .collect::<Option<SmallVec<[Step<'_>; 4]>>>()?;
 
-    let mut attr_names: SmallVec<[&str; 4]> = SmallVec::new();
-    for op in ops {
-        match op.kind {
-            TraversalOpKind::GetAttr(sym) => {
-                attr_names.push(arena.resolve(sym)?);
+    // The attribute path up to the first `[index]` names the value; the steps after it project
+    // into that value (design §3.1).
+    let owned_path: SmallVec<[std::borrow::Cow<'_, str>; 4]> =
+        steps.iter().copied().map_while(Step::path_name).collect();
+    let path: SmallVec<[&str; 4]> = owned_path.iter().map(std::borrow::Cow::as_ref).collect();
+    let projection = steps
+        .get(path.len()..)
+        .unwrap_or_default()
+        .iter()
+        .map(|&step| projection_key(arena, step, scope, diagnostics))
+        .collect::<Option<SmallVec<[Key<'_>; 4]>>>()?;
+
+    let base = if path.is_empty() {
+        // `x[i]`, `f(...)[i]`: the projection below indexes the evaluated root.
+        eval_expr_in_scope(arena, root, scope, diagnostics)?
+    } else if let ExprKind::Var(root_sym) = root_node.kind {
+        let root_name = arena.resolve(root_sym)?;
+        resolve_dotted_reference(root_name, &path, span, scope, diagnostics)?
+    } else {
+        // Support field projection on evaluated pure expressions (e.g.
+        // `optimal_compound_cadence(...).optimal_net_apy_bps`).
+        let value = eval_expr_in_scope(arena, root, scope, diagnostics)?;
+        project_const_map_fields(&value, &path, span, diagnostics)?
+    };
+    let mut value = project_const(base, &projection, span, diagnostics)?;
+    value.span = span;
+    Some(value)
+}
+
+/// Evaluates an interpolated string/heredoc template in Stage 0 without adding literal quotes.
+fn eval_template_parts(
+    arena: &AstArena,
+    range: crate::ast::RangeSlice,
+    span: SourceSpan,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    let mut out = String::new();
+    for &part_id in arena.expr_list(range) {
+        let val = eval_expr_in_scope(arena, part_id, scope, diagnostics)?;
+        let Some(const_val) = val.as_const() else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E4002,
+                    "string template interpolation must evaluate to a Stage-0 compile-time constant",
+                )
+                .with_span(val.span),
+            );
+            return None;
+        };
+        match const_val {
+            ConstValue::String(s) => out.push_str(s),
+            ConstValue::Uint256(u) => {
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{u}"));
             }
-            TraversalOpKind::LegacyIndex(idx) => {
-                // Support `.0`, `.1` tuple projections via string lookup.
-                let idx_str = match idx {
-                    0 => "0",
-                    1 => "1",
-                    2 => "2",
-                    3 => "3",
-                    _ => "",
-                };
-                attr_names.push(idx_str);
+            ConstValue::Int256(i) => {
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{i}"));
             }
-            TraversalOpKind::Index(_) | TraversalOpKind::Splat => {
+            ConstValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            ConstValue::Address(a) => {
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{a}"));
+            }
+            ConstValue::Bps(b) => {
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{}", b.raw()));
+            }
+            _ => {
                 diagnostics.push(
                     Diagnostic::new(
                         DiagCode::E3004,
-                        "dynamic indexing or splat traversal is not supported in static references",
+                        "string template interpolation requires a string, integer, bool, address, or bps value",
                     )
-                    .with_span(op.span),
+                    .with_span(val.span),
                 );
                 return None;
             }
         }
     }
+    Some(TypedValue::constant(
+        ConstValue::String(out),
+        IrType::Bytes,
+        span,
+    ))
+}
 
-    if let ExprKind::Var(root_sym) = root_node.kind {
-        let root_name = arena.resolve(root_sym)?;
-        return resolve_dotted_reference(root_name, &attr_names, span, scope, diagnostics);
+/// One traversal operator after the root of a reference.
+#[derive(Clone, Copy, Debug)]
+enum Step<'a> {
+    /// `.field`
+    Field(&'a str),
+    /// The legacy `.i`.
+    Position(u64),
+    /// `[key]`
+    Index(ExprId),
+}
+
+impl<'a> Step<'a> {
+    /// The name an attribute-path step contributes (the legacy `.i` as its decimal text); `None`
+    /// for an `[index]`, which ends the path.
+    fn path_name(self) -> Option<std::borrow::Cow<'a, str>> {
+        match self {
+            Self::Field(name) => Some(std::borrow::Cow::Borrowed(name)),
+            Self::Position(position) => Some(legacy_index_name(position)),
+            Self::Index(_) => None,
+        }
     }
+}
 
-    // Support field projection on evaluated pure expressions (e.g.
-    // `optimal_compound_cadence(...).optimal_net_apy_bps`).
-    let base = eval_expr_in_scope(arena, root, scope, diagnostics)?;
-    project_const_map_fields(&base, &attr_names, span, diagnostics)
+/// The name a legacy `.i` tuple projection looks up (supports any index `0..=u64::MAX`,
+/// including 5+-output ABI tuples like `slot0().4` / `.5` / `.6`).
+fn legacy_index_name(position: u64) -> std::borrow::Cow<'static, str> {
+    match position {
+        0 => std::borrow::Cow::Borrowed("0"),
+        1 => std::borrow::Cow::Borrowed("1"),
+        2 => std::borrow::Cow::Borrowed("2"),
+        3 => std::borrow::Cow::Borrowed("3"),
+        other => std::borrow::Cow::Owned(other.to_string()),
+    }
+}
+
+/// Classifies one traversal operator; a splat (`[*]`, `.*`) is `E3004`.
+fn traversal_step<'a>(
+    arena: &'a AstArena,
+    op: &TraversalOpNode,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Step<'a>> {
+    match op.kind {
+        TraversalOpKind::GetAttr(sym) => arena.resolve(sym).map(Step::Field),
+        TraversalOpKind::LegacyIndex(position) => Some(Step::Position(position)),
+        TraversalOpKind::Index(key) => Some(Step::Index(key)),
+        TraversalOpKind::Splat => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "splat traversal (`[*]`, `.*`) is not supported in static references",
+                )
+                .with_span(op.span),
+            );
+            None
+        }
+    }
+}
+
+/// The key of one projection step after the first `[index]`.
+#[derive(Debug)]
+enum Key<'a> {
+    /// `.field`: an object entry by name.
+    Field(&'a str),
+    /// The legacy `.i`: a list position.
+    Position(u64),
+    /// `[key]`: an evaluated constant string key or integer position.
+    Value(ConstValue),
+}
+
+/// The key a projection step looks up; an `[index]` must be a compile-time constant (`E3004`).
+fn projection_key<'a>(
+    arena: &AstArena,
+    step: Step<'a>,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Key<'a>> {
+    let key_expr = match step {
+        Step::Field(name) => return Some(Key::Field(name)),
+        Step::Position(position) => return Some(Key::Position(position)),
+        Step::Index(key_expr) => key_expr,
+    };
+    let key = eval_expr_in_scope(arena, key_expr, scope, diagnostics)?;
+    if let EvalPayload::Const(value) = key.payload {
+        return Some(Key::Value(value));
+    }
+    diagnostics.push(index_refused(
+        "an index must be a compile-time constant string or integer",
+        key.span,
+    ));
+    None
+}
+
+/// `base` projected through `keys`, walking the constant by reference and copying only the value
+/// found.
+fn project_const(
+    base: TypedValue,
+    keys: &[Key<'_>],
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    if keys.is_empty() {
+        return Some(base);
+    }
+    let Some(value) = base.as_const() else {
+        diagnostics.push(index_refused(
+            "cannot index a value that is not a compile-time constant",
+            span,
+        ));
+        return None;
+    };
+    match walk_const(value, keys, span) {
+        Ok(found) => Some(constant_at(found, span)),
+        Err(diagnostic) => {
+            diagnostics.push(diagnostic);
+            None
+        }
+    }
+}
+
+/// A copy of `value` as a typed constant at `span`.
+fn constant_at(value: &ConstValue, span: SourceSpan) -> TypedValue {
+    let copied = copy_const_value(value);
+    let ty = infer_const_type(&copied);
+    TypedValue::constant(copied, ty, span)
+}
+
+/// Follows `keys` from `value`: an object entry by name or string key, a list element by
+/// position; `E2002` for a missing entry and `E3004` for every other failed step.
+fn walk_const<'v>(
+    value: &'v ConstValue,
+    keys: &[Key<'_>],
+    span: SourceSpan,
+) -> Result<&'v ConstValue, Diagnostic> {
+    keys.iter()
+        .try_fold(value, |current, key| lookup_const(current, key, span))
+}
+
+fn lookup_const<'v>(
+    value: &'v ConstValue,
+    key: &Key<'_>,
+    span: SourceSpan,
+) -> Result<&'v ConstValue, Diagnostic> {
+    match (value, key) {
+        (ConstValue::Map(entries), Key::Field(name)) => {
+            map_entry(entries, name).ok_or_else(|| unresolved_diag("field", name, span))
+        }
+        (ConstValue::Map(entries), Key::Value(ConstValue::String(name))) => {
+            map_entry(entries, name).ok_or_else(|| unresolved_diag("key", name, span))
+        }
+        (ConstValue::Map(_), _) => Err(index_refused("an object is indexed by a string key", span)),
+        (_, Key::Field(name)) => Err(index_refused(
+            format!("cannot access field `.{name}` on non-object constant value"),
+            span,
+        )),
+        (ConstValue::List(items), Key::Position(position)) => {
+            list_element(items, U256::from(*position), span)
+        }
+        (ConstValue::List(items), Key::Value(ConstValue::Uint256(position))) => {
+            list_element(items, *position, span)
+        }
+        (ConstValue::List(_), Key::Value(ConstValue::Int256(position)))
+            if position.is_negative() =>
+        {
+            Err(index_refused(
+                format!("index {position} is negative; a list position is 0 or more"),
+                span,
+            ))
+        }
+        (ConstValue::List(items), Key::Value(ConstValue::Int256(position))) => {
+            list_element(items, position.into_raw(), span)
+        }
+        (ConstValue::List(_), _) => Err(index_refused(
+            "a list is indexed by an integer position",
+            span,
+        )),
+        (_, _) => Err(index_refused(
+            "only a constant list or object can be indexed",
+            span,
+        )),
+    }
+}
+
+fn map_entry<'v>(entries: &'v [(ConstMapKey, ConstValue)], name: &str) -> Option<&'v ConstValue> {
+    entries.iter().find_map(|(key, value)| {
+        matches!(key, ConstMapKey::String(entry) if entry == name).then_some(value)
+    })
+}
+
+fn list_element(
+    items: &[ConstValue],
+    position: U256,
+    span: SourceSpan,
+) -> Result<&ConstValue, Diagnostic> {
+    usize::try_from(position)
+        .ok()
+        .and_then(|position| items.get(position))
+        .ok_or_else(|| {
+            index_refused(
+                format!(
+                    "index {position} is out of range for a list of {} elements",
+                    items.len()
+                ),
+                span,
+            )
+        })
+}
+
+/// `E3004`: a traversal step that cannot be taken.
+fn index_refused(message: impl Into<String>, span: SourceSpan) -> Diagnostic {
+    Diagnostic::new(DiagCode::E3004, message).with_span(span)
 }
 
 fn copy_const_value(val: &ConstValue) -> ConstValue {
@@ -1175,7 +1500,7 @@ fn project_const_map_fields(
         return None;
     }
 
-    let Some(mut current) = base.as_const() else {
+    let Some(current) = base.as_const() else {
         diagnostics.push(
             Diagnostic::new(
                 DiagCode::E3004,
@@ -1189,31 +1514,14 @@ fn project_const_map_fields(
         return None;
     };
 
-    for &field in fields {
-        let ConstValue::Map(entries) = current else {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3004,
-                    format!("cannot access field `.{field}` on non-object constant value"),
-                )
-                .with_span(span),
-            );
-            return None;
-        };
-        let found = entries.iter().find_map(|(k, v)| match k {
-            ConstMapKey::String(s) if s == field => Some(v),
-            _ => None,
-        });
-        let Some(next_val) = found else {
-            diagnostics.push(unresolved_diag("field", field, span));
-            return None;
-        };
-        current = next_val;
+    let keys: SmallVec<[Key<'_>; 4]> = fields.iter().map(|&field| Key::Field(field)).collect();
+    match walk_const(current, &keys, span) {
+        Ok(found) => Some(constant_at(found, span)),
+        Err(diagnostic) => {
+            diagnostics.push(diagnostic);
+            None
+        }
     }
-
-    let copied = copy_const_value(current);
-    let ty = infer_const_type(&copied);
-    Some(TypedValue::constant(copied, ty, span))
 }
 
 fn resolve_action_output_ref(
@@ -1450,6 +1758,9 @@ fn reject_namespaced_pure_call(
     diagnostics: &mut DiagnosticEnvelope,
 ) {
     let ns_str = arena.resolve(ns_sym).unwrap_or("");
+    if crate::parser::is_refused_namespace(ns_str) {
+        return;
+    }
     let fn_str = arena.resolve(fc.name_sym).unwrap_or("");
     diagnostics.push(
         Diagnostic::new(
@@ -1688,7 +1999,17 @@ fn eval_builtin_raw(
     mut sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    if !require_arity("raw", 2, arg_ids.len(), span, diagnostics) {
+    if !matches!(arg_ids.len(), 1 | 2) {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "builtin `raw` expects 1 or 2 argument(s), got {}",
+                    arg_ids.len()
+                ),
+            )
+            .with_span(span),
+        );
         return None;
     }
     let a0 = eval_expr_inner(
@@ -1698,23 +2019,21 @@ fn eval_builtin_raw(
         sink.as_deref_mut(),
         diagnostics,
     )?;
-    let a1 = eval_expr_inner(
-        arena,
-        *arg_ids.get(1)?,
-        scope,
-        sink.as_deref_mut(),
-        diagnostics,
-    )?;
-
-    let Some(ConstValue::AssetRef { asset_id, .. }) = a1.as_const() else {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E3004,
-                "second argument to `raw(...)` must be a declared `asset.<name>` reference",
-            )
-            .with_span(a1.span),
-        );
-        return None;
+    let target_asset = if let Some(&asset_expr) = arg_ids.get(1) {
+        let a1 = eval_expr_inner(arena, asset_expr, scope, sink.as_deref_mut(), diagnostics)?;
+        let Some(ConstValue::AssetRef { asset_id, .. }) = a1.as_const() else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "second argument to `raw(...)` must be a declared `asset.<name>` reference",
+                )
+                .with_span(a1.span),
+            );
+            return None;
+        };
+        Some(*asset_id)
+    } else {
+        None
     };
 
     if a0.as_const().is_none() {
@@ -1731,14 +2050,17 @@ fn eval_builtin_raw(
             );
             return None;
         }
-        return emit_checked_math_ssa(
-            "raw",
-            &[&a0],
-            IrType::Quantity { asset: *asset_id },
-            span,
-            sink,
-            diagnostics,
-        );
+        return match target_asset {
+            Some(asset) => emit_checked_math_ssa(
+                "raw",
+                &[&a0],
+                IrType::Quantity { asset },
+                span,
+                sink,
+                diagnostics,
+            ),
+            None => Some(a0),
+        };
     }
 
     let raw_u256 = match a0.as_const() {
@@ -1768,10 +2090,15 @@ fn eval_builtin_raw(
         }
     };
 
-    Some(TypedValue::constant(
-        ConstValue::Quantity(Quantity::new(*asset_id, raw_u256)),
-        IrType::Quantity { asset: *asset_id },
-        span,
+    Some(target_asset.map_or_else(
+        || TypedValue::constant(ConstValue::Uint256(raw_u256), IrType::Uint256, span),
+        |asset| {
+            TypedValue::constant(
+                ConstValue::Quantity(Quantity::new(asset, raw_u256)),
+                IrType::Quantity { asset },
+                span,
+            )
+        },
     ))
 }
 
@@ -2050,6 +2377,22 @@ fn emit_checked_math_ssa(
     })
 }
 
+/// Returns `true` when `val` is a compile-time `asset.<name>` or `position.<name>` descriptor
+/// handle rather than a numeric amount.
+#[must_use]
+pub(crate) const fn is_descriptor_ref(val: &TypedValue) -> bool {
+    matches!(
+        val.as_const(),
+        Some(ConstValue::AssetRef { .. } | ConstValue::PositionRef { .. })
+    )
+}
+
+/// Returns `true` when `val` is the compile-time `null` literal.
+#[must_use]
+pub(crate) const fn is_null_const(val: &TypedValue) -> bool {
+    matches!(val.as_const(), Some(ConstValue::Null))
+}
+
 fn check_symbolic_numeric_pair(
     op_name: &str,
     lhs: &TypedValue,
@@ -2057,6 +2400,23 @@ fn check_symbolic_numeric_pair(
     span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> bool {
+    if is_descriptor_ref(lhs) || is_descriptor_ref(rhs) {
+        let bad_span = if is_descriptor_ref(lhs) {
+            lhs.span
+        } else {
+            rhs.span
+        };
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "descriptor reference (`asset.*` / `position.*`) cannot be used as a numeric operand in `{op_name}`"
+                ),
+            )
+            .with_span(bad_span),
+        );
+        return false;
+    }
     if let (IrType::Quantity { asset: exp }, IrType::Quantity { asset: act }) = (lhs.ty, rhs.ty)
         && exp != act
     {
@@ -2083,42 +2443,14 @@ fn check_symbolic_numeric_pair(
     true
 }
 
-fn eval_builtin_add_sub(
-    arena: &AstArena,
-    arg_ids: &[ExprId],
-    span: SourceSpan,
-    scope: EvalScope<'_>,
-    mut sink: Option<&mut SsaEvalSink<'_>>,
-    diagnostics: &mut DiagnosticEnvelope,
+fn eval_const_add_sub(
     op: AddSubOp,
+    op_name: &str,
+    lhs: &TypedValue,
+    rhs: &TypedValue,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    let op_name = match op {
-        AddSubOp::Add => "add",
-        AddSubOp::Sub => "sub",
-    };
-    if !require_arity(op_name, 2, arg_ids.len(), span, diagnostics) {
-        return None;
-    }
-    let lhs = eval_expr_inner(
-        arena,
-        *arg_ids.first()?,
-        scope,
-        sink.as_deref_mut(),
-        diagnostics,
-    )?;
-    let rhs = eval_expr_inner(
-        arena,
-        *arg_ids.get(1)?,
-        scope,
-        sink.as_deref_mut(),
-        diagnostics,
-    )?;
-    if !check_host_math_stage(op_name, &lhs, span, diagnostics)
-        || !check_host_math_stage(op_name, &rhs, span, diagnostics)
-    {
-        return None;
-    }
-
     match (lhs.as_const(), rhs.as_const()) {
         (Some(ConstValue::Quantity(a)), Some(ConstValue::Quantity(b))) => {
             if a.asset() != b.asset() {
@@ -2168,17 +2500,84 @@ fn eval_builtin_add_sub(
                 span,
             ))
         }
-        (Some(_), Some(_)) => {
-            check_symbolic_numeric_pair(op_name, &lhs, &rhs, span, diagnostics);
-            None
+        (Some(ConstValue::Int256(a)), Some(ConstValue::Int256(b))) => {
+            let res = match op {
+                AddSubOp::Add => a.checked_add(*b),
+                AddSubOp::Sub => a.checked_sub(*b),
+            };
+            let Some(v) = res else {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        format!("checked `{op_name}` overflowed/underflowed I256"),
+                    )
+                    .with_span(span),
+                );
+                return None;
+            };
+            Some(TypedValue::constant(
+                ConstValue::Int256(v),
+                IrType::Int256,
+                span,
+            ))
         }
         _ => {
-            if !check_symbolic_numeric_pair(op_name, &lhs, &rhs, span, diagnostics) {
-                return None;
+            if check_symbolic_numeric_pair(op_name, lhs, rhs, span, diagnostics) {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        format!("unsupported constant operands in `{op_name}`"),
+                    )
+                    .with_span(span),
+                );
             }
-            emit_checked_math_ssa(op_name, &[&lhs, &rhs], lhs.ty, span, sink, diagnostics)
+            None
         }
     }
+}
+
+fn eval_builtin_add_sub(
+    arena: &AstArena,
+    arg_ids: &[ExprId],
+    span: SourceSpan,
+    scope: EvalScope<'_>,
+    mut sink: Option<&mut SsaEvalSink<'_>>,
+    diagnostics: &mut DiagnosticEnvelope,
+    op: AddSubOp,
+) -> Option<TypedValue> {
+    let op_name = match op {
+        AddSubOp::Add => "add",
+        AddSubOp::Sub => "sub",
+    };
+    if !require_arity(op_name, 2, arg_ids.len(), span, diagnostics) {
+        return None;
+    }
+    let lhs = eval_expr_inner(
+        arena,
+        *arg_ids.first()?,
+        scope,
+        sink.as_deref_mut(),
+        diagnostics,
+    )?;
+    let rhs = eval_expr_inner(
+        arena,
+        *arg_ids.get(1)?,
+        scope,
+        sink.as_deref_mut(),
+        diagnostics,
+    )?;
+    if !check_host_math_stage(op_name, &lhs, span, diagnostics)
+        || !check_host_math_stage(op_name, &rhs, span, diagnostics)
+    {
+        return None;
+    }
+    if lhs.as_const().is_some() && rhs.as_const().is_some() {
+        return eval_const_add_sub(op, op_name, &lhs, &rhs, span, diagnostics);
+    }
+    if !check_symbolic_numeric_pair(op_name, &lhs, &rhs, span, diagnostics) {
+        return None;
+    }
+    emit_checked_math_ssa(op_name, &[&lhs, &rhs], lhs.ty, span, sink, diagnostics)
 }
 
 fn eval_mul_div_const_value(
@@ -2250,10 +2649,12 @@ fn eval_mul_div_const_value(
             ))
         }
         _ if a.as_const().is_none() || num.as_const().is_none() || den.as_const().is_none() => {
-            if !matches!(
-                a.ty,
-                IrType::Quantity { .. } | IrType::Uint256 | IrType::Shares { .. }
-            ) {
+            if is_descriptor_ref(a)
+                || !matches!(
+                    a.ty,
+                    IrType::Quantity { .. } | IrType::Uint256 | IrType::Shares { .. }
+                )
+            {
                 diagnostics.push(
                     Diagnostic::new(
                         DiagCode::E3004,
@@ -2436,10 +2837,12 @@ fn eval_builtin_apply_bps(
             ))
         }
         _ if amount.as_const().is_none() || bps_val.as_const().is_none() => {
-            if !matches!(
-                amount.ty,
-                IrType::Quantity { .. } | IrType::Uint256 | IrType::Shares { .. }
-            ) {
+            if is_descriptor_ref(&amount)
+                || !matches!(
+                    amount.ty,
+                    IrType::Quantity { .. } | IrType::Uint256 | IrType::Shares { .. }
+                )
+            {
                 diagnostics.push(
                     Diagnostic::new(
                         DiagCode::E3004,
@@ -2539,6 +2942,17 @@ fn eval_builtin_min_max(
             Some(TypedValue::constant(
                 ConstValue::Uint256(v),
                 IrType::Uint256,
+                span,
+            ))
+        }
+        (Some(ConstValue::Int256(a)), Some(ConstValue::Int256(b))) => {
+            let v = match op {
+                MinMaxOp::Min => (*a).min(*b),
+                MinMaxOp::Max => (*a).max(*b),
+            };
+            Some(TypedValue::constant(
+                ConstValue::Int256(v),
+                IrType::Int256,
                 span,
             ))
         }
@@ -4328,6 +4742,35 @@ fn eval_builtin_plan_compound_sweep(
             );
             return None;
         };
+        for (key, _) in entries {
+            let valid_key = matches!(
+                key,
+                ConstMapKey::String(k)
+                    if matches!(
+                        k.as_str(),
+                        "id" | "current_value"
+                            | "target_weight_bps"
+                            | "max_weight_bps"
+                            | "net_apy_bps"
+                    )
+            );
+            if !valid_key {
+                let rendered = match key {
+                    ConstMapKey::String(s) => s.as_str(),
+                    ConstMapKey::Asset { .. } => "<asset>",
+                };
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        format!(
+                            "unknown field `{rendered}` in `plan_compound_sweep` leg object; expected one of `id`, `current_value`, `target_weight_bps`, `max_weight_bps`, `net_apy_bps`"
+                        ),
+                    )
+                    .with_span(a5.span),
+                );
+                return None;
+            }
+        }
         let Some(ConstValue::String(leg_id)) = find_map_field(entries, "id") else {
             diagnostics.push(
                 Diagnostic::new(
@@ -4489,16 +4932,48 @@ fn eval_conditional(
 ) -> Option<TypedValue> {
     let span = args.span;
     let cond_v = eval_expr_inner(arena, args.cond_id, scope, sink.as_deref_mut(), diagnostics)?;
-    let then_v = eval_expr_inner(arena, args.then_id, scope, sink.as_deref_mut(), diagnostics)?;
-    let else_v = eval_expr_inner(arena, args.else_id, scope, sink.as_deref_mut(), diagnostics)?;
 
-    if cond_v.ty != IrType::Bool {
+    if cond_v.ty != IrType::Bool || is_null_const(&cond_v) {
         diagnostics.push(
             Diagnostic::new(
                 DiagCode::E3004,
-                format!("conditional predicate must be `bool`, got {:?}", cond_v.ty),
+                if is_null_const(&cond_v) {
+                    "conditional predicate must be `bool`, got `null`".to_owned()
+                } else {
+                    format!("conditional predicate must be `bool`, got {:?}", cond_v.ty)
+                },
             )
             .with_span(cond_v.span),
+        );
+        return None;
+    }
+
+    if let Some(ConstValue::Bool(b)) = cond_v.as_const() {
+        let taken_id = if *b { args.then_id } else { args.else_id };
+        let mut chosen = eval_expr_inner(arena, taken_id, scope, sink, diagnostics)?;
+        chosen.stage = cond_v.stage.join(chosen.stage);
+        chosen.provenance =
+            join_provenance(&cond_v.provenance, &chosen.provenance, span, diagnostics)?;
+        chosen.availability = chosen.provenance.primary_availability();
+        chosen.effects = cond_v.effects.union(chosen.effects);
+        chosen.span = span;
+        return Some(chosen);
+    }
+
+    let then_v = eval_expr_inner(arena, args.then_id, scope, sink.as_deref_mut(), diagnostics)?;
+    let else_v = eval_expr_inner(arena, args.else_id, scope, sink.as_deref_mut(), diagnostics)?;
+
+    if is_null_const(&then_v)
+        || is_null_const(&else_v)
+        || is_descriptor_ref(&then_v)
+        || is_descriptor_ref(&else_v)
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "runtime conditional `select` cannot return `null` or descriptor references (`asset.*`/`position.*`)",
+            )
+            .with_span(span),
         );
         return None;
     }
@@ -4532,17 +5007,6 @@ fn eval_conditional(
         return None;
     }
 
-    if let Some(ConstValue::Bool(b)) = cond_v.as_const() {
-        let mut chosen = if *b { then_v } else { else_v };
-        chosen.stage = cond_v.stage.join(chosen.stage);
-        chosen.provenance =
-            join_provenance(&cond_v.provenance, &chosen.provenance, span, diagnostics)?;
-        chosen.availability = chosen.provenance.primary_availability();
-        chosen.effects = cond_v.effects.union(chosen.effects);
-        chosen.span = span;
-        return Some(chosen);
-    }
-
     emit_checked_math_ssa(
         "select",
         &[&cond_v, &then_v, &else_v],
@@ -4573,7 +5037,12 @@ fn eval_unary(
             emit_checked_math_ssa("not", &[&val], IrType::Bool, span, sink, diagnostics)
         }
         (UnaryOpKind::Neg, Some(ConstValue::Uint256(u))) => {
-            let Some(i) = I256::try_from(*u).ok().and_then(I256::checked_neg) else {
+            let negated = if *u == I256::MIN.unsigned_abs() {
+                Some(I256::MIN)
+            } else {
+                I256::try_from(*u).ok().and_then(I256::checked_neg)
+            };
+            let Some(i) = negated else {
                 diagnostics.push(
                     Diagnostic::new(DiagCode::E3004, "unary negation overflowed I256")
                         .with_span(span),
@@ -4622,10 +5091,40 @@ fn eval_binary(
 ) -> Option<TypedValue> {
     let span = args.span;
     let lhs = eval_expr_inner(arena, args.lhs_id, scope, sink.as_deref_mut(), diagnostics)?;
+    if !check_host_math_stage("binary_op", &lhs, span, diagnostics) {
+        return None;
+    }
+
+    if matches!(args.op, BinaryOpKind::And | BinaryOpKind::Or) {
+        if lhs.ty != IrType::Bool || is_null_const(&lhs) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "logical operator requires boolean operands",
+                )
+                .with_span(lhs.span),
+            );
+            return None;
+        }
+        let short_circuit = matches!(
+            (args.op, lhs.as_const()),
+            (BinaryOpKind::And, Some(ConstValue::Bool(false)))
+                | (BinaryOpKind::Or, Some(ConstValue::Bool(true)))
+        );
+        if short_circuit {
+            let mut out = lhs;
+            out.span = span;
+            return Some(out);
+        }
+        let rhs = eval_expr_inner(arena, args.rhs_id, scope, sink.as_deref_mut(), diagnostics)?;
+        if !check_host_math_stage("binary_op", &rhs, span, diagnostics) {
+            return None;
+        }
+        return eval_binary_logic(args.op, &lhs, &rhs, span, sink, diagnostics);
+    }
+
     let rhs = eval_expr_inner(arena, args.rhs_id, scope, sink.as_deref_mut(), diagnostics)?;
-    if !check_host_math_stage("binary_op", &lhs, span, diagnostics)
-        || !check_host_math_stage("binary_op", &rhs, span, diagnostics)
-    {
+    if !check_host_math_stage("binary_op", &rhs, span, diagnostics) {
         return None;
     }
 
@@ -4656,6 +5155,26 @@ fn eval_binary_equality(
     sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
+    if is_null_const(lhs) != is_null_const(rhs) {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "cannot compare `null` with a non-null value",
+            )
+            .with_span(span),
+        );
+        return None;
+    }
+    if is_descriptor_ref(lhs) != is_descriptor_ref(rhs) {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "cannot compare a descriptor reference (`asset.*`/`position.*`) with a value",
+            )
+            .with_span(span),
+        );
+        return None;
+    }
     if let (IrType::Quantity { asset: a }, IrType::Quantity { asset: b }) = (lhs.ty, rhs.ty)
         && a != b
     {
@@ -4701,7 +5220,8 @@ fn eval_binary_logic(
     sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    if lhs.ty != IrType::Bool || rhs.ty != IrType::Bool {
+    if lhs.ty != IrType::Bool || rhs.ty != IrType::Bool || is_null_const(lhs) || is_null_const(rhs)
+    {
         diagnostics.push(
             Diagnostic::new(
                 DiagCode::E3004,
@@ -4765,6 +5285,89 @@ fn eval_binary_arith_symbolic(
     emit_checked_math_ssa(op_name, &[lhs, rhs], lhs.ty, span, sink, diagnostics)
 }
 
+fn eval_binary_arith_int256(
+    op: BinaryOpKind,
+    a: I256,
+    b: I256,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    let res = match op {
+        BinaryOpKind::Plus => a.checked_add(b),
+        BinaryOpKind::Minus => a.checked_sub(b),
+        BinaryOpKind::Mul => a.checked_mul(b),
+        BinaryOpKind::Div => a.checked_div(b),
+        BinaryOpKind::Mod => a.checked_rem(b),
+        _ => None,
+    };
+    let Some(v) = res else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "checked I256 arithmetic failed (overflow, underflow, or division by zero)",
+            )
+            .with_span(span),
+        );
+        return None;
+    };
+    Some(TypedValue::constant(
+        ConstValue::Int256(v),
+        IrType::Int256,
+        span,
+    ))
+}
+
+fn eval_binary_arith_quantity(
+    op: BinaryOpKind,
+    a: Quantity<AssetId>,
+    b: Quantity<AssetId>,
+    lhs_span: SourceSpan,
+    rhs_span: SourceSpan,
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    if a.asset() != b.asset() {
+        diagnostics.push(asset_mismatch_diag(
+            a.asset(),
+            b.asset(),
+            lhs_span,
+            rhs_span,
+        ));
+        return None;
+    }
+    let res = match op {
+        BinaryOpKind::Plus => a.checked_add(b),
+        BinaryOpKind::Minus => a.checked_sub(b),
+        _ => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "cannot multiply two `Quantity<Asset>` values directly; use `mul_div_down` / `mul_div_up`",
+                )
+                .with_span(span),
+            );
+            return None;
+        }
+    };
+    match res {
+        Ok(q) => Some(TypedValue::constant(
+            ConstValue::Quantity(q),
+            IrType::Quantity { asset: q.asset() },
+            span,
+        )),
+        Err(err) => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("checked quantity arithmetic failed: {err}"),
+                )
+                .with_span(span),
+            );
+            None
+        }
+    }
+}
+
 fn eval_binary_arith(
     op: BinaryOpKind,
     lhs: &TypedValue,
@@ -4773,6 +5376,21 @@ fn eval_binary_arith(
     sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
+    if is_descriptor_ref(lhs) || is_descriptor_ref(rhs) {
+        let bad_span = if is_descriptor_ref(lhs) {
+            lhs.span
+        } else {
+            rhs.span
+        };
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                "descriptor reference (`asset.*` / `position.*`) cannot be used as an arithmetic operand",
+            )
+            .with_span(bad_span),
+        );
+        return None;
+    }
     // Enforce explicit rounding on division of monetary `Quantity<Asset>`!
     if matches!(op, BinaryOpKind::Div | BinaryOpKind::Mod)
         && matches!(lhs.ty, IrType::Quantity { .. })
@@ -4789,46 +5407,7 @@ fn eval_binary_arith(
 
     match (lhs.as_const(), rhs.as_const()) {
         (Some(ConstValue::Quantity(a)), Some(ConstValue::Quantity(b))) => {
-            if a.asset() != b.asset() {
-                diagnostics.push(asset_mismatch_diag(
-                    a.asset(),
-                    b.asset(),
-                    lhs.span,
-                    rhs.span,
-                ));
-                return None;
-            }
-            let res = match op {
-                BinaryOpKind::Plus => a.checked_add(*b),
-                BinaryOpKind::Minus => a.checked_sub(*b),
-                _ => {
-                    diagnostics.push(
-                        Diagnostic::new(
-                            DiagCode::E3004,
-                            "cannot multiply two `Quantity<Asset>` values directly; use `mul_div_down` / `mul_div_up`",
-                        )
-                        .with_span(span),
-                    );
-                    return None;
-                }
-            };
-            match res {
-                Ok(q) => Some(TypedValue::constant(
-                    ConstValue::Quantity(q),
-                    IrType::Quantity { asset: q.asset() },
-                    span,
-                )),
-                Err(err) => {
-                    diagnostics.push(
-                        Diagnostic::new(
-                            DiagCode::E3004,
-                            format!("checked quantity arithmetic failed: {err}"),
-                        )
-                        .with_span(span),
-                    );
-                    None
-                }
-            }
+            eval_binary_arith_quantity(op, *a, *b, lhs.span, rhs.span, span, diagnostics)
         }
         (Some(ConstValue::Uint256(a)), Some(ConstValue::Uint256(b))) => {
             let res = match op {
@@ -4854,6 +5433,9 @@ fn eval_binary_arith(
                 IrType::Uint256,
                 span,
             ))
+        }
+        (Some(ConstValue::Int256(a)), Some(ConstValue::Int256(b))) => {
+            eval_binary_arith_int256(op, *a, *b, span, diagnostics)
         }
         _ if lhs.as_const().is_none() || rhs.as_const().is_none() => {
             eval_binary_arith_symbolic(op, lhs, rhs, span, sink, diagnostics)
@@ -4984,6 +5566,38 @@ fn eval_for_map_key(
     }
 }
 
+fn eval_for_predicate(
+    arena: &AstArena,
+    cond_expr: ExprId,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<bool> {
+    let pred = eval_expr_in_scope(arena, cond_expr, scope, diagnostics)?;
+    match pred.as_const() {
+        Some(ConstValue::Bool(b)) => Some(*b),
+        Some(_) => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "`for` comprehension `if` predicate must evaluate to a `bool`",
+                )
+                .with_span(pred.span),
+            );
+            None
+        }
+        None => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E4002,
+                    "`for` comprehension `if` predicate must be a compile-time constant `bool`",
+                )
+                .with_span(pred.span),
+            );
+            None
+        }
+    }
+}
+
 fn eval_for_expr(
     arena: &AstArena,
     args: &ForExprArgs,
@@ -5037,6 +5651,9 @@ fn eval_for_expr(
     };
 
     for (idx, item) in items.into_iter().enumerate() {
+        if !charge_eval_step(scope, args.span, diagnostics) {
+            return None;
+        }
         let item_ty = infer_const_type(&item);
         let item_tv = TypedValue::constant(item, item_ty, args.span);
         let key_tv = key_var.map(|_| {
@@ -5049,11 +5666,10 @@ fn eval_for_expr(
         });
         let iter_scope = scope.with_loop(val_var, &item_tv, key_var, key_tv.as_ref());
 
-        if let Some(cond_expr) = args.cond {
-            let pred = eval_expr_in_scope(arena, cond_expr, iter_scope, diagnostics)?;
-            if !matches!(pred.as_const(), Some(ConstValue::Bool(true))) {
-                continue;
-            }
+        if let Some(cond_expr) = args.cond
+            && !eval_for_predicate(arena, cond_expr, iter_scope, diagnostics)?
+        {
+            continue;
         }
         let projected = eval_expr_in_scope(arena, args.value_expr, iter_scope, diagnostics)?;
         let proj_span = projected.span;
@@ -5164,6 +5780,23 @@ pub(crate) fn encode_const_canonical(val: &ConstValue) -> Vec<u8> {
     out
 }
 
+fn write_len_prefixed_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn write_len_prefixed_const(val: &ConstValue, out: &mut Vec<u8>) {
+    let len_pos = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    let start = out.len();
+    encode_const_canonical_into(val, out);
+    let len = u32::try_from(out.len().saturating_sub(start)).unwrap_or(u32::MAX);
+    if let Some(slot) = out.get_mut(len_pos..start) {
+        slot.copy_from_slice(&len.to_le_bytes());
+    }
+}
+
 fn encode_const_canonical_into(val: &ConstValue, out: &mut Vec<u8>) {
     match val {
         ConstValue::Null => out.push(0),
@@ -5219,34 +5852,45 @@ fn encode_const_canonical_into(val: &ConstValue, out: &mut Vec<u8>) {
             ..
         } => {
             out.push(12);
-            out.extend_from_slice(name.as_bytes());
-            out.push(b':');
+            write_len_prefixed_bytes(out, name.as_bytes());
             let _ = write!(out, "{receipt_asset}");
         }
         ConstValue::List(items) => {
             out.push(13);
+            let count = u32::try_from(items.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&count.to_le_bytes());
             for item in items {
-                let len_pos = out.len();
-                out.extend_from_slice(&[0u8; 4]);
-                let start = out.len();
-                encode_const_canonical_into(item, out);
-                let len = u32::try_from(out.len().saturating_sub(start)).unwrap_or(u32::MAX);
-                if let Some(slot) = out.get_mut(len_pos..start) {
-                    slot.copy_from_slice(&len.to_le_bytes());
-                }
+                write_len_prefixed_const(item, out);
             }
         }
         ConstValue::Map(entries) => {
             out.push(14);
+            let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&count.to_le_bytes());
             for (k, v) in entries {
                 match k {
-                    ConstMapKey::String(s) => out.extend_from_slice(s.as_bytes()),
-                    ConstMapKey::Asset { asset_id, .. } => {
-                        let _ = write!(out, "{asset_id}");
+                    ConstMapKey::String(s) => {
+                        out.push(0);
+                        write_len_prefixed_bytes(out, s.as_bytes());
+                    }
+                    ConstMapKey::Asset {
+                        asset_id,
+                        source_position,
+                        ..
+                    } => {
+                        out.push(1);
+                        let rendered = asset_id.to_string();
+                        write_len_prefixed_bytes(out, rendered.as_bytes());
+                        match source_position {
+                            Some(pos) => {
+                                out.push(1);
+                                write_len_prefixed_bytes(out, pos.as_bytes());
+                            }
+                            None => out.push(0),
+                        }
                     }
                 }
-                out.push(b'=');
-                encode_const_canonical_into(v, out);
+                write_len_prefixed_const(v, out);
             }
         }
     }

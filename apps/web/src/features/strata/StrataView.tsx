@@ -10,12 +10,13 @@
  * - Expand / collapse controls live in the table header row.
  * - Sticky `<tfoot>`: "Owned total … · look-through not summed" (0 double-counting).
  * - Composition bars (principal / yield / incentives / fees / debt) with an inline legend.
- * - Layer Attribution inspector is the ONLY elevated card. Owned PnL is computed honestly as
+ * - The ownership summary precedes the interactive claim path and inline Layer Attribution.
+ *   Owned PnL is computed as
  *   NAV_end − NAV_start − net contributions and reconciled against backend realized + unrealized;
  *   look-through layers show "n/a — look-through (not owned)".
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusBadge, StatusGlyph } from "@/components/glacier/StatusGlyph";
 import {
@@ -24,19 +25,17 @@ import {
   OfflineStateCard,
 } from "@/components/glacier/BrandArt";
 import {
-  EditorialSheet,
   HairlineRows,
-  MuseumLabel,
-  PageHeader,
   type HairlineRow,
 } from "@/components/glacier/Surfaces";
 import { Amount, SvgPatternsDefs } from "@/components/glacier/FinancialPrimitives";
 import { fetchPortfolioPositions } from "@/lib/api/client";
 import type { ApiResult, PortfolioData, StrataNodeData } from "@/lib/api/types";
 import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
-import { formatBps, formatDecimalString, type AppLocale } from "@/lib/format/amount";
+import { formatBps, formatDecimalString, formatInteger, type AppLocale } from "@/lib/format/amount";
 import { humanizeIdentifier } from "@/lib/format/evm";
 import type { MessageKey } from "@/lib/i18n/messages";
+import "./strata.css";
 
 /** Horizontal indent per tree level (px); the toggle is 24px so its centre sits at +12px. */
 const INDENT = 20;
@@ -54,6 +53,34 @@ function collectAllExpandableIds(nodes: readonly StrataNodeData[]): string[] {
   };
   walk(nodes);
   return ids;
+}
+
+function findNodeLineage(nodes: readonly StrataNodeData[], id: string | null): StrataNodeData[] {
+  if (id === null) return [];
+  for (const node of nodes) {
+    if (node.positionId === id) return [node];
+    const descendants = findNodeLineage(node.children, id);
+    if (descendants.length > 0) return [node, ...descendants];
+  }
+  return [];
+}
+
+function findFirstOwnedId(nodes: readonly StrataNodeData[]): string | null {
+  for (const node of nodes) {
+    if (!node.isLookThroughOnly) return node.positionId;
+    const nested = findFirstOwnedId(node.children);
+    if (nested) return nested;
+  }
+  return nodes[0]?.positionId ?? null;
+}
+
+function visibleSelection(
+  tree: readonly StrataNodeData[],
+  id: string | null,
+  expanded: ReadonlySet<string>,
+): StrataNodeData | null {
+  const lineage = findNodeLineage(tree, id);
+  return lineage.find((node) => !expanded.has(node.positionId)) ?? lineage.at(-1) ?? tree[0] ?? null;
 }
 
 function gatherSubtreeWarnings(node: StrataNodeData): { hasCaution: boolean; hasDebt: boolean } {
@@ -233,7 +260,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
       : new Set(),
   );
   const [selectedId, setSelectedId] = useState<string | null>(() =>
-    initialResult.ok ? (initialResult.data.strataTree[0]?.positionId ?? null) : null,
+    initialResult.ok ? findFirstOwnedId(initialResult.data.strataTree) : null,
   );
 
   const refresh = useCallback(async () => {
@@ -241,7 +268,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
     setResult(fresh);
     if (fresh.ok) {
       setExpandedIds(new Set(collectAllExpandableIds(fresh.data.strataTree)));
-      setSelectedId((prev) => prev ?? fresh.data.strataTree[0]?.positionId ?? null);
+      setSelectedId((prev) => prev ?? findFirstOwnedId(fresh.data.strataTree));
     }
   }, []);
 
@@ -252,7 +279,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
       setResult(fresh);
       if (fresh.ok) {
         setExpandedIds(new Set(collectAllExpandableIds(fresh.data.strataTree)));
-        setSelectedId((prev) => prev ?? fresh.data.strataTree[0]?.positionId ?? null);
+        setSelectedId((prev) => prev ?? findFirstOwnedId(fresh.data.strataTree));
       }
     });
     return () => {
@@ -260,17 +287,35 @@ export function StrataView({ initialResult }: StrataViewProps) {
     };
   }, []);
 
+  const treeControlPrefix = useId();
+  const treeControlId = (id: string) => `${treeControlPrefix}-${encodeURIComponent(id)}`;
+  const followClaimPath = (id: string) => {
+    setSelectedId(id);
+    const control = document.getElementById(treeControlId(id));
+    control?.scrollIntoView({ block: "nearest" });
+    control?.focus({ preventScroll: true });
+  };
+
   const isDemo = result.ok && result.source === "demo";
   const tree = useMemo(() => (result.ok ? result.data.strataTree : []), [result]);
   const baseCurrency = result.ok ? result.data.baseCurrency : "USDC";
 
+  const changeExpansion = (next: ReadonlySet<string>) => {
+    setExpandedIds(next);
+    setSelectedId(visibleSelection(tree, selectedNode?.positionId ?? null, next)?.positionId ?? null);
+  };
+
   const toggleExpand = (id: string) => {
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+    const next = new Set(expandedIds);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    changeExpansion(next);
+  };
+
+  const focusInspector = () => {
+    const inspector = document.getElementById("strata-layer-inspector");
+    inspector?.scrollIntoView({ block: "start" });
+    inspector?.focus({ preventScroll: true });
   };
 
   const visibleRows = useMemo(() => {
@@ -288,17 +333,96 @@ export function StrataView({ initialResult }: StrataViewProps) {
     return rows;
   }, [tree, expandedIds]);
 
-  const selectedNode = useMemo(() => {
-    const find = (list: readonly StrataNodeData[]): StrataNodeData | null => {
+  const parentById = useMemo(() => {
+    const parents = new Map<string, string>();
+    const walk = (list: readonly StrataNodeData[], parentId: string | null) => {
       for (const n of list) {
-        if (n.positionId === selectedId) return n;
-        const sub = find(n.children);
-        if (sub) return sub;
+        if (parentId !== null) parents.set(n.positionId, parentId);
+        walk(n.children, n.positionId);
       }
-      return null;
     };
-    return find(tree) ?? tree[0] ?? null;
-  }, [tree, selectedId]);
+    walk(tree, null);
+    return parents;
+  }, [tree]);
+
+  const onTreeKeyDown = (ev: React.KeyboardEvent, rowIndex: number, node: StrataNodeData) => {
+    const hasChildren = node.children.length > 0;
+    const isExpanded = expandedIds.has(node.positionId);
+    const focusRow = (targetId: string) => {
+      setSelectedId(targetId);
+      window.requestAnimationFrame(() => {
+        const el = document.getElementById(treeControlId(targetId));
+        el?.scrollIntoView({ block: "nearest" });
+        el?.focus({ preventScroll: true });
+      });
+    };
+
+    switch (ev.key) {
+      case "ArrowDown": {
+        const next = visibleRows[rowIndex + 1];
+        if (!next) return;
+        ev.preventDefault();
+        focusRow(next.node.positionId);
+        return;
+      }
+      case "ArrowUp": {
+        const prev = visibleRows[rowIndex - 1];
+        if (!prev) return;
+        ev.preventDefault();
+        focusRow(prev.node.positionId);
+        return;
+      }
+      case "ArrowRight": {
+        if (!hasChildren) return;
+        ev.preventDefault();
+        if (!isExpanded) {
+          const next = new Set(expandedIds);
+          next.add(node.positionId);
+          changeExpansion(next);
+        } else {
+          const firstChild = visibleRows[rowIndex + 1];
+          if (firstChild) focusRow(firstChild.node.positionId);
+        }
+        return;
+      }
+      case "ArrowLeft": {
+        if (hasChildren && isExpanded) {
+          ev.preventDefault();
+          const next = new Set(expandedIds);
+          next.delete(node.positionId);
+          changeExpansion(next);
+          return;
+        }
+        const parentId = parentById.get(node.positionId);
+        if (parentId) {
+          ev.preventDefault();
+          focusRow(parentId);
+        }
+        return;
+      }
+      case "Home": {
+        const first = visibleRows[0];
+        if (!first) return;
+        ev.preventDefault();
+        focusRow(first.node.positionId);
+        return;
+      }
+      case "End": {
+        const last = visibleRows[visibleRows.length - 1];
+        if (!last) return;
+        ev.preventDefault();
+        focusRow(last.node.positionId);
+        return;
+      }
+      default:
+        return;
+    }
+  };
+
+  const selectedNode = useMemo(
+    () => visibleSelection(tree, selectedId, expandedIds),
+    [tree, selectedId, expandedIds],
+  );
 
   // Inherited maturity flags stay on the layer that actually matures (e.g. the Pendle PT).
   const selectedLayerFlags = selectedNode
@@ -308,8 +432,6 @@ export function StrataView({ initialResult }: StrataViewProps) {
     : [];
 
   const ownedTotals = useMemo(() => {
-    let mark = 0;
-    let exit = 0;
     let yieldSum = 0;
     let count = 0;
     let minHf: number | null = null;
@@ -318,24 +440,21 @@ export function StrataView({ initialResult }: StrataViewProps) {
       for (const n of list) {
         if (!n.isLookThroughOnly) {
           count += 1;
-          mark += Number(n.markBase ?? "0");
-          exit += Number(n.exitBase ?? "0");
           yieldSum += Number(n.yieldBase);
-        }
-        if (n.healthFactorBps !== null) {
-          minHf = minHf === null ? n.healthFactorBps : Math.min(minHf, n.healthFactorBps);
+          if (n.healthFactorBps !== null) {
+            minHf = minHf === null ? n.healthFactorBps : Math.min(minHf, n.healthFactorBps);
+          }
         }
         walk(n.children);
       }
     };
     walk(tree);
-    const gapBps = mark > 0 ? Math.round(((mark - exit) / mark) * 10000) : 0;
-    return { mark, exit, yieldSum, gapBps, count, minHf };
+    return { yieldSum, count, minHf };
   }, [tree]);
 
   if (!result.ok) {
     return (
-      <div key="strata-offline" className="space-y-6">
+      <div key="strata-offline" className="workbench-content workbench-route-content space-y-6">
         <OfflineStateCard
           onRetry={refresh}
           status={result.status}
@@ -348,7 +467,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
 
   if (tree.length === 0 || !selectedNode) {
     return (
-      <div key="strata-empty" className="space-y-6">
+      <div key="strata-empty" className="workbench-content workbench-route-content space-y-6">
         {isDemo && <DemoModeBanner />}
         <EmptyStateCard
           title={t("strata.emptyTitle")}
@@ -359,6 +478,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
     );
   }
 
+  const { valuation } = result.data;
   const formatHealth = (bps: number): string =>
     formatDecimalString((bps / 10000).toFixed(2), {
       locale,
@@ -369,7 +489,10 @@ export function StrataView({ initialResult }: StrataViewProps) {
   // Honest owned PnL: NAV_end − NAV_start − net contributions (NAV_start = 0 since open, and the
   // backend principal is the cumulative net contribution). Look-through layers are not owned.
   const isOwned = !selectedNode.isLookThroughOnly;
-  const navEnd = selectedNode.markBase !== null ? Number(selectedNode.markBase) : null;
+  const claimPath = findNodeLineage(tree, selectedNode.positionId);
+  const selectedMark = selectedNode.markOutcome === "valued" ? selectedNode.markBase : null;
+  const selectedExit = selectedNode.unwindOutcome === "valued" ? selectedNode.exitBase : null;
+  const navEnd = selectedMark === null ? null : Number(selectedMark);
   const netContributions = Number(selectedNode.principalBase);
   const ownedPnl =
     isOwned && navEnd !== null && Number.isFinite(navEnd) && Number.isFinite(netContributions)
@@ -382,11 +505,76 @@ export function StrataView({ initialResult }: StrataViewProps) {
   const pnlReconciled =
     ownedPnl !== null && backendPnl !== null ? Math.abs(ownedPnl - backendPnl) < 0.005 : null;
 
+  const selectedSignedFees =
+    Math.abs(Number(selectedNode.feesBase)) > 0
+      ? (-Math.abs(Number(selectedNode.feesBase))).toFixed(2)
+      : "0.00";
+  const selectedCompositionAria = `${t("strata.colStrata")}: ${t("strata.colPrincipal")} ${formatDecimalString(selectedNode.principalBase, { locale })}, ${t("strata.colYield")} ${formatDecimalString(selectedNode.yieldBase, { locale })}, ${t("strata.colIncentives")} ${formatDecimalString(selectedNode.incentivesBase, { locale })}, ${t("strata.colFees")} ${formatDecimalString(selectedSignedFees, { locale, signed: true })}`;
+
   const attributionRows: HairlineRow[] = [
     {
-      id: "custody",
-      term: t("strata.custody"),
-      detail: isOwned ? t("strata.custodyOwned") : t("strata.custodyLookThrough"),
+      id: "mark",
+      term: t("strata.colMark"),
+      detail: <Amount value={selectedMark} outcome={selectedNode.markOutcome} denom={selectedNode.baseCurrency} className="type-body-sm" />,
+    },
+    {
+      id: "exit",
+      term: t("strata.colExit"),
+      detail: <Amount value={selectedExit} outcome={selectedNode.unwindOutcome} denom={selectedNode.baseCurrency} className="type-body-sm" />,
+    },
+    {
+      id: "gap",
+      term: t("strata.colGap"),
+      detail: (
+        <span data-ui-number="true" className="type-body-sm text-ink-2">
+          {selectedNode.gapBps !== null &&
+          selectedMark !== null &&
+          selectedExit !== null
+            ? formatBps(selectedNode.gapBps, locale, { decimals: 0 })
+            : "—"}
+        </span>
+      ),
+    },
+    {
+      id: "health",
+      term: t("strata.colHealth"),
+      detail:
+        selectedNode.healthFactorBps !== null ? (
+          <StatusBadge
+            state={
+              selectedNode.healthFactorBps < RISK_THRESHOLDS.healthCriticalBps
+                ? "critical"
+                : selectedNode.healthFactorBps < RISK_THRESHOLDS.healthCautionBps
+                  ? "caution"
+                  : "succeeded"
+            }
+            label={formatHealth(selectedNode.healthFactorBps)}
+            tone={
+              selectedNode.healthFactorBps < RISK_THRESHOLDS.healthCriticalBps
+                ? "garnet"
+                : selectedNode.healthFactorBps < RISK_THRESHOLDS.healthCautionBps
+                  ? "saffron"
+                  : "lagoon"
+            }
+          />
+        ) : (
+          <span className="text-ink-3">—</span>
+        ),
+    },
+    {
+      id: "composition",
+      term: t("strata.colStrata"),
+      detail: (
+        <InlineStrataBar
+          principal={Number(selectedNode.principalBase)}
+          yieldVal={Number(selectedNode.yieldBase)}
+          incentives={Number(selectedNode.incentivesBase)}
+          fees={Number(selectedNode.feesBase)}
+          debt={Number(selectedNode.debtBase)}
+          idSuffix={`insp-${selectedNode.positionId}`}
+          ariaLabel={selectedCompositionAria}
+        />
+      ),
     },
     {
       id: "receipt",
@@ -439,7 +627,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
           term: t("strata.navEnd"),
           detail: (
             <Amount
-              value={selectedNode.markBase}
+              value={selectedMark}
               outcome={selectedNode.markOutcome}
               denom={selectedNode.baseCurrency}
               className="type-body-sm"
@@ -470,7 +658,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                 id: "backend",
                 term: t("strata.pnlBackendCheck"),
                 detail: (
-                  <span className="inline-flex items-baseline gap-1.5">
+                  <span className="inline-flex max-w-full flex-wrap items-baseline justify-end gap-x-1.5 gap-y-0.5">
                     <Amount
                       value={backendPnl.toFixed(2)}
                       denom={selectedNode.baseCurrency}
@@ -507,77 +695,138 @@ export function StrataView({ initialResult }: StrataViewProps) {
   ];
 
   return (
-    <div key="strata-live" className="space-y-6">
-      {isDemo && <DemoModeBanner />}
+    <div key="strata-live" className="strata-workbench">
+      <header className="operate-hero-band strata-overview">
+        <div className="workbench-content operate-hero-inner strata-overview-inner">
+          <div className="min-w-0">
+            <h1 className="type-page-title">{t("strata.titleLead")}</h1>
+            <p className="operate-hero-subtitle">{t("strata.overviewDescription")}</p>
+          </div>
+          <div className="strata-owned-summary operate-glass-tray" data-testid="strata-owned-summary">
+            <h2 className="strata-owned-heading">
+              {t("fin.ownedClaimsOnly")} · {formatInteger(ownedTotals.count, locale)}
+            </h2>
+            <dl>
+              <div>
+                <dt>{t("strata.colMark")}</dt>
+                <dd><Amount value={valuation.markBase} denom={baseCurrency} /></dd>
+              </div>
+              <div>
+                <dt>{t("strata.colExit")}</dt>
+                <dd><Amount value={valuation.exitBase} denom={baseCurrency} /></dd>
+              </div>
+              <div>
+                <dt>{t("strata.colGap")}</dt>
+                <dd data-ui-number="true" className="strata-summary-gap">
+                  {valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 0 })}
+                </dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </header>
 
-      <PageHeader title={t("strata.titleLead")} subtitle={t("strata.titleContext")} />
+      <div className="workbench-content workbench-route-content space-y-5">
+        {isDemo && <DemoModeBanner />}
+        {valuation.unvaluedCount > 0 && (
+          <p className="flex items-start gap-2 type-body-sm text-ink-2" data-testid="strata-unvalued">
+            <StatusGlyph state="incomplete" size={16} decorative />
+            <span>{t("fleet.fig.unvalued")} · {formatInteger(valuation.unvaluedCount, locale)}</span>
+          </p>
+        )}
 
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12 items-start">
-        {/* Recursive Strata TreeGrid (9 cols) */}
-        <EditorialSheet className="xl:col-span-9 min-w-0 space-y-3">
-          <div
-            tabIndex={0}
-            role="region"
-            aria-label={t("strata.treeLabel")}
-            className="overflow-x-auto max-h-144"
-          >
-            <table
-              role="treegrid"
+        <div className="strata-analysis">
+          <section aria-labelledby="strata-claims-heading" className="strata-claim-field min-w-0">
+            <div className="strata-claim-head">
+              <h2 id="strata-claims-heading" className="strata-plate-heading">{t("strata.claimsTitle")}</h2>
+              <nav aria-label={t("strata.claimPath")} className="strata-branch">
+                <ol>
+                  {claimPath.map((node) => {
+                    const current = node.positionId === selectedNode.positionId;
+                    return (
+                      <li key={node.positionId} data-owned={!node.isLookThroughOnly}>
+                        <button
+                          type="button"
+                          title={node.label}
+                          aria-label={node.label}
+                          aria-pressed={current}
+                          data-testid={`strata-branch-${node.positionId}`}
+                          onClick={() => followClaimPath(node.positionId)}
+                        >
+                          {node.layerKind === "funding_root" ? t("strata.pathFunding") : humanizeIdentifier(node.protocol)}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ol>
+                <p className="strata-branch-ownership">
+                  {isOwned ? t("strata.custodyOwned") : t("strata.custodyLookThrough")}
+                </p>
+              </nav>
+            </div>
+            <div
+              tabIndex={0}
+              role="region"
               aria-label={t("strata.treeLabel")}
-              data-testid="strata-treegrid"
-              className="w-full min-w-176 table-fixed border-collapse text-start"
+              className="strata-claim-scroll firn-scroll-y-cue overflow-x-auto max-h-144"
             >
-              <colgroup>
-                {/* Label column: minmax(21rem, 38%) intent — roomy columns so headers never collide. */}
-                <col style={{ width: "max(21rem, 38%)" }} />
-                <col style={{ width: "11%" }} />
-                <col style={{ width: "14%" }} />
-                <col style={{ width: "7%" }} />
-                <col style={{ width: "10%" }} />
-                <col style={{ width: "8%" }} />
-                <col style={{ width: "12%" }} />
-              </colgroup>
-              <thead className="sticky top-0 z-10 bg-paper">
+              <table
+                role="treegrid"
+                aria-label={t("strata.treeLabel")}
+                data-testid="strata-treegrid"
+                className="portfolio-claims w-full md:min-w-176 table-fixed border-collapse text-start"
+              >
+                <colgroup>
+                  {/* Label column: minmax(20rem, 36%) intent — roomy columns with clear numeric gutters. */}
+                  <col style={{ width: "max(20rem, 36%)" }} />
+                  <col style={{ width: "12%" }} />
+                  <col style={{ width: "14%" }} />
+                  <col style={{ width: "7%" }} />
+                  <col style={{ width: "10%" }} />
+                  <col style={{ width: "9%" }} />
+                  <col style={{ width: "12%" }} />
+                </colgroup>
+                <thead className="strata-table-head sticky top-0 z-20">
                 <tr className="border-b border-rule">
                   <th className="py-2.5 ps-3 pe-2 type-th text-start">
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="truncate">{t("strata.colPosition")}</span>
                       <span className="flex shrink-0 items-center gap-3">
                         <button
                           type="button"
                           data-testid="strata-expand-all"
-                          onClick={() => setExpandedIds(new Set(collectAllExpandableIds(tree)))}
-                          className="type-caption font-medium text-glacier hover:underline underline-offset-4 whitespace-nowrap"
+                          onClick={() => changeExpansion(new Set(collectAllExpandableIds(tree)))}
+                          className="portfolio-claims-action type-caption font-medium text-glacier hover:underline underline-offset-4 whitespace-nowrap"
                         >
                           {t("strata.expandShort")}
                         </button>
                         <button
                           type="button"
                           data-testid="strata-collapse-all"
-                          onClick={() => setExpandedIds(new Set())}
-                          className="type-caption font-medium text-glacier hover:underline underline-offset-4 whitespace-nowrap"
+                          onClick={() => changeExpansion(new Set())}
+                          className="portfolio-claims-action type-caption font-medium text-glacier hover:underline underline-offset-4 whitespace-nowrap"
                         >
                           {t("strata.collapseShort")}
                         </button>
                       </span>
                     </div>
                   </th>
-                  <th className="py-2.5 pe-2 type-th text-end whitespace-nowrap">
+                  <th className="py-2.5 pe-3 type-th text-end whitespace-nowrap">
                     {t("strata.colMark")} ({baseCurrency})
                   </th>
-                  <th className="py-2.5 pe-2 type-th text-end whitespace-nowrap">
+                  <th className="py-2.5 pe-3 type-th text-end whitespace-nowrap">
                     {t("strata.colExit")} ({baseCurrency})
                   </th>
-                  <th className="py-2.5 pe-2 type-th text-end">{t("strata.colGap")}</th>
-                  <th className="py-2.5 pe-2 type-th text-end whitespace-nowrap">
+                  <th className="py-2.5 pe-3 type-th text-end">{t("strata.colGap")}</th>
+                  <th className="py-2.5 pe-3 type-th text-end whitespace-nowrap">
                     {t("strata.colYield")} ({baseCurrency})
                   </th>
-                  <th className="py-2.5 pe-2 type-th text-end">{t("strata.colHealth")}</th>
+                  <th className="py-2.5 pe-3 type-th text-end">{t("strata.colHealth")}</th>
                   <th className="py-2.5 pe-3 type-th text-end">{t("strata.colStrata")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-rule">
-                {visibleRows.map(({ node, posInSet, setSize, guides, isLast }) => {
+                {visibleRows.map(({ node, posInSet, setSize, guides, isLast }, rowIndex) => {
                   const hasChildren = node.children.length > 0;
                   const isExpanded = expandedIds.has(node.positionId);
                   const isSelected = selectedNode.positionId === node.positionId;
@@ -602,9 +851,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       aria-selected={isSelected}
                       data-testid={`strata-row-${node.positionId}`}
                       onClick={() => setSelectedId(node.positionId)}
-                      className={`min-h-14 cursor-pointer transition-colors transition-quick ${
-                        isSelected ? "bg-signal-wash" : "hover:bg-paper"
-                      }`}
+                      className="viz-strata-row min-h-14 cursor-pointer transition-colors transition-quick aria-[selected=false]:hover:bg-paper"
                     >
                       {/* Tree column: continuous guides + elbow connector + 2-line focusable label button */}
                       <td role="gridcell" className="relative ps-3 pe-2 py-2 align-middle">
@@ -655,6 +902,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                           {hasChildren ? (
                             <button
                               type="button"
+                              tabIndex={-1}
                               data-testid={`strata-toggle-${node.positionId}`}
                               aria-label={`${isExpanded ? t("strata.collapseRow") : t("strata.expandRow")} ${node.label}`}
                               aria-expanded={isExpanded}
@@ -662,7 +910,8 @@ export function StrataView({ initialResult }: StrataViewProps) {
                                 ev.stopPropagation();
                                 toggleExpand(node.positionId);
                               }}
-                              className="relative z-10 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-rule bg-sheet text-ink hover:bg-well"
+                              onKeyDown={(ev) => onTreeKeyDown(ev, rowIndex, node)}
+                              className="portfolio-claims-action relative z-10 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-rule bg-sheet text-ink hover:bg-well"
                             >
                               <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
                                 <path
@@ -682,6 +931,8 @@ export function StrataView({ initialResult }: StrataViewProps) {
                             <div className="flex items-start gap-2 min-w-0">
                               <button
                                 type="button"
+                                id={treeControlId(node.positionId)}
+                                tabIndex={isSelected ? 0 : -1}
                                 data-testid={`strata-select-${node.positionId}`}
                                 aria-pressed={isSelected}
                                 title={node.label.replace(/\s*->\s*/g, " → ")}
@@ -689,7 +940,8 @@ export function StrataView({ initialResult }: StrataViewProps) {
                                   ev.stopPropagation();
                                   setSelectedId(node.positionId);
                                 }}
-                                className={`min-w-0 flex-1 text-start break-words type-body-sm font-medium hover:underline underline-offset-4 ${
+                                onKeyDown={(ev) => onTreeKeyDown(ev, rowIndex, node)}
+                                className={`portfolio-claims-action min-w-0 flex-1 text-start break-words type-body-sm font-medium hover:underline underline-offset-4 ${
                                   muted ? "text-ink-3" : "text-ink"
                                 }`}
                               >
@@ -732,13 +984,64 @@ export function StrataView({ initialResult }: StrataViewProps) {
                                   {t("fin.lookThroughExposure")}
                                 </span>
                               )}
+                              {(node.healthFactorBps !== null ||
+                                (node.gapBps !== null &&
+                                  node.markBase !== null &&
+                                  node.exitBase !== null &&
+                                  node.markOutcome === "valued" &&
+                                  node.unwindOutcome === "valued")) && (
+                                <span className="strata-mobile-metrics" data-testid={`strata-mobile-metrics-${node.positionId}`}>
+                                  {node.healthFactorBps !== null && (
+                                    <StatusBadge
+                                      state={
+                                        node.healthFactorBps < RISK_THRESHOLDS.healthCriticalBps
+                                          ? "critical"
+                                          : node.healthFactorBps < RISK_THRESHOLDS.healthCautionBps
+                                            ? "caution"
+                                            : "succeeded"
+                                      }
+                                      label={`HF ${formatHealth(node.healthFactorBps)}`}
+                                      tone={
+                                        node.healthFactorBps < RISK_THRESHOLDS.healthCriticalBps
+                                          ? "garnet"
+                                          : node.healthFactorBps < RISK_THRESHOLDS.healthCautionBps
+                                            ? "saffron"
+                                            : "lagoon"
+                                      }
+                                    />
+                                  )}
+                                  {node.gapBps !== null &&
+                                    node.markBase !== null &&
+                                    node.exitBase !== null &&
+                                    node.markOutcome === "valued" &&
+                                    node.unwindOutcome === "valued" && (
+                                      <span className="type-caption text-ink-2 tabular-nums" data-ui-number="true">
+                                        {formatBps(node.gapBps, locale, { decimals: 0 })}
+                                      </span>
+                                    )}
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
+                        {isSelected && (
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              focusInspector();
+                            }}
+                            data-testid="strata-open-inspector"
+                            className="mt-1 inline-flex min-h-11 items-center type-caption font-medium text-glacier hover:underline xl:hidden"
+                          >
+                            {t("strata.inspectSelected")}
+                          </button>
+                        )}
                       </td>
 
                       {/* Mark — look-through amounts prefixed with ↳ so they never read as accounting-negative */}
-                      <td role="gridcell" className="pe-2 text-end whitespace-nowrap">
+                      <td role="gridcell" className="portfolio-claims-valuation pe-3 text-end">
+                        <span className="portfolio-claims-value-label">{t("strata.colMark")} ({baseCurrency})</span>
                         {muted && node.markOutcome === "valued" && node.markBase !== null ? (
                           <span
                             data-ui-number="true"
@@ -749,7 +1052,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                           </span>
                         ) : (
                           <Amount
-                            value={node.markBase}
+                            value={node.markOutcome === "valued" ? node.markBase : null}
                             outcome={node.markOutcome}
                             className={`type-caption ${muted ? "text-ink-3" : ""}`}
                           />
@@ -757,7 +1060,8 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       </td>
 
                       {/* Realizable Exit */}
-                      <td role="gridcell" className="pe-2 text-end whitespace-nowrap">
+                      <td role="gridcell" className="portfolio-claims-valuation pe-3 text-end">
+                        <span className="portfolio-claims-value-label">{t("strata.colExit")} ({baseCurrency})</span>
                         {muted && node.unwindOutcome === "valued" && node.exitBase !== null ? (
                           <span
                             data-ui-number="true"
@@ -768,7 +1072,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                           </span>
                         ) : (
                           <Amount
-                            value={node.exitBase}
+                            value={node.unwindOutcome === "valued" ? node.exitBase : null}
                             outcome={node.unwindOutcome}
                             className={`type-caption font-medium ${muted ? "text-ink-3" : ""}`}
                           />
@@ -778,14 +1082,17 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       {/* Gap */}
                       <td
                         role="gridcell"
-                        className="pe-2 text-end whitespace-nowrap type-caption text-ink-2"
+                        className="pe-3 text-end whitespace-nowrap type-caption text-ink-2"
                         data-ui-number="true"
                       >
-                        {node.gapBps !== null ? formatBps(node.gapBps, locale, { decimals: 0 }) : "—"}
+                        {node.gapBps !== null && node.markBase !== null && node.exitBase !== null &&
+                          node.markOutcome === "valued" && node.unwindOutcome === "valued"
+                          ? formatBps(node.gapBps, locale, { decimals: 0 })
+                          : "—"}
                       </td>
 
                       {/* Yield */}
-                      <td role="gridcell" className="pe-2 text-end whitespace-nowrap">
+                      <td role="gridcell" className="pe-3 text-end whitespace-nowrap">
                         {muted && node.yieldBase !== null ? (
                           <span
                             data-ui-number="true"
@@ -806,7 +1113,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       {/* Health Factor (unified RISK_THRESHOLDS: 1.50 caution / 1.30 critical) */}
                       <td
                         role="gridcell"
-                        className="pe-2 text-end whitespace-nowrap type-caption"
+                        className="pe-3 text-end whitespace-nowrap type-caption"
                         data-ui-number="true"
                       >
                         {node.healthFactorBps !== null ? (
@@ -833,7 +1140,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       </td>
 
                       {/* Composition Bar */}
-                      <td role="gridcell" className="pe-3 text-end whitespace-nowrap">
+                      <td role="gridcell" className="viz-strata-composition pe-3 text-end whitespace-nowrap">
                         <InlineStrataBar
                           principal={Number(node.principalBase)}
                           yieldVal={Number(node.yieldBase)}
@@ -850,7 +1157,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
               </tbody>
 
               {/* Sticky Anti-Double-Counting Footer */}
-              <tfoot className="sticky bottom-0 z-10 bg-paper">
+              <tfoot className="strata-table-foot sticky bottom-0 z-20">
                 <tr className="border-t-2 border-line-control">
                   <td className="py-3 ps-3 pe-2">
                     <div className="flex items-center gap-1.5 min-w-0">
@@ -861,30 +1168,32 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       </span>
                     </div>
                   </td>
-                  <td className="py-3 pe-2 text-end whitespace-nowrap">
+                  <td className="portfolio-claims-valuation py-3 pe-3 text-end">
+                    <span className="portfolio-claims-value-label">{t("strata.colMark")} ({baseCurrency})</span>
                     <Amount
-                      value={ownedTotals.mark.toFixed(2)}
+                      value={valuation.markBase}
                       data-testid="strata-total-mark"
                       className="type-caption font-medium"
                     />
                   </td>
-                  <td className="py-3 pe-2 text-end whitespace-nowrap">
+                  <td className="portfolio-claims-valuation py-3 pe-3 text-end">
+                    <span className="portfolio-claims-value-label">{t("strata.colExit")} ({baseCurrency})</span>
                     <Amount
-                      value={ownedTotals.exit.toFixed(2)}
+                      value={valuation.exitBase}
                       data-testid="strata-total-exit"
                       className="type-caption font-medium"
                     />
                   </td>
                   <td
-                    className="py-3 pe-2 text-end type-caption font-medium text-ink whitespace-nowrap"
+                    className="py-3 pe-3 text-end type-caption font-medium text-ink whitespace-nowrap"
                     data-ui-number="true"
                   >
-                    {formatBps(ownedTotals.gapBps, locale, { decimals: 0 })}
+                    {valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 0 })}
                   </td>
-                  <td className="py-3 pe-2 text-end whitespace-nowrap">
+                  <td className="py-3 pe-3 text-end whitespace-nowrap">
                     <Amount value={ownedTotals.yieldSum.toFixed(2)} signed className="type-caption font-medium" />
                   </td>
-                  <td className="py-3 pe-2 text-end type-caption text-ink-2 whitespace-nowrap" data-ui-number="true">
+                  <td className="py-3 pe-3 text-end type-caption text-ink-2 whitespace-nowrap" data-ui-number="true">
                     {ownedTotals.minHf !== null
                       ? `${t("strata.minHealth")} ${formatHealth(ownedTotals.minHf)}`
                       : "—"}
@@ -897,13 +1206,13 @@ export function StrataView({ initialResult }: StrataViewProps) {
             </table>
           </div>
 
-          {/* Inline composition legend (same fills as the bars) */}
+          {/* Inline composition legend (same fills as the bars; hidden < 48rem when bar column is hidden) */}
           <svg width="0" height="0" aria-hidden="true" className="absolute">
             <SvgPatternsDefs idPrefix="strata-lg" />
           </svg>
           <ul
             aria-label={t("strata.legendLabel")}
-            className="flex flex-wrap items-center gap-x-5 gap-y-1.5 type-caption text-ink-2"
+            className="strata-composition-legend flex flex-wrap items-center gap-x-5 gap-y-1.5 type-caption text-ink-2"
           >
             {(
               [
@@ -920,23 +1229,32 @@ export function StrataView({ initialResult }: StrataViewProps) {
               </li>
             ))}
           </ul>
-        </EditorialSheet>
+        </section>
 
-        {/* The ONE elevated card on this view: Layer Attribution inspector */}
-        <aside className="xl:col-span-3">
-          <figure className="m-0">
-            <EditorialSheet elevated className="p-5 space-y-4">
-              <div className="space-y-1 pb-3 border-b border-rule">
-                <div className="flex items-baseline justify-between gap-2">
-                  <h2 className="type-title text-ink">{t("strata.inspectorTitle")}</h2>
-                  <span className="type-caption text-ink-2" data-ui-number="true">
-                    {t("strata.layerLabel")} {selectedNode.layerDepth}
-                  </span>
-                </div>
-                <p className="type-body-sm text-ink-2">{selectedNode.label}</p>
+          <aside id="strata-layer-inspector" tabIndex={-1} aria-labelledby="strata-layer-heading" className="strata-detail scroll-mt-16">
+            <header className="strata-detail-header">
+              <div className="strata-detail-eyebrow">
+                <h2 id="strata-layer-heading" className="strata-plate-heading">{t("strata.inspectorTitle")}</h2>
+                <span className="strata-ownership-label" data-owned={isOwned}>
+                  {isOwned ? t("strata.custodyOwned") : t("strata.custodyLookThrough")} ·{" "}
+                  {t("strata.layerLabel")} {formatInteger(selectedNode.layerDepth, locale)}
+                </span>
               </div>
+              <p className="strata-selected-label">{selectedNode.label}</p>
+              <div className="strata-detail-exit">
+                <span className="type-caption">{t("strata.colExit")}</span>
+                <div className="strata-detail-exit-value">
+                  <Amount
+                    value={selectedExit}
+                    outcome={selectedNode.unwindOutcome}
+                    denom={selectedNode.baseCurrency}
+                  />
+                </div>
+              </div>
+            </header>
 
-              <HairlineRows rows={attributionRows} />
+            <div className="strata-detail-body space-y-4">
+              <HairlineRows rows={attributionRows} className="portfolio-claims-pnl" />
 
               <section aria-labelledby="strata-pnl-heading" className="space-y-1.5 border-t border-line-control pt-3">
                 <div className="flex items-baseline justify-between gap-3">
@@ -960,7 +1278,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                 </div>
                 {isOwned ? (
                   <>
-                    <HairlineRows rows={pnlRows} />
+                    <HairlineRows rows={pnlRows} className="portfolio-claims-pnl" />
                     <p className="type-caption text-ink-3">{t("strata.pnlSinceOpen")}</p>
                   </>
                 ) : (
@@ -996,13 +1314,9 @@ export function StrataView({ initialResult }: StrataViewProps) {
                 </h3>
                 <HairlineRows rows={provenanceRows} layout="stack" />
               </section>
-            </EditorialSheet>
-            <MuseumLabel
-              finding={t("strata.formula")}
-              detail={`${t("fin.ownedClaimsOnly")}: ${formatDecimalString(ownedTotals.exit.toFixed(2), { locale })} ${baseCurrency}.`}
-            />
-          </figure>
-        </aside>
+            </div>
+          </aside>
+        </div>
       </div>
     </div>
   );

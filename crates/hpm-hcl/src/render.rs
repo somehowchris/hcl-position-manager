@@ -47,25 +47,23 @@ pub fn diagnostic_to_miette_report(diag: &Diagnostic, source: &SourceFile) -> Re
     }
 
     let mut labels: Vec<LabeledSpan> = Vec::new();
-    if diag.labels.is_empty() {
-        if let Some(span) = diag.primary_span
-            && span.file_id == source.id()
-        {
-            let (offset, len) = clamp_utf8_span(source, span);
-            labels.push(LabeledSpan::at(offset..offset.saturating_add(len), "here"));
+    for lbl in &diag.labels {
+        if lbl.span.file_id == source.id() {
+            let (offset, len) = clamp_utf8_span(source, lbl.span);
+            let labeled = if lbl.is_primary {
+                LabeledSpan::new_primary_with_span(Some(lbl.message.clone()), (offset, len))
+            } else {
+                LabeledSpan::new_with_span(Some(lbl.message.clone()), (offset, len))
+            };
+            labels.push(labeled);
         }
-    } else {
-        for lbl in &diag.labels {
-            if lbl.span.file_id == source.id() {
-                let (offset, len) = clamp_utf8_span(source, lbl.span);
-                let labeled = if lbl.is_primary {
-                    LabeledSpan::new_primary_with_span(Some(lbl.message.clone()), (offset, len))
-                } else {
-                    LabeledSpan::new_with_span(Some(lbl.message.clone()), (offset, len))
-                };
-                labels.push(labeled);
-            }
-        }
+    }
+    if labels.is_empty()
+        && let Some(span) = diag.primary_span
+        && span.file_id == source.id()
+    {
+        let (offset, len) = clamp_utf8_span(source, span);
+        labels.push(LabeledSpan::at(offset..offset.saturating_add(len), "here"));
     }
 
     if !labels.is_empty() {
@@ -128,13 +126,24 @@ fn build_help_text(diag: &Diagnostic) -> Option<String> {
         parts.push(help.clone());
     }
     for rem in &diag.remediations {
-        if let Some(first_edit) = rem.edits.first() {
-            parts.push(format!(
-                "fix-it ({}): `{}`",
-                rem.message, first_edit.replacement
-            ));
-        } else {
+        if rem.edits.is_empty() {
             parts.push(format!("fix-it: {}", rem.message));
+        } else if rem.edits.len() == 1
+            && let Some(only) = rem.edits.first()
+        {
+            parts.push(format!("fix-it ({}): `{}`", rem.message, only.replacement));
+        } else {
+            let replacements: Vec<&str> =
+                rem.edits.iter().map(|e| e.replacement.as_str()).collect();
+            parts.push(format!(
+                "fix-it ({}): [{}]",
+                rem.message,
+                replacements
+                    .iter()
+                    .map(|r| format!("`{r}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
     }
     if parts.is_empty() {

@@ -180,6 +180,314 @@
         "version": "v3"
       },
       {
+        "abi_path": "abis/base/ActivationRegistry.json",
+        "address": "0x8453000000000000000000000000000000000001",
+        "chain_id": 8453,
+        "codehash": "0x309b8896ee4c1ff7ec1966155373dee42663b6b40c3fedc70ba501684848d2a3",
+        "id": "activation_registry_base",
+        "protocol": "base",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "denim"
+      },
+      {
+        "abi_path": "abis/aero-cl/IDynamicSwapFeeHook.json",
+        "address": "0xC0ed888AfE87ed1AcF01D9f19bB850159e3ce434",
+        "chain_id": 8453,
+        "codehash": "0x198b45ce022f423a9852526890d236531333e97861078501357e1c72f0eeecbd",
+        "id": "aero_cl_dynamic_swap_fee_hook_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero-cl/ICLFactory.json",
+        "address": "0x9CB220581b91b0C83223012FE69688b92aD07a76",
+        "chain_id": 8453,
+        "codehash": "0x6c09090837ace0aefe6bfa24a3bc772d13a9775b7e3109c9fece534a0ce053a6",
+        "id": "aero_cl_factory_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero-cl/ICLGaugeFactory.json",
+        "address": "0xf437f62053ACB121665b8fDBfeA8F214FB8E589d",
+        "chain_id": 8453,
+        "codehash": "0x321cba18f09e874bd9558a2d7fccf8ae041bdb48dd152f200abe0e71a781fe07",
+        "id": "aero_cl_gauge_factory_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero-cl/ICLGauge.json",
+        "address": "0x89E91A960154b1ed6c093039a8F0725ab67D14E0",
+        "chain_id": 8453,
+        "codehash": "0xfdb516e0cf5b1c3f42789c4d7607a16e16b0ae5e73894e21e52a29c93b1ecee3",
+        "id": "aero_cl_gauge_impl_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero-cl/INonfungiblePositionManager.json",
+        "address": "0x4857DB576eE0e45F10525eC59527BfD10beeC60b",
+        "chain_id": 8453,
+        "codehash": "0xb2d0d8278354542651e2db288b71292635d9fd7bd28784f736373da801974599",
+        "id": "aero_cl_nfpm_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero-cl/ICLPool.json",
+        "address": "0x1642634C8CB1C9f1B84c9a1a08534F8c3F4E89f8",
+        "chain_id": 8453,
+        "codehash": "0x041172c7cbffc45627f9dd52727a0124cd6eeb2b5830ab392df54f71a6948693",
+        "id": "aero_cl_pool_impl_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/IFactoryRegistry.json",
+        "address": "0x7b2A2c12dC5Ea2a31455952a05031C3E4BB28F3E",
+        "chain_id": 8453,
+        "codehash": "0xcd0b88f96b36edf4d58c6b41119653e25d12bf52d1ea1cd7f636eab29cdb0bd1",
+        "id": "aero_factory_registry_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/ILeafVoter.json",
+        "address": "0x382409fad8503FbCdbB27A4211551fa03e884078",
+        "chain_id": 8453,
+        "codehash": "0x363145d181429cc6f7b7c55a7b332fedb5a06b44da5371acee8a94d34d140f35",
+        "id": "aero_leaf_voter_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero-cl/IMetaquoter.json",
+        "address": "0x1dDfeC5058180C207F55BB77D95AcDd0d8227868",
+        "chain_id": 8453,
+        "codehash": "0x8f9a9051a4509af163d400db3221d612d37656bb07753d71dfe78bf2016259b0",
+        "id": "aero_metaquoter_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/IMetarouter.json",
+        "address": "0x0fEf9e88A7b76BCDBF451780C6774FE32965Ee98",
+        "chain_id": 8453,
+        "codehash": "0x73b6a400a151c2609fdfdb73dc282e8273c84943feb37662176e2b7ade2a70d9",
+        "id": "aero_metarouter_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/MetarouterLibrary.json",
+        "address": "0x96FA373A6D7930D67AccF441529CCF3477405493",
+        "chain_id": 8453,
+        "codehash": "0xe2c604acd05ebcced323f47325f6dacdd35b27613bf49f70c98ed89e72fe34a5",
+        "id": "aero_metarouter_cl_position_lib_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/MetarouterLibrary.json",
+        "address": "0x8EdA4655Fd8E6bB3afF3D3f36610B1efeC24aa22",
+        "chain_id": 8453,
+        "codehash": "0xb118d0762776884b5511f6a1aac1876702bc19f2ff4bc707944fb274cf66369d",
+        "id": "aero_metarouter_claims_lib_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/MetarouterLibrary.json",
+        "address": "0x47A3b182d028d503a6e6CD2BD1b4c11960D12113",
+        "chain_id": 8453,
+        "codehash": "0xb7bf13b3509612e23e859a0eca68cad31a269c3f7d8e9c9cdc2110ea7927f679",
+        "id": "aero_metarouter_crosschain_lib_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/MetarouterLibrary.json",
+        "address": "0x0028A78d20d2D5D230cc4B2A23b90793a95CB691",
+        "chain_id": 8453,
+        "codehash": "0x90b0ac5fb7f8319be2a2c22fd68ce76a763f55d50b0afccedbd655c15079d641",
+        "id": "aero_metarouter_liquidity_lib_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/MetarouterLibrary.json",
+        "address": "0xa37042E33c31E41b74Bf18F0c1B27000f10e9e13",
+        "chain_id": 8453,
+        "codehash": "0x23e0d44098d912335e4f4d2c2c257cd9133f0b544e5ce2e0023461bb18b1f046",
+        "id": "aero_metarouter_payments_lib_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/MetarouterLibrary.json",
+        "address": "0xFF89B14b2f26F2afB27FA65c9Ff97F6CBBeDdA6E",
+        "chain_id": 8453,
+        "codehash": "0x09eff8e6a6d904f1ea49c69611a55db9fd48294a45ae7b7b115228566d1086c4",
+        "id": "aero_metarouter_stake_relay_lib_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/MetarouterLibrary.json",
+        "address": "0xe463e88DF582C0B7a6d530f85C2c6954Fb4F3C00",
+        "chain_id": 8453,
+        "codehash": "0xc36865cf57ece1586edeeff2d36982fe9ed2a913effc7665369def1bf52ccd8e",
+        "id": "aero_metarouter_staking_lib_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/IVotingEscrow.json",
+        "address": "0xBF7977E1521e9a3032bf7243Ee4712f311f13915",
+        "chain_id": 8453,
+        "codehash": "0x1474067e90b379bf030a4b67292648a6873bb2c5ce0ae1eb64b4e3b21b5be87e",
+        "id": "aero_staking_escrow_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/IToken.json",
+        "address": "0x3f5bF3EdAc59d650D8fDf9657a71F2f904A3a4Ee",
+        "chain_id": 8453,
+        "codehash": "0x4a7a844a493b672816a8adadf8500083dd100dd25976803f3964c079a819d0b9",
+        "id": "aero_token_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/IGauge.json",
+        "address": "0x1Be83b2a6B5a967DD9080D4202DC88B068aD4684",
+        "chain_id": 8453,
+        "codehash": "0xa2e76967719629993cfce6eaee74e6bef4d0cbba1b35b24f422308416f7b7ccc",
+        "id": "aero_v2_stable_gauge_impl_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/IPoolFactory.json",
+        "address": "0x78589E876edcEbdce72ee3436ab3c9AD3a7cEF2D",
+        "chain_id": 8453,
+        "codehash": "0x3b34cd7ed303be01986b097c49f1a29d211783ef63f5e920db0ffb9291396cc2",
+        "id": "aero_v2_stable_pool_factory_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/IPool.json",
+        "address": "0xf525988f88B7D8b64631D86070FEC5BFDc50C174",
+        "chain_id": 8453,
+        "codehash": "0x9d1476a920eac769acf23251d79fd656f5566538080c06fc05573e5946b64a91",
+        "id": "aero_v2_stable_pool_impl_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/IGauge.json",
+        "address": "0xbCE3a68F9c22d18ddFff308Eb77Ce32C31853b03",
+        "chain_id": 8453,
+        "codehash": "0x594ca89dc9bbd1aca1d5a5404737fa88f443aeb54f2ad33a60db4f6fc161ac7d",
+        "id": "aero_v2_volatile_gauge_impl_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/IPoolFactory.json",
+        "address": "0x8E6a9FCd1d638CC760Ffba397605Fe3355dE76D2",
+        "chain_id": 8453,
+        "codehash": "0x975417bdbc8e5df051479a271f5a03582df5f09f179771c68e2708dddeb56ef0",
+        "id": "aero_v2_volatile_pool_factory_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/IPool.json",
+        "address": "0x0526cF035C1156b5C598b0d3c2445e38af2e8bDE",
+        "chain_id": 8453,
+        "codehash": "0x15269fbb3aca4305485be2669a8394ec6a14c75181e1eb4c2d46c5b1ee2a7782",
+        "id": "aero_v2_volatile_pool_impl_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/IVoter.json",
+        "address": "0x49d7d4f17Ec56Ef8fA04E464AF5D1A4942CC31e6",
+        "chain_id": 8453,
+        "codehash": "0x8a5513b4047058fcc5d8b6ae28f46a1ba03d95e31855ab202fa5e4a9f2e01b1b",
+        "id": "aero_voter_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
+        "abi_path": "abis/aero/IVotingRewardsManager.json",
+        "address": "0x95353C63852e85402eb93A73F7076D3E3d83f027",
+        "chain_id": 8453,
+        "codehash": "0xfdd5a5808b264dc2b254710de4c50f7d7c568e14106910219c922e2a07594f6d",
+        "id": "aero_voting_rewards_manager_sample_base",
+        "protocol": "aero",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.1.0"
+      },
+      {
         "abi_path": "abis/aerodrome/CLFactory.json",
         "address": "0xf8f2eB4940CFE7d13603DDDD87f123820Fc061Ef",
         "chain_id": 8453,
@@ -455,6 +763,28 @@
         "version": "stableswap-ng"
       },
       {
+        "abi_path": "abis/standards/DeterministicDeploymentProxy.json",
+        "address": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+        "chain_id": 8453,
+        "codehash": "0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989",
+        "id": "deterministic_deployment_proxy_base",
+        "protocol": "deterministic-deployment-proxy",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1"
+      },
+      {
+        "abi_path": "abis/standards/DeterministicDeploymentProxy.json",
+        "address": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+        "chain_id": 1,
+        "codehash": "0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989",
+        "id": "deterministic_deployment_proxy_eth",
+        "protocol": "deterministic-deployment-proxy",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1"
+      },
+      {
         "abi_path": "abis/bridges/EverclearSpoke.json",
         "address": "0xa05A3380889115bf313f1Db9d5f335157Be4D816",
         "chain_id": 8453,
@@ -475,6 +805,50 @@
         "proxy_kind": "Eip1967",
         "tier": 1,
         "version": "v1"
+      },
+      {
+        "abi_path": "abis/base/GasPriceOracle.json",
+        "address": "0x420000000000000000000000000000000000000F",
+        "chain_id": 8453,
+        "codehash": "0x1f958654ab06a152993e7a0ae7b6dbb0d4b19265cc9337b8789fe1353bd9dc35",
+        "id": "gas_price_oracle_base",
+        "protocol": "base",
+        "proxy_kind": "Eip1967",
+        "tier": 1,
+        "version": "op-stack"
+      },
+      {
+        "abi_path": "abis/hpm/HpmPostConditionGuard.json",
+        "address": "0x73cE92D1CF18Df85c4CfD3a46Bb6c2a035914B77",
+        "chain_id": 8453,
+        "codehash": "0x000e0da4622187999eb4ed59d5b1fd1df7bf9cbcf194c35103a9d7ca215aefd0",
+        "id": "hpm_post_condition_guard_v1_base",
+        "protocol": "hpm",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1"
+      },
+      {
+        "abi_path": "abis/hpm/HpmPostConditionGuard.json",
+        "address": "0x73cE92D1CF18Df85c4CfD3a46Bb6c2a035914B77",
+        "chain_id": 1,
+        "codehash": "0x000e0da4622187999eb4ed59d5b1fd1df7bf9cbcf194c35103a9d7ca215aefd0",
+        "id": "hpm_post_condition_guard_v1_eth",
+        "protocol": "hpm",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1"
+      },
+      {
+        "abi_path": "abis/base/L1Block.json",
+        "address": "0x4200000000000000000000000000000000000015",
+        "chain_id": 8453,
+        "codehash": "0x1f958654ab06a152993e7a0ae7b6dbb0d4b19265cc9337b8789fe1353bd9dc35",
+        "id": "l1_block_base",
+        "protocol": "base",
+        "proxy_kind": "Eip1967",
+        "tier": 1,
+        "version": "op-stack"
       },
       {
         "abi_path": "abis/bridges/L1StandardBridge.json",
@@ -574,6 +948,369 @@
         "proxy_kind": "None",
         "tier": 1,
         "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/SanctionsList.json",
+        "address": "0x3A91A31cB3dC49b4db9Ce721F50a9D076c8D739B",
+        "chain_id": 8453,
+        "codehash": "0x7f071e09da8c4dd74a602df8a02b94c1f79b4e8a16c23b87d64326dcde3aa79a",
+        "id": "makina_sanctions_oracle_base",
+        "protocol": "makina",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Depositor.json",
+        "address": "0x26Bdb065602dA3525B3a98B2c598650b97C8AB60",
+        "chain_id": 8453,
+        "codehash": "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98",
+        "id": "makina_yaaplc_depositor_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Machine.json",
+        "address": "0x2ad7de46614FefEE6702b626dACa480538132510",
+        "chain_id": 8453,
+        "codehash": "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e",
+        "id": "makina_yaaplc_machine_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Redeemer.json",
+        "address": "0x2A996c09fc5cd48e0688a234F41177875e0b6C51",
+        "chain_id": 8453,
+        "codehash": "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017",
+        "id": "makina_yaaplc_redeemer_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/standards/ERC20.json",
+        "address": "0x91Faa9a75aED4CcF3e96f84C50BB9C2A5f3E6d1d",
+        "chain_id": 8453,
+        "codehash": "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86",
+        "id": "makina_yaaplc_share_base",
+        "protocol": "makina",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Depositor.json",
+        "address": "0xD91E7e63DCA7899c72646a6d0FB145C167cdd18B",
+        "chain_id": 8453,
+        "codehash": "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98",
+        "id": "makina_yamznc_depositor_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Machine.json",
+        "address": "0x55f1B3CB53d2bfbC67F7cb01D3D84d240Af7c2c4",
+        "chain_id": 8453,
+        "codehash": "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e",
+        "id": "makina_yamznc_machine_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Redeemer.json",
+        "address": "0x21d6569a214646c3267d089D806d570f2168Eb50",
+        "chain_id": 8453,
+        "codehash": "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017",
+        "id": "makina_yamznc_redeemer_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/standards/ERC20.json",
+        "address": "0x2864E4da1e818aAE5982C2D9B7634e459c4e2E86",
+        "chain_id": 8453,
+        "codehash": "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86",
+        "id": "makina_yamznc_share_base",
+        "protocol": "makina",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Depositor.json",
+        "address": "0x26B50023Bd7e3618020a18bC7F9C6d2A777418AD",
+        "chain_id": 8453,
+        "codehash": "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98",
+        "id": "makina_ygooglc_depositor_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Machine.json",
+        "address": "0x82FC5772a6fd76D308444963359c796954Ff3651",
+        "chain_id": 8453,
+        "codehash": "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e",
+        "id": "makina_ygooglc_machine_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Redeemer.json",
+        "address": "0x2c42830Da2eF0c240CE599381d5D5483aE1327A6",
+        "chain_id": 8453,
+        "codehash": "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017",
+        "id": "makina_ygooglc_redeemer_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/standards/ERC20.json",
+        "address": "0x4fAce8A423fc7C99E10c0dfe92fBd9633aA863fD",
+        "chain_id": 8453,
+        "codehash": "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86",
+        "id": "makina_ygooglc_share_base",
+        "protocol": "makina",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Depositor.json",
+        "address": "0x06cC7569b7708D3557B9af9A5E752Decb1AE7bf0",
+        "chain_id": 8453,
+        "codehash": "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98",
+        "id": "makina_ymetac_depositor_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Machine.json",
+        "address": "0xc4aD7A9146bFEC1E0ce71345199172CA8824A220",
+        "chain_id": 8453,
+        "codehash": "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e",
+        "id": "makina_ymetac_machine_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Redeemer.json",
+        "address": "0xac2c363D5bbD9B3C00a3aF013Db89aa1C8322F8C",
+        "chain_id": 8453,
+        "codehash": "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017",
+        "id": "makina_ymetac_redeemer_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/standards/ERC20.json",
+        "address": "0x34Ee32b53E8F167240a16b771B54F4D96d454ACD",
+        "chain_id": 8453,
+        "codehash": "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86",
+        "id": "makina_ymetac_share_base",
+        "protocol": "makina",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Depositor.json",
+        "address": "0xD72DB733a9D4b90Cf71060a45C2b87aB61400B04",
+        "chain_id": 8453,
+        "codehash": "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98",
+        "id": "makina_ymsftc_depositor_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Machine.json",
+        "address": "0x073d562A17815e0266be74CAF15FbBD9D0f9B9a1",
+        "chain_id": 8453,
+        "codehash": "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e",
+        "id": "makina_ymsftc_machine_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Redeemer.json",
+        "address": "0xe547f9F14af41f25C2Cb705404ADCE1a8061f3Ba",
+        "chain_id": 8453,
+        "codehash": "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017",
+        "id": "makina_ymsftc_redeemer_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/standards/ERC20.json",
+        "address": "0xAA27E79974EFa53276A866697FFF626f1cd0C7B4",
+        "chain_id": 8453,
+        "codehash": "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86",
+        "id": "makina_ymsftc_share_base",
+        "protocol": "makina",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Depositor.json",
+        "address": "0xC35dc5e4a2BeF3295E8C7d7b62Be12306000a3f8",
+        "chain_id": 8453,
+        "codehash": "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98",
+        "id": "makina_ynvdac_depositor_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Machine.json",
+        "address": "0x473aD980F67487C03A8cf2A50C2a501C488bF9a3",
+        "chain_id": 8453,
+        "codehash": "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e",
+        "id": "makina_ynvdac_machine_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Redeemer.json",
+        "address": "0x4026E6fBaB698F338046ef86007aE5936aDDa1a7",
+        "chain_id": 8453,
+        "codehash": "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017",
+        "id": "makina_ynvdac_redeemer_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/standards/ERC20.json",
+        "address": "0xB862067aa005bE1530cB0CEDFdF33658f9Bb1E01",
+        "chain_id": 8453,
+        "codehash": "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86",
+        "id": "makina_ynvdac_share_base",
+        "protocol": "makina",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Depositor.json",
+        "address": "0x5611666e40798cf7046Adf01D7A60F89299Aaf57",
+        "chain_id": 8453,
+        "codehash": "0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98",
+        "id": "makina_ytslac_depositor_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Machine.json",
+        "address": "0x584BEC800e3C0AE5B12FC329C9bCb30fD424f758",
+        "chain_id": 8453,
+        "codehash": "0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e",
+        "id": "makina_ytslac_machine_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/makina/Redeemer.json",
+        "address": "0x3F5666d4d73A4d300bf85aA52c51Aa2243511E0B",
+        "chain_id": 8453,
+        "codehash": "0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017",
+        "id": "makina_ytslac_redeemer_base",
+        "protocol": "makina",
+        "proxy_kind": "Eip1967Beacon",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/standards/ERC20.json",
+        "address": "0x0dE17a4Ec93e389A501925139E5FeEF30BE3d368",
+        "chain_id": 8453,
+        "codehash": "0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86",
+        "id": "makina_ytslac_share_base",
+        "protocol": "makina",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "v1"
+      },
+      {
+        "abi_path": "abis/merkl/DistributionCreatorReads.json",
+        "address": "0x8BB4C975Ff3c250e0ceEA271728547f3802B36Fd",
+        "chain_id": 8453,
+        "codehash": "0xd26657d1944cb8c21e542285573d39cf37f7dcb70cb8e9d9fc71aec3875e19fc",
+        "id": "merkl_creator_base",
+        "protocol": "merkl",
+        "proxy_kind": "Eip1967",
+        "tier": 3,
+        "version": "distribution-creator"
+      },
+      {
+        "abi_path": "abis/merkl/DistributionCreatorReads.json",
+        "address": "0x8BB4C975Ff3c250e0ceEA271728547f3802B36Fd",
+        "chain_id": 1,
+        "codehash": "0x45a8f258094615c6b45b6fec0fab1bf25c6f28244b6c33a303d9ba952ec10d2d",
+        "id": "merkl_creator_eth",
+        "protocol": "merkl",
+        "proxy_kind": "Eip1967",
+        "tier": 3,
+        "version": "distribution-creator"
+      },
+      {
+        "abi_path": "abis/merkl/DistributorReads.json",
+        "address": "0x3Ef3D8bA38EBe18DB133cEc108f4D14CE00Dd9Ae",
+        "chain_id": 8453,
+        "codehash": "0xd26657d1944cb8c21e542285573d39cf37f7dcb70cb8e9d9fc71aec3875e19fc",
+        "id": "merkl_distributor_base",
+        "protocol": "merkl",
+        "proxy_kind": "Eip1967",
+        "tier": 3,
+        "version": "distributor"
+      },
+      {
+        "abi_path": "abis/merkl/DistributorReads.json",
+        "address": "0x3Ef3D8bA38EBe18DB133cEc108f4D14CE00Dd9Ae",
+        "chain_id": 1,
+        "codehash": "0x45a8f258094615c6b45b6fec0fab1bf25c6f28244b6c33a303d9ba952ec10d2d",
+        "id": "merkl_distributor_eth",
+        "protocol": "merkl",
+        "proxy_kind": "Eip1967",
+        "tier": 3,
+        "version": "distributor"
       },
       {
         "abi_path": "abis/moonwell/Comptroller.json",
@@ -829,6 +1566,17 @@
         "version": "1"
       },
       {
+        "abi_path": "abis/base/PolicyRegistry.json",
+        "address": "0x8453000000000000000000000000000000000002",
+        "chain_id": 8453,
+        "codehash": "0x309b8896ee4c1ff7ec1966155373dee42663b6b40c3fedc70ba501684848d2a3",
+        "id": "policy_registry_base",
+        "protocol": "base",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "denim"
+      },
+      {
         "abi_path": "abis/bridges/RelayRouter.json",
         "address": "0xF5042e6ffaC5a625D4E7848e0b01373D8eB9e222",
         "chain_id": 8453,
@@ -849,6 +1597,61 @@
         "proxy_kind": "None",
         "tier": 1,
         "version": "v2"
+      },
+      {
+        "abi_path": "abis/safe/CompatibilityFallbackHandler.json",
+        "address": "0xfd0732Dc9E303f09fCEf3a7388Ad10A83459Ec99",
+        "chain_id": 8453,
+        "codehash": "0x7c6007a5d711cea8dfd5d91f5940ec29c7f200fe511eb1fc1397b367af3c42f9",
+        "id": "safe_compatibility_fallback_handler_base",
+        "protocol": "safe",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.4.1"
+      },
+      {
+        "abi_path": "abis/safe/SafeL2.json",
+        "address": "0x29fcB43b46531BcA003ddC8FCB67FFE91900C762",
+        "chain_id": 8453,
+        "codehash": "0xb1f926978a0f44a2c0ec8fe822418ae969bd8c3f18d61e5103100339894f81ff",
+        "id": "safe_l2_singleton_base",
+        "protocol": "safe",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.4.1"
+      },
+      {
+        "abi_path": "abis/safe/MultiSendCallOnly.json",
+        "address": "0x9641d764fc13c8B624c04430C7356C1C7C8102e2",
+        "chain_id": 8453,
+        "codehash": "0xecd5bd14a08c5d2122379900b2f272bdf107a7e92423c10dd5fe3254386c9939",
+        "id": "safe_multi_send_call_only_base",
+        "protocol": "safe",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.4.1"
+      },
+      {
+        "abi_path": "abis/safe/SafeProxyFactory.json",
+        "address": "0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67",
+        "chain_id": 8453,
+        "codehash": "0x50c3cdc4074750a7a974204a716c999edd37482f907608d960b2b025ee0b3317",
+        "id": "safe_proxy_factory_base",
+        "protocol": "safe",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.4.1"
+      },
+      {
+        "abi_path": "abis/safe/SimulateTxAccessor.json",
+        "address": "0x3d4BA2E0884aa488718476ca2FB8Efc291A46199",
+        "chain_id": 8453,
+        "codehash": "0x91f82615581fc73b190b83d72e883608b25e392f72322035df1b13d51766cf8d",
+        "id": "safe_simulate_tx_accessor_base",
+        "protocol": "safe",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1.4.1"
       },
       {
         "abi_path": "abis/spectra/SpectraPrincipalToken.json",
@@ -1488,8 +2291,8 @@
         "to_path": "protocols/archetypes/erc20_wrap.hcl"
       }
     ],
-    "manifest_contracts_count": 118,
-    "module_count": 35,
+    "manifest_contracts_count": 191,
+    "module_count": 40,
     "modules": [
       {
         "depends_on": [
@@ -1522,6 +2325,18 @@
         "version": "1.0.0"
       },
       {
+        "depends_on": [],
+        "id": "provider_aave_v3",
+        "import_snippet": "module \"aave_v3\" {\n  source  = \"protocols/aave_v3/provider.hcl\"\n  version = \"2.0.0\"\n  sha256  = \"sha256:4b89f1c52d966bbc309c54272a103c72f66bc143804acebbe3de44c786d5002d\"\n}",
+        "kind": "provider",
+        "path": "protocols/aave_v3/provider.hcl",
+        "protocols": [
+          "aave_v3"
+        ],
+        "sha256": "4b89f1c52d966bbc309c54272a103c72f66bc143804acebbe3de44c786d5002d",
+        "version": "2.0.0"
+      },
+      {
         "depends_on": [
           "protocols/archetypes/lending_aave.hcl",
           "protocols/weth/protocol.hcl"
@@ -1534,6 +2349,18 @@
           "aave_v4"
         ],
         "sha256": "7272d0de7c2914ae78867c792d56e0c492f678c3c1aab0ea0414cdd3fb51e936",
+        "version": "1.0.0"
+      },
+      {
+        "depends_on": [],
+        "id": "provider_aero",
+        "import_snippet": "module \"aero\" {\n  source  = \"protocols/aero/provider.hcl\"\n  version = \"1.0.0\"\n  sha256  = \"sha256:a9b9bddb9e1136568e90f044cb7c535964c021f855292a4db840842487463500\"\n}",
+        "kind": "provider",
+        "path": "protocols/aero/provider.hcl",
+        "protocols": [
+          "aero"
+        ],
+        "sha256": "a9b9bddb9e1136568e90f044cb7c535964c021f855292a4db840842487463500",
         "version": "1.0.0"
       },
       {
@@ -1595,6 +2422,18 @@
         "protocols": [],
         "sha256": "a3c6fb1b269062ba651d3d6c7f41be07eb94e141c685f2a8dfba30448fbde41a",
         "version": "1.0.0"
+      },
+      {
+        "depends_on": [],
+        "id": "provider_erc4626",
+        "import_snippet": "module \"erc4626\" {\n  source  = \"protocols/archetypes/erc4626/provider.hcl\"\n  version = \"2.0.0\"\n  sha256  = \"sha256:af9e2ec5e5f6e3c18d652272210d575990fa7d3a221c58790222f7488e22fe74\"\n}",
+        "kind": "provider",
+        "path": "protocols/archetypes/erc4626/provider.hcl",
+        "protocols": [
+          "erc4626"
+        ],
+        "sha256": "af9e2ec5e5f6e3c18d652272210d575990fa7d3a221c58790222f7488e22fe74",
+        "version": "2.0.0"
       },
       {
         "depends_on": [],
@@ -1933,6 +2772,18 @@
         "version": "1.0.0"
       },
       {
+        "depends_on": [],
+        "id": "provider_uniswap_v3",
+        "import_snippet": "module \"uniswap_v3\" {\n  source  = \"protocols/uniswap_v3/provider.hcl\"\n  version = \"2.0.0\"\n  sha256  = \"sha256:e1564106db771243fe34f031b0da549f160de9ac728d2e487f17305fb964a638\"\n}",
+        "kind": "provider",
+        "path": "protocols/uniswap_v3/provider.hcl",
+        "protocols": [
+          "uniswap_v3"
+        ],
+        "sha256": "e1564106db771243fe34f031b0da549f160de9ac728d2e487f17305fb964a638",
+        "version": "2.0.0"
+      },
+      {
         "depends_on": [
           "protocols/archetypes/uniswap_v4.hcl",
           "protocols/weth/protocol.hcl"
@@ -1988,15 +2839,28 @@
         ],
         "sha256": "4adc8b1dc866bd3ba27a47cfdecf69bae7124b86e2f578a0c90949c2a5c5e12b",
         "version": "1.0.0"
+      },
+      {
+        "depends_on": [],
+        "id": "provider_weth",
+        "import_snippet": "module \"weth\" {\n  source  = \"protocols/weth/provider.hcl\"\n  version = \"2.0.0\"\n  sha256  = \"sha256:b6824a84fe4462c9317cc8c78d349a835b40a6318191c39cb08abf5bd633e50a\"\n}",
+        "kind": "provider",
+        "path": "protocols/weth/provider.hcl",
+        "protocols": [
+          "weth"
+        ],
+        "sha256": "b6824a84fe4462c9317cc8c78d349a835b40a6318191c39cb08abf5bd633e50a",
+        "version": "2.0.0"
       }
     ],
-    "protocol_count": 58,
+    "protocol_count": 60,
     "protocol_module_count": 21,
     "protocols": [
       "aave_v2",
       "aave_v3",
       "aave_v4",
       "across_v3",
+      "aero",
       "aerodrome_slipstream",
       "aerodrome_v2",
       "aura",
@@ -2012,6 +2876,7 @@
       "curve_cryptoswap",
       "curve_llamalend",
       "curve_stableswap_ng",
+      "erc4626",
       "ethena",
       "etherfi",
       "euler_v2",

@@ -1,0 +1,403 @@
+/* Strategy Score Editor stylesheet — 100% canonical OKLCH tokens, Velvet Dusk-Plum IDE chrome. */
+.score-workbench {
+  min-inline-size: 0;
+}
+
+.score-body {
+  container-type: inline-size;
+  min-inline-size: 0;
+}
+
+.score-heading-inner {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: .85rem 2rem;
+}
+
+.score-heading h1 {
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: clamp(1.9rem, 3.1vw, 2.7rem);
+  font-weight: 400;
+  letter-spacing: -0.03em;
+  line-height: 1.06;
+  text-wrap: balance;
+}
+
+.score-heading p {
+  margin-block-start: .5rem;
+  max-inline-size: 62ch;
+  color: var(--ink-2);
+  text-wrap: pretty;
+}
+
+.score-sheet {
+  --score-inset: clamp(.75rem, 2.05cqi, 1.4rem);
+  background: var(--sheet);
+  border: 1.25px solid color-mix(in oklch, var(--glacier) 24%, var(--rule));
+  border-radius: .625rem;
+  box-shadow: var(--shadow-card);
+  overflow: clip;
+}
+
+.score-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem .9rem;
+  padding: .5rem var(--score-inset);
+  background: color-mix(in oklch, var(--well) 46%, var(--sheet));
+  border-block-end: 1px solid var(--rule);
+}
+
+.score-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem;
+  min-inline-size: 0;
+}
+
+.score-actions .score-action {
+  padding: .35rem .95rem;
+  min-block-size: 2.5rem;
+  font-size: .8125rem;
+  line-height: 1.25;
+  text-wrap: wrap;
+}
+
+.score-actions .score-action[aria-disabled='true'] {
+  cursor: not-allowed;
+  opacity: .56;
+}
+
+.score-status {
+  display: flex;
+  align-items: start;
+  gap: .55rem;
+  min-inline-size: 0;
+  padding-block: .15rem;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.score-status svg {
+  flex-shrink: 0;
+  margin-block-start: .125rem;
+}
+
+.score-status[data-state='failed'] {
+  color: var(--ember-ink);
+}
+
+.score-status[data-state='caution'] {
+  color: var(--saffron-ink);
+}
+
+.score-focus-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .375rem 1rem;
+  border-block-end-width: 1px;
+  padding: .45rem var(--score-inset);
+  overflow-wrap: anywhere;
+}
+
+.score-layout {
+  display: grid;
+  grid-template-areas: 'source' 'results' 'catalog';
+  align-items: start;
+  min-inline-size: 0;
+}
+
+.score-source {
+  grid-area: source;
+  min-inline-size: 0;
+}
+
+/* Velvet Dusk-Plum editor header bar directly crowning the CodeMirror HCL editor. */
+.score-source-header {
+  min-block-size: 2.85rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .35rem .75rem;
+  padding: .45rem var(--score-inset);
+  border-block-end: 1px solid var(--rule);
+}
+
+@media (forced-colors: none) {
+  .score-source-header {
+    --ink: var(--field-ink);
+    --ink-2: var(--field-ink-2);
+    --ink-3: var(--field-ink-3);
+    --rule: var(--field-rule);
+    --well: var(--field-wash);
+    background: linear-gradient(
+      145deg,
+      color-mix(in oklch, var(--glacier) 74%, var(--glacier-field)),
+      var(--glacier-field)
+    );
+    color: var(--field-ink);
+    border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 30%, var(--field-rule));
+  }
+
+  [data-scheme="dark"] .score-source-header {
+    background: linear-gradient(
+      145deg,
+      color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
+      var(--glacier-field)
+    );
+  }
+
+  .score-source-header kbd {
+    background: color-mix(in oklch, var(--on-glacier) 12%, transparent);
+    border-color: color-mix(in oklch, var(--on-glacier) 28%, transparent);
+    color: var(--field-ink);
+  }
+}
+
+.score-source-label {
+  color: var(--ink);
+}
+
+.score-shortcut-hints {
+  color: var(--ink-2);
+}
+
+.score-reset-btn {
+  min-block-size: 2rem;
+  padding: .2rem .65rem;
+}
+
+.score-workbench .score-source .glacier-cm-host {
+  block-size: clamp(16.5rem, 38svh, 25rem);
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.score-source .cm-scroller {
+  scrollbar-color: var(--line-control) var(--sheet);
+}
+
+.score-source .cm-content {
+  padding-block: .65rem;
+}
+
+.score-source .cm-line {
+  padding-inline: .55rem;
+}
+
+.score-source .cm-editor .cm-gutters {
+  background: color-mix(in oklch, var(--paper) 46%, var(--sheet));
+}
+
+@layer components {
+  .score-source .cm-editor:not(.cm-focused) :is(.cm-activeLine, .cm-activeLineGutter):not(.cm-focus-target) {
+    background-color: transparent !important;
+  }
+}
+
+.score-source .cm-editor:focus-within {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+.score-results {
+  grid-area: results;
+  display: flex;
+  flex-direction: column;
+  border-block-start: 1px solid var(--rule);
+  min-inline-size: 0;
+  padding: .9rem var(--score-inset) 1rem;
+}
+
+.score-section-title {
+  color: var(--ink);
+  font-size: 1.0625rem;
+  line-height: 1.3;
+  font-weight: 500;
+  letter-spacing: -.01em;
+}
+
+.score-result-tabs,
+.score-catalog-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 .65rem;
+  border-block-end: 1px solid var(--rule);
+}
+
+.score-result-tabs {
+  margin-block-start: .35rem;
+}
+
+/* Enforce WCAG 2.5.8 >= 24px width/height on short tab labels like "All". */
+.score-workbench .score-tab {
+  min-block-size: 2.75rem;
+  min-inline-size: 2.75rem;
+  padding-inline: .45rem;
+}
+
+.score-result-panel {
+  flex: 1 1 auto;
+  padding-block-start: .85rem;
+  overflow-wrap: anywhere;
+}
+
+.score-diag-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  min-block-size: 1.75rem;
+  padding-inline: .45rem;
+  border-radius: .375rem;
+  border: 1px solid var(--rule);
+  background: var(--well);
+  color: var(--ink);
+  transition: background-color 120ms var(--ease-enter), border-color 120ms var(--ease-enter);
+}
+
+.score-diag-jump:hover {
+  background: var(--viz-selection);
+  border-color: var(--glacier);
+}
+
+.score-pipeline {
+  margin-block: .65rem .2rem;
+  padding: .6rem .75rem;
+  border: 1px solid var(--rule);
+  border-radius: .375rem;
+  background: color-mix(in oklch, var(--well) 52%, var(--sheet));
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .45rem .75rem;
+  list-style: none;
+}
+
+.score-pipeline-step {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  min-inline-size: 0;
+  color: var(--ink-2);
+  font-size: .78rem;
+  line-height: 1.3;
+}
+
+.score-pipeline-step[data-active='true'] {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.score-catalog {
+  grid-area: catalog;
+  min-inline-size: 0;
+  border-block-start: 1px solid var(--rule);
+  padding-inline: var(--score-inset);
+}
+
+.score-catalog-summary {
+  display: flex;
+  min-block-size: 3rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem;
+  color: var(--ink);
+  font-size: .875rem;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+
+.score-catalog-summary::-webkit-details-marker {
+  display: none;
+}
+
+.score-catalog-body {
+  padding-block-end: .9rem;
+}
+
+.score-catalog-search {
+  inline-size: 100%;
+  min-block-size: 2.75rem;
+  border: 1px solid var(--line-control);
+  border-radius: .375rem;
+  background: var(--sheet);
+  color: var(--ink);
+  padding: .35rem .65rem;
+}
+
+.score-catalog-search::placeholder {
+  color: var(--ink-3);
+}
+
+.score-catalog-list {
+  max-block-size: 18rem;
+  overflow-y: auto;
+  padding-inline-end: .25rem;
+  scrollbar-color: var(--line-control) var(--sheet);
+}
+
+.score-module {
+  padding-block-start: .55rem;
+}
+
+.score-workbench .score-inline-action {
+  min-block-size: 2.75rem;
+  padding-inline: .45rem;
+}
+
+@media (width < 52rem) {
+  .score-heading-inner {
+    grid-template-columns: minmax(0, 1fr);
+    gap: .75rem;
+  }
+
+  .score-actions .score-action {
+    min-block-size: 2.75rem;
+  }
+}
+
+@container (min-width: 52rem) {
+  /* Row 1 (`1fr`) absorbs height cleanly so a collapsed Protocol Modules drawer leaves ZERO dead void. */
+  .score-layout {
+    grid-template-columns: minmax(0, 1fr) minmax(20rem, .47fr);
+    grid-template-rows: 1fr auto;
+    grid-template-areas: 'source results' 'source catalog';
+    align-items: stretch;
+  }
+
+  .score-source {
+    align-self: stretch;
+    border-inline-end: 1px solid var(--rule);
+  }
+
+  .score-workbench .score-source .glacier-cm-host {
+    block-size: clamp(23rem, 52svh, 31rem);
+  }
+
+  .score-results {
+    border-block-start: 0;
+  }
+
+  .score-result-panel {
+    max-block-size: 22rem;
+    overflow-y: auto;
+  }
+}
+
+@media (forced-colors: active) {
+  .score-sheet,
+  .score-source-header {
+    background: Canvas;
+    color: CanvasText;
+    border-color: ButtonBorder;
+  }
+}

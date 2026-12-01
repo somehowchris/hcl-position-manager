@@ -39,9 +39,10 @@ use crate::dag::{
     PreAsyncSafetyFlags, ReachabilityScratch,
 };
 use crate::error::FlowGraphError;
+use crate::passes::pooling::ContractionState;
 use crate::passes::{
-    BundleGuardRequirement, CustodyKey, FlowPlannerConfig, OptimizationAccumulator, PlannedBundle,
-    PreAsyncDecision, RewriteWitness, WaveAdmissionOutcome,
+    AvailabilityKey, BundleGuardRequirement, CustodyKey, FlowPlannerConfig,
+    OptimizationAccumulator, PlannedBundle, PreAsyncDecision, RewriteWitness, WaveAdmissionOutcome,
 };
 
 /// Estimated EVM + bridge relayer gas overhead saved per eliminated bridge leg.
@@ -257,13 +258,27 @@ fn cancel_bidirectional_group(
     Ok(())
 }
 
-/// 5A-3: Consolidates multiple same-direction resolved bridges sharing
-/// `(source_chain, dest_chain, protocol, asset_in, asset_out, owner, scope_tag)` into one bridge.
+/// 5A-3: Consolidates multiple same-direction resolved bridges sharing full execution, custody,
+/// availability, wave, and intermediate-yield compatibility keys using live [`ContractionState`]
+/// cycle checking so candidate-to-candidate paths (`cand1 -> X -> cand2`) can never create cycles
+/// and entitlements / required boundaries are never dropped.
 fn consolidate_same_direction_bridges(
     arena: &mut FlowDagArena,
     acc: &mut OptimizationAccumulator,
 ) -> Result<(), FlowGraphError> {
-    type DirKey = (Chain, Chain, ProtocolId, AssetId, AssetId, CustodyKey);
+    type DirKey = (
+        Chain,
+        Chain,
+        ProtocolId,
+        AssetId,
+        AssetId,
+        CustodyKey,
+        Address,
+        Address,
+        AvailabilityKey,
+        u16,
+        IntermediateYieldRequirement,
+    );
     let mut groups: BTreeMap<DirKey, Vec<GraphIdx>> = BTreeMap::new();
 
     for vertex in arena.vertices() {
@@ -278,6 +293,7 @@ fn consolidate_same_direction_bridges(
             asset_out,
             amount,
             amount_resolution: AmountResolution::Resolved,
+            intermediate_yield,
             ..
         } = &vertex.payload
             && *amount > 0
@@ -290,39 +306,41 @@ fn consolidate_same_direction_bridges(
                     *asset_in,
                     *asset_out,
                     CustodyKey::from_vertex(vertex),
+                    vertex.sender,
+                    vertex.executor,
+                    AvailabilityKey::from(vertex.availability),
+                    vertex.wave,
+                    *intermediate_yield,
                 ))
                 .or_default()
                 .push(vertex.idx);
         }
     }
 
-    let mut out_adj = arena.build_out_adjacency();
-    let mut scratch = ReachabilityScratch::with_nodes(arena.node_count());
+    let mut state = ContractionState::from_arena(arena);
 
     for (_key, mut indices) in groups {
         if indices.len() < 2 {
             continue;
         }
         indices.sort_unstable();
-        if consolidate_bridge_group(arena, &indices, &out_adj, &mut scratch, acc)? {
-            out_adj = arena.build_out_adjacency();
-        }
+        let _ = consolidate_bridge_group(arena, &indices, &mut state, acc)?;
     }
 
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single cohesive cycle-checked contraction pass preserving edges, resources, and boundaries"
+)]
 fn consolidate_bridge_group(
     arena: &mut FlowDagArena,
     indices: &[GraphIdx],
-    out_adj: &[smallvec::SmallVec<[usize; 4]>],
-    scratch: &mut ReachabilityScratch,
+    state: &mut ContractionState,
     acc: &mut OptimizationAccumulator,
 ) -> Result<bool, FlowGraphError> {
     let Some(&rep) = indices.first() else {
-        return Ok(false);
-    };
-    let Ok(rep_i) = usize::try_from(rep.0) else {
         return Ok(false);
     };
     let (mut total_amount, mut total_min_dest) = if let Some(node) = arena.get(rep)
@@ -339,10 +357,13 @@ fn consolidate_bridge_group(
 
     let mut merged = Vec::new();
     for &cand in indices.iter().skip(1) {
-        let Ok(cand_i) = usize::try_from(cand.0) else {
-            continue;
+        // Require identical receipt entitlements so merging never conflates distinct entitlement
+        // classes or silently drops an entitlement attached to `cand`.
+        let entitlements_compatible = match (arena.get(rep), arena.get(cand)) {
+            (Some(r), Some(c)) => r.entitlements == c.entitlements,
+            _ => false,
         };
-        if scratch.has_path(out_adj, rep_i, cand_i) || scratch.has_path(out_adj, cand_i, rep_i) {
+        if !entitlements_compatible || !state.can_contract_independent(rep, cand) {
             continue;
         }
         if let Some(node) = arena.get(cand)
@@ -358,6 +379,7 @@ fn consolidate_bridge_group(
             total_min_dest = total_min_dest
                 .checked_add(min_dest_amount)
                 .ok_or(FlowGraphError::CapacityExceeded)?;
+            state.record_contraction(rep, cand);
             merged.push(cand);
         }
     }
@@ -379,6 +401,8 @@ fn consolidate_bridge_group(
 
     let mut rep_boundary = arena.get(rep).and_then(|n| n.produced_boundary);
     let mut remapped_boundaries: Vec<(BoundaryId, BoundaryId)> = Vec::new();
+    let mut extra_required_boundaries: Vec<BoundaryId> = Vec::new();
+    let mut extra_resources = Vec::new();
     let mut replacements = BTreeMap::new();
     for dup in merged {
         let dup_boundary = arena.get(dup).and_then(|n| n.produced_boundary);
@@ -392,6 +416,8 @@ fn consolidate_bridge_group(
             }
         }
         if let Some(node) = arena.get_mut(dup) {
+            extra_required_boundaries.extend(node.required_boundaries.iter().copied());
+            extra_resources.extend(node.resources.iter().copied());
             node.state = NodeStateDto::OptimizedAway;
         }
         replacements.insert(dup, rep);
@@ -400,10 +426,21 @@ fn consolidate_bridge_group(
             .estimated_gas_saved_units
             .saturating_add(GAS_SAVED_PER_ELIMINATED_BRIDGE);
     }
-    if let Some(rep_b) = rep_boundary
-        && let Some(rep_node) = arena.get_mut(rep)
-    {
-        rep_node.produced_boundary = Some(rep_b);
+    if let Some(rep_node) = arena.get_mut(rep) {
+        if let Some(rep_b) = rep_boundary {
+            rep_node.produced_boundary = Some(rep_b);
+        }
+        for req_b in extra_required_boundaries {
+            if !rep_node.required_boundaries.contains(&req_b) {
+                rep_node.required_boundaries.push(req_b);
+            }
+        }
+        rep_node.required_boundaries.sort_unstable();
+        for res in extra_resources {
+            if !rep_node.resources.contains(&res) {
+                rep_node.resources.push(res);
+            }
+        }
     }
     for (old_b, new_b) in remapped_boundaries {
         remap_or_clear_boundary(arena, old_b, Some(new_b));
@@ -709,8 +746,69 @@ struct PreAsyncContext {
     post_async_senders: BTreeMap<Chain, BTreeSet<Address>>,
     post_async_lending: BTreeMap<Chain, BTreeSet<(Address, ProtocolId)>>,
     wave0_native_spend: BTreeMap<(Chain, Address), u128>,
+    wave0_asset_spend: BTreeMap<(Chain, Address, AssetId), u128>,
     wave0_tx_gas_fee_wei: BTreeMap<(Chain, Address), u128>,
     cross_chain_coupled: Vec<bool>,
+}
+
+type AssetSpendKey = (Chain, Address, AssetId);
+type VertexAssetSpends = smallvec::SmallVec<[(AssetSpendKey, u128); 2]>;
+
+fn vertex_asset_spends(vertex: &crate::dag::FlowVertex, owner: Address) -> VertexAssetSpends {
+    let mut spends: VertexAssetSpends = smallvec::SmallVec::new();
+    let payload_spend = match &vertex.payload {
+        FlowNodePayload::SwapLeg {
+            asset_in,
+            amount_in,
+            ..
+        } if *amount_in > 0 => Some((*asset_in, *amount_in)),
+        FlowNodePayload::LendingAction { asset, amount, .. }
+            if *amount > 0
+                && matches!(vertex.kind, FlowNodeKind::Deposit | FlowNodeKind::Repay) =>
+        {
+            Some((*asset, *amount))
+        }
+        FlowNodePayload::TokenObligation {
+            asset,
+            direction: FlowDirection::Demand,
+            amount,
+            ..
+        } if *amount > 0 => Some((*asset, *amount)),
+        _ => None,
+    };
+
+    if let Some((asset, required)) = payload_spend {
+        spends.push(((vertex.chain, owner, asset), required));
+    }
+
+    for res in &vertex.resources {
+        if res.mode == AccessMode::Write
+            && let ResourceKey::WalletBalance {
+                chain,
+                owner: lock_owner,
+                asset,
+            } = res.key
+        {
+            let required = match &vertex.payload {
+                FlowNodePayload::SwapLeg { amount_in, .. } => *amount_in,
+                FlowNodePayload::LendingAction { amount, .. }
+                | FlowNodePayload::TokenObligation { amount, .. } => *amount,
+                _ => 0,
+            };
+            if required > 0 {
+                let key = (chain, lock_owner, asset);
+                if let Some((_, existing)) = spends.iter_mut().find(|(k, _)| *k == key) {
+                    if required > *existing {
+                        *existing = required;
+                    }
+                } else {
+                    spends.push((key, required));
+                }
+            }
+        }
+    }
+
+    spends
 }
 
 fn vertex_native_spend_wei(vertex: &crate::dag::FlowVertex) -> u128 {
@@ -768,6 +866,7 @@ fn build_pre_async_context(
     let mut post_async_senders: BTreeMap<Chain, BTreeSet<Address>> = BTreeMap::new();
     let mut post_async_lending: BTreeMap<Chain, BTreeSet<(Address, ProtocolId)>> = BTreeMap::new();
     let mut wave0_native_spend: BTreeMap<(Chain, Address), u128> = BTreeMap::new();
+    let mut wave0_asset_spend: BTreeMap<(Chain, Address, AssetId), u128> = BTreeMap::new();
     let mut wave0_tx_gas_fee_wei: BTreeMap<(Chain, Address), u128> = BTreeMap::new();
 
     for vertex in arena.vertices() {
@@ -804,6 +903,11 @@ fn build_pre_async_context(
                     .or_insert(0);
                 *entry = entry.saturating_add(spend);
             }
+            let owner = vertex.custody.as_ref().map_or(vertex.sender, |c| c.owner);
+            for (asset_key, amt) in vertex_asset_spends(vertex, owner) {
+                let entry = wave0_asset_spend.entry(asset_key).or_insert(0);
+                *entry = entry.saturating_add(amt);
+            }
             if vertex.is_onchain_write() {
                 let fee_entry = wave0_tx_gas_fee_wei
                     .entry((vertex.chain, vertex.sender))
@@ -826,6 +930,7 @@ fn build_pre_async_context(
         post_async_senders,
         post_async_lending,
         wave0_native_spend,
+        wave0_asset_spend,
         wave0_tx_gas_fee_wei,
         cross_chain_coupled,
     }
@@ -1374,8 +1479,9 @@ fn verify_pre_async_flags(
         bits &= !PreAsyncSafetyFlags::DISJOINT_RISK_AND_POOL_LIMITS;
     }
 
-    // Precondition 0: Pre-existing destination inventory verified against observed_balances.
-    if !has_verified_preexisting_inventory(vertex, owner, config) {
+    // Precondition 0: Pre-existing destination inventory verified cumulatively across ALL Wave 0
+    // nodes sharing `(chain, owner, asset)` so two Wave 0 nodes can NEVER double-spend `observed`.
+    if !has_verified_preexisting_inventory(vertex, owner, assigned_wave, config, pre_ctx) {
         bits &= !PreAsyncSafetyFlags::HAS_PREEXISTING_INVENTORY;
     }
 
@@ -1468,64 +1574,22 @@ fn has_verified_wave0_gas_and_reserve(
 fn has_verified_preexisting_inventory(
     vertex: &crate::dag::FlowVertex,
     owner: Address,
+    assigned_wave: u16,
     config: &FlowPlannerConfig,
+    pre_ctx: &PreAsyncContext,
 ) -> bool {
-    let payload_spend = match &vertex.payload {
-        FlowNodePayload::SwapLeg {
-            asset_in,
-            amount_in,
-            ..
-        } if *amount_in > 0 => Some((*asset_in, *amount_in)),
-        FlowNodePayload::LendingAction { asset, amount, .. }
-            if *amount > 0
-                && matches!(vertex.kind, FlowNodeKind::Deposit | FlowNodeKind::Repay) =>
-        {
-            Some((*asset, *amount))
-        }
-        FlowNodePayload::TokenObligation {
-            asset,
-            direction: FlowDirection::Demand,
-            amount,
-            ..
-        } if *amount > 0 => Some((*asset, *amount)),
-        _ => None,
-    };
-
-    if let Some((asset, required)) = payload_spend {
-        let observed = config
-            .observed_balances
-            .get(&(vertex.chain, owner, asset))
-            .copied()
-            .unwrap_or(0);
-        if observed < required {
+    for (key, required) in vertex_asset_spends(vertex, owner) {
+        let base_spend = pre_ctx.wave0_asset_spend.get(&key).copied().unwrap_or(0);
+        let Some(total_wave0_spend) = (if assigned_wave >= 1 {
+            base_spend.checked_add(required)
+        } else {
+            Some(base_spend.max(required))
+        }) else {
             return false;
-        }
-    }
-
-    for res in &vertex.resources {
-        if res.mode == AccessMode::Write
-            && let ResourceKey::WalletBalance {
-                chain,
-                owner: lock_owner,
-                asset,
-            } = res.key
-        {
-            let required = match &vertex.payload {
-                FlowNodePayload::SwapLeg { amount_in, .. } => *amount_in,
-                FlowNodePayload::LendingAction { amount, .. }
-                | FlowNodePayload::TokenObligation { amount, .. } => *amount,
-                _ => 0,
-            };
-            if required > 0 {
-                let observed = config
-                    .observed_balances
-                    .get(&(chain, lock_owner, asset))
-                    .copied()
-                    .unwrap_or(0);
-                if observed < required {
-                    return false;
-                }
-            }
+        };
+        let observed = config.observed_balances.get(&key).copied().unwrap_or(0);
+        if observed < total_wave0_spend {
+            return false;
         }
     }
 

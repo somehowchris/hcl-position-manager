@@ -108,7 +108,7 @@ Attributes: `factories`, `events`, `probe_kind`, `registry_refs`.
 
 ### health
 
-Lending health-factor band and borrow cap nested inside a `risk_mandate` or `position`.
+Lending health-factor band and borrow cap nested inside a `risk_mandate`.
 
 Attributes: `target_bps`, `tolerance_bps`, `intermediate_floor_bps`, `borrow`, `borrow_cap`.
 
@@ -169,6 +169,238 @@ Attributes: `source_chain`, `dest_chain`, `asset_in`, `asset_out`, `amount`, `pr
 Typed ABI contract call such as `contract::fn(...)`, or a policy-gated raw calldata call.
 
 Attributes: `contract`, `chain`, `call`, `raw_data`, `data`, `value`, `call_type`.
+
+## Schema 2.0.0 strategy blocks
+
+### account
+
+Schema 2.0.0 holder account. EOA accounts (`kind = "eoa"`) are supported; Safe accounts (`kind = "safe"`, `submitter`) and other non-EOA kinds are **Reserved / Planned** (rejected by current compiler with `E1208`).
+
+Attributes: `kind`, `address`, `submitter`, `chains`, `gas_reserve`, `reserves`.
+
+### recipient
+
+**Reserved / Planned** (rejected by current compiler with `E1212`). Schema 2.0.0 external address a compound policy may pay when listed with an outflow cap.
+
+Attributes: `chain`, `address`.
+
+### policy
+
+**Reserved / Planned** (rejected by current compiler with `E1212`). Schema 2.0.0 top-level compound policy (`policy "compound" "name"`) attached to positions via `compound`.
+
+Attributes: `version`, `risk_mandate`.
+
+### compound
+
+**Reserved / Planned** (rejected by current compiler with `E1212`). Nested inside a schema 2.0.0 `position` to attach a compound policy by reference or declare one inline.
+
+Attributes: `policy`, `version`, `risk_mandate`.
+
+### trigger
+
+**Reserved / Planned** (rejected by current compiler with `E1212` as part of `policy` or `compound`). Defines when a compound policy is due (`mode = "threshold_optimal"`).
+
+Attributes: `mode`, `max_fee_drag_bps`, `min_interval_secs`.
+
+### distribute
+
+**Reserved / Planned** (rejected by current compiler with `E1212` as part of `policy` or `compound`). One leg of a compound policy: a share of proceeds and its destination.
+
+Attributes: `share`, `to`, `as`, `weights`, `unmatched`, `basis`, `min`.
+
+### outflow_cap
+
+**Reserved / Planned** (rejected by current compiler with `E1212`). Caps what a `risk_mandate` lets a policy pay one recipient in one asset per period.
+
+Attributes: `recipient`, `asset`, `amount`, `period_secs`.
+
+## Provider module blocks
+
+### interface
+
+Provider interface: an ABI from `contracts/abis` called on a dynamic, pinned target.
+
+Attributes: `abi`, `abi_sha256`.
+
+### deployment
+
+Provider deployment: the pinned `contract` that serves each chain.
+
+Attributes: `mainnet`, `base`, `optimism`, `arbitrum`.
+
+### object
+
+Reserved / Planned (rejected by current compiler with `E1212`). Provider object, written `object "kind" "name"`: named constants and contract references, exported as `module.kind.name`.
+
+Attributes: any name.
+
+### resource
+
+Provider resource type: its identity, chains, schema, observation, import rule, actions and valuation.
+
+Attributes: `identity`, `id_type`, `chains`, `fungible`, `absorbs`, `destroy`, `unmanage_ends_at`, `funding`.
+
+### schema
+
+Attributes of a provider `resource`, one attribute spec per name.
+
+Attributes: any name.
+
+### observe
+
+How a provider `resource` is observed at the pinned block: reads, vars, presence, state and drift.
+
+Attributes: `present`.
+
+### observe.read
+
+Provider read inside `observe`: a namespaced view call or an ERC-721 `owned_ids` scan, pinned when its target is dynamic.
+
+Attributes: `call`, `owned_ids`, `target`, `pin`, `for_each`, `optional`, `static`.
+
+### state
+
+Observed value of every target attribute of a provider `resource`.
+
+Attributes: any name.
+
+### drift
+
+When an attribute of a provider `resource` is due, or blocked, for an update.
+
+Attributes: `due`, `blocked`, `reason`.
+
+### discover
+
+Ids the holder owns or has staked that match a bound `resource`'s identity.
+
+Attributes: `ids`.
+
+### import
+
+When an existing position of a provider `resource` counts as owned and may be imported.
+
+Attributes: `owned`.
+
+### refuse
+
+A condition that refuses an import, with its reason.
+
+Attributes: `when`, `reason`.
+
+### action
+
+Provider resource transition, written `action "kind"` (`update` takes the attribute as a second label): flows, approvals, reversibility and calls.
+
+Attributes: `consumes`, `yields`, `approve`, `followed_by`, `completion`, `reversibility`, `gas_hint`.
+
+### action.call
+
+Provider call inside `action` or `settle`: one namespaced contract call with its bounds.
+
+Attributes: `call`, `target`, `pin`, `value`.
+
+### bound
+
+An on-chain bound of a provider call (`max_spent`, `min_received`, `deadline`, `recipient`) and the argument that enforces it.
+
+Attributes: `asset`, `amount`, `at`, `address`, `by`.
+
+### precondition
+
+A condition a provider action checks before it runs, with its reason.
+
+Attributes: `for_each`, `holds`, `reason`.
+
+### gate
+
+Reserved / Planned (rejected by current compiler with `E1212`). Earliest time a provider action or settle step may run, with its reason.
+
+Attributes: `not_before`, `reason`.
+
+### vars
+
+Named values of a provider `observe` or `action` block, evaluated in order.
+
+Attributes: any name.
+
+### quote
+
+A view call a provider action runs at the pinned block before binding its calls.
+
+Attributes: `call`, `target`, `pin`, `static`.
+
+### yields_discovered
+
+Reserved / Planned (rejected by current compiler with `E1212`). Yields a provider action discovers from receipt events.
+
+Attributes: `event`, `emitters`, `filter`, `asset`, `amount`, `origin_assets`.
+
+### binds
+
+Reserved / Planned (rejected by current compiler with `E1212`). The id a provider action binds from its receipt (`erc721_minted(...)`).
+
+Attributes: `id`.
+
+### verify
+
+A read-back after apply that must match the intent of a provider action.
+
+Attributes: `for_each`, `call`, `target`, `pin`, `field`, `equals`, `at_least`, `reason`.
+
+### settle
+
+Reserved / Planned (rejected by current compiler with `E1212`). Second step of a deferred provider action: one `gate` block and one `call` block.
+
+Attributes: any name.
+
+### estimate
+
+Reserved / Planned (rejected by current compiler with `E1212`). Expected yields of a provider `harvest` action.
+
+Attributes: `yields`.
+
+### valuation
+
+Holdings that mark the value of a provider `resource`.
+
+Attributes: `holdings`.
+
+### venue
+
+Reserved / Planned (rejected by current compiler with `E1212`). Provider swap venue: chains, pool kinds, eligibility, TWAP and fee-cap reads, and a batch or per-leg executor.
+
+Attributes: `chains`, `pool_kinds`, `fee_cap_ppm`.
+
+### eligibility
+
+Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). The view call that says whether a pool may be routed through a `venue`.
+
+Attributes: `pool_registered`.
+
+### twap
+
+Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). The tick-cumulative read a `venue` uses for its time-weighted reference price.
+
+Attributes: `call`, `pin`.
+
+### batch
+
+Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). Batch executor of a `venue`: target, entry point, forbidden command flags and commands.
+
+Attributes: `target`, `selector`, `forbidden_flags`, `payer`.
+
+### per_leg
+
+Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). Per-leg executor of a `venue`: one call per swap leg with its bounds.
+
+Attributes: `target`, `call`.
+
+### command
+
+Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). One command of a venue `batch`: its id, role, pool kind and input tuple.
+
+Attributes: `id`, `role`, `pool_kind`, `input`, `fields`.
 
 ## Limits
 

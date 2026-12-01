@@ -236,14 +236,43 @@ pub struct DeduplicatedNavSummary {
     /// Total liabilities NOT already repaid inside unwinds.
     pub deducted_liabilities_base: U256,
     /// Net mark-to-model portfolio NAV (`gross_mark - deducted_liabilities`, floored at 0 with
-    /// explicit deficit tracking).
+    /// explicit deficit tracking in [`Self::mark_insolvency_deficit_base`]).
     pub net_mark_base: U256,
-    /// Net realizable portfolio NAV (`gross_realizable - deducted_liabilities`, floored at 0).
+    /// Net realizable portfolio NAV (`gross_realizable - deducted_liabilities`, floored at 0 with
+    /// explicit deficit tracking in [`Self::realizable_insolvency_deficit_base`]).
     pub net_realizable_base: U256,
+    /// Mark-to-model insolvency deficit (`deducted_liabilities - gross_mark`, or `0` when solvent).
+    pub mark_insolvency_deficit_base: U256,
+    /// Realizable insolvency deficit (`deducted_liabilities - gross_realizable`, or `0` when
+    /// solvent).
+    pub realizable_insolvency_deficit_base: U256,
     /// Total capacity shortfall where `observed_quantity > exit_capacity_quantity` (`FC-09`).
     pub capacity_haircut_base: U256,
     /// Exact conservation verifications for every custody root.
     pub verified_attributions: Vec<VerifiedRootAttribution>,
+}
+
+impl DeduplicatedNavSummary {
+    /// Returns `true` iff nonzero deducted liabilities meet or exceed gross mark NAV or gross
+    /// realizable NAV (zero or negative net equity).
+    #[must_use]
+    pub fn is_insolvent(&self) -> bool {
+        !self.deducted_liabilities_base.is_zero()
+            && (self.deducted_liabilities_base >= self.gross_mark_base
+                || self.deducted_liabilities_base >= self.gross_realizable_base)
+    }
+
+    /// Returns `true` iff deducted liabilities strictly exceed gross mark NAV.
+    #[must_use]
+    pub fn has_mark_deficit(&self) -> bool {
+        !self.mark_insolvency_deficit_base.is_zero()
+    }
+
+    /// Returns `true` iff deducted liabilities strictly exceed gross realizable NAV.
+    #[must_use]
+    pub fn has_realizable_deficit(&self) -> bool {
+        !self.realizable_insolvency_deficit_base.is_zero()
+    }
 }
 
 /// Arena-backed unique custody-root Claim Graph (`FC-09`, `SPEC-04 §2.1`).
@@ -523,19 +552,43 @@ impl ClaimGraph {
     ///
     /// Returns [`AccountingError`] on pledge cycle, attribution conservation breach, or overflow.
     pub fn compute_deduplicated_nav(&self) -> Result<DeduplicatedNavSummary, AccountingError> {
+        self.compute_scoped_nav(None, None)
+    }
+
+    /// Computes strictly deduplicated NAV for a chain and/or protocol slice of this [`ClaimGraph`],
+    /// preserving full-graph acyclic pledge status so receipts pledged into outer wrappers outside
+    /// the slice are never double-counted as held, and deducting only matching scoped liabilities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountingError`] on pledge cycle, attribution conservation breach, or overflow.
+    pub fn compute_scoped_nav(
+        &self,
+        chain_filter: Option<Chain>,
+        protocol_filter: Option<&str>,
+    ) -> Result<DeduplicatedNavSummary, AccountingError> {
         self.verify_acyclic_pledges()?;
-        let verified_attributions = self.verify_all_attributions()?;
+        let all_verified = self.verify_all_attributions()?;
 
         let mut held_root_count: usize = 0;
         let mut excluded_look_through_count: usize = 0;
         let mut flat_mark_nodes: Vec<FlatTreeNode> = Vec::with_capacity(self.claims.len());
         let mut flat_realizable_nodes: Vec<FlatTreeNode> = Vec::with_capacity(self.claims.len());
+        let mut verified_attributions: Vec<VerifiedRootAttribution> =
+            Vec::with_capacity(self.claims.len());
         let mut gross_mark_u256 = U256::ZERO;
         let mut gross_realizable_u256 = U256::ZERO;
         let mut capacity_haircut_base = U256::ZERO;
         let mut all_fit_u128 = true;
 
-        for claim in &self.claims {
+        for (claim, verified) in self.claims.iter().zip(all_verified) {
+            let chain_ok = chain_filter.is_none_or(|c| claim.root.chain == c);
+            let proto_ok =
+                protocol_filter.is_none_or(|p| claim.root.protocol.tag().eq_ignore_ascii_case(p));
+            if !(chain_ok && proto_ok) {
+                continue;
+            }
+            verified_attributions.push(verified);
             let effective_mode = if claim.is_effectively_held() {
                 held_root_count = held_root_count.saturating_add(1);
                 CustodyNodeMode::Held
@@ -590,17 +643,15 @@ impl ClaimGraph {
             }
         }
 
-        let mut deducted_liabilities_base = U256::ZERO;
-        for liab in &self.liabilities {
-            if liab.debt_repayment_mode == DebtRepaymentMode::DeductFromGrossNav {
-                deducted_liabilities_base = deducted_liabilities_base
-                    .checked_add(liab.debt_base)
-                    .ok_or(KernelMathError::Overflow)?;
-            }
-        }
+        let deducted_liabilities_base =
+            sum_scoped_deducted_liabilities(&self.liabilities, chain_filter, protocol_filter)?;
 
         let net_mark_base = gross_mark_u256.saturating_sub(deducted_liabilities_base);
         let net_realizable_base = gross_realizable_u256.saturating_sub(deducted_liabilities_base);
+        let mark_insolvency_deficit_base =
+            deducted_liabilities_base.saturating_sub(gross_mark_u256);
+        let realizable_insolvency_deficit_base =
+            deducted_liabilities_base.saturating_sub(gross_realizable_u256);
 
         Ok(DeduplicatedNavSummary {
             base_currency: self.base_currency,
@@ -611,10 +662,31 @@ impl ClaimGraph {
             deducted_liabilities_base,
             net_mark_base,
             net_realizable_base,
+            mark_insolvency_deficit_base,
+            realizable_insolvency_deficit_base,
             capacity_haircut_base,
             verified_attributions,
         })
     }
+}
+
+fn sum_scoped_deducted_liabilities(
+    liabilities: &[LiabilityClaim],
+    chain_filter: Option<Chain>,
+    protocol_filter: Option<&str>,
+) -> Result<U256, AccountingError> {
+    let mut total = U256::ZERO;
+    for liab in liabilities {
+        let chain_ok = chain_filter.is_none_or(|c| liab.chain == c);
+        let proto_ok = protocol_filter.is_none_or(|p| liab.protocol.tag().eq_ignore_ascii_case(p));
+        if chain_ok && proto_ok && liab.debt_repayment_mode == DebtRepaymentMode::DeductFromGrossNav
+        {
+            total = total
+                .checked_add(liab.debt_base)
+                .ok_or(KernelMathError::Overflow)?;
+        }
+    }
+    Ok(total)
 }
 
 fn verify_single_root_conservation(

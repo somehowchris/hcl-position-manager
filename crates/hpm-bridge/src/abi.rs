@@ -15,6 +15,7 @@ mod raw_sol {
         // === ERC-20 Standard ===
         function approve(address spender, uint256 amount) external returns (bool);
         function transfer(address to, uint256 amount) external returns (bool);
+        function transferFrom(address from, address to, uint256 amount) external returns (bool);
         function balanceOf(address account) external view returns (uint256);
         event Transfer(address indexed from, address indexed to, uint256 value);
 
@@ -610,6 +611,12 @@ pub fn encode_erc20_transfer(to: Address, amount: U256) -> Bytes {
     Bytes::from(raw_sol::transferCall { to, amount }.abi_encode())
 }
 
+/// Encodes ERC-20 `transferFrom(from, to, amount)`.
+#[must_use]
+pub fn encode_erc20_transfer_from(from: Address, to: Address, amount: U256) -> Bytes {
+    Bytes::from(raw_sol::transferFromCall { from, to, amount }.abi_encode())
+}
+
 /// Encodes ERC-20 `balanceOf(account)`.
 #[must_use]
 pub fn encode_erc20_balance_of(account: Address) -> Bytes {
@@ -862,7 +869,9 @@ pub fn decode_across_refund_for_recipient(
             protocol: BridgeProtocol::AcrossV3,
             detail: e.to_string().into(),
         })?;
-        if ev.l2TokenAddress != expected_token {
+        // Deferred refunds have NOT yet transferred funds to `refundAddresses`; they require a
+        // subsequent `ClaimedRelayerRefund` claim before funds are actually credited!
+        if ev.deferredRefunds || ev.l2TokenAddress != expected_token {
             return Ok(None);
         }
         for (&addr, &amt) in ev.refundAddresses.iter().zip(ev.refundAmounts.iter()) {
@@ -951,15 +960,98 @@ pub const fn cctp_mint_and_withdraw_topic() -> B256 {
     raw_sol::MintAndWithdraw::SIGNATURE_HASH
 }
 
+/// Minimum byte length (`228`) of a Circle CCTP v2 `BurnMessageV2` body without `hookData`.
+///
+/// Layout: `version(4) | burnToken(32) | mintRecipient(32) | amount(32) | messageSender(32) |
+/// maxFee(32) | feeExecuted(32) | expirationBlock(32)`.
+pub const CCTP_V2_BURN_MESSAGE_MIN_LEN: usize = 228;
+const CCTP_V2_BURN_IMMUTABLE_PREFIX_END: usize = 164;
+
+/// Computes the canonical digest over the immutable fields of a Circle CCTP v2 `BurnMessageV2`.
+///
+/// Covers `version`, `burnToken`, `mintRecipient`, `amount`, `messageSender`, `maxFee`, and
+/// optional trailing `hookData`, explicitly excluding the attestation-mutable `feeExecuted`
+/// (`[164..196]`) and `expirationBlock` (`[196..228]`) fields populated off-chain by Circle Iris.
+///
+/// Returns `None` if `body.len() < CCTP_V2_BURN_MESSAGE_MIN_LEN` (`228` bytes).
+#[must_use]
+pub fn hash_cctp_v2_immutable_burn_body(body: &[u8]) -> Option<B256> {
+    let prefix = body.get(..CCTP_V2_BURN_IMMUTABLE_PREFIX_END)?;
+    let hook_data = body.get(CCTP_V2_BURN_MESSAGE_MIN_LEN..)?;
+    let mut w = hpm_domain::CanonicalWriter::new("hpm.dev/v1/cctp-v2-immutable-burn-body");
+    w.write_bytes(prefix).write_bytes(hook_data);
+    Some(w.finalize())
+}
+
+/// Computes the legacy pre-upgrade Keccak-256 digest of a Circle CCTP v2 `BurnMessageV2` body.
+///
+/// Zeroes the attestation-mutable `feeExecuted` (`[164..196]`) and `expirationBlock` (`[196..228]`)
+/// fields so the digest matches `keccak256(source_message_body)` byte-for-byte even after Circle
+/// Iris populates those fields on destination `MessageReceived`.
+#[must_use]
+pub fn hash_cctp_v2_legacy_source_burn_body(body: &[u8]) -> Option<B256> {
+    let prefix = body.get(..CCTP_V2_BURN_IMMUTABLE_PREFIX_END)?;
+    let hook_data = body.get(CCTP_V2_BURN_MESSAGE_MIN_LEN..)?;
+    let mut hasher = alloy_primitives::Keccak256::new();
+    hasher.update(prefix);
+    hasher.update([0u8; 64]);
+    hasher.update(hook_data);
+    Some(hasher.finalize())
+}
+
+fn decode_cctp_v2_burn_mint_recipient(body: &[u8]) -> Option<Address> {
+    if body.len() < CCTP_V2_BURN_MESSAGE_MIN_LEN {
+        return None;
+    }
+    let word = B256::from_slice(body.get(36..68)?);
+    b256_to_address_strict(word)
+}
+
+fn decode_cctp_v2_burn_amount(body: &[u8]) -> Option<U256> {
+    if body.len() < CCTP_V2_BURN_MESSAGE_MIN_LEN {
+        return None;
+    }
+    let bytes: [u8; 32] = body.get(68..100)?.try_into().ok()?;
+    Some(U256::from_be_bytes(bytes))
+}
+
 /// Decoded CCTP v2 `MessageReceived` event fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodedCctpMessageReceived {
     /// Source Circle CCTP domain ID.
     pub source_domain: u32,
-    /// Canonical CCTP v2 32-byte nonce.
+    /// Canonical CCTP v2 32-byte nonce (populated off-chain by Circle Iris).
     pub nonce: B256,
     /// Executed finality threshold (`1000` fast / `2000` standard).
     pub finality_threshold_executed: u32,
+    /// Raw Keccak-256 digest of `ev.messageBody`.
+    pub message_body_hash: B256,
+    /// Legacy pre-upgrade Keccak-256 digest of `ev.messageBody` with Iris-populated `feeExecuted`
+    /// and `expirationBlock` zeroed (matching pre-upgrade `keccak256(src_body)` in-flight sagas).
+    pub legacy_source_burn_body_hash: Option<B256>,
+    /// Immutable `BurnMessageV2` body digest excluding Iris-populated `feeExecuted` and
+    /// `expirationBlock`, or `None` if `ev.messageBody` is shorter than 228 bytes.
+    pub immutable_burn_body_hash: Option<B256>,
+    /// Strict 20-byte `mintRecipient` decoded from `BurnMessageV2[36..68]`, if present.
+    pub burn_mint_recipient: Option<Address>,
+}
+
+/// Computes the canonical deterministic correlation digest for live Circle CCTP v2 burns whose
+/// source `MessageSent` carries `EMPTY_NONCE = bytes32(0)` before Circle Iris assigns a nonce.
+///
+/// `immutable_burn_body_hash` MUST come from [`hash_cctp_v2_immutable_burn_body`] so Iris-populated
+/// `feeExecuted` and `expirationBlock` attestation fields never break source-to-destination linking.
+#[must_use]
+pub fn compute_cctp_v2_body_correlation(
+    source_domain: u32,
+    destination_domain: u32,
+    immutable_burn_body_hash: B256,
+) -> B256 {
+    let mut w = hpm_domain::CanonicalWriter::new("hpm.dev/v1/cctp-v2-body-correlation");
+    w.write_u32(source_domain)
+        .write_u32(destination_domain)
+        .write_b256(immutable_burn_body_hash);
+    w.finalize()
 }
 
 /// Decodes CCTP v2 `MessageReceived` log.
@@ -978,10 +1070,15 @@ pub fn decode_cctp_message_received(
                 detail: e.to_string().into(),
             }
         })?;
+    let body = ev.messageBody.as_ref();
     Ok(DecodedCctpMessageReceived {
         source_domain: ev.sourceDomain,
         nonce: ev.nonce,
         finality_threshold_executed: ev.finalityThresholdExecuted,
+        message_body_hash: alloy_primitives::keccak256(body),
+        legacy_source_burn_body_hash: hash_cctp_v2_legacy_source_burn_body(body),
+        immutable_burn_body_hash: hash_cctp_v2_immutable_burn_body(body),
+        burn_mint_recipient: decode_cctp_v2_burn_mint_recipient(body),
     })
 }
 
@@ -1417,8 +1514,16 @@ pub fn decode_everclear_event(
 // Relay v2 Calldata & Events
 // ============================================================================
 
-/// Encodes `RelayRouter.multicall(calls, refundTo, nftRecipient)` depositing ERC-20 or native
-/// ETH to the solver depository with deterministic `refundTo`.
+/// Canonical topic0 hash of Everclear `Settled` (source-chain refund/settlement event only).
+#[must_use]
+pub const fn everclear_settled_topic() -> B256 {
+    raw_sol::Settled::SIGNATURE_HASH
+}
+
+/// Encodes `RelayRouter.multicall(calls, refundTo, nftRecipient)`.
+///
+/// ERC-20 deposits encode `transferFrom(refundTo, depository, amount) || intent_tag`; native ETH
+/// deposits forward `value = amount` with `callData = intent_tag`.
 #[must_use]
 pub fn encode_relay_multicall(
     depository: Address,
@@ -1435,7 +1540,8 @@ pub fn encode_relay_multicall(
             callData: AlloyBytes::copy_from_slice(intent_tag.as_slice()),
         },
         |token| {
-            let mut transfer_bytes = encode_erc20_transfer(depository, amount).to_vec();
+            let mut transfer_bytes =
+                encode_erc20_transfer_from(refund_to, depository, amount).to_vec();
             transfer_bytes.extend_from_slice(intent_tag.as_slice());
             raw_sol::RelayCall {
                 target: token,
@@ -1493,6 +1599,7 @@ pub struct DecodedRelayErc20Fulfillment {
 }
 
 const ERC20_TRANSFER_SELECTOR_BYTES: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
+const ERC20_TRANSFER_FROM_SELECTOR_BYTES: [u8; 4] = [0x23, 0xb8, 0x72, 0xdd];
 
 /// Strictly decodes a Relay Router v2 `SolverCallExecuted(address, bytes, uint256)` event whose
 /// calldata is the exact 100-byte Relay-tagged ERC-20 `transfer(recipient, amount) || request_id`
@@ -1610,8 +1717,9 @@ pub fn decode_relay_native_solver_call(
 
 /// Strictly extracts a Relay source `request_id` from a source-chain `SolverCallExecuted` log (`R2-B3`).
 ///
-/// Accepts either exact 100-byte ERC-20 `transfer(depository, amount) || request_id` or exact
-/// 32-byte native `data == request_id` emitted during `RelayRouter.multicall`.
+/// Accepts exact 132-byte ERC-20 `transferFrom(sender, depository, amount) || request_id`,
+/// legacy 100-byte ERC-20 `transfer(depository, amount) || request_id`, or exact 32-byte native
+/// `data == request_id` emitted during `RelayRouter.multicall`.
 #[must_use]
 pub fn decode_relay_source_request_id(topics: &[B256], data: &[u8]) -> Option<B256> {
     if let Some(erc20) = decode_relay_erc20_solver_call_v2(topics, data) {
@@ -1621,8 +1729,19 @@ pub fn decode_relay_source_request_id(topics: &[B256], data: &[u8]) -> Option<B2
         return None;
     }
     let ev = raw_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data).ok()?;
-    if ev.data.len() == 32 && !ev.amount.is_zero() {
-        let req_id = B256::from_slice(ev.data.as_ref());
+    let call = ev.data.as_ref();
+    if call.len() == 132 && call.get(..4) == Some(ERC20_TRANSFER_FROM_SELECTOR_BYTES.as_slice()) {
+        let _from = b256_to_address_strict(B256::from_slice(call.get(4..36)?))?;
+        let _to = b256_to_address_strict(B256::from_slice(call.get(36..68)?))?;
+        let amount = U256::from_be_slice(call.get(68..100)?);
+        let req_id = B256::from_slice(call.get(100..132)?);
+        if !amount.is_zero() && !req_id.is_zero() {
+            return Some(req_id);
+        }
+        return None;
+    }
+    if call.len() == 32 && !ev.amount.is_zero() {
+        let req_id = B256::from_slice(call);
         if !req_id.is_zero() {
             return Some(req_id);
         }
@@ -1683,10 +1802,26 @@ pub struct DecodedCctpSourceMessage {
     /// CCTP destination domain ID (`bytes[8..12]`).
     pub destination_domain: u32,
     /// Raw canonical 32-byte CCTP v2 message nonce (`bytes[12..44]`).
+    ///
+    /// Live Circle `MessageTransmitterV2.sendMessage()` always emits `EMPTY_NONCE = bytes32(0)`
+    /// on the source chain (Circle Iris populates the non-zero nonce off-chain for destination
+    /// `receiveMessage`).
     pub nonce: B256,
+    /// Canonical digest over the immutable `BurnMessageV2` fields (`bytes[148..]`, excluding
+    /// Iris-mutable `feeExecuted` and `expirationBlock`) for valid `BurnMessageV2` bodies (`>= 228` B).
+    pub message_body_hash: Option<B256>,
+    /// Legacy pre-upgrade raw Keccak-256 digest over the full `messageBody` (`bytes[148..]`),
+    /// retained for in-flight CCTP v2 upgrade reconciliation compatibility.
+    pub legacy_full_body_hash: Option<B256>,
+    /// Strict 20-byte `mintRecipient` decoded from `BurnMessageV2[36..68]`, if present.
+    pub burn_mint_recipient: Option<Address>,
+    /// Decoded `amount` (`uint256`) from `BurnMessageV2[68..100]`, if present.
+    pub burn_amount: Option<U256>,
 }
 
 /// Decodes Circle CCTP v2 `MessageSent(bytes message)` header (`R2-B3`).
+///
+/// Accepts `nonce == bytes32(0)` matching live Circle `MessageTransmitterV2.sendMessage()`.
 #[must_use]
 pub fn decode_cctp_source_message_sent(
     topics: &[B256],
@@ -1700,13 +1835,21 @@ pub fn decode_cctp_source_message_sent(
     let src_bytes: [u8; 4] = msg.get(4..8)?.try_into().ok()?;
     let dst_bytes: [u8; 4] = msg.get(8..12)?.try_into().ok()?;
     let nonce = B256::from_slice(msg.get(12..44)?);
-    if nonce.is_zero() {
-        return None;
-    }
+    let body = msg.get(148..);
+    let message_body_hash = body.and_then(hash_cctp_v2_immutable_burn_body);
+    let legacy_full_body_hash = body
+        .filter(|slice| !slice.is_empty())
+        .map(alloy_primitives::keccak256);
+    let burn_mint_recipient = body.and_then(decode_cctp_v2_burn_mint_recipient);
+    let burn_amount = body.and_then(decode_cctp_v2_burn_amount);
     Some(DecodedCctpSourceMessage {
         source_domain: u32::from_be_bytes(src_bytes),
         destination_domain: u32::from_be_bytes(dst_bytes),
         nonce,
+        message_body_hash,
+        legacy_full_body_hash,
+        burn_mint_recipient,
+        burn_amount,
     })
 }
 

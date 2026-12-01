@@ -839,3 +839,242 @@ fn r2_m4_m5_snapshot_invariants_reject_invalid_tick_coverage_zero_gross_and_inva
     let bad_pendle_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&pendle_arch).unwrap();
     assert!(PoolSnapshot::access_archived(bad_pendle_bytes.as_slice()).is_err());
 }
+
+#[test]
+fn fee_cap_archive_round_trip_format_v3_and_rejects_v2() {
+    assert_eq!(PoolSnapshot::FORMAT_VERSION, 3);
+
+    // 1. Round-trip valid fee_cap_ppm columns on AeroV2 and AeroCl.
+    let mut snap = sample_snapshot().unwrap();
+    snap.aero_v2.fee_cap_ppm = vec![10_000; snap.aero_v2.fee_ppm.len()];
+    snap.aero_cl.fee_cap_ppm = vec![20_000; snap.aero_cl.fee_ppm.len()];
+    snap.validate_invariants().unwrap();
+
+    let bytes = snap.to_rkyv_bytes().unwrap();
+    let archived = PoolSnapshot::access_archived(bytes.as_slice()).unwrap();
+    assert_eq!(archived.format_version.to_native(), 3);
+    assert_eq!(
+        archived.aero_v2.fee_cap_ppm.len(),
+        snap.aero_v2.fee_ppm.len()
+    );
+    assert_eq!(
+        archived.aero_cl.fee_cap_ppm.len(),
+        snap.aero_cl.fee_ppm.len()
+    );
+    let decoded = PoolSnapshot::from_rkyv_bytes(bytes.as_slice()).unwrap();
+    assert_eq!(decoded.aero_v2.fee_cap_ppm, snap.aero_v2.fee_cap_ppm);
+    assert_eq!(decoded.aero_cl.fee_cap_ppm, snap.aero_cl.fee_cap_ppm);
+
+    // 2. Old format_version = 2 archive is refused clearly in both deserialization & zero-copy access.
+    let mut v2_archive: PoolSnapshotArchive =
+        rkyv::from_bytes::<PoolSnapshotArchive, rkyv::rancor::Error>(bytes.as_slice()).unwrap();
+    v2_archive.format_version = 2;
+    let v2_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&v2_archive).unwrap();
+    let err_access = PoolSnapshot::access_archived(v2_bytes.as_slice())
+        .err()
+        .expect("v2 archive must be rejected");
+    assert!(
+        matches!(err_access, PoolStateError::Archive(ref msg) if msg.contains("format_version 2")),
+        "expected format_version 2 rejection, got {err_access:?}"
+    );
+    let err_decode = PoolSnapshot::from_rkyv_bytes(v2_bytes.as_slice()).unwrap_err();
+    assert!(
+        matches!(err_decode, PoolStateError::Archive(ref msg) if msg.contains("format_version 2")),
+        "expected format_version 2 rejection, got {err_decode:?}"
+    );
+}
+
+#[test]
+fn fee_cap_invariants_enforced_in_owned_and_archived_paths() {
+    let mut snap = sample_snapshot().unwrap();
+    snap.aero_v2.fee_cap_ppm = vec![10_000; snap.aero_v2.fee_ppm.len()];
+    snap.aero_cl.fee_cap_ppm = vec![20_000; snap.aero_cl.fee_ppm.len()];
+    let bytes = snap.to_rkyv_bytes().unwrap();
+    let mut base_archive: PoolSnapshotArchive =
+        rkyv::from_bytes::<PoolSnapshotArchive, rkyv::rancor::Error>(bytes.as_slice()).unwrap();
+
+    // Invalid fee_cap_ppm (below fee, >= PPM_DENOMINATOR, wrong column length) refused in BOTH owned & archived paths.
+    let mut below_fee = snap.clone();
+    if let Some(cap) = below_fee.aero_cl.fee_cap_ppm.first_mut() {
+        *cap = below_fee
+            .aero_cl
+            .fee_ppm
+            .first()
+            .copied()
+            .unwrap_or(1)
+            .saturating_sub(1);
+    }
+    assert!(matches!(
+        below_fee.validate_invariants(),
+        Err(PoolStateError::FeeCapBelowFee {
+            kind: PoolKindTag::AeroCl,
+            ..
+        })
+    ));
+    let saved_cl_caps = std::mem::replace(
+        &mut base_archive.aero_cl.fee_cap_ppm,
+        below_fee.aero_cl.fee_cap_ppm,
+    );
+    let below_fee_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&base_archive).unwrap();
+    base_archive.aero_cl.fee_cap_ppm = saved_cl_caps;
+    assert!(matches!(
+        PoolSnapshot::access_archived(below_fee_bytes.as_slice()),
+        Err(PoolStateError::FeeCapBelowFee {
+            kind: PoolKindTag::AeroCl,
+            ..
+        })
+    ));
+
+    let mut out_of_range = snap.clone();
+    if let Some(cap) = out_of_range.aero_v2.fee_cap_ppm.first_mut() {
+        *cap = 1_000_000;
+    }
+    if !out_of_range.aero_v2.fee_cap_ppm.is_empty() {
+        assert!(matches!(
+            out_of_range.validate_invariants(),
+            Err(PoolStateError::FeeCapOutOfRange {
+                kind: PoolKindTag::AeroV2,
+                ..
+            })
+        ));
+        let saved_v2_caps = std::mem::replace(
+            &mut base_archive.aero_v2.fee_cap_ppm,
+            out_of_range.aero_v2.fee_cap_ppm,
+        );
+        let oor_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&base_archive).unwrap();
+        base_archive.aero_v2.fee_cap_ppm = saved_v2_caps;
+        assert!(matches!(
+            PoolSnapshot::access_archived(oor_bytes.as_slice()),
+            Err(PoolStateError::FeeCapOutOfRange {
+                kind: PoolKindTag::AeroV2,
+                ..
+            })
+        ));
+    }
+
+    let mut bad_len = snap;
+    bad_len.aero_cl.fee_cap_ppm.push(10_000);
+    assert!(matches!(
+        bad_len.validate_invariants(),
+        Err(PoolStateError::FeeCapColumnLength {
+            kind: PoolKindTag::AeroCl,
+            ..
+        })
+    ));
+    let mut bad_len_arch = base_archive;
+    bad_len_arch.aero_cl.fee_cap_ppm = bad_len.aero_cl.fee_cap_ppm;
+    let bad_len_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_len_arch).unwrap();
+    assert!(matches!(
+        PoolSnapshot::access_archived(bad_len_bytes.as_slice()),
+        Err(PoolStateError::FeeCapColumnLength {
+            kind: PoolKindTag::AeroCl,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn w3_reorg_rollback_restores_surviving_ancestor_same_second_timestamp_index() {
+    let dir = tempdir().unwrap();
+    let journal = RedbJournal::open(&dir.path().join("ts_rollback.redb")).unwrap();
+    let mut snap = sample_snapshot().unwrap();
+    let chain = Chain::Base;
+    let base_ts = 1_764_370_500u64;
+
+    let h099 = B256Bytes::from(B256::repeat_byte(0x19));
+    let h100 = B256Bytes::from(B256::repeat_byte(0x20));
+    let h101 = B256Bytes::from(B256::repeat_byte(0x21));
+    let h102 = B256Bytes::from(B256::repeat_byte(0x22));
+    let h103 = B256Bytes::from(B256::repeat_byte(0x23));
+
+    // Append blocks 99 (ts=T-1), 100 (ts=T), 101 (ts=T), 102 (ts=T), 103 (ts=T+1).
+    let rows = [
+        (
+            99u64,
+            h099,
+            B256Bytes::from(B256::repeat_byte(0x18)),
+            base_ts - 1,
+        ),
+        (100, h100, h099, base_ts),
+        (101, h101, h100, base_ts),
+        (102, h102, h101, base_ts),
+        (103, h103, h102, base_ts + 1),
+    ];
+    for (num, hash, parent, ts) in rows {
+        journal
+            .append_block_delta(
+                chain,
+                BlockHeaderRecord {
+                    block_number: num,
+                    block_hash: hash,
+                    parent_hash: parent,
+                    state_root: B256Bytes::from(B256::ZERO),
+                    timestamp: ts,
+                    base_fee_per_gas: 0,
+                },
+                &ReversibleBlockDelta {
+                    block_number: num,
+                    block_hash: hash,
+                    parent_hash: parent,
+                    uni_v2_deltas: Vec::new(),
+                    clmm_deltas: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+    snap.header.block_number = 103;
+    snap.header.block_hash = h103;
+    snap.header.parent_hash = h102;
+    snap.header.timestamp = base_ts + 1;
+
+    assert_eq!(
+        journal
+            .block_at_or_before_timestamp(chain, base_ts)
+            .unwrap(),
+        Some(102)
+    );
+    assert_eq!(
+        journal
+            .block_at_or_before_timestamp(chain, base_ts + 1)
+            .unwrap(),
+        Some(103)
+    );
+
+    // Roll back to block 100 (same second `base_ts` as unwound blocks 101 & 102!):
+    // `TS_TO_BLOCK_TABLE[(cid, base_ts)]` MUST restore to `100` (never fall back to `99`!).
+    let _ = journal
+        .rollback_snapshot_to_block(chain, &mut snap, 100, h100, dir.path())
+        .unwrap();
+    assert_eq!(
+        journal
+            .block_at_or_before_timestamp(chain, base_ts)
+            .unwrap(),
+        Some(100),
+        "surviving ancestor sharing unwound Unix second MUST remain indexed"
+    );
+    assert_eq!(
+        journal
+            .block_at_or_before_timestamp(chain, base_ts + 1)
+            .unwrap(),
+        Some(100),
+        "unwound timestamp T+1 deleted so T+1 resolves to surviving block 100"
+    );
+    assert_eq!(
+        journal
+            .block_at_or_before_timestamp(chain, base_ts - 1)
+            .unwrap(),
+        Some(99)
+    );
+
+    // Roll back further to block 99: now ZERO surviving blocks have `base_ts`, so `(cid, base_ts)`
+    // is cleanly removed and `block_at_or_before_timestamp(base_ts)` resolves to `99`.
+    let _ = journal
+        .rollback_snapshot_to_block(chain, &mut snap, 99, h099, dir.path())
+        .unwrap();
+    assert_eq!(
+        journal
+            .block_at_or_before_timestamp(chain, base_ts)
+            .unwrap(),
+        Some(99)
+    );
+}

@@ -6,6 +6,7 @@ use alloy_primitives::B256;
 use hpm_accounting::AccountingError;
 use hpm_bridge::BridgeError;
 use hpm_domain::{DiagnosticEnvelope, DomainError};
+#[cfg(feature = "execution")]
 use hpm_exec::ExecError;
 use hpm_flow::FlowGraphError;
 use hpm_indexer::IndexerError;
@@ -42,6 +43,7 @@ pub enum RuntimeError {
     #[error("accounting failed: {0}")]
     Accounting(#[from] AccountingError),
     /// Pre-broadcast safety gate, signing, journaling, or broadcast failed.
+    #[cfg(feature = "execution")]
     #[error("execution failed: {0}")]
     Exec(#[from] ExecError),
     /// Cross-chain arrival verification or durable saga store operation failed.

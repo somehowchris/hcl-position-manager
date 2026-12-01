@@ -1,0 +1,1783 @@
+/* Glacier Ledger workbench visualization stylesheet — 100% canonical OKLCH tokens (ADR-026 / SPEC-10).
+ * Zero raw hex, rgb(), or hsl() literals. Realizable Exit uses Lagoon Ice (--lagoon-mark / --lagoon-ink)
+ * and friction/cost/loss uses Ember (--ember-mark / --ember-ink) for >= 0.23 dE_OK separation. */
+
+.viz-workbench {
+  --workbench-edge: clamp(1rem, 4vw, 4.5rem);
+  --workbench-measure: 93rem;
+  --viz-paper: var(--canvas);
+  --viz-sheet: var(--surface);
+  --viz-well: var(--well);
+  --viz-rule: var(--line-hair);
+  --viz-plum: var(--ink);
+  --viz-accent: var(--glacier);
+  --viz-ice: var(--lagoon-mark);
+  --viz-ice-ink: var(--lagoon-ink);
+  --viz-selection: var(--selection-bg);
+  --viz-grid: color-mix(in oklch, var(--line-control) 22%, transparent);
+  --review-field: var(--glacier-field);
+  --review-light: var(--on-glacier);
+  --aui-font: var(--font-sans);
+  --aui-ink: var(--ink);
+  --aui-muted: var(--ink-2);
+  --aui-surface: var(--sheet);
+  --aui-subtle: var(--well);
+  --aui-border: var(--rule);
+  --aui-focus: var(--ring);
+  --aui-blue: var(--glacier);
+  scrollbar-color: var(--line-control) var(--paper);
+}
+
+:is([data-cvd="plus"], [data-contrast="more"]) .viz-workbench {
+  --viz-ice: var(--lagoon-mark);
+  --viz-ice-ink: var(--lagoon-ink);
+  --viz-plum: var(--ink);
+  --rule: var(--line-control);
+}
+
+.viz-workbench ::selection {
+  background: var(--viz-selection);
+  color: var(--ink);
+}
+
+/* Navigation stays anchored while the operator works below the first viewport. */
+.workbench-menu {
+  max-block-size: calc(100dvh - 3.5rem);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  background-color: color-mix(in oklch, var(--sheet) 92%, transparent);
+  backdrop-filter: blur(16px) saturate(135%);
+  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  box-shadow: var(--shadow-e3);
+}
+
+.viz-page-header {
+  position: relative;
+}
+
+.viz-page-header .type-page-title {
+  font-family: var(--font-sans);
+  font-size: clamp(1.9rem, 3.1vw, 2.7rem);
+  font-weight: 400;
+  letter-spacing: -0.03em;
+  line-height: 1.06;
+  text-wrap: balance;
+  color: var(--ink);
+}
+
+.viz-page-header .operate-hero-subtitle {
+  color: var(--ink-2);
+  text-wrap: pretty;
+}
+
+.viz-page-actions {
+  align-self: end;
+}
+
+/* Unified Operate-mode Velvet Dusk-Plum Atmospheric Header Band across all 5 secondary routes. */
+.operate-hero-band {
+  position: relative;
+  isolation: isolate;
+  overflow: clip;
+  padding-block: clamp(1.1rem, 2vw, 1.7rem) clamp(1.25rem, 2.2vw, 1.85rem);
+  border-block-end: 1px solid var(--rule);
+}
+
+.operate-hero-inner {
+  position: relative;
+  z-index: 1;
+}
+
+.operate-hero-band :focus-visible {
+  outline: 2px solid var(--ember-mark);
+  outline-offset: 2px;
+}
+
+[data-scheme="dark"] .operate-hero-band :focus-visible {
+  outline-color: var(--glacier);
+}
+
+@media (forced-colors: none) {
+  .operate-hero-band {
+    --ink: var(--field-ink);
+    --ink-2: var(--field-ink-2);
+    --ink-3: var(--field-ink-3);
+    --rule: var(--field-rule);
+    --line-control: color-mix(in oklch, var(--on-glacier) 44%, var(--glacier-field));
+    --sheet: var(--glacier-field);
+    --well: var(--field-wash);
+    --viz-selection: color-mix(in oklch, var(--on-glacier) 14%, transparent);
+    color: var(--field-ink);
+    background:
+      radial-gradient(
+        ellipse 62% 85% at 76% 112%,
+        color-mix(in oklch, var(--ember-mark) 18%, transparent),
+        transparent 70%
+      ),
+      radial-gradient(
+        ellipse 48% 64% at 14% 0%,
+        color-mix(in oklch, var(--glacier) 22%, transparent),
+        transparent 72%
+      ),
+      var(--glacier-field);
+    border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
+    box-shadow: 0 12px 28px -18px color-mix(in oklch, var(--glacier-field) 70%, transparent);
+  }
+
+  .operate-hero-band::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    opacity: .04;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+    background-repeat: repeat;
+  }
+
+  .operate-glass-tray {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .5rem .85rem;
+    padding: .5rem .75rem;
+    border-radius: .625rem;
+    border: 1px solid color-mix(in oklch, var(--on-glacier) 20%, transparent);
+    background: color-mix(in oklch, var(--on-glacier) 7%, var(--glacier-field) 72%);
+    backdrop-filter: blur(14px) saturate(135%);
+    -webkit-backdrop-filter: blur(14px) saturate(135%);
+    box-shadow:
+      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 20%, transparent),
+      0 10px 24px -14px color-mix(in oklch, var(--glacier-field) 82%, transparent);
+  }
+
+  .operate-glass-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: 2.5rem;
+    padding: .35rem .75rem;
+    border-radius: .375rem;
+    border: 1px solid transparent;
+    color: var(--field-ink-2);
+    font-size: .8125rem;
+    font-weight: 500;
+    line-height: 1.25;
+    white-space: nowrap;
+    transition: background-color 140ms var(--ease-enter), color 140ms var(--ease-enter), border-color 140ms var(--ease-enter);
+  }
+
+  .operate-glass-tab:hover:not(:disabled) {
+    color: var(--field-ink);
+    background: color-mix(in oklch, var(--on-glacier) 10%, transparent);
+  }
+
+  .operate-glass-tab[aria-pressed="true"] {
+    color: var(--field-ink);
+    background: color-mix(in oklch, var(--on-glacier) 15%, transparent);
+    border-color: color-mix(in oklch, var(--ember-mark) 58%, var(--on-glacier) 22%);
+    box-shadow: inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 24%, transparent);
+  }
+
+  [data-scheme="dark"] .operate-glass-tab[aria-pressed="true"] {
+    border-color: color-mix(in oklch, var(--glacier) 64%, var(--on-glacier) 18%);
+  }
+
+  .operate-glass-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: .4rem;
+    min-block-size: 2.5rem;
+    padding: .4rem .9rem;
+    border-radius: .375rem;
+    border: 1px solid color-mix(in oklch, var(--on-glacier) 22%, transparent);
+    background: color-mix(in oklch, var(--on-glacier) 9%, transparent);
+    color: var(--field-ink);
+    font-size: .8125rem;
+    font-weight: 500;
+    line-height: 1.25;
+    white-space: nowrap;
+    box-shadow: inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 18%, transparent);
+    transition: background-color 140ms var(--ease-enter), border-color 140ms var(--ease-enter), transform 140ms var(--ease-enter);
+  }
+
+  .operate-glass-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: color-mix(in oklch, var(--on-glacier) 16%, transparent);
+    border-color: color-mix(in oklch, var(--on-glacier) 38%, transparent);
+  }
+
+  .operate-glass-btn:is(:disabled, [aria-disabled="true"]) {
+    opacity: .52;
+    cursor: not-allowed;
+  }
+
+  /* Lonser boxy tactile Poppy-Vermilion (Light) / Poppy-Coral (Dark) CTA matching Review Desk hero. */
+  .operate-poppy-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: .4rem;
+    min-block-size: 2.5rem;
+    padding: .4rem 1.05rem;
+    border-radius: .375rem;
+    border: 1px solid color-mix(in oklch, var(--on-glacier) 32%, transparent);
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklch, var(--ember-ink) 86%, var(--ember-mark)),
+      var(--ember-ink)
+    );
+    color: var(--on-glacier);
+    font-size: .8125rem;
+    font-weight: 500;
+    line-height: 1.25;
+    white-space: nowrap;
+    box-shadow:
+      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 28%, transparent),
+      0 10px 22px -12px color-mix(in oklch, var(--ember-mark) 60%, transparent);
+    transition: transform 140ms var(--ease-enter), border-color 140ms var(--ease-enter), box-shadow 140ms var(--ease-enter);
+  }
+
+  .operate-poppy-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+    transform: translateY(-1px);
+    border-color: color-mix(in oklch, var(--on-glacier) 52%, transparent);
+  }
+
+  .operate-poppy-btn:is(:disabled, [aria-disabled="true"]) {
+    opacity: .56;
+    cursor: not-allowed;
+  }
+
+  [data-scheme="dark"] .operate-poppy-btn {
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklch, var(--glacier) 90%, var(--on-glacier) 10%),
+      var(--glacier)
+    );
+    color: var(--canvas);
+    border-color: color-mix(in oklch, var(--on-glacier) 36%, transparent);
+    box-shadow:
+      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 44%, transparent),
+      0 10px 24px -12px color-mix(in oklch, var(--glacier) 56%, transparent);
+  }
+
+  .operate-glass-divider {
+    inline-size: 1px;
+    block-size: 1.4rem;
+    background: color-mix(in oklch, var(--on-glacier) 20%, transparent);
+    flex-shrink: 0;
+  }
+
+  .operate-eyebrow-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    padding: .2rem .55rem;
+    border-radius: .375rem;
+    border: 1px solid color-mix(in oklch, var(--on-glacier) 22%, transparent);
+    background: color-mix(in oklch, var(--on-glacier) 9%, transparent);
+    color: var(--field-ink);
+    font-size: .75rem;
+    font-weight: 500;
+    line-height: 1.3;
+  }
+}
+
+/* Storybook renders views inside `main.max-w-6xl` rather than full-bleed `.workbench-canvas`. */
+main:not(.workbench-canvas) .operate-hero-band {
+  border-radius: .75rem;
+  border: 1px solid var(--field-rule);
+  margin-block-end: 1.25rem;
+}
+
+main:not(.workbench-canvas) .operate-hero-band > .workbench-content {
+  padding-inline: clamp(1rem, 2.5vw, 1.75rem);
+}
+
+main:not(.workbench-canvas) .workbench-route-content {
+  padding-inline: 0;
+  padding-block: 0 1.5rem;
+}
+
+.viz-verdict[data-tone="glacier"] {
+  background-color: var(--glacier-field);
+  background-image:
+    linear-gradient(
+      90deg,
+      color-mix(in oklch, var(--glacier-field) 96%, transparent) 0%,
+      color-mix(in oklch, var(--glacier-field) 88%, transparent) 46%,
+      color-mix(in oklch, var(--glacier-field) 42%, transparent) 100%
+    ),
+    url("/art/terrain-at-dusk.webp");
+  background-position: center, center 56%;
+  background-size: cover;
+  border: 1px solid var(--field-rule);
+  min-block-size: clamp(11.25rem, 15.3vw, 13.75rem);
+  display: grid;
+  align-items: center;
+}
+
+.viz-verdict[data-tone="glacier"] .type-verdict {
+  font-size: clamp(2.85rem, 5.4vw, 4.75rem);
+  line-height: 1.02;
+  text-wrap: balance;
+}
+
+.viz-stage {
+  position: relative;
+  border: 1px solid var(--rule);
+  border-radius: .625rem;
+  background: var(--sheet);
+  box-shadow: var(--shadow-card);
+  isolation: isolate;
+  min-inline-size: 0;
+  overflow: clip;
+}
+
+.viz-series-stage {
+  background:
+    linear-gradient(180deg, color-mix(in oklch, var(--well) 48%, var(--sheet)), var(--sheet) 76%);
+}
+
+.viz-stage svg {
+  -webkit-tap-highlight-color: transparent;
+}
+
+.viz-timeline-hit {
+  cursor: crosshair;
+  outline-offset: -3px;
+}
+
+.viz-timeline-line {
+  stroke: var(--lagoon-ink);
+  stroke-width: 2.25;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+[data-cvd="plus"] .viz-timeline-line {
+  stroke: var(--cvd-gain-mark);
+}
+
+.viz-timeline-area {
+  fill: var(--lagoon-mark);
+  fill-opacity: .12;
+  pointer-events: none;
+}
+
+.viz-timeline-mark {
+  stroke: var(--ink-2);
+}
+
+.viz-waterfall {
+  padding: .85rem 1rem .8rem;
+  background: var(--sheet);
+  border-block: 1px solid var(--rule);
+}
+
+.viz-waterfall li:hover,
+.viz-waterfall li:focus-within {
+  background-color: var(--viz-selection);
+}
+
+.viz-waterfall-track {
+  background: repeating-linear-gradient(
+    to right, var(--viz-grid) 0 1px, transparent 1px 25%
+  );
+  border-inline-end: 1px solid var(--viz-grid);
+}
+
+.viz-flow-scroll {
+  overflow-x: auto;
+}
+
+.viz-flow-scroll > svg {
+  min-inline-size: 690px;
+}
+
+.viz-flow-node:focus-visible {
+  outline: none;
+}
+
+.viz-flow-node:focus-visible > rect:first-of-type {
+  stroke-width: 2;
+  stroke: var(--glacier);
+}
+
+.viz-route-stage {
+  background-color: var(--sheet);
+  background-image:
+    radial-gradient(var(--viz-grid) .8px, transparent 1px),
+    linear-gradient(150deg, color-mix(in oklch, var(--viz-selection) 42%, transparent), transparent 62%);
+  background-size: 18px 18px, auto;
+}
+
+.viz-route-stage .firn-lane-a {
+  background: var(--lane-tint-a);
+}
+
+.viz-route-stage .firn-lane-b {
+  background: var(--lane-tint-b);
+}
+
+.viz-route-edge {
+  transition: opacity 160ms ease-out;
+}
+
+.viz-route-edge[data-trace="true"] > path {
+  stroke-width: 2.75;
+}
+
+.viz-route-node[aria-pressed="true"] {
+  background-color: var(--viz-selection);
+  box-shadow: var(--shadow-card);
+}
+
+.viz-route-node[data-glow="true"] {
+  box-shadow: var(--glow-shadow);
+}
+
+.viz-route-node:focus-visible {
+  outline-offset: 3px;
+}
+
+.viz-scatter-outlier {
+  cursor: pointer;
+}
+
+.viz-scatter-outlier:is(:hover, :focus-visible) > .viz-scatter-halo {
+  stroke: var(--glacier);
+  stroke-width: 1.5;
+}
+
+.viz-strata-row[aria-selected="true"] {
+  background-color: var(--viz-selection);
+}
+
+.viz-strata-row:is(:hover, :focus-within) .viz-strata-composition {
+  background-color: var(--viz-selection);
+}
+
+.viz-strata-composition {
+  border-radius: .4rem;
+}
+
+@media (max-width: 40rem) {
+  .operate-hero-band {
+    padding-block: .9rem 1.05rem;
+  }
+
+  .viz-page-header .type-page-title {
+    font-size: clamp(1.65rem, 6.2vw, 2.2rem);
+  }
+
+  .viz-page-actions {
+    align-self: start;
+    max-inline-size: 100%;
+  }
+
+  .viz-waterfall {
+    padding-inline: .6rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .viz-route-edge {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .viz-workbench {
+    --viz-paper: Canvas;
+    --viz-sheet: Canvas;
+    --viz-well: Canvas;
+    --viz-rule: ButtonBorder;
+    --viz-plum: CanvasText;
+    --viz-accent: Highlight;
+    --viz-ice: Highlight;
+    --viz-ice-ink: CanvasText;
+    --viz-selection: Canvas;
+    --viz-grid: GrayText;
+  }
+
+  .viz-verdict[data-tone="glacier"],
+  .viz-stage {
+    background: Canvas;
+    border-color: ButtonBorder;
+  }
+
+  .viz-timeline-area {
+    display: none;
+  }
+
+  .viz-route-node[aria-pressed="true"] {
+    border-color: Highlight;
+    outline: 1px solid Highlight;
+  }
+}
+
+/* Continuous workbench frame and primary wayfinding. */
+.workbench-topbar {
+  min-block-size: 3.5rem;
+  max-inline-size: var(--workbench-measure);
+  margin-inline: auto;
+  padding-inline: var(--workbench-edge);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: .75rem;
+}
+
+.workbench-desktop-nav {
+  display: none;
+}
+
+.workbench-utilities {
+  justify-self: end;
+}
+
+/* Clear active underline on Light / Dark / CVD+ utility toggles in both light and dark-field headers. */
+.workbench-utilities .firn-toggle,
+.workbench-menu .firn-toggle {
+  border-block-end: 2px solid transparent;
+  padding-block: .25rem;
+}
+
+.workbench-utilities .firn-toggle[aria-pressed="true"],
+.workbench-menu .firn-toggle[aria-pressed="true"] {
+  color: var(--ink);
+  font-weight: 600;
+  border-block-end-color: var(--glacier);
+}
+
+.workbench-connection-label {
+  display: inline-grid;
+  text-align: start;
+  white-space: nowrap;
+}
+
+.workbench-connection-label > span {
+  grid-area: 1 / 1;
+}
+
+.workbench-connection-label > span[aria-hidden="true"] {
+  visibility: hidden;
+}
+
+.workbench-route {
+  border-radius: .35rem;
+}
+
+.workbench-route:is(:hover, [aria-current="page"]) {
+  background-color: var(--viz-selection);
+}
+
+.workbench-canvas {
+  flex: 1;
+  min-inline-size: 0;
+  background-color: var(--paper);
+}
+
+.workbench-content {
+  inline-size: 100%;
+  max-inline-size: var(--workbench-measure);
+  min-inline-size: 0;
+  margin-inline: auto;
+  padding-inline: var(--workbench-edge);
+}
+
+.workbench-route-content {
+  padding-block: clamp(1.15rem, 2.2vw, 2rem) clamp(1.75rem, 4vw, 3.75rem);
+}
+
+.workbench-footer {
+  padding-block: 1.15rem;
+  border-block-start: 1px solid var(--rule);
+}
+
+@media (min-width: 48rem) {
+  /* Boxy Alpine Sunset Glass utility tray on the right edge of the topbar. */
+  .workbench-utilities [data-slot="toolbar"] {
+    padding: .15rem .45rem;
+    border-radius: .45rem;
+    border: 1px solid var(--rule);
+    backdrop-filter: blur(14px) saturate(135%);
+    -webkit-backdrop-filter: blur(14px) saturate(135%);
+  }
+}
+
+@media (min-width: 64rem) {
+  .workbench-desktop-nav {
+    display: block;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: center;
+    padding-block: .2rem .45rem;
+  }
+
+  .workbench-utilities {
+    grid-column: -2;
+    grid-row: 1;
+  }
+
+  .workbench-utilities [data-slot="toolbar"] {
+    padding: .2rem .65rem;
+  }
+
+  /* Floating centered frosted translucent glass pill navigation capsule (Alpine Sunset Glass). */
+  .workbench-nav-groups {
+    display: flex;
+    align-items: center;
+    gap: .2rem;
+    padding: .25rem .45rem;
+    border-radius: 9999px;
+    border: 1px solid var(--rule);
+    backdrop-filter: blur(16px) saturate(135%);
+    -webkit-backdrop-filter: blur(16px) saturate(135%);
+  }
+
+  .workbench-nav-groups ul {
+    display: flex;
+    align-items: center;
+    gap: .15rem;
+  }
+
+  .workbench-nav-groups section + section {
+    margin-inline-start: .35rem;
+    padding-inline-start: .55rem;
+    border-inline-start: 1px solid var(--rule);
+  }
+
+  .workbench-nav-groups .workbench-route {
+    min-block-size: 2.2rem;
+    padding-inline: .65rem;
+    border-radius: 9999px;
+  }
+}
+
+@media (min-width: 83rem) {
+  html:not([lang="en-XA"]) .workbench-topbar {
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    min-block-size: 4.25rem;
+  }
+
+  html:not([lang="en-XA"]) .workbench-desktop-nav {
+    grid-column: 2;
+    grid-row: 1;
+    padding-block: 0;
+  }
+}
+
+/* Unified Gonuova Velvet Dusk-Plum glass topbar across ALL 6 routes — zero jarring shift between tabs. */
+@media (forced-colors: none) {
+  .workbench-header {
+    color-scheme: dark;
+    --ink: var(--field-ink);
+    --ink-2: var(--field-ink-2);
+    --ink-3: var(--field-ink-3);
+    --glacier: var(--ember-mark);
+    --signal-core: var(--ember-mark);
+    --signal-ink: var(--ember-ink);
+    --sheet: var(--glacier-field);
+    --well: var(--field-wash);
+    --rule: var(--field-rule);
+    --viz-selection: color-mix(in oklch, var(--on-glacier) 12%, transparent);
+    color: var(--field-ink);
+    background: color-mix(in oklch, var(--glacier-field) 92%, transparent);
+    backdrop-filter: blur(16px) saturate(135%);
+    -webkit-backdrop-filter: blur(16px) saturate(135%);
+    border-block-end-color: color-mix(in oklch, var(--ember-mark) 24%, var(--field-rule));
+  }
+
+  .workbench-header:has(+ main .review-opening),
+  .workbench-header:has(+ main .operate-hero-band) {
+    border-block-end-color: transparent;
+  }
+
+  /* Smoked Dusk-Plum frosted glass pill capsule & boxy right utility tray across all 6 routes. */
+  .workbench-header .workbench-nav-groups,
+  .workbench-header .workbench-utilities [data-slot="toolbar"] {
+    background: color-mix(in oklch, var(--on-glacier) 8%, var(--glacier-field) 78%);
+    border-color: color-mix(in oklch, var(--on-glacier) 20%, transparent);
+    box-shadow:
+      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 22%, transparent),
+      0 10px 26px -12px color-mix(in oklch, var(--glacier-field) 75%, transparent);
+  }
+
+  .workbench-header .workbench-menu {
+    background-color: color-mix(in oklch, var(--glacier-field) 96%, transparent);
+    border-block-end-color: var(--field-rule);
+  }
+
+  .workbench-header .workbench-route[aria-current="page"] {
+    background-color: color-mix(in oklch, var(--on-glacier) 15%, transparent);
+    box-shadow: inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 24%, transparent);
+    color: var(--field-ink);
+  }
+
+  .workbench-header .workbench-route:hover {
+    background-color: color-mix(in oklch, var(--on-glacier) 10%, transparent);
+  }
+
+  .workbench-header .workbench-route[aria-current="page"] .firn-nav-label {
+    border-block-end-color: transparent;
+  }
+
+  .workbench-header .firn-nav-link[aria-current="page"] .firn-nav-icon {
+    color: var(--ember-mark);
+  }
+
+  .workbench-header .workbench-utilities .firn-toggle[aria-pressed="true"],
+  .workbench-header .workbench-menu .firn-toggle[aria-pressed="true"] {
+    border-block-end-color: var(--ember-mark);
+  }
+
+  .workbench-header select {
+    color-scheme: dark;
+    background-color: var(--glacier-field);
+    color: var(--field-ink);
+  }
+}
+
+.viz-verdict[data-layout="panorama"] {
+  position: relative;
+  isolation: isolate;
+  display: block;
+  min-block-size: 0;
+  border: 0;
+  color: var(--on-glacier);
+  background:
+    radial-gradient(
+      ellipse 72% 36% at 50% 62%,
+      color-mix(in oklch, var(--ember-mark) 15%, transparent),
+      transparent 72%
+    ),
+    var(--glacier-field);
+}
+
+/* Tactile risograph film grain over the Velvet Dusk-Plum sky (zero external requests, zero raw colors). */
+.viz-verdict[data-layout="panorama"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: .045;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+}
+
+.viz-verdict-content {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  justify-items: center;
+  padding-block: clamp(2.15rem, 4.4vw, 3.85rem) clamp(1.15rem, 2vw, 1.85rem);
+  text-align: center;
+}
+
+.viz-verdict-content > * + * {
+  margin-block-start: clamp(.65rem, 1.25vw, 1.15rem);
+}
+
+/* Wide architectural Geist Sans hero headline matching Lonser × Gonuova editorial architecture. */
+.viz-verdict[data-layout="panorama"] .type-verdict {
+  max-inline-size: 20ch;
+  font-family: var(--font-sans);
+  font-size: clamp(2.9rem, 5.6vw, 4.75rem);
+  font-weight: 400;
+  letter-spacing: -0.035em;
+  line-height: 1.03;
+  text-wrap: balance;
+}
+
+.viz-verdict-content > p {
+  max-inline-size: 48ch;
+  color: var(--field-ink-2);
+  text-wrap: pretty;
+}
+
+.viz-verdict-actions {
+  display: grid;
+  justify-items: center;
+  gap: clamp(.8rem, 1.5vw, 1.25rem);
+}
+
+.viz-verdict-actions .review-verdict-meta {
+  justify-content: center;
+}
+
+.review-verdict-expiry[data-warning="true"] {
+  color: var(--field-warn);
+  font-weight: 600;
+}
+
+.review-horizon-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: .75rem;
+}
+
+/* Twin boxy tactile Alpine Sunset Glass hero CTAs (Poppy-Vermilion primary + inner-lit alabaster secondary). */
+.review-horizon-actions .review-horizon-action,
+.review-horizon-link {
+  border-radius: .375rem;
+  min-block-size: 2.85rem;
+  padding-inline: 1.45rem;
+  padding-block: .625rem;
+}
+
+.viz-verdict[data-layout="panorama"] .review-horizon-action {
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklch, var(--ember-ink) 86%, var(--ember-mark)),
+    var(--ember-ink)
+  );
+  color: var(--on-glacier);
+  border: 1px solid color-mix(in oklch, var(--on-glacier) 32%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 30%, transparent),
+    0 12px 26px -12px color-mix(in oklch, var(--ember-mark) 58%, transparent);
+  transition: transform 160ms var(--ease-enter), border-color 160ms var(--ease-enter), box-shadow 160ms var(--ease-enter);
+}
+
+.viz-verdict[data-layout="panorama"] .review-horizon-action:hover:not(:disabled) {
+  opacity: 1;
+  transform: translateY(-1px);
+  border-color: color-mix(in oklch, var(--on-glacier) 52%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 40%, transparent),
+    0 16px 32px -12px color-mix(in oklch, var(--ember-mark) 72%, transparent);
+}
+
+[data-scheme="dark"] .viz-verdict[data-layout="panorama"] .review-horizon-action {
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklch, var(--glacier) 90%, var(--on-glacier) 10%),
+    var(--glacier)
+  );
+  color: var(--canvas);
+  border: 1px solid color-mix(in oklch, var(--on-glacier) 36%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 45%, transparent),
+    0 12px 28px -12px color-mix(in oklch, var(--glacier) 55%, transparent);
+}
+
+[data-scheme="dark"] .viz-verdict[data-layout="panorama"] .review-horizon-action:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.review-horizon-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--glacier-field);
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklch, var(--on-glacier) 96%, var(--raised)),
+    var(--on-glacier)
+  );
+  border: 1px solid color-mix(in oklch, var(--on-glacier) 88%, transparent);
+  box-shadow:
+    inset 0 1px 0 var(--on-glacier),
+    0 10px 24px -12px color-mix(in oklch, var(--glacier-field) 50%, transparent);
+  transition: transform 160ms var(--ease-enter), background-color 160ms var(--ease-enter);
+}
+
+.review-horizon-link:hover {
+  transform: translateY(-1px);
+}
+
+/* Bespoke Gonuova Dusk-Plum & Poppy-Vermilion stipple horizon (Light & Dark WebP, zero hacks). */
+.viz-verdict-horizon {
+  position: relative;
+  z-index: 1;
+  isolation: isolate;
+  block-size: clamp(15rem, 32vw, 27rem);
+  background: linear-gradient(to bottom, var(--glacier-field) 0% 26%, var(--paper) 26% 100%);
+}
+
+.viz-verdict-horizon::before {
+  position: absolute;
+  inset: 0;
+  content: "";
+  background: url("/art/review-contour-field.webp") center 38% / cover no-repeat;
+  mask-image: linear-gradient(to bottom, transparent 0%, black 14%, black 82%, transparent 100%);
+}
+
+[data-scheme="dark"] .viz-verdict-horizon {
+  background: linear-gradient(to bottom, var(--glacier-field) 0% 26%, var(--paper) 26% 100%);
+}
+
+[data-scheme="dark"] .viz-verdict-horizon::before {
+  background: url("/art/review-contour-field-dark.webp") center 38% / cover no-repeat;
+  mask-image: linear-gradient(to bottom, transparent 0%, black 14%, black 82%, transparent 100%);
+}
+
+/* Pinned verification stack strip directly below the horizon crest. */
+.review-stack-strip {
+  padding-block: clamp(.95rem, 2vw, 1.65rem) clamp(1.25rem, 2.6vw, 2.25rem);
+  background: var(--paper);
+}
+
+.review-stack-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: .75rem clamp(1.35rem, 3.2vw, 3.15rem);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.review-stack-item {
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+  color: color-mix(in oklch, var(--glacier) 84%, var(--ink));
+  font-family: var(--font-sans);
+  font-size: .875rem;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+[data-scheme="dark"] .review-stack-item {
+  color: var(--ink-2);
+}
+
+/* Full-bleed edge-to-edge radial constellation stage around the boxy Dusk-Plum centerpiece card. */
+.review-constellation-band {
+  position: relative;
+  inline-size: 100%;
+  overflow-x: clip;
+  padding-block: clamp(.5rem, 1.5vw, 1.5rem) clamp(1.5rem, 3vw, 2.75rem);
+}
+
+.review-workspace-top {
+  padding-block-end: clamp(1.25rem, 2.5vw, 2.25rem);
+}
+
+.review-constellation-rays {
+  display: none;
+}
+
+.review-constellation-satellites {
+  display: none;
+}
+
+.review-workspace {
+  position: relative;
+  display: grid;
+  gap: clamp(1.5rem, 3vw, 3rem);
+}
+
+.review-workspace[data-panorama="true"] {
+  padding-block-start: clamp(.25rem, 1vw, .85rem);
+}
+
+.review-anchor {
+  scroll-margin-block: 7rem;
+}
+
+.review-certificate-scene {
+  position: relative;
+  display: grid;
+  column-gap: 0;
+  --certificate-width: 26rem;
+}
+
+.review-certificate-scene[data-sealed="true"] {
+  --certificate-width: min(100%, 58rem);
+}
+
+.review-certificate-scene > aside {
+  min-inline-size: 0;
+  position: relative;
+  z-index: 2;
+}
+
+/* Lonser boxy architecture × Gonuova velvet dusk-plum × Alpine Sunset Glass specular border. */
+.review-desk[data-panorama="true"] .review-decision.firn-rail-card {
+  padding: 0;
+  inline-size: 100%;
+  max-inline-size: var(--certificate-width);
+  margin-inline: auto;
+  background: var(--sheet);
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 65%, var(--rule));
+  border-radius: .75rem;
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklch, var(--raised) 85%, transparent),
+    0 24px 54px -22px color-mix(in oklch, var(--glacier-field) 32%, transparent),
+    var(--shadow-card);
+  transition: max-inline-size 220ms var(--ease-enter);
+}
+
+[data-scheme="dark"] .review-desk[data-panorama="true"] .review-decision.firn-rail-card {
+  border-color: color-mix(in oklch, var(--glacier) 38%, var(--rule));
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 12%, transparent),
+    0 26px 56px -20px color-mix(in oklch, var(--glacier-field) 80%, transparent);
+}
+
+/* Warm alabaster top header bar with Glacier mark + "Unsigned export" + Certified status. */
+.review-desk[data-panorama="true"] .review-decision-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--ink);
+  background: var(--sheet);
+  border-block-end: 1px solid var(--rule);
+  border-radius: .6875rem .6875rem 0 0;
+  padding: .85rem 1.15rem;
+}
+
+.review-desk[data-panorama="true"] .review-decision-body {
+  grid-template-columns: minmax(0, 1fr);
+  gap: .5rem;
+  padding: 0;
+}
+
+/* Deep Velvet Dusk-Plum inner readout chamber (unsealed panorama centerpiece). */
+.review-decision-chamber {
+  display: contents;
+}
+
+.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber {
+  display: grid;
+  gap: .95rem;
+  margin: .75rem .75rem .35rem;
+  padding: 1.15rem 1.25rem;
+  border-radius: .5rem;
+  background: linear-gradient(
+    160deg,
+    color-mix(in oklch, var(--glacier) 92%, var(--glacier-field)),
+    var(--glacier-field)
+  );
+  border: 1px solid color-mix(in oklch, var(--on-glacier) 14%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 18%, transparent);
+  color: var(--on-glacier);
+  --ink: var(--on-glacier);
+  --ink-2: var(--field-ink-2);
+  --ink-3: var(--field-ink-3);
+  --rule: color-mix(in oklch, var(--on-glacier) 22%, transparent);
+  --line-hair: color-mix(in oklch, var(--on-glacier) 24%, transparent);
+  --well: color-mix(in oklch, var(--on-glacier) 16%, transparent);
+}
+
+[data-scheme="dark"] .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber {
+  background: linear-gradient(
+    160deg,
+    color-mix(in oklch, var(--lilac-wash) 84%, var(--glacier-field)),
+    var(--glacier-field)
+  );
+}
+
+.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .firn-ttl-fill[data-tone="rest"] {
+  background: linear-gradient(90deg, var(--ember-mark), var(--on-glacier));
+}
+
+[data-cvd="plus"] .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .firn-ttl-fill[data-tone="rest"] {
+  background: var(--on-glacier);
+}
+
+.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .text-saffron-ink {
+  color: var(--field-warn);
+}
+
+.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .review-decision-amount {
+  display: grid;
+  gap: .2rem;
+  margin-block-end: .35rem;
+  padding-block-end: .7rem;
+  border-block-end: 1px solid color-mix(in oklch, var(--on-glacier) 18%, transparent);
+}
+
+.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .review-decision-amount .type-figure {
+  font-size: clamp(1.65rem, 2.5vw, 2rem);
+  font-weight: 500;
+  letter-spacing: -0.025em;
+  line-height: 1.12;
+  color: var(--on-glacier);
+}
+
+.review-chamber-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: .4rem;
+  padding: .25rem .7rem;
+  border-radius: 9999px;
+  background: var(--on-glacier);
+  color: var(--glacier-field);
+  font-size: .75rem;
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-certificate {
+  border-inline-start-width: 0;
+  border-block-start: 1px solid color-mix(in oklch, var(--on-glacier) 22%, transparent);
+  padding: .85rem 0 0;
+}
+
+.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-actions {
+  padding: .35rem .85rem .45rem;
+}
+
+/* Full-width crisp boxy Gonuova Dusk-Plum / Poppy-Coral export CTA bar inside the centerpiece card. */
+.review-card-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .5rem;
+  border-radius: .45rem;
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklch, var(--glacier) 88%, var(--ember-ink) 12%),
+    var(--glacier)
+  );
+  color: var(--on-glacier);
+  border: 1px solid color-mix(in oklch, var(--glacier) 90%, var(--on-glacier) 10%);
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 22%, transparent),
+    var(--shadow-card);
+  font-weight: 500;
+  transition: transform 140ms var(--ease-enter), opacity 140ms var(--ease-enter);
+}
+
+.review-card-cta:hover:not(:disabled) {
+  transform: translateY(-1px);
+  opacity: .95;
+}
+
+.review-card-cta:disabled {
+  background: var(--well);
+  color: var(--ink-3);
+  border-color: var(--rule);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+[data-scheme="dark"] .review-card-cta {
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklch, var(--glacier) 92%, var(--on-glacier) 8%),
+    var(--glacier)
+  );
+  color: var(--canvas);
+  border-color: color-mix(in oklch, var(--on-glacier) 32%, transparent);
+}
+
+.review-desk[data-panorama="true"] .review-decision-proof {
+  margin: 0 .75rem .85rem;
+  padding: .75rem .85rem;
+  border-radius: .45rem;
+  background: var(--well);
+}
+
+.review-desk[data-panorama="true"] .review-decision-proof > dl {
+  border-block-start: 0;
+  padding-block-start: 0;
+}
+
+.review-desk[data-panorama="true"] #sealed-confirmation {
+  margin-inline: 1.5rem;
+  margin-block-end: 1.25rem;
+}
+
+.review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-body {
+  padding: 1.15rem 1.5rem .85rem;
+  gap: 1rem 1.5rem;
+}
+
+.review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-proof {
+  margin-inline: 1.5rem;
+  margin-block-end: 1.35rem;
+}
+
+/* Sealed Hardware-Verification Receipt: spacious 2-column ledger sheet (decoded fields left, JSON right) */
+.review-sealed-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+
+@media (min-width: 54rem) {
+  .review-sealed-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+    gap: 1.75rem;
+  }
+
+  .review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-body {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, .9fr);
+  }
+
+  .review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-certificate {
+    padding-block-start: 0;
+    border-block-start: 0;
+    border-inline-start-width: 1px;
+    border-inline-start-style: solid;
+    padding-inline-start: 1.5rem;
+  }
+}
+
+/* Dusk-Plum glass-edged evidence anchor pills (mobile grid -> full-bleed radial constellation on desktop). */
+.review-evidence-branches {
+  margin-block-start: 1.35rem;
+  position: relative;
+  z-index: 2;
+}
+
+.review-evidence-branches ul {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .6rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+@media (min-width: 24rem) {
+  .review-evidence-branches ul {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.review-cobalt-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .45rem;
+  inline-size: 100%;
+  min-block-size: 2.75rem;
+  padding: .45rem .95rem .45rem .55rem;
+  border-radius: 9999px;
+  background: var(--glacier);
+  color: var(--on-glacier);
+  border: 1px solid color-mix(in oklch, var(--on-glacier) 18%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 22%, transparent),
+    0 8px 20px -8px color-mix(in oklch, var(--glacier-field) 42%, transparent);
+  font-size: .8125rem;
+  font-weight: 500;
+  line-height: 1.25;
+  text-decoration: none;
+  transition: background-color 140ms var(--ease-enter), transform 140ms var(--ease-enter), border-color 140ms var(--ease-enter);
+}
+
+.review-cobalt-pill:hover {
+  background: color-mix(in oklch, var(--glacier) 82%, var(--ember-ink) 18%);
+  border-color: color-mix(in oklch, var(--on-glacier) 38%, transparent);
+  transform: translateY(-1px);
+}
+
+[data-scheme="dark"] .review-cobalt-pill {
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklch, var(--lilac-wash) 90%, var(--glacier-field)),
+    var(--glacier-field)
+  );
+  color: var(--on-glacier);
+  border-color: color-mix(in oklch, var(--glacier) 45%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 16%, transparent),
+    0 10px 24px -8px color-mix(in oklch, var(--glacier-field) 80%, transparent);
+}
+
+[data-scheme="dark"] .review-cobalt-pill:hover {
+  border-color: var(--glacier);
+}
+
+.review-pill-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 1.5rem;
+  block-size: 1.5rem;
+  border-radius: 9999px;
+  background: color-mix(in oklch, var(--on-glacier) 15%, transparent);
+  color: var(--on-glacier);
+  flex-shrink: 0;
+}
+
+[data-scheme="dark"] .review-pill-icon {
+  background: color-mix(in oklch, var(--glacier) 20%, transparent);
+  color: var(--glacier);
+}
+
+.review-pill-label {
+  white-space: nowrap;
+}
+
+.review-pill-metric {
+  color: var(--field-ink-2);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+@media (max-width: 63.99rem) {
+  .review-pill-metric {
+    display: none;
+  }
+
+  .review-pill-label {
+    white-space: normal;
+    text-wrap: balance;
+  }
+}
+
+@media (min-width: 52rem) {
+  .review-certificate-scene[data-sealed="true"] .review-evidence-branches {
+    max-inline-size: var(--certificate-width);
+    margin-inline: auto;
+    inline-size: 100%;
+  }
+
+  .review-certificate-scene[data-sealed="true"] .review-evidence-branches ul {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: .75rem;
+  }
+
+  .review-certificate-scene[data-sealed="true"] .review-pill-metric {
+    display: none;
+  }
+}
+
+@media (min-width: 64rem) {
+  .review-constellation-band:not([data-sealed="true"]) .review-constellation-rays {
+    display: block;
+    position: absolute;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100%;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .review-ray-primary {
+    stroke: color-mix(in oklch, var(--glacier) 34%, var(--line-control));
+    stroke-opacity: .64;
+    stroke-width: 1.15;
+  }
+
+  .review-ray-secondary {
+    stroke: color-mix(in oklch, var(--slate-mark) 42%, transparent);
+    stroke-width: .9;
+  }
+
+  .review-ray-dot {
+    fill: var(--glacier);
+  }
+
+  .review-ray-dot-poppy {
+    fill: var(--ember-mark);
+  }
+
+  .review-ray-dot-muted {
+    fill: color-mix(in oklch, var(--glacier) 46%, var(--slate-mark));
+  }
+
+  [data-scheme="dark"] .review-ray-primary {
+    stroke: color-mix(in oklch, var(--glacier) 36%, var(--line-control));
+    stroke-opacity: .52;
+  }
+
+  [data-scheme="dark"] .review-ray-secondary {
+    stroke: color-mix(in oklch, var(--glacier) 22%, transparent);
+  }
+
+  [data-scheme="dark"] .review-ray-dot {
+    fill: var(--lilac-mark);
+  }
+
+  [data-scheme="dark"] .review-ray-dot-poppy {
+    fill: var(--glacier);
+  }
+
+  [data-scheme="dark"] .review-ray-dot-muted {
+    fill: color-mix(in oklch, var(--glacier) 48%, var(--slate-mark));
+  }
+
+  .review-certificate-scene:not([data-sealed="true"]) {
+    grid-template-columns: minmax(0, 1fr) var(--certificate-width) minmax(0, 1fr);
+    align-items: start;
+    min-block-size: 36rem;
+  }
+
+  .review-certificate-scene:not([data-sealed="true"]) > aside {
+    grid-area: 1 / 2;
+  }
+
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches {
+    grid-area: 1 / 1 / 2 / -1;
+    align-self: start;
+    margin-block-start: 8.75rem;
+    pointer-events: none;
+  }
+
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches ul {
+    grid-template-columns: minmax(0, 1fr) var(--certificate-width) minmax(0, 1fr);
+    column-gap: 0;
+    row-gap: 13.75rem;
+  }
+
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(1) {
+    grid-area: 1 / 1;
+    justify-content: flex-end;
+    padding-inline-end: clamp(2.5rem, 5vw, 5.25rem);
+  }
+
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(2) {
+    grid-area: 1 / 3;
+    justify-content: flex-start;
+    padding-inline-start: clamp(2.5rem, 5vw, 5.25rem);
+  }
+
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(3) {
+    grid-area: 2 / 1;
+    justify-content: flex-end;
+    padding-inline-end: clamp(2.5rem, 5vw, 5.25rem);
+  }
+
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(4) {
+    grid-area: 2 / 3;
+    justify-content: flex-start;
+    padding-inline-start: clamp(2.5rem, 5vw, 5.25rem);
+  }
+
+  .review-certificate-scene:not([data-sealed="true"]) .review-cobalt-pill {
+    inline-size: fit-content;
+    max-inline-size: 100%;
+    pointer-events: auto;
+  }
+}
+
+/* Outer frosted muted dusty rose-mauve glass telemetry chips along the 4 diagonal spokes (>= 82rem). */
+@media (min-width: 82rem) {
+  html:not([lang="en-XA"]) .review-certificate-scene:not([data-sealed="true"]) .review-constellation-satellites {
+    display: block;
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 1;
+  }
+
+  .review-satellite-pill {
+    position: absolute;
+    display: inline-flex;
+    align-items: center;
+    padding: .35rem .85rem;
+    border-radius: 9999px;
+    background: color-mix(in oklch, var(--glacier) 74%, var(--paper));
+    color: var(--on-glacier);
+    border: 1px solid color-mix(in oklch, var(--on-glacier) 24%, transparent);
+    backdrop-filter: blur(12px) saturate(125%);
+    -webkit-backdrop-filter: blur(12px) saturate(125%);
+    box-shadow:
+      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 20%, transparent),
+      var(--shadow-card);
+    font-size: .75rem;
+    font-weight: 500;
+    line-height: 1.2;
+    white-space: nowrap;
+    max-inline-size: 15.5rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  [data-scheme="dark"] .review-satellite-pill {
+    background: color-mix(in oklch, var(--lilac-wash) 78%, var(--surface) 22%);
+    color: var(--ink-2);
+    border: 1px solid color-mix(in oklch, var(--glacier) 24%, var(--line-hair));
+    box-shadow:
+      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 10%, transparent),
+      var(--shadow-card);
+  }
+
+  .review-satellite-ul {
+    inset-block-start: 4.5rem;
+    inset-inline-start: 0;
+  }
+
+  .review-satellite-ur {
+    inset-block-start: 4.5rem;
+    inset-inline-end: 0;
+  }
+
+  .review-satellite-ll {
+    inset-block-end: 4.25rem;
+    inset-inline-start: 0;
+  }
+
+  .review-satellite-lr {
+    inset-block-end: 4.25rem;
+    inset-inline-end: 0;
+  }
+}
+
+/* Editorial Mixed Sans + Italic-Serif Dusk-Plum Section Statement with warm Poppy-Vermilion star. */
+.review-editorial-statement {
+  display: grid;
+  justify-items: center;
+  gap: .75rem;
+  padding-block: clamp(1.5rem, 3.2vw, 2.75rem) clamp(.5rem, 1.5vw, 1.25rem);
+  text-align: center;
+}
+
+.review-editorial-star {
+  color: var(--ember-mark);
+}
+
+[data-scheme="dark"] .review-editorial-star {
+  color: var(--glacier);
+}
+
+.review-editorial-heading {
+  max-inline-size: 24ch;
+  margin: 0;
+  color: var(--glacier);
+  font-family: var(--font-sans);
+  font-size: clamp(1.85rem, 3.2vw, 2.75rem);
+  font-weight: 400;
+  letter-spacing: -0.025em;
+  line-height: 1.12;
+  text-wrap: balance;
+}
+
+[data-scheme="dark"] .review-editorial-heading {
+  color: var(--ink);
+}
+
+.review-editorial-em {
+  font-family: var(--font-display);
+  font-style: italic;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+}
+
+[data-scheme="dark"] .review-editorial-em {
+  color: var(--glacier);
+}
+
+.review-editorial-sub {
+  max-inline-size: 56ch;
+  color: var(--ink-2);
+  text-wrap: pretty;
+}
+
+.review-decision.firn-rail-card {
+  border-radius: 1rem;
+  padding: clamp(1rem, 2.4vw, 2rem);
+  background: var(--sheet);
+  box-shadow: var(--shadow-card);
+}
+
+.review-decision-heading,
+.review-decision-body,
+.review-decision-proof {
+  min-inline-size: 0;
+}
+
+.review-decision-heading {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .5rem 1rem;
+  padding-block-end: .8rem;
+  border-block-end: 1px solid var(--rule);
+}
+
+.review-decision-body {
+  display: grid;
+  align-items: start;
+  gap: clamp(.8rem, 2.15vw, 2.25rem);
+  padding-block: .95rem;
+}
+
+.review-decision-body > * {
+  min-inline-size: 0;
+}
+
+.review-decision-values {
+  display: grid;
+  gap: .4rem;
+}
+
+.review-decision-amount {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 .75rem;
+  margin-block-end: .2rem;
+}
+
+.review-decision-amount .type-figure {
+  font-size: clamp(1.2rem, 2.1vw, 1.65rem);
+  line-height: 1.16;
+}
+
+.review-decision-proof > dl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: .65rem 2rem;
+}
+
+.review-decision-proof > dl > * {
+  margin-block: 0;
+  min-inline-size: 0;
+}
+
+.review-decision-proof .firn-caution-border {
+  margin-block-start: 1rem;
+}
+
+.review-lifecycle {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: .55rem 1.25rem;
+}
+
+.review-analysis {
+  padding-block-start: .3rem;
+}
+
+@media (min-width: 52rem) {
+  .review-decision-body {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, .91fr);
+  }
+
+  .review-decision-certificate {
+    padding-block-start: 0;
+    border-block-start: 0;
+    border-inline-start-width: 1px;
+    border-inline-start-style: solid;
+    padding-inline-start: clamp(.8rem, 2.15vw, 2.25rem);
+  }
+}
+
+@media (max-width: 63.99rem) {
+  .review-desktop-export {
+    display: none;
+  }
+}
+
+@media (max-width: 40rem) {
+  .viz-verdict-content {
+    padding-block: 1.75rem 1.25rem;
+  }
+
+  .viz-verdict-horizon {
+    block-size: clamp(12.5rem, 48vw, 16rem);
+  }
+
+  .viz-verdict-horizon::before {
+    background-position: center 44%;
+  }
+
+  .review-lifecycle > nav {
+    flex-basis: 100%;
+  }
+}
+
+.review-mobile-bar {
+  padding-block-end: max(.75rem, env(safe-area-inset-bottom));
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .review-desk[data-panorama="true"] .review-decision {
+    animation: review-surface-arrive .28s var(--ease-enter) both;
+  }
+}
+
+@keyframes review-surface-arrive {
+  from { transform: translateY(.5rem); }
+  to { transform: translateY(0); }
+}
+
+@media (forced-colors: active) {
+  .viz-verdict[data-layout="panorama"] {
+    min-block-size: auto;
+    color: CanvasText;
+    background: Canvas;
+    border-block-end: 1px solid ButtonBorder;
+  }
+
+  .viz-verdict[data-layout="panorama"]::after,
+  .viz-verdict-horizon,
+  .review-constellation-rays,
+  .review-constellation-satellites {
+    display: none;
+  }
+
+  .viz-verdict-content {
+    padding-block: 2rem 1.5rem;
+  }
+
+  .review-desk[data-panorama="true"] .review-decision-heading,
+  .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber {
+    --ink: CanvasText;
+    --ink-2: CanvasText;
+    --ink-3: CanvasText;
+    color: CanvasText;
+    background: Canvas;
+    border: 1px solid ButtonBorder;
+  }
+
+  .review-chamber-pill,
+  .review-cobalt-pill,
+  .review-card-cta,
+  .review-horizon-link,
+  .viz-verdict[data-layout="panorama"] .review-horizon-action,
+  .operate-glass-btn,
+  .operate-poppy-btn,
+  .operate-glass-tab {
+    color: ButtonText;
+    background: ButtonFace;
+    border: 1px solid ButtonBorder;
+  }
+
+  .operate-hero-band {
+    background: Canvas;
+    color: CanvasText;
+    border-block-end: 1px solid ButtonBorder;
+  }
+
+  .operate-hero-band::after {
+    display: none;
+  }
+
+  .operate-glass-tray {
+    background: Canvas;
+    border: 1px solid ButtonBorder;
+  }
+
+  .operate-glass-tab[aria-pressed="true"] {
+    border-color: Highlight;
+    outline: 1px solid Highlight;
+  }
+
+  .review-verdict-expiry[data-warning="true"],
+  .review-stack-item,
+  .review-editorial-heading,
+  .review-editorial-star {
+    color: CanvasText;
+  }
+}

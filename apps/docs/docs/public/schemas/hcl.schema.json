@@ -16,6 +16,7 @@
       ],
       "category": "top_level",
       "kind": "workspace",
+      "status": "supported",
       "summary": "Portfolio-wide execution defaults (alias: `portfolio`)."
     },
     {
@@ -27,6 +28,7 @@
       ],
       "category": "top_level",
       "kind": "module",
+      "status": "supported",
       "summary": "Content-addressed protocol or template module import verified by SHA-256."
     },
     {
@@ -37,12 +39,14 @@
       ],
       "category": "top_level",
       "kind": "input",
+      "status": "supported",
       "summary": "Typed strategy input parameter (alias: `var`)."
     },
     {
       "allowed_attrs": [],
       "category": "top_level",
       "kind": "locals",
+      "status": "supported",
       "summary": "Stage-0 pure constant bindings evaluated at compile time."
     },
     {
@@ -56,6 +60,7 @@
       ],
       "category": "top_level",
       "kind": "asset",
+      "status": "supported",
       "summary": "Typed chain-qualified ERC-20 or native asset declaration."
     },
     {
@@ -80,6 +85,7 @@
       ],
       "category": "top_level",
       "kind": "contract",
+      "status": "supported",
       "summary": "Pinned onchain contract binding (Mode A JsonAbi, Mode B RawBytecode, or Mode C VerifiedHash)."
     },
     {
@@ -90,6 +96,7 @@
       ],
       "category": "nested",
       "kind": "facet",
+      "status": "supported",
       "summary": "EIP-2535 Diamond facet selector and implementation codehash inside a `contract` block."
     },
     {
@@ -105,6 +112,7 @@
       ],
       "category": "top_level",
       "kind": "protocol",
+      "status": "supported",
       "summary": "Declarative protocol archetype, supported chains, receipt standard, and yield classification."
     },
     {
@@ -116,6 +124,7 @@
       ],
       "category": "nested",
       "kind": "discovery",
+      "status": "supported",
       "summary": "RPC-only pool/market discovery hints nested inside a `protocol` block."
     },
     {
@@ -131,6 +140,7 @@
       ],
       "category": "top_level",
       "kind": "risk_mandate",
+      "status": "supported",
       "summary": "Fail-closed execution guardrail (allowlisted chains/protocols, slippage, drain cap, borrow authority)."
     },
     {
@@ -143,7 +153,8 @@
       ],
       "category": "nested",
       "kind": "health",
-      "summary": "Lending health-factor band and borrow cap nested inside a `risk_mandate` or `position`."
+      "status": "supported",
+      "summary": "Lending health-factor band and borrow cap nested inside a `risk_mandate`."
     },
     {
       "allowed_attrs": [
@@ -154,6 +165,7 @@
       ],
       "category": "top_level",
       "kind": "read",
+      "status": "supported",
       "summary": "Stage-1 offchain snapshot `view`/`pure` RPC read."
     },
     {
@@ -174,18 +186,21 @@
       ],
       "category": "top_level",
       "kind": "position",
+      "status": "supported",
       "summary": "Declarative DeFi position node supporting nested receipt-standard composition."
     },
     {
       "allowed_attrs": [],
       "category": "top_level",
       "kind": "template",
+      "status": "supported",
       "summary": "Reusable bounded HCL strategy fragment instantiated via `use`."
     },
     {
       "allowed_attrs": [],
       "category": "top_level",
       "kind": "use",
+      "status": "supported",
       "summary": "Instantiates a declared `template` with explicit parameter bindings."
     },
     {
@@ -196,6 +211,7 @@
       ],
       "category": "top_level",
       "kind": "output",
+      "status": "supported",
       "summary": "Named strategy output exported in plan/simulation reports."
     },
     {
@@ -219,6 +235,7 @@
       ],
       "category": "action",
       "kind": "deposit",
+      "status": "supported",
       "summary": "Supply liquidity or collateral into a target position."
     },
     {
@@ -240,6 +257,7 @@
       ],
       "category": "action",
       "kind": "update",
+      "status": "supported",
       "summary": "Rebalance ticks, compound rewards, or update position parameters."
     },
     {
@@ -261,6 +279,7 @@
       ],
       "category": "action",
       "kind": "withdraw",
+      "status": "supported",
       "summary": "Redeem shares or unwind a position back toward underlying/base assets."
     },
     {
@@ -283,6 +302,7 @@
       ],
       "category": "action",
       "kind": "swap",
+      "status": "supported",
       "summary": "Swap between assets via HPM's local convex multi-hop router (or opt-in verified external quote)."
     },
     {
@@ -304,6 +324,7 @@
       ],
       "category": "action",
       "kind": "claim",
+      "status": "supported",
       "summary": "Claim protocol incentives/gauge rewards with optional base-currency sweep."
     },
     {
@@ -324,6 +345,7 @@
       ],
       "category": "action",
       "kind": "borrow",
+      "status": "supported",
       "summary": "Borrow debt asset subject to `RiskMandate` borrow authority and health band."
     },
     {
@@ -344,6 +366,7 @@
       ],
       "category": "action",
       "kind": "repay",
+      "status": "supported",
       "summary": "Repay active debt balance partially or in full."
     },
     {
@@ -367,6 +390,7 @@
       ],
       "category": "action",
       "kind": "bridge",
+      "status": "supported",
       "summary": "Cross-chain asset transfer introducing an explicit `AsyncBoundary` saga checkpoint."
     },
     {
@@ -386,7 +410,441 @@
       ],
       "category": "action",
       "kind": "call",
+      "status": "supported",
       "summary": "Explicit typed ABI contract call (`contract::fn(...)`) or policy-gated raw calldata call."
+    },
+    {
+      "allowed_attrs": [
+        "kind",
+        "address",
+        "submitter",
+        "chains",
+        "gas_reserve",
+        "reserves"
+      ],
+      "category": "desired_state",
+      "kind": "account",
+      "reserved_rejected_code": "E1208",
+      "status": "partial",
+      "summary": "Schema 2.0.0 holder account: EOA (`kind = \"eoa\"`) is supported; Safe accounts (`kind = \"safe\"`, `submitter`) and other non-EOA kinds are Reserved / Planned (rejected by current compiler with `E1208`)."
+    },
+    {
+      "allowed_attrs": [
+        "chain",
+        "address"
+      ],
+      "category": "desired_state",
+      "kind": "recipient",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212`). Schema 2.0.0 external address a compound policy may pay when the mandate lists it with an outflow cap."
+    },
+    {
+      "allowed_attrs": [
+        "version",
+        "risk_mandate"
+      ],
+      "category": "desired_state",
+      "kind": "policy",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212`). Schema 2.0.0 policy, written `policy \"compound\" \"name\"`, that positions attach with a `compound` block."
+    },
+    {
+      "allowed_attrs": [
+        "policy",
+        "version",
+        "risk_mandate"
+      ],
+      "category": "desired_state",
+      "kind": "compound",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212`). Nested in a schema 2.0.0 `position`: attaches a compound policy by reference or declares one inline."
+    },
+    {
+      "allowed_attrs": [
+        "mode",
+        "max_fee_drag_bps",
+        "min_interval_secs"
+      ],
+      "category": "desired_state",
+      "kind": "trigger",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212` as part of `policy` or `compound`). When a compound policy is due (`mode = \"threshold_optimal\"`)."
+    },
+    {
+      "allowed_attrs": [
+        "share",
+        "to",
+        "as",
+        "weights",
+        "unmatched",
+        "basis",
+        "min"
+      ],
+      "category": "desired_state",
+      "kind": "distribute",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212` as part of `policy` or `compound`). One leg of a compound policy: a share of proceeds and its destination."
+    },
+    {
+      "allowed_attrs": [
+        "recipient",
+        "asset",
+        "amount",
+        "period_secs"
+      ],
+      "category": "desired_state",
+      "kind": "outflow_cap",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212`). Caps what a `risk_mandate` lets a policy pay one recipient in one asset per period."
+    },
+    {
+      "allowed_attrs": [
+        "abi",
+        "abi_sha256"
+      ],
+      "category": "provider",
+      "kind": "interface",
+      "status": "supported",
+      "summary": "Provider interface: an ABI from `contracts/abis` called on a dynamic, pinned target."
+    },
+    {
+      "allowed_attrs": [
+        "mainnet",
+        "base",
+        "optimism",
+        "arbitrum"
+      ],
+      "category": "provider",
+      "kind": "deployment",
+      "status": "supported",
+      "summary": "Provider deployment: the pinned `contract` that serves each chain."
+    },
+    {
+      "allowed_attrs": [],
+      "category": "provider",
+      "kind": "object",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212`). Provider object, written `object \"kind\" \"name\"`: named constants and contract references, exported as `module.kind.name`."
+    },
+    {
+      "allowed_attrs": [
+        "identity",
+        "id_type",
+        "chains",
+        "fungible",
+        "absorbs",
+        "destroy",
+        "unmanage_ends_at",
+        "funding"
+      ],
+      "category": "provider",
+      "kind": "resource",
+      "status": "supported",
+      "summary": "Provider resource type: its identity, chains, schema, observation, import rule, actions and valuation."
+    },
+    {
+      "allowed_attrs": [],
+      "category": "provider",
+      "kind": "schema",
+      "status": "supported",
+      "summary": "Attributes of a provider `resource`, one attribute spec per name."
+    },
+    {
+      "allowed_attrs": [
+        "present"
+      ],
+      "category": "provider",
+      "kind": "observe",
+      "status": "supported",
+      "summary": "How a provider `resource` is observed at the pinned block: reads, vars, presence, state and drift."
+    },
+    {
+      "allowed_attrs": [
+        "call",
+        "owned_ids",
+        "target",
+        "pin",
+        "for_each",
+        "optional",
+        "static"
+      ],
+      "category": "provider",
+      "kind": "observe.read",
+      "status": "supported",
+      "summary": "Provider read inside `observe`: a namespaced view call or an ERC-721 `owned_ids` scan, pinned when its target is dynamic."
+    },
+    {
+      "allowed_attrs": [],
+      "category": "provider",
+      "kind": "state",
+      "status": "supported",
+      "summary": "Observed value of every target attribute of a provider `resource`."
+    },
+    {
+      "allowed_attrs": [
+        "due",
+        "blocked",
+        "reason"
+      ],
+      "category": "provider",
+      "kind": "drift",
+      "status": "supported",
+      "summary": "When an attribute of a provider `resource` is due, or blocked, for an update."
+    },
+    {
+      "allowed_attrs": [
+        "ids"
+      ],
+      "category": "provider",
+      "kind": "discover",
+      "status": "supported",
+      "summary": "Ids the holder owns or has staked that match a bound `resource`'s identity."
+    },
+    {
+      "allowed_attrs": [
+        "owned"
+      ],
+      "category": "provider",
+      "kind": "import",
+      "status": "supported",
+      "summary": "When an existing position of a provider `resource` counts as owned and may be imported."
+    },
+    {
+      "allowed_attrs": [
+        "when",
+        "reason"
+      ],
+      "category": "provider",
+      "kind": "refuse",
+      "status": "supported",
+      "summary": "A condition that refuses an import, with its reason."
+    },
+    {
+      "allowed_attrs": [
+        "consumes",
+        "yields",
+        "approve",
+        "followed_by",
+        "completion",
+        "reversibility",
+        "gas_hint"
+      ],
+      "category": "provider",
+      "kind": "action",
+      "status": "supported",
+      "summary": "Provider resource transition, written `action \"kind\"` (`update` takes the attribute as a second label): flows, approvals, reversibility and calls."
+    },
+    {
+      "allowed_attrs": [
+        "call",
+        "target",
+        "pin",
+        "value"
+      ],
+      "category": "provider",
+      "kind": "action.call",
+      "status": "supported",
+      "summary": "Provider call inside `action` or `settle`: one namespaced contract call with its bounds."
+    },
+    {
+      "allowed_attrs": [
+        "asset",
+        "amount",
+        "at",
+        "address",
+        "by"
+      ],
+      "category": "provider",
+      "kind": "bound",
+      "status": "supported",
+      "summary": "An on-chain bound of a provider call (`max_spent`, `min_received`, `deadline`, `recipient`) and the argument that enforces it."
+    },
+    {
+      "allowed_attrs": [
+        "for_each",
+        "holds",
+        "reason"
+      ],
+      "category": "provider",
+      "kind": "precondition",
+      "status": "supported",
+      "summary": "A condition a provider action checks before it runs, with its reason."
+    },
+    {
+      "allowed_attrs": [
+        "not_before",
+        "reason"
+      ],
+      "category": "provider",
+      "kind": "gate",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212`). Earliest time a provider action or settle step may run, with its reason."
+    },
+    {
+      "allowed_attrs": [],
+      "category": "provider",
+      "kind": "vars",
+      "status": "supported",
+      "summary": "Named values of a provider `observe` or `action` block, evaluated in order."
+    },
+    {
+      "allowed_attrs": [
+        "call",
+        "target",
+        "pin",
+        "static"
+      ],
+      "category": "provider",
+      "kind": "quote",
+      "status": "supported",
+      "summary": "A view call a provider action runs at the pinned block before binding its calls."
+    },
+    {
+      "allowed_attrs": [
+        "event",
+        "emitters",
+        "filter",
+        "asset",
+        "amount",
+        "origin_assets"
+      ],
+      "category": "provider",
+      "kind": "yields_discovered",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212`). Yields a provider action discovers from receipt events."
+    },
+    {
+      "allowed_attrs": [
+        "id"
+      ],
+      "category": "provider",
+      "kind": "binds",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212`). The id a provider action binds from its receipt (`erc721_minted(...)`)."
+    },
+    {
+      "allowed_attrs": [
+        "for_each",
+        "call",
+        "target",
+        "pin",
+        "field",
+        "equals",
+        "at_least",
+        "reason"
+      ],
+      "category": "provider",
+      "kind": "verify",
+      "status": "supported",
+      "summary": "A read-back after apply that must match the intent of a provider action."
+    },
+    {
+      "allowed_attrs": [],
+      "category": "provider",
+      "kind": "settle",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212`). Second step of a deferred provider action: one `gate` block and one `call` block."
+    },
+    {
+      "allowed_attrs": [
+        "yields"
+      ],
+      "category": "provider",
+      "kind": "estimate",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212`). Expected yields of a provider `harvest` action."
+    },
+    {
+      "allowed_attrs": [
+        "holdings"
+      ],
+      "category": "provider",
+      "kind": "valuation",
+      "status": "supported",
+      "summary": "Holdings that mark the value of a provider `resource`."
+    },
+    {
+      "allowed_attrs": [
+        "chains",
+        "pool_kinds",
+        "fee_cap_ppm"
+      ],
+      "category": "provider",
+      "kind": "venue",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212`). Provider swap venue: chains, pool kinds, eligibility, TWAP and fee-cap reads, and a batch or per-leg executor."
+    },
+    {
+      "allowed_attrs": [
+        "pool_registered"
+      ],
+      "category": "provider",
+      "kind": "eligibility",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). The view call that says whether a pool may be routed through a `venue`."
+    },
+    {
+      "allowed_attrs": [
+        "call",
+        "pin"
+      ],
+      "category": "provider",
+      "kind": "twap",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). The tick-cumulative read a `venue` uses for its time-weighted reference price."
+    },
+    {
+      "allowed_attrs": [
+        "target",
+        "selector",
+        "forbidden_flags",
+        "payer"
+      ],
+      "category": "provider",
+      "kind": "batch",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). Batch executor of a `venue`: target, entry point, forbidden command flags and commands."
+    },
+    {
+      "allowed_attrs": [
+        "target",
+        "call"
+      ],
+      "category": "provider",
+      "kind": "per_leg",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). Per-leg executor of a `venue`: one call per swap leg with its bounds."
+    },
+    {
+      "allowed_attrs": [
+        "id",
+        "role",
+        "pool_kind",
+        "input",
+        "fields"
+      ],
+      "category": "provider",
+      "kind": "command",
+      "rejected_code": "E1212",
+      "status": "reserved",
+      "summary": "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). One command of a venue `batch`: its id, role, pool kind and input tuple."
     }
   ],
   "builtins": [
@@ -442,14 +900,14 @@
     {
       "name": "apply_bps_down",
       "return_type": "Uint256 | Quantity",
-      "signature": "apply_bps_down(amount: Uint256 | Quantity, rate: Bps | uint)",
+      "signature": "apply_bps_down(amount: Uint256 | Quantity, rate: Bps)",
       "stage": "Stage 0 (Const)",
       "summary": "Applies a basis-point multiplier rounded down (`floor(amount * bps / 10_000)`)."
     },
     {
       "name": "apply_bps_up",
       "return_type": "Uint256 | Quantity",
-      "signature": "apply_bps_up(amount: Uint256 | Quantity, rate: Bps | uint)",
+      "signature": "apply_bps_up(amount: Uint256 | Quantity, rate: Bps)",
       "stage": "Stage 0 (Const)",
       "summary": "Applies a basis-point multiplier rounded up (`ceil(amount * bps / 10_000)`)."
     },
@@ -538,10 +996,11 @@
   "execution_backends": [
     "weiroll",
     "makina",
-    "makina-core-v2",
-    "makina-medici",
-    "makina-x",
+    "makina_core_v2",
+    "makina_medici_v1",
+    "makina_x",
     "multicall3",
+    "raw",
     "raw_calldata"
   ],
   "limits": {
@@ -551,12 +1010,13 @@
   },
   "proxy_kinds": [
     "none",
-    "eip1967_transparent",
-    "eip1967_uups",
+    "eip1967",
     "eip1967_beacon",
     "eip1167_clone",
+    "compound_mtoken_delegator",
+    "compound_unitroller",
     "eip2535_diamond",
-    "compound_unitroller"
+    "eip7702_delegated_eoa"
   ],
   "schema_version": "1.0.0",
   "title": "HCL Position Manager (hpm) Strategy Language Schema"

@@ -17,8 +17,8 @@ use std::sync::Arc;
 use alloy_primitives::{Address, B256};
 use hpm_domain::Chain;
 use hpm_pool_state::{
-    AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, PoolSnapshot, RedbJournal,
-    ReversibleBlockDelta, U256Bytes, apply_forward_delta,
+    AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, CustodyKind, PoolKindTag,
+    PoolSnapshot, RedbJournal, ReversibleBlockDelta, TokenFlags, U256Bytes, apply_forward_delta,
 };
 use hpm_rpc::SnapshotHeader;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -28,7 +28,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::IndexerError;
-use crate::hydration::{BalancerVaultBinding, PoolSeed};
+use crate::hydration::{BalancerVaultBinding, HubTokenClass, PoolSeed, TokenSeed};
 
 /// `(chain_id, block_number) -> rkyv CachedHeaderRecord` for archive binary-search reuse.
 const BLOCK_HEADER_CACHE_TABLE: TableDefinition<'static, (u64, u64), &'static [u8]> =
@@ -51,11 +51,637 @@ const HISTORICAL_CHECKPOINT_TABLE: TableDefinition<'static, (u64, [u8; 20], u64)
 const POOL_REFRESH_META_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'static [u8]> =
     TableDefinition::new("pool_refresh_meta");
 
+/// `(chain_id, factory_address) -> last_scanned_block` for resumable factory pool discovery.
+const FACTORY_WATERMARK_TABLE: TableDefinition<'static, (u64, [u8; 20]), u64> =
+    TableDefinition::new("factory_scan_watermarks");
+
+/// `(chain_id, seed_key_hash) -> rkyv PersistedDiscoveredPool` for durable discovered pool seeds.
+const DISCOVERED_POOL_SEEDS_TABLE: TableDefinition<'static, (u64, [u8; 32]), &'static [u8]> =
+    TableDefinition::new("discovered_pool_seeds");
+
+/// `(chain_id, token_address) -> rkyv PersistedDiscoveredToken` for cached RPC-resolved ERC-20
+/// metadata.
+const DISCOVERED_TOKENS_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'static [u8]> =
+    TableDefinition::new("discovered_token_meta");
+
+/// `(chain_id, block_number, log_index) -> rkyv PersistedFactoryCreation` for live factory pool
+/// creations observed during incremental `DeltaSyncEngine` sync (rolled back on reorg).
+const FACTORY_CREATION_EVENTS_TABLE: TableDefinition<'static, (u64, u64, u64), &'static [u8]> =
+    TableDefinition::new("factory_creation_events");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 enum PoolRefreshMetaRecord {
     BalancerV2 { vault: [u8; 20], pool_id: [u8; 32] },
     BalancerV3 { vault: [u8; 20] },
     PendleRouter { router: [u8; 20] },
+}
+
+/// Durable `rkyv` record of an RPC-discovered [`PoolSeed`] across all 9 `PoolKindTag` families.
+#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct PersistedDiscoveredPool {
+    /// Block height at which this pool was discovered (pruned if `>= reorg_from_block`).
+    pub discovered_block: u64,
+    /// Factory/registry address that emitted or enumerated this pool (`0x0` for direct manifest).
+    pub factory_address: AddressBytes,
+    /// Derived fail-closed fee cap in ppm (`1_000_000 = 100%`).
+    pub fee_cap_ppm: u32,
+    /// Archived seed parameters.
+    pub seed: ArchivedPoolSeedPayload,
+}
+
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "rkyv Archive derives mirror and resolver enums for closed 9-family PoolSeed storage"
+)]
+mod archived_seed_payload {
+    use hpm_domain::CanonicalWriter;
+    use hpm_pool_state::{
+        AddressBytes, B256Bytes, HookPolicy, SolidlyCurveKind, UniV4PoolKey, VaultPauseState,
+    };
+    use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
+    use crate::hydration::{BalancerVaultBinding, PoolSeed};
+
+    /// Durable `rkyv`-archived mirror of [`PoolSeed`] covering all 9 families.
+    #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    pub enum ArchivedPoolSeedPayload {
+        /// Uniswap v2 constant-product pair.
+        UniV2 {
+            /// Pair contract address.
+            address: AddressBytes,
+            /// Token 0.
+            token0: AddressBytes,
+            /// Token 1.
+            token1: AddressBytes,
+            /// Static fee in bps.
+            fee_bps: u16,
+            /// Gas overhead.
+            gas_overhead: u32,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// Aerodrome / Velodrome Solidly v2 pool.
+        AeroV2 {
+            /// Pool contract address.
+            address: AddressBytes,
+            /// Token 0.
+            token0: AddressBytes,
+            /// Token 1.
+            token1: AddressBytes,
+            /// Curve kind.
+            curve_kind: SolidlyCurveKind,
+            /// Fee in ppm.
+            fee_ppm: u32,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// Uniswap v3 pool.
+        UniV3 {
+            /// Pool contract address.
+            address: AddressBytes,
+            /// Token 0.
+            token0: AddressBytes,
+            /// Token 1.
+            token1: AddressBytes,
+            /// Fee in ppm.
+            fee_ppm: u32,
+            /// Tick spacing.
+            tick_spacing: i32,
+            /// Active tick-bitmap word half-width.
+            tick_window_words: u16,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// Aerodrome / Velodrome Slipstream CL pool.
+        AeroCl {
+            /// Pool contract address.
+            address: AddressBytes,
+            /// Token 0.
+            token0: AddressBytes,
+            /// Token 1.
+            token1: AddressBytes,
+            /// Fee in ppm.
+            fee_ppm: u32,
+            /// Tick spacing.
+            tick_spacing: i32,
+            /// Active tick-bitmap word half-width.
+            tick_window_words: u16,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// Uniswap v4 singleton pool.
+        UniV4 {
+            /// `StateView` contract address.
+            state_view: AddressBytes,
+            /// Singleton `PoolManager` address.
+            pool_manager: AddressBytes,
+            /// Canonical 5-field `PoolKey`.
+            pool_key: UniV4PoolKey,
+            /// Hook safety policy.
+            hook_policy: HookPolicy,
+            /// Active tick-bitmap word half-width.
+            tick_window_words: u16,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// Curve StableSwap-NG pool.
+        CurveNg {
+            /// Pool contract address.
+            address: AddressBytes,
+            /// Ordered coin addresses.
+            coins: Vec<AddressBytes>,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// Balancer v2 / v3 pool.
+        Balancer {
+            /// Pool contract address.
+            address: AddressBytes,
+            /// Vault address.
+            vault: AddressBytes,
+            /// Optional V2 `poolId` (`None` = V3).
+            v2_pool_id: Option<B256Bytes>,
+            /// Ordered token addresses.
+            tokens: Vec<AddressBytes>,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// Pendle v3/v4 market.
+        Pendle {
+            /// Market address.
+            market: AddressBytes,
+            /// SY token address.
+            sy: AddressBytes,
+            /// PT token address.
+            pt: AddressBytes,
+            /// Router address.
+            router: AddressBytes,
+            /// Initial anchor (`1e18`).
+            initial_anchor: i128,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// ERC-4626 / LST vault edge.
+        Erc4626 {
+            /// Vault address.
+            vault: AddressBytes,
+            /// Underlying asset address.
+            asset: AddressBytes,
+            /// Share token address.
+            share: AddressBytes,
+            /// Entry fee bps.
+            entry_fee_bps: u16,
+            /// Exit fee bps.
+            exit_fee_bps: u16,
+            /// Pause state.
+            pause_state: VaultPauseState,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+    }
+
+    impl ArchivedPoolSeedPayload {
+        /// Converts a [`PoolSeed`] reference into its `rkyv`-persistable payload.
+        #[expect(
+            clippy::too_many_lines,
+            reason = "closed 9-family PoolSeed mirror conversion"
+        )]
+        #[must_use]
+        pub fn from_seed(seed: &PoolSeed) -> Self {
+            match seed {
+                PoolSeed::UniV2 {
+                    address,
+                    token0,
+                    token1,
+                    fee_bps,
+                    gas_overhead,
+                    expected_codehash,
+                } => Self::UniV2 {
+                    address: AddressBytes::from(*address),
+                    token0: AddressBytes::from(*token0),
+                    token1: AddressBytes::from(*token1),
+                    fee_bps: *fee_bps,
+                    gas_overhead: *gas_overhead,
+                    expected_codehash: expected_codehash.map(B256Bytes::from),
+                },
+                PoolSeed::AeroV2 {
+                    address,
+                    token0,
+                    token1,
+                    curve_kind,
+                    fee_ppm,
+                    expected_codehash,
+                } => Self::AeroV2 {
+                    address: AddressBytes::from(*address),
+                    token0: AddressBytes::from(*token0),
+                    token1: AddressBytes::from(*token1),
+                    curve_kind: *curve_kind,
+                    fee_ppm: *fee_ppm,
+                    expected_codehash: expected_codehash.map(B256Bytes::from),
+                },
+                PoolSeed::UniV3 {
+                    address,
+                    token0,
+                    token1,
+                    fee_ppm,
+                    tick_spacing,
+                    tick_window_words,
+                    expected_codehash,
+                } => Self::UniV3 {
+                    address: AddressBytes::from(*address),
+                    token0: AddressBytes::from(*token0),
+                    token1: AddressBytes::from(*token1),
+                    fee_ppm: *fee_ppm,
+                    tick_spacing: *tick_spacing,
+                    tick_window_words: *tick_window_words,
+                    expected_codehash: expected_codehash.map(B256Bytes::from),
+                },
+                PoolSeed::AeroCl {
+                    address,
+                    token0,
+                    token1,
+                    fee_ppm,
+                    tick_spacing,
+                    tick_window_words,
+                    expected_codehash,
+                } => Self::AeroCl {
+                    address: AddressBytes::from(*address),
+                    token0: AddressBytes::from(*token0),
+                    token1: AddressBytes::from(*token1),
+                    fee_ppm: *fee_ppm,
+                    tick_spacing: *tick_spacing,
+                    tick_window_words: *tick_window_words,
+                    expected_codehash: expected_codehash.map(B256Bytes::from),
+                },
+                PoolSeed::UniV4 {
+                    state_view,
+                    pool_manager,
+                    pool_key,
+                    hook_policy,
+                    tick_window_words,
+                    expected_codehash,
+                } => Self::UniV4 {
+                    state_view: AddressBytes::from(*state_view),
+                    pool_manager: AddressBytes::from(*pool_manager),
+                    pool_key: *pool_key,
+                    hook_policy: *hook_policy,
+                    tick_window_words: *tick_window_words,
+                    expected_codehash: expected_codehash.map(B256Bytes::from),
+                },
+                PoolSeed::CurveNg {
+                    address,
+                    coins,
+                    expected_codehash,
+                } => Self::CurveNg {
+                    address: AddressBytes::from(*address),
+                    coins: coins.iter().copied().map(AddressBytes::from).collect(),
+                    expected_codehash: expected_codehash.map(B256Bytes::from),
+                },
+                PoolSeed::Balancer {
+                    address,
+                    vault_binding,
+                    tokens,
+                    expected_codehash,
+                } => {
+                    let (vault, v2_pool_id) = match *vault_binding {
+                        BalancerVaultBinding::V2 { vault, pool_id } => {
+                            (AddressBytes::from(vault), Some(B256Bytes::from(pool_id)))
+                        }
+                        BalancerVaultBinding::V3 { vault } => (AddressBytes::from(vault), None),
+                    };
+                    Self::Balancer {
+                        address: AddressBytes::from(*address),
+                        vault,
+                        v2_pool_id,
+                        tokens: tokens.iter().copied().map(AddressBytes::from).collect(),
+                        expected_codehash: expected_codehash.map(B256Bytes::from),
+                    }
+                }
+                PoolSeed::Pendle {
+                    market,
+                    sy,
+                    pt,
+                    router,
+                    initial_anchor,
+                    expected_codehash,
+                } => Self::Pendle {
+                    market: AddressBytes::from(*market),
+                    sy: AddressBytes::from(*sy),
+                    pt: AddressBytes::from(*pt),
+                    router: AddressBytes::from(*router),
+                    initial_anchor: *initial_anchor,
+                    expected_codehash: expected_codehash.map(B256Bytes::from),
+                },
+                PoolSeed::Erc4626 {
+                    vault,
+                    asset,
+                    share,
+                    entry_fee_bps,
+                    exit_fee_bps,
+                    pause_state,
+                    expected_codehash,
+                } => Self::Erc4626 {
+                    vault: AddressBytes::from(*vault),
+                    asset: AddressBytes::from(*asset),
+                    share: AddressBytes::from(*share),
+                    entry_fee_bps: *entry_fee_bps,
+                    exit_fee_bps: *exit_fee_bps,
+                    pause_state: *pause_state,
+                    expected_codehash: expected_codehash.map(B256Bytes::from),
+                },
+            }
+        }
+
+        /// Reconstructs a [`PoolSeed`] from this persisted payload.
+        #[expect(
+            clippy::too_many_lines,
+            reason = "closed 9-family PoolSeed reconstruction"
+        )]
+        #[must_use]
+        pub fn into_seed(self) -> PoolSeed {
+            match self {
+                Self::UniV2 {
+                    address,
+                    token0,
+                    token1,
+                    fee_bps,
+                    gas_overhead,
+                    expected_codehash,
+                } => PoolSeed::UniV2 {
+                    address: address.to_address(),
+                    token0: token0.to_address(),
+                    token1: token1.to_address(),
+                    fee_bps,
+                    gas_overhead,
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+                Self::AeroV2 {
+                    address,
+                    token0,
+                    token1,
+                    curve_kind,
+                    fee_ppm,
+                    expected_codehash,
+                } => PoolSeed::AeroV2 {
+                    address: address.to_address(),
+                    token0: token0.to_address(),
+                    token1: token1.to_address(),
+                    curve_kind,
+                    fee_ppm,
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+                Self::UniV3 {
+                    address,
+                    token0,
+                    token1,
+                    fee_ppm,
+                    tick_spacing,
+                    tick_window_words,
+                    expected_codehash,
+                } => PoolSeed::UniV3 {
+                    address: address.to_address(),
+                    token0: token0.to_address(),
+                    token1: token1.to_address(),
+                    fee_ppm,
+                    tick_spacing,
+                    tick_window_words,
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+                Self::AeroCl {
+                    address,
+                    token0,
+                    token1,
+                    fee_ppm,
+                    tick_spacing,
+                    tick_window_words,
+                    expected_codehash,
+                } => PoolSeed::AeroCl {
+                    address: address.to_address(),
+                    token0: token0.to_address(),
+                    token1: token1.to_address(),
+                    fee_ppm,
+                    tick_spacing,
+                    tick_window_words,
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+                Self::UniV4 {
+                    state_view,
+                    pool_manager,
+                    pool_key,
+                    hook_policy,
+                    tick_window_words,
+                    expected_codehash,
+                } => PoolSeed::UniV4 {
+                    state_view: state_view.to_address(),
+                    pool_manager: pool_manager.to_address(),
+                    pool_key,
+                    hook_policy,
+                    tick_window_words,
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+                Self::CurveNg {
+                    address,
+                    coins,
+                    expected_codehash,
+                } => PoolSeed::CurveNg {
+                    address: address.to_address(),
+                    coins: coins.into_iter().map(AddressBytes::to_address).collect(),
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+                Self::Balancer {
+                    address,
+                    vault,
+                    v2_pool_id,
+                    tokens,
+                    expected_codehash,
+                } => PoolSeed::Balancer {
+                    address: address.to_address(),
+                    vault_binding: v2_pool_id.map_or_else(
+                        || BalancerVaultBinding::V3 {
+                            vault: vault.to_address(),
+                        },
+                        |pid| BalancerVaultBinding::V2 {
+                            vault: vault.to_address(),
+                            pool_id: pid.to_b256(),
+                        },
+                    ),
+                    tokens: tokens.into_iter().map(AddressBytes::to_address).collect(),
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+                Self::Pendle {
+                    market,
+                    sy,
+                    pt,
+                    router,
+                    initial_anchor,
+                    expected_codehash,
+                } => PoolSeed::Pendle {
+                    market: market.to_address(),
+                    sy: sy.to_address(),
+                    pt: pt.to_address(),
+                    router: router.to_address(),
+                    initial_anchor,
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+                Self::Erc4626 {
+                    vault,
+                    asset,
+                    share,
+                    entry_fee_bps,
+                    exit_fee_bps,
+                    pause_state,
+                    expected_codehash,
+                } => PoolSeed::Erc4626 {
+                    vault: vault.to_address(),
+                    asset: asset.to_address(),
+                    share: share.to_address(),
+                    entry_fee_bps,
+                    exit_fee_bps,
+                    pause_state,
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+            }
+        }
+
+        /// Computes a deterministic 32-byte primary key for this pool seed.
+        #[must_use]
+        pub fn storage_key_hash(&self) -> [u8; 32] {
+            let mut w = CanonicalWriter::new("hpm.dev/v1/discovered-pool-seed");
+            match self {
+                Self::UniV2 { address, .. } => {
+                    w.write_u8(0);
+                    w.write_bytes(&address.0);
+                }
+                Self::AeroV2 { address, .. } => {
+                    w.write_u8(1);
+                    w.write_bytes(&address.0);
+                }
+                Self::UniV3 { address, .. } => {
+                    w.write_u8(2);
+                    w.write_bytes(&address.0);
+                }
+                Self::AeroCl { address, .. } => {
+                    w.write_u8(3);
+                    w.write_bytes(&address.0);
+                }
+                Self::UniV4 {
+                    pool_manager,
+                    pool_key,
+                    ..
+                } => {
+                    w.write_u8(4);
+                    w.write_bytes(&pool_manager.0);
+                    w.write_bytes(&pool_key.currency0.0);
+                    w.write_bytes(&pool_key.currency1.0);
+                    w.write_u32(pool_key.fee);
+                    w.write_bytes(&pool_key.tick_spacing.to_le_bytes());
+                    w.write_bytes(&pool_key.hooks.0);
+                }
+                Self::CurveNg { address, .. } => {
+                    w.write_u8(5);
+                    w.write_bytes(&address.0);
+                }
+                Self::Balancer { address, .. } => {
+                    w.write_u8(6);
+                    w.write_bytes(&address.0);
+                }
+                Self::Pendle { market, .. } => {
+                    w.write_u8(7);
+                    w.write_bytes(&market.0);
+                }
+                Self::Erc4626 { vault, .. } => {
+                    w.write_u8(8);
+                    w.write_bytes(&vault.0);
+                }
+            }
+            w.finalize().0
+        }
+    }
+}
+
+pub use archived_seed_payload::ArchivedPoolSeedPayload;
+
+/// Durable `rkyv` record of RPC-resolved ERC-20 [`TokenSeed`] metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct PersistedDiscoveredToken {
+    /// Block height at which this token metadata was observed.
+    pub discovered_block: u64,
+    /// Token contract address.
+    pub address: AddressBytes,
+    /// ERC-20 `decimals()`.
+    pub decimals: u8,
+    /// Hazard flags.
+    pub flags: TokenFlags,
+    /// Custody classification.
+    pub custody_kind: CustodyKind,
+    /// Approximate `1e18`-scaled base price hint.
+    pub base_price_hint_e18: u128,
+    /// `0` = `Standard`, `1` = `Hub`.
+    pub hub_class_tag: u8,
+}
+
+impl PersistedDiscoveredToken {
+    /// Converts a [`TokenSeed`] into a persistable `rkyv` record pinned at `discovered_block`.
+    #[must_use]
+    pub fn from_token_seed(seed: &TokenSeed, discovered_block: u64) -> Self {
+        Self {
+            discovered_block,
+            address: AddressBytes::from(seed.address),
+            decimals: seed.decimals,
+            flags: seed.flags,
+            custody_kind: seed.custody_kind,
+            base_price_hint_e18: seed.base_price_hint_e18,
+            hub_class_tag: match seed.hub_class {
+                HubTokenClass::Standard => 0,
+                HubTokenClass::Hub => 1,
+            },
+        }
+    }
+
+    /// Reconstructs a [`TokenSeed`] from this persisted record.
+    #[must_use]
+    pub const fn into_token_seed(self) -> TokenSeed {
+        TokenSeed {
+            address: self.address.to_address(),
+            decimals: self.decimals,
+            flags: self.flags,
+            custody_kind: self.custody_kind,
+            base_price_hint_e18: self.base_price_hint_e18,
+            hub_class: if self.hub_class_tag == 1 {
+                HubTokenClass::Hub
+            } else {
+                HubTokenClass::Standard
+            },
+        }
+    }
+}
+
+/// Durable `rkyv` record of a factory pool-creation log observed during incremental
+/// `DeltaSyncEngine` sync (automatically pruned on reorg rollback).
+#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct PersistedFactoryCreation {
+    /// Canonical block height at which the factory emitted the pool-creation event.
+    pub block_number: u64,
+    /// Canonical block hash at which the event was observed.
+    pub block_hash: B256Bytes,
+    /// Log index inside the block.
+    pub log_index: u64,
+    /// Emitting factory / singleton contract address.
+    pub factory: AddressBytes,
+    /// Pool family created.
+    pub pool_kind: PoolKindTag,
+    /// Newly created pool / market address (or `PoolManager` for `UniV4`).
+    pub pool_address: AddressBytes,
+    /// Optional 32-byte pool identifier (`UniV4` `PoolId` or `Balancer V2` `poolId`).
+    pub pool_id: Option<B256Bytes>,
+    /// Tokens announced by the creation event (if included in log data).
+    pub tokens: Vec<AddressBytes>,
+    /// Optional fee parameter (ppm for V3/V4, Curve fee for `CurveNG`).
+    pub fee_param: Option<u32>,
+    /// Optional tick spacing (`UniV3`/`AeroCl`/`UniV4`).
+    pub tick_spacing: Option<i32>,
+    /// Optional hook address (`UniV4`).
+    pub hooks: Option<AddressBytes>,
 }
 
 /// Reversible before/after diff for one `AeroV2SoA` row.
@@ -108,7 +734,7 @@ pub struct Erc4626AuxDelta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct ClmmTickNetAuxDelta {
     /// Owning CLMM partition (`UniV3`, `AeroCl`, or `UniV4`).
-    pub protocol: hpm_pool_state::PoolKindTag,
+    pub protocol: PoolKindTag,
     /// Owning pool row index inside `ClmmSoA`.
     pub pool_row_index: u32,
     /// Tick index (`int24`).
@@ -212,8 +838,25 @@ pub struct PendleAuxDelta {
     pub next_py_index_last_updated: u64,
 }
 
+/// Complete before/after `rkyv`-encoded [`PoolSnapshot`] committed ONLY on blocks where
+/// incremental factory-creation hydration structurally adds newly deployed pool(s) into the
+/// active snapshot.
+///
+/// Stored inside `AUX_DELTAS_TABLE` in the exact same `RedbJournal` ACID write transaction as the
+/// block header so forward crash-recovery replay and multi-block L1/L2 reorg rollback remain
+/// bit-for-bit exact across interleaved pool creations and swaps.
+#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct StructuralSnapshotSwap {
+    /// Exact `rkyv` bytes of the pre-block `PoolSnapshot` (restored on reorg rollback).
+    pub pre_block_snapshot_rkyv: Vec<u8>,
+    /// Exact `rkyv` bytes of the post-block `PoolSnapshot` including newly hydrated pool(s)
+    /// (replayed on forward crash recovery).
+    pub post_block_snapshot_rkyv: Vec<u8>,
+}
+
 /// Complete reversible auxiliary-pool delta for one mined block (`AeroV2`, `Erc4626`, CLMM
-/// `TickPageStore` `liquidity_net`, `CurveNg`, `Balancer`, and `Pendle`).
+/// `TickPageStore` `liquidity_net`, `CurveNg`, `Balancer`, `Pendle`, and optional structural
+/// pool-addition snapshot swap).
 #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct ReversibleAuxiliaryDelta {
     /// Block number.
@@ -232,6 +875,9 @@ pub struct ReversibleAuxiliaryDelta {
     pub balancer_deltas: Vec<BalancerAuxDelta>,
     /// `Pendle` pinned refresh diffs.
     pub pendle_deltas: Vec<PendleAuxDelta>,
+    /// Present ONLY when newly created factory pool(s) were structurally hydrated into the
+    /// snapshot at this block.
+    pub structural_swap: Option<StructuralSnapshotSwap>,
 }
 
 impl ReversibleAuxiliaryDelta {
@@ -339,6 +985,29 @@ impl IndexerStore {
     ///
     /// Returns [`IndexerError`] on filesystem, `redb`, or snapshot validation failure.
     pub fn open(data_dir: &Path) -> Result<Self, IndexerError> {
+        let store = Self::open_without_recovery(data_dir)?;
+        store.recover_published_snapshots()?;
+        Ok(store)
+    }
+
+    /// Opens (or initializes) an [`IndexerStore`] rooted at `data_dir` and atomically resets
+    /// `chain`'s snapshot files, `RedbJournal` entries, and discovery metadata **BEFORE**
+    /// `recover_published_snapshots` runs, leaving all other chains intact.
+    ///
+    /// Required by `hpm index --full-rehydrate` so a pre-existing `JournalIntegrity` mismatch on
+    /// `chain` can NEVER block full rehydration from recovering cleanly!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError`] on filesystem, `redb`, or remaining-chain recovery failure.
+    pub fn open_resetting_chain(data_dir: &Path, chain: Chain) -> Result<Self, IndexerError> {
+        let store = Self::open_without_recovery(data_dir)?;
+        store.reset_chain_state_for_rehydrate(chain)?;
+        store.recover_published_snapshots()?;
+        Ok(store)
+    }
+
+    fn open_without_recovery(data_dir: &Path) -> Result<Self, IndexerError> {
         fs::create_dir_all(data_dir)?;
         let snapshot_dir = data_dir.join("snapshots");
         fs::create_dir_all(&snapshot_dir)?;
@@ -367,6 +1036,22 @@ impl IndexerStore {
             let _ = write_txn.open_table(POOL_REFRESH_META_TABLE).map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("init pool refresh meta: {e}")))
             })?;
+            let _ = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("init factory watermarks: {e}")))
+            })?;
+            let _ = write_txn
+                .open_table(DISCOVERED_POOL_SEEDS_TABLE)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("init discovered pools: {e}")))
+                })?;
+            let _ = write_txn.open_table(DISCOVERED_TOKENS_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("init discovered tokens: {e}")))
+            })?;
+            let _ = write_txn
+                .open_table(FACTORY_CREATION_EVENTS_TABLE)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("init factory creations: {e}")))
+                })?;
         }
         write_txn
             .commit()
@@ -374,16 +1059,14 @@ impl IndexerStore {
 
         let active_snapshots = scc::HashMap::new();
         let chain_sync_locks = scc::HashMap::new();
-        let store = Self {
+        Ok(Self {
             data_dir: data_dir.to_path_buf(),
             snapshot_dir,
             journal,
             meta_db,
             active_snapshots,
             chain_sync_locks,
-        };
-        store.recover_published_snapshots()?;
-        Ok(store)
+        })
     }
 
     /// Returns the per-chain async synchronization lock serializing delta sync, journal
@@ -479,6 +1162,163 @@ impl IndexerStore {
         snapshot.write_rkyv_file(&versioned_path)?;
         snapshot.write_rkyv_file(&latest_path)?;
         Ok(versioned_path)
+    }
+
+    /// Crash-safely resets ALL persisted snapshot files, discovery seeds/watermarks, factory
+    /// creation records, refresh metadata, history caches, in-memory active snapshot, and
+    /// `RedbJournal` state for `chain` prior to a full rehydration or deep-reorg rebuild,
+    /// leaving all other chains untouched.
+    ///
+    /// Exact crash-safe sequence across `snapshots/`, `history_cache.redb`, and `index.redb`:
+    /// 1. Evict in-memory snapshot and unlink ALL on-disk `.rkyv` snapshot files for `chain` FIRST
+    ///    (so an interruption can NEVER reactivate an old snapshot).
+    /// 2. Clear all 9 per-chain discovery/cache/metadata tables in `history_cache.redb` in ONE
+    ///    ACID write transaction SECOND.
+    /// 3. Clear all `RedbJournal` tables for `chain` in `index.redb` in ONE ACID write transaction
+    ///    LAST.
+    ///
+    /// Combined with `recover_published_snapshots` purging any orphaned residual journal or
+    /// discovery metadata whenever a chain has no snapshot file on disk, a crash between ANY two
+    /// steps recovers cleanly on the next ordinary [`Self::open`] without stale seeds/watermarks
+    /// or `JournalIntegrity` errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError`] on `redb` or filesystem removal failure.
+    pub fn reset_chain_state_for_rehydrate(&self, chain: Chain) -> Result<(), IndexerError> {
+        let cid = chain.chain_id().0;
+
+        // 1. Evict the active in-memory snapshot and unlink ALL on-disk `.rkyv` snapshot files
+        //    for `chain` FIRST (`latest-chain-{cid}.rkyv`, any committed generation snapshot file,
+        //    and versioned `chain-{cid}-block-*.rkyv` files) so a crash mid-reset can NEVER
+        //    reactivate an old snapshot via `no_journal_fallback`!
+        let _ = self.active_snapshots.remove_sync(&chain);
+        let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
+        remove_file_if_exists(&latest_path)?;
+        if let Ok(Some(generation)) = self.journal.current_generation(chain) {
+            remove_file_if_exists(&self.snapshot_dir.join(&generation.snapshot_file))?;
+        }
+        let versioned_prefix = format!("chain-{cid}-block-");
+        if self.snapshot_dir.is_dir() {
+            for entry in fs::read_dir(&self.snapshot_dir)? {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                if let Some(name) = file_name.to_str()
+                    && name.starts_with(&versioned_prefix)
+                    && Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("rkyv"))
+                {
+                    remove_file_if_exists(&entry.path())?;
+                }
+            }
+        }
+        // Durably persist all directory-entry unlinks on disk before clearing `history_cache.redb`
+        // or `index.redb`, so sudden power loss can NEVER resurrect an unlinked `.rkyv` snapshot.
+        sync_directory(&self.snapshot_dir)?;
+
+        // 2. Clear all 9 per-chain discovery/cache/metadata tables in `meta_db` in ONE ACID write
+        //    transaction SECOND (before clearing `RedbJournal`).
+        let write_txn = self
+            .meta_db
+            .begin_write()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin chain reset txn: {e}"))))?;
+        {
+            clear_meta_range_table(
+                &write_txn,
+                BLOCK_HEADER_CACHE_TABLE,
+                (cid, 0u64)..=(cid, u64::MAX),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                TS_RESOLUTION_CACHE_TABLE,
+                (cid, 0u64)..=(cid, u64::MAX),
+            )?;
+            clear_meta_range_u64_table(
+                &write_txn,
+                LOG_WATERMARK_TABLE,
+                (cid, [0u8; 20], [0u8; 32])..=(cid, [0xFFu8; 20], [0xFFu8; 32]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                HISTORICAL_CHECKPOINT_TABLE,
+                (cid, [0u8; 20], 0u64)..=(cid, [0xFFu8; 20], u64::MAX),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                POOL_REFRESH_META_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_u64_table(
+                &write_txn,
+                FACTORY_WATERMARK_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                DISCOVERED_POOL_SEEDS_TABLE,
+                (cid, [0u8; 32])..=(cid, [0xFFu8; 32]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                DISCOVERED_TOKENS_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                FACTORY_CREATION_EVENTS_TABLE,
+                (cid, 0u64, 0u64)..=(cid, u64::MAX, u64::MAX),
+            )?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit chain reset txn: {e}"))))?;
+
+        // 3. Clear `RedbJournal` (`blocks`, `block_deltas`, `aux_deltas`, `ts_to_block`,
+        //    `generations`) for `chain` in ONE ACID write transaction LAST.
+        self.journal.reset_chain(chain)?;
+
+        Ok(())
+    }
+
+    fn purge_orphaned_discovery_metadata(&self, chain: Chain) -> Result<(), IndexerError> {
+        let cid = chain.chain_id().0;
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin orphan discovery purge txn: {e}")))
+        })?;
+        {
+            clear_meta_range_table(
+                &write_txn,
+                POOL_REFRESH_META_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_u64_table(
+                &write_txn,
+                FACTORY_WATERMARK_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                DISCOVERED_POOL_SEEDS_TABLE,
+                (cid, [0u8; 32])..=(cid, [0xFFu8; 32]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                DISCOVERED_TOKENS_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                FACTORY_CREATION_EVENTS_TABLE,
+                (cid, 0u64, 0u64)..=(cid, u64::MAX, u64::MAX),
+            )?;
+        }
+        write_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!(
+                "commit orphan discovery purge txn: {e}"
+            )))
+        })?;
+        Ok(())
     }
 
     /// Validates `snapshot`, writes it crash-atomically to disk (`temp file + fsync + rename +
@@ -1030,12 +1870,280 @@ impl IndexerStore {
         Ok(router)
     }
 
-    /// Purges cached block headers, `ts_to_block` entries, and historical wallet checkpoints at or
-    /// above `from_block` on `chain` after detecting an L1/L2 chain reorg (`M12`).
+    /// Reads the last scanned block watermark for `(chain, factory_address)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] on `redb` read failure.
+    pub fn get_factory_watermark(
+        &self,
+        chain: Chain,
+        factory_address: Address,
+    ) -> Result<Option<u64>, IndexerError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin factory watermark read: {e}")))
+        })?;
+        let table = read_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
+        })?;
+        let val = table
+            .get((cid, factory_address.into_array()))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("get factory watermark: {e}"))))?
+            .map(|g| g.value());
+        Ok(val)
+    }
+
+    /// Persists the last scanned block watermark for `(chain, factory_address)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] on `redb` write failure.
+    pub fn set_factory_watermark(
+        &self,
+        chain: Chain,
+        factory_address: Address,
+        last_scanned_block: u64,
+    ) -> Result<(), IndexerError> {
+        let cid = chain.chain_id().0;
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin factory watermark write: {e}")))
+        })?;
+        {
+            let mut table = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
+            })?;
+            table
+                .insert((cid, factory_address.into_array()), last_scanned_block)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("insert factory watermark: {e}")))
+                })?;
+        }
+        write_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit factory watermark: {e}")))
+        })?;
+        Ok(())
+    }
+
+    /// Upserts a batch of RPC-discovered pool seed records for `chain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on persistence failure.
+    pub fn upsert_discovered_pools(
+        &self,
+        chain: Chain,
+        records: &[PersistedDiscoveredPool],
+    ) -> Result<(), IndexerError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let cid = chain.chain_id().0;
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin discovered pools write: {e}")))
+        })?;
+        {
+            let mut table = write_txn
+                .open_table(DISCOVERED_POOL_SEEDS_TABLE)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open discovered pools table: {e}")))
+                })?;
+            for rec in records {
+                let key = rec.seed.storage_key_hash();
+                let encoded = rkyv::to_bytes::<RkyvError>(rec).map_err(|e| {
+                    IndexerError::Archive(Cow::Owned(format!("encode discovered pool: {e}")))
+                })?;
+                table.insert((cid, key), encoded.as_slice()).map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("insert discovered pool: {e}")))
+                })?;
+            }
+        }
+        write_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit discovered pools: {e}")))
+        })?;
+        Ok(())
+    }
+
+    /// Loads all persisted discovered pool seed records for `chain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on read/decode failure.
+    pub fn load_discovered_pools(
+        &self,
+        chain: Chain,
+    ) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin discovered pools read: {e}")))
+        })?;
+        let table = read_txn
+            .open_table(DISCOVERED_POOL_SEEDS_TABLE)
+            .map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open discovered pools table: {e}")))
+            })?;
+        let mut out = Vec::new();
+        for entry in table
+            .range((cid, [0u8; 32])..=(cid, [0xFFu8; 32]))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range discovered pools: {e}"))))?
+        {
+            let (_, v) = entry.map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("iter discovered pools: {e}")))
+            })?;
+            out.push(decode_discovered_pool(v.value())?);
+        }
+        Ok(out)
+    }
+
+    /// Upserts a batch of RPC-resolved ERC-20 token metadata records for `chain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on persistence failure.
+    pub fn upsert_discovered_tokens(
+        &self,
+        chain: Chain,
+        records: &[PersistedDiscoveredToken],
+    ) -> Result<(), IndexerError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let cid = chain.chain_id().0;
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin discovered tokens write: {e}")))
+        })?;
+        {
+            let mut table = write_txn.open_table(DISCOVERED_TOKENS_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open discovered tokens table: {e}")))
+            })?;
+            for rec in records {
+                let encoded = rkyv::to_bytes::<RkyvError>(rec).map_err(|e| {
+                    IndexerError::Archive(Cow::Owned(format!("encode discovered token: {e}")))
+                })?;
+                table
+                    .insert((cid, rec.address.0), encoded.as_slice())
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("insert discovered token: {e}")))
+                    })?;
+            }
+        }
+        write_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit discovered tokens: {e}")))
+        })?;
+        Ok(())
+    }
+
+    /// Loads all persisted discovered token metadata records for `chain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on read/decode failure.
+    pub fn load_discovered_tokens(
+        &self,
+        chain: Chain,
+    ) -> Result<Vec<PersistedDiscoveredToken>, IndexerError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin discovered tokens read: {e}")))
+        })?;
+        let table = read_txn.open_table(DISCOVERED_TOKENS_TABLE).map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open discovered tokens table: {e}")))
+        })?;
+        let mut out = Vec::new();
+        for entry in table
+            .range((cid, [0u8; 20])..=(cid, [0xFFu8; 20]))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range discovered tokens: {e}"))))?
+        {
+            let (_, v) = entry.map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("iter discovered tokens: {e}")))
+            })?;
+            out.push(decode_discovered_token(v.value())?);
+        }
+        Ok(out)
+    }
+
+    /// Persists factory pool-creation events observed during incremental delta sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on write failure.
+    pub fn record_factory_creations(
+        &self,
+        chain: Chain,
+        events: &[PersistedFactoryCreation],
+    ) -> Result<(), IndexerError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let cid = chain.chain_id().0;
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin factory creations write: {e}")))
+        })?;
+        {
+            let mut table = write_txn
+                .open_table(FACTORY_CREATION_EVENTS_TABLE)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open factory creations table: {e}")))
+                })?;
+            for ev in events {
+                let encoded = rkyv::to_bytes::<RkyvError>(ev).map_err(|e| {
+                    IndexerError::Archive(Cow::Owned(format!("encode factory creation: {e}")))
+                })?;
+                table
+                    .insert((cid, ev.block_number, ev.log_index), encoded.as_slice())
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("insert factory creation: {e}")))
+                    })?;
+            }
+        }
+        write_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit factory creations: {e}")))
+        })?;
+        Ok(())
+    }
+
+    /// Loads all persisted factory pool-creation events for `chain` in canonical block/log order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on read/decode failure.
+    pub fn load_factory_creations(
+        &self,
+        chain: Chain,
+    ) -> Result<Vec<PersistedFactoryCreation>, IndexerError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin factory creations read: {e}")))
+        })?;
+        let table = read_txn
+            .open_table(FACTORY_CREATION_EVENTS_TABLE)
+            .map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open factory creations table: {e}")))
+            })?;
+        let mut out = Vec::new();
+        for entry in table
+            .range((cid, 0u64, 0u64)..=(cid, u64::MAX, u64::MAX))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range factory creations: {e}"))))?
+        {
+            let (_, v) = entry.map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("iter factory creations: {e}")))
+            })?;
+            out.push(decode_factory_creation(v.value())?);
+        }
+        Ok(out)
+    }
+
+    /// Purges cached block headers, `ts_to_block` entries, historical wallet checkpoints, factory
+    /// watermarks, discovered pool/token seeds, and factory creation events at or above
+    /// `from_block` on `chain` after detecting an L1/L2 chain reorg (`M12`).
     ///
     /// # Errors
     ///
     /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on `redb` update failure.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "purges block headers, ts_to_block, historical checkpoints, and log watermarks atomically on reorg"
+    )]
     pub fn invalidate_history_caches_from_block(
         &self,
         chain: Chain,
@@ -1070,7 +2178,10 @@ impl IndexerStore {
                 })?;
             }
 
-            // 2. Purge ts_to_block rows resolving to any block >= from_block.
+            // 2. Purge ts_to_block rows resolving to any block >= from_block - 1!
+            //    A cached `ts_to_block(T) == from_block - 1` depended on `block[from_block].ts > T`,
+            //    so if `from_block` reorged and its timestamp dropped, `from_block - 1` is stale!
+            let ts_cutoff = from_block.saturating_sub(1);
             let mut ts_table = write_txn
                 .open_table(TS_RESOLUTION_CACHE_TABLE)
                 .map_err(|e| {
@@ -1083,7 +2194,7 @@ impl IndexerStore {
                 let (k, v) = entry.map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("iter ts cache invalidate: {e}")))
                 })?;
-                if decode_cached_header(v.value())?.block_number >= from_block {
+                if decode_cached_header(v.value())?.block_number >= ts_cutoff {
                     ts_keys.push(k.value());
                 }
             }
@@ -1123,6 +2234,161 @@ impl IndexerStore {
         write_txn.commit().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("commit history invalidation: {e}")))
         })?;
+
+        // 4. Purge log watermarks >= from_block in `meta_db` so reorged blocks are re-scanned!
+        let meta_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin watermark invalidation: {e}")))
+        })?;
+        {
+            let mut wm_table = meta_txn.open_table(LOG_WATERMARK_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open watermark invalidate: {e}")))
+            })?;
+            let mut wm_keys = Vec::new();
+            for entry in wm_table
+                .range((cid, [0u8; 20], [0u8; 32])..=(cid, [0xFFu8; 20], [0xFFu8; 32]))
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("range watermark invalidate: {e}")))
+                })?
+            {
+                let (k, v) = entry.map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("iter watermark invalidate: {e}")))
+                })?;
+                if v.value() >= from_block {
+                    wm_keys.push(k.value());
+                }
+            }
+            for k in wm_keys {
+                let _ = wm_table.remove(k).map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("remove watermark invalidate: {e}")))
+                })?;
+            }
+
+            // 5. Rewind factory scan watermarks >= from_block back to `from_block - 1` (or remove
+            //    if `from_block == 0`) so reorged factory creations are re-scanned cleanly.
+            let mut fwm_table = meta_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open factory wm invalidate: {e}")))
+            })?;
+            let mut fwm_keys = Vec::new();
+            for entry in fwm_table
+                .range((cid, [0u8; 20])..=(cid, [0xFFu8; 20]))
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("range factory wm invalidate: {e}")))
+                })?
+            {
+                let (k, v) = entry.map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("iter factory wm invalidate: {e}")))
+                })?;
+                if v.value() >= from_block {
+                    fwm_keys.push(k.value());
+                }
+            }
+            for k in fwm_keys {
+                if let Some(rewound) = from_block.checked_sub(1) {
+                    let _ = fwm_table.insert(k, rewound).map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!(
+                            "rewind factory wm invalidate: {e}"
+                        )))
+                    })?;
+                } else {
+                    let _ = fwm_table.remove(k).map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!(
+                            "remove factory wm invalidate: {e}"
+                        )))
+                    })?;
+                }
+            }
+
+            // 6. Purge discovered pool seeds observed at block >= from_block.
+            let mut pool_table = meta_txn
+                .open_table(DISCOVERED_POOL_SEEDS_TABLE)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open discovered pool invalidate: {e}")))
+                })?;
+            let mut pool_keys = Vec::new();
+            for entry in pool_table
+                .range((cid, [0u8; 32])..=(cid, [0xFFu8; 32]))
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "range discovered pool invalidate: {e}"
+                    )))
+                })?
+            {
+                let (k, v) = entry.map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("iter discovered pool invalidate: {e}")))
+                })?;
+                if decode_discovered_pool(v.value())?.discovered_block >= from_block {
+                    pool_keys.push(k.value());
+                }
+            }
+            for k in pool_keys {
+                let _ = pool_table.remove(k).map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "remove discovered pool invalidate: {e}"
+                    )))
+                })?;
+            }
+
+            // 7. Purge discovered token metadata observed at block >= from_block.
+            let mut tok_table = meta_txn.open_table(DISCOVERED_TOKENS_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open discovered tok invalidate: {e}")))
+            })?;
+            let mut tok_keys = Vec::new();
+            for entry in tok_table
+                .range((cid, [0u8; 20])..=(cid, [0xFFu8; 20]))
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("range discovered tok invalidate: {e}")))
+                })?
+            {
+                let (k, v) = entry.map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("iter discovered tok invalidate: {e}")))
+                })?;
+                if decode_discovered_token(v.value())?.discovered_block >= from_block {
+                    tok_keys.push(k.value());
+                }
+            }
+            for k in tok_keys {
+                let _ = tok_table.remove(k).map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "remove discovered tok invalidate: {e}"
+                    )))
+                })?;
+            }
+
+            // 8. Purge live delta-synced factory pool creation events >= from_block.
+            let mut fc_table = meta_txn
+                .open_table(FACTORY_CREATION_EVENTS_TABLE)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "open factory creation invalidate: {e}"
+                    )))
+                })?;
+            let mut fc_keys = Vec::new();
+            for entry in fc_table
+                .range((cid, from_block, 0u64)..=(cid, u64::MAX, u64::MAX))
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "range factory creation invalidate: {e}"
+                    )))
+                })?
+            {
+                let (k, _) = entry.map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "iter factory creation invalidate: {e}"
+                    )))
+                })?;
+                fc_keys.push(k.value());
+            }
+            for k in fc_keys {
+                let _ = fc_table.remove(k).map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "remove factory creation invalidate: {e}"
+                    )))
+                })?;
+            }
+        }
+        meta_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit watermark invalidation: {e}")))
+        })?;
         Ok(())
     }
 
@@ -1147,8 +2413,36 @@ impl IndexerStore {
         let Some(active) = self.active_snapshot(chain) else {
             return Ok(None);
         };
-        if tip.block_number <= active.header.block_number {
+        if tip.block_number == active.header.block_number
+            && tip.block_hash == active.header.block_hash
+        {
             return Ok(Some(active));
+        }
+        if tip.block_number <= active.header.block_number {
+            // Active snapshot is either ahead of a rolled-back journal tip OR on an orphaned fork
+            // hash at the same height! Try recovering from the committed generation snapshot first;
+            // otherwise fail closed (NEVER serve an orphaned fork snapshot!).
+            if let Some(generation) = self.journal.current_generation(chain)? {
+                let gen_path = self.snapshot_dir.join(&generation.snapshot_file);
+                if gen_path.is_file() {
+                    let recovered = Self::load_snapshot_file(&gen_path)?;
+                    if recovered.header.block_number == tip.block_number
+                        && recovered.header.block_hash == tip.block_hash
+                    {
+                        let (arc, _) = self.publish_snapshot(chain, recovered)?;
+                        return Ok(Some(arc));
+                    }
+                }
+            }
+            return Err(IndexerError::PoolState(
+                hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                    "active snapshot ({}, {}) disagrees with committed journal tip ({}, {})",
+                    active.header.block_number,
+                    active.header.block_hash,
+                    tip.block_number,
+                    tip.block_hash
+                )),
+            ));
         }
 
         let working = PoolSnapshot::clone(active.as_ref());
@@ -1246,38 +2540,159 @@ impl IndexerStore {
                 candidates[1] = Some(gp.as_path());
             }
 
-            let mut loaded_fallback: Option<PoolSnapshot> = None;
+            let mut best_canonical_ancestor: Option<PoolSnapshot> = None;
+            let mut no_journal_fallback: Option<PoolSnapshot> = None;
+            let mut saw_any_candidate = false;
             let mut matched_tip = false;
+
             for cand in candidates.into_iter().flatten() {
+                saw_any_candidate = true;
                 let snap = Self::load_snapshot_file(cand)?;
-                let is_tip_match = journal_tip.is_some_and(|tip| {
-                    snap.header.block_number == tip.block_number
+                if let Some(tip) = journal_tip {
+                    if snap.header.block_number == tip.block_number
                         && snap.header.block_hash == tip.block_hash
-                });
-                if is_tip_match {
-                    let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
-                    matched_tip = true;
-                    break;
-                }
-                if loaded_fallback.is_none() {
-                    loaded_fallback = Some(snap);
+                    {
+                        // If the matching snapshot came from `gen_path` (e.g. crash right after
+                        // rollback committed `gen-N.rkyv` before updating `latest-chain-N.rkyv`),
+                        // atomically repair `latest-chain-{cid}.rkyv` so the orphaned file cannot
+                        // linger on disk!
+                        if cand != latest_path.as_path() {
+                            snap.write_rkyv_file(&latest_path)?;
+                        }
+                        let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
+                        matched_tip = true;
+                        break;
+                    }
+                    // Only consider a candidate as a replay base if its `(block_number, block_hash)`
+                    // actually matches a surviving canonical block in `RedbJournal` (NEVER pick an
+                    // orphaned fork snapshot from stale `latest-chain-{cid}.rkyv`!).
+                    if snap.header.block_number < tip.block_number
+                        && self
+                            .journal
+                            .block_header(chain, snap.header.block_number)?
+                            .is_some_and(|hdr| hdr.block_hash == snap.header.block_hash)
+                        && best_canonical_ancestor
+                            .as_ref()
+                            .is_none_or(|prev| snap.header.block_number > prev.header.block_number)
+                    {
+                        best_canonical_ancestor = Some(snap);
+                    }
+                } else if no_journal_fallback.is_none() {
+                    no_journal_fallback = Some(snap);
                 }
             }
 
-            if !matched_tip && let Some(snap) = loaded_fallback {
-                if let Some(tip) = journal_tip
-                    && tip.block_number > snap.header.block_number
-                {
-                    let caught_up =
-                        self.replay_ahead_of_snapshot_journal(chain, snap, tip.block_number)?;
-                    let _ = self.publish_snapshot(chain, caught_up)?;
-                } else {
+            if !matched_tip {
+                if !saw_any_candidate {
+                    // Wave-7c crash-safe orphan purge: when a chain has NO snapshot file on disk
+                    // (e.g. crash right after snapshot unlink during `reset_chain_state_for_rehydrate`),
+                    // purge any orphaned residual `RedbJournal` entries and pool-discovery
+                    // seeds/watermarks/tokens/creations for `chain` so the next ordinary `hpm index`
+                    // starts completely clean (while keeping historical archive caches intact!).
+                    if journal_tip.is_some() {
+                        self.journal.reset_chain(chain)?;
+                    }
+                    self.purge_orphaned_discovery_metadata(chain)?;
+                } else if let Some(tip) = journal_tip {
+                    if let Some(snap) = best_canonical_ancestor {
+                        let caught_up =
+                            self.replay_ahead_of_snapshot_journal(chain, snap, tip.block_number)?;
+                        let _ = self.publish_snapshot(chain, caught_up)?;
+                    } else {
+                        return Err(IndexerError::PoolState(
+                            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                                "no on-disk snapshot for {chain} matches committed journal tip ({}, {}) or any surviving ancestor",
+                                tip.block_number, tip.block_hash
+                            )),
+                        ));
+                    }
+                } else if let Some(snap) = no_journal_fallback {
                     let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
                 }
             }
         }
         Ok(())
     }
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), IndexerError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(IndexerError::Io(err)),
+    }
+}
+
+#[cfg(unix)]
+fn sync_directory(dir: &Path) -> Result<(), IndexerError> {
+    if dir.is_dir() {
+        let handle = fs::File::open(dir)?;
+        handle.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_dir: &Path) -> Result<(), IndexerError> {
+    Ok(())
+}
+
+fn clear_meta_range_table<K>(
+    write_txn: &redb::WriteTransaction,
+    table_def: TableDefinition<'static, K, &'static [u8]>,
+    range: std::ops::RangeInclusive<K>,
+) -> Result<(), IndexerError>
+where
+    for<'a> K: redb::Key + 'static + std::borrow::Borrow<K::SelfType<'a>>,
+    for<'a> K::SelfType<'a>: Into<K>,
+{
+    let mut table = write_txn
+        .open_table(table_def)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("open reset table: {e}"))))?;
+    let mut keys: Vec<K> = Vec::new();
+    for entry in table
+        .range(range)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("range reset table: {e}"))))?
+    {
+        let (k, _) =
+            entry.map_err(|e| IndexerError::Store(Cow::Owned(format!("iter reset table: {e}"))))?;
+        keys.push(k.value().into());
+    }
+    for k in keys {
+        let _ = table
+            .remove(k)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("remove reset table: {e}"))))?;
+    }
+    Ok(())
+}
+
+fn clear_meta_range_u64_table<K>(
+    write_txn: &redb::WriteTransaction,
+    table_def: TableDefinition<'static, K, u64>,
+    range: std::ops::RangeInclusive<K>,
+) -> Result<(), IndexerError>
+where
+    for<'a> K: redb::Key + 'static + std::borrow::Borrow<K::SelfType<'a>>,
+    for<'a> K::SelfType<'a>: Into<K>,
+{
+    let mut table = write_txn
+        .open_table(table_def)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("open reset u64 table: {e}"))))?;
+    let mut keys: Vec<K> = Vec::new();
+    for entry in table
+        .range(range)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("range reset u64 table: {e}"))))?
+    {
+        let (k, _) = entry
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter reset u64 table: {e}"))))?;
+        keys.push(k.value().into());
+    }
+    for k in keys {
+        let _ = table
+            .remove(k)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("remove reset u64 table: {e}"))))?;
+    }
+    Ok(())
 }
 
 fn decode_cached_header(raw: &[u8]) -> Result<CachedHeaderRecord, IndexerError> {
@@ -1299,4 +2714,25 @@ fn decode_refresh_meta(raw: &[u8]) -> Result<PoolRefreshMetaRecord, IndexerError
     aligned.extend_from_slice(raw);
     rkyv::from_bytes::<PoolRefreshMetaRecord, RkyvError>(aligned.as_slice())
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode refresh meta: {e}"))))
+}
+
+fn decode_discovered_pool(raw: &[u8]) -> Result<PersistedDiscoveredPool, IndexerError> {
+    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
+    aligned.extend_from_slice(raw);
+    rkyv::from_bytes::<PersistedDiscoveredPool, RkyvError>(aligned.as_slice())
+        .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode discovered pool: {e}"))))
+}
+
+fn decode_discovered_token(raw: &[u8]) -> Result<PersistedDiscoveredToken, IndexerError> {
+    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
+    aligned.extend_from_slice(raw);
+    rkyv::from_bytes::<PersistedDiscoveredToken, RkyvError>(aligned.as_slice())
+        .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode discovered token: {e}"))))
+}
+
+fn decode_factory_creation(raw: &[u8]) -> Result<PersistedFactoryCreation, IndexerError> {
+    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
+    aligned.extend_from_slice(raw);
+    rkyv::from_bytes::<PersistedFactoryCreation, RkyvError>(aligned.as_slice())
+        .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode factory creation: {e}"))))
 }

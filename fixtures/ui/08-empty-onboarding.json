@@ -67,12 +67,12 @@
     "components": [
       {
         "component": "contract_registry",
-        "detail": "118 verified contracts loaded",
+        "detail": "191 verified contracts loaded",
         "status": "ready"
       },
       {
         "component": "protocol_modules",
-        "detail": "35 SHA-256 verified .hcl modules loaded",
+        "detail": "40 SHA-256 verified .hcl modules loaded",
         "status": "ready"
       },
       {
@@ -81,10 +81,10 @@
         "status": "unconfigured"
       }
     ],
-    "protocol_modules": 35,
+    "protocol_modules": 40,
     "schema_version": "1.0.0",
     "status": "ready",
-    "verified_contracts": 118
+    "verified_contracts": 191
   },
   "scenario": "empty_onboarding",
   "schema_version": "1.0.0"

@@ -64,4 +64,16 @@ The `catalog` module (`protocols/catalog.hcl`) declares these protocols directly
 
 It builds on archetype_clmm_dex, archetype_erc4626_vault, archetype_lending_aave, archetype_liquid_staking, archetype_stableswap_dex and archetype_weighted_dex.
 
+## provider
+
+`provider_aave_v3` declares `aave_v3`, `provider_erc4626` declares `erc4626`, `provider_aero` declares `aero`, `provider_uniswap_v3` declares `uniswap_v3` and `provider_weth` declares `weth`.
+
+| Module | Source |
+| :--- | :--- |
+| `provider_aave_v3` | `protocols/aave_v3/provider.hcl` |
+| `provider_erc4626` | `protocols/archetypes/erc4626/provider.hcl` |
+| `provider_aero` | `protocols/aero/provider.hcl` |
+| `provider_uniswap_v3` | `protocols/uniswap_v3/provider.hcl` |
+| `provider_weth` | `protocols/weth/provider.hcl` |
+
 Generated from `protocols/manifest.toml` after verifying each module's SHA-256 pin.

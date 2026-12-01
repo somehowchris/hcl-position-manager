@@ -16,10 +16,13 @@ hpm index [OPTIONS]
 
 | Option | Description |
 | :--- | :--- |
-| `--chain` | Target chain: `mainnet`, `base` (default `base`) |
+| `--chain` | Target chain: `mainnet`, `base`, `optimism`, `arbitrum` (default `base`) |
 | `--rpc-url` | Explicit RPC URL |
 | `--status` | Show local snapshot status without RPC calls |
 | `--json` | Emit machine-readable JSON output |
+| `--full-rehydrate` | Force full factory pool discovery and fail-closed rehydration instead of incremental delta sync |
+| `--max-pools-per-factory` | Maximum number of child pools enumerated per verified factory contract (default `64`) |
+| `--from-block` | Optional explicit starting block height for factory pool-creation log scans |
 
 Global flags, environment variables, and exit codes are listed in the [CLI reference](/reference/cli).
 

@@ -4,6 +4,23 @@ Defines the RPC behaviour the desired-state engine relies on: reads pinned to on
 
 ## ADDED Requirements
 
+### Requirement: Merkl entitlement uses a pinned Distributor and imported proof
+
+The RPC verifier SHALL verify the imported wallet/token/cumulative-amount leaf against the effective root of the registry-pinned Distributor proxy and implementation at one canonical block. It SHALL deduct the cumulative claimed counter at that same block and reject an invalid proof, noncanonical read, or counter greater than the proven amount. Entitlement SHALL remain separate from campaign attribution, pending estimates, delivery asset, and spendable credit.
+
+#### Scenario: The effective root changes or enters dispute
+- **WHEN** a proof matches a published root but fails to match the canonical Distributor's effective root at the selected block
+- **THEN** entitlement verification fails and the planner does not admit the reward as funding
+
+### Requirement: Merkl lookup preserves the RPC default and beneficiary scope
+
+Any future ADR-001 exception SHALL keep catalogue and wallet lookup separately disabled by default. Catalogue lookup SHALL send only public targets, and wallet lookup SHALL require explicit distribution-chain and beneficiary scope. API data SHALL remain untrusted and API-derived proofs SHALL pass the same RPC verification as imports. An unavailable or incomplete lookup SHALL report unknown coverage.
+
+#### Scenario: A lookup is unavailable
+- **WHEN** catalogue evidence is partial or no wallet lookup is authorized
+- **THEN** the result preserves unknown catalogue or wallet coverage and retains any independently verified aggregate entitlement
+
+
 ### Requirement: Pinned batches verify their block context
 Every pinned multicall batch SHALL also return the block number, timestamp and last block hash from inside the call, and MUST fail with `E6100` unless they equal the pinned header's number, timestamp and parent hash. Native balances SHALL be read in the same batch.
 
@@ -35,6 +52,28 @@ Log reads (operator scans, outflow-cap windows, recovery of exported Safe transa
 #### Scenario: Reorg during a log scan
 - **WHEN** the pinned header is reorged out while an operator scan pages through history
 - **THEN** the scan fails and observation re-pins instead of using a partial result
+
+### Requirement: Outflow-cap windows start by timestamp
+An outflow-cap window `(t − period_secs, t]`, with `t` the pinned block's timestamp, SHALL start at the first block whose timestamp is after `t − period_secs` and SHALL end at the pinned block; `t − period_secs` SHALL saturate at 0, and a window that reaches back before the chain's first block SHALL start at block 0. A failed window read SHALL leave the total unknown, never zero.
+
+#### Scenario: Outflow window start
+- **WHEN** a cap's period is 86,400 s and the pinned block's timestamp is `t`
+- **THEN** the log read starts at the first block whose timestamp is after `t − 86,400` and ends at the pinned block
+
+#### Scenario: Period longer than the chain
+- **WHEN** a cap's period is longer than the time since the chain's first block
+- **THEN** the log read starts at block 0 instead of failing the search
+
+### Requirement: The window search assumes no block rate
+The window's first block SHALL be found without assuming one block per second or distinct timestamps: a low bound below the pinned block SHALL widen towards block 0 until its timestamp is at or before `t − period_secs`, and a binary search SHALL then find the first block strictly after it.
+
+#### Scenario: More than one block per second
+- **WHEN** a chain produces four blocks per second and a cap's period is 3,600 s, so block `n − 3,600` is still after `t − 3,600`
+- **THEN** the low bound widens until it is at or before `t − 3,600`, and the log read starts at the first block after `t − 3,600`
+
+#### Scenario: Blocks share a timestamp
+- **WHEN** three consecutive blocks have the timestamp `t − period_secs`, as Arbitrum blocks can
+- **THEN** the log read starts at the block after the last of the three, so none of them is counted
 
 ### Requirement: Canonical receipts
 Receipts SHALL be fetched through the shared RPC client together with the header of the receipt's block, which MUST be checked as canonical before the receipt is used. The broadcaster and the bridge verifier SHALL use the same path.
