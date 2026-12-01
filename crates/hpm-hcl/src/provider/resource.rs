@@ -13,16 +13,55 @@ use super::action::{self, ProviderAction};
 use super::import::{self, ProviderImport, ProviderValuation};
 use super::{ProviderNamespaces, ProviderObservation, error, observe, required_attr, string};
 use crate::ast::{AstArena, BlockKind, BlockNode, ExprId, ExprKind, ObjectKeyKind};
-use crate::recipe::{Provenance, RecipeType, TypedExpr};
+use crate::recipe::{self, Env, Provenance, RecipeType, TypedExpr};
 
-/// Fully compiled provider resource (PR-16): schema, observations, absorbs, import, valuation,
-/// and typed actions across all declared chains.
+/// Typed `absorbs` target expression(s) on a provider resource.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed absorbs shapes: single asset or CLMM pair of assets"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompiledAbsorbs {
+    /// Single asset (`absorbs = expr`).
+    Single(TypedExpr),
+    /// CLMM token pair (`absorbs = [expr0, expr1]`).
+    Pair(TypedExpr, TypedExpr),
+}
+
+/// Typed CLMM pair funding expressions (`sqrt_price`, `tick_lower`, `tick_upper`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClmmPairFunding {
+    /// Pool `sqrtPriceX96` expression (`uint`).
+    pub sqrt_price: TypedExpr,
+    /// Lower tick (`int`).
+    pub tick_lower: TypedExpr,
+    /// Upper tick (`int`).
+    pub tick_upper: TypedExpr,
+}
+
+/// Typed `funding` recipe on a provider resource.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed funding recipes: single asset or CLMM pair split"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FundingRecipe {
+    /// Single-asset funding (`plan.amount`).
+    Single,
+    /// CLMM pair split (`plan.amount0`, `plan.amount1`).
+    ClmmPair(Box<ClmmPairFunding>),
+}
+
+/// Fully compiled provider resource (PR-16, PR-37): schema, observations, absorbs, funding,
+/// import, valuation, and typed actions across all declared chains.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledResource {
     /// Resource header, schema specification, and per-chain observations.
     pub header: ResourceHeader,
-    /// Optional per-chain typed `absorbs` asset expression.
-    pub absorbs: BTreeMap<Chain, TypedExpr>,
+    /// Optional per-chain typed `absorbs` asset expression(s).
+    pub absorbs: BTreeMap<Chain, CompiledAbsorbs>,
+    /// Per-chain typed `funding` recipe (`Single` or `ClmmPair`).
+    pub funding: BTreeMap<Chain, FundingRecipe>,
     /// Optional per-chain typed `import` block.
     pub imports: BTreeMap<Chain, ProviderImport>,
     /// Optional per-chain typed `valuation` block.
@@ -88,18 +127,37 @@ pub enum SchemaField {
     Flag,
     /// Text chosen from a closed set.
     Enum(BTreeSet<String>),
+    /// Concentrated-liquidity pool identity `(token0, token1, tick_spacing)`.
+    PoolKey,
+    /// Concentrated-liquidity tick range `(lower, upper)`.
+    TickRange,
 }
 
 impl SchemaField {
     /// Type of this field in a recipe.
     #[must_use]
-    pub const fn recipe_type(&self) -> RecipeType {
+    pub fn recipe_type(&self) -> RecipeType {
         match self {
             Self::Asset => RecipeType::Asset(Provenance::Asset),
             Self::Address => RecipeType::Address(Provenance::Declared),
             Self::Quantity { .. } => RecipeType::Quantity,
             Self::Flag => RecipeType::Bool,
             Self::Enum(_) => RecipeType::Text,
+            Self::PoolKey => RecipeType::Tuple(vec![
+                (
+                    Some(String::from("token0")),
+                    RecipeType::Address(Provenance::Asset),
+                ),
+                (
+                    Some(String::from("token1")),
+                    RecipeType::Address(Provenance::Asset),
+                ),
+                (Some(String::from("tick_spacing")), RecipeType::Int),
+            ]),
+            Self::TickRange => RecipeType::Tuple(vec![
+                (Some(String::from("lower")), RecipeType::Int),
+                (Some(String::from("upper")), RecipeType::Int),
+            ]),
         }
     }
 }
@@ -162,6 +220,7 @@ pub(super) fn compile_full(
     let mut header = compile_header(arena, block, source, sha256)?;
     let chains: Vec<Chain> = header.spec.chains.iter().copied().collect();
     let mut absorbs = BTreeMap::new();
+    let mut funding = BTreeMap::new();
     let mut imports = BTreeMap::new();
     let mut valuations = BTreeMap::new();
     let mut actions = BTreeMap::new();
@@ -170,9 +229,12 @@ pub(super) fn compile_full(
         let (observation, obs_env) = observe::compile(arena, block, &header, namespaces, chain)?;
         header.observations.insert(chain, observation);
         if let Some(attr) = arena.find_attr(block, "absorbs") {
-            let asset = import::check_asset(arena, attr.value, &obs_env)?;
-            absorbs.insert(chain, asset);
+            let compiled =
+                compile_absorbs(arena, attr.value, attr.span, header.spec.funding, &obs_env)?;
+            absorbs.insert(chain, compiled);
         }
+        let funding_recipe = compile_funding_recipe(arena, block, header.spec.funding, &obs_env)?;
+        funding.insert(chain, funding_recipe);
         if let Some(imp) = import::compile_import(arena, block, &obs_env)? {
             imports.insert(chain, imp);
         }
@@ -189,6 +251,7 @@ pub(super) fn compile_full(
     Ok(CompiledResource {
         header,
         absorbs,
+        funding,
         imports,
         valuations,
         actions,
@@ -248,18 +311,7 @@ fn compile_header(
     let (attrs, fields, initial) = compile_schema(arena, schema)?;
     let (transitions, followed_by) = transition_headers(arena, block, &attrs)?;
 
-    // Enforce E2111: bound resources that can create instances must declare `observe.discover`.
-    if identity == IdentityKind::Bound && transitions.contains(&TransitionKey::Create) {
-        let observe_block = only_block(arena, block, BlockKind::Observe)?;
-        let has_discover = children(arena, observe_block).any(|c| c.kind == BlockKind::Discover);
-        if !has_discover {
-            return Err(error(
-                DiagCode::E2111,
-                block.ident_span,
-                "bound resource with a `create` action requires `observe.discover`",
-            ));
-        }
-    }
+    let discovery = validate_bound_discovery(arena, block, identity, &transitions)?;
 
     let destroy = match optional_text(arena, block, "destroy")? {
         Some(("action", _)) | None if transitions.contains(&TransitionKey::Destroy) => {
@@ -294,12 +346,38 @@ fn compile_header(
             followed_by,
             destroy,
             absorbs,
-            discovery: Discovery::Absent,
+            discovery,
             initial,
             funding,
         },
         fields,
         observations: BTreeMap::new(),
+    })
+}
+
+fn validate_bound_discovery(
+    arena: &AstArena,
+    block: &BlockNode,
+    identity: IdentityKind,
+    transitions: &BTreeSet<TransitionKey>,
+) -> Result<Discovery, Diagnostic> {
+    let observe_block = only_block(arena, block, BlockKind::Observe)?;
+    let has_discover = children(arena, observe_block).any(|c| c.kind == BlockKind::Discover);
+    // Enforce E2111: bound resources that can create instances must declare `observe.discover`.
+    if identity == IdentityKind::Bound
+        && transitions.contains(&TransitionKey::Create)
+        && !has_discover
+    {
+        return Err(error(
+            DiagCode::E2111,
+            block.ident_span,
+            "bound resource with a `create` action requires `observe.discover`",
+        ));
+    }
+    Ok(if has_discover {
+        Discovery::Declared
+    } else {
+        Discovery::Absent
     })
 }
 
@@ -311,17 +389,45 @@ fn parse_funding(arena: &AstArena, block: &BlockNode) -> Result<FundingMode, Dia
         .get_expr(attr.value)
         .ok_or_else(|| error(DiagCode::E3101, attr.span, "missing `funding` value"))?;
     match expr.kind {
-        ExprKind::Object(_) => Err(error(
-            DiagCode::E1212,
-            expr.span,
-            "only single-asset funding is available in this provider pass",
-        )),
+        ExprKind::Object(_) => {
+            let fields = object_fields(arena, attr.value, attr.span)?;
+            if let Some((&bad, &id)) = fields
+                .iter()
+                .find(|(k, _)| !matches!(**k, "kind" | "sqrt_price" | "tick_lower" | "tick_upper"))
+            {
+                return Err(error(
+                    DiagCode::E1001,
+                    expr_span(arena, id, attr.span),
+                    format!("unexpected `funding` field `{bad}`"),
+                ));
+            }
+            let (kind, kind_span) = object_text(arena, &fields, "kind", attr.span)?;
+            if kind != "clmm_pair" {
+                return Err(error(
+                    DiagCode::E3107,
+                    kind_span,
+                    format!("unknown funding kind `{kind}` (expected `clmm_pair`)"),
+                ));
+            }
+            for req in ["sqrt_price", "tick_lower", "tick_upper"] {
+                if !fields.contains_key(req) {
+                    return Err(error(
+                        DiagCode::E1001,
+                        attr.span,
+                        format!("`clmm_pair` funding requires `{req}`"),
+                    ));
+                }
+            }
+            Ok(FundingMode::ClmmPair)
+        }
         ExprKind::String(sym) => match arena.resolve(sym) {
             Some("single") => Ok(FundingMode::Single),
-            Some(_) => Err(error(
-                DiagCode::E1212,
+            Some(other) => Err(error(
+                DiagCode::E3107,
                 expr.span,
-                "only single-asset funding is available in this provider pass",
+                format!(
+                    "unknown funding mode `{other}` (expected `\"single\"` or `{{ kind = \"clmm_pair\", ... }}`)"
+                ),
             )),
             None => Err(error(DiagCode::E3101, expr.span, "invalid funding string")),
         },
@@ -331,6 +437,103 @@ fn parse_funding(arena: &AstArena, block: &BlockNode) -> Result<FundingMode, Dia
             "expected `\"single\"` or a funding object",
         )),
     }
+}
+
+fn compile_absorbs(
+    arena: &AstArena,
+    id: ExprId,
+    fallback: SourceSpan,
+    funding: FundingMode,
+    obs_env: &Env,
+) -> Result<CompiledAbsorbs, Diagnostic> {
+    let expr = arena
+        .get_expr(id)
+        .ok_or_else(|| error(DiagCode::E3107, fallback, "missing `absorbs` expression"))?;
+    if let ExprKind::Array(items) = expr.kind {
+        let [a0, a1] = arena.expr_list(items) else {
+            return Err(error(
+                DiagCode::E3107,
+                expr.span,
+                "pair `absorbs` must list exactly two assets `[token0, token1]`",
+            ));
+        };
+        if funding != FundingMode::ClmmPair {
+            return Err(error(
+                DiagCode::E3107,
+                expr.span,
+                "pair `absorbs = [token0, token1]` requires `funding = { kind = \"clmm_pair\", ... }`",
+            ));
+        }
+        let t0 = import::check_asset(arena, *a0, obs_env)?;
+        let t1 = import::check_asset(arena, *a1, obs_env)?;
+        return Ok(CompiledAbsorbs::Pair(t0, t1));
+    }
+    Ok(CompiledAbsorbs::Single(import::check_asset(
+        arena, id, obs_env,
+    )?))
+}
+
+fn compile_funding_recipe(
+    arena: &AstArena,
+    block: &BlockNode,
+    mode: FundingMode,
+    obs_env: &Env,
+) -> Result<FundingRecipe, Diagnostic> {
+    if mode == FundingMode::Single {
+        return Ok(FundingRecipe::Single);
+    }
+    let Some(attr) = arena.find_attr(block, "funding") else {
+        return Ok(FundingRecipe::Single);
+    };
+    let fields = object_fields(arena, attr.value, attr.span)?;
+    let sp_id = *fields
+        .get("sqrt_price")
+        .ok_or_else(|| error(DiagCode::E1001, attr.span, "funding missing `sqrt_price`"))?;
+    let lo_id = *fields
+        .get("tick_lower")
+        .ok_or_else(|| error(DiagCode::E1001, attr.span, "funding missing `tick_lower`"))?;
+    let hi_id = *fields
+        .get("tick_upper")
+        .ok_or_else(|| error(DiagCode::E1001, attr.span, "funding missing `tick_upper`"))?;
+
+    let sqrt_price = recipe::typecheck(&recipe::lower(arena, sp_id)?, obs_env)?;
+    if !matches!(sqrt_price.ty, RecipeType::Uint | RecipeType::Quantity) {
+        return Err(error(
+            DiagCode::E3107,
+            sqrt_price.span,
+            format!(
+                "`funding.sqrt_price` expects `uint`, got `{}`",
+                sqrt_price.ty
+            ),
+        ));
+    }
+    let tick_lower = recipe::typecheck(&recipe::lower(arena, lo_id)?, obs_env)?;
+    if tick_lower.ty != RecipeType::Int {
+        return Err(error(
+            DiagCode::E3107,
+            tick_lower.span,
+            format!(
+                "`funding.tick_lower` expects `int`, got `{}`",
+                tick_lower.ty
+            ),
+        ));
+    }
+    let tick_upper = recipe::typecheck(&recipe::lower(arena, hi_id)?, obs_env)?;
+    if tick_upper.ty != RecipeType::Int {
+        return Err(error(
+            DiagCode::E3107,
+            tick_upper.span,
+            format!(
+                "`funding.tick_upper` expects `int`, got `{}`",
+                tick_upper.ty
+            ),
+        ));
+    }
+    Ok(FundingRecipe::ClmmPair(Box::new(ClmmPairFunding {
+        sqrt_price,
+        tick_lower,
+        tick_upper,
+    })))
 }
 
 fn identity(arena: &AstArena, block: &BlockNode) -> Result<IdentityKind, Diagnostic> {
@@ -416,7 +619,9 @@ fn compile_schema(arena: &AstArena, schema: &BlockNode) -> Result<SchemaParts, D
                     "initial must be named initial and declared as an optional target",
                 ));
             }
-            "weights" | "term" | "object" | "tick_range" | "pool_key" => {
+            "pool_key" => (SchemaField::PoolKey, AttrKind::Exact),
+            "tick_range" => (SchemaField::TickRange, AttrKind::Exact),
+            "weights" | "term" | "object" => {
                 return Err(error(
                     DiagCode::E1212,
                     span,
@@ -466,7 +671,7 @@ fn validate_schema_fields(
     let specific: &[&str] = match kind {
         "quantity" => &["of", "unit", "accrual", "tolerance_bps", "min_change"],
         "enum" => &["values"],
-        "weights" | "term" | "object" | "tick_range" | "pool_key" => return Ok(()),
+        "weights" | "term" | "object" => return Ok(()),
         _ => &[],
     };
     if let Some((&field, &id)) = fields.iter().find(|(field, _)| {
@@ -840,6 +1045,28 @@ pub(super) fn string_set(
         }
     }
     Ok(set)
+}
+
+pub(super) fn string_list(
+    arena: &AstArena,
+    id: ExprId,
+    span: SourceSpan,
+) -> Result<Vec<(&str, SourceSpan)>, Diagnostic> {
+    let Some(expr) = arena.get_expr(id) else {
+        return Err(error(DiagCode::E3101, span, "expected a list of strings"));
+    };
+    let ExprKind::Array(items) = expr.kind else {
+        return Err(error(
+            DiagCode::E3101,
+            expr.span,
+            "expected a list of strings",
+        ));
+    };
+    arena
+        .expr_list(items)
+        .iter()
+        .map(|&item| string(arena, item, expr.span))
+        .collect()
 }
 
 pub(super) fn strings(
