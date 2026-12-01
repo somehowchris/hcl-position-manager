@@ -1,44 +1,47 @@
 //! Sans-IO call binder for schema-2.0.0 strategies (design §5.1 "Binding").
 //!
 //! [`CallBinder`] runs post-route with final [`RoundPlan`] amounts: executes action `quote` reads
-//! at the pinned block (checking code pins for any unpinned dynamic target), evaluates `vars`
-//! and late `precondition`s (reporting failures and their dependent `followed_by` actions in
-//! [`BoundRound::blocked`]), encodes each call into exact ABI calldata with declared [`DeclaredBound`]s,
-//! verified code `pins`, and post-settlement [`ReadBackSpec`]s.
+//! at the pinned block (checking code pins for any unpinned dynamic target or swap venue router),
+//! evaluates `vars` and late `precondition`s (reporting failures and their dependent `followed_by`
+//! actions in [`BoundRound::blocked`]), encodes each transition call into exact ABI calldata with
+//! declared [`DeclaredBound`]s, verified code `pins`, and post-settlement [`ReadBackSpec`]s, and
+//! binds swap groups into [`SwapBatchSpec`]s (command-batch venues) or per-leg [`BoundCall`]s
+//! (including wrapped-native `deposit()` legs).
 //!
-//! Swap groups return `E1212` until venue execution lands in PR-37. Zero I/O, zero `tokio`,
-//! zero `dyn`, zero `unsafe`.
+//! Zero I/O, zero `tokio`, zero `dyn`, zero `unsafe`.
 
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{Address, U256};
+use alloy_dyn_abi::{DynSolType, DynSolValue};
+use alloy_primitives::{Address, Bytes, U256};
 use hpm_domain::{
     AssetId, BlockRef, Bps, Chain, DiagCode, MetamorphicPolicy, ResourceAddress, UnavailableReason,
 };
 use hpm_execution_ir::model::{
-    ApprovalSpec, ArgPath, BoundCall, BoundKind, BoundSource, BucketId, CodeIdentity,
-    DeclaredBound, DesiredResource, Intent, IntentIndex, IntentKind, IntentSet, Observed,
-    ObservedState, ReadBackSpec, ReadBatch, ReadCall, ReadCallId, ReadEntry, ReadOutcome,
-    ReadResult, ReadValues, RequestQuantity, ResolvedTransition, ResourceObservation, RoundPlan,
-    SwapBatchSpec, TokenStandard, TransitionKey, YieldClass,
+    AccountDecl, ApprovalSpec, ArgPath, BalanceCheckSpec, BoundCall, BoundKind, BoundSource,
+    BucketId, CodeIdentity, CommandField, DeclaredBound, DesiredResource, Intent, IntentIndex,
+    IntentKind, IntentSet, LegKind, Observed, ObservedState, PerLegSpec, PoolKindSlug,
+    ReadBackSpec, ReadBatch, ReadCall, ReadCallId, ReadEntry, ReadOutcome, ReadResult, ReadValues,
+    RequestQuantity, ResolvedTransition, ResourceObservation, RoundPlan, SwapBatchSpec, SwapGroup,
+    SwapIntent, SwapLegSpec, TokenStandard, TransitionKey, VenueKind, YieldClass,
 };
 
 use crate::observe::{
     ActionScopeCtx, ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_SELECTOR, PinRequirement,
     PinStepOutcome, VerifiedPinKey, asset_address, build_contract_maps,
-    collect_provider_call_quote_deps, copy_pin_requirement, copy_read_map, copy_resource_address,
-    copy_transition_key, copy_verified_pin_key, decode_call_outcome, desired_attrs_to_recipe,
-    encode_addr_u256_call, enqueue_pin_reads_or_record, evaluate_pin_step, holder_address,
-    is_native_asset, lookup_verified_pin, prepare_call_and_pin, primary_observed_quantity,
-    read_entry_unavailable_reason, recipe_error_to_unavailable, record_verified_pin,
-    resolve_call_target_address, resolve_pin_requirement, strongest_verified_code,
-    validate_and_dedup_results,
+    collect_provider_call_quote_deps, copy_code_identity, copy_pin_requirement, copy_read_map,
+    copy_resource_address, copy_transition_key, copy_verified_pin_key, decode_call_outcome,
+    desired_attrs_to_recipe, encode_addr_u256_call, enqueue_pin_reads_or_record, evaluate_pin_step,
+    holder_address, is_native_asset, lookup_verified_pin, prepare_call_and_pin,
+    primary_observed_quantity, read_entry_unavailable_reason, recipe_error_to_unavailable,
+    record_verified_pin, resolve_call_target_address, resolve_pin_requirement,
+    strongest_verified_code, validate_and_dedup_results,
 };
 use crate::provider::{
-    ActionBoundKind, ActionBoundSpec, BoundBySpec, CallNamespace, CompiledProvider, ProviderAction,
-    VerifyExpectation,
+    ActionBoundKind, ActionBoundSpec, BoundBySpec, CallNamespace, CompiledProvider, CompiledVenue,
+    ProviderAction, VerifyExpectation, copy_venue_spec,
 };
 use crate::recipe::{PlanValues, RecipeError, RecipeValue, Scope, eval};
 use crate::resolve::recompute_read_call_ids;
@@ -75,7 +78,7 @@ pub struct BoundLegCoverage {
 pub struct BoundRound {
     /// Bound individual calls in call-index order.
     pub calls: Vec<BoundCall>,
-    /// Packed swap batches (empty until PR-37).
+    /// Packed swap batches for command-batch venues.
     pub swap_batches: Vec<SwapBatchSpec>,
     /// Canonical execution order over `calls` and `swap_batches`.
     pub order: Vec<BoundUnit>,
@@ -92,9 +95,22 @@ pub enum BindError {
     /// Strategy does not declare exactly one risk mandate (`E5050`).
     #[error("desired-state strategy must declare exactly one risk_mandate")]
     MissingMandate,
-    /// Swap groups and venue swap intents are reserved until PR-37 (`E1212`).
-    #[error("swap groups and swap intents are reserved in this release")]
-    SwapGroupsReserved,
+    /// Swap group references a venue not declared by any loaded provider on `chain` (`E2100`).
+    #[error("unknown swap venue `{venue}` on {chain}")]
+    UnknownVenue {
+        /// Venue name.
+        venue: String,
+        /// Chain of the swap group.
+        chain: Chain,
+    },
+    /// Swap leg requires a pool kind or wrap command not supported by the venue (`E3107`).
+    #[error("swap venue `{venue}` does not support `{pool_kind}`")]
+    UnsupportedPoolKind {
+        /// Venue name.
+        venue: String,
+        /// Missing pool kind slug or `"wrap_native"`.
+        pool_kind: String,
+    },
     /// Native-asset recipient transfers are reserved (DD-27, `E1212`).
     #[error("native payouts are reserved: no pinned native-transfer history")]
     NativeTransferReserved,
@@ -178,34 +194,39 @@ impl BindError {
     pub const fn diag_code(&self) -> DiagCode {
         match self {
             Self::MissingMandate => DiagCode::E5050,
-            Self::SwapGroupsReserved | Self::NativeTransferReserved => DiagCode::E1212,
+            Self::NativeTransferReserved => DiagCode::E1212,
             Self::UnknownIntent { .. }
             | Self::UnexpectedIngest
             | Self::UnexpectedReadResult { .. }
             | Self::MissingReadResult { .. }
             | Self::InconsistentReadResult { .. }
             | Self::CallLimitExceeded => DiagCode::E6100,
-            Self::UnknownResource { .. } | Self::UnknownAction { .. } => DiagCode::E2100,
+            Self::UnknownResource { .. }
+            | Self::UnknownAction { .. }
+            | Self::UnknownVenue { .. } => DiagCode::E2100,
             Self::MissingObservation { .. }
             | Self::MissingBucketAmount { .. }
             | Self::Incomplete => DiagCode::E6001,
             Self::Recipe(err) => err.diag_code(),
-            Self::InvalidBound { .. } => DiagCode::E3107,
+            Self::InvalidBound { .. } | Self::UnsupportedPoolKind { .. } => DiagCode::E3107,
         }
     }
 }
 
-/// Sans-IO session binding one planned round into exact [`BoundCall`]s.
+/// Sans-IO session binding one planned round into exact [`BoundCall`]s and [`SwapBatchSpec`]s.
 #[derive(Debug)]
 pub struct CallBinder<'a> {
     obs: &'a ObservedState,
     set: &'a IntentSet,
     round: &'a RoundPlan,
+    deadline: u64,
     max_slippage_bps: Bps,
     metamorphic: MetamorphicPolicy,
     init_error: Option<BindError>,
     ordered_chains: Vec<Chain>,
     transitions: BTreeMap<IntentIndex, BoundTransitionState<'a>>,
+    swap_groups: Vec<BoundSwapGroupState<'a>>,
+    swap_group_of_intent: BTreeMap<IntentIndex, usize>,
     answered: BTreeMap<ReadCallId, ReadOutcome>,
     verified_pins: BTreeMap<VerifiedPinKey, CodeIdentity>,
     failed_pins: BTreeSet<VerifiedPinKey>,
@@ -243,11 +264,29 @@ struct PendingBindQuote {
     eth_call_id: ReadCallId,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum WritePinSource {
+    Transition(IntentIndex),
+    SwapGroup(usize),
+}
+
 #[derive(Debug)]
 struct PendingWritePin {
-    intent: IntentIndex,
+    source: WritePinSource,
     target: Address,
     requirement: PinRequirement,
+}
+
+#[derive(Debug)]
+struct BoundSwapGroupState<'a> {
+    chain: Chain,
+    block: BlockRef,
+    holder: Address,
+    venue: &'a CompiledVenue,
+    provider: &'a CompiledProvider,
+    target: Address,
+    legs: Vec<IntentIndex>,
+    checks: Vec<BalanceCheckSpec>,
 }
 
 /// Per-intent staging buffers committed atomically only after every call and `verify` binds.
@@ -310,6 +349,8 @@ impl<'a> CallBinder<'a> {
         let mut max_slippage_bps = Bps::ZERO;
         let mut metamorphic = MetamorphicPolicy::RejectSelfDestruct;
         let mut transitions = BTreeMap::new();
+        let mut swap_groups = Vec::new();
+        let mut swap_group_of_intent = BTreeMap::new();
         let mut chain_set = BTreeSet::new();
 
         match strategy.mandate() {
@@ -326,53 +367,21 @@ impl<'a> CallBinder<'a> {
             }
         }
 
-        if init_error.is_none() && !round.swap_groups.is_empty() {
-            init_error = Some(BindError::SwapGroupsReserved);
-        }
-
-        if init_error.is_none() {
-            let intent_map: BTreeMap<IntentIndex, &Intent> =
-                set.intents.iter().map(|i| (i.index, i)).collect();
-            for &intent_idx in &round.order {
-                let Some(&intent) = intent_map.get(&intent_idx) else {
-                    init_error = Some(BindError::UnknownIntent { index: intent_idx });
-                    break;
-                };
-                match &intent.kind {
-                    IntentKind::Swap(_) => {
-                        init_error = Some(BindError::SwapGroupsReserved);
-                        break;
-                    }
-                    IntentKind::Transfer(t) if is_native_asset(t.asset) => {
-                        init_error = Some(BindError::NativeTransferReserved);
-                        break;
-                    }
-                    IntentKind::Transition(resolved) => {
-                        match build_bound_transition(
-                            strategy,
-                            obs,
-                            round,
-                            intent_idx,
-                            resolved,
-                            deadline,
-                            max_slippage_bps,
-                        ) {
-                            Ok(state) => {
-                                chain_set.insert(state.chain);
-                                transitions.insert(intent_idx, state);
-                            }
-                            Err(err) => {
-                                init_error = Some(err);
-                                break;
-                            }
-                        }
-                    }
-                    IntentKind::Approve(_)
-                    | IntentKind::Revoke(_)
-                    | IntentKind::Transfer(_)
-                    | IntentKind::StateOnly(_) => {}
-                }
-            }
+        if init_error.is_none()
+            && let Err(err) = init_binder_entries(
+                strategy,
+                obs,
+                set,
+                round,
+                deadline,
+                max_slippage_bps,
+                &mut transitions,
+                &mut swap_groups,
+                &mut swap_group_of_intent,
+                &mut chain_set,
+            )
+        {
+            init_error = Some(err);
         }
 
         let mut ordered_chains: Vec<Chain> = chain_set.into_iter().collect();
@@ -382,11 +391,14 @@ impl<'a> CallBinder<'a> {
             obs,
             set,
             round,
+            deadline,
             max_slippage_bps,
             metamorphic,
             init_error,
             ordered_chains,
             transitions,
+            swap_groups,
+            swap_group_of_intent,
             answered: BTreeMap::new(),
             verified_pins: BTreeMap::new(),
             failed_pins: BTreeSet::new(),
@@ -500,12 +512,29 @@ impl<'a> CallBinder<'a> {
         } = self.evaluate_late_preconditions();
 
         let mut calls: Vec<BoundCall> = Vec::new();
+        let mut swap_batches: Vec<SwapBatchSpec> = Vec::new();
         let mut order: Vec<BoundUnit> = Vec::new();
         let mut coverage: Vec<BoundLegCoverage> = Vec::new();
         let mut approval_call_indices: BTreeMap<(Chain, Address, Address), u16> = BTreeMap::new();
+        let mut emitted_groups: BTreeSet<usize> = BTreeSet::new();
 
         for &intent_idx in &self.round.order {
             if blocked_map.contains_key(&intent_idx) {
+                continue;
+            }
+            if let Some(&group_idx) = self.swap_group_of_intent.get(&intent_idx) {
+                if emitted_groups.insert(group_idx) {
+                    self.bind_swap_group(
+                        group_idx,
+                        &intent_map,
+                        &approval_call_indices,
+                        &mut calls,
+                        &mut swap_batches,
+                        &mut order,
+                        &mut coverage,
+                        &mut blocked_map,
+                    )?;
+                }
                 continue;
             }
             let Some(&intent) = intent_map.get(&intent_idx) else {
@@ -522,6 +551,22 @@ impl<'a> CallBinder<'a> {
             )?;
         }
 
+        // Bind any swap groups whose legs were not listed in `round.order`.
+        for group_idx in 0..self.swap_groups.len() {
+            if emitted_groups.insert(group_idx) {
+                self.bind_swap_group(
+                    group_idx,
+                    &intent_map,
+                    &approval_call_indices,
+                    &mut calls,
+                    &mut swap_batches,
+                    &mut order,
+                    &mut coverage,
+                    &mut blocked_map,
+                )?;
+            }
+        }
+
         let mut blocked = Vec::with_capacity(blocked_map.len());
         for &intent_idx in &self.round.order {
             if let Some((code, reason)) = blocked_map.remove(&intent_idx) {
@@ -534,7 +579,7 @@ impl<'a> CallBinder<'a> {
 
         Ok(BoundRound {
             calls,
-            swap_batches: Vec::new(),
+            swap_batches,
             order,
             coverage,
             blocked,
@@ -638,8 +683,7 @@ impl<'a> CallBinder<'a> {
                 self.bind_transfer_intent(intent, transfer, base_call_idx, &mut staged)?;
                 true
             }
-            IntentKind::StateOnly(_) => true,
-            IntentKind::Swap(_) => return Err(BindError::SwapGroupsReserved),
+            IntentKind::StateOnly(_) | IntentKind::Swap(_) => true,
             IntentKind::Transition(_) => {
                 let Some(state) = self.transitions.get(&intent_idx) else {
                     return Err(BindError::UnknownIntent { index: intent_idx });
@@ -1219,6 +1263,8 @@ impl<'a> CallBinder<'a> {
             }
         }
 
+        self.schedule_swap_group_pin_checks(chain, &mut seen_keys, &mut batch_calls, &mut entries);
+
         if batch_calls.is_empty() {
             return None;
         }
@@ -1236,23 +1282,103 @@ impl<'a> CallBinder<'a> {
         })
     }
 
+    fn schedule_swap_group_pin_checks(
+        &mut self,
+        chain: Chain,
+        seen_keys: &mut BTreeSet<VerifiedPinKey>,
+        batch_calls: &mut BTreeMap<ReadCallId, ReadCall>,
+        entries: &mut Vec<PendingWritePin>,
+    ) {
+        for (group_idx, group) in self.swap_groups.iter().enumerate() {
+            if group.chain != chain {
+                continue;
+            }
+            let requirement =
+                PinRequirement::Manifest(String::from(group.venue.target_contract_id.as_str()));
+            let key = VerifiedPinKey::new(
+                &group.block,
+                group.target,
+                copy_pin_requirement(&requirement),
+            );
+            if lookup_verified_pin(
+                self.obs,
+                &self.verified_pins,
+                &group.block,
+                group.target,
+                &requirement,
+                group.provider,
+            )
+            .is_some()
+                || self.failed_pins.contains(&key)
+                || !seen_keys.insert(copy_verified_pin_key(&key))
+            {
+                continue;
+            }
+            match evaluate_pin_step(
+                &requirement,
+                group.provider,
+                chain,
+                group.target,
+                &self.answered,
+                self.metamorphic,
+            ) {
+                PinStepOutcome::Failed => {
+                    self.failed_pins.insert(key);
+                }
+                PinStepOutcome::Verified(verified) => {
+                    record_verified_pin(
+                        &group.block,
+                        group.target,
+                        &requirement,
+                        *verified,
+                        &mut self.verified_pins,
+                        None,
+                    );
+                }
+                PinStepOutcome::NeedReads(pin_reads) => {
+                    for rc in pin_reads {
+                        if !self.answered.contains_key(&rc.id) {
+                            batch_calls.entry(rc.id).or_insert(rc);
+                        }
+                    }
+                    entries.push(PendingWritePin {
+                        source: WritePinSource::SwapGroup(group_idx),
+                        target: group.target,
+                        requirement,
+                    });
+                }
+            }
+        }
+    }
+
     fn apply_write_pin_entries(&mut self, chain: Chain, entries: &[PendingWritePin]) {
         for entry in entries {
-            let Some(state) = self.transitions.get(&entry.intent) else {
-                continue;
+            let (block, provider) = match entry.source {
+                WritePinSource::Transition(intent_idx) => {
+                    let Some(state) = self.transitions.get(&intent_idx) else {
+                        continue;
+                    };
+                    (state.block, state.provider)
+                }
+                WritePinSource::SwapGroup(group_idx) => {
+                    let Some(group) = self.swap_groups.get(group_idx) else {
+                        continue;
+                    };
+                    (group.block, group.provider)
+                }
             };
             let key = VerifiedPinKey::new(
-                &state.block,
+                &block,
                 entry.target,
                 copy_pin_requirement(&entry.requirement),
             );
             if lookup_verified_pin(
                 self.obs,
                 &self.verified_pins,
-                &state.block,
+                &block,
                 entry.target,
                 &entry.requirement,
-                state.provider,
+                provider,
             )
             .is_some()
                 || self.failed_pins.contains(&key)
@@ -1261,7 +1387,7 @@ impl<'a> CallBinder<'a> {
             }
             match evaluate_pin_step(
                 &entry.requirement,
-                state.provider,
+                provider,
                 chain,
                 entry.target,
                 &self.answered,
@@ -1273,7 +1399,7 @@ impl<'a> CallBinder<'a> {
                 }
                 PinStepOutcome::Verified(verified) => {
                     record_verified_pin(
-                        &state.block,
+                        &block,
                         entry.target,
                         &entry.requirement,
                         *verified,
@@ -1282,6 +1408,67 @@ impl<'a> CallBinder<'a> {
                     );
                 }
             }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "binds one swap group into SwapBatchSpec or per-leg BoundCalls without cloning tables"
+    )]
+    fn bind_swap_group(
+        &self,
+        group_idx: usize,
+        intent_map: &BTreeMap<IntentIndex, &Intent>,
+        approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
+        calls: &mut Vec<BoundCall>,
+        swap_batches: &mut Vec<SwapBatchSpec>,
+        order: &mut Vec<BoundUnit>,
+        coverage: &mut Vec<BoundLegCoverage>,
+        blocked_map: &mut BTreeMap<IntentIndex, (DiagCode, String)>,
+    ) -> Result<(), BindError> {
+        let Some(group) = self.swap_groups.get(group_idx) else {
+            return Ok(());
+        };
+        let pin_req =
+            PinRequirement::Manifest(String::from(group.venue.target_contract_id.as_str()));
+        let Some(verified_pin) = lookup_verified_pin(
+            self.obs,
+            &self.verified_pins,
+            &group.block,
+            group.target,
+            &pin_req,
+            group.provider,
+        ) else {
+            let reason = format!(
+                "missing or unsatisfied code pin for swap venue `{}` target {} on {}",
+                group.venue.spec.name, group.target, group.chain
+            );
+            for &leg_idx in &group.legs {
+                blocked_map.insert(leg_idx, (DiagCode::E6101, String::from(reason.as_str())));
+            }
+            return Ok(());
+        };
+
+        match &group.venue.spec.kind {
+            VenueKind::CommandBatch(_) => bind_command_batch_group(
+                group,
+                self.deadline,
+                intent_map,
+                swap_batches,
+                order,
+                coverage,
+            ),
+            VenueKind::PerLeg(per_leg) => bind_per_leg_group(
+                group,
+                per_leg,
+                &verified_pin,
+                self.deadline,
+                intent_map,
+                approval_call_indices,
+                calls,
+                order,
+                coverage,
+            ),
         }
     }
 
@@ -1294,6 +1481,11 @@ impl<'a> CallBinder<'a> {
                 .any(|a| a.token == spec.token && a.spender == spec.spender)
             {
                 return state.chain;
+            }
+        }
+        for group in &self.swap_groups {
+            if group.target == spec.spender {
+                return group.chain;
             }
         }
         if let Some(&first) = self.ordered_chains.first() {
@@ -1595,7 +1787,7 @@ fn schedule_write_pin_check(
                 }
             }
             entries.push(PendingWritePin {
-                intent: intent_idx,
+                source: WritePinSource::Transition(intent_idx),
                 target,
                 requirement,
             });
@@ -1926,7 +2118,7 @@ fn eval_call_calldata(
     state: &BoundTransitionState<'_>,
     scope: &Scope<'_>,
     quotes: &ReadValues,
-) -> Result<Result<alloy_primitives::Bytes, (DiagCode, String)>, BindError> {
+) -> Result<Result<Bytes, (DiagCode, String)>, BindError> {
     match eval(&call_spec.call.call, scope) {
         Ok(RecipeValue::Call(bytes)) => Ok(Ok(bytes)),
         Ok(_) => Err(BindError::InvalidBound {
@@ -1954,4 +2146,606 @@ fn next_staged_call_index(committed_len: usize, staged_len: usize) -> Result<u16
         .checked_add(staged_len)
         .and_then(|n| u16::try_from(n).ok())
         .ok_or(BindError::CallLimitExceeded)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "initializes binder transition and swap-group tables"
+)]
+fn init_binder_entries<'a>(
+    strategy: &'a CompiledStrategy,
+    obs: &'a ObservedState,
+    set: &'a IntentSet,
+    round: &'a RoundPlan,
+    deadline: u64,
+    max_slippage_bps: Bps,
+    transitions: &mut BTreeMap<IntentIndex, BoundTransitionState<'a>>,
+    swap_groups: &mut Vec<BoundSwapGroupState<'a>>,
+    swap_group_of_intent: &mut BTreeMap<IntentIndex, usize>,
+    chain_set: &mut BTreeSet<Chain>,
+) -> Result<(), BindError> {
+    let intent_map: BTreeMap<IntentIndex, &Intent> =
+        set.intents.iter().map(|i| (i.index, i)).collect();
+
+    for group in &round.swap_groups {
+        let state = build_bound_swap_group(strategy, obs, &intent_map, group)?;
+        let g_idx = swap_groups.len();
+        chain_set.insert(state.chain);
+        for &leg_idx in &state.legs {
+            swap_group_of_intent.insert(leg_idx, g_idx);
+        }
+        swap_groups.push(state);
+    }
+
+    for &intent_idx in &round.order {
+        let Some(&intent) = intent_map.get(&intent_idx) else {
+            return Err(BindError::UnknownIntent { index: intent_idx });
+        };
+        match &intent.kind {
+            IntentKind::Swap(swap) => {
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    swap_group_of_intent.entry(intent_idx)
+                {
+                    let synth = SwapGroup {
+                        venue: String::from(swap.venue.as_str()),
+                        legs: vec![intent_idx],
+                        checks: Vec::new(),
+                    };
+                    let state = build_bound_swap_group(strategy, obs, &intent_map, &synth)?;
+                    let g_idx = swap_groups.len();
+                    chain_set.insert(state.chain);
+                    slot.insert(g_idx);
+                    swap_groups.push(state);
+                }
+            }
+            IntentKind::Transfer(t) if is_native_asset(t.asset) => {
+                return Err(BindError::NativeTransferReserved);
+            }
+            IntentKind::Transition(resolved) => {
+                let state = build_bound_transition(
+                    strategy,
+                    obs,
+                    round,
+                    intent_idx,
+                    resolved,
+                    deadline,
+                    max_slippage_bps,
+                )?;
+                chain_set.insert(state.chain);
+                transitions.insert(intent_idx, state);
+            }
+            IntentKind::Approve(_)
+            | IntentKind::Revoke(_)
+            | IntentKind::Transfer(_)
+            | IntentKind::StateOnly(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn bind_command_batch_group(
+    group: &BoundSwapGroupState<'_>,
+    deadline: u64,
+    intent_map: &BTreeMap<IntentIndex, &Intent>,
+    swap_batches: &mut Vec<SwapBatchSpec>,
+    order: &mut Vec<BoundUnit>,
+    coverage: &mut Vec<BoundLegCoverage>,
+) -> Result<(), BindError> {
+    let batch_idx = u16::try_from(swap_batches.len()).map_err(|_| BindError::CallLimitExceeded)?;
+    let mut sorted_leg_ids = Vec::with_capacity(group.legs.len());
+    sorted_leg_ids.extend_from_slice(&group.legs);
+    sorted_leg_ids.sort_unstable();
+
+    let mut legs = Vec::with_capacity(sorted_leg_ids.len());
+    for &leg_idx in &sorted_leg_ids {
+        let Some(&intent) = intent_map.get(&leg_idx) else {
+            return Err(BindError::UnknownIntent { index: leg_idx });
+        };
+        let IntentKind::Swap(swap) = &intent.kind else {
+            return Err(BindError::InvalidBound {
+                field: "swap_group.legs",
+            });
+        };
+        legs.push(copy_swap_leg(&swap.leg)?);
+        if !intent.inputs.is_empty() {
+            coverage.push(BoundLegCoverage {
+                intent: leg_idx,
+                unit: BoundUnit::SwapBatch(batch_idx),
+                asset: swap.leg.token_in,
+                amount: swap.leg.amount_in,
+            });
+        }
+    }
+
+    swap_batches.push(SwapBatchSpec {
+        venue: copy_venue_spec(&group.venue.spec),
+        holder: group.holder,
+        legs,
+        checks: copy_checks(&group.checks),
+        deadline,
+    });
+    order.push(BoundUnit::SwapBatch(batch_idx));
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binds per-leg swap calls into BoundRound tables"
+)]
+fn bind_per_leg_group(
+    group: &BoundSwapGroupState<'_>,
+    per_leg: &PerLegSpec,
+    verified_pin: &CodeIdentity,
+    deadline: u64,
+    intent_map: &BTreeMap<IntentIndex, &Intent>,
+    approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
+    calls: &mut Vec<BoundCall>,
+    order: &mut Vec<BoundUnit>,
+    coverage: &mut Vec<BoundLegCoverage>,
+) -> Result<(), BindError> {
+    for &leg_idx in &group.legs {
+        let Some(&intent) = intent_map.get(&leg_idx) else {
+            return Err(BindError::UnknownIntent { index: leg_idx });
+        };
+        let IntentKind::Swap(swap) = &intent.kind else {
+            return Err(BindError::InvalidBound {
+                field: "swap_group.legs",
+            });
+        };
+        let call_idx = next_staged_call_index(calls.len(), 0)?;
+        let (value, calldata, bounds) = encode_per_leg_call(
+            per_leg,
+            &group.venue.per_leg_bounds,
+            &swap.leg,
+            group.holder,
+            deadline,
+            call_idx,
+            group.chain,
+            approval_call_indices,
+        )?;
+        calls.push(BoundCall {
+            index: call_idx,
+            chain: group.chain,
+            intent: leg_idx,
+            target: per_leg.target,
+            value,
+            calldata,
+            bounds,
+            pins: vec![(per_leg.target, copy_code_identity(verified_pin))],
+            approval: None,
+            verify: Vec::new(),
+        });
+        order.push(BoundUnit::Call(call_idx));
+        if !intent.inputs.is_empty() {
+            coverage.push(BoundLegCoverage {
+                intent: leg_idx,
+                unit: BoundUnit::Call(call_idx),
+                asset: swap.leg.token_in,
+                amount: swap.leg.amount_in,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn build_bound_swap_group<'a>(
+    strategy: &'a CompiledStrategy,
+    obs: &'a ObservedState,
+    intent_map: &BTreeMap<IntentIndex, &Intent>,
+    group: &SwapGroup,
+) -> Result<BoundSwapGroupState<'a>, BindError> {
+    let mut swaps: Vec<&SwapIntent> = Vec::with_capacity(group.legs.len());
+    for &leg_idx in &group.legs {
+        let Some(&intent) = intent_map.get(&leg_idx) else {
+            return Err(BindError::UnknownIntent { index: leg_idx });
+        };
+        let IntentKind::Swap(swap) = &intent.kind else {
+            return Err(BindError::InvalidBound {
+                field: "swap_group.legs",
+            });
+        };
+        if swap.venue != group.venue {
+            return Err(BindError::InvalidBound {
+                field: "swap_group.venue",
+            });
+        }
+        swaps.push(swap);
+    }
+
+    let chain = swaps
+        .first()
+        .map(|s| s.leg.token_in.chain)
+        .or_else(|| group.checks.first().map(|c| c.asset.chain))
+        .or_else(|| obs.chains.keys().next().copied())
+        .unwrap_or(Chain::Base);
+
+    for swap in &swaps {
+        if swap.leg.token_in.chain != chain || swap.leg.token_out.chain != chain {
+            return Err(BindError::InvalidBound {
+                field: "swap_group.chain",
+            });
+        }
+    }
+    for check in &group.checks {
+        if check.asset.chain != chain {
+            return Err(BindError::InvalidBound {
+                field: "swap_group.checks",
+            });
+        }
+    }
+
+    let Some((venue, provider)) = strategy
+        .providers
+        .compiled_venue_with_provider(chain, group.venue.as_str())
+    else {
+        return Err(BindError::UnknownVenue {
+            venue: String::from(group.venue.as_str()),
+            chain,
+        });
+    };
+
+    for swap in &swaps {
+        validate_swap_leg_for_venue(venue, &swap.leg)?;
+    }
+
+    let Some(chain_obs) = obs.chains.get(&chain) else {
+        return Err(BindError::InvalidBound {
+            field: "swap_group.observed_chain",
+        });
+    };
+
+    let holder = group
+        .checks
+        .first()
+        .map(|c| c.owner)
+        .or_else(|| {
+            strategy.desired.accounts.values().find_map(|a| match a {
+                AccountDecl::Eoa {
+                    address, chains, ..
+                }
+                | AccountDecl::Safe {
+                    address, chains, ..
+                } if chains.contains(&chain) => Some(*address),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            strategy.desired.accounts.values().next().map(|a| match a {
+                AccountDecl::Eoa { address, .. } | AccountDecl::Safe { address, .. } => *address,
+            })
+        })
+        .ok_or(BindError::InvalidBound {
+            field: "swap_group.holder",
+        })?;
+
+    let target = match &venue.spec.kind {
+        VenueKind::CommandBatch(b) => b.target,
+        VenueKind::PerLeg(p) => p.target,
+    };
+
+    let mut legs = Vec::with_capacity(group.legs.len());
+    legs.extend_from_slice(&group.legs);
+
+    Ok(BoundSwapGroupState {
+        chain,
+        block: chain_obs.block,
+        holder,
+        venue,
+        provider,
+        target,
+        legs,
+        checks: copy_checks(&group.checks),
+    })
+}
+
+fn validate_swap_leg_for_venue(venue: &CompiledVenue, leg: &SwapLegSpec) -> Result<(), BindError> {
+    match (&venue.spec.kind, &leg.kind) {
+        (VenueKind::CommandBatch(batch), LegKind::Pool { pool_kind, .. }) => {
+            if !batch.exact_in.contains_key(pool_kind) {
+                return Err(BindError::UnsupportedPoolKind {
+                    venue: String::from(venue.spec.name.as_str()),
+                    pool_kind: String::from(pool_kind.as_str()),
+                });
+            }
+        }
+        (VenueKind::CommandBatch(batch), LegKind::WrapNative) => {
+            if batch.wrap_native.is_none() {
+                return Err(BindError::UnsupportedPoolKind {
+                    venue: String::from(venue.spec.name.as_str()),
+                    pool_kind: String::from("wrap_native"),
+                });
+            }
+        }
+        (VenueKind::PerLeg(_), LegKind::Pool { pool_kind, .. }) => {
+            if !venue.spec.pool_kinds.contains(pool_kind) {
+                return Err(BindError::UnsupportedPoolKind {
+                    venue: String::from(venue.spec.name.as_str()),
+                    pool_kind: String::from(pool_kind.as_str()),
+                });
+            }
+        }
+        (VenueKind::PerLeg(per_leg), LegKind::WrapNative) => {
+            if !venue.spec.pool_kinds.is_empty() || !per_leg.fields.is_empty() {
+                return Err(BindError::UnsupportedPoolKind {
+                    venue: String::from(venue.spec.name.as_str()),
+                    pool_kind: String::from("wrap_native"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "encodes one per-leg swap or wrap call and its declared bounds"
+)]
+fn encode_per_leg_call(
+    per_leg: &PerLegSpec,
+    per_leg_bounds: &[(String, ArgPath)],
+    leg: &SwapLegSpec,
+    holder: Address,
+    deadline: u64,
+    call_idx: u16,
+    chain: Chain,
+    approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
+) -> Result<(U256, Bytes, Vec<DeclaredBound>), BindError> {
+    let value = if is_native_asset(leg.token_in) {
+        leg.amount_in
+    } else {
+        U256::ZERO
+    };
+
+    let inner_calldata = match &leg.kind {
+        LegKind::WrapNative => Bytes::copy_from_slice(&per_leg.selector),
+        LegKind::Pool { pools, .. } => encode_per_leg_pool_calldata(per_leg, leg, pools, holder)?,
+    };
+
+    let calldata = if let Some(wrapper_sel) = per_leg.deadline_wrapper {
+        let mut inner_vec = Vec::with_capacity(inner_calldata.len());
+        inner_vec.extend_from_slice(inner_calldata.as_ref());
+        let encoded = DynSolValue::Tuple(vec![
+            DynSolValue::Uint(U256::from(deadline), 256),
+            DynSolValue::Array(vec![DynSolValue::Bytes(inner_vec)]),
+        ])
+        .abi_encode_params();
+        let mut out = Vec::with_capacity(4_usize.saturating_add(encoded.len()));
+        out.extend_from_slice(&wrapper_sel);
+        out.extend_from_slice(&encoded);
+        Bytes::from(out)
+    } else {
+        inner_calldata
+    };
+
+    let bounds = build_per_leg_bounds(
+        per_leg,
+        per_leg_bounds,
+        leg,
+        holder,
+        deadline,
+        call_idx,
+        chain,
+        approval_call_indices,
+    )?;
+
+    Ok((value, calldata, bounds))
+}
+
+fn encode_per_leg_pool_calldata(
+    per_leg: &PerLegSpec,
+    leg: &SwapLegSpec,
+    pools: &[Address],
+    holder: Address,
+) -> Result<Bytes, BindError> {
+    if per_leg.fields.is_empty() {
+        return Ok(Bytes::copy_from_slice(&per_leg.selector));
+    }
+    let parsed = DynSolType::parse(&per_leg.input).map_err(|_| BindError::InvalidBound {
+        field: "per_leg.input",
+    })?;
+    let DynSolType::Tuple(outer) = parsed else {
+        return Err(BindError::InvalidBound {
+            field: "per_leg.input",
+        });
+    };
+
+    let encoded_args = match outer.as_slice() {
+        [DynSolType::Tuple(inner)] => {
+            let vals = encode_per_leg_fields(inner, &per_leg.fields, leg, pools, holder)?;
+            DynSolValue::Tuple(vec![DynSolValue::Tuple(vals)]).abi_encode_params()
+        }
+        elems => {
+            let vals = encode_per_leg_fields(elems, &per_leg.fields, leg, pools, holder)?;
+            DynSolValue::Tuple(vals).abi_encode_params()
+        }
+    };
+
+    let mut out = Vec::with_capacity(4_usize.saturating_add(encoded_args.len()));
+    out.extend_from_slice(&per_leg.selector);
+    out.extend_from_slice(&encoded_args);
+    Ok(Bytes::from(out))
+}
+
+fn encode_per_leg_fields(
+    types: &[DynSolType],
+    fields: &[CommandField],
+    leg: &SwapLegSpec,
+    pools: &[Address],
+    holder: Address,
+) -> Result<Vec<DynSolValue>, BindError> {
+    if types.len() != fields.len() {
+        return Err(BindError::InvalidBound {
+            field: "per_leg.fields",
+        });
+    }
+    let mut vals = Vec::with_capacity(fields.len());
+    for (ty, &field) in types.iter().zip(fields) {
+        let val = match field {
+            CommandField::Pools => match ty {
+                DynSolType::Bytes => {
+                    let mut path =
+                        Vec::with_capacity(pools.len().saturating_add(2).saturating_mul(20));
+                    if let Some(t_in) = asset_address(leg.token_in) {
+                        path.extend_from_slice(t_in.as_slice());
+                    }
+                    for pool in pools {
+                        path.extend_from_slice(pool.as_slice());
+                    }
+                    if let Some(t_out) = asset_address(leg.token_out) {
+                        path.extend_from_slice(t_out.as_slice());
+                    }
+                    DynSolValue::Bytes(path)
+                }
+                DynSolType::Array(_) => {
+                    DynSolValue::Array(pools.iter().copied().map(DynSolValue::Address).collect())
+                }
+                _ => {
+                    return Err(BindError::InvalidBound {
+                        field: "per_leg.pools",
+                    });
+                }
+            },
+            CommandField::TokenIn => {
+                let addr = asset_address(leg.token_in).unwrap_or(Address::ZERO);
+                DynSolValue::Address(addr)
+            }
+            CommandField::Asset => {
+                let addr = asset_address(leg.token_out).unwrap_or(Address::ZERO);
+                DynSolValue::Address(addr)
+            }
+            CommandField::Amount | CommandField::AmountSpend => {
+                DynSolValue::Uint(leg.amount_in, 256)
+            }
+            CommandField::MinOut | CommandField::MinBalance => DynSolValue::Uint(leg.min_out, 256),
+            CommandField::Recipient | CommandField::Owner => DynSolValue::Address(holder),
+            CommandField::PayerIsUser => DynSolValue::Bool(true),
+        };
+        vals.push(val);
+    }
+    Ok(vals)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "builds mandatory bounds for a per-leg swap or wrap call"
+)]
+fn build_per_leg_bounds(
+    per_leg: &PerLegSpec,
+    per_leg_bounds: &[(String, ArgPath)],
+    leg: &SwapLegSpec,
+    holder: Address,
+    deadline: u64,
+    call_idx: u16,
+    chain: Chain,
+    approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
+) -> Result<Vec<DeclaredBound>, BindError> {
+    let find_path = |kind: &str| -> Result<Option<ArgPath>, BindError> {
+        per_leg_bounds
+            .iter()
+            .find(|(k, _)| k == kind)
+            .map(|(_, p)| {
+                ArgPath::new(p.as_str()).map_err(|_| BindError::InvalidBound {
+                    field: "per_leg.bound",
+                })
+            })
+            .transpose()
+    };
+
+    let mut bounds = Vec::with_capacity(4);
+    let max_spent_by = if is_native_asset(leg.token_in) {
+        BoundSource::TxValue
+    } else if let Some(path) = find_path("max_spent")? {
+        BoundSource::Arg { path }
+    } else if let Some(token_addr) = asset_address(leg.token_in)
+        && let Some(&approval_call) =
+            approval_call_indices.get(&(chain, token_addr, per_leg.target))
+    {
+        BoundSource::Allowance { approval_call }
+    } else {
+        BoundSource::None
+    };
+    bounds.push(DeclaredBound {
+        call: call_idx,
+        kind: BoundKind::MaxSpent {
+            asset: leg.token_in,
+            amount: leg.amount_in,
+        },
+        by: max_spent_by,
+    });
+
+    let yield_class = match leg.kind {
+        LegKind::WrapNative => YieldClass::ProtocolRate,
+        LegKind::Pool { .. } => YieldClass::Market,
+    };
+    let min_received_by =
+        find_path("min_received")?.map_or(BoundSource::None, |path| BoundSource::Arg { path });
+    bounds.push(DeclaredBound {
+        call: call_idx,
+        kind: BoundKind::MinReceived {
+            asset: leg.token_out,
+            amount: leg.min_out,
+            class: yield_class,
+        },
+        by: min_received_by,
+    });
+
+    if let Some(path) = find_path("deadline")? {
+        bounds.push(DeclaredBound {
+            call: call_idx,
+            kind: BoundKind::Deadline { unix: deadline },
+            by: BoundSource::Arg { path },
+        });
+    } else if per_leg.deadline_wrapper.is_some() {
+        let path = ArgPath::new("deadline").map_err(|_| BindError::InvalidBound {
+            field: "per_leg.deadline",
+        })?;
+        bounds.push(DeclaredBound {
+            call: call_idx,
+            kind: BoundKind::Deadline { unix: deadline },
+            by: BoundSource::Arg { path },
+        });
+    }
+
+    if matches!(leg.kind, LegKind::Pool { .. }) {
+        let recip_by =
+            find_path("recipient")?.map_or(BoundSource::None, |path| BoundSource::Arg { path });
+        bounds.push(DeclaredBound {
+            call: call_idx,
+            kind: BoundKind::Recipient { address: holder },
+            by: recip_by,
+        });
+    }
+
+    Ok(bounds)
+}
+
+fn copy_swap_leg(leg: &SwapLegSpec) -> Result<SwapLegSpec, BindError> {
+    let kind = match &leg.kind {
+        LegKind::Pool { pool_kind, pools } => {
+            let mut copied_pools = Vec::with_capacity(pools.len());
+            copied_pools.extend_from_slice(pools);
+            let slug =
+                PoolKindSlug::new(pool_kind.as_str()).map_err(|_| BindError::InvalidBound {
+                    field: "swap_leg.pool_kind",
+                })?;
+            LegKind::Pool {
+                pool_kind: slug,
+                pools: copied_pools,
+            }
+        }
+        LegKind::WrapNative => LegKind::WrapNative,
+    };
+    Ok(SwapLegSpec {
+        kind,
+        token_in: leg.token_in,
+        token_out: leg.token_out,
+        amount_in: leg.amount_in,
+        min_out: leg.min_out,
+    })
+}
+
+fn copy_checks(checks: &[BalanceCheckSpec]) -> Vec<BalanceCheckSpec> {
+    let mut out = Vec::with_capacity(checks.len());
+    out.extend_from_slice(checks);
+    out
 }

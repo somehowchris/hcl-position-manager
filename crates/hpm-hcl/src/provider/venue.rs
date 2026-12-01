@@ -116,6 +116,8 @@ pub struct CompiledVenue {
     pub spec: VenueSpec,
     /// Manifest contract id of the venue's router/target contract (for `CallBinder` code pins).
     pub target_contract_id: ContractId,
+    /// Declared `bound` `(kind, arg_path)` specs on `per_leg` venues (empty on `batch` venues).
+    pub per_leg_bounds: Vec<(String, ArgPath)>,
     /// Compiled eligibility read metadata.
     pub(super) eligibility: Option<CompiledEligibility>,
     /// Compiled TWAP read metadata.
@@ -236,12 +238,12 @@ pub(super) fn compile_venue(
     let fee_cap_attr = arena.find_attr(block, "fee_cap_ppm");
     let mut compiled = Vec::with_capacity(chains.len());
     for chain in chains {
-        let (kind, target_contract_id) = if let Some(batch) = blocks.batch {
+        let (kind, target_contract_id, per_leg_bounds) = if let Some(batch) = blocks.batch {
             let (spec, id) = compile_batch(arena, batch, &pool_kinds, namespaces, chain)?;
-            (VenueKind::CommandBatch(spec), id)
+            (VenueKind::CommandBatch(spec), id, Vec::new())
         } else if let Some(per_leg) = blocks.per_leg {
-            let (spec, id) = compile_per_leg(arena, per_leg, namespaces, chain)?;
-            (VenueKind::PerLeg(spec), id)
+            let (spec, id, bounds) = compile_per_leg(arena, per_leg, namespaces, chain)?;
+            (VenueKind::PerLeg(spec), id, bounds)
         } else {
             return Err(error(
                 DiagCode::E1001,
@@ -295,6 +297,7 @@ pub(super) fn compile_venue(
                 fee_cap: fee_spec,
             },
             target_contract_id,
+            per_leg_bounds,
             eligibility: elig_compiled,
             twap: twap_compiled,
             fee_cap: fee_compiled,
@@ -552,12 +555,14 @@ fn compile_batch(
     ))
 }
 
+type CompiledPerLeg = (PerLegSpec, ContractId, Vec<(String, ArgPath)>);
+
 fn compile_per_leg(
     arena: &AstArena,
     block: &BlockNode,
     namespaces: &ProviderNamespaces,
     chain: Chain,
-) -> Result<(PerLegSpec, ContractId), Diagnostic> {
+) -> Result<CompiledPerLeg, Diagnostic> {
     validate_fields(arena, block, &["target", "call"])?;
     let target_expr = required_attr(arena, block, "target")?;
     let (target_id, target_addr) =
@@ -599,8 +604,32 @@ fn compile_per_leg(
     };
 
     let (input_tuple, fields) = derive_per_leg_layout(function, typed_call.span)?;
-    let mut deadline_wrapper: Option<[u8; 4]> = None;
+    let (deadline_wrapper, per_leg_bounds) =
+        compile_per_leg_bounds(arena, block, function, target_contract)?;
 
+    Ok((
+        PerLegSpec {
+            target: target_addr,
+            selector: function.selector,
+            input: input_tuple,
+            fields,
+            deadline_wrapper,
+        },
+        target_id,
+        per_leg_bounds,
+    ))
+}
+
+type PerLegBoundsResult = (Option<[u8; 4]>, Vec<(String, ArgPath)>);
+
+fn compile_per_leg_bounds(
+    arena: &AstArena,
+    block: &BlockNode,
+    function: &AbiFunction,
+    target_contract: &CompiledContract,
+) -> Result<PerLegBoundsResult, Diagnostic> {
+    let mut deadline_wrapper: Option<[u8; 4]> = None;
+    let mut per_leg_bounds: Vec<(String, ArgPath)> = Vec::new();
     for child in children(arena, block) {
         if child.kind != BlockKind::Bound {
             return Err(error(
@@ -622,6 +651,7 @@ fn compile_per_leg(
                         format!("invalid `per_leg` bound `{kind}` path `{arg_path}`: {err}"),
                     )
                 })?;
+                per_leg_bounds.push((String::from(kind), arg_path));
             }
             "deadline" => {
                 if project_shape(&function.inputs, arg_path.as_str()).is_err() {
@@ -638,6 +668,7 @@ fn compile_per_leg(
                         ));
                     }
                 }
+                per_leg_bounds.push((String::from(kind), arg_path));
             }
             other => {
                 return Err(error(
@@ -648,17 +679,7 @@ fn compile_per_leg(
             }
         }
     }
-
-    Ok((
-        PerLegSpec {
-            target: target_addr,
-            selector: function.selector,
-            input: input_tuple,
-            fields,
-            deadline_wrapper,
-        },
-        target_id,
-    ))
+    Ok((deadline_wrapper, per_leg_bounds))
 }
 
 struct EligExpect<'a> {

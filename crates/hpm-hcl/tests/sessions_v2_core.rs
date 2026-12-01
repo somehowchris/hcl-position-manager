@@ -1699,7 +1699,7 @@ position "p" {{
         )]
     );
 
-    // Swap groups return E1212.
+    // Swap group referencing an undeclared venue fails closed with UnknownVenue (E2100).
     let swap_round = RoundPlan {
         order: Vec::new(),
         bucket_amounts: BTreeMap::new(),
@@ -1711,9 +1711,15 @@ position "p" {{
         }],
     };
     let swap_binder = CallBinder::new(&strategy, &obs, &set, &swap_round, 1_750_000_600);
-    let err = swap_binder.finish().expect_err("swap groups reserved");
-    assert_eq!(err, BindError::SwapGroupsReserved);
-    assert_eq!(err.diag_code(), DiagCode::E1212);
+    let err = swap_binder.finish().expect_err("unknown swap venue");
+    assert_eq!(
+        err,
+        BindError::UnknownVenue {
+            venue: "router".to_owned(),
+            chain: Chain::Base,
+        }
+    );
+    assert_eq!(err.diag_code(), DiagCode::E2100);
 }
 
 #[test]
