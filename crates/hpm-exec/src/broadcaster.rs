@@ -32,7 +32,7 @@ use crate::gate::{
 use crate::journal::{
     AttemptKind, CURRENT_JOURNAL_SCHEMA_VERSION, ExecutableReservation, ExecutionJournal,
     JournalEntry, ReceiptExecutionStatus, ReceiptLog, SealedTxReservation, TxConfirmation,
-    TxJournalState, executable_row,
+    TxJournalState, check_fee_bump, executable_row,
 };
 use crate::signer::{
     Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, SignedEip1559Tx, SignedEnvelope, TxFees,
@@ -701,6 +701,25 @@ impl Broadcaster {
             validate_wave1_replacement_bundle(&entry, bundle)?;
         }
 
+        let pre_bind_check = if entry.state == TxJournalState::ReservedPendingBroadcast
+            && !entry.superseded_attempts.is_empty()
+        {
+            // Crash-recovery path: a prior `replace_unconfirmed_entry` staged the fee bump in the
+            // journal (`ReservedPendingBroadcast`) before crashing prior to binding the new hash
+            // on `CrossChainSagaStore`. Accept the claim as pre-authenticated while one of its
+            // superseded attempts is already bound, then atomically bind the new hash below.
+            ClaimBindingCheck::RequireBoundTxOrSuperseded {
+                tx_index,
+                expected_tx_hash: entry.raw_tx_digest,
+                superseded_attempts: &entry.superseded_attempts,
+            }
+        } else {
+            ClaimBindingCheck::RequireBoundTx {
+                tx_index,
+                expected_tx_hash: entry.raw_tx_digest,
+            }
+        };
+
         let pre_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
         verify_entry_deadlines(&entry, pre_now)?;
         verify_persisted_claims_live(
@@ -710,10 +729,7 @@ impl Broadcaster {
             &entry.boundary_claim_refs,
             saga_store,
             pre_now,
-            ClaimBindingCheck::RequireBoundTx {
-                tx_index,
-                expected_tx_hash: entry.raw_tx_digest,
-            },
+            pre_bind_check,
         )?;
 
         let rpc_client = self.tx_client_for(entry.chain)?;
@@ -729,10 +745,7 @@ impl Broadcaster {
             &entry.boundary_claim_refs,
             saga_store,
             send_now,
-            ClaimBindingCheck::RequireBoundTx {
-                tx_index,
-                expected_tx_hash: entry.raw_tx_digest,
-            },
+            pre_bind_check,
         )?;
 
         let _staged = self.journal.stage_bundle_replacement(
@@ -839,7 +852,7 @@ impl Broadcaster {
             return Ok(());
         }
         let batch = collect_recovery_claim_batch(execution_id, entry, saga_store, now_unix_secs)?;
-        if !batch.has_unbound {
+        if !batch.has_unbound && !batch.has_unbound_replacement {
             return Ok(());
         }
         let first_b = batch
@@ -854,31 +867,49 @@ impl Broadcaster {
                 ),
             });
         };
-        let all_entries = self.journal.load_entries_for_execution(execution_id)?;
-        let all_raw_txs =
-            collect_recovery_bundle_raw_txs(execution_id, entry, onchain_nonce, all_entries)?;
-        // Pass ALL required boundaries (BOTH already-bound AND unbound!) into the single atomic
-        // redb write transaction so any already-bound claim mismatch aborts BEFORE any unbound
-        // boundary is mutated!
-        let batch_refs: Vec<(B256, B256)> = batch
-            .all_claims
-            .iter()
-            .map(|target| (target.saga, target.claim))
-            .collect();
-        batch
-            .store
-            .bind_persisted_claims_envelopes_for_recovery_atomic(
-                &batch_refs,
-                bundle,
-                &all_raw_txs,
+        if batch.has_unbound {
+            let all_entries = self.journal.load_entries_for_execution(execution_id)?;
+            let all_raw_txs =
+                collect_recovery_bundle_raw_txs(execution_id, entry, onchain_nonce, all_entries)?;
+            // Pass ALL required boundaries (BOTH already-bound AND unbound!) into the single atomic
+            // redb write transaction so any already-bound claim mismatch aborts BEFORE any unbound
+            // boundary is mutated!
+            let batch_refs: Vec<(B256, B256)> = batch
+                .all_claims
+                .iter()
+                .map(|target| (target.saga, target.claim))
+                .collect();
+            batch
+                .store
+                .bind_persisted_claims_envelopes_for_recovery_atomic(
+                    &batch_refs,
+                    bundle,
+                    &all_raw_txs,
+                    now_unix_secs,
+                )
+                .map_err(|_| ExecError::InvalidBoundaryReservation {
+                    boundary_id: first_b,
+                    detail: Cow::Borrowed(
+                        "atomic recovery envelope authentication and binding failed against persisted submission claims",
+                    ),
+                })?;
+        }
+        if batch.has_unbound_replacement {
+            // Reconcile a crash that occurred right between `journal.stage_bundle_replacement` and
+            // `saga_store.bind_fee_bump_replacement_atomic`: authenticate the staged replacement
+            // against `bundle`, persisted `approved_fee_ceiling`, and the superseded attempt fees,
+            // then atomically bind the replacement tx hash across all required claims.
+            validate_wave1_replacement_bundle(entry, Some(bundle))?;
+            verify_staged_replacement_envelope_for_recovery(entry)?;
+            bind_fee_bump_replacement_on_claims(
+                entry,
+                Some(batch.store),
+                Some(bundle),
+                entry.tx_index,
+                &entry.raw_eip2718,
                 now_unix_secs,
-            )
-            .map_err(|_| ExecError::InvalidBoundaryReservation {
-                boundary_id: first_b,
-                detail: Cow::Borrowed(
-                    "atomic recovery envelope authentication and binding failed against persisted submission claims",
-                ),
-            })?;
+            )?;
+        }
         Ok(())
     }
 
@@ -1640,6 +1671,77 @@ fn validate_approved_bundle_fee_ceiling(
         })
 }
 
+fn verify_staged_replacement_envelope_for_recovery(entry: &JournalEntry) -> Result<(), ExecError> {
+    if entry.executable.is_some() {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: entry.execution_id,
+            tx_index: entry.tx_index,
+            detail: Cow::Borrowed(
+                "executable rows cannot bind bundle fee-bump replacements during recovery",
+            ),
+        });
+    }
+    let Some(prev) = entry.superseded_attempts.last() else {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: entry.execution_id,
+            tx_index: entry.tx_index,
+            detail: Cow::Borrowed(
+                "staged fee-bump replacement lacks superseded attempt history for recovery",
+            ),
+        });
+    };
+    let Some(persisted_ceiling) = entry.approved_fee_ceiling else {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: entry.execution_id,
+            tx_index: entry.tx_index,
+            detail: Cow::Borrowed(
+                "staged fee-bump replacement lacks persisted approved_fee_ceiling",
+            ),
+        });
+    };
+    let staged = SignedEnvelope::decode(entry.chain, Bytes::copy_from_slice(&entry.raw_eip2718))?;
+    if staged.tx_hash() != entry.raw_tx_digest
+        || staged.sender() != entry.sender
+        || staged.nonce() != entry.nonce
+    {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: entry.execution_id,
+            tx_index: entry.tx_index,
+            detail: Cow::Borrowed(
+                "staged fee-bump replacement bytes disagree with persisted digest, sender, or nonce",
+            ),
+        });
+    }
+    let recomputed_envelope_hash = SealedTxEnvelope {
+        to: staged.to(),
+        value: staged.value(),
+        nonce: staged.nonce(),
+        data: Bytes::copy_from_slice(staged.input()),
+    }
+    .tx_digest(entry.chain, entry.sender);
+    if recomputed_envelope_hash != entry.tx_envelope_hash {
+        return Err(ExecError::EnvelopeTampered {
+            tx_index: entry.tx_index,
+            field: "tx_envelope_hash",
+        });
+    }
+    staged
+        .fees()
+        .within(&persisted_ceiling)
+        .map_err(|breach| ExecError::AboveCeiling {
+            executable: ExecutableId(entry.execution_id.0),
+            breach,
+        })?;
+    check_fee_bump(
+        TxFees {
+            max_fee_per_gas: prev.max_fee_per_gas,
+            max_priority_fee_per_gas: prev.max_priority_fee_per_gas,
+        },
+        staged.fees(),
+    )?;
+    Ok(())
+}
+
 fn validate_wave1_replacement_bundle(
     entry: &JournalEntry,
     bundle: Option<&LoweredBundle>,
@@ -1827,6 +1929,7 @@ struct RecoveryClaimBatch<'a> {
     store: &'a CrossChainSagaStore,
     all_claims: Vec<RecoveryClaimTarget>,
     has_unbound: bool,
+    has_unbound_replacement: bool,
 }
 
 fn collect_recovery_claim_batch<'a>(
@@ -1861,6 +1964,7 @@ fn collect_recovery_claim_batch<'a>(
     let mut all_claims: Vec<RecoveryClaimTarget> =
         Vec::with_capacity(entry.required_boundaries.len());
     let mut has_unbound = false;
+    let mut has_unbound_replacement = false;
     for &req_b in &entry.required_boundaries {
         let Some(claim_ref) = entry
             .boundary_claim_refs
@@ -1903,6 +2007,21 @@ fn collect_recovery_claim_batch<'a>(
         }
         if live.bound_tx_hashes.is_empty() {
             has_unbound = true;
+        } else if !live.is_tx_hash_bound_at(entry.tx_index, entry.raw_tx_digest) {
+            if entry
+                .superseded_attempts
+                .iter()
+                .any(|prev| live.is_tx_hash_bound_at(entry.tx_index, prev.tx_hash))
+            {
+                has_unbound_replacement = true;
+            } else {
+                return Err(ExecError::InvalidBoundaryReservation {
+                    boundary_id: req_b,
+                    detail: Cow::Borrowed(
+                        "live CrossChainSagaStore claim is bound to an unrelated transaction hash",
+                    ),
+                });
+            }
         }
         all_claims.push(RecoveryClaimTarget {
             boundary: req_b,
@@ -1914,6 +2033,7 @@ fn collect_recovery_claim_batch<'a>(
         store,
         all_claims,
         has_unbound,
+        has_unbound_replacement,
     })
 }
 

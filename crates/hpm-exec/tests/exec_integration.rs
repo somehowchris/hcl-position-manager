@@ -6379,4 +6379,337 @@ mod desired_state {
         assert_eq!(settled.state, SagaState::Settled);
         fx.store.verify_store_invariants().expect("invariants pass");
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wave-7 P1 regression test covering crash between Wave-1 journal fee-bump staging and saga binding across resume and replace retry"
+    )]
+    #[tokio::test]
+    async fn w7_wave1_fee_bump_crash_between_journal_stage_and_saga_bind_recovers_cleanly() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = Arc::new(MockRpcState::default());
+        let url = spawn_mock_rpc_server(Arc::clone(&state))
+            .await
+            .expect("spawn RPC");
+        let signer = deterministic_signer(47).expect("signer");
+        let now = 1_764_371_200;
+        let total_debit: u64 = 1_000_000_000_000_000;
+        let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 140, now + 240);
+        bundle.wave = 1;
+        bundle.required_boundaries = vec![BoundaryId(42)];
+        bundle.max_fee_per_gas = 40_000_000_000;
+        bundle.max_priority_fee_per_gas = 2_000_000_000;
+        let (cert, att) =
+            simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+        let exec_id = bundle.compute_execution_id();
+        let ceiling = FeeCeiling {
+            max_fee_per_gas: 120_000_000_000,
+            max_priority_fee_per_gas: 6_000_000_000,
+        };
+
+        let tx1_sealed = bundle.transactions.get(1).expect("tx1 sealed");
+        let repl_tx1 = sign_sealed_tx_to_raw_rlp(
+            &signer,
+            Chain::Base,
+            tx1_sealed,
+            Eip1559FeeParams {
+                max_fee_per_gas: 50_000_000_000,
+                max_priority_fee_per_gas: 2_500_000_000,
+                gas_limit: bundle.gas_limit,
+            },
+        )
+        .expect("sign repl_tx1");
+        let repl_tx2 = sign_sealed_tx_to_raw_rlp(
+            &signer,
+            Chain::Base,
+            tx1_sealed,
+            Eip1559FeeParams {
+                max_fee_per_gas: 70_000_000_000,
+                max_priority_fee_per_gas: 3_500_000_000,
+                gas_limit: bundle.gas_limit,
+            },
+        )
+        .expect("sign repl_tx2");
+
+        // Helper that broadcasts the initial 2-tx Wave-1 bundle, then simulates a crash right
+        // between `journal.stage_bundle_replacement(repl_tx1)` and `saga_store.bind_fee_bump_replacement_atomic`:
+        // the journal has `repl_tx1` staged in `ReservedPendingBroadcast` with `superseded_attempts = [tx1_orig]`,
+        // while `crashed_saga_store` still binds ONLY `[tx0, tx1_orig]` (missing `repl_tx1`).
+        let setup_crashed_stage = |tag: &'static str| {
+            let dir_path = dir.path().to_path_buf();
+            let url_c = url.clone();
+            let state_c = Arc::clone(&state);
+            let bundle_c = bundle.clone();
+            let cert_c = cert.clone();
+            let att_c = att;
+            let repl_raw = repl_tx1.raw_eip2718.clone();
+            let signer_c = deterministic_signer(47).expect("signer");
+            async move {
+                let fx_live = setup_live_wave1_claim(
+                    &dir_path.join(format!("{tag}_live_saga.redb")),
+                    url_c.clone(),
+                    &state_c,
+                    signer_c.address(),
+                    &att_c,
+                    AssetId::native(Chain::Base),
+                    total_debit * 2,
+                    total_debit,
+                    now,
+                    now + 180,
+                )
+                .await
+                .expect("live saga fixture");
+                let fx_crashed = setup_live_wave1_claim(
+                    &dir_path.join(format!("{tag}_crashed_saga.redb")),
+                    url_c.clone(),
+                    &state_c,
+                    signer_c.address(),
+                    &att_c,
+                    AssetId::native(Chain::Base),
+                    total_debit * 2,
+                    total_debit,
+                    now,
+                    now + 180,
+                )
+                .await
+                .expect("crashed saga fixture");
+                assert_eq!(fx_live.claim.claim_id(), fx_crashed.claim.claim_id());
+                let broadcaster = Broadcaster::with_clock(
+                    build_test_erpc(Chain::Base, url_c).expect("erpc"),
+                    ExecutionJournal::open(dir_path.join(format!("{tag}_journal.redb")))
+                        .expect("journal"),
+                    BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+                )
+                .expect("broadcaster");
+                let auth = BroadcastAuthorization {
+                    bundle: &bundle_c,
+                    certificate: Some(&cert_c),
+                    expected_approval_digest: cert_c.approval_digest,
+                    now_unix_secs: now,
+                    saga_store: Some(&fx_live.store),
+                    boundary_claims: std::slice::from_ref(&fx_live.claim),
+                    mode: ExecutionMode::LiveBroadcast,
+                };
+                let receipt = broadcaster
+                    .broadcast_bundle_with_fee_ceiling(&auth, &signer_c, &ceiling)
+                    .await
+                    .expect("initial broadcast");
+                let orig_raws: Vec<Vec<u8>> = receipt
+                    .transactions
+                    .iter()
+                    .map(|t| t.raw_eip2718.to_vec())
+                    .collect();
+                fx_crashed
+                    .store
+                    .bind_submission_claim_envelopes(&fx_crashed.claim, &bundle_c, &orig_raws, now)
+                    .expect("bind initial hashes on crashed store");
+
+                // Stage `repl_tx1` in journal and abort RPC send once so journal remains
+                // `ReservedPendingBroadcast(repl_tx1)` while `fx_crashed.store` still only binds
+                // `tx1_orig` (exact post-crash state between journal staging and saga binding!).
+                state_c.fail_send_raw_once.store(true, Ordering::SeqCst);
+                let _ = broadcaster
+                    .replace_unconfirmed_entry(
+                        exec_id,
+                        1,
+                        repl_raw,
+                        &ceiling,
+                        Some(&fx_live.store),
+                        Some(&bundle_c),
+                        now + 2,
+                    )
+                    .await
+                    .expect_err("simulated RPC fail leaves staged replacement pending");
+                let row = broadcaster
+                    .journal()
+                    .load_entry(exec_id, 1)
+                    .expect("load entry")
+                    .expect("entry exists");
+                assert_eq!(row.state, TxJournalState::ReservedPendingBroadcast);
+                assert_eq!(row.raw_tx_digest, repl_tx1.tx_hash);
+                let crashed_claim = fx_crashed
+                    .store
+                    .verify_active_submission_claim(
+                        fx_crashed.claim.claim_id(),
+                        fx_crashed.saga_id,
+                        BoundaryId(42),
+                        exec_id,
+                        now + 3,
+                    )
+                    .expect("crashed claim live");
+                assert!(
+                    !crashed_claim.is_tx_hash_bound_at(1, repl_tx1.tx_hash),
+                    "precondition: crashed saga store does NOT bind repl_tx1 yet"
+                );
+                let tx0_hash = receipt.transactions.first().expect("tx0").tx_hash;
+                (broadcaster, fx_crashed, tx0_hash)
+            }
+        };
+
+        // Case 1: Crash recovery via `resume_pending_broadcast`:
+        // - Without `recovery_bundle`, fails closed without sending.
+        // - With `Some(&bundle)`, atomically binds `repl_tx1` onto `fx_crashed.store`, sends, and settles!
+        {
+            let (broadcaster, fx_crashed, tx0_hash) = setup_crashed_stage("resume").await;
+            let sends_before = state.send_calls.load(Ordering::SeqCst);
+            let err_no_bundle = broadcaster
+                .resume_pending_broadcast(exec_id, 1, Some(&fx_crashed.store), None, now + 4)
+                .await
+                .expect_err("resume without recovery_bundle must fail closed");
+            assert!(matches!(
+                err_no_bundle,
+                ExecError::InvalidBoundaryReservation { .. }
+            ));
+            assert_eq!(state.send_calls.load(Ordering::SeqCst), sends_before);
+
+            let resumed = broadcaster
+                .resume_pending_broadcast(
+                    exec_id,
+                    1,
+                    Some(&fx_crashed.store),
+                    Some(&bundle),
+                    now + 5,
+                )
+                .await
+                .expect("resume_pending_broadcast reconciles staged fee bump and sends");
+            assert_eq!(resumed.tx_hash, repl_tx1.tx_hash);
+
+            let live = fx_crashed
+                .store
+                .verify_active_submission_claim(
+                    fx_crashed.claim.claim_id(),
+                    fx_crashed.saga_id,
+                    BoundaryId(42),
+                    exec_id,
+                    now + 6,
+                )
+                .expect("claim live");
+            assert!(live.is_tx_hash_bound_at(1, repl_tx1.tx_hash));
+
+            let blk = *state.canonical_block_hash.lock().await;
+            {
+                let mut receipts = state.receipts_by_tx.lock().await;
+                receipts.insert(
+                    tx0_hash,
+                    mock_custom_receipt_value(
+                        tx0_hash,
+                        blk,
+                        signer.address(),
+                        MockTxReceiptOutcome::Succeeded,
+                    ),
+                );
+                receipts.insert(
+                    repl_tx1.tx_hash,
+                    mock_custom_receipt_value(
+                        repl_tx1.tx_hash,
+                        blk,
+                        signer.address(),
+                        MockTxReceiptOutcome::Succeeded,
+                    ),
+                );
+            }
+            let settled = broadcaster
+                .verify_and_settle_post_async_saga(
+                    &fx_crashed.store,
+                    fx_crashed.saga_id,
+                    exec_id,
+                    now + 10,
+                )
+                .await
+                .expect("resumed fee bump settles cleanly");
+            assert_eq!(settled.state, SagaState::Settled);
+        }
+
+        // Case 2: Crash recovery via idempotent retry of `replace_unconfirmed_entry` with same `repl_tx1`!
+        {
+            let (broadcaster, fx_crashed, _tx0_hash) = setup_crashed_stage("retry_same").await;
+            state.receipts_by_tx.lock().await.clear();
+            let retried = broadcaster
+                .replace_unconfirmed_entry(
+                    exec_id,
+                    1,
+                    repl_tx1.raw_eip2718.clone(),
+                    &ceiling,
+                    Some(&fx_crashed.store),
+                    Some(&bundle),
+                    now + 5,
+                )
+                .await
+                .expect("idempotent retry of staged replacement binds saga and broadcasts");
+            assert_eq!(retried.tx_hash, repl_tx1.tx_hash);
+            let live = fx_crashed
+                .store
+                .verify_active_submission_claim(
+                    fx_crashed.claim.claim_id(),
+                    fx_crashed.saga_id,
+                    BoundaryId(42),
+                    exec_id,
+                    now + 6,
+                )
+                .expect("claim live");
+            assert!(live.is_tx_hash_bound_at(1, repl_tx1.tx_hash));
+        }
+
+        // Case 3: Crash recovery via escalated retry of `replace_unconfirmed_entry` with higher `repl_tx2`!
+        {
+            let (broadcaster, fx_crashed, tx0_hash) = setup_crashed_stage("retry_higher").await;
+            state.receipts_by_tx.lock().await.clear();
+            let escalated = broadcaster
+                .replace_unconfirmed_entry(
+                    exec_id,
+                    1,
+                    repl_tx2.raw_eip2718.clone(),
+                    &ceiling,
+                    Some(&fx_crashed.store),
+                    Some(&bundle),
+                    now + 5,
+                )
+                .await
+                .expect("higher fee-bump retry recovers from crashed stage and binds saga");
+            assert_eq!(escalated.tx_hash, repl_tx2.tx_hash);
+            let live = fx_crashed
+                .store
+                .verify_active_submission_claim(
+                    fx_crashed.claim.claim_id(),
+                    fx_crashed.saga_id,
+                    BoundaryId(42),
+                    exec_id,
+                    now + 6,
+                )
+                .expect("claim live");
+            assert!(live.is_tx_hash_bound_at(1, repl_tx2.tx_hash));
+            let blk = *state.canonical_block_hash.lock().await;
+            {
+                let mut receipts = state.receipts_by_tx.lock().await;
+                receipts.insert(
+                    tx0_hash,
+                    mock_custom_receipt_value(
+                        tx0_hash,
+                        blk,
+                        signer.address(),
+                        MockTxReceiptOutcome::Succeeded,
+                    ),
+                );
+                receipts.insert(
+                    repl_tx2.tx_hash,
+                    mock_custom_receipt_value(
+                        repl_tx2.tx_hash,
+                        blk,
+                        signer.address(),
+                        MockTxReceiptOutcome::Succeeded,
+                    ),
+                );
+            }
+            let settled = broadcaster
+                .verify_and_settle_post_async_saga(
+                    &fx_crashed.store,
+                    fx_crashed.saga_id,
+                    exec_id,
+                    now + 10,
+                )
+                .await
+                .expect("escalated recovery replacement settles cleanly");
+            assert_eq!(settled.state, SagaState::Settled);
+        }
+    }
 }
