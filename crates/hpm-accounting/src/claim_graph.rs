@@ -236,14 +236,43 @@ pub struct DeduplicatedNavSummary {
     /// Total liabilities NOT already repaid inside unwinds.
     pub deducted_liabilities_base: U256,
     /// Net mark-to-model portfolio NAV (`gross_mark - deducted_liabilities`, floored at 0 with
-    /// explicit deficit tracking).
+    /// explicit deficit tracking in [`Self::mark_insolvency_deficit_base`]).
     pub net_mark_base: U256,
-    /// Net realizable portfolio NAV (`gross_realizable - deducted_liabilities`, floored at 0).
+    /// Net realizable portfolio NAV (`gross_realizable - deducted_liabilities`, floored at 0 with
+    /// explicit deficit tracking in [`Self::realizable_insolvency_deficit_base`]).
     pub net_realizable_base: U256,
+    /// Mark-to-model insolvency deficit (`deducted_liabilities - gross_mark`, or `0` when solvent).
+    pub mark_insolvency_deficit_base: U256,
+    /// Realizable insolvency deficit (`deducted_liabilities - gross_realizable`, or `0` when
+    /// solvent).
+    pub realizable_insolvency_deficit_base: U256,
     /// Total capacity shortfall where `observed_quantity > exit_capacity_quantity` (`FC-09`).
     pub capacity_haircut_base: U256,
     /// Exact conservation verifications for every custody root.
     pub verified_attributions: Vec<VerifiedRootAttribution>,
+}
+
+impl DeduplicatedNavSummary {
+    /// Returns `true` iff nonzero deducted liabilities meet or exceed gross mark NAV or gross
+    /// realizable NAV (zero or negative net equity).
+    #[must_use]
+    pub fn is_insolvent(&self) -> bool {
+        !self.deducted_liabilities_base.is_zero()
+            && (self.deducted_liabilities_base >= self.gross_mark_base
+                || self.deducted_liabilities_base >= self.gross_realizable_base)
+    }
+
+    /// Returns `true` iff deducted liabilities strictly exceed gross mark NAV.
+    #[must_use]
+    pub fn has_mark_deficit(&self) -> bool {
+        !self.mark_insolvency_deficit_base.is_zero()
+    }
+
+    /// Returns `true` iff deducted liabilities strictly exceed gross realizable NAV.
+    #[must_use]
+    pub fn has_realizable_deficit(&self) -> bool {
+        !self.realizable_insolvency_deficit_base.is_zero()
+    }
 }
 
 /// Arena-backed unique custody-root Claim Graph (`FC-09`, `SPEC-04 §2.1`).
@@ -601,6 +630,10 @@ impl ClaimGraph {
 
         let net_mark_base = gross_mark_u256.saturating_sub(deducted_liabilities_base);
         let net_realizable_base = gross_realizable_u256.saturating_sub(deducted_liabilities_base);
+        let mark_insolvency_deficit_base =
+            deducted_liabilities_base.saturating_sub(gross_mark_u256);
+        let realizable_insolvency_deficit_base =
+            deducted_liabilities_base.saturating_sub(gross_realizable_u256);
 
         Ok(DeduplicatedNavSummary {
             base_currency: self.base_currency,
@@ -611,6 +644,8 @@ impl ClaimGraph {
             deducted_liabilities_base,
             net_mark_base,
             net_realizable_base,
+            mark_insolvency_deficit_base,
+            realizable_insolvency_deficit_base,
             capacity_haircut_base,
             verified_attributions,
         })

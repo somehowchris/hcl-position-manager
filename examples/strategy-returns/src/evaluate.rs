@@ -271,20 +271,24 @@ pub(crate) fn evaluate<'a>(
     }
 
     let mut inputs = BTreeMap::<_, Vec<_>>::new();
+    let mut staged_remaining: Vec<u64> = evaluation
+        .lots
+        .iter()
+        .map(|lot| lot.remaining_if_executed)
+        .collect();
     for allocation in &strategy.allocations {
-        for lot in evaluation
-            .lots
-            .iter_mut()
-            .filter(|lot| lot.source == allocation.source.name)
-        {
+        for (lot_idx, lot) in evaluation.lots.iter().enumerate() {
+            if lot.source != allocation.source.name {
+                continue;
+            }
             let amount = mul_div_floor_u64(lot.available, allocation.weight, BPS)?;
             if amount == 0 {
                 continue;
             }
-            lot.remaining_if_executed = lot
-                .remaining_if_executed
-                .checked_sub(amount)
+            let rem = staged_remaining
+                .get_mut(lot_idx)
                 .ok_or(Error::Overflow)?;
+            *rem = rem.checked_sub(amount).ok_or(Error::Overflow)?;
             let asset = find_asset(strategy, lot.asset)?;
             if asset.chain != allocation.target.asset.chain {
                 return Err(Error::Observation(
@@ -312,6 +316,7 @@ pub(crate) fn evaluate<'a>(
     let mut advantage = -i128::from(snapshot.execution_cost);
     let mut cost = snapshot.execution_cost;
     let mut post_debt_payments = BTreeMap::<_, u64>::new();
+    let mut staged_conversions = Vec::with_capacity(inputs.len());
     for ((source, target), orders) in inputs {
         let batch = conversion(snapshot, source, target, &orders)?;
         if source != target {
@@ -361,8 +366,12 @@ pub(crate) fn evaluate<'a>(
                 .checked_add(i128::from(allocated) - i128::from(wait))
                 .ok_or(Error::Overflow)?;
         }
-        evaluation.conversions.push(batch);
+        staged_conversions.push(batch);
     }
+    for (lot, rem) in evaluation.lots.iter_mut().zip(staged_remaining) {
+        lot.remaining_if_executed = rem;
+    }
+    evaluation.conversions = staged_conversions;
     evaluation.allocation_advantage = Some(advantage);
     evaluation.allocation_cost = Some(cost);
     if cost > strategy.max_cost {
@@ -895,6 +904,54 @@ mod tests {
             result.allocation_advantage,
             Some(-i128::from(case.snapshot.execution_cost))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_two_no_allocation_leaves_conversions_empty_and_lots_untouched() -> Result<()> {
+        let body = language::parse(DEFINITIONS)?;
+        let definitions = language::compile(&body)?;
+        let mut case = case("07-layered-fills-conserve-proceeds")?;
+        let strategy = definitions
+            .get(case.strategy.as_str())
+            .ok_or_else(|| missing("strategy", &case.strategy))?;
+        // Force a tiny reward lot whose converted output rounds to 0 on the second conversion
+        // batch (reward -> usdc) while batch 1 (base -> base) would succeed with nonzero output.
+        for state in case.snapshot.legs.values_mut() {
+            state.rewards.clear();
+        }
+        let tranche = case
+            .snapshot
+            .legs
+            .get_mut("tranche")
+            .ok_or_else(|| missing("leg", "tranche"))?;
+        tranche.rewards.push(Reward {
+            receipt: "tranche#dust".into(),
+            asset: "reward".into(),
+            amount: 1,
+            status: RewardStatus::Settled,
+        });
+        let reward_market = case
+            .snapshot
+            .markets
+            .get_mut("reward")
+            .ok_or_else(|| missing("market", "reward"))?;
+        reward_market.mark = Ratio {
+            numerator: 1,
+            denominator: 1000,
+        };
+        let result = evaluate(strategy, &case.snapshot)?;
+        assert_eq!(result.decision, Decision::NoAllocation);
+        assert!(
+            result.conversions.is_empty(),
+            "batch-2 NoAllocation MUST NOT leak batch-1 into evaluation.conversions"
+        );
+        for lot in &result.lots {
+            assert_eq!(
+                lot.remaining_if_executed, lot.available,
+                "NoAllocation MUST NOT decrement lot.remaining_if_executed"
+            );
+        }
         Ok(())
     }
 }

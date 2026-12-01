@@ -271,17 +271,25 @@ impl SeriesAcc {
             return Ok(());
         };
         if let Some(p_nav) = self.prev_nav {
-            let start_capital = SignedU256::positive(p_nav).checked_add(cf)?;
-            if start_capital.is_negative() || start_capital.is_zero() {
-                if !c_nav.is_zero() {
+            // End-of-period cashflow convention aligned with MWR (`cp.block_ref.timestamp`):
+            // `c_nav` is the post-cashflow ending NAV, so the pre-cashflow ending value earned on
+            // `p_nav` is `end_pre_cf = c_nav - cf`. Full exits (`c_nav == 0`, `cf = -V_end`) yield
+            // `end_pre_cf = +V_end` and accurately compound `V_end / p_nav` into TWR & drawdown.
+            let end_pre_cf = SignedU256::positive(c_nav).checked_sub(cf)?;
+            if end_pre_cf.is_negative() {
+                self.twr_state = TwrState::Incomplete;
+                return Ok(());
+            }
+            if p_nav.is_zero() {
+                if !end_pre_cf.is_zero() {
                     self.twr_state = TwrState::Incomplete;
                 }
                 return Ok(());
             }
             self.twr_wealth = checked_mul_div_u256_val(
                 self.twr_wealth,
-                c_nav,
-                start_capital.magnitude(),
+                end_pre_cf.magnitude(),
+                p_nav,
                 Rounding::Down,
             )?;
             self.twr_state = TwrState::Active;
