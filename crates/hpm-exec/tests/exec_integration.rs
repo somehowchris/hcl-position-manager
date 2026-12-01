@@ -5442,6 +5442,10 @@ mod desired_state {
         );
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers reorg recovery via rebroadcast and fee-bumped replacement with active lease retention"
+    )]
     #[tokio::test]
     async fn w3_rebroadcast_and_replace_unconfirmed_entry_recovers_reorged_tx() {
         let dir = TempDir::new().expect("tempdir");
@@ -5509,10 +5513,15 @@ mod desired_state {
             .expect("rebroadcast Reorged entry");
         assert_eq!(rebroadcasted.tx_hash, orig_hash);
 
-        // 2. Replacing with a bumped EIP-1559 tx succeeds and transitions to Replaced!
+        // 2. Replacing with a bumped EIP-1559 tx succeeds, retains Active lease & superseded hash,
+        //    and transitions to Broadcasted with the replacement hash!
         let mut repl_bundle = bundle.clone();
         repl_bundle.max_fee_per_gas = 90_000_000_000;
         repl_bundle.max_priority_fee_per_gas = 2_250_000_000;
+        let ceiling = FeeCeiling {
+            max_fee_per_gas: 120_000_000_000,
+            max_priority_fee_per_gas: 5_000_000_000,
+        };
         let repl_tx = sign_sealed_tx_to_raw_rlp(
             &signer,
             Chain::Base,
@@ -5525,7 +5534,14 @@ mod desired_state {
         )
         .expect("sign replacement");
         let replaced = broadcaster
-            .replace_unconfirmed_entry(exec_id, 0, repl_tx.raw_eip2718.clone(), now + 5)
+            .replace_unconfirmed_entry(
+                exec_id,
+                0,
+                repl_tx.raw_eip2718.clone(),
+                &ceiling,
+                None,
+                now + 5,
+            )
             .await
             .expect("replace Broadcasted entry");
         assert_eq!(replaced.tx_hash, repl_tx.tx_hash);
@@ -5536,11 +5552,378 @@ mod desired_state {
             .expect("entry");
         assert!(matches!(
             final_entry.state,
-            TxJournalState::Replaced {
-                original_tx_hash,
-                replacement_tx_hash,
-                ..
-            } if original_tx_hash == orig_hash && replacement_tx_hash == repl_tx.tx_hash
+            TxJournalState::Broadcasted { tx_hash } if tx_hash == repl_tx.tx_hash
         ));
+        assert_eq!(final_entry.raw_tx_digest, repl_tx.tx_hash);
+        assert_eq!(final_entry.superseded_attempts.len(), 1);
+        assert_eq!(
+            final_entry
+                .superseded_attempts
+                .first()
+                .expect("superseded")
+                .tx_hash,
+            orig_hash
+        );
+        let lease = broadcaster
+            .journal()
+            .load_nonce_lease(Chain::Base, signer.address(), 77)
+            .expect("load lease")
+            .expect("lease exists");
+        assert_eq!(lease.status, LeaseStatus::Active);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wave-5 regression test covering to/value/input/gas/ceiling/expiry binding before mutation or RPC send"
+    )]
+    #[tokio::test]
+    async fn w5_replace_unconfirmed_entry_rejects_payload_tampering_ceiling_and_expiry_before_send()
+    {
+        let dir = TempDir::new().expect("tempdir");
+        let state = Arc::new(MockRpcState::default());
+        let url = spawn_mock_rpc_server(Arc::clone(&state))
+            .await
+            .expect("spawn RPC");
+        let signer = deterministic_signer(43).expect("signer");
+        let now = 1_764_370_600;
+        let clock_atom = Arc::new(AtomicU64::new(now));
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("replace-binding.redb")).expect("open journal"),
+            BroadcastClock::Deterministic(Arc::clone(&clock_atom)),
+        )
+        .expect("broadcaster");
+
+        let mut bundle =
+            sample_raw_bundle(Chain::Base, signer.address(), 88, 0, Vec::new(), now + 120);
+        bundle.max_fee_per_gas = 40_000_000_000;
+        bundle.max_priority_fee_per_gas = 2_000_000_000;
+        let cert = issue_valid_certificate(&bundle);
+        let exec_id = bundle.compute_execution_id();
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let sent = broadcaster
+            .broadcast_bundle(&auth, &signer)
+            .await
+            .expect("initial broadcast");
+        let orig_hash = sent.transactions.first().expect("tx0").tx_hash;
+        assert_eq!(state.send_calls.load(Ordering::SeqCst), 1);
+
+        let ceiling = FeeCeiling {
+            max_fee_per_gas: 60_000_000_000,
+            max_priority_fee_per_gas: 4_000_000_000,
+        };
+        let bumped_fees = Eip1559FeeParams {
+            max_fee_per_gas: 50_000_000_000,
+            max_priority_fee_per_gas: 2_500_000_000,
+            gas_limit: bundle.gas_limit,
+        };
+        let orig_sealed = bundle.transactions.first().expect("tx0");
+
+        // 1. Different destination `to` (including self-send cancel attempt) MUST fail closed!
+        let mut bad_to = orig_sealed.clone();
+        bad_to.to = signer.address();
+        let signed_bad_to =
+            sign_sealed_tx_to_raw_rlp(&signer, Chain::Base, &bad_to, bumped_fees).expect("sign");
+        let err_to = broadcaster
+            .replace_unconfirmed_entry(exec_id, 0, signed_bad_to.raw_eip2718, &ceiling, None, now)
+            .await
+            .expect_err("different `to` must be rejected");
+        assert!(matches!(
+            err_to,
+            ExecError::EnvelopeTampered { field: "to", .. }
+        ));
+
+        // 2. Different `value` MUST fail closed!
+        let mut bad_val = orig_sealed.clone();
+        bad_val.value = orig_sealed.value + U256::from(1u64);
+        let signed_bad_val =
+            sign_sealed_tx_to_raw_rlp(&signer, Chain::Base, &bad_val, bumped_fees).expect("sign");
+        let err_val = broadcaster
+            .replace_unconfirmed_entry(exec_id, 0, signed_bad_val.raw_eip2718, &ceiling, None, now)
+            .await
+            .expect_err("different `value` must be rejected");
+        assert!(matches!(
+            err_val,
+            ExecError::EnvelopeTampered { field: "value", .. }
+        ));
+
+        // 3. Different `input`/calldata MUST fail closed!
+        let mut bad_input = orig_sealed.clone();
+        bad_input.data = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]);
+        let signed_bad_input =
+            sign_sealed_tx_to_raw_rlp(&signer, Chain::Base, &bad_input, bumped_fees).expect("sign");
+        let err_input = broadcaster
+            .replace_unconfirmed_entry(
+                exec_id,
+                0,
+                signed_bad_input.raw_eip2718,
+                &ceiling,
+                None,
+                now,
+            )
+            .await
+            .expect_err("different `input` must be rejected");
+        assert!(matches!(
+            err_input,
+            ExecError::EnvelopeTampered { field: "input", .. }
+        ));
+
+        // 4. Altered `gas_limit` MUST fail closed!
+        let signed_bad_gas = sign_sealed_tx_to_raw_rlp(
+            &signer,
+            Chain::Base,
+            orig_sealed,
+            Eip1559FeeParams {
+                gas_limit: bundle.gas_limit + 50_000,
+                ..bumped_fees
+            },
+        )
+        .expect("sign");
+        let err_gas = broadcaster
+            .replace_unconfirmed_entry(exec_id, 0, signed_bad_gas.raw_eip2718, &ceiling, None, now)
+            .await
+            .expect_err("different `gas_limit` must be rejected");
+        assert!(matches!(
+            err_gas,
+            ExecError::EnvelopeTampered {
+                field: "gas_limit",
+                ..
+            }
+        ));
+
+        // 5. Fees above `FeeCeiling` MUST fail closed!
+        let signed_over_ceiling = sign_sealed_tx_to_raw_rlp(
+            &signer,
+            Chain::Base,
+            orig_sealed,
+            Eip1559FeeParams {
+                max_fee_per_gas: ceiling.max_fee_per_gas + 1,
+                max_priority_fee_per_gas: 2_500_000_000,
+                gas_limit: bundle.gas_limit,
+            },
+        )
+        .expect("sign");
+        let err_ceiling = broadcaster
+            .replace_unconfirmed_entry(
+                exec_id,
+                0,
+                signed_over_ceiling.raw_eip2718,
+                &ceiling,
+                None,
+                now,
+            )
+            .await
+            .expect_err("fees above ceiling must be rejected");
+        assert!(matches!(err_ceiling, ExecError::AboveCeiling { .. }));
+
+        // 6. Expired approval MUST fail closed before journal mutation or RPC send!
+        clock_atom.store(bundle.expires_at_unix_secs, Ordering::SeqCst);
+        let valid_repl = sign_sealed_tx_to_raw_rlp(&signer, Chain::Base, orig_sealed, bumped_fees)
+            .expect("sign");
+        let err_exp = broadcaster
+            .replace_unconfirmed_entry(exec_id, 0, valid_repl.raw_eip2718, &ceiling, None, now)
+            .await
+            .expect_err("expired approval must be rejected");
+        assert!(matches!(err_exp, ExecError::CertificateExpired { .. }));
+
+        // Verify ZERO additional RPC sends and ZERO journal mutations occurred!
+        assert_eq!(state.send_calls.load(Ordering::SeqCst), 1);
+        let row = broadcaster
+            .journal()
+            .load_entry(exec_id, 0)
+            .expect("load")
+            .expect("entry");
+        assert_eq!(row.raw_tx_digest, orig_hash);
+        assert_eq!(row.superseded_attempts.len(), 0);
+        assert!(matches!(
+            row.state,
+            TxJournalState::Broadcasted { tx_hash } if tx_hash == orig_hash
+        ));
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wave-5 regression test covering RPC failure recovery, active lease preservation, retry, and race-win confirmation"
+    )]
+    #[tokio::test]
+    async fn w5_replace_unconfirmed_entry_rpc_failure_keeps_pending_state_and_active_lease() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = Arc::new(MockRpcState::default());
+        let url = spawn_mock_rpc_server(Arc::clone(&state))
+            .await
+            .expect("spawn RPC");
+        let signer = deterministic_signer(44).expect("signer");
+        let now = 1_764_370_700;
+        let clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now)));
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("replace-rpc-fail.redb")).expect("open journal"),
+            clock,
+        )
+        .expect("broadcaster");
+
+        let mut bundle =
+            sample_raw_bundle(Chain::Base, signer.address(), 99, 0, Vec::new(), now + 120);
+        bundle.max_fee_per_gas = 40_000_000_000;
+        bundle.max_priority_fee_per_gas = 2_000_000_000;
+        let cert = issue_valid_certificate(&bundle);
+        let exec_id = bundle.compute_execution_id();
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let sent = broadcaster
+            .broadcast_bundle(&auth, &signer)
+            .await
+            .expect("initial broadcast");
+        let orig_hash = sent.transactions.first().expect("tx0").tx_hash;
+
+        let ceiling = FeeCeiling {
+            max_fee_per_gas: 100_000_000_000,
+            max_priority_fee_per_gas: 5_000_000_000,
+        };
+        let repl_tx = sign_sealed_tx_to_raw_rlp(
+            &signer,
+            Chain::Base,
+            bundle.transactions.first().expect("tx0"),
+            Eip1559FeeParams {
+                max_fee_per_gas: 50_000_000_000,
+                max_priority_fee_per_gas: 2_500_000_000,
+                gas_limit: bundle.gas_limit,
+            },
+        )
+        .expect("sign replacement");
+
+        // Inject transient RPC failure on the replacement eth_sendRawTransaction!
+        state.fail_send_raw_once.store(true, Ordering::SeqCst);
+        let rpc_err = broadcaster
+            .replace_unconfirmed_entry(
+                exec_id,
+                0,
+                repl_tx.raw_eip2718.clone(),
+                &ceiling,
+                None,
+                now + 2,
+            )
+            .await
+            .expect_err("simulated RPC error must surface");
+        assert!(matches!(rpc_err, ExecError::BroadcastFailed { .. }));
+
+        // Journal MUST remain recoverable (`ReservedPendingBroadcast`), retain BOTH attempts, and
+        // keep the nonce lease `Active` (NEVER terminal `Replaced` / `ReleasedReplaced`!).
+        let staged = broadcaster
+            .journal()
+            .load_entry(exec_id, 0)
+            .expect("load")
+            .expect("entry");
+        assert_eq!(staged.state, TxJournalState::ReservedPendingBroadcast);
+        assert_eq!(staged.raw_tx_digest, repl_tx.tx_hash);
+        assert_eq!(staged.superseded_attempts.len(), 1);
+        assert_eq!(
+            staged
+                .superseded_attempts
+                .first()
+                .expect("superseded")
+                .tx_hash,
+            orig_hash
+        );
+        let lease = broadcaster
+            .journal()
+            .load_nonce_lease(Chain::Base, signer.address(), 99)
+            .expect("load lease")
+            .expect("lease");
+        assert_eq!(lease.status, LeaseStatus::Active);
+
+        // Reconciliation MUST report StillPending (NEVER AlreadyReplaced!).
+        let recon = broadcaster
+            .reconcile_journal_entry(exec_id, 0, now + 3)
+            .await
+            .expect("reconcile");
+        assert!(matches!(
+            recon,
+            ReconciliationOutcome::StillPending {
+                leased_nonce: 99,
+                ..
+            }
+        ));
+
+        // Retry with the exact same replacement succeeds cleanly and marks Broadcasted!
+        let retried = broadcaster
+            .replace_unconfirmed_entry(
+                exec_id,
+                0,
+                repl_tx.raw_eip2718.clone(),
+                &ceiling,
+                None,
+                now + 4,
+            )
+            .await
+            .expect("retry after RPC failure must succeed");
+        assert_eq!(retried.tx_hash, repl_tx.tx_hash);
+        let after_retry = broadcaster
+            .journal()
+            .load_entry(exec_id, 0)
+            .expect("load")
+            .expect("entry");
+        assert!(matches!(
+            after_retry.state,
+            TxJournalState::Broadcasted { tx_hash } if tx_hash == repl_tx.tx_hash
+        ));
+        assert_eq!(after_retry.superseded_attempts.len(), 1);
+
+        // If the original superseded attempt actually wins the race onchain, reconciliation
+        // confirms it and only THEN releases the nonce lease as `ReleasedConfirmed`!
+        let block_hash = B256::repeat_byte(0x55);
+        *state.canonical_block_hash.lock().await = block_hash;
+        state.receipts_by_tx.lock().await.insert(
+            orig_hash,
+            json!({
+                "transactionHash": format!("{orig_hash:#x}"),
+                "transactionIndex": "0x0",
+                "blockHash": format!("{block_hash:#x}"),
+                "blockNumber": "0x19496e0",
+                "from": format!("{:#x}", signer.address()),
+                "to": format!("{:#x}", bundle.target_address),
+                "cumulativeGasUsed": "0x5208",
+                "gasUsed": "0x5208",
+                "effectiveGasPrice": "0x1",
+                "contractAddress": null,
+                "logs": [],
+                "logsBloom": format!("0x{}", "00".repeat(256)),
+                "status": "0x1",
+                "type": "0x2"
+            }),
+        );
+        let confirmed = broadcaster
+            .reconcile_journal_entry(exec_id, 0, now + 5)
+            .await
+            .expect("confirm superseded original");
+        assert!(matches!(
+            confirmed,
+            ReconciliationOutcome::Confirmed {
+                tx_hash,
+                evm_succeeded: true,
+                ..
+            } if tx_hash == orig_hash
+        ));
+        let final_lease = broadcaster
+            .journal()
+            .load_nonce_lease(Chain::Base, signer.address(), 99)
+            .expect("load final lease")
+            .expect("final lease");
+        assert_eq!(final_lease.status, LeaseStatus::ReleasedConfirmed);
     }
 }

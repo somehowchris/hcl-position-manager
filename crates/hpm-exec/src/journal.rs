@@ -363,19 +363,40 @@ pub struct JournalEntry {
     /// The executable this row sends (schema 3); `None` for a bundle row.
     #[serde(default)]
     pub executable: Option<ExecutableRecord>,
+    /// Prior bundle attempts replaced at the exact same `(chain, sender, nonce)` (oldest first),
+    /// retained across repricing so reconciliation confirms whichever attempt lands onchain and
+    /// the nonce lease stays `Active` until a canonical outcome is verified.
+    #[serde(default)]
+    pub superseded_attempts: Vec<SupersededAttempt>,
 }
 
 impl JournalEntry {
-    /// What the attempt that sent `tx_hash` was: the row's current signed bytes or, for an
-    /// executable row, an attempt they replaced. A bundle row has one attempt, `Submit`.
+    /// What the attempt that sent `tx_hash` was: the row's current signed bytes or an attempt they
+    /// replaced (for either an executable row or a repriced bundle row).
     #[must_use]
     pub fn attempt_of(&self, tx_hash: B256) -> Option<AttemptKind> {
         let record = self.executable.as_ref();
         if tx_hash == self.raw_tx_digest {
-            return Some(record.map_or(AttemptKind::Submit, |rec| rec.attempt));
+            return Some(record.map_or_else(
+                || {
+                    if self.superseded_attempts.is_empty() {
+                        AttemptKind::Submit
+                    } else {
+                        AttemptKind::Reprice
+                    }
+                },
+                |rec| rec.attempt,
+            ));
         }
-        record?
-            .superseded
+        if let Some(kind) = record.and_then(|rec| {
+            rec.superseded
+                .iter()
+                .find(|attempt| attempt.tx_hash == tx_hash)
+                .map(|attempt| attempt.kind)
+        }) {
+            return Some(kind);
+        }
+        self.superseded_attempts
             .iter()
             .find(|attempt| attempt.tx_hash == tx_hash)
             .map(|attempt| attempt.kind)
@@ -629,6 +650,90 @@ impl ExecutionJournal {
         .map(drop)
     }
 
+    /// Stages a fee-bumped re-price of an unconfirmed bundle row in a recoverable pending state
+    /// (`ReservedPendingBroadcast`) BEFORE calling `eth_sendRawTransaction`, keeping the nonce
+    /// lease `Active` and retaining every superseded attempt hash so reconciliation confirms
+    /// whichever attempt wins onchain and RPC failures never strand the row or leak the lease.
+    pub(crate) fn stage_bundle_replacement(
+        &self,
+        execution_id: ExecutionId,
+        tx_index: u32,
+        replacement: &SignedEnvelope,
+        now_unix_secs: u64,
+    ) -> Result<JournalEntry, ExecError> {
+        let fees = replacement.fees();
+        let replacement_hash = replacement.tx_hash();
+        let raw = replacement.raw_eip2718();
+        self.update_entry_atomic(execution_id, tx_index, |entry, lease| {
+            let fail = |detail| ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed(detail),
+            };
+            if entry.executable.is_some() {
+                return Err(fail(
+                    "executable rows must be replaced via submit_replacement with a ReplacementAuthorization",
+                ));
+            }
+            if entry.chain != replacement.chain()
+                || entry.sender != replacement.sender()
+                || entry.nonce != replacement.nonce()
+            {
+                return Err(fail(
+                    "replacement disagrees with the journaled chain, sender or nonce",
+                ));
+            }
+            if lease.status != LeaseStatus::Active {
+                return Err(fail(
+                    "cannot stage bundle replacement when nonce lease is not Active",
+                ));
+            }
+            if entry.raw_tx_digest == replacement_hash
+                && entry.state == TxJournalState::ReservedPendingBroadcast
+            {
+                return Ok(());
+            }
+            if !entry.state.is_pending_reconciliation() {
+                return Err(fail("cannot replace Confirmed or already-Replaced tx"));
+            }
+            if replacement_hash == entry.raw_tx_digest
+                || entry
+                    .superseded_attempts
+                    .iter()
+                    .any(|prev| prev.tx_hash == replacement_hash)
+            {
+                return Err(fail(
+                    "replacement_tx_hash cannot self-replace an existing attempt hash",
+                ));
+            }
+            check_fee_bump(
+                TxFees {
+                    max_fee_per_gas: entry.max_fee_per_gas,
+                    max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
+                },
+                fees,
+            )?;
+            let prev_kind = if entry.superseded_attempts.is_empty() {
+                AttemptKind::Submit
+            } else {
+                AttemptKind::Reprice
+            };
+            entry.superseded_attempts.push(SupersededAttempt {
+                tx_hash: entry.raw_tx_digest,
+                kind: prev_kind,
+                max_fee_per_gas: entry.max_fee_per_gas,
+                max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
+            });
+            entry.raw_tx_digest = replacement_hash;
+            entry.raw_eip2718 = raw.to_vec();
+            entry.max_fee_per_gas = fees.max_fee_per_gas;
+            entry.max_priority_fee_per_gas = fees.max_priority_fee_per_gas;
+            entry.state = TxJournalState::ReservedPendingBroadcast;
+            entry.updated_at_unix_secs = now_unix_secs;
+            Ok(())
+        })
+    }
+
     /// Commits the leases and `ReservedPendingBroadcast` rows of `reqs` in one
     /// `Durability::Immediate` write transaction; an identical pending row is resumed.
     fn commit_reservations(&self, reqs: Vec<ReserveTxRequest>) -> Result<(), ExecError> {
@@ -721,7 +826,7 @@ impl ExecutionJournal {
                 }
                 TxJournalState::Reorged {
                     tx_hash: existing, ..
-                } if existing == tx_hash => {
+                } if entry.attempt_of(existing).is_some() => {
                     entry.state = TxJournalState::Broadcasted { tx_hash };
                     entry.updated_at_unix_secs = now_unix_secs;
                     Ok(())
@@ -876,6 +981,10 @@ impl ExecutionJournal {
                         .iter()
                         .any(|prev| prev.tx_hash == replacement_tx_hash)
                 })
+                || entry
+                    .superseded_attempts
+                    .iter()
+                    .any(|prev| prev.tx_hash == replacement_tx_hash)
             {
                 return Err(ExecError::JournalTransitionError {
                     execution_id,
@@ -1437,6 +1546,7 @@ fn serialize_initial_reserve_records(
         updated_at_unix_secs: req.now_unix_secs,
         state: TxJournalState::ReservedPendingBroadcast,
         executable: req.executable,
+        superseded_attempts: Vec::new(),
     };
     let entry_bytes = serde_json::to_vec(&entry)
         .map_err(|e| ExecError::JournalStorage(format!("serialize journal entry failed: {e}")))?;
@@ -2054,6 +2164,7 @@ pub(crate) mod tests {
                     max_priority_fee_per_gas: 1_000_000,
                 }],
             }),
+            superseded_attempts: Vec::new(),
         }
     }
 
