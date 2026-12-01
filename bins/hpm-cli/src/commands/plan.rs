@@ -23,11 +23,12 @@ use hpm_hcl::{CompileMode, CompiledProgram, compile_source, render_envelope};
 use hpm_indexer::IndexerStore;
 use hpm_indexer::history::fetch_canonical_block_pricing;
 use hpm_lowering::{
-    AtomicityRequirement, CallFailureMode, CallKind, CallerContextRequirement, CodehashCheck,
-    EncodedSwapBatch, LoweringCall, LoweringPolicy, LoweringRequest, MAINNET_USDT_ADDRESS,
-    PostConditionBundle, PostConditionGuardPolicy, ReturnCaptureMode, SafeErc20ReturnPolicy,
-    SwapBatchLeg, SwapBatchLowering, SwapBatchPlan, SwapVenueEncoding,
-    build_post_condition_guard_spec, resolve_manifest_router,
+    AtomicityRequirement, BalanceFloorCheck, CallFailureMode, CallKind, CallerContextRequirement,
+    CodehashCheck, EncodedSwapBatch, LoweringCall, LoweringPolicy, LoweringRequest,
+    MAINNET_USDT_ADDRESS, PostConditionBundle, PostConditionGuardPolicy, ReturnCaptureMode,
+    SafeErc20ReturnPolicy, SwapBatchLeg, SwapBatchLowering, SwapBatchPlan, SwapOutputFloor,
+    SwapVenueEncoding, build_assert_post_conditions_call, build_post_condition_guard_spec,
+    resolve_manifest_router,
 };
 use hpm_pool_state::{
     HookPolicy, PoolKindTag, PoolSnapshot, SolidlyCurveKind, SubgraphFilterFlags,
@@ -1152,6 +1153,34 @@ fn resolve_erc4626_venue(
     }
 }
 
+fn resolve_balancer_venue(
+    leg: &SwapLeg,
+    contracts: &hpm_registry::ContractRegistry,
+    chain: Chain,
+) -> Result<SwapVenueEncoding, CliError> {
+    let router = resolve_manifest_router(contracts, chain, "abis/tier2/BalancerV3Router.json")
+        .ok_or_else(|| {
+            CliError::policy_blocked(format!(
+                "INV-CLI-05: Balancer pool {:#x} on {chain} has no manifest-verified BalancerV3Router; refusing unverified fallback to strategy contract_calls",
+                leg.pool_address
+            ))
+        })?;
+    let permit2 =
+        resolve_manifest_router(contracts, chain, "abis/standards/Permit2.json").ok_or_else(
+            || {
+                CliError::policy_blocked(format!(
+                    "INV-CLI-05: Balancer pool {:#x} on {chain} has no manifest-verified canonical Permit2 allowance router",
+                    leg.pool_address
+                ))
+            },
+        )?;
+    Ok(SwapVenueEncoding::Balancer {
+        router,
+        pool: leg.pool_address,
+        permit2,
+    })
+}
+
 fn resolve_swap_leg_venue(
     leg: &SwapLeg,
     snapshot: &PoolSnapshot,
@@ -1242,19 +1271,7 @@ fn resolve_swap_leg_venue(
             resolve_pendle_venue(leg, in_addr, out_addr, snapshot, contracts, chain)
         }
         PoolKindTag::UniV4 => resolve_univ4_venue(leg, row, snapshot, contracts, chain),
-        PoolKindTag::Balancer => {
-            let router = resolve_manifest_router(contracts, chain, "abis/tier2/BalancerV3Router.json")
-                .ok_or_else(|| {
-                    CliError::policy_blocked(format!(
-                        "INV-CLI-05: Balancer pool {:#x} on {chain} has no manifest-verified BalancerV3Router; refusing unverified fallback to strategy contract_calls",
-                        leg.pool_address
-                    ))
-                })?;
-            Ok(SwapVenueEncoding::Balancer {
-                router,
-                pool: leg.pool_address,
-            })
-        }
+        PoolKindTag::Balancer => resolve_balancer_venue(leg, contracts, chain),
     }
 }
 
@@ -1298,7 +1315,9 @@ fn build_local_candidate_executable(
     SwapBatchLowering::encode_route_plan_calls(&SwapBatchPlan {
         chain: input.chain,
         holder: input.sender,
-        executor: CANONICAL_MULTICALL3,
+        // Direct holder-originated EOA execution: ZERO allowance to permissionless public
+        // Multicall3, and intermediate & final tokens stay strictly in `holder`'s custody!
+        executor: input.sender,
         token_in: input.token_in,
         token_out: input.token_out,
         total_amount_in: input.amount_in,
@@ -1427,6 +1446,7 @@ struct LocalReconcileInput<'a> {
     token_in: AssetId,
     token_out: AssetId,
     expected_amount_in: U256,
+    output_floors: &'a [SwapOutputFloor],
     report: &'a hpm_domain::SimulationReport,
     call_frames: &'a [hpm_sim::CallFrame],
 }
@@ -1451,6 +1471,103 @@ fn verify_candidate_pool_frames(
         }
     }
     Ok(())
+}
+
+fn verify_swap_output_floors(
+    output_floors: &[SwapOutputFloor],
+    report: &hpm_domain::SimulationReport,
+    revm_total_native_fee_wei: U256,
+) -> Result<(), CliError> {
+    for floor in output_floors {
+        let observed = extract_local_output_credit(
+            report,
+            floor.recipient,
+            floor.token,
+            revm_total_native_fee_wei,
+        )?;
+        if observed < floor.min_amount_out {
+            return Err(CliError::policy_blocked(format!(
+                "INV-CLI-05: local REVM realized output ({observed}) for {} on {:#x} fell below required SwapOutputFloor min_amount_out ({})",
+                floor.token, floor.recipient, floor.min_amount_out
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn encode_erc20_balance_of_calldata(account: Address) -> bytes::Bytes {
+    // `balanceOf(address)` selector `0x70a08231` || 12 zero bytes || 20-byte account
+    let mut buf = Vec::with_capacity(36);
+    buf.extend_from_slice(&[0x70, 0xa0, 0x82, 0x31]);
+    buf.extend_from_slice(&[0u8; 12]);
+    buf.extend_from_slice(account.as_slice());
+    bytes::Bytes::from(buf)
+}
+
+async fn build_balance_floor_checks_at_pinned_block(
+    erpc: &hpm_rpc::ErpcClient,
+    header: &hpm_rpc::SnapshotHeader,
+    output_floors: &[SwapOutputFloor],
+) -> Result<Vec<BalanceFloorCheck>, CliError> {
+    let mut checks = Vec::with_capacity(output_floors.len());
+    for floor in output_floors {
+        let (token_addr, pre_bal) = match floor.token.kind {
+            AssetKind::Native => {
+                let bal = erpc.get_balance_pinned(header, floor.recipient).await?;
+                (Address::ZERO, bal)
+            }
+            AssetKind::Erc20(addr) => {
+                let raw = erpc
+                    .eth_call_pinned(
+                        header,
+                        addr,
+                        encode_erc20_balance_of_calldata(floor.recipient),
+                    )
+                    .await?;
+                if raw.len() < 32 {
+                    return Err(CliError::policy_blocked(format!(
+                        "INV-CLI-05: pre-state balanceOf({:#x}) on token {addr:#x} returned fewer than 32 bytes",
+                        floor.recipient
+                    )));
+                }
+                let word = raw.get(..32).ok_or_else(|| {
+                    CliError::policy_blocked("INV-CLI-05: missing balanceOf 32-byte word")
+                })?;
+                (addr, U256::from_be_slice(word))
+            }
+        };
+        let min_post_bal = pre_bal.checked_add(floor.min_amount_out).ok_or_else(|| {
+            CliError::policy_blocked(format!(
+                "INV-CLI-05: BalanceFloorCheck pre_bal ({pre_bal}) + min_amount_out ({}) overflowed U256",
+                floor.min_amount_out
+            ))
+        })?;
+        checks.push(BalanceFloorCheck {
+            token: token_addr,
+            account: floor.recipient,
+            minPostBal: min_post_bal,
+        });
+    }
+    Ok(checks)
+}
+
+fn build_eoa_output_floor_guard_call(
+    guard_address: Address,
+    deadline: u64,
+    code_checks: Vec<CodehashCheck>,
+    balance_floors: Vec<BalanceFloorCheck>,
+) -> LoweringCall {
+    let guard_bundle = PostConditionBundle {
+        deadline: U256::from(deadline),
+        codeChecks: code_checks,
+        balanceFloors: balance_floors,
+        ..PostConditionBundle::default()
+    };
+    let mut call = build_assert_post_conditions_call(guard_address, &guard_bundle);
+    // EOA sequential `RawCalldata` transactions invoke `HpmPostConditionGuard.assertPostConditions`
+    // via a normal top-level `CALL` (reverting the sequence if any floor is breached).
+    call.call_kind = CallKind::Call;
+    call
 }
 
 /// Fail-closed local-candidate REVM reconciliation (`#613` #2 & #3, `#633` P1 #9):
@@ -1530,6 +1647,7 @@ fn reconcile_local_candidate_simulation(
             "INV-CLI-05: local REVM sender output credit ({observed_gross_out}) fell below terminal route min_amount_out ({terminal_min_out})"
         )));
     }
+    verify_swap_output_floors(input.output_floors, input.report, revm_total_native_fee_wei)?;
 
     // 4. Convert local REVM native gas fee into output-token units using the IDENTICAL pinned
     //    `PoolSnapshot` pricing basis used by `hpm-sim::simulate_verified_external_quote`, and
@@ -1575,10 +1693,456 @@ fn reconcile_local_candidate_simulation(
     })
 }
 
+struct PreparedLocalVerifyLowering {
+    local_req: LoweringRequest,
+    lowering_policy: LoweringPolicy,
+    postcondition_enforcement: PostConditionEnforcement,
+    allowed_recipients: BTreeSet<Address>,
+    allowed_spenders: BTreeSet<Address>,
+    output_floors: Vec<SwapOutputFloor>,
+}
+
+async fn pin_targets_for_batch(
+    erpc: &hpm_rpc::ErpcClient,
+    header: &hpm_rpc::SnapshotHeader,
+    target_selectors: BTreeMap<Address, Vec<[u8; 4]>>,
+    verified_codehashes: &mut BTreeMap<Address, B256>,
+    allowed_recipients: &mut BTreeSet<Address>,
+    sealed_code_pins: &mut Vec<SealedCodePin>,
+) -> Result<Vec<CodehashCheck>, CliError> {
+    let mut guard_code_checks = Vec::with_capacity(target_selectors.len());
+    for (target, selectors) in target_selectors {
+        let code = erpc.get_code_pinned(header, target).await?;
+        let codehash = keccak256(code.as_ref());
+        verified_codehashes.insert(target, codehash);
+        allowed_recipients.insert(target);
+        guard_code_checks.push(CodehashCheck {
+            target,
+            expectedHash: codehash,
+        });
+        sealed_code_pins.push(SealedCodePin {
+            address: target,
+            expected_runtime_codehash: codehash,
+            invoked_selectors: selectors,
+            proxy: SealedProxyExpectation::None,
+        });
+    }
+    Ok(guard_code_checks)
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "cohesive pinned-block local REVM verification before comparing against external 1inch quote"
+    reason = "closed 3-variant EncodedSwapBatch dispatch with mandatory output-floor guard wiring"
 )]
+async fn prepare_local_verify_lowering(
+    ctx: &LocalVerifyCtx<'_>,
+    executable: EncodedSwapBatch,
+    mut verified_codehashes: BTreeMap<Address, B256>,
+    mut sealed_code_pins: Vec<SealedCodePin>,
+    mut allowed_recipients: BTreeSet<Address>,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+) -> Result<PreparedLocalVerifyLowering, CliError> {
+    let mut allowed_spenders = BTreeSet::new();
+
+    match executable {
+        EncodedSwapBatch::DirectRawCall {
+            target,
+            selector,
+            calldata,
+            native_value,
+            approvals,
+            output_floors,
+            requires_output_floor_guard,
+            ..
+        } => {
+            for appr in &approvals {
+                allowed_spenders.insert(appr.spender);
+            }
+            let code = ctx.erpc.get_code_pinned(&ctx.header, target).await?;
+            let codehash = keccak256(code.as_ref());
+            verified_codehashes.insert(target, codehash);
+            allowed_recipients.insert(target);
+            sealed_code_pins.push(SealedCodePin {
+                address: target,
+                expected_runtime_codehash: codehash,
+                invoked_selectors: vec![selector],
+                proxy: SealedProxyExpectation::None,
+            });
+            let mut calls = vec![LoweringCall {
+                target,
+                selector: Some(selector),
+                raw_calldata_override: Some(bytes::Bytes::from(calldata)),
+                call_kind: if native_value > U256::ZERO {
+                    CallKind::CallWithValue
+                } else {
+                    CallKind::Call
+                },
+                native_value,
+                args: Vec::new(),
+                return_mode: ReturnCaptureMode::Discard,
+                caller_context: CallerContextRequirement::ContextAgnostic,
+                failure_mode: CallFailureMode::MustSucceed,
+            }];
+            let atomicity = if requires_output_floor_guard {
+                let balance_floors = build_balance_floor_checks_at_pinned_block(
+                    ctx.erpc,
+                    &ctx.header,
+                    &output_floors,
+                )
+                .await?;
+                let guard_call = build_eoa_output_floor_guard_call(
+                    ctx.guard_address,
+                    ctx.expires_at,
+                    vec![CodehashCheck {
+                        target,
+                        expectedHash: codehash,
+                    }],
+                    balance_floors,
+                );
+                verified_codehashes.insert(ctx.guard_address, ctx.guard_codehash);
+                allowed_recipients.insert(ctx.guard_address);
+                if let Some(guard_sel) = guard_call.selector {
+                    sealed_code_pins.push(SealedCodePin {
+                        address: ctx.guard_address,
+                        expected_runtime_codehash: ctx.guard_codehash,
+                        invoked_selectors: vec![guard_sel],
+                        proxy: SealedProxyExpectation::None,
+                    });
+                }
+                calls.push(guard_call);
+                AtomicityRequirement::SequentialAllowed
+            } else {
+                AtomicityRequirement::AtomicSingleTx
+            };
+            let gas_limit = if calls.len() > 1 {
+                estimate_bundle_gas_limit(&calls)
+            } else {
+                ctx.local_cand
+                    .plan
+                    .expected_gas_units
+                    .saturating_mul(2)
+                    .max(500_000)
+            };
+            let local_req = LoweringRequest {
+                bundle_id: 0,
+                program_id: ctx.program_id,
+                wave: 0,
+                required_boundaries: Vec::new(),
+                chain: ctx.chain,
+                target: ExecutionTarget::RawCalldata,
+                sender: ctx.sender,
+                executor: ctx.sender,
+                target_address: target,
+                native_value,
+                nonce: ctx.nonce,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                gas_limit,
+                block_ref: ctx.header.to_block_ref(),
+                verified_codehashes,
+                verified_impl_codehashes: BTreeMap::new(),
+                sealed_code_pins,
+                mandate_hash: ctx.mandate.canonical_hash(),
+                expires_at_unix_secs: ctx.expires_at,
+                atomicity,
+                calls,
+                post_condition_guard: None,
+                makina: None,
+            };
+            let lowering_policy = LoweringPolicy {
+                raw_calldata: RawCalldataPolicy::Allowed,
+                post_condition_guard_policy: PostConditionGuardPolicy::AllowUnguardedSequential,
+                erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+                ..LoweringPolicy::default()
+            };
+            Ok(PreparedLocalVerifyLowering {
+                local_req,
+                lowering_policy,
+                postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
+                allowed_recipients,
+                allowed_spenders,
+                output_floors,
+            })
+        }
+        EncodedSwapBatch::DirectHolderSequence {
+            mut direct_calls,
+            target_selectors,
+            total_native_value,
+            approvals,
+            permit2_approvals,
+            output_floors,
+            requires_output_floor_guard,
+        } => {
+            for appr in &approvals {
+                allowed_spenders.insert(appr.spender);
+            }
+            for p2 in &permit2_approvals {
+                allowed_spenders.insert(p2.permit2);
+                allowed_spenders.insert(p2.spender);
+            }
+            let guard_code_checks = pin_targets_for_batch(
+                ctx.erpc,
+                &ctx.header,
+                target_selectors,
+                &mut verified_codehashes,
+                &mut allowed_recipients,
+                &mut sealed_code_pins,
+            )
+            .await?;
+            if requires_output_floor_guard {
+                let balance_floors = build_balance_floor_checks_at_pinned_block(
+                    ctx.erpc,
+                    &ctx.header,
+                    &output_floors,
+                )
+                .await?;
+                let guard_call = build_eoa_output_floor_guard_call(
+                    ctx.guard_address,
+                    ctx.expires_at,
+                    guard_code_checks,
+                    balance_floors,
+                );
+                verified_codehashes.insert(ctx.guard_address, ctx.guard_codehash);
+                allowed_recipients.insert(ctx.guard_address);
+                if let Some(guard_sel) = guard_call.selector {
+                    sealed_code_pins.push(SealedCodePin {
+                        address: ctx.guard_address,
+                        expected_runtime_codehash: ctx.guard_codehash,
+                        invoked_selectors: vec![guard_sel],
+                        proxy: SealedProxyExpectation::None,
+                    });
+                }
+                direct_calls.push(guard_call);
+            }
+            let first_target = direct_calls.first().map(|c| c.target).ok_or_else(|| {
+                CliError::policy_blocked("INV-CLI-05: DirectHolderSequence contained zero calls")
+            })?;
+            let gas_limit = estimate_bundle_gas_limit(&direct_calls);
+            let local_req = LoweringRequest {
+                bundle_id: 0,
+                program_id: ctx.program_id,
+                wave: 0,
+                required_boundaries: Vec::new(),
+                chain: ctx.chain,
+                target: ExecutionTarget::RawCalldata,
+                sender: ctx.sender,
+                executor: ctx.sender,
+                target_address: first_target,
+                native_value: total_native_value,
+                nonce: ctx.nonce,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                gas_limit,
+                block_ref: ctx.header.to_block_ref(),
+                verified_codehashes,
+                verified_impl_codehashes: BTreeMap::new(),
+                sealed_code_pins,
+                mandate_hash: ctx.mandate.canonical_hash(),
+                expires_at_unix_secs: ctx.expires_at,
+                atomicity: AtomicityRequirement::SequentialAllowed,
+                calls: direct_calls,
+                post_condition_guard: None,
+                makina: None,
+            };
+            let lowering_policy = LoweringPolicy {
+                post_condition_guard_policy: PostConditionGuardPolicy::AllowUnguardedSequential,
+                erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+                ..LoweringPolicy::default()
+            };
+            Ok(PreparedLocalVerifyLowering {
+                local_req,
+                lowering_policy,
+                postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
+                allowed_recipients,
+                allowed_spenders,
+                output_floors,
+            })
+        }
+        EncodedSwapBatch::PrivateExecutorBatch {
+            executor,
+            calls,
+            target_selectors,
+            total_native_value,
+            approvals,
+            permit2_approvals,
+            output_floors,
+            ..
+        } => {
+            for appr in &approvals {
+                allowed_spenders.insert(appr.spender);
+            }
+            for p2 in &permit2_approvals {
+                allowed_spenders.insert(p2.permit2);
+                allowed_spenders.insert(p2.spender);
+            }
+            let exec_code = ctx.erpc.get_code_pinned(&ctx.header, executor).await?;
+            let exec_codehash = keccak256(exec_code.as_ref());
+            verified_codehashes.insert(executor, exec_codehash);
+            verified_codehashes.insert(ctx.guard_address, ctx.guard_codehash);
+            allowed_recipients.insert(executor);
+            allowed_recipients.insert(ctx.guard_address);
+            let guard_code_checks = pin_targets_for_batch(
+                ctx.erpc,
+                &ctx.header,
+                target_selectors,
+                &mut verified_codehashes,
+                &mut allowed_recipients,
+                &mut sealed_code_pins,
+            )
+            .await?;
+            let balance_floors =
+                build_balance_floor_checks_at_pinned_block(ctx.erpc, &ctx.header, &output_floors)
+                    .await?;
+            let guard_bundle = PostConditionBundle {
+                deadline: U256::from(ctx.expires_at),
+                codeChecks: guard_code_checks,
+                balanceFloors: balance_floors,
+                ..PostConditionBundle::default()
+            };
+            let gas_limit = estimate_bundle_gas_limit(&calls);
+            let local_req = LoweringRequest {
+                bundle_id: 0,
+                program_id: ctx.program_id,
+                wave: 0,
+                required_boundaries: Vec::new(),
+                chain: ctx.chain,
+                target: ExecutionTarget::Multicall3,
+                sender: ctx.sender,
+                executor,
+                target_address: executor,
+                native_value: total_native_value,
+                nonce: ctx.nonce,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                gas_limit,
+                block_ref: ctx.header.to_block_ref(),
+                verified_codehashes,
+                verified_impl_codehashes: BTreeMap::new(),
+                sealed_code_pins,
+                mandate_hash: ctx.mandate.canonical_hash(),
+                expires_at_unix_secs: ctx.expires_at,
+                atomicity: AtomicityRequirement::AtomicSingleTx,
+                calls,
+                post_condition_guard: Some(build_post_condition_guard_spec(
+                    ctx.guard_address,
+                    &guard_bundle,
+                )),
+                makina: None,
+            };
+            let lowering_policy = LoweringPolicy {
+                erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+                ..LoweringPolicy::default()
+            };
+            Ok(PreparedLocalVerifyLowering {
+                local_req,
+                lowering_policy,
+                postcondition_enforcement: PostConditionEnforcement::MandatoryForStateChanging,
+                allowed_recipients,
+                allowed_spenders,
+                output_floors,
+            })
+        }
+    }
+}
+
+fn collect_tracked_balances_for_local_verify(
+    sender: Address,
+    token_in: AssetId,
+    token_out: AssetId,
+    output_floors: &[SwapOutputFloor],
+) -> Vec<TrackedBalanceQuery> {
+    let mut tracked_balances = Vec::new();
+    if let Some(in_addr) = asset_contract_addr(token_in) {
+        tracked_balances.push(TrackedBalanceQuery {
+            account: sender,
+            token: in_addr,
+        });
+    }
+    if let Some(out_addr) = asset_contract_addr(token_out) {
+        tracked_balances.push(TrackedBalanceQuery {
+            account: sender,
+            token: out_addr,
+        });
+    }
+    for floor in output_floors {
+        if let Some(floor_addr) = asset_contract_addr(floor.token) {
+            let query = TrackedBalanceQuery {
+                account: floor.recipient,
+                token: floor_addr,
+            };
+            if !tracked_balances
+                .iter()
+                .any(|t| t.account == query.account && t.token == query.token)
+            {
+                tracked_balances.push(query);
+            }
+        }
+    }
+    tracked_balances
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit fields move RiskMandate by value without cloning"
+)]
+fn build_local_verify_sim_context(
+    plan_id: hpm_domain::PlanId,
+    header: hpm_rpc::SnapshotHeader,
+    chain: Chain,
+    sender: Address,
+    token_in: AssetId,
+    token_out: AssetId,
+    base_currency: AssetId,
+    asset_prices: &BTreeMap<AssetId, AssetBasePrice>,
+    mandate: hpm_domain::RiskMandate,
+    prepared: &mut PreparedLocalVerifyLowering,
+) -> SimulationContextInput {
+    let mut local_prices = BTreeMap::new();
+    for (&k, &v) in asset_prices {
+        let _ = local_prices.insert(k, v);
+    }
+    let tracked_balances = collect_tracked_balances_for_local_verify(
+        sender,
+        token_in,
+        token_out,
+        &prepared.output_floors,
+    );
+    SimulationContextInput {
+        plan_id,
+        header,
+        block_mode: SimulationBlockMode::HypotheticalChildBlock {
+            next_block_number: header.block_number.saturating_add(1),
+            next_timestamp: header.timestamp.saturating_add(12),
+            next_base_fee: None,
+        },
+        beneficiary: Address::ZERO,
+        prevrandao: header
+            .prevrandao
+            .filter(|p| !p.is_zero())
+            .unwrap_or_else(|| B256::repeat_byte(0x42)),
+        base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
+        mandate,
+        base_currency: Some(base_currency),
+        postcondition_enforcement: Some(prepared.postcondition_enforcement),
+        registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
+        contract_checks: Vec::new(),
+        tracked_balances,
+        tracked_allowances: Vec::new(),
+        allowed_spenders: std::mem::take(&mut prepared.allowed_spenders),
+        allowed_recipients: std::mem::take(&mut prepared.allowed_recipients),
+        managed_accounts: BTreeSet::new(),
+        void_return_erc20_allowlist: hpm_sim::default_void_return_erc20_allowlist(chain),
+        expected_safe_module: None,
+        asset_prices: local_prices,
+        realizable_unwind_override_base: None,
+        health_readings: Vec::new(),
+        health_probes: Vec::new(),
+        expected_outputs: Vec::new(),
+        max_call_frames: None,
+    }
+}
+
 async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Result<(), CliError> {
     validate_local_candidate_plan_parity(
         ctx.local_cand,
@@ -1602,7 +2166,7 @@ async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Resu
     })?;
 
     let mut verified_codehashes = BTreeMap::new();
-    let mut sealed_code_pins = Vec::new();
+    let sealed_code_pins = Vec::new();
     let mut allowed_recipients = BTreeSet::new();
     allowed_recipients.insert(ctx.sender);
     for leg in &ctx.local_cand.plan.legs {
@@ -1621,219 +2185,37 @@ async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Resu
         .max(2_000_000_000);
     let max_priority_fee_per_gas = 1_000_000_000u128;
 
-    let (local_req, lowering_policy_opt, postcondition_enforcement) = match executable {
-        EncodedSwapBatch::DirectRawCall {
-            target,
-            selector,
-            calldata,
-            native_value,
-            ..
-        } => {
-            let code = ctx.erpc.get_code_pinned(&ctx.header, target).await?;
-            let codehash = keccak256(code.as_ref());
-            verified_codehashes.insert(target, codehash);
-            allowed_recipients.insert(target);
-            sealed_code_pins.push(SealedCodePin {
-                address: target,
-                expected_runtime_codehash: codehash,
-                invoked_selectors: vec![selector],
-                proxy: SealedProxyExpectation::None,
-            });
-            let req = LoweringRequest {
-                bundle_id: 0,
-                program_id: ctx.program_id,
-                wave: 0,
-                required_boundaries: Vec::new(),
-                chain: ctx.chain,
-                target: ExecutionTarget::RawCalldata,
-                sender: ctx.sender,
-                executor: ctx.sender,
-                target_address: target,
-                native_value,
-                nonce: ctx.nonce,
-                max_fee_per_gas,
-                max_priority_fee_per_gas,
-                gas_limit: ctx
-                    .local_cand
-                    .plan
-                    .expected_gas_units
-                    .saturating_mul(2)
-                    .max(500_000),
-                block_ref: ctx.header.to_block_ref(),
-                verified_codehashes,
-                verified_impl_codehashes: BTreeMap::new(),
-                sealed_code_pins,
-                mandate_hash: ctx.mandate.canonical_hash(),
-                expires_at_unix_secs: ctx.expires_at,
-                atomicity: AtomicityRequirement::AtomicSingleTx,
-                calls: vec![LoweringCall {
-                    target,
-                    selector: Some(selector),
-                    raw_calldata_override: Some(bytes::Bytes::from(calldata)),
-                    call_kind: if native_value > U256::ZERO {
-                        CallKind::CallWithValue
-                    } else {
-                        CallKind::Call
-                    },
-                    native_value,
-                    args: Vec::new(),
-                    return_mode: ReturnCaptureMode::Discard,
-                    caller_context: CallerContextRequirement::ContextAgnostic,
-                    failure_mode: CallFailureMode::MustSucceed,
-                }],
-                post_condition_guard: None,
-                makina: None,
-            };
-            let policy = LoweringPolicy {
-                raw_calldata: RawCalldataPolicy::Allowed,
-                post_condition_guard_policy: PostConditionGuardPolicy::AllowUnguardedSequential,
-                erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
-                ..LoweringPolicy::default()
-            };
-            (
-                req,
-                Some(policy),
-                PostConditionEnforcement::AllowUnguardedDryRun,
-            )
-        }
-        EncodedSwapBatch::Multicall3 {
-            calls,
-            target_selectors,
-            total_native_value,
-            ..
-        } => {
-            let mc3_code = ctx
-                .erpc
-                .get_code_pinned(&ctx.header, CANONICAL_MULTICALL3)
-                .await?;
-            let mc3_codehash = keccak256(mc3_code.as_ref());
-            verified_codehashes.insert(CANONICAL_MULTICALL3, mc3_codehash);
-            verified_codehashes.insert(ctx.guard_address, ctx.guard_codehash);
-            allowed_recipients.insert(CANONICAL_MULTICALL3);
-            allowed_recipients.insert(ctx.guard_address);
-            let mut guard_code_checks = Vec::new();
-            for (target, selectors) in target_selectors {
-                let code = ctx.erpc.get_code_pinned(&ctx.header, target).await?;
-                let codehash = keccak256(code.as_ref());
-                verified_codehashes.insert(target, codehash);
-                allowed_recipients.insert(target);
-                guard_code_checks.push(CodehashCheck {
-                    target,
-                    expectedHash: codehash,
-                });
-                sealed_code_pins.push(SealedCodePin {
-                    address: target,
-                    expected_runtime_codehash: codehash,
-                    invoked_selectors: selectors,
-                    proxy: SealedProxyExpectation::None,
-                });
-            }
-            let guard_bundle = PostConditionBundle {
-                deadline: U256::from(ctx.expires_at),
-                codeChecks: guard_code_checks,
-                ..PostConditionBundle::default()
-            };
-            let gas_limit = estimate_bundle_gas_limit(&calls);
-            let req = LoweringRequest {
-                bundle_id: 0,
-                program_id: ctx.program_id,
-                wave: 0,
-                required_boundaries: Vec::new(),
-                chain: ctx.chain,
-                target: ExecutionTarget::Multicall3,
-                sender: ctx.sender,
-                executor: CANONICAL_MULTICALL3,
-                target_address: CANONICAL_MULTICALL3,
-                native_value: total_native_value,
-                nonce: ctx.nonce,
-                max_fee_per_gas,
-                max_priority_fee_per_gas,
-                gas_limit,
-                block_ref: ctx.header.to_block_ref(),
-                verified_codehashes,
-                verified_impl_codehashes: BTreeMap::new(),
-                sealed_code_pins,
-                mandate_hash: ctx.mandate.canonical_hash(),
-                expires_at_unix_secs: ctx.expires_at,
-                atomicity: AtomicityRequirement::AtomicSingleTx,
-                calls,
-                post_condition_guard: Some(build_post_condition_guard_spec(
-                    ctx.guard_address,
-                    &guard_bundle,
-                )),
-                makina: None,
-            };
-            let policy = LoweringPolicy {
-                erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
-                ..LoweringPolicy::default()
-            };
-            (
-                req,
-                Some(policy),
-                PostConditionEnforcement::MandatoryForStateChanging,
-            )
-        }
-    };
+    let mut prepared = Box::pin(prepare_local_verify_lowering(
+        &ctx,
+        executable,
+        verified_codehashes,
+        sealed_code_pins,
+        allowed_recipients,
+        max_fee_per_gas,
+        max_priority_fee_per_gas,
+    ))
+    .await?;
 
-    let mut local_prices = BTreeMap::new();
-    for (&k, &v) in ctx.asset_prices {
-        let _ = local_prices.insert(k, v);
-    }
-    let mut tracked_balances = Vec::new();
-    if let Some(in_addr) = asset_contract_addr(ctx.token_in) {
-        tracked_balances.push(TrackedBalanceQuery {
-            account: ctx.sender,
-            token: in_addr,
-        });
-    }
-    if let Some(out_addr) = asset_contract_addr(ctx.token_out) {
-        tracked_balances.push(TrackedBalanceQuery {
-            account: ctx.sender,
-            token: out_addr,
-        });
-    }
-
+    let sim_context = build_local_verify_sim_context(
+        ctx.plan_id,
+        ctx.header,
+        ctx.chain,
+        ctx.sender,
+        ctx.token_in,
+        ctx.token_out,
+        ctx.base_currency,
+        ctx.asset_prices,
+        ctx.mandate,
+        &mut prepared,
+    );
     let fork_db = ctx.live_rt.build_live_fork_db(ctx.header)?;
     let sim_out = ctx.live_rt.lower_and_simulate(LowerAndSimulateRequest {
-        lowering_request: &local_req,
-        lowering_policy: lowering_policy_opt.as_ref(),
+        lowering_request: &prepared.local_req,
+        lowering_policy: Some(&prepared.lowering_policy),
         plan_output: None,
         accounting: None,
         backend: fork_db,
-        sim_context: SimulationContextInput {
-            plan_id: ctx.plan_id,
-            header: ctx.header,
-            block_mode: SimulationBlockMode::HypotheticalChildBlock {
-                next_block_number: ctx.header.block_number.saturating_add(1),
-                next_timestamp: ctx.header.timestamp.saturating_add(12),
-                next_base_fee: None,
-            },
-            beneficiary: Address::ZERO,
-            prevrandao: ctx
-                .header
-                .prevrandao
-                .filter(|p| !p.is_zero())
-                .unwrap_or_else(|| B256::repeat_byte(0x42)),
-            base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
-            mandate: ctx.mandate,
-            base_currency: Some(ctx.base_currency),
-            postcondition_enforcement: Some(postcondition_enforcement),
-            registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
-            contract_checks: Vec::new(),
-            tracked_balances,
-            tracked_allowances: Vec::new(),
-            allowed_spenders: BTreeSet::new(),
-            allowed_recipients,
-            managed_accounts: BTreeSet::new(),
-            void_return_erc20_allowlist: hpm_sim::default_void_return_erc20_allowlist(ctx.chain),
-            expected_safe_module: None,
-            asset_prices: local_prices,
-            realizable_unwind_override_base: None,
-            health_readings: Vec::new(),
-            health_probes: Vec::new(),
-            expected_outputs: Vec::new(),
-            max_call_frames: None,
-        },
+        sim_context,
         now_unix_secs: current_unix_secs(),
         expected_approval_digest: None,
     })?;
@@ -1846,6 +2228,7 @@ async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Resu
         token_in: ctx.token_in,
         token_out: ctx.token_out,
         expected_amount_in: ctx.amount_in,
+        output_floors: &prepared.output_floors,
         report: &sim_out.simulation.report,
         call_frames: &sim_out.simulation.call_frames,
     }) {
@@ -2355,7 +2738,8 @@ mod tests {
                     return Err(format!("expected zero native value, got {native_value}"));
                 }
             }
-            EncodedSwapBatch::Multicall3 { .. } => {
+            EncodedSwapBatch::DirectHolderSequence { .. }
+            | EncodedSwapBatch::PrivateExecutorBatch { .. } => {
                 return Err(String::from(
                     "single-leg UniV3 candidate should synthesize DirectRawCall",
                 ));
@@ -2421,7 +2805,8 @@ mod tests {
                     return Err(format!("unexpected UniV2 selector: {selector:x?}"));
                 }
             }
-            EncodedSwapBatch::Multicall3 { .. } => {
+            EncodedSwapBatch::DirectHolderSequence { .. }
+            | EncodedSwapBatch::PrivateExecutorBatch { .. } => {
                 return Err(String::from(
                     "single-leg UniV2 candidate should synthesize DirectRawCall",
                 ));
@@ -2454,6 +2839,7 @@ mod tests {
         use smallvec::smallvec;
 
         use super::{LocalCandidateBuildInput, build_local_candidate_executable};
+        use crate::lowering_bridge::CANONICAL_MULTICALL3;
 
         let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -2696,15 +3082,32 @@ mod tests {
         })
         .map_err(|e| format!("multi-leg UniV3 + CurveNg synthesis failed: {e}"))?;
 
-        let EncodedSwapBatch::Multicall3 { calls, .. } = built_split else {
+        let EncodedSwapBatch::DirectHolderSequence {
+            direct_calls,
+            approvals,
+            ..
+        } = built_split
+        else {
             return Err(String::from(
-                "2-leg UniV3 + CurveNg split must lower to Multicall3",
+                "2-leg UniV3 + CurveNg EOA split must lower to DirectHolderSequence (ZERO Multicall3 allowance)",
             ));
         };
-        let curve_call = calls
+        if approvals.iter().any(|a| a.spender == CANONICAL_MULTICALL3) {
+            return Err(String::from(
+                "P0 violation: EOA multi-leg route MUST NEVER approve permissionless public Multicall3",
+            ));
+        }
+        if direct_calls.iter().any(|c| {
+            c.target == CANONICAL_MULTICALL3 || c.selector == Some([0x23, 0xb8, 0x72, 0xdd])
+        }) {
+            return Err(String::from(
+                "P0 violation: DirectHolderSequence must emit zero transferFrom and zero calls targeting Multicall3",
+            ));
+        }
+        let curve_call = direct_calls
             .iter()
             .find(|c| c.target == curve_pool)
-            .ok_or_else(|| String::from("missing Curve NG call in Multicall3 batch"))?;
+            .ok_or_else(|| String::from("missing Curve NG call in DirectHolderSequence"))?;
         if curve_call.selector != Some(CURVE_NG_EXCHANGE_5ARG_SELECTOR) {
             return Err(format!(
                 "Curve NG leg MUST use 5-arg exchange selector {CURVE_NG_EXCHANGE_5ARG_SELECTOR:x?}, got {:x?}",
@@ -2834,6 +3237,7 @@ mod tests {
             token_in,
             token_out,
             expected_amount_in: amount_in,
+            output_floors: &[],
             report: &valid_report,
             call_frames: &[make_frame(unrelated_addr, true)],
         });
@@ -2852,6 +3256,7 @@ mod tests {
             token_in,
             token_out,
             expected_amount_in: amount_in,
+            output_floors: &[],
             report: &valid_report,
             call_frames: &[make_frame(pool_addr, false)],
         });
@@ -2872,6 +3277,7 @@ mod tests {
             token_in,
             token_out,
             expected_amount_in: amount_in,
+            output_floors: &[],
             report: &valid_report,
             call_frames: &[static_frame],
         });
@@ -2905,6 +3311,7 @@ mod tests {
             token_in,
             token_out,
             expected_amount_in: amount_in,
+            output_floors: &[],
             report: &wrong_in_report,
             call_frames: &[make_frame(pool_addr, true)],
         });
@@ -2934,6 +3341,7 @@ mod tests {
             token_in,
             token_out,
             expected_amount_in: amount_in,
+            output_floors: &[],
             report: &zero_out_report,
             call_frames: &[make_frame(pool_addr, true)],
         });
@@ -2951,6 +3359,7 @@ mod tests {
             token_in,
             token_out,
             expected_amount_in: amount_in,
+            output_floors: &[],
             report: &valid_report,
             call_frames: &[make_frame(pool_addr, true)],
         })
@@ -3115,6 +3524,7 @@ mod tests {
             token_in,
             token_out,
             expected_amount_in: amount_in,
+            output_floors: &[],
             report: &local_report,
             call_frames: &local_frames,
         })
@@ -3307,6 +3717,300 @@ mod tests {
                 "expected external_net_out ({}) > local_net_out ({})",
                 cmp.external_net_out, cmp.local_net_out
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "P1 regression testing ERC-4626 output-floor tagging, guard call wiring, and fail-closed rejection below min_amount_out"
+    )]
+    fn p1_erc4626_output_floor_below_min_amount_out_is_rejected_fail_closed() -> Result<(), String>
+    {
+        use alloy_primitives::{Bytes as AlloyBytes, address};
+        use hpm_domain::{BlockRef, ProtocolId};
+        use hpm_lowering::{
+            BalanceFloorCheck, CallKind, CodehashCheck, SwapOutputFloor,
+            decode_and_verify_guard_details, encode_lowering_call_calldata,
+        };
+        use hpm_pool_state::{
+            AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
+            PoolLocator, PoolSnapshotHeader, TokenFlags, TokenId, TokenMeta, U256Bytes,
+            VaultPauseState,
+        };
+        use hpm_registry::ContractRegistry;
+        use hpm_routing::{
+            RevmVerificationState, RouteCandidate, RoutePlan, SolverTelemetry, SwapLeg, SwapRouter,
+        };
+        use hpm_sim::{CallFrame, CallFrameKind};
+        use smallvec::smallvec;
+
+        use super::{
+            LocalCandidateBuildInput, LocalReconcileInput, build_eoa_output_floor_guard_call,
+            build_local_candidate_executable, reconcile_local_candidate_simulation,
+        };
+
+        let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| String::from("missing workspace root"))?;
+        let contracts = ContractRegistry::load_from_dir(&manifest_root.join("contracts"))
+            .map_err(|e| format!("load contracts: {e}"))?;
+
+        let chain = Chain::Base;
+        let block_hash = B256::repeat_byte(0x91);
+        let asset_addr = address!("0x4200000000000000000000000000000000000006");
+        let vault_addr = address!("0x7777777777777777777777777777777777777777");
+        let guard_addr = address!("0x8888888888888888888888888888888888888888");
+        let sender = address!("0x3333333333333333333333333333333333333333");
+
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain,
+            number: 22_000_000,
+            hash: block_hash,
+            parent_hash: B256::repeat_byte(0xAA),
+            state_root: B256::repeat_byte(0xBB),
+            timestamp: 1_740_000_000,
+        });
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(asset_addr),
+                decimals: 18,
+                flags: TokenFlags::new(0),
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(vault_addr),
+                decimals: 18,
+                flags: TokenFlags::new(0),
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::ZERO),
+                decimals: 18,
+                flags: TokenFlags::new(0),
+                custody_kind: CustodyKind::Native,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let active =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let csr = PoolGraphCsr::build(
+            3,
+            &[&[TokenId(0), TokenId(1)]],
+            vec![PoolLocator {
+                protocol_tag: PoolKindTag::Erc4626,
+                flags: active,
+                row_index: 0,
+            }],
+        )
+        .map_err(|e| format!("csr: {e}"))?;
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        snap.erc4626.pool_ids.push(PoolId(0));
+        snap.erc4626
+            .vault_addresses
+            .push(AddressBytes::from(vault_addr));
+        snap.erc4626.asset_token.push(TokenId(0));
+        snap.erc4626.share_token.push(TokenId(1));
+        snap.erc4626.total_assets.push(U256Bytes::from(U256::from(
+            10_000_000_000_000_000_000_000u128,
+        )));
+        snap.erc4626.total_supply.push(U256Bytes::from(U256::from(
+            10_000_000_000_000_000_000_000u128,
+        )));
+        snap.erc4626.max_deposit.push(U256Bytes::from(U256::from(
+            5_000_000_000_000_000_000_000u128,
+        )));
+        snap.erc4626.max_redeem.push(U256Bytes::from(U256::from(
+            5_000_000_000_000_000_000_000u128,
+        )));
+        snap.erc4626.entry_fee_bps.push(0);
+        snap.erc4626.exit_fee_bps.push(0);
+        snap.erc4626.pause_state.push(VaultPauseState::Active);
+
+        let token_in = AssetId::erc20(chain, asset_addr);
+        let token_out = AssetId::erc20(chain, vault_addr);
+        let amount_in = U256::from(1_000_000_000_000_000_000u128);
+        let min_out = U256::from(950_000_000_000_000_000u128);
+        let gas_fee_wei = U256::from(10_000_000_000_000u128);
+
+        let vault_cand = RouteCandidate {
+            rank: 1,
+            plan: RoutePlan {
+                source: SwapRouter::LocalConvex,
+                snapshot_block_hash: block_hash,
+                legs: vec![SwapLeg {
+                    pool_id: PoolId(0),
+                    pool_address: vault_addr,
+                    protocol_tag: PoolKindTag::Erc4626,
+                    protocol_id: ProtocolId::MorphoBlue,
+                    token_in,
+                    token_out,
+                    amount_in,
+                    expected_amount_out: U256::from(980_000_000_000_000_000u128),
+                    min_amount_out: min_out,
+                    estimated_gas: 120_000,
+                    crossed_ticks: 0,
+                    split_index: 0,
+                }],
+                cow_netting: Vec::new(),
+                position_allocations: Vec::new(),
+                net_in_by_token: smallvec![(token_in, amount_in)],
+                net_out_by_token: smallvec![(token_out, U256::from(980_000_000_000_000_000u128))],
+                expected_gas_units: 120_000,
+                gas_cost_base: gas_fee_wei,
+                gas_cost_out_token: gas_fee_wei,
+                net_output_after_gas: U256::from(979_990_000_000_000_000u128),
+                price_impact_bps: 0,
+                telemetry: SolverTelemetry::default(),
+            },
+            revm_verified: RevmVerificationState::PendingSimulation,
+        };
+
+        let built = build_local_candidate_executable(&LocalCandidateBuildInput {
+            local_cand: &vault_cand,
+            snapshot: &snap,
+            contracts: &contracts,
+            chain,
+            sender,
+            token_in,
+            token_out,
+            amount_in,
+            expires_at: 1_740_000_600,
+        })
+        .map_err(|e| format!("ERC-4626 synthesis failed: {e}"))?;
+
+        if !built.requires_output_floor_guard() {
+            return Err(String::from(
+                "ERC-4626 route MUST set requires_output_floor_guard = true",
+            ));
+        }
+        let expected_floor = SwapOutputFloor {
+            recipient: sender,
+            token: token_out,
+            min_amount_out: min_out,
+            requires_external_guard: true,
+        };
+        if built.output_floors() != [expected_floor] {
+            return Err(format!(
+                "expected ERC-4626 output floor [{expected_floor:?}], got {:?}",
+                built.output_floors()
+            ));
+        }
+
+        // Verify EOA guard call encodes `BalanceFloorCheck` with exact `pre_bal + min_amount_out`!
+        let pre_bal = U256::from(200_000_000_000_000_000u128);
+        let guard_call = build_eoa_output_floor_guard_call(
+            guard_addr,
+            1_740_000_600,
+            vec![CodehashCheck {
+                target: vault_addr,
+                expectedHash: B256::repeat_byte(0x44),
+            }],
+            vec![BalanceFloorCheck {
+                token: vault_addr,
+                account: sender,
+                minPostBal: pre_bal.saturating_add(min_out),
+            }],
+        );
+        if guard_call.call_kind != CallKind::Call || guard_call.target != guard_addr {
+            return Err(format!("unexpected guard call metadata: {guard_call:?}"));
+        }
+        let guard_bytes = encode_lowering_call_calldata(&guard_call)
+            .map_err(|e| format!("encode guard call: {e}"))?;
+        let decoded_guard = decode_and_verify_guard_details(&guard_bytes)
+            .map_err(|e| format!("decode guard call: {e}"))?;
+        if decoded_guard.balance_floors
+            != vec![BalanceFloorCheck {
+                token: vault_addr,
+                account: sender,
+                minPostBal: pre_bal.saturating_add(min_out),
+            }]
+        {
+            return Err(format!(
+                "guard BalanceFloorCheck mismatch: {:?}",
+                decoded_guard.balance_floors
+            ));
+        }
+
+        let frames = [CallFrame {
+            depth: 1,
+            kind: CallFrameKind::Call,
+            caller: sender,
+            target: vault_addr,
+            bytecode_address: vault_addr,
+            codehash: B256::repeat_byte(0x44),
+            value: U256::ZERO,
+            gas_limit: 200_000,
+            gas_used: 90_000,
+            input: AlloyBytes::new(),
+            output: AlloyBytes::new(),
+            succeeded: true,
+            committed: true,
+        }];
+
+        // Realized output 900e15 < min_amount_out 950e15 MUST fail closed!
+        let under_floor_report = build_test_sim_report(
+            chain,
+            block_hash,
+            sender,
+            token_in,
+            token_out,
+            &format!("-{amount_in}"),
+            "+900000000000000000",
+            120_000,
+            gas_fee_wei,
+        );
+        if reconcile_local_candidate_simulation(&LocalReconcileInput {
+            local_cand: &vault_cand,
+            snapshot: &snap,
+            header_block_hash: block_hash,
+            sender,
+            token_in,
+            token_out,
+            expected_amount_in: amount_in,
+            output_floors: built.output_floors(),
+            report: &under_floor_report,
+            call_frames: &frames,
+        })
+        .is_ok()
+        {
+            return Err(String::from(
+                "P1 violation: ERC-4626 route with realized output below min_amount_out MUST fail closed",
+            ));
+        }
+
+        // Realized output 960e15 >= min_amount_out 950e15 passes cleanly!
+        let above_floor_report = build_test_sim_report(
+            chain,
+            block_hash,
+            sender,
+            token_in,
+            token_out,
+            &format!("-{amount_in}"),
+            "+960000000000000000",
+            120_000,
+            gas_fee_wei,
+        );
+        let ok_res = reconcile_local_candidate_simulation(&LocalReconcileInput {
+            local_cand: &vault_cand,
+            snapshot: &snap,
+            header_block_hash: block_hash,
+            sender,
+            token_in,
+            token_out,
+            expected_amount_in: amount_in,
+            output_floors: built.output_floors(),
+            report: &above_floor_report,
+            call_frames: &frames,
+        })
+        .map_err(|e| format!("valid ERC-4626 route above floor should pass: {e}"))?;
+        if !matches!(ok_res, RevmVerificationState::Verified { .. }) {
+            return Err(format!("expected Verified, got {ok_res:?}"));
         }
         Ok(())
     }
