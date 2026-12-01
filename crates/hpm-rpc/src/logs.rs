@@ -173,19 +173,29 @@ impl AdaptiveRangeCursor {
     ///
     /// Returns [`RpcError::ChunkLimitExhausted`] if `chunk_size` is already `1`.
     pub fn on_limit_exceeded(&mut self, detail: String) -> Result<(), RpcError> {
-        if self.chunk_size <= 1 {
+        let effective = self
+            .to_block
+            .saturating_sub(self.next_start)
+            .saturating_add(1)
+            .min(self.chunk_size);
+        if effective <= 1 {
             return Err(RpcError::ChunkLimitExhausted {
                 block: self.next_start,
                 detail,
             });
         }
-        let observed_upper = self.chunk_size.saturating_sub(1).max(1);
+        let observed_upper = effective.saturating_sub(1).max(1);
         self.soft_cap = Some(
             self.soft_cap
                 .map_or(observed_upper, |prev| prev.min(observed_upper)),
         );
         self.clean_streak = 0;
-        self.chunk_size = (self.chunk_size / 2).max(1);
+        let halved = (self.chunk_size / 2).max(1);
+        self.chunk_size = if halved >= effective {
+            (effective / 2).max(1)
+        } else {
+            halved
+        };
         Ok(())
     }
 }

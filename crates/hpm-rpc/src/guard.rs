@@ -3,6 +3,7 @@
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use alloy_transport_http::reqwest;
 use hpm_domain::Chain;
@@ -10,7 +11,14 @@ use url::Url;
 
 use crate::types::RpcError;
 
-/// Builds a hardened `reqwest::Client` for `erpc` transports (`Policy::none()`, `.no_proxy()`).
+/// Default TCP/TLS connect timeout applied to hardened `erpc` HTTP clients.
+pub const DEFAULT_ERPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default per-request HTTP timeout applied to hardened `erpc` HTTP clients.
+pub const DEFAULT_ERPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Builds a hardened `reqwest::Client` for `erpc` transports (`Policy::none()`, `.no_proxy()`,
+/// bounded connect and request timeouts).
 ///
 /// Disables HTTP redirects and implicit system environment proxies so an allowed gateway can never
 /// redirect traffic to an unapproved/banned origin or leak RPC calls via ambient proxy variables.
@@ -19,9 +27,32 @@ use crate::types::RpcError;
 ///
 /// Returns [`RpcError::TransportBuild`] if TLS or HTTP client initialization fails.
 pub fn build_strict_erpc_http_client() -> Result<reqwest::Client, RpcError> {
+    build_strict_erpc_http_client_with_timeouts(
+        DEFAULT_ERPC_CONNECT_TIMEOUT,
+        DEFAULT_ERPC_REQUEST_TIMEOUT,
+    )
+}
+
+/// Builds a hardened `reqwest::Client` for `erpc` transports with explicit connect and request
+/// timeouts (`Policy::none()`, `.no_proxy()`).
+///
+/// # Errors
+///
+/// Returns [`RpcError::TransportBuild`] if either timeout is zero or client initialization fails.
+pub fn build_strict_erpc_http_client_with_timeouts(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, RpcError> {
+    if connect_timeout.is_zero() || request_timeout.is_zero() {
+        return Err(RpcError::TransportBuild(
+            "eRPC connect and request timeouts must be non-zero".to_owned(),
+        ));
+    }
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
         .build()
         .map_err(|e| RpcError::TransportBuild(e.to_string()))
 }
@@ -202,6 +233,32 @@ pub struct ErpcConfig {
     endpoints: BTreeMap<Chain, Url>,
     policy: ErpcEndpointPolicy,
     path_mode: PathValidationMode,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+}
+
+fn redact_unparsed_url_for_error(raw: &str) -> String {
+    let without_fragment = raw.split('#').next().unwrap_or(raw);
+    let (base, has_query) = match without_fragment.split_once('?') {
+        Some((before, _)) => (before, true),
+        None => (without_fragment, false),
+    };
+    let redacted_authority = if let Some((scheme, rest)) = base.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(authority_end);
+        let safe_authority = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        format!("{scheme}://{safe_authority}{path}")
+    } else {
+        base.rsplit_once('@')
+            .map_or_else(|| base.to_owned(), |(_, tail)| tail.to_owned())
+    };
+    if has_query {
+        format!("{redacted_authority}?<redacted>")
+    } else {
+        redacted_authority
+    }
 }
 
 impl ErpcConfig {
@@ -234,7 +291,7 @@ impl ErpcConfig {
         for &chain in chains {
             let full = format!("{trimmed}/main/evm/{}", chain.chain_id().0);
             let url = Url::parse(&full).map_err(|e| RpcError::DisallowedEndpoint {
-                endpoint: full,
+                endpoint: redact_unparsed_url_for_error(&full),
                 reason: e.to_string(),
             })?;
             validate_erpc_url(
@@ -249,6 +306,8 @@ impl ErpcConfig {
             endpoints,
             policy,
             path_mode: PathValidationMode::RequireErpcChainPath,
+            connect_timeout: DEFAULT_ERPC_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_ERPC_REQUEST_TIMEOUT,
         })
     }
 
@@ -270,7 +329,21 @@ impl ErpcConfig {
             endpoints,
             policy,
             path_mode,
+            connect_timeout: DEFAULT_ERPC_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_ERPC_REQUEST_TIMEOUT,
         })
+    }
+
+    /// Overrides the HTTP connect and per-request timeouts used by [`crate::ErpcClient::new`].
+    #[must_use]
+    pub const fn with_timeouts(
+        mut self,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.request_timeout = request_timeout;
+        self
     }
 
     /// Borrows the validated chain -> endpoint map.
@@ -290,6 +363,18 @@ impl ErpcConfig {
     pub const fn path_mode(&self) -> PathValidationMode {
         self.path_mode
     }
+
+    /// Returns the configured HTTP connect timeout.
+    #[must_use]
+    pub const fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    /// Returns the configured per-request HTTP timeout.
+    #[must_use]
+    pub const fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
 }
 
 impl fmt::Debug for ErpcConfig {
@@ -303,6 +388,8 @@ impl fmt::Debug for ErpcConfig {
             .field("endpoints", &redacted)
             .field("policy", &self.policy)
             .field("path_mode", &self.path_mode)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("request_timeout", &self.request_timeout)
             .finish()
     }
 }
