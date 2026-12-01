@@ -1,11 +1,22 @@
-//! Multi-venue atomic swap-batch calldata lowering across all 9 routed protocol families
+//! Multi-venue swap-batch calldata lowering across all 9 routed protocol families
 //! (`UniV2`, `AeroV2`, `UniV3`, `AeroCl`, `CurveNg`, `Erc4626`, `Pendle`, `Balancer`, `UniV4`).
 //!
 //! Shared as the single canonical encoder between `hpm-lowering` and `bins/hpm-cli` (`plan
 //! --compare-1inch`), eliminating encoder drift and guaranteeing:
-//! - Explicit recipient delivery (`recipient = holder` on every terminal output leg, never
-//!   trapping output inside `Multicall3` — including Curve StableSwap-NG 5-arg
-//!   `exchange(int128,int128,uint256,uint256,address)`!).
+//! - **Zero allowance to permissionless public `Multicall3`**
+//!   (`0xcA11bde05977b3631167028862bE2a173976CA11`): canonical `Multicall3` is unconditionally
+//!   rejected as a token-pulling batch executor. EOA routes (`executor == holder`) lower to
+//!   holder-originated direct sequential calls (`DirectRawCall` / `DirectHolderSequence`) where
+//!   intermediate and final outputs remain strictly in `holder`'s custody at all times.
+//! - Explicit recipient delivery (`recipient = holder` on every terminal output leg, including
+//!   Curve StableSwap-NG 5-arg `exchange(int128,int128,uint256,uint256,address)`).
+//! - Exact intermediate-token quantity conservation across legs (rejecting double-spend of
+//!   intermediate outputs fail-closed).
+//! - Canonical Permit2 funding (`ERC20.approve(permit2, exact)` + `Permit2.approve(token, router,
+//!   u160(exact), u48(deadline))`) for Balancer V3 legs.
+//! - Explicit `requires_external_guard` tagging on [`SwapOutputFloor`] whenever an ERC-4626
+//!   `deposit`/`redeem` leg lacks an on-chain `minAmountOut` parameter so callers enforce every
+//!   floor fail-closed.
 //! - Exact-sum ERC-20 approvals capped strictly to the sum of leg inputs per `(token, spender)`
 //!   (`INV-DS-06`, never `U256::MAX`), with mandatory `approve(spender, 0)` reset prepended for
 //!   zero-reset tokens such as Ethereum Mainnet USDT.
@@ -15,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256, Uint, keccak256};
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256, Uint, address, keccak256};
 use alloy_sol_types::{SolCall, SolValue, sol};
 use bytes::Bytes;
 use hpm_domain::{AssetId, AssetKind, Chain};
@@ -29,6 +40,20 @@ use crate::spec::{
     ArgMutability, CallArg, CallArgRole, CallFailureMode, CallKind, CallerContextRequirement,
     LoweringCall, MAINNET_USDT_ADDRESS, ReturnCaptureMode,
 };
+
+/// Canonical Uniswap Permit2 allowance router address (`contracts/manifest.toml`: `permit2_eth`,
+/// `permit2_base`), required for Balancer V3 `RouterCommon` ERC-20 input settlement.
+pub const CANONICAL_PERMIT2_ADDRESS: Address = address!("000000000022D473030F116dDEE9F6B43aC78BA3");
+
+/// 4-byte selector for `Permit2.approve(address,address,uint160,uint48)` (`0x87517c45`).
+pub const PERMIT2_APPROVE_SELECTOR: [u8; 4] = approveCall::SELECTOR;
+
+/// Maximum unsigned 160-bit allowance accepted by `Permit2.approve` (`2^160 - 1`).
+const MAX_PERMIT2_AMOUNT_U160: U256 =
+    U256::from_limbs([u64::MAX, u64::MAX, 0x0000_0000_ffff_ffff, 0]);
+
+/// Maximum unsigned 48-bit expiration timestamp accepted by `Permit2.approve` (`2^48 - 1`).
+const MAX_PERMIT2_EXPIRATION_U48: u64 = (1u64 << 48) - 1;
 
 /// 4-byte selector for `UniswapV2Router02.swapExactTokensForTokens(uint256,uint256,address[],address,uint256)`.
 pub const UNIV2_SWAP_EXACT_TOKENS_SELECTOR: [u8; 4] = swapExactTokensForTokens_0Call::SELECTOR;
@@ -225,6 +250,9 @@ sol! {
 
     /// `UniversalRouter.execute(bytes,bytes[],uint256)`.
     function execute(bytes commands, bytes[] inputs, uint256 deadline) external payable;
+
+    /// Canonical `Permit2.approve(address token, address spender, uint160 amount, uint48 expiration)`.
+    function approve(address token, address spender, uint160 amount, uint48 expiration) external;
 }
 
 /// Errors returned when validating or encoding a multi-venue swap batch.
@@ -242,6 +270,17 @@ pub enum SwapBatchError {
     ZeroAddress {
         /// Human-readable role label (`holder`, `executor`, `router`, `pool`).
         label: &'static str,
+    },
+    /// Canonical permissionless public `Multicall3` was supplied as a batch `executor`.
+    ///
+    /// Granting ERC-20 allowance or emitting `transferFrom(holder, Multicall3, ...)` on
+    /// permissionless public `Multicall3` allows any third party to front-run and drain `holder`.
+    #[error(
+        "unsafe permissionless public Multicall3 ({executor:#x}) cannot be used as a token-pulling swap batch executor; use holder-originated direct calls (executor == holder) or a private holder-gated executor"
+    )]
+    UnsafePublicMulticall3Executor {
+        /// Rejected public `Multicall3` address.
+        executor: Address,
     },
     /// Top-level or per-leg input/output amount was zero or exceeded bounds.
     #[error("invalid swap amount at leg {leg_index}: {detail}")]
@@ -364,16 +403,21 @@ pub enum SwapVenueEncoding {
         /// `true` for `SY -> PT`, `false` for `PT -> SY`.
         sy_to_pt: bool,
     },
-    /// Balancer v3 router `swapSingleTokenExactIn`.
+    /// Balancer v3 router `swapSingleTokenExactIn` funded via canonical Permit2.
     ///
-    /// Note: Balancer v3's `swapSingleTokenExactIn` delivers output to `msg.sender`, so it is
-    /// permitted for single-leg direct EOA calls and intermediate hops inside `Multicall3`, and
-    /// fails closed for terminal legs inside `Multicall3` (preventing trapped output).
+    /// Standard Balancer v3 `RouterCommon` pulls ERC-20 input through canonical Permit2
+    /// (`0x000000000022D473030F116dDEE9F6B43aC78BA3`) via `ERC20.approve(permit2, exact)` +
+    /// `Permit2.approve(token, router, u160(exact), u48(deadline))`. Output is delivered directly
+    /// to `msg.sender`, so it is permitted for direct holder calls (`executor == holder`) and
+    /// intermediate hops on a private executor, and fails closed for terminal legs on a non-holder
+    /// executor.
     Balancer {
         /// Manifest-verified Balancer v3 router address.
         router: Address,
         /// Balancer pool address (`leg.pool_address`).
         pool: Address,
+        /// Manifest-verified canonical Permit2 contract address.
+        permit2: Address,
     },
     /// Uniswap v4 `UniversalRouter.execute([V4_SWAP], [abi.encode([SWAP_EXACT_IN_SINGLE, SETTLE, TAKE], ...)], deadline)`.
     UniV4 {
@@ -436,8 +480,9 @@ impl SwapVenueEncoding {
             | Self::AeroCl { .. }
             | Self::CurveNg { .. }
             | Self::Erc4626 { is_deposit: true }
-            | Self::Pendle { .. }
-            | Self::Balancer { .. } => LegFundingMode::ApproveSpender,
+            | Self::Pendle { .. } => LegFundingMode::ApproveSpender,
+            // Balancer V3 `RouterCommon` pulls ERC-20 input through canonical Permit2.
+            Self::Balancer { permit2, .. } => LegFundingMode::Permit2Allowance { permit2 },
             // `redeem(shares, receiver, owner)` burns directly from `owner == msg.sender`;
             // self-approving the vault share token is unnecessary and reverts on strict ERC-20s.
             Self::Erc4626 { is_deposit: false } => LegFundingMode::BurnFromCaller,
@@ -450,6 +495,7 @@ impl SwapVenueEncoding {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LegFundingMode {
     ApproveSpender,
+    Permit2Allowance { permit2: Address },
     BurnFromCaller,
     TransferToTarget,
 }
@@ -471,14 +517,16 @@ pub struct SwapBatchLeg {
     pub venue: SwapVenueEncoding,
 }
 
-/// Complete multi-venue swap batch plan translated into atomic calldata.
+/// Complete multi-venue swap batch plan translated into verified calldata.
 #[derive(Clone, Copy, Debug)]
 pub struct SwapBatchPlan<'a> {
     /// Target EVM chain.
     pub chain: Chain,
     /// Beneficial holder supplying input tokens and receiving all terminal output tokens.
     pub holder: Address,
-    /// Atomic batch executor (typically [`MULTICALL3_ADDRESS`]) used whenever batching is required.
+    /// Execution account: `plan.holder` for direct holder-originated sequential calls (recommended
+    /// for EOAs), OR a private holder-owned/holder-gated executor contract. Canonical public
+    /// `Multicall3` (`0xcA11bde05977b3631167028862bE2a173976CA11`) is strictly forbidden!
     pub executor: Address,
     /// Root input asset supplied by `holder`.
     pub token_in: AssetId,
@@ -499,7 +547,7 @@ pub struct SwapBatchPlan<'a> {
 pub struct SwapApprovalPlan {
     /// ERC-20 token contract address.
     pub token: Address,
-    /// Approved spender (router, pool, or vault).
+    /// Approved spender (router, pool, vault, or canonical Permit2).
     pub spender: Address,
     /// Exact sum of input amounts across all legs consuming `(token, spender)` (strictly `< U256::MAX`).
     pub exact_amount: U256,
@@ -507,25 +555,50 @@ pub struct SwapApprovalPlan {
     pub requires_zero_reset: bool,
 }
 
-/// Aggregated minimum terminal output delivered to `recipient` for guard/floor verification.
+/// Exact-sum canonical Permit2 allowance (`Permit2.approve(token, spender, uint160, uint48)`)
+/// required for Balancer V3 `RouterCommon` settlement (`INV-DS-06`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SwapOutputFloor {
-    /// Terminal recipient (`plan.holder`).
-    pub recipient: Address,
-    /// Terminal output asset.
-    pub token: AssetId,
-    /// Exact sum of `min_amount_out` across all terminal legs delivering `token` to `recipient`.
-    pub min_amount_out: U256,
+pub struct SwapPermit2ApprovalPlan {
+    /// Canonical Permit2 contract address (`0x000000000022D473030F116dDEE9F6B43aC78BA3`).
+    pub permit2: Address,
+    /// ERC-20 token contract address.
+    pub token: Address,
+    /// Approved venue router (e.g., Balancer V3 router).
+    pub spender: Address,
+    /// Exact sum of input amounts (verified `<= uint160::MAX`).
+    pub exact_amount: U256,
+    /// Permit2 expiration Unix timestamp (verified `1..=uint48::MAX`).
+    pub expiration: u64,
 }
 
-/// Result of lowering a [`SwapBatchPlan`] into verified atomic calldata.
+/// Aggregated minimum output delivered to `recipient` for guard/floor verification.
+///
+/// Whenever [`Self::requires_external_guard`] is `true` (e.g., ERC-4626 `deposit`/`redeem` calls,
+/// which carry no on-chain `minAmountOut` argument), callers **MUST** enforce this floor via an
+/// on-chain `HpmPostConditionGuard` `BalanceFloorCheck` and/or fail-closed post-simulation delta
+/// check, and MUST NEVER discard `output_floors`!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapOutputFloor {
+    /// Output recipient (`plan.holder` for terminal outputs and all direct-holder legs).
+    pub recipient: Address,
+    /// Output asset.
+    pub token: AssetId,
+    /// Exact sum of `min_amount_out` across all contributing legs delivering `token` to `recipient`.
+    pub min_amount_out: U256,
+    /// `true` whenever any contributing leg lacks an on-chain `minAmountOut` revert parameter
+    /// (such as ERC-4626 `deposit`/`redeem`) and therefore requires external guard/floor enforcement.
+    pub requires_external_guard: bool,
+}
+
+/// Result of lowering a [`SwapBatchPlan`] into verified swap calldata.
 #[expect(
     clippy::exhaustive_enums,
-    reason = "closed direct-single-call vs Multicall3 atomic swap batch result"
+    reason = "closed direct-single-call vs direct-holder-sequence vs private-executor-batch result"
 )]
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EncodedSwapBatch {
-    /// Single-leg swap invoked directly from `holder` without a Multicall3 wrapper.
+    /// Single-leg swap invoked directly from `holder` without an intermediary wrapper.
     DirectRawCall {
         /// Target router, pool, or vault address.
         target: Address,
@@ -539,12 +612,39 @@ pub enum EncodedSwapBatch {
         call: LoweringCall,
         /// Exact-sum ERC-20 approval(s) required from `holder` prior to this call (`INV-DS-06`).
         approvals: Vec<SwapApprovalPlan>,
-        /// Minimum terminal output delivered directly to `holder`.
+        /// Minimum output floor(s) delivered directly to `holder`.
         output_floors: Vec<SwapOutputFloor>,
+        /// `true` when at least one `output_floors` entry requires caller/guard enforcement (e.g.
+        /// ERC-4626 `deposit`/`redeem` lacking an on-chain `minAmountOut` parameter).
+        requires_output_floor_guard: bool,
     },
-    /// Multi-leg, split, multi-hop, or pre-funded swap batch executed atomically via `Multicall3`.
-    Multicall3 {
-        /// Ordered atomic calls: `transferFrom` + exact-sum `approve`s / pre-fund `transfer`s + swaps.
+    /// Multi-leg or multi-step swap sequence executed directly from `holder` (`msg.sender == holder`)
+    /// with ZERO allowance to permissionless public `Multicall3` and all intermediate/final tokens
+    /// remaining strictly in `holder`'s custody at all times.
+    DirectHolderSequence {
+        /// Ordered holder-originated calls: exact-sum `ERC20.approve` / `Permit2.approve` /
+        /// `ERC20.transfer` (`UniV4`) + venue swaps delivering directly to `holder`.
+        direct_calls: Vec<LoweringCall>,
+        /// Deduplicated 4-byte selectors per target address for `SealedCodePin` construction.
+        target_selectors: BTreeMap<Address, Vec<[u8; 4]>>,
+        /// Total native ETH forwarded across all calls.
+        total_native_value: U256,
+        /// Exact-sum ERC-20 approvals executed directly by `holder` (`INV-DS-06`).
+        approvals: Vec<SwapApprovalPlan>,
+        /// Exact-sum Permit2 allowances executed directly by `holder` (`INV-DS-06`).
+        permit2_approvals: Vec<SwapPermit2ApprovalPlan>,
+        /// Aggregated minimum output floor(s) delivered directly to `holder`.
+        output_floors: Vec<SwapOutputFloor>,
+        /// `true` when at least one `output_floors` entry requires caller/guard enforcement.
+        requires_output_floor_guard: bool,
+    },
+    /// Multi-leg atomic swap batch executed via an explicit private holder-owned / holder-gated
+    /// executor contract (strictly NEVER canonical public `Multicall3`).
+    PrivateExecutorBatch {
+        /// Verified private holder-gated executor address (`!= MULTICALL3_ADDRESS`).
+        executor: Address,
+        /// Ordered atomic calls: `transferFrom` + exact-sum approvals/transfers + swaps + residual
+        /// intermediate sweep to `holder`.
         calls: Vec<LoweringCall>,
         /// Deduplicated 4-byte selectors per target address for `SealedCodePin` construction.
         target_selectors: BTreeMap<Address, Vec<[u8; 4]>>,
@@ -552,9 +652,45 @@ pub enum EncodedSwapBatch {
         total_native_value: U256,
         /// Exact-sum ERC-20 approvals executed inside the batch (`INV-DS-06`).
         approvals: Vec<SwapApprovalPlan>,
-        /// Aggregated minimum terminal output delivered directly to `holder`.
+        /// Exact-sum Permit2 allowances executed inside the batch (`INV-DS-06`).
+        permit2_approvals: Vec<SwapPermit2ApprovalPlan>,
+        /// Aggregated minimum output floor(s) delivered to `holder`.
         output_floors: Vec<SwapOutputFloor>,
+        /// `true` when at least one `output_floors` entry requires caller/guard enforcement.
+        requires_output_floor_guard: bool,
     },
+}
+
+impl EncodedSwapBatch {
+    /// Returns all required output floors that callers must enforce (never silently discarded).
+    #[must_use]
+    pub fn output_floors(&self) -> &[SwapOutputFloor] {
+        match self {
+            Self::DirectRawCall { output_floors, .. }
+            | Self::DirectHolderSequence { output_floors, .. }
+            | Self::PrivateExecutorBatch { output_floors, .. } => output_floors,
+        }
+    }
+
+    /// Returns `true` if any leg lacks an on-chain `minAmountOut` revert parameter (e.g., ERC-4626)
+    /// and therefore requires explicit external guard / post-condition balance floor enforcement.
+    #[must_use]
+    pub const fn requires_output_floor_guard(&self) -> bool {
+        match self {
+            Self::DirectRawCall {
+                requires_output_floor_guard,
+                ..
+            }
+            | Self::DirectHolderSequence {
+                requires_output_floor_guard,
+                ..
+            }
+            | Self::PrivateExecutorBatch {
+                requires_output_floor_guard,
+                ..
+            } => *requires_output_floor_guard,
+        }
+    }
 }
 
 /// Stateless zero-`dyn` multi-venue swap-batch lowering namespace.
@@ -562,13 +698,15 @@ pub enum EncodedSwapBatch {
 pub struct SwapBatchLowering;
 
 impl SwapBatchLowering {
-    /// Translates a validated [`SwapBatchPlan`] into verified atomic calldata
-    /// ([`EncodedSwapBatch::DirectRawCall`] or [`EncodedSwapBatch::Multicall3`]).
+    /// Translates a validated [`SwapBatchPlan`] into verified calldata
+    /// ([`EncodedSwapBatch::DirectRawCall`], [`EncodedSwapBatch::DirectHolderSequence`], or
+    /// [`EncodedSwapBatch::PrivateExecutorBatch`]).
     ///
     /// # Errors
     ///
-    /// Returns [`SwapBatchError`] on empty legs, zero addresses, conservation mismatch, uncapped
-    /// approval overflow, unsafe multi-leg recipient semantics, or invalid venue parameters.
+    /// Returns [`SwapBatchError`] on empty legs, zero addresses, unsafe public `Multicall3`
+    /// executor, conservation mismatch, uncapped approval overflow, unsafe multi-leg recipient
+    /// semantics, or invalid venue/Permit2 parameters.
     pub fn encode_route_plan_calls(
         plan: &SwapBatchPlan<'_>,
     ) -> Result<EncodedSwapBatch, SwapBatchError> {
@@ -589,7 +727,7 @@ pub fn resolve_manifest_router(
         .map(|c| c.address)
 }
 
-/// Translates a validated [`SwapBatchPlan`] into verified atomic calldata across all 9 routed
+/// Translates a validated [`SwapBatchPlan`] into verified calldata across all 9 routed
 /// protocol families (`UniV2`, `AeroV2`, `UniV3`, `AeroCl`, `CurveNg`, `Erc4626`, `Pendle`,
 /// `Balancer`, `UniV4`).
 ///
@@ -599,19 +737,27 @@ pub fn resolve_manifest_router(
 pub fn encode_route_plan_calls(
     plan: &SwapBatchPlan<'_>,
 ) -> Result<EncodedSwapBatch, SwapBatchError> {
-    validate_plan_invariants(plan)?;
-
+    let ledger = validate_plan_invariants(plan)?;
     let in_addr = erc20_addr(plan.token_in, 0)?;
 
-    // Single-leg optimization: invoke directly from `holder` whenever the venue does not require
-    // an atomic `transferFrom -> execute` pre-funding sequence (i.e. all venues except `UniV4`).
-    if let [single] = plan.legs
-        && single.venue.funding_mode() != LegFundingMode::TransferToTarget
-    {
-        return encode_single_direct_leg(plan, single);
+    if plan.executor == plan.holder {
+        // Direct holder EOA execution: single-leg venues that require at most a standard ERC-20
+        // approval (or self-burn on ERC-4626 redeem) emit `DirectRawCall`; multi-leg routes,
+        // Balancer V3 (ERC20.approve(permit2) + Permit2.approve(router) + swap), and UniV4
+        // (ERC20.transfer + UniversalRouter.execute) emit `DirectHolderSequence` directly from
+        // `holder` with ZERO allowance to public `Multicall3`!
+        if let [single] = plan.legs
+            && matches!(
+                single.venue.funding_mode(),
+                LegFundingMode::ApproveSpender | LegFundingMode::BurnFromCaller
+            )
+        {
+            return encode_single_direct_leg(plan, single);
+        }
+        return encode_direct_holder_sequence(plan);
     }
 
-    encode_multicall3_batch(plan, in_addr)
+    encode_private_executor_batch(plan, in_addr, &ledger)
 }
 
 fn encode_single_direct_leg(
@@ -625,11 +771,14 @@ fn encode_single_direct_leg(
         .ok_or_else(|| SwapBatchError::CalldataEncoding {
             detail: "encoded swap leg missing selector".to_owned(),
         })?;
-    let approvals = collect_exact_approvals(plan.chain, plan.legs, plan.zero_reset_tokens)?;
+    let (approvals, _permit2_approvals) =
+        collect_exact_approvals(plan.chain, plan.legs, plan.deadline, plan.zero_reset_tokens)?;
+    let requires_external_guard = matches!(single.venue, SwapVenueEncoding::Erc4626 { .. });
     let output_floors = vec![SwapOutputFloor {
         recipient: plan.holder,
         token: single.token_out,
         min_amount_out: single.min_amount_out,
+        requires_external_guard,
     }];
     Ok(EncodedSwapBatch::DirectRawCall {
         target: leg_call.target,
@@ -639,27 +788,89 @@ fn encode_single_direct_leg(
         call: leg_call,
         approvals,
         output_floors,
+        requires_output_floor_guard: requires_external_guard,
     })
 }
 
-fn encode_multicall3_batch(
+fn encode_direct_holder_sequence(
+    plan: &SwapBatchPlan<'_>,
+) -> Result<EncodedSwapBatch, SwapBatchError> {
+    let (approvals, permit2_approvals) =
+        collect_exact_approvals(plan.chain, plan.legs, plan.deadline, plan.zero_reset_tokens)?;
+    let approval_map = index_erc20_approvals(&approvals);
+    let permit2_map = index_permit2_approvals(&permit2_approvals);
+    let mut emitted_erc20: BTreeSet<(Address, Address)> = BTreeSet::new();
+    let mut emitted_permit2: BTreeSet<(Address, Address, Address)> = BTreeSet::new();
+
+    let mut direct_calls = Vec::with_capacity(plan.legs.len().saturating_mul(3));
+    let mut target_selectors: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
+    let mut total_native_value = U256::ZERO;
+    let mut floor_acc = OutputFloorAccumulator::default();
+
+    for (leg_idx, leg) in plan.legs.iter().enumerate() {
+        // Direct holder execution delivers BOTH intermediate and terminal outputs directly to
+        // `plan.holder` so funds and any favorable slippage surplus remain strictly in `holder`'s
+        // custody at all times.
+        let leg_call = encode_swap_leg_call(leg_idx, leg, plan.holder, plan.holder, plan.deadline)?;
+        let leg_in_addr = erc20_addr(leg.token_in, leg_idx)?;
+
+        emit_leg_funding_calls(
+            leg,
+            leg_in_addr,
+            leg_call.target,
+            &approval_map,
+            &permit2_map,
+            &mut emitted_erc20,
+            &mut emitted_permit2,
+            &mut target_selectors,
+            &mut direct_calls,
+        );
+
+        if let Some(sel) = leg_call.selector {
+            record_selector(&mut target_selectors, leg_call.target, sel);
+        }
+        total_native_value = total_native_value
+            .checked_add(leg_call.native_value)
+            .ok_or_else(|| SwapBatchError::InvalidAmount {
+                leg_index: leg_idx,
+                detail: "total native ETH value overflowed U256".to_owned(),
+            })?;
+        floor_acc.record_leg(leg_idx, leg, plan.token_out, plan.holder)?;
+        direct_calls.push(leg_call);
+    }
+
+    let output_floors = floor_acc.finish();
+    let requires_output_floor_guard = output_floors.iter().any(|f| f.requires_external_guard);
+
+    Ok(EncodedSwapBatch::DirectHolderSequence {
+        direct_calls,
+        target_selectors,
+        total_native_value,
+        approvals,
+        permit2_approvals,
+        output_floors,
+        requires_output_floor_guard,
+    })
+}
+
+fn encode_private_executor_batch(
     plan: &SwapBatchPlan<'_>,
     in_addr: Address,
+    ledger: &ValidatedBatchLedger,
 ) -> Result<EncodedSwapBatch, SwapBatchError> {
-    let approvals = collect_exact_approvals(plan.chain, plan.legs, plan.zero_reset_tokens)?;
-    let approval_map: BTreeMap<(Address, Address), SwapApprovalPlan> = approvals
-        .iter()
-        .copied()
-        .map(|a| ((a.token, a.spender), a))
-        .collect();
-    let mut emitted_approvals: BTreeSet<(Address, Address)> = BTreeSet::new();
+    let (approvals, permit2_approvals) =
+        collect_exact_approvals(plan.chain, plan.legs, plan.deadline, plan.zero_reset_tokens)?;
+    let approval_map = index_erc20_approvals(&approvals);
+    let permit2_map = index_permit2_approvals(&permit2_approvals);
+    let mut emitted_erc20: BTreeSet<(Address, Address)> = BTreeSet::new();
+    let mut emitted_permit2: BTreeSet<(Address, Address, Address)> = BTreeSet::new();
 
     let mut calls = Vec::with_capacity(plan.legs.len().saturating_mul(3).saturating_add(1));
     let mut target_selectors: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
     let mut total_native_value = U256::ZERO;
-    let mut terminal_min_out = U256::ZERO;
+    let mut floor_acc = OutputFloorAccumulator::default();
 
-    // 1. Pull exact `total_amount_in` from `holder` into `executor`.
+    // 1. Pull exact `total_amount_in` from `holder` into the private holder-gated `executor`.
     record_selector(&mut target_selectors, in_addr, ERC20_TRANSFER_FROM_SELECTOR);
     calls.push(build_erc20_transfer_from_call(
         in_addr,
@@ -668,13 +879,10 @@ fn encode_multicall3_batch(
         plan.total_amount_in,
     ));
 
-    // 2. Emit exact-sum approvals / pre-fund transfers and swap legs in topological order.
+    // 2. Emit exact-sum approvals / Permit2 approvals / pre-fund transfers and swap legs in order.
     for (leg_idx, leg) in plan.legs.iter().enumerate() {
         let is_terminal = leg.token_out == plan.token_out;
-        if is_terminal
-            && matches!(leg.venue, SwapVenueEncoding::Balancer { .. })
-            && plan.executor != plan.holder
-        {
+        if is_terminal && matches!(leg.venue, SwapVenueEncoding::Balancer { .. }) {
             return Err(SwapBatchError::UnsupportedMultiLegRecipient { venue: "balancer" });
         }
 
@@ -692,7 +900,9 @@ fn encode_multicall3_batch(
             leg_in_addr,
             leg_call.target,
             &approval_map,
-            &mut emitted_approvals,
+            &permit2_map,
+            &mut emitted_erc20,
+            &mut emitted_permit2,
             &mut target_selectors,
             &mut calls,
         );
@@ -706,59 +916,153 @@ fn encode_multicall3_batch(
                 leg_index: leg_idx,
                 detail: "total native ETH value overflowed U256".to_owned(),
             })?;
-        if is_terminal {
-            terminal_min_out = terminal_min_out
-                .checked_add(leg.min_amount_out)
-                .ok_or_else(|| SwapBatchError::InvalidAmount {
-                    leg_index: leg_idx,
-                    detail: "terminal min_amount_out sum overflowed U256".to_owned(),
-                })?;
-        }
+        floor_acc.record_leg(leg_idx, leg, plan.token_out, leg_recipient)?;
         calls.push(leg_call);
     }
 
-    let output_floors = vec![SwapOutputFloor {
-        recipient: plan.holder,
-        token: plan.token_out,
-        min_amount_out: terminal_min_out,
-    }];
+    // 3. Sweep any guaranteed unconsumed intermediate minimum back to `plan.holder` so static
+    //    intermediate residual balances are never stranded on the private executor.
+    for (&inter_addr, &remaining_min) in &ledger.remaining_intermediate {
+        if !remaining_min.is_zero() {
+            record_selector(&mut target_selectors, inter_addr, ERC20_TRANSFER_SELECTOR);
+            calls.push(build_erc20_transfer_call(
+                inter_addr,
+                plan.holder,
+                remaining_min,
+            ));
+        }
+    }
 
-    Ok(EncodedSwapBatch::Multicall3 {
+    let output_floors = floor_acc.finish();
+    let requires_output_floor_guard = output_floors.iter().any(|f| f.requires_external_guard);
+
+    Ok(EncodedSwapBatch::PrivateExecutorBatch {
+        executor: plan.executor,
         calls,
         target_selectors,
         total_native_value,
         approvals,
+        permit2_approvals,
         output_floors,
+        requires_output_floor_guard,
     })
 }
 
+#[derive(Default)]
+struct OutputFloorAccumulator {
+    entries: BTreeMap<(Address, AssetId), (U256, bool)>,
+}
+
+impl OutputFloorAccumulator {
+    fn record_leg(
+        &mut self,
+        leg_idx: usize,
+        leg: &SwapBatchLeg,
+        plan_token_out: AssetId,
+        recipient: Address,
+    ) -> Result<(), SwapBatchError> {
+        let is_terminal = leg.token_out == plan_token_out;
+        let is_erc4626 = matches!(leg.venue, SwapVenueEncoding::Erc4626 { .. });
+        if !is_terminal && !is_erc4626 {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .entry((recipient, leg.token_out))
+            .or_insert((U256::ZERO, false));
+        entry.0 = entry.0.checked_add(leg.min_amount_out).ok_or_else(|| {
+            SwapBatchError::InvalidAmount {
+                leg_index: leg_idx,
+                detail: "output floor min_amount_out sum overflowed U256".to_owned(),
+            }
+        })?;
+        if is_erc4626 {
+            entry.1 = true;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Vec<SwapOutputFloor> {
+        self.entries
+            .into_iter()
+            .map(
+                |((recipient, token), (min_amount_out, requires_external_guard))| SwapOutputFloor {
+                    recipient,
+                    token,
+                    min_amount_out,
+                    requires_external_guard,
+                },
+            )
+            .collect()
+    }
+}
+
+fn index_erc20_approvals(
+    approvals: &[SwapApprovalPlan],
+) -> BTreeMap<(Address, Address), SwapApprovalPlan> {
+    approvals
+        .iter()
+        .copied()
+        .map(|a| ((a.token, a.spender), a))
+        .collect()
+}
+
+fn index_permit2_approvals(
+    permit2_approvals: &[SwapPermit2ApprovalPlan],
+) -> BTreeMap<(Address, Address, Address), SwapPermit2ApprovalPlan> {
+    permit2_approvals
+        .iter()
+        .copied()
+        .map(|p| ((p.token, p.permit2, p.spender), p))
+        .collect()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits coalesced ERC-20, Permit2, or UniV4 transfer funding calls in place"
+)]
 fn emit_leg_funding_calls(
     leg: &SwapBatchLeg,
     leg_in_addr: Address,
     target: Address,
     approval_map: &BTreeMap<(Address, Address), SwapApprovalPlan>,
-    emitted_approvals: &mut BTreeSet<(Address, Address)>,
+    permit2_map: &BTreeMap<(Address, Address, Address), SwapPermit2ApprovalPlan>,
+    emitted_erc20: &mut BTreeSet<(Address, Address)>,
+    emitted_permit2: &mut BTreeSet<(Address, Address, Address)>,
     target_selectors: &mut BTreeMap<Address, Vec<[u8; 4]>>,
     calls: &mut Vec<LoweringCall>,
 ) {
     match leg.venue.funding_mode() {
         LegFundingMode::ApproveSpender => {
-            let key = (leg_in_addr, target);
-            if emitted_approvals.insert(key)
-                && let Some(appr) = approval_map.get(&key)
+            emit_erc20_approval_if_needed(
+                leg_in_addr,
+                target,
+                approval_map,
+                emitted_erc20,
+                target_selectors,
+                calls,
+            );
+        }
+        LegFundingMode::Permit2Allowance { permit2 } => {
+            emit_erc20_approval_if_needed(
+                leg_in_addr,
+                permit2,
+                approval_map,
+                emitted_erc20,
+                target_selectors,
+                calls,
+            );
+            let p2_key = (leg_in_addr, permit2, target);
+            if emitted_permit2.insert(p2_key)
+                && let Some(p2) = permit2_map.get(&p2_key)
             {
-                record_selector(target_selectors, appr.token, ERC20_APPROVE_SELECTOR);
-                if appr.requires_zero_reset {
-                    calls.push(build_erc20_approve_call(
-                        appr.token,
-                        appr.spender,
-                        U256::ZERO,
-                    ));
-                }
-                calls.push(build_erc20_approve_call(
-                    appr.token,
-                    appr.spender,
-                    appr.exact_amount,
+                record_selector(target_selectors, p2.permit2, PERMIT2_APPROVE_SELECTOR);
+                calls.push(build_permit2_approve_call(
+                    p2.permit2,
+                    p2.token,
+                    p2.spender,
+                    p2.exact_amount,
+                    p2.expiration,
                 ));
             }
         }
@@ -774,19 +1078,40 @@ fn emit_leg_funding_calls(
     }
 }
 
-/// Encodes a single [`SwapBatchLeg`] into a typed [`LoweringCall`] with pinned security roles
-/// (`CallArgRole::Recipient`, `TokenAddress`, `BoundedAmount`, `MinOutput`, `Deadline`).
-///
-/// # Errors
-///
-/// Returns [`SwapBatchError`] on invalid addresses, zero amounts, or out-of-range ABI parameters.
-pub fn encode_swap_leg_call(
+fn emit_erc20_approval_if_needed(
+    token: Address,
+    spender: Address,
+    approval_map: &BTreeMap<(Address, Address), SwapApprovalPlan>,
+    emitted_erc20: &mut BTreeSet<(Address, Address)>,
+    target_selectors: &mut BTreeMap<Address, Vec<[u8; 4]>>,
+    calls: &mut Vec<LoweringCall>,
+) {
+    let key = (token, spender);
+    if emitted_erc20.insert(key)
+        && let Some(appr) = approval_map.get(&key)
+    {
+        record_selector(target_selectors, appr.token, ERC20_APPROVE_SELECTOR);
+        if appr.requires_zero_reset {
+            calls.push(build_erc20_approve_call(
+                appr.token,
+                appr.spender,
+                U256::ZERO,
+            ));
+        }
+        calls.push(build_erc20_approve_call(
+            appr.token,
+            appr.spender,
+            appr.exact_amount,
+        ));
+    }
+}
+
+fn validate_swap_leg_call_inputs(
     leg_index: usize,
     leg: &SwapBatchLeg,
     recipient: Address,
     owner: Address,
-    deadline: u64,
-) -> Result<LoweringCall, SwapBatchError> {
+) -> Result<(Address, Address), SwapBatchError> {
     if recipient.is_zero() {
         return Err(SwapBatchError::ZeroAddress { label: "recipient" });
     }
@@ -816,6 +1141,23 @@ pub fn encode_swap_leg_call(
             detail: "leg token_in and token_out must be distinct".to_owned(),
         });
     }
+    Ok((in_addr, out_addr))
+}
+
+/// Encodes a single [`SwapBatchLeg`] into a typed [`LoweringCall`] with pinned security roles
+/// (`CallArgRole::Recipient`, `TokenAddress`, `BoundedAmount`, `MinOutput`, `Deadline`).
+///
+/// # Errors
+///
+/// Returns [`SwapBatchError`] on invalid addresses, zero amounts, or out-of-range ABI parameters.
+pub fn encode_swap_leg_call(
+    leg_index: usize,
+    leg: &SwapBatchLeg,
+    recipient: Address,
+    owner: Address,
+    deadline: u64,
+) -> Result<LoweringCall, SwapBatchError> {
+    let (in_addr, out_addr) = validate_swap_leg_call_inputs(leg_index, leg, recipient, owner)?;
 
     match leg.venue {
         SwapVenueEncoding::UniV2 { router } => encode_univ2_leg(
@@ -860,9 +1202,13 @@ pub fn encode_swap_leg_call(
             market,
             sy_to_pt,
         } => encode_pendle_leg(leg_index, leg, recipient, router, market, sy_to_pt),
-        SwapVenueEncoding::Balancer { router, pool } => {
-            encode_balancer_leg(leg_index, leg, in_addr, out_addr, deadline, router, pool)
-        }
+        SwapVenueEncoding::Balancer {
+            router,
+            pool,
+            permit2,
+        } => encode_balancer_leg(
+            leg_index, leg, in_addr, out_addr, deadline, router, pool, permit2,
+        ),
         SwapVenueEncoding::UniV4 {
             universal_router,
             currency0,
@@ -1121,6 +1467,10 @@ fn encode_pendle_leg(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit Balancer v3 leg fields avoid temporary wrapper allocation"
+)]
 fn encode_balancer_leg(
     leg_index: usize,
     leg: &SwapBatchLeg,
@@ -1129,9 +1479,12 @@ fn encode_balancer_leg(
     deadline: u64,
     router: Address,
     pool: Address,
+    permit2: Address,
 ) -> Result<LoweringCall, SwapBatchError> {
     require_nonzero_venue_addr(router, leg_index, "balancer", "router")?;
     require_nonzero_venue_addr(pool, leg_index, "balancer", "pool")?;
+    validate_canonical_permit2(leg_index, permit2)?;
+    validate_permit2_bounds(leg_index, leg.amount_in, deadline)?;
     Ok(build_call(
         router,
         BALANCER_V3_SWAP_SINGLE_EXACT_IN_SELECTOR,
@@ -1310,7 +1663,11 @@ fn encode_univ4_leg_call(
     ))
 }
 
-fn validate_plan_invariants(plan: &SwapBatchPlan<'_>) -> Result<(), SwapBatchError> {
+struct ValidatedBatchLedger {
+    remaining_intermediate: BTreeMap<Address, U256>,
+}
+
+fn validate_plan_header(plan: &SwapBatchPlan<'_>) -> Result<(), SwapBatchError> {
     if plan.legs.is_empty() {
         return Err(SwapBatchError::EmptyLegs);
     }
@@ -1319,6 +1676,11 @@ fn validate_plan_invariants(plan: &SwapBatchPlan<'_>) -> Result<(), SwapBatchErr
     }
     if plan.executor.is_zero() {
         return Err(SwapBatchError::ZeroAddress { label: "executor" });
+    }
+    if plan.executor == MULTICALL3_ADDRESS {
+        return Err(SwapBatchError::UnsafePublicMulticall3Executor {
+            executor: plan.executor,
+        });
     }
     if plan.total_amount_in.is_zero() {
         return Err(SwapBatchError::InvalidAmount {
@@ -1338,36 +1700,23 @@ fn validate_plan_invariants(plan: &SwapBatchPlan<'_>) -> Result<(), SwapBatchErr
             detail: "plan token_in and token_out must be distinct".to_owned(),
         });
     }
+    Ok(())
+}
+
+fn validate_plan_invariants(
+    plan: &SwapBatchPlan<'_>,
+) -> Result<ValidatedBatchLedger, SwapBatchError> {
+    validate_plan_header(plan)?;
 
     let mut root_in_sum = U256::ZERO;
-    let mut produced_tokens: BTreeSet<AssetId> = BTreeSet::new();
+    let mut available_intermediate: BTreeMap<Address, U256> = BTreeMap::new();
     let mut has_terminal_leg = false;
 
     for (leg_idx, leg) in plan.legs.iter().enumerate() {
-        if leg.token_in.chain != plan.chain || leg.token_out.chain != plan.chain {
-            return Err(SwapBatchError::InvalidToken {
-                leg_index: leg_idx,
-                detail: "leg token chain disagrees with plan.chain".to_owned(),
-            });
-        }
-        if leg.token_in == leg.token_out {
-            return Err(SwapBatchError::InvalidToken {
-                leg_index: leg_idx,
-                detail: "leg cannot swap a token into itself".to_owned(),
-            });
-        }
-        if leg.amount_in.is_zero() {
-            return Err(SwapBatchError::InvalidAmount {
-                leg_index: leg_idx,
-                detail: "leg amount_in must be > 0".to_owned(),
-            });
-        }
-        if leg.min_amount_out.is_zero() {
-            return Err(SwapBatchError::InvalidAmount {
-                leg_index: leg_idx,
-                detail: "leg min_amount_out must be > 0".to_owned(),
-            });
-        }
+        validate_leg_basics(leg_idx, leg, plan)?;
+        let leg_in_addr = erc20_addr(leg.token_in, leg_idx)?;
+        let leg_out_addr = erc20_addr(leg.token_out, leg_idx)?;
+
         if leg.token_in == plan.token_in {
             root_in_sum = root_in_sum.checked_add(leg.amount_in).ok_or_else(|| {
                 SwapBatchError::InvalidAmount {
@@ -1375,18 +1724,46 @@ fn validate_plan_invariants(plan: &SwapBatchPlan<'_>) -> Result<(), SwapBatchErr
                     detail: "root input sum overflowed U256".to_owned(),
                 }
             })?;
-        } else if !produced_tokens.contains(&leg.token_in) {
+        } else {
+            let observed = available_intermediate
+                .get(&leg_in_addr)
+                .copied()
+                .unwrap_or(U256::ZERO);
+            let Some(remaining) = observed.checked_sub(leg.amount_in) else {
+                return Err(SwapBatchError::ConservationMismatch {
+                    detail: format!(
+                        "leg {leg_idx} consumes {} of intermediate token {leg_in_addr:#x}, exceeding available quantity {observed} produced by earlier legs",
+                        leg.amount_in
+                    ),
+                });
+            };
+            if let Some(slot) = available_intermediate.get_mut(&leg_in_addr) {
+                *slot = remaining;
+            }
+        }
+
+        if leg.token_out == plan.token_in {
             return Err(SwapBatchError::ConservationMismatch {
                 detail: format!(
-                    "leg {leg_idx} consumes intermediate token {} not produced by any earlier leg",
-                    leg.token_in
+                    "leg {leg_idx} cycles output back into root input token {}",
+                    plan.token_in
                 ),
             });
         }
         if leg.token_out == plan.token_out {
             has_terminal_leg = true;
         } else {
-            produced_tokens.insert(leg.token_out);
+            let entry = available_intermediate
+                .entry(leg_out_addr)
+                .or_insert(U256::ZERO);
+            *entry = entry.checked_add(leg.min_amount_out).ok_or_else(|| {
+                SwapBatchError::InvalidAmount {
+                    leg_index: leg_idx,
+                    detail: format!(
+                        "intermediate output sum overflowed U256 for {leg_out_addr:#x}"
+                    ),
+                }
+            })?;
         }
     }
 
@@ -1406,43 +1783,168 @@ fn validate_plan_invariants(plan: &SwapBatchPlan<'_>) -> Result<(), SwapBatchErr
             ),
         });
     }
+    Ok(ValidatedBatchLedger {
+        remaining_intermediate: available_intermediate,
+    })
+}
+
+fn validate_leg_basics(
+    leg_idx: usize,
+    leg: &SwapBatchLeg,
+    plan: &SwapBatchPlan<'_>,
+) -> Result<(), SwapBatchError> {
+    if leg.token_in.chain != plan.chain || leg.token_out.chain != plan.chain {
+        return Err(SwapBatchError::InvalidToken {
+            leg_index: leg_idx,
+            detail: "leg token chain disagrees with plan.chain".to_owned(),
+        });
+    }
+    if leg.token_in == leg.token_out {
+        return Err(SwapBatchError::InvalidToken {
+            leg_index: leg_idx,
+            detail: "leg cannot swap a token into itself".to_owned(),
+        });
+    }
+    if leg.amount_in.is_zero() {
+        return Err(SwapBatchError::InvalidAmount {
+            leg_index: leg_idx,
+            detail: "leg amount_in must be > 0".to_owned(),
+        });
+    }
+    if leg.min_amount_out.is_zero() {
+        return Err(SwapBatchError::InvalidAmount {
+            leg_index: leg_idx,
+            detail: "leg min_amount_out must be > 0".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_canonical_permit2(leg_index: usize, permit2: Address) -> Result<(), SwapBatchError> {
+    if permit2.is_zero() {
+        return Err(SwapBatchError::InvalidVenueParams {
+            leg_index,
+            venue: "balancer",
+            detail: "canonical Permit2 contract address is required (address(0) refused)"
+                .to_owned(),
+        });
+    }
+    if permit2 != CANONICAL_PERMIT2_ADDRESS {
+        return Err(SwapBatchError::InvalidVenueParams {
+            leg_index,
+            venue: "balancer",
+            detail: format!(
+                "Balancer V3 Permit2 address {permit2:#x} does not match canonical Permit2 {CANONICAL_PERMIT2_ADDRESS:#x}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_permit2_bounds(
+    leg_index: usize,
+    amount: U256,
+    expiration: u64,
+) -> Result<(), SwapBatchError> {
+    if amount > MAX_PERMIT2_AMOUNT_U160 {
+        return Err(SwapBatchError::InvalidAmount {
+            leg_index,
+            detail: format!(
+                "Permit2 allowance amount {amount} exceeds uint160::MAX ({MAX_PERMIT2_AMOUNT_U160})"
+            ),
+        });
+    }
+    if expiration == 0 || expiration > MAX_PERMIT2_EXPIRATION_U48 {
+        return Err(SwapBatchError::InvalidAmount {
+            leg_index,
+            detail: format!(
+                "Permit2 expiration {expiration} outside valid uint48 range (1..={MAX_PERMIT2_EXPIRATION_U48})"
+            ),
+        });
+    }
     Ok(())
 }
 
 fn collect_exact_approvals(
     chain: Chain,
     legs: &[SwapBatchLeg],
+    deadline: u64,
     zero_reset_tokens: &BTreeSet<(Chain, Address)>,
-) -> Result<Vec<SwapApprovalPlan>, SwapBatchError> {
-    let mut totals: BTreeMap<(Address, Address), U256> = BTreeMap::new();
+) -> Result<(Vec<SwapApprovalPlan>, Vec<SwapPermit2ApprovalPlan>), SwapBatchError> {
+    let mut erc20_totals: BTreeMap<(Address, Address), U256> = BTreeMap::new();
+    let mut permit2_totals: BTreeMap<(Address, Address, Address), (U256, usize)> = BTreeMap::new();
+
     for (leg_idx, leg) in legs.iter().enumerate() {
-        if leg.venue.funding_mode() != LegFundingMode::ApproveSpender {
-            continue;
+        match leg.venue.funding_mode() {
+            LegFundingMode::ApproveSpender => {
+                let token = erc20_addr(leg.token_in, leg_idx)?;
+                let spender = leg.venue.target(leg.pool_address);
+                accumulate_bounded_approval(&mut erc20_totals, token, spender, leg.amount_in)?;
+            }
+            LegFundingMode::Permit2Allowance { permit2 } => {
+                validate_canonical_permit2(leg_idx, permit2)?;
+                let token = erc20_addr(leg.token_in, leg_idx)?;
+                let router = leg.venue.target(leg.pool_address);
+                // 1. ERC-20 approval targets canonical Permit2 (NEVER directly Balancer V3 router!)
+                accumulate_bounded_approval(&mut erc20_totals, token, permit2, leg.amount_in)?;
+                // 2. Permit2 allowance targets Balancer V3 router (strictly <= uint160::MAX)
+                let entry = permit2_totals
+                    .entry((token, permit2, router))
+                    .or_insert((U256::ZERO, leg_idx));
+                let next = entry.0.checked_add(leg.amount_in).ok_or(
+                    SwapBatchError::ApprovalCapViolation {
+                        token,
+                        spender: router,
+                    },
+                )?;
+                validate_permit2_bounds(leg_idx, next, deadline)?;
+                entry.0 = next;
+            }
+            LegFundingMode::BurnFromCaller | LegFundingMode::TransferToTarget => {}
         }
-        let token = erc20_addr(leg.token_in, leg_idx)?;
-        let spender = leg.venue.target(leg.pool_address);
-        let entry = totals.entry((token, spender)).or_insert(U256::ZERO);
-        let next = entry
-            .checked_add(leg.amount_in)
-            .ok_or(SwapBatchError::ApprovalCapViolation { token, spender })?;
-        if next == U256::MAX {
-            return Err(SwapBatchError::ApprovalCapViolation { token, spender });
-        }
-        *entry = next;
     }
 
-    let mut out = Vec::with_capacity(totals.len());
-    for ((token, spender), exact_amount) in totals {
+    let mut approvals = Vec::with_capacity(erc20_totals.len());
+    for ((token, spender), exact_amount) in erc20_totals {
         let requires_zero_reset = zero_reset_tokens.contains(&(chain, token))
             || (chain == Chain::EthereumMainnet && token == MAINNET_USDT_ADDRESS);
-        out.push(SwapApprovalPlan {
+        approvals.push(SwapApprovalPlan {
             token,
             spender,
             exact_amount,
             requires_zero_reset,
         });
     }
-    Ok(out)
+
+    let mut permit2_approvals = Vec::with_capacity(permit2_totals.len());
+    for ((token, permit2, spender), (exact_amount, _)) in permit2_totals {
+        permit2_approvals.push(SwapPermit2ApprovalPlan {
+            permit2,
+            token,
+            spender,
+            exact_amount,
+            expiration: deadline,
+        });
+    }
+
+    Ok((approvals, permit2_approvals))
+}
+
+fn accumulate_bounded_approval(
+    totals: &mut BTreeMap<(Address, Address), U256>,
+    token: Address,
+    spender: Address,
+    amount: U256,
+) -> Result<(), SwapBatchError> {
+    let entry = totals.entry((token, spender)).or_insert(U256::ZERO);
+    let next = entry
+        .checked_add(amount)
+        .ok_or(SwapBatchError::ApprovalCapViolation { token, spender })?;
+    if next == U256::MAX {
+        return Err(SwapBatchError::ApprovalCapViolation { token, spender });
+    }
+    *entry = next;
+    Ok(())
 }
 
 fn erc20_addr(asset: AssetId, leg_index: usize) -> Result<Address, SwapBatchError> {
@@ -1512,6 +2014,25 @@ fn build_erc20_approve_call(token: Address, spender: Address, amount: U256) -> L
         vec![
             static_word(b256_address(spender), CallArgRole::Spender),
             static_word(b256_u256(amount), CallArgRole::BoundedAmount),
+        ],
+    )
+}
+
+fn build_permit2_approve_call(
+    permit2: Address,
+    token: Address,
+    spender: Address,
+    amount: U256,
+    expiration: u64,
+) -> LoweringCall {
+    build_call(
+        permit2,
+        PERMIT2_APPROVE_SELECTOR,
+        vec![
+            static_word(b256_address(token), CallArgRole::TokenAddress),
+            static_word(b256_address(spender), CallArgRole::Spender),
+            static_word(b256_u256(amount), CallArgRole::BoundedAmount),
+            static_word(b256_u256(U256::from(expiration)), CallArgRole::Deadline),
         ],
     )
 }
@@ -1642,8 +2163,12 @@ pub fn selector_of(signature: &str) -> [u8; 4] {
     out
 }
 
-/// Default batch executor (`CANONICAL_MULTICALL3`) convenience constant.
-pub const DEFAULT_SWAP_BATCH_EXECUTOR: Address = MULTICALL3_ADDRESS;
+/// Sentinel default executor (`Address::ZERO`).
+///
+/// Callers MUST explicitly pass `plan.holder` (direct holder-originated sequential EOA execution)
+/// or a verified private holder-gated executor contract. Canonical permissionless public
+/// `Multicall3` is strictly refused.
+pub const DEFAULT_SWAP_BATCH_EXECUTOR: Address = Address::ZERO;
 
 #[cfg(test)]
 #[expect(
@@ -1655,6 +2180,8 @@ mod tests {
     use alloy_primitives::address;
 
     const HOLDER: Address = address!("1111111111111111111111111111111111111111");
+    /// Private holder-owned/holder-gated executor (NEVER canonical public `Multicall3`).
+    const PRIVATE_EXECUTOR: Address = address!("5555555555555555555555555555555555555555");
     const WETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
     const USDC: Address = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
     const WSTETH: Address = address!("7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0");
@@ -1719,6 +2246,10 @@ mod tests {
             UNIV4_UNIVERSAL_ROUTER_EXECUTE_SELECTOR,
             executeCall::SELECTOR
         );
+        assert_eq!(
+            PERMIT2_APPROVE_SELECTOR,
+            selector_of("approve(address,address,uint160,uint48)")
+        );
     }
 
     #[test]
@@ -1741,7 +2272,7 @@ mod tests {
         let encoded_v2 = SwapBatchLowering::encode_route_plan_calls(&SwapBatchPlan {
             chain,
             holder: HOLDER,
-            executor: MULTICALL3_ADDRESS,
+            executor: HOLDER,
             token_in: v2_leg.token_in,
             token_out: v2_leg.token_out,
             total_amount_in: v2_leg.amount_in,
@@ -1871,6 +2402,7 @@ mod tests {
             venue: SwapVenueEncoding::Balancer {
                 router: BALANCER_ROUTER,
                 pool: BALANCER_POOL,
+                permit2: CANONICAL_PERMIT2_ADDRESS,
             },
         };
         let call_bal = encode_swap_leg_call(0, &bal_leg, HOLDER, HOLDER, deadline)
@@ -1925,7 +2457,7 @@ mod tests {
         let encoded = encode_route_plan_calls(&SwapBatchPlan {
             chain,
             holder: HOLDER,
-            executor: MULTICALL3_ADDRESS,
+            executor: PRIVATE_EXECUTOR,
             token_in: AssetId::erc20(chain, WETH),
             token_out: AssetId::erc20(chain, WSTETH),
             total_amount_in: U256::from(1_000_000_000_000_000_000u128),
@@ -1935,15 +2467,17 @@ mod tests {
         })
         .map_err(|e| format!("multi-hop encode failed: {e}"))?;
 
-        let EncodedSwapBatch::Multicall3 {
+        let EncodedSwapBatch::PrivateExecutorBatch {
+            executor,
             calls,
             approvals,
             output_floors,
             ..
         } = encoded
         else {
-            return Err("expected Multicall3 batch for multi-hop route".to_owned());
+            return Err("expected PrivateExecutorBatch for multi-hop private executor".to_owned());
         };
+        assert_eq!(executor, PRIVATE_EXECUTOR);
 
         assert_eq!(calls.len(), 5);
         assert_eq!(
@@ -1962,7 +2496,7 @@ mod tests {
         assert_eq!(
             calls.get(2).and_then(|c| c.args.get(3)),
             Some(&static_word(
-                b256_address(MULTICALL3_ADDRESS),
+                b256_address(PRIVATE_EXECUTOR),
                 CallArgRole::Recipient
             ))
         );
@@ -1986,6 +2520,7 @@ mod tests {
                 recipient: HOLDER,
                 token: AssetId::erc20(chain, WSTETH),
                 min_amount_out: U256::from(850_000_000_000_000_000u128),
+                requires_external_guard: false,
             }]
         );
         Ok(())
@@ -2043,7 +2578,7 @@ mod tests {
         let encoded = encode_route_plan_calls(&SwapBatchPlan {
             chain,
             holder: HOLDER,
-            executor: MULTICALL3_ADDRESS,
+            executor: HOLDER,
             token_in: AssetId::erc20(chain, WETH),
             token_out: AssetId::erc20(chain, USDC),
             total_amount_in: U256::from(1_000u64),
@@ -2053,15 +2588,23 @@ mod tests {
         })
         .map_err(|e| format!("split route encode failed: {e}"))?;
 
-        let EncodedSwapBatch::Multicall3 {
-            calls,
+        let EncodedSwapBatch::DirectHolderSequence {
+            direct_calls,
             approvals,
             output_floors,
             ..
         } = encoded
         else {
-            return Err("expected Multicall3 batch for 4-leg split route".to_owned());
+            return Err("expected DirectHolderSequence for 4-leg EOA split route".to_owned());
         };
+
+        // ZERO transferFrom and ZERO allowance to canonical public Multicall3!
+        assert!(
+            direct_calls
+                .iter()
+                .all(|c| c.selector != Some(ERC20_TRANSFER_FROM_SELECTOR))
+        );
+        assert!(approvals.iter().all(|a| a.spender != MULTICALL3_ADDRESS));
 
         // INV-DS-06 exact-sum coalesced approvals: two UniV3 legs coalesce to exact 500 (never MAX!)
         let v3_appr = approvals
@@ -2072,7 +2615,7 @@ mod tests {
         assert!(approvals.iter().all(|a| a.exact_amount < U256::MAX));
 
         // Curve NG leg MUST encode 5-arg `exchange(i, j, dx, min_dy, HOLDER)` (NOT 4-arg!)
-        let curve_call = calls
+        let curve_call = direct_calls
             .iter()
             .find(|c| c.target == CURVE_POOL && c.selector == Some(CURVE_NG_EXCHANGE_5ARG_SELECTOR))
             .ok_or_else(|| "missing Curve NG 5-arg exchange call".to_owned())?;
@@ -2118,7 +2661,7 @@ mod tests {
         let encoded = encode_route_plan_calls(&SwapBatchPlan {
             chain,
             holder: HOLDER,
-            executor: MULTICALL3_ADDRESS,
+            executor: HOLDER,
             token_in: AssetId::erc20(chain, MAINNET_USDT_ADDRESS),
             token_out: AssetId::erc20(chain, USDC),
             total_amount_in: U256::from(1_000u64),
@@ -2128,15 +2671,17 @@ mod tests {
         })
         .map_err(|e| format!("usdt batch encode failed: {e}"))?;
 
-        let EncodedSwapBatch::Multicall3 {
-            calls, approvals, ..
+        let EncodedSwapBatch::DirectHolderSequence {
+            direct_calls,
+            approvals,
+            ..
         } = encoded
         else {
-            return Err("expected Multicall3 batch".to_owned());
+            return Err("expected DirectHolderSequence batch".to_owned());
         };
 
         assert!(approvals.iter().all(|a| a.requires_zero_reset));
-        let zero_approves = calls
+        let zero_approves = direct_calls
             .iter()
             .filter(|c| {
                 c.selector == Some(ERC20_APPROVE_SELECTOR)
@@ -2152,12 +2697,16 @@ mod tests {
     }
 
     #[test]
-    fn univ4_uses_atomic_multicall3_prefund_and_balancer_multileg_terminal_fails_closed()
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies UniV4 prefund sequence and Balancer terminal private-executor guard"
+    )]
+    fn univ4_uses_prefund_sequence_and_balancer_private_executor_terminal_fails_closed()
     -> Result<(), String> {
         let chain = Chain::EthereumMainnet;
         let zero_reset = BTreeSet::new();
 
-        // Single-leg UniV4 forces Multicall3 atomic transferFrom + transfer + execute
+        // Single-leg UniV4 on private executor emits transferFrom + transfer + execute
         let v4_leg = SwapBatchLeg {
             pool_address: POOL_A,
             token_in: AssetId::erc20(chain, USDC),
@@ -2176,7 +2725,7 @@ mod tests {
         let encoded_v4 = encode_route_plan_calls(&SwapBatchPlan {
             chain,
             holder: HOLDER,
-            executor: MULTICALL3_ADDRESS,
+            executor: PRIVATE_EXECUTOR,
             token_in: v4_leg.token_in,
             token_out: v4_leg.token_out,
             total_amount_in: v4_leg.amount_in,
@@ -2185,12 +2734,12 @@ mod tests {
             zero_reset_tokens: &zero_reset,
         })
         .map_err(|e| format!("UniV4 encode failed: {e}"))?;
-        let EncodedSwapBatch::Multicall3 {
+        let EncodedSwapBatch::PrivateExecutorBatch {
             calls, approvals, ..
         } = encoded_v4
         else {
             return Err(
-                "UniV4 single leg must use Multicall3 pre-fund transfer + execute".to_owned(),
+                "UniV4 single leg on private executor must use PrivateExecutorBatch".to_owned(),
             );
         };
         assert_eq!(approvals.len(), 0);
@@ -2216,7 +2765,7 @@ mod tests {
         assert_eq!(decoded.inputs.len(), 1);
         assert_eq!(decoded.deadline, U256::from(1_900_000_000u64));
 
-        // Balancer terminal leg inside Multicall3 MUST fail closed (no explicit recipient param)
+        // Balancer terminal leg on non-holder private executor MUST fail closed (no explicit recipient param)
         let bal_split = [
             SwapBatchLeg {
                 pool_address: POOL_A,
@@ -2238,13 +2787,14 @@ mod tests {
                 venue: SwapVenueEncoding::Balancer {
                     router: BALANCER_ROUTER,
                     pool: BALANCER_POOL,
+                    permit2: CANONICAL_PERMIT2_ADDRESS,
                 },
             },
         ];
         let err = encode_route_plan_calls(&SwapBatchPlan {
             chain,
             holder: HOLDER,
-            executor: MULTICALL3_ADDRESS,
+            executor: PRIVATE_EXECUTOR,
             token_in: AssetId::erc20(chain, WETH),
             token_out: AssetId::erc20(chain, USDC),
             total_amount_in: U256::from(1_000u64),
@@ -2276,7 +2826,7 @@ mod tests {
         let encoded = encode_route_plan_calls(&SwapBatchPlan {
             chain,
             holder: HOLDER,
-            executor: MULTICALL3_ADDRESS,
+            executor: HOLDER,
             token_in: redeem_leg.token_in,
             token_out: redeem_leg.token_out,
             total_amount_in: redeem_leg.amount_in,
@@ -2285,15 +2835,31 @@ mod tests {
             zero_reset_tokens: &zero_reset,
         })
         .map_err(|e| format!("redeem encode failed: {e}"))?;
-        let EncodedSwapBatch::DirectRawCall { approvals, .. } = encoded else {
+        let EncodedSwapBatch::DirectRawCall {
+            approvals,
+            output_floors,
+            requires_output_floor_guard,
+            ..
+        } = encoded
+        else {
             return Err("expected DirectRawCall for single ERC-4626 redeem".to_owned());
         };
         assert_eq!(approvals.len(), 0);
+        assert!(requires_output_floor_guard);
+        assert_eq!(
+            output_floors,
+            vec![SwapOutputFloor {
+                recipient: HOLDER,
+                token: AssetId::erc20(chain, WETH),
+                min_amount_out: U256::from(550u64),
+                requires_external_guard: true,
+            }]
+        );
 
         let err = encode_route_plan_calls(&SwapBatchPlan {
             chain,
             holder: HOLDER,
-            executor: MULTICALL3_ADDRESS,
+            executor: HOLDER,
             token_in: redeem_leg.token_in,
             token_out: redeem_leg.token_out,
             total_amount_in: U256::from(999u64),
@@ -2407,6 +2973,7 @@ mod tests {
                 venue: SwapVenueEncoding::Balancer {
                     router: BALANCER_ROUTER,
                     pool: BALANCER_POOL,
+                    permit2: CANONICAL_PERMIT2_ADDRESS,
                 },
             },
             SwapBatchLeg {
@@ -2427,7 +2994,7 @@ mod tests {
         ];
 
         for (idx, leg) in sample_legs.iter().enumerate() {
-            let call = encode_swap_leg_call(idx, leg, HOLDER, MULTICALL3_ADDRESS, deadline)
+            let call = encode_swap_leg_call(idx, leg, HOLDER, HOLDER, deadline)
                 .map_err(|e| format!("leg {idx} encode failed: {e}"))?;
             let direct = encode_lowering_call_calldata(&call).map_err(|e| e.to_string())?;
             let (mc3_bytes, sel) =
@@ -2436,6 +3003,404 @@ mod tests {
             assert_eq!(sel, call.selector);
             assert_eq!(mc3_bytes.as_ref(), direct.as_slice());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn p0_public_multicall3_executor_fails_closed_and_eoa_emits_direct_holder_sequence()
+    -> Result<(), String> {
+        let chain = Chain::Base;
+        let zero_reset = BTreeSet::new();
+        let multi_legs = [
+            SwapBatchLeg {
+                pool_address: POOL_A,
+                token_in: AssetId::erc20(chain, WETH),
+                token_out: AssetId::erc20(chain, USDC),
+                amount_in: U256::from(1_000u64),
+                min_amount_out: U256::from(2_900u64),
+                venue: SwapVenueEncoding::UniV3 {
+                    router: UNIV3_ROUTER,
+                    fee_ppm: 500,
+                },
+            },
+            SwapBatchLeg {
+                pool_address: POOL_B,
+                token_in: AssetId::erc20(chain, USDC),
+                token_out: AssetId::erc20(chain, WSTETH),
+                amount_in: U256::from(2_900u64),
+                min_amount_out: U256::from(880u64),
+                venue: SwapVenueEncoding::UniV2 {
+                    router: UNIV2_ROUTER,
+                },
+            },
+        ];
+
+        // 1. Canonical public Multicall3 as batch executor MUST fail closed (multi-leg & single-leg!)
+        let err_multi = encode_route_plan_calls(&SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: MULTICALL3_ADDRESS,
+            token_in: AssetId::erc20(chain, WETH),
+            token_out: AssetId::erc20(chain, WSTETH),
+            total_amount_in: U256::from(1_000u64),
+            deadline: 1_900_000_000,
+            legs: &multi_legs,
+            zero_reset_tokens: &zero_reset,
+        })
+        .err();
+        assert_eq!(
+            err_multi,
+            Some(SwapBatchError::UnsafePublicMulticall3Executor {
+                executor: MULTICALL3_ADDRESS
+            })
+        );
+
+        let err_single = encode_route_plan_calls(&SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: MULTICALL3_ADDRESS,
+            token_in: AssetId::erc20(chain, WETH),
+            token_out: AssetId::erc20(chain, USDC),
+            total_amount_in: U256::from(1_000u64),
+            deadline: 1_900_000_000,
+            legs: &multi_legs[..1],
+            zero_reset_tokens: &zero_reset,
+        })
+        .err();
+        assert_eq!(
+            err_single,
+            Some(SwapBatchError::UnsafePublicMulticall3Executor {
+                executor: MULTICALL3_ADDRESS
+            })
+        );
+
+        // 2. Multi-leg EOA route (`executor == HOLDER`) emits direct holder-originated calls with
+        //    ZERO transferFrom, ZERO Multicall3 allowance, and recipient == HOLDER on EVERY leg!
+        let encoded = encode_route_plan_calls(&SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: HOLDER,
+            token_in: AssetId::erc20(chain, WETH),
+            token_out: AssetId::erc20(chain, WSTETH),
+            total_amount_in: U256::from(1_000u64),
+            deadline: 1_900_000_000,
+            legs: &multi_legs,
+            zero_reset_tokens: &zero_reset,
+        })
+        .map_err(|e| format!("direct holder multi-hop encode failed: {e}"))?;
+
+        let EncodedSwapBatch::DirectHolderSequence {
+            direct_calls,
+            approvals,
+            ..
+        } = encoded
+        else {
+            return Err("expected DirectHolderSequence for multi-leg EOA route".to_owned());
+        };
+        assert_eq!(direct_calls.len(), 4);
+        assert!(
+            direct_calls
+                .iter()
+                .all(|c| c.selector != Some(ERC20_TRANSFER_FROM_SELECTOR))
+        );
+        assert!(direct_calls.iter().all(|c| c.target != MULTICALL3_ADDRESS));
+        assert!(approvals.iter().all(|a| a.spender != MULTICALL3_ADDRESS));
+        // Both intermediate UniV3 leg AND terminal UniV2 leg deliver directly to HOLDER!
+        assert_eq!(
+            direct_calls.get(1).and_then(|c| c.args.get(3)),
+            Some(&static_word(b256_address(HOLDER), CallArgRole::Recipient))
+        );
+        assert_eq!(
+            direct_calls.get(3).and_then(|c| c.args.get(3)),
+            Some(&static_word(b256_address(HOLDER), CallArgRole::Recipient))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn p1_intermediate_token_double_spend_fails_closed_and_private_executor_sweeps_surplus()
+    -> Result<(), String> {
+        let chain = Chain::Base;
+        let zero_reset = BTreeSet::new();
+
+        // Double-spend: leg 0 produces min 2_000 USDC, but legs 1 + 2 attempt to spend 1_200 + 1_200 = 2_400 USDC!
+        let double_spend_legs = [
+            SwapBatchLeg {
+                pool_address: POOL_A,
+                token_in: AssetId::erc20(chain, WETH),
+                token_out: AssetId::erc20(chain, USDC),
+                amount_in: U256::from(1_000u64),
+                min_amount_out: U256::from(2_000u64),
+                venue: SwapVenueEncoding::UniV3 {
+                    router: UNIV3_ROUTER,
+                    fee_ppm: 500,
+                },
+            },
+            SwapBatchLeg {
+                pool_address: POOL_B,
+                token_in: AssetId::erc20(chain, USDC),
+                token_out: AssetId::erc20(chain, WSTETH),
+                amount_in: U256::from(1_200u64),
+                min_amount_out: U256::from(350u64),
+                venue: SwapVenueEncoding::UniV2 {
+                    router: UNIV2_ROUTER,
+                },
+            },
+            SwapBatchLeg {
+                pool_address: CURVE_POOL,
+                token_in: AssetId::erc20(chain, USDC),
+                token_out: AssetId::erc20(chain, WSTETH),
+                amount_in: U256::from(1_200u64),
+                min_amount_out: U256::from(350u64),
+                venue: SwapVenueEncoding::CurveNg { i: 0, j: 1 },
+            },
+        ];
+        let err = encode_route_plan_calls(&SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: HOLDER,
+            token_in: AssetId::erc20(chain, WETH),
+            token_out: AssetId::erc20(chain, WSTETH),
+            total_amount_in: U256::from(1_000u64),
+            deadline: 1_900_000_000,
+            legs: &double_spend_legs,
+            zero_reset_tokens: &zero_reset,
+        })
+        .err();
+        assert!(
+            matches!(err, Some(SwapBatchError::ConservationMismatch { .. })),
+            "intermediate double-spend must fail closed, got {err:?}"
+        );
+
+        // Partial intermediate consumption on private executor sweeps guaranteed residual to HOLDER!
+        let partial_legs = [
+            double_spend_legs[0],
+            SwapBatchLeg {
+                pool_address: POOL_B,
+                token_in: AssetId::erc20(chain, USDC),
+                token_out: AssetId::erc20(chain, WSTETH),
+                amount_in: U256::from(1_500u64),
+                min_amount_out: U256::from(450u64),
+                venue: SwapVenueEncoding::UniV2 {
+                    router: UNIV2_ROUTER,
+                },
+            },
+        ];
+        let encoded = encode_route_plan_calls(&SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: PRIVATE_EXECUTOR,
+            token_in: AssetId::erc20(chain, WETH),
+            token_out: AssetId::erc20(chain, WSTETH),
+            total_amount_in: U256::from(1_000u64),
+            deadline: 1_900_000_000,
+            legs: &partial_legs,
+            zero_reset_tokens: &zero_reset,
+        })
+        .map_err(|e| format!("partial intermediate encode failed: {e}"))?;
+        let EncodedSwapBatch::PrivateExecutorBatch { calls, .. } = encoded else {
+            return Err("expected PrivateExecutorBatch".to_owned());
+        };
+        let sweep_call = calls
+            .last()
+            .ok_or_else(|| "missing sweep call".to_owned())?;
+        assert_eq!(sweep_call.target, USDC);
+        assert_eq!(sweep_call.selector, Some(ERC20_TRANSFER_SELECTOR));
+        assert_eq!(
+            sweep_call.args.first(),
+            Some(&static_word(b256_address(HOLDER), CallArgRole::Recipient))
+        );
+        assert_eq!(
+            sweep_call.args.get(1),
+            Some(&static_word(
+                b256_u256(U256::from(500u64)),
+                CallArgRole::BoundedAmount
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "P1 regression verifying Balancer V3 canonical Permit2 approval, ABI parity, and bounds"
+    )]
+    fn p1_balancer_v3_approves_canonical_permit2_and_issues_permit2_approve_to_router()
+    -> Result<(), String> {
+        let chain = Chain::EthereumMainnet;
+        let deadline = 1_900_000_000u64;
+        let zero_reset = BTreeSet::new();
+
+        let bal_leg = SwapBatchLeg {
+            pool_address: BALANCER_POOL,
+            token_in: AssetId::erc20(chain, MAINNET_USDT_ADDRESS),
+            token_out: AssetId::erc20(chain, USDC),
+            amount_in: U256::from(50_000u64),
+            min_amount_out: U256::from(49_500u64),
+            venue: SwapVenueEncoding::Balancer {
+                router: BALANCER_ROUTER,
+                pool: BALANCER_POOL,
+                permit2: CANONICAL_PERMIT2_ADDRESS,
+            },
+        };
+        let encoded = encode_route_plan_calls(&SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: HOLDER,
+            token_in: bal_leg.token_in,
+            token_out: bal_leg.token_out,
+            total_amount_in: bal_leg.amount_in,
+            deadline,
+            legs: &[bal_leg],
+            zero_reset_tokens: &zero_reset,
+        })
+        .map_err(|e| format!("Balancer V3 Permit2 encode failed: {e}"))?;
+
+        let EncodedSwapBatch::DirectHolderSequence {
+            direct_calls,
+            approvals,
+            permit2_approvals,
+            ..
+        } = encoded
+        else {
+            return Err("Balancer V3 leg must emit DirectHolderSequence with Permit2".to_owned());
+        };
+
+        // 1. ERC-20 approval targets canonical Permit2 (NEVER directly BALANCER_ROUTER!)
+        assert_eq!(
+            approvals,
+            vec![SwapApprovalPlan {
+                token: MAINNET_USDT_ADDRESS,
+                spender: CANONICAL_PERMIT2_ADDRESS,
+                exact_amount: U256::from(50_000u64),
+                requires_zero_reset: true,
+            }]
+        );
+        assert_eq!(
+            permit2_approvals,
+            vec![SwapPermit2ApprovalPlan {
+                permit2: CANONICAL_PERMIT2_ADDRESS,
+                token: MAINNET_USDT_ADDRESS,
+                spender: BALANCER_ROUTER,
+                exact_amount: U256::from(50_000u64),
+                expiration: deadline,
+            }]
+        );
+
+        // 2. Call sequence: USDT.approve(permit2, 0), USDT.approve(permit2, 50_000),
+        //    Permit2.approve(USDT, BALANCER_ROUTER, 50_000, deadline), BalancerV3.swapSingleTokenExactIn
+        assert_eq!(direct_calls.len(), 4);
+        assert_eq!(
+            direct_calls.first().and_then(|c| c.selector),
+            Some(ERC20_APPROVE_SELECTOR)
+        );
+        assert_eq!(
+            direct_calls.get(1).and_then(|c| c.args.first()),
+            Some(&static_word(
+                b256_address(CANONICAL_PERMIT2_ADDRESS),
+                CallArgRole::Spender
+            ))
+        );
+        let p2_call = direct_calls
+            .get(2)
+            .ok_or_else(|| "missing Permit2.approve call".to_owned())?;
+        assert_eq!(p2_call.target, CANONICAL_PERMIT2_ADDRESS);
+        assert_eq!(p2_call.selector, Some(PERMIT2_APPROVE_SELECTOR));
+        let p2_raw = encode_lowering_call_calldata(p2_call).map_err(|e| e.to_string())?;
+        let p2_expected = approveCall {
+            token: MAINNET_USDT_ADDRESS,
+            spender: BALANCER_ROUTER,
+            amount: Uint::<160, 3>::from(50_000u64),
+            expiration: Uint::<48, 1>::from(deadline),
+        }
+        .abi_encode();
+        assert_eq!(p2_raw, p2_expected);
+        assert_eq!(
+            direct_calls.get(3).and_then(|c| c.selector),
+            Some(BALANCER_V3_SWAP_SINGLE_EXACT_IN_SELECTOR)
+        );
+
+        // 3. Non-canonical/zero Permit2 AND amounts > uint160::MAX MUST fail closed!
+        let mut bad_p2_leg = bal_leg;
+        bad_p2_leg.venue = SwapVenueEncoding::Balancer {
+            router: BALANCER_ROUTER,
+            pool: BALANCER_POOL,
+            permit2: Address::ZERO,
+        };
+        assert!(matches!(
+            encode_route_plan_calls(&SwapBatchPlan {
+                chain,
+                holder: HOLDER,
+                executor: HOLDER,
+                token_in: bad_p2_leg.token_in,
+                token_out: bad_p2_leg.token_out,
+                total_amount_in: bad_p2_leg.amount_in,
+                deadline,
+                legs: &[bad_p2_leg],
+                zero_reset_tokens: &zero_reset,
+            })
+            .err(),
+            Some(SwapBatchError::InvalidVenueParams {
+                venue: "balancer",
+                ..
+            })
+        ));
+
+        let over_u160 = MAX_PERMIT2_AMOUNT_U160.saturating_add(U256::from(1u64));
+        let mut huge_leg = bal_leg;
+        huge_leg.amount_in = over_u160;
+        assert!(matches!(
+            encode_route_plan_calls(&SwapBatchPlan {
+                chain,
+                holder: HOLDER,
+                executor: HOLDER,
+                token_in: huge_leg.token_in,
+                token_out: huge_leg.token_out,
+                total_amount_in: over_u160,
+                deadline,
+                legs: &[huge_leg],
+                zero_reset_tokens: &zero_reset,
+            })
+            .err(),
+            Some(SwapBatchError::InvalidAmount { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn p1_erc4626_tags_output_floors_as_requiring_external_guard() -> Result<(), String> {
+        let chain = Chain::Base;
+        let zero_reset = BTreeSet::new();
+        let deposit_leg = SwapBatchLeg {
+            pool_address: WSTETH,
+            token_in: AssetId::erc20(chain, WETH),
+            token_out: AssetId::erc20(chain, WSTETH),
+            amount_in: U256::from(1_000u64),
+            min_amount_out: U256::from(920u64),
+            venue: SwapVenueEncoding::Erc4626 { is_deposit: true },
+        };
+        let encoded = encode_route_plan_calls(&SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: HOLDER,
+            token_in: deposit_leg.token_in,
+            token_out: deposit_leg.token_out,
+            total_amount_in: deposit_leg.amount_in,
+            deadline: 1_900_000_000,
+            legs: &[deposit_leg],
+            zero_reset_tokens: &zero_reset,
+        })
+        .map_err(|e| format!("ERC-4626 deposit encode failed: {e}"))?;
+        assert!(encoded.requires_output_floor_guard());
+        assert_eq!(
+            encoded.output_floors(),
+            &[SwapOutputFloor {
+                recipient: HOLDER,
+                token: AssetId::erc20(chain, WSTETH),
+                min_amount_out: U256::from(920u64),
+                requires_external_guard: true,
+            }]
+        );
         Ok(())
     }
 }
