@@ -8,10 +8,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256};
 use hpm_domain::{Chain, EarmarkKey, PolicyId, RunId};
 use hpm_execution_ir::model::{
-    ApplyRun, BindingRecord, EarmarkState, Finality, PendingState, SpendDestination,
+    ApplyRun, BindingRecord, EarmarkState, Finality, PendingState, RunState, SpendDestination,
 };
 use redb::{ReadableTable, Table as RedbTable};
 
@@ -22,7 +22,8 @@ use super::codec::{
 };
 use super::store::{
     PendingMove, all_rows, chain_bindings, chain_earmarks, check_earmark, decode_row, get_row,
-    is_open, keyed_address, normalized, pending_move, put, put_earmark, run_holder, stored_version,
+    in_flight, is_open, keyed_address, normalized, pending_move, put, put_earmark, release_held,
+    run_holder, stored_version,
 };
 use super::tables::{BINDINGS, EARMARKS, META, PENDING, RUNS};
 use super::{ConservationBreach, PendingStateKind, StateError, StateStore, StoreItem, Table};
@@ -77,9 +78,15 @@ impl StateStore {
     ///   transaction hash and nonce it was sent with, since the same transaction may land again
     ///   (a Safe transaction exported without an account nonce returns to its `Exported` state,
     ///   to be watched for again from its export block, §8.5);
+    /// - every run whose pending records were reorged rewinds `next_step` to the earliest reorged
+    ///   step, and if a `Finished` run now has in-flight transactions (and no other higher-priority
+    ///   open run holds the holder's active slot), it re-opens to `Active` deterministically so
+    ///   reorged branch drops remain order-independent and preserve the at-most-one-open-run
+    ///   invariant;
     /// - a binding that one of those records destroyed is written back;
-    /// - every spend those transactions recorded is removed, so the earmarks they drew from hold
-    ///   the amounts again;
+    /// - every spend those transactions recorded is removed, and spends belonging to an open run
+    ///   are restored back into `reserved` for that run (preventing double-counting between the
+    ///   re-broadcast `InFlight` hold and unreserved earmark `remaining`);
     /// - every earmark the block created is removed, with whatever spends it holds: a
     ///   transaction that spent it sits in a later block of the same reorganised branch, whose
     ///   own drop returns that transaction to `Broadcast`, and the receipt that lands again
@@ -103,6 +110,7 @@ impl StateStore {
                 .filter(|row| row.record.chain == chain && landed_in(row, block_hash))
                 .collect();
             let txs: BTreeSet<B256> = reorged.iter().filter_map(|row| row.trail.tx_hash).collect();
+            let mut reorged_min_step: BTreeMap<RunId, u16> = BTreeMap::new();
             let mut bindings = txn.open_table(BINDINGS)?;
             for mut row in reorged {
                 let state = rebroadcast(&row)?;
@@ -116,6 +124,10 @@ impl StateStore {
                 if let Some(destroyed) = row.destroyed.take() {
                     restore_binding(&mut bindings, &destroyed)?;
                 }
+                reorged_min_step
+                    .entry(row.record.run)
+                    .and_modify(|step| *step = (*step).min(row.record.step))
+                    .or_insert(row.record.step);
                 row.trail = row.trail.follow(&state);
                 row.record.state = state;
                 put(
@@ -125,7 +137,27 @@ impl StateStore {
                     &row,
                 )?;
             }
-            drop_earmarks(&mut txn.open_table(EARMARKS)?, chain, block_hash, &txs)?;
+            let mut earmarks = txn.open_table(EARMARKS)?;
+            let open_runs = if reorged_min_step.is_empty() {
+                all_rows::<_, ApplyRun>(&txn.open_table(RUNS)?)?
+                    .into_iter()
+                    .filter(|run| is_open(&run.state))
+                    .map(|run| run.run)
+                    .collect()
+            } else {
+                let runs_with_inflight: BTreeSet<RunId> = all_rows::<_, PendingRow>(&pending)?
+                    .into_iter()
+                    .filter(|row| in_flight(&row.record.state))
+                    .map(|row| row.record.run)
+                    .collect();
+                reconcile_reorged_runs(
+                    &mut txn.open_table(RUNS)?,
+                    &mut earmarks,
+                    &reorged_min_step,
+                    &runs_with_inflight,
+                )?
+            };
+            drop_earmarks(&mut earmarks, chain, block_hash, &txs, &open_runs)?;
             drop_bindings(&mut bindings, chain, block_hash)
         })
     }
@@ -249,24 +281,152 @@ fn restore_binding(
     Ok(())
 }
 
-/// Removes the spends of the reorged transactions `txs`, and every earmark block `block_hash`
-/// created (a re-split or release of tokens that never arrived keeps no earmark, and a
-/// transaction that spent one sits in a later block of the same branch: the receipt that lands
-/// again recreates it).
+/// Rewinds `next_step` for runs whose pending rows were reorged, and deterministically keeps at
+/// most one open run per holder across all currently open runs and `Finished` runs that now have
+/// in-flight pending records. Returns the set of open `RunId`s after reconciliation.
+fn reconcile_reorged_runs(
+    runs_table: &mut RedbTable<'_, &'static [u8; ID_KEY_LEN], &'static [u8]>,
+    earmarks: &mut RedbTable<'_, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    reorged_min_step: &BTreeMap<RunId, u16>,
+    runs_with_inflight: &BTreeSet<RunId>,
+) -> Result<BTreeSet<RunId>, StateError> {
+    let mut all = all_rows::<_, ApplyRun>(&*runs_table)?;
+    let mut modified: BTreeSet<RunId> = BTreeSet::new();
+
+    for run in &mut all {
+        if let Some(&earliest_step) = reorged_min_step.get(&run.run)
+            && earliest_step < run.next_step
+        {
+            run.next_step = earliest_step;
+            modified.insert(run.run);
+        }
+    }
+
+    // Group candidate indices per holder: every already-open run plus every `Finished` run that
+    // currently has at least one in-flight pending record.
+    let mut candidates_by_holder: BTreeMap<Address, Vec<usize>> = BTreeMap::new();
+    for (idx, run) in all.iter().enumerate() {
+        let candidate = is_open(&run.state)
+            || (run.state == RunState::Finished && runs_with_inflight.contains(&run.run));
+        if candidate {
+            candidates_by_holder
+                .entry(run_holder(run))
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    let mut closed_runs: Vec<RunId> = Vec::new();
+    for indices in candidates_by_holder.values() {
+        let Some(&winner_idx) = indices.iter().max_by_key(|&&idx| {
+            all.get(idx).map(|run| {
+                // A non-reopened open run (either in a non-Active open state like
+                // AwaitingSignatures or an Active run with no in-flight tx) strictly outranks
+                // reorg-reopened candidates; among competing reorged runs, immutable
+                // `(max_plan_block, run_id)` guarantees drop-order independence!
+                let non_reopen_open = is_open(&run.state)
+                    && (run.state != RunState::Active || !runs_with_inflight.contains(&run.run));
+                let max_plan_block = run
+                    .artifact
+                    .blocks
+                    .values()
+                    .map(|block| block.number)
+                    .max()
+                    .unwrap_or(0);
+                (non_reopen_open, max_plan_block, run.run)
+            })
+        }) else {
+            continue;
+        };
+
+        for &idx in indices {
+            let Some(run) = all.get_mut(idx) else {
+                continue;
+            };
+            if idx == winner_idx {
+                if run.state == RunState::Finished {
+                    run.state = RunState::Active;
+                    modified.insert(run.run);
+                }
+            } else if run.state == RunState::Active {
+                run.state = RunState::Finished;
+                closed_runs.push(run.run);
+                modified.insert(run.run);
+            }
+        }
+    }
+
+    let mut open_runs = BTreeSet::new();
+    for run in &all {
+        if is_open(&run.state) {
+            open_runs.insert(run.run);
+        }
+        if modified.contains(&run.run) {
+            put(runs_table, Table::Runs, &run_key(&run.run), run)?;
+        }
+    }
+
+    for closed in closed_runs {
+        release_held(earmarks, closed)?;
+    }
+
+    Ok(open_runs)
+}
+
+/// Removes the spends of the reorged transactions `txs`, restoring removed spends belonging to an
+/// open run back into `reserved` so re-broadcast `InFlight` holds and earmark `remaining` never
+/// double-count, and removes every earmark block `block_hash` created (a re-split or release of
+/// tokens that never arrived keeps no earmark, and a transaction that spent one sits in a later
+/// block of the same branch: the receipt that lands again recreates it).
 fn drop_earmarks(
     earmarks: &mut RedbTable<'_, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
     chain: Chain,
     block_hash: B256,
     txs: &BTreeSet<B256>,
+    open_runs: &BTreeSet<RunId>,
 ) -> Result<(), StateError> {
     for mut row in chain_earmarks(&*earmarks, chain)? {
-        let spends = row.record.spent.len();
-        row.record
-            .spent
-            .retain(|spend| !txs.contains(&spend.tx_hash));
         if row.record.block_hash == block_hash {
             earmarks.remove(&earmark_key(&row.record.key))?;
-        } else if row.record.spent.len() != spends {
+            continue;
+        }
+        let mut removed_by_run: BTreeMap<RunId, u128> = BTreeMap::new();
+        let mut removed_any = false;
+        let mut kept = Vec::with_capacity(row.record.spent.len());
+        for spend in row.record.spent.drain(..) {
+            if txs.contains(&spend.tx_hash) {
+                removed_any = true;
+                let entry = removed_by_run.entry(spend.run).or_default();
+                *entry = entry
+                    .checked_add(spend.amount)
+                    .ok_or(StateError::Conservation {
+                        key: row.record.key,
+                        reason: ConservationBreach::ClaimsExceedReceived,
+                    })?;
+            } else {
+                kept.push(spend);
+            }
+        }
+        row.record.spent = kept;
+        if removed_any {
+            for (spend_run, amt) in removed_by_run {
+                if amt == 0 || !open_runs.contains(&spend_run) {
+                    continue;
+                }
+                match row.record.reserved {
+                    None => {
+                        row.record.reserved = Some((spend_run, amt));
+                    }
+                    Some((by, held)) if by == spend_run => {
+                        let total = held.checked_add(amt).ok_or(StateError::Conservation {
+                            key: row.record.key,
+                            reason: ConservationBreach::ClaimsExceedReceived,
+                        })?;
+                        row.record.reserved = Some((by, total));
+                    }
+                    Some(_) => {}
+                }
+            }
             row.record = normalized(row.record)?;
             put_earmark(earmarks, &row)?;
         }

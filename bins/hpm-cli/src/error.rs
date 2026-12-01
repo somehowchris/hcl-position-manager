@@ -66,7 +66,7 @@ pub const EXIT_CODES: &[ExitCodeSpec] = &[
     ExitCodeSpec {
         code: EXIT_SIMULATION_REVERT,
         name: "EXIT_SIMULATION_REVERT",
-        description: "Local REVM 42 simulation reverted or post-condition assertion failed.",
+        description: "Local REVM 43 simulation reverted or post-condition assertion failed.",
     },
     ExitCodeSpec {
         code: EXIT_USER_ABORTED,

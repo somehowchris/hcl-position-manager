@@ -1,7 +1,7 @@
 //! Strategy lifecycle endpoints (`SPEC-09`):
 //! - `POST /v1/compile` (Stage-1 HCL compile via `ProtocolModuleRegistry` + `hpm-hcl`)
 //! - `POST /v1/plan` (Flow DAG 5-pass planner + optional convex router via `HpmRuntime::plan_and_route`)
-//! - `POST /v1/simulate` (concrete lowering + local REVM 42 certification via `HpmRuntime::lower_and_simulate`)
+//! - `POST /v1/simulate` (concrete lowering + local REVM 43 certification via `HpmRuntime::lower_and_simulate`)
 //! - `POST /v1/diff` (Terraform-style live vs target position diff via `hpm_flow::reconcile_positions`)
 //! - `POST /v1/execute` (**STRICTLY ZERO KEY CUSTODY `INV-CLI-06`**: validates `execution_id`,
 //!   `approval_digest`, and unexpired `SimulationCertificate`; rejects ANY private key/mnemonic/
@@ -16,15 +16,16 @@ use alloy_primitives::{Address, B256, U256, address, b256, keccak256};
 use axum::Json;
 use axum::extract::{Extension, State};
 use hpm_domain::{
-    AssetId, AsyncExecutionStrategy, BlockRef, BorrowAuthority, Bps, Chain, DiagCode, DomainError,
-    DualValuation, ExecutionTarget, FileId, FrictionBreakdown, HealthBand, InefficiencyStatus,
-    Known, MandateMode, MetamorphicPolicy, PositionId, ProtocolId, RawCalldataPolicy, RiskMandate,
-    SCHEMA_VERSION, SimulationCertificate, SourceFile, ValuationCompleteness, ValuationOutcome,
+    AssetId, AssetKind, AsyncExecutionStrategy, BlockRef, BorrowAuthority, Bps, Chain, DiagCode,
+    DomainError, DualValuation, ExecutionTarget, FileId, FrictionBreakdown, HealthBand,
+    InefficiencyStatus, Known, MandateMode, MetamorphicPolicy, PositionId, ProtocolId,
+    RawCalldataPolicy, RiskMandate, SCHEMA_VERSION, SimulationCertificate, SourceFile,
+    ValuationCompleteness, ValuationOutcome,
 };
 use hpm_execution_ir::guard_artifact::{
     CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, HPM_POST_CONDITION_GUARD_RUNTIME_CODE,
 };
-use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
+use hpm_execution_ir::{IrOp, SealedCodePin, SealedProxyExpectation, ValueId};
 use hpm_flow::{
     DesiredPositionSpec, FlowPlannerConfig, ObservedPositionState, PositionChangeKind,
     reconcile_positions,
@@ -34,10 +35,9 @@ use hpm_hcl::{
 };
 use hpm_indexer::history::fetch_canonical_block_pricing;
 use hpm_lowering::{
-    ArgMutability, AtomicityRequirement, BalanceFloorCheck, CallArg, CallArgRole, CallFailureMode,
-    CallKind, CallerContextRequirement, CodehashCheck, LoweringCall, LoweringPolicy,
-    LoweringRequest, PostConditionBundle, ReturnCaptureMode, SafeErc20ReturnPolicy,
-    build_post_condition_guard_spec,
+    ArgMutability, AtomicityRequirement, CallArg, CallArgRole, CallFailureMode, CallKind,
+    CallerContextRequirement, CodehashCheck, LoweringCall, LoweringPolicy, LoweringRequest,
+    PostConditionBundle, ReturnCaptureMode, SafeErc20ReturnPolicy, build_post_condition_guard_spec,
 };
 use hpm_registry::ContractRegistry;
 use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, SnapshotHeader};
@@ -373,6 +373,11 @@ pub async fn post_plan(
             path: String::from(path),
             source: req.source,
             input_bindings: req.input_bindings,
+            sender,
+            executor,
+            backend: target.unwrap_or(program.workspace.default_backend),
+            async_strategy,
+            base_currency,
             response: Arc::clone(&response),
         },
     );
@@ -394,10 +399,10 @@ pub async fn post_plan(
     Ok(Json(response))
 }
 
-/// Concrete lowering & local REVM 42 certification endpoint (`POST /v1/simulate`).
+/// Concrete lowering & local REVM 43 certification endpoint (`POST /v1/simulate`).
 ///
 /// Lowers a strategy into concrete executable bytes with a mandatory terminal
-/// `HpmPostConditionGuard` (`FC-10`), executes 100% local REVM 42 via
+/// `HpmPostConditionGuard` (`FC-10`), executes 100% local REVM 43 via
 /// `HpmRuntime::lower_and_simulate`, computes `ClaimGraph` deduplicated NAV and `DualValuation`,
 /// and caches the sealed unsigned EIP-1559 payloads for `POST /v1/execute`.
 ///
@@ -411,7 +416,7 @@ pub async fn post_plan(
     tag = "strategy",
     request_body = SimulateRequest,
     responses(
-        (status = 200, description = "Local REVM 42 SimulationReport, SimulationCertificate, ClaimGraph, DualValuation, and guard pin receipts", body = SimulateResponse),
+        (status = 200, description = "Local REVM 43 SimulationReport, SimulationCertificate, ClaimGraph, DualValuation, and guard pin receipts", body = SimulateResponse),
         (status = 400, description = "Invalid simulation request", body = ProblemDetailsDto),
         (status = 404, description = "Referenced plan_id not found", body = ProblemDetailsDto),
         (status = 422, description = "Compilation, lowering, or simulation failure", body = ProblemDetailsDto)
@@ -419,7 +424,7 @@ pub async fn post_plan(
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "orchestrates full compile -> plan -> lower with HpmPostConditionGuard -> local REVM 42 -> ClaimGraph -> cache unsigned EIP-1559 payload"
+    reason = "orchestrates full compile -> plan -> lower with HpmPostConditionGuard -> local REVM 43 -> ClaimGraph -> cache unsigned EIP-1559 payload"
 )]
 pub async fn post_simulate(
     State(state): State<ApiState>,
@@ -433,36 +438,11 @@ pub async fn post_simulate(
         session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
     let instance = String::from("/v1/simulate");
 
-    // 1. Honor explicit lowering backend override strictly (never silently substitute Multicall3!).
-    let effective_target = if let Some(raw_backend) = req.backend.as_deref() {
-        match parse_execution_target_label(raw_backend) {
-            Some(ExecutionTarget::Multicall3) => ExecutionTarget::Multicall3,
-            Some(other) => {
-                return Err(ApiError::BadRequest {
-                    diag_code: DiagCode::E1003,
-                    title: "Unsupported Concrete Lowering Backend",
-                    detail: format!(
-                        "POST /v1/simulate concrete lowering currently supports `multicall3`; requested `{other:?}`"
-                    ),
-                    instance,
-                    trace_id,
-                });
-            }
-            None => {
-                return Err(ApiError::BadRequest {
-                    diag_code: DiagCode::E1003,
-                    title: "Unrecognized Execution Backend",
-                    detail: format!("unrecognized backend `{raw_backend}`"),
-                    instance,
-                    trace_id,
-                });
-            }
-        }
-    } else {
-        ExecutionTarget::Multicall3
-    };
-
-    let (path_owned, source_owned, effective_bindings) = if let Some(src) = req.source.as_deref() {
+    // 1. Resolve source/plan inputs first so cached plan parameters (backend, sender, executor,
+    //    async_strategy, base_currency) are preserved verbatim when simulating by `plan_id`.
+    let (path_owned, source_owned, effective_bindings, cached_plan) = if let Some(src) =
+        req.source.as_deref()
+    {
         if src.trim().is_empty() {
             return Err(ApiError::BadRequest {
                 diag_code: DiagCode::E0001,
@@ -476,6 +456,7 @@ pub async fn post_simulate(
             String::from(req.path.as_deref().unwrap_or("strategy.hcl")),
             String::from(src),
             req.input_bindings,
+            None,
         )
     } else if let Some(plan_id) = req.plan_id.as_deref() {
         let Some(cached) = state.get_plan(session_key.as_str(), plan_id) else {
@@ -504,6 +485,7 @@ pub async fn post_simulate(
             String::from(cached.path.as_str()),
             String::from(cached.source.as_str()),
             restored_bindings,
+            Some(cached),
         )
     } else {
         return Err(ApiError::BadRequest {
@@ -555,6 +537,53 @@ pub async fn post_simulate(
         });
     };
 
+    // 2. Honor explicit backend override, cached plan backend, or workspace `default_backend`
+    //    strictly (never silently substitute Multicall3!).
+    let requested_target = if let Some(raw_backend) = req.backend.as_deref() {
+        let Some(parsed) = parse_execution_target_label(raw_backend) else {
+            return Err(ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Unrecognized Execution Backend",
+                detail: format!("unrecognized backend `{raw_backend}`"),
+                instance,
+                trace_id,
+            });
+        };
+        if let Some(ref cached) = cached_plan
+            && cached.backend != parsed
+        {
+            return Err(ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Conflicting Simulation Backend",
+                detail: format!(
+                    "requested backend `{parsed:?}` conflicts with cached plan backend `{:?}`",
+                    cached.backend
+                ),
+                instance,
+                trace_id,
+            });
+        }
+        parsed
+    } else if let Some(ref cached) = cached_plan {
+        cached.backend
+    } else {
+        program.workspace.default_backend
+    };
+    let effective_target = match requested_target {
+        ExecutionTarget::Multicall3 => ExecutionTarget::Multicall3,
+        other => {
+            return Err(ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Unsupported Concrete Lowering Backend",
+                detail: format!(
+                    "POST /v1/simulate concrete lowering currently supports `multicall3`; requested `{other:?}`"
+                ),
+                instance,
+                trace_id,
+            });
+        }
+    };
+
     let target_chain = if let Some(raw_chain) = req.chain.as_deref() {
         let Some(parsed) = parse_chain_param(raw_chain) else {
             return Err(ApiError::BadRequest {
@@ -579,7 +608,7 @@ pub async fn post_simulate(
             diag_code: DiagCode::E1003,
             title: "Unsupported Local REVM Chain Rules",
             detail: format!(
-                "local REVM 42 chain rules currently support `mainnet` and `base`, got `{}`",
+                "local REVM 43 chain rules currently support `mainnet` and `base`, got `{}`",
                 target_chain.slug()
             ),
             instance,
@@ -603,14 +632,55 @@ pub async fn post_simulate(
     )?;
 
     let sender = if let Some(raw_sender) = req.sender.as_deref() {
-        parse_evm_address(raw_sender, "sender", &instance, &trace_id)?
+        let parsed = parse_evm_address(raw_sender, "sender", &instance, &trace_id)?;
+        if let Some(ref cached) = cached_plan
+            && cached.sender != parsed
+        {
+            return Err(ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Conflicting Simulation Sender",
+                detail: format!(
+                    "requested sender `{parsed:#x}` conflicts with cached plan sender `{:#x}`",
+                    cached.sender
+                ),
+                instance,
+                trace_id,
+            });
+        }
+        parsed
+    } else if let Some(ref cached) = cached_plan {
+        cached.sender
     } else {
         program
             .workspace
             .default_owner
             .unwrap_or(DEFAULT_SIM_SENDER)
     };
-    let base_currency = AssetId::native(sim_chain);
+    let executor = cached_plan
+        .as_ref()
+        .map_or(CANONICAL_MULTICALL3, |cached| cached.executor);
+    let async_strategy = cached_plan
+        .as_ref()
+        .map_or(program.workspace.async_strategy, |cached| {
+            cached.async_strategy
+        });
+    let plan_base_currency = cached_plan
+        .as_ref()
+        .map(|cached| cached.base_currency)
+        .or(program.workspace.base_currency)
+        .unwrap_or_else(|| state.runtime().config().base_currency);
+    let base_currency = if plan_base_currency.chain == sim_chain {
+        plan_base_currency
+    } else {
+        AssetId::native(sim_chain)
+    };
+    let base_decimals = program
+        .assets
+        .values()
+        .find(|a| a.asset_id == base_currency)
+        .map(|a| a.decimals)
+        .or_else(|| crate::handlers::portfolio::canonical_token_decimals(sim_chain, base_currency))
+        .unwrap_or(18);
 
     // Translate ACTUAL compiled strategy `call` blocks 1:1 into LoweringCalls (`Blocker 1`):
     // fails closed on empty call lists, cross-chain calls, missing selectors, or dynamic SSA args!
@@ -619,12 +689,17 @@ pub async fn post_simulate(
     let target_selectors = translated.target_selectors;
     let total_native_value = translated.total_native_value;
 
-    // Plan via HpmRuntime::plan_and_route to obtain a canonical content-addressed PlanId.
-    let mut planner_cfg = FlowPlannerConfig::new(base_currency);
+    // Plan via HpmRuntime::plan_and_route preserving identical cached parameters so `plan_id`
+    // reproduces deterministically when invoked by `plan_id`.
+    let mut planner_cfg = FlowPlannerConfig::new(plan_base_currency);
+    planner_cfg.async_strategy = async_strategy;
     for c in Chain::ALL {
         let _ = planner_cfg
             .observed_balances
             .insert((c, sender, AssetId::native(c)), u128::MAX / 4);
+        let _ = planner_cfg
+            .observed_balances
+            .insert((c, sender, plan_base_currency), u128::MAX / 4);
     }
     for asset_def in program.assets.values() {
         let _ = planner_cfg.observed_balances.insert(
@@ -639,10 +714,10 @@ pub async fn post_simulate(
                 program: &program,
                 default_target: Some(effective_target),
                 default_sender: sender,
-                default_executor: CANONICAL_MULTICALL3,
+                default_executor: executor,
             },
             planner_config: Some(planner_cfg),
-            initial_diagnostics: Vec::new(),
+            initial_diagnostics: outcome.diagnostics.diagnostics,
             route_request: None,
             pool_snapshot: None,
         })
@@ -654,13 +729,46 @@ pub async fn post_simulate(
             )
         })?;
 
-    let bundle_id = planned
+    // Inspect planned bundles cleanly: refuse simulating a multi-bundle or Wave 1+ plan as a
+    // single Wave-0 bundle without explicit post-async saga re-simulation (`FC-07`).
+    let chain_wave0_bundles: Vec<&hpm_domain::AtomicBundle> = planned
         .plan
         .response
         .dag
         .atomic_bundles
-        .first()
-        .map_or(0, |b| b.bundle_id);
+        .iter()
+        .filter(|b| b.chain == sim_chain && b.wave == 0)
+        .collect();
+    if planned
+        .plan
+        .response
+        .dag
+        .atomic_bundles
+        .iter()
+        .any(|b| b.chain == sim_chain && b.wave > 0)
+        && chain_wave0_bundles.is_empty()
+    {
+        return Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E5002,
+            title: "Wave 1+ Plan Requires Post-Async Saga Re-Simulation",
+            detail: String::from(
+                "planned DAG contains Wave 1+ bundles on this chain without a standalone Wave 0 bundle; advance the cross-chain saga after destination arrival (FC-07)",
+            ),
+            instance,
+            trace_id,
+            diagnostics: Vec::new(),
+        });
+    }
+    let (bundle_id, bundle_wave, required_boundaries) = chain_wave0_bundles.first().map_or_else(
+        || (0, 0, Vec::new()),
+        |b| {
+            let mut req_b = Vec::with_capacity(b.required_boundaries.len());
+            for &bid in &b.required_boundaries {
+                req_b.push(bid);
+            }
+            (b.bundle_id, b.wave, req_b)
+        },
+    );
     let plan_id = planned.plan.response.plan_id;
 
     let explicit_guard_addr = if let Some(raw_guard) = req.guard_address.as_deref() {
@@ -700,6 +808,7 @@ pub async fn post_simulate(
         chain: sim_chain,
         sender,
         base_currency,
+        base_decimals,
         registry: state.runtime().registry(),
         nonce_override: req.nonce,
         guard_address,
@@ -738,24 +847,13 @@ pub async fn post_simulate(
     let simulation_mode = sim_env.simulation_mode;
     let guard_verified_onchain = sim_env.guard_verified_onchain;
 
-    let weth_for_chain = canonical_weth_for_chain(sim_chain);
-    let balance_floors = if total_native_value > U256::ZERO
-        && sim_env.verified_codehashes.contains_key(&weth_for_chain)
-        && lowering_calls.len() >= 2
-    {
-        vec![BalanceFloorCheck {
-            token: weth_for_chain,
-            account: sender,
-            minPostBal: total_native_value,
-        }]
-    } else {
-        Vec::new()
-    };
-
+    // Emit BalanceFloorChecks ONLY from explicit HCL post-conditions or swap min-outs — NEVER
+    // inject a blanket `WETH >= total_native_value` floor on >=2-call bundles, which reverts any
+    // wrap-and-supply/swap bundle that forwards its WETH (`#588` P0 #4).
     let guard_bundle = PostConditionBundle {
         deadline: U256::from(expires_at),
         codeChecks: sim_env.guard_code_checks,
-        balanceFloors: balance_floors,
+        balanceFloors: Vec::new(),
         ..PostConditionBundle::default()
     };
 
@@ -773,15 +871,21 @@ pub async fn post_simulate(
         1_000_000_000u128.min(max_fee)
     };
 
-    // B1: Insert ONLY the base-currency identity price (`1:1`) plus verified onchain AaveV3Oracle
-    // quotes fetched at the pinned block (`sim_env.canonical_prices`). NEVER assign arbitrary
-    // tracked ERC-20 targets a raw `1:1` price in native currency; omit unpriced non-base ERC-20s
-    // so REVM leaves them honestly unpriced (`Known::Unknown` / `E5010-UNPRICED`).
+    // B1: Insert ONLY the base-currency identity price (`1:1`), exact mathematical 1:1 ETH/WETH
+    // identity when `base_currency` is canonical WETH on `sim_chain`, plus verified onchain
+    // AaveV3Oracle quotes fetched at the pinned block (`sim_env.canonical_prices`). NEVER assign
+    // arbitrary tracked ERC-20 targets a fabricated `1:1` price in base currency!
+    let weth_for_chain = canonical_weth_for_chain(sim_chain);
     let mut asset_prices = sim_env.canonical_prices;
     let _ = asset_prices.insert(base_currency, AssetBasePrice::one());
+    if base_currency == AssetId::erc20(sim_chain, weth_for_chain) {
+        let _ = asset_prices
+            .entry(AssetId::native(sim_chain))
+            .or_insert_with(AssetBasePrice::one);
+    }
     let mut allowed_recipients = BTreeSet::new();
     let _ = allowed_recipients.insert(sender);
-    let _ = allowed_recipients.insert(CANONICAL_MULTICALL3);
+    let _ = allowed_recipients.insert(executor);
     let _ = allowed_recipients.insert(guard_address);
     let mut tracked_balances = Vec::new();
     for &addr in sim_env.verified_codehashes.keys() {
@@ -792,27 +896,28 @@ pub async fn post_simulate(
                 token: addr,
             });
             tracked_balances.push(TrackedBalanceQuery {
-                account: CANONICAL_MULTICALL3,
+                account: executor,
                 token: addr,
             });
         }
     }
 
+    let gas_limit = estimate_bundle_gas_limit(&lowering_calls);
     let lowering_req = LoweringRequest {
         bundle_id,
         program_id: planned.plan.program_id,
-        wave: 0,
-        required_boundaries: Vec::new(),
+        wave: bundle_wave,
+        required_boundaries,
         chain: sim_chain,
         target: effective_target,
         sender,
-        executor: CANONICAL_MULTICALL3,
-        target_address: CANONICAL_MULTICALL3,
+        executor,
+        target_address: executor,
         native_value: total_native_value,
         nonce: sim_env.nonce,
         max_fee_per_gas: max_fee,
         max_priority_fee_per_gas: max_priority,
-        gas_limit: 500_000,
+        gas_limit,
         block_ref: header.to_block_ref(),
         verified_codehashes: sim_env.verified_codehashes,
         verified_impl_codehashes: BTreeMap::new(),
@@ -1312,10 +1417,10 @@ pub async fn post_diff(
         }
     }
 
+    let desired_targets = derive_desired_position_targets(&program);
     let mut desired_specs: Vec<DesiredPositionSpec> = Vec::with_capacity(program.positions.len());
     let mut desired_ids: BTreeSet<String> = BTreeSet::new();
     let mut desired_meta: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let default_target_qty = U256::from(1_000_000_000_000_000_000u128);
 
     for pos in &program.positions {
         let proto = pos.protocol.unwrap_or(ProtocolId::Weth);
@@ -1326,6 +1431,10 @@ pub async fn post_diff(
         let Ok(pid) = PositionId::new(pos.id.as_str()) else {
             continue;
         };
+        let target_amount = desired_targets
+            .get(pos.id.as_str())
+            .copied()
+            .unwrap_or(U256::ZERO);
         let _ = desired_ids.insert(String::from(pos.id.as_str()));
         let _ = desired_meta.insert(
             String::from(pos.id.as_str()),
@@ -1336,7 +1445,7 @@ pub async fn post_diff(
             chain: pos.chain,
             protocol: proto,
             asset: pos.receipt_asset,
-            target_amount: default_target_qty,
+            target_amount,
             hysteresis_amount: U256::ZERO,
             params_hash: B256::ZERO,
         });
@@ -2097,6 +2206,7 @@ struct SimEnvParams<'a> {
     chain: Chain,
     sender: Address,
     base_currency: AssetId,
+    base_decimals: u8,
     registry: &'a ContractRegistry,
     nonce_override: Option<u64>,
     guard_address: Address,
@@ -2221,9 +2331,14 @@ async fn prepare_live_or_offline_sim_env(
 
     // Fetch verified canonical-block onchain AaveV3Oracle prices at `live_header` (`B1`).
     // Unpriced tokens are strictly omitted so REVM leaves them honestly `Known::Unknown`.
-    let canonical_prices =
-        fetch_pinned_block_asset_prices(erpc, params.registry, live_header, params.base_currency)
-            .await;
+    let canonical_prices = fetch_pinned_block_asset_prices(
+        erpc,
+        params.registry,
+        live_header,
+        params.base_currency,
+        params.base_decimals,
+    )
+    .await;
 
     if guard_matches_onchain && !mc3_code.is_empty() && all_targets_have_live_code {
         assemble_live_fork_env(
@@ -2249,13 +2364,168 @@ async fn prepare_live_or_offline_sim_env(
     }
 }
 
+/// Estimates a conservative EIP-1559 bundle gas limit scaling with call count and calldata bytes,
+/// clamped within `[500_000, 15_000_000]` so multi-call strategies never OOG on a fixed 500k cap.
+fn estimate_bundle_gas_limit(calls: &[LoweringCall]) -> u64 {
+    let call_overhead = u64::try_from(calls.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(250_000);
+    let mut calldata_bytes: u64 = 0;
+    for call in calls {
+        if let Some(ref raw) = call.raw_calldata_override {
+            calldata_bytes =
+                calldata_bytes.saturating_add(u64::try_from(raw.len()).unwrap_or(u64::MAX));
+        } else {
+            let arg_bytes = u64::try_from(call.args.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(32);
+            calldata_bytes = calldata_bytes.saturating_add(4u64.saturating_add(arg_bytes));
+        }
+    }
+    let intrinsic_and_guard = 250_000u64.saturating_add(calldata_bytes.saturating_mul(16));
+    intrinsic_and_guard
+        .saturating_add(call_overhead)
+        .clamp(500_000, 15_000_000)
+}
+
+/// Decodes a canonical `U256` constant literal from `IrOp::ConstLiteral::canonical_bytes`.
+fn decode_const_literal_u256(canonical_bytes: &[u8]) -> Option<U256> {
+    if canonical_bytes.first() == Some(&2)
+        && canonical_bytes.len() == 33
+        && let Some(slice) = canonical_bytes.get(1..33)
+    {
+        return Some(U256::from_be_slice(slice));
+    }
+    if canonical_bytes.first() == Some(&11)
+        && canonical_bytes.len() >= 34
+        && let Some(colon_idx) = canonical_bytes.len().checked_sub(33)
+        && canonical_bytes.get(colon_idx) == Some(&b':')
+        && let Some(slice) = canonical_bytes.get(colon_idx.saturating_add(1)..)
+        && slice.len() == 32
+    {
+        return Some(U256::from_be_slice(slice));
+    }
+    if !canonical_bytes.is_empty() && canonical_bytes.iter().all(u8::is_ascii_digit) {
+        return core::str::from_utf8(canonical_bytes)
+            .ok()
+            .and_then(|s| U256::from_str_radix(s, 10).ok());
+    }
+    None
+}
+
+/// Derives per-position target quantities strictly from compiled HCL IR actions (`Deposit`,
+/// `Withdraw`, `Swap`, `Bridge`) and concrete `CompiledContractCall` amounts instead of a
+/// hardcoded `1e18` stub (`#588` P0 #3).
+fn derive_desired_position_targets(program: &CompiledProgram) -> BTreeMap<String, U256> {
+    let mut const_u256: BTreeMap<ValueId, U256> = BTreeMap::new();
+    for ir_node in program.ir.graph.nodes() {
+        if let IrOp::ConstLiteral { canonical_bytes } = &ir_node.op
+            && let Some(val) = decode_const_literal_u256(canonical_bytes)
+            && let Some(&out_val) = ir_node.outputs.first()
+        {
+            let _ = const_u256.insert(out_val, val);
+        }
+    }
+
+    let mut targets: BTreeMap<String, U256> = BTreeMap::new();
+    for pos in &program.positions {
+        let mut net_target = U256::ZERO;
+        let receipt_addr = match pos.receipt_asset.kind {
+            AssetKind::Native => None,
+            AssetKind::Erc20(addr) => Some(addr),
+        };
+        let matches_addr =
+            |target: Address| pos.pool_address == Some(target) || receipt_addr == Some(target);
+
+        // 1. Accumulate explicit IR action amounts (`Deposit`/`Swap`/`Bridge` add, `Withdraw` subtracts).
+        for ir_node in program.ir.graph.nodes() {
+            if ir_node.chain != pos.chain {
+                continue;
+            }
+            let ir_amount = ir_node
+                .inputs
+                .iter()
+                .find_map(|vid| const_u256.get(vid).copied());
+            match &ir_node.op {
+                IrOp::Deposit { protocol, target }
+                    if matches_addr(*target) || pos.protocol == Some(*protocol) =>
+                {
+                    if let Some(amt) = ir_amount {
+                        net_target = net_target.saturating_add(amt);
+                    }
+                }
+                IrOp::Withdraw { protocol, target }
+                    if matches_addr(*target) || pos.protocol == Some(*protocol) =>
+                {
+                    if let Some(amt) = ir_amount {
+                        net_target = net_target.saturating_sub(amt);
+                    }
+                }
+                IrOp::Swap { asset_out, .. } if pos.receipt_asset == *asset_out => {
+                    if let Some(amt) = ir_amount {
+                        net_target = net_target.saturating_add(amt);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. If no IR high-level action matched, derive directly from concrete compiled `call`s.
+        if net_target.is_zero() {
+            for call in &program.contract_calls {
+                if call.chain != pos.chain {
+                    continue;
+                }
+                if matches_addr(call.target) {
+                    let call_amt = if call.native_value.is_zero() {
+                        call.args
+                            .iter()
+                            .find_map(|a| match a.value {
+                                CompiledCallArgValue::Uint256(v) => Some(v),
+                                _ => None,
+                            })
+                            .unwrap_or(U256::ZERO)
+                    } else {
+                        call.native_value
+                    };
+                    net_target = net_target.saturating_add(call_amt);
+                } else if pos.layer_depth == 0
+                    && matches!(pos.receipt_asset.kind, AssetKind::Native)
+                    && !call.native_value.is_zero()
+                {
+                    net_target = net_target.saturating_add(call.native_value);
+                }
+            }
+        }
+
+        let _ = targets.insert(String::from(pos.id.as_str()), net_target);
+    }
+
+    // 3. Propagate non-zero parent targets to child wrapper layers that declare no direct action.
+    for pos in &program.positions {
+        let cur = targets.get(pos.id.as_str()).copied().unwrap_or(U256::ZERO);
+        if cur.is_zero()
+            && let Some(parent_id) = pos.parent.as_ref()
+            && let Some(&parent_amt) = targets.get(parent_id.as_str())
+            && !parent_amt.is_zero()
+        {
+            let _ = targets.insert(String::from(pos.id.as_str()), parent_amt);
+        }
+    }
+
+    targets
+}
+
 async fn fetch_pinned_block_asset_prices(
     erpc: &ErpcClient,
     registry: &ContractRegistry,
     header: SnapshotHeader,
     base_currency: AssetId,
+    base_decimals: u8,
 ) -> BTreeMap<AssetId, AssetBasePrice> {
-    let report = fetch_canonical_block_pricing(erpc, registry, &[header], base_currency, 18).await;
+    let report =
+        fetch_canonical_block_pricing(erpc, registry, &[header], base_currency, base_decimals)
+            .await;
     let wad = U256::from(1_000_000_000_000_000_000u128);
     let mut prices = BTreeMap::new();
     for (&(blk, token_addr), price_known) in &report.table.by_block_and_token {
@@ -2274,6 +2544,20 @@ async fn fetch_pinned_block_asset_prices(
                 },
             );
         }
+    }
+    if let Some(Known::Known(native_quote)) = report.table.native_by_block.get(&header.block_number)
+        && let Some(native_unit) = U256::from(10u64).checked_pow(U256::from(native_quote.decimals))
+        && let Some(den) = native_unit.checked_mul(wad)
+        && !den.is_zero()
+        && !native_quote.price_base_e18.is_zero()
+    {
+        let _ = prices.insert(
+            AssetId::native(header.chain),
+            AssetBasePrice {
+                num: native_quote.price_base_e18,
+                den,
+            },
+        );
     }
     prices
 }

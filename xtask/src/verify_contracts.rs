@@ -18,7 +18,6 @@ use hpm_execution_ir::guard_artifact::{
 use hpm_registry::manifest::DeploymentStatus;
 use hpm_registry::registry::Create2Deployment;
 use hpm_registry::{ContractRegistry, ManifestFile};
-use sha2::{Digest, Sha256};
 
 /// Floors on the manifest's size: the counts before the desired-state change (design §5.11).
 /// Pins are added, never dropped silently, so a count below its floor is a lost entry.
@@ -78,15 +77,32 @@ fn read_manifest(path: &Path) -> Result<ManifestFile, String> {
     ManifestFile::from_toml_str(&raw).map_err(|e| format!("failed parsing {}: {e}", path.display()))
 }
 
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("metadata error at {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink forbidden under contracts/: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary-crate private module cannot use pub without triggering unreachable_pub"
 )]
 pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     let contracts_dir = workspace_root.join("contracts");
+    let toml_path = contracts_dir.join("manifest.toml");
     let json_path = contracts_dir.join("manifest.json");
+    let abis_dir = contracts_dir.join("abis");
+    for p in [&contracts_dir, &toml_path, &json_path, &abis_dir] {
+        reject_symlink(p)?;
+    }
 
-    let toml_manifest = read_manifest(&contracts_dir.join("manifest.toml"))?;
+    let toml_manifest = read_manifest(&toml_path)?;
     let raw_json = fs::read_to_string(&json_path)
         .map_err(|e| format!("failed reading {}: {e}", json_path.display()))?;
     let json_manifest = ManifestFile::from_json_str(&raw_json)
@@ -114,7 +130,6 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
 
     // Collect every `.json` file on disk beneath `contracts/abis/`: the manifest references each.
     let mut disk_abis = BTreeSet::new();
-    let abis_dir = contracts_dir.join("abis");
     collect_json_files(&abis_dir, &contracts_dir, &mut disk_abis)?;
 
     let mut manifest_abis = BTreeSet::new();
@@ -138,12 +153,11 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
         ));
     }
 
-    // Independent pass hashing and parsing every single disk ABI directly.
+    // Independent pass parsing every single disk ABI directly (SHA-256 already verified by ContractRegistry).
     for rel in &disk_abis {
         let full = contracts_dir.join(rel);
         let raw =
             fs::read(&full).map_err(|e| format!("failed reading ABI {}: {e}", full.display()))?;
-        let _sha = hex::encode(Sha256::digest(&raw));
         let _abi: JsonAbi =
             serde_json::from_slice(&raw).map_err(|e| format!("invalid JsonAbi in {rel}: {e}"))?;
     }
@@ -296,12 +310,37 @@ fn collect_json_files(
         if meta.is_dir() {
             collect_json_files(&path, contracts_root, out)?;
         } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
-            let rel = path
+            let rel_path = path
                 .strip_prefix(contracts_root)
-                .map_err(|e| format!("strip_prefix failed: {e}"))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.insert(rel);
+                .map_err(|e| format!("strip_prefix failed: {e}"))?;
+            let mut parts = Vec::new();
+            for comp in rel_path.components() {
+                let std::path::Component::Normal(os) = comp else {
+                    return Err(format!(
+                        "unexpected non-normal path component in {}",
+                        path.display()
+                    ));
+                };
+                let seg = os.to_str().ok_or_else(|| {
+                    format!(
+                        "non-UTF-8 ABI path forbidden under contracts/abis: {}",
+                        path.display()
+                    )
+                })?;
+                if seg.contains('\\') {
+                    return Err(format!(
+                        "backslash forbidden in ABI filename under contracts/abis: {}",
+                        path.display()
+                    ));
+                }
+                parts.push(seg);
+            }
+            let rel = parts.join("/");
+            if !out.insert(rel.clone()) {
+                return Err(format!(
+                    "duplicate normalized ABI path under contracts/abis: {rel}"
+                ));
+            }
         }
     }
     Ok(())

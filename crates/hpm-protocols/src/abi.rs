@@ -411,7 +411,28 @@ pub mod aave_v4 {
         function repay(uint256 reserveId, uint256 amount, address onBehalfOf)
             external
             returns (uint256 shares, uint256 assets);
-        /// `Spoke.getUserAccountData(address)`.
+        /// Canonical `ISpoke.UserAccountData` struct returned by `Spoke.getUserAccountData(address)`.
+        ///
+        /// NOTE: `totalDebtValueRay` is scaled by `1e27` (`RAY`), whereas `totalCollateralValue` is
+        /// unscaled base-value units (`contracts/abis/aave/AaveV4Spoke.json`). Callers MUST divide
+        /// `totalDebtValueRay` by `DEBT_VALUE_RAY_SCALE` (`1e27`, rounded up) before comparing or
+        /// combining with `totalCollateralValue`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct UserAccountData {
+            uint256 riskPremium;
+            uint256 avgCollateralFactor;
+            uint256 healthFactor;
+            uint256 totalCollateralValue;
+            uint256 totalDebtValueRay;
+            uint256 activeCollateralCount;
+            uint256 borrowCount;
+        }
+
+        /// `Spoke.getUserAccountData(address)` (wire-identical static 7-word `UserAccountData` tuple).
+        ///
+        /// WARNING: `totalDebtValue` on-chain is `totalDebtValueRay` (scaled by `1e27`). Use
+        /// [`getUserAccountDataReturn::total_debt_value_unscaled_ceil`] instead of raw
+        /// `totalDebtValue` when comparing against `totalCollateralValue`.
         function getUserAccountData(address user)
             external
             view
@@ -438,6 +459,62 @@ pub mod aave_v4 {
         event Borrow(uint256 indexed reserveId, address indexed caller, address indexed user, uint256 drawnShares, uint256 drawnAmount);
         /// `Spoke.Withdraw(uint256,address,address,uint256,uint256)`.
         event Withdraw(uint256 indexed reserveId, address indexed caller, address indexed user, uint256 withdrawnShares, uint256 withdrawnAmount);
+    }
+
+    /// RAY fixed-point denominator (`10^27`) applied to `ISpoke.UserAccountData.totalDebtValueRay`.
+    pub const DEBT_VALUE_RAY_SCALE: u128 = 1_000_000_000_000_000_000_000_000_000;
+
+    /// Divides a `1e27`-scaled RAY debt value down to base value units, rounded UP conservatively
+    /// so liabilities are never understated.
+    #[must_use]
+    pub fn unscale_debt_value_ray_ceil(
+        total_debt_value_ray: alloy_primitives::U256,
+    ) -> alloy_primitives::U256 {
+        let ray = alloy_primitives::U256::from(DEBT_VALUE_RAY_SCALE);
+        let (quot, rem) = total_debt_value_ray.div_rem(ray);
+        if rem.is_zero() {
+            quot
+        } else {
+            quot.saturating_add(alloy_primitives::U256::from(1u64))
+        }
+    }
+
+    impl getUserAccountDataReturn {
+        /// Returns the raw `1e27`-scaled `totalDebtValueRay` from `Spoke.getUserAccountData`.
+        #[must_use]
+        pub const fn total_debt_value_ray(&self) -> alloy_primitives::U256 {
+            self.totalDebtValue
+        }
+
+        /// Converts `totalDebtValueRay` (`1e27`-scaled) into base value units matching
+        /// `totalCollateralValue`, rounded UP conservatively.
+        #[must_use]
+        pub fn total_debt_value_unscaled_ceil(&self) -> alloy_primitives::U256 {
+            unscale_debt_value_ray_ceil(self.totalDebtValue)
+        }
+
+        /// Converts into the canonical named [`UserAccountData`] struct.
+        #[must_use]
+        pub const fn into_user_account_data(self) -> UserAccountData {
+            UserAccountData {
+                riskPremium: self.riskPremium,
+                avgCollateralFactor: self.avgCollateralFactor,
+                healthFactor: self.healthFactor,
+                totalCollateralValue: self.totalCollateralValue,
+                totalDebtValueRay: self.totalDebtValue,
+                activeCollateralCount: self.activeCollateralCount,
+                borrowCount: self.borrowedCount,
+            }
+        }
+    }
+
+    impl UserAccountData {
+        /// Converts `totalDebtValueRay` (`1e27`-scaled) into base value units matching
+        /// `totalCollateralValue`, rounded UP conservatively.
+        #[must_use]
+        pub fn total_debt_value_unscaled_ceil(&self) -> alloy_primitives::U256 {
+            unscale_debt_value_ray_ceil(self.totalDebtValueRay)
+        }
     }
 }
 
@@ -466,8 +543,22 @@ pub mod moonwell {
         function exchangeRateStored() external view returns (uint256);
         /// `MErc20Delegator.borrowBalanceStored(address)`.
         function borrowBalanceStored(address account) external view returns (uint256);
+        /// `MultiRewardDistributorCommon.RewardInfo`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct RewardInfo {
+            address emissionToken;
+            uint256 totalAmount;
+            uint256 supplySide;
+            uint256 borrowSide;
+        }
+        /// `MultiRewardDistributorCommon.RewardWithMToken`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct RewardWithMToken {
+            address mToken;
+            RewardInfo[] rewards;
+        }
         /// `MultiRewardDistributor.getOutstandingRewardsForUser(address)`.
-        function getOutstandingRewardsForUser(address user) external view returns (bytes memory);
+        function getOutstandingRewardsForUser(address user) external view returns (RewardWithMToken[] memory);
 
         /// `MErc20Delegator.Mint`.
         event Mint(address minter, uint256 mintAmount, uint256 mintTokens);
@@ -629,8 +720,21 @@ pub mod pendle {
             address[] calldata markets
         ) external;
 
+        /// Canonical Pendle v3/v4 `MarketState` struct returned by `PendleMarketV3.readState(address)`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct MarketState {
+            int256 totalPt;
+            int256 totalSy;
+            int256 totalLp;
+            address treasury;
+            int256 scalarRoot;
+            uint256 expiry;
+            uint256 lnFeeRateRoot;
+            uint256 reserveFeePercent;
+            uint256 lastLnImpliedRate;
+        }
         /// `PendleMarketV3.readState(address)`.
-        function readState(address router) external view returns (bytes memory);
+        function readState(address router) external view returns (MarketState memory market);
         /// `PendleMarketV3.readTokens()`.
         function readTokens() external view returns (address sy, address pt, address yt);
         /// `PendleMarketV3.expiry()`.
@@ -715,7 +819,7 @@ pub mod makina {
         /// `Caliber.allowedInstrRoot()`.
         function allowedInstrRoot() external view returns (bytes32);
         /// `Machine.Deposit`.
-        event Deposit(address indexed sender, address indexed owner, uint256 assets, uint256 shares, bytes32 referralCode);
+        event Deposit(address indexed sender, address indexed receiver, uint256 assets, uint256 shares, bytes32 indexed referralKey);
     }
 }
 
@@ -727,7 +831,7 @@ pub mod makina_sm {
         /// `SecurityModule.lock(uint256,address,uint256)`.
         function lock(uint256 shares, address receiver, uint256 minOut) external returns (uint256 smShares);
         /// `SecurityModule.startCooldown(uint256,address)`.
-        function startCooldown(uint256 shares, address receiver) external returns (uint256 receiptId);
+        function startCooldown(uint256 shares, address receiver) external returns (uint256 cooldownShares, uint256 unlockTime, uint256 receiptId);
         /// `SecurityModule.redeem(uint256,uint256)`.
         function redeem(uint256 receiptId, uint256 minAssets) external returns (uint256 assets);
         /// `SecurityModule.cooldownDuration()`.
@@ -1118,5 +1222,119 @@ pub mod tier2 {
         function stEthPerToken() external view returns (uint256);
         /// Lido `wstETH.getStETHByWstETH(uint256)`.
         function getStETHByWstETH(uint256 wstETHAmount) external view returns (uint256);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::{Address, B256, I256, LogData, U256};
+    use alloy_sol_types::{SolCall, SolEvent, SolValue};
+
+    #[test]
+    fn aave_v4_get_user_account_data_unscales_total_debt_value_ray_conservatively() {
+        let ray = U256::from(aave_v4::DEBT_VALUE_RAY_SCALE);
+        let raw_ret = aave_v4::getUserAccountDataCall::abi_encode_returns(
+            &aave_v4::getUserAccountDataReturn {
+                riskPremium: U256::from(100u64),
+                avgCollateralFactor: U256::from(8_000u64),
+                healthFactor: U256::from(1_500_000_000_000_000_000u128),
+                totalCollateralValue: U256::from(5_000_000_000u64),
+                totalDebtValue: U256::from(2_000_000_000u64) * ray + U256::from(1u64),
+                activeCollateralCount: U256::from(1u64),
+                borrowedCount: U256::from(1u64),
+            },
+        );
+        let decoded =
+            aave_v4::getUserAccountDataCall::abi_decode_returns(&raw_ret).expect("decode");
+        assert_eq!(
+            decoded.total_debt_value_unscaled_ceil(),
+            U256::from(2_000_000_001u64),
+            "1e27-scaled totalDebtValueRay MUST unscale with ceiling rounding"
+        );
+        let uad = decoded.into_user_account_data();
+        assert_eq!(
+            uad.total_debt_value_unscaled_ceil(),
+            U256::from(2_000_000_001u64)
+        );
+    }
+
+    #[test]
+    fn makina_deposit_event_matches_indexed_referral_key_layout() {
+        let sender = Address::repeat_byte(0x11);
+        let receiver = Address::repeat_byte(0x22);
+        let referral_key = B256::repeat_byte(0x33);
+        let assets = U256::from(1_000_000u64);
+        let shares = U256::from(990_000u64);
+        // Verified Machine.json layout: 3 indexed topics + 64-byte non-indexed (assets, shares)
+        let data_bytes = (assets, shares).abi_encode();
+        assert_eq!(data_bytes.len(), 64);
+        let log_data = LogData::new(
+            vec![
+                makina::Deposit::SIGNATURE_HASH,
+                sender.into_word(),
+                receiver.into_word(),
+                referral_key,
+            ],
+            data_bytes.into(),
+        )
+        .expect("valid log");
+        let ev = makina::Deposit::decode_log_data(&log_data).expect("decodes 4-topic Deposit");
+        assert_eq!(ev.sender, sender);
+        assert_eq!(ev.receiver, receiver);
+        assert_eq!(ev.assets, assets);
+        assert_eq!(ev.shares, shares);
+        assert_eq!(ev.referralKey, referral_key);
+    }
+
+    #[test]
+    fn pendle_moonwell_and_makina_sm_return_abi_bindings_roundtrip() {
+        let state = pendle::MarketState {
+            totalPt: I256::try_from(100u64).expect("i256"),
+            totalSy: I256::try_from(200u64).expect("i256"),
+            totalLp: I256::try_from(300u64).expect("i256"),
+            treasury: Address::repeat_byte(0x44),
+            scalarRoot: I256::try_from(50u64).expect("i256"),
+            expiry: U256::from(1_800_000_000u64),
+            lnFeeRateRoot: U256::from(10u64),
+            reserveFeePercent: U256::from(80u64),
+            lastLnImpliedRate: U256::from(5u64),
+        };
+        let encoded_state = pendle::readStateCall::abi_encode_returns(&state);
+        assert_eq!(encoded_state.len(), 9 * 32);
+        assert_eq!(
+            pendle::readStateCall::abi_decode_returns(&encoded_state).expect("MarketState"),
+            state
+        );
+
+        let rewards = vec![moonwell::RewardWithMToken {
+            mToken: Address::repeat_byte(0x55),
+            rewards: vec![moonwell::RewardInfo {
+                emissionToken: Address::repeat_byte(0x66),
+                totalAmount: U256::from(500u64),
+                supplySide: U256::from(300u64),
+                borrowSide: U256::from(200u64),
+            }],
+        }];
+        let encoded_rewards =
+            moonwell::getOutstandingRewardsForUserCall::abi_encode_returns(&rewards);
+        assert_eq!(
+            moonwell::getOutstandingRewardsForUserCall::abi_decode_returns(&encoded_rewards)
+                .expect("RewardWithMToken[]"),
+            rewards
+        );
+
+        let cooldown_ret = makina_sm::startCooldownReturn {
+            cooldownShares: U256::from(100u64),
+            unlockTime: U256::from(1_900_000_000u64),
+            receiptId: U256::from(7u64),
+        };
+        let encoded_cd = makina_sm::startCooldownCall::abi_encode_returns(&cooldown_ret);
+        assert_eq!(encoded_cd.len(), 3 * 32);
+        let decoded_cd =
+            makina_sm::startCooldownCall::abi_decode_returns(&encoded_cd).expect("3-word tuple");
+        assert_eq!(decoded_cd.cooldownShares, U256::from(100u64));
+        assert_eq!(decoded_cd.unlockTime, U256::from(1_900_000_000u64));
+        assert_eq!(decoded_cd.receiptId, U256::from(7u64));
     }
 }

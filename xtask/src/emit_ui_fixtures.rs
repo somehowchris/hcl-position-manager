@@ -129,12 +129,19 @@ struct FixtureManifest {
 
 #[expect(
     clippy::redundant_pub_crate,
-    clippy::too_many_lines,
-    reason = "binary-crate private module orchestrates openapi.json + 10 golden fixtures + manifest.json sequentially"
+    reason = "binary-crate private module entrypoint"
 )]
 pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     let out_dir = workspace_root.join("fixtures").join("ui");
-    fs::create_dir_all(&out_dir)
+    run_into(workspace_root, &out_dir)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "cohesive deterministic UI fixture emitter covering openapi.json + 10 golden scenarios + manifest"
+)]
+fn run_into(workspace_root: &Path, out_dir: &Path) -> Result<String, String> {
+    fs::create_dir_all(out_dir)
         .map_err(|err| format!("failed creating {}: {err}", out_dir.display()))?;
 
     let contracts_dir = workspace_root.join("contracts");
@@ -148,7 +155,7 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     // 0. Machine-generated OpenAPI 3.1.0 document
     let openapi_json = build_openapi_json();
     write_fixture_raw(
-        &out_dir,
+        out_dir,
         "openapi.json",
         "OpenAPI 3.1.0 specification generated via utoipa 5",
         &openapi_json,
@@ -158,7 +165,7 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     // 1. Review Desk Ghost-vs-Solid dual-valuation gap
     let f01 = build_fixture_01_review_desk()?;
     write_fixture_json(
-        &out_dir,
+        out_dir,
         "01-review-desk-dual-valuation.json",
         "Review Desk Ghost-vs-Solid dual-valuation gap (Tier 1 Clean & Tier 2 Caution)",
         &f01,
@@ -168,7 +175,7 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     // 2. Rail Map multi-wave cross-chain FC-07 DAG
     let f02 = build_fixture_02_rail_map_fc07()?;
     write_fixture_json(
-        &out_dir,
+        out_dir,
         "02-rail-map-multiwave-fc07.json",
         "Rail Map multi-wave cross-chain FC-07 DAG (parallel_pre_async vs sequential_source_first)",
         &f02,
@@ -178,7 +185,7 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     // 3. Strata 4-layer nested position (ETH -> WETH -> Beefy CLM -> Pendle v4 PT)
     let f03 = build_fixture_03_strata_4layer()?;
     write_fixture_json(
-        &out_dir,
+        out_dir,
         "03-strata-4layer-nested.json",
         "Strata 4-layer nested position (ETH -> WETH -> Beefy CLM -> Pendle v4 PT, FC-09 deduplicated)",
         &f03,
@@ -188,7 +195,7 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     // 4. Ledger Wall 500+ position fleet (520 deterministic positions)
     let f04 = build_fixture_04_ledger_wall_520()?;
     write_fixture_json(
-        &out_dir,
+        out_dir,
         "04-ledger-wall-fleet-500.json",
         "Ledger Wall 520-position multi-chain fleet",
         &f04,
@@ -198,7 +205,7 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     // 5. Historical Analytics TWR/MWR/lots reconciliation
     let f05 = build_fixture_05_historical_analytics()?;
     write_fixture_json(
-        &out_dir,
+        out_dir,
         "05-historical-analytics-reconcile.json",
         "Historical Analytics 90-day multi-chain TWR/MWR/lots + RFC 4180 CSV/JSON reconciliation",
         &f05,
@@ -208,7 +215,7 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     // 6. HpmPostConditionGuard anomaly / Garnet Hazard Slab
     let f06 = build_fixture_06_hazard_slab()?;
     write_fixture_json(
-        &out_dir,
+        out_dir,
         "06-hazard-slab-guard-anomaly.json",
         "HpmPostConditionGuard critical anomaly & Garnet Hazard Slab (blocks_approval = true)",
         &f06,
@@ -218,7 +225,7 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     // 7. Score Editor ADR-025 35-module protocol catalog + real hpm-hcl compile & diagnostics
     let f07 = build_fixture_07_score_editor_catalog(&protocol_registry, &contract_registry)?;
     write_fixture_json(
-        &out_dir,
+        out_dir,
         "07-score-editor-catalog.json",
         "Score Editor ADR-025 35-module protocol catalog, 58+ protocols, compiled 4-layer strategy & diagnostics",
         &f07,
@@ -228,7 +235,7 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     // 8. Empty / onboarding state
     let f08 = build_fixture_08_empty_onboarding(&protocol_registry, &contract_registry);
     write_fixture_json(
-        &out_dir,
+        out_dir,
         "08-empty-onboarding.json",
         "Clean empty & onboarding state with verified starter HCL strategy",
         &f08,
@@ -238,7 +245,7 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     // 9. Degraded RPC/quorum warning + Unpriced/Locked + expired certificate
     let f09 = build_fixture_09_degraded_rpc_quorum(&protocol_registry, &contract_registry)?;
     write_fixture_json(
-        &out_dir,
+        out_dir,
         "09-degraded-rpc-quorum.json",
         "Degraded RPC/quorum warning, Unpriced/Locked exits & expired SimulationCertificate",
         &f09,
@@ -246,9 +253,9 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     )?;
 
     // 10. Live SSE event transcript + WebSocket samples
-    let f10 = build_fixture_10_live_sse_transcript();
+    let f10 = build_fixture_10_live_sse_transcript()?;
     write_fixture_json(
-        &out_dir,
+        out_dir,
         "10-live-sse-transcript.json",
         "Live SSE event transcript with Last-Event-ID cursors, stream.resync_required & WS frames",
         &f10,
@@ -2250,6 +2257,12 @@ use "clm_pos" {{
         Some(contract_registry),
         &opts,
     );
+    if valid_outcome.diagnostics.has_errors() {
+        return Err(format!(
+            "fixture 07 valid_strategy unexpectedly failed to compile: {:?}",
+            valid_outcome.diagnostics.diagnostics
+        ));
+    }
     let valid_compile =
         CompileResponse::from_outcome(&valid_outcome, valid_strategy.as_str(), None);
 
@@ -2314,19 +2327,17 @@ position "illegal_pendle" {{
         Some(contract_registry),
         &opts,
     );
-    let rendered_miette = hpm_domain::SourceFile::new(
+    let sf = hpm_domain::SourceFile::new(
         hpm_domain::FileId(0),
         "strategies/broken_nft_to_pendle.hcl",
         broken_strategy.as_str(),
     )
-    .ok()
-    .map(|sf| {
-        render_envelope(
-            &broken_outcome.diagnostics,
-            &sf,
-            RenderTheme::UnicodeNoColor,
-        )
-    });
+    .map_err(|e| format!("fixture 07 broken_strategy SourceFile construction failed: {e}"))?;
+    let rendered_miette = Some(render_envelope(
+        &broken_outcome.diagnostics,
+        &sf,
+        RenderTheme::UnicodeNoColor,
+    ));
     let broken_compile =
         CompileResponse::from_outcome(&broken_outcome, broken_strategy.as_str(), rendered_miette);
 
@@ -2560,7 +2571,7 @@ fn build_fixture_09_degraded_rpc_quorum(
     clippy::too_many_lines,
     reason = "emits complete deterministic 10-topic EventBus replay transcript + heartbeat + resync_required + WebSocket frames"
 )]
-fn build_fixture_10_live_sse_transcript() -> serde_json::Value {
+fn build_fixture_10_live_sse_transcript() -> Result<serde_json::Value, String> {
     let bus = EventBus::new(64);
     let plan_id = format!(
         "{:#x}",
@@ -2625,7 +2636,7 @@ fn build_fixture_10_live_sse_transcript() -> serde_json::Value {
             Some(plan_id.as_str()),
             Some(exec_id.as_str()),
             serde_json::json!({
-                "stage": "revm_42_execute_bundle",
+                "stage": "revm_43_execute_bundle",
                 "bundle_id": 1,
                 "percent": 60
             }),
@@ -2709,16 +2720,17 @@ fn build_fixture_10_live_sse_transcript() -> serde_json::Value {
     let resync_sample = resync_required_event(0, 1, FROZEN_UNIX_MS.saturating_add(16_000));
 
     // Also include wire-format SSE text frames so clients can validate exact `id:`/`event:`/`data:` parsing
-    let sse_wire_sample: Vec<String> = transcript
-        .iter()
-        .take(3)
-        .map(|ev| {
-            let data = serde_json::to_string(ev).unwrap_or_else(|_| String::from("{}"));
-            format!("id: {}\nevent: {}\ndata: {data}\n\n", ev.seq, ev.event)
-        })
-        .collect();
+    let mut sse_wire_sample: Vec<String> = Vec::with_capacity(3);
+    for ev in transcript.iter().take(3) {
+        let data = serde_json::to_string(ev)
+            .map_err(|e| format!("failed encoding fixture 10 SSE event: {e}"))?;
+        sse_wire_sample.push(format!(
+            "id: {}\nevent: {}\ndata: {data}\n\n",
+            ev.seq, ev.event
+        ));
+    }
 
-    serde_json::json!({
+    Ok(serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "scenario": "live_sse_transcript",
         "frozen_unix_secs": FROZEN_UNIX_SECS,
@@ -2730,29 +2742,32 @@ fn build_fixture_10_live_sse_transcript() -> serde_json::Value {
             "pong_response": { "type": "pong", "timestamp_unix_ms": FROZEN_UNIX_MS },
             "check_hcl_request": { "op": "check_hcl", "path": "editor.hcl", "source": "workspace \"demo\" { schema_version = \"1.0.0\" }" }
         }
-    })
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
+    use crate::scratch::Scratch;
+
     #[test]
     fn emit_ui_fixtures_generates_deterministic_golden_bundle() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let root = manifest_dir.parent().unwrap_or(&manifest_dir);
-        let summary = super::run(root).expect("emit-ui-fixtures should succeed");
+        let scratch = Scratch::new("emit-ui-fixtures-golden");
+        let scratch_ui_dir = scratch.root().join("fixtures/ui");
+        let summary = super::run_into(root, &scratch_ui_dir)
+            .expect("emit-ui-fixtures into scratch dir should succeed");
         assert!(summary.contains("emit-ui-fixtures OK"));
-        assert!(root.join("fixtures/ui/openapi.json").exists());
-        assert!(root.join("fixtures/ui/manifest.json").exists());
+        assert!(scratch_ui_dir.join("openapi.json").exists());
+        assert!(scratch_ui_dir.join("manifest.json").exists());
         assert!(
-            root.join("fixtures/ui/01-review-desk-dual-valuation.json")
+            scratch_ui_dir
+                .join("01-review-desk-dual-valuation.json")
                 .exists()
         );
-        assert!(
-            root.join("fixtures/ui/10-live-sse-transcript.json")
-                .exists()
-        );
+        assert!(scratch_ui_dir.join("10-live-sse-transcript.json").exists());
 
         // Verify ZERO placeholder hashes/addresses, ZERO 2025 contradictions, and strict
         // chain/protocol accuracy across every generated fixture JSON.
@@ -2770,7 +2785,7 @@ mod tests {
             "DEC2025",
         ];
         let hash_one_eleven = format!("{}{}", "#", 111u16);
-        for entry in std::fs::read_dir(root.join("fixtures/ui")).expect("read fixtures/ui") {
+        for entry in std::fs::read_dir(&scratch_ui_dir).expect("read scratch fixtures/ui") {
             let path = entry.expect("dir entry").path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
@@ -2791,7 +2806,7 @@ mod tests {
             }
         }
 
-        verify_fixture_realism_invariants(root);
+        verify_fixture_realism_invariants(scratch.root());
     }
 
     fn verify_fixture_realism_invariants(root: &std::path::Path) {

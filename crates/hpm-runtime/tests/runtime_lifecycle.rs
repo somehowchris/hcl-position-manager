@@ -42,8 +42,8 @@ use hpm_domain::{
     PositionId, ProtocolId, ReceiptStandard,
 };
 use hpm_exec::{
-    BroadcastClock, Broadcaster, ExecutionJournal, ExecutionMode, ExecutionSigner,
-    LocalPrivateKeySigner,
+    BroadcastClock, Broadcaster, Eip1559FeeParams, ExecutionJournal, ExecutionMode,
+    ExecutionSigner, LocalPrivateKeySigner, sign_sealed_tx_to_raw_rlp,
 };
 use hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_RUNTIME_CODE;
 use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
@@ -1674,6 +1674,428 @@ fn advance_cross_chain_saga_enforces_fc07_fresh_snapshot_resim_and_reapproval() 
         ),
         "R2-M1: settlement without verified broadcaster/journal MUST fail closed, got {unverified_settle:?}"
     );
+}
+
+#[test]
+fn execute_approved_releases_unpersisted_claim_on_already_journaled_retry() {
+    let local_signer = LocalPrivateKeySigner::random_ephemeral().expect("ephemeral signer");
+    let sender = local_signer.address();
+    let signer = ExecutionSigner::LocalPrivateKey(local_signer);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let saga_store_1 = Arc::new(
+        CrossChainSagaStore::open(tmp.path().join("saga1.redb")).expect("open saga_store_1"),
+    );
+    let saga_store_2 = Arc::new(
+        CrossChainSagaStore::open(tmp.path().join("saga2.redb")).expect("open saga_store_2"),
+    );
+
+    let make_erpc = || {
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert(
+            Chain::Base,
+            Url::parse("http://127.0.0.1:18549").expect("loopback"),
+        );
+        ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                endpoints,
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::AllowLocalForkPath,
+            )
+            .expect("erpc config"),
+        )
+        .expect("erpc client")
+    };
+
+    let base_currency = AssetId::native(Chain::Base);
+    let mut config = RuntimeConfig::strict_defaults(base_currency).expect("config");
+    config.lowering_policy.erc20_return_policy =
+        SafeErc20ReturnPolicy::RecordManifestForPostVerification;
+
+    let saga_id = B256::repeat_byte(0xB1);
+    let boundary_id = BoundaryId(9);
+    let delivered = U256::from(1_000_000_000_000_000_000u128);
+    let arrived_block: u64 = 50_000;
+    let arrival_hdr = base_header(arrived_block, 0xC1);
+    let fresh_hdr = base_header(arrived_block + 5, 0xC2);
+    let spoke_pool = address!("0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64");
+    let dst_asset = AssetId::erc20(Chain::Base, TOKEN_ADDR);
+    let source_bridge_id = SourceBridgeCorrelationId::AcrossDepositId(U256::from(77u64));
+
+    let arrival = verify_across_arrival_via_mock_rpc(
+        Chain::EthereumMainnet,
+        Chain::Base,
+        spoke_pool,
+        77,
+        dst_asset,
+        sender,
+        delivered,
+        arrival_hdr,
+        B256::repeat_byte(0x93),
+    );
+
+    for store in [&saga_store_1, &saga_store_2] {
+        let _ = store
+            .create_saga(CreateSagaRequest {
+                saga_id,
+                boundary_id,
+                protocol: BridgeProtocol::AcrossV3,
+                strategy: AsyncExecutionStrategy::ParallelPreAsync,
+                src_chain: Chain::EthereumMainnet,
+                dst_chain: Chain::Base,
+                sender,
+                recipient: sender,
+                expected_src_emitter: SRC_SPOKE_POOL,
+                expected_dst_asset: dst_asset,
+                expected_dst_emitter: spoke_pool,
+                expected_source_bridge_id: Some(source_bridge_id),
+                amount_in: delivered,
+                min_amount_out: delivered,
+                fill_deadline_unix_secs: arrival_hdr.timestamp + 3_600,
+                sla_timeout_unix_secs: arrival_hdr.timestamp + 7_200,
+                now_unix_secs: arrival_hdr.timestamp,
+            })
+            .expect("create saga");
+        let _ = store
+            .record_source_broadcasted(
+                saga_id,
+                SourceBroadcastRecord {
+                    source_exec_id: ExecutionId(B256::repeat_byte(0x65)),
+                    approval_expires_at_unix_secs: arrival_hdr.timestamp + 600,
+                    source_nonce_lease_digest: B256::repeat_byte(0x66),
+                    source_tx_hash: B256::repeat_byte(0x67),
+                    now_unix_secs: arrival_hdr.timestamp + 1,
+                },
+            )
+            .expect("record broadcast");
+        confirm_across_source_via_mock_rpc(
+            store,
+            saga_id,
+            77,
+            TOKEN_ADDR,
+            delivered,
+            25_000_000,
+            B256::repeat_byte(0x68),
+            arrival_hdr.timestamp + 2,
+        );
+        let cas = store
+            .finalize_and_reserve_credit(saga_id, &arrival, arrival_hdr.timestamp + 10)
+            .expect("reserve credit");
+        assert!(matches!(cas, ReservationCasOutcome::Reserved(_)));
+    }
+
+    let (mc3_bytes, erc20_bytes) = minimal_multicall3_and_mintable_erc20();
+    let guard_bytes = HPM_POST_CONDITION_GUARD_RUNTIME_CODE.to_vec();
+    let mc3_hash = keccak256(&mc3_bytes);
+    let erc20_hash = keccak256(&erc20_bytes);
+    let set_balance_selector: [u8; 4] = [0xe3, 0x04, 0x43, 0xbc];
+
+    let build_inputs = || {
+        let mut snap = OfflineWitnessSnapshot::pinned_to(fresh_hdr);
+        snap.insert_eoa(sender, U256::from(100_000_000_000_000_000_000u128), 0);
+        snap.insert_eoa(COINBASE, U256::ZERO, 0);
+        let _ = snap.insert_contract(MULTICALL3, &mc3_bytes, U256::ZERO, 1);
+        let _ = snap.insert_contract(TOKEN_ADDR, &erc20_bytes, U256::ZERO, 1);
+        let _ = snap.insert_contract(GUARD_ADDR, &guard_bytes, U256::ZERO, 1);
+        let mut slot_key = [0u8; 64];
+        slot_key[12..32].copy_from_slice(sender.as_slice());
+        let sender_bal_slot = U256::from_be_bytes(keccak256(slot_key).0);
+        snap.insert_storage(TOKEN_ADDR, sender_bal_slot, delivered * U256::from(2u64));
+
+        let guard_bundle = PostConditionBundle {
+            deadline: U256::from(fresh_hdr.timestamp + 600),
+            codeChecks: vec![CodehashCheck {
+                target: TOKEN_ADDR,
+                expectedHash: erc20_hash,
+            }],
+            balanceFloors: vec![BalanceFloorCheck {
+                token: TOKEN_ADDR,
+                account: sender,
+                minPostBal: delivered,
+            }],
+            ..PostConditionBundle::default()
+        };
+        let mut verified_codehashes = BTreeMap::new();
+        verified_codehashes.insert(MULTICALL3, mc3_hash);
+        verified_codehashes.insert(TOKEN_ADDR, erc20_hash);
+        verified_codehashes.insert(GUARD_ADDR, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH);
+
+        let lowering_req = LoweringRequest {
+            bundle_id: 3,
+            program_id: hpm_domain::ProgramId(B256::repeat_byte(0xDD)),
+            wave: 1,
+            required_boundaries: vec![boundary_id],
+            chain: Chain::Base,
+            target: ExecutionTarget::Multicall3,
+            sender,
+            executor: MULTICALL3,
+            target_address: MULTICALL3,
+            native_value: U256::ZERO,
+            nonce: 0,
+            max_fee_per_gas: 10_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+            gas_limit: 500_000,
+            block_ref: fresh_hdr.to_block_ref(),
+            verified_codehashes,
+            verified_impl_codehashes: BTreeMap::new(),
+            sealed_code_pins: vec![
+                SealedCodePin {
+                    address: MULTICALL3,
+                    expected_runtime_codehash: mc3_hash,
+                    invoked_selectors: Vec::new(),
+                    proxy: SealedProxyExpectation::None,
+                },
+                SealedCodePin {
+                    address: TOKEN_ADDR,
+                    expected_runtime_codehash: erc20_hash,
+                    invoked_selectors: vec![set_balance_selector],
+                    proxy: SealedProxyExpectation::None,
+                },
+                SealedCodePin {
+                    address: GUARD_ADDR,
+                    expected_runtime_codehash: CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+                    invoked_selectors: Vec::new(),
+                    proxy: SealedProxyExpectation::None,
+                },
+            ],
+            mandate_hash: config.mandate.canonical_hash(),
+            expires_at_unix_secs: fresh_hdr.timestamp + 600,
+            atomicity: AtomicityRequirement::AtomicSingleTx,
+            calls: vec![LoweringCall {
+                target: TOKEN_ADDR,
+                selector: Some(set_balance_selector),
+                raw_calldata_override: None,
+                call_kind: CallKind::Call,
+                native_value: U256::ZERO,
+                args: vec![
+                    CallArg::pinned_address(sender, CallArgRole::Recipient),
+                    CallArg::u256(delivered, CallArgRole::BoundedAmount, ArgMutability::Pinned),
+                ],
+                return_mode: ReturnCaptureMode::Discard,
+                caller_context: CallerContextRequirement::ContextAgnostic,
+                failure_mode: CallFailureMode::MustSucceed,
+            }],
+            post_condition_guard: Some(build_post_condition_guard_spec(GUARD_ADDR, &guard_bundle)),
+            makina: None,
+        };
+        let mut asset_prices = BTreeMap::new();
+        asset_prices.insert(base_currency, AssetBasePrice::one());
+        asset_prices.insert(dst_asset, AssetBasePrice::one());
+        let mut allowed_recipients = BTreeSet::new();
+        allowed_recipients.insert(sender);
+        allowed_recipients.insert(TOKEN_ADDR);
+
+        let sim_ctx = SimulationContextInput {
+            plan_id: hpm_domain::PlanId(B256::repeat_byte(0xEF)),
+            header: fresh_hdr,
+            block_mode: SimulationBlockMode::HistoricalReplay,
+            beneficiary: COINBASE,
+            prevrandao: fresh_hdr.prevrandao.expect("prevrandao"),
+            base_l1_fee_config: BaseL1FeeConfig::realistic_offline_post_jovian(
+                fresh_hdr.block_number,
+            ),
+            mandate: config.mandate.clone(),
+            base_currency: Some(base_currency),
+            postcondition_enforcement: Some(PostConditionEnforcement::MandatoryForStateChanging),
+            registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
+            contract_checks: Vec::new(),
+            tracked_balances: vec![TrackedBalanceQuery {
+                account: sender,
+                token: TOKEN_ADDR,
+            }],
+            tracked_allowances: Vec::new(),
+            allowed_spenders: BTreeSet::new(),
+            allowed_recipients,
+            managed_accounts: BTreeSet::new(),
+            void_return_erc20_allowlist: BTreeSet::new(),
+            expected_safe_module: None,
+            asset_prices,
+            realizable_unwind_override_base: None,
+            health_readings: Vec::new(),
+            health_probes: Vec::new(),
+            expected_outputs: Vec::new(),
+            max_call_frames: None,
+        };
+        (
+            lowering_req,
+            SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+                snap,
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            )),
+            sim_ctx,
+        )
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    let helper_rt = HpmRuntime::new(config.clone(), load_workspace_registry());
+    let (lr_preview, db_preview, ctx_preview) = build_inputs();
+    let preview = helper_rt
+        .lower_and_simulate(LowerAndSimulateRequest {
+            lowering_request: &lr_preview,
+            lowering_policy: None,
+            backend: db_preview,
+            sim_context: ctx_preview,
+            accounting: None,
+            plan_output: None,
+            expected_approval_digest: None,
+            now_unix_secs: fresh_hdr.timestamp + 5,
+        })
+        .expect("preview sim");
+    let approval_digest = preview.simulation.report.approval_digest;
+    let cert = preview
+        .simulation
+        .report
+        .certificate
+        .as_ref()
+        .expect("certified");
+
+    let dummy_arrival_req = ArrivalVerificationRequest {
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        dst_asset,
+        recipient: sender,
+        min_amount_out: delivered,
+        probe: ArrivalProtocolProbe::AcrossV3 {
+            spoke_pool: POOL_ADDR,
+            deposit_id: U256::from(77u64),
+        },
+    };
+    let dummy_window = ArrivalScanWindow {
+        from_block: arrived_block,
+        to_block: arrived_block + 10,
+        policy: ConfirmationPolicy::Finalized,
+    };
+
+    for store in [&saga_store_1, &saga_store_2] {
+        let rt_store = HpmRuntime::new(config.clone(), load_workspace_registry())
+            .with_erpc(Arc::new(make_erpc()))
+            .with_saga_store(Arc::clone(store));
+        let (lr, db, ctx) = build_inputs();
+        let outcome = rt
+            .block_on(rt_store.advance_cross_chain_saga(AdvanceSagaRequest {
+                saga_id,
+                arrival_request: dummy_arrival_req,
+                scan_window: dummy_window,
+                now_unix_secs: fresh_hdr.timestamp + 10,
+                post_async_resim: Some(PostAsyncResimAndApproval {
+                    lowering_request: &lr,
+                    lowering_policy: None,
+                    backend: db,
+                    sim_context: ctx,
+                    accounting: None,
+                    reapproval: PostAsyncReapproval {
+                        expected_approval_digest: approval_digest,
+                        approved_spend_amount: delivered,
+                        expires_at_unix_secs: fresh_hdr.timestamp + 600,
+                        now_unix_secs: fresh_hdr.timestamp + 10,
+                    },
+                }),
+            }))
+            .expect("approve post-async");
+        assert!(matches!(
+            outcome,
+            SagaAdvanceOutcome::PostAsyncApproved { .. }
+        ));
+    }
+
+    let signed_tx = sign_sealed_tx_to_raw_rlp(
+        &signer,
+        Chain::Base,
+        &preview.sealed.bundle.transactions[0],
+        Eip1559FeeParams {
+            max_fee_per_gas: 10_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+            gas_limit: 500_000,
+        },
+    )
+    .expect("sign sealed tx");
+
+    let shared_journal =
+        ExecutionJournal::open(tmp.path().join("shared_exec.redb")).expect("open shared journal");
+    let broadcaster = Arc::new(
+        Broadcaster::with_clock(
+            make_erpc(),
+            shared_journal,
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(fresh_hdr.timestamp + 15))),
+        )
+        .expect("broadcaster"),
+    );
+
+    // Attempt 1: journals tx 0 with `claim_1` before dead-loopback RPC fails.
+    // `claim_1` IS persisted in tx 0's `boundary_claim_refs`, so it MUST stay held in `saga_store_1`.
+    let runtime_1 = HpmRuntime::new(config.clone(), load_workspace_registry())
+        .with_saga_store(Arc::clone(&saga_store_1))
+        .with_broadcaster(Arc::clone(&broadcaster));
+    let attempt_1 = rt.block_on(runtime_1.execute_approved(ExecuteApprovedRequest {
+        bundle: &preview.sealed.bundle,
+        certificate: Some(cert),
+        simulation: Some(&preview.simulation),
+        grant: ApprovalGrant {
+            execution_id: preview.sealed.execution_id,
+            expected_approval_digest: approval_digest,
+            now_unix_secs: fresh_hdr.timestamp + 15,
+            mode: ExecutionMode::LiveBroadcast,
+        },
+        signing: ExecutionSigningInput::ExternallySignedRawTxs(std::slice::from_ref(
+            &signed_tx.raw_eip2718,
+        )),
+    }));
+    assert!(
+        matches!(attempt_1, Err(RuntimeError::Exec(_))),
+        "attempt 1 must fail at dead-loopback RPC after journaling tx 0, got {attempt_1:?}"
+    );
+    let tx0 = broadcaster
+        .journal()
+        .load_entry(preview.sealed.execution_id, 0)
+        .expect("load tx0")
+        .expect("tx0 must be persisted in journal");
+    assert_eq!(tx0.boundary_claim_refs.len(), 1);
+    let attestation = preview
+        .simulation
+        .certify_wave_spend_for_recipient(&preview.sealed.bundle, dst_asset, sender)
+        .expect("certify wave spend");
+    assert!(
+        saga_store_1
+            .acquire_submission_claim(boundary_id, &attestation, fresh_hdr.timestamp + 15)
+            .is_err(),
+        "persisted claim_1 must remain held in saga_store_1 for resume recovery"
+    );
+
+    // Attempt 2: retries against the SAME journal (tx 0 already exists with `claim_1`) while
+    // acquiring a brand-new `claim_2` from `saga_store_2`, and fails pre-binding (empty raw tx
+    // slice). Because `tx 0` already exists in the journal, the old `matches!(load_entry(..), Ok(None))`
+    // check leaked `claim_2`; our fix checks `tx0.boundary_claim_refs` and releases `claim_2`!
+    let runtime_2 = HpmRuntime::new(config, load_workspace_registry())
+        .with_saga_store(Arc::clone(&saga_store_2))
+        .with_broadcaster(broadcaster);
+    let attempt_2 = rt.block_on(runtime_2.execute_approved(ExecuteApprovedRequest {
+        bundle: &preview.sealed.bundle,
+        certificate: Some(cert),
+        simulation: Some(&preview.simulation),
+        grant: ApprovalGrant {
+            execution_id: preview.sealed.execution_id,
+            expected_approval_digest: approval_digest,
+            now_unix_secs: fresh_hdr.timestamp + 15,
+            mode: ExecutionMode::LiveBroadcast,
+        },
+        signing: ExecutionSigningInput::ExternallySignedRawTxs(&[]),
+    }));
+    assert!(
+        matches!(attempt_2, Err(RuntimeError::Exec(_))),
+        "attempt 2 must fail on already-journaled tx 0, got {attempt_2:?}"
+    );
+    let fresh_claim = saga_store_2
+        .acquire_submission_claim(boundary_id, &attestation, fresh_hdr.timestamp + 15)
+        .expect(
+            "unpersisted claim_2 must be released immediately on failed already-journaled retry",
+        );
+    saga_store_2
+        .release_submission_claim(fresh_claim)
+        .expect("cleanup check claim");
 }
 
 #[test]

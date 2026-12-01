@@ -4465,3 +4465,191 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn twr_aligns_end_of_period_cashflows_and_captures_full_exit_returns() {
+    let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
+    let t0 = 1_767_225_600u64;
+    let day = 86_400u64;
+
+    // 1. Full exit after +20% gain: 1000 -> grows to 1200, then full withdrawal -1200 -> c_nav = 0.
+    let full_exit_gain = vec![
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 1, t0),
+            onchain_mark_base: Some(U256::from(1_000u64)),
+            swap_realizable_base: Some(U256::from(1_000u64)),
+            external_cashflow_base: SignedU256::ZERO,
+            principal_base: SignedU256::positive(U256::from(1_000u64)),
+            native_yield_base: SignedU256::ZERO,
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::ZERO,
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::ZERO,
+            realized_pnl_base: SignedU256::ZERO,
+            unrealized_pnl_base: SignedU256::ZERO,
+            completeness: ValuationCompleteness::Complete,
+            position_layers: Vec::new(),
+        },
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 2, t0 + 30 * day),
+            onchain_mark_base: Some(U256::ZERO),
+            swap_realizable_base: Some(U256::ZERO),
+            external_cashflow_base: SignedU256::negative(U256::from(1_200u64)),
+            principal_base: SignedU256::ZERO,
+            native_yield_base: SignedU256::positive(U256::from(200u64)),
+            swap_fees_base: SignedU256::ZERO,
+            incentives_base: SignedU256::ZERO,
+            protocol_fees_base: SignedU256::ZERO,
+            gas_fees_base: SignedU256::ZERO,
+            realized_pnl_base: SignedU256::positive(U256::from(200u64)),
+            unrealized_pnl_base: SignedU256::ZERO,
+            completeness: ValuationCompleteness::Complete,
+            position_layers: Vec::new(),
+        },
+    ];
+    let exit_exp =
+        build_historical_analytics_export(OWNER, base_weth, CostBasisMethod::Fifo, &full_exit_gain)
+            .expect("full exit export");
+    assert_eq!(
+        exit_exp.summary.cumulative_twr_bps,
+        Some(2_000),
+        "full exit after +20% gain MUST report +2000 bps TWR (never skipped!)"
+    );
+    assert_eq!(
+        exit_exp.summary.cumulative_mwr_bps,
+        Some(2_000),
+        "MWR must match +2000 bps on full exit"
+    );
+
+    // 2. Full exit after -50% loss: 1000 -> drops to 500, full withdrawal -500 -> c_nav = 0.
+    let cp0 = full_exit_gain.first().expect("cp0");
+    let cp1 = full_exit_gain.get(1).expect("cp1");
+    let full_exit_loss = vec![
+        cp0.clone(),
+        HistoricalCheckpointInput {
+            external_cashflow_base: SignedU256::negative(U256::from(500u64)),
+            realized_pnl_base: SignedU256::negative(U256::from(500u64)),
+            ..cp1.clone()
+        },
+    ];
+    let loss_exp =
+        build_historical_analytics_export(OWNER, base_weth, CostBasisMethod::Fifo, &full_exit_loss)
+            .expect("full exit loss export");
+    assert_eq!(loss_exp.summary.cumulative_twr_bps, Some(-5_000));
+    assert_eq!(loss_exp.summary.max_drawdown_bps, 5_000);
+
+    // 3. End-of-period deposit alignment with MWR: 1000 -> grows to 2000, then +1000 deposit => c_nav = 3000.
+    let eop_deposit = vec![
+        cp0.clone(),
+        HistoricalCheckpointInput {
+            block_ref: sample_block(Chain::Base, 2, t0 + 30 * day),
+            onchain_mark_base: Some(U256::from(3_000u64)),
+            swap_realizable_base: Some(U256::from(3_000u64)),
+            external_cashflow_base: SignedU256::positive(U256::from(1_000u64)),
+            principal_base: SignedU256::positive(U256::from(2_000u64)),
+            ..cp1.clone()
+        },
+    ];
+    let dep_exp =
+        build_historical_analytics_export(OWNER, base_weth, CostBasisMethod::Fifo, &eop_deposit)
+            .expect("eop deposit export");
+    assert_eq!(
+        dep_exp.summary.cumulative_twr_bps,
+        Some(10_000),
+        "TWR must match end-of-period +100% return"
+    );
+    assert_eq!(
+        dep_exp.summary.cumulative_mwr_bps,
+        Some(10_000),
+        "MWR must match end-of-period +100% return"
+    );
+}
+
+#[test]
+fn insolvent_portfolio_tracks_deficit_and_classifies_critical_anomaly_or_trap() {
+    let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
+    let policy = DualValuationPolicy::standard(Bps::new(200).expect("bps"), 5);
+    let root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::AaveV3,
+        receipt_asset: AssetId::erc20(Chain::Base, WETH_BASE),
+        token_id: None,
+    };
+
+    // Gross mark = 1000, gross realizable = 600 (40% haircut), unrepaid debt = 1200 (insolvent!).
+    let dv = make_simple_dv(base_weth, 1_000, 600, policy);
+    let agg = aggregate_held_dual_valuations(
+        base_weth,
+        &[(&dv, CustodyNodeMode::Held)],
+        U256::from(1_200u64),
+        policy,
+    )
+    .expect("insolvent aggregation");
+    assert_eq!(agg.onchain_mark_base.as_deref(), Some("0"));
+    assert_eq!(agg.swap_realizable_base.as_deref(), Some("0"));
+    assert_eq!(
+        agg.inefficiency_gap_base.as_deref(),
+        Some("400"),
+        "gross exit haircut must not collapse to 0 when both net values saturate"
+    );
+    assert_eq!(
+        agg.inefficiency_gap_bps,
+        Some(10_000),
+        "insolvent equity wipeout must never report 0 bps"
+    );
+    assert_eq!(
+        agg.status,
+        InefficiencyStatus::CriticalAnomalyOrTrap,
+        "insolvent portfolio MUST classify as CriticalAnomalyOrTrap, never Nominal"
+    );
+
+    // ClaimGraph tracks mark and realizable insolvency deficits explicitly.
+    let mut graph = ClaimGraph::new(base_weth);
+    graph
+        .upsert_claim(OwnershipClaim {
+            root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(1_000u64),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(1_000u64),
+            realizable_value_base: U256::from(600u64),
+        })
+        .expect("claim");
+    graph.add_liability(LiabilityClaim {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::AaveV3,
+        risk_account: B256::ZERO,
+        debt: Debt {
+            asset: base_weth,
+            raw: U256::from(1_200u64),
+        },
+        collateral_base: U256::from(1_000u64),
+        debt_base: U256::from(1_200u64),
+        health: Health::Ratio(Ratio::new(U256::from(8_333u64), U256::from(10_000u64)).expect("r")),
+        debt_repayment_mode: DebtRepaymentMode::DeductFromGrossNav,
+    });
+    let nav = graph.compute_deduplicated_nav().expect("deduplicated nav");
+    assert_eq!(nav.net_mark_base, U256::ZERO);
+    assert_eq!(nav.net_realizable_base, U256::ZERO);
+    assert_eq!(nav.mark_insolvency_deficit_base, U256::from(200u64));
+    assert_eq!(nav.realizable_insolvency_deficit_base, U256::from(600u64));
+    assert!(nav.is_insolvent());
+    assert!(nav.has_mark_deficit());
+    assert!(nav.has_realizable_deficit());
+}
+
+#[test]
+fn signed_u256_to_i128_handles_i128_min_and_overflow() {
+    let min_val = SignedU256::from_i128(i128::MIN);
+    assert_eq!(min_val.to_i128(), Some(i128::MIN));
+
+    let max_val = SignedU256::from_i128(i128::MAX);
+    assert_eq!(max_val.to_i128(), Some(i128::MAX));
+
+    let below_min = SignedU256::negative(U256::from(i128::MIN.unsigned_abs()) + U256::from(1u64));
+    assert_eq!(below_min.to_i128(), None);
+}

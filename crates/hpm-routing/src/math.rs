@@ -13,7 +13,7 @@ use hpm_protocols::math::{
         get_sqrt_ratio_at_tick, get_tick_at_sqrt_ratio, max_hydrated_input_clmm,
         quote_clmm_exact_in,
     },
-    curve_ng::{A_PRECISION, CurveNgPoolView, quote_curve_ng_exchange, ramped_a},
+    curve_ng::{CurveNgPoolView, quote_curve_ng_exchange, ramped_a},
     erc4626::{Erc4626EdgeState, VaultDirection, quote_erc4626_edge},
     pendle::{PendleMarketState, PendleSwapDirection, quote_pendle_exact_in},
     solidly::quote_solidly_exact_in,
@@ -173,6 +173,7 @@ pub fn clmm_swap_exact_in(
     tick: &mut i32,
     liquidity: &mut u128,
     fee_ppm: u32,
+    tick_spacing: i32,
     tick_idx: &[i32],
     liquidity_net: &[i128],
     direction: SwapDirection,
@@ -183,7 +184,7 @@ pub fn clmm_swap_exact_in(
         tick: *tick,
         liquidity: *liquidity,
         fee_ppm,
-        tick_spacing: 1,
+        tick_spacing,
         ticks: tick_idx,
         liquidity_net,
     };
@@ -254,8 +255,8 @@ pub fn curve_ramped_a(
 /// Exact Curve `StableSwap-NG` swap quote and balance update delegating to
 /// `hpm_protocols::math::curve_ng::quote_curve_ng_exchange`.
 ///
-/// Note: `amp` is passed as raw `A` and multiplied by `A_PRECISION` (`100`) if `< 100`, or passed
-/// directly when already scaled by `A_PRECISION`.
+/// `amp_precise` is `A * A_PRECISION` (`A_PRECISION = 100`), matching [`curve_ramped_a`] and
+/// `CurveNgSoA.{initial_a, future_a}` directly without silent rescaling.
 ///
 /// # Errors
 ///
@@ -269,7 +270,7 @@ pub fn curve_ng_swap_exact_in(
     pool_id: PoolId,
     balances: &mut [U256],
     stored_rates: &[U256],
-    amp: u64,
+    amp_precise: u64,
     base_fee: u64,
     offpeg_fee_multiplier: u64,
     admin_fee: u64,
@@ -277,7 +278,6 @@ pub fn curve_ng_swap_exact_in(
     idx_out: usize,
     amount_in: U256,
 ) -> Result<ExactSwapOutput, RoutingError> {
-    let amp_precise = amp.saturating_mul(A_PRECISION);
     let view = CurveNgPoolView {
         balances,
         stored_rates,

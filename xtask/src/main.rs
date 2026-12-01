@@ -56,6 +56,16 @@ fn workspace_root() -> PathBuf {
         .map_or_else(|| manifest_dir.clone(), PathBuf::from)
 }
 
+fn reject_extra_args(cmd: &str, rest: &[String]) -> Result<(), String> {
+    if !rest.is_empty() {
+        return Err(format!(
+            "`xtask {cmd}` takes no arguments, got unexpected argument(s): {}",
+            rest.join(" ")
+        ));
+    }
+    Ok(())
+}
+
 #[expect(clippy::print_stdout, reason = "xtask CLI reporting output")]
 #[expect(clippy::print_stderr, reason = "xtask CLI error reporting output")]
 fn main() -> ExitCode {
@@ -70,36 +80,50 @@ fn main() -> ExitCode {
 
     let root = workspace_root();
     let result = match cmd.as_str() {
-        "no-dyn" => no_dyn::run(&root).map(|summary| {
-            println!("{summary}");
-        }),
-        "check-signer-isolation" => signer_isolation::run(&root).map(|summary| {
-            println!("{summary}");
-        }),
-        "check-heldout" => heldout::run(&root).map(|summary| {
-            println!("{summary}");
-        }),
-        "check-base-rev" => base_rev::run(&root).map(|summary| {
-            println!("{summary}");
-        }),
+        "no-dyn" => reject_extra_args("no-dyn", &rest)
+            .and_then(|()| no_dyn::run(&root))
+            .map(|summary| {
+                println!("{summary}");
+            }),
+        "check-signer-isolation" => reject_extra_args("check-signer-isolation", &rest)
+            .and_then(|()| signer_isolation::run(&root))
+            .map(|summary| {
+                println!("{summary}");
+            }),
+        "check-heldout" => reject_extra_args("check-heldout", &rest)
+            .and_then(|()| heldout::run(&root))
+            .map(|summary| {
+                println!("{summary}");
+            }),
+        "check-base-rev" => reject_extra_args("check-base-rev", &rest)
+            .and_then(|()| base_rev::run(&root))
+            .map(|summary| {
+                println!("{summary}");
+            }),
         "base-watch" => base_watch::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),
-        "verify-contracts" => verify_contracts::run(&root).map(|summary| {
-            println!("{summary}");
-        }),
-        "verify-protocols" => verify_protocols::run(&root).map(|summary| {
-            println!("{summary}");
-        }),
+        "verify-contracts" => reject_extra_args("verify-contracts", &rest)
+            .and_then(|()| verify_contracts::run(&root))
+            .map(|summary| {
+                println!("{summary}");
+            }),
+        "verify-protocols" => reject_extra_args("verify-protocols", &rest)
+            .and_then(|()| verify_protocols::run(&root))
+            .map(|summary| {
+                println!("{summary}");
+            }),
         "protocols" => pin_protocols::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),
         "alloc-budget" => alloc_budget::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),
-        "emit-ui-fixtures" => emit_ui_fixtures::run(&root).map(|summary| {
-            println!("{summary}");
-        }),
+        "emit-ui-fixtures" => reject_extra_args("emit-ui-fixtures", &rest)
+            .and_then(|()| emit_ui_fixtures::run(&root))
+            .map(|summary| {
+                println!("{summary}");
+            }),
         "docs" => docs::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),

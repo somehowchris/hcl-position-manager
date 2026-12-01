@@ -3936,3 +3936,552 @@ proptest! {
         assert_eq!(out.topo_order.len(), out.arena.node_count());
     }
 }
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "regression fixture constructing distinct OffchainRead and ERC-20 Deposit/Withdraw IR graphs"
+)]
+#[test]
+fn from_action_graph_encodes_offchain_read_args_and_resolves_erc20_deposit_withdraw_asset() {
+    let usdc_base = base_usdc();
+    let snap = SnapshotId(B256::repeat_byte(0x11));
+    let mut graph = ActionGraph::new();
+
+    // Two OffchainRead calls to the same (target, selector) with distinct constant address args.
+    let addr_a = graph
+        .push_node(make_ir_node(
+            "arg_a",
+            Chain::Base,
+            IrOp::ConstLiteral {
+                canonical_bytes: vec![0xAA; 20],
+            },
+            SmallVec::new(),
+            Stage::Const,
+            AvailabilityProvenance::const_empty(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let val_a = graph
+        .push_value(addr_a, IrType::Address, Stage::Const, Availability::Const)
+        .unwrap();
+
+    let addr_b = graph
+        .push_node(make_ir_node(
+            "arg_b",
+            Chain::Base,
+            IrOp::ConstLiteral {
+                canonical_bytes: vec![0xBB; 20],
+            },
+            SmallVec::new(),
+            Stage::Const,
+            AvailabilityProvenance::const_empty(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let val_b = graph
+        .push_value(addr_b, IrType::Address, Stage::Const, Availability::Const)
+        .unwrap();
+
+    let target = Address::repeat_byte(0xCC);
+    let sel = [0x70, 0xA0, 0x82, 0x31]; // balanceOf(address)
+    let read_a = graph
+        .push_node(make_ir_node(
+            "read_balance_a",
+            Chain::Base,
+            IrOp::OffchainRead {
+                target,
+                selector: sel,
+                max_staleness_blocks: 0,
+            },
+            smallvec![val_a],
+            Stage::Snapshot,
+            AvailabilityProvenance::snapshot(snap),
+            None,
+            None,
+        ))
+        .unwrap();
+    let read_b = graph
+        .push_node(make_ir_node(
+            "read_balance_b",
+            Chain::Base,
+            IrOp::OffchainRead {
+                target,
+                selector: sel,
+                max_staleness_blocks: 0,
+            },
+            smallvec![val_b],
+            Stage::Snapshot,
+            AvailabilityProvenance::snapshot(snap),
+            None,
+            None,
+        ))
+        .unwrap();
+
+    // ERC-20 USDC Deposit + Withdraw MUST carry `usdc_base`, NOT `AssetId::native(Chain::Base)`.
+    let mut amt_bytes = vec![2u8];
+    amt_bytes.extend_from_slice(&U256::from(1_000_000u64).to_be_bytes::<32>());
+    let amt_node = graph
+        .push_node(make_ir_node(
+            "amt_usdc",
+            Chain::Base,
+            IrOp::ConstLiteral {
+                canonical_bytes: amt_bytes,
+            },
+            SmallVec::new(),
+            Stage::Const,
+            AvailabilityProvenance::const_empty(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let amt_val = graph
+        .push_value(
+            amt_node,
+            IrType::Quantity { asset: usdc_base },
+            Stage::Const,
+            Availability::Const,
+        )
+        .unwrap();
+    let dep_node = graph
+        .push_node(make_ir_node(
+            "dep_usdc",
+            Chain::Base,
+            IrOp::Deposit {
+                protocol: ProtocolId::AaveV3,
+                target,
+            },
+            smallvec![amt_val],
+            Stage::Transaction,
+            AvailabilityProvenance::in_tx(BatchId(1)),
+            None,
+            Some(BatchId(1)),
+        ))
+        .unwrap();
+    let wd_node = graph
+        .push_node(make_ir_node(
+            "wd_usdc",
+            Chain::Base,
+            IrOp::Withdraw {
+                protocol: ProtocolId::AaveV3,
+                target,
+            },
+            smallvec![amt_val],
+            Stage::Transaction,
+            AvailabilityProvenance::in_tx(BatchId(1)),
+            None,
+            Some(BatchId(1)),
+        ))
+        .unwrap();
+    graph
+        .push_edge(dep_node, wd_node, DependencyKind::TokenFlow)
+        .unwrap();
+
+    let arena =
+        FlowDagArena::from_action_graph(&graph, ExecutionTarget::Multicall3, OWNER, EXECUTOR)
+            .unwrap();
+
+    // Check resolved assets on Deposit & Withdraw.
+    for idx in [GraphIdx(dep_node.0), GraphIdx(wd_node.0)] {
+        let v = arena.get(idx).unwrap();
+        assert!(
+            matches!(v.payload, FlowNodePayload::LendingAction { asset, .. } if asset == usdc_base),
+            "Deposit/Withdraw MUST resolve ERC-20 input asset instead of native ETH"
+        );
+    }
+
+    // Run full FlowPlanner: distinct reads MUST NOT be aliased by Pass 1!
+    let out = FlowPlanner::new(FlowPlannerConfig::new(usdc_base))
+        .plan(arena, Vec::new())
+        .unwrap();
+    assert_eq!(
+        out.response.optimization_summary.pooled_reads_count, 0,
+        "distinct OffchainRead inputs MUST NOT be aliased by Pass 1"
+    );
+    assert!(out.arena.get(GraphIdx(read_a.0)).unwrap().is_active());
+    assert!(out.arena.get(GraphIdx(read_b.0)).unwrap().is_active());
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "regression fixture verifying cumulative Wave 0 ERC-20 spend tracking across two parallel pre-async actions"
+)]
+#[test]
+fn parallel_pre_async_tracks_cumulative_wave0_erc20_spend_preventing_double_spend() {
+    let usdc_eth = eth_usdc();
+    let usdc_base = base_usdc();
+    let weth_base = base_weth();
+
+    let mut arena = FlowDagArena::new();
+    // Source bridge Mainnet -> Base so Base is an inbound destination chain.
+    let mut br = make_vertex(
+        "bridge_eth_base",
+        FlowNodeKind::Bridge,
+        Chain::EthereumMainnet,
+        None,
+        FlowNodePayload::BridgeLeg {
+            protocol: ProtocolId::AcrossV3,
+            source_chain: Chain::EthereumMainnet,
+            dest_chain: Chain::Base,
+            asset_family: "usdc".to_owned(),
+            asset_in: usdc_eth,
+            asset_out: usdc_base,
+            amount: 500_000_000,
+            amount_resolution: AmountResolution::Resolved,
+            min_dest_amount: 499_000_000,
+            expected_p50_secs: 30,
+            expected_p95_secs: 120,
+            intermediate_yield: IntermediateYieldRequirement::None,
+        },
+    );
+    br.produced_boundary = Some(BoundaryId(1));
+    let br_idx = arena.push_vertex(br).unwrap();
+
+    // Two independent Base Wave-0 swap candidates, EACH spending 1,000 USDC.
+    let mut s1 = make_vertex(
+        "dest_swap_1",
+        FlowNodeKind::ConvexSwap,
+        Chain::Base,
+        None,
+        FlowNodePayload::SwapLeg {
+            asset_in: usdc_base,
+            asset_out: weth_base,
+            amount_in: 1_000_000_000,
+            expected_out: 300_000_000_000_000_000,
+            min_amount_out: 295_000_000_000_000_000,
+            max_slippage_bps: 50,
+            isolated_gas_units: 140_000,
+        },
+    );
+    s1.pre_async_safety = PreAsyncSafetyFlags::new(PreAsyncSafetyFlags::ALL_FIVE_PRECONDITIONS);
+    let s1_idx = arena.push_vertex(s1).unwrap();
+
+    let mut s2 = make_vertex(
+        "dest_swap_2",
+        FlowNodeKind::ConvexSwap,
+        Chain::Base,
+        None,
+        FlowNodePayload::SwapLeg {
+            asset_in: usdc_base,
+            asset_out: weth_base,
+            amount_in: 1_000_000_000,
+            expected_out: 300_000_000_000_000_000,
+            min_amount_out: 295_000_000_000_000_000,
+            max_slippage_bps: 50,
+            isolated_gas_units: 140_000,
+        },
+    );
+    s2.pre_async_safety = PreAsyncSafetyFlags::new(PreAsyncSafetyFlags::ALL_FIVE_PRECONDITIONS);
+    let s2_idx = arena.push_vertex(s2).unwrap();
+
+    // Post-async dependent node on Base with a disjoint sender so sender lane does not block Wave 0.
+    let mut post = make_vertex(
+        "post_async_deposit",
+        FlowNodeKind::Deposit,
+        Chain::Base,
+        None,
+        FlowNodePayload::LendingAction {
+            protocol: ProtocolId::AaveV3,
+            asset: usdc_base,
+            amount: 500_000_000,
+            market: B256::ZERO,
+        },
+    );
+    post.sender = Address::repeat_byte(0x99);
+    post.availability = Availability::AfterReceipt(BoundaryId(1));
+    post.required_boundaries.push(BoundaryId(1));
+    let post_idx = arena.push_vertex(post).unwrap();
+    arena
+        .push_edge(FlowGraphEdge {
+            from: br_idx,
+            to: post_idx,
+            kind: DependencyKind::AsyncBridgeArrival,
+            asset: Some(usdc_base),
+            amount_raw: Some(500_000_000),
+            base_value_raw: None,
+        })
+        .unwrap();
+
+    // Only 1,000 USDC observed on Base: BOTH swaps together need 2,000 USDC -> MUST NOT both enter Wave 0!
+    let mut cfg_short = FlowPlannerConfig::new(usdc_base);
+    cfg_short
+        .observed_balances
+        .insert((Chain::Base, OWNER, usdc_base), 1_000_000_000);
+    cfg_short.observed_balances.insert(
+        (Chain::Base, OWNER, AssetId::native(Chain::Base)),
+        1_000_000_000_000_000_000,
+    );
+    cfg_short
+        .reserved_native_gas_wei
+        .insert((Chain::Base, OWNER), DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI);
+    let out_short = FlowPlanner::new(cfg_short.clone())
+        .plan(arena.clone(), Vec::new())
+        .unwrap();
+    let w1 = out_short.arena.get(s1_idx).unwrap().wave;
+    let w2 = out_short.arena.get(s2_idx).unwrap().wave;
+    assert!(
+        !(w1 == 0 && w2 == 0),
+        "two Wave-0 swaps spending 1000 USDC each MUST NOT both enter Wave 0 against 1000 USDC observed"
+    );
+
+    // With 2,000 USDC observed on Base: BOTH swaps fit cumulatively and enter Wave 0 cleanly!
+    let mut cfg_enough = cfg_short;
+    cfg_enough
+        .observed_balances
+        .insert((Chain::Base, OWNER, usdc_base), 2_000_000_000);
+    let out_enough = FlowPlanner::new(cfg_enough)
+        .plan(arena, Vec::new())
+        .unwrap();
+    assert_eq!(out_enough.arena.get(s1_idx).unwrap().wave, 0);
+    assert_eq!(out_enough.arena.get(s2_idx).unwrap().wave, 0);
+}
+
+#[test]
+fn consolidate_same_direction_bridges_prevents_candidate_to_candidate_cycles() {
+    let usdc_eth = eth_usdc();
+    let usdc_base = base_usdc();
+
+    let mut arena = FlowDagArena::new();
+    let mk_bridge = |label: &str, amt: u128, bid: u32| {
+        let mut v = make_vertex(
+            label,
+            FlowNodeKind::Bridge,
+            Chain::EthereumMainnet,
+            None,
+            FlowNodePayload::BridgeLeg {
+                protocol: ProtocolId::AcrossV3,
+                source_chain: Chain::EthereumMainnet,
+                dest_chain: Chain::Base,
+                asset_family: "usdc".to_owned(),
+                asset_in: usdc_eth,
+                asset_out: usdc_base,
+                amount: amt,
+                amount_resolution: AmountResolution::Resolved,
+                min_dest_amount: amt - 10,
+                expected_p50_secs: 30,
+                expected_p95_secs: 120,
+                intermediate_yield: IntermediateYieldRequirement::None,
+            },
+        );
+        v.produced_boundary = Some(BoundaryId(bid));
+        v
+    };
+
+    // rep (independent), cand1 -> X -> cand2:
+    // Naive consolidation merges cand1 AND cand2 into rep, creating cycle rep -> X -> rep!
+    let _rep = arena.push_vertex(mk_bridge("b_rep", 1_000, 1)).unwrap();
+    let cand1 = arena.push_vertex(mk_bridge("b_cand1", 2_000, 2)).unwrap();
+    let mid_x = arena
+        .push_vertex(make_vertex(
+            "mid_x",
+            FlowNodeKind::Update,
+            Chain::EthereumMainnet,
+            None,
+            FlowNodePayload::Generic,
+        ))
+        .unwrap();
+    let cand2 = arena.push_vertex(mk_bridge("b_cand2", 3_000, 3)).unwrap();
+    arena
+        .push_edge(FlowGraphEdge {
+            from: cand1,
+            to: mid_x,
+            kind: DependencyKind::TokenFlow,
+            asset: None,
+            amount_raw: None,
+            base_value_raw: None,
+        })
+        .unwrap();
+    arena
+        .push_edge(FlowGraphEdge {
+            from: mid_x,
+            to: cand2,
+            kind: DependencyKind::TokenFlow,
+            asset: None,
+            amount_raw: None,
+            base_value_raw: None,
+        })
+        .unwrap();
+
+    let out = FlowPlanner::new(FlowPlannerConfig::new(usdc_base))
+        .plan(arena, Vec::new())
+        .expect("acyclic bridge DAG with cand1 -> X -> cand2 MUST NOT trigger CycleDetected");
+    assert_eq!(
+        out.response.optimization_summary.eliminated_bridges_count,
+        1
+    );
+    assert!(out.arena.get(cand2).unwrap().is_active());
+}
+
+#[test]
+fn pooling_sets_requires_zero_reset_on_unmerged_usdt_approvals() {
+    let usdt_addr = MAINNET_USDT_ADDRESS;
+    let spender = Address::repeat_byte(0x55);
+    let usdt_asset = AssetId::erc20(Chain::EthereumMainnet, usdt_addr);
+
+    let mut arena = FlowDagArena::new();
+    let a1 = arena
+        .push_vertex(make_vertex(
+            "usdt_approve_1",
+            FlowNodeKind::Update,
+            Chain::EthereumMainnet,
+            None,
+            FlowNodePayload::Approval {
+                token: usdt_addr,
+                spender,
+                amount: 1_000_000,
+                requires_zero_reset: false,
+            },
+        ))
+        .unwrap();
+    let swap = arena
+        .push_vertex(make_vertex(
+            "intervening_swap",
+            FlowNodeKind::ConvexSwap,
+            Chain::EthereumMainnet,
+            None,
+            FlowNodePayload::SwapLeg {
+                asset_in: usdt_asset,
+                asset_out: mainnet_weth(),
+                amount_in: 1_000_000,
+                expected_out: 1_000,
+                min_amount_out: 900,
+                max_slippage_bps: 50,
+                isolated_gas_units: 140_000,
+            },
+        ))
+        .unwrap();
+    let a2 = arena
+        .push_vertex(make_vertex(
+            "usdt_approve_2",
+            FlowNodeKind::Update,
+            Chain::EthereumMainnet,
+            None,
+            FlowNodePayload::Approval {
+                token: usdt_addr,
+                spender,
+                amount: 2_000_000,
+                requires_zero_reset: false,
+            },
+        ))
+        .unwrap();
+    arena
+        .push_edge(FlowGraphEdge {
+            from: a1,
+            to: swap,
+            kind: DependencyKind::TokenFlow,
+            asset: Some(usdt_asset),
+            amount_raw: Some(1_000_000),
+            base_value_raw: None,
+        })
+        .unwrap();
+    arena
+        .push_edge(FlowGraphEdge {
+            from: swap,
+            to: a2,
+            kind: DependencyKind::ResourceOrder,
+            asset: None,
+            amount_raw: None,
+            base_value_raw: None,
+        })
+        .unwrap();
+
+    let out = FlowPlanner::new(FlowPlannerConfig::new(eth_usdc()))
+        .plan(arena, Vec::new())
+        .unwrap();
+    assert_eq!(
+        out.response.optimization_summary.coalesced_approvals_count,
+        0
+    );
+    for idx in [a1, a2] {
+        let v = out.arena.get(idx).unwrap();
+        assert!(v.is_active());
+        assert!(
+            matches!(
+                v.payload,
+                FlowNodePayload::Approval {
+                    requires_zero_reset: true,
+                    ..
+                }
+            ),
+            "every unmerged Mainnet USDT approval vertex MUST have requires_zero_reset == true"
+        );
+    }
+}
+
+#[test]
+fn netting_prices_heterogeneous_assets_into_base_currency_or_reports_zero_when_unpriced() {
+    let usdc_base = base_usdc();
+    let weth_base = base_weth();
+
+    let mut arena = FlowDagArena::new();
+    let sup = make_vertex(
+        "sup_weth",
+        FlowNodeKind::Withdraw,
+        Chain::Base,
+        Some("pos_a"),
+        FlowNodePayload::TokenObligation {
+            asset: weth_base,
+            direction: FlowDirection::Supply,
+            amount: 1_000_000_000_000_000_000, // 1 WETH (18 dec)
+            min_child_output: 0,
+            entitlement: EntitlementClass::FungibleWallet,
+            checkpoint: CheckpointSensitivity::Insensitive,
+        },
+    );
+    arena.push_vertex(sup).unwrap();
+
+    let dem = make_vertex(
+        "dem_weth",
+        FlowNodeKind::Deposit,
+        Chain::Base,
+        Some("pos_b"),
+        FlowNodePayload::TokenObligation {
+            asset: weth_base,
+            direction: FlowDirection::Demand,
+            amount: 1_000_000_000_000_000_000, // 1 WETH (18 dec)
+            min_child_output: 0,
+            entitlement: EntitlementClass::FungibleWallet,
+            checkpoint: CheckpointSensitivity::Insensitive,
+        },
+    );
+    arena.push_vertex(dem).unwrap();
+
+    // 1. Unpriced non-base asset (WETH netted under USDC base_currency): MUST report 0, NEVER raw wei!
+    let out_unpriced = FlowPlanner::new(FlowPlannerConfig::new(usdc_base))
+        .plan(arena.clone(), Vec::new())
+        .unwrap();
+    assert_eq!(
+        out_unpriced
+            .response
+            .optimization_summary
+            .netted_flows
+            .len(),
+        1
+    );
+    assert_eq!(
+        out_unpriced
+            .response
+            .optimization_summary
+            .estimated_slippage_saved_base_raw,
+        "0",
+        "unpriced heterogeneous netted token MUST NOT add raw 1e18 wei into USDC base savings"
+    );
+
+    // 2. Explicitly priced (1 WETH = 3,000 USDC = 3_000_000_000 raw USDC units, 30 bps = 9_000_000 raw USDC = $9):
+    let mut cfg_priced = FlowPlannerConfig::new(usdc_base);
+    cfg_priced.asset_base_prices.insert(
+        weth_base,
+        (3_000_000_000u128, 1_000_000_000_000_000_000u128),
+    );
+    let out_priced = FlowPlanner::new(cfg_priced)
+        .plan(arena, Vec::new())
+        .unwrap();
+    assert_eq!(
+        out_priced
+            .response
+            .optimization_summary
+            .estimated_slippage_saved_base_raw,
+        "9000000"
+    );
+}
