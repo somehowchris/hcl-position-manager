@@ -1,0 +1,832 @@
+//! `FC-10`: the executed `HpmPostConditionGuard` call checked against the sealed
+//! [`PostConditionCommitment`], the request's expected outputs and its health probes.
+#![deny(clippy::arithmetic_side_effects)]
+
+use alloy_primitives::{Address, B256, U256};
+use alloy_sol_types::SolCall;
+use hpm_domain::{AssetId, ProtocolArchetype};
+use hpm_execution_ir::{LoweredBundle, LoweredPayload, PostConditionCommitment};
+use hpm_kernel::{BPS_DENOMINATOR, Rounding, checked_mul_div_u256};
+use hpm_registry::ContractRegistry;
+use revm::DatabaseRef;
+use revm::database::CacheDB;
+
+use super::balanceOfCall;
+use super::execute::extract_selector;
+use super::observe::{ObservedStates, static_view_u256};
+use super::report::{EconomicsInput, EffectiveOutcome};
+use super::request::{
+    PostConditionEnforcement, ProtocolHealthProbe, SimulationRequest, TrackedBalanceQuery,
+};
+use crate::chain_rules::ChainSimulator;
+use crate::db::SimBackendDb;
+use crate::inspector::{CallFrame, HpmInspector};
+
+/// Exact canonical Solidity ABI definitions for `contracts/src/HpmPostConditionGuard.sol:114-286`
+/// used to verify actual executed guard calldata against `PostConditionCommitment` (`FC-10`).
+mod guard_abi {
+    use alloy_sol_types::sol;
+
+    sol! {
+        struct CodehashCheck {
+            address target;
+            bytes32 expectedHash;
+        }
+        struct BeaconCodehashCheck {
+            address proxy;
+            bytes32 expectedProxyHash;
+            bytes4 beaconLookupSelector;
+            address expectedBeacon;
+            bytes32 expectedBeaconHash;
+            bytes32 expectedImplHash;
+        }
+        struct DiamondFacetCheck {
+            address diamond;
+            bytes4 selector;
+            bytes32 expectedFacetHash;
+        }
+        struct BalanceFloorCheck {
+            address token;
+            address account;
+            uint256 minPostBal;
+        }
+        struct MaxSpendCheck {
+            address token;
+            address account;
+            uint256 preBalance;
+            uint256 maxSpend;
+        }
+        struct BalanceDeltaCheck {
+            address token;
+            address account;
+            uint256 preBalance;
+            uint256 minIncrease;
+            uint256 maxDecrease;
+        }
+        struct ZeroAllowanceCheck {
+            address token;
+            address owner;
+            address spender;
+        }
+        struct AaveHealthCheck {
+            address pool;
+            address account;
+            uint256 minHealthFactor;
+            uint256 maxTotalDebtBase;
+        }
+        struct CompoundLiquidityCheck {
+            address comptroller;
+            address account;
+            uint256 minLiquidity;
+            uint256 maxShortfall;
+        }
+        struct DebtTokenCapCheck {
+            address debtToken;
+            address account;
+            uint256 maxDebtBalance;
+        }
+        struct PostConditionBundle {
+            uint256 deadline;
+            CodehashCheck[] codeChecks;
+            BeaconCodehashCheck[] beaconChecks;
+            DiamondFacetCheck[] diamondChecks;
+            BalanceFloorCheck[] balanceFloors;
+            MaxSpendCheck[] maxSpends;
+            BalanceDeltaCheck[] balanceDeltas;
+            ZeroAllowanceCheck[] zeroAllowances;
+            AaveHealthCheck[] aaveHealthChecks;
+            CompoundLiquidityCheck[] compoundLiquidityChecks;
+            DebtTokenCapCheck[] debtTokenCaps;
+        }
+
+        function assertDeadline(uint256 deadline) external view;
+        function assertCodehashes(
+            CodehashCheck[] calldata codeChecks,
+            BeaconCodehashCheck[] calldata beaconChecks,
+            DiamondFacetCheck[] calldata diamondChecks
+        ) external view;
+        function assertBalanceFloors(BalanceFloorCheck[] calldata checks) external view;
+        function assertMaxSpends(MaxSpendCheck[] calldata checks) external view;
+        function assertBalanceDeltas(BalanceDeltaCheck[] calldata checks) external view;
+        function assertZeroAllowances(ZeroAllowanceCheck[] calldata checks) external view;
+        function assertLendingInvariants(
+            AaveHealthCheck[] calldata aaveChecks,
+            CompoundLiquidityCheck[] calldata compoundChecks,
+            DebtTokenCapCheck[] calldata debtCaps
+        ) external view;
+        function assertPostConditions(PostConditionBundle calldata bundle) external view;
+    }
+}
+
+/// Exact 4-byte selector for `HpmPostConditionGuard.assertPostConditions(PostConditionBundle)`.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "`external_quote` imports it through the `pipeline` re-export; `pub` trips unreachable_pub"
+)]
+pub(crate) const ASSERT_POST_CONDITIONS_SELECTOR: [u8; 4] =
+    guard_abi::assertPostConditionsCall::SELECTOR;
+
+/// Canonical runtime bytecode `keccak256` of the compiled `contracts/src/HpmPostConditionGuard.sol`
+/// contract (`FC-10` / `B3`): a re-export of
+/// `hpm_execution_ir::guard_artifact::CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`, the one guard
+/// artifact (design §11.5), kept for existing `hpm_sim::` users.
+///
+/// Used as the default trusted guard bytecode pin whenever `req.registry` pins no non-proxy
+/// `ProtocolArchetype::PostConditionGuard` entry at `(chain, pc.guard_address)` (see
+/// `resolve_trusted_guard_codehash`), preventing arbitrary bundle-supplied dummy contracts from
+/// spoofing post-condition verification.
+pub use hpm_execution_ir::guard_artifact::CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH;
+
+struct DecodedGuardCall {
+    min_output_check_count: u32,
+    health_check_count: u32,
+    codehash_pin_count: u32,
+    deadline: Option<U256>,
+    /// `(token, account, min_post_bal)` from `BalanceFloorCheck` entries.
+    balance_floors: Vec<(Address, Address, U256)>,
+    /// `(token, account, pre_balance, min_increase, max_decrease)` from `BalanceDeltaCheck` entries.
+    balance_deltas: Vec<(Address, Address, U256, U256, U256)>,
+    aave_checks: Vec<(Address, Address, U256)>,
+    compound_checks: Vec<(Address, Address, U256)>,
+}
+
+fn len_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn decode_assert_postconditions_bundle(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
+    let call = guard_abi::assertPostConditionsCall::abi_decode(calldata)
+        .map_err(|e| format!("FC-10: failed to ABI-decode assertPostConditions: {e}"))?;
+    let b = call.bundle;
+    let balance_floors = b
+        .balanceFloors
+        .iter()
+        .map(|c| (c.token, c.account, c.minPostBal))
+        .collect();
+    let balance_deltas = b
+        .balanceDeltas
+        .iter()
+        .map(|c| {
+            (
+                c.token,
+                c.account,
+                c.preBalance,
+                c.minIncrease,
+                c.maxDecrease,
+            )
+        })
+        .collect();
+    let aave_checks = b
+        .aaveHealthChecks
+        .iter()
+        .map(|c| (c.pool, c.account, c.minHealthFactor))
+        .collect();
+    let compound_checks = b
+        .compoundLiquidityChecks
+        .iter()
+        .map(|c| (c.comptroller, c.account, c.maxShortfall))
+        .collect();
+    Ok(DecodedGuardCall {
+        min_output_check_count: len_u32(b.balanceFloors.len())
+            .saturating_add(len_u32(b.maxSpends.len()))
+            .saturating_add(len_u32(b.balanceDeltas.len())),
+        health_check_count: len_u32(b.aaveHealthChecks.len())
+            .saturating_add(len_u32(b.compoundLiquidityChecks.len()))
+            .saturating_add(len_u32(b.debtTokenCaps.len())),
+        codehash_pin_count: len_u32(b.codeChecks.len())
+            .saturating_add(len_u32(b.beaconChecks.len()))
+            .saturating_add(len_u32(b.diamondChecks.len())),
+        deadline: Some(b.deadline),
+        balance_floors,
+        balance_deltas,
+        aave_checks,
+        compound_checks,
+    })
+}
+
+fn decode_guard_calldata(calldata: &[u8]) -> Result<DecodedGuardCall, String> {
+    let sel = extract_selector(calldata)
+        .ok_or_else(|| "FC-10: guard calldata shorter than 4-byte selector".to_owned())?;
+    if sel == guard_abi::assertPostConditionsCall::SELECTOR {
+        return decode_assert_postconditions_bundle(calldata);
+    }
+    let mut decoded = DecodedGuardCall {
+        min_output_check_count: 0,
+        health_check_count: 0,
+        codehash_pin_count: 0,
+        deadline: None,
+        balance_floors: Vec::new(),
+        balance_deltas: Vec::new(),
+        aave_checks: Vec::new(),
+        compound_checks: Vec::new(),
+    };
+    if sel == guard_abi::assertBalanceFloorsCall::SELECTOR {
+        let call = guard_abi::assertBalanceFloorsCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertBalanceFloors: {e}"))?;
+        decoded.min_output_check_count = len_u32(call.checks.len());
+        for c in &call.checks {
+            decoded
+                .balance_floors
+                .push((c.token, c.account, c.minPostBal));
+        }
+        return Ok(decoded);
+    }
+    if sel == guard_abi::assertMaxSpendsCall::SELECTOR {
+        let call = guard_abi::assertMaxSpendsCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertMaxSpends: {e}"))?;
+        decoded.min_output_check_count = len_u32(call.checks.len());
+        return Ok(decoded);
+    }
+    if sel == guard_abi::assertBalanceDeltasCall::SELECTOR {
+        let call = guard_abi::assertBalanceDeltasCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertBalanceDeltas: {e}"))?;
+        decoded.min_output_check_count = len_u32(call.checks.len());
+        for c in &call.checks {
+            decoded.balance_deltas.push((
+                c.token,
+                c.account,
+                c.preBalance,
+                c.minIncrease,
+                c.maxDecrease,
+            ));
+        }
+        return Ok(decoded);
+    }
+    if sel == guard_abi::assertLendingInvariantsCall::SELECTOR {
+        let call = guard_abi::assertLendingInvariantsCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertLendingInvariants: {e}"))?;
+        decoded.health_check_count = len_u32(call.aaveChecks.len())
+            .saturating_add(len_u32(call.compoundChecks.len()))
+            .saturating_add(len_u32(call.debtCaps.len()));
+        for c in &call.aaveChecks {
+            decoded
+                .aave_checks
+                .push((c.pool, c.account, c.minHealthFactor));
+        }
+        for c in &call.compoundChecks {
+            decoded
+                .compound_checks
+                .push((c.comptroller, c.account, c.maxShortfall));
+        }
+        return Ok(decoded);
+    }
+    if sel == guard_abi::assertCodehashesCall::SELECTOR {
+        let call = guard_abi::assertCodehashesCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertCodehashes: {e}"))?;
+        decoded.codehash_pin_count = len_u32(call.codeChecks.len())
+            .saturating_add(len_u32(call.beaconChecks.len()))
+            .saturating_add(len_u32(call.diamondChecks.len()));
+        return Ok(decoded);
+    }
+    if sel == guard_abi::assertDeadlineCall::SELECTOR {
+        let call = guard_abi::assertDeadlineCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertDeadline: {e}"))?;
+        decoded.deadline = Some(call.deadline);
+        return Ok(decoded);
+    }
+    if sel == guard_abi::assertZeroAllowancesCall::SELECTOR {
+        let _call = guard_abi::assertZeroAllowancesCall::abi_decode(calldata)
+            .map_err(|e| format!("FC-10: failed to ABI-decode assertZeroAllowances: {e}"))?;
+        return Ok(decoded);
+    }
+
+    Err(format!(
+        "FC-10: executed guard selector 0x{} is not an allowlisted HpmPostConditionGuard entrypoint",
+        hex::encode(sel)
+    ))
+}
+
+const fn asset_to_guard_token_address(asset: AssetId) -> Address {
+    match asset.kind {
+        hpm_domain::AssetKind::Native => Address::ZERO,
+        hpm_domain::AssetKind::Erc20(address) => address,
+    }
+}
+
+fn verify_guard_frame_calldata(
+    guard_frame: &CallFrame,
+    input: &EconomicsInput<'_>,
+    pc: &PostConditionCommitment,
+    failures: &mut Vec<String>,
+) {
+    let bundle = input.bundle;
+    let req = input.req;
+    // 1. Cryptographically verify executed guard calldata matches `pc.checks_digest` using the
+    //    canonical `PostConditionCommitment::compute_checks_digest` shared with `hpm-lowering`.
+    let observed_digest =
+        PostConditionCommitment::compute_checks_digest(guard_frame.input.as_ref());
+    if observed_digest != pc.checks_digest {
+        failures.push(format!(
+            "FC-10: executed guard calldata digest {observed_digest} != sealed checks_digest {}",
+            pc.checks_digest
+        ));
+    }
+
+    // 2. For Multicall3 payloads, confirm the executed guard frame bytes equal the sealed terminal call.
+    if let LoweredPayload::Multicall3 { calls } = &bundle.payload
+        && calls
+            .last()
+            .is_none_or(|c| c.call_data.as_ref() != guard_frame.input.as_ref())
+    {
+        failures.push(
+            "FC-10: executed guard frame calldata diverges from sealed Multicall3 terminal call_data"
+                .to_owned(),
+        );
+    }
+
+    // 3. Decode actual HpmPostConditionGuard selector & arguments and reconcile exact check counts.
+    let decoded = match decode_guard_calldata(guard_frame.input.as_ref()) {
+        Ok(d) => d,
+        Err(msg) => {
+            failures.push(msg);
+            return;
+        }
+    };
+    let counts_match = decoded.min_output_check_count == pc.min_output_check_count
+        && decoded.health_check_count == pc.health_check_count
+        && decoded.codehash_pin_count == pc.codehash_pin_count;
+    if !counts_match {
+        failures.push(format!(
+            "FC-10: executed guard check counts (output={}, health={}, codehash={}) != sealed commitment ({}, {}, {})",
+            decoded.min_output_check_count,
+            decoded.health_check_count,
+            decoded.codehash_pin_count,
+            pc.min_output_check_count,
+            pc.health_check_count,
+            pc.codehash_pin_count
+        ));
+    }
+    if let Some(dl) = decoded.deadline
+        && dl > U256::from(bundle.expires_at_unix_secs)
+    {
+        failures.push(format!(
+            "FC-10: executed guard deadline {dl} exceeds bundle expiry {}",
+            bundle.expires_at_unix_secs
+        ));
+    }
+
+    // 4. Reconcile executed guard assertions against required expected outputs (using actual
+    //    pre-state balances!) & live lending probes (`FC-10` / `B3`).
+    verify_guard_coverage(
+        &decoded,
+        req,
+        input.chain_sim,
+        input.pre_overlay,
+        input.observed,
+        failures,
+    );
+}
+
+fn lookup_pre_execution_balance(
+    chain_sim: &ChainSimulator,
+    pre_overlay: &CacheDB<SimBackendDb>,
+    observed: &ObservedStates,
+    account: Address,
+    asset: AssetId,
+) -> Result<U256, String> {
+    match asset.kind {
+        hpm_domain::AssetKind::Native => {
+            if let Some(&bal) = observed.pre.eth.get(&account) {
+                return Ok(bal);
+            }
+            pre_overlay
+                .basic_ref(account)
+                .map(|opt| opt.map_or(U256::ZERO, |info| info.balance))
+                .map_err(|e| format!("pre-state native balance lookup failed for {account}: {e}"))
+        }
+        hpm_domain::AssetKind::Erc20(token) => {
+            let query = TrackedBalanceQuery { account, token };
+            if let Some(&bal) = observed.pre.erc20.get(&query) {
+                return Ok(bal);
+            }
+            let calldata = balanceOfCall { account }.abi_encode();
+            static_view_u256(chain_sim, pre_overlay, token, &calldata).map_err(|e| {
+                format!("pre-state ERC-20 balanceOf failed for ({account}, {token}): {e}")
+            })
+        }
+    }
+}
+
+fn verify_guard_coverage(
+    decoded: &DecodedGuardCall,
+    req: &SimulationRequest<'_>,
+    chain_sim: &ChainSimulator,
+    pre_overlay: &CacheDB<SimBackendDb>,
+    observed: &ObservedStates,
+    failures: &mut Vec<String>,
+) {
+    let slip_num = U256::from(BPS_DENOMINATOR.saturating_sub(req.mandate.max_slippage_bps.raw()));
+    let bps_den = U256::from(BPS_DENOMINATOR);
+    for exp in &req.expected_outputs {
+        let token_addr = asset_to_guard_token_address(exp.asset);
+        let min_gain = checked_mul_div_u256(
+            *U256::from(exp.expected_output).as_limbs(),
+            *slip_num.as_limbs(),
+            *bps_den.as_limbs(),
+            Rounding::Down,
+        )
+        .map_or(U256::MAX, U256::from_limbs);
+        let pre_balance = match lookup_pre_execution_balance(
+            chain_sim,
+            pre_overlay,
+            observed,
+            exp.recipient,
+            exp.asset,
+        ) {
+            Ok(bal) => bal,
+            Err(err) => {
+                failures.push(format!("FC-10: {err}"));
+                continue;
+            }
+        };
+        let Some(required_post) = pre_balance.checked_add(min_gain) else {
+            failures.push(format!(
+                "FC-10: pre_balance + min_gain overflows U256 for asset {} on recipient {}",
+                exp.asset, exp.recipient
+            ));
+            continue;
+        };
+        let floor_covers = decoded.balance_floors.iter().any(|&(tok, acct, min_bal)| {
+            tok == token_addr
+                && acct == exp.recipient
+                && !min_bal.is_zero()
+                && min_bal >= required_post
+        });
+        let delta_covers =
+            decoded
+                .balance_deltas
+                .iter()
+                .any(|&(tok, acct, baseline, min_inc, max_dec)| {
+                    tok == token_addr
+                        && acct == exp.recipient
+                        && max_dec.is_zero()
+                        && !min_inc.is_zero()
+                        && baseline >= pre_balance
+                        && baseline
+                            .checked_add(min_inc)
+                            .is_some_and(|bound| bound >= required_post)
+                });
+        if !floor_covers && !delta_covers {
+            failures.push(format!(
+                "FC-10: executed guard does not enforce non-vacuous post-balance >= {required_post} (pre={pre_balance}, min_gain={min_gain}) for asset {} on recipient {}",
+                exp.asset, exp.recipient
+            ));
+        }
+    }
+    let final_floor_bps = req
+        .mandate
+        .health
+        .target_bps()
+        .saturating_sub(req.mandate.health.tolerance_bps())
+        .max(req.mandate.health.intermediate_floor_bps());
+    let required_hf_wad =
+        U256::from(final_floor_bps).saturating_mul(U256::from(100_000_000_000_000u64));
+    for probe in &req.health_probes {
+        match probe {
+            ProtocolHealthProbe::AaveV3 { pool, account, .. } => {
+                let covered = decoded.aave_checks.iter().any(|&(p, a, min_hf)| {
+                    p == *pool && a == *account && min_hf >= required_hf_wad
+                });
+                if !covered {
+                    failures.push(format!(
+                        "FC-10: executed guard lacks AaveHealthCheck for pool {pool} account {account} with minHealthFactor >= {required_hf_wad} ({final_floor_bps} bps)"
+                    ));
+                }
+            }
+            ProtocolHealthProbe::CompoundV2 {
+                comptroller,
+                account,
+                ..
+            } => {
+                let covered = decoded
+                    .compound_checks
+                    .iter()
+                    .any(|&(c, a, max_sf)| c == *comptroller && a == *account && max_sf.is_zero());
+                if !covered {
+                    failures.push(format!(
+                        "FC-10: executed guard lacks CompoundLiquidityCheck (maxShortfall == 0) for comptroller {comptroller} account {account}"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn verify_postcondition_terminal_index(
+    bundle: &LoweredBundle,
+    pc: &PostConditionCommitment,
+) -> Option<String> {
+    const WEIROLL_EXTENDED_FLAG: u8 = 0x40;
+    const WEIROLL_CALLTYPE_MASK: u8 = 0x03;
+    const WEIROLL_STATICCALL_FLAG: u8 = 0x02;
+
+    let guard_idx = usize::try_from(pc.mandatory_guard_call_index).unwrap_or(usize::MAX);
+    match &bundle.payload {
+        LoweredPayload::Multicall3 { calls } => {
+            let is_terminal = !calls.is_empty() && guard_idx.checked_add(1) == Some(calls.len());
+            let last_targets_guard = calls
+                .last()
+                .is_some_and(|c| c.target == pc.guard_address && !c.allow_failure);
+            if !is_terminal || !last_targets_guard {
+                return Some(format!(
+                    "FC-10: Multicall3 mandatory_guard_call_index {} must be the terminal non-allowFailure call targeting guard {} (calls.len() = {})",
+                    pc.mandatory_guard_call_index,
+                    pc.guard_address,
+                    calls.len()
+                ));
+            }
+        }
+        LoweredPayload::Weiroll { commands, .. } | LoweredPayload::Makina { commands, .. } => {
+            let Some(cmd) = commands.get(guard_idx) else {
+                return Some(format!(
+                    "FC-10: Weiroll/Makina mandatory_guard_call_index {} out of bounds (commands.len() = {})",
+                    pc.mandatory_guard_call_index,
+                    commands.len()
+                ));
+            };
+            let flags = cmd.as_slice().get(4).copied().unwrap_or(0);
+            let is_extended = (flags & WEIROLL_EXTENDED_FLAG) != 0;
+            let expected_len = if is_extended {
+                guard_idx.checked_add(2)
+            } else {
+                guard_idx.checked_add(1)
+            };
+            let call_type = flags & WEIROLL_CALLTYPE_MASK;
+            let target_addr = cmd.as_slice().get(12..32).map(Address::from_slice);
+            if expected_len != Some(commands.len())
+                || call_type != WEIROLL_STATICCALL_FLAG
+                || target_addr != Some(pc.guard_address)
+            {
+                return Some(format!(
+                    "FC-10: Weiroll/Makina mandatory_guard_call_index {} must be a terminal STATICCALL command targeting guard {} (extended={is_extended}, call_type={call_type}, target={target_addr:?}, commands.len()={})",
+                    pc.mandatory_guard_call_index,
+                    pc.guard_address,
+                    commands.len()
+                ));
+            }
+        }
+        LoweredPayload::RawCalldata { txs } => {
+            let is_terminal = txs.len() == 1
+                && guard_idx == 0
+                && txs.first().is_some_and(|tx| tx.to == pc.guard_address);
+            if !is_terminal {
+                return Some(format!(
+                    "FC-10: RawCalldata mandatory_guard_call_index {} must be a single terminal call targeting guard {} (txs.len() = {})",
+                    pc.mandatory_guard_call_index,
+                    pc.guard_address,
+                    txs.len()
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the canonical trusted `HpmPostConditionGuard` runtime codehash (`FC-10` / `B3`).
+///
+/// Prefers the manifest's non-proxy `ProtocolArchetype::PostConditionGuard` entry at
+/// `(chain_id, guard_address)` (matched by archetype, never by id, design §5.9), falling back to
+/// [`CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`]. Never trusts an arbitrary bundle-supplied
+/// dummy bytecode hash!
+fn resolve_trusted_guard_codehash(
+    registry: Option<&ContractRegistry>,
+    chain_id: hpm_domain::ChainId,
+    guard_address: Address,
+) -> B256 {
+    registry
+        .and_then(|r| r.get_by_address(chain_id, guard_address))
+        .filter(|entry| {
+            entry.archetype == ProtocolArchetype::PostConditionGuard
+                && entry.proxy_kind == hpm_registry::ProxyKind::None
+                && !entry.codehash.is_zero()
+                && entry.codehash != revm::primitives::KECCAK_EMPTY
+        })
+        .map_or(CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, |entry| {
+            entry.codehash
+        })
+}
+
+pub(super) fn verify_mandatory_postcondition_guard(
+    input: &EconomicsInput<'_>,
+    outcome: EffectiveOutcome,
+) -> Vec<String> {
+    let bundle = input.bundle;
+    let req = input.req;
+    let executed = input.executed;
+    let mut failures = Vec::new();
+    let is_state_changing = executed.storage_writes > 0
+        || bundle.transactions.iter().any(|tx| !tx.value.is_zero())
+        || !executed.committed_logs.is_empty()
+        || HpmInspector::has_committed_state_changing_frames(
+            &executed.call_frames,
+            &executed.selfdestructs,
+        );
+
+    let Some(pc) = &bundle.postcondition_commitment else {
+        if req.postcondition_enforcement == PostConditionEnforcement::MandatoryForStateChanging
+            && is_state_changing
+        {
+            failures.push(
+                "FC-10: state-changing bundle lacks mandatory sealed postcondition_commitment (terminal reverting HpmPostConditionGuard required)"
+                    .to_owned(),
+            );
+        }
+        return failures;
+    };
+
+    if bundle.transactions.len() != 1 {
+        failures.push(format!(
+            "FC-10: sealed postcondition_commitment requires a single atomic reverting transaction, found {} transactions",
+            bundle.transactions.len()
+        ));
+    }
+    let total_checks = pc
+        .min_output_check_count
+        .saturating_add(pc.health_check_count)
+        .saturating_add(pc.codehash_pin_count);
+    if total_checks == 0 {
+        failures.push(
+            "FC-10: sealed postcondition_commitment declares zero enforced checks (min_output/health/codehash)"
+                .to_owned(),
+        );
+    }
+    let trusted_guard_hash =
+        resolve_trusted_guard_codehash(req.registry, bundle.chain.chain_id(), pc.guard_address);
+    let expected_guard_hash = bundle
+        .verified_codehashes
+        .get(&pc.guard_address)
+        .copied()
+        .or_else(|| {
+            bundle
+                .sealed_code_pins
+                .iter()
+                .find(|p| p.address == pc.guard_address)
+                .map(|p| p.expected_runtime_codehash)
+        });
+    if expected_guard_hash != Some(trusted_guard_hash) {
+        failures.push(format!(
+            "FC-10: postcondition guard {} pin {:?} must match trusted canonical HpmPostConditionGuard runtime codehash {trusted_guard_hash}",
+            pc.guard_address, expected_guard_hash
+        ));
+    }
+    if let Some(idx_err) = verify_postcondition_terminal_index(bundle, pc) {
+        failures.push(idx_err);
+    }
+    if outcome == EffectiveOutcome::Succeeded {
+        let last_guard_pos = executed.call_frames.iter().rposition(|f| {
+            f.committed
+                && f.target == pc.guard_address
+                && f.bytecode_address == pc.guard_address
+                && f.codehash == trusted_guard_hash
+                && expected_guard_hash == Some(trusted_guard_hash)
+        });
+        match last_guard_pos {
+            None => {
+                failures.push(format!(
+                    "FC-10: sealed postcondition guard {} did not execute committed canonical HpmPostConditionGuard bytecode ({trusted_guard_hash}) inside the atomic transaction",
+                    pc.guard_address
+                ));
+            }
+            Some(guard_pos) => {
+                if let Some(guard_frame) = executed.call_frames.get(guard_pos) {
+                    verify_guard_frame_calldata(guard_frame, input, pc, &mut failures);
+                }
+                let post_guard_mut = executed
+                    .call_frames
+                    .get(guard_pos.saturating_add(1)..)
+                    .into_iter()
+                    .flatten()
+                    .find(|f| f.committed && !f.kind.is_read_only());
+                if let Some(mut_frame) = post_guard_mut {
+                    failures.push(format!(
+                        "FC-10: committed non-read-only {} frame to {} started after terminal postcondition guard {}",
+                        mut_frame.kind.as_str(),
+                        mut_frame.target,
+                        pc.guard_address
+                    ));
+                }
+            }
+        }
+    }
+
+    failures
+}
+
+#[cfg(test)]
+mod trusted_guard_tests {
+    use std::path::Path;
+
+    use alloy_primitives::{Address, B256, address, b256};
+    use hpm_domain::{Chain, ChainId};
+    use hpm_registry::{ContractRegistry, ManifestFile};
+
+    use super::{CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, resolve_trusted_guard_codehash};
+
+    const GUARD: Address = address!("1000000000000000000000000000000000000001");
+    const LOOKALIKE: Address = address!("2000000000000000000000000000000000000002");
+    const GUARD_HASH: B256 =
+        b256!("1111111111111111111111111111111111111111111111111111111111111111");
+    const LOOKALIKE_HASH: B256 =
+        b256!("2222222222222222222222222222222222222222222222222222222222222222");
+
+    fn entry(id: &str, archetype: &str, address: Address, codehash: B256) -> String {
+        format!(
+            r#"
+[[contracts]]
+id = "{id}"
+protocol = "test"
+version = "1"
+tier = 1
+archetype = "{archetype}"
+chain_id = 8453
+chain_name = "base"
+address = "{address}"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "fe2b039dbbc74093efa0b46b7d1d9826e4db2ba0a3c9f1645b63db218ae16d4a"
+abi_entries = 11
+abi_source = "test"
+codehash = "{codehash}"
+proxy_kind = "None"
+verified_at_block = 1
+verified_rpc = "test"
+source_repo = "test"
+"#,
+            address = address.to_checksum(None),
+        )
+    }
+
+    /// A guard whose id says nothing about guards, and a batcher whose id looks like one.
+    fn registry() -> ContractRegistry {
+        let toml = format!(
+            "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\
+             codehash_algorithm = \"keccak256\"\n\
+             verification_policy = \"rpc-only-codehash-plus-sourcify-abi\"\n\
+             standards = []\nverified_blocks = {{}}\n{}{}",
+            entry(
+                "first_party_assertions_base",
+                "PostConditionGuard",
+                GUARD,
+                GUARD_HASH
+            ),
+            entry(
+                "hpm_post_condition_guard_lookalike_base",
+                "ExecutionBatcher",
+                LOOKALIKE,
+                LOOKALIKE_HASH
+            ),
+        );
+        let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        ContractRegistry::from_manifest(&contracts, &ManifestFile::from_toml_str(&toml).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn trusted_guard_codehash_is_resolved_by_archetype_not_by_id() {
+        let registry = registry();
+        let base = Chain::Base.chain_id();
+        assert_eq!(
+            resolve_trusted_guard_codehash(Some(&registry), base, GUARD),
+            GUARD_HASH,
+            "a PostConditionGuard entry is trusted whatever its id"
+        );
+        assert_eq!(
+            resolve_trusted_guard_codehash(Some(&registry), base, LOOKALIKE),
+            CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+            "an id that names a guard does not make an entry one"
+        );
+    }
+
+    #[test]
+    fn trusted_guard_codehash_falls_back_to_the_artifact() {
+        let registry = registry();
+        assert_eq!(
+            resolve_trusted_guard_codehash(Some(&registry), ChainId(1), GUARD),
+            CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+            "no entry on that chain"
+        );
+        assert_eq!(
+            resolve_trusted_guard_codehash(None, Chain::Base.chain_id(), GUARD),
+            CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+            "no registry"
+        );
+    }
+
+    #[test]
+    fn trusted_guard_codehash_of_the_workspace_manifest_is_the_artifact() {
+        let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let registry = ContractRegistry::load_from_dir(&contracts).unwrap();
+        let guards: Vec<_> = registry
+            .iter_contracts()
+            .filter(|c| c.archetype == hpm_domain::ProtocolArchetype::PostConditionGuard)
+            .collect();
+        assert!(!guards.is_empty(), "the manifest pins the guard");
+        for guard in guards {
+            assert_eq!(
+                resolve_trusted_guard_codehash(Some(&registry), guard.chain_id, guard.address),
+                CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+                "{}",
+                guard.id
+            );
+        }
+    }
+}
