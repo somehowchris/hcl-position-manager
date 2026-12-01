@@ -4522,12 +4522,14 @@ fn twr_aligns_end_of_period_cashflows_and_captures_full_exit_returns() {
     );
 
     // 2. Full exit after -50% loss: 1000 -> drops to 500, full withdrawal -500 -> c_nav = 0.
+    let cp0 = full_exit_gain.first().expect("cp0");
+    let cp1 = full_exit_gain.get(1).expect("cp1");
     let full_exit_loss = vec![
-        full_exit_gain[0].clone(),
+        cp0.clone(),
         HistoricalCheckpointInput {
             external_cashflow_base: SignedU256::negative(U256::from(500u64)),
             realized_pnl_base: SignedU256::negative(U256::from(500u64)),
-            ..full_exit_gain[1].clone()
+            ..cp1.clone()
         },
     ];
     let loss_exp =
@@ -4538,14 +4540,14 @@ fn twr_aligns_end_of_period_cashflows_and_captures_full_exit_returns() {
 
     // 3. End-of-period deposit alignment with MWR: 1000 -> grows to 2000, then +1000 deposit => c_nav = 3000.
     let eop_deposit = vec![
-        full_exit_gain[0].clone(),
+        cp0.clone(),
         HistoricalCheckpointInput {
             block_ref: sample_block(Chain::Base, 2, t0 + 30 * day),
             onchain_mark_base: Some(U256::from(3_000u64)),
             swap_realizable_base: Some(U256::from(3_000u64)),
             external_cashflow_base: SignedU256::positive(U256::from(1_000u64)),
             principal_base: SignedU256::positive(U256::from(2_000u64)),
-            ..full_exit_gain[1].clone()
+            ..cp1.clone()
         },
     ];
     let dep_exp =
