@@ -40,7 +40,9 @@ url.workspace = true
 alloy-rpc-client.workspace = true
 hpm-bridge.workspace = true
 hpm-indexer.workspace = true
+hpm-pool-state.workspace = true
 hpm-protocols.workspace = true
+hpm-routing.workspace = true
 
 [lints]
 workspace = true
