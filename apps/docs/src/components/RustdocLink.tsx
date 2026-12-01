@@ -139,17 +139,46 @@ const DIRECTORY_ITEMS = [
   },
 ] as const
 
+const PROTOCOL_STACK = [
+  'REVM 43',
+  'Aave v3',
+  'Pendle v4',
+  'Across v3',
+  'Uniswap v4',
+  'Safe 1.4.1',
+] as const
+
 /**
- * Hairline-separated 2x2 documentation index: one link and one sentence per section.
+ * Lonser boxy architectural 2x2 documentation directory with full-card hit targets.
  */
 export function DocsDirectory() {
   return (
     <section className="hpm-directory" aria-label="Documentation sections">
       {DIRECTORY_ITEMS.map((item) => (
         <div key={item.href} className="hpm-directory-item">
-          <h2 className="hpm-directory-title">
-            <a href={`${BASE_PATH}${item.href}`}>{item.title}</a>
-          </h2>
+          <div className="hpm-directory-head">
+            <h2 className="hpm-directory-title">
+              <a href={`${BASE_PATH}${item.href}`} className="hpm-directory-link">
+                {item.title}
+              </a>
+            </h2>
+            <svg
+              className="hpm-directory-arrow"
+              width="16"
+              height="16"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M3.5 8h9m0 0-3.5-3.5M12.5 8 9 11.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
           <p className="hpm-directory-summary">{item.summary}</p>
         </div>
       ))}
@@ -158,34 +187,60 @@ export function DocsDirectory() {
 }
 
 /**
- * Open, borderless landing hero: what hpm is, one primary action, and quiet reference links.
+ * Velvet dusk-plum architectural panorama hero with bespoke stipple horizon and quiet stack strip.
  */
 export function LandingHero() {
   return (
     <section className="hpm-hero">
-      <h1 className="hpm-hero-title">HCL Position Manager</h1>
-      <p className="hpm-hero-desc">
-        hpm is a local-first DeFi position manager in Rust. Write strategies as
-        Terraform-style HCL files, rehearse them on a local fork (REVM), and export unsigned
-        EIP&#8209;1559 transactions.
-      </p>
-      <div className="hpm-hero-actions">
-        <a href={`${BASE_PATH}/guides/getting-started`} className="hpm-btn-primary">
-          Get Started
-        </a>
-        <a href={`${BASE_PATH}/rustdoc/index.html`} className="hpm-btn-secondary">
-          Rustdoc API
-        </a>
+      <div className="hpm-hero-chamber">
+        <div className="hpm-hero-body">
+          <h1 className="hpm-hero-title">HCL Position Manager</h1>
+          <p className="hpm-hero-desc">
+            hpm is a local-first DeFi position manager in Rust. Write strategies as
+            Terraform-style HCL files, rehearse them on a local fork (REVM), and export unsigned
+            EIP&#8209;1559 transactions.
+          </p>
+          <div className="hpm-hero-actions">
+            <a href={`${BASE_PATH}/guides/getting-started`} className="hpm-btn-primary">
+              Get Started
+            </a>
+            <a href={`${BASE_PATH}/rustdoc/index.html`} className="hpm-btn-secondary">
+              Rustdoc API
+            </a>
+          </div>
+        </div>
+        <div className="hpm-hero-horizon-wrap" aria-hidden="true">
+          <img
+            src={buildStaticAssetHref('/images/art/gonuova-horizon.webp')}
+            alt=""
+            aria-hidden="true"
+            className="hpm-hero-horizon"
+          />
+        </div>
       </div>
-      <p className="hpm-hero-links">
-        <a href={`${BASE_PATH}/reference/cli`}>CLI Reference</a>
-        <span aria-hidden="true">·</span>
-        <a href={`${BASE_PATH}/api`}>HTTP API</a>
-        <span aria-hidden="true">·</span>
-        <a href={`${BASE_PATH}/reference/crates`}>Rust Crates</a>
-        <span aria-hidden="true">·</span>
-        <a href={`${BASE_PATH}/llms.txt`}>llms.txt</a>
-      </p>
+      <div className="hpm-hero-strip">
+        <p className="hpm-hero-links">
+          <a href={`${BASE_PATH}/reference/cli`}>CLI Reference</a>
+          <span aria-hidden="true">·</span>
+          <a href={`${BASE_PATH}/api`}>HTTP API</a>
+          <span aria-hidden="true">·</span>
+          <a href={`${BASE_PATH}/reference/crates`}>Rust Crates</a>
+          <span aria-hidden="true">·</span>
+          <a href={`${BASE_PATH}/llms.txt`}>llms.txt</a>
+        </p>
+        <ul className="hpm-hero-protocols" aria-label="Verification and protocol stack">
+          {PROTOCOL_STACK.map((name, idx) => (
+            <li key={name} className="hpm-hero-protocol-item">
+              {idx > 0 ? (
+                <span className="hpm-hero-dot" aria-hidden="true">
+                  ·
+                </span>
+              ) : null}
+              <span>{name}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
     </section>
   )
 }
@@ -214,6 +269,8 @@ export const markdown = {
       `- [HTTP API](${BASE_PATH}/api)`,
       `- [Rust Crates](${BASE_PATH}/reference/crates)`,
       `- [llms.txt](${BASE_PATH}/llms.txt)`,
+      '',
+      `Stack: ${PROTOCOL_STACK.join(' · ')}`,
     ].join('\n'),
   DocsFigure: (props: { src?: string; alt?: string; caption?: string }) => {
     const href = buildStaticAssetHref(props?.src ?? '')
