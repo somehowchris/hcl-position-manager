@@ -21,7 +21,7 @@ use crate::ids::{
 };
 use crate::soa::{
     AeroV2SoA, ArchivedClmmSoA, ArchivedTickWordCoverage, BalancerSoA, ClmmSoA, CurveNgSoA,
-    Erc4626EdgeSoA, PendleLogitSoA, TickWordCoverage, UniV2SoA, UniV4SoA,
+    Erc4626EdgeSoA, FeeCaps, PendleLogitSoA, TickWordCoverage, UniV2SoA, UniV4SoA,
 };
 
 /// Compact `rkyv`-archived block header metadata pinning a [`PoolSnapshot`].
@@ -253,8 +253,9 @@ pub struct PoolSnapshot {
 }
 
 impl PoolSnapshot {
-    /// Snapshot archive binary format version.
-    pub const FORMAT_VERSION: u32 = 2;
+    /// Snapshot archive binary format version (bumped to 3 when `fee_cap_ppm` columns were added
+    /// to `AeroV2SoA` and `ClmmSoA`, task 36.2).
+    pub const FORMAT_VERSION: u32 = 3;
 
     /// Builds a [`PoolSnapshot`] and constructs its `Address -> TokenId` lookup table.
     #[must_use]
@@ -646,7 +647,7 @@ fn validate_tokens_and_csr(tokens: &[TokenMeta], csr: &PoolGraphCsr) -> Result<(
     Ok(())
 }
 
-fn validate_clmm_soa(clmm: &ClmmSoA, name: &str) -> Result<(), PoolStateError> {
+fn validate_clmm_soa(clmm: &ClmmSoA, kind: PoolKindTag, name: &str) -> Result<(), PoolStateError> {
     let n = clmm.pool_ids.len();
     if clmm.addresses.len() != n
         || clmm.sqrt_price_x96.len() != n
@@ -661,6 +662,7 @@ fn validate_clmm_soa(clmm: &ClmmSoA, name: &str) -> Result<(), PoolStateError> {
             "{name} SoA column length mismatch"
         )));
     }
+    clmm.fee_caps().check(kind)?;
     for &cov in &clmm.hydrated_word_bounds {
         if let TickWordCoverage::InclusiveWords(min_word, max_word) = cov
             && min_word > max_word
@@ -729,10 +731,11 @@ fn validate_owned_soa_tables(snap: &PoolSnapshot) -> Result<(), PoolStateError> 
             "aero_v2 SoA column length mismatch".to_owned(),
         ));
     }
+    av2.fee_caps().check(PoolKindTag::AeroV2)?;
 
-    validate_clmm_soa(&snap.uni_v3, "uni_v3")?;
-    validate_clmm_soa(&snap.aero_cl, "aero_cl")?;
-    validate_clmm_soa(&snap.uni_v4.clmm, "uni_v4.clmm")?;
+    validate_clmm_soa(&snap.uni_v3, PoolKindTag::UniV3, "uni_v3")?;
+    validate_clmm_soa(&snap.aero_cl, PoolKindTag::AeroCl, "aero_cl")?;
+    validate_clmm_soa(&snap.uni_v4.clmm, PoolKindTag::UniV4, "uni_v4.clmm")?;
     if snap.uni_v4.pool_keys.len() != snap.uni_v4.clmm.pool_ids.len()
         || snap.uni_v4.hook_policy.len() != snap.uni_v4.clmm.pool_ids.len()
     {
@@ -958,7 +961,11 @@ const fn archived_tag_to_native(tag: &ArchivedPoolKindTag) -> PoolKindTag {
     }
 }
 
-fn validate_archived_clmm(clmm: &ArchivedClmmSoA, name: &str) -> Result<(), PoolStateError> {
+fn validate_archived_clmm(
+    clmm: &ArchivedClmmSoA,
+    kind: PoolKindTag,
+    name: &str,
+) -> Result<(), PoolStateError> {
     let n = clmm.pool_ids.len();
     if clmm.addresses.len() != n
         || clmm.sqrt_price_x96.len() != n
@@ -973,6 +980,11 @@ fn validate_archived_clmm(clmm: &ArchivedClmmSoA, name: &str) -> Result<(), Pool
             "archived {name} SoA column length mismatch"
         )));
     }
+    FeeCaps::check_columns(
+        kind,
+        clmm.fee_ppm.iter().map(|v| v.to_native()),
+        clmm.fee_cap_ppm.iter().map(|v| v.to_native()),
+    )?;
     for cov in clmm.hydrated_word_bounds.iter() {
         if let ArchivedTickWordCoverage::InclusiveWords(min_word, max_word) = cov
             && min_word.to_native() > max_word.to_native()
@@ -1136,10 +1148,15 @@ fn validate_archived_soa_tables(
             "archived aero_v2 column length mismatch".to_owned(),
         ));
     }
+    FeeCaps::check_columns(
+        PoolKindTag::AeroV2,
+        archive.aero_v2.fee_ppm.iter().map(|v| v.to_native()),
+        archive.aero_v2.fee_cap_ppm.iter().map(|v| v.to_native()),
+    )?;
 
-    validate_archived_clmm(&archive.uni_v3, "uni_v3")?;
-    validate_archived_clmm(&archive.aero_cl, "aero_cl")?;
-    validate_archived_clmm(&archive.uni_v4.clmm, "uni_v4.clmm")?;
+    validate_archived_clmm(&archive.uni_v3, PoolKindTag::UniV3, "uni_v3")?;
+    validate_archived_clmm(&archive.aero_cl, PoolKindTag::AeroCl, "aero_cl")?;
+    validate_archived_clmm(&archive.uni_v4.clmm, PoolKindTag::UniV4, "uni_v4.clmm")?;
     if archive.uni_v4.pool_keys.len() != archive.uni_v4.clmm.pool_ids.len()
         || archive.uni_v4.hook_policy.len() != archive.uni_v4.clmm.pool_ids.len()
     {

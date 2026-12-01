@@ -656,13 +656,13 @@ Branch `feat/ds-35-routing-core` · lane ROUTE · requires — (startable now) �
 
 Branch `feat/ds-36-hydration` · lane ROUTE · requires PR-10 (for 36.3 only; 36.1 and 36.2 start now) · ≈1,800 lines · fork proof: `hydration_live` · parallel: 36.1 → 36.2 → 36.3.
 
-- [ ] 36.1 **Fail-closed hydration.** Owns `crates/hpm-indexer/src/{hydration,abi_ext}.rs`. In: §5.5; §12 (seed fallbacks). Deps: —.
+- [x] 36.1 **Fail-closed hydration.** Owns `crates/hpm-indexer/src/{hydration,abi_ext}.rs`. In: §5.5; §12 (seed fallbacks). Deps: —.
   Tests: missing fee, curve or tick spacing is an error under `FailClosed`; a pool without a supplied fee cap is not hydrated under `FailClosed`; V2 curve from `POOL_TYPE()`. Verify: `cargo nextest run -p hpm-indexer --locked`.
   Done: `HydrationStrictness::{FailClosed, SeedFallback}`.
-- [ ] 36.2 **Fee caps as data, pool-kind slugs.** Owns `crates/hpm-pool-state/src/{soa,ids}.rs`, `crates/hpm-protocols/src/math/{clmm,solidly}.rs`, `crates/hpm-indexer/src/hydration.rs` (fee caps as an input). In: §5.5; §2.2 "Pool kinds are opaque". Deps: 36.1.
+- [x] 36.2 **Fee caps as data, pool-kind slugs.** Owns `crates/hpm-pool-state/src/{soa,ids}.rs`, `crates/hpm-protocols/src/math/{clmm,solidly}.rs`, `crates/hpm-indexer/src/hydration.rs` (fee caps as an input). In: §5.5; §2.2 "Pool kinds are opaque". Deps: 36.1.
   Tests: archive round trip with `fee_cap_ppm`; an old archive is refused with a clear error; capped fee used in replay; `PoolKindTag::{slug, from_slug}` round trip over every variant, unknown slug refused. Verify: `cargo nextest run -p hpm-pool-state -p hpm-protocols -p hpm-indexer --locked`.
   Done: archive format bumped; hydration reads no protocol-specific fee-cap selector (caps come from venue reads, PR-41).
-- [ ] 36.3 **Live hydration and the fee-cap read.** Owns `crates/hpm-fork-proofs/tests/hydration_live.rs` (new). Deps: 36.2, PR-10. Tests: the fact-proof pools (PR-10) hydrate at the pin with fee caps read through the selector the `aero` venue's `fee_cap_ppm` template will use (confirms the template in design §9.3 before PR-38 writes it). Verify: `G-FORK(hydration_live)`. Done: green; the confirmed selector is recorded for task 38.1.
+- [x] 36.3 **Live hydration and the fee-cap read.** Owns `crates/hpm-fork-proofs/tests/hydration_live.rs` (new). Deps: 36.2, PR-10. Tests: the fact-proof pools (PR-10) hydrate at the pin with fee caps read through the selector the `aero` venue's `fee_cap_ppm` template will use (confirms the template in design §9.3 before PR-38 writes it). Verify: `G-FORK(hydration_live)`. Done: green; the confirmed selector is recorded for task 38.1.
 
 ## 37. PR-37 · DS-3 · Receipt rules, venues and CL attribute types in HCL
 

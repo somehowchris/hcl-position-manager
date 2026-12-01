@@ -788,6 +788,28 @@ fn pool_snapshot_and_overlay_replay_all_9_families_without_double_quoting() {
     let mut overlay = PoolOverlay::new(&snap);
     let leg1 = overlay.apply_swap(PoolId(0), t0, t1, chunk).unwrap();
     let leg2 = overlay.apply_swap(PoolId(0), t0, t1, chunk).unwrap();
+
+    // Task 36.2 (D2): verify AeroV2 and CLMM snapshot replay charge `fee_cap_ppm` when present.
+    let aero_v2_uncapped = quote_pool_swap(&snap, PoolId(1), t1, t2, small).unwrap();
+    let aero_cl_uncapped = quote_pool_swap(&snap, PoolId(3), t0, t1, small).unwrap();
+    let mut capped = snap.clone();
+    capped.aero_v2.fee_cap_ppm.push(50_000); // 5% cap > 200 ppm spot fee
+    capped.aero_cl.fee_cap_ppm.push(50_000); // 5% cap > 500 ppm spot fee
+    capped.validate_invariants().unwrap();
+    let aero_v2_capped = quote_pool_swap(&capped, PoolId(1), t1, t2, small).unwrap();
+    let aero_cl_capped = quote_pool_swap(&capped, PoolId(3), t0, t1, small).unwrap();
+    assert!(
+        aero_v2_capped.amount_out < aero_v2_uncapped.amount_out,
+        "AeroV2 replay must charge fee_cap_ppm (got {} vs uncapped {})",
+        aero_v2_capped.amount_out,
+        aero_v2_uncapped.amount_out
+    );
+    assert!(
+        aero_cl_capped.amount_out < aero_cl_uncapped.amount_out,
+        "AeroCl replay must charge fee_cap_ppm (got {} vs uncapped {})",
+        aero_cl_capped.amount_out,
+        aero_cl_uncapped.amount_out
+    );
     assert_eq!(overlay.touched_pool_count(), 1);
     assert!(
         leg2.amount_out < leg1.amount_out,

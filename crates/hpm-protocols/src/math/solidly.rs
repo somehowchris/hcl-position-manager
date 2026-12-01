@@ -320,3 +320,60 @@ pub fn quote_stable_exact_in(
         new_reserve_out,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::U256;
+    use hpm_pool_state::{AeroV2SoA, SolidlyCurveKind};
+    use proptest::prelude::{Just, ProptestConfig, prop_assert, prop_oneof, proptest};
+
+    use super::quote_solidly_exact_in;
+    use crate::math::fixed::WAD;
+
+    fn quote(kind: SolidlyCurveKind, amount_in: U256, fee_ppm: u32) -> U256 {
+        let reserve = U256::from(1_000_000u64) * WAD;
+        quote_solidly_exact_in(kind, reserve, reserve, WAD, WAD, amount_in, fee_ppm)
+            .unwrap()
+            .amount_out
+    }
+
+    /// The cap a capped row's replay fee resolves to quotes below the row's pinned fee. This is
+    /// the fee arithmetic only; which fee the router's replay reads is `math::mod`'s.
+    #[test]
+    fn a_capped_fee_quotes_below_the_pinned_fee() {
+        let table = AeroV2SoA {
+            fee_ppm: vec![500],
+            fee_cap_ppm: vec![10_000],
+            ..AeroV2SoA::default()
+        };
+        let replay_fee = table.replay_fee_ppm(0).unwrap();
+        assert_eq!(replay_fee, 10_000);
+        let amount_in = U256::from(1_000u64) * WAD;
+        for kind in [SolidlyCurveKind::Volatile, SolidlyCurveKind::Stable] {
+            assert!(
+                quote(kind, amount_in, replay_fee) < quote(kind, amount_in, 500),
+                "{kind:?}: the cap's floor sits below the pinned fee's"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Floors replayed at a pool's fee cap hold under any lower fee: a Solidly exact-input
+        /// swap never yields more output at a higher fee, on either curve.
+        #[test]
+        fn solidly_output_never_rises_with_the_fee(
+            fee_lo in 0u32..200_000,
+            fee_step in 0u32..200_000,
+            amount_in in 1u128..100_000_000_000_000_000_000_000,
+            kind in prop_oneof![Just(SolidlyCurveKind::Volatile), Just(SolidlyCurveKind::Stable)],
+        ) {
+            let fee_hi = fee_lo.saturating_add(fee_step);
+            let amount_in = U256::from(amount_in);
+            let lo = quote(kind, amount_in, fee_lo);
+            let hi = quote(kind, amount_in, fee_hi);
+            prop_assert!(hi <= lo, "fee {fee_hi} out {hi} > fee {fee_lo} out {lo}");
+        }
+    }
+}

@@ -832,7 +832,7 @@ pub fn solve_dual_decomposition(
                 let Some(res1) = snapshot.aero_v2.reserve1.get(row).map(|v| v.to_u256()) else {
                     continue;
                 };
-                let fee_ppm = snapshot.aero_v2.fee_ppm.get(row).copied().unwrap_or(3_000);
+                let fee_ppm = snapshot.aero_v2.replay_fee_ppm(row).unwrap_or(3_000);
                 if res0.is_zero() || res1.is_zero() || fee_ppm >= 1_000_000 {
                     continue;
                 }
@@ -1495,7 +1495,7 @@ fn build_pool_cone_model(
         }
         PoolKindTag::AeroV2 => {
             let kind = *snapshot.aero_v2.curve_kind.get(row)?;
-            let fee_ppm = *snapshot.aero_v2.fee_ppm.get(row)?;
+            let fee_ppm = snapshot.aero_v2.replay_fee_ppm(row)?;
             if fee_ppm >= 1_000_000 {
                 return None;
             }
@@ -1697,7 +1697,7 @@ fn build_clmm_hypograph(
     let sqrt_p = clmm.sqrt_price_x96.get(row)?.to_u256();
     let tick = *clmm.tick.get(row)?;
     let liq = *clmm.liquidity.get(row)?;
-    let fee_ppm = *clmm.fee_ppm.get(row)?;
+    let fee_ppm = clmm.replay_fee_ppm(row)?;
     let tick_spacing = *clmm.tick_spacing.get(row)?;
     let tick_range = *clmm.tick_page_range.get(row)?;
     let (tick_idx, liq_net) = clmm.ticks.page(tick_range)?;
