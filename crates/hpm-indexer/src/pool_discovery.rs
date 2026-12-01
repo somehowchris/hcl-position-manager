@@ -504,6 +504,12 @@ pub async fn discover_chain_pools(
         }
         pools.push(seed);
     }
+    if !pools.is_empty() {
+        // Always include the chain's native gas token (`CustodyKind::Native`) so `ConvexRouter`
+        // Stage-3 discontinuous gas pricing can value execution wei even when every discovered
+        // pool pairs ERC-20 tokens (for example WETH/USDC).
+        token_addrs.insert(Address::ZERO);
+    }
 
     // 6. Resolve real ERC-20 metadata (`decimals()`) via batched pinned Multicall3 + cache.
     let cache_policy = if config.full_rescan {
