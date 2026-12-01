@@ -212,7 +212,7 @@ A **provider** is a `protocols/**/provider.hcl` file (or a local provider module
 | Pin | Meaning |
 |---|---|
 | `manifest(<id>)` | the address and codehash of a `contracts/manifest.toml` entry |
-| `clone_of(<impl>)` | the target is an EIP-1167 clone of a pinned implementation (CL pools and gauges) |
+| `clone_of(<impl>)` | the target is an EIP-1167 clone of a pinned implementation (CL pools and gauges); the clone's and the implementation's code are read at the same pinned block, and the implementation must pass its own manifest pin |
 | `attested_by(<read>)` | the target equals the value a pinned contract returns for it (a gauge's rewards manager from the factory registry) |
 | `precompile("b20")` | Base's B20 precompile class (code `0xef`), with the upgrade-window rule |
 | `observed()` | a token address observed at the pinned block (balances only, never a call target that moves value) |
@@ -236,12 +236,17 @@ Every yield SHALL declare its class and enforcement; every value recipient SHALL
 - **THEN** the step is refused with `E7100`, because the recipient of value has no enforcement point.
 
 #### Requirement: `PROV-003` Pinned Dynamic Targets
-Every dynamic call target SHALL be pinned and checked at the pinned block and in simulation (`E6101`).
+Every dynamic call target SHALL be pinned and checked at the pinned block and in simulation (`E6101`). A `clone_of` pin SHALL read the implementation's code at the same block as the clone's.
 
 ##### Scenario: Gauge is not a clone of the pinned implementation
 - **GIVEN** a CL gauge read pinned with `clone_of(contract.cl_gauge_impl)` and an observed gauge whose code is not that clone
 - **WHEN** `hpm plan` observes the position
 - **THEN** the position is blocked with `E6101` and no executable touches the gauge.
+
+##### Scenario: Matching clone of a drifted implementation
+- **GIVEN** a CL pool whose code is exactly the EIP-1167 clone of `cl_pool_impl`, while the code at `cl_pool_impl` differs from its manifest pin
+- **WHEN** `hpm plan` observes a stake that allocates to the pool by name
+- **THEN** the pin fails with `E6101`, and the stake's allocation, increase, term extension and harvest are blocked together.
 
 #### Requirement: `PROV-004` Blocking Reasons
 Every precondition and time gate SHALL carry a plain-sentence reason shown in the plan.
@@ -266,20 +271,20 @@ Calls are listed in execution order; on an EOA each call is its own executable, 
 | `erc4626.vault_position` · decrease / destroy | `vault.withdraw(d, holder, holder)` / `vault.redeem(all, holder, holder)` | shares (protocol_rate, variable): **EOA refused (`E7100`)**; Safe guard max-spend | assets: Safe guard delta | Safe guard | Arg `receiver` | ERC-4626 offers no native share cap on exit; use a Safe |
 | `aero.cl_position` · create | `t0.approve(nfpm, a0)`; `t1.approve(nfpm, a1)`; `nfpm.mint({…, a0, a1, min0, min1, holder, deadline, 0})` | Arg `amount0Desired`/`amount1Desired` + exact approvals | liquidity (market): Arg `amount0Min`/`amount1Min` | Arg `deadline` | Arg `recipient` | id from `Transfer(0, holder, id)`; residual allowance: EOA revoked next plan, Safe `approve(·,0)` + guard zero-allowance; stake is the next round |
 | `aero.cl_position` · update `staked` | `nfpm.approve(gauge, id)` (ERC-721); `gauge.deposit(id)` | — | — | EOA sim-gate; Safe guard | — | verify `gauge.stakedContains(holder, id)` |
-| `aero.cl_position` · increase (staked) | `gauge.withdraw(id)`; approvals; `nfpm.increaseLiquidity({id, a0, a1, min0, min1, deadline})`; `nfpm.approve(gauge, id)`; `gauge.deposit(id)` | Arg desired + exact approvals | Arg mins (market); emissions paid by `gauge.withdraw` (discovered, same rule as harvest) | Arg `deadline` | — | DD-26; mandate checked after each EOA step; the emissions become the policy's earmarks when the position is in a policy scope, else free inventory (PR-10 confirms the payout) |
+| `aero.cl_position` · increase (staked) | `gauge.withdraw(id)`; approvals; `nfpm.increaseLiquidity({id, a0, a1, min0, min1, deadline})`; `nfpm.approve(gauge, id)`; `gauge.deposit(id)` | Arg desired + exact approvals | Arg mins (market); emissions paid by `gauge.withdraw` (discovered, same rule as harvest) | Arg `deadline` | — | DD-26; mandate checked after each EOA step; the emissions become the policy's earmarks when the position attaches a compound policy, else free inventory (PR-10 confirms the payout) |
 | `aero.cl_position` · decrease (staked) | `gauge.withdraw(id)`; `nfpm.decreaseLiquidity({id, L, min0, min1, deadline})`; `nfpm.collect({id, holder, max, max})`; `nfpm.approve(gauge, id)`; `gauge.deposit(id)` | liquidity `L` (Arg) | Arg mins (market); emissions from `gauge.withdraw` (discovered) | Arg `deadline` | Arg `collect.recipient` | |
 | `aero.cl_position` · harvest | `gauge.claimEmissions(holder, holder)` | — | AERO (discovered) | EOA sim-gate; Safe guard | Arg `recipient` | origin = the gauge's pool |
 | `aero.cl_position` · destroy | `gauge.withdraw(id)`; `decreaseLiquidity(all)`; `collect`; `nfpm.burn(id)` | as decrease | as decrease | Arg | Arg | |
 | `aero.stake` · create | `aero.approve(escrow, v)`; `escrow.createStake(v, w, permanent)` | Arg `value` + exact approval | stake amount `v` (protocol_rate, non-token): sim-gate + verify `staked(id).amount == v` | EOA sim-gate; Safe guard | — | id from `Transfer(0, holder, id)`; allocation is the next round; `permanent()` or `locked_until(ve_end_for_weeks(t, w))` |
-| `aero.stake` · increase | `aero.approve(escrow, v)`; `escrow.increaseStakeAmount(id, v)` | Arg `value` + exact approval | stake amount (non-token): sim-gate + verify | as above | — | always `followed_by` allocation; deferred with it |
-| `aero.stake` · update `term` | `escrow.increaseStakingPeriod(id, w)` | — | — | as above | — | precondition: not permanent; `locked_until(ve_end_for_weeks(t, w))`; verify `staked(id).end == ve_end_for_weeks(t, w)` at the receipt block's timestamp |
+| `aero.stake` · increase | `aero.approve(escrow, v)`; `escrow.increaseStakeAmount(id, v)` | Arg `value` + exact approval | stake amount (non-token): sim-gate + verify | as above | — | always `followed_by` allocation; deferred with it, and blocked with it when the allocation update is blocked (a named pool's failed pin, `E6101`, or a failed gauge check, `E6103`; its bucket carries) |
+| `aero.stake` · update `term` | `escrow.increaseStakingPeriod(id, w)` | — | — | as above | — | precondition: not permanent; `locked_until(ve_end_for_weeks(t, w))`; verify `staked(id).end == ve_end_for_weeks(t, w)` at the receipt block's timestamp; `followed_by` allocation, so blocked with it when the allocation update is blocked (`E6101`, `E6103`) |
 | `aero.stake` · update `allocation` | `voter.allocate(id, chainDispatches, gaugeDispatches, holder)` | — (value 0) | — | as above | Arg `refundRecipient` | gate: cooldown; preconditions: chain active, gauges exist, activated, non-zero emission cap, ≤ `maxGauges`, no allocation on other chains; verify every `allocations(id, gauge)` exactly (E7104) |
 | `aero.stake` · harvest | `voter.claimRewards(id, [{8453, 0, 0, holder, fees, incentives}], holder)` | — | each pool's tokens (discovered) | as above | Arg `params[0].recipient` | sim blocks a non-holder recipient (E7105); engine custody check: no approved address and no approved operator (`E6113`, DD-45), because `VotingEscrow.isAuthorized` accepts both |
 | `aero.metarouter` · swap round | `t.approve(metarouter, Σ in_t)` per input token; `metarouter.execute(commands, inputs, deadline)` | Arg `AmountSpend` + exact approval; native `TxValue` for `wrap_native` | Arg `minAmountOut` per command (market) **and** `NativeCheck` balance check per output asset | Arg `deadline` | Arg `recipient` = holder (encoder enforced) | allow-revert flag unrepresentable; one family per path |
 | `uniswap_v3.swap_router02` · swap leg | `t.approve(router, in)`; `router.multicall(deadline, [exactInput({path, holder, in, minOut})])` | Arg + exact approval | Arg `amountOutMinimum` (market) | Arg `deadline` (multicall) | Arg `recipient` | DS-3 venue; not batchable with aero |
 | `makina.machine_position` · increase | `token.approve(depositor, a)`; `depositor.deposit(a, holder, minShares, 0)` | Arg `assets` + exact approval | shares (protocol_rate): Arg `minShares` on both holders (+ Safe guard delta) | EOA sim-gate; Safe guard | Arg `receiver` | preconditions: whitelist, sanctions, recovery mode, share cap; B20 token: native-precompile pin; `queued_exit(read.finalization)` |
 | `makina.machine_position` · decrease (deferred) | `redeemer.requestRedeem(shares, holder, minAssets)`; settle: `redeemer.claimAssets(requestId)` after `finalizationDelay` | Arg `shares` | Arg `minAssets` | EOA sim-gate; Safe guard | Arg `receiver` | request id from the receipt; declared and unit-tested, not part of any exit proof |
-| distribute · transfer to recipient | `token.transfer(recipient, a)` (native: value transfer) | Arg `amount` / `TxValue` | — | EOA sim-gate; Safe guard | Arg `to` (mandate-listed, full address in the plan) | outflow cap checked at plan time |
+| distribute · transfer to recipient | `token.transfer(recipient, a)` (ERC-20 only, in the leg's `as`; native payouts are `E1212`, DD-27) | Arg `amount` | — | EOA sim-gate; Safe guard | Arg `to` (mandate-listed, full address in the plan) | outflow cap checked when the payout is admitted after routing, at its exact amount, and again at the gate against the logs of the cap's window (§5.3.1, §5.4.5, §7.3 step 4); it bounds `hpm`'s own payouts against the history observed at the gate (revision 5.2) |
 | Safe · batch start | `guard.snapshotBalances(safe, tokens)` (first inner call) | — | — | — | — | transient storage only; makes the batch's balance bounds exact (DD-19) |
 | Safe · approveHash | owner EOA `safe.approveHash(h)` | — | — | — | — | its receipt is required before the Safe step |
 | Safe · reject (nonce burn) | SafeTx `{to: safe, data: 0x, CALL, nonce}` | — | — | guard not needed | — | burns an outstanding nonce |
@@ -315,7 +320,7 @@ All contract addresses below are **live-verified via `cast codehash`** in [`cont
 
 ### 4.2a aero.xyz (Base, post-merger; decision D5)
 
-The supported Aero system for schema 2.0.0. One `aero` provider (`protocols/aero/provider.hcl`) declares the `cl_position` and `stake` resources and the `metarouter` venue. Aero's sources are partly GPL-3 and the Metarouter is under a restricted-use licence, so only interface ABIs and the router's command ids are used (`ADR-017`). Pins below were read at Base block 64 184 800 (verbatim from the change [design](../../openspec/changes/declarative-desired-state/design.md) Appendix A).
+The supported Aero system for schema 2.0.0. One `aero` provider (`protocols/aero/provider.hcl`) declares the `cl_position` and `stake` resources and the `metarouter` venue, and publishes the pools a stake may allocate to as named objects `aero.pool.<name>`, each pinned as a clone of the CL pool implementation, or of the implementation the Appendix A.7 fallback names for its row, and re-read at the plan and at the gate of every executable that creates a stake or writes or re-applies its allocation (design revision 5, DD-49, §9.3 and Appendix A.7; revision 5.2); a pool it does not publish is given by raw address and accepted only on the registry's gauge reads. Aero's sources are partly GPL-3 and the Metarouter is under a restricted-use licence, so only interface ABIs and the router's command ids are used (`ADR-017`). Pins below were read at Base block 64 184 800 (verbatim from the change [design](../../openspec/changes/declarative-desired-state/design.md) Appendix A).
 
 Sources: `dromos-labs/metadex-public@2ce1816b20948c26a2eec52419c9eccac3857136` (`deployment-addresses/{root,leaf,metarouter,pools}-base.json`) and `dromos-labs/metadex-slipstream-public@f99f2095918cab69eafeffa2c3d0a8762de737b7` (`cl-base.json`). The Metarouter's libraries run by DELEGATECALL and are part of a swap round's code identity.
 

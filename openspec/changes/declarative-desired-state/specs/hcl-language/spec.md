@@ -103,7 +103,7 @@ Every position attribute SHALL have exactly one owner: a literal in the strategy
 - **THEN** compilation fails with `E1204`
 
 ### Requirement: Position sets with for_each
-`for_each` on a `position` SHALL expand it into instances addressed `position.<name>["<key>"]`. A map SHALL give its keys and `each.value`; a list of strings SHALL give `each.key = each.value`. Keys MUST be unique, at most 64 characters of `[A-Za-z0-9_-]`, and at most 256 instances (`E2103`). `position.<name>` without an index SHALL be a set reference usable in `scope` and `distribute.to`.
+`for_each` on a `position` SHALL expand it into instances addressed `position.<name>["<key>"]`. A map SHALL give its keys and `each.value`; a list of strings SHALL give `each.key = each.value`. Keys MUST be unique, at most 64 characters of `[A-Za-z0-9_-]`, and at most 256 instances (`E2103`). `position.<name>` without an index SHALL be a set reference usable in `distribute.to`.
 
 #### Scenario: Seven vault positions from one block
 - **WHEN** example 04 declares `position "mag7" { for_each = local.mag7 … }` over a map of seven `makina.machine.*` objects
@@ -128,8 +128,23 @@ A `weights` attribute SHALL be written as a list of objects `{ <key> = …, shar
 - **WHEN** an allocation lists one pool address in two entries
 - **THEN** compilation fails with `E5042`
 
+### Requirement: Weight keys name objects or addresses
+When a `weights` schema declares `object_kind`, a key MAY name an object of that kind exported by the resource's module and SHALL stand for the object's `address` (`E2101` for a missing object, `E3107` for an object of another kind or module). Any key MAY be an address literal, lowercase or EIP-55 (`E3013` for a wrong checksum). Keys SHALL compare as addresses, so naming one pool both ways MUST fail with `E5042`.
+
+#### Scenario: Named pool keys
+- **WHEN** an `aero.stake` allocation lists `{ pool = aero.pool.usdc_nvdac, share = bps(10000) }`
+- **THEN** the key compiles to the address that the `aero` provider's `usdc_nvdac` pool object pins
+
+#### Scenario: Unlisted pool by address
+- **WHEN** an allocation lists a pool the provider does not publish as `{ pool = "0x…", share = bps(5000) }`
+- **THEN** it compiles, and the plan accepts the pool only if the protocol registry's pinned reads show a live gauge for it
+
+#### Scenario: A named pool and its address
+- **WHEN** an allocation lists `aero.pool.usdc_nvdac` and, in another entry, the same pool's address
+- **THEN** compilation fails with `E5042`
+
 ### Requirement: Recipients
-A `recipient` block SHALL name one external address on one chain and SHALL be usable only as a `distribute` destination. Its address MUST be EIP-55 checksummed (`E3013` for a lowercase or wrong-case address). A policy that sends to a recipient MUST list it in its mandate's `recipients` (`E5031`), and the mandate MUST declare at least one `outflow_cap` for it (`E5035`).
+A `recipient` block SHALL name one external address on one chain and SHALL be usable only as a `distribute` destination. Its address MUST be EIP-55 checksummed (`E3013` for a lowercase or wrong-case address). A policy that sends to a recipient MUST list it in its mandate's `recipients` (`E5031`), and every leg to it MUST declare `as` (`E5036`), an ERC-20 asset for which the mandate declares an `outflow_cap` of that recipient (`E5035`), so no recipient bucket is uncapped.
 
 #### Scenario: Lowercase recipient address
 - **WHEN** a recipient declares its address in lowercase hex
@@ -140,8 +155,12 @@ A `recipient` block SHALL name one external address on one chain and SHALL be us
 - **THEN** compilation fails with `E5031`
 
 #### Scenario: Recipient without an outflow cap
-- **WHEN** the mandate lists `recipient.savings` but declares no `outflow_cap` for it
+- **WHEN** a leg declares `to = recipient.savings, as = asset.usdc` and the mandate lists `recipient.savings` but declares no USDC `outflow_cap` for it
 - **THEN** compilation fails with `E5035`
+
+#### Scenario: Recipient leg without a target asset
+- **WHEN** a leg declares `to = recipient.savings` without `as`
+- **THEN** compilation fails with `E5036`, because proceeds in uncapped assets could never be paid
 
 ### Requirement: Mandate additions
 `risk_mandate` SHALL accept `recipients` (default empty), `max_price_deviation_bps` (default equal to `max_slippage_bps`), `twap_window_secs` (default 1800) and `outflow_cap` blocks with `recipient`, `asset`, `amount` and `period_secs`. The mandate's canonical hash SHALL include every protocol slug in full.
@@ -150,12 +169,34 @@ A `recipient` block SHALL name one external address on one chain and SHALL be us
 - **WHEN** a mandate sets only `chains`, `protocols`, `max_slippage_bps = bps(50)` and `max_drain_bps = bps(50)`
 - **THEN** it compiles with no recipients, a price-deviation limit of 50 bps and a TWAP window of 1800 seconds
 
+### Requirement: One risk mandate per strategy
+A schema 2.0.0 strategy MUST declare exactly one `risk_mandate` block (`E5050` for none or a second, with a related span at each block). Every policy, named or inline, SHALL name it, and the plan SHALL use it for routing, lowering, simulation, recipient admission, outflow caps and every gate.
+
+#### Scenario: Two mandates
+- **WHEN** a strategy declares `risk_mandate "guard"` and `risk_mandate "strict"`, and each of two policies names one of them
+- **THEN** compilation fails with `E5050`, with a related span at each mandate
+
+### Requirement: Outflow caps
+A mandate SHALL cap a recipient at most once per asset, whatever the period (`E2001`), over a `period_secs` of at least one second (`E5049`), in an asset on the recipient's chain (`E3020`), and SHALL list one chain and address under at most one recipient name (`E2001`). An outflow cap on a native asset, and a recipient leg whose `as` is native, MUST fail with `E1212`: native payouts are reserved until a pinned native-transfer history is specified.
+
+#### Scenario: Two caps for one recipient and asset
+- **WHEN** a mandate caps `recipient.savings` at 1,000 USDC per day and again at 5,000 USDC per week
+- **THEN** compilation fails with `E2001` at the second cap
+
+#### Scenario: Zero-length period
+- **WHEN** an outflow cap declares `period_secs = 0`
+- **THEN** compilation fails with `E5049`
+
+#### Scenario: Native payout
+- **WHEN** a mandate caps `recipient.savings` in the chain's native asset, or a recipient leg declares a native `as`
+- **THEN** compilation fails with `E1212`, because native payouts are reserved
+
 ### Requirement: Compound policy grammar
-`policy "compound" "<name>"` SHALL require `version`, `risk_mandate`, one `scope` block and one `trigger` block with `mode = "threshold_optimal"`, optional `max_fee_drag_bps` (default `bps(500)`) and `min_interval_secs` (default 0), and SHALL accept zero or more `distribute` blocks. Other policy kinds, other trigger modes and `basis = "accrued"` MUST fail with `E1212`.
+`policy "compound" "<name>"` SHALL require `version`, `risk_mandate` and one `trigger` block (`E1003` if one is missing) with `mode = "threshold_optimal"`, optional `max_fee_drag_bps` (default `bps(500)`) and `min_interval_secs` (default 0), and SHALL accept zero or more `distribute` blocks. Other policy kinds, other trigger modes and `basis = "accrued"` MUST fail with `E1212`.
 
 #### Scenario: Example 04 policy
 - **WHEN** example 04's `policy "compound" "revenue"` is compiled
-- **THEN** it yields one policy over three stakes with a `threshold_optimal` trigger and two legs: 8000 bps to `"source"` and 2000 bps to `position.mag7` by origin with unmatched revenue spread pro rata
+- **THEN** it yields one policy whose sources are the three stakes, with a `threshold_optimal` trigger and two legs: 8000 bps to `"source"` and 2000 bps to `position.mag7` by origin with unmatched revenue spread pro rata
 
 #### Scenario: Reserved trigger mode
 - **WHEN** a compound policy declares `trigger { mode = "hybrid" }`
@@ -165,16 +206,90 @@ A `recipient` block SHALL name one external address on one chain and SHALL be us
 - **WHEN** a strategy declares `policy "rebalance" "weights" { … }`
 - **THEN** compilation fails with `E1212`
 
-### Requirement: Policy scope checks
-Every scoped position's resource MUST declare a `harvest` action (`E5032`) and lie inside the mandate's chains and protocols (`E5023`). A position MUST be in the scope of at most one compound policy (`E5038`).
+### Requirement: Policies list no sources
+A policy SHALL NOT list its sources: a `scope` block MUST fail with `E1001`, and its help text SHALL point to `compound { policy = policy.<label> }` on each position. A policy label MUST be an identifier (`E2002`) and unique across policy kinds (`E2001`).
 
-#### Scenario: Scoped position cannot be harvested
-- **WHEN** a compound policy scopes an `aave_v3.supply` position, whose resource declares no `harvest`
-- **THEN** compilation fails with `E5032`
+#### Scenario: Policy that lists its sources
+- **WHEN** a compound policy declares `scope { positions = [position.stake_nvda] }`
+- **THEN** compilation fails with `E1001`, because positions attach policies, not the reverse, and the help names the `compound` block
 
-#### Scenario: Position in two policies
-- **WHEN** two compound policies both scope `position.stake_nvda`
+#### Scenario: One label for two policies
+- **WHEN** a strategy declares `policy "compound" "revenue"` twice
+- **THEN** compilation fails with `E2001`
+
+### Requirement: Positions attach compound policies
+A `position` MAY declare one nested `compound` block, which SHALL make the position a source of a compound policy, in one of two forms: the reference form `compound { policy = policy.<label> }` names a `policy "compound"` block (`E2002` if none); the inline form holds the policy body (`risk_mandate` and `trigger`, `E1003` if either is missing; `distribute`; optional `version`, default `"1.0.0"`).
+
+#### Scenario: One policy shared by three stakes
+- **WHEN** `stake_nvda`, `stake_stocks` and `stake_majors` each declare `compound { policy = policy.revenue }`
+- **THEN** the compiled policy `revenue` has exactly these three positions as sources
+
+#### Scenario: Inline body without a trigger
+- **WHEN** a `compound` block sets only `risk_mandate = risk_mandate.guard`
+- **THEN** compilation fails with `E1003`, because the inline form needs a `trigger` block
+
+#### Scenario: Unknown policy reference
+- **WHEN** a position declares `compound { policy = policy.revenu }` and no such policy exists
+- **THEN** compilation fails with `E2002`
+
+### Requirement: One form per compound block
+A `compound` block SHALL be in the reference form exactly when it sets `policy`. A block that sets `policy` beside any of `version`, `risk_mandate`, `trigger` or `distribute`, a block that sets none of them, a `policy` value that is not a `policy.<label>` reference, and a second `compound` block in one position MUST fail with `E5038`, each with its own message.
+
+#### Scenario: Both forms in one block
+- **WHEN** a `compound` block sets `policy = policy.revenue` and also declares a `trigger` block
 - **THEN** compilation fails with `E5038`
+
+#### Scenario: Version beside a reference
+- **WHEN** a `compound` block sets `policy = policy.revenue` and `version = "2.0.0"`
+- **THEN** compilation fails with `E5038`, because `version` belongs to the policy body
+
+#### Scenario: Two compound blocks on one position
+- **WHEN** a position declares two `compound` blocks
+- **THEN** compilation fails with `E5038`, with a related span at the first block
+
+### Requirement: Compound blocks in schema 1.x files
+In a schema 1.x file a `compound` block inside a `position`, at any depth, MUST fail with `E1203`; the schema 1.x compiler SHALL NOT ignore it.
+
+#### Scenario: Compound block in a schema 1.x file
+- **WHEN** a schema 1.x strategy adds a `compound` block to one of its positions
+- **THEN** compilation fails with `E1203` instead of ignoring the block
+
+### Requirement: Shared and inline policies
+Any number of positions and `for_each` instances MAY reference one policy. An inline `compound` block SHALL compile to a policy named `position.<name>.compound` whose sources are that block's positions. A `compound` block on a `for_each` block SHALL attach every instance, and `each` MUST NOT be used inside it (`E2002`, not in scope). A policy that no position references SHALL compile with the warning `W5048` and SHALL harvest nothing.
+
+#### Scenario: Inline policy on a one-off position
+- **WHEN** a position `usdc_usdt_cl` declares an inline `compound` block with `risk_mandate = risk_mandate.guard`, `trigger { mode = "threshold_optimal" }` and no `distribute` block
+- **THEN** it compiles to a policy named `position.usdc_usdt_cl.compound` with that position as its only source and one leg of 10000 bps to `"source"`
+
+#### Scenario: Shared policy on a position set
+- **WHEN** a position `stakes` with `for_each` over three `aero.stake` allocations declares `compound { policy = policy.revenue }`
+- **THEN** each of the three instances is a source of `revenue`
+
+#### Scenario: Instance value inside a compound block
+- **WHEN** a `for_each` position's inline `compound` block declares a leg `to = each.value`
+- **THEN** compilation fails with `E2002`, because `each` is not in scope there: one block gives one policy for all of its instances
+
+#### Scenario: Policy no position attaches
+- **WHEN** a strategy declares `policy "compound" "revenue"` and no position references it
+- **THEN** it compiles with the warning `W5048`, and no plan harvests for it
+
+### Requirement: Per-source policy checks
+For each source of a policy, in either form, the source's resource MUST declare a `harvest` action (`E5032`) and the source MUST lie inside the policy mandate's chains and protocols (`E5023`, with a related span at the policy's `risk_mandate`); each diagnostic SHALL point at that source's `compound` block.
+
+#### Scenario: Source cannot be harvested
+- **WHEN** an `aave_v3.supply` position, whose resource declares no `harvest`, declares `compound { policy = policy.revenue }`
+- **THEN** compilation fails with `E5032` at that position's `compound` block
+
+#### Scenario: Source outside the mandate
+- **WHEN** a policy's mandate lists `protocols = ["makina"]` and an `aero.stake` position references the policy
+- **THEN** compilation fails with `E5023` at the stake's `compound` block, with a related span at the mandate
+
+### Requirement: Destinations on each source's chain
+Every destination other than `"source"` (the position, each set member, a recipient's `chain`) MUST lie on each source's chain (`E5033`), and `as` MUST be an asset on it (`E5036`). Under a `"source"` leg or `unmatched = "source"` every source MUST declare `increase` and `absorbs` (`E5033`). Each diagnostic SHALL point at that source's `compound` block.
+
+#### Scenario: Destination on another chain
+- **WHEN** an EOA's Base stake and its Ethereum position both reference a policy whose mandate lists both chains and whose leg goes `to = position.vault_base`, a Base position
+- **THEN** compilation fails with `E5033` at the Ethereum position's `compound` block, because its proceeds cannot reach a Base destination
 
 ### Requirement: Distribute leg shares and destinations
 Leg shares MUST be positive and sum to exactly 10000 (`E5030`), and leg destinations MUST be distinct (`E5037`). A policy without `distribute` blocks SHALL have one leg `{ share = bps(10000), to = "source" }`. A destination SHALL be `"source"`, `"hold"`, a position, a position set or a recipient.
@@ -188,7 +303,7 @@ Leg shares MUST be positive and sum to exactly 10000 (`E5030`), and leg destinat
 - **THEN** all proceeds compound back into the position that earned them
 
 ### Requirement: Distribute destination capabilities
-A `"source"` destination, a position or every member of a set MUST declare `increase` and `absorbs` (`E5033`). `weights = "by_origin"` MUST target a set whose members declare `absorbs` (`E5034`), and `unmatched` SHALL be accepted only with it, defaulting to `"pro_rata"`. Explicit weights MUST name set members (`E5044`) and sum to 10000 (`E5040`). `"hold"` MUST name an `as` asset on the scope's chain (`E5036`).
+Every source (for `"source"` or `unmatched = "source"`), the position, or every member of the set MUST declare `increase` and `absorbs` (`E5033`). `weights = "by_origin"` MUST target a set whose members declare `absorbs` (`E5034`), and `unmatched` SHALL be accepted only with it, defaulting to `"pro_rata"`. Explicit weights MUST name set members (`E5044`) and sum to 10000 (`E5040`). `"hold"` MUST name `as`, an asset on every source's chain (`E5036`).
 
 #### Scenario: By origin on a single position
 - **WHEN** a leg declares `to = position.stake_nvda` and `weights = "by_origin"`
@@ -197,6 +312,13 @@ A `"source"` destination, a position or every member of a set MUST declare `incr
 #### Scenario: Hold without a target asset
 - **WHEN** a leg declares `to = "hold"` without `as`
 - **THEN** compilation fails with `E5036`
+
+### Requirement: By origin needs single-asset members
+Every member of a `by_origin` set MUST absorb one asset: a member whose resource absorbs a pair (`funding = clmm_pair`) MUST fail with `E5034`, because by-origin matching compares one absorbed asset with an origin pool's tokens.
+
+#### Scenario: By origin over pair-absorbing members
+- **WHEN** a leg declares `to = position.lps` with `weights = "by_origin"` and the set's members are `aero.cl_position`s, which absorb a token pair
+- **THEN** compilation fails with `E5034` naming the member
 
 ### Requirement: Provider blocks live only in provider files
 `interface`, `deployment`, `object`, `resource` and `venue` blocks SHALL be accepted only in provider files (`protocols/**/provider.hcl`, registered with `kind = "provider"`, or a local provider module); in a strategy each MUST fail with `E1211`. A provider file SHALL NOT contain `template`, `use` or `module` (`E1211`). Schema 1.x `protocol.hcl` modules SHALL stay byte-identical, so no schema 1.x pin changes.
@@ -296,7 +418,7 @@ From DS-4, `compound_apy_bps`, `optimal_compound_cadence` and `plan_compound_swe
 - **THEN** compilation fails with `E2002` naming the unknown builtin
 
 ### Requirement: New diagnostics are registered append-only
-The diagnostic codes this change introduces (`E1200`–`E1212`, `E2100`–`E2111`, `E3100`–`E3108`, `E4100`–`E4103`, `E5030`–`E5047`, `E6100`–`W6114`, `E7100`–`E7107`, `E8100`–`E8109`) SHALL be appended to the diagnostic registry without renumbering existing codes, and SHALL appear in the generated diagnostics schema.
+The diagnostic codes this change introduces (`E1200`–`E1212`, `E2100`–`E2111`, `E3100`–`E3108`, `E4100`–`E4103`, `E5030`–`E5050`, `E6100`–`W6114`, `E7100`–`E7107`, `E8100`–`E8109`) SHALL be appended to the diagnostic registry without renumbering existing codes, and SHALL appear in the generated diagnostics schema.
 
 #### Scenario: Generated diagnostics schema
 - **WHEN** `cargo run --locked -p xtask -- docs check` runs after the codes land

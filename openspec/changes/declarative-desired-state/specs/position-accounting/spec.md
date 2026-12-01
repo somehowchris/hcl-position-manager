@@ -40,6 +40,34 @@ Moving proceeds from one managed position into another, such as compounding into
 - **WHEN** a stake is increased with AERO bought from its earmarked proceeds
 - **THEN** the reward basis moves into the stake position
 
+### Requirement: Transfers keep lot lineage
+Every acquisition SHALL get a sequence number, and every lot and every slice a transfer moves SHALL keep its acquisition's sequence, time and original quantity. A position SHALL hold one lot per acquisition: a slice SHALL rejoin the destination's open lot of its acquisition if there is one, and SHALL otherwise open a lot named `<transfer_id>/<source lot id>`, also when it returns to a position its lot left entirely.
+
+#### Scenario: Partial transfer opens a derived lot
+- **WHEN** transfer `t1` moves 2 of the 5 units of lot `x` from position `a` to position `b`, which holds nothing of that acquisition
+- **THEN** `b` holds a lot `t1/x` of 2 units with `x`'s acquisition time and sequence, `a` keeps `x` with 3 units, and the destination lot is found by its acquisition sequence
+
+### Requirement: Lots queue by acquisition under every method
+A position SHALL queue its lots by acquisition time, then sequence, under every cost-basis method, and every method SHALL keep each lot's acquisition metadata. FIFO and weighted average SHALL take units from the front of that queue; specific identification SHALL relieve the lot it names, wherever it sits.
+
+#### Scenario: Specific identification names a later lot
+- **WHEN** a position holds lot `x`, acquired first, and lot `y`, acquired later, and a specific-identification relief names `y`
+- **THEN** `y` is relieved, and `x` keeps its acquisition time, its sequence and its place at the front of the queue
+
+### Requirement: Round trips keep later relief
+Under FIFO and specific identification, a round trip of transfers that brings back every slice it moved SHALL leave every later relief unchanged when the positions it passes through held no other slice of the acquisitions it moves.
+
+#### Scenario: Round trip under FIFO
+- **WHEN** half of a lot moves from one managed position to another that holds nothing of that acquisition, and back
+- **THEN** the half rejoins its lot, which keeps its acquisition time and place in the relief order, and no later relief changes
+
+### Requirement: An asset-changing transfer opens an acquisition
+A transfer that changes the asset SHALL open a new acquisition of the destination asset, carrying the relieved basis, and SHALL realise no PnL.
+
+#### Scenario: Vault deposit changes the asset
+- **WHEN** earmarked revenue with 10 USDC of basis is deposited for 9.5 vault shares
+- **THEN** the vault position gets one new share lot of 9.5 shares with 10 USDC of basis, acquired at the deposit, and no PnL is realised
+
 ### Requirement: Price movement is never earnings
 Distribution legs SHALL act on realised proceeds measured from receipts. Price movement of a held position MUST NOT be treated as revenue, and yield that accrues inside a position SHALL NOT be distributed in this change (`basis = "accrued"` is reserved).
 

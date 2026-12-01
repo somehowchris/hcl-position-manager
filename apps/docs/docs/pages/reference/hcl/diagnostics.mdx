@@ -167,7 +167,7 @@ These codes apply to desired-state strategies (`schema_version = "2.0.0"`). Each
 | `E3104` | Non-view function used as a read without `static = true`. |
 | `E3105` | Bound refers to an unknown argument. |
 | `E3106` | Interface ABI not listed in the contracts manifest. |
-| `E3107` | Recipe type error. |
+| `E3107` | Type error in a recipe expression or attribute value. |
 | `E3108` | Address argument whose origin is not the holder, a pinned contract, a pinned read or a declared recipient. |
 
 ### Stages, availability, and effects
@@ -183,23 +183,25 @@ These codes apply to desired-state strategies (`schema_version = "2.0.0"`). Each
 
 | Code | Summary |
 | :--- | :--- |
-| `E5023` | Scoped position's chain or protocol is outside the risk mandate's chains or protocols. |
+| `E5023` | Policy source's chain or protocol is outside the policy mandate's chains or protocols. |
 | `E5030` | Distribute shares must be positive and sum to 10000. |
 | `E5031` | Recipient is not listed in the risk mandate. |
-| `E5032` | Scoped position cannot be harvested. |
+| `E5032` | Policy source cannot be harvested. |
 | `E5033` | Destination cannot absorb proceeds. |
-| `E5034` | `by_origin` needs a position set whose resources declare `absorbs`. |
+| `E5034` | `by_origin` needs a position set whose resources each absorb one asset. |
 | `E5035` | Recipient has no outflow cap. |
-| `E5036` | Invalid `as` asset or `hold` without `as`. |
+| `E5036` | Invalid `as` asset, or a `hold` or recipient leg without `as`. |
 | `E5037` | Duplicate distribute destination. |
-| `E5038` | Invalid policy version or position in two policies. |
+| `E5038` | Invalid policy version or compound attachment. |
 | `E5040` | Weights must sum to 10000. |
 | `E5041` | Too many weight entries. |
 | `E5042` | Duplicate weight key. |
 | `E5043` | Zero share in weights. |
 | `E5044` | Explicit weight names a position outside the set. |
 | `E5047` | A share rounds to a zero amount. |
+| `W5048` | Compound policy has no sources; it harvests nothing. |
 | `E5049` | An outflow cap's period must be at least one second. |
+| `E5050` | A desired-state strategy must declare exactly one risk mandate. |
 
 ### Offchain runtime and routing
 
@@ -219,7 +221,7 @@ These codes apply to desired-state strategies (`schema_version = "2.0.0"`). Each
 | `W6111` | Bucket below its economic minimum carries over. |
 | `E6112` | Amount exceeds the 128-bit planning range. |
 | `E6113` | An approved address or operator can move or claim this NFT. |
-| `W6114` | Earmarks released to free inventory (policy or source removed). |
+| `W6114` | Earmarks released to free inventory (policy removed, or a source removed or detached). |
 
 ### Simulation and fork proofs
 
