@@ -562,12 +562,19 @@ pub fn validate_position_composition(
     }
     let custody = producer.custody_profile();
     let compatible = match required_standard {
-        ReceiptStandard::Erc20Fungible => matches!(
-            custody.receipt_standard,
-            ReceiptStandard::Erc20Fungible
-                | ReceiptStandard::Erc4626Share
-                | ReceiptStandard::RebasingToken
-        ),
+        ReceiptStandard::Erc20Fungible => {
+            custody.sy_composability == SyComposability::DirectlyComposableErc20
+                && matches!(
+                    custody.receipt_standard,
+                    ReceiptStandard::Erc20Fungible
+                        | ReceiptStandard::Erc4626Share
+                        | ReceiptStandard::RebasingToken
+                )
+        }
+        ReceiptStandard::Erc4626Share => {
+            custody.sy_composability == SyComposability::DirectlyComposableErc20
+                && custody.receipt_standard == ReceiptStandard::Erc4626Share
+        }
         other => custody.receipt_standard == other,
     };
     if !compatible {
@@ -1931,5 +1938,38 @@ const fn bridge_descriptor(
             attribution_note: "Source lock/burn -> async destination settlement saga (SPEC-07)",
         },
         manifest_slug,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::Address;
+
+    #[test]
+    fn validate_position_composition_rejects_non_composable_ledger_shares_with_e3023() {
+        let asset = AssetId::erc20(Chain::EthereumMainnet, Address::repeat_byte(0xAA));
+        for producer in [
+            ProtocolAdapter::AaveV4,
+            ProtocolAdapter::LendingIsolated(ProtocolId::MorphoBlue),
+        ] {
+            for required in [
+                ReceiptStandard::Erc20Fungible,
+                ReceiptStandard::Erc4626Share,
+            ] {
+                let err = validate_position_composition(producer, asset, asset, required)
+                    .expect_err("NonComposable internal ledger share MUST fail with E3023");
+                assert!(
+                    matches!(
+                        err,
+                        ProtocolError::IncompatibleReceiptStandard {
+                            code: DiagCode::E3023,
+                            ..
+                        }
+                    ),
+                    "expected E3023 for {producer:?} -> {required:?}, got {err:?}"
+                );
+            }
+        }
     }
 }

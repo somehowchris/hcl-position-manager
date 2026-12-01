@@ -11,7 +11,7 @@
 
 use alloy_primitives::{Address, U256};
 use hpm_domain::{AssetId, AssetKind, Chain};
-use hpm_pool_state::{CustodyKind, PoolSnapshot, TokenId};
+use hpm_pool_state::{CustodyKind, PoolFlags, PoolId, PoolSnapshot, TokenId};
 use smallvec::SmallVec;
 
 use crate::convex::{ContinuousSplitCandidate, SPLIT_WEIGHT_SCALE, solve_fast_convex_split};
@@ -19,7 +19,7 @@ use crate::error::RoutingError;
 use crate::math::WAD;
 use crate::num::{pow10_u256, u256_mul_div_ceil};
 use crate::replay::{SplitReplayOutcome, SplitShape, replay_weighted_split};
-use crate::subgraph::{CandidatePath, CandidateSubgraph};
+use crate::subgraph::{CandidatePath, CandidateSubgraph, fast_pool_depth_score};
 use crate::types::{ConvexBackendUsed, SolveBudget, SolveClock};
 
 /// Fixed base transaction + router dispatch gas overhead paid whenever `legs.len() > 0`.
@@ -817,6 +817,10 @@ fn wei_to_token_units_ceil(
     native_info: (Option<TokenId>, Option<u128>),
     target_token: TokenId,
 ) -> Result<U256, RoutingError> {
+    if total_wei.is_zero() {
+        return Ok(U256::ZERO);
+    }
+
     let meta = snapshot
         .token_meta(target_token)
         .ok_or(RoutingError::InvalidSnapshot(
@@ -841,26 +845,86 @@ fn wei_to_token_units_ceil(
         );
     }
 
-    // Fallback ONLY to a verified active direct pool quoting native -> target_token.
+    // Fallback ONLY to the deepest verified, hook-safe active direct pool quoting
+    // `native -> target_token`, computing a conservative ceiling (`>= 1` on nonzero gas).
     if let Some(native_tid) = native_tid_opt
         && let Some(pools) = snapshot.pools_for_token(native_tid)
     {
+        let mut best: Option<(bool, u64, PoolId)> = None;
         for &pid in pools {
-            if !snapshot.bitmaps.active_pools.contains(pid.0) {
+            if !snapshot.bitmaps.active_pools.contains(pid.0)
+                || !snapshot.bitmaps.hook_safe_pools.contains(pid.0)
+            {
                 continue;
             }
-            if let Some(toks) = snapshot.csr.tokens_for_pool(pid)
-                && toks.contains(&target_token)
-                && let Ok(quote) = hpm_protocols::math::quote_pool_swap(
-                    snapshot,
-                    pid,
-                    native_tid,
-                    target_token,
-                    total_wei,
-                )
-                && !quote.amount_out.is_zero()
+            let Some(loc) = snapshot.csr.locator(pid) else {
+                continue;
+            };
+            if !loc.flags.contains(PoolFlags::ACTIVE)
+                || !loc.flags.contains(PoolFlags::VERIFIED_CODEHASH)
+                || !loc.flags.contains(PoolFlags::HOOK_SAFE)
+                || loc.flags.contains(PoolFlags::PAUSED)
             {
-                return Ok(quote.amount_out);
+                continue;
+            }
+            if !snapshot
+                .csr
+                .tokens_for_pool(pid)
+                .is_some_and(|toks| toks.contains(&target_token))
+            {
+                continue;
+            }
+            let depth = fast_pool_depth_score(snapshot, pid);
+            if depth == 0 {
+                continue;
+            }
+            let is_liquid = snapshot.bitmaps.liquid_tier_pools.contains(pid.0);
+            let better = match best {
+                None => true,
+                Some((best_liq, best_depth, best_pid)) => {
+                    (is_liquid, depth) > (best_liq, best_depth)
+                        || ((is_liquid, depth) == (best_liq, best_depth) && pid.0 < best_pid.0)
+                }
+            };
+            if better {
+                best = Some((is_liquid, depth, pid));
+            }
+        }
+
+        if let Some((_, _, best_pid)) = best {
+            // Compute a conservative ceiling: probe a reference spot notional (`>= 0.001 ETH`)
+            // when available so sub-unit L2 gas fees round UP cleanly instead of truncating to 0.
+            let probe_wei = total_wei.max(U256::from(1_000_000_000_000_000u64));
+            let probe_ceil = hpm_protocols::math::quote_pool_swap(
+                snapshot,
+                best_pid,
+                native_tid,
+                target_token,
+                probe_wei,
+            )
+            .ok()
+            .filter(|q| !q.amount_out.is_zero())
+            .and_then(|q| u256_mul_div_ceil(total_wei, q.amount_out, probe_wei).ok());
+
+            if let Ok(direct) = hpm_protocols::math::quote_pool_swap(
+                snapshot,
+                best_pid,
+                native_tid,
+                target_token,
+                total_wei,
+            ) {
+                let direct_ceil = if direct.amount_out.is_zero() {
+                    U256::from(1u64)
+                } else {
+                    direct.amount_out.saturating_add(U256::from(1u64))
+                };
+                let conservative = probe_ceil
+                    .map_or(direct_ceil, |p| p.max(direct.amount_out))
+                    .max(U256::from(1u64));
+                return Ok(conservative);
+            }
+            if let Some(p) = probe_ceil {
+                return Ok(p.max(U256::from(1u64)));
             }
         }
     }
