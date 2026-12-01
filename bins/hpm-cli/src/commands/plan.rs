@@ -23,15 +23,16 @@ use hpm_hcl::{CompileMode, CompiledProgram, compile_source, render_envelope};
 use hpm_indexer::IndexerStore;
 use hpm_indexer::history::fetch_canonical_block_pricing;
 use hpm_lowering::{
-    AtomicityRequirement, CallFailureMode, CallKind, CallerContextRequirement, CodehashCheck,
-    LoweringCall, LoweringPolicy, LoweringRequest, PostConditionBundle, PostConditionGuardPolicy,
-    ReturnCaptureMode, SafeErc20ReturnPolicy, build_post_condition_guard_spec,
+    ArgMutability, AtomicityRequirement, CallArg, CallArgRole, CallFailureMode, CallKind,
+    CallerContextRequirement, CodehashCheck, LoweringCall, LoweringPolicy, LoweringRequest,
+    PostConditionBundle, PostConditionGuardPolicy, ReturnCaptureMode, SafeErc20ReturnPolicy,
+    build_post_condition_guard_spec,
 };
-use hpm_pool_state::{PoolSnapshot, SubgraphFilterFlags};
+use hpm_pool_state::{PoolKindTag, PoolSnapshot, SubgraphFilterFlags};
 use hpm_routing::{
     ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission, ProtocolMask,
-    RevmVerificationState, RouteCandidate, RouteRequest, RoutingResult, TokenDemand,
-    compute_external_calldata_hash,
+    RevmVerificationState, RouteCandidate, RouteRequest, RoutingResult, SwapLeg, TokenDemand,
+    compute_external_calldata_hash, convert_wei_fee_to_token_units_ceil,
 };
 use hpm_runtime::{
     ExternalQuoteCompareRequest, HpmRuntime, LowerAndSimulateRequest, PlanAndRouteRequest,
@@ -639,13 +640,16 @@ async fn run_opt_in_one_inch_revm_compare(
             sender,
             nonce,
             base_currency,
-            token_in_addr,
-            token_out_addr,
+            token_in,
+            token_out,
+            amount_in,
             guard_address,
             guard_codehash,
             header,
             expires_at,
             mandate: local_mandate,
+            snapshot: snap,
+            contracts: ctx.contracts.as_ref(),
             erpc: erpc.as_ref(),
             live_rt: &live_rt,
             asset_prices: &asset_prices,
@@ -851,17 +855,699 @@ struct LocalVerifyCtx<'a> {
     sender: Address,
     nonce: u64,
     base_currency: AssetId,
-    token_in_addr: Address,
-    token_out_addr: Address,
+    token_in: AssetId,
+    token_out: AssetId,
+    amount_in: U256,
     guard_address: Address,
     guard_codehash: B256,
     header: hpm_rpc::SnapshotHeader,
     expires_at: u64,
     mandate: hpm_domain::RiskMandate,
+    snapshot: &'a PoolSnapshot,
+    contracts: &'a hpm_registry::ContractRegistry,
     erpc: &'a hpm_rpc::ErpcClient,
     live_rt: &'a HpmRuntime,
     asset_prices: &'a BTreeMap<AssetId, AssetBasePrice>,
     local_cand: &'a mut RouteCandidate,
+}
+
+enum LocalCandidateExecutable {
+    DirectRawCall {
+        target: Address,
+        selector: [u8; 4],
+        calldata: Vec<u8>,
+        native_value: U256,
+    },
+    Multicall3 {
+        calls: Vec<LoweringCall>,
+        target_selectors: BTreeMap<Address, Vec<[u8; 4]>>,
+        total_native_value: U256,
+    },
+}
+
+fn selector_of(sig: &str) -> [u8; 4] {
+    let hash = keccak256(sig.as_bytes());
+    let mut out = [0u8; 4];
+    if let Some(prefix) = hash.as_slice().get(..4) {
+        out.copy_from_slice(prefix);
+    }
+    out
+}
+
+fn b256_address(addr: Address) -> B256 {
+    B256::left_padding_from(addr.as_slice())
+}
+
+fn b256_u256(value: U256) -> B256 {
+    B256::from(value.to_be_bytes::<32>())
+}
+
+fn b256_signed_i128(value: i128) -> B256 {
+    let mut bytes = [if value < 0 { 0xffu8 } else { 0x00u8 }; 32];
+    if let Some(tail) = bytes.get_mut(16..32) {
+        tail.copy_from_slice(&value.to_be_bytes());
+    }
+    B256::from(bytes)
+}
+
+const fn static_word_arg(word: B256, role: CallArgRole) -> CallArg {
+    CallArg::StaticWord {
+        word,
+        role,
+        mutability: ArgMutability::Pinned,
+    }
+}
+
+fn encode_static_calldata(selector: [u8; 4], words: &[B256]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4usize.saturating_add(words.len().saturating_mul(32)));
+    out.extend_from_slice(&selector);
+    for w in words {
+        out.extend_from_slice(w.as_slice());
+    }
+    out
+}
+
+fn find_manifest_router(
+    contracts: &hpm_registry::ContractRegistry,
+    chain: Chain,
+    abi_path: &str,
+) -> Option<Address> {
+    contracts
+        .iter_contracts()
+        .find(|c| c.chain_id == chain.chain_id() && c.abi_path == abi_path)
+        .map(|c| c.address)
+}
+
+const fn asset_contract_addr(asset: AssetId) -> Option<Address> {
+    match asset.kind {
+        AssetKind::Erc20(addr) => Some(addr),
+        AssetKind::Native => None,
+    }
+}
+
+fn validate_local_candidate_plan_parity(
+    local_cand: &RouteCandidate,
+    snapshot: &PoolSnapshot,
+    header_block_hash: B256,
+    token_in: AssetId,
+    token_out: AssetId,
+    expected_amount_in: U256,
+) -> Result<(), CliError> {
+    if local_cand.plan.legs.is_empty() {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-05: local route candidate has zero executable swap legs",
+        ));
+    }
+    if local_cand.plan.snapshot_block_hash != header_block_hash
+        || snapshot.header.block_hash.to_b256() != header_block_hash
+    {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-05: local route candidate snapshot_block_hash disagrees with pinned block header",
+        ));
+    }
+    if expected_amount_in.is_zero() {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-05: local route candidate expected_amount_in must be > 0",
+        ));
+    }
+    let planned_in = local_cand
+        .plan
+        .net_in_by_token
+        .iter()
+        .find_map(|(a, v)| (*a == token_in).then_some(*v))
+        .unwrap_or(U256::ZERO);
+    if planned_in != expected_amount_in {
+        return Err(CliError::policy_blocked(format!(
+            "INV-CLI-05: local route candidate net_in_by_token ({planned_in}) disagrees with requested swap amount ({expected_amount_in})"
+        )));
+    }
+    let planned_out = local_cand
+        .plan
+        .net_out_by_token
+        .iter()
+        .find_map(|(a, v)| (*a == token_out).then_some(*v))
+        .unwrap_or(U256::ZERO);
+    if planned_out.is_zero() {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-05: local route candidate net_out_by_token has zero expected output",
+        ));
+    }
+    Ok(())
+}
+
+struct SynthesizedLeg {
+    target: Address,
+    selector: [u8; 4],
+    words: Vec<(B256, CallArgRole)>,
+    native_value: U256,
+}
+
+struct LegSynthCtx<'a> {
+    snapshot: &'a PoolSnapshot,
+    contracts: &'a hpm_registry::ContractRegistry,
+    chain: Chain,
+    recipient: Address,
+    owner: Address,
+    expires_at: u64,
+}
+
+fn synthesize_clmm_leg_call(
+    leg: &SwapLeg,
+    in_addr: Address,
+    out_addr: Address,
+    row: usize,
+    ctx: &LegSynthCtx<'_>,
+) -> Option<SynthesizedLeg> {
+    match leg.protocol_tag {
+        PoolKindTag::UniV3 => {
+            let router = find_manifest_router(
+                ctx.contracts,
+                ctx.chain,
+                "abis/uniswap/UniswapV3SwapRouter02.json",
+            )?;
+            let fee = *ctx.snapshot.uni_v3.fee_ppm.get(row)?;
+            let selector = selector_of(
+                "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))",
+            );
+            Some(SynthesizedLeg {
+                target: router,
+                selector,
+                words: vec![
+                    (b256_address(in_addr), CallArgRole::TokenAddress),
+                    (b256_address(out_addr), CallArgRole::TokenAddress),
+                    (b256_u256(U256::from(fee)), CallArgRole::TickOrParam),
+                    (b256_address(ctx.recipient), CallArgRole::Recipient),
+                    (b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
+                    (b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
+                    (b256_u256(U256::ZERO), CallArgRole::TickOrParam),
+                ],
+                native_value: U256::ZERO,
+            })
+        }
+        PoolKindTag::AeroCl => {
+            let router =
+                find_manifest_router(ctx.contracts, ctx.chain, "abis/aerodrome/CLSwapRouter.json")?;
+            let tick_spacing = *ctx.snapshot.aero_cl.tick_spacing.get(row)?;
+            let selector = selector_of(
+                "exactInputSingle((address,address,int24,address,uint256,uint256,uint256,uint160))",
+            );
+            Some(SynthesizedLeg {
+                target: router,
+                selector,
+                words: vec![
+                    (b256_address(in_addr), CallArgRole::TokenAddress),
+                    (b256_address(out_addr), CallArgRole::TokenAddress),
+                    (
+                        b256_signed_i128(i128::from(tick_spacing)),
+                        CallArgRole::TickOrParam,
+                    ),
+                    (b256_address(ctx.recipient), CallArgRole::Recipient),
+                    (b256_u256(U256::from(ctx.expires_at)), CallArgRole::Deadline),
+                    (b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
+                    (b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
+                    (b256_u256(U256::ZERO), CallArgRole::TickOrParam),
+                ],
+                native_value: U256::ZERO,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn synthesize_swap_leg_call(leg: &SwapLeg, ctx: &LegSynthCtx<'_>) -> Option<SynthesizedLeg> {
+    let in_addr = asset_contract_addr(leg.token_in)?;
+    let out_addr = asset_contract_addr(leg.token_out)?;
+    let loc = ctx.snapshot.csr.locator(leg.pool_id)?;
+    let row = usize::try_from(loc.row_index).ok()?;
+
+    match leg.protocol_tag {
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+            synthesize_clmm_leg_call(leg, in_addr, out_addr, row, ctx)
+        }
+        PoolKindTag::Erc4626 => {
+            let asset_tok = *ctx.snapshot.erc4626.asset_token.get(row)?;
+            let share_tok = *ctx.snapshot.erc4626.share_token.get(row)?;
+            let in_tok = ctx.snapshot.token_id(in_addr)?;
+            let out_tok = ctx.snapshot.token_id(out_addr)?;
+            if in_tok == asset_tok && out_tok == share_tok {
+                Some(SynthesizedLeg {
+                    target: leg.pool_address,
+                    selector: selector_of("deposit(uint256,address)"),
+                    words: vec![
+                        (b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
+                        (b256_address(ctx.recipient), CallArgRole::Recipient),
+                    ],
+                    native_value: U256::ZERO,
+                })
+            } else if in_tok == share_tok && out_tok == asset_tok {
+                Some(SynthesizedLeg {
+                    target: leg.pool_address,
+                    selector: selector_of("redeem(uint256,address,address)"),
+                    words: vec![
+                        (b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
+                        (b256_address(ctx.recipient), CallArgRole::Recipient),
+                        (b256_address(ctx.owner), CallArgRole::GenericStaticWord),
+                    ],
+                    native_value: U256::ZERO,
+                })
+            } else {
+                None
+            }
+        }
+        PoolKindTag::CurveNg => {
+            let pool_tokens = ctx.snapshot.csr.tokens_for_pool(leg.pool_id)?;
+            let in_tok = ctx.snapshot.token_id(in_addr)?;
+            let out_tok = ctx.snapshot.token_id(out_addr)?;
+            let i_idx = pool_tokens.iter().position(|&t| t == in_tok)?;
+            let j_idx = pool_tokens.iter().position(|&t| t == out_tok)?;
+            let i_val = i128::try_from(i_idx).ok()?;
+            let j_val = i128::try_from(j_idx).ok()?;
+            Some(SynthesizedLeg {
+                target: leg.pool_address,
+                selector: selector_of("exchange(int128,int128,uint256,uint256)"),
+                words: vec![
+                    (b256_signed_i128(i_val), CallArgRole::TickOrParam),
+                    (b256_signed_i128(j_val), CallArgRole::TickOrParam),
+                    (b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
+                    (b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
+                ],
+                native_value: U256::ZERO,
+            })
+        }
+        PoolKindTag::UniV2
+        | PoolKindTag::AeroV2
+        | PoolKindTag::UniV4
+        | PoolKindTag::Balancer
+        | PoolKindTag::Pendle => None,
+    }
+}
+
+struct LocalCandidateBuildInput<'a> {
+    local_cand: &'a RouteCandidate,
+    program: &'a CompiledProgram,
+    snapshot: &'a PoolSnapshot,
+    contracts: &'a hpm_registry::ContractRegistry,
+    chain: Chain,
+    sender: Address,
+    token_in: AssetId,
+    token_out: AssetId,
+    amount_in: U256,
+    expires_at: u64,
+}
+
+fn assemble_multicall3_synthesized_legs(
+    sender: Address,
+    in_addr: Address,
+    amount_in: U256,
+    synthesized: Vec<(&SwapLeg, SynthesizedLeg)>,
+) -> LocalCandidateExecutable {
+    let transfer_from_sel = selector_of("transferFrom(address,address,uint256)");
+    let approve_sel = selector_of("approve(address,uint256)");
+    let mut calls = Vec::with_capacity(synthesized.len().saturating_mul(2).saturating_add(1));
+    let mut target_selectors: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
+    let mut record_sel = |addr: Address, sel: [u8; 4]| {
+        let entry = target_selectors.entry(addr).or_default();
+        if !entry.contains(&sel) {
+            entry.push(sel);
+        }
+    };
+    record_sel(in_addr, transfer_from_sel);
+    calls.push(LoweringCall {
+        target: in_addr,
+        selector: Some(transfer_from_sel),
+        raw_calldata_override: None,
+        call_kind: CallKind::Call,
+        native_value: U256::ZERO,
+        args: vec![
+            static_word_arg(b256_address(sender), CallArgRole::GenericStaticWord),
+            static_word_arg(b256_address(CANONICAL_MULTICALL3), CallArgRole::Recipient),
+            static_word_arg(b256_u256(amount_in), CallArgRole::BoundedAmount),
+        ],
+        return_mode: ReturnCaptureMode::Discard,
+        caller_context: CallerContextRequirement::ContextAgnostic,
+        failure_mode: CallFailureMode::MustSucceed,
+    });
+    for (leg, synth) in synthesized {
+        if let Some(leg_in_addr) = asset_contract_addr(leg.token_in) {
+            record_sel(leg_in_addr, approve_sel);
+            calls.push(LoweringCall {
+                target: leg_in_addr,
+                selector: Some(approve_sel),
+                raw_calldata_override: None,
+                call_kind: CallKind::Call,
+                native_value: U256::ZERO,
+                args: vec![
+                    static_word_arg(b256_address(synth.target), CallArgRole::Spender),
+                    static_word_arg(b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
+                ],
+                return_mode: ReturnCaptureMode::Discard,
+                caller_context: CallerContextRequirement::ContextAgnostic,
+                failure_mode: CallFailureMode::MustSucceed,
+            });
+        }
+        record_sel(synth.target, synth.selector);
+        calls.push(LoweringCall {
+            target: synth.target,
+            selector: Some(synth.selector),
+            raw_calldata_override: None,
+            call_kind: if synth.native_value > U256::ZERO {
+                CallKind::CallWithValue
+            } else {
+                CallKind::Call
+            },
+            native_value: synth.native_value,
+            args: synth
+                .words
+                .into_iter()
+                .map(|(w, role)| static_word_arg(w, role))
+                .collect(),
+            return_mode: ReturnCaptureMode::Discard,
+            caller_context: CallerContextRequirement::ContextAgnostic,
+            failure_mode: CallFailureMode::MustSucceed,
+        });
+    }
+    LocalCandidateExecutable::Multicall3 {
+        calls,
+        target_selectors,
+        total_native_value: U256::ZERO,
+    }
+}
+
+/// Derives the local executable directly from `local_cand.plan.legs` when supported, falling back
+/// to strategy `contract_calls` ONLY when a leg uses an exotic venue not directly synthesizable —
+/// and in BOTH cases requiring full post-simulation pool-frame, input-debit, and output-credit
+/// verification via [`reconcile_local_candidate_simulation`].
+fn build_local_candidate_executable(
+    input: &LocalCandidateBuildInput<'_>,
+) -> Result<LocalCandidateExecutable, CliError> {
+    let legs = &input.local_cand.plan.legs;
+    if let [single] = legs.as_slice() {
+        let synth_ctx = LegSynthCtx {
+            snapshot: input.snapshot,
+            contracts: input.contracts,
+            chain: input.chain,
+            recipient: input.sender,
+            owner: input.sender,
+            expires_at: input.expires_at,
+        };
+        if let Some(synth) = synthesize_swap_leg_call(single, &synth_ctx) {
+            let raw_words: Vec<B256> = synth.words.iter().map(|(w, _)| *w).collect();
+            return Ok(LocalCandidateExecutable::DirectRawCall {
+                target: synth.target,
+                selector: synth.selector,
+                calldata: encode_static_calldata(synth.selector, &raw_words),
+                native_value: synth.native_value,
+            });
+        }
+    }
+
+    if legs.len() > 1
+        && let Some(in_addr) = asset_contract_addr(input.token_in)
+    {
+        let mut synthesized = Vec::with_capacity(legs.len());
+        let mut all_ok = true;
+        for leg in legs {
+            let leg_recipient = if leg.token_out == input.token_out {
+                input.sender
+            } else {
+                CANONICAL_MULTICALL3
+            };
+            let synth_ctx = LegSynthCtx {
+                snapshot: input.snapshot,
+                contracts: input.contracts,
+                chain: input.chain,
+                recipient: leg_recipient,
+                owner: CANONICAL_MULTICALL3,
+                expires_at: input.expires_at,
+            };
+            if let Some(synth) = synthesize_swap_leg_call(leg, &synth_ctx) {
+                synthesized.push((leg, synth));
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok && !synthesized.is_empty() {
+            return Ok(assemble_multicall3_synthesized_legs(
+                input.sender,
+                in_addr,
+                input.amount_in,
+                synthesized,
+            ));
+        }
+    }
+
+    if input.program.contract_calls.is_empty() {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-05: local route candidate uses venues without direct calldata synthesis and strategy defines zero executable contract_calls",
+        ));
+    }
+    let translated = translate_compiled_calls(input.program, input.chain)?;
+    Ok(LocalCandidateExecutable::Multicall3 {
+        calls: translated.calls,
+        target_selectors: translated.target_selectors,
+        total_native_value: translated.total_native_value,
+    })
+}
+
+fn parse_signed_delta_u256(raw: &str) -> Result<(bool, U256), CliError> {
+    let trimmed = raw.trim();
+    if let Some(neg) = trimmed.strip_prefix('-') {
+        let mag = U256::from_str_radix(neg, 10).map_err(|_| {
+            CliError::policy_blocked(format!(
+                "INV-CLI-05: malformed negative REVM token delta '{trimmed}'"
+            ))
+        })?;
+        Ok((true, mag))
+    } else {
+        let pos = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let mag = U256::from_str_radix(pos, 10).map_err(|_| {
+            CliError::policy_blocked(format!(
+                "INV-CLI-05: malformed positive REVM token delta '{trimmed}'"
+            ))
+        })?;
+        Ok((false, mag))
+    }
+}
+
+fn extract_local_input_debit(
+    report: &hpm_domain::SimulationReport,
+    sender: Address,
+    token_in: AssetId,
+    revm_total_native_fee_wei: U256,
+) -> Result<U256, CliError> {
+    let in_delta = report
+        .token_deltas
+        .iter()
+        .find(|d| d.account == sender && d.asset == token_in)
+        .ok_or_else(|| {
+            CliError::policy_blocked(
+                "INV-CLI-05: local REVM simulation missing sender input_token delta",
+            )
+        })?;
+    let (in_is_neg, in_mag) = parse_signed_delta_u256(&in_delta.delta_raw_signed)?;
+    if !in_is_neg {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-05: local REVM simulation sender input_token delta was not a debit",
+        ));
+    }
+    match token_in.kind {
+        AssetKind::Native => in_mag
+            .checked_sub(revm_total_native_fee_wei)
+            .ok_or_else(|| {
+                CliError::policy_blocked(
+                    "INV-CLI-05: local REVM sender native debit smaller than total native fee",
+                )
+            }),
+        AssetKind::Erc20(_) => Ok(in_mag),
+    }
+}
+
+fn extract_local_output_credit(
+    report: &hpm_domain::SimulationReport,
+    sender: Address,
+    token_out: AssetId,
+    revm_total_native_fee_wei: U256,
+) -> Result<U256, CliError> {
+    let out_delta = report
+        .token_deltas
+        .iter()
+        .find(|d| d.account == sender && d.asset == token_out)
+        .ok_or_else(|| {
+            CliError::policy_blocked(
+                "INV-CLI-05: local REVM simulation missing sender output_token delta",
+            )
+        })?;
+    let (out_is_neg, out_mag) = parse_signed_delta_u256(&out_delta.delta_raw_signed)?;
+    let observed_gross_out = match token_out.kind {
+        AssetKind::Native => {
+            if out_is_neg {
+                revm_total_native_fee_wei
+                    .checked_sub(out_mag)
+                    .ok_or_else(|| {
+                        CliError::policy_blocked(
+                            "INV-CLI-05: local REVM produced net negative native output",
+                        )
+                    })?
+            } else {
+                out_mag
+                    .checked_add(revm_total_native_fee_wei)
+                    .ok_or_else(|| {
+                        CliError::policy_blocked(
+                            "INV-CLI-05: local REVM native output overflowed U256",
+                        )
+                    })?
+            }
+        }
+        AssetKind::Erc20(_) => {
+            if out_is_neg {
+                return Err(CliError::policy_blocked(
+                    "INV-CLI-05: local REVM simulation produced negative sender output_token delta",
+                ));
+            }
+            out_mag
+        }
+    };
+    if observed_gross_out.is_zero() {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-05: local REVM simulation produced zero sender output_token credit",
+        ));
+    }
+    Ok(observed_gross_out)
+}
+
+struct LocalReconcileInput<'a> {
+    local_cand: &'a RouteCandidate,
+    snapshot: &'a PoolSnapshot,
+    header_block_hash: B256,
+    sender: Address,
+    token_in: AssetId,
+    token_out: AssetId,
+    expected_amount_in: U256,
+    report: &'a hpm_domain::SimulationReport,
+    call_frames: &'a [hpm_sim::CallFrame],
+}
+
+/// Fail-closed local-candidate REVM reconciliation (`#613` #2 & #3):
+/// 1. Proves pinned snapshot block & route-plan input/output parity.
+/// 2. Proves every `SwapLeg::pool_address` of `local_cand.plan.legs` executed and committed inside
+///    the REVM `call_frames` trace (rejecting unrelated strategy calls!).
+/// 3. Proves sender's `token_in` debit strictly equals `expected_amount_in` and sender's
+///    `token_out` gross credit is strictly positive.
+/// 4. Deducts REVM's native gas fee converted into `token_out` units via
+///    `convert_wei_fee_to_token_units_ceil` (identical pricing basis as external 1inch receipts)
+///    so both sides are ranked fairly after gas!
+fn reconcile_local_candidate_simulation(
+    input: &LocalReconcileInput<'_>,
+) -> Result<RevmVerificationState, CliError> {
+    validate_local_candidate_plan_parity(
+        input.local_cand,
+        input.snapshot,
+        input.header_block_hash,
+        input.token_in,
+        input.token_out,
+        input.expected_amount_in,
+    )?;
+
+    if !input.report.success || input.report.certificate.is_none() {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-05: local route candidate REVM simulation failed or lacked a SimulationCertificate",
+        ));
+    }
+    let observed_gas_used = input.report.gas_breakdown.tx_gas_used;
+    if observed_gas_used == 0 {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-05: local route candidate REVM gas_breakdown.tx_gas_used must be > 0",
+        ));
+    }
+    let revm_total_native_fee_wei =
+        U256::from_str_radix(input.report.gas_breakdown.total_native_fee_wei.trim(), 10).map_err(
+            |_| {
+                CliError::policy_blocked(
+                    "INV-CLI-05: malformed total_native_fee_wei in local REVM gas breakdown",
+                )
+            },
+        )?;
+
+    // 1. Prove every candidate SwapLeg pool actually executed & committed in REVM call_frames.
+    for leg in &input.local_cand.plan.legs {
+        let pool_addr = leg.pool_address;
+        let leg_executed = input
+            .call_frames
+            .iter()
+            .any(|f| f.target == pool_addr && f.committed && f.succeeded);
+        if !leg_executed {
+            return Err(CliError::policy_blocked(format!(
+                "INV-CLI-05: local REVM simulation never committed a call to candidate route pool {:#x}; refusing to attribute unrelated strategy calls to local_cand",
+                leg.pool_address
+            )));
+        }
+    }
+
+    // 2. Prove sender's input token debit strictly matches `expected_amount_in`.
+    let observed_input_debited = extract_local_input_debit(
+        input.report,
+        input.sender,
+        input.token_in,
+        revm_total_native_fee_wei,
+    )?;
+    if observed_input_debited != input.expected_amount_in {
+        return Err(CliError::policy_blocked(format!(
+            "INV-CLI-05: local REVM sender input debit ({observed_input_debited}) disagrees with local candidate amount_in ({})",
+            input.expected_amount_in
+        )));
+    }
+
+    // 3. Prove sender's output token gross credit is strictly positive.
+    let observed_gross_out = extract_local_output_credit(
+        input.report,
+        input.sender,
+        input.token_out,
+        revm_total_native_fee_wei,
+    )?;
+
+    // 4. Convert local REVM native gas fee into output-token units using the IDENTICAL pinned
+    //    `PoolSnapshot` pricing basis used by `hpm-sim::simulate_verified_external_quote`, and
+    //    deduct it ONCE so both local and external candidates are compared fairly after gas!
+    let out_token_addr = match input.token_out.kind {
+        AssetKind::Native => Address::ZERO,
+        AssetKind::Erc20(addr) => addr,
+    };
+    let out_token_id = input.snapshot.token_id(out_token_addr).ok_or_else(|| {
+        CliError::policy_blocked(
+            "INV-CLI-05: output_token missing from pinned PoolSnapshot for local gas fee conversion",
+        )
+    })?;
+    let local_fee_in_out_units = convert_wei_fee_to_token_units_ceil(
+        input.snapshot,
+        revm_total_native_fee_wei,
+        out_token_id,
+    )
+    .map_err(|e| {
+        CliError::policy_blocked(format!(
+            "INV-CLI-05: failed converting local REVM native fee to output token units: {e}"
+        ))
+    })?;
+    if revm_total_native_fee_wei > U256::ZERO && local_fee_in_out_units.is_zero() {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-05: local REVM native fee conversion yielded zero output-token fee on non-zero native gas fee",
+        ));
+    }
+    let observed_net_out = observed_gross_out.saturating_sub(local_fee_in_out_units);
+    let observed_net_value_base = input
+        .report
+        .dual_valuation
+        .swap_realizable_base
+        .as_deref()
+        .or(input.report.dual_valuation.onchain_mark_base.as_deref())
+        .and_then(|s| U256::from_str(s.trim()).ok())
+        .unwrap_or(U256::ZERO);
+
+    Ok(RevmVerificationState::Verified {
+        observed_net_out,
+        observed_gas_used,
+        observed_net_value_base,
+    })
 }
 
 #[expect(
@@ -869,91 +1555,218 @@ struct LocalVerifyCtx<'a> {
     reason = "cohesive pinned-block local REVM verification before comparing against external 1inch quote"
 )]
 async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Result<(), CliError> {
-    if ctx.program.contract_calls.is_empty() {
-        return Err(CliError::policy_blocked(
-            "INV-CLI-05: --compare-1inch requires locally REVM-verified local candidate, but strategy has zero executable contract_calls",
-        ));
-    }
-    let translated = translate_compiled_calls(ctx.program, ctx.chain)?;
-    let mc3_code = ctx
-        .erpc
-        .get_code_pinned(&ctx.header, CANONICAL_MULTICALL3)
-        .await?;
-    let mc3_codehash = keccak256(mc3_code.as_ref());
+    validate_local_candidate_plan_parity(
+        ctx.local_cand,
+        ctx.snapshot,
+        ctx.header.block_hash,
+        ctx.token_in,
+        ctx.token_out,
+        ctx.amount_in,
+    )?;
+
+    let executable = build_local_candidate_executable(&LocalCandidateBuildInput {
+        local_cand: ctx.local_cand,
+        program: ctx.program,
+        snapshot: ctx.snapshot,
+        contracts: ctx.contracts,
+        chain: ctx.chain,
+        sender: ctx.sender,
+        token_in: ctx.token_in,
+        token_out: ctx.token_out,
+        amount_in: ctx.amount_in,
+        expires_at: ctx.expires_at,
+    })?;
 
     let mut verified_codehashes = BTreeMap::new();
-    verified_codehashes.insert(CANONICAL_MULTICALL3, mc3_codehash);
-    verified_codehashes.insert(ctx.guard_address, ctx.guard_codehash);
     let mut sealed_code_pins = Vec::new();
-    let mut guard_code_checks = Vec::new();
     let mut allowed_recipients = BTreeSet::new();
     allowed_recipients.insert(ctx.sender);
-    allowed_recipients.insert(CANONICAL_MULTICALL3);
-    allowed_recipients.insert(ctx.guard_address);
-    for (target, selectors) in translated.target_selectors {
-        let code = ctx.erpc.get_code_pinned(&ctx.header, target).await?;
-        let codehash = keccak256(code.as_ref());
-        verified_codehashes.insert(target, codehash);
-        allowed_recipients.insert(target);
-        guard_code_checks.push(CodehashCheck {
-            target,
-            expectedHash: codehash,
-        });
-        sealed_code_pins.push(SealedCodePin {
-            address: target,
-            expected_runtime_codehash: codehash,
-            invoked_selectors: selectors,
-            proxy: SealedProxyExpectation::None,
-        });
+    for leg in &ctx.local_cand.plan.legs {
+        allowed_recipients.insert(leg.pool_address);
+        let code = ctx
+            .erpc
+            .get_code_pinned(&ctx.header, leg.pool_address)
+            .await?;
+        verified_codehashes.insert(leg.pool_address, keccak256(code.as_ref()));
     }
 
-    let guard_bundle = PostConditionBundle {
-        deadline: U256::from(ctx.expires_at),
-        codeChecks: guard_code_checks,
-        ..PostConditionBundle::default()
+    let max_fee_per_gas = ctx
+        .header
+        .base_fee_per_gas
+        .saturating_mul(2)
+        .max(2_000_000_000);
+    let max_priority_fee_per_gas = 1_000_000_000u128;
+
+    let (local_req, lowering_policy_opt, postcondition_enforcement) = match executable {
+        LocalCandidateExecutable::DirectRawCall {
+            target,
+            selector,
+            calldata,
+            native_value,
+        } => {
+            let code = ctx.erpc.get_code_pinned(&ctx.header, target).await?;
+            let codehash = keccak256(code.as_ref());
+            verified_codehashes.insert(target, codehash);
+            allowed_recipients.insert(target);
+            sealed_code_pins.push(SealedCodePin {
+                address: target,
+                expected_runtime_codehash: codehash,
+                invoked_selectors: vec![selector],
+                proxy: SealedProxyExpectation::None,
+            });
+            let req = LoweringRequest {
+                bundle_id: 0,
+                program_id: ctx.program_id,
+                wave: 0,
+                required_boundaries: Vec::new(),
+                chain: ctx.chain,
+                target: ExecutionTarget::RawCalldata,
+                sender: ctx.sender,
+                executor: ctx.sender,
+                target_address: target,
+                native_value,
+                nonce: ctx.nonce,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                gas_limit: ctx
+                    .local_cand
+                    .plan
+                    .expected_gas_units
+                    .saturating_mul(2)
+                    .max(500_000),
+                block_ref: ctx.header.to_block_ref(),
+                verified_codehashes,
+                verified_impl_codehashes: BTreeMap::new(),
+                sealed_code_pins,
+                mandate_hash: ctx.mandate.canonical_hash(),
+                expires_at_unix_secs: ctx.expires_at,
+                atomicity: AtomicityRequirement::AtomicSingleTx,
+                calls: vec![LoweringCall {
+                    target,
+                    selector: Some(selector),
+                    raw_calldata_override: Some(bytes::Bytes::from(calldata)),
+                    call_kind: if native_value > U256::ZERO {
+                        CallKind::CallWithValue
+                    } else {
+                        CallKind::Call
+                    },
+                    native_value,
+                    args: Vec::new(),
+                    return_mode: ReturnCaptureMode::Discard,
+                    caller_context: CallerContextRequirement::ContextAgnostic,
+                    failure_mode: CallFailureMode::MustSucceed,
+                }],
+                post_condition_guard: None,
+                makina: None,
+            };
+            let policy = LoweringPolicy {
+                raw_calldata: RawCalldataPolicy::Allowed,
+                post_condition_guard_policy: PostConditionGuardPolicy::AllowUnguardedSequential,
+                erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+                ..LoweringPolicy::default()
+            };
+            (
+                req,
+                Some(policy),
+                PostConditionEnforcement::AllowUnguardedDryRun,
+            )
+        }
+        LocalCandidateExecutable::Multicall3 {
+            calls,
+            target_selectors,
+            total_native_value,
+        } => {
+            let mc3_code = ctx
+                .erpc
+                .get_code_pinned(&ctx.header, CANONICAL_MULTICALL3)
+                .await?;
+            let mc3_codehash = keccak256(mc3_code.as_ref());
+            verified_codehashes.insert(CANONICAL_MULTICALL3, mc3_codehash);
+            verified_codehashes.insert(ctx.guard_address, ctx.guard_codehash);
+            allowed_recipients.insert(CANONICAL_MULTICALL3);
+            allowed_recipients.insert(ctx.guard_address);
+            let mut guard_code_checks = Vec::new();
+            for (target, selectors) in target_selectors {
+                let code = ctx.erpc.get_code_pinned(&ctx.header, target).await?;
+                let codehash = keccak256(code.as_ref());
+                verified_codehashes.insert(target, codehash);
+                allowed_recipients.insert(target);
+                guard_code_checks.push(CodehashCheck {
+                    target,
+                    expectedHash: codehash,
+                });
+                sealed_code_pins.push(SealedCodePin {
+                    address: target,
+                    expected_runtime_codehash: codehash,
+                    invoked_selectors: selectors,
+                    proxy: SealedProxyExpectation::None,
+                });
+            }
+            let guard_bundle = PostConditionBundle {
+                deadline: U256::from(ctx.expires_at),
+                codeChecks: guard_code_checks,
+                ..PostConditionBundle::default()
+            };
+            let gas_limit = estimate_bundle_gas_limit(&calls);
+            let req = LoweringRequest {
+                bundle_id: 0,
+                program_id: ctx.program_id,
+                wave: 0,
+                required_boundaries: Vec::new(),
+                chain: ctx.chain,
+                target: ExecutionTarget::Multicall3,
+                sender: ctx.sender,
+                executor: CANONICAL_MULTICALL3,
+                target_address: CANONICAL_MULTICALL3,
+                native_value: total_native_value,
+                nonce: ctx.nonce,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                gas_limit,
+                block_ref: ctx.header.to_block_ref(),
+                verified_codehashes,
+                verified_impl_codehashes: BTreeMap::new(),
+                sealed_code_pins,
+                mandate_hash: ctx.mandate.canonical_hash(),
+                expires_at_unix_secs: ctx.expires_at,
+                atomicity: AtomicityRequirement::AtomicSingleTx,
+                calls,
+                post_condition_guard: Some(build_post_condition_guard_spec(
+                    ctx.guard_address,
+                    &guard_bundle,
+                )),
+                makina: None,
+            };
+            (
+                req,
+                None,
+                PostConditionEnforcement::MandatoryForStateChanging,
+            )
+        }
     };
-    let gas_limit = estimate_bundle_gas_limit(&translated.calls);
-    let local_req = LoweringRequest {
-        bundle_id: 0,
-        program_id: ctx.program_id,
-        wave: 0,
-        required_boundaries: Vec::new(),
-        chain: ctx.chain,
-        target: ExecutionTarget::Multicall3,
-        sender: ctx.sender,
-        executor: CANONICAL_MULTICALL3,
-        target_address: CANONICAL_MULTICALL3,
-        native_value: translated.total_native_value,
-        nonce: ctx.nonce,
-        max_fee_per_gas: ctx
-            .header
-            .base_fee_per_gas
-            .saturating_mul(2)
-            .max(2_000_000_000),
-        max_priority_fee_per_gas: 1_000_000_000,
-        gas_limit,
-        block_ref: ctx.header.to_block_ref(),
-        verified_codehashes,
-        verified_impl_codehashes: BTreeMap::new(),
-        sealed_code_pins,
-        mandate_hash: ctx.mandate.canonical_hash(),
-        expires_at_unix_secs: ctx.expires_at,
-        atomicity: AtomicityRequirement::AtomicSingleTx,
-        calls: translated.calls,
-        post_condition_guard: Some(build_post_condition_guard_spec(
-            ctx.guard_address,
-            &guard_bundle,
-        )),
-        makina: None,
-    };
+
     let mut local_prices = BTreeMap::new();
     for (&k, &v) in ctx.asset_prices {
         let _ = local_prices.insert(k, v);
     }
+    let mut tracked_balances = Vec::new();
+    if let Some(in_addr) = asset_contract_addr(ctx.token_in) {
+        tracked_balances.push(TrackedBalanceQuery {
+            account: ctx.sender,
+            token: in_addr,
+        });
+    }
+    if let Some(out_addr) = asset_contract_addr(ctx.token_out) {
+        tracked_balances.push(TrackedBalanceQuery {
+            account: ctx.sender,
+            token: out_addr,
+        });
+    }
+
     let fork_db = ctx.live_rt.build_live_fork_db(ctx.header)?;
     let sim_out = ctx.live_rt.lower_and_simulate(LowerAndSimulateRequest {
         lowering_request: &local_req,
-        lowering_policy: None,
+        lowering_policy: lowering_policy_opt.as_ref(),
         plan_output: None,
         accounting: None,
         backend: fork_db,
@@ -974,19 +1787,10 @@ async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Resu
             base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
             mandate: ctx.mandate,
             base_currency: Some(ctx.base_currency),
-            postcondition_enforcement: Some(PostConditionEnforcement::MandatoryForStateChanging),
+            postcondition_enforcement: Some(postcondition_enforcement),
             registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
             contract_checks: Vec::new(),
-            tracked_balances: vec![
-                TrackedBalanceQuery {
-                    account: ctx.sender,
-                    token: ctx.token_in_addr,
-                },
-                TrackedBalanceQuery {
-                    account: ctx.sender,
-                    token: ctx.token_out_addr,
-                },
-            ],
+            tracked_balances,
             tracked_allowances: Vec::new(),
             allowed_spenders: BTreeSet::new(),
             allowed_recipients,
@@ -1004,32 +1808,28 @@ async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Resu
         expected_approval_digest: None,
     })?;
 
-    let report = &sim_out.simulation.report;
-    if report.success && report.certificate.is_some() {
-        let out_asset_str = AssetId::erc20(ctx.chain, ctx.token_out_addr).to_string();
-        let observed_net_out = report
-            .token_deltas
-            .iter()
-            .filter(|d| d.account == ctx.sender && d.asset.to_string() == out_asset_str)
-            .find_map(|d| U256::from_str(d.delta_raw_signed.trim().trim_start_matches('+')).ok())
-            .unwrap_or(U256::ZERO);
-        let observed_net_value_base = report
-            .dual_valuation
-            .onchain_mark_base
-            .as_deref()
-            .and_then(|s| U256::from_str(s.trim()).ok())
-            .unwrap_or(U256::ZERO);
-        ctx.local_cand.revm_verified = RevmVerificationState::Verified {
-            observed_net_out,
-            observed_gas_used: report.gas_breakdown.tx_gas_used,
-            observed_net_value_base,
-        };
-    } else {
-        ctx.local_cand.revm_verified = RevmVerificationState::Rejected {
-            diag_code: DiagCode::E5010,
-        };
+    match reconcile_local_candidate_simulation(&LocalReconcileInput {
+        local_cand: ctx.local_cand,
+        snapshot: ctx.snapshot,
+        header_block_hash: ctx.header.block_hash,
+        sender: ctx.sender,
+        token_in: ctx.token_in,
+        token_out: ctx.token_out,
+        expected_amount_in: ctx.amount_in,
+        report: &sim_out.simulation.report,
+        call_frames: &sim_out.simulation.call_frames,
+    }) {
+        Ok(verified) => {
+            ctx.local_cand.revm_verified = verified;
+            Ok(())
+        }
+        Err(err) => {
+            ctx.local_cand.revm_verified = RevmVerificationState::Rejected {
+                diag_code: DiagCode::E5010,
+            };
+            Err(err)
+        }
     }
-    Ok(())
 }
 
 fn resolve_explicit_guard_address(raw: Option<&str>) -> Result<Address, CliError> {
@@ -1099,8 +1899,11 @@ fn parse_external_quoted_out(raw: &str) -> Result<U256, CliError> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
-    use alloy_primitives::U256;
+    use alloy_primitives::{Address, B256, U256};
+    use hpm_domain::{AssetId, Chain};
+    use hpm_pool_state::PoolSnapshot;
 
     use super::{
         parse_external_quoted_out, read_restricted_secret_file, resolve_explicit_guard_address,
@@ -1212,6 +2015,911 @@ mod tests {
             }
         }
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        Ok(())
+    }
+
+    fn build_test_snapshot_with_uni_v2_and_v3(
+        chain: Chain,
+        block_hash: B256,
+        token0_addr: Address,
+        token1_addr: Address,
+        uni_v2_pool: Address,
+        uni_v3_pool: Address,
+    ) -> PoolSnapshot {
+        use hpm_domain::BlockRef;
+        use hpm_pool_state::{
+            AddressBytes, ClmmSoA, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId,
+            PoolKindTag, PoolLocator, PoolSnapshotHeader, RangeU32, TickPageStore,
+            TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes, UniV2SoA,
+        };
+
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain,
+            number: 22_000_000,
+            hash: block_hash,
+            parent_hash: B256::repeat_byte(0xAA),
+            state_root: B256::repeat_byte(0xBB),
+            timestamp: 1_740_000_000,
+        });
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(token0_addr),
+                decimals: 18,
+                flags: TokenFlags::new(0),
+                custody_kind: if token0_addr.is_zero() {
+                    CustodyKind::Native
+                } else {
+                    CustodyKind::FungibleErc20
+                },
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(token1_addr),
+                decimals: 18,
+                flags: TokenFlags::new(0),
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags: PoolFlags::new(
+                    PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+                ),
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                flags: PoolFlags::new(
+                    PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+                ),
+                row_index: 0,
+            },
+        ];
+        let pair_tokens: [&[TokenId]; 2] = [&[TokenId(0), TokenId(1)], &[TokenId(0), TokenId(1)]];
+        let csr = PoolGraphCsr::build(2, &pair_tokens, locators).expect("build csr");
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        bitmaps.liquid_tier_pools.insert(0);
+        bitmaps.liquid_tier_pools.insert(1);
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        snap.uni_v2 = UniV2SoA {
+            pool_ids: vec![PoolId(0)],
+            addresses: vec![AddressBytes::from(uni_v2_pool)],
+            reserve0: vec![1_000_000_000_000_000_000_000u128],
+            reserve1: vec![1_000_000_000_000_000_000_000u128],
+            fee_bps: vec![30],
+            gas_overhead: vec![110_000],
+        };
+        snap.uni_v3 = ClmmSoA {
+            pool_ids: vec![PoolId(1)],
+            addresses: vec![AddressBytes::from(uni_v3_pool)],
+            sqrt_price_x96: vec![U256Bytes::from(U256::from(1u128 << 96))],
+            tick: vec![0],
+            liquidity: vec![1_000_000_000_000_000_000_000u128],
+            fee_ppm: vec![500],
+            fee_cap_ppm: vec![500],
+            tick_spacing: vec![10],
+            tick_page_range: vec![RangeU32 { start: 0, len: 0 }],
+            hydrated_word_bounds: vec![TickWordCoverage::default()],
+            ticks: TickPageStore::default(),
+        };
+        snap
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test fixture builder for SimulationReport"
+    )]
+    fn build_test_sim_report(
+        chain: Chain,
+        block_hash: B256,
+        sender: Address,
+        token_in: AssetId,
+        token_out: AssetId,
+        in_delta_signed: &str,
+        out_delta_signed: &str,
+        tx_gas_used: u64,
+        total_native_fee_wei: U256,
+    ) -> hpm_domain::SimulationReport {
+        use hpm_domain::{
+            BlockRef, DualValuation, FrictionBreakdown, GasBreakdown, InefficiencyStatus, PlanId,
+            SCHEMA_VERSION, SimulationCertificate, SimulationReport, StateDiffSummary,
+            TokenDeltaDto, ValuationCompleteness, ValuationOutcome,
+        };
+
+        let block_ref = BlockRef {
+            chain,
+            number: 22_000_000,
+            hash: block_hash,
+            parent_hash: B256::repeat_byte(0xAA),
+            state_root: B256::repeat_byte(0xBB),
+            timestamp: 1_740_000_000,
+        };
+        SimulationReport {
+            schema_version: String::from(SCHEMA_VERSION),
+            plan_id: PlanId(B256::repeat_byte(0xAA)),
+            bundle_id: 0,
+            block_ref,
+            success: true,
+            revert_reason: None,
+            token_deltas: vec![
+                TokenDeltaDto {
+                    account: sender,
+                    asset: token_in,
+                    delta_raw_signed: String::from(in_delta_signed),
+                    display: String::from("in"),
+                },
+                TokenDeltaDto {
+                    account: sender,
+                    asset: token_out,
+                    delta_raw_signed: String::from(out_delta_signed),
+                    display: String::from("out"),
+                },
+            ],
+            approval_deltas: Vec::new(),
+            dual_valuation: DualValuation {
+                base_currency: token_out,
+                mark_outcome: ValuationOutcome::Valued,
+                unwind_outcome: ValuationOutcome::Valued,
+                onchain_mark_base: Some(String::from("1000000000000000000")),
+                swap_realizable_base: Some(String::from("1000000000000000000")),
+                joint_realizable_base: Some(String::from("1000000000000000000")),
+                inefficiency_gap_base: Some(String::from("0")),
+                inefficiency_gap_bps: Some(0),
+                friction_breakdown: FrictionBreakdown {
+                    slippage_base: String::from("0"),
+                    protocol_exit_fees_base: String::from("0"),
+                    gas_cost_base: total_native_fee_wei.to_string(),
+                    unexplained_leak_base: String::from("0"),
+                },
+                status: InefficiencyStatus::Nominal,
+                completeness: ValuationCompleteness::Complete,
+            },
+            gas_breakdown: GasBreakdown {
+                chain,
+                tx_gas_used,
+                gas_limit: tx_gas_used.saturating_mul(2),
+                base_fee_wei: String::from("1000000000"),
+                priority_fee_wei: String::from("0"),
+                effective_gas_price_wei: String::from("1000000000"),
+                execution_fee_wei: total_native_fee_wei.to_string(),
+                l1_data_fee_wei: String::from("0"),
+                operator_fee_wei: String::from("0"),
+                total_native_fee_wei: total_native_fee_wei.to_string(),
+                total_fee_base_raw: total_native_fee_wei.to_string(),
+            },
+            decoded_events: Vec::new(),
+            state_diff_summary: StateDiffSummary {
+                touched_accounts: 2,
+                storage_writes: 2,
+                emitted_logs: 2,
+            },
+            risk_alerts: Vec::new(),
+            approval_digest: B256::repeat_byte(0x11),
+            certificate: Some(SimulationCertificate {
+                execution_id: B256::repeat_byte(0x22),
+                approval_digest: B256::repeat_byte(0x11),
+                simulation_outcome_digest: B256::repeat_byte(0x33),
+                block_ref,
+                mandate_hash: B256::repeat_byte(0x44),
+                expires_at_unix_secs: 1_740_000_600,
+            }),
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end fixture setup verifying direct local-candidate call synthesis"
+    )]
+    fn local_candidate_builder_derives_calls_directly_from_candidate_legs() -> Result<(), String> {
+        use alloy_primitives::address;
+        use hpm_domain::{FileId, ProtocolId, SourceFile};
+        use hpm_hcl::{CompileOptions, compile_source};
+        use hpm_pool_state::{PoolId, PoolKindTag};
+        use hpm_registry::ContractRegistry;
+        use hpm_routing::{
+            RevmVerificationState, RouteCandidate, RoutePlan, SolverTelemetry, SwapLeg, SwapRouter,
+        };
+        use smallvec::smallvec;
+
+        use super::{
+            LocalCandidateBuildInput, LocalCandidateExecutable, build_local_candidate_executable,
+            selector_of,
+        };
+
+        let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| String::from("missing workspace root"))?;
+        let contracts = ContractRegistry::load_from_dir(&manifest_root.join("contracts"))
+            .map_err(|e| format!("load contracts: {e}"))?;
+
+        let block_hash = B256::repeat_byte(0x77);
+        let weth = address!("0x4200000000000000000000000000000000000006");
+        let usdc = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        let v2_pool = address!("0x1000000000000000000000000000000000000001");
+        let v3_pool = address!("0x2000000000000000000000000000000000000002");
+        let sender = address!("0x3333333333333333333333333333333333333333");
+        let snap = build_test_snapshot_with_uni_v2_and_v3(
+            Chain::Base,
+            block_hash,
+            weth,
+            usdc,
+            v2_pool,
+            v3_pool,
+        );
+
+        let token_in = AssetId::erc20(Chain::Base, weth);
+        let token_out = AssetId::erc20(Chain::Base, usdc);
+        let amount_in = U256::from(1_000_000_000_000_000_000u128);
+        let min_out = U256::from(2_500_000_000u128);
+
+        let local_cand = RouteCandidate {
+            rank: 1,
+            plan: RoutePlan {
+                source: SwapRouter::LocalConvex,
+                snapshot_block_hash: block_hash,
+                legs: vec![SwapLeg {
+                    pool_id: PoolId(1),
+                    pool_address: v3_pool,
+                    protocol_tag: PoolKindTag::UniV3,
+                    protocol_id: ProtocolId::UniswapV3,
+                    token_in,
+                    token_out,
+                    amount_in,
+                    expected_amount_out: U256::from(2_600_000_000u128),
+                    min_amount_out: min_out,
+                    estimated_gas: 130_000,
+                    crossed_ticks: 0,
+                    split_index: 0,
+                }],
+                cow_netting: Vec::new(),
+                position_allocations: Vec::new(),
+                net_in_by_token: smallvec![(token_in, amount_in)],
+                net_out_by_token: smallvec![(token_out, U256::from(2_600_000_000u128))],
+                expected_gas_units: 130_000,
+                gas_cost_base: U256::ZERO,
+                gas_cost_out_token: U256::from(100_000u64),
+                net_output_after_gas: U256::from(2_599_900_000u128),
+                price_impact_bps: 5,
+                telemetry: SolverTelemetry::default(),
+            },
+            revm_verified: RevmVerificationState::PendingSimulation,
+        };
+
+        // Strategy with ZERO `call` blocks — candidate executable MUST still derive directly from
+        // `local_cand.plan.legs` instead of failing or misattributing unrelated strategy calls!
+        let empty_calls_hcl = r#"workspace "route_only" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "sequential_source_first"
+}
+asset "weth_base" {
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}
+"#;
+        let source = SourceFile::new(FileId(1), "route_only.hcl", empty_calls_hcl)
+            .map_err(|e| format!("source file: {e}"))?;
+        let program = compile_source(&source, Some(&contracts), &CompileOptions::default())
+            .program
+            .ok_or_else(|| String::from("compile empty_calls_hcl"))?;
+
+        let built = build_local_candidate_executable(&LocalCandidateBuildInput {
+            local_cand: &local_cand,
+            program: &program,
+            snapshot: &snap,
+            contracts: &contracts,
+            chain: Chain::Base,
+            sender,
+            token_in,
+            token_out,
+            amount_in,
+            expires_at: 1_740_000_600,
+        })
+        .map_err(|e| format!("build_local_candidate_executable failed: {e}"))?;
+
+        match built {
+            LocalCandidateExecutable::DirectRawCall {
+                target,
+                selector,
+                calldata,
+                native_value,
+            } => {
+                let expected_router = address!("0x2626664c2603336E57B271c5C0b26F421741e481");
+                if target != expected_router {
+                    return Err(format!(
+                        "expected Base UniswapV3SwapRouter02 {expected_router:#x}, got {target:#x}"
+                    ));
+                }
+                let expected_sel = selector_of(
+                    "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))",
+                );
+                if selector != expected_sel {
+                    return Err(format!("unexpected selector: {selector:x?}"));
+                }
+                if calldata.len() != 4 + 7 * 32 {
+                    return Err(format!("unexpected calldata len: {}", calldata.len()));
+                }
+                if native_value != U256::ZERO {
+                    return Err(format!("expected zero native value, got {native_value}"));
+                }
+            }
+            LocalCandidateExecutable::Multicall3 { .. } => {
+                return Err(String::from(
+                    "single-leg UniV3 candidate should synthesize DirectRawCall",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-case regression test covering pool-frame, input-debit, output-credit, and gas checks"
+    )]
+    fn local_candidate_reconciliation_enforces_pool_frames_input_debit_and_output_credit()
+    -> Result<(), String> {
+        use alloy_primitives::{Address, B256, Bytes as AlloyBytes, address};
+        use hpm_domain::{AssetId, Chain, ProtocolId};
+        use hpm_pool_state::{PoolId, PoolKindTag};
+        use hpm_routing::{
+            RevmVerificationState, RouteCandidate, RoutePlan, SolverTelemetry, SwapLeg, SwapRouter,
+        };
+        use hpm_sim::{CallFrame, CallFrameKind};
+        use smallvec::smallvec;
+
+        use super::{LocalReconcileInput, reconcile_local_candidate_simulation};
+
+        let block_hash = B256::repeat_byte(0x55);
+        let token_out_addr = address!("0x2222222222222222222222222222222222222222");
+        let pool_addr = address!("0x4444444444444444444444444444444444444444");
+        let unrelated_addr = address!("0x5555555555555555555555555555555555555555");
+        let sender = address!("0x1111111111111111111111111111111111111111");
+        let snap = build_test_snapshot_with_uni_v2_and_v3(
+            Chain::EthereumMainnet,
+            block_hash,
+            Address::ZERO,
+            token_out_addr,
+            pool_addr,
+            address!("0x6666666666666666666666666666666666666666"),
+        );
+
+        let token_in = AssetId::native(Chain::EthereumMainnet);
+        let token_out = AssetId::erc20(Chain::EthereumMainnet, token_out_addr);
+        let amount_in = U256::from(1_000_000_000_000_000_000u128);
+        let gross_out = U256::from(1_000_000_000_000_000_000u128);
+        let gas_fee_wei = U256::from(50_000_000_000_000_000u128);
+        let native_debit_total = amount_in.saturating_add(gas_fee_wei);
+
+        let local_cand = RouteCandidate {
+            rank: 1,
+            plan: RoutePlan {
+                source: SwapRouter::LocalConvex,
+                snapshot_block_hash: block_hash,
+                legs: vec![SwapLeg {
+                    pool_id: PoolId(0),
+                    pool_address: pool_addr,
+                    protocol_tag: PoolKindTag::UniV2,
+                    protocol_id: ProtocolId::UniswapV2,
+                    token_in,
+                    token_out,
+                    amount_in,
+                    expected_amount_out: gross_out,
+                    min_amount_out: U256::from(900_000_000_000_000_000u128),
+                    estimated_gas: 150_000,
+                    crossed_ticks: 0,
+                    split_index: 0,
+                }],
+                cow_netting: Vec::new(),
+                position_allocations: Vec::new(),
+                net_in_by_token: smallvec![(token_in, amount_in)],
+                net_out_by_token: smallvec![(token_out, gross_out)],
+                expected_gas_units: 150_000,
+                gas_cost_base: gas_fee_wei,
+                gas_cost_out_token: gas_fee_wei,
+                net_output_after_gas: gross_out.saturating_sub(gas_fee_wei),
+                price_impact_bps: 10,
+                telemetry: SolverTelemetry::default(),
+            },
+            revm_verified: RevmVerificationState::PendingSimulation,
+        };
+
+        let make_frame = |target: Address, committed: bool| CallFrame {
+            depth: 1,
+            kind: CallFrameKind::Call,
+            caller: sender,
+            target,
+            bytecode_address: target,
+            codehash: B256::repeat_byte(0x99),
+            value: U256::ZERO,
+            gas_limit: 200_000,
+            gas_used: 80_000,
+            input: AlloyBytes::new(),
+            output: AlloyBytes::new(),
+            succeeded: committed,
+            committed,
+        };
+
+        let valid_report = build_test_sim_report(
+            Chain::EthereumMainnet,
+            block_hash,
+            sender,
+            token_in,
+            token_out,
+            &format!("-{native_debit_total}"),
+            &format!("+{gross_out}"),
+            150_000,
+            gas_fee_wei,
+        );
+
+        // 1. Unrelated strategy call frame (never calls `pool_addr`) MUST be rejected!
+        let err_missing_pool = reconcile_local_candidate_simulation(&LocalReconcileInput {
+            local_cand: &local_cand,
+            snapshot: &snap,
+            header_block_hash: block_hash,
+            sender,
+            token_in,
+            token_out,
+            expected_amount_in: amount_in,
+            report: &valid_report,
+            call_frames: &[make_frame(unrelated_addr, true)],
+        });
+        if err_missing_pool.is_ok() {
+            return Err(String::from(
+                "unrelated strategy calls that never invoke candidate pool_address MUST be rejected",
+            ));
+        }
+
+        // 2. Reverted / uncommitted pool call frame MUST be rejected!
+        let err_reverted_pool = reconcile_local_candidate_simulation(&LocalReconcileInput {
+            local_cand: &local_cand,
+            snapshot: &snap,
+            header_block_hash: block_hash,
+            sender,
+            token_in,
+            token_out,
+            expected_amount_in: amount_in,
+            report: &valid_report,
+            call_frames: &[make_frame(pool_addr, false)],
+        });
+        if err_reverted_pool.is_ok() {
+            return Err(String::from(
+                "uncommitted candidate pool call frame MUST be rejected",
+            ));
+        }
+
+        // 3. Mismatched sender input debit (half of `amount_in`) MUST be rejected!
+        let half_debit = amount_in
+            .checked_div(U256::from(2u64))
+            .unwrap_or(U256::ZERO)
+            .saturating_add(gas_fee_wei);
+        let wrong_in_report = build_test_sim_report(
+            Chain::EthereumMainnet,
+            block_hash,
+            sender,
+            token_in,
+            token_out,
+            &format!("-{half_debit}"),
+            &format!("+{gross_out}"),
+            150_000,
+            gas_fee_wei,
+        );
+        let err_wrong_in = reconcile_local_candidate_simulation(&LocalReconcileInput {
+            local_cand: &local_cand,
+            snapshot: &snap,
+            header_block_hash: block_hash,
+            sender,
+            token_in,
+            token_out,
+            expected_amount_in: amount_in,
+            report: &wrong_in_report,
+            call_frames: &[make_frame(pool_addr, true)],
+        });
+        if err_wrong_in.is_ok() {
+            return Err(String::from(
+                "mismatched sender input debit MUST be rejected",
+            ));
+        }
+
+        // 4. Zero output credit MUST be rejected!
+        let zero_out_report = build_test_sim_report(
+            Chain::EthereumMainnet,
+            block_hash,
+            sender,
+            token_in,
+            token_out,
+            &format!("-{native_debit_total}"),
+            "0",
+            150_000,
+            gas_fee_wei,
+        );
+        let err_zero_out = reconcile_local_candidate_simulation(&LocalReconcileInput {
+            local_cand: &local_cand,
+            snapshot: &snap,
+            header_block_hash: block_hash,
+            sender,
+            token_in,
+            token_out,
+            expected_amount_in: amount_in,
+            report: &zero_out_report,
+            call_frames: &[make_frame(pool_addr, true)],
+        });
+        if err_zero_out.is_ok() {
+            return Err(String::from("zero sender output credit MUST be rejected"));
+        }
+
+        // 5. Matching pool frame + exact input debit + positive output credit -> Verified with
+        //    after-gas `observed_net_out < gross_out`!
+        let verified = reconcile_local_candidate_simulation(&LocalReconcileInput {
+            local_cand: &local_cand,
+            snapshot: &snap,
+            header_block_hash: block_hash,
+            sender,
+            token_in,
+            token_out,
+            expected_amount_in: amount_in,
+            report: &valid_report,
+            call_frames: &[make_frame(pool_addr, true)],
+        })
+        .map_err(|e| format!("valid local candidate verification failed: {e}"))?;
+        match verified {
+            RevmVerificationState::Verified {
+                observed_net_out,
+                observed_gas_used,
+                ..
+            } => {
+                if observed_gas_used != 150_000 {
+                    return Err(format!("unexpected gas used: {observed_gas_used}"));
+                }
+                if observed_net_out >= gross_out {
+                    return Err(format!(
+                        "observed_net_out ({observed_net_out}) MUST be strictly below gross_out ({gross_out}) after deducting local REVM gas fee"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!("expected Verified state, got {other:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end REVM external-quote receipt + local gas-fairness comparison test"
+    )]
+    fn local_vs_external_quote_charges_gas_fairly_to_both_candidates() -> Result<(), String> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use alloy_primitives::{Bytes as AlloyBytes, address, keccak256};
+        use bytes::Bytes;
+        use hpm_domain::{
+            BorrowAuthority, Bps, ExecutionTarget, HealthBand, MandateMode, MetamorphicPolicy,
+            PlanId, ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate,
+        };
+        use hpm_execution_ir::{
+            LoweredBundle, LoweredPayload, RawCallTx, SealedCodePin, SealedProxyExpectation,
+            SealedTxEnvelope,
+        };
+        use hpm_pool_state::{PoolId, PoolKindTag};
+        use hpm_routing::{
+            ExternalQuoteOptIn, ExternalQuoteSubmission, RevmVerificationState, RouteCandidate,
+            RoutePlan, SolverTelemetry, SwapLeg, SwapRouter, compute_external_calldata_hash,
+        };
+        use hpm_rpc::SnapshotHeader;
+        use hpm_sim::{
+            AssetBasePrice, BaseL1FeeConfig, CallFrame, CallFrameKind, OfflineWitnessDb,
+            OfflineWitnessSnapshot, PostConditionEnforcement, RegistryEnforcement, SimBackendDb,
+            SimulationBlockMode, SimulationRequest, TrackedBalanceQuery,
+            VerifiedExternalQuoteRequest, WitnessMissPolicy, compare_local_vs_external_quote,
+            simulate_verified_external_quote,
+        };
+        use smallvec::smallvec;
+
+        use super::{LocalReconcileInput, reconcile_local_candidate_simulation};
+
+        let block_hash = B256::repeat_byte(0xAB);
+        let sender = address!("0x1111111111111111111111111111111111111111");
+        let coinbase = address!("0x9999999999999999999999999999999999999999");
+        let token_out_addr = address!("0x2222222222222222222222222222222222222222");
+        let pool_addr = address!("0x4444444444444444444444444444444444444444");
+
+        let hdr = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 22_000_000,
+            block_hash,
+            parent_hash: B256::repeat_byte(0xAA),
+            state_root: B256::repeat_byte(0xBB),
+            timestamp: 1_740_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x42)),
+        };
+
+        // 1:1 deep ETH/TOKEN pool so native wei fee converts ~1:1 into output token units.
+        let pool_snap = build_test_snapshot_with_uni_v2_and_v3(
+            Chain::EthereumMainnet,
+            block_hash,
+            Address::ZERO,
+            token_out_addr,
+            pool_addr,
+            address!("0x6666666666666666666666666666666666666666"),
+        );
+
+        let token_in = AssetId::native(Chain::EthereumMainnet);
+        let token_out = AssetId::erc20(Chain::EthereumMainnet, token_out_addr);
+        let amount_in = U256::from(1_000_000_000_000_000_000u128);
+
+        // Local route: slightly HIGHER gross ERC-20 out (1.000 token) but MUCH higher REVM gas fee
+        // (0.200 ETH -> net 0.800 token).
+        let local_gross = U256::from(1_000_000_000_000_000_000u128);
+        let local_high_gas_fee_wei = U256::from(200_000_000_000_000_000u128);
+        let mut local_cand = RouteCandidate {
+            rank: 1,
+            plan: RoutePlan {
+                source: SwapRouter::LocalConvex,
+                snapshot_block_hash: block_hash,
+                legs: vec![SwapLeg {
+                    pool_id: PoolId(0),
+                    pool_address: pool_addr,
+                    protocol_tag: PoolKindTag::UniV2,
+                    protocol_id: ProtocolId::UniswapV2,
+                    token_in,
+                    token_out,
+                    amount_in,
+                    expected_amount_out: local_gross,
+                    min_amount_out: U256::from(700_000_000_000_000_000u128),
+                    estimated_gas: 800_000,
+                    crossed_ticks: 0,
+                    split_index: 0,
+                }],
+                cow_netting: Vec::new(),
+                position_allocations: Vec::new(),
+                net_in_by_token: smallvec![(token_in, amount_in)],
+                net_out_by_token: smallvec![(token_out, local_gross)],
+                expected_gas_units: 800_000,
+                gas_cost_base: local_high_gas_fee_wei,
+                gas_cost_out_token: local_high_gas_fee_wei,
+                net_output_after_gas: local_gross.saturating_sub(local_high_gas_fee_wei),
+                price_impact_bps: 10,
+                telemetry: SolverTelemetry::default(),
+            },
+            revm_verified: RevmVerificationState::PendingSimulation,
+        };
+
+        let local_report = build_test_sim_report(
+            Chain::EthereumMainnet,
+            block_hash,
+            sender,
+            token_in,
+            token_out,
+            &format!("-{}", amount_in.saturating_add(local_high_gas_fee_wei)),
+            &format!("+{local_gross}"),
+            800_000,
+            local_high_gas_fee_wei,
+        );
+        let local_frames = [CallFrame {
+            depth: 1,
+            kind: CallFrameKind::Call,
+            caller: sender,
+            target: pool_addr,
+            bytecode_address: pool_addr,
+            codehash: B256::repeat_byte(0x77),
+            value: U256::ZERO,
+            gas_limit: 900_000,
+            gas_used: 750_000,
+            input: AlloyBytes::new(),
+            output: AlloyBytes::new(),
+            succeeded: true,
+            committed: true,
+        }];
+        local_cand.revm_verified = reconcile_local_candidate_simulation(&LocalReconcileInput {
+            local_cand: &local_cand,
+            snapshot: &pool_snap,
+            header_block_hash: block_hash,
+            sender,
+            token_in,
+            token_out,
+            expected_amount_in: amount_in,
+            report: &local_report,
+            call_frames: &local_frames,
+        })
+        .map_err(|e| format!("reconcile local failed: {e}"))?;
+
+        // External 1inch route: LOWER gross ERC-20 out (0.900 token < local's 1.000 gross!)
+        // but MUCH lower REVM gas (~45k gas at 1 gwei = ~0.000045 ETH -> net ~0.899955 token > local's 0.800 net!).
+        let ext_gross = U256::from(900_000_000_000_000_000u128);
+        let payable_erc20_bytes: Vec<u8> = vec![
+            0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x70, 0xa0, 0x82, 0x31, 0x14, 0x60, 0x17,
+            0x57, 0x60, 0x24, 0x35, 0x60, 0x04, 0x35, 0x55, 0x00, 0x5b, 0x60, 0x04, 0x35, 0x54,
+            0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let set_bal_sel: [u8; 4] = [0xe3, 0x04, 0x43, 0xbc];
+        let mut ext_cd = Vec::with_capacity(68);
+        ext_cd.extend_from_slice(&set_bal_sel);
+        ext_cd.extend_from_slice(&[0u8; 12]);
+        ext_cd.extend_from_slice(sender.as_slice());
+        ext_cd.extend_from_slice(&ext_gross.to_be_bytes::<32>());
+        let token_codehash = keccak256(&payable_erc20_bytes);
+
+        let mut witness = OfflineWitnessSnapshot::pinned_to(hdr);
+        witness.insert_eoa(sender, U256::from(10_000_000_000_000_000_000u128), 0);
+        witness.insert_empty_account(coinbase);
+        witness.insert_contract(token_out_addr, &payable_erc20_bytes, U256::ZERO, 1);
+
+        let mut chains = BTreeSet::new();
+        chains.insert(Chain::EthereumMainnet);
+        let mut protocols = BTreeSet::new();
+        protocols.insert(ProtocolId::UniswapV2);
+        let health = HealthBand::new(15_000, 500, 12_000, BorrowAuthority::Forbidden)
+            .map_err(|e| format!("health: {e}"))?;
+        let mandate = RiskMandate {
+            name: String::from("fair-gas-compare-mandate"),
+            chains,
+            protocols,
+            max_slippage_bps: Bps::new(2_500).map_err(|e| format!("bps: {e}"))?,
+            max_drain_bps: Bps::new(2_500).map_err(|e| format!("bps: {e}"))?,
+            health,
+            mode: MandateMode::Passive,
+            raw_calldata: RawCalldataPolicy::Allowed,
+            metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+        };
+        let mut verified_codehashes = BTreeMap::new();
+        verified_codehashes.insert(token_out_addr, token_codehash);
+        let ext_raw_tx = RawCallTx {
+            to: token_out_addr,
+            value: amount_in,
+            call_data: Bytes::from(ext_cd.clone()),
+        };
+        let ext_sealed_tx = SealedTxEnvelope {
+            to: token_out_addr,
+            value: amount_in,
+            nonce: 0,
+            data: Bytes::from(ext_cd.clone()),
+        };
+        let ext_bundle = LoweredBundle {
+            bundle_id: 999,
+            program_id: ProgramId(B256::repeat_byte(0x10)),
+            wave: 0,
+            required_boundaries: Vec::new(),
+            chain: Chain::EthereumMainnet,
+            target: ExecutionTarget::RawCalldata,
+            sender,
+            executor: sender,
+            target_address: token_out_addr,
+            native_value: amount_in,
+            nonce: 0,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            gas_limit: 200_000,
+            block_ref: hdr.to_block_ref(),
+            verified_codehashes,
+            verified_impl_codehashes: BTreeMap::new(),
+            sealed_code_pins: vec![SealedCodePin {
+                address: token_out_addr,
+                expected_runtime_codehash: token_codehash,
+                invoked_selectors: vec![set_bal_sel],
+                proxy: SealedProxyExpectation::None,
+            }],
+            mandate_hash: mandate.canonical_hash(),
+            expires_at_unix_secs: hdr.timestamp.saturating_add(600),
+            transactions: vec![ext_sealed_tx],
+            postcondition_commitment: None,
+            payload: LoweredPayload::RawCalldata {
+                txs: vec![ext_raw_tx],
+            },
+        };
+
+        let mut allowed_recipients = BTreeSet::new();
+        allowed_recipients.insert(sender);
+        allowed_recipients.insert(token_out_addr);
+        let mut asset_prices = BTreeMap::new();
+        asset_prices.insert(token_in, AssetBasePrice::one());
+        asset_prices.insert(token_out, AssetBasePrice::one());
+
+        let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| String::from("missing workspace root"))?;
+        let contracts =
+            hpm_registry::ContractRegistry::load_from_dir(&manifest_root.join("contracts"))
+                .map_err(|e| format!("load contracts: {e}"))?;
+
+        let sim_req = SimulationRequest {
+            plan_id: PlanId(B256::repeat_byte(0x20)),
+            header: hdr,
+            block_mode: SimulationBlockMode::HistoricalReplay,
+            beneficiary: coinbase,
+            prevrandao: B256::repeat_byte(0x42),
+            base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
+            mandate,
+            base_currency: token_in,
+            expected_execution_id: None,
+            postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
+            registry_enforcement: RegistryEnforcement::RequireManifestForCertification,
+            registry: Some(&contracts),
+            contract_checks: Vec::new(),
+            tracked_balances: vec![TrackedBalanceQuery {
+                account: sender,
+                token: token_out_addr,
+            }],
+            tracked_allowances: Vec::new(),
+            allowed_spenders: BTreeSet::new(),
+            allowed_recipients,
+            managed_accounts: BTreeSet::new(),
+            void_return_erc20_allowlist: BTreeSet::new(),
+            expected_safe_module: None,
+            asset_prices,
+            realizable_unwind_override_base: None,
+            health_readings: Vec::new(),
+            health_probes: Vec::new(),
+            expected_outputs: Vec::new(),
+            max_call_frames: 128,
+        };
+
+        let verified_ext = simulate_verified_external_quote(VerifiedExternalQuoteRequest {
+            bundle: &ext_bundle,
+            sim_request: &sim_req,
+            backend: SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+                witness,
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            )),
+            snapshot: &pool_snap,
+            quoted_target: token_out_addr,
+            quoted_calldata: &ext_cd,
+            recipient: sender,
+            input_token: token_in,
+            output_token: token_out,
+            expected_input_amount: amount_in,
+        })
+        .map_err(|e| format!("simulate_verified_external_quote failed: {e}"))?;
+
+        let submission = ExternalQuoteSubmission {
+            source: SwapRouter::ExternalOneInchV6,
+            snapshot_block_hash: block_hash,
+            token_in,
+            token_out,
+            amount_in,
+            target: token_out_addr,
+            calldata_hash: compute_external_calldata_hash(&ext_cd),
+            quoted_gross_out: ext_gross,
+            quoted_gas_units: 60_000,
+            quote_latency_us: 15_000,
+            block_delta: 0,
+        };
+
+        let cmp = compare_local_vs_external_quote(
+            &local_cand,
+            &submission,
+            Some(&verified_ext.receipt),
+            ExternalQuoteOptIn::AllowedOneInchV6,
+        )
+        .map_err(|e| format!("compare_local_vs_external_quote failed: {e}"))?;
+
+        if cmp.selected_winner != SwapRouter::ExternalOneInchV6 {
+            return Err(format!(
+                "local route with higher gross out ({local_gross}) but much higher REVM gas ({local_high_gas_fee_wei}) MUST lose fairly to lower-gas ExternalOneInchV6 (local_net={}, ext_net={})",
+                cmp.local_net_out, cmp.external_net_out
+            ));
+        }
+        if cmp.local_net_out >= local_gross {
+            return Err(format!(
+                "local_net_out ({}) must deduct local REVM gas from local_gross ({local_gross})",
+                cmp.local_net_out
+            ));
+        }
+        if cmp.external_net_out <= cmp.local_net_out {
+            return Err(format!(
+                "expected external_net_out ({}) > local_net_out ({})",
+                cmp.external_net_out, cmp.local_net_out
+            ));
+        }
         Ok(())
     }
 }
