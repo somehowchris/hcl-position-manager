@@ -668,16 +668,16 @@ Branch `feat/ds-36-hydration` · lane ROUTE · requires PR-10 (for 36.3 only; 36
 
 Branch `feat/ds-37-hcl-receipts-venues` · lane HCL · requires PR-18 · ≈2,500 lines · no fork proof · parallel: (37.1 ∥ 37.2 ∥ 37.3) → 37.4.
 
-- [ ] 37.1 **Receipt rules, discovery and NFT custody reads.** Owns `crates/hpm-hcl/src/provider/receipt.rs` (new), `crates/hpm-hcl/src/provider/discover.rs` (new), `crates/hpm-hcl/src/resolve.rs` (receipt rules), `crates/hpm-hcl/src/observe.rs` (`discover`, `owned_ids` and custody layers). In: §3.3 `Binds`, `YieldsDiscovered`, `Discover`, `owned_ids`; §3.4 "Yield asset forms"; §5.1 observation steps 4 and 5; DD-40, DD-45. Deps: PR-18.
+- [x] 37.1 **Receipt rules, discovery and NFT custody reads.** Owns `crates/hpm-hcl/src/provider/receipt.rs` (new), `crates/hpm-hcl/src/provider/discover.rs` (new), `crates/hpm-hcl/src/resolve.rs` (receipt rules), `crates/hpm-hcl/src/observe.rs` (`discover`, `owned_ids` and custody layers). In: §3.3 `Binds`, `YieldsDiscovered`, `Discover`, `owned_ids`; §3.4 "Yield asset forms"; §5.1 observation steps 4 and 5; DD-40, DD-45. Deps: PR-18.
   Tests: `erc721_minted` only in `binds`; the four asset forms compile and anything else is `E3107`; unknown event or field `E3103`; `log.*` outside its block `E4102`; a bound resource with `create` and no `discover` is `E2111`; `owned_ids` expands to a `ReadKind::Logs` scan plus `ownerOf` checks; the custody layer emits `getApproved`, the incremental `ApprovalForAll` scan and `isApprovedForAll` per known operator. Verify: `cargo nextest run -p hpm-hcl --locked -E 'binary(provider_v2)'`.
   Done: `ReceiptRules` produced by the resolver; `binds`, `yields_discovered`, `discover` and `owned_ids` leave `E1212`.
-- [ ] 37.2 **Venues.** Owns `crates/hpm-hcl/src/provider/venue.rs` (new). In: §3.3 `Venue`; §9.3. Deps: PR-18.
+- [x] 37.2 **Venues.** Owns `crates/hpm-hcl/src/provider/venue.rs` (new). In: §3.3 `Venue`; §9.3. Deps: PR-18.
   Tests: command layouts parse to `DynSolType`; `forbidden_flags` must exclude the allow-revert bit; per-leg venues; `pool_kinds` and command `pool_kind` are kept as opaque slugs; `twap`, `fee_cap_ppm` and `eligibility` templates instantiate per pool and decode into `VenueFacts` (a revert is `Unavailable`; `eligible` applies the `EligibilityPredicate`); *(rev 5.1)* a `twap` template pinned `clone_of(c)` reads the pool's and `c`'s code at the same block (design §5.1 step 3). Verify: as 37.1.
   Done: `ProviderLibrary::{venues, venue_seeds, venue_reads, decode_venue_reads}`.
-- [ ] 37.3 **CL attribute types.** Owns `crates/hpm-hcl/src/provider/schema.rs`, `crates/hpm-hcl/src/v2/desired.rs` (attribute values). In: §3.3 `AttrType`, `FundingSplit`; §9.5. Deps: PR-18.
+- [x] 37.3 **CL attribute types.** Owns `crates/hpm-hcl/src/provider/schema.rs`, `crates/hpm-hcl/src/v2/desired.rs` (attribute values). In: §3.3 `AttrType`, `FundingSplit`; §9.5. Deps: PR-18.
   Tests: `pool_key` and `tick_range`; `funding = clmm_pair` exposes `plan.amount0` and `plan.amount1` from `RequestQuantity::{Pair, PairBucket}`; `absorbs = [token0, token1]` evaluates to `AbsorbTarget::Pair`; bound identity with `id_type`. Verify: `cargo nextest run -p hpm-hcl --locked`.
   Done: these types leave `E1212`.
-- [ ] 37.4 **Swap groups in the binder.** Owns `crates/hpm-hcl/src/bind.rs`, `crates/hpm-hcl/tests/sessions_v2_swap.rs` (new). In: §5.1 "Binding". Deps: 37.2, 37.3.
+- [x] 37.4 **Swap groups in the binder.** Owns `crates/hpm-hcl/src/bind.rs`, `crates/hpm-hcl/tests/sessions_v2_swap.rs` (new). In: §5.1 "Binding". Deps: 37.2, 37.3.
   Tests: a `SwapGroup` becomes a `SwapBatchSpec` (batch venue, commands chosen by the leg's `PoolKindSlug`) or per-leg `BoundCall`s; a `WrapNative` leg becomes the `weth` venue's `deposit()` call. Verify: as 37.1.
   Done: swap groups leave `E1212`.
 
@@ -685,16 +685,16 @@ Branch `feat/ds-37-hcl-receipts-venues` · lane HCL · requires PR-18 · ≈2,50
 
 Branch `feat/ds-38-provider-aero-cl` · lane HCL · requires PR-37, PR-07, PR-10 · ≈1,800 lines · no fork proof · parallel: (38.1 ∥ 38.3) → 38.2 → 38.4.
 
-- [ ] 38.1 **aero provider and Metarouter venue.** Owns `protocols/aero/provider.hcl` (new; protocol, contracts, interfaces, venue). In: §9.3; Appendix A.1, A.2; DD-33. Deps: PR-37, PR-07, PR-10, PR-36 (fee-cap selector).
+- [x] 38.1 **aero provider and Metarouter venue.** Owns `protocols/aero/provider.hcl` (new; protocol, contracts, interfaces, venue). In: §9.3; Appendix A.1, A.2; DD-33. Deps: PR-37, PR-07, PR-10, PR-36 (fee-cap selector).
   Tests: covered by 38.4. Verify: `cargo run --locked -p xtask -- verify-protocols`.
   Done: full 32-byte hashes; command `0x08` marked proven by PR-10; `twap` and `fee_cap_ppm` templates as proven by PR-10 and PR-36; the Metaquoter is pinned but not referenced.
-- [ ] 38.2 **`aero.cl_position`.** Owns `protocols/aero/provider.hcl` (resource). In: §9.5; §6.2 aero CL rows; DD-26, DD-40. Deps: 38.1.
+- [x] 38.2 **`aero.cl_position`.** Owns `protocols/aero/provider.hcl` (resource). In: §9.5; §6.2 aero CL rows; DD-26, DD-40. Deps: 38.1.
   Tests: covered by 38.4. Verify: as 38.1.
   Done: create, `update "staked"`, increase and decrease by unstake-modify-restake (each declaring the emissions paid by `gauge.withdraw`), harvest, destroy, import with gauge membership, `discover` over owned and staked NFTs matching the pool key and range; every action declares `reversibility`.
-- [ ] 38.3 **Uniswap v3 and WETH venues.** Owns `protocols/uniswap_v3/provider.hcl` (new), `protocols/weth/provider.hcl` (new). In: §9.7; DD-33. Deps: PR-37.
+- [x] 38.3 **Uniswap v3 and WETH venues.** Owns `protocols/uniswap_v3/provider.hcl` (new), `protocols/weth/provider.hcl` (new). In: §9.7; DD-33. Deps: PR-37.
   Tests: covered by 38.4. Verify: as 38.1.
   Done: `uniswap_v3` 2.0.0 `swap_router02` with its `twap`, `weth` 2.0.0 `wrap` (`LegKind::WrapNative`); the v1 `protocol.hcl` files, and therefore every importer's pin, unchanged.
-- [ ] 38.4 **Pins and tests.** Owns `protocols/manifest.toml`, `crates/hpm-hcl/tests/desired_v2_aero_cl.rs` (new), `crates/hpm-hcl/tests/sessions_v2_aero_cl.rs` (new), `crates/hpm-hcl/tests/fixtures/v2/aero-cl.hcl` (new), generated catalogs (`fixtures/ui/**`, `protocols-catalog.json`; regenerated). Deps: 38.2, 38.3.
+- [x] 38.4 **Pins and tests.** Owns `protocols/manifest.toml`, `crates/hpm-hcl/tests/desired_v2_aero_cl.rs` (new), `crates/hpm-hcl/tests/sessions_v2_aero_cl.rs` (new), `crates/hpm-hcl/tests/fixtures/v2/aero-cl.hcl` (new), generated catalogs (`fixtures/ui/**`, `protocols-catalog.json`; regenerated). Deps: 38.2, 38.3.
   Tests: a CL strategy fixture compiles; canned observation of a staked and an unstaked position; discovery of an unbound matching NFT. Verify: `cargo run --locked -p xtask -- protocols pin --check && cargo run --locked -p xtask -- verify-protocols && cargo nextest run -p hpm-hcl --locked`; `G-UI`; `G-DOCS`.
   Done: pre-merger and other v1 modules byte-identical and still declare no resource; examples 02 and 03 compile unchanged.
 
@@ -723,7 +723,7 @@ Branch `feat/ds-40-swapbatch-proceeds` · lanes LOW ∥ SIM ∥ PROOF · require
 - [ ] 40.1 **Swap-batch encoder.** Owns `crates/hpm-lowering/src/swap_batch.rs` (new), `v2.rs` (dispatch line). In: §5.8 "Swap batches"; §6.2 Metarouter row. Deps: PR-23, PR-37.
   Tests: command bytes for the spike-step-9 layout (golden); the allow-revert flag is unrepresentable; recipient and owner are always the holder; balance checks come last; per-leg venue calls. Verify: `cargo nextest run -p hpm-lowering --locked -E 'test(swap_batch)'`.
   Done: `encode_swap_batch`.
-- [ ] 40.2 **Shared log decoder.** Owns `crates/hpm-execution-ir/src/model/receipt_decode.rs` (new), `crates/hpm-execution-ir/Cargo.toml` (`alloy-dyn-abi`; `alloy-json-abi` arrives with task 13.1; design §2.2). In: §5.3.5 rules, *(rev 5.1)* "Swap surplus"; §5.9 "Proceeds". Deps: PR-13.
+- [x] 40.2 **Shared log decoder.** Owns `crates/hpm-execution-ir/src/model/receipt_decode.rs` (new), `crates/hpm-execution-ir/Cargo.toml` (`alloy-dyn-abi`; `alloy-json-abi` arrives with task 13.1; design §2.2). In: §5.3.5 rules, *(rev 5.1)* "Swap surplus"; §5.9 "Proceeds". Deps: PR-13.
   Tests: exactly one ERC-721 mint for `binds`; filters (another token id or a non-holder recipient → `E7105`); `native_alias`; `program_assets`; surplus above `enforced_min`; *(rev 5.1)* one `SwapSurplus` per output token of the receipt: only `Transfer` logs to the holder from a swap sender that no `YieldRule` books are counted (a claim's AERO transfer in the same receipt is not), and `amount` subtracts the `enforced_min` of every `OutputRule` of that token. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(receipt_decode)'`.
   Done: pure `decode_logs`, used by the runtime (PR-42) and the simulator (40.3), because `hpm-sim` cannot depend on `hpm-runtime`; *(rev 5.1)* it takes the executable's swap senders (callers pass an empty set where no `OutputRule` applies, such as a harvest preview).
 - [ ] 40.3 **Projected proceeds and position valuation.** Owns `crates/hpm-sim/src/{proceeds.rs (new),decode.rs,guards.rs,pipeline/report.rs}`. In: §5.9 "Proceeds"; SIM-10, SIM-11. Deps: 40.2, PR-26.

@@ -2292,7 +2292,7 @@
       }
     ],
     "manifest_contracts_count": 191,
-    "module_count": 37,
+    "module_count": 40,
     "modules": [
       {
         "depends_on": [
@@ -2349,6 +2349,18 @@
           "aave_v4"
         ],
         "sha256": "7272d0de7c2914ae78867c792d56e0c492f678c3c1aab0ea0414cdd3fb51e936",
+        "version": "1.0.0"
+      },
+      {
+        "depends_on": [],
+        "id": "provider_aero",
+        "import_snippet": "module \"aero\" {\n  source  = \"protocols/aero/provider.hcl\"\n  version = \"1.0.0\"\n  sha256  = \"sha256:a9b9bddb9e1136568e90f044cb7c535964c021f855292a4db840842487463500\"\n}",
+        "kind": "provider",
+        "path": "protocols/aero/provider.hcl",
+        "protocols": [
+          "aero"
+        ],
+        "sha256": "a9b9bddb9e1136568e90f044cb7c535964c021f855292a4db840842487463500",
         "version": "1.0.0"
       },
       {
@@ -2760,6 +2772,18 @@
         "version": "1.0.0"
       },
       {
+        "depends_on": [],
+        "id": "provider_uniswap_v3",
+        "import_snippet": "module \"uniswap_v3\" {\n  source  = \"protocols/uniswap_v3/provider.hcl\"\n  version = \"2.0.0\"\n  sha256  = \"sha256:e20bb7a06d28f19e701afd3f070fedd2d170bf75e4f4bef7ecb7d3743d280d8a\"\n}",
+        "kind": "provider",
+        "path": "protocols/uniswap_v3/provider.hcl",
+        "protocols": [
+          "uniswap_v3"
+        ],
+        "sha256": "e20bb7a06d28f19e701afd3f070fedd2d170bf75e4f4bef7ecb7d3743d280d8a",
+        "version": "2.0.0"
+      },
+      {
         "depends_on": [
           "protocols/archetypes/uniswap_v4.hcl",
           "protocols/weth/protocol.hcl"
@@ -2815,15 +2839,28 @@
         ],
         "sha256": "4adc8b1dc866bd3ba27a47cfdecf69bae7124b86e2f578a0c90949c2a5c5e12b",
         "version": "1.0.0"
+      },
+      {
+        "depends_on": [],
+        "id": "provider_weth",
+        "import_snippet": "module \"weth\" {\n  source  = \"protocols/weth/provider.hcl\"\n  version = \"2.0.0\"\n  sha256  = \"sha256:b6824a84fe4462c9317cc8c78d349a835b40a6318191c39cb08abf5bd633e50a\"\n}",
+        "kind": "provider",
+        "path": "protocols/weth/provider.hcl",
+        "protocols": [
+          "weth"
+        ],
+        "sha256": "b6824a84fe4462c9317cc8c78d349a835b40a6318191c39cb08abf5bd633e50a",
+        "version": "2.0.0"
       }
     ],
-    "protocol_count": 59,
+    "protocol_count": 60,
     "protocol_module_count": 21,
     "protocols": [
       "aave_v2",
       "aave_v3",
       "aave_v4",
       "across_v3",
+      "aero",
       "aerodrome_slipstream",
       "aerodrome_v2",
       "aura",
