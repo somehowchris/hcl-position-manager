@@ -1097,7 +1097,7 @@ fn drop_binding(
 
 /// Whether a pending record in `state` may still settle: it is written, exported, broadcast or
 /// included.
-const fn in_flight(state: &PendingState) -> bool {
+pub(super) const fn in_flight(state: &PendingState) -> bool {
     matches!(
         state,
         PendingState::Written { .. }
@@ -1202,7 +1202,7 @@ pub(super) fn holder_earmark(
 }
 
 /// Releases every reservation `run` holds.
-fn release_held(
+pub(super) fn release_held(
     earmarks: &mut redb::Table<'_, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
     run: RunId,
 ) -> Result<(), StateError> {
