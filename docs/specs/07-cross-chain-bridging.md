@@ -114,7 +114,7 @@ pub struct BridgeQuote {
 ### 3.1 Pure-RPC Fee & Capacity Quoting Rules
 - **Stargate v2 / CCIP / Hyperlane / Native OP Stack / Superchain**: Fee and capacity quotes are read **100% onchain via `erpc`** (`quoteOFT`/`quoteSend`, `Router.getFee`, `quoteDispatch`, destination pool liquidity `balanceOf` / `poolCap`).
 - **Across v3 / Everclear / CCTP v2 Fast**: Base bridge fees, caps, and minimum output bounds are computed deterministically from onchain `SpokePool` / `HubPool` utilization & fee parameters read via `erpc` (with optional CLI relayer-fee hint strictly bounded by user `max_fee_bps` and enforced onchain by `outputAmount` inside `depositV3`!).
-- Every `BridgeQuote` includes exact lowered `execution_calls` so `hpm-sim` simulates the source lock/burn transaction locally in REVM 42 **before** presenting the pre-execution screen to the user.
+- Every `BridgeQuote` includes exact lowered `execution_calls` so `hpm-sim` simulates the source lock/burn transaction locally in REVM 43 **before** presenting the pre-execution screen to the user.
 
 ---
 
@@ -194,7 +194,7 @@ Every bridge edge introduces an explicit **`AsyncBoundary(BoundaryId)`** in `Exe
 2. **`AsyncExecutionStrategy::SequentialSourceFirst` (ALTERNATIVE)**:
    - Execute ONLY source chain atomics + bridge tx now; hold ALL destination chain atomics until `SettledReserved`. Eliminates cross-leg coordination conflicts at the cost of higher end-to-end latency.
 3. **Mandatory Post-Async Re-Simulation & Re-Approval Gate (BOTH Modes)**:
-   - When `ArrivalVerifier` commits `SettledReserved { actual_delivered_amount, dst_block_hash }`, `hpm-runtime` hydrates fresh destination state via `erpc`, re-optimizes downstream swaps for `actual_delivered_amount`, lowers exact destination bytes (`new ExecutionId`), simulates locally in REVM 42 (`BaseEvmFactory` / `EthEvmFactory`), and pauses for **explicit user approval** before `hpm-exec` broadcasts!
+   - When `ArrivalVerifier` commits `SettledReserved { actual_delivered_amount, dst_block_hash }`, `hpm-runtime` hydrates fresh destination state via `erpc`, re-optimizes downstream swaps for `actual_delivered_amount`, lowers exact destination bytes (`new ExecutionId`), simulates locally in REVM 43 (`BaseEvmFactory` / `EthEvmFactory`), and pauses for **explicit user approval** before `hpm-exec` broadcasts!
    - If the user declines or the approval expires (`E8010`), the saga transitions cleanly to `RecoverableCustodyHold` (delivered funds remain safely in the user's destination custody account, resumable anytime via `hpm status --resume <run_id>`). If no bridge corridor meets `max_fee_bps` and `max_latency_secs`, `hpm-bridge` returns `E6020`.
 
 ---

@@ -150,7 +150,7 @@ To power the **Historical Analytics Dashboard** (`hpm analyze --address <addr> -
 
 1. **2-Line eRPC Swap-In**: Start a self-hosted Reth Mainnet node (`:8545`) and/or Base-Reth node (`:9545`) and uncomment `local-reth-mainnet` / `local-reth-base` in `infra/erpc/erpc.yaml`. eRPC's rolling latency & error scorer (`scoreMetricsWindowSize: 10s`) immediately promotes local nodes to #1 while transparently failing over to public nodes during node upgrades or restarts!
 2. **Reth `v2.9.0` / `v2.11.0` `evm2` Isolation (GPT-6.2 Advisory)**:
-   - Core workspace crates (`hpm-sim`, `hpm-rpc`, `hpm-runtime`) remain pinned to the qualified `revm =42.0.1` / `alloy-evm =0.38.0` / `base-common-evm 1.4.2` (`5034ef80`) family and communicate with Reth strictly over JSON-RPC / IPC via `erpc`.
+   - Core workspace crates (`hpm-sim`, `hpm-rpc`, `hpm-runtime`) remain pinned to the qualified `revm =43.0.3` / `alloy-evm =0.39.0` / `base-common-evm` at `base/base` `990694f` family (decision D4; the `revm =42.0.1` / `alloy-evm =0.38.0` / `5034ef80` family before) and communicate with Reth strictly over JSON-RPC / IPC via `erpc`.
    - Future direct-state Reth Execution Extensions live strictly inside isolated workspaces `integrations/hpm-reth-mainnet` and `integrations/hpm-reth-base` (separate `Cargo.lock` files avoiding `reth-mdbx-sys` link collisions and insulating core simulation crates from Reth's upstream `evm2` migration).
 
 ---

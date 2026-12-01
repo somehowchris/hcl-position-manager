@@ -12,6 +12,13 @@
 //!   or on `PATH` vouches for them.
 //! - **The Base fork RPC** ([`base_fork_url`]), never publicnode by default.
 //! - **One fork block per scenario** ([`ForkScenario`], the pin table).
+//! - **The contracts the fact proofs call** ([`base`]): address and runtime codehash at
+//!   [`BASE_DENIM_PIN`], each checked live before use ([`PinnedContract::check_live`]). Until
+//!   PR-31 switches the funding legs to registry ids, these rows are the fact proofs' only source
+//!   of addresses (design §11.3).
+//! - **What the fact proofs measured** ([`measured`]): protocol limits, fee yield per unit of
+//!   volume and the DS-4 fixture's threshold advance, each re-checked by the proof that measured
+//!   it.
 //!
 //! Unit tests read `install.sh`, `verify.sh` and the fork-proof workflow, so the pins cannot drift
 //! from them. The workflow keys its RPC cache by this file's hash, so a new or changed pin starts
@@ -27,10 +34,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use alloy_primitives::{B256, b256};
+use alloy_primitives::{Address, B256, b256, keccak256};
 use sha2::{Digest, Sha256};
 
 use crate::error::ForkProofError;
+use crate::harness::EphemeralAnvilHarness;
 use crate::node::{ANVIL_EXECUTABLE, AnvilLaunchConfig, LaunchRefusal, PinnedForkBlock};
 
 /// A node build, pinned by release tag, reported version, source commit and the SHA-256 of its
@@ -147,6 +155,10 @@ pub const BASE_DENIM_PIN: PinnedForkBlock = PinnedForkBlock::new(
     b256!("0xfbf9b043a790852a2e559b541280efb730538798737d7f8956bd0faa17675d0e"),
 );
 
+/// The timestamp of [`BASE_DENIM_PIN`] (`eth_getBlockByNumber` on Base): the fact proofs check it
+/// at the fork's head, and the offline week math starts from it.
+pub const BASE_DENIM_PIN_TIMESTAMP: u64 = 1_796_027_335;
+
 /// A live fork-proof scenario. The match in [`Self::block`] is the pin table: one row per
 /// scenario, each named after the test binary `G-FORK(<binary>)` runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -160,6 +172,16 @@ pub enum ForkScenario {
     /// `tests/b20_read_parity.rs`: B20 reads in `hpm-sim` against `eth_call` (design §5.9,
     /// Appendix A.5).
     B20ReadParity,
+    /// The live smoke of the funding legs in `src/funding.rs` (design §11.3, task 10.1).
+    FundingSmoke,
+    /// The live fee accrual by a trader key in `src/accrual.rs` (design §11.3, task 10.2).
+    FeeAccrual,
+    /// `tests/ds4b_aero_stake_facts.rs`: the `sAERO` stake facts from fresh keys (design §9.4,
+    /// §11.8, task 10.3).
+    Ds4bAeroStakeFacts,
+    /// `tests/ds3_aero_cl_facts.rs`: the post-merger CL gauge facts and the DS-4 fixture's
+    /// threshold advance (design §9.5, §11.8, task 10.4).
+    Ds3AeroClFacts,
 }
 
 impl ForkScenario {
@@ -167,7 +189,12 @@ impl ForkScenario {
     #[must_use]
     pub const fn block(self) -> PinnedForkBlock {
         match self {
-            Self::HarnessNode | Self::B20ReadParity => BASE_DENIM_PIN,
+            Self::HarnessNode
+            | Self::B20ReadParity
+            | Self::FundingSmoke
+            | Self::FeeAccrual
+            | Self::Ds4bAeroStakeFacts
+            | Self::Ds3AeroClFacts => BASE_DENIM_PIN,
         }
     }
 
@@ -198,6 +225,649 @@ impl ForkScenario {
             resolve_fork_cache_dir(env)?,
         ))
     }
+}
+
+/// A contract a live fork proof calls, pinned by its runtime codehash at [`BASE_DENIM_PIN`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PinnedContract {
+    /// Name for proof logs and errors.
+    pub name: &'static str,
+    /// Address on Base.
+    pub address: Address,
+    /// `keccak256` of the runtime code at the pin block.
+    pub codehash: B256,
+}
+
+impl PinnedContract {
+    /// The contract `name` at `address` whose runtime code hashes to `codehash`.
+    #[must_use]
+    pub const fn new(name: &'static str, address: Address, codehash: B256) -> Self {
+        Self {
+            name,
+            address,
+            codehash,
+        }
+    }
+
+    /// Reads the contract's code at `harness`'s head and checks that it hashes to
+    /// [`Self::codehash`]; a proof calls this before it uses the address (design §11.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::AssertionFailed`] when the code differs from the pin, and
+    /// [`ForkProofError::Rpc`] when the head or the code cannot be read.
+    pub async fn check_live(&self, harness: &EphemeralAnvilHarness) -> Result<(), ForkProofError> {
+        let head = harness.latest_header().await?;
+        let code = harness
+            .erpc()
+            .get_code_pinned_uncached(&head, self.address)
+            .await?;
+        let found = keccak256(code.as_ref());
+        if found == self.codehash {
+            Ok(())
+        } else {
+            Err(ForkProofError::AssertionFailed {
+                detail: format!(
+                    "{} at {} has codehash {found} at block {}, not the pinned {}",
+                    self.name, self.address, head.block_number, self.codehash
+                ),
+            })
+        }
+    }
+}
+
+/// The Base contracts the fact proofs and their funding legs call, with their codehashes at
+/// [`BASE_DENIM_PIN`] (design Appendix A; the clones' codehashes are Appendix A.2's).
+pub mod base {
+    use alloy_primitives::{B256, address, b256};
+
+    use super::PinnedContract;
+
+    /// Runtime codehash of every EIP-1167 clone of the post-merger CL pool implementation.
+    pub const CL_POOL_CLONE_CODEHASH: B256 =
+        b256!("0x55e3735acd886d76160bfd959db31dd476e73e46e8a0d70ac36e4c53ef5a2a45");
+
+    /// Runtime codehash of every B20 precompile token: the single byte `0xef`.
+    pub const B20_CODEHASH: B256 =
+        b256!("0x309b8896ee4c1ff7ec1966155373dee42663b6b40c3fedc70ba501684848d2a3");
+
+    /// The post-merger CL pool implementation every CL pool clones (Appendix A.1).
+    pub const CL_POOL_IMPLEMENTATION: PinnedContract = PinnedContract::new(
+        "CL pool implementation",
+        address!("0x1642634C8CB1C9f1B84c9a1a08534F8c3F4E89f8"),
+        b256!("0x041172c7cbffc45627f9dd52727a0124cd6eeb2b5830ab392df54f71a6948693"),
+    );
+
+    /// WETH9, the OP-stack predeploy.
+    pub const WETH9: PinnedContract = PinnedContract::new(
+        "WETH9",
+        address!("0x4200000000000000000000000000000000000006"),
+        b256!("0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c"),
+    );
+
+    /// USDC (the proxy's code).
+    pub const USDC: PinnedContract = PinnedContract::new(
+        "USDC",
+        address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+        b256!("0xa6705a10bb756b5dea144591118be77d7af0c3eee3bf2dfe2583dcb0364fefab"),
+    );
+
+    /// AERO, the aero.xyz token (Appendix A.1).
+    pub const AERO: PinnedContract = PinnedContract::new(
+        "AERO",
+        address!("0x3f5bF3EdAc59d650D8fDf9657a71F2f904A3a4Ee"),
+        b256!("0x4a7a844a493b672816a8adadf8500083dd100dd25976803f3964c079a819d0b9"),
+    );
+
+    /// `NVDAc`, a B20 tokenized stock and `yNVDAc`'s accounting token (Appendix A.5).
+    pub const NVDAC: PinnedContract = PinnedContract::new(
+        "NVDAc",
+        address!("0xb20000000000000000000078ee7ce2fE4908108C"),
+        B20_CODEHASH,
+    );
+
+    /// Uniswap v3 `SwapRouter02`, the funding leg's WETH to USDC router (design §11.3).
+    pub const SWAP_ROUTER02: PinnedContract = PinnedContract::new(
+        "Uniswap v3 SwapRouter02",
+        address!("0x2626664c2603336E57B271c5C0b26F421741e481"),
+        b256!("0x38bd640f47df62b2fd5a6755a63f4976ad847dc9b946ae0d145d21d16bb124e4"),
+    );
+
+    /// The aero.xyz Metarouter (Appendix A.1).
+    pub const METAROUTER: PinnedContract = PinnedContract::new(
+        "aero Metarouter",
+        address!("0x0fEf9e88A7b76BCDBF451780C6774FE32965Ee98"),
+        b256!("0x73b6a400a151c2609fdfdb73dc282e8273c84943feb37662176e2b7ade2a70d9"),
+    );
+
+    /// The AERO / USDC CL pool (tick spacing 100), the funding leg's USDC to AERO pool.
+    pub const AERO_USDC_CL_POOL: PinnedContract = PinnedContract::new(
+        "AERO/USDC CL pool",
+        address!("0x422dF9aa896e883c9CDcBad309C0785b7364A1cF"),
+        CL_POOL_CLONE_CODEHASH,
+    );
+
+    /// The USDC / `NVDAc` CL pool (tick spacing 10), the funding leg's USDC to `NVDAc` pool.
+    pub const USDC_NVDAC_CL_POOL: PinnedContract = PinnedContract::new(
+        "USDC/NVDAc CL pool",
+        address!("0xF668e21993f0ACd7ab00BB1cFbAeD0df28A3C8EC"),
+        CL_POOL_CLONE_CODEHASH,
+    );
+
+    /// Makina `yNVDAc` machine (an EIP-1967 beacon proxy; Appendix A.5).
+    pub const YNVDAC_MACHINE: PinnedContract = PinnedContract::new(
+        "Makina yNVDAc machine",
+        address!("0x473aD980F67487C03A8cf2A50C2a501C488bF9a3"),
+        b256!("0x688d084a1103f15f79a9890d794b0a89d61129d748d4b521a08dca89c5eea64e"),
+    );
+
+    /// Makina `yNVDAc` depositor (an EIP-1967 beacon proxy; Appendix A.5).
+    pub const YNVDAC_DEPOSITOR: PinnedContract = PinnedContract::new(
+        "Makina yNVDAc depositor",
+        address!("0xC35dc5e4a2BeF3295E8C7d7b62Be12306000a3f8"),
+        b256!("0xd3df712f74f7fee1d33e2164f8583a4aa63cef464fe36f85914b1cf9eb614f98"),
+    );
+
+    /// Makina `yNVDAc` redeemer (an EIP-1967 beacon proxy; Appendix A.5).
+    pub const YNVDAC_REDEEMER: PinnedContract = PinnedContract::new(
+        "Makina yNVDAc redeemer",
+        address!("0x4026E6fBaB698F338046ef86007aE5936aDDa1a7"),
+        b256!("0x868e3b92571002be2020dc8dcfcb28e4d349a9d8d8d3ccf394eb41b933012017"),
+    );
+
+    /// Makina `yNVDAc` share token (Appendix A.5).
+    pub const YNVDAC_SHARE: PinnedContract = PinnedContract::new(
+        "Makina yNVDAc share token",
+        address!("0xB862067aa005bE1530cB0CEDFdF33658f9Bb1E01"),
+        b256!("0x51dd6eef9060913ff6fa9987cdab7bdf1c2ffb4ffd0b1262524bc0bec8905c86"),
+    );
+
+    /// Runtime codehash of every EIP-1167 clone of the post-merger CL gauge implementation
+    /// (Appendix A.2).
+    pub const CL_GAUGE_CLONE_CODEHASH: B256 =
+        b256!("0xb03fb822ffeb7154c5d94f0206d76b417f4f97b2b0a744e07e289cfb5fd0c639");
+
+    /// Runtime codehash of every EIP-1167 clone of the V2 volatile pool implementation.
+    pub const V2_VOLATILE_POOL_CLONE_CODEHASH: B256 =
+        b256!("0x7604f8b17690bd85de7be0b616a0c999322a6d44ae6f6786c314e5644c78a06a");
+
+    /// The post-merger CL gauge implementation every CL gauge clones (Appendix A.1).
+    pub const CL_GAUGE_IMPLEMENTATION: PinnedContract = PinnedContract::new(
+        "CL gauge implementation",
+        address!("0x89E91A960154b1ed6c093039a8F0725ab67D14E0"),
+        b256!("0xfdb516e0cf5b1c3f42789c4d7607a16e16b0ae5e73894e21e52a29c93b1ecee3"),
+    );
+
+    /// The V2 volatile pool implementation every volatile V2 pool clones (Appendix A.1).
+    pub const V2_VOLATILE_POOL_IMPLEMENTATION: PinnedContract = PinnedContract::new(
+        "V2 volatile pool implementation",
+        address!("0x0526cF035C1156b5C598b0d3c2445e38af2e8bDE"),
+        b256!("0x15269fbb3aca4305485be2669a8394ec6a14c75181e1eb4c2d46c5b1ee2a7782"),
+    );
+
+    /// The `sAERO` vote escrow, an ERC-721 of stakes (Appendix A.1, `escrow`).
+    pub const ESCROW: PinnedContract = PinnedContract::new(
+        "sAERO escrow",
+        address!("0xBF7977E1521e9a3032bf7243Ee4712f311f13915"),
+        b256!("0x1474067e90b379bf030a4b67292648a6873bb2c5ce0ae1eb64b4e3b21b5be87e"),
+    );
+
+    /// The root Voter: allocations and claims (Appendix A.1, `voter`).
+    pub const VOTER: PinnedContract = PinnedContract::new(
+        "aero root Voter",
+        address!("0x49d7d4f17Ec56Ef8fA04E464AF5D1A4942CC31e6"),
+        b256!("0x8a5513b4047058fcc5d8b6ae28f46a1ba03d95e31855ab202fa5e4a9f2e01b1b"),
+    );
+
+    /// The `LeafVoter` on Base: per-gauge books, cooldown and emissions (Appendix A.1).
+    pub const LEAF_VOTER: PinnedContract = PinnedContract::new(
+        "aero LeafVoter",
+        address!("0x382409fad8503FbCdbB27A4211551fa03e884078"),
+        b256!("0x363145d181429cc6f7b7c55a7b332fedb5a06b44da5371acee8a94d34d140f35"),
+    );
+
+    /// The `FactoryRegistry`: pool to gauge to rewards manager (Appendix A.1).
+    pub const FACTORY_REGISTRY: PinnedContract = PinnedContract::new(
+        "aero FactoryRegistry",
+        address!("0x7b2A2c12dC5Ea2a31455952a05031C3E4BB28F3E"),
+        b256!("0xcd0b88f96b36edf4d58c6b41119653e25d12bf52d1ea1cd7f636eab29cdb0bd1"),
+    );
+
+    /// The CL position manager, an ERC-721 of positions (Appendix A.1, `nfpm`).
+    pub const NFPM: PinnedContract = PinnedContract::new(
+        "aero CL position manager",
+        address!("0x4857DB576eE0e45F10525eC59527BfD10beeC60b"),
+        b256!("0xb2d0d8278354542651e2db288b71292635d9fd7bd28784f736373da801974599"),
+    );
+
+    /// The CL gauge factory: each gauge's early-claim penalty (`minStakeBlocks`) (Appendix A.1).
+    pub const CL_GAUGE_FACTORY: PinnedContract = PinnedContract::new(
+        "aero CL gauge factory",
+        address!("0xf437f62053ACB121665b8fDBfeA8F214FB8E589d"),
+        b256!("0x321cba18f09e874bd9558a2d7fccf8ae041bdb48dd152f200abe0e71a781fe07"),
+    );
+
+    /// USDT (the bridged token's proxy code).
+    pub const USDT: PinnedContract = PinnedContract::new(
+        "USDT",
+        address!("0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2"),
+        b256!("0x478746a8e4b17181c4efbeb2069d86f22ec395788099ed65c9442ca44df265bc"),
+    );
+
+    /// `METAc`, a B20 tokenized stock and `yMETAc`'s accounting token (Appendix A.5).
+    pub const METAC: PinnedContract = PinnedContract::new(
+        "METAc",
+        address!("0xb2000000000000000000008bC8786B856E61707C"),
+        B20_CODEHASH,
+    );
+
+    /// `SPCXc`, a B20 tokenized stock with a low-vote USDC pool gauge.
+    pub const SPCXC: PinnedContract = PinnedContract::new(
+        "SPCXc",
+        address!("0xb2000000000000000000007b9fcbd005511aCBd5"),
+        B20_CODEHASH,
+    );
+
+    /// The WETH / USDC CL pool (tick spacing 50): WETH fees reach voters as native ETH.
+    pub const WETH_USDC_CL_POOL: PinnedContract = PinnedContract::new(
+        "WETH/USDC CL pool",
+        address!("0x4A7af46bC8aBc00048c6c7920a1488DAF568366c"),
+        CL_POOL_CLONE_CODEHASH,
+    );
+
+    /// The USDC / USDT CL pool (tick spacing 1): the DS-3 pool and example 02's fixture pool.
+    pub const USDC_USDT_CL_POOL: PinnedContract = PinnedContract::new(
+        "USDC/USDT CL pool",
+        address!("0xD448990883e3Bf9cDD8ebCA368A3ECF9D629aAf7"),
+        CL_POOL_CLONE_CODEHASH,
+    );
+
+    /// The USDC / `METAc` CL pool (tick spacing 10), the lowest-vote stock-pool gauge at the pin.
+    pub const USDC_METAC_CL_POOL: PinnedContract = PinnedContract::new(
+        "USDC/METAc CL pool",
+        address!("0xd072410fa13D242e1d53721Bcf7AF02e3455DC96"),
+        CL_POOL_CLONE_CODEHASH,
+    );
+
+    /// The USDC / `SPCXc` CL pool (tick spacing 10), a low-vote stock-pool gauge at the pin.
+    pub const USDC_SPCXC_CL_POOL: PinnedContract = PinnedContract::new(
+        "USDC/SPCXc CL pool",
+        address!("0x880dB7Dda4407D99508574E680d067D1164B3cFE"),
+        CL_POOL_CLONE_CODEHASH,
+    );
+
+    /// The AERO / USDC volatile V2 pool, the Metarouter `V2_SWAP_EXACT_IN` (`0x08`) proof pool.
+    pub const AERO_USDC_V2_POOL: PinnedContract = PinnedContract::new(
+        "AERO/USDC V2 volatile pool",
+        address!("0xF634058dC94e6BF8e828E27621320C423bC8B18E"),
+        V2_VOLATILE_POOL_CLONE_CODEHASH,
+    );
+
+    /// A row of design Appendix A.7 (revision 5 / 5.1 / 5.2): one example-04 allocation pool.
+    ///
+    /// When `implementation` is `Some(pin)`, the pool is published by name (`aero.pool.<object>`)
+    /// and task 10.3 checks live that it is an EIP-1167 clone of `pin`; a `None` row is marked
+    /// *raw address* under the A.7 fallback and is TWAP-checked only.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AppendixA7Pool {
+        /// Object slug in `aero.pool.<object>` when published by name, or `None` for raw address.
+        pub object: Option<&'static str>,
+        /// Pinned pool contract (address + expected clone codehash).
+        pub contract: PinnedContract,
+        /// Implementation contract this named pool clones (`CL_POOL_IMPLEMENTATION` unless fallback).
+        pub implementation: Option<PinnedContract>,
+    }
+
+    /// All eleven allocation pools of design Appendix A.7 (example 04, revision 5 / 5.1 / 5.2).
+    pub const APPENDIX_A7_POOLS: [AppendixA7Pool; 11] = [
+        AppendixA7Pool {
+            object: Some("usdc_nvdac"),
+            contract: USDC_NVDAC_CL_POOL,
+            implementation: Some(CL_POOL_IMPLEMENTATION),
+        },
+        AppendixA7Pool {
+            object: Some("usdc_spcxc"),
+            contract: USDC_SPCXC_CL_POOL,
+            implementation: Some(CL_POOL_IMPLEMENTATION),
+        },
+        AppendixA7Pool {
+            object: Some("usdc_metac"),
+            contract: USDC_METAC_CL_POOL,
+            implementation: Some(CL_POOL_IMPLEMENTATION),
+        },
+        AppendixA7Pool {
+            object: Some("usdc_googlc"),
+            contract: PinnedContract::new(
+                "USDC/GOOGLc CL pool",
+                address!("0x16c70F04C3080a127486Cdf5a4C33c066bBF47C3"),
+                CL_POOL_CLONE_CODEHASH,
+            ),
+            implementation: Some(CL_POOL_IMPLEMENTATION),
+        },
+        AppendixA7Pool {
+            object: Some("usdc_sndkc"),
+            contract: PinnedContract::new(
+                "USDC/SNDKc CL pool",
+                address!("0x2836e062a3fe75943a7F4A552E2365b98E414E75"),
+                CL_POOL_CLONE_CODEHASH,
+            ),
+            implementation: Some(CL_POOL_IMPLEMENTATION),
+        },
+        AppendixA7Pool {
+            object: Some("usdc_antc"),
+            contract: PinnedContract::new(
+                "USDC/ANTc CL pool",
+                address!("0x599C4225FE90214795a0be228D20d7680f8CED15"),
+                CL_POOL_CLONE_CODEHASH,
+            ),
+            implementation: Some(CL_POOL_IMPLEMENTATION),
+        },
+        AppendixA7Pool {
+            object: Some("usdc_usdt"),
+            contract: USDC_USDT_CL_POOL,
+            implementation: Some(CL_POOL_IMPLEMENTATION),
+        },
+        AppendixA7Pool {
+            object: Some("aero_usdc"),
+            contract: AERO_USDC_CL_POOL,
+            implementation: Some(CL_POOL_IMPLEMENTATION),
+        },
+        AppendixA7Pool {
+            object: Some("aero_cbbtc"),
+            contract: PinnedContract::new(
+                "AERO/cbBTC CL pool",
+                address!("0xe6A7317DF4A9a7540663B99A07d1e019CAa8Afa4"),
+                CL_POOL_CLONE_CODEHASH,
+            ),
+            implementation: Some(CL_POOL_IMPLEMENTATION),
+        },
+        AppendixA7Pool {
+            object: Some("usdc_muc"),
+            contract: PinnedContract::new(
+                "USDC/MUc CL pool",
+                address!("0x41e21950362B1014bC629252ecFFF8fcA5F1646C"),
+                CL_POOL_CLONE_CODEHASH,
+            ),
+            implementation: Some(CL_POOL_IMPLEMENTATION),
+        },
+        AppendixA7Pool {
+            object: Some("cbeth_cbbtc"),
+            contract: PinnedContract::new(
+                "cbETH/cbBTC CL pool",
+                address!("0x5e3C5083F27654FaC92126CB3fBD8773306cD90D"),
+                CL_POOL_CLONE_CODEHASH,
+            ),
+            implementation: Some(CL_POOL_IMPLEMENTATION),
+        },
+    ];
+
+    /// The USDC / USDT pool's CL gauge (the DS-3 and example 02 gauge).
+    pub const USDC_USDT_CL_GAUGE: PinnedContract = PinnedContract::new(
+        "USDC/USDT CL gauge",
+        address!("0x12a984598a52F7c7890e1FAB8E360eE2b432e918"),
+        CL_GAUGE_CLONE_CODEHASH,
+    );
+
+    /// The USDC / `NVDAc` pool's CL gauge.
+    pub const USDC_NVDAC_CL_GAUGE: PinnedContract = PinnedContract::new(
+        "USDC/NVDAc CL gauge",
+        address!("0x230ec639aE09B4CDEA38b5665910E3B10f1B8eb8"),
+        CL_GAUGE_CLONE_CODEHASH,
+    );
+
+    /// The WETH / USDC pool's CL gauge.
+    pub const WETH_USDC_CL_GAUGE: PinnedContract = PinnedContract::new(
+        "WETH/USDC CL gauge",
+        address!("0x46a9dCa72D78366571bE583aa69C1DC16E6889fB"),
+        CL_GAUGE_CLONE_CODEHASH,
+    );
+
+    /// The USDC / `METAc` pool's CL gauge.
+    pub const USDC_METAC_CL_GAUGE: PinnedContract = PinnedContract::new(
+        "USDC/METAc CL gauge",
+        address!("0x45eca41693d06c50784b9564457b7741f2914BD3"),
+        CL_GAUGE_CLONE_CODEHASH,
+    );
+
+    /// The USDC / `SPCXc` pool's CL gauge.
+    pub const USDC_SPCXC_CL_GAUGE: PinnedContract = PinnedContract::new(
+        "USDC/SPCXc CL gauge",
+        address!("0x0CcF7cb21169934F4686cb895518Aa179bfCEa53"),
+        CL_GAUGE_CLONE_CODEHASH,
+    );
+
+    /// The OP-stack `GasPriceOracle` predeploy (its proxy's code), whose `getL1FeeUpperBound`
+    /// sizes the L1 data fee of the DS-4 harvest path (design §5.4.2 `l1_fee`).
+    pub const GAS_PRICE_ORACLE: PinnedContract = PinnedContract::new(
+        "GasPriceOracle predeploy",
+        address!("0x420000000000000000000000000000000000000F"),
+        b256!("0x1f958654ab06a152993e7a0ae7b6dbb0d4b19265cc9337b8789fe1353bd9dc35"),
+    );
+
+    /// The registry of approved relay factories (design §9.4, "Relays compound a deposited
+    /// stake").
+    pub const RELAY_FACTORY_REGISTRY: PinnedContract = PinnedContract::new(
+        "relay factory registry",
+        address!("0x0dfBE7b949EAE4b826E33146F1df4C0c60c78f99"),
+        b256!("0x1673e8cfe394279c903a910e2f49639a6b86a24ee0388395d71b1717666321bb"),
+    );
+
+    /// The approved relay factory that created [`RELAY`].
+    pub const RELAY_FACTORY: PinnedContract = PinnedContract::new(
+        "relay factory",
+        address!("0xA5283582951ae0cF72bE4BEA54dA63D199264B78"),
+        b256!("0xa68a6c1ea7519109880de2480bd614d144f8e1a86fdceb2bf2f2dc6f3be7b8b0"),
+    );
+
+    /// The Autopilot `sAERO` Maxi relay (an EIP-1167 clone), the relay proof's relay: it takes a
+    /// whole unallocated stake into its own permanent stake.
+    pub const RELAY: PinnedContract = PinnedContract::new(
+        "Autopilot sAERO Maxi relay",
+        address!("0xf588F86577C472D83E5F84403951AA0B92fc1Dd6"),
+        b256!("0xec000e641cb6965687ba27e68c9a86ad2b87816cd81b19eed35d6e0ffd625038"),
+    );
+
+    /// The escrow's payments module (the relay's `vpm()`), which moves a deposited stake's
+    /// amount into the relay's stake (`depositIntoNFT`).
+    pub const RELAY_PAYMENTS_MODULE: PinnedContract = PinnedContract::new(
+        "sAERO payments module",
+        address!("0xBe8e5149Dc0fE28d124dE4222b7Fb332De99AA79"),
+        b256!("0xc966dfb7d50bafa2781f0c55e9aab4a15b003b0d5a8913acdf674b436e1eaf6e"),
+    );
+
+    /// Every contract row of this module, in declaration order; a unit test holds it to the
+    /// rows declared above, so no row escapes the table's checks.
+    pub const ALL: [&PinnedContract; 39] = [
+        &CL_POOL_IMPLEMENTATION,
+        &WETH9,
+        &USDC,
+        &AERO,
+        &NVDAC,
+        &SWAP_ROUTER02,
+        &METAROUTER,
+        &AERO_USDC_CL_POOL,
+        &USDC_NVDAC_CL_POOL,
+        &YNVDAC_MACHINE,
+        &YNVDAC_DEPOSITOR,
+        &YNVDAC_REDEEMER,
+        &YNVDAC_SHARE,
+        &CL_GAUGE_IMPLEMENTATION,
+        &V2_VOLATILE_POOL_IMPLEMENTATION,
+        &ESCROW,
+        &VOTER,
+        &LEAF_VOTER,
+        &FACTORY_REGISTRY,
+        &NFPM,
+        &CL_GAUGE_FACTORY,
+        &USDT,
+        &METAC,
+        &SPCXC,
+        &WETH_USDC_CL_POOL,
+        &USDC_USDT_CL_POOL,
+        &USDC_METAC_CL_POOL,
+        &USDC_SPCXC_CL_POOL,
+        &AERO_USDC_V2_POOL,
+        &USDC_USDT_CL_GAUGE,
+        &USDC_NVDAC_CL_GAUGE,
+        &WETH_USDC_CL_GAUGE,
+        &USDC_METAC_CL_GAUGE,
+        &USDC_SPCXC_CL_GAUGE,
+        &GAS_PRICE_ORACLE,
+        &RELAY_FACTORY_REGISTRY,
+        &RELAY_FACTORY,
+        &RELAY,
+        &RELAY_PAYMENTS_MODULE,
+    ];
+}
+
+/// What the fact proofs measured on the pinned fork (tasks 10.2 to 10.4).
+///
+/// The engine PRs and the fixtures depend on these values. Each is re-measured by its proof,
+/// which fails when the measurement leaves the recorded bound.
+pub mod measured {
+    use super::{PinnedContract, base};
+
+    /// `sAERO`'s maximum term `MAXTIME`: four 365-day years (design §9.4), fixed by
+    /// [`base::ESCROW`]'s codehash.
+    pub const STAKE_MAX_TERM_SECS: u64 = 126_144_000;
+
+    /// The largest week count `W*` that `createStake` accepts near the pin's time (task 10.3).
+    ///
+    /// It is `⌊(t mod 1 week + MAXTIME) / 1 week⌋` at the proof's inclusion time; `W* + 1`
+    /// reverts with `StakingPeriodTooLong`. The DS-0 spike accepted the same count at block
+    /// 64,250,565.
+    pub const STAKE_MAX_WEEKS_AT_PIN: u64 = 209;
+
+    /// The `LeafVoter`'s allocation cooldown: one gauge change per 47 h per stake (Appendix A.2).
+    pub const ALLOCATION_COOLDOWN_SECS: u64 = 169_200;
+
+    /// The `LeafVoter`'s gauge limit per allocation (Appendix A.2).
+    pub const MAX_GAUGES: u64 = 20;
+
+    /// Fee revenue per unit of trading volume that a fresh stake earned on one gauge.
+    ///
+    /// Task 10.2 defines the measure and task 10.3 takes it: the stake holding `stake_aero`
+    /// AERO-wei of voting power on the gauge earned at least `yield_ppb_floor` parts per billion
+    /// of the volume a trader key sent through the pool, both valued in USDC at the pool price.
+    /// The PR-57 fixtures size their stakes and trader volume from these rows; the yield scales
+    /// with the stake's share of the gauge's votes while that share is small.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct FeeYieldRow {
+        /// The pool the trader swaps through.
+        pub pool: &'static PinnedContract,
+        /// The pool's gauge the stake votes for.
+        pub gauge: &'static PinnedContract,
+        /// The stake's allocation to the gauge, in AERO-wei.
+        pub stake_aero: u128,
+        /// The measured yield, rounded down, in parts per billion of volume.
+        pub yield_ppb_floor: u64,
+    }
+
+    /// The allocation to each stock-pool gauge the fee yields were measured with: a quarter of
+    /// the proof's stake, about 1,369 AERO, in AERO-wei.
+    pub const FEE_YIELD_STAKE_AERO: u128 = 1_368_776_866_347_864_626_622;
+
+    /// Fee yield on low-vote stock-pool gauges, and on the busier `NVDAc` gauge for contrast.
+    ///
+    /// At the pin a stake of about 1,369 AERO per gauge earns about 30 ppb on a low-vote gauge:
+    /// one USDC of fees per about 33 million USDC of volume through its pool.
+    pub const STOCK_FEE_YIELDS: [FeeYieldRow; 3] = [
+        // Measured 32 ppb: 1,297 USDC units earned on 39,714 USDC of volume.
+        FeeYieldRow {
+            pool: &base::USDC_SPCXC_CL_POOL,
+            gauge: &base::USDC_SPCXC_CL_GAUGE,
+            stake_aero: FEE_YIELD_STAKE_AERO,
+            yield_ppb_floor: 30,
+        },
+        // Measured 5 ppb: 202 USDC units on 39,679 USDC (a busier gauge).
+        FeeYieldRow {
+            pool: &base::USDC_NVDAC_CL_POOL,
+            gauge: &base::USDC_NVDAC_CL_GAUGE,
+            stake_aero: FEE_YIELD_STAKE_AERO,
+            yield_ppb_floor: 4,
+        },
+        // Measured 32 ppb: 1,275 USDC units on 39,646 USDC.
+        FeeYieldRow {
+            pool: &base::USDC_METAC_CL_POOL,
+            gauge: &base::USDC_METAC_CL_GAUGE,
+            stake_aero: FEE_YIELD_STAKE_AERO,
+            yield_ppb_floor: 30,
+        },
+    ];
+
+    /// The DS-4 compounding fixture (example 02, PR-49) and what task 10.4 measured for it.
+    ///
+    /// It is a USDC / USDT position of `±half_width_ticks` around the pin's tick, staked in the
+    /// pool's gauge, funded with `funding_wei` of ETH turned into USDC and half of that into
+    /// USDT.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct ClCompoundFixture {
+        /// The CL pool.
+        pub pool: &'static PinnedContract,
+        /// The pool's gauge.
+        pub gauge: &'static PinnedContract,
+        /// Half the position's width in ticks (tick spacing 1).
+        pub half_width_ticks: i32,
+        /// Ether swapped into the position's USDC.
+        pub funding_wei: u128,
+        /// Blocks a deposit must stay staked before its emissions can be claimed: a claim or a
+        /// withdrawal earlier forfeits all of them (`penaltyRate` 100 %), and every restake
+        /// starts the count again.
+        pub min_stake_blocks: u64,
+        /// Gas units of one EOA harvest (claim, swap, unstake, increase, restake and their
+        /// approvals), an upper bound on what the proof's own harvest used.
+        pub harvest_gas: u64,
+        /// The pin block's base fee per gas.
+        pub gas_price_wei: u128,
+        /// The priority fee per gas the threshold's cost adds to the base fee (design §5.4.2,
+        /// DD-28): Base's own suggestion at the pin, 0.001 gwei (`eth_feeHistory` at block
+        /// 64,184,800 on `mainnet.base.org`: median reward `0xf4240`; `eth_maxPriorityFeePerGas`
+        /// answers the same). base-anvil answers `eth_maxPriorityFeePerGas` with its own 1 gwei
+        /// default instead, which would make the advance about 14 times longer than
+        /// [`crate::MAX_ADVANCE_SECS`] allows, so example 02 sets this value as DD-28's priority
+        /// override, and PR-46 and PR-49 cost the harvest with it.
+        pub priority_fee_wei: u128,
+        /// The L1 data fee of the harvest path's transactions, an upper bound: the sum of
+        /// `GasPriceOracle.getL1FeeUpperBound` over them at the pin's L1 parameters.
+        pub l1_fee_wei: u128,
+        /// The position's emissions, at least this many AERO-wei per second.
+        pub emission_rate_floor: u128,
+        /// The position's share of the pool's staked liquidity, at least this many parts per
+        /// million.
+        pub staked_share_ppm_floor: u64,
+        /// Seconds of one clock advance that take the position from "nothing due" to a due
+        /// harvest under `threshold_optimal` (DD-08): the `ThresholdCrossed { max_secs }` bound
+        /// of ADR-003 C5 (c). PR-49 may not advance further for this fixture.
+        pub threshold_max_secs: u64,
+    }
+
+    /// Example 02's DS-4 fixture.
+    pub const DS4_COMPOUND_FIXTURE: ClCompoundFixture = ClCompoundFixture {
+        pool: &base::USDC_USDT_CL_POOL,
+        gauge: &base::USDC_USDT_CL_GAUGE,
+        half_width_ticks: 5,
+        funding_wei: 2_000_000_000_000_000_000,
+        min_stake_blocks: 70,
+        // Measured 3,272,591 and 3,395,083 (3.31 M to 3.43 M before the review round); the bound
+        // keeps 15 % of margin.
+        harvest_gas: 4_000_000,
+        gas_price_wei: 5_000_000,
+        priority_fee_wei: 1_000_000,
+        // Measured at most 56,572,946,782 wei over the path's 10 transactions.
+        l1_fee_wei: 80_000_000_000,
+        // Measured 10,591,429,613,637 AERO-wei per second (about 0.92 AERO a day).
+        emission_rate_floor: 10_000_000_000_000,
+        // Measured 50,967 ppm of the pool's staked liquidity.
+        staked_share_ppm_floor: 50_000,
+        // Measured 3,826,691 s (44.3 days) in each run: a harvest of 14.86 USDC (38.6 AERO) is
+        // due on a 2,765 USDC position at a 0.0399 USDC cost (4.0 M gas at 6 Mwei plus 80 gwei
+        // of L1 fee, design §5.4.2); the advance overshoots the estimated crossing by 5 % and a
+        // minute, and a shorter rate window adds a few seconds.
+        threshold_max_secs: 3_826_800,
+    };
 }
 
 /// The Base fork RPC: `$HPM_BASE_FORK_URL`, else [`DEFAULT_BASE_FORK_URL`]. An empty variable
@@ -919,7 +1589,14 @@ mod tests {
     use crate::node::{AnvilNode, BaseUpgradeName, ForkSource, NodeProcess};
 
     /// Every scenario of the pin table.
-    const SCENARIOS: [ForkScenario; 2] = [ForkScenario::HarnessNode, ForkScenario::B20ReadParity];
+    const SCENARIOS: [ForkScenario; 6] = [
+        ForkScenario::HarnessNode,
+        ForkScenario::B20ReadParity,
+        ForkScenario::FundingSmoke,
+        ForkScenario::FeeAccrual,
+        ForkScenario::Ds4bAeroStakeFacts,
+        ForkScenario::Ds3AeroClFacts,
+    ];
 
     /// The report the pinned build prints for `anvil --version`.
     const PINNED_REPORT: &str = "anvil Version: 1.6.0-v1.5.1\nCommit SHA: 571865d16650580623d69a1eba4840badbaa1843\nBuild Timestamp: 2026-10-23T21:05:48.264826845Z (1792789548)\nBuild Profile: dist\n";
@@ -930,11 +1607,23 @@ mod tests {
     /// SHA-256 of `abc` (FIPS 180-2 test vector).
     const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
-    /// The test binary that runs `scenario` (`tests/<binary>.rs`, `G-FORK(<binary>)`).
-    const fn binary(scenario: ForkScenario) -> &'static str {
+    /// Where a scenario's live test lives.
+    enum TestHome {
+        /// `tests/<binary>.rs`, run by `G-FORK(<binary>)`.
+        Binary(&'static str),
+        /// A `#[cfg(test)]` module of `src/<module>.rs`, run with `-E 'test(<module>)'`.
+        Module(&'static str),
+    }
+
+    /// The test that runs `scenario`.
+    const fn home(scenario: ForkScenario) -> TestHome {
         match scenario {
-            ForkScenario::HarnessNode => "harness_node",
-            ForkScenario::B20ReadParity => "b20_read_parity",
+            ForkScenario::HarnessNode => TestHome::Binary("harness_node"),
+            ForkScenario::B20ReadParity => TestHome::Binary("b20_read_parity"),
+            ForkScenario::FundingSmoke => TestHome::Module("funding"),
+            ForkScenario::FeeAccrual => TestHome::Module("accrual"),
+            ForkScenario::Ds4bAeroStakeFacts => TestHome::Binary("ds4b_aero_stake_facts"),
+            ForkScenario::Ds3AeroClFacts => TestHome::Binary("ds3_aero_cl_facts"),
         }
     }
 
@@ -1238,14 +1927,173 @@ mod tests {
 
     #[test]
     fn pins_every_scenario_names_one_existing_test_binary() {
-        let binaries: BTreeSet<&str> = SCENARIOS.into_iter().map(binary).collect();
-        assert_eq!(binaries.len(), SCENARIOS.len(), "binaries are unique");
-        for scenario in SCENARIOS {
-            let test_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests")
-                .join(format!("{}.rs", binary(scenario)));
-            assert!(test_file.is_file(), "{scenario:?}: {}", test_file.display());
+        let files: BTreeSet<PathBuf> = SCENARIOS
+            .into_iter()
+            .map(|scenario| match home(scenario) {
+                TestHome::Binary(binary) => Path::new("tests").join(format!("{binary}.rs")),
+                TestHome::Module(module) => Path::new("src").join(format!("{module}.rs")),
+            })
+            .collect();
+        assert_eq!(files.len(), SCENARIOS.len(), "one test home per scenario");
+        for file in files {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(&file);
+            assert!(path.is_file(), "{}", path.display());
         }
+    }
+
+    #[test]
+    fn pins_contract_rows_are_distinct_and_hashed() {
+        let addresses: BTreeSet<Address> = base::ALL.iter().map(|row| row.address).collect();
+        let names: BTreeSet<&str> = base::ALL.iter().map(|row| row.name).collect();
+        assert_eq!(addresses.len(), base::ALL.len(), "one row per address");
+        assert_eq!(names.len(), base::ALL.len(), "one row per name");
+        assert!(
+            base::ALL
+                .iter()
+                .all(|row| row.codehash != B256::ZERO && row.codehash != keccak256([])),
+            "every row pins non-empty code"
+        );
+    }
+
+    /// [`base::ALL`] lists every row the module declares: a row added without it would escape
+    /// the distinctness and family checks.
+    #[test]
+    fn pins_all_lists_every_contract_row() {
+        let source = include_str!("pins.rs");
+        let module = source
+            .split("pub mod base {")
+            .nth(1)
+            .and_then(|rest| rest.split("pub const ALL").next())
+            .unwrap();
+        let declared = module
+            .matches(": PinnedContract = PinnedContract::new(")
+            .count();
+        assert_eq!(declared, base::ALL.len(), "every declared row is listed");
+    }
+
+    /// The EIP-1167 minimal proxy of `implementation`: the 45 runtime bytes every clone carries.
+    fn eip1167_clone_code(implementation: Address) -> Vec<u8> {
+        let mut clone = hex::decode("363d3d373d3d3d363d73").unwrap();
+        clone.extend_from_slice(implementation.as_slice());
+        clone.extend_from_slice(&hex::decode("5af43d82803e903d91602b57fd5bf3").unwrap());
+        assert_eq!(clone.len(), 45, "an EIP-1167 proxy is 45 bytes");
+        clone
+    }
+
+    /// Each pinned clone codehash is the EIP-1167 minimal proxy of the pinned implementation,
+    /// recomputed here (design Appendix A.2), and every pool and gauge row pins its family's
+    /// clone code.
+    #[test]
+    fn pins_clone_codehashes_are_the_eip1167_proxies_of_the_implementations() {
+        for (implementation, clone) in [
+            (base::CL_POOL_IMPLEMENTATION, base::CL_POOL_CLONE_CODEHASH),
+            (base::CL_GAUGE_IMPLEMENTATION, base::CL_GAUGE_CLONE_CODEHASH),
+            (
+                base::V2_VOLATILE_POOL_IMPLEMENTATION,
+                base::V2_VOLATILE_POOL_CLONE_CODEHASH,
+            ),
+        ] {
+            assert_eq!(
+                keccak256(eip1167_clone_code(implementation.address)),
+                clone,
+                "{}",
+                implementation.name
+            );
+        }
+        let families = [
+            (
+                base::CL_POOL_CLONE_CODEHASH,
+                [
+                    base::AERO_USDC_CL_POOL,
+                    base::USDC_NVDAC_CL_POOL,
+                    base::WETH_USDC_CL_POOL,
+                    base::USDC_USDT_CL_POOL,
+                    base::USDC_METAC_CL_POOL,
+                    base::USDC_SPCXC_CL_POOL,
+                ]
+                .as_slice(),
+            ),
+            (
+                base::CL_GAUGE_CLONE_CODEHASH,
+                [
+                    base::USDC_USDT_CL_GAUGE,
+                    base::USDC_NVDAC_CL_GAUGE,
+                    base::WETH_USDC_CL_GAUGE,
+                    base::USDC_METAC_CL_GAUGE,
+                    base::USDC_SPCXC_CL_GAUGE,
+                ]
+                .as_slice(),
+            ),
+            (
+                base::V2_VOLATILE_POOL_CLONE_CODEHASH,
+                [base::AERO_USDC_V2_POOL].as_slice(),
+            ),
+        ];
+        for (codehash, rows) in families {
+            for row in rows {
+                assert_eq!(row.codehash, codehash, "{}", row.name);
+            }
+        }
+    }
+
+    #[test]
+    fn pins_measured_stake_term_is_the_escrow_maximum_in_weeks() {
+        let week = 604_800_u64;
+        assert_eq!(measured::STAKE_MAX_TERM_SECS, 4 * 365 * 86_400);
+        // `W*` is ⌊(t mod W + MAXTIME) / W⌋: 208 or 209 depending on the time in the week.
+        let floor = measured::STAKE_MAX_TERM_SECS / week;
+        assert!(
+            (floor..=floor + 1).contains(&measured::STAKE_MAX_WEEKS_AT_PIN),
+            "{floor}"
+        );
+        assert_eq!(measured::ALLOCATION_COOLDOWN_SECS, 47 * 3_600);
+    }
+
+    #[test]
+    fn pins_measured_rows_name_pinned_stock_pools_and_their_gauges() {
+        for row in measured::STOCK_FEE_YIELDS {
+            assert!(base::ALL.contains(&row.pool), "{}", row.pool.name);
+            assert!(base::ALL.contains(&row.gauge), "{}", row.gauge.name);
+            assert_eq!(row.pool.codehash, base::CL_POOL_CLONE_CODEHASH);
+            assert_eq!(row.gauge.codehash, base::CL_GAUGE_CLONE_CODEHASH);
+            assert!(
+                row.yield_ppb_floor > 0,
+                "{}: a measured yield",
+                row.pool.name
+            );
+            assert!(row.stake_aero > 0, "{}: a measured stake", row.pool.name);
+        }
+        let fixture = measured::DS4_COMPOUND_FIXTURE;
+        assert_eq!(fixture.pool, &base::USDC_USDT_CL_POOL);
+        assert_eq!(fixture.gauge, &base::USDC_USDT_CL_GAUGE);
+        assert!(fixture.half_width_ticks > 0);
+        assert!(
+            fixture.emission_rate_floor > 0 && fixture.staked_share_ppm_floor > 0,
+            "measured"
+        );
+        assert!(
+            (1..=crate::clock::MAX_ADVANCE_SECS).contains(&fixture.threshold_max_secs),
+            "the threshold advance fits the clock's cap"
+        );
+        assert!(
+            fixture.priority_fee_wei > 0 && fixture.l1_fee_wei > 0,
+            "the threshold's cost has its priority and L1 terms (design §5.4.2)"
+        );
+    }
+
+    #[test]
+    fn pins_b20_codehash_is_the_single_byte_0xef() {
+        assert_eq!(keccak256([0xef]), base::B20_CODEHASH);
+        assert_eq!(base::NVDAC.codehash, base::B20_CODEHASH);
+        assert!(
+            base::NVDAC.address.as_slice().starts_with(&[0xb2]),
+            "B20 tokens live under the 0xb2 prefix"
+        );
+    }
+
+    #[test]
+    fn pins_rows_match_the_harness_constants() {
+        assert_eq!(base::WETH9.address, crate::harness::CANONICAL_BASE_WETH9);
     }
 
     #[test]
