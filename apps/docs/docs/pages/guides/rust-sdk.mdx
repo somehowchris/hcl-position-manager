@@ -137,6 +137,8 @@ pub fn plan_static_action_graph() -> Result<String, String> {
 
 The [hpm-pool-state](/reference/crates/hpm-pool-state) and [hpm-routing](/reference/crates/hpm-routing) crates have no RPC dependency. Cancel opposing flows inside the portfolio first (CoW netting), then build an offline pool graph and router.
 
+The `16.12 ms` (`16.72 ms` latest) 10,000-pool solver figure is a synthetic in-memory CSR micro-benchmark measuring `O(1)` CSR/bitmap traversal and 5-stage convex splitting latency with zero network I/O. Live RPC-only discovery, 9-family fail-closed hydration (`HydrateActiveWindow`), resumable `redb` watermarks, and incremental `DeltaSyncEngine` sync live in [hpm-indexer](/reference/crates/hpm-indexer), where wall-clock time scales with upstream RPC latency, factory count, and active CLMM tick-window depth.
+
 The example stops before routing. See the <RustdocLink crate="hpm-routing">hpm-routing API</RustdocLink> for the routing calls.
 
 {/* hpm:snippet-start snippets/rust/ex03_offline_routing.rs rust */}
