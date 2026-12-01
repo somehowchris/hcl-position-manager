@@ -1269,6 +1269,50 @@
         "version": "v1"
       },
       {
+        "abi_path": "abis/merkl/DistributionCreatorReads.json",
+        "address": "0x8BB4C975Ff3c250e0ceEA271728547f3802B36Fd",
+        "chain_id": 8453,
+        "codehash": "0xd26657d1944cb8c21e542285573d39cf37f7dcb70cb8e9d9fc71aec3875e19fc",
+        "id": "merkl_creator_base",
+        "protocol": "merkl",
+        "proxy_kind": "Eip1967",
+        "tier": 3,
+        "version": "distribution-creator"
+      },
+      {
+        "abi_path": "abis/merkl/DistributionCreatorReads.json",
+        "address": "0x8BB4C975Ff3c250e0ceEA271728547f3802B36Fd",
+        "chain_id": 1,
+        "codehash": "0x45a8f258094615c6b45b6fec0fab1bf25c6f28244b6c33a303d9ba952ec10d2d",
+        "id": "merkl_creator_eth",
+        "protocol": "merkl",
+        "proxy_kind": "Eip1967",
+        "tier": 3,
+        "version": "distribution-creator"
+      },
+      {
+        "abi_path": "abis/merkl/DistributorReads.json",
+        "address": "0x3Ef3D8bA38EBe18DB133cEc108f4D14CE00Dd9Ae",
+        "chain_id": 8453,
+        "codehash": "0xd26657d1944cb8c21e542285573d39cf37f7dcb70cb8e9d9fc71aec3875e19fc",
+        "id": "merkl_distributor_base",
+        "protocol": "merkl",
+        "proxy_kind": "Eip1967",
+        "tier": 3,
+        "version": "distributor"
+      },
+      {
+        "abi_path": "abis/merkl/DistributorReads.json",
+        "address": "0x3Ef3D8bA38EBe18DB133cEc108f4D14CE00Dd9Ae",
+        "chain_id": 1,
+        "codehash": "0x45a8f258094615c6b45b6fec0fab1bf25c6f28244b6c33a303d9ba952ec10d2d",
+        "id": "merkl_distributor_eth",
+        "protocol": "merkl",
+        "proxy_kind": "Eip1967",
+        "tier": 3,
+        "version": "distributor"
+      },
+      {
         "abi_path": "abis/moonwell/Comptroller.json",
         "address": "0xfBb21d0380beE3312B33c4353c8936a0F13EF26C",
         "chain_id": 8453,
@@ -2247,7 +2291,7 @@
         "to_path": "protocols/archetypes/erc20_wrap.hcl"
       }
     ],
-    "manifest_contracts_count": 187,
+    "manifest_contracts_count": 191,
     "module_count": 35,
     "modules": [
       {

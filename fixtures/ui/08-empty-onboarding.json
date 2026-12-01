@@ -67,7 +67,7 @@
     "components": [
       {
         "component": "contract_registry",
-        "detail": "187 verified contracts loaded",
+        "detail": "191 verified contracts loaded",
         "status": "ready"
       },
       {
@@ -84,7 +84,7 @@
     "protocol_modules": 35,
     "schema_version": "1.0.0",
     "status": "ready",
-    "verified_contracts": 187
+    "verified_contracts": 191
   },
   "scenario": "empty_onboarding",
   "schema_version": "1.0.0"

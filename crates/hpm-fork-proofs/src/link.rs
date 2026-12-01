@@ -170,12 +170,15 @@ impl NodeMethod {
     /// never `debug_traceTransaction` (internal to the harness), and nothing outside
     /// [`Self::ALL`].
     pub(crate) fn handed_out(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|method| method.name() == name).filter(|method| {
-            !matches!(
-                method,
-                Self::IncreaseTime | Self::Mine | Self::DebugTraceTransaction
-            )
-        })
+        Self::ALL
+            .into_iter()
+            .find(|method| method.name() == name)
+            .filter(|method| {
+                !matches!(
+                    method,
+                    Self::IncreaseTime | Self::Mine | Self::DebugTraceTransaction
+                )
+            })
     }
 }
 
