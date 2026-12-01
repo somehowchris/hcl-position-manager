@@ -43,6 +43,14 @@ pub struct UniV2SoA {
     pub gas_overhead: Vec<u32>,
 }
 
+impl UniV2SoA {
+    /// Returns the static swap fee in ppm (`fee_bps * 100`) for `row`, if present.
+    #[must_use]
+    pub fn fee_ppm_at(&self, row: usize) -> Option<u32> {
+        self.fee_bps.get(row).copied().map(bps_to_ppm)
+    }
+}
+
 /// Distinguishes Solidly volatile (`x*y=k`) vs. stable (`x^3*y + y^3*x = k`) pools.
 #[derive(
     Clone,
@@ -321,6 +329,48 @@ impl ClmmSoA {
 /// `1_000_000` ppm, a fee of 100 %. Every fee cap is below it.
 pub const PPM_DENOMINATOR: u32 = 1_000_000;
 
+/// Curve fee denominator (`1e10 = 100%`).
+pub const CURVE_FEE_DENOMINATOR: u64 = 10_000_000_000;
+
+/// Balancer / Pendle WAD fee denominator (`1e18 = 100%`).
+pub const WAD_FEE_DENOMINATOR: u64 = 1_000_000_000_000_000_000;
+
+/// Converts basis points (`10_000 = 100%`) into exact parts per million (`1_000_000 = 100%`).
+#[must_use]
+pub fn bps_to_ppm(bps: u16) -> u32 {
+    u32::from(bps).saturating_mul(100)
+}
+
+/// Converts a Curve StableSwap-NG `1e10`-scaled `(fee, offpeg_fee_multiplier)` pair into a
+/// conservative ceiling-rounded worst-case fee in ppm (`1_000_000 = 100%`).
+///
+/// Returns `None` if `fee >= CURVE_FEE_DENOMINATOR` or intermediate arithmetic overflows.
+#[must_use]
+pub fn curve_fee_to_ppm_ceil(fee_e10: u64, offpeg_fee_multiplier_e10: u64) -> Option<u32> {
+    if fee_e10 >= CURVE_FEE_DENOMINATOR {
+        return None;
+    }
+    let effective_e10: u128 = if offpeg_fee_multiplier_e10 > CURVE_FEE_DENOMINATOR {
+        let prod = u128::from(fee_e10).checked_mul(u128::from(offpeg_fee_multiplier_e10))?;
+        prod.div_ceil(u128::from(CURVE_FEE_DENOMINATOR))
+    } else {
+        u128::from(fee_e10)
+    };
+    let ppm_u128 = effective_e10.div_ceil(10_000);
+    u32::try_from(ppm_u128).ok()
+}
+
+/// Converts a `1e18` WAD swap fee (Balancer / Pendle) into a ceiling-rounded fee in ppm.
+///
+/// Returns `None` if `fee_wad >= WAD_FEE_DENOMINATOR`.
+#[must_use]
+pub fn wad_fee_to_ppm_ceil(fee_wad: u64) -> Option<u32> {
+    if fee_wad >= WAD_FEE_DENOMINATOR {
+        return None;
+    }
+    u32::try_from(fee_wad.div_ceil(1_000_000_000_000)).ok()
+}
+
 /// Why a fee cap cannot stand beside its row's fee ([`FeeCaps::check_cap`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeeCapViolation {
@@ -549,6 +599,16 @@ pub struct CurveNgSoA {
     pub admin_fee: Vec<u64>,
 }
 
+impl CurveNgSoA {
+    /// Conservative worst-case fee in ppm for `row` incorporating `offpeg_fee_multiplier`.
+    #[must_use]
+    pub fn effective_fee_ppm_at(&self, row: usize) -> Option<u32> {
+        let fee = self.fee.get(row).copied()?;
+        let offpeg = self.offpeg_fee_multiplier.get(row).copied()?;
+        curve_fee_to_ppm_ceil(fee, offpeg)
+    }
+}
+
 /// Balancer v2 / v3 weighted & stable pool `SoA` table with flattened token arrays.
 #[derive(
     Clone,
@@ -579,6 +639,17 @@ pub struct BalancerSoA {
     pub swap_fee_wad: Vec<u64>,
     /// Optional stable-pool amplification (`0` for weighted pools).
     pub amplification: Vec<u64>,
+}
+
+impl BalancerSoA {
+    /// Returns the ceiling-rounded swap fee in ppm for `row`.
+    #[must_use]
+    pub fn fee_ppm_at(&self, row: usize) -> Option<u32> {
+        self.swap_fee_wad
+            .get(row)
+            .copied()
+            .and_then(wad_fee_to_ppm_ceil)
+    }
 }
 
 /// Pendle v3/v4 logit AMM market `SoA` table (`SPEC-06 §3.3`).
@@ -621,6 +692,25 @@ pub struct PendleLogitSoA {
     pub py_index_stored: Vec<U256Bytes>,
     /// Last PY index update timestamp.
     pub py_index_last_updated: Vec<u64>,
+}
+
+impl PendleLogitSoA {
+    /// Returns `true` iff market `row` has reached or passed maturity at `block_timestamp`.
+    #[must_use]
+    pub fn is_expired_at(&self, row: usize, block_timestamp: u64) -> bool {
+        self.expiry
+            .get(row)
+            .is_none_or(|&exp| exp <= block_timestamp)
+    }
+
+    /// Returns the ceiling-rounded fee rate root in ppm for `row`.
+    #[must_use]
+    pub fn fee_ppm_at(&self, row: usize) -> Option<u32> {
+        self.ln_fee_rate_root
+            .get(row)
+            .copied()
+            .and_then(wad_fee_to_ppm_ceil)
+    }
 }
 
 /// Explicit vault pause state avoiding bool fields in `SoA` tables.
@@ -685,6 +775,16 @@ pub struct Erc4626EdgeSoA {
     pub exit_fee_bps: Vec<u16>,
     /// Operational pause state.
     pub pause_state: Vec<VaultPauseState>,
+}
+
+impl Erc4626EdgeSoA {
+    /// Returns the larger of entry and exit fee in ppm for `row`.
+    #[must_use]
+    pub fn max_fee_ppm_at(&self, row: usize) -> Option<u32> {
+        let entry = self.entry_fee_bps.get(row).copied()?;
+        let exit = self.exit_fee_bps.get(row).copied()?;
+        Some(bps_to_ppm(entry.max(exit)))
+    }
 }
 
 #[cfg(test)]

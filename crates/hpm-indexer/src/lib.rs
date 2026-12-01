@@ -38,9 +38,12 @@ pub use history::{
     reconstruct_wallet_history, resolve_block_by_timestamp_cached, resolve_checkpoint_schedule,
 };
 pub use hydration::{
-    BalancerVaultBinding, BytecodeCheckPolicy, HubTokenClass, HydrationConfig, HydrationReport,
-    PoolSeed, RejectedPoolRecord, TickHydrationMode, TokenSeed, compute_univ4_pool_id,
-    hydrate_latest_pool_snapshot, hydrate_pool_snapshot,
+    BalancerVaultBinding, BytecodeCheckPolicy, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, HubTokenClass,
+    HydrationConfig, HydrationReport, HydrationRequest, HydrationStrictness, PoolFeeCapKey,
+    PoolSeed, RejectedPoolRecord, TickHydrationMode, TokenSeed, UNIV4_DYNAMIC_FEE_FLAG,
+    compute_univ4_pool_id, fee_caps_from_keys, hydrate_latest_pool_snapshot, hydrate_pool_snapshot,
+    hydrate_pool_snapshot_with, hydrate_pool_snapshot_with_fee_cap_keys, univ4_fee_cap_address,
+    univ4_pool_id_fee_cap_address,
 };
 pub use store::{
     AeroV2AuxDelta, BalancerAuxDelta, CachedHeaderRecord, CachedTimestampBracket,
