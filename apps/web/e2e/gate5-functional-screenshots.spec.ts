@@ -190,6 +190,8 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       .filter((m) => m.kind === "provider")
       .map((m) => m.id);
     expect(liveProviderIds.length).toBeGreaterThanOrEqual(2);
+    expect(liveProviderIds).toContain("provider_aave_v3");
+    expect(liveProviderIds).toContain("provider_erc4626");
 
     await page.goto("/score", { waitUntil: "domcontentloaded" });
     await page.locator('[data-app-ready="true"]').waitFor();
@@ -274,8 +276,12 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     });
     await page.getByTestId("score-simulate-btn").click();
     await page.getByTestId("adr025-catalog-drawer").locator("summary").click();
-    // Verify schema-v2 provider modules are surfaced cleanly with Schema v2 badge & disabled Insert
-    for (const providerId of liveProviderIds) {
+    // Verify schema-v2 provider modules (explicitly including provider_aave_v3 & provider_erc4626)
+    // are surfaced cleanly with Schema v2 badge & disabled Insert
+    const verifiedProviderIds = Array.from(
+      new Set(["provider_aave_v3", "provider_erc4626", ...liveProviderIds]),
+    );
+    for (const providerId of verifiedProviderIds) {
       await expect(page.getByTestId(`module-v2-badge-${providerId}`)).toBeVisible();
       await expect(page.getByTestId(`insert-module-${providerId}`)).toBeDisabled();
     }
