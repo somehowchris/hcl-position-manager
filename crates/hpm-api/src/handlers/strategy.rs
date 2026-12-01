@@ -16,16 +16,16 @@ use alloy_primitives::{Address, B256, U256, address, b256, keccak256};
 use axum::Json;
 use axum::extract::{Extension, State};
 use hpm_domain::{
-    AssetId, AssetKind, AsyncExecutionStrategy, BlockRef, BorrowAuthority, Bps, Chain, DiagCode,
-    DomainError, DualValuation, ExecutionTarget, FileId, FrictionBreakdown, HealthBand,
-    InefficiencyStatus, Known, MandateMode, MetamorphicPolicy, PositionId, ProtocolId,
+    AssetId, AssetKind, AsyncExecutionStrategy, AtomicBundle, BlockRef, BorrowAuthority, Bps,
+    Chain, DiagCode, DomainError, DualValuation, ExecutionTarget, FileId, FrictionBreakdown,
+    HealthBand, InefficiencyStatus, Known, MandateMode, MetamorphicPolicy, PositionId, ProtocolId,
     RawCalldataPolicy, RiskMandate, SCHEMA_VERSION, SimulationCertificate, SourceFile,
     ValuationCompleteness, ValuationOutcome,
 };
 use hpm_execution_ir::guard_artifact::{
     CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, HPM_POST_CONDITION_GUARD_RUNTIME_CODE,
 };
-use hpm_execution_ir::{IrOp, SealedCodePin, SealedProxyExpectation, ValueId};
+use hpm_execution_ir::{IrOp, NodeId, SealedCodePin, SealedProxyExpectation, ValueId};
 use hpm_flow::{
     DesiredPositionSpec, FlowPlannerConfig, ObservedPositionState, PositionChangeKind,
     reconcile_positions,
@@ -682,12 +682,18 @@ pub async fn post_simulate(
         .or_else(|| crate::handlers::portfolio::canonical_token_decimals(sim_chain, base_currency))
         .unwrap_or(18);
 
-    // Translate ACTUAL compiled strategy `call` blocks 1:1 into LoweringCalls (`Blocker 1`):
-    // fails closed on empty call lists, cross-chain calls, missing selectors, or dynamic SSA args!
-    let translated = translate_compiled_calls(&program, sim_chain, &instance, &trace_id)?;
-    let lowering_calls = translated.calls;
-    let target_selectors = translated.target_selectors;
-    let total_native_value = translated.total_native_value;
+    if program.contract_calls.is_empty() {
+        return Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E1003,
+            title: "Strategy Contains Zero Lowerable Calls",
+            detail: String::from(
+                "strategy declares zero concrete `call` blocks; refusing to fabricate synthetic value-moving transactions",
+            ),
+            instance,
+            trace_id,
+            diagnostics: Vec::new(),
+        });
+    }
 
     // Plan via HpmRuntime::plan_and_route preserving identical cached parameters so `plan_id`
     // reproduces deterministically when invoked by `plan_id`.
@@ -729,46 +735,34 @@ pub async fn post_simulate(
             )
         })?;
 
-    // Inspect planned bundles cleanly: refuse simulating a multi-bundle or Wave 1+ plan as a
-    // single Wave-0 bundle without explicit post-async saga re-simulation (`FC-07`).
-    let chain_wave0_bundles: Vec<&hpm_domain::AtomicBundle> = planned
-        .plan
-        .response
-        .dag
-        .atomic_bundles
-        .iter()
-        .filter(|b| b.chain == sim_chain && b.wave == 0)
-        .collect();
-    if planned
-        .plan
-        .response
-        .dag
-        .atomic_bundles
-        .iter()
-        .any(|b| b.chain == sim_chain && b.wave > 0)
-        && chain_wave0_bundles.is_empty()
-    {
-        return Err(ApiError::Unprocessable {
-            diag_code: DiagCode::E5002,
-            title: "Wave 1+ Plan Requires Post-Async Saga Re-Simulation",
-            detail: String::from(
-                "planned DAG contains Wave 1+ bundles on this chain without a standalone Wave 0 bundle; advance the cross-chain saga after destination arrival (FC-07)",
-            ),
-            instance,
-            trace_id,
-            diagnostics: Vec::new(),
-        });
+    // Require a single unambiguous Wave 0 bundle on `sim_chain` and reject multi-bundle Wave 0,
+    // multi-chain, or Wave 1+ plans fail-closed so extra calls can NEVER be collapsed into Wave 0
+    // bundle 0 (`FC-07`).
+    let selected_bundle = select_single_wave0_bundle(
+        &planned.plan.response.dag.atomic_bundles,
+        sim_chain,
+        &instance,
+        &trace_id,
+    )?;
+    let bundle_id = selected_bundle.bundle_id;
+    let bundle_wave = selected_bundle.wave;
+    let mut required_boundaries = Vec::with_capacity(selected_bundle.required_boundaries.len());
+    for &bid in &selected_bundle.required_boundaries {
+        required_boundaries.push(bid);
     }
-    let (bundle_id, bundle_wave, required_boundaries) = chain_wave0_bundles.first().map_or_else(
-        || (0, 0, Vec::new()),
-        |b| {
-            let mut req_b = Vec::with_capacity(b.required_boundaries.len());
-            for &bid in &b.required_boundaries {
-                req_b.push(bid);
-            }
-            (b.bundle_id, b.wave, req_b)
-        },
-    );
+
+    // Translate ONLY the selected Wave 0 bundle's member calls (in exact bundle node order),
+    // failing closed on empty call lists, cross-chain calls, missing selectors, or dynamic SSA args!
+    let translated = translate_bundle_compiled_calls(
+        &program,
+        selected_bundle,
+        sim_chain,
+        &instance,
+        &trace_id,
+    )?;
+    let lowering_calls = translated.calls;
+    let target_selectors = translated.target_selectors;
+    let total_native_value = translated.total_native_value;
     let plan_id = planned.plan.response.plan_id;
 
     let explicit_guard_addr = if let Some(raw_guard) = req.guard_address.as_deref() {
@@ -2025,18 +2019,33 @@ fn map_compiled_call_arg(
     }
 }
 
-fn translate_compiled_calls(
-    program: &CompiledProgram,
-    chain: Chain,
+fn select_single_wave0_bundle<'a>(
+    atomic_bundles: &'a [AtomicBundle],
+    sim_chain: Chain,
     instance: &str,
     trace_id: &str,
-) -> Result<TranslatedCalls, ApiError> {
-    if program.contract_calls.is_empty() {
+) -> Result<&'a AtomicBundle, ApiError> {
+    if atomic_bundles.iter().any(|b| b.wave > 0) {
+        return Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E5002,
+            title: "Multi-Wave Plan Requires Post-Async Saga Re-Simulation",
+            detail: String::from(
+                "planned DAG contains Wave 1+ bundles; `/v1/simulate` certifies only a single unambiguous Wave 0 bundle and refuses to collapse multi-wave calls into Wave 0 (FC-07)",
+            ),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+            diagnostics: Vec::new(),
+        });
+    }
+    if let Some(other) = atomic_bundles.iter().find(|b| b.chain != sim_chain) {
         return Err(ApiError::Unprocessable {
             diag_code: DiagCode::E1003,
-            title: "Strategy Contains Zero Lowerable Calls",
-            detail: String::from(
-                "strategy declares zero concrete `call` blocks; refusing to fabricate synthetic value-moving transactions",
+            title: "Cross-Chain Call Mixing Rejected",
+            detail: format!(
+                "planned bundle #{} targets chain `{}` which disagrees with simulation chain `{}`; cross-chain bundles cannot be collapsed into a single-chain atomic bundle",
+                other.bundle_id,
+                other.chain.slug(),
+                sim_chain.slug()
             ),
             instance: String::from(instance),
             trace_id: String::from(trace_id),
@@ -2044,11 +2053,54 @@ fn translate_compiled_calls(
         });
     }
 
-    let mut calls = Vec::with_capacity(program.contract_calls.len());
+    let wave0_bundles: Vec<&AtomicBundle> = atomic_bundles
+        .iter()
+        .filter(|b| b.chain == sim_chain && b.wave == 0)
+        .collect();
+    match wave0_bundles.as_slice() {
+        [] => Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E5002,
+            title: "No Simulatable Wave 0 Bundle on Target Chain",
+            detail: format!(
+                "planned DAG produced zero Wave 0 atomic bundles on chain `{}`",
+                sim_chain.slug()
+            ),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+            diagnostics: Vec::new(),
+        }),
+        [only] => Ok(*only),
+        many => Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E5002,
+            title: "Ambiguous Multi-Bundle Wave 0 Plan",
+            detail: format!(
+                "planned DAG produced {} distinct Wave 0 atomic bundles on chain `{}`; `/v1/simulate` requires a single unambiguous Wave 0 bundle and refuses to collapse multiple bundles into bundle #{}",
+                many.len(),
+                sim_chain.slug(),
+                many.first().map_or(0, |b| b.bundle_id)
+            ),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+            diagnostics: Vec::new(),
+        }),
+    }
+}
+
+fn translate_bundle_compiled_calls(
+    program: &CompiledProgram,
+    selected_bundle: &AtomicBundle,
+    chain: Chain,
+    instance: &str,
+    trace_id: &str,
+) -> Result<TranslatedCalls, ApiError> {
+    let mut calls = Vec::with_capacity(selected_bundle.node_indices.len());
     let mut target_selectors: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
     let mut total_value = U256::ZERO;
 
-    for cc in &program.contract_calls {
+    for &g_idx in &selected_bundle.node_indices {
+        let Some(cc) = program.contract_call_for_node(NodeId(g_idx.0)) else {
+            continue;
+        };
         if cc.chain != chain {
             return Err(ApiError::Unprocessable {
                 diag_code: DiagCode::E1003,
@@ -2118,6 +2170,20 @@ fn translate_compiled_calls(
             return_mode: ReturnCaptureMode::Discard,
             caller_context: CallerContextRequirement::ContextAgnostic,
             failure_mode: CallFailureMode::MustSucceed,
+        });
+    }
+
+    if calls.is_empty() {
+        return Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E1003,
+            title: "Selected Wave 0 Bundle Contains Zero Lowerable Calls",
+            detail: format!(
+                "selected Wave 0 bundle #{} contains zero concrete `call` nodes; refusing to lower unrelated calls",
+                selected_bundle.bundle_id
+            ),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+            diagnostics: Vec::new(),
         });
     }
 

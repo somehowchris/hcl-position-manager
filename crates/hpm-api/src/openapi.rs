@@ -16,11 +16,11 @@ use crate::dto::{
     HistoricalPerformanceSummaryDto, LatestReviewResponse, LivenessResponse, ModuleDagEdgeDto,
     NettedFlowRecordDto, ObservedPositionInput, OptimizationSummaryDto, PlanApiResponse,
     PlanRequest, PortfolioSnapshotDto, PositionDiffEntryDto, PositionNodeDto,
-    ProtocolCatalogResponse, ProtocolModuleDto, ReadinessResponse, RemediationDto,
-    SagaListResponse, SagaRecordDto, SignedBaseAmountWire, SimulateRequest, SimulateResponse,
-    SimulationCertificateDto, SimulationReportDto, SourceSpanDto, StateDiffSummaryDto, TaxLotDto,
-    TextEditDto, TokenAmountWire, TokenDeltaWire, UnsignedEip1559TxDto, VerifiedContractBindingDto,
-    WorkspaceMetadataDto, YieldBreakdownItemDto,
+    ProtocolCatalogResponse, ProtocolModuleDto, ProtocolModuleKindDto, ReadinessResponse,
+    RemediationDto, SagaListResponse, SagaRecordDto, SignedBaseAmountWire, SimulateRequest,
+    SimulateResponse, SimulationCertificateDto, SimulationReportDto, SourceSpanDto,
+    StateDiffSummaryDto, TaxLotDto, TextEditDto, TokenAmountWire, TokenDeltaWire,
+    UnsignedEip1559TxDto, VerifiedContractBindingDto, WorkspaceMetadataDto, YieldBreakdownItemDto,
 };
 use crate::error::ProblemDetailsDto;
 use crate::events::StreamEventEnvelope;
@@ -111,6 +111,7 @@ use crate::handlers::{portfolio, strategy, streaming, system};
         UnsignedEip1559TxDto,
         ApprovalVerificationMetadataDto,
         ExecuteUnsignedResponse,
+        ProtocolModuleKindDto,
         ProtocolModuleDto,
         ModuleDagEdgeDto,
         VerifiedContractBindingDto,
