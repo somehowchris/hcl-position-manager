@@ -170,7 +170,7 @@ pub struct ActiveSetSearchOutput {
 ///
 /// Reuses the exact fail-closed dimensional gas conversion rules of Stage 3 (never falling back to
 /// `$1/ETH`, `1 ETH == 1 token`, or raw wei for a non-native token). Intended for `hpm-sim` when
-/// sealing a verified external quote REVM receipt from local REVM 42 execution fees.
+/// sealing a verified external quote REVM receipt from local REVM 43 execution fees.
 ///
 /// # Errors
 ///
