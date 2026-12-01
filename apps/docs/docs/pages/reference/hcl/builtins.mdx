@@ -99,7 +99,7 @@ Computes `ceil(a * b / denom)` with a 512-bit intermediate.
 ```text
 apply_bps_down(
     amount: Uint256 | Quantity,
-    rate: Bps | uint,
+    rate: Bps,
 ) -> Uint256 | Quantity
 ```
 
@@ -110,7 +110,7 @@ Applies a basis-point multiplier, rounded down: `floor(amount * bps / 10_000)`.
 ```text
 apply_bps_up(
     amount: Uint256 | Quantity,
-    rate: Bps | uint,
+    rate: Bps,
 ) -> Uint256 | Quantity
 ```
 

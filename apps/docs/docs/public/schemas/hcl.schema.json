@@ -818,14 +818,14 @@
     {
       "name": "apply_bps_down",
       "return_type": "Uint256 | Quantity",
-      "signature": "apply_bps_down(amount: Uint256 | Quantity, rate: Bps | uint)",
+      "signature": "apply_bps_down(amount: Uint256 | Quantity, rate: Bps)",
       "stage": "Stage 0 (Const)",
       "summary": "Applies a basis-point multiplier rounded down (`floor(amount * bps / 10_000)`)."
     },
     {
       "name": "apply_bps_up",
       "return_type": "Uint256 | Quantity",
-      "signature": "apply_bps_up(amount: Uint256 | Quantity, rate: Bps | uint)",
+      "signature": "apply_bps_up(amount: Uint256 | Quantity, rate: Bps)",
       "stage": "Stage 0 (Const)",
       "summary": "Applies a basis-point multiplier rounded up (`ceil(amount * bps / 10_000)`)."
     },
@@ -914,10 +914,11 @@
   "execution_backends": [
     "weiroll",
     "makina",
-    "makina-core-v2",
-    "makina-medici",
-    "makina-x",
+    "makina_core_v2",
+    "makina_medici_v1",
+    "makina_x",
     "multicall3",
+    "raw",
     "raw_calldata"
   ],
   "limits": {
@@ -927,12 +928,13 @@
   },
   "proxy_kinds": [
     "none",
-    "eip1967_transparent",
-    "eip1967_uups",
+    "eip1967",
     "eip1967_beacon",
     "eip1167_clone",
+    "compound_mtoken_delegator",
+    "compound_unitroller",
     "eip2535_diamond",
-    "compound_unitroller"
+    "eip7702_delegated_eoa"
   ],
   "schema_version": "1.0.0",
   "title": "HCL Position Manager (hpm) Strategy Language Schema"

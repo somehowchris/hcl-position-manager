@@ -57,7 +57,7 @@
       "data": {
         "bundle_id": 1,
         "percent": 60,
-        "stage": "revm_42_execute_bundle"
+        "stage": "revm_43_execute_bundle"
       },
       "event": "simulation.progress",
       "plan_id": "0xbc457944de1566436925574588d280f9d5eb1d5e8951600a3ce402ba23a98465",

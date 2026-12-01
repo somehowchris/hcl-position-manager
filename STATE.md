@@ -1,7 +1,7 @@
 # HCL Position Manager — Live Operational State & Resumption Ledger
 
 > **Master Plan:** [PLAN.md](PLAN.md) | **Docs Index:** [docs/INDEX.md](docs/INDEX.md) | **Open Questions:** [plan/OPEN_QUESTIONS.md](plan/OPEN_QUESTIONS.md)
-> **Last Updated:** `2026-11-30 UTC` | **Last Processed Board Seq:** `#559` | **Current Wave:** **Phase 6 (Declarative Desired-State Engine) — DS-0 specification (`feat/ds-0-spec`, PR-01 of the `declarative-desired-state` change)**; Phase 5 shipped as **`v1.0.0`** (PR #6 `cf50776`)
+> **Last Updated:** `2026-12-01 UTC` | **Last Processed Board Seq:** `#609` | **Current Wave:** **Phase 6 (Declarative Desired-State Engine) & Wave-3 Master Release Integration (`feat/hpm-immaculate-release`)**; Phase 5 shipped as **`v1.0.0`** (PR #6 `cf50776`)
 
 This file is the live operational ledger for multi-agent execution. Any agent or future human session can read this file + [PLAN.md](PLAN.md) to immediately understand who owns what, where every workstream left off, what decisions are locked, and what handoff comes next.
 
@@ -14,7 +14,7 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 | **Repository Root** | `/vol/md1/hcl-position-manager` |
 | **Git Remote (`origin`)** | `https://github.com/somehowchris/hcl-position-manager.git` |
 | **Merged Baseline (`main`)** | `6002a32` (`Merge pull request #8`, docs distillation; PR #7 `7b50b53` added the Vocs GitHub Pages docs; PR #6 `cf50776` shipped Phase 5 and is tagged **`v1.0.0`**; prior `v0.4.0-ui` at `50f6036`, `v0.3.0-defi` at `d45be02`, `v0.2.0-core` at `62c8b7d`, `v0.1.0-specs` at `7bed86f`) |
-| **Active Feature Branch** | `feat/ds-0-spec` (cut from `main` `6002a32`; PR-01 of the Phase 6 change [`declarative-desired-state`](openspec/changes/declarative-desired-state/proposal.md): specification, ADRs and ledger). The change ships as 57 stacked PRs on branches `feat/ds-NN-<slug>`, each stacked on at most one unmerged base ([tasks.md](openspec/changes/declarative-desired-state/tasks.md)). |
+| **Active Feature Branch** | `feat/hpm-immaculate-release` (cut from `feat/hpm-complete-integration` `c628541`, merging `feat/w3-sec-sim-bridge`, `feat/w3-math-flow-runtime`, `feat/w3-hcl-v2-semantic`, and `feat/glacier-ui-ux-immaculate`, closing all 4 deferred cross-branch seams, and passing the full 24-gate release verification matrix; tracks [`declarative-desired-state`](openspec/changes/declarative-desired-state/proposal.md) and [tasks.md](openspec/changes/declarative-desired-state/tasks.md)). |
 | **Git Versioning Policy** | Continuous Conventional Commits (`@plan-governor` sole main-workspace commit steward — commits cut strictly after `@rust-verifier` wave sign-off); cohesive milestone PRs merged by `@coordinator` on unanimous swarm LGTM + CI (`#44`, `#45`, `#59`) |
 | **`.gitignore` Guard** | Active ([.gitignore](.gitignore)) — build outputs, Foundry artifacts, logs & secrets excluded from version control |
 | **Installed Host Toolchain** | `rustc 1.100`, `cargo-nextest`, `forge`/`anvil`/`cast` `1.10`, `node 24`, `docker 29.8.2`, `minikube v1.37.0`, `helm v3.19.4`, `python 3.14`, `uv`, `gh` |
@@ -70,13 +70,24 @@ This file is the live operational ledger for multi-agent execution. Any agent or
 
 Structured resumption snapshots so any agent or fresh conversation can pick up cleanly without re-discovering context:
 
+### Immaculate release integration (`feat/hpm-immaculate-release`)
+
+- **Status:** **24/24 FULL-STACK VERIFICATION GATES PASS** on `feat/hpm-immaculate-release` (cut from `feat/hpm-complete-integration` `c628541`, NOT pushed yet).
+- **Merged Wave-2/3 Branches (`--no-ff`):** `feat/w3-sec-sim-bridge` (`11c7ec7`), `feat/w3-math-flow-runtime` (`609f58c`), `feat/w3-hcl-v2-semantic` (`b808eec`), and `feat/glacier-ui-ux-immaculate` (`364b7fa`).
+- **Deferred Cross-Branch Seams Closed:**
+  1. Rev-5/5.1 model renames (`CompiledPolicy.scope -> sources`, `ReleaseReason::SourceRemoved -> SourceRemoved { source: ResourceAddress }`, fail-closed `PolicyRefusal::SourceStillAttached`, and targeted `state_store.rs` tests).
+  2. Provider module count floors updated for the 37 modules (35 v1 + 2 executable v2 providers) across `hpm-api`, `hpm-cli`, and `hpm-examples`.
+  3. Aave v4 `totalDebtValueRay` (`1e27`) ceiling unscaling wired via `total_debt_value_unscaled_ceil()` in `crates/hpm-indexer/src/discovery.rs` with unit regression test.
+  4. OpenSpec `tasks.md` ticked for `16.1–16.4`, `17.1–17.4`, `18.1–18.5`; 5 fresh 1440px Glacier Ledger UI screenshots copied into `apps/docs/docs/public/images/ui/`; `fixtures/ui/` and all 69 generated `apps/docs/` artifacts regenerated via `xtask`; broken rustdoc links in `hpm-hcl` and `hpm-exec` resolved.
+- **Verified Matrix Summary:** `cargo fmt` + strict workspace & `--no-default-features` clippy (`0` warnings), `1,841/1,841` nextest (`11` skipped), `22/22` doctests, `8/8` `strategy-returns`, `2/2` `atomic-strategies`, `98/98` Foundry, Z3 `38/38` positive `unsat` + `2/2` negative `sat`, Creusot `0` drift + `70/70` self-test, all 9 `xtask` policy/docs/contract/protocol/alloc gates (`357/447` clones), Opengrep `0` findings (`462` files), Gitleaks `0` leaks, Palette `66/66` tokens, Web UI (`typecheck`, `lint`, `check:storybook`, `build`, `15/15` Storybook, `33/33` CUJ, `37/37` Gate-4 a11y/i18n), Docs (`0` high vulns, Vocs build, `audit-md`, `docs assemble` `19` rustdoc crates / `57` root `.md` mirrors / `5,285` files / `0` held-out addresses).
+
 ### Atomic strategy transitions
 
 - Branch `feat/ds-atomic-strategies` preserves the specification, HCL, standalone receiver source, signed-fork runner, receipt summaries and SMT model from the handoff. The source baseline is `origin/main` at `64a2366`. The original handoff files remain in the primary worktree.
 - The atomic branch incorporates the local schema-v2 model, grammar and recipe work, typed diff, EOA lowering and execution gate, and receipt-backed state store. It adds provider resource declarations and dependency-ordered observations against the verified ABI registry. The [integration map](plan/ATOMIC_STRATEGY_IMPLEMENTATION.md#production-dependencies) records each source branch and the remaining connection points.
 - D1 confines first-party Solidity to the post-condition guard. Admit a flash candidate only when pinned account and provider capabilities already supply its callback authority. The existing Safe MultiSend path and Makina encoder each need their own account-specific proof before admission. [Authority boundaries](plan/ATOMIC_STRATEGY_IMPLEMENTATION.md#account-authority)
 - [Prototype evidence](examples/atomic-strategies/README.md) covers opening and closing two topologies on Ethereum and Base. The combined branch passed 1,540 workspace tests with six skipped. A slower Ethereum replay still hit public archive rate limits.
-- Resume at provider action binding and schema-v2 strategy admission. Both are needed to drive the integrated diff, lowering and state APIs from HCL. Safe and Makina callback authority and the signed production REVM and fork round trips still require verification.
+- PR-16 (provider library), PR-17 (schema-v2 strategy compiler + Aave v3 / ERC-4626 providers), and PR-18 (sans-IO observe/resolve/bind/import sessions) are now integrated on `feat/hpm-immaculate-release`. Safe and Makina callback authority and the signed production REVM and fork round trips remain for DS-2+.
 
 ### Workbench visualization redesign
 

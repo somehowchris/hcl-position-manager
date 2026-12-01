@@ -2292,7 +2292,7 @@
       }
     ],
     "manifest_contracts_count": 191,
-    "module_count": 35,
+    "module_count": 37,
     "modules": [
       {
         "depends_on": [
@@ -2323,6 +2323,18 @@
         ],
         "sha256": "55c839083f70354f35f9b9eaccbc2b40c23ff41a515f7403392e390d4d3d7032",
         "version": "1.0.0"
+      },
+      {
+        "depends_on": [],
+        "id": "provider_aave_v3",
+        "import_snippet": "module \"aave_v3\" {\n  source  = \"protocols/aave_v3/provider.hcl\"\n  version = \"2.0.0\"\n  sha256  = \"sha256:4b89f1c52d966bbc309c54272a103c72f66bc143804acebbe3de44c786d5002d\"\n}",
+        "kind": "provider",
+        "path": "protocols/aave_v3/provider.hcl",
+        "protocols": [
+          "aave_v3"
+        ],
+        "sha256": "4b89f1c52d966bbc309c54272a103c72f66bc143804acebbe3de44c786d5002d",
+        "version": "2.0.0"
       },
       {
         "depends_on": [
@@ -2398,6 +2410,18 @@
         "protocols": [],
         "sha256": "a3c6fb1b269062ba651d3d6c7f41be07eb94e141c685f2a8dfba30448fbde41a",
         "version": "1.0.0"
+      },
+      {
+        "depends_on": [],
+        "id": "provider_erc4626",
+        "import_snippet": "module \"erc4626\" {\n  source  = \"protocols/archetypes/erc4626/provider.hcl\"\n  version = \"2.0.0\"\n  sha256  = \"sha256:af9e2ec5e5f6e3c18d652272210d575990fa7d3a221c58790222f7488e22fe74\"\n}",
+        "kind": "provider",
+        "path": "protocols/archetypes/erc4626/provider.hcl",
+        "protocols": [
+          "erc4626"
+        ],
+        "sha256": "af9e2ec5e5f6e3c18d652272210d575990fa7d3a221c58790222f7488e22fe74",
+        "version": "2.0.0"
       },
       {
         "depends_on": [],
@@ -2793,7 +2817,7 @@
         "version": "1.0.0"
       }
     ],
-    "protocol_count": 58,
+    "protocol_count": 59,
     "protocol_module_count": 21,
     "protocols": [
       "aave_v2",
@@ -2815,6 +2839,7 @@
       "curve_cryptoswap",
       "curve_llamalend",
       "curve_stableswap_ng",
+      "erc4626",
       "ethena",
       "etherfi",
       "euler_v2",
