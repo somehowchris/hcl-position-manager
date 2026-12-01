@@ -194,18 +194,25 @@ hpm analyze --address 0xYourWalletAddress --chain base \
 
 ## Example strategies
 
-These three examples run offline:
+`examples/` spans beginner wraps through multi-chain institutional treasuries across Base, Ethereum Mainnet, Arbitrum One, and Optimism. See [Real-world strategy examples](/guides/hcl#real-world-strategy-examples) for the full catalog.
 
 ```bash
-# Aave v3 USDC lending on Base
+# Foundations: passive Aave v3 lending and offline REVM simulation (Base)
 hpm check --strict examples/01-aave-v3-lending.hcl
+hpm simulate examples/06-base-weth-concrete-revm-call.hcl
 
-# Aerodrome Slipstream auto-compounding
+# Intermediate: Aerodrome auto-compounding (Base) and 3-chain CCTP v2 bridge routing
 hpm check --strict examples/02-aerodrome-cl-autocompound.hcl \
   --var gas_cost_usdc=0.45 --var swap_fee_bps=25
+hpm plan examples/11-multichain-cctp-treasury-bridge.hcl
 
-# Base stablecoin portfolio across Morpho, Aave v3, Moonwell, and Aerodrome
-hpm plan examples/03-base-stablecoin-portfolio.hcl --var total_capital_usdc=100000
+# Advanced: 4-chain institutional ladder and Mainnet WBTC+ETH Uniswap v4 desk
+hpm plan examples/13-multichain-4chain-institutional-treasury.hcl
+hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
+  --var observed_health_bps=15000
+
+# Declarative schema 2.0.0 examples (compiled via hpm_hcl::compile_any)
+cargo nextest run -p hpm-hcl --test desired_v2_examples --locked
 ```
 
 See the [CLI reference](/reference/cli) for every flag, environment variable, and exit code.

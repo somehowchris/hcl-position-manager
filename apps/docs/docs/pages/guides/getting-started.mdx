@@ -55,7 +55,7 @@ target/debug/hpm protocols --verify
 
 ### 3. Plan a strategy
 
-`hpm plan` compiles the strategy and prints the flow graph of actions it would run.
+`hpm plan` compiles the strategy and prints the flow graph of actions it would run. See [Real-world strategy examples](/guides/hcl#real-world-strategy-examples) for the full progression across Base, Ethereum Mainnet, Arbitrum One, and Optimism.
 
 ```bash
 target/debug/hpm --color never plan examples/03-base-stablecoin-portfolio.hcl \
@@ -64,15 +64,18 @@ target/debug/hpm --color never plan examples/03-base-stablecoin-portfolio.hcl \
 
 ### 4. Simulate and export unsigned transactions
 
-This step needs an RPC endpoint, such as a local Anvil node or an eRPC endpoint, and a strategy with concrete ABI `call` blocks. The bundled examples have none, so `strategy.hcl` stands for your own file (see [Custom Protocols](/guides/custom-protocol)).
+`hpm simulate` rehearses concrete ABI `call` blocks on a local fork (REVM) and prints a safety screen with the approval digest. Pass that digest to `hpm execute` to write unsigned EIP-1559 JSON that you sign elsewhere, such as on a hardware wallet.
 
-`hpm simulate` rehearses the plan on the local fork and prints a safety screen with the approval digest. Pass that digest to `hpm execute` to write unsigned EIP-1559 JSON that you sign elsewhere, such as on a hardware wallet.
+Example `06` is a bundled concrete-`call` strategy that simulates offline on local REVM with zero RPC. Live fork rehearsal against real chain state needs `--rpc-url` (such as Anvil or eRPC) and a deployed `HpmPostConditionGuard` (see [Custom Protocols](/guides/custom-protocol)).
 
 ```bash
-# 1. Rehearse on the local fork and review the safety screen
+# 1. Offline local REVM witness simulation (zero RPC required)
+target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl
+
+# 2. Live fork rehearsal against an RPC endpoint
 target/debug/hpm simulate strategy.hcl --backend multicall3 --rpc-url http://127.0.0.1:8545
 
-# 2. Export unsigned EIP-1559 transactions for that approval digest
+# 3. Export unsigned EIP-1559 transactions for that approval digest
 target/debug/hpm execute strategy.hcl \
   --approve-digest 0x<64-hex-approval-digest> \
   --unsigned-out ./unsigned-bundle.json

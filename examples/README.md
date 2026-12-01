@@ -1,26 +1,68 @@
 # HPM Example Strategies
 
-Self-contained, SHA-256-pinned HCL2 DeFi strategies targeting **Base**, compiled with zero floating-point arithmetic (`hpm-kernel` checked 256-bit math) and verified by CI via `hpm check --strict` and `hpm plan`.
+Self-contained, SHA-256-pinned HCL2 DeFi strategies spanning **Base**, **Ethereum Mainnet**, **Arbitrum One**, and **Optimism**, compiled with zero floating-point arithmetic (`hpm-kernel` checked 256-bit integer math) and verified by CI across schema `1.0.0` (`examples/01`–`14`) and compiling schema `2.0.0` desired-state targets (`examples/desired-state/01`–`03`).
 
-> **Plan-only today.** These three strategies compile and plan, but they are not executable end to end: their action verbs (`deposit`, `claim`, `swap`, `update`) do not lower to transaction bytes, `read` blocks are not executed, and live values arrive through `--var` (backlog `BL-106`, reopened). The declarative desired-state engine of Phase 6 ([ADR-028](../docs/adr/028-declarative-desired-state-model.md)) replaces them: example 01 is rewritten in schema `2.0.0` and executed on a Base fork in DS-1, example 02 in DS-4, and example 03 stays schema `1.x` until DS-6. The live `hpm simulate --guard-address` walkthrough in §4 below needs a deployed `HpmPostConditionGuard`, which no chain has yet.
+Every strategy imports canonical `ADR-025` protocol modules from `protocols/*/protocol.hcl` (schema `1.0.0`) or `protocols/*/provider.hcl` (schema `2.0.0`) pinned to their exact content SHA-256 digests in `protocols/manifest.toml` and enforces a strict `risk_mandate` (zero raw calldata, zero metamorphic contracts, zero unlimited approvals, explicit health/slippage/drain bounds).
 
-Every strategy imports canonical `ADR-025` protocol modules from `protocols/*/protocol.hcl` pinned to their exact content SHA-256 digests and enforces a strict `risk_mandate` (zero raw calldata, zero metamorphic contracts, zero unlimited approvals, explicit health/slippage bounds).
+## Execution Boundaries (Read First)
 
----
-
-## Strategy Catalog
-
-| Strategy | Protocols | Highlights |
-| --- | --- | --- |
-| [`01-aave-v3-lending.hcl`](01-aave-v3-lending.hcl) | Aave v3 (`base`) | Passive Base USDC lending (`aBasUSDC`), 1.50x min health floor, 50 bps slippage/drain cap, optional wallet liquidity reserve (`--var reserve_buffer_bps=500`), projected annual/monthly yield outputs. |
-| [`02-aerodrome-cl-autocompound.hcl`](02-aerodrome-cl-autocompound.hcl) | Aerodrome Slipstream CL (`base`) | Tight USDC–USDT CLMM position (`tick(-10)..tick(10)`) with on-the-fly optimal compounding reassessment (`optimal_compound_cadence` + `compound_apy_bps`), live swap/gas fee sensitivity via `--var`, and 4 trigger modes including marginal-gas `on_execution` piggybacking. |
-| [`03-base-stablecoin-portfolio.hcl`](03-base-stablecoin-portfolio.hcl) | Aerodrome CL + Morpho Blue + Moonwell + Aave v3 (`base`) | Exact dust-free `10% / 50% / 20% / 20%` stablecoin treasury (`sum == total_capital_usdc` for any input), weighted blended net APY, and generalized cross-protocol harvest sweep via `plan_compound_sweep(...)` with organic `underweight_rebalance` drift reduction and sub-dust gas gating. |
+| Category | Files | What Works Today | What Is Not Wired Yet |
+| --- | --- | --- | --- |
+| **Plan-only (`schema_version = "1.0.0"`, declarative verbs)** | `01`–`05`, `07`–`14` | Full static checking (`hpm check --strict`), live `--var` sensitivity math, risk-mandate validation, and multi-chain Flow DAG planning (`hpm plan`). | High-level verbs (`deposit`, `claim`, `swap`, `borrow`, `bridge`, `update`) do not lower to transaction bytes yet (`BL-106`), `read` blocks are not executed on-chain, and live market/balance values arrive via `--var`. |
+| **Concrete-call REVM-simulatable (`schema_version = "1.0.0"`, ABI-typed `call` blocks)** | `06-base-weth-concrete-revm-call.hcl` | Passes `hpm check --strict`, `hpm plan`, **and** offline `hpm simulate` (local REVM 43 witness, 6-Zone Safety Screen, `approval_digest`, zero RPC required). | Live EIP-1898 fork simulation (`hpm simulate --rpc-url ... --guard-address ...`) requires a deployed `HpmPostConditionGuard`, which no chain has yet. |
+| **Compiling Desired-State (`schema_version = "2.0.0"`, ADR-028)** | `desired-state/01`–`03` | Compiles cleanly with 0 errors and 0 warnings via `hpm_hcl::compile_any` (`cargo nextest run -p hpm-hcl --test desired_v2_examples --locked`) with verbatim `protocols/manifest.toml` provider SHA-256 pins and pure Stage-0 `program_digest` determinism (no v1 `input`/`var`/`output` blocks, `DD-22`). | Compile-only today for CLI workflows: `hpm check` and `hpm plan` currently target schema `1.x` and intentionally exit with `E1203` on schema `2.0.0` files until CLI desired-state wiring lands. |
+| **North-Star Target Grammar (`schema_version = "2.0.0"`, DS-4b)** | `desired-state/04-saero-revenue-split.hcl` | Reference specification & runtime target for DS-4b fork proofs (see [North-Star Target Grammar](#north-star-target-grammar-desired-state04) below). | Uses target Phase-6 grammar constructs beyond the currently compiling `desired-state/01`–`03` subset; skipped by `desired_v2_examples`. |
 
 ---
 
-## Desired-State Targets (`desired-state/`)
+## Schema `1.0.0` Strategy Catalog (`01`–`14`)
 
-[`desired-state/`](desired-state/) holds strategies written in schema `2.0.0`, which compile only once the Phase 6 phase that implements them lands; CI's examples suite skips that directory until then. Example 04 there is the second north star (DS-4b): three staked-AERO positions whose revenue goes 80 % back into the stakes and 20 % across seven tokenized-stock vaults, chosen by the pool each unit of revenue came from. It names held-out account `HO-02` as its holder under owner decision D6; that address is never copied anywhere else, and fork proofs read it from the file at run time.
+Organized by sophistication tier across all 4 supported chains:
+
+### Tier 1 — Foundations
+
+| File | Tier | Chain(s) | Protocols | Highlights |
+| --- | --- | --- | --- | --- |
+| [`04-weth-wrap-minimal.hcl`](04-weth-wrap-minimal.hcl) | Foundations | Base | WETH9 | Minimal starter: native ETH → WETH9 wrap with mandatory `gas_reserve_eth`, exact wei conservation (`wrap + reserve == total`), passive zero-borrow mandate. |
+| [`01-aave-v3-lending.hcl`](01-aave-v3-lending.hcl) | Foundations | Base | Aave v3 | Passive Base USDC lending (`aBasUSDC`), 1.50x min health floor, 50 bps slippage/drain cap, optional wallet reserve (`reserve_buffer_bps`), projected annual/monthly yield. |
+| [`05-mainnet-lido-eth-staking.hcl`](05-mainnet-lido-eth-staking.hcl) | Foundations | Ethereum Mainnet | Lido + WETH9 | Passive L1 ETH staking into non-rebasing `wstETH` with live `stEthPerToken()` read binding, optional liquid WETH buffer (`weth_liquidity_bps`), explicit integer division dust accounting. |
+| [`06-base-weth-concrete-revm-call.hcl`](06-base-weth-concrete-revm-call.hcl) | Foundations (**REVM-Simulatable**) | Base | WETH9 (`Multicall3` concrete `call`) | **Turnkey offline REVM 43 demo** (`hpm simulate`, zero RPC): atomic `WETH9.deposit()` + `WETH9.transfer(owner)` bound to `contracts/manifest.toml` codehash, gated by `when = local.should_wrap`. |
+| [`07-optimism-velodrome-v2-lp.hcl`](07-optimism-velodrome-v2-lp.hcl) | Foundations | Optimism | Velodrome v2 | Stablecoin LP (`sAMMV2-USDC/USDT`), exact dust-free 50/50 split with dual-leg dust guard, conditional VELO gauge claim + swap gated by both min reward floor and OP L2 + L1 DA gas drag. |
+
+### Tier 2 — Intermediate
+
+| File | Tier | Chain(s) | Protocols | Highlights |
+| --- | --- | --- | --- | --- |
+| [`02-aerodrome-cl-autocompound.hcl`](02-aerodrome-cl-autocompound.hcl) | Intermediate | Base | Aerodrome Slipstream CL | Tight USDC–USDT CLMM (`tick(-10)..tick(10)`), on-the-fly `optimal_compound_cadence` + `compound_apy_bps`, `--var` gas/swap sensitivity, and 4 trigger modes including marginal-gas `on_execution` piggybacking. |
+| [`03-base-stablecoin-portfolio.hcl`](03-base-stablecoin-portfolio.hcl) | Intermediate | Base | Aerodrome CL + Morpho Blue + Moonwell + Aave v3 | Exact dust-free `10% / 50% / 20% / 20%` stablecoin treasury, weighted blended net APY, and generalized cross-protocol harvest sweep (`plan_compound_sweep`) with organic `underweight_rebalance` drift reduction. |
+| [`08-mainnet-wsteth-aave-borrow-carry.hcl`](08-mainnet-wsteth-aave-borrow-carry.hcl) | Intermediate | Ethereum Mainnet | Lido + Aave v3 | Collateralized `wstETH` supply + bounded WETH carry borrow (`borrow = "permitted"`, hard `borrow_cap`, 1.85x target / 1.50x floor HF); automatically shuts off borrowing when net carry compresses below `+50 bps` or turns negative. |
+| [`09-arbitrum-pendle-fixed-yield-ladder.hcl`](09-arbitrum-pendle-fixed-yield-ladder.hcl) | Intermediate | Arbitrum One | Pendle v4 + Aave v3 | Fixed-yield barbell (`40%` Aave v3 USDC + `55%` `PT-gUSDC-25JUN2026` + `5%` `YT-gUSDC-25JUN2026`), exact implied fixed APR/APY & YT leverage, and days-to-maturity roll guard (`min_roll_days`) parking 100% in Aave when near expiry. |
+| [`10-base-beefy-clm-nested-wrapper.hcl`](10-base-beefy-clm-nested-wrapper.hcl) | Intermediate | Base | Beefy CLM + Aerodrome CL + Beefy V7 | 3-level nested custody tree (`USDC` → `cowAeroBaseANTc-USDC` CLM wrapper → Slipstream look-through + `mooBeefyAeroBaseANTc-USDC` V7 vault) with quantitative fee-drag vs gas-drag crossover (`execution_mode=auto`). |
+| [`11-multichain-cctp-treasury-bridge.hcl`](11-multichain-cctp-treasury-bridge.hcl) | Intermediate | Mainnet → Base + Arbitrum | Circle CCTP v2 + Morpho Blue + Aave v3 + Uniswap v3 | 3-chain DAO treasury with 3 parallel CCTP v2 `AsyncBoundary` bridges (`parallel_pre_async`), single-sided Arbitrum Uni v3 `[tick(1), tick(10)]`, per-chain gas & bridge fee accounting with exact micro-USDC conservation. |
+
+### Tier 3 — Advanced / Institutional
+
+| File | Tier | Chain(s) | Protocols | Highlights |
+| --- | --- | --- | --- | --- |
+| [`12-arbitrum-curve-balancer-spectra-yield.hcl`](12-arbitrum-curve-balancer-spectra-yield.hcl) | Advanced / Institutional | Arbitrum One | Curve StableSwap-NG + Balancer v2 + Spectra v2 + Uniswap v3 | 4-venue stablecoin desk with dynamic `--var regime=conservative\|balanced\|yield_max` weight profiles, Spectra PT maturity floor, Uni v3 `optimal_compound_cadence`, and 4-sleeve `plan_compound_sweep`. |
+| [`13-multichain-4chain-institutional-treasury.hcl`](13-multichain-4chain-institutional-treasury.hcl) | Advanced / Institutional | Mainnet + Arbitrum + Base + Optimism | Morpho Blue + Aave v3 + Aerodrome CL + Uniswap v4 + Velodrome CL + Lido (+ CCTP v2 & Across v3) | Flagship 4-chain, 6-protocol 3-tier liquidity ladder (`10%` instant cash / `50%` core lending / `40%` active CLMM & LST carry), 6 `AsyncBoundary` checkpoints, 3× independent CLMM cadences, and 7-bucket cross-protocol sweep. |
+| [`14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl`](14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl) | Advanced / Institutional | Ethereum Mainnet | Uniswap v4 + Aave v3 + Lido + Morpho Blue | Non-stablecoin BTC+ETH desk (`wstETH` + `WBTC` collateral, bounded `40 WETH` delta-hedge borrow, Uni v4 `WBTC/WETH` ERC-6909 CLMM `tick(262260)..tick(265260)`), `isqrt` IL sensitivity math, and conditional `when` atomic `withdraw → repay` deleverage guard below `1.65x` HF. |
+
+---
+
+## Compiling Schema `2.0.0` Desired-State Examples (`desired-state/01`–`03`)
+
+These three declarative desired-state strategies (ADR-028) declare **what** portfolio state the holder wants rather than imperative `wrap`/`approve`/`deposit` steps. Every file pins v2 `protocols/*/provider.hcl` modules verbatim from `protocols/manifest.toml` and compiles with zero errors and zero warnings via `hpm_hcl::compile_any` (verified by `crates/hpm-hcl/tests/desired_v2_examples.rs`):
+
+| File | Tier | Chain(s) | Providers | Highlights |
+| --- | --- | --- | --- | --- |
+| [`desired-state/01-weth-wrap-v2.hcl`](desired-state/01-weth-wrap-v2.hcl) | Foundations (`v2.0.0`) | Base | `weth`, `aave_v3` | Minimal declarative target (`2.5 WETH` supplied on Aave v3 Base + `0.01 ETH` gas buffer + `0.25 WETH` liquid reserve) with zero imperative action steps. |
+| [`desired-state/02-aave-erc4626-treasury-v2.hcl`](desired-state/02-aave-erc4626-treasury-v2.hcl) | Intermediate (`v2.0.0`) | Base | `aave_v3`, `erc4626` | Multi-provider `$100k` Base USDC treasury (`$5k` wallet reserve + `65%` Moonwell Flagship MetaMorpho ERC-4626 vault + `35%` Aave v3 supply) using pure Stage-0 `locals` conservation. |
+| [`desired-state/03-uniswap-v3-aave-weth-v2.hcl`](desired-state/03-uniswap-v3-aave-weth-v2.hcl) | Advanced (`v2.0.0`) | Base | `weth`, `uniswap_v3`, `aave_v3`, `erc4626`, `aero` | Pins all 5 verified v2 providers: 3 Base venues (`weth.wrap`, `uniswap_v3.swap_router02`, `aero.metarouter`) and 4 position sleeves (`aero.cl_position` WETH/USDC NFT + dual WETH/USDC `aave_v3.supply` + `erc4626.vault_position`). |
+
+### North-Star Target Grammar (`desired-state/04`)
+
+[`desired-state/04-saero-revenue-split.hcl`](desired-state/04-saero-revenue-split.hcl) is the second north star (DS-4b): three staked-AERO positions whose revenue goes 80 % back into the stakes and 20 % across seven tokenized-stock vaults, chosen by the pool each unit of revenue came from. It uses target Phase-6 grammar constructs not yet in the compiling `01`–`03` subset (and CI's `desired_v2_examples` test skips it). It names held-out account `HO-02` as its holder under owner decision D6; that address is never copied anywhere else, and fork proofs read it from the file at run time.
 
 ---
 
@@ -32,92 +74,109 @@ Build the CLI from the workspace root (or invoke `cargo run -p hpm-cli -- ...`):
 cargo build -p hpm-cli --bin hpm
 ```
 
-### 1. Aave v3 USDC Lending (`01-aave-v3-lending.hcl`)
-
-Static verification, evaluated outputs, and Flow DAG planning:
+### 1. Strict Static Check Across All Schema `1.0.0` Examples
 
 ```bash
-# Strict static check (0 errors, 0 warnings) + evaluated outputs
-target/debug/hpm check --strict examples/01-aave-v3-lending.hcl
+# Check every top-level schema-1.0.0 strategy (0 errors, 0 warnings)
+for f in examples/[0-1][0-9]-*.hcl; do
+  target/debug/hpm check --strict "$f" || exit 1
+done
 
-# Override supply capital & keep a 5% (500 bps) idle liquidity buffer
-target/debug/hpm plan examples/01-aave-v3-lending.hcl \
-  --var supply_usdc=25000 \
-  --var reserve_buffer_bps=500 \
-  --var expected_supply_apr_bps=520
-
-# Machine-readable JSON output for automation / CI
+# Machine-readable JSON output for CI / automation
 target/debug/hpm check --strict --json examples/01-aave-v3-lending.hcl
 ```
 
-### 2. Aerodrome Slipstream CL Auto-Compounding (`02-aerodrome-cl-autocompound.hcl`)
+### 2. Turnkey Local REVM 43 Simulation (`06-base-weth-concrete-revm-call.hcl`)
 
-Reassess optimal compounding frequency, harvest interval, minimum reward threshold, and net APY **on the fly** whenever Base L2/L1 DA gas or AERO swap fees change:
+HPM enforces fail-closed transaction provenance (`INV-CLI-07`): `hpm simulate` executes **1:1 ABI-typed `call` blocks** against local REVM 43 wrapped by the mandatory terminal `HpmPostConditionGuard` and refuses to fabricate synthetic calldata from high-level declarative verbs alone.
 
 ```bash
-# Default Base gas ($0.15) & Slipstream swap fee (10 bps)
-target/debug/hpm check --strict examples/02-aerodrome-cl-autocompound.hcl
+# Offline REVM 43 witness simulation (zero RPC required) — prints 6-Zone Safety Screen & approval_digest
+target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl
 
-# Stress-test higher L1 DA gas ($0.45) and elevated swap impact (25 bps)
-target/debug/hpm check --strict examples/02-aerodrome-cl-autocompound.hcl \
-  --var gas_cost_usdc=0.45 \
-  --var swap_fee_bps=25
+# Non-round ETH amount (exact wei delivery to owner, zero stranded Multicall3 balance)
+target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl \
+  --var total_eth=3.333333333333333333
 
-# Compare standalone keeper tx vs piggybacking on user execution (`on_execution`)
-# Piggybacking charges only `marginal_gas_usdc` ($0.04) instead of full base+L1 DA gas ($0.15),
-# lowering `min_harvest_reward` ($79.66 -> $40.88) and lifting `optimal_net_apy_bps`.
+# Guard check: total_eth <= gas_reserve_eth -> should_wrap=false, 0-node plan
+target/debug/hpm plan examples/06-base-weth-concrete-revm-call.hcl \
+  --var total_eth=0.005
+
+# Live EIP-1898 fork simulation (needs an RPC endpoint and deployed HpmPostConditionGuard)
+target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl \
+  --rpc-url https://base-rpc.publicnode.com \
+  --guard-address <DEPLOYED_HPM_POST_CONDITION_GUARD>
+```
+
+### 3. Planning & `--var` Sensitivity Scenarios
+
+#### Foundations (`01`, `04`, `05`, `07`)
+
+```bash
+# 01: Base Aave v3 USDC lending with 5% idle liquidity reserve
+target/debug/hpm plan examples/01-aave-v3-lending.hcl \
+  --var supply_usdc=25000 --var reserve_buffer_bps=500 --var expected_supply_apr_bps=520
+
+# 05: Ethereum Mainnet Lido wstETH staking with 10% liquid WETH buffer
+target/debug/hpm plan examples/05-mainnet-lido-eth-staking.hcl \
+  --var total_eth=10 --var weth_liquidity_bps=1000
+
+# 07: Optimism Velodrome v2 LP — elevated L1 DA gas suppresses uneconomic VELO claim
+target/debug/hpm plan examples/07-optimism-velodrome-v2-lp.hcl \
+  --var accrued_velo_usdc=30 --var op_l1_da_gas_usdc=0.45 --var max_gas_drag_bps=100
+```
+
+#### Intermediate (`02`, `03`, `08`, `09`, `10`, `11`)
+
+```bash
+# 02: Aerodrome CL auto-compounding — marginal-gas `on_execution` piggybacking vs L1 DA stress
 target/debug/hpm plan examples/02-aerodrome-cl-autocompound.hcl \
-  --var trigger_mode=on_execution \
-  --var marginal_gas_usdc=0.04 \
-  --var accrued_aero_usdc=45
+  --var trigger_mode=on_execution --var marginal_gas_usdc=0.04 --var accrued_aero_usdc=45
 
-# JSON output comparing optimal vs daily (365/yr) vs weekly (52/yr) vs uncompounded (1/yr)
-target/debug/hpm plan --json examples/02-aerodrome-cl-autocompound.hcl \
-  --var principal_usdc=10000 \
-  --var gas_cost_usdc=0.45 \
-  --var swap_fee_bps=25
+# 03: Base 4-protocol portfolio — exact dust-free conservation on non-round capital + highest_apy sweep
+target/debug/hpm plan examples/03-base-stablecoin-portfolio.hcl \
+  --var total_capital_usdc=33333.33 --var compound_mode=highest_apy --var reward_pool_usdc=500
+
+# 08: Mainnet wstETH/Aave carry — negative carry (borrow 3.50% > staking 3.25%) disables borrow leg
+target/debug/hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl \
+  --var weth_borrow_apr_bps=350
+
+# 09: Arbitrum Pendle barbell — maturity < min_roll_days defers Pendle legs and parks 100% in Aave
+target/debug/hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl \
+  --var days_to_maturity=15 --var min_roll_days=30
+
+# 10: Base Beefy CLM vs self-managed auto-compound crossover under elevated gas
+target/debug/hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl \
+  --var principal_usdc=200 --var self_gas_cost_usdc=5 --var execution_mode=auto
+
+# 11: 3-chain Circle CCTP v2 DAO treasury routing (Mainnet -> Base + Arbitrum AsyncBoundaries)
+target/debug/hpm plan examples/11-multichain-cctp-treasury-bridge.hcl \
+  --var total_treasury_usdc=250000 --var mainnet_reserve_bps=1000
 ```
 
-### 3. Base Multi-Protocol Stablecoin Portfolio (`03-base-stablecoin-portfolio.hcl`)
-
-Verify exact `10% Aero CL / 50% Morpho Vault / 20% Moonwell / 20% Aave v3` conservation and test generalized cross-protocol harvest sweeps:
+#### Advanced / Institutional (`12`, `13`, `14`)
 
 ```bash
-# Default $100,000 portfolio + $180 harvest routed into top 2 underweight sleeves (Morpho + Aave)
-target/debug/hpm check --strict examples/03-base-stablecoin-portfolio.hcl
+# 12: Arbitrum 4-DEX + Spectra desk — switch regime weights (`conservative | balanced | yield_max`)
+target/debug/hpm plan examples/12-arbitrum-curve-balancer-spectra-yield.hcl \
+  --var regime=yield_max --var spectra_days_to_maturity=90
 
-# Exact integer conservation on non-round capital (zero dust lost!)
-target/debug/hpm check --strict --json examples/03-base-stablecoin-portfolio.hcl \
-  --var total_capital_usdc=33333.33
+# 13: 4-chain, 6-protocol institutional liquidity ladder with 6 AsyncBoundary checkpoints
+target/debug/hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
+  --var total_treasury_usdc=1000000 --var compound_mode=underweight_rebalance --var max_compound_legs=3
 
-# Sub-dust harvest deferral: $25 reward pool < $60 min economic leg ($0.15 / 25 bps) -> execute=false
-target/debug/hpm check --strict examples/03-base-stablecoin-portfolio.hcl \
-  --var reward_pool_usdc=25 \
-  --var marginal_deposit_gas_usdc=0.15 \
-  --var max_fee_drag_bps=25
-
-# Switch routing policy on the fly: proportional vs highest_apy vs per_position
-target/debug/hpm plan examples/03-base-stablecoin-portfolio.hcl \
-  --var compound_mode=highest_apy \
-  --var reward_pool_usdc=500 \
-  --var max_compound_legs=2
+# 14: Mainnet WBTC+WETH delta-hedged Uniswap v4 desk — observed HF < 1.65x triggers atomic withdraw -> repay
+target/debug/hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
+  --var observed_health_bps=15000
 ```
 
-### 4. Local REVM 42 Simulation (`hpm simulate`)
+### 4. Compiling Schema `2.0.0` Desired-State Examples (`desired-state/01`–`03`)
 
-HPM enforces fail-closed transaction provenance (`INV-CLI-07`): `hpm simulate` executes **1:1 ABI-typed `call` blocks** against local REVM 42 wrapped by the mandatory terminal `HpmPostConditionGuard` and refuses to fabricate synthetic calldata from high-level declarative verbs alone.
+Verify all three compiling schema `2.0.0` examples, their verbatim `protocols/manifest.toml` provider SHA-256 pins, exact `U256` conservation, and expected CLI `E1203` boundary:
 
-- **Offline REVM 42 witness demo (zero RPC required):** scaffold a concrete WETH9 strategy with `hpm init` and simulate it directly:
-  ```bash
-  target/debug/hpm init /tmp/hpm-demo --chain base
-  target/debug/hpm simulate /tmp/hpm-demo/strategies/main.hcl
-  ```
-- **Live Base EIP-1898 fork simulation:** add verified `call` blocks bound to pinned `contracts/manifest.json` ABIs and simulate against a live Base RPC + deployed `HpmPostConditionGuard`:
-  ```bash
-  target/debug/hpm simulate strategies/my_concrete_calls.hcl \
-    --rpc-url https://base-rpc.publicnode.com \
-    --guard-address <DEPLOYED_HPM_POST_CONDITION_GUARD>
-  ```
+```bash
+cargo nextest run -p hpm-hcl --test desired_v2_examples --locked
+```
 
 ---
 
@@ -133,12 +192,12 @@ The mechanism decomposes cleanly along **three orthogonal dimensions**:
 | --- | --- | --- | --- |
 | `manual` | N/A (`selected_compounds_per_year = 0`) | Never auto-triggers; operator explicitly initiates harvest. | Treasury governance, cold-wallet signers, audit periods. |
 | `on_execution` | **Marginal incremental gas** (`marginal_gas_usdc`, excluding base tx + L1 DA fixed overhead) | Piggybacks reward claim/compound inside an already-planned user deposit, withdraw, or rebalance bundle. | Frequent user-driven sessions where piggybacking cuts breakeven reward size by 3–4×. |
-| `threshold_optimal` | **Full standalone gas** (`gas_cost_usdc` = Base L2 execution + L1 DA) | Fires whenever `accrued_rewards >= optimal_compound_cadence(...).min_harvest_reward` maximizing exact `U256` net APY after swap fees and gas. | Autonomous off-chain keepers on active CLMM / incentive farms (e.g., Aerodrome Slipstream). |
+| `threshold_optimal` | **Full standalone gas** (`gas_cost_usdc` = L2 execution + L1 DA) | Fires whenever `accrued_rewards >= optimal_compound_cadence(...).min_harvest_reward` maximizing exact `U256` net APY after swap fees and gas. | Autonomous off-chain keepers on active CLMM / incentive farms (e.g., Aerodrome/Velodrome Slipstream, Uniswap v3/v4). |
 | `scheduled_window` | Full standalone gas | Fires on a bounded calendar cadence (e.g., `52/yr` weekly) **only if** net APY remains economically positive after fees. | Predictable operational windows (weekly DAO ops, epoch boundaries). |
 
 ### Dimension 2 — Cross-Protocol Routing & Rebalancing Modes (`plan_compound_sweep` `strategy_mode`)
 
-When rewards accrue across a multi-protocol portfolio (such as `AERO` from Aerodrome CL and `WELL` from Moonwell), `plan_compound_sweep(...)` separates **where rewards are earned** from **where rewards are reinvested**:
+When rewards accrue across a multi-protocol portfolio (such as `AERO` from Aerodrome CL, `WELL` from Moonwell, or multi-chain treasury sleeves in Examples `03`, `12`, and `13`), `plan_compound_sweep(...)` separates **where rewards are earned** from **where rewards are reinvested**:
 
 | Mode | Allocation Rule | Key Advantage |
 | --- | --- | --- |
@@ -155,5 +214,5 @@ Every cross-protocol sweep enforces four deterministic invariants (zero floating
    $$\text{min\_economic\_leg} = \left\lceil \frac{\text{marginal\_deposit\_gas} \times 10{,}000}{\text{max\_fee\_drag\_bps}} \right\rceil$$
    For example, `$0.15` marginal Base deposit gas at `25 bps` (`0.25%`) max drag yields a `$60.00` minimum leg.
 2. **Sub-Dust Deferral (`execute = false`):** If `reward_pool == 0` or `reward_pool < min_economic_leg`, the sweep refuses to execute (`selected_count = 0`, `unallocated_dust = reward_pool`), deferring until rewards accumulate above the fee-drag threshold.
-3. **Recipient Cardinality Cap (`max_recipients`):** Caps touched venues per sweep (e.g., `max_compound_legs = 2`) so a `$180` harvest funds the top 1–2 sleeves cleanly rather than burning gas across 4 tiny deposits (`skipped_dust_count > 0`).
+3. **Recipient Cardinality Cap (`max_recipients`):** Caps touched venues per sweep (e.g., `max_compound_legs = 2` or `3`) so harvests fund the top sleeves cleanly rather than burning gas across tiny deposits (`skipped_dust_count > 0`).
 4. **Concentration & Conservation Guarantees:** Every funded sleeve respects its `max_weight_bps` cap, and `total_allocated + unallocated_dust == reward_pool` holds identically in exact `U256` arithmetic.
