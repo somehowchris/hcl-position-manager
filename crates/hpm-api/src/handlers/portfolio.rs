@@ -404,10 +404,11 @@ fn copy_position_node(n: &PositionNodeDto) -> PositionNodeDto {
     }
 }
 
-/// Live `ADR-025` declarative `.hcl` protocol module registry (`GET /v1/protocols`).
+/// Live `ADR-025` declarative `.hcl` protocol & provider module registry (`GET /v1/protocols`).
 ///
-/// Exposes all 35 SHA-256 `.hcl` modules, 58+ declared protocols, 130+ verified contract bindings,
-/// copyable `module "..."` import snippets, and the acyclic `depends_on` DAG.
+/// Exposes all SHA-256 `.hcl` modules (archetypes, v1 protocol bindings, root catalog, and
+/// schema-v2 providers), 58+ declared protocols, 130+ verified contract bindings, copyable
+/// `module "..."` import snippets, and the acyclic `depends_on` DAG.
 #[utoipa::path(
     get,
     path = "/v1/protocols",
