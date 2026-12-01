@@ -55,7 +55,8 @@ pub use error::{
 };
 pub use gate::{
     AuthorisedAttempt, ExecutableAuthorization, MAX_GATE_AGE_SECS, ReplacementAuthorization,
-    verify_cancel, verify_executable_gate, verify_reprice,
+    compute_gate_certificate_digest, verify_cancel, verify_executable_gate,
+    verify_executable_gate_with_digest, verify_reprice,
 };
 pub use journal::{AttemptKind, ExecutableRecord, ReceiptLog, SupersededAttempt, executable_row};
 pub use signer::{
