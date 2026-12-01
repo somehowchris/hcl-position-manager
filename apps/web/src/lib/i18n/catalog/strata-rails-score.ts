@@ -173,6 +173,12 @@ export const STRATA_RAILS_SCORE_EN = {
   "score.focusReviewingTail": "— paste the matching strategy to locate this step.",
   "score.focusDismiss": "Dismiss",
   "score.editorFile": "Strategy source",
+  "score.compileFailedNoDiag": "Stage 1 compile failed without structured diagnostics. Review syntax and retry.",
+  "score.resetDraft": "Reset draft",
+  "score.jumpToLine": "Jump to line",
+  "score.pipelineAria": "Strategy verification pipeline",
+  "score.pipelineReview": "Review",
+  "score.shortcutsLabel": "Editor shortcuts",
 } as const;
 
 export const STRATA_RAILS_SCORE_DE: Record<keyof typeof STRATA_RAILS_SCORE_EN, string> = {
@@ -347,4 +353,10 @@ export const STRATA_RAILS_SCORE_DE: Record<keyof typeof STRATA_RAILS_SCORE_EN, s
   "score.focusReviewingTail": "— fügen Sie die passende Strategie ein, um den Schritt zu finden.",
   "score.focusDismiss": "Ausblenden",
   "score.editorFile": "Strategie-Quelltext",
+  "score.compileFailedNoDiag": "Stufe-1-Kompilierung ohne strukturierte Diagnosen fehlgeschlagen. Syntax prüfen und erneut versuchen.",
+  "score.resetDraft": "Entwurf zurücksetzen",
+  "score.jumpToLine": "Zu Zeile springen",
+  "score.pipelineAria": "Strategie-Prüfpipeline",
+  "score.pipelineReview": "Prüfung",
+  "score.shortcutsLabel": "Editor-Tastenkürzel",
 };

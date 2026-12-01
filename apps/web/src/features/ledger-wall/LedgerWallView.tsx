@@ -14,7 +14,7 @@
  *   virtualized body `role="rowgroup"` (`@tanstack/react-virtual`).
  */
 
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
@@ -47,6 +47,22 @@ type RiskBand = FleetPositionRow["riskBand"];
 
 /** Query token that selects exactly the exception queue population. */
 const EXCEPTION_TOKEN = "needs:review";
+
+const WIDE_LEDGER_QUERY = "(min-width: 80rem)";
+
+function subscribeWideLedger(listener: () => void) {
+  const media = window.matchMedia(WIDE_LEDGER_QUERY);
+  media.addEventListener("change", listener);
+  return () => media.removeEventListener("change", listener);
+}
+
+function wideLedgerSnapshot() {
+  return window.matchMedia(WIDE_LEDGER_QUERY).matches;
+}
+
+function serverWideLedgerSnapshot() {
+  return true;
+}
 
 const SEVERITY_RANK: Record<RiskBand, number> = {
   critical: 0,
@@ -272,6 +288,11 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   }, null), [allRows]);
   // A filter can temporarily hide the chosen ID. The visible grid starts at its first row and
   // restores the remembered position when it is shown again, until the operator picks another.
+  const isWideLedger = useSyncExternalStore(
+    subscribeWideLedger,
+    wideLedgerSnapshot,
+    serverWideLedgerSnapshot,
+  );
   const selectedIndex = filteredRows.findIndex((row) => row.positionId === selectedPositionId);
   const activeRowIndex = selectedIndex < 0 && filteredRows.length > 0 ? 0 : selectedIndex;
   const activeRow = filteredRows[activeRowIndex];
@@ -280,8 +301,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     count: filteredRows.length,
     getScrollElement: () => scrollParentRef.current,
     getItemKey: (index) => filteredRows[index]?.positionId ?? index,
-    estimateSize: () => typeof window !== "undefined" && window.matchMedia("(min-width: 80rem)").matches
-      ? 44 : 134,
+    estimateSize: () => (isWideLedger ? 44 : 134),
     rangeExtractor: (range) => {
       const indexes = defaultRangeExtractor(range);
       if (activeRowIndex < 0 || indexes.includes(activeRowIndex)) return indexes;
@@ -292,6 +312,10 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   });
   const virtualRows = rowVirtualizer.getVirtualItems();
   const activeRowMounted = virtualRows.some((row) => row.index === activeRowIndex);
+
+  useEffect(() => {
+    rowVirtualizer.measure();
+  }, [isWideLedger, rowVirtualizer]);
 
   useEffect(() => {
     if (activeRowIndex >= 0) rowVirtualizer.scrollToIndex(activeRowIndex, { align: "auto" });
@@ -367,13 +391,13 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   };
 
   // Gap Map geometry: fit x-domain tightly to actual plotted positions (no empty decade wings),
-  // drop zero-count legend items, and label outliers directly by position name.
+  // generous top clearance (`top = 48`) so staggered outlier callouts never collide with diamonds.
   const gapMap = useMemo(() => {
     const W = plot.width;
     const padL = 44;
     const padR = 16;
-    const top = 34;
-    const base = 198;
+    const top = 48;
+    const base = 212;
     const plotted = allRows.filter((row): row is FleetPositionRow & { exitBase: number; gapBps: number } =>
       row.exitBase !== null && row.exitBase > 0 && row.gapBps !== null,
     );
@@ -426,7 +450,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
       (a, b) => SEVERITY_RANK[b.riskBand] - SEVERITY_RANK[a.riskBand],
     );
 
-    // Two largest outliers above the cap, stacked cleanly ABOVE their marks (never intersecting 250 bps cap line).
+    // Two largest outliers above the cap, stacked cleanly ABOVE their marks inside the 48px sky band.
     const outliers = plotted
       .filter((r) => r.gapBps > RISK_THRESHOLDS.spreadCapBps)
       .sort((a, b) => b.gapBps - a.gapBps || b.exitBase - a.exitBase)
@@ -435,10 +459,10 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     const placed: { cx: number; ly: number }[] = [];
     const labels = outliers.map((o) => {
       const anchor: "start" | "end" = o.cx > W - 210 ? "end" : "start";
-      let ly = o.cy - 11;
+      let ly = Math.max(14, o.cy - 16);
       for (const p of placed) {
-        if (Math.abs(p.cx - o.cx) < 220 && Math.abs(p.ly - ly) < 14) {
-          ly = Math.max(12, Math.min(ly, p.ly) - 14);
+        if (Math.abs(p.cx - o.cx) < 240 && Math.abs(p.ly - ly) < 16) {
+          ly = Math.max(14, Math.min(ly, p.ly) - 16);
         }
       }
       placed.push({ cx: o.cx, ly });
@@ -596,7 +620,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             ) : (
               <>
                 <svg
-                  viewBox={`0 0 ${gapMap.W} 234`}
+                  viewBox={`0 0 ${gapMap.W} 248`}
                   className="fleet-gap-plot w-full h-auto block"
                   onClick={pickPlotPoint}
                   role="group"
@@ -656,7 +680,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                       </g>
                     );
                   })}
-                  <text x={(gapMap.W + gapMap.padL) / 2} y="231" textAnchor="middle" fill="var(--ink-3)" fontSize="11">
+                  <text x={(gapMap.W + gapMap.padL) / 2} y="244" textAnchor="middle" fill="var(--ink-3)" fontSize="11">
                     {`${t("fleet.gapMap.axisX")} (${baseCurrency}, ${t("fleet.gapMap.logScale")}) · ${t("fleet.gapMap.axisY")}`}
                   </text>
 
@@ -811,7 +835,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                 type="button"
                 data-testid="fleet-queue-view-all"
                 onClick={applyExceptionFilter}
-                className="type-caption text-ink-2 hover:text-ink whitespace-nowrap"
+                className="inline-flex min-h-7 items-center gap-1 rounded-md px-1.5 py-1 type-caption text-ink-2 hover:text-ink whitespace-nowrap max-lg:min-h-11"
               >
                 <span data-ui-number="true">
                   {formatInteger(queuePreview.length, locale)} {t("fleet.queueOf")}{" "}
@@ -847,9 +871,9 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                         <button
                           type="button"
                           onClick={() => locatePosition(item.positionId)}
-                          className="type-body-sm font-medium text-ink hover:underline text-start truncate min-w-0"
+                          className="inline-flex min-h-6 items-center type-body-sm font-medium text-ink hover:underline text-start truncate min-w-0 max-lg:min-h-11"
                         >
-                          {item.label}
+                          <span className="truncate">{item.label}</span>
                         </button>
                       </div>
                       <p className="type-caption text-ink-2 truncate">
@@ -896,7 +920,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
               value={search}
               onChange={(ev) => setSearch(ev.target.value)}
               placeholder={t("fleet.searchPlaceholder2")}
-              className="w-full rounded-full border border-line-control bg-sheet px-4 py-1.5 type-body-sm text-ink placeholder:text-ink-3 min-h-9"
+              className="w-full rounded-full border border-line-control bg-sheet px-4 py-1.5 type-body-sm text-ink placeholder:text-ink-3 min-h-10 max-lg:min-h-11"
             />
           </div>
 
@@ -905,7 +929,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             data-testid="fleet-chain-filter"
             value={chainFilter}
             onChange={(ev) => setChainFilter(ev.target.value)}
-            className="rounded-full border border-line-control bg-sheet px-3 py-1.5 type-caption font-medium text-ink min-h-9"
+            className="rounded-full border border-line-control bg-sheet px-3 py-1.5 type-caption font-medium text-ink min-h-10 max-lg:min-h-11"
           >
             <option value="all">
               {t("fleet.chainFilter")}: {t("fleet.allOption")}
@@ -922,7 +946,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             data-testid="fleet-protocol-filter"
             value={protocolFilter}
             onChange={(ev) => setProtocolFilter(ev.target.value)}
-            className="rounded-full border border-line-control bg-sheet px-3 py-1.5 type-caption font-medium text-ink min-h-9"
+            className="rounded-full border border-line-control bg-sheet px-3 py-1.5 type-caption font-medium text-ink min-h-10 max-lg:min-h-11"
           >
             <option value="all">
               {t("fleet.protocolFilter")}: {t("fleet.allOption")}
@@ -939,7 +963,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             data-testid="fleet-risk-filter"
             value={riskFilter}
             onChange={(ev) => setRiskFilter(ev.target.value)}
-            className="rounded-full border border-line-control bg-sheet px-3 py-1.5 type-caption font-medium text-ink min-h-9"
+            className="rounded-full border border-line-control bg-sheet px-3 py-1.5 type-caption font-medium text-ink min-h-10 max-lg:min-h-11"
           >
             <option value="all">
               {t("fleet.riskFilter")}: {t("fleet.allOption")}
@@ -960,17 +984,55 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           </span>
         </div>
 
+        {/* Discoverable quick-filter command tokens */}
+        <div
+          role="group"
+          aria-label={t("fleet.quickFiltersLabel")}
+          data-testid="fleet-quick-filters"
+          className="flex flex-wrap items-center gap-2"
+        >
+          {(
+            [
+              EXCEPTION_TOKEN,
+              "gap>100",
+              uniqueProtocols[0] ? `protocol:${uniqueProtocols[0]}` : null,
+              uniqueChains[0] ? `chain:${uniqueChains[0].toLowerCase()}` : null,
+            ].filter((tok): tok is string => tok !== null)
+          ).map((token) => {
+            const active = search.trim().toLowerCase().split(/\s+/).includes(token.toLowerCase());
+            return (
+              <button
+                key={token}
+                type="button"
+                aria-pressed={active}
+                onClick={() => {
+                  const parts = search.trim().split(/\s+/).filter(Boolean);
+                  const next = active
+                    ? parts.filter((p) => p.toLowerCase() !== token.toLowerCase()).join(" ")
+                    : [...parts, token].join(" ");
+                  setSearch(next);
+                }}
+                className="fleet-quick-chip type-hash"
+              >
+                {token}
+              </button>
+            );
+          })}
+          {search.trim().length > 0 && (
+            <button
+              type="button"
+              onClick={() => setSearch("")}
+              className="inline-flex min-h-7 items-center px-2 type-caption font-medium text-glacier hover:underline underline-offset-4 max-lg:min-h-11"
+            >
+              {t("fleet.filterClear")}
+            </button>
+          )}
+        </div>
+
         {isExceptionFilter && (
           <div className="flex flex-wrap items-center gap-2 type-caption text-ink-2">
             <StatusGlyph state="caution" size={14} decorative />
             <span>{t("fleet.filterExceptionsActive")}</span>
-            <button
-              type="button"
-              onClick={() => setSearch("")}
-              className="font-medium text-glacier hover:underline underline-offset-4"
-            >
-              {t("fleet.filterClear")}
-            </button>
           </div>
         )}
 
@@ -980,7 +1042,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             <select
               value={sortKey}
               onChange={(event) => handleSort(event.target.value as SortKey)}
-              className="rounded-full border border-line-control bg-sheet px-3 py-1.5 text-ink min-h-9"
+              className="rounded-full border border-line-control bg-sheet px-3 py-1.5 text-ink min-h-11"
             >
               <option value="label">{t("fleet.col.position")}</option>
               <option value="markBase">{t("fleet.col.mark")}</option>
@@ -991,11 +1053,12 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           </label>
           <button
             type="button"
+            data-testid="fleet-mobile-sort-dir"
             aria-pressed={sortDir === "asc"}
-            className="firn-ghost-btn type-caption min-h-9"
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-line-control bg-sheet px-3.5 py-1.5 type-caption font-medium text-ink hover:bg-well"
             onClick={() => handleSort(sortKey)}
           >
-            {t("fleet.sortAsc")}
+            {sortDir === "asc" ? t("fleet.sortAscDir") : t("fleet.sortDesc")}
           </button>
         </div>
 
@@ -1017,29 +1080,29 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             <div
               role="row"
               aria-rowindex={1}
-              className="portfolio-ledger-columns grid items-center px-4 py-2.5 type-th"
+              className="portfolio-ledger-columns grid items-center px-4 py-2 type-th"
             >
               <div role="columnheader" aria-label={t("fleet.col.position")} aria-sort={ariaSort("label")}>
-                <button type="button" onClick={() => handleSort("label")} className="hover:text-ink">
+                <button type="button" onClick={() => handleSort("label")} className="portfolio-ledger-sort-btn hover:text-ink">
                   {t("fleet.col.position")}
                   {sortIndicator("label")}
                 </button>
               </div>
               <div role="columnheader">{t("fleet.col.chainProtocol")}</div>
               <div role="columnheader" aria-label={`${t("fleet.col.mark")} (${baseCurrency})`} aria-sort={ariaSort("markBase")} className="text-end">
-                <button type="button" onClick={() => handleSort("markBase")} className="hover:text-ink">
+                <button type="button" onClick={() => handleSort("markBase")} className="portfolio-ledger-sort-btn hover:text-ink">
                   {t("fleet.col.mark")} ({baseCurrency})
                   {sortIndicator("markBase")}
                 </button>
               </div>
               <div role="columnheader" aria-label={`${t("fleet.col.exit")} (${baseCurrency})`} aria-sort={ariaSort("exitBase")} className="text-end">
-                <button type="button" onClick={() => handleSort("exitBase")} className="hover:text-ink">
+                <button type="button" onClick={() => handleSort("exitBase")} className="portfolio-ledger-sort-btn hover:text-ink">
                   {t("fleet.col.exit")}
                   {sortIndicator("exitBase")}
                 </button>
               </div>
               <div role="columnheader" aria-label={t("fleet.col.gap")} aria-sort={ariaSort("gapBps")} className="text-end">
-                <button type="button" onClick={() => handleSort("gapBps")} className="hover:text-ink">
+                <button type="button" onClick={() => handleSort("gapBps")} className="portfolio-ledger-sort-btn hover:text-ink">
                   {t("fleet.col.gap")}
                   {sortIndicator("gapBps")}
                 </button>
@@ -1049,7 +1112,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                   type="button"
                   title={t("fleet.col.yieldHint")}
                   onClick={() => handleSort("accruedYieldBps")}
-                  className="hover:text-ink"
+                  className="portfolio-ledger-sort-btn hover:text-ink"
                 >
                   {t("fleet.col.yield")}
                   {sortIndicator("accruedYieldBps")}
@@ -1090,9 +1153,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                     width: "100%",
                     transform: `translateY(${vRow.start}px)`,
                   }}
-                  className={`portfolio-ledger-columns portfolio-ledger-row grid items-center border-b border-rule px-4 type-body-sm cursor-pointer transition-colors transition-quick ${
-                    isActive ? "bg-signal-wash" : "hover:bg-paper/70"
-                  }`}
+                  className="portfolio-ledger-columns portfolio-ledger-row grid items-center border-b border-rule px-4 type-body-sm cursor-pointer transition-colors transition-quick aria-[selected=false]:hover:bg-paper/70"
                 >
                   <div role="gridcell" className="portfolio-ledger-name flex items-center gap-2 min-w-0 pe-3">
                     <StatusGlyph state={row.status} size={16} decorative />

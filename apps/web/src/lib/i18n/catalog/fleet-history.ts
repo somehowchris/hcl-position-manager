@@ -67,6 +67,9 @@ export const FLEET_HISTORY_EN = {
   "fleet.gridLabel": "Fleet positions. Use the Up and Down arrow keys to move between rows.",
   "fleet.sortBy": "Sort by",
   "fleet.sortAsc": "Ascending order",
+  "fleet.sortAscDir": "↑ Ascending",
+  "fleet.sortDesc": "↓ Descending",
+  "fleet.quickFiltersLabel": "Quick filter syntax",
 
   // Historical Analytics (/analytics/history)
   "history.heading": "Wallet history",
@@ -254,6 +257,9 @@ export const FLEET_HISTORY_DE: Record<keyof typeof FLEET_HISTORY_EN, string> = {
   "fleet.gridLabel": "Flottenpositionen. Mit den Pfeiltasten nach oben und unten zwischen den Zeilen wechseln.",
   "fleet.sortBy": "Sortieren nach",
   "fleet.sortAsc": "Aufsteigend",
+  "fleet.sortAscDir": "↑ Aufsteigend",
+  "fleet.sortDesc": "↓ Absteigend",
+  "fleet.quickFiltersLabel": "Schnellfilter-Syntax",
 
   // Historical Analytics (/analytics/history)
   "history.heading": "Wallet-Verlauf",

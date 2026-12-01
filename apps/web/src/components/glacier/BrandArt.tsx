@@ -179,7 +179,7 @@ export function CommandChip({ command }: { readonly command: string }) {
         type="button"
         onClick={handleCopy}
         aria-label={`${t("fin.copy")}: ${command}`}
-        className="rounded px-1.5 py-0.5 type-caption text-ink-2 hover:bg-sheet hover:text-ink transition-colors transition-quick"
+        className="inline-flex min-h-6 min-w-6 items-center justify-center rounded px-2 py-0.5 type-caption text-ink-2 hover:bg-sheet hover:text-ink transition-colors transition-quick max-lg:min-h-11 max-lg:px-3"
       >
         {copied ? t("fin.copied") : t("fin.copy")}
       </button>
@@ -269,7 +269,7 @@ export function OfflineStateCard({
                 data-testid="retry-backend-btn"
                 onClick={handleRetry}
                 disabled={retrying}
-                className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-10"
+                className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-11"
               >
                 {t("state.retryConnection")}
               </button>
@@ -306,7 +306,7 @@ export function EmptyStateCard({
           <h1 className="type-verdict text-ink">{title}</h1>
           <p className="type-body-lg text-ink-2">{detail}</p>
           <div className="flex flex-wrap items-center gap-3 pt-2">
-            <Link href={actionHref} className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-10">
+            <Link href={actionHref} className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-11">
               {actionLabel ?? t("state.openScore")}
             </Link>
           </div>

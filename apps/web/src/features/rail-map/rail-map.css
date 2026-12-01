@@ -1,16 +1,17 @@
+/* Execution Rail Map stylesheet — 100% canonical OKLCH tokens (zero raw hex/rgb). */
 .rail-workbench {
-  --rail-stage: color-mix(in srgb, var(--viz-paper) 66%, var(--viz-sheet));
-  --rail-focus-surface: light-dark(#5c304b, #4c2d42);
-  --rail-focus-ink: #fff5eb;
-  --rail-focus-meta: #f1dce3;
-  --rail-line: color-mix(in srgb, var(--viz-plum) 42%, var(--rule));
+  --rail-stage: color-mix(in oklch, var(--paper) 62%, var(--sheet));
+  --rail-focus-surface: var(--glacier-field);
+  --rail-focus-ink: var(--on-glacier);
+  --rail-focus-meta: var(--field-ink-2);
+  --rail-line: color-mix(in oklch, var(--line-control) 52%, var(--rule));
   container: rail-workbench / inline-size;
 }
 
 .rail-workspace {
   display: grid;
   grid-template-areas: "schedule" "selection" "map" "inspector";
-  gap: .9rem;
+  gap: .95rem;
   align-items: start;
 }
 
@@ -21,22 +22,22 @@
 .rail-selection {
   grid-area: selection;
   display: flex;
-  align-items: end;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: .35rem 1rem;
+  gap: .5rem 1.25rem;
   min-inline-size: 0;
-  padding: .9rem 1rem .55rem;
-  border-radius: .45rem;
+  padding: .95rem 1.2rem;
+  border-radius: .75rem;
   background: var(--rail-focus-surface);
   color: var(--rail-focus-ink);
 }
 
 .rail-selection-title {
-  margin-block: .35rem .4rem;
+  margin-block: .25rem 0;
   font-family: var(--font-display);
-  font-size: clamp(1.55rem, 2.75vw, 2.65rem);
-  line-height: 1.03;
+  font-size: clamp(1.55rem, 2.5vw, 2.35rem);
+  line-height: 1.04;
   letter-spacing: -.025em;
   text-wrap: balance;
   overflow-wrap: anywhere;
@@ -51,7 +52,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .125rem;
+  gap: .25rem;
 }
 
 .rail-selection-actions :where(button, a) {
@@ -59,7 +60,7 @@
 }
 
 .rail-selection-actions :where(button, a):hover:not(:disabled) {
-  background-color: color-mix(in srgb, var(--rail-focus-ink) 15%, var(--rail-focus-surface));
+  background-color: var(--field-wash);
 }
 
 .rail-selection :focus-visible {
@@ -73,7 +74,6 @@
 .rail-map-pane {
   grid-area: map;
   min-inline-size: 0;
-  border-block-end: 1px solid var(--rule);
 }
 
 .rail-map-tools {
@@ -81,11 +81,11 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  column-gap: .3rem;
-  padding: .15rem .35rem .15rem .75rem;
+  column-gap: .4rem;
+  padding: .25rem .45rem .25rem .85rem;
   border: 1px solid var(--rule);
   border-block-end: 0;
-  border-radius: .45rem .45rem 0 0;
+  border-radius: .75rem .75rem 0 0;
   background: var(--sheet);
 }
 
@@ -97,11 +97,12 @@
   position: relative;
   inline-size: 100%;
   min-block-size: 21rem;
-  max-block-size: 36rem;
+  max-block-size: 34rem;
   overflow: clip;
   isolation: isolate;
   user-select: none;
   border: 1px solid var(--rule);
+  border-radius: 0 0 .75rem .75rem;
   background: var(--rail-stage);
 }
 
@@ -118,7 +119,7 @@
 }
 
 .rail-lane[data-active="true"] {
-  background-color: color-mix(in srgb, var(--viz-selection) 35%, transparent);
+  background-color: color-mix(in oklch, var(--viz-selection) 40%, transparent);
 }
 
 .rail-lane-name {
@@ -126,8 +127,8 @@
 }
 
 .rail-lane[data-active="true"] .rail-lane-name {
-  color: var(--viz-plum);
-  font-weight: 650;
+  color: var(--glacier);
+  font-weight: 600;
 }
 
 .rail-focus-field {
@@ -136,9 +137,9 @@
   transform: translate(-50%, -50%);
   background: radial-gradient(
     ellipse,
-    color-mix(in srgb, var(--viz-plum) 14%, transparent),
-    color-mix(in srgb, var(--viz-coral-fill) 7%, transparent) 47%,
-    transparent 73%
+    color-mix(in oklch, var(--glacier) 11%, transparent),
+    color-mix(in oklch, var(--lagoon-mark) 6%, transparent) 48%,
+    transparent 74%
   );
 }
 
@@ -147,11 +148,11 @@
 }
 
 .rail-bundle[data-selected="true"] {
-  color: var(--viz-plum);
+  color: var(--glacier);
 }
 
 .rail-edge {
-  --rail-edge-color: var(--viz-plum);
+  --rail-edge-color: var(--ink-2);
   color: var(--rail-edge-color);
 }
 
@@ -164,18 +165,18 @@
 }
 
 .rail-edge[data-rail-direction="context"] {
-  color: color-mix(in srgb, var(--rail-edge-color) 68%, var(--rail-stage));
+  color: color-mix(in oklch, var(--rail-edge-color) 62%, var(--rail-stage));
 }
 
 .rail-edge-line,
 .rail-edge-arrow {
-  stroke-width: 2.4;
+  stroke-width: 2.25;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .rail-edge[data-rail-direction="context"] :is(.rail-edge-line, .rail-edge-arrow) {
-  stroke-width: 1.2;
+  stroke-width: 1.25;
 }
 
 .rail-edge[data-kind="async_bridge"] .rail-edge-line {
@@ -188,14 +189,15 @@
 
 .rail-node {
   border: 1px solid var(--rail-line);
-  border-radius: .5rem;
+  border-radius: .625rem;
   background-color: var(--sheet);
   color: var(--ink);
+  transition: border-color 120ms var(--ease-enter), background-color 120ms var(--ease-enter);
 }
 
 .rail-node[data-relation="remote"] {
   border-color: var(--rule);
-  background-color: color-mix(in srgb, var(--rail-stage) 68%, var(--sheet));
+  background-color: color-mix(in oklch, var(--rail-stage) 66%, var(--sheet));
 }
 
 .rail-node:is([data-relation="inbound"], [data-relation="outbound"]) {
@@ -204,7 +206,7 @@
 
 .rail-node:is(:hover, :focus-visible),
 .rail-node[data-relation="selected"] {
-  border-color: var(--viz-plum);
+  border-color: var(--glacier);
 }
 
 .rail-node:focus-visible {
@@ -214,7 +216,7 @@
 .rail-node[data-relation="selected"] {
   border-width: 2px;
   background-color: var(--viz-selection);
-  box-shadow: 0 6px 16px -9px var(--viz-plum);
+  box-shadow: var(--shadow-card);
 }
 
 .rail-node[data-glow="true"] {
@@ -228,7 +230,7 @@
 }
 
 .rail-legend {
-  padding-block: .65rem;
+  padding-block: .7rem .15rem;
 }
 
 .rail-step-row[aria-selected="true"],
@@ -240,45 +242,49 @@
   background-color: var(--sheet);
 }
 
+/* Full-width balanced Inspector card directly below the full-width canvas (DESIGN.md: zero empty column void). */
 .rail-inspector {
   grid-area: inspector;
   display: grid;
-  gap: .8rem;
-  padding: 1rem;
+  gap: 1rem;
+  padding: 1.25rem;
   min-inline-size: 0;
   border: 1px solid var(--rule);
-  border-radius: .45rem;
+  border-radius: 1rem;
   background-color: var(--sheet);
+  box-shadow: var(--shadow-card);
 }
 
 .rail-inspector-evidence,
 .rail-relationships {
   display: grid;
-  gap: 1rem;
+  gap: 1.25rem;
   min-inline-size: 0;
 }
 
 .rail-relationships {
-  padding-block-end: .8rem;
+  padding-block-end: .95rem;
   border-block-end: 1px solid var(--rule);
 }
 
 .rail-relationship-title {
-  margin-block-end: .2rem;
-  font-weight: 650;
-  color: var(--viz-plum);
+  margin-block-end: .25rem;
+  font-weight: 600;
+  color: var(--ink-2);
 }
 
 .rail-relationship-button {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: .6rem;
+  gap: .65rem;
   min-block-size: 2.75rem;
   inline-size: 100%;
-  padding: .35rem .25rem;
+  padding: .4rem .45rem;
+  border-radius: .375rem;
   border-block-end: 1px solid var(--rule);
   text-align: start;
+  transition: background-color 120ms var(--ease-enter);
 }
 
 .rail-relationship-number {
@@ -286,51 +292,20 @@
   font-variant-numeric: tabular-nums;
 }
 
-@container rail-workbench (min-width: 46rem) {
+@container rail-workbench (min-width: 48rem) {
   .rail-inspector-evidence,
   .rail-relationships {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@container rail-workbench (min-width: 63rem) {
-  .rail-workspace[data-view="canvas"] {
-    grid-template-areas: "schedule schedule" "map selection" "map inspector";
-    grid-template-columns: minmax(0, 1fr) minmax(17rem, 24.5%);
-    grid-template-rows: auto auto 1fr;
-    column-gap: 1rem;
-    row-gap: 0;
+    gap: 1.75rem;
   }
 
-  .rail-workspace[data-view="canvas"] .rail-schedule {
-    padding-block-end: .7rem;
+  .rail-inspector-evidence > :last-child {
+    border-inline-start: 1px solid var(--rule);
+    padding-inline-start: 1.5rem;
   }
 
-  .rail-workspace[data-view="canvas"] .rail-selection {
-    align-self: stretch;
-    border-end-start-radius: 0;
-    border-end-end-radius: 0;
-  }
-
-  .rail-workspace[data-view="canvas"] .rail-selection-title {
-    font-size: clamp(1.55rem, 2.1vw, 2.2rem);
-  }
-
-  .rail-workspace[data-view="canvas"] :is(.rail-selection-link, .rail-inspector-heading) {
-    display: none;
-  }
-
-  .rail-workspace[data-view="canvas"] .rail-inspector {
-    border-start-start-radius: 0;
-    border-start-end-radius: 0;
-  }
-
-  .rail-workspace[data-view="canvas"] :is(.rail-inspector-evidence, .rail-relationships) {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .rail-workspace[data-view="canvas"] .rail-stage {
-    min-block-size: 25rem;
+  .rail-stage {
+    min-block-size: 23.5rem;
   }
 }
 

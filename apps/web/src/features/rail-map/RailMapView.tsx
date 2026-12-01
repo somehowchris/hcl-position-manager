@@ -21,6 +21,7 @@ import {
   ToggleDivider,
   type HairlineRow,
 } from "@/components/glacier/Surfaces";
+import { AddressChip } from "@/components/glacier/FinancialPrimitives";
 import { fetchLatestReview } from "@/lib/api/client";
 import {
   RAIL_LANE_HEIGHT,
@@ -39,7 +40,8 @@ import type {
   RailEdgeData,
   RailNodeData,
 } from "@/lib/api/types";
-import { formatDecimalString } from "@/lib/format/amount";
+import { toChecksumAddress } from "@/lib/evm/eip1559Hash";
+import { formatDecimalString, scaleRawToDecimalString } from "@/lib/format/amount";
 import { humanizeIdentifier, splitDecodedCall } from "@/lib/format/evm";
 import type { MessageKey } from "@/lib/i18n/messages";
 import "./rail-map.css";
@@ -129,13 +131,13 @@ function tidyEllipsis(text: string): string {
 }
 
 /**
- * Soft-wraps long camelCase / PascalCase identifiers (`HpmPostConditionGuard`) at their word
- * boundaries with `<wbr>`, so node labels wrap cleanly instead of being cut mid-word.
+ * Soft-wraps long dotted / camelCase / PascalCase identifiers (`AcrossV3SpokePool.depositV3`)
+ * at semantic boundaries (`.`, `_`, `/`, camelCase) with `<wbr>`, preventing mid-word breaks.
  */
 function softBreakLabel(label: string): React.ReactNode {
   return label.split(/(\s+)/).map((token, idx) => {
-    if (token.length < 12 || /^\s+$/.test(token)) return token;
-    const pieces = token.split(/(?<=[a-z0-9])(?=[A-Z])/);
+    if ((token.length < 10 && !/[._/]/.test(token)) || /^\s+$/.test(token)) return token;
+    const pieces = token.split(/(?<=[._/])|(?<=[a-z0-9])(?=[A-Z])/);
     return (
       <React.Fragment key={`${idx}-${token}`}>
         {pieces.map((piece, pIdx) => (
@@ -147,6 +149,43 @@ function softBreakLabel(label: string): React.ReactNode {
       </React.Fragment>
     );
   });
+}
+
+const KNOWN_TOKEN_DECIMALS: Readonly<Record<string, number>> = {
+  USDC: 6,
+  USDT: 6,
+  EURC: 6,
+  WBTC: 8,
+  CBBTC: 8,
+  WETH: 18,
+  ETH: 18,
+  WSTETH: 18,
+  STETH: 18,
+  CBETH: 18,
+  RETH: 18,
+  DAI: 18,
+  USDS: 18,
+  USDE: 18,
+  SUSDE: 18,
+  AERO: 18,
+  SAERO: 18,
+};
+
+function extractKnownToken(raw: string | null | undefined): { symbol: string; decimals: number } | null {
+  if (!raw) return null;
+  const tokens = raw.match(/[A-Za-z][A-Za-z0-9-]{1,12}/g);
+  if (!tokens) return null;
+  for (const tok of tokens) {
+    const decimals = KNOWN_TOKEN_DECIMALS[tok.toUpperCase()];
+    if (decimals !== undefined) {
+      return { symbol: tok, decimals };
+    }
+  }
+  return null;
+}
+
+function isFullEvmAddress(raw: string): boolean {
+  return /^0x[0-9a-fA-F]{40}$/.test(raw.trim());
 }
 
 function boundaryStatusKey(raw: string): MessageKey {
@@ -646,29 +685,98 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     },
   ];
   if (selectedNode.executionTarget) {
+    const targetVal = selectedNode.executionTarget.trim();
     inspectorRows.push({
       id: "target",
       term: t("rails.inspector.target"),
-      detail: <span className="type-code">{selectedNode.executionTarget}</span>,
+      detail: isFullEvmAddress(targetVal) ? (
+        <AddressChip address={toChecksumAddress(targetVal)} />
+      ) : (
+        <span className="type-code">{softBreakLabel(targetVal)}</span>
+      ),
     });
   }
 
-  // Lowered call, one argument per line (same grammar as the Hazard decoded call).
+  // Lowered call, one argument per line with semantic <wbr> breaks, copyable EIP-55 addresses,
+  // and human-formatted token amounts paired with exact raw wei.
   const loweredCallRows: HairlineRow[] = (() => {
     if (!selectedNode.abiCall) return [];
     const call = tidyEllipsis(selectedNode.abiCall);
     const parts = splitDecodedCall(call);
     if (!parts) {
-      return [{ id: "call", term: t("review.hazard.function"), detail: call, mono: true }];
+      return [{ id: "call", term: t("review.hazard.function"), detail: softBreakLabel(call), mono: true }];
     }
+
+    const argLookup = new Map<string, string>();
+    for (const a of parts.args) {
+      if (a.key) argLookup.set(a.key.toLowerCase(), a.value);
+    }
+
+    const formatArgDetail = (key: string | null, rawValue: string): { detail: React.ReactNode; mono: boolean } => {
+      const trimmed = rawValue.trim();
+      if (isFullEvmAddress(trimmed)) {
+        return { detail: <AddressChip address={toChecksumAddress(trimmed)} />, mono: false };
+      }
+
+      const lowerKey = (key ?? "").toLowerCase();
+      const isAmountKey =
+        /(amount|qty|value|minout|shares|deposit|assets|principal)/.test(lowerKey) &&
+        !/(chain|deadline|timestamp|nonce|fee|bps|index|id)/.test(lowerKey);
+
+      if (isAmountKey && /^\d{5,}$/.test(trimmed)) {
+        const tokenHint = lowerKey.includes("output") || lowerKey.includes("minout")
+          ? extractKnownToken(argLookup.get("outputtoken")) ??
+            extractKnownToken(selectedNode.tokenOut) ??
+            extractKnownToken(selectedNode.tokenIn)
+          : extractKnownToken(argLookup.get("inputtoken")) ??
+            extractKnownToken(selectedNode.tokenIn) ??
+            extractKnownToken(selectedNode.tokenOut);
+
+        const inferred =
+          tokenHint ?? (trimmed.length >= 16 ? { symbol: "", decimals: 18 } : null);
+
+        if (
+          inferred &&
+          ((inferred.decimals === 18 && trimmed.length >= 15) ||
+            (inferred.decimals === 8 && trimmed.length >= 7) ||
+            (inferred.decimals === 6 && trimmed.length >= 5))
+        ) {
+          const scaled = scaleRawToDecimalString(trimmed, inferred.decimals);
+          const human = formatDecimalString(scaled, {
+            locale,
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 4,
+          });
+          return {
+            mono: false,
+            detail: (
+              <span className="inline-flex flex-col items-end gap-0.5">
+                <span className="type-body-sm font-medium text-ink" data-ui-number="true">
+                  {inferred.symbol ? `${human} ${inferred.symbol}` : human}
+                </span>
+                <span className="type-caption type-hash text-ink-3" data-ui-number="true">
+                  {trimmed} {inferred.decimals === 18 ? "wei" : "base units"}
+                </span>
+              </span>
+            ),
+          };
+        }
+      }
+
+      return { detail: softBreakLabel(trimmed), mono: true };
+    };
+
     return [
-      { id: "fn", term: t("review.hazard.function"), detail: parts.fn, mono: true },
-      ...parts.args.map((arg, idx) => ({
-        id: `arg-${idx}`,
-        term: arg.key ?? `${t("review.hazard.argument")} ${idx + 1}`,
-        detail: arg.value,
-        mono: true,
-      })),
+      { id: "fn", term: t("review.hazard.function"), detail: softBreakLabel(parts.fn), mono: true },
+      ...parts.args.map((arg, idx) => {
+        const formatted = formatArgDetail(arg.key, arg.value);
+        return {
+          id: `arg-${idx}`,
+          term: arg.key ? softBreakLabel(arg.key) : `${t("review.hazard.argument")} ${idx + 1}`,
+          detail: formatted.detail,
+          mono: formatted.mono,
+        };
+      }),
     ];
   })();
 
@@ -1220,33 +1328,35 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             </EditorialSheet>
           )}
 
-          {/* Legend explaining status glyphs, solid vs. dashed edges, and atomic bundle brackets */}
-          <ul
-            aria-label={t("rails.legend.aria")}
-            data-testid="rail-map-legend"
-            className="rail-legend flex flex-wrap items-center gap-x-5 gap-y-1.5 type-caption text-ink-2"
-          >
-            <li className="inline-flex items-center gap-1.5">
-              <StatusGlyph state="simulated" size={14} decorative />
-              <span>{t("rails.legend.simulated")}</span>
-            </li>
-            <li className="inline-flex items-center gap-1.5">
-              <span aria-hidden="true" className="inline-block w-5 border-t-2" style={{ borderColor: "var(--viz-plum)" }} />
-              <span>{t("rails.legend.solidEdge")}</span>
-            </li>
-            <li className="inline-flex items-center gap-1.5">
-              <span aria-hidden="true" className="inline-block w-5 border-t-2 border-lagoon-ink" />
-              <span>{t("rails.legend.guardEdge")}</span>
-            </li>
-            <li className="inline-flex items-center gap-1.5">
-              <span aria-hidden="true" className="inline-block w-5 border-t-2 border-dashed border-glacier" />
-              <span>{t("rails.legend.dashedEdge")}</span>
-            </li>
-            <li className="inline-flex items-center gap-1.5">
-              <StatusGlyph state="atomic-bundle" size={14} decorative />
-              <span>{t("rails.legend.bundle")}</span>
-            </li>
-          </ul>
+          {/* Edge/bundle legend only applies to the spatial Canvas view (hidden in Steps Grid) */}
+          {viewMode === "canvas" && (
+            <ul
+              aria-label={t("rails.legend.aria")}
+              data-testid="rail-map-legend"
+              className="rail-legend flex flex-wrap items-center gap-x-5 gap-y-1.5 type-caption text-ink-2"
+            >
+              <li className="inline-flex items-center gap-1.5">
+                <StatusGlyph state="simulated" size={14} decorative />
+                <span>{t("rails.legend.simulated")}</span>
+              </li>
+              <li className="inline-flex items-center gap-1.5">
+                <span aria-hidden="true" className="inline-block w-5 border-t-2 border-ink-2" />
+                <span>{t("rails.legend.solidEdge")}</span>
+              </li>
+              <li className="inline-flex items-center gap-1.5">
+                <span aria-hidden="true" className="inline-block w-5 border-t-2 border-lagoon-ink" />
+                <span>{t("rails.legend.guardEdge")}</span>
+              </li>
+              <li className="inline-flex items-center gap-1.5">
+                <span aria-hidden="true" className="inline-block w-5 border-t-2 border-dashed border-glacier" />
+                <span>{t("rails.legend.dashedEdge")}</span>
+              </li>
+              <li className="inline-flex items-center gap-1.5">
+                <StatusGlyph state="atomic-bundle" size={14} decorative />
+                <span>{t("rails.legend.bundle")}</span>
+              </li>
+            </ul>
+          )}
         </div>
 
         <aside className="rail-inspector" aria-label={t("rails.inspectorTitle")} data-testid="rail-node-inspector">
@@ -1343,8 +1453,13 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                       {
                         id: "bundle-hash",
                         term: t("rails.inspector.bundleHash"),
-                        detail: selectedNode.bundleCalldataHash,
-                        mono: true,
+                        detail: (
+                          <AddressChip
+                            address={selectedNode.bundleCalldataHash}
+                            head={8}
+                            tail={6}
+                          />
+                        ),
                       },
                     ]}
                     className="border-t border-rule"

@@ -1219,7 +1219,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                 <Link
                   href={scoreStepHref}
                   data-testid="hazard-open-step-link"
-                  className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-10"
+                  className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-11"
                 >
                   {t("review.hazard.openStep")}
                 </Link>
@@ -1300,16 +1300,39 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
             actionSlot={
               hasPanorama ? (
                 <div className="review-horizon-actions">
-                  {exportAction}
-                  <a href="#review-export-title" className="review-horizon-link type-body-medium">
-                    {t("review.goToCertificate")}
-                  </a>
+                  {sealed ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="hero-inspect-receipt-btn"
+                        onClick={scrollToSealedReceipt}
+                        className="review-desktop-export firn-pill-cta review-horizon-action min-h-11 px-5 py-3 type-body-medium"
+                      >
+                        {t("review.inspectReceipt")}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="hero-copy-again-btn"
+                        onClick={handleCopyUnsigned}
+                        className="review-horizon-link type-body-medium"
+                      >
+                        {t("review.copyPayloadAgain")}
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      {exportAction}
+                      <a href="#review-export-title" className="review-horizon-link type-body-medium">
+                        {t("review.goToCertificate")}
+                      </a>
+                    </>
+                  )}
                 </div>
               ) : isExpired ? (
                 <Link
                   href="/score"
                   data-testid="resimulate-primary-btn"
-                  className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-10"
+                  className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-11"
                 >
                   {t("review.resimulate")}
                 </Link>
@@ -1322,7 +1345,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   type="button"
                   data-testid="caution-confirm-digest-btn"
                   onClick={focusDigestConfirmation}
-                  className="firn-pill-cta px-4 py-2 type-body-sm min-h-10"
+                  className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-11"
                 >
                   {t("review.caution.reviewAndConfirm")}
                 </button>
@@ -1333,7 +1356,11 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       </div>
 
       <div className="workbench-content review-workspace" data-panorama={hasPanorama}>
-        <div className={hasPanorama ? "review-certificate-scene" : undefined} data-testid={hasPanorama ? "review-certificate-scene" : undefined}>
+        <div
+          className={hasPanorama ? "review-certificate-scene" : undefined}
+          data-sealed={verifiedPayloadPanel ? "true" : undefined}
+          data-testid={hasPanorama ? "review-certificate-scene" : undefined}
+        >
         <aside aria-labelledby="review-export-title">
           <EditorialSheet elevated className="review-decision" data-testid="review-decision">
             <header className="review-decision-heading">
@@ -1455,14 +1482,14 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   <Link
                     href={scoreStepHref}
                     data-testid="rail-open-step-link"
-                    className="review-desktop-export firn-pill-cta w-full px-5 py-3 type-body-medium min-h-11"
+                    className="review-desktop-export firn-ghost-btn border border-line-control rounded-full w-full px-5 py-2.5 type-body-sm font-medium text-ink min-h-11"
                   >
                     {t("review.hazard.openStep")}
                   </Link>
                 </div>
               ) : (
                 <>
-                  {/* ONE primary Cobalt pill ("Export unsigned payload") + Download JSON secondary (no duplicate Copy!) */}
+                  {/* ONE primary Cobalt pill ("Export unsigned payload") + secondary Export/Download inside Certificate */}
                   <div className="review-decision-actions space-y-2.5" data-ui-actions="review-sign-rail">
                     {unwindMode === "joint" && (
                       <p className="type-caption text-ink-2" data-testid="certified-basis-note">
@@ -1482,6 +1509,19 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
 
                     {!hasPanorama && exportAction}
 
+                    {hasPanorama && !sealed && !isExpired && (
+                      <button
+                        type="button"
+                        data-testid="certificate-export-btn"
+                        disabled={!exportUnlocked || isVerifying}
+                        aria-describedby={lockDescribedBy}
+                        onClick={handleCopyUnsigned}
+                        className="review-desktop-export firn-ghost-btn border border-line-control rounded-full w-full px-4 py-2.5 type-body-sm font-medium text-ink min-h-11"
+                      >
+                        {isVerifying ? t("review.export.verifying") : t("review.signAction")}
+                      </button>
+                    )}
+
                     {lockReasonKey && (
                       <p
                         id="export-lock-reason"
@@ -1500,7 +1540,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                       disabled={!exportUnlocked || isVerifying}
                       aria-describedby={lockDescribedBy}
                       onClick={handleDownloadUnsigned}
-                      className="firn-ghost-btn w-full type-caption min-h-9"
+                      className="firn-ghost-btn rounded-full w-full type-caption min-h-11"
                     >
                       {t("review.downloadUnsigned")}
                     </button>
@@ -1548,7 +1588,9 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   <p className="type-body-sm text-ink-2">{t("review.sealed.hwInstruction")}</p>
                 )}
 
-                {/* Decoded per-transaction hardware verification summary FIRST (above raw JSON) */}
+                {/* Spacious 2-column ledger sheet: decoded verification fields left, unsigned EIP-1559 JSON right */}
+                <div className="review-sealed-grid">
+                  <div className="min-w-0 space-y-4">
                 {verifiedPayloadPanel.data.txSummaries.map((tx, txIdx) => {
                   const { prefix: hashPrefix, groups: hashGroups } = digestGroups(tx.signingHash);
                   const tailStart = hashGroups.join("").length - 6;
@@ -1604,7 +1646,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                               <button
                                 type="button"
                                 onClick={() => handleCopyText(`from-${txIdx}`, tx.from ?? "")}
-                                className="type-caption text-ink-2 hover:text-ink"
+                                className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md px-2 py-0.5 type-caption text-ink-2 hover:bg-well hover:text-ink max-lg:min-h-11"
                               >
                                 {copiedHashKey === `from-${txIdx}` ? t("fin.copied") : t("fin.copy")}
                               </button>
@@ -1618,7 +1660,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                             <button
                               type="button"
                               onClick={() => handleCopyText(`to-${txIdx}`, tx.to)}
-                              className="type-caption text-ink-2 hover:text-ink"
+                              className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md px-2 py-0.5 type-caption text-ink-2 hover:bg-well hover:text-ink max-lg:min-h-11"
                             >
                               {copiedHashKey === `to-${txIdx}` ? t("fin.copied") : t("fin.copy")}
                             </button>
@@ -1646,7 +1688,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                               {formatWeiToEth(maxTotalFeeWei)}
                             </dd>
                           </div>
-                          <div className="type-micro text-ink-3 text-end" data-ui-number="true">
+                          <div className="type-caption text-ink-3 text-end" data-ui-number="true">
                             ({formatWeiToGwei(tx.maxFeePerGasWei)} ×{" "}
                             {Number.isSafeInteger(Number(tx.gasLimit))
                               ? formatInteger(Number(tx.gasLimit), locale)
@@ -1672,7 +1714,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                             <button
                               type="button"
                               onClick={() => handleCopyText(`hash-${txIdx}`, tx.signingHash)}
-                              className="type-caption text-ink-2 hover:text-ink"
+                              className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md px-2 py-0.5 type-caption text-ink-2 hover:bg-well hover:text-ink max-lg:min-h-11"
                             >
                               {copiedHashKey === `hash-${txIdx}` ? t("fin.copied") : t("fin.copy")}
                             </button>
@@ -1741,21 +1783,22 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                     </dl>
                   );
                 })()}
+                  </div>
 
-                {/* Raw unsigned EIP-1559 JSON with full column width, generous height & scroll cue */}
-                <div className="space-y-2 border-t border-rule pt-3">
+                {/* Raw unsigned EIP-1559 JSON in dedicated right column with full width, generous height & scroll cue */}
+                <div className="min-w-0 space-y-2 border-t border-rule pt-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="type-caption text-ink-2" data-ui-number="true">
                       {t("review.sealed.payloadLabel")} ·{" "}
                       {formatInteger(verifiedPayloadPanel.data.unsignedTransactions.length, locale)}{" "}
                       {t("review.sealed.transactions")}
                     </span>
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
                         data-testid="copy-unsigned-btn"
                         onClick={handleCopyUnsigned}
-                        className="type-caption font-medium text-glacier hover:underline underline-offset-4"
+                        className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md px-2 py-0.5 type-caption font-medium text-glacier hover:bg-well hover:underline underline-offset-4 max-lg:min-h-11"
                       >
                         {t("review.exportUnsigned")}
                       </button>
@@ -1764,7 +1807,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                         aria-expanded={jsonOpen}
                         aria-controls="unsigned-json-block"
                         onClick={() => setJsonOpen((prev) => !prev)}
-                        className="type-caption font-medium text-ink-2 hover:text-ink"
+                        className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md px-2 py-0.5 type-caption font-medium text-ink-2 hover:bg-well hover:text-ink max-lg:min-h-11"
                       >
                         {jsonOpen ? t("review.sealed.hide") : t("review.sealed.show")}
                       </button>
@@ -1777,7 +1820,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                         tabIndex={0}
                         aria-label={t("review.sealed.payloadLabel")}
                         data-testid="unsigned-eip1559-json"
-                        className="max-h-96 w-full overflow-auto whitespace-pre rounded-lg border border-rule bg-well px-3.5 py-3 type-hash text-ink"
+                        className="firn-scroll-x-cue max-h-96 w-full overflow-auto whitespace-pre rounded-lg border border-rule bg-well px-3.5 py-3 type-hash text-ink"
                       >
                         {verifiedPayloadPanel.data.json}
                       </pre>
@@ -1786,6 +1829,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                       </p>
                     </div>
                   )}
+                </div>
                 </div>
               </section>
             )}
@@ -1876,10 +1920,34 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         {hasPanorama && (
           <nav aria-label={t("review.evidenceNavigation")} className="review-evidence-branches">
             <ul>
-              <li><a href="#review-zone2" onClick={() => setComparatorTab("bridge")}>{t("review.tab.comparator")}</a></li>
-              <li><a href="#review-zone2" onClick={() => setComparatorTab("sankey")}>{t("review.tab.sankey")}</a></li>
-              <li><a href="#review-zone1">{t("review.zone1")}</a></li>
-              <li><a href="#review-zone3">{t("review.zone3")}</a></li>
+              <li>
+                <a href="#review-zone2" onClick={() => setComparatorTab("bridge")}>{t("review.tab.comparator")}</a>
+                <svg className="review-branch-connector" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
+                  <path d="M 0 16 C 46 16, 56 22, 100 22" fill="none" stroke="currentColor" strokeWidth="1.25" vectorEffect="non-scaling-stroke" />
+                </svg>
+                <span className="review-branch-port" aria-hidden="true" />
+              </li>
+              <li>
+                <span className="review-branch-port" aria-hidden="true" />
+                <svg className="review-branch-connector" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
+                  <path d="M 0 22 C 44 22, 54 16, 100 16" fill="none" stroke="currentColor" strokeWidth="1.25" vectorEffect="non-scaling-stroke" />
+                </svg>
+                <a href="#review-zone2" onClick={() => setComparatorTab("sankey")}>{t("review.tab.sankey")}</a>
+              </li>
+              <li>
+                <a href="#review-zone1">{t("review.zone1")}</a>
+                <svg className="review-branch-connector" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
+                  <path d="M 0 16 C 46 16, 56 10, 100 10" fill="none" stroke="currentColor" strokeWidth="1.25" vectorEffect="non-scaling-stroke" />
+                </svg>
+                <span className="review-branch-port" aria-hidden="true" />
+              </li>
+              <li>
+                <span className="review-branch-port" aria-hidden="true" />
+                <svg className="review-branch-connector" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
+                  <path d="M 0 10 C 44 10, 54 16, 100 16" fill="none" stroke="currentColor" strokeWidth="1.25" vectorEffect="non-scaling-stroke" />
+                </svg>
+                <a href="#review-zone3">{t("review.zone3")}</a>
+              </li>
             </ul>
           </nav>
         )}
@@ -2160,9 +2228,9 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                         byCol[col].forEach((n) => {
                           const h =
                             n.kind === "leakage"
-                              ? 48
-                              : Math.max(52, Math.min(108, (n.markValue / Math.max(markNum, 1)) * 116));
-                          nodeRects.set(n.id, { x: colX[col], y: cursorY, w: 180, h });
+                              ? 62
+                              : Math.max(66, Math.min(92, (n.markValue / Math.max(markNum, 1)) * 100));
+                          nodeRects.set(n.id, { x: colX[col], y: cursorY, w: 184, h });
                           cursorY += h + 18;
                         });
                       });
@@ -2189,7 +2257,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                               highlightedSankeyNode !== link.target;
                             const outerStrokeW = Math.max(
                               8,
-                              Math.min(26, (link.markValue / Math.max(markNum, 1)) * 26),
+                              Math.min(24, (link.markValue / Math.max(markNum, 1)) * 24),
                             );
                             const innerStrokeW = Math.max(
                               4,
@@ -2198,14 +2266,24 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                             const d = `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
                             return (
                               <g key={link.id} opacity={isDimmed ? 0.25 : 1} className="transition-opacity transition-quick">
-                                <path d={d} fill="none" stroke={link.isLeakage ? "var(--ember-wash)" : "var(--rule)"} strokeWidth={outerStrokeW} />
-                                <path d={d} fill="none" stroke={link.isLeakage ? "var(--ember-mark)" : "var(--viz-coral-fill)"} strokeWidth={innerStrokeW} />
+                                <path d={d} fill="none" stroke={link.isLeakage ? "var(--ember-wash)" : "var(--well)"} strokeWidth={outerStrokeW} />
+                                <path
+                                  d={d}
+                                  fill="none"
+                                  stroke={link.isLeakage ? "var(--ember-mark)" : "var(--lagoon-mark)"}
+                                  strokeWidth={innerStrokeW}
+                                  strokeDasharray={link.isLeakage ? "6 4" : undefined}
+                                />
                               </g>
                             );
                           })}
                           {activeSankeyNodes.map((n) => {
                             const r = nodeRects.get(n.id);
                             if (!r) return null;
+                            const midY = r.y + r.h / 2;
+                            const isLeakage = n.kind === "leakage";
+                            const isOutput = n.kind === "output";
+                            const textOffsetX = isOutput ? 18 : 14;
                             return (
                               <g
                                 key={n.id}
@@ -2225,20 +2303,55 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                                   width={r.w}
                                   height={r.h}
                                   rx="10"
-                                  fill={n.kind === "leakage" ? "url(#sk-costs)" : "var(--sheet)"}
+                                  fill={isLeakage ? "var(--ember-wash)" : "var(--sheet)"}
                                   stroke={
-                                    n.kind === "leakage"
+                                    isLeakage
                                       ? "var(--ember-ink)"
                                       : highlightedSankeyNode === n.id
                                         ? "var(--glacier)"
-                                        : "var(--line-control)"
+                                        : isOutput
+                                          ? "var(--lagoon-ink)"
+                                          : "var(--line-control)"
                                   }
                                   strokeWidth="1.25"
                                 />
-                                <text x={r.x + 12} y={r.y + 22} fill="var(--ink)" fontSize="13" fontWeight="500">
-                                  {nodeLabel(n.id, n.label).slice(0, 23)}
+                                {/* Clean accent strips keep hatched/color cues strictly separate from text interiors */}
+                                {isLeakage && (
+                                  <rect
+                                    x={r.x + 1}
+                                    y={r.y + 1}
+                                    width={r.w - 2}
+                                    height={6}
+                                    rx="4"
+                                    fill="url(#sk-costs)"
+                                  />
+                                )}
+                                {isOutput && (
+                                  <rect
+                                    x={r.x + 2}
+                                    y={r.y + 8}
+                                    width={4}
+                                    height={r.h - 16}
+                                    rx="2"
+                                    fill="var(--lagoon-mark)"
+                                  />
+                                )}
+                                <text
+                                  x={r.x + textOffsetX}
+                                  y={isLeakage ? midY - 1 : midY - 4}
+                                  fill="var(--ink)"
+                                  fontSize="13"
+                                  fontWeight="500"
+                                >
+                                  {nodeLabel(n.id, n.label).slice(0, 22)}
                                 </text>
-                                <text x={r.x + 12} y={r.y + 40} fill="var(--ink-2)" fontSize="13">
+                                <text
+                                  x={r.x + textOffsetX}
+                                  y={isLeakage ? midY + 18 : midY + 16}
+                                  fill={isLeakage ? "var(--ember-ink)" : "var(--ink-2)"}
+                                  fontSize="13"
+                                  fontWeight={isLeakage ? "500" : "400"}
+                                >
                                   {formatDecimalString(n.exitValue.toFixed(2), { locale })} {ccy}
                                 </text>
                               </g>
@@ -2362,7 +2475,10 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   </li>
                 ))}
               </ul>
-              <Link href="/rails" className="inline-block type-caption font-medium text-glacier hover:underline">
+              <Link
+                href="/rails"
+                className="inline-flex min-h-6 items-center gap-1 rounded-md px-1 py-0.5 type-caption font-medium text-glacier hover:underline max-lg:min-h-11"
+              >
                 {t("nav.railMap")} →
               </Link>
             </EditorialSheet>

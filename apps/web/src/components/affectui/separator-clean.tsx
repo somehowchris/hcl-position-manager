@@ -124,9 +124,9 @@ const css = /* css */ `
   .ui-sepc { --ui-sepc-line: CanvasText; }
 }
 
-/* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */
-:where(.dark, [data-theme="dark"]) .ui-sepc {
-  --ui-sepc-line: var(--aui-border, rgba(255, 255, 255, 0.08));
-  --ui-sepc-text: var(--aui-muted, rgba(255, 255, 255, 0.45));
+/* Dark mode: follows .dark, data-theme="dark", or Glacier's data-scheme="dark" on any ancestor */
+:where(.dark, [data-theme="dark"], [data-scheme="dark"]) .ui-sepc {
+  --ui-sepc-line: var(--aui-border, var(--rule));
+  --ui-sepc-text: var(--aui-muted, var(--ink-2));
 }
 `;

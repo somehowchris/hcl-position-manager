@@ -306,12 +306,14 @@ export function HistoricalAnalyticsView({
   const chartGeometry = useMemo(() => {
     const pts = payload?.checkpoints ?? [];
     const width = plot.width;
-    const height = Math.round(Math.max(236, Math.min(320, width * 0.36)));
+    const height = Math.round(Math.max(244, Math.min(324, width * 0.36)));
     const chartTop = 26;
-    const chartBottom = height - 44;
+    const chartBottom = height - 48;
     const padL = 56;
     const padR = 20;
     const plotW = width - padL - padR;
+    const barInset = 10;
+    const innerW = Math.max(1, plotW - barInset * 2);
 
     const valuedNums: number[] = [];
     for (const c of pts) {
@@ -351,9 +353,9 @@ export function HistoricalAnalyticsView({
       if (pts.length <= 1) return padL + plotW / 2;
       const ts = pts[i]?.timestampUnixSecs;
       if (tsSpan > 0 && ts !== undefined && ts > 0) {
-        return padL + ((ts - firstTs) / tsSpan) * plotW;
+        return padL + barInset + ((ts - firstTs) / tsSpan) * innerW;
       }
-      return padL + (i / (pts.length - 1)) * plotW;
+      return padL + barInset + (i / (pts.length - 1)) * innerW;
     };
     /** Bar width that never overlaps a neighbour on the timestamp axis (1.5 units of air). */
     const barWidthAt = (i: number, maxW: number) => {
@@ -1073,12 +1075,12 @@ export function HistoricalAnalyticsView({
                 <div className="history-chart-legend type-caption text-ink-2">
                   {curveMode === "value" && (
                     <span className="inline-flex items-center gap-1.5">
-                      <span aria-hidden="true" className="inline-block w-4 border-t-2 border-dashed" style={{ borderColor: "var(--viz-plum)" }} />
+                      <span aria-hidden="true" className="inline-block w-4 border-t-2 border-dashed border-ink-2" />
                       <span>{t("review.accountingMark")}</span>
                     </span>
                   )}
                   <span className="inline-flex items-center gap-1.5">
-                    <span aria-hidden="true" className="inline-block w-4 border-t-2" style={{ borderColor: "var(--viz-coral)" }} />
+                    <span aria-hidden="true" className="inline-block w-4 border-t-2 border-lagoon-ink" />
                     <span>{t(curveMode === "value" ? "review.realizableExit" : "history.modeTwr")}</span>
                   </span>
                   {curveMode === "value" && chartGeometry.cashflowMarkers.length > 0 && (
@@ -1283,7 +1285,7 @@ export function HistoricalAnalyticsView({
                           <g pointerEvents="none">
                             <rect x={cx - 8} y={chartGeometry.chartTop - 10} width="16" height={chartGeometry.chartBottom - chartGeometry.chartTop + 10} fill="var(--well)" fillOpacity="0.5" />
                             <circle cx={cx} cy={chartGeometry.chartBottom} r="4.5" fill="var(--sheet)" stroke={isCursor || isPinned ? "var(--glacier)" : "var(--ink-2)"} strokeWidth="1.5" />
-                            <text x={clampedLabelX} y={chartGeometry.chartBottom + 16} textAnchor="middle" fill="var(--ink-2)" fontSize="11">
+                            <text x={clampedLabelX} y={chartGeometry.chartBottom + 22} textAnchor="middle" fill="var(--ink-2)" fontSize="11">
                               <tspan fontFamily="var(--font-mono)">{c.dateLabel}</tspan>
                               {` · ${t(c.completeness === "unpriced" ? "fin.unpriced" : "history.unavailablePoint")}`}
                             </text>
@@ -1293,7 +1295,7 @@ export function HistoricalAnalyticsView({
                               cx={cx}
                               cy={chartGeometry.yForVal(val)}
                               r={isPinned ? 4.5 : isCursor ? 3.5 : 2.25}
-                              fill={isPinned || isCursor ? "var(--glacier)" : "var(--viz-coral)"}
+                              fill={isPinned || isCursor ? "var(--glacier)" : "var(--lagoon-ink)"}
                               stroke={isPinned ? "var(--sheet)" : "none"}
                               strokeWidth={isPinned ? 1.5 : 0}
                               pointerEvents="none"
@@ -1724,9 +1726,9 @@ export function HistoricalAnalyticsView({
                 role="tabpanel"
                 aria-labelledby="history-tab-lots"
                 tabIndex={0}
-                className="relative overflow-x-auto"
+                className="relative overflow-x-auto firn-scroll-x-cue"
               >
-                <table className="w-full border-collapse text-start min-w-160" aria-label={t("history.lots.aria")}>
+                <table className="history-lots-table w-full border-collapse text-start md:min-w-160" aria-label={t("history.lots.aria")}>
                   <thead>
                     <tr className="border-b border-rule">
                       <th className="py-2.5 pe-3 type-th text-start">{t("history.lots.col.lot")}</th>
@@ -1748,23 +1750,33 @@ export function HistoricalAnalyticsView({
                     ) : (
                       payload.lots.map((lot) => (
                         <tr key={lot.lotId}>
-                          <td className="py-3 pe-3 type-hash text-ink whitespace-nowrap">{lot.lotId}</td>
+                          <td className="py-3 pe-3 type-hash text-ink whitespace-nowrap">
+                            <span className="history-lot-label">{t("history.lots.col.lot")}</span>
+                            <span>{lot.lotId}</span>
+                          </td>
                           <td className="py-3 pe-3 type-body-sm">
-                            <span className="font-medium text-ink">{lot.asset}</span>
-                            {lot.protocol && (
-                              <span className="type-caption text-ink-3"> · {lot.protocol}</span>
-                            )}
+                            <span className="history-lot-label">{t("history.lots.col.asset")}</span>
+                            <span>
+                              <span className="font-medium text-ink">{lot.asset}</span>
+                              {lot.protocol && (
+                                <span className="type-caption text-ink-3"> · {lot.protocol}</span>
+                              )}
+                            </span>
                           </td>
                           <td className="py-3 pe-3 type-caption text-ink-2" data-ui-number="true">
-                            {lot.acquiredUtc}
+                            <span className="history-lot-label">{t("history.lots.col.acquired")}</span>
+                            <span>{lot.acquiredUtc}</span>
                           </td>
                           <td className="py-3 pe-3 text-end type-body-sm text-ink" data-ui-number="true">
+                            <span className="history-lot-label">{t("history.lots.col.qty")}</span>
                             <bdi dir="ltr">{lot.qty}</bdi>
                           </td>
                           <td className="py-3 pe-3 text-end">
+                            <span className="history-lot-label">{t("history.lots.col.cost")}</span>
                             <Amount value={lot.costBasisBase.toFixed(2)} denom={ccy} className="type-body-sm" />
                           </td>
                           <td className="py-3 pe-3 text-end">
+                            <span className="history-lot-label">{t("history.lots.col.realized")}</span>
                             {lot.realizedPnlBase === null || lot.realizedPnlBase === undefined ? (
                               <NotReported />
                             ) : (
@@ -1772,6 +1784,7 @@ export function HistoricalAnalyticsView({
                             )}
                           </td>
                           <td className="py-3 text-end">
+                            <span className="history-lot-label">{t("history.lots.col.unrealized")}</span>
                             {lot.unrealizedPnlBase === null || lot.unrealizedPnlBase === undefined ? (
                               <NotReported />
                             ) : (
@@ -1856,7 +1869,7 @@ export function HistoricalAnalyticsView({
                         </div>
                       </div>
                     )}
-                    <div tabIndex={0} role="region" aria-label={t("history.reconcile.aria")} className="relative overflow-x-auto">
+                    <div tabIndex={0} role="region" aria-label={t("history.reconcile.aria")} className="relative overflow-x-auto firn-scroll-x-cue">
                       <table className="w-full border-collapse text-start">
                         <thead>
                           <tr className="border-b border-rule">

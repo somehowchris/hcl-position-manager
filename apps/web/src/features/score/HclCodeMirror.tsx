@@ -13,7 +13,7 @@
  */
 
 import React, { useEffect, useRef, useState } from "react";
-import { Annotation, Compartment, EditorState, Transaction } from "@codemirror/state";
+import { Annotation, Compartment, EditorState, Prec, Transaction } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
@@ -33,6 +33,20 @@ const externalValue = Annotation.define<boolean>();
 const HCL_KEYWORDS = new Set([
   "workspace",
   "module",
+  "provider",
+  "strategy",
+  "recipe",
+  "intent",
+  "guard",
+  "return_allocation",
+  "for_each",
+  "invariants",
+  "locals",
+  "variable",
+  "output",
+  "target",
+  "account",
+  "venue",
   "asset",
   "protocol",
   "contract",
@@ -45,7 +59,34 @@ const HCL_KEYWORDS = new Set([
   "discovery",
   "true",
   "false",
+  "null",
 ]);
+
+function findCommentStart(text: string): number {
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "#") {
+      return i;
+    } else if (ch === "/" && text[i + 1] === "/") {
+      return i;
+    }
+  }
+  return text.length;
+}
 
 function buildMonochromeDecorations(view: EditorView): DecorationSet {
   const ranges: { from: number; to: number; deco: Decoration }[] = [];
@@ -54,19 +95,11 @@ function buildMonochromeDecorations(view: EditorView): DecorationSet {
   for (let lineNo = 1; lineNo <= doc.lines; lineNo++) {
     const line = doc.line(lineNo);
     const text = line.text;
-    const trimmed = text.trimStart();
+    const commentStart = findCommentStart(text);
+    const codePart = text.slice(0, commentStart);
 
-    if (trimmed.startsWith("#") || trimmed.startsWith("//")) {
-      ranges.push({
-        from: line.from,
-        to: line.to,
-        deco: Decoration.mark({ attributes: { style: "color: var(--ink-3);" } }),
-      });
-      continue;
-    }
-
-    const tokenRe = /"[^"]*"|\b[a-zA-Z_][a-zA-Z0-9_]*\b|\b\d+(?:\.\d+)?\b/g;
-    let match: RegExpExecArray | null = tokenRe.exec(text);
+    const tokenRe = /"(?:\\.|[^"\\])*"|\b[a-zA-Z_][a-zA-Z0-9_]*\b|\b\d+(?:\.\d+)?\b/g;
+    let match: RegExpExecArray | null = tokenRe.exec(codePart);
     while (match !== null) {
       const tok = match[0];
       const from = line.from + match.index;
@@ -95,7 +128,15 @@ function buildMonochromeDecorations(view: EditorView): DecorationSet {
           }),
         });
       }
-      match = tokenRe.exec(text);
+      match = tokenRe.exec(codePart);
+    }
+
+    if (commentStart < text.length) {
+      ranges.push({
+        from: line.from + commentStart,
+        to: line.to,
+        deco: Decoration.mark({ attributes: { style: "color: var(--ink-3);" } }),
+      });
     }
   }
 
@@ -216,6 +257,12 @@ export interface HclCodeMirrorProps {
   readonly recordExternalEdit?: boolean;
   /** 1-based line to highlight and scroll into view, or `null`. */
   readonly focusLine?: number | null;
+  /** Imperative jump target (e.g. clicking a diagnostic `line:col` badge). */
+  readonly jumpTo?: { readonly line: number; readonly col: number; readonly nonce: number } | null;
+  /** Invoked on `Mod-Enter` (⌘↵ / Ctrl+↵). */
+  readonly onCompileShortcut?: () => void;
+  /** Invoked on `Mod-Shift-Enter` (⇧⌘↵ / Ctrl+Shift+↵). */
+  readonly onSimulateShortcut?: () => void;
   readonly contentAriaLabel?: string;
   readonly regionAriaLabel?: string;
 }
@@ -226,6 +273,9 @@ export function HclCodeMirror({
   onChange,
   recordExternalEdit = false,
   focusLine = null,
+  jumpTo = null,
+  onCompileShortcut,
+  onSimulateShortcut,
   contentAriaLabel = "HCL strategy source editor",
   regionAriaLabel = "HCL strategy code editor",
 }: HclCodeMirrorProps) {
@@ -237,6 +287,10 @@ export function HclCodeMirror({
   const initialValue = useRef(value);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const onCompileRef = useRef(onCompileShortcut);
+  onCompileRef.current = onCompileShortcut;
+  const onSimulateRef = useRef(onSimulateShortcut);
+  onSimulateRef.current = onSimulateShortcut;
 
   useEffect(() => {
     const host = hostRef.current;
@@ -250,6 +304,24 @@ export function HclCodeMirror({
         highlightActiveLine(),
         highlightActiveLineGutter(),
         history(),
+        Prec.high(
+          keymap.of([
+            {
+              key: "Mod-Enter",
+              run: () => {
+                onCompileRef.current?.();
+                return true;
+              },
+            },
+            {
+              key: "Mod-Shift-Enter",
+              run: () => {
+                onSimulateRef.current?.();
+                return true;
+              },
+            },
+          ]),
+        ),
         keymap.of([...defaultKeymap, ...historyKeymap]),
         EditorView.lineWrapping,
         monochromeHclPlugin,
@@ -303,6 +375,19 @@ export function HclCodeMirror({
       view.dispatch({ effects: EditorView.scrollIntoView(target.from, { y: "center" }) });
     }
   }, [focusConfig, focusLine]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !jumpTo) return;
+    const safeLine = Math.min(Math.max(1, jumpTo.line), view.state.doc.lines);
+    const targetLine = view.state.doc.line(safeLine);
+    const pos = Math.min(targetLine.from + Math.max(0, jumpTo.col - 1), targetLine.to);
+    view.dispatch({
+      selection: { anchor: pos },
+      effects: EditorView.scrollIntoView(pos, { y: "center" }),
+    });
+    view.focus();
+  }, [jumpTo]);
 
   useEffect(() => {
     const view = viewRef.current;

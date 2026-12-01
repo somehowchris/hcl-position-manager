@@ -19,7 +19,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
+import { Kbd } from "@/components/affectui/kbd-tooltip-clean";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
+import type { StatusGlyphState } from "@/lib/domain/glyphForState";
 import { DemoModeBanner, OfflineStateCard } from "@/components/glacier/BrandArt";
 import { HairlineRows, type HairlineRow } from "@/components/glacier/Surfaces";
 import { HclCodeMirror } from "@/features/score/HclCodeMirror";
@@ -80,6 +82,15 @@ function rememberDraft(source: string): void {
     window.sessionStorage.setItem(SCORE_DRAFT_KEY, source);
   } catch {
     // The in-memory draft still survives route changes when session storage is unavailable.
+  }
+}
+
+function clearDraft(): void {
+  tabDraft = null;
+  try {
+    window.sessionStorage.removeItem(SCORE_DRAFT_KEY);
+  } catch {
+    // Best-effort clear when session storage is unavailable.
   }
 }
 
@@ -267,6 +278,10 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   const [busyAction, setBusyAction] = useState<CheckAction | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<{ line: number; col: number; nonce: number } | null>(null);
+  const jumpToDiagnostic = useCallback((line: number, col: number) => {
+    setJumpTarget((prev) => ({ line, col, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, []);
   const focus = useMemo(
     () => focusId ? { id: focusId, line: findFocusLine(hclSource, focusId) } : null,
     [focusId, hclSource],
@@ -357,6 +372,22 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     () => (catalogResult.ok ? sortCanonically(catalogResult.data) : []),
     [catalogResult],
   );
+  const starterHcl = useMemo(() => buildStarterHcl(modules), [modules]);
+  const isDirtyDraft = hclSource !== starterHcl;
+
+  const handleResetDraft = useCallback(() => {
+    clearDraft();
+    hasDraftRef.current = false;
+    invalidateChecks();
+    setCompileState("uncompiled");
+    setDiagnostics([]);
+    setLastCompileMeta(null);
+    setLastPlanMeta(null);
+    setLastSimMeta(null);
+    setHclSource(starterHcl);
+    setStatusBanner({ kind: "ready" });
+  }, [invalidateChecks, starterHcl]);
+
   const isDemo = catalogResult.ok && catalogResult.source === "demo";
 
   const filteredModules = useMemo(() => {
@@ -687,13 +718,43 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
 
         <div className="score-layout">
           <section aria-labelledby="score-source-title" className="score-source">
-            <h2 id="score-source-title" className="score-source-label type-hash">strategy.hcl</h2>
+            <div className="score-source-header">
+              <h2 id="score-source-title" className="score-source-label type-hash">strategy.hcl</h2>
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="hidden sm:inline-flex items-center gap-2 type-caption text-ink-3" aria-label={t("score.shortcutsLabel")}>
+                  <span className="inline-flex items-center gap-1">
+                    <Kbd>⌘↵</Kbd> {t("score.compile")}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1">
+                    <Kbd>⇧⌘↵</Kbd> {t("score.simulate")}
+                  </span>
+                </span>
+                {isDirtyDraft && (
+                  <button
+                    type="button"
+                    data-testid="score-reset-draft-btn"
+                    onClick={handleResetDraft}
+                    className="firn-ghost-btn score-inline-action type-caption text-ink-2 hover:text-ink"
+                  >
+                    {t("score.resetDraft")}
+                  </button>
+                )}
+              </div>
+            </div>
             <HclCodeMirror
               value={hclSource}
               diagnostics={compileState === "stale" ? EMPTY_DIAGNOSTICS : diagnostics}
               onChange={handleSourceChange}
               recordExternalEdit={statusBanner.kind === "inserted"}
               focusLine={focus?.line ?? null}
+              jumpTo={jumpTarget}
+              onCompileShortcut={() => {
+                if (!busyAction) void handleCompile();
+              }}
+              onSimulateShortcut={() => {
+                if (!busyAction) void handleSimulate();
+              }}
               contentAriaLabel={t("score.editorAria")}
               regionAriaLabel={t("score.editorRegion")}
             />
@@ -701,6 +762,58 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
 
           <section aria-labelledby="score-results-title" className="score-results">
             <h2 id="score-results-title" className="score-section-title">{t("score.resultsTitle")}</h2>
+            {(() => {
+              const compileStepState: StatusGlyphState =
+                busyAction === "compile"
+                  ? "live"
+                  : compileState === "clean"
+                    ? "succeeded"
+                    : compileState === "diagnostics"
+                      ? "failed"
+                      : compileState === "stale"
+                        ? "caution"
+                        : "queued";
+              const planStepState: StatusGlyphState =
+                busyAction === "plan"
+                  ? "live"
+                  : lastPlanMeta
+                    ? planStale
+                      ? "caution"
+                      : "succeeded"
+                    : "queued";
+              const simStepState: StatusGlyphState =
+                busyAction === "simulate"
+                  ? "live"
+                  : lastSimMeta
+                    ? simStale
+                      ? "caution"
+                      : lastSimMeta.passed
+                        ? "succeeded"
+                        : "failed"
+                    : "queued";
+              const reviewStepState: StatusGlyphState = reviewHref ? "awaiting-approval" : "not-started";
+              const pipelineSteps: readonly { id: string; label: string; state: StatusGlyphState }[] = [
+                { id: "compile", label: t("score.compile"), state: compileStepState },
+                { id: "plan", label: t("score.plan"), state: planStepState },
+                { id: "simulate", label: t("score.simulate"), state: simStepState },
+                { id: "review", label: t("score.pipelineReview"), state: reviewStepState },
+              ];
+              return (
+                <ol className="score-pipeline" aria-label={t("score.pipelineAria")}>
+                  {pipelineSteps.map((step, idx) => (
+                    <li
+                      key={step.id}
+                      className="score-pipeline-step"
+                      data-active={step.state === "succeeded" || step.state === "live" || step.state === "awaiting-approval" ? "true" : undefined}
+                    >
+                      <StatusGlyph state={step.state} size={14} decorative />
+                      <span className="tabular-nums text-ink-3" aria-hidden="true">{idx + 1}.</span>
+                      <span className="truncate">{step.label}</span>
+                    </li>
+                  ))}
+                </ol>
+              );
+            })()}
             <div
               role="tablist"
               aria-label={t("score.inspectorAria")}
@@ -741,10 +854,15 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                       <StatusGlyph state="caution" size={16} decorative />
                       <span>{t("score.statusModified")}</span>
                     </p>
-                  ) : diagnostics.length === 0 ? (
+                  ) : compileState === "clean" && diagnostics.length === 0 ? (
                     <p className="flex items-center gap-2 type-body-sm font-medium text-ink">
                       <StatusGlyph state="succeeded" size={16} decorative />
                       <span>{t("score.noErrors")}</span>
+                    </p>
+                  ) : diagnostics.length === 0 ? (
+                    <p className="flex items-center gap-2 type-body-sm font-medium text-ember-ink">
+                      <StatusGlyph state="failed" size={16} decorative />
+                      <span>{t("score.compileFailedNoDiag")}</span>
                     </p>
                   ) : (
                     <ul className="divide-y divide-rule">
@@ -759,9 +877,15 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                               <StatusGlyph state={d.severity === "error" ? "failed" : "caution"} size={14} decorative />
                               {d.code}
                             </span>
-                            <span className="type-hash text-ink-2" data-ui-number="true">
+                            <button
+                              type="button"
+                              onClick={() => jumpToDiagnostic(d.line, d.col)}
+                              aria-label={`${t("score.jumpToLine")} ${d.line}:${d.col}`}
+                              className="score-diag-jump type-hash"
+                              data-ui-number="true"
+                            >
                               {t("score.lineLabel")} {d.line}:{d.col}
-                            </span>
+                            </button>
                           </div>
                           <p className="type-body-sm font-medium text-ink">{d.message}</p>
                           <p className="type-caption text-ink-2">{d.help}</p>
