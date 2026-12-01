@@ -419,7 +419,7 @@ impl Lowering<'_> {
                 "a recipe has no floating-point numbers",
             )),
             ExprKind::String(sym) => Ok(literal(Literal::Text(self.text(sym, span)?), span)),
-            ExprKind::TemplateString(_) => Err(type_error(
+            ExprKind::TemplateString(_) | ExprKind::TemplateParts(_) => Err(type_error(
                 span,
                 "string interpolation is not part of the recipe language",
             )),

@@ -286,7 +286,9 @@ fn read_dependencies<'a>(arena: &'a AstArena, id: ExprId, names: &mut BTreeSet<&
                 }
             }
         }
-        ExprKind::Array(elements) | ExprKind::FuncCall { args: elements, .. } => {
+        ExprKind::Array(elements)
+        | ExprKind::FuncCall { args: elements, .. }
+        | ExprKind::TemplateParts(elements) => {
             for &element in arena.expr_list(elements) {
                 read_dependencies(arena, element, names);
             }

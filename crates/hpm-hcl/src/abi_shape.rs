@@ -103,6 +103,9 @@ pub enum ShapeDefect {
     /// A tuple without components (Solidity has no empty struct).
     #[error("a tuple needs at least one component")]
     EmptyTuple,
+    /// A fixed-size array of length zero (`T[0]` is invalid in Solidity).
+    #[error("fixed-size array length must be at least 1")]
+    ZeroLengthArray,
     /// Function parameters and outputs must form a tuple.
     #[error("a parameter or output list must be a tuple")]
     NotASequence,
@@ -235,6 +238,9 @@ fn shape_of_type(ty: &str, components: &[Param]) -> Result<AbiShape, AbiShapeErr
         } else {
             let len = canonical_decimal(len).ok_or_else(unsupported)?;
             let len = u16::try_from(len).map_err(|_| unsupported())?;
+            if len == 0 {
+                return Err(AbiShapeError::InvalidShape(ShapeDefect::ZeroLengthArray));
+            }
             Ok(AbiShape::FixedArray(element, len))
         };
     }
@@ -341,6 +347,9 @@ pub fn validate_shape(shape: &AbiShape) -> Result<(), AbiShapeError> {
         AbiShape::Tuple(components) => components
             .iter()
             .try_for_each(|(_, component)| validate_shape(component)),
+        AbiShape::FixedArray(_, 0) => {
+            Err(AbiShapeError::InvalidShape(ShapeDefect::ZeroLengthArray))
+        }
         AbiShape::Array(element) | AbiShape::FixedArray(element, _) => validate_shape(element),
     }
 }

@@ -54,6 +54,8 @@ pub enum ContractSource {
         bytecode_keccak256: B256,
         /// Whether policy-gated raw calldata calls (`call { raw_data = ... }`) are allowed.
         allow_raw_calldata: bool,
+        /// Bound proxy verification mode (committed into `commitment_digest` / `ProgramId`).
+        proxy_mode: ProxyVerificationMode,
     },
     /// Mode C: On-demand resolution from `contracts/manifest.toml` + pinned runtime codehash.
     VerifiedHash {
@@ -196,7 +198,7 @@ pub(crate) fn compile_contract_block(
     let (source, abi, proxy_mode) = if has_mode_a {
         resolve_mode_a(arena, block, alias, chain, address, scope, ctx, diagnostics)?
     } else if has_mode_b {
-        resolve_mode_b(arena, block, alias, scope, ctx, diagnostics)?
+        resolve_mode_b(arena, block, alias, chain, address, scope, ctx, diagnostics)?
     } else {
         resolve_mode_c(arena, block, alias, chain, address, scope, ctx, diagnostics)?
     };
@@ -215,6 +217,72 @@ pub(crate) fn compile_contract_block(
     })
 }
 
+fn reject_mutually_exclusive(
+    arena: &AstArena,
+    block: &BlockNode,
+    first: &str,
+    second: &str,
+    context: &str,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    if arena.find_attr(block, first).is_some() && arena.find_attr(block, second).is_some() {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E1004,
+                format!("{context} cannot declare both `{first}` and `{second}`"),
+            )
+            .with_span(block.span),
+        );
+        return true;
+    }
+    false
+}
+
+fn load_mode_a_abi_bytes(
+    arena: &AstArena,
+    block: &BlockNode,
+    alias: &str,
+    scope: EvalScope<'_>,
+    ctx: &ContractResolveCtx<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Vec<u8>> {
+    if reject_mutually_exclusive(
+        arena,
+        block,
+        "abi_json",
+        "abi_file",
+        &format!("contract \"{alias}\""),
+        diagnostics,
+    ) {
+        return None;
+    }
+    if let Some(attr) = arena.find_attr(block, "abi_json") {
+        let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
+        let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
+            diagnostics.push(
+                Diagnostic::new(DiagCode::E3001, "`abi_json` must evaluate to a JSON string")
+                    .with_span(val.span),
+            );
+            return None;
+        };
+        Some(s.into_bytes())
+    } else {
+        let attr = arena.find_attr(block, "abi_file")?;
+        let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
+        let Some(ConstValue::String(rel)) = val.as_const() else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3001,
+                    "`abi_file` must evaluate to a relative path string",
+                )
+                .with_span(val.span),
+            );
+            return None;
+        };
+        read_safe_abi_file(rel, val.span, ctx.contracts_dir, diagnostics)
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Mode A contract resolver verifies ABI integrity, codehash, and manifest proxy constraints for (chain, address)"
@@ -229,31 +297,7 @@ fn resolve_mode_a(
     ctx: &ContractResolveCtx<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
-    let raw_bytes = if let Some(attr) = arena.find_attr(block, "abi_json") {
-        let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
-        let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
-            diagnostics.push(
-                Diagnostic::new(DiagCode::E3001, "`abi_json` must evaluate to a JSON string")
-                    .with_span(val.span),
-            );
-            return None;
-        };
-        s.into_bytes()
-    } else {
-        let attr = arena.find_attr(block, "abi_file")?;
-        let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
-        let Some(ConstValue::String(rel)) = val.as_const() else {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3001,
-                    "`abi_file` must evaluate to a relative path string",
-                )
-                .with_span(val.span),
-            );
-            return None;
-        };
-        read_safe_abi_file(rel, val.span, ctx.contracts_dir, diagnostics)?
-    };
+    let raw_bytes = load_mode_a_abi_bytes(arena, block, alias, scope, ctx, diagnostics)?;
 
     let actual_sha = B256::from_slice(&Sha256::digest(&raw_bytes));
     if let Some(sha_attr) = arena.find_attr(block, "abi_sha256") {
@@ -383,6 +427,20 @@ fn load_mode_b_bytecode(
     ctx: &ContractResolveCtx<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(Vec<u8>, SourceSpan)> {
+    if arena.find_attr(block, "runtime_bytecode").is_some()
+        && arena.find_attr(block, "runtime_bytecode_file").is_some()
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E1004,
+                format!(
+                    "contract \"{alias}\" cannot declare both `runtime_bytecode` and `runtime_bytecode_file`"
+                ),
+            )
+            .with_span(block.span),
+        );
+        return None;
+    }
     let (bytecode_hex, bc_span) = if let Some(attr) = arena.find_attr(block, "runtime_bytecode") {
         let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
         let EvalPayload::Const(ConstValue::String(s)) = val.payload else {
@@ -509,16 +567,35 @@ fn parse_mode_b_signatures(
     Some(abi)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Mode B contract resolver verifies bytecode, proxy constraints against manifest, and signatures for (chain, address)"
+)]
 fn resolve_mode_b(
     arena: &AstArena,
     block: &BlockNode,
     alias: &str,
+    chain: Chain,
+    address: Address,
     scope: EvalScope<'_>,
     ctx: &ContractResolveCtx<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
     let (raw_code, bc_span) = load_mode_b_bytecode(arena, block, alias, scope, ctx, diagnostics)?;
     let proxy_mode = parse_proxy_mode(arena, block, scope, None, diagnostics)?;
+    if let Some(reg) = ctx.registry
+        && let Err(err) =
+            reg.validate_proxy_mode_for_address(chain.chain_id(), address, &proxy_mode)
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3031,
+                format!("contract \"{alias}\" proxy_mode violates manifest constraint: {err}"),
+            )
+            .with_span(block.span),
+        );
+        return None;
+    }
 
     // Static EIP-7702 delegation check (`E3034`).
     if let Some(delegate) = extract_eip7702_delegate(&raw_code)
@@ -581,6 +658,7 @@ fn resolve_mode_b(
     let source = ContractSource::RawBytecode {
         bytecode_keccak256,
         allow_raw_calldata,
+        proxy_mode: proxy_mode.clone(),
     };
     Some((source, Arc::new(abi), proxy_mode))
 }
@@ -593,6 +671,20 @@ fn lookup_manifest_contract<'r>(
     registry: Option<&'r ContractRegistry>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(ContractId, &'r hpm_registry::VerifiedContract, Arc<JsonAbi>)> {
+    if arena.find_attr(block, "registry_ref").is_some()
+        && arena.find_attr(block, "registry_id").is_some()
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E1004,
+                format!(
+                    "contract \"{alias}\" cannot declare both `registry_ref` and `registry_id`"
+                ),
+            )
+            .with_span(block.span),
+        );
+        return None;
+    }
     let reg_attr = arena
         .find_attr(block, "registry_ref")
         .or_else(|| arena.find_attr(block, "registry_id"));
@@ -949,6 +1041,32 @@ fn enforce_manifest_proxy_constraints(
     Some(())
 }
 
+fn validate_proxy_mode_none(
+    arena: &AstArena,
+    block: &BlockNode,
+    mode_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<ProxyVerificationMode> {
+    let has_proxy_details = arena.find_attr(block, "expected_impl_codehash").is_some()
+        || arena
+            .find_attr(block, "expected_delegate_codehash")
+            .is_some()
+        || arena
+            .blocks(arena.child_blocks(block.blocks))
+            .any(|child| child.kind == BlockKind::Facet);
+    if has_proxy_details {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E1004,
+                "`proxy_mode = \"none\"` conflicts with proxy implementation codehash or `facet` blocks",
+            )
+            .with_span(mode_span),
+        );
+        return None;
+    }
+    Some(ProxyVerificationMode::None)
+}
+
 fn resolve_required_impl_hash(
     arena: &AstArena,
     block: &BlockNode,
@@ -1009,6 +1127,16 @@ fn parse_proxy_mode(
     default_impl_hash: Option<B256>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ProxyVerificationMode> {
+    if reject_mutually_exclusive(
+        arena,
+        block,
+        "proxy_mode",
+        "proxy_kind",
+        "contract",
+        diagnostics,
+    ) {
+        return None;
+    }
     let mode_attr = arena
         .find_attr(block, "proxy_mode")
         .or_else(|| arena.find_attr(block, "proxy_kind"));
@@ -1026,7 +1154,7 @@ fn parse_proxy_mode(
     };
 
     let proxy_kind = match kind_str.as_str() {
-        "none" => return Some(ProxyVerificationMode::None),
+        "none" => return validate_proxy_mode_none(arena, block, mode_attr.span, diagnostics),
         "eip1967" => Some(ProxyKind::Eip1967),
         "eip1967_beacon" => Some(ProxyKind::Eip1967Beacon),
         "eip1167_clone" => Some(ProxyKind::Eip1167Clone),
@@ -1597,19 +1725,30 @@ fn read_safe_abi_file(
     contracts_dir: Option<&Path>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Vec<u8>> {
-    if let Some(base) = contracts_dir
-        && let Some(stripped) = rel.strip_prefix("contracts/")
-    {
+    use crate::template::ConfinedReadError;
+
+    let Some(base) = contracts_dir else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E8001,
+                format!(
+                    "ABI/bytecode file `{rel}` rejected: no confined `contracts_dir` configured (unconfined CWD reads are forbidden)"
+                ),
+            )
+            .with_span(span),
+        );
+        return None;
+    };
+
+    if let Some(stripped) = rel.strip_prefix("contracts/") {
         match crate::template::read_confined_regular_file_bytes(Some(base), stripped) {
             Ok(bytes) => return Some(bytes),
-            Err(first_err)
-                if !first_err.contains("symlink") && !first_err.contains("traversal") =>
-            {
-                // Fall through to try `rel` beneath `base` directly (only when not a symlink/traversal error).
+            Err(ConfinedReadError::NotFound(_)) => {
+                // Only fall through to try `rel` beneath `base` directly on ENOENT.
             }
-            Err(msg) => {
+            Err(err) => {
                 diagnostics.push(
-                    Diagnostic::new(DiagCode::E8001, format!("ABI file `{rel}`: {msg}"))
+                    Diagnostic::new(DiagCode::E8001, format!("ABI file `{rel}`: {err}"))
                         .with_span(span),
                 );
                 return None;
@@ -1617,11 +1756,11 @@ fn read_safe_abi_file(
         }
     }
 
-    match crate::template::read_confined_regular_file_bytes(contracts_dir, rel) {
+    match crate::template::read_confined_regular_file_bytes(Some(base), rel) {
         Ok(bytes) => Some(bytes),
-        Err(msg) => {
+        Err(err) => {
             diagnostics.push(
-                Diagnostic::new(DiagCode::E8001, format!("ABI file `{rel}`: {msg}"))
+                Diagnostic::new(DiagCode::E8001, format!("ABI file `{rel}`: {err}"))
                     .with_span(span),
             );
             None
@@ -1726,10 +1865,12 @@ fn compute_contract_commitment(
         ContractSource::RawBytecode {
             bytecode_keccak256,
             allow_raw_calldata,
+            proxy_mode,
         } => {
             w.write_u8(1)
                 .write_b256(*bytecode_keccak256)
                 .write_u8(u8::from(*allow_raw_calldata));
+            write_proxy_canonical(&mut w, proxy_mode);
         }
         ContractSource::VerifiedHash {
             contract_id,
