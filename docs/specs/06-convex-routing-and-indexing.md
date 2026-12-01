@@ -19,7 +19,7 @@
 | Bilinear per-user product constraints (`x_out * X_in == x_in * X_out`) & synthetic curves | **Non-Convexity (`DCPError`) & Fake Curves**: Bilinear products are rejected by conic solvers, and applying fixed synthetic curves or raw token-count weights ignores real decimals and liquidity depth. | Net all opposing user/position demands into a single aggregate net-trade vector $\Psi$ BEFORE calling the CFMM solver (CoW internal netting at zero AMM fee). Allocate exact integer proceeds back to positions deterministically in `hpm-kernel`. |
 | Smooth zero-intercept gas penalty & independent per-user pool copies | **Zero-Intercept Gas Fallacy & Shared-Pool Double-Quoting**: Smooth gas through `(0, 0)` permits microscopic unprofitable dust splits, adding quadratic penalties atop concave curves distorts KKT equalization, and quoting shared pools from initial reserves overestimates realized output. | Model gas as a **discontinuous fixed step cost** $g_i z_i + g_{\text{tick}} \cdot k_{\text{ticks}}$ ($z_i \in \{0,1\}$) solved via active-set selection; NEVER double-count curvature; NEVER quote a shared pool twice from initial reserves! |
 | Unverified solver APIs or unitless dimensional sums (`sum(*->WBTC) = s_eth`) | **Dimensional Corruption & Non-Compiling FFI**: Mixing units across assets or depending on brittle C/Fortran solver bindings breaks reproducibility and safety. | Pin verified pure-Rust `clarabel` (`Apache-2.0`, zero C/Fortran BLAS) behind a dedicated conic builder + dual-decomposition solver with dimensional unit tests. |
-| Raw ERC-20 slot guessing & unpinned wall-clock RPC queries | **Broken Storage Proofs & Torn Reads**: Hardcoded storage slot assumptions fail on non-standard tokens/proxies, and wall-clock RPC queries mix state across blocks. | All state reads flow exclusively through `hpm-rpc` -> `erpc` pinned to EIP-1898 `block_hash`; all simulations run in local `revm` (`hpm-sim`; `=42.0.1`, moving to `=43.0.3` with decision D4, [SPEC-03](./03-revm-and-fork-verification.md) §5.1). |
+| Raw ERC-20 slot guessing & unpinned wall-clock RPC queries | **Broken Storage Proofs & Torn Reads**: Hardcoded storage slot assumptions fail on non-standard tokens/proxies, and wall-clock RPC queries mix state across blocks. | All state reads flow exclusively through `hpm-rpc` -> `erpc` pinned to EIP-1898 `block_hash`; all simulations run in local `revm` (`hpm-sim`; `=43.0.3` since decision D4, `=42.0.1` before, [SPEC-03](./03-revm-and-fork-verification.md) §5.1). |
 
 **What we keep & License Firewall**: We adopt pure-Rust **`clarabel`** (`Apache-2.0`, LP/QP/SOCP/PowerCone/ExpCone, zero C/Fortran BLAS) as one solver backend inside a clean-room routing engine running on a dedicated CPU threadpool (`rayon`/bounded worker threads, never blocking Tokio async executors), using **`scc`** over `dashmap` for async-safe snapshot publication. Per the project license firewall (`docs/research/skills-and-prior-art/PRIOR_ART_REVIEW.md`), third-party source-available routers (`propeller-heads/fynd` under Fynd License 1.0 and `tycho` requiring proprietary APIs) are strictly banned; Path Frank-Wolfe, Dual Decomposition, and hybrid REVM ranking are implemented 100% clean-room.
 
@@ -38,7 +38,7 @@ flowchart LR
     IDX -->|"Immutable Arc<PoolSnapshot>"| STATE["hpm-pool-state (CSR + SoA + Roaring)"]
     STATE --> RT
     KERNEL["hpm-kernel (Creusot Checked Math)"] --> RT
-    RT -->|"Top-M Candidate RoutePlans"| LOWER["hpm-lowering -> hpm-sim (REVM 42)"]
+    RT -->|"Top-M Candidate RoutePlans"| LOWER["hpm-lowering -> hpm-sim (REVM 43)"]
 ```
 
 - **`hpm-pool-state`** depends ONLY on `hpm-domain`. Contains cache-aligned, immutable, zero-copy-deserializable snapshot buffers.
@@ -196,7 +196,7 @@ Introducing binary pool activation $z_i \in \{0, 1\}$ with linking constraint $0
    - Reject any leg whose exact `U256` output falls below `0`, hits an unhydrated tick boundary, or triggers Curve non-convergence; re-run Stage 3 excluding the failing leg if needed.
 
 ### 5.5 Stage 5 — Local REVM Finalist Ranking & Optional 1inch CLI Comparison
-1. Take the top `M = 3` discrete `RoutePlan` finalists from Stage 4, lower each to concrete executable bytes (`hpm-lowering`: UniversalRouter / direct multi-call / Weiroll / Makina), and simulate each locally in `hpm-sim` (REVM 42 / `BaseEvmFactory`) against the pinned snapshot block.
+1. Take the top `M = 3` discrete `RoutePlan` finalists from Stage 4, lower each to concrete executable bytes (`hpm-lowering`: UniversalRouter / direct multi-call / Weiroll / Makina), and simulate each locally in `hpm-sim` (REVM 43 / `BaseEvmFactory`) against the pinned snapshot block.
 2. Rank finalists strictly by **REVM-observed net-of-gas recipient value** in `base_currency`:
    $$\text{NetValue}_{\text{base}} = V_{\text{base}}(\Delta \text{recipient}_{\text{out}}) - V_{\text{base}}(\Delta \text{sender}_{\text{in}}) - V_{\text{base}}(\text{L2\_gas} \cdot p_{\text{gas}} + \text{L1\_DA\_fee} + \text{operator\_fee})$$
    This automatically captures fee-on-transfer tokens, rebasing share rounding, warm vs cold SLOAD sharing, approval costs, and UniV4 hook deltas!
@@ -313,7 +313,7 @@ All latency budgets are measured and reported across **three strictly separated 
 |---|---|---|
 | **Warm In-Memory Convex + Exact Replay Solve** (`hpm-routing`) | **`< 25 ms` / `< 120 ms`** (hard cap `200 ms`) | Single-core release build, `|P_cand| <= 32`, `10,000+` indexed pools in `rkyv` snapshot |
 | **Pre-Execution Delta RPC Hydration** (`hpm-indexer` via `erpc`) | `< 90 ms` (public RPC) / `< 8 ms` (local Reth) | 1–2 batched `Multicall3` calls at pinned `block_hash` |
-| **Top-3 Finalist Local REVM Ranking** (`hpm-sim`) | `< 45 ms` / `< 110 ms` | Warm `CacheDB` overlay on `revm =42.0.1` / `BaseEvmFactory` |
+| **Top-3 Finalist Local REVM Ranking** (`hpm-sim`) | `< 45 ms` / `< 110 ms` | Warm `CacheDB` overlay on `revm` (measured on `=42.0.1`; `=43.0.3` since D4) / `BaseEvmFactory` |
 
 ### Empirical Benchmark Suite vs 1inch Classic Swap API
 - **Trade Size Grid**: `$1k`, `$10k`, `$100k`, `$500k`, `$2M` across Ethereum Mainnet & Base pairs (`WETH/USDC`, `wstETH/WETH`, `USDC/USDT`, `cbBTC/WETH`, `AERO/USDC`, `PT-sUSDe/USDC`, multi-hop `AERO -> wstETH`).

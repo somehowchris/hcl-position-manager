@@ -21,7 +21,7 @@ use hpm_registry::{ContractRegistry, VerifiedContract};
 
 use crate::error::ForkProofError;
 use crate::harness::EphemeralAnvilHarness;
-use crate::node::{ProofRole, admit_account};
+use crate::accounts::{ProofRole, admit_account};
 
 /// Gas limit of the guard's deployment through the proxy: the code deposit (200 gas per runtime
 /// byte, about 1.6 M for the 8 KiB runtime) plus calldata and `CREATE2` overhead, with headroom

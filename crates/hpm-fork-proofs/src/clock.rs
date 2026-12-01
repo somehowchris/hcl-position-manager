@@ -44,10 +44,11 @@ use hpm_exec::BroadcastClock;
 use hpm_rpc::{PinnedCallOutcome, SnapshotHeader};
 use url::{Host, Url};
 
+use crate::accounts::{ProofRole, admit_account};
 use crate::error::ForkProofError;
 use crate::harness::EphemeralAnvilHarness;
 use crate::link::{LinkError, NodeMethod, Retirement};
-use crate::node::{Frozen, ProofRole, admit_account};
+use crate::node::Frozen;
 use crate::writes::{ClockWrite, WriteTurn};
 
 /// Moves the time of the next mined block forward (ADR-003 C1). This module is the only one that
@@ -1198,7 +1199,8 @@ mod tests {
     use hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_CREATION_CODE;
 
     use super::*;
-    use crate::node::{ANVIL_DEV_ACCOUNTS, AccountRefusal, AnvilLaunchConfig, ProofRole};
+    use crate::accounts::{ANVIL_DEV_ACCOUNTS, AccountRefusal, ProofRole};
+    use crate::node::AnvilLaunchConfig;
 
     sol! {
         /// The sAERO allocation cooldown error (`0xaa9a98df`).

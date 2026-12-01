@@ -18,7 +18,7 @@
 
 ## 1. Non-Negotiable Simulation & Fork Proof Invariants
 
-1. **100% Local EVM Execution (`REQ-D01`)**: Every transaction simulation runs **100% locally in-process** inside `revm` (`=43.0.3`, the D4 target; `=42.0.1` until the DS-0 bump lands) via `alloy-evm` (`=0.39.0`) and `base-common-evm` at `base/base` commit `990694f` (the commit `base-anvil` v1.5.1 is built from; decision D4 amends `ADR-013`, fallback commit `a9f6cc9` on revm 42 with the same Denim whitelist). Base upgrades are whitelisted up to **Denim**; B20 precompile tokens execute in-process; no static activation admin is wired. A step is refused with `E7103` when the block's Base upgrade is above the supported ceiling, the approval window crosses a scheduled upgrade, a pinned Base predeploy's codehash differs from the manifest, or the B20 canary (one version-sensitive read by `eth_call` and by `hpm-sim` at the same block) disagrees; a daily `base-upgrade-watch` job reports upstream upgrades the pin does not schedule, and from DS-1 (task 26.2) v2 certification also requires live L1 `ProtocolVersions` schedule evidence. External simulation APIs (Tenderly, Alchemy Simulate, Blowfish, Blocknative, MetaMask Simulation) are **strictly forbidden** in all production and CLI paths.
+1. **100% Local EVM Execution (`REQ-D01`)**: Every transaction simulation runs **100% locally in-process** inside `revm` (`=43.0.3` since the DS-0 bump of decision D4; `=42.0.1` before it) via `alloy-evm` (`=0.39.0`) and `base-common-evm` at `base/base` commit `990694f` (the commit `base-anvil` v1.5.1 is built from; decision D4 amends `ADR-013`, fallback commit `a9f6cc9` on revm 42 with the same Denim whitelist). Base upgrades are whitelisted up to **Denim**; B20 precompile tokens execute in-process; no static activation admin is wired. A step is refused with `E7103` when the block's Base upgrade is above the supported ceiling, the approval window crosses a scheduled upgrade, a pinned Base predeploy's codehash differs from the manifest, or the B20 canary (one version-sensitive read by `eth_call` and by `hpm-sim` at the same block) disagrees; a daily `base-upgrade-watch` job reports upstream upgrades the pin does not schedule, and from DS-1 (task 26.2) v2 certification also requires live L1 `ProtocolVersions` schedule evidence. External simulation APIs (Tenderly, Alchemy Simulate, Blowfish, Blocknative, MetaMask Simulation) are **strictly forbidden** in all production and CLI paths.
 2. **RPC-Only State Backing**: Remote chain state is fetched exclusively via `ErpcClient` (`crates/hpm-rpc`) pointed at the local eRPC gateway (`http://127.0.0.1:4000/main/evm/{chain_id}`), pinned to an explicit **block hash** (`BlockRef`). Missing RPC state returns `SimError::MissingWitness` / `RpcUnavailable` — NEVER an empty account or zero storage slot.
 3. **Final Lowered Artifact Fidelity**: Simulation MUST execute the **exact final lowered artifact** (`Weiroll` payload, `Makina` proof-wrapped calldata, `Multicall3` batch, or `RawCalldata` sequence) from the exact `sender` / `executor` context after all flow-graph optimizations (netting, approval coalescing, swap consolidation) have completed. Simulating individual pre-optimization fragments does NOT qualify a plan for approval. On the schema-2.0.0 path the exact final artefact is the `SealedExecutable` (an EOA transaction or a SafeTx): its unsigned bytes are simulated as a sequence at the plan block and again at every gate block, and its exact signed envelope is simulated from the real submitter before broadcast ([SPEC-13](./13-desired-state-engine.md) §3).
 4. **Untrusted External Swap Quotes Verified Locally (`XSPEC-07`)**: When a user explicitly opts into a CLI external swap quote provider (e.g., 1inch v6), the returned opaque calldata is treated as untrusted bytes and MUST execute inside local REVM as part of the composed bundle before approval.
@@ -82,7 +82,7 @@ pub enum SimError {
 
 1. **Ethereum Mainnet (`chain_id = 1`)**:
    - Constructed via `EthEvmFactory::default().create_evm(db, EvmEnv::for_eth_block(header, EthSpec::mainnet(), 1, Some(blob_params)))`.
-   - **Critical `revm 42` BPO Rule**: `revm 42` has NO distinct `SpecId` for BPO1/BPO2 — execution remains on `SpecId::OSAKA` while blob schedules travel in `EvmEnv` via `BlobParams` (`BlobParams::bpo2()` gives target 14, max 21, update fraction `11_684_671`, `max_blobs_per_tx = 6`, and EIP-7825 `tx_gas_limit_cap = Some(16_777_216)`). Because `revm 42` ignores `CfgEnv::blob_base_fee_update_fraction`, `hpm-sim` MUST ALWAYS pass the block-timestamp-derived `BlobParams` to `EvmEnv::for_eth_block` so `BlockEnv::blob_excess_gas_and_price` is priced accurately.
+   - **Critical `revm` BPO Rule** (stated for `revm 42`; `revm 43.0.3` still has no BPO `SpecId`): `revm` has NO distinct `SpecId` for BPO1/BPO2 — execution remains on `SpecId::OSAKA` while blob schedules travel in `EvmEnv` via `BlobParams` (`BlobParams::bpo2()` gives target 14, max 21, update fraction `11_684_671`, `max_blobs_per_tx = 6`, and EIP-7825 `tx_gas_limit_cap = Some(16_777_216)`). Because `revm 42` ignored `CfgEnv::blob_base_fee_update_fraction`, `hpm-sim` MUST ALWAYS pass the block-timestamp-derived `BlobParams` to `EvmEnv::for_eth_block` so `BlockEnv::blob_excess_gas_and_price` is priced accurately.
    - **Gas Accounting**: Use `result.tx_gas_used()` (NOT deprecated `result.gas_used()` under EIP-8037). Effective gas price $= \min(\text{max\_fee\_per\_gas}, \text{base\_fee} + \text{max\_priority\_fee\_per\_gas})$. Base fee is burned; priority fee credits `block.beneficiary`.
 
 2. **Base Mainnet (`chain_id = 8453`)**:
@@ -341,7 +341,7 @@ The verification suite SHALL maintain reproducible ephemeral fork proofs coverin
 
 ## 5. Alloy, REVM, Base EVM & Reth Compatibility Plan (`REQ-D04`)
 
-All pinned crate versions below are qualified as a single unified dependency family (qualified against `base/base` commit `990694f` per decision D4, which amends `ADR-013`; verified on `rustc 1.100.0`, `forge/anvil/cast 1.10.0`). The CI gate "Zero Duplicate EVM Crates" forces the stack to move atomically, and an xtask check asserts that the Base rev equals `BASE_NODE_COMMIT` in `scripts/base-anvil/install.sh`. The matrix states the D4 target; until the bump lands in DS-0, the workspace still pins `revm =42.0.1`, `revm-inspectors 0.42`, `alloy-evm =0.38.0` and `base/base` `5034ef8`:
+All pinned crate versions below are qualified as a single unified dependency family (qualified against `base/base` commit `990694f` per decision D4, which amends `ADR-013`; verified on `rustc 1.100.0`, `forge/anvil/cast 1.10.0`). The CI gate "Zero Duplicate EVM Crates" forces the stack to move atomically, and an xtask check asserts that the Base rev equals `BASE_NODE_COMMIT` in `scripts/base-anvil/install.sh`. The matrix is the D4 pin, which the DS-0 bump (PR-03) put in place; before it, the workspace pinned `revm =42.0.1`, `revm-inspectors 0.42`, `alloy-evm =0.38.0` and `base/base` `5034ef8`:
 
 ### 5.1 Qualified Crate Matrix (Single Unified Family — Zero Splits)
 
@@ -361,7 +361,7 @@ All crates declare `default-features = false` unless noted, eliminating `secp256
 | `alloy-rlp` / `alloy-trie` / `alloy-hardforks` | `0.3.16` / `0.9.8` / `0.4.9` | `0.3.16` / `0.9.8` / `0.4.9` | `std` | Mainnet Osaka/BPO1/BPO2 fork timestamps |
 
 ### 5.2 Why `op-revm` Is Explicitly Rejected
-- Crates.io `op-revm` releases depend on `revm ^38`, which cannot coexist in the same graph as `revm 42.0.1` required by `alloy-evm 0.38.0`, `reth v2.5.2`, and `base/base`.
+- Crates.io `op-revm` releases depend on `revm ^38`, which cannot coexist in the same graph as the qualified `revm` (`43.0.3` required by `alloy-evm 0.39.0` and `base/base` `990694f` since D4; `42.0.1` with `alloy-evm 0.38.0` and `reth v2.5.2` before).
 - Base ships independent protocol upgrades (**Azul**, **Beryl**, **Cobalt**, **Denim**) tracked directly in `base/base` (`base-common-evm`), NOT generic Optimism specs.
 
 ### 5.3 Qualified Hardfork Timestamp Ladder
@@ -379,14 +379,14 @@ All crates declare `default-features = false` unless noted, eliminating `secp256
 | Base Mainnet | Denim | Unscheduled | — | `ChainUpgrades::mainnet()` |
 
 - **Post-Yank Lock Hygiene**: `yoke-derive` is pinned at `0.8.4` (avoiding yanked `0.8.3`).
-- **Base `v1.4.2` Git Provenance**: `base-common-evm 1.4.2` and `base-common-chains 1.4.2` are workspace packages from `https://github.com/base/base` at exact commit SHA `5034ef80bc90261ff6c4841fdf4baed34283abad` (`v1.4.2`, whose own lockfile locks `revm 42.0.1` and `alloy-evm 0.38.0`).
+- **Base `v1.4.2` Git Provenance** (the pin before D4): `base-common-evm 1.4.2` and `base-common-chains 1.4.2` are workspace packages from `https://github.com/base/base` at exact commit SHA `5034ef80bc90261ff6c4841fdf4baed34283abad` (`v1.4.2`, whose own lockfile locks `revm 42.0.1` and `alloy-evm 0.38.0`).
 
 ### 5.4 Isolated Reth Integration Workspaces (`integrations/`) & Upstream `evm2` Evolution
 
 Per `ADR-009`, `ADR-013`, and GPT-6.2-sol §4:
 - `reth` MUST NEVER enter the root workspace or `crates/*`:
   1. `reth-mdbx-sys` declares no Cargo `links` key, so combining `paradigmxyz/reth` (Mainnet) and `base/reth` (Base) in one workspace causes duplicate `libmdbx` C symbol link collisions!
-  2. Upstream **Ethereum Reth switched from `revm` to `evm2` in `v2.9.0` and moved block execution into `evm2::block` in `v2.11.0`**. Keeping Reth strictly behind eRPC (`SPEC-08`) in the main application and isolating optional ExEx observers in standalone workspaces cleanly insulates `hpm-sim` (`revm 42.0.1`) from upstream Reth execution-engine transitions!
+  2. Upstream **Ethereum Reth switched from `revm` to `evm2` in `v2.9.0` and moved block execution into `evm2::block` in `v2.11.0`**. Keeping Reth strictly behind eRPC (`SPEC-08`) in the main application and isolating optional ExEx observers in standalone workspaces cleanly insulates `hpm-sim` (`revm 43.0.3`) from upstream Reth execution-engine transitions!
   3. Reth compilation requires $\ge 40$ GiB disk and heavy clang/bindgen toolchains unnecessary for core CLI/API/simulation workflows.
 - Optional self-hosted Reth ExEx state observers live in **two isolated standalone workspaces** excluded from root `Cargo.toml` (CI-only verification; status `UNVERIFIED` until first CI workflow dispatch):
   - `integrations/hpm-reth-mainnet` (`paradigmxyz/reth` tag `v2.5.2`, rev `5a6940e351fed80458fe6c9da8581cbe4b8bd036` — or qualified `v2.11+` behind RPC/ExEx boundary in Phase 5)
