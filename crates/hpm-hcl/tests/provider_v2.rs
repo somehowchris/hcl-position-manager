@@ -20,7 +20,10 @@ use hpm_hcl::provider::{
     compile_provider_declarations, compile_provider_namespaces,
 };
 use hpm_hcl::recipe::{Node, Provenance, RecipeType, Site};
-use hpm_registry::ContractRegistry;
+use hpm_registry::{
+    ContractRegistry, EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT, IMPLEMENTATION_SELECTOR,
+};
+use sha2::{Digest, Sha256};
 
 #[expect(
     clippy::expect_used,
@@ -1004,7 +1007,7 @@ fn pr37_venues_fixture() -> String {
           per_leg {{
             target = contract.swap_router02
             call   = swap_router02::exactInput({{
-              path             = bytes("")
+              path             = packed_path(uni_pool::token0(), uni_pool::token1(), uni_pool::fee())
               recipient        = zero_address()
               amountIn         = 0
               amountOutMinimum = 0
@@ -1073,6 +1076,16 @@ fn pr37_2_venue_compilation_and_clone_pin_reads() {
 
     let bad_cmd = text.replacen("id        = 0", "id = 128", 1);
     let err = compile_provider(&source(bad_cmd), registry()).expect_err("must reject 0x80 cmd");
+    assert!(err.diagnostics.iter().any(|d| d.code == DiagCode::E3107));
+
+    // Omitting `packed_path(...)` on a `bytes` `path` parameter must fail closed with E3107.
+    let missing_packed = text.replacen(
+        "packed_path(uni_pool::token0(), uni_pool::token1(), uni_pool::fee())",
+        "bytes(\"\")",
+        1,
+    );
+    let err = compile_provider(&source(missing_packed), registry())
+        .expect_err("bytes path without packed_path(...) must be rejected");
     assert!(err.diagnostics.iter().any(|d| d.code == DiagCode::E3107));
 
     let pool_addr = Address::repeat_byte(0xAA);
@@ -1251,5 +1264,429 @@ fn pr37_2_venue_decode_twap_floor_fee_cap_and_reverts() {
     assert_eq!(
         rev_facts.mean_tick.get(&uni_pool_addr),
         Some(&Observed::Unavailable(UnavailableReason::ViewCallReverted))
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Wave-7 regression proof for manifest proxy and beacon verification on venue reads"
+)]
+#[test]
+fn w7_venue_reads_enforce_manifest_proxy_beacon_and_followup_pins() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("contracts/abis"), tmp.path().join("abis"))
+        .expect("symlink abis");
+
+    let abi_meta = |rel: &str| -> (String, usize) {
+        let raw = std::fs::read_to_string(root.join("contracts/abis").join(rel)).expect("read abi");
+        let sha = hex::encode(Sha256::digest(raw.as_bytes()));
+        let count = serde_json::from_str::<serde_json::Value>(&raw)
+            .expect("json abi")
+            .as_array()
+            .map_or(0, Vec::len);
+        (sha, count)
+    };
+    let (factory_sha, factory_n) = abi_meta("aero-cl/ICLFactory.json");
+    let (hook_sha, hook_n) = abi_meta("aero-cl/IDynamicSwapFeeHook.json");
+    let (pool_sha, pool_n) = abi_meta("aero-cl/ICLPool.json");
+    let (router_sha, router_n) = abi_meta("aero/IMetarouter.json");
+
+    let eip1967_proxy_addr = Address::repeat_byte(0x11);
+    let eip1967_impl_addr = Address::repeat_byte(0x12);
+    let attacker_impl_addr = Address::repeat_byte(0x19);
+    let beacon_proxy_addr = Address::repeat_byte(0x21);
+    let beacon_addr = Address::repeat_byte(0x22);
+    let beacon_impl_addr = Address::repeat_byte(0x23);
+    let router_addr = Address::repeat_byte(0x31);
+    let pool_addr = Address::repeat_byte(0x41);
+
+    let proxy_shell: &[u8] = &[0x60, 0x01, 0x60, 0x00, 0xf3];
+    let honest_impl_code: &[u8] = &[0x60, 0x02, 0x60, 0x00, 0xf3];
+    let mutated_impl_code: &[u8] = &[0x60, 0xee, 0x60, 0x00, 0xf3];
+    let honest_beacon_code: &[u8] = &[0x60, 0x03, 0x60, 0x00, 0xf3];
+    let mutated_beacon_code: &[u8] = &[0x60, 0xdd, 0x60, 0x00, 0xf3];
+    let router_code: &[u8] = &[0x60, 0x04, 0x60, 0x00, 0xf3];
+
+    let proxy_hash = format!("{:#x}", keccak256(proxy_shell));
+    let impl_hash = format!("{:#x}", keccak256(honest_impl_code));
+    let beacon_hash = format!("{:#x}", keccak256(honest_beacon_code));
+    let router_hash = format!("{:#x}", keccak256(router_code));
+
+    let manifest = format!(
+        r#"
+schema_version = "1.0.0"
+hash_algorithm = "sha256"
+codehash_algorithm = "keccak256"
+verification_policy = "rpc-only-codehash-plus-sourcify-abi"
+
+standards = []
+
+[verified_blocks]
+"8453" = 100
+
+[[contracts]]
+id = "proxy_factory_base"
+protocol = "dex"
+version = "1"
+tier = 1
+archetype = "ClmmSolidly"
+chain_id = 8453
+chain_name = "base"
+address = "{proxy_factory}"
+abi_path = "abis/aero-cl/ICLFactory.json"
+abi_sha256 = "{factory_sha}"
+abi_entries = {factory_n}
+abi_source = "test"
+codehash = "{proxy_hash}"
+proxy_kind = "Eip1967"
+implementation = "{eip1967_impl}"
+implementation_codehash = "{impl_hash}"
+verified_at_block = 100
+verified_rpc = "https://rpc.example"
+source_repo = "test/test"
+
+[[contracts]]
+id = "beacon_hook_base"
+protocol = "dex"
+version = "1"
+tier = 1
+archetype = "ClmmSolidly"
+chain_id = 8453
+chain_name = "base"
+address = "{beacon_hook}"
+abi_path = "abis/aero-cl/IDynamicSwapFeeHook.json"
+abi_sha256 = "{hook_sha}"
+abi_entries = {hook_n}
+abi_source = "test"
+codehash = "{proxy_hash}"
+proxy_kind = "Eip1967Beacon"
+beacon_address = "{beacon}"
+beacon_codehash = "{beacon_hash}"
+implementation = "{beacon_impl}"
+implementation_codehash = "{impl_hash}"
+verified_at_block = 100
+verified_rpc = "https://rpc.example"
+source_repo = "test/test"
+
+[[contracts]]
+id = "proxy_twap_base"
+protocol = "dex"
+version = "1"
+tier = 1
+archetype = "ClmmSolidlyPool"
+chain_id = 8453
+chain_name = "base"
+address = "{proxy_twap}"
+abi_path = "abis/aero-cl/ICLPool.json"
+abi_sha256 = "{pool_sha}"
+abi_entries = {pool_n}
+abi_source = "test"
+codehash = "{proxy_hash}"
+proxy_kind = "Eip1967"
+implementation = "{eip1967_impl}"
+implementation_codehash = "{impl_hash}"
+verified_at_block = 100
+verified_rpc = "https://rpc.example"
+source_repo = "test/test"
+
+[[contracts]]
+id = "router_base"
+protocol = "dex"
+version = "1"
+tier = 1
+archetype = "CommandRouter"
+chain_id = 8453
+chain_name = "base"
+address = "{router}"
+abi_path = "abis/aero/IMetarouter.json"
+abi_sha256 = "{router_sha}"
+abi_entries = {router_n}
+abi_source = "test"
+codehash = "{router_hash}"
+proxy_kind = "None"
+verified_at_block = 100
+verified_rpc = "https://rpc.example"
+source_repo = "test/test"
+"#,
+        proxy_factory = eip1967_proxy_addr.to_checksum(None),
+        eip1967_impl = eip1967_impl_addr.to_checksum(None),
+        beacon_hook = beacon_proxy_addr.to_checksum(None),
+        beacon = beacon_addr.to_checksum(None),
+        beacon_impl = beacon_impl_addr.to_checksum(None),
+        proxy_twap = pool_addr.to_checksum(None),
+        router = router_addr.to_checksum(None),
+    );
+    std::fs::write(tmp.path().join("manifest.toml"), manifest).expect("write manifest");
+    let reg = ContractRegistry::load_from_dir(tmp.path()).expect("load proxy registry");
+
+    let provider_src = format!(
+        r#"
+contract "proxy_factory" {{
+  chain         = "base"
+  address       = "{}"
+  registry_ref  = "proxy_factory_base"
+  verified_hash = "{proxy_hash}"
+}}
+contract "beacon_hook" {{
+  chain         = "base"
+  address       = "{}"
+  registry_ref  = "beacon_hook_base"
+  verified_hash = "{proxy_hash}"
+}}
+contract "proxy_twap" {{
+  chain         = "base"
+  address       = "{}"
+  registry_ref  = "proxy_twap_base"
+  verified_hash = "{proxy_hash}"
+}}
+contract "router" {{
+  chain         = "base"
+  address       = "{}"
+  registry_ref  = "router_base"
+  verified_hash = "{router_hash}"
+}}
+
+venue "proxied" {{
+  chains     = ["base"]
+  pool_kinds = ["aero_cl"]
+  eligibility {{
+    pool_registered = proxy_factory::isPool(pool.address)
+  }}
+  twap {{
+    call = proxy_twap::observe([window, 0])
+    pin  = manifest(contract.proxy_twap)
+  }}
+  fee_cap_ppm = beacon_hook::dynamicFeeConfig(pool.address)
+  batch {{
+    target          = contract.router
+    selector        = "execute(bytes,bytes[],uint256)"
+    forbidden_flags = 128
+    payer           = "user"
+    command "cl" {{
+      id        = 0
+      role      = "exact_in"
+      pool_kind = "aero_cl"
+      input     = "(address[],address,uint256,bool)"
+      fields    = ["pools", "token_in", "amount_spend", "payer_is_user"]
+    }}
+    command "bc" {{
+      id     = 14
+      role   = "balance_check"
+      input  = "(address,address,uint256)"
+      fields = ["asset", "owner", "min_balance"]
+    }}
+  }}
+}}
+"#,
+        eip1967_proxy_addr.to_checksum(None),
+        beacon_proxy_addr.to_checksum(None),
+        pool_addr.to_checksum(None),
+        router_addr.to_checksum(None),
+    );
+
+    let compiled = compile_provider(&source(provider_src), &reg).expect("proxied venue compiles");
+    let lib = ProviderLibrary::from_modules(vec![(String::from("dex"), compiled)]);
+
+    let slug = PoolKindSlug::new("aero_cl").expect("aero_cl");
+    let block = BlockRef {
+        chain: Chain::Base,
+        number: 200,
+        hash: B256::ZERO,
+        parent_hash: B256::ZERO,
+        state_root: B256::ZERO,
+        timestamp: 1_750_000_000,
+    };
+    let batch = lib.venue_reads(block, &[(pool_addr, slug.clone())], 300);
+
+    // Must request BOTH outer shell Code AND EIP-1967/beacon storage + beacon/impl Code reads!
+    assert!(batch.calls.iter().any(|c| matches!(
+        c.kind,
+        ReadKind::Storage { address, slot }
+            if address == eip1967_proxy_addr && slot == EIP1967_IMPLEMENTATION_SLOT
+    )));
+    assert!(batch.calls.iter().any(|c| matches!(
+        c.kind,
+        ReadKind::Storage { address, slot }
+            if address == beacon_proxy_addr && slot == EIP1967_BEACON_SLOT
+    )));
+    assert!(batch.calls.iter().any(|c| matches!(
+        c.kind,
+        ReadKind::Code { address } if address == eip1967_impl_addr
+    )));
+    assert!(batch.calls.iter().any(|c| matches!(
+        c.kind,
+        ReadKind::Code { address } if address == beacon_addr
+    )));
+    assert!(batch.calls.iter().any(|c| matches!(
+        c.kind,
+        ReadKind::Code { address } if address == beacon_impl_addr
+    )));
+
+    let answer = |slot_impl: Address,
+                  impl_code: &'static [u8],
+                  beacon_code: &'static [u8],
+                  beacon_live_impl: Address|
+     -> Vec<ReadResult> {
+        let is_pool_sel = selector_of("isPool(address)");
+        let fee_cfg_sel = selector_of("dynamicFeeConfig(address)");
+        let observe_sel = selector_of("observe(uint32[])");
+        batch
+            .calls
+            .iter()
+            .map(|c| ReadResult {
+                id: c.id,
+                outcome: match &c.kind {
+                    ReadKind::Code { address }
+                        if *address == eip1967_proxy_addr
+                            || *address == beacon_proxy_addr
+                            || *address == pool_addr =>
+                    {
+                        ReadOutcome::Returned(Bytes::from_static(proxy_shell))
+                    }
+                    ReadKind::Code { address }
+                        if *address == eip1967_impl_addr || *address == beacon_impl_addr =>
+                    {
+                        ReadOutcome::Returned(Bytes::from_static(impl_code))
+                    }
+                    ReadKind::Code { address } if *address == beacon_addr => {
+                        ReadOutcome::Returned(Bytes::from_static(beacon_code))
+                    }
+                    ReadKind::Storage { address, slot }
+                        if (*address == eip1967_proxy_addr || *address == pool_addr)
+                            && *slot == EIP1967_IMPLEMENTATION_SLOT =>
+                    {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Address(slot_impl).abi_encode(),
+                        ))
+                    }
+                    ReadKind::Storage { address, slot }
+                        if *address == beacon_proxy_addr && *slot == EIP1967_BEACON_SLOT =>
+                    {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Address(beacon_addr).abi_encode(),
+                        ))
+                    }
+                    ReadKind::EthCall { target, calldata }
+                        if *target == beacon_addr
+                            && calldata.as_ref() == IMPLEMENTATION_SELECTOR =>
+                    {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Address(beacon_live_impl).abi_encode(),
+                        ))
+                    }
+                    ReadKind::EthCall { calldata, .. } if calldata.starts_with(&is_pool_sel) => {
+                        ReadOutcome::Returned(Bytes::from(DynSolValue::Bool(true).abi_encode()))
+                    }
+                    ReadKind::EthCall { calldata, .. } if calldata.starts_with(&fee_cfg_sel) => {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Tuple(vec![
+                                DynSolValue::Uint(U256::from(100_u32), 24),
+                                DynSolValue::Uint(U256::from(3_000_u32), 24),
+                                DynSolValue::Uint(U256::from(10_u64), 64),
+                                DynSolValue::Bool(false),
+                                DynSolValue::Uint(U256::ZERO, 24),
+                            ])
+                            .abi_encode_params(),
+                        ))
+                    }
+                    ReadKind::EthCall { calldata, .. } if calldata.starts_with(&observe_sel) => {
+                        ReadOutcome::Returned(encode_twap_return(0, -1_000 * 300))
+                    }
+                    _ => ReadOutcome::Unavailable(UnavailableReason::MissingWitness),
+                },
+            })
+            .collect()
+    };
+
+    // 1. Honest proxy shell + honest beacon + honest implementation -> ALL PASS!
+    let honest = answer(
+        eip1967_impl_addr,
+        honest_impl_code,
+        honest_beacon_code,
+        beacon_impl_addr,
+    );
+    assert!(
+        lib.venue_reads_followup(block, &[(pool_addr, slug.clone())], 300, &honest)
+            .is_none(),
+        "pinned proxies need no extra follow-up round"
+    );
+    let ok = lib.decode_venue_reads(Chain::Base, &[(pool_addr, slug.clone())], 300, &honest);
+    assert_eq!(ok.eligible.get(&pool_addr), Some(&Observed::Known(true)));
+    assert_eq!(
+        ok.fee_cap_ppm.get(&pool_addr),
+        Some(&Observed::Known(3_000))
+    );
+    assert_eq!(ok.mean_tick.get(&pool_addr), Some(&Observed::Known(-1_000)));
+
+    // 2. Attack: outer proxy shell matches, BUT implementation bytecode mutated -> CodePin!
+    let mutated_impl = answer(
+        eip1967_impl_addr,
+        mutated_impl_code,
+        honest_beacon_code,
+        beacon_impl_addr,
+    );
+    let bad_impl = lib.decode_venue_reads(
+        Chain::Base,
+        &[(pool_addr, slug.clone())],
+        300,
+        &mutated_impl,
+    );
+    assert_eq!(
+        bad_impl.eligible.get(&pool_addr),
+        Some(&Observed::Unavailable(UnavailableReason::CodePin)),
+        "mutated EIP-1967 impl behind unchanged proxy shell MUST fail eligibility with CodePin"
+    );
+    assert_eq!(
+        bad_impl.mean_tick.get(&pool_addr),
+        Some(&Observed::Unavailable(UnavailableReason::CodePin)),
+        "mutated EIP-1967 impl behind unchanged proxy shell MUST fail twap with CodePin"
+    );
+    assert_eq!(
+        bad_impl.fee_cap_ppm.get(&pool_addr),
+        Some(&Observed::Unavailable(UnavailableReason::CodePin)),
+        "mutated beacon impl behind unchanged proxy shell MUST fail fee_cap_ppm with CodePin"
+    );
+
+    // 3. Attack: outer proxy shell matches, BUT live EIP-1967 slot / beacon upgraded to attacker!
+    let upgraded_impl = answer(
+        attacker_impl_addr,
+        honest_impl_code,
+        honest_beacon_code,
+        attacker_impl_addr,
+    );
+    let bad_upgrade = lib.decode_venue_reads(
+        Chain::Base,
+        &[(pool_addr, slug.clone())],
+        300,
+        &upgraded_impl,
+    );
+    assert_eq!(
+        bad_upgrade.eligible.get(&pool_addr),
+        Some(&Observed::Unavailable(UnavailableReason::CodePin)),
+    );
+    assert_eq!(
+        bad_upgrade.mean_tick.get(&pool_addr),
+        Some(&Observed::Unavailable(UnavailableReason::CodePin)),
+    );
+    assert_eq!(
+        bad_upgrade.fee_cap_ppm.get(&pool_addr),
+        Some(&Observed::Unavailable(UnavailableReason::CodePin)),
+    );
+
+    // 4. Attack: beacon runtime bytecode mutated behind unchanged proxy shell -> fee_cap_ppm CodePin!
+    let bad_beacon_res = answer(
+        eip1967_impl_addr,
+        honest_impl_code,
+        mutated_beacon_code,
+        beacon_impl_addr,
+    );
+    let bad_beacon =
+        lib.decode_venue_reads(Chain::Base, &[(pool_addr, slug)], 300, &bad_beacon_res);
+    assert_eq!(
+        bad_beacon.fee_cap_ppm.get(&pool_addr),
+        Some(&Observed::Unavailable(UnavailableReason::CodePin)),
+        "mutated beacon bytecode MUST fail fee_cap_ppm with CodePin"
     );
 }
