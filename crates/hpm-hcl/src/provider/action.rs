@@ -10,6 +10,7 @@ use hpm_execution_ir::model::{
 };
 
 use super::import::{check_amount, check_asset, check_bool, check_text, compile_flow_list};
+use super::receipt::{BindsSpec, YieldsDiscoveredSpec, compile_binds, compile_yields_discovered};
 use super::resource::{
     attributes, children, label, object_fields, object_text, optional_text, validate_fields,
 };
@@ -218,6 +219,10 @@ pub struct ProviderAction {
     pub preconditions: Vec<PreconditionSpec>,
     /// Post-execution read-back verifications.
     pub verifies: Vec<VerifySpec>,
+    /// Optional ERC-721 `binds` rule on `create` of a bound resource.
+    pub binds: Option<BindsSpec>,
+    /// Discovered receipt-event yield rules (`yields_discovered`).
+    pub yields_discovered: Vec<YieldsDiscoveredSpec>,
 }
 
 pub(super) fn compile_all(
@@ -433,6 +438,9 @@ fn compile_one(
     let calls = compile_action_calls(arena, block, namespaces, chain, &env, approval_presence)?;
     let preconditions = compile_preconditions(arena, block, &env, &observe_var_names)?;
     let verifies = compile_verifies(arena, block, namespaces, chain, &env)?;
+    let binds = compile_binds(arena, block, &key, header.spec.identity, namespaces, chain)?;
+    let yields_discovered =
+        compile_yields_discovered(arena, block, &key, &env, observe_env, namespaces, chain)?;
 
     Ok(ProviderAction {
         key,
@@ -448,6 +456,8 @@ fn compile_one(
         calls,
         preconditions,
         verifies,
+        binds,
+        yields_discovered,
     })
 }
 
@@ -458,12 +468,10 @@ fn check_reserved_action_children(arena: &AstArena, block: &BlockNode) -> Result
             | BlockKind::Quote
             | BlockKind::Call
             | BlockKind::Precondition
-            | BlockKind::Verify => {}
-            BlockKind::Gate
-            | BlockKind::YieldsDiscovered
+            | BlockKind::Verify
             | BlockKind::Binds
-            | BlockKind::Settle
-            | BlockKind::Estimate => {
+            | BlockKind::YieldsDiscovered => {}
+            BlockKind::Gate | BlockKind::Settle | BlockKind::Estimate => {
                 let name = arena.resolve(child.ident).unwrap_or("block");
                 return Err(error(
                     DiagCode::E1212,

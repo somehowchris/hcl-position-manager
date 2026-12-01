@@ -57,6 +57,7 @@ pub use eval::{
 pub use import::{ImportVerdict, evaluate_import};
 pub use observe::{ObservationParts, ObservationSession, ObserveError};
 pub use parser::{ParseOutput, parse_source, source_file_from_bytes};
+pub use provider::{CompiledVenue, VenueFacts};
 pub use render::{RenderTheme, diagnostic_to_miette_report, render_diagnostic, render_envelope};
 pub use resolve::{ResolveError, TransitionResolver};
 pub use schema::{BLOCK_SCHEMAS, BlockSchemaSpec};

@@ -3,16 +3,21 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use alloy_primitives::U256;
-use hpm_domain::{Bps, Chain, ContractId, DiagCode, FileId, SourceFile, SourceSpan};
+use alloy_dyn_abi::DynSolValue;
+use alloy_primitives::{Address, B256, Bytes, I256, U256, keccak256};
+use hpm_domain::{
+    BlockRef, Bps, Chain, ContractId, DiagCode, FileId, SourceFile, SourceSpan, UnavailableReason,
+};
 use hpm_execution_ir::model::{
-    Accrual, AttrKind, AttrName, FundingMode, Fungibility, InitialPolicy,
+    Accrual, AttrKind, AttrName, FundingMode, Fungibility, InitialPolicy, Observed, PoolKindSlug,
+    ReadKind, ReadOutcome, ReadResult, VenueKind,
 };
 use hpm_hcl::ast::{AstArena, BlockKind, BlockNode};
 use hpm_hcl::parse_source;
 use hpm_hcl::provider::{
-    BoundBySpec, CallNamespace, ProviderCall, ProviderLibrary, ProviderPin, QuantityUnit,
-    SchemaField, compile_provider, compile_provider_declarations, compile_provider_namespaces,
+    BoundBySpec, CallNamespace, CompiledAbsorbs, FundingRecipe, ProviderCall, ProviderLibrary,
+    ProviderPin, ProviderReadKind, QuantityUnit, SchemaField, YieldAssetForm, compile_provider,
+    compile_provider_declarations, compile_provider_namespaces,
 };
 use hpm_hcl::recipe::{Node, Provenance, RecipeType, Site};
 use hpm_registry::ContractRegistry;
@@ -432,7 +437,10 @@ fn observation_reads_are_typed_and_ordered_before_state_evaluation() {
         balance.requirement,
         hpm_hcl::provider::ReadRequirement::Optional
     );
-    assert!(matches!(balance.call.pin, ProviderPin::AttestedBy(_)));
+    assert!(matches!(
+        balance.call().map(|call| &call.pin),
+        Some(ProviderPin::AttestedBy(_))
+    ));
     assert_eq!(observation.present.ty, RecipeType::Bool);
     assert!(matches!(
         &observation.state.get("amount").expect("amount").node,
@@ -634,17 +642,21 @@ fn provider_reserved_blocks_discovery_and_absorbs_checks() {
             DiagCode::E2111,
         ),
         (
-            "clmm_pair funding object -> E1212",
+            "unmanage_ends_at reserved -> E1212",
             fixture.replacen(
                 "fungible = true",
-                "fungible = true\n  funding = { kind = \"clmm_pair\" }",
+                "fungible = true\n  unmanage_ends_at = \"block\"",
                 1,
             ),
             DiagCode::E1212,
         ),
         (
-            "top-level venue reserved -> E1212",
-            format!("{fixture}\nvenue \"dex\" {{\n  chains = [\"base\"]\n}}"),
+            "action gate block reserved -> E1212",
+            fixture.replacen(
+                "action \"create\" {",
+                "action \"create\" {\n    gate {\n      open = true\n    }",
+                1,
+            ),
             DiagCode::E1212,
         ),
         (
@@ -720,7 +732,524 @@ fn target_accepts_asset_and_manifest_accepts_expression() {
     assert!(res.absorbs.contains_key(&Chain::Base));
     let obs = res.observation(Chain::Base).expect("obs");
     assert!(matches!(
-        obs.reads.first().map(|r| &r.call.pin),
+        obs.reads.first().and_then(|r| r.call()).map(|c| &c.pin),
         Some(ProviderPin::ManifestExpr(_))
     ));
+}
+
+fn minimal_clone_bytecode(implementation: Address) -> Bytes {
+    let mut code = Vec::with_capacity(45);
+    code.extend_from_slice(&[0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73]);
+    code.extend_from_slice(implementation.as_slice());
+    code.extend_from_slice(&[
+        0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b, 0xf3,
+    ]);
+    Bytes::from(code)
+}
+
+fn pr37_cl_provider_fixture() -> String {
+    let nfpm = pinned_contract("aero_cl_nfpm_base", "nfpm", Chain::Base);
+    let token = pinned_contract("aero_token_base", "token", Chain::Base);
+    let cl_factory = pinned_contract("aero_cl_factory_base", "cl_factory", Chain::Base);
+    let cl_pool_impl = pinned_contract("aero_cl_pool_impl_base", "cl_pool_impl", Chain::Base);
+    format!(
+        r#"
+        {nfpm}
+        {token}
+        {cl_factory}
+        {cl_pool_impl}
+        interface "erc20" {{ abi = "standards/ERC20" }}
+        interface "cl_pool" {{ abi = "aero-cl/ICLPool" }}
+        resource "nft_cl" {{
+          identity = "bound"
+          id_type  = "uint256"
+          chains   = ["base"]
+          absorbs  = [self.pool.token0, self.pool.token1]
+          funding  = {{
+            kind       = "clmm_pair"
+            sqrt_price = read.slot0.sqrtPriceX96
+            tick_lower = self.range.lower
+            tick_upper = self.range.upper
+          }}
+          schema {{
+            pool      = {{ type = "pool_key", role = "identity" }}
+            range     = {{ type = "tick_range", role = "identity" }}
+            liquidity = {{ type = "quantity", role = "target", unit = "liquidity" }}
+          }}
+          observe {{
+            read "pool_addr" {{
+              call = cl_factory::getPool(self.pool.token0, self.pool.token1, self.pool.tick_spacing)
+            }}
+            read "slot0" {{
+              target = read.pool_addr
+              pin    = clone_of(contract.cl_pool_impl)
+              call   = cl_pool::slot0()
+            }}
+            read "wallet_ids" {{
+              owned_ids = contract.nfpm
+            }}
+            read "cand_pos" {{
+              for_each = read.wallet_ids
+              call     = nfpm::positions(each.value)
+            }}
+            read "pos" {{
+              optional = true
+              call     = nfpm::positions(self.id)
+            }}
+            discover {{
+              ids = [
+                for k, p in read.cand_pos : uint(k)
+                if p.token0 == self.pool.token0 && p.token1 == self.pool.token1 && p.tickLower == self.range.lower && p.tickUpper == self.range.upper
+              ]
+            }}
+            present = read.pos.liquidity > 0
+            state {{
+              range     = {{ lower = read.pos.tickLower, upper = read.pos.tickUpper }}
+              liquidity = read.pos.liquidity
+            }}
+          }}
+          action "create" {{
+            reversibility = reversible()
+            consumes = [
+              {{ asset = self.pool.token0, amount = plan.amount0 }},
+              {{ asset = self.pool.token1, amount = plan.amount1 }}
+            ]
+            binds {{
+              id = erc721_minted(contract.nfpm)
+            }}
+            yields_discovered "emissions" {{
+              event    = "erc20::Transfer"
+              emitters = {{ (contract.token) = read.pool_addr }}
+              filter   = {{ to = self.account }}
+              asset    = log.emitter
+              amount   = log.value
+            }}
+          }}
+        }}
+        "#
+    )
+}
+
+#[test]
+fn pr37_1_binds_yields_discovered_discover_and_refusals() {
+    let base_text = pr37_cl_provider_fixture();
+
+    let compiled =
+        compile_provider(&source(base_text.as_str()), registry()).expect("PR-37.1/37.3 compiles");
+    let res = compiled.resources.get("nft_cl").expect("nft_cl");
+    assert!(matches!(
+        res.absorbs.get(&Chain::Base),
+        Some(CompiledAbsorbs::Pair(_, _))
+    ));
+    assert!(matches!(
+        res.funding.get(&Chain::Base),
+        Some(FundingRecipe::ClmmPair(_))
+    ));
+    let obs = res.observation(Chain::Base).expect("obs");
+    assert!(obs.discover.is_some());
+    assert!(
+        obs.reads
+            .iter()
+            .any(|r| matches!(r.kind, ProviderReadKind::OwnedIds { .. }))
+    );
+    assert!(
+        obs.reads
+            .iter()
+            .any(|r| r.name == "cand_pos" && r.for_each.is_some())
+    );
+    let create = res
+        .actions
+        .get(&(Chain::Base, hpm_execution_ir::model::TransitionKey::Create))
+        .expect("create");
+    assert!(create.binds.is_some());
+    assert_eq!(create.yields_discovered.len(), 1);
+    assert_eq!(
+        create.yields_discovered.first().map(|y| &y.asset_form),
+        Some(&YieldAssetForm::LogEmitter)
+    );
+
+    for (label, text, expected) in [
+        (
+            "erc721_minted in state -> E4102",
+            base_text.replacen(
+                "liquidity = read.pos.liquidity",
+                "liquidity = erc721_minted(contract.nfpm)",
+                1,
+            ),
+            DiagCode::E4102,
+        ),
+        (
+            "unknown event in yields_discovered -> E3103",
+            base_text.replacen(r#"event    = "erc20::Transfer""#, r#"event = "erc20::NoSuch""#, 1),
+            DiagCode::E3103,
+        ),
+        (
+            "unknown log field in yields_discovered -> E3103",
+            base_text.replacen("amount   = log.value", "amount = log.bogus", 1),
+            DiagCode::E3103,
+        ),
+        (
+            "log.* in observe.state -> E4102",
+            base_text.replacen(
+                "liquidity = read.pos.liquidity",
+                "liquidity = log.value",
+                1,
+            ),
+            DiagCode::E4102,
+        ),
+        (
+            "invalid 5th yields_discovered.asset form -> E3107",
+            base_text.replacen("asset    = log.emitter", "asset = self.pool.token0", 1),
+            DiagCode::E3107,
+        ),
+        (
+            "self.id inside observe.discover -> E2110",
+            base_text.replacen(
+                "for k, p in read.cand_pos : uint(k)\n                if p.token0 == self.pool.token0 && p.token1 == self.pool.token1 && p.tickLower == self.range.lower && p.tickUpper == self.range.upper",
+                "for k, p in read.cand_pos : self.id",
+                1,
+            ),
+            DiagCode::E2110,
+        ),
+        (
+            "self.id-dependent read inside observe.discover -> E2110",
+            base_text.replacen(
+                "for k, p in read.cand_pos : uint(k)\n                if p.token0 == self.pool.token0 && p.token1 == self.pool.token1 && p.tickLower == self.range.lower && p.tickUpper == self.range.upper",
+                "for k, p in read.cand_pos : read.pos.liquidity",
+                1,
+            ),
+            DiagCode::E2110,
+        ),
+    ] {
+        let err = compile_provider(&source(text), registry()).expect_err(label);
+        assert!(
+            err.diagnostics.iter().any(|d| d.code == expected),
+            "{label}: expected {expected}, got {err:?}"
+        );
+    }
+}
+
+fn pr37_venues_fixture() -> String {
+    let metarouter = pinned_contract("aero_metarouter_base", "metarouter", Chain::Base);
+    let cl_factory = pinned_contract("aero_cl_factory_base", "cl_factory", Chain::Base);
+    let cl_pool_impl = pinned_contract("aero_cl_pool_impl_base", "cl_pool_impl", Chain::Base);
+    let fee_hook = pinned_contract(
+        "aero_cl_dynamic_swap_fee_hook_base",
+        "dynamic_fee_hook",
+        Chain::Base,
+    );
+    let router02 = pinned_contract(
+        "uniswap_v3_swap_router02_base",
+        "swap_router02",
+        Chain::Base,
+    );
+    let uni_factory = pinned_contract("uniswap_v3_factory_base", "uni_factory", Chain::Base);
+    let weth = pinned_contract("weth_base", "weth", Chain::Base);
+
+    format!(
+        r#"
+        {metarouter}
+        {cl_factory}
+        {cl_pool_impl}
+        {fee_hook}
+        {router02}
+        {uni_factory}
+        {weth}
+        interface "cl_pool" {{ abi = "aero-cl/ICLPool" }}
+        interface "uni_pool" {{ abi = "uniswap/UniswapV3Pool" }}
+
+        venue "metarouter" {{
+          chains     = ["base"]
+          pool_kinds = ["aero_cl"]
+          eligibility {{
+            pool_registered = cl_factory::isPool(pool.address)
+          }}
+          twap {{
+            call = cl_pool::observe([window, 0])
+            pin  = clone_of(contract.cl_pool_impl)
+          }}
+          fee_cap_ppm = dynamic_fee_hook::dynamicFeeConfig(pool.address)
+          batch {{
+            target          = contract.metarouter
+            selector        = "execute(bytes,bytes[],uint256)"
+            forbidden_flags = 128
+            payer           = "user"
+            command "aero_cl_in" {{
+              id        = 0
+              role      = "exact_in"
+              pool_kind = "aero_cl"
+              input     = "(address[],address,uint256,bool)"
+              fields    = ["pools", "token_in", "amount_spend", "payer_is_user"]
+            }}
+            command "balance_check" {{
+              id     = 14
+              role   = "balance_check"
+              input  = "(address,address,uint256)"
+              fields = ["asset", "owner", "min_balance"]
+            }}
+          }}
+        }}
+
+        venue "swap_router02" {{
+          chains     = ["base"]
+          pool_kinds = ["uni_v3"]
+          eligibility {{
+            pool_registered = uni_pool::factory() == contract.uni_factory
+          }}
+          twap {{
+            call = uni_pool::observe([window, 0])
+            pin  = observed()
+          }}
+          fee_cap_ppm = uni_pool::fee()
+          per_leg {{
+            target = contract.swap_router02
+            call   = swap_router02::exactInput({{
+              path             = bytes("")
+              recipient        = zero_address()
+              amountIn         = 0
+              amountOutMinimum = 0
+            }})
+            bound "min_received" {{ by = arg("params.amountOutMinimum") }}
+            bound "deadline"     {{ by = arg("deadline") }}
+          }}
+        }}
+
+        venue "wrap" {{
+          chains     = ["base"]
+          pool_kinds = []
+          per_leg {{
+            target = contract.weth
+            call   = weth::deposit()
+          }}
+        }}
+        "#
+    )
+}
+
+#[expect(clippy::expect_used, reason = "i64 always fits in I256")]
+fn encode_twap_return(c0: i64, c1: i64) -> Bytes {
+    Bytes::from(
+        DynSolValue::Tuple(vec![
+            DynSolValue::Array(vec![
+                DynSolValue::Int(I256::try_from(c0).expect("i56"), 56),
+                DynSolValue::Int(I256::try_from(c1).expect("i56"), 56),
+            ]),
+            DynSolValue::Array(vec![
+                DynSolValue::Uint(U256::ZERO, 160),
+                DynSolValue::Uint(U256::ZERO, 160),
+            ]),
+        ])
+        .abi_encode_params(),
+    )
+}
+
+#[expect(clippy::expect_used, reason = "keccak256 is always 32 bytes")]
+fn selector_of(sig: &str) -> [u8; 4] {
+    let hash = keccak256(sig.as_bytes());
+    let mut out = [0_u8; 4];
+    out.copy_from_slice(hash.as_slice().get(..4).expect("4-byte selector"));
+    out
+}
+
+#[test]
+fn pr37_2_venue_compilation_and_clone_pin_reads() {
+    let text = pr37_venues_fixture();
+    let compiled = compile_provider(&source(text.as_str()), registry()).expect("venues compile");
+    let lib = ProviderLibrary::from_modules(vec![(String::from("dex"), compiled)]);
+    assert_eq!(lib.venues(Chain::Base).count(), 3);
+
+    let uni_spec = lib
+        .venues(Chain::Base)
+        .find(|v| v.name == "swap_router02")
+        .expect("swap_router02");
+    assert!(matches!(
+        &uni_spec.kind,
+        VenueKind::PerLeg(per_leg) if per_leg.deadline_wrapper.is_some()
+    ));
+
+    let bad_flags = text.replacen("forbidden_flags = 128", "forbidden_flags = 0", 1);
+    let err = compile_provider(&source(bad_flags), registry()).expect_err("must forbid 0x80");
+    assert!(err.diagnostics.iter().any(|d| d.code == DiagCode::E3107));
+
+    let bad_cmd = text.replacen("id        = 0", "id = 128", 1);
+    let err = compile_provider(&source(bad_cmd), registry()).expect_err("must reject 0x80 cmd");
+    assert!(err.diagnostics.iter().any(|d| d.code == DiagCode::E3107));
+
+    let pool_addr = Address::repeat_byte(0xAA);
+    let slug = PoolKindSlug::new("aero_cl").expect("slug");
+    let block = BlockRef {
+        chain: Chain::Base,
+        number: 100,
+        hash: B256::ZERO,
+        parent_hash: B256::ZERO,
+        state_root: B256::ZERO,
+        timestamp: 1_700_000_000,
+    };
+    let batch = lib.venue_reads(block, &[(pool_addr, slug.clone())], 300);
+
+    let cl_pool_impl_contract = registry()
+        .get_by_id(&ContractId::new("aero_cl_pool_impl_base").expect("id"))
+        .expect("pool impl");
+    let cl_factory_contract = registry()
+        .get_by_id(&ContractId::new("aero_cl_factory_base").expect("id"))
+        .expect("factory");
+    let fee_hook_contract = registry()
+        .get_by_id(&ContractId::new("aero_cl_dynamic_swap_fee_hook_base").expect("id"))
+        .expect("hook");
+
+    let code_targets: Vec<Address> = batch
+        .calls
+        .iter()
+        .filter_map(|c| match c.kind {
+            ReadKind::Code { address } => Some(address),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        code_targets.contains(&pool_addr) && code_targets.contains(&cl_pool_impl_contract.address),
+        "clone_of must read both pool and impl code at same block: {code_targets:?}"
+    );
+
+    let bad_results: Vec<ReadResult> = batch
+        .calls
+        .iter()
+        .map(|call| ReadResult {
+            id: call.id,
+            outcome: match &call.kind {
+                ReadKind::Code { address } if address == &pool_addr => {
+                    ReadOutcome::Returned(minimal_clone_bytecode(cl_pool_impl_contract.address))
+                }
+                ReadKind::Code { .. } => ReadOutcome::Returned(Bytes::from_static(&[0x60, 0x00])),
+                ReadKind::EthCall { target, .. } if target == &cl_factory_contract.address => {
+                    ReadOutcome::Returned(Bytes::from(DynSolValue::Bool(true).abi_encode()))
+                }
+                ReadKind::EthCall { target, .. } if target == &fee_hook_contract.address => {
+                    ReadOutcome::Returned(Bytes::from(
+                        DynSolValue::Tuple(vec![
+                            DynSolValue::Uint(U256::from(100_u32), 24),
+                            DynSolValue::Uint(U256::from(3000_u32), 24),
+                            DynSolValue::Uint(U256::ZERO, 64),
+                            DynSolValue::Bool(false),
+                            DynSolValue::Uint(U256::ZERO, 24),
+                        ])
+                        .abi_encode_params(),
+                    ))
+                }
+                ReadKind::EthCall { .. } => ReadOutcome::Returned(encode_twap_return(-1000, -1001)),
+                _ => ReadOutcome::Unavailable(UnavailableReason::MissingWitness),
+            },
+        })
+        .collect();
+    let bad_facts = lib.decode_venue_reads(Chain::Base, &[(pool_addr, slug)], 300, &bad_results);
+    assert_eq!(
+        bad_facts.mean_tick.get(&pool_addr),
+        Some(&Observed::Unavailable(UnavailableReason::CodePin)),
+    );
+    assert_eq!(
+        bad_facts.eligible.get(&pool_addr),
+        Some(&Observed::Unavailable(UnavailableReason::CodePin)),
+    );
+}
+
+#[test]
+fn pr37_2_venue_decode_twap_floor_fee_cap_and_reverts() {
+    let text = pr37_venues_fixture();
+    let compiled = compile_provider(&source(text.as_str()), registry()).expect("venues compile");
+    let lib = ProviderLibrary::from_modules(vec![(String::from("dex"), compiled)]);
+
+    let uni_slug = PoolKindSlug::new("uni_v3").expect("uni_v3");
+    let uni_pool_addr = Address::repeat_byte(0xBB);
+    let uni_factory_contract = registry()
+        .get_by_id(&ContractId::new("uniswap_v3_factory_base").expect("id"))
+        .expect("uni factory");
+    let block = BlockRef {
+        chain: Chain::Base,
+        number: 100,
+        hash: B256::ZERO,
+        parent_hash: B256::ZERO,
+        state_root: B256::ZERO,
+        timestamp: 1_700_000_000,
+    };
+    let uni_batch = lib.venue_reads(block, &[(uni_pool_addr, uni_slug.clone())], 300);
+    let observe_sel = selector_of("observe(uint32[])");
+    let fee_sel = selector_of("fee()");
+    let factory_sel = selector_of("factory()");
+
+    let uni_results: Vec<ReadResult> = uni_batch
+        .calls
+        .iter()
+        .map(|call| ReadResult {
+            id: call.id,
+            outcome: match &call.kind {
+                ReadKind::Code { .. } => ReadOutcome::Returned(Bytes::from_static(&[0x60, 0x01])),
+                ReadKind::EthCall { calldata, .. } if calldata.starts_with(&observe_sel) => {
+                    ReadOutcome::Returned(encode_twap_return(-1000, -1001))
+                }
+                ReadKind::EthCall { calldata, .. } if calldata.starts_with(&fee_sel) => {
+                    ReadOutcome::Returned(Bytes::from(
+                        DynSolValue::Uint(U256::from(500_u32), 24).abi_encode(),
+                    ))
+                }
+                ReadKind::EthCall { calldata, .. } if calldata.starts_with(&factory_sel) => {
+                    ReadOutcome::Returned(Bytes::from(
+                        DynSolValue::Address(uni_factory_contract.address).abi_encode(),
+                    ))
+                }
+                _ => ReadOutcome::Unavailable(UnavailableReason::MissingWitness),
+            },
+        })
+        .collect();
+    let uni_facts = lib.decode_venue_reads(
+        Chain::Base,
+        &[(uni_pool_addr, uni_slug.clone())],
+        300,
+        &uni_results,
+    );
+    assert_eq!(
+        uni_facts.eligible.get(&uni_pool_addr),
+        Some(&Observed::Known(true))
+    );
+    assert_eq!(
+        uni_facts.mean_tick.get(&uni_pool_addr),
+        Some(&Observed::Known(-1))
+    );
+    assert_eq!(
+        uni_facts.fee_cap_ppm.get(&uni_pool_addr),
+        Some(&Observed::Known(500))
+    );
+
+    let revert_results: Vec<ReadResult> = uni_batch
+        .calls
+        .iter()
+        .map(|call| ReadResult {
+            id: call.id,
+            outcome: match &call.kind {
+                ReadKind::Code { .. } => ReadOutcome::Returned(Bytes::from_static(&[0x60, 0x01])),
+                ReadKind::EthCall { calldata, .. } if calldata.starts_with(&factory_sel) => {
+                    ReadOutcome::Returned(Bytes::from(
+                        DynSolValue::Address(Address::repeat_byte(0x01)).abi_encode(),
+                    ))
+                }
+                _ => ReadOutcome::Reverted(Bytes::new()),
+            },
+        })
+        .collect();
+    let rev_facts = lib.decode_venue_reads(
+        Chain::Base,
+        &[(uni_pool_addr, uni_slug)],
+        300,
+        &revert_results,
+    );
+    assert_eq!(
+        rev_facts.eligible.get(&uni_pool_addr),
+        Some(&Observed::Known(false))
+    );
+    assert_eq!(
+        rev_facts.fee_cap_ppm.get(&uni_pool_addr),
+        Some(&Observed::Unavailable(UnavailableReason::ViewCallReverted))
+    );
+    assert_eq!(
+        rev_facts.mean_tick.get(&uni_pool_addr),
+        Some(&Observed::Unavailable(UnavailableReason::ViewCallReverted))
+    );
 }

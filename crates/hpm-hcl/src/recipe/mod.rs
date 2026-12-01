@@ -641,6 +641,13 @@ impl Lowering<'_> {
         if let Some(id) = BuiltinId::from_name(&function) {
             return Ok(RecipeExpr::Builtin { id, args, span });
         }
+        if function == "erc721_minted" {
+            return Err(error(
+                DiagCode::E4102,
+                span,
+                "`erc721_minted` is a receipt expression and may only appear inside a `binds` block",
+            ));
+        }
         if RESERVED_BUILTINS.contains(&function.as_str()) {
             return Err(error(
                 DiagCode::E1212,
@@ -3450,7 +3457,7 @@ mod typecheck {
         assert_eq!(code("week_floor(1)", &create), DiagCode::E1212);
         assert_eq!(
             code("erc721_minted(contract.token)", &create),
-            DiagCode::E1212
+            DiagCode::E4102
         );
         assert_eq!(
             code("vault::balanceOf(self.account)", &create),
