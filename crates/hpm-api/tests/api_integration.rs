@@ -362,7 +362,11 @@ async fn healthz_readyz_metrics_and_w3c_traceparent_propagation() {
         serde_json::from_slice(&read_body_bytes(ready_resp).await).unwrap();
     assert_eq!(readiness.status, "ready");
     assert!(readiness.verified_contracts >= 118);
-    assert_eq!(readiness.protocol_modules, 35);
+    assert!(
+        readiness.protocol_modules >= 37,
+        "expected >=37 ADR-025/v2 protocol modules (35 v1 + >=2 providers), got {}",
+        readiness.protocol_modules
+    );
 
     let metrics_resp = app
         .oneshot(
@@ -408,10 +412,23 @@ async fn protocols_endpoint_exposes_all_35_adr025_modules_58_protocols_and_dag()
     let catalog: ProtocolCatalogResponse =
         serde_json::from_slice(&read_body_bytes(resp).await).unwrap();
 
-    assert_eq!(catalog.module_count, 35);
+    assert!(
+        catalog.module_count >= 37,
+        "expected >=37 ADR-025/v2 protocol modules (35 v1 + >=2 v2 providers), got {}",
+        catalog.module_count
+    );
     assert_eq!(catalog.archetype_count, 13);
     assert_eq!(catalog.protocol_module_count, 21);
     assert_eq!(catalog.catalog_module_count, 1);
+    let provider_count = catalog
+        .modules
+        .iter()
+        .filter(|m| m.kind == "provider")
+        .count();
+    assert!(
+        provider_count >= 2,
+        "expected >=2 v2 provider modules, got {provider_count}"
+    );
     assert!(
         catalog.protocol_count >= 58,
         "expected >=58 protocols, got {}",

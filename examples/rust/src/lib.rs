@@ -30,7 +30,11 @@ mod tests {
     fn sdk_ex01_compile_hcl_passes() {
         let count = ex01_compile_hcl::compile_with_workspace_registries(&repo_root());
         assert!(count.is_ok(), "ex01 failed: {count:?}");
-        assert_eq!(count.ok(), Some(35));
+        let n = count.unwrap_or(0);
+        assert!(
+            n >= 37,
+            "expected >=37 ADR-025/v2 protocol modules, got {n}"
+        );
     }
 
     #[test]

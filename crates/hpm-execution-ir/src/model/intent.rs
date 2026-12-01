@@ -189,13 +189,16 @@ pub enum StateOp {
 
 /// Why earmarks are released.
 #[expect(clippy::exhaustive_enums, reason = "closed release causes (DD-39)")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReleaseReason {
     /// The policy was removed.
     PolicyRemoved,
-    /// The earmarks' source position was removed.
-    SourceRemoved,
+    /// A source position was removed or no longer attaches the policy.
+    SourceRemoved {
+        /// The removed or detached source position.
+        source: ResourceAddress,
+    },
 }
 
 /// Whether an intent runs this round.
@@ -442,7 +445,7 @@ pub(in crate::model) mod tests {
             }),
             IntentKind::StateOnly(StateOp::ReleaseEarmarks {
                 policy: "revenue".into(),
-                reason: ReleaseReason::SourceRemoved,
+                reason: ReleaseReason::SourceRemoved { source: position() },
             }),
         ]
     }
@@ -593,7 +596,10 @@ pub(in crate::model) mod tests {
             text.contains(r#""spend_ceilings":[[["base","#),
             "ceilings are a list of pairs: {text}"
         );
-        for release in [ReleaseReason::PolicyRemoved, ReleaseReason::SourceRemoved] {
+        for release in [
+            ReleaseReason::PolicyRemoved,
+            ReleaseReason::SourceRemoved { source: position() },
+        ] {
             let op = StateOp::ReleaseEarmarks {
                 policy: "p".into(),
                 reason: release,

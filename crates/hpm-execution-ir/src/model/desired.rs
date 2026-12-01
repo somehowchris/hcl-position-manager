@@ -624,8 +624,8 @@ pub struct CompiledPolicy {
     pub version: String,
     /// Name of the risk mandate it runs under.
     pub mandate: String,
-    /// Scoped positions, sets expanded.
-    pub scope: Vec<ResourceAddress>,
+    /// Attached source positions, instances expanded in ascending order.
+    pub sources: Vec<ResourceAddress>,
     /// When a harvest is due.
     pub trigger: Trigger,
     /// Distribution legs in declaration order.
@@ -638,7 +638,7 @@ impl WriteCanonical for CompiledPolicy {
         w.write_str(&self.name)
             .write_str(&self.version)
             .write_str(&self.mandate);
-        self.scope.write_canonical(w);
+        self.sources.write_canonical(w);
         self.trigger.write_canonical(w);
         self.legs.write_canonical(w);
     }
@@ -716,7 +716,7 @@ impl WriteCanonical for DistributionLeg {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Destination {
-    /// Back to the scoped position that earned each proceed.
+    /// Back to the source that earned the proceed.
     Source,
     /// Converted and released to free inventory.
     Hold,
@@ -1064,7 +1064,7 @@ pub(in crate::model) mod tests {
                     name,
                     version,
                     mandate,
-                    scope,
+                    sources,
                     (max_fee_drag_bps, min_interval_secs),
                     legs,
                 )| {
@@ -1073,7 +1073,7 @@ pub(in crate::model) mod tests {
                         name,
                         version,
                         mandate,
-                        scope,
+                        sources,
                         trigger: Trigger::ThresholdOptimal {
                             max_fee_drag_bps,
                             min_interval_secs,
@@ -1212,7 +1212,7 @@ pub(in crate::model) mod tests {
             name: "revenue".into(),
             version: "1.0.0".into(),
             mandate: "default".into(),
-            scope: vec![source()],
+            sources: vec![source()],
             trigger: Trigger::ThresholdOptimal {
                 max_fee_drag_bps: bps_of(500),
                 min_interval_secs: 0,

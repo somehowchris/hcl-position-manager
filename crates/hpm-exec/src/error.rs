@@ -378,7 +378,7 @@ pub enum GateFailureReason {
     CertificateDigestMismatch {
         /// Expected authenticated certificate digest.
         expected: B256,
-        /// Recomputed digest over the presented [`GateCertificate`].
+        /// Recomputed digest over the presented [`hpm_execution_ir::model::GateCertificate`].
         observed: B256,
     },
 }
