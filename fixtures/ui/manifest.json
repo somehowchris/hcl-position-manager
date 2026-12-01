@@ -49,20 +49,20 @@
     {
       "file": "07-score-editor-catalog.json",
       "scenario": "Score Editor ADR-025 35-module protocol catalog, 58+ protocols, compiled 4-layer strategy & diagnostics",
-      "bytes": 123169,
-      "sha256": "80c40080eab5c049f25e71023a3d6b39e117bb3f6b949810300375d4e91cd9af"
+      "bytes": 124773,
+      "sha256": "65d4185755b1da0e5cecc507d63ef438dd9603e8067c83030ff9530592c5d3f3"
     },
     {
       "file": "08-empty-onboarding.json",
       "scenario": "Clean empty & onboarding state with verified starter HCL strategy",
       "bytes": 2843,
-      "sha256": "da4017ae309c7c76e91e7c83b981b25b135a634ffad1076b48942e11020f3840"
+      "sha256": "70bd51c7124d931be94fea607ad6bbf9ac66af7b3a5e619b5cf89fb1532026e9"
     },
     {
       "file": "09-degraded-rpc-quorum.json",
       "scenario": "Degraded RPC/quorum warning, Unpriced/Locked exits & expired SimulationCertificate",
       "bytes": 5370,
-      "sha256": "08a7dcfcbc592e18eae12f09c9161bd2bd642fbd2266ccbef33409ab7d7eb170"
+      "sha256": "c0041b1ad376f58df69c09870da73d6da9f3e9dd36e39591ed18a410183f7367"
     },
     {
       "file": "10-live-sse-transcript.json",

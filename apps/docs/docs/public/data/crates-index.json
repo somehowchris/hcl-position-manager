@@ -173,7 +173,7 @@
       "public_api_counts": {
         "consts": 23,
         "enums": 17,
-        "functions": 89,
+        "functions": 90,
         "structs": 44,
         "traits": 0,
         "type_aliases": 0
@@ -389,6 +389,7 @@
       "key_functions": [
         "asset_order",
         "backend_capabilities",
+        "decode_logs",
         "deserialize",
         "holder_capabilities",
         "serialize",
@@ -414,9 +415,9 @@
       "name": "hpm-execution-ir",
       "public_api_counts": {
         "consts": 10,
-        "enums": 95,
-        "functions": 9,
-        "structs": 120,
+        "enums": 97,
+        "functions": 10,
+        "structs": 124,
         "traits": 3,
         "type_aliases": 1
       },
@@ -444,36 +445,36 @@
         "compute_plan_id",
         "compute_strongest_child_aggregate_floor",
         "diff",
+        "extract_residual_queries_from_arena",
+        "extract_residual_route_queries",
+        "fill_routed_queries",
         "mark_borrow_cap_enforced_by_guard",
         "recompute_plan_output_approval_eligibility",
         "reconcile_positions",
         "run_pass1_pooling",
         "run_pass2_netting",
-        "run_pass3_swap_merge",
-        "run_pass4_serialization",
-        "run_pass5_cross_chain",
-        "validate_rewrite_witness"
+        "run_pass3_swap_merge"
       ],
       "key_structs": [
+        "BucketSupply",
         "BundleGuardRequirement",
         "DesiredPositionSpec",
         "DiffSet",
+        "DustPolicy",
+        "FilledRouteRecord",
         "FlowDagArena",
         "FlowGraphEdge",
         "FlowPlanOutput",
         "FlowPlanner",
         "FlowPlannerConfig",
-        "FlowVertex",
-        "ObservedPositionState",
-        "OptimizationAccumulator",
-        "PinnedVaultRate"
+        "FlowVertex"
       ],
       "name": "hpm-flow",
       "public_api_counts": {
         "consts": 4,
         "enums": 14,
-        "functions": 13,
-        "structs": 21,
+        "functions": 16,
+        "structs": 31,
         "traits": 0,
         "type_aliases": 0
       },
@@ -589,16 +590,16 @@
         "AstArena",
         "AttrId",
         "AttrNode",
+        "BindsSpec",
         "BlockId",
-        "BlockNode",
-        "BlockSchemaSpec"
+        "BlockNode"
       ],
       "name": "hpm-hcl",
       "public_api_counts": {
         "consts": 13,
-        "enums": 58,
+        "enums": 62,
         "functions": 40,
-        "structs": 74,
+        "structs": 80,
         "traits": 0,
         "type_aliases": 0
       },
@@ -614,6 +615,7 @@
     },
     {
       "key_enums": [
+        "ArchivedPoolSeedPayload",
         "BalancerVaultBinding",
         "BytecodeCheckPolicy",
         "CacheOrigin",
@@ -622,8 +624,7 @@
         "CheckpointCacheMode",
         "CheckpointCadence",
         "DiscoveredPositionKind",
-        "HistoricalPriceFallbackPolicy",
-        "HubTokenClass"
+        "HistoricalPriceFallbackPolicy"
       ],
       "key_functions": [
         "bracket_archive_block_range",
@@ -631,13 +632,13 @@
         "classify_archive_error",
         "compute_univ4_pool_id",
         "delta_sync_topic0s",
+        "discover_chain_pools",
         "discover_wallet_positions",
+        "factory_creation_topic0s",
+        "fee_caps_from_keys",
         "fetch_canonical_block_pricing",
         "hydrate_latest_pool_snapshot",
-        "hydrate_pool_snapshot",
-        "hydrate_pool_snapshot_with",
-        "observe_merkl_campaign",
-        "reconstruct_wallet_history"
+        "hydrate_pool_snapshot"
       ],
       "key_structs": [
         "AeroV2AuxDelta",
@@ -655,10 +656,10 @@
       ],
       "name": "hpm-indexer",
       "public_api_counts": {
-        "consts": 6,
-        "enums": 17,
-        "functions": 16,
-        "structs": 39,
+        "consts": 10,
+        "enums": 19,
+        "functions": 22,
+        "structs": 45,
         "traits": 0,
         "type_aliases": 0
       },
@@ -763,10 +764,10 @@
       ],
       "name": "hpm-lowering",
       "public_api_counts": {
-        "consts": 21,
-        "enums": 29,
-        "functions": 55,
-        "structs": 17,
+        "consts": 33,
+        "enums": 32,
+        "functions": 60,
+        "structs": 22,
         "traits": 0,
         "type_aliases": 0
       },
@@ -793,7 +794,10 @@
       ],
       "key_functions": [
         "apply_forward_delta",
-        "apply_reverse_deltas"
+        "apply_reverse_deltas",
+        "bps_to_ppm",
+        "curve_fee_to_ppm_ceil",
+        "wad_fee_to_ppm_ceil"
       ],
       "key_structs": [
         "AddressBytes",
@@ -811,9 +815,9 @@
       ],
       "name": "hpm-pool-state",
       "public_api_counts": {
-        "consts": 1,
+        "consts": 3,
         "enums": 9,
-        "functions": 2,
+        "functions": 5,
         "structs": 34,
         "traits": 0,
         "type_aliases": 0

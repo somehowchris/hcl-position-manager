@@ -123,7 +123,7 @@
       },
       {
         "component": "protocol_modules",
-        "detail": "37 SHA-256 verified .hcl modules loaded",
+        "detail": "40 SHA-256 verified .hcl modules loaded",
         "status": "ready"
       },
       {
@@ -132,7 +132,7 @@
         "status": "degraded"
       }
     ],
-    "protocol_modules": 37,
+    "protocol_modules": 40,
     "schema_version": "1.0.0",
     "status": "degraded",
     "verified_contracts": 191

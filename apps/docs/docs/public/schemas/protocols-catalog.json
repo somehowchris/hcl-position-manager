@@ -1,7 +1,7 @@
 {
-  "declared_protocols": 59,
+  "declared_protocols": 60,
   "hash_algorithm": "sha256",
-  "module_count": 37,
+  "module_count": 40,
   "modules": [
     {
       "depends_on": [],
@@ -487,8 +487,41 @@
       ],
       "sha256": "af9e2ec5e5f6e3c18d652272210d575990fa7d3a221c58790222f7488e22fe74",
       "version": "2.0.0"
+    },
+    {
+      "depends_on": [],
+      "id": "provider_aero",
+      "kind": "provider",
+      "path": "protocols/aero/provider.hcl",
+      "protocols": [
+        "aero"
+      ],
+      "sha256": "a9b9bddb9e1136568e90f044cb7c535964c021f855292a4db840842487463500",
+      "version": "1.0.0"
+    },
+    {
+      "depends_on": [],
+      "id": "provider_uniswap_v3",
+      "kind": "provider",
+      "path": "protocols/uniswap_v3/provider.hcl",
+      "protocols": [
+        "uniswap_v3"
+      ],
+      "sha256": "e20bb7a06d28f19e701afd3f070fedd2d170bf75e4f4bef7ecb7d3743d280d8a",
+      "version": "2.0.0"
+    },
+    {
+      "depends_on": [],
+      "id": "provider_weth",
+      "kind": "provider",
+      "path": "protocols/weth/provider.hcl",
+      "protocols": [
+        "weth"
+      ],
+      "sha256": "b6824a84fe4462c9317cc8c78d349a835b40a6318191c39cb08abf5bd633e50a",
+      "version": "2.0.0"
     }
   ],
   "schema_version": "1.0.0",
-  "verified_bindings": 132
+  "verified_bindings": 150
 }

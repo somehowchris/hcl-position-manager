@@ -449,7 +449,7 @@
           ],
           "env": null,
           "global": false,
-          "help": "Target chain (`mainnet` or `base`)",
+          "help": "Target chain (`base`, `mainnet`, `optimism`, or `arbitrum`)",
           "id": "chain",
           "long": "--chain",
           "positional": false,
@@ -496,6 +496,47 @@
             "true",
             "false"
           ],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Force full factory pool discovery and fail-closed rehydration instead of incremental delta sync",
+          "id": "full_rehydrate",
+          "long": "--full-rehydrate",
+          "positional": false,
+          "possible_values": [
+            "true",
+            "false"
+          ],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [
+            "64"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Maximum number of child pools enumerated per verified factory contract",
+          "id": "max_pools_per_factory",
+          "long": "--max-pools-per-factory",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Optional explicit starting block height for factory pool-creation log scans",
+          "id": "from_block",
+          "long": "--from-block",
+          "positional": false,
+          "possible_values": [],
           "required": false,
           "short": null
         }
