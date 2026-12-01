@@ -6,7 +6,9 @@ use hpm_domain::{Chain, ContractId, DiagCode, Diagnostic, SourceSpan};
 use super::{CallNamespace, ProviderNamespaces, contract_ref, error, required_attr, string};
 use crate::ast::{AstArena, BlockKind, BlockNode, ExprId, ExprKind};
 use crate::contracts::ContractSource;
-use crate::recipe::{self, Env, Namespace, Node, RecipeExpr, RecipeType, Slot, TypedExpr};
+use crate::recipe::{
+    self, Env, Namespace, Node, Provenance, RecipeExpr, RecipeType, Slot, TypedExpr,
+};
 
 /// The verification a later observation or execution pass must perform at its pinned block.
 #[expect(clippy::exhaustive_enums, reason = "closed provider code pin grammar")]
@@ -14,9 +16,14 @@ use crate::recipe::{self, Env, Namespace, Node, RecipeExpr, RecipeType, Slot, Ty
 pub enum ProviderPin {
     /// Manifest deployment, including its proxy rules.
     Manifest(ContractId),
+    /// Manifest-pinned contract referenced through a typed recipe expression (e.g., an exported
+    /// object's contract field such as `self.machine.machine`).
+    ManifestExpr(Box<TypedExpr>),
     /// Exact minimal proxy of this manifest deployment.
     CloneOf(ContractId),
-    /// Earlier pinned read that supplies the target address or its containing tuple.
+    /// Exact minimal proxy of a manifest-pinned contract expression.
+    CloneOfExpr(Box<TypedExpr>),
+    /// Earlier manifest-pinned read that supplies the target address or its containing tuple.
     AttestedBy(TypedExpr),
     /// Base B20 precompile with the chain's pinned fork rules.
     B20,
@@ -67,9 +74,12 @@ impl ProviderNamespaces {
         };
         let resolved = self.resolve(namespace, chain, *span)?;
         let abi = Namespace::from_abi(resolved.abi());
-        let call = recipe::typecheck_with_abi(&expression, env, namespace, &abi)?;
+        let mut call = recipe::typecheck_with_abi(&expression, env, namespace, &abi)?;
         check_mutability(arena, block, &call)?;
         let (target, pin) = self.compile_target(arena, block, chain, env, resolved)?;
+        if matches!(pin, ProviderPin::Observed) {
+            call.ty = call.ty.with_read_provenance(Provenance::ObservedRead);
+        }
         Ok(ProviderCall {
             namespace: String::from(namespace),
             call,
@@ -116,14 +126,20 @@ impl ProviderNamespaces {
             CallNamespace::Interface { .. } => {
                 let target = target.ok_or_else(&missing)?;
                 let pin = pin.ok_or_else(missing)?;
-                let target = recipe::typecheck(&recipe::lower(arena, target.value)?, env)?;
-                if !matches!(target.ty, RecipeType::Address(_)) {
-                    return Err(error(
-                        DiagCode::E3102,
-                        target.span,
-                        "interface target must be an address",
-                    ));
-                }
+                let raw_target = recipe::typecheck(&recipe::lower(arena, target.value)?, env)?;
+                let target = match raw_target.ty {
+                    RecipeType::Address(_) => raw_target,
+                    RecipeType::Asset(_) => {
+                        recipe::coerce(raw_target, &RecipeType::address(), DiagCode::E3102)?
+                    }
+                    _ => {
+                        return Err(error(
+                            DiagCode::E3102,
+                            raw_target.span,
+                            "interface target must be an address or asset",
+                        ));
+                    }
+                };
                 let pin = self.compile_pin(arena, pin.value, chain, env, &target)?;
                 Ok((Some(target), pin))
             }
@@ -150,13 +166,31 @@ impl ProviderNamespaces {
         };
         let args = arena.expr_list(args);
         match (arena.resolve(name), args) {
-            (Some("manifest" | "clone_of"), [arg]) => {
-                let alias = contract_ref(arena, *arg).ok_or_else(|| invalid_pin(expr.span))?;
-                let contract_id = self.local_contract_id(alias, chain, expr.span)?;
-                if arena.resolve(name) == Some("manifest") {
-                    Ok(ProviderPin::Manifest(contract_id))
+            (Some(kind @ ("manifest" | "clone_of")), [arg]) => {
+                if let Some(alias) = contract_ref(arena, *arg) {
+                    let contract_id = self.local_contract_id(alias, chain, expr.span)?;
+                    return Ok(if kind == "manifest" {
+                        ProviderPin::Manifest(contract_id)
+                    } else {
+                        ProviderPin::CloneOf(contract_id)
+                    });
+                }
+                let lowered = recipe::lower(arena, *arg)?;
+                let typed = recipe::typecheck(&lowered, env)?;
+                if typed.ty == RecipeType::Address(Provenance::Contract) {
+                    Ok(if kind == "manifest" {
+                        ProviderPin::ManifestExpr(Box::new(typed))
+                    } else {
+                        ProviderPin::CloneOfExpr(Box::new(typed))
+                    })
                 } else {
-                    Ok(ProviderPin::CloneOf(contract_id))
+                    Err(error(
+                        DiagCode::E3102,
+                        typed.span,
+                        format!(
+                            "`{kind}(...)` requires a manifest-pinned `contract.<alias>` or object contract field"
+                        ),
+                    ))
                 }
             }
             (Some("attested_by"), [arg]) => {
@@ -164,7 +198,18 @@ impl ProviderNamespaces {
                 let Some(witness_read) = read_root(&witness) else {
                     return Err(invalid_pin(witness.span));
                 };
-                if read_root(target) != Some(witness_read) {
+                if !has_pinned_read_provenance(&target.ty)
+                    || !has_pinned_read_provenance(&witness.ty)
+                {
+                    return Err(error(
+                        DiagCode::E3102,
+                        witness.span,
+                        "attested_by witness must come from a manifest-pinned read, not an observed() read",
+                    ));
+                }
+                let matches_target = read_root(target) == Some(witness_read)
+                    || (env.each.is_some() && is_each_value_root(target));
+                if !matches_target {
                     return Err(error(
                         DiagCode::E3102,
                         target.span,
@@ -175,15 +220,21 @@ impl ProviderNamespaces {
             }
             (Some("precompile"), [arg]) => {
                 let (name, span) = string(arena, *arg, expr.span)?;
-                if name == "b20" && chain == Chain::Base {
-                    Ok(ProviderPin::B20)
-                } else {
-                    Err(error(
+                if name != "b20" {
+                    return Err(error(
                         DiagCode::E3102,
                         span,
-                        "b20 is only available on Base",
-                    ))
+                        format!("unknown precompile `{name}`; only \"b20\" is supported"),
+                    ));
                 }
+                if chain != Chain::Base {
+                    return Err(error(
+                        DiagCode::E3102,
+                        span,
+                        "precompile \"b20\" is only available on Base",
+                    ));
+                }
+                Ok(ProviderPin::B20)
             }
             (Some("observed"), []) => Ok(ProviderPin::Observed),
             _ => Err(invalid_pin(expr.span)),
@@ -196,8 +247,39 @@ fn read_root(mut expr: &TypedExpr) -> Option<&str> {
         match &expr.node {
             Node::Slot(Slot::Read(name)) => return Some(name),
             Node::Field { base, .. } | Node::Index { base, .. } => expr = base,
+            Node::Coerce { inner, .. } => expr = inner,
             _ => return None,
         }
+    }
+}
+
+fn is_each_value_root(mut expr: &TypedExpr) -> bool {
+    loop {
+        match &expr.node {
+            Node::Slot(Slot::EachValue) => return true,
+            Node::Field { base, .. } | Node::Index { base, .. } => expr = base,
+            Node::Coerce { inner, .. } => expr = inner,
+            _ => return false,
+        }
+    }
+}
+
+fn has_pinned_read_provenance(ty: &RecipeType) -> bool {
+    contains_provenance(ty, Provenance::PinnedRead)
+        && !contains_provenance(ty, Provenance::ObservedRead)
+}
+
+fn contains_provenance(ty: &RecipeType, target: Provenance) -> bool {
+    match ty {
+        RecipeType::Address(prov) | RecipeType::Asset(prov) => *prov == target,
+        RecipeType::List(item) | RecipeType::Call(item) => contains_provenance(item, target),
+        RecipeType::Map(key, value) => {
+            contains_provenance(key, target) || contains_provenance(value, target)
+        }
+        RecipeType::Tuple(fields) => fields
+            .iter()
+            .any(|(_, field)| contains_provenance(field, target)),
+        _ => false,
     }
 }
 
