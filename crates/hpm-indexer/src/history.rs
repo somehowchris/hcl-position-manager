@@ -2158,11 +2158,16 @@ fn compute_position_value_base(
         }
 
         // LendingAccount:
-        // - Aave v3/v4 `getUserAccountData` returns USD-e8 (`1e8 = $1.00`): convert directly via
-        //   canonical `usd_e8_price`, NEVER via `price(aave_pool_address)`!
+        // - Aave v3 `getUserAccountData` returns USD-e8 (`1e8 = $1.00`).
+        // - Aave v4 `Spoke.getUserAccountData` (after `total_debt_value_unscaled_ceil()`) returns
+        //   both collateral and debt in Aave v4 Value units (`SpokeUtils.toValue`: `1e26 = $1.00`,
+        //   i.e. 26 decimals = 1e18 finer than USD-e8).
+        //   Both convert directly via canonical `usd_e8_price`, NEVER via `price(pool_address)`!
         // - Moonwell Comptroller `getAccountLiquidity` returns borrow capacity / shortfall (NOT
         //   net collateral equity): return `Known::Unsupported` when non-zero!
         DiscoveredPositionKind::LendingAccount => {
+            const AAVE_V4_VALUE_DECIMALS: u8 = 26;
+
             if let Some(err) = propagate_lending_detail_status(pos.lending_detail.as_ref()) {
                 return err;
             }
@@ -2172,7 +2177,7 @@ fn compute_position_value_base(
                     .debt_amount
                     .as_ref()
                     .map_or(Known::Known(U256::ZERO), dup_known_u256);
-                let net_usd_e8 = coll.and_then(|c| {
+                let net_usd_units = coll.and_then(|c| {
                     debt.and_then(|d| {
                         if c.is_zero() && d.is_zero() {
                             Known::Known(U256::ZERO)
@@ -2183,11 +2188,19 @@ fn compute_position_value_base(
                         }
                     })
                 });
-                let usd_price = usd_e8_price.map_or(
-                    Known::Unknown(UnknownReason::MissingOraclePrice),
-                    Known::Known,
-                );
-                return value_quantity_with_price(net_usd_e8, usd_price);
+                let usd_price =
+                    usd_e8_price.map_or(Known::Unknown(UnknownReason::MissingOraclePrice), |p| {
+                        let price = if pos.protocol == ProtocolId::AaveV4 {
+                            AssetBasePrice {
+                                decimals: AAVE_V4_VALUE_DECIMALS,
+                                price_base_e18: p.price_base_e18,
+                            }
+                        } else {
+                            p
+                        };
+                        Known::Known(price)
+                    });
+                return value_quantity_with_price(net_usd_units, usd_price);
             }
             // Non-Aave LendingAccount (e.g. Moonwell Comptroller): borrow capacity != net equity!
             let is_zero = matches!(
@@ -3160,6 +3173,86 @@ mod tests {
         assert_eq!(
             compute_position_value_base(&gauge, Known::Known(unit_6dec_price), None),
             Known::Unknown(UnknownReason::MissingOraclePrice)
+        );
+    }
+
+    #[test]
+    fn w5_aave_v4_historical_nav_uses_26_decimal_value_scale() {
+        // USDC base currency (6 decimals): $1 = 1_000_000 base units.
+        let usdc_usd_e8_price = AssetBasePrice {
+            decimals: 8,
+            price_base_e18: U256::from(1_000_000u64) * U256::from(1_000_000_000_000_000_000u128),
+        };
+        // ETH base currency (18 decimals) @ $2,000/ETH: $1 = 5e14 wei.
+        let eth_usd_e8_price = AssetBasePrice {
+            decimals: 8,
+            price_base_e18: U256::from(500_000_000_000_000u64)
+                * U256::from(1_000_000_000_000_000_000u128),
+        };
+        let bogus_pool_price = Known::Known(AssetBasePrice {
+            decimals: 18,
+            price_base_e18: U256::from(999_000_000u64) * U256::from(1_000_000_000_000_000_000u128),
+        });
+        let v4_one_dollar = U256::from(10u64).pow(U256::from(26u64));
+
+        // 1. $1 debt-free Aave v4 collateral (`10^26`) -> exact $1 NAV (`1_000_000` USDC), NEVER 10^24!
+        let mut aave_v4 = DiscoveredPosition {
+            protocol: ProtocolId::AaveV4,
+            contract: Address::repeat_byte(0xA4),
+            kind: DiscoveredPositionKind::LendingAccount,
+            status: PositionActivityStatus::Active,
+            balance_or_shares: Known::Known(v4_one_dollar),
+            debt_amount: Some(Known::Known(U256::ZERO)),
+            claimable_rewards: None,
+            exchange_rate_e18: None,
+            clmm_detail: None,
+            lending_detail: None,
+            yield_tag: YieldComponentKind::NativeYield,
+            first_seen_block: Some(100),
+            last_seen_block: Some(100),
+        };
+        assert_eq!(
+            compute_position_value_base(
+                &aave_v4,
+                bogus_pool_price.clone(),
+                Some(usdc_usd_e8_price)
+            ),
+            Known::Known(U256::from(1_000_000u64)),
+            "$1 debt-free Aave v4 collateral must value as $1.00 USDC"
+        );
+        assert_eq!(
+            compute_position_value_base(&aave_v4, bogus_pool_price.clone(), Some(eth_usd_e8_price)),
+            Known::Known(U256::from(500_000_000_000_000u64)),
+            "$1 debt-free Aave v4 collateral must value as 0.0005 ETH at $2,000/ETH"
+        );
+
+        // 2. $1,500 collateral (`1500 * 10^26`) with $400 unscaled RAY debt (`400 * 10^26`) -> $1,100 net NAV!
+        let raw_debt_ray =
+            U256::from(400u64) * v4_one_dollar * U256::from(10u64).pow(U256::from(27u64));
+        let unscaled_debt = hpm_protocols::abi::aave_v4::unscale_debt_value_ray_ceil(raw_debt_ray);
+        aave_v4.balance_or_shares = Known::Known(U256::from(1_500u64) * v4_one_dollar);
+        aave_v4.debt_amount = Some(Known::Known(unscaled_debt));
+        assert_eq!(
+            compute_position_value_base(
+                &aave_v4,
+                bogus_pool_price.clone(),
+                Some(usdc_usd_e8_price)
+            ),
+            Known::Known(U256::from(1_100_000_000u64)),
+            "$1,500 collateral - $400 debt must value as $1,100.00 USDC"
+        );
+        // Same position in ETH base currency @ $2,000/ETH -> 0.55 ETH (`55 * 10^16` wei).
+        assert_eq!(
+            compute_position_value_base(&aave_v4, bogus_pool_price.clone(), Some(eth_usd_e8_price)),
+            Known::Known(U256::from(550_000_000_000_000_000u128)),
+            "$1,100 net Aave v4 NAV must value as 0.55 ETH at $2,000/ETH"
+        );
+
+        // 3. Underwater Aave v4 (debt > collateral) stays Unsupported (never clamps to 0).
+        aave_v4.debt_amount = Some(Known::Known(U256::from(1_600u64) * v4_one_dollar));
+        assert_eq!(
+            compute_position_value_base(&aave_v4, bogus_pool_price, Some(usdc_usd_e8_price)),
+            Known::Unsupported(UnsupportedReason::ProtocolUnsupported)
         );
     }
 }

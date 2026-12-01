@@ -23,7 +23,7 @@ pub use logs::{
     LogScanRequest, is_log_limit_error,
 };
 pub use multicall::{
-    MAX_MULTICALL_BATCH_SIZE, MAX_MULTICALL_CALLDATA_BYTES, MULTICALL3_ADDRESS,
+    ARB_SYS_ADDRESS, MAX_MULTICALL_BATCH_SIZE, MAX_MULTICALL_CALLDATA_BYTES, MULTICALL3_ADDRESS,
     MulticallFailurePolicy, MulticallRequest, MulticallResult, decode_aggregate3_output,
     encode_aggregate3_call, partition_multicall_batches,
 };

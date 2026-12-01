@@ -4,11 +4,16 @@
 use alloy_primitives::{Address, U256, address};
 use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
+use hpm_domain::Chain;
 
 use crate::types::{RpcError, SnapshotHeader};
 
 /// Canonical `Multicall3` deployment address across Mainnet, Base, Optimism, and Arbitrum.
 pub const MULTICALL3_ADDRESS: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");
+
+/// Canonical Arbitrum Nitro `ArbSys` precompile (`0x0000000000000000000000000000000000000064`),
+/// queried for true L2 block number & parent block hash instead of Solidity's L1 `block.number`.
+pub const ARB_SYS_ADDRESS: Address = address!("0000000000000000000000000000000000000064");
 
 /// Maximum calls packed into a single `Multicall3.aggregate3` RPC request (`SPEC-08 §3.1`).
 pub const MAX_MULTICALL_BATCH_SIZE: usize = 250;
@@ -41,6 +46,11 @@ sol! {
     function getLastBlockHash() external view returns (bytes32);
     /// Returns the native balance of an account in the aggregate's block context.
     function getEthBalance(address addr) external view returns (uint256 balance);
+
+    /// Arbitrum Nitro `ArbSys.arbBlockNumber()` returning the true L2 block height.
+    function arbBlockNumber() external view returns (uint256);
+    /// Arbitrum Nitro `ArbSys.arbBlockHash(uint256)` returning the L2 block hash for `arbBlockNum`.
+    function arbBlockHash(uint256 arbBlockNum) external view returns (bytes32);
 }
 
 /// Per-call failure policy inside a `Multicall3` batch (enum, zero bool parameters).
@@ -142,7 +152,36 @@ pub(crate) fn encode_with_suffix(calls: &[MulticallRequest], suffix: &[Multicall
     )
 }
 
-pub(crate) fn block_context_calls() -> [MulticallRequest; 3] {
+pub(crate) fn block_context_calls(header: &SnapshotHeader) -> [MulticallRequest; 3] {
+    if header.chain == Chain::ArbitrumOne {
+        // On Arbitrum Nitro, Solidity `block.number` and `blockhash(block.number - 1)` inside
+        // `Multicall3` reflect the L1 block number rather than the L2 header height/hash; query
+        // the `ArbSys` precompile (`0x64`) for canonical L2 height and parent hash!
+        let parent_height = U256::from(header.block_number.saturating_sub(1));
+        return [
+            MulticallRequest {
+                target: ARB_SYS_ADDRESS,
+                call_data: Bytes::copy_from_slice(&arbBlockNumberCall::SELECTOR),
+                failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+            },
+            MulticallRequest {
+                target: MULTICALL3_ADDRESS,
+                call_data: Bytes::copy_from_slice(&getCurrentBlockTimestampCall::SELECTOR),
+                failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+            },
+            MulticallRequest {
+                target: ARB_SYS_ADDRESS,
+                call_data: Bytes::from(
+                    arbBlockHashCall {
+                        arbBlockNum: parent_height,
+                    }
+                    .abi_encode(),
+                ),
+                failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+            },
+        ];
+    }
+
     [
         getBlockNumberCall::SELECTOR,
         getCurrentBlockTimestampCall::SELECTOR,
