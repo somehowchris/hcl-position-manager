@@ -724,76 +724,167 @@ fn verify_weiroll_erc20_commands(
     approved_erc20: &BTreeMap<Address, (BoundaryId, U256)>,
     cumulative_debits: &mut BTreeMap<Address, U256>,
 ) -> Result<(), ExecError> {
+    const WEIROLL_FORBIDDEN_UNPINNED_BITS_MASK: u8 = 0x3C;
     const WEIROLL_EXTENDED_FLAG: u8 = 0x40;
-    const WEIROLL_DYNAMIC_FLAG: u8 = 0x80;
+    const WEIROLL_NO_OUTPUT: u8 = 0xFF;
 
-    for cmd in commands {
+    let default_boundary = approved_erc20
+        .values()
+        .next()
+        .map_or(BoundaryId(0), |&(id, _)| id);
+    let mut mutated_slots_mask: u128 = 0;
+    let mut cmd_idx = 0usize;
+
+    while let Some(cmd) = commands.get(cmd_idx) {
         let raw = cmd.as_slice();
-        let Some(sel) = raw.get(0..4) else {
-            continue;
-        };
-        let Some(target_bytes) = raw.get(12..32) else {
-            continue;
-        };
-        let target = Address::from_slice(target_bytes);
-        let Some(&(boundary_id, max_approved)) = approved_erc20.get(&target) else {
-            continue;
-        };
-        let amount_arg_byte = if sel == ERC20_APPROVE_SELECTOR
-            || sel == ERC20_INCREASE_ALLOWANCE_SELECTOR
-            || sel == ERC20_TRANSFER_SELECTOR
-        {
-            6usize
-        } else if sel == ERC20_TRANSFER_FROM_SELECTOR {
-            7usize
-        } else {
-            continue;
-        };
         let flags = raw.get(4).copied().unwrap_or(0);
-        if (flags & WEIROLL_EXTENDED_FLAG) != 0 {
+        let is_extended = (flags & WEIROLL_EXTENDED_FLAG) != 0;
+        let next_idx = if is_extended {
+            cmd_idx.saturating_add(2)
+        } else {
+            cmd_idx.saturating_add(1)
+        };
+        if (flags & WEIROLL_FORBIDDEN_UNPINNED_BITS_MASK) != 0 {
             return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id,
+                boundary_id: default_boundary,
                 detail: Cow::Borrowed(
-                    "extended Weiroll/Makina ERC-20 debit command cannot be statically bounded",
+                    "Weiroll/Makina command sets forbidden unpinned-calldata flag bits (0x3C)",
                 ),
             });
         }
-        let slot_byte = raw.get(amount_arg_byte).copied().unwrap_or(u8::MAX);
-        if (slot_byte & WEIROLL_DYNAMIC_FLAG) != 0 {
+        if is_extended && commands.get(cmd_idx.saturating_add(1)).is_none() {
             return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id,
+                boundary_id: default_boundary,
                 detail: Cow::Borrowed(
-                    "dynamic Weiroll/Makina ERC-20 debit slot cannot be statically bounded",
+                    "extended Weiroll/Makina command is missing its trailing descriptor word",
                 ),
             });
         }
-        let Some(slot_bytes) = state.get(usize::from(slot_byte)) else {
-            return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id,
-                detail: Cow::Borrowed(
-                    "Weiroll/Makina ERC-20 debit references out-of-bounds state slot",
-                ),
-            });
-        };
-        let Ok(word): Result<[u8; 32], _> = slot_bytes.as_ref().try_into() else {
-            return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id,
-                detail: Cow::Borrowed(
-                    "Weiroll/Makina ERC-20 debit state slot is not a 32-byte U256 word",
-                ),
-            });
-        };
-        let amount = U256::from_be_bytes(word);
-        accumulate_erc20_debit(
-            target,
-            boundary_id,
-            amount,
-            max_approved,
-            cumulative_debits,
-            "bundle Weiroll/Makina ERC-20 debit exceeds approved boundary spend",
-        )?;
+
+        if let (Some(sel), Some(target_bytes)) = (raw.get(0..4), raw.get(12..32)) {
+            let target = Address::from_slice(target_bytes);
+            if let Some(&(boundary_id, max_approved)) = approved_erc20.get(&target)
+                && let Some(abi_amount_arg_index) = erc20_amount_arg_index(sel)
+            {
+                let amount = decode_weiroll_erc20_amount(
+                    raw,
+                    flags,
+                    abi_amount_arg_index,
+                    mutated_slots_mask,
+                    state,
+                    boundary_id,
+                )?;
+                accumulate_erc20_debit(
+                    target,
+                    boundary_id,
+                    amount,
+                    max_approved,
+                    cumulative_debits,
+                    "bundle Weiroll/Makina ERC-20 debit exceeds approved boundary spend",
+                )?;
+            }
+        }
+
+        let out_slot = raw.get(11).copied().unwrap_or(WEIROLL_NO_OUTPUT);
+        if out_slot != WEIROLL_NO_OUTPUT {
+            let slot_index = out_slot & 0x7F;
+            if slot_index < 127 {
+                mutated_slots_mask |= 1u128 << slot_index;
+            }
+        }
+        cmd_idx = next_idx;
     }
     Ok(())
+}
+
+fn decode_weiroll_erc20_amount(
+    raw: &[u8],
+    flags: u8,
+    abi_amount_arg_index: usize,
+    mutated_slots_mask: u128,
+    state: &[bytes::Bytes],
+    boundary_id: BoundaryId,
+) -> Result<U256, ExecError> {
+    const WEIROLL_CALLTYPE_MASK: u8 = 0x03;
+    const WEIROLL_CALLTYPE_CALL_WITH_VALUE: u8 = 0x03;
+    const WEIROLL_EXTENDED_FLAG: u8 = 0x40;
+    const WEIROLL_DYNAMIC_FLAG: u8 = 0x80;
+    const WEIROLL_END_OF_ARGS: u8 = 0xFF;
+    const WEIROLL_RESERVED_SLOT: u8 = 0x7F;
+    const INLINE_ARGS_OFFSET: usize = 5;
+
+    if (flags & WEIROLL_EXTENDED_FLAG) != 0 {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id,
+            detail: Cow::Borrowed(
+                "extended Weiroll/Makina ERC-20 debit command cannot be statically bounded",
+            ),
+        });
+    }
+    // Match `hpm-lowering/src/weiroll.rs::encode_weiroll_call_args`: `CallWithValue` (`0x03`)
+    // prepends a native-value slot descriptor at descriptor index 0 (byte 5), shifting every ABI
+    // argument descriptor right by 1 byte (`Call`/`DelegateCall`/`StaticCall` do not).
+    let value_slot_offset =
+        usize::from((flags & WEIROLL_CALLTYPE_MASK) == WEIROLL_CALLTYPE_CALL_WITH_VALUE);
+    let amount_arg_byte = INLINE_ARGS_OFFSET
+        .saturating_add(value_slot_offset)
+        .saturating_add(abi_amount_arg_index);
+    let slot_byte = raw
+        .get(amount_arg_byte)
+        .copied()
+        .unwrap_or(WEIROLL_END_OF_ARGS);
+    if slot_byte == WEIROLL_END_OF_ARGS || slot_byte == WEIROLL_RESERVED_SLOT {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id,
+            detail: Cow::Borrowed(
+                "Weiroll/Makina ERC-20 debit command is missing its amount argument slot",
+            ),
+        });
+    }
+    if (slot_byte & WEIROLL_DYNAMIC_FLAG) != 0 {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id,
+            detail: Cow::Borrowed(
+                "dynamic Weiroll/Makina ERC-20 debit slot cannot be statically bounded",
+            ),
+        });
+    }
+    if (mutated_slots_mask & (1u128 << slot_byte)) != 0 {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id,
+            detail: Cow::Borrowed("Weiroll/Makina ERC-20 debit reads runtime-mutated return slot"),
+        });
+    }
+    let Some(slot_bytes) = state.get(usize::from(slot_byte)) else {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id,
+            detail: Cow::Borrowed(
+                "Weiroll/Makina ERC-20 debit references out-of-bounds state slot",
+            ),
+        });
+    };
+    let Ok(word): Result<[u8; 32], _> = slot_bytes.as_ref().try_into() else {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id,
+            detail: Cow::Borrowed(
+                "Weiroll/Makina ERC-20 debit state slot is not a 32-byte U256 word",
+            ),
+        });
+    };
+    Ok(U256::from_be_bytes(word))
+}
+
+fn erc20_amount_arg_index(sel: &[u8]) -> Option<usize> {
+    if sel == ERC20_APPROVE_SELECTOR
+        || sel == ERC20_INCREASE_ALLOWANCE_SELECTOR
+        || sel == ERC20_TRANSFER_SELECTOR
+    {
+        Some(1)
+    } else if sel == ERC20_TRANSFER_FROM_SELECTOR {
+        Some(2)
+    } else {
+        None
+    }
 }
 
 fn check_single_erc20_call(
@@ -3096,5 +3187,107 @@ pub(crate) mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn w5_weiroll_call_with_value_reads_amount_slot_not_recipient_slot() {
+        let token = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        let mut approved = BTreeMap::new();
+        approved.insert(token, (BoundaryId(1), U256::from(1_000u64)));
+
+        // Build a CallWithValue (flags = 0x03) calling ERC20::transfer(recipient, amount) with
+        // native value = 0 prepended at byte 5 (slot 0), recipient at byte 6 (slot 1), and amount
+        // at byte 7 (slot 2) — matching `hpm-lowering/src/weiroll.rs::encode_weiroll_call_args`.
+        let mut cwv_transfer = [0xffu8; 32];
+        cwv_transfer[0..4].copy_from_slice(&ERC20_TRANSFER_SELECTOR);
+        cwv_transfer[4] = 0x03; // CallWithValue
+        cwv_transfer[5] = 0; // native value slot (= 0)
+        cwv_transfer[6] = 1; // arg0 = recipient
+        cwv_transfer[7] = 2; // arg1 = amount
+        cwv_transfer[12..32].copy_from_slice(token.as_slice());
+
+        // Case 1: Numerically small recipient (1 <= 1000) + over-cap amount (5000 > 1000) MUST FAIL!
+        let state_over_cap = vec![
+            bytes::Bytes::copy_from_slice(&U256::ZERO.to_be_bytes::<32>()),
+            bytes::Bytes::copy_from_slice(&U256::from(1u64).to_be_bytes::<32>()),
+            bytes::Bytes::copy_from_slice(&U256::from(5_000u64).to_be_bytes::<32>()),
+        ];
+        assert!(
+            verify_weiroll_erc20_commands(
+                &[B256::from(cwv_transfer)],
+                &state_over_cap,
+                &approved,
+                &mut BTreeMap::new(),
+            )
+            .is_err(),
+            "CallWithValue ERC20::transfer with small recipient and over-cap amount must fail closed"
+        );
+
+        // Case 2: Numerically huge recipient (0xfff...fff >> 1000) + in-cap amount (500 <= 1000) MUST PASS!
+        let mut large_recipient_word = [0u8; 32];
+        large_recipient_word[12..32].fill(0xff);
+        let state_in_cap = vec![
+            bytes::Bytes::copy_from_slice(&U256::ZERO.to_be_bytes::<32>()),
+            bytes::Bytes::copy_from_slice(&large_recipient_word),
+            bytes::Bytes::copy_from_slice(&U256::from(500u64).to_be_bytes::<32>()),
+        ];
+        let mut cum = BTreeMap::new();
+        verify_weiroll_erc20_commands(
+            &[B256::from(cwv_transfer)],
+            &state_in_cap,
+            &approved,
+            &mut cum,
+        )
+        .expect("CallWithValue ERC20::transfer with large recipient and in-cap amount must pass");
+        assert_eq!(cum.get(&token), Some(&U256::from(500u64)));
+
+        // Case 3: CallWithValue ERC20::transferFrom(from, to, amount) reads byte 8 (slot 3).
+        let mut cwv_transfer_from = [0xffu8; 32];
+        cwv_transfer_from[0..4].copy_from_slice(&ERC20_TRANSFER_FROM_SELECTOR);
+        cwv_transfer_from[4] = 0x03; // CallWithValue
+        cwv_transfer_from[5] = 0; // native value
+        cwv_transfer_from[6] = 1; // from
+        cwv_transfer_from[7] = 2; // to (small)
+        cwv_transfer_from[8] = 3; // amount (over cap)
+        cwv_transfer_from[12..32].copy_from_slice(token.as_slice());
+        let state_tf_over = vec![
+            bytes::Bytes::copy_from_slice(&U256::ZERO.to_be_bytes::<32>()),
+            bytes::Bytes::copy_from_slice(&U256::from(1u64).to_be_bytes::<32>()),
+            bytes::Bytes::copy_from_slice(&U256::from(2u64).to_be_bytes::<32>()),
+            bytes::Bytes::copy_from_slice(&U256::from(1_001u64).to_be_bytes::<32>()),
+        ];
+        assert!(
+            verify_weiroll_erc20_commands(
+                &[B256::from(cwv_transfer_from)],
+                &state_tf_over,
+                &approved,
+                &mut BTreeMap::new(),
+            )
+            .is_err(),
+            "CallWithValue ERC20::transferFrom over cap must fail closed"
+        );
+
+        // Case 4: Preceding non-ERC20 extended command (flags = 0x41) + descriptor word does not
+        // desync command scanning for a subsequent CallWithValue over-cap ERC20::transfer.
+        let mut ext_non_erc20 = [0xffu8; 32];
+        ext_non_erc20[0..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        ext_non_erc20[4] = 0x41; // CALL + EXTENDED
+        ext_non_erc20[12..32]
+            .copy_from_slice(address!("0x000000000000000000000000000000000000cafe").as_slice());
+        let ext_descriptor = B256::repeat_byte(0xff);
+        assert!(
+            verify_weiroll_erc20_commands(
+                &[
+                    B256::from(ext_non_erc20),
+                    ext_descriptor,
+                    B256::from(cwv_transfer)
+                ],
+                &state_over_cap,
+                &approved,
+                &mut BTreeMap::new(),
+            )
+            .is_err(),
+            "over-cap CallWithValue ERC20::transfer after extended command must fail closed"
+        );
     }
 }
