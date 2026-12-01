@@ -2,15 +2,17 @@
 #
 # Real-world Base concentrated-liquidity custody & fee-drag comparison combining:
 #   - `protocols/beefy_clm/protocol.hcl`   (Cowcentrated CLM ERC-20 wrapper over Slipstream)
-#   - `protocols/aerodrome_cl/protocol.hcl` (Underlying Aerodrome Slipstream CL WETH-USDC pool)
-#   - `protocols/beefy_v7/protocol.hcl`    (Beefy V7 ERC-4626 reward vault stacking on CLM shares)
+#   - `protocols/aerodrome_cl/protocol.hcl` (Aerodrome Slipstream CL WETH-USDC reference pool)
+#   - `protocols/beefy_v7/protocol.hcl`    (Beefy V7 `getPricePerFullShare()` ERC-20 reward vault)
 #
-# Models a 3-level nested custody tree:
+# Models a 3-level nested custody tree using canonical Base contracts verified in `contracts/manifest.toml`:
 #   Depth 0 (`funding_root`)       -> `base_usdc_funding_root` (Base USDC wallet)
-#   Depth 1 (`clmm_vault_wrapper`) -> `beefy_clm_wrapper` (fungible ERC-20 CLM LP shares)
-#   Depth 2 (Look-through + Vault) -> `aero_cl_lookthrough` (underlying Slipstream WETH-USDC CL
-#                                     position managed by Beefy CLM strategy) AND
-#                                     `beefy_v7_reward_vault` (Beefy V7 staking fungible CLM shares)
+#   Depth 1 (`clmm_vault_wrapper`) -> `beefy_clm_wrapper` (`beefy_clm_vault_base`, on-chain symbol
+#                                     `cowAeroBaseANTc-USDC`, fungible ERC-20 CLM LP shares)
+#   Depth 2 (Look-through + Vault) -> `aero_cl_lookthrough` (underlying Slipstream CL look-through
+#                                     node anchored to `aerodrome_cl_pool_sample_base` WETH-USDC)
+#                                     AND `beefy_v7_reward_vault` (`beefy_vault_v7_base`, on-chain
+#                                     symbol `mooBeefyAeroBaseANTc-USDC`, `want() == beefy_clm_vault_base`)
 #
 # Quantitative Fee-Drag vs Gas-Drag Comparison (`--var` sensitivity):
 #   - Managed Beefy CLM + V7 subsidizes gas across pooled TVL (`beefy_amortized_gas_usdc = $0.01`,
@@ -69,22 +71,24 @@ asset "weth_base" {
   symbol   = "WETH"
 }
 
-# Verified `beefy_clm_vault_base` (fungible ERC-20 wrapper over Slipstream WETH-USDC CL).
+# Verified `beefy_clm_vault_base` from `contracts/manifest.toml` (canonical Base Beefy CLM ERC-20
+# wrapper reference contract; on-chain `symbol() = "cowAeroBaseANTc-USDC"`, wrapping Slipstream CL).
 asset "beefy_clm_share" {
   chain            = "base"
   address          = "0x1C7877051af66a0BC519f1245Eb1FaCFdB2F2A41"
   decimals         = 18
-  symbol           = "cowAeroWETH-USDC"
+  symbol           = "cowAeroBaseANTc-USDC"
   receipt_standard = "erc20"
 }
 
-# Verified `beefy_vault_v7_base` (auto-compounding reward vault wrapping CLM shares).
+# Verified `beefy_vault_v7_base` from `contracts/manifest.toml` (pre-ERC-4626 `getPricePerFullShare()`
+# ERC-20 auto-compounding vault with `want() == 0x1C7877...`; on-chain `symbol() = "mooBeefyAeroBaseANTc-USDC"`).
 asset "beefy_v7_share" {
   chain            = "base"
   address          = "0x0B0793fB37ceaCc5670CD6e1FCed0E2CB5b574fB"
   decimals         = 18
-  symbol           = "mooAeroWETH-USDC"
-  receipt_standard = "erc4626"
+  symbol           = "mooBeefyAeroBaseANTc-USDC"
+  receipt_standard = "erc20"
 }
 
 # Verified `aerodrome_cl_nfpm_base` (Aerodrome Slipstream ERC-721 NonfungiblePositionManager).
@@ -226,8 +230,8 @@ locals {
 # === 3-Level Nested Custody Hierarchy ===
 # Level 0: `base_usdc_funding_root`  (`funding_root`, ERC-20 USDC)
 # Level 1: `beefy_clm_wrapper`       (`clmm_vault_wrapper`, fungible ERC-20 CLM share)
-# Level 2a: `aero_cl_lookthrough`    (`clmm_lookthrough_underlying`, underlying Slipstream CL pool)
-# Level 2b: `beefy_v7_reward_vault`  (`erc4626_vault`, Beefy V7 wrapping fungible CLM shares)
+# Level 2a: `aero_cl_lookthrough`    (`clmm_lookthrough_underlying`, canonical Slipstream reference pool)
+# Level 2b: `beefy_v7_reward_vault`  (Beefy V7 `getPricePerFullShare()` vault wrapping fungible CLM shares)
 # Sibling Level 1: `self_managed_aero_cl` (`clmm_lp_nft`, direct self-managed ERC-721 NFT)
 
 position "base_usdc_funding_root" {
@@ -247,8 +251,9 @@ use "beefy_clm_wrapper" {
   }
 }
 
-# Depth-2 look-through accounting node exposing the underlying Aerodrome Slipstream WETH-USDC CL
-# position (`aerodrome_cl_pool_sample_base`) held inside the Beefy CLM strategy wrapper.
+# Depth-2 look-through accounting node anchored to the canonical Base WETH-USDC Slipstream CL
+# reference pool (`aerodrome_cl_pool_sample_base` in `contracts/manifest.toml`) used for the
+# managed-vs-self-compounded fee/gas comparison.
 position "aero_cl_lookthrough" {
   parent           = position.beefy_clm_wrapper.wrap.clm
   chain            = "base"
@@ -260,7 +265,8 @@ position "aero_cl_lookthrough" {
   layer_kind       = "clmm_lookthrough_underlying"
 }
 
-# Depth-2 Beefy V7 ERC-4626 reward vault stacking on top of the fungible `beefy_clm` ERC-20 shares.
+# Depth-2 Beefy V7 `getPricePerFullShare()` ERC-20 reward vault (`beefy_vault_v7_base`) stacking
+# directly on top of its fungible `want()` (`beefy_clm_vault_base` ERC-20 shares).
 use "beefy_v7_reward_vault" {
   template = "beefy_v7.position"
   params = {
