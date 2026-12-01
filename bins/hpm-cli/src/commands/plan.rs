@@ -27,8 +27,7 @@ use hpm_lowering::{
     CodehashCheck, EncodedSwapBatch, LoweringCall, LoweringPolicy, LoweringRequest,
     MAINNET_USDT_ADDRESS, PostConditionBundle, PostConditionGuardPolicy, ReturnCaptureMode,
     SafeErc20ReturnPolicy, SwapBatchLeg, SwapBatchLowering, SwapBatchPlan, SwapOutputFloor,
-    SwapVenueEncoding, build_assert_post_conditions_call, build_post_condition_guard_spec,
-    resolve_manifest_router,
+    SwapVenueEncoding, build_post_condition_guard_spec, resolve_manifest_router,
 };
 use hpm_pool_state::{
     HookPolicy, PoolKindTag, PoolSnapshot, SolidlyCurveKind, SubgraphFilterFlags,
@@ -1551,23 +1550,23 @@ async fn build_balance_floor_checks_at_pinned_block(
     Ok(checks)
 }
 
-fn build_eoa_output_floor_guard_call(
-    guard_address: Address,
-    deadline: u64,
-    code_checks: Vec<CodehashCheck>,
-    balance_floors: Vec<BalanceFloorCheck>,
-) -> LoweringCall {
-    let guard_bundle = PostConditionBundle {
-        deadline: U256::from(deadline),
-        codeChecks: code_checks,
-        balanceFloors: balance_floors,
-        ..PostConditionBundle::default()
-    };
-    let mut call = build_assert_post_conditions_call(guard_address, &guard_bundle);
-    // EOA sequential `RawCalldata` transactions invoke `HpmPostConditionGuard.assertPostConditions`
-    // via a normal top-level `CALL` (reverting the sequence if any floor is breached).
-    call.call_kind = CallKind::Call;
-    call
+/// Fail-closed atomic enforcement gate (`ADR-029` §3 / Wave-7b):
+///
+/// Any route requiring an external post-condition output floor (such as ERC-4626 `deposit`/`redeem`
+/// where the vault itself carries no on-chain `minAmountOut` parameter) MUST execute inside ONE
+/// atomic single-tx executor (`PrivateExecutorBatch` / Weiroll / Safe) so a `HpmPostConditionGuard`
+/// shortfall reverts the vault call atomically. Appending `HpmPostConditionGuard.assertPostConditions`
+/// as a separate follow-up EOA `RawCalldata` transaction is strictly forbidden because a guard
+/// revert in tx 2 would leave tx 1 committed onchain!
+fn ensure_atomic_output_floor_enforcement(executable: &EncodedSwapBatch) -> Result<(), CliError> {
+    if executable.requires_output_floor_guard()
+        && !matches!(executable, EncodedSwapBatch::PrivateExecutorBatch { .. })
+    {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-05 / ADR-029: route requires an atomic post-condition output floor guard (e.g. ERC-4626 deposit/redeem lacks a native min_amount_out parameter), which cannot be enforced atomically on a non-atomic EOA RawCalldata path; configure a private atomic single-tx executor (Weiroll / Safe / PrivateExecutorBatch) instead of emitting an unguarded or separate post-tx EOA call",
+        ));
+    }
+    Ok(())
 }
 
 /// Fail-closed local-candidate REVM reconciliation (`#613` #2 & #3, `#633` P1 #9):
@@ -1743,6 +1742,7 @@ async fn prepare_local_verify_lowering(
     max_fee_per_gas: u128,
     max_priority_fee_per_gas: u128,
 ) -> Result<PreparedLocalVerifyLowering, CliError> {
+    ensure_atomic_output_floor_enforcement(&executable)?;
     let mut allowed_spenders = BTreeSet::new();
 
     match executable {
@@ -1753,7 +1753,6 @@ async fn prepare_local_verify_lowering(
             native_value,
             approvals,
             output_floors,
-            requires_output_floor_guard,
             ..
         } => {
             for appr in &approvals {
@@ -1769,7 +1768,7 @@ async fn prepare_local_verify_lowering(
                 invoked_selectors: vec![selector],
                 proxy: SealedProxyExpectation::None,
             });
-            let mut calls = vec![LoweringCall {
+            let calls = vec![LoweringCall {
                 target,
                 selector: Some(selector),
                 raw_calldata_override: Some(bytes::Bytes::from(calldata)),
@@ -1784,46 +1783,12 @@ async fn prepare_local_verify_lowering(
                 caller_context: CallerContextRequirement::ContextAgnostic,
                 failure_mode: CallFailureMode::MustSucceed,
             }];
-            let atomicity = if requires_output_floor_guard {
-                let balance_floors = build_balance_floor_checks_at_pinned_block(
-                    ctx.erpc,
-                    &ctx.header,
-                    &output_floors,
-                )
-                .await?;
-                let guard_call = build_eoa_output_floor_guard_call(
-                    ctx.guard_address,
-                    ctx.expires_at,
-                    vec![CodehashCheck {
-                        target,
-                        expectedHash: codehash,
-                    }],
-                    balance_floors,
-                );
-                verified_codehashes.insert(ctx.guard_address, ctx.guard_codehash);
-                allowed_recipients.insert(ctx.guard_address);
-                if let Some(guard_sel) = guard_call.selector {
-                    sealed_code_pins.push(SealedCodePin {
-                        address: ctx.guard_address,
-                        expected_runtime_codehash: ctx.guard_codehash,
-                        invoked_selectors: vec![guard_sel],
-                        proxy: SealedProxyExpectation::None,
-                    });
-                }
-                calls.push(guard_call);
-                AtomicityRequirement::SequentialAllowed
-            } else {
-                AtomicityRequirement::AtomicSingleTx
-            };
-            let gas_limit = if calls.len() > 1 {
-                estimate_bundle_gas_limit(&calls)
-            } else {
-                ctx.local_cand
-                    .plan
-                    .expected_gas_units
-                    .saturating_mul(2)
-                    .max(500_000)
-            };
+            let gas_limit = ctx
+                .local_cand
+                .plan
+                .expected_gas_units
+                .saturating_mul(2)
+                .max(500_000);
             let local_req = LoweringRequest {
                 bundle_id: 0,
                 program_id: ctx.program_id,
@@ -1845,7 +1810,7 @@ async fn prepare_local_verify_lowering(
                 sealed_code_pins,
                 mandate_hash: ctx.mandate.canonical_hash(),
                 expires_at_unix_secs: ctx.expires_at,
-                atomicity,
+                atomicity: AtomicityRequirement::AtomicSingleTx,
                 calls,
                 post_condition_guard: None,
                 makina: None,
@@ -1866,13 +1831,13 @@ async fn prepare_local_verify_lowering(
             })
         }
         EncodedSwapBatch::DirectHolderSequence {
-            mut direct_calls,
+            direct_calls,
             target_selectors,
             total_native_value,
             approvals,
             permit2_approvals,
             output_floors,
-            requires_output_floor_guard,
+            ..
         } => {
             for appr in &approvals {
                 allowed_spenders.insert(appr.spender);
@@ -1881,7 +1846,7 @@ async fn prepare_local_verify_lowering(
                 allowed_spenders.insert(p2.permit2);
                 allowed_spenders.insert(p2.spender);
             }
-            let guard_code_checks = pin_targets_for_batch(
+            let _guard_code_checks = pin_targets_for_batch(
                 ctx.erpc,
                 &ctx.header,
                 target_selectors,
@@ -1890,31 +1855,6 @@ async fn prepare_local_verify_lowering(
                 &mut sealed_code_pins,
             )
             .await?;
-            if requires_output_floor_guard {
-                let balance_floors = build_balance_floor_checks_at_pinned_block(
-                    ctx.erpc,
-                    &ctx.header,
-                    &output_floors,
-                )
-                .await?;
-                let guard_call = build_eoa_output_floor_guard_call(
-                    ctx.guard_address,
-                    ctx.expires_at,
-                    guard_code_checks,
-                    balance_floors,
-                );
-                verified_codehashes.insert(ctx.guard_address, ctx.guard_codehash);
-                allowed_recipients.insert(ctx.guard_address);
-                if let Some(guard_sel) = guard_call.selector {
-                    sealed_code_pins.push(SealedCodePin {
-                        address: ctx.guard_address,
-                        expected_runtime_codehash: ctx.guard_codehash,
-                        invoked_selectors: vec![guard_sel],
-                        proxy: SealedProxyExpectation::None,
-                    });
-                }
-                direct_calls.push(guard_call);
-            }
             let first_target = direct_calls.first().map(|c| c.target).ok_or_else(|| {
                 CliError::policy_blocked("INV-CLI-05: DirectHolderSequence contained zero calls")
             })?;
@@ -3731,8 +3671,8 @@ mod tests {
         use alloy_primitives::{Bytes as AlloyBytes, address};
         use hpm_domain::{BlockRef, ProtocolId};
         use hpm_lowering::{
-            BalanceFloorCheck, CallKind, CodehashCheck, SwapOutputFloor,
-            decode_and_verify_guard_details, encode_lowering_call_calldata,
+            BalanceFloorCheck, CodehashCheck, SwapOutputFloor, decode_and_verify_guard_details,
+            encode_lowering_call_calldata,
         };
         use hpm_pool_state::{
             AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
@@ -3747,8 +3687,8 @@ mod tests {
         use smallvec::smallvec;
 
         use super::{
-            LocalCandidateBuildInput, LocalReconcileInput, build_eoa_output_floor_guard_call,
-            build_local_candidate_executable, reconcile_local_candidate_simulation,
+            LocalCandidateBuildInput, LocalReconcileInput, build_local_candidate_executable,
+            ensure_atomic_output_floor_enforcement, reconcile_local_candidate_simulation,
         };
 
         let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3902,28 +3842,53 @@ mod tests {
             ));
         }
 
-        // Verify EOA guard call encodes `BalanceFloorCheck` with exact `pre_bal + min_amount_out`!
+        // Wave-7b (Astra #8): non-atomic EOA RawCalldata lowering (`DirectRawCall` /
+        // `DirectHolderSequence`) MUST fail closed whenever `requires_output_floor_guard() == true`
+        // (NEVER emit a misleading separate follow-up EOA guard tx that would leave the ERC-4626
+        // deposit committed if tx 2 reverted!).
+        if ensure_atomic_output_floor_enforcement(&built).is_ok() {
+            return Err(String::from(
+                "Wave-7b violation: non-atomic EOA ERC-4626 lowering MUST fail closed",
+            ));
+        }
+        let atomic_batch = hpm_lowering::EncodedSwapBatch::PrivateExecutorBatch {
+            executor: address!("7777777777777777777777777777777777777777"),
+            calls: Vec::new(),
+            target_selectors: std::collections::BTreeMap::new(),
+            total_native_value: U256::ZERO,
+            approvals: Vec::new(),
+            permit2_approvals: Vec::new(),
+            output_floors: vec![expected_floor],
+            requires_output_floor_guard: true,
+        };
+        ensure_atomic_output_floor_enforcement(&atomic_batch)
+            .map_err(|e| format!("atomic single-tx executor MUST accept ERC-4626 guard: {e}"))?;
+
+        // Verify the atomic single-tx PostConditionGuardSpec carries the exact BalanceFloorCheck
+        // (`pre_bal + min_amount_out`) so a shortfall reverts the vault call atomically!
         let pre_bal = U256::from(200_000_000_000_000_000u128);
-        let guard_call = build_eoa_output_floor_guard_call(
-            guard_addr,
-            1_740_000_600,
-            vec![CodehashCheck {
+        let atomic_guard_bundle = hpm_lowering::PostConditionBundle {
+            deadline: U256::from(1_740_000_600u64),
+            codeChecks: vec![CodehashCheck {
                 target: vault_addr,
                 expectedHash: B256::repeat_byte(0x44),
             }],
-            vec![BalanceFloorCheck {
+            balanceFloors: vec![BalanceFloorCheck {
                 token: vault_addr,
                 account: sender,
                 minPostBal: pre_bal.saturating_add(min_out),
             }],
-        );
-        if guard_call.call_kind != CallKind::Call || guard_call.target != guard_addr {
-            return Err(format!("unexpected guard call metadata: {guard_call:?}"));
+            ..hpm_lowering::PostConditionBundle::default()
+        };
+        let guard_spec =
+            hpm_lowering::build_post_condition_guard_spec(guard_addr, &atomic_guard_bundle);
+        if guard_spec.guard_address != guard_addr || guard_spec.min_output_check_count != 1 {
+            return Err(format!("unexpected atomic guard spec: {guard_spec:?}"));
         }
-        let guard_bytes = encode_lowering_call_calldata(&guard_call)
-            .map_err(|e| format!("encode guard call: {e}"))?;
+        let guard_bytes = encode_lowering_call_calldata(&guard_spec.guard_call)
+            .map_err(|e| format!("encode atomic guard call: {e}"))?;
         let decoded_guard = decode_and_verify_guard_details(&guard_bytes)
-            .map_err(|e| format!("decode guard call: {e}"))?;
+            .map_err(|e| format!("decode atomic guard call: {e}"))?;
         if decoded_guard.balance_floors
             != vec![BalanceFloorCheck {
                 token: vault_addr,
@@ -3932,7 +3897,7 @@ mod tests {
             }]
         {
             return Err(format!(
-                "guard BalanceFloorCheck mismatch: {:?}",
+                "atomic guard BalanceFloorCheck mismatch: {:?}",
                 decoded_guard.balance_floors
             ));
         }

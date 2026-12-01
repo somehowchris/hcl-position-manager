@@ -776,11 +776,18 @@ impl<'a> DeltaSyncEngine<'a> {
             timestamp: header.timestamp,
             base_fee_per_gas: header.base_fee_per_gas,
         };
-        // Crash-safe atomic single-transaction commit (`M8` / `R2-M3`):
-        // 1. Commit `(hdr_record, delta, aux_delta)` atomically inside ONE `RedbJournal` write txn
+        // Crash-safe atomic commit order (`M8` / `R2-M3` / Wave-7b):
+        // 1. Durably persist recorded factory creation events (watermark blockers) BEFORE
+        //    committing the journal block so a crash after journal commit can NEVER drop a
+        //    watermark blocker and let a restart replay past an unhydrated creation.
+        // 2. Commit `(hdr_record, delta, aux_delta)` atomically inside ONE `RedbJournal` write txn
         //    so primary and auxiliary rollback data can NEVER tear or be truncated concurrently.
-        // 2. Durably write `.rkyv` snapshot files per block (if crash precedes step 2, startup
+        // 3. Durably write `.rkyv` snapshot files per block (if crash precedes step 3, startup
         //    and retry reconcile ahead-of-snapshot journal deltas seamlessly!).
+        if !factory_creations.is_empty() {
+            self.store
+                .record_factory_creations(chain, &factory_creations)?;
+        }
         if live_hyd.hydrated_seeds.is_empty() {
             self.store
                 .append_block_delta_atomic(chain, hdr_record, &delta, &aux_delta)?;
@@ -816,10 +823,6 @@ impl<'a> DeltaSyncEngine<'a> {
                 .upsert_discovered_pools(chain, &live_hyd.hydrated_seeds)?;
             self.store
                 .register_refresh_metadata_from_seeds(chain, &live_hyd.hydrated_pool_seeds)?;
-        }
-        if !factory_creations.is_empty() {
-            self.store
-                .record_factory_creations(chain, &factory_creations)?;
         }
         self.advance_safe_factory_watermarks(
             chain,
@@ -945,7 +948,8 @@ impl<'a> DeltaSyncEngine<'a> {
             candidate_seeds.push(seed);
         }
 
-        let mut newly_hydrated_curve_factories: BTreeSet<Address> = BTreeSet::new();
+        let mut newly_hydrated_curve_pools_by_factory: BTreeMap<Address, BTreeSet<Address>> =
+            BTreeMap::new();
         if !candidate_seeds.is_empty() {
             let mut token_addrs: BTreeSet<Address> = BTreeSet::new();
             for seed in &candidate_seeds {
@@ -1017,8 +1021,11 @@ impl<'a> DeltaSyncEngine<'a> {
                 let mut watch_set: BTreeSet<Address> = BTreeSet::new();
                 for (rec, seed) in candidate_records.into_iter().zip(candidate_seeds) {
                     if is_seed_already_indexed(&addition, &seed)? {
-                        if seed.kind_tag() == PoolKindTag::CurveNg {
-                            newly_hydrated_curve_factories.insert(rec.factory_address.to_address());
+                        if let PoolSeed::CurveNg { address, .. } = &seed {
+                            newly_hydrated_curve_pools_by_factory
+                                .entry(rec.factory_address.to_address())
+                                .or_default()
+                                .insert(*address);
                         }
                         collect_watch_addresses_for_seed(&seed, &mut watch_set);
                         out.hydrated_seeds.push(rec);
@@ -1032,12 +1039,28 @@ impl<'a> DeltaSyncEngine<'a> {
             }
         }
 
+        // Count Curve NG creation events per factory in this block so every individual creation
+        // MUST hydrate cleanly before advancing that factory's watermark (NEVER treat 1 hydrated
+        // pool as proof that all N creations in the same block hydrated!).
+        let mut curve_events_by_factory: BTreeMap<Address, usize> = BTreeMap::new();
+        for ev in factory_creations {
+            if ev.pool_kind == PoolKindTag::CurveNg {
+                *curve_events_by_factory
+                    .entry(ev.factory.to_address())
+                    .or_insert(0) += 1;
+            }
+        }
+
         // Mark EVERY factory with an unhydrated creation in this block so its discovery watermark
         // is NEVER advanced past a pool that failed probing or FailClosed hydration.
         for ev in factory_creations {
             let factory = ev.factory.to_address();
             let hydrated_ok = if ev.pool_kind == PoolKindTag::CurveNg {
-                newly_hydrated_curve_factories.contains(&factory)
+                let expected = curve_events_by_factory.get(&factory).copied().unwrap_or(0);
+                let hydrated_distinct = newly_hydrated_curve_pools_by_factory
+                    .get(&factory)
+                    .map_or(0, BTreeSet::len);
+                expected > 0 && hydrated_distinct >= expected
             } else {
                 is_creation_already_indexed(working, ev)?
             };

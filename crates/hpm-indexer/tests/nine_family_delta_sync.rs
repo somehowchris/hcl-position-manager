@@ -1554,3 +1554,345 @@ async fn w7_incremental_factory_hydration_tracks_subsequent_swaps_pins_unhydrate
         "after unhydrated Fork A creation reorged out, Fork B advances FACTORY_V3 cleanly to 1002"
     );
 }
+
+fn seed_curve_pool_calls(rpc: &mut MockRpc, block_hash: B256, pool: Address) {
+    let wad = U256::from(1_000_000_000_000_000_000u128);
+    rpc.set_code(pool);
+    rpc.answer(
+        block_hash,
+        pool,
+        curve_ng_ext::balancesCall { i: U256::ZERO }.abi_encode(),
+        U256::from(5_000_000u64).abi_encode(),
+    );
+    rpc.answer(
+        block_hash,
+        pool,
+        curve_ng_ext::balancesCall {
+            i: U256::from(1u64),
+        }
+        .abi_encode(),
+        U256::from(5_000_000u64).abi_encode(),
+    );
+    rpc.answer(
+        block_hash,
+        pool,
+        curve_ng_ext::stored_ratesCall {}.abi_encode(),
+        vec![wad, wad].abi_encode(),
+    );
+    rpc.answer(
+        block_hash,
+        pool,
+        curve_ng_ext::initial_ACall {}.abi_encode(),
+        U256::from(200u64).abi_encode(),
+    );
+    rpc.answer(
+        block_hash,
+        pool,
+        curve_ng_ext::future_ACall {}.abi_encode(),
+        U256::from(200u64).abi_encode(),
+    );
+    rpc.answer(
+        block_hash,
+        pool,
+        curve_ng_ext::initial_A_timeCall {}.abi_encode(),
+        U256::from(1_700_000_000u64).abi_encode(),
+    );
+    rpc.answer(
+        block_hash,
+        pool,
+        curve_ng_ext::future_A_timeCall {}.abi_encode(),
+        U256::from(1_700_000_000u64).abi_encode(),
+    );
+    rpc.answer(
+        block_hash,
+        pool,
+        curve_ng_ext::feeCall {}.abi_encode(),
+        U256::from(4_000_000u64).abi_encode(),
+    );
+    rpc.answer(
+        block_hash,
+        pool,
+        curve_ng_ext::offpeg_fee_multiplierCall {}.abi_encode(),
+        U256::from(20_000_000_000u64).abi_encode(),
+    );
+    rpc.answer(
+        block_hash,
+        pool,
+        curve_ng_ext::admin_feeCall {}.abi_encode(),
+        U256::from(5_000_000_000u64).abi_encode(),
+    );
+}
+
+#[tokio::test]
+async fn w7b_curve_ng_five_creations_partial_hydration_pins_watermark_and_full_five_advances() {
+    let base_ts = 1_750_000_000u64;
+    let one_e18 = 1_000_000_000_000_000_000u128;
+    let h1000 = B256::repeat_byte(0x30);
+    let h1001 = B256::repeat_byte(0x31);
+    let h1002 = B256::repeat_byte(0x32);
+
+    let factory_partial = address!("FC00000000000000000000000000000000000001");
+    let factory_full = address!("FC00000000000000000000000000000000000002");
+
+    let partial_pools = [
+        address!("C100000000000000000000000000000000000001"),
+        address!("C100000000000000000000000000000000000002"),
+        address!("C100000000000000000000000000000000000003"),
+        address!("C100000000000000000000000000000000000004"),
+        address!("C100000000000000000000000000000000000005"),
+    ];
+    let full_pools = [
+        address!("C200000000000000000000000000000000000001"),
+        address!("C200000000000000000000000000000000000002"),
+        address!("C200000000000000000000000000000000000003"),
+        address!("C200000000000000000000000000000000000004"),
+        address!("C200000000000000000000000000000000000005"),
+    ];
+
+    let mut rpc = MockRpc::default();
+    rpc.set_code(P_V2);
+    rpc.set_code(factory_partial);
+    rpc.set_code(factory_full);
+
+    rpc.put_block(MockBlock {
+        number: 1000,
+        hash: h1000,
+        parent_hash: B256::repeat_byte(0x2F),
+        timestamp: base_ts,
+    });
+    rpc.put_block(MockBlock {
+        number: 1001,
+        hash: h1001,
+        parent_hash: h1000,
+        timestamp: base_ts + 2,
+    });
+    rpc.put_block(MockBlock {
+        number: 1002,
+        hash: h1002,
+        parent_hash: h1001,
+        timestamp: base_ts + 4,
+    });
+
+    // Baseline UniV2 pool at block 1000
+    rpc.answer(
+        h1000,
+        P_V2,
+        uni_v2_abi::getReservesCall {}.abi_encode(),
+        (
+            U256::from(10_000_000u64),
+            U256::from(10_000_000u64),
+            1_750_000_000u32,
+        )
+            .abi_encode(),
+    );
+
+    // Block 1001: BOTH factories emit 5 `PlainPoolDeployed` events.
+    // - `factory_partial`: pool_count() == 5, pool_list(0..5) returns `partial_pools`, but ONLY 4
+    //   hydrate (`partial_pools[4]` has no bytecode -> rejected by FailClosed!).
+    // - `factory_full`: pool_count() == 5, pool_list(0..5) returns `full_pools`, and ALL 5 hydrate
+    //   (proving the old 4-pool cap is gone!).
+    rpc.answer(
+        h1001,
+        factory_partial,
+        curve_ng_ext::pool_countCall {}.abi_encode(),
+        U256::from(5u64).abi_encode(),
+    );
+    rpc.answer(
+        h1001,
+        factory_full,
+        curve_ng_ext::pool_countCall {}.abi_encode(),
+        U256::from(5u64).abi_encode(),
+    );
+
+    let mut log_idx = 0u64;
+    for (idx, &pool) in partial_pools.iter().enumerate() {
+        rpc.answer(
+            h1001,
+            factory_partial,
+            curve_ng_ext::pool_listCall {
+                index: U256::from(idx),
+            }
+            .abi_encode(),
+            pool.abi_encode(),
+        );
+        rpc.answer(
+            h1001,
+            factory_partial,
+            curve_ng_ext::get_coinsCall { pool }.abi_encode(),
+            vec![T0, T1].abi_encode(),
+        );
+        // Only the first 4 of 5 pools have valid code & Curve NG state!
+        if idx < 4 {
+            seed_curve_pool_calls(&mut rpc, h1001, pool);
+            seed_curve_pool_calls(&mut rpc, h1002, pool);
+        }
+        rpc.logs.push(MockLog {
+            block_number: 1001,
+            block_hash: h1001,
+            tx_index: 0,
+            log_index: log_idx,
+            address: factory_partial,
+            topics: vec![tier2_abi::PlainPoolDeployed::SIGNATURE_HASH],
+            data: tier2_abi::PlainPoolDeployed {
+                coins: vec![T0, T1],
+                A: U256::from(200u64),
+                fee: U256::from(4_000_000u64),
+                deployer: T0,
+            }
+            .encode_data(),
+        });
+        log_idx += 1;
+    }
+
+    for (idx, &pool) in full_pools.iter().enumerate() {
+        rpc.answer(
+            h1001,
+            factory_full,
+            curve_ng_ext::pool_listCall {
+                index: U256::from(idx),
+            }
+            .abi_encode(),
+            pool.abi_encode(),
+        );
+        rpc.answer(
+            h1001,
+            factory_full,
+            curve_ng_ext::get_coinsCall { pool }.abi_encode(),
+            vec![T0, T1].abi_encode(),
+        );
+        seed_curve_pool_calls(&mut rpc, h1001, pool);
+        seed_curve_pool_calls(&mut rpc, h1002, pool);
+        rpc.logs.push(MockLog {
+            block_number: 1001,
+            block_hash: h1001,
+            tx_index: 1,
+            log_index: log_idx,
+            address: factory_full,
+            topics: vec![tier2_abi::PlainPoolDeployed::SIGNATURE_HASH],
+            data: tier2_abi::PlainPoolDeployed {
+                coins: vec![T0, T1],
+                A: U256::from(200u64),
+                fee: U256::from(4_000_000u64),
+                deployer: T0,
+            }
+            .encode_data(),
+        });
+        log_idx += 1;
+    }
+
+    let shared = Arc::new(RwLock::new(rpc));
+    let client = serve_mock(Arc::clone(&shared)).await;
+
+    let tokens = vec![
+        TokenSeed {
+            address: T0,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: one_e18,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: T1,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: one_e18,
+            hub_class: HubTokenClass::Hub,
+        },
+    ];
+    let seeds = vec![PoolSeed::UniV2 {
+        address: P_V2,
+        token0: T0,
+        token1: T1,
+        fee_bps: 30,
+        gas_overhead: 90_000,
+        expected_codehash: None,
+    }];
+    let fee_caps = BTreeMap::from([(PoolFeeCapKey::Contract(P_V2), 3_000)]);
+    let hdr1000 = SnapshotHeader {
+        chain: Chain::Base,
+        block_number: 1000,
+        block_hash: h1000,
+        parent_hash: B256::repeat_byte(0x2F),
+        state_root: B256::repeat_byte(0x22),
+        timestamp: base_ts,
+        base_fee_per_gas: 1_000_000_000,
+        excess_blob_gas: None,
+        prevrandao: None,
+    };
+    let report0 = hydrate_pool_snapshot_with_fee_cap_keys(
+        &client,
+        &hdr1000,
+        HydrationConfig {
+            tick_mode: TickHydrationMode::HeaderOnly,
+            ..HydrationConfig::new(Chain::Base)
+        },
+        HydrationStrictness::FailClosed,
+        &tokens,
+        &seeds,
+        &fee_caps,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+    let _ = store
+        .publish_snapshot(Chain::Base, Arc::unwrap_or_clone(report0.snapshot))
+        .unwrap();
+
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_watched_factories(vec![
+            WatchedFactory {
+                address: factory_partial,
+                pool_kind: PoolKindTag::CurveNg,
+            },
+            WatchedFactory {
+                address: factory_full,
+                pool_kind: PoolKindTag::CurveNg,
+            },
+        ]);
+
+    let rep_1001 = engine.sync_to_block(Chain::Base, 1001).await.unwrap();
+    assert_eq!(rep_1001.factory_pool_creations.len(), 10);
+    // 4 hydrated from `factory_partial` + all 5 hydrated from `factory_full` = 9 Curve NG pools!
+    assert_eq!(
+        rep_1001.snapshot.curve_ng.addresses.len(),
+        9,
+        "probe window must cover all 5 Curve NG creations (not capped at 4!)"
+    );
+    assert_eq!(
+        store
+            .get_factory_watermark(Chain::Base, factory_partial)
+            .unwrap(),
+        None,
+        "4/5 hydrated Curve NG creations MUST NOT advance factory_partial watermark past block 1001"
+    );
+    assert_eq!(
+        store
+            .get_factory_watermark(Chain::Base, factory_full)
+            .unwrap(),
+        Some(1001),
+        "5/5 hydrated Curve NG creations MUST advance factory_full watermark to 1001"
+    );
+
+    // Block 1002 has no new creations: `factory_partial` MUST stay pinned (None) while
+    // `factory_full` advances cleanly to 1002!
+    let _ = engine.sync_to_block(Chain::Base, 1002).await.unwrap();
+    assert_eq!(
+        store
+            .get_factory_watermark(Chain::Base, factory_partial)
+            .unwrap(),
+        None,
+        "factory_partial watermark must remain pinned across subsequent blocks while block 1001 has unhydrated Curve NG creation"
+    );
+    assert_eq!(
+        store
+            .get_factory_watermark(Chain::Base, factory_full)
+            .unwrap(),
+        Some(1002),
+        "factory_full watermark must advance cleanly to 1002"
+    );
+}
