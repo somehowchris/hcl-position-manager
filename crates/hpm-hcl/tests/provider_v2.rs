@@ -11,8 +11,8 @@ use hpm_execution_ir::model::{
 use hpm_hcl::ast::{AstArena, BlockKind, BlockNode};
 use hpm_hcl::parse_source;
 use hpm_hcl::provider::{
-    CallNamespace, ProviderCall, ProviderPin, QuantityUnit, SchemaField,
-    compile_provider_declarations, compile_provider_namespaces,
+    BoundBySpec, CallNamespace, ProviderCall, ProviderLibrary, ProviderPin, QuantityUnit,
+    SchemaField, compile_provider, compile_provider_declarations, compile_provider_namespaces,
 };
 use hpm_hcl::recipe::{Node, Provenance, RecipeType, Site};
 use hpm_registry::ContractRegistry;
@@ -105,7 +105,10 @@ fn declarations_bind_resources_to_file_and_asset_units() {
         vault.spec.attrs.get(&amount).expect("amount").kind,
         AttrKind::Quantity {
             tolerance_bps: Bps::new(10).expect("valid basis points"),
-            min_change: U256::from(2),
+            min_change: hpm_execution_ir::model::MinChange::Decimal {
+                mantissa: U256::from(2),
+                scale: 0,
+            },
             accrual: Accrual::Up,
         },
     );
@@ -126,7 +129,11 @@ fn schema_rejects_invalid_units_roles_and_duplicate_fields() {
             DiagCode::E3101,
         ),
         (
-            r#"amount = { type = "quantity", role = "target", of = "token", min_change = "1.01" }"#,
+            r#"amount = { type = "quantity", role = "target", unit = "shares", min_change = "1.01" }"#,
+            DiagCode::E3101,
+        ),
+        (
+            r#"amount = { type = "quantity", role = "target", of = "token", min_change = "10." }"#,
             DiagCode::E3101,
         ),
         (
@@ -309,8 +316,8 @@ fn reads_preserve_pin_kind_and_the_manifest_abi() {
             matches_kind,
             match read.pin {
                 ProviderPin::Observed => 0,
-                ProviderPin::Manifest(_) => 1,
-                ProviderPin::CloneOf(_) => 2,
+                ProviderPin::Manifest(_) | ProviderPin::ManifestExpr(_) => 1,
+                ProviderPin::CloneOf(_) | ProviderPin::CloneOfExpr(_) => 2,
                 ProviderPin::B20 => 3,
                 ProviderPin::AttestedBy(_) => 4,
             }
@@ -368,40 +375,46 @@ fn provider_reads_reject_unbound_and_unsupported_calls() {
     assert!(compile_read(Chain::Base, static_read).is_ok());
 }
 
-const OBSERVED_VAULT: &str = r#"
-interface "vault" { abi = "standards/ERC4626" }
-interface "token" { abi = "standards/ERC20" }
+fn observed_vault_with_manifest_pin() -> String {
+    let base = pinned_contract("weth_base", "wrapped", Chain::Base);
+    format!(
+        r#"
+{base}
+interface "vault" {{ abi = "standards/ERC4626" }}
+interface "token" {{ abi = "standards/ERC20" }}
 
-resource "vault" {
+resource "vault" {{
   identity = "derived"
   fungible = true
   chains = ["base"]
-  schema {
-    vault = { type = "address", role = "identity" }
-    denom = { type = "asset", role = "identity" }
-    amount = { type = "quantity", role = "target", of = "denom" }
-  }
-  observe {
-    read "balance" {
+  schema {{
+    vault = {{ type = "address", role = "identity" }}
+    denom = {{ type = "asset", role = "identity" }}
+    amount = {{ type = "quantity", role = "target", of = "denom" }}
+  }}
+  observe {{
+    read "balance" {{
       call = token::balanceOf(self.account)
       target = read.asset
       pin = attested_by(read.asset)
       optional = true
-    }
-    read "asset" {
+    }}
+    read "asset" {{
       call = vault::asset()
       target = self.vault
-      pin = observed()
-    }
+      pin = manifest(contract.wrapped)
+    }}
     present = read.balance > 0
-    state { amount = read.balance }
-  }
+    state {{ amount = read.balance }}
+  }}
+}}
+"#
+    )
 }
-"#;
 
 #[test]
 fn observation_reads_are_typed_and_ordered_before_state_evaluation() {
-    let file = source(OBSERVED_VAULT);
+    let file = source(observed_vault_with_manifest_pin());
     let provider = compile_provider_declarations(&file, registry()).expect("valid observation");
     let vault = provider.resources.get("vault").expect("vault");
     let observation = vault
@@ -428,22 +441,36 @@ fn observation_reads_are_typed_and_ordered_before_state_evaluation() {
 }
 
 #[test]
-fn observation_refuses_cycles_unknown_reads_and_missing_target_state() {
+fn observation_refuses_cycles_unknown_reads_missing_target_and_unpinned_attested_by() {
+    let base_text = observed_vault_with_manifest_pin();
     for (text, expected) in [
         (
-            OBSERVED_VAULT.replace("target = self.vault", "target = read.balance"),
+            base_text.replace("target = self.vault", "target = read.balance"),
             DiagCode::E4103,
         ),
         (
-            OBSERVED_VAULT.replace("read.asset", "read.missing"),
+            base_text.replace("read.asset", "read.missing"),
             DiagCode::E2110,
         ),
         (
-            OBSERVED_VAULT.replace("state { amount = read.balance }", "state {}"),
+            base_text.replace("state { amount = read.balance }", "state {}"),
             DiagCode::E2110,
         ),
         (
-            OBSERVED_VAULT.replace("present = read.balance > 0", "present = read.balance"),
+            base_text.replace("present = read.balance > 0", "present = read.balance"),
+            DiagCode::E3101,
+        ),
+        // Provenance lattice security check: attested_by() MUST NOT launder an observed() read!
+        (
+            base_text.replace("pin = manifest(contract.wrapped)", "pin = observed()"),
+            DiagCode::E3102,
+        ),
+        // Unit safety check: snapshot.timestamp cannot satisfy a quantity state attribute!
+        (
+            base_text.replace(
+                "state { amount = read.balance }",
+                "state { amount = snapshot.timestamp }",
+            ),
             DiagCode::E3101,
         ),
     ] {
@@ -454,7 +481,246 @@ fn observation_refuses_cycles_unknown_reads_and_missing_target_state() {
                 .diagnostics
                 .iter()
                 .any(|error| error.code == expected),
-            "{errors:?}"
+            "expected {expected}, got {errors:?}"
         );
     }
+}
+
+#[test]
+fn full_provider_compilation_and_library_digest_invariance() {
+    let fixture = include_str!("fixtures/providers/synthetic_erc4626.hcl");
+    let src_a = SourceFile::new(FileId(0), "protocols/synthetic/vault_a.hcl", fixture)
+        .expect("valid source a");
+    let src_b = SourceFile::new(
+        FileId(1),
+        "protocols/synthetic/vault_b.hcl",
+        fixture.replace("synthetic_vault", "synthetic_vault_b"),
+    )
+    .expect("valid source b");
+
+    let prov_a = compile_provider(&src_a, registry()).expect("synthetic_erc4626 compiles");
+    let prov_b = compile_provider(&src_b, registry()).expect("synthetic_erc4626 b compiles");
+
+    assert_eq!(
+        prov_a.protocol.as_ref().map(|p| p.version.as_str()),
+        Some("2.0.0")
+    );
+    let vault = prov_a.resources.get("vault_position").expect("resource");
+    assert_eq!(vault.actions.len(), 4);
+    let create = vault
+        .action(Chain::Base, &hpm_execution_ir::model::TransitionKey::Create)
+        .expect("create action");
+    assert_eq!(create.quotes.len(), 2);
+    assert_eq!(create.vars.len(), 1);
+    assert_eq!(create.calls.len(), 1);
+    assert!(matches!(
+        create
+            .calls
+            .first()
+            .and_then(|c| c.bounds.first())
+            .map(|b| &b.by),
+        Some(BoundBySpec::Allowance)
+    ));
+    assert!(
+        vault
+            .imports
+            .get(&Chain::Base)
+            .is_some_and(|i| i.refuses.len() == 1)
+    );
+    assert!(
+        vault
+            .valuations
+            .get(&Chain::Base)
+            .is_some_and(|v| v.holdings.len() == 1)
+    );
+
+    let type_ref_a = vault.spec().type_ref.clone();
+
+    let lib_ab = ProviderLibrary::from_modules(vec![
+        (String::from("a"), prov_a.clone()),
+        (String::from("b"), prov_b.clone()),
+    ]);
+    let lib_ba = ProviderLibrary::from_modules(vec![
+        (String::from("b"), prov_b),
+        (String::from("a"), prov_a),
+    ]);
+    assert_eq!(lib_ab.digest(), lib_ba.digest());
+    assert_eq!(lib_ab.module_hashes(), lib_ba.module_hashes());
+    assert_eq!(lib_ab.specs().len(), 2);
+    assert!(lib_ab.resource(&type_ref_a).is_some());
+    assert!(lib_ab.resource_by_alias("a", "vault_position").is_some());
+    assert_eq!(lib_ab.venues(Chain::Base).count(), 0);
+}
+
+#[test]
+fn provider_action_bounds_provenance_and_reversibility_checks() {
+    let fixture = include_str!("fixtures/providers/synthetic_erc4626.hcl");
+    for (label, text, expected) in [
+        (
+            "missing reversibility -> E1213",
+            fixture.replacen("reversibility = reversible()", "", 1),
+            DiagCode::E1213,
+        ),
+        (
+            "unknown bound arg -> E3105",
+            fixture.replacen(r#"by     = arg("shares")"#, r#"by = arg("no_such_param")"#, 1),
+            DiagCode::E3105,
+        ),
+        (
+            "wrong bound arg type (address for min_received) -> E3105",
+            fixture.replacen(r#"by     = arg("shares")"#, r#"by = arg("receiver")"#, 1),
+            DiagCode::E3105,
+        ),
+        (
+            "allowance() without approve -> E3105",
+            fixture.replacen(
+                "approve       = [{ asset = self.asset, spender = self.vault, amount = vars.capped_cost }]",
+                "",
+                1,
+            ),
+            DiagCode::E3105,
+        ),
+        (
+            "tx_value() without value -> E3105",
+            fixture.replacen("by     = allowance()", "by = tx_value()", 1),
+            DiagCode::E3105,
+        ),
+        (
+            "unproven declared address passed to non-recipient call arg -> E3108",
+            fixture.replacen(
+                "call   = vault::withdraw(plan.amount, self.account, self.account)",
+                "call   = vault::withdraw(plan.amount, self.account, self.vault)",
+                1,
+            ),
+            DiagCode::E3108,
+        ),
+    ] {
+        let err = compile_provider(&source(text), registry()).expect_err(label);
+        assert!(
+            err.diagnostics.iter().any(|d| d.code == expected),
+            "{label}: expected {expected}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn provider_reserved_blocks_discovery_and_absorbs_checks() {
+    let fixture = include_str!("fixtures/providers/synthetic_erc4626.hcl");
+    let base = pinned_contract("weth_base", "wrapped", Chain::Base);
+    for (label, text, expected) in [
+        (
+            "bound resource with create missing observe.discover -> E2111",
+            String::from(
+                r#"
+                interface "erc20" { abi = "standards/ERC20" }
+                resource "nft_pos" {
+                  identity = "bound"
+                  id_type  = "uint256"
+                  chains   = ["base"]
+                  schema {
+                    token = { type = "asset", role = "identity" }
+                    amount = { type = "quantity", role = "target", of = "token" }
+                  }
+                  observe {
+                    present = true
+                    state { amount = 0 }
+                  }
+                  action "create" {
+                    reversibility = reversible()
+                  }
+                }
+                "#,
+            ),
+            DiagCode::E2111,
+        ),
+        (
+            "clmm_pair funding object -> E1212",
+            fixture.replacen(
+                "fungible = true",
+                "fungible = true\n  funding = { kind = \"clmm_pair\" }",
+                1,
+            ),
+            DiagCode::E1212,
+        ),
+        (
+            "top-level venue reserved -> E1212",
+            format!("{fixture}\nvenue \"dex\" {{\n  chains = [\"base\"]\n}}"),
+            DiagCode::E1212,
+        ),
+        (
+            "disallowed strategy block in provider -> E1211",
+            format!("{fixture}\nmodule \"x\" {{\n  source = \"a.hcl\"\n}}"),
+            DiagCode::E1211,
+        ),
+        (
+            "bad absorbs type -> E3101",
+            format!(
+                r#"
+                {base}
+                resource "bad_absorbs" {{
+                  identity = "derived"
+                  chains   = ["base"]
+                  absorbs  = 42
+                  schema {{
+                    token = {{ type = "asset", role = "identity" }}
+                    amount = {{ type = "quantity", role = "target", of = "token" }}
+                  }}
+                  observe {{
+                    present = true
+                    state {{ amount = 0 }}
+                  }}
+                }}
+                "#
+            ),
+            DiagCode::E3101,
+        ),
+    ] {
+        let err = compile_provider(&source(text), registry()).expect_err(label);
+        assert!(
+            err.diagnostics.iter().any(|d| d.code == expected),
+            "{label}: expected {expected}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn target_accepts_asset_and_manifest_accepts_expression() {
+    let base = pinned_contract("weth_base", "wrapped", Chain::Base);
+    let text = format!(
+        r#"
+        {base}
+        deployment "wrapped_dep" {{
+          base = contract.wrapped
+        }}
+        interface "erc20" {{ abi = "standards/ERC20" }}
+        resource "token_bal" {{
+          identity = "derived"
+          fungible = true
+          chains   = ["base"]
+          absorbs  = self.token
+          schema {{
+            token  = {{ type = "asset", role = "identity" }}
+            amount = {{ type = "quantity", role = "target", of = "token" }}
+          }}
+          observe {{
+            read "bal" {{
+              target = self.token
+              pin    = manifest(deployment.wrapped_dep)
+              call   = erc20::balanceOf(self.account)
+            }}
+            present = read.bal > 0
+            state {{ amount = read.bal }}
+          }}
+        }}
+        "#
+    );
+    let compiled = compile_provider(&source(text), registry())
+        .expect("target=self.token and manifest(expr) and absorbs=self.token compile");
+    let res = compiled.resources.get("token_bal").expect("resource");
+    assert!(res.absorbs.contains_key(&Chain::Base));
+    let obs = res.observation(Chain::Base).expect("obs");
+    assert!(matches!(
+        obs.reads.first().map(|r| &r.call.pin),
+        Some(ProviderPin::ManifestExpr(_))
+    ));
 }

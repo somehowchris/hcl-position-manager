@@ -187,10 +187,10 @@ pub(super) fn check(
 ) -> Result<TypedExpr, Diagnostic> {
     let call = BuiltinCall { id, span };
     let (args, ty) = match id {
-        BuiltinId::Min | BuiltinId::Max => (call.uints::<2>(args)?, RecipeType::Uint),
-        BuiltinId::MulDiv | BuiltinId::MulDivUp => (call.uints::<3>(args)?, RecipeType::Uint),
-        BuiltinId::ApplyBps => (call.apply_bps(args)?, RecipeType::Uint),
-        BuiltinId::MinOut | BuiltinId::MaxIn => (call.uints::<1>(args)?, RecipeType::Uint),
+        BuiltinId::Min | BuiltinId::Max => call.min_max(args)?,
+        BuiltinId::MulDiv | BuiltinId::MulDivUp => call.mul_div(args)?,
+        BuiltinId::ApplyBps => call.apply_bps(args)?,
+        BuiltinId::MinOut | BuiltinId::MaxIn => call.slippage_scale(args)?,
         BuiltinId::Range => (call.uints::<1>(args)?, list_of(RecipeType::Uint)),
         BuiltinId::LockedUntil | BuiltinId::QueuedExit => {
             (call.uints::<1>(args)?, RecipeType::Reversibility)
@@ -290,15 +290,54 @@ impl BuiltinCall {
         self.typed(args, [const { RecipeType::Uint }; N])
     }
 
-    fn apply_bps(self, args: Vec<TypedExpr>) -> Result<Vec<TypedExpr>, Diagnostic> {
-        let args = self.uints::<2>(args)?;
-        if let Some(bps) = args.get(1)
-            && let Node::Literal(Literal::Uint(value)) = &bps.node
-            && *value > U256::from(BPS_DENOMINATOR)
+    fn min_max(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [left, right] = self.arity::<2>(args)?;
+        let want = if left.ty == RecipeType::Quantity || right.ty == RecipeType::Quantity {
+            RecipeType::Quantity
+        } else {
+            RecipeType::Uint
+        };
+        let left = coerce(left, &want, DiagCode::E3101)?;
+        let right = coerce(right, &want, DiagCode::E3101)?;
+        Ok((vec![left, right], want))
+    }
+
+    fn mul_div(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [value, num, den] = self.arity::<3>(args)?;
+        let out_ty = match value.ty {
+            RecipeType::Quantity => RecipeType::Quantity,
+            RecipeType::Uint => RecipeType::Uint,
+            _ => return Err(self.mismatch(&value, "a uint or quantity")),
+        };
+        let num = coerce(num, &RecipeType::Uint, DiagCode::E3101)?;
+        let den = coerce(den, &RecipeType::Uint, DiagCode::E3101)?;
+        Ok((vec![value, num, den], out_ty))
+    }
+
+    fn slippage_scale(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [value] = self.arity::<1>(args)?;
+        let out_ty = match value.ty {
+            RecipeType::Quantity => RecipeType::Quantity,
+            RecipeType::Uint => RecipeType::Uint,
+            _ => return Err(self.mismatch(&value, "a uint or quantity")),
+        };
+        Ok((vec![value], out_ty))
+    }
+
+    fn apply_bps(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [value, bps] = self.arity::<2>(args)?;
+        let out_ty = match value.ty {
+            RecipeType::Quantity => RecipeType::Quantity,
+            RecipeType::Uint => RecipeType::Uint,
+            _ => return Err(self.mismatch(&value, "a uint or quantity")),
+        };
+        let bps = coerce(bps, &RecipeType::Bps, DiagCode::E3101)?;
+        if let Node::Literal(Literal::Uint(number)) = &bps.node
+            && *number > U256::from(BPS_DENOMINATOR)
         {
-            return Err(self.mismatch(bps, "basis points in 0..=10000"));
+            return Err(self.mismatch(&bps, "basis points in 0..=10000"));
         }
-        Ok(args)
+        Ok((vec![value, bps], out_ty))
     }
 
     /// The asset keeps the origin of the token address it is built from.
@@ -313,10 +352,11 @@ impl BuiltinCall {
 
     fn sum(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
         let [list] = self.arity::<1>(args)?;
-        Ok((
-            vec![coerce(list, &list_of(RecipeType::Uint), DiagCode::E3101)?],
-            RecipeType::Uint,
-        ))
+        let (want, out_ty) = match list.ty.item() {
+            Some(RecipeType::Quantity) => (list_of(RecipeType::Quantity), RecipeType::Quantity),
+            _ => (list_of(RecipeType::Uint), RecipeType::Uint),
+        };
+        Ok((vec![coerce(list, &want, DiagCode::E3101)?], out_ty))
     }
 
     fn len(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
@@ -421,8 +461,10 @@ impl BuiltinCall {
     fn join_key(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
         let parts = self.arity::<2>(args)?;
         for part in &parts {
-            let canonical = matches!(part.ty, RecipeType::Text | RecipeType::Address(_))
-                || part.ty.fits(&RecipeType::Uint);
+            let canonical = matches!(
+                part.ty,
+                RecipeType::Text | RecipeType::Address(_) | RecipeType::Uint | RecipeType::Quantity
+            );
             if !canonical {
                 return Err(self.mismatch(part, "a string, an address or a uint"));
             }
@@ -975,7 +1017,8 @@ mod tests {
         assert_eq!(value("apply_bps(10000, 50)"), uint(50));
         assert_eq!(value("apply_bps(3, 5000)"), uint(1));
         assert_eq!(type_code("apply_bps(1, 10001)"), DiagCode::E3101);
-        assert_eq!(run_code("apply_bps(1, 10000 + 1)"), DiagCode::E3107);
+        assert_eq!(type_code("apply_bps(1, 10000 + 1)"), DiagCode::E3101);
+        assert_eq!(type_code("apply_bps(1, read.balance)"), DiagCode::E3101);
     }
 
     #[test]

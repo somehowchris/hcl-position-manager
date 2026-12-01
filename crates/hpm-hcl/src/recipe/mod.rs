@@ -419,7 +419,7 @@ impl Lowering<'_> {
                 "a recipe has no floating-point numbers",
             )),
             ExprKind::String(sym) => Ok(literal(Literal::Text(self.text(sym, span)?), span)),
-            ExprKind::TemplateString(_) => Err(type_error(
+            ExprKind::TemplateString(_) | ExprKind::TemplateParts(_) => Err(type_error(
                 span,
                 "string interpolation is not part of the recipe language",
             )),
@@ -695,9 +695,12 @@ pub enum Provenance {
     Holder,
     /// `contract.<c>` or `deployment.<d>`: a manifest-pinned contract.
     Contract,
-    /// A value read from a pinned contract (every read target is pinned), including an
-    /// `attested_by` target.
+    /// A value read from a manifest-pinned contract (`manifest`, `clone_of`, `b20`, or
+    /// transitively `attested_by` a manifest-pinned read).
     PinnedRead,
+    /// A value read from an unpinned `observed()` target: not proven for call arguments or
+    /// `attested_by` witnesses (`E3102` / `E3108`).
+    ObservedRead,
     /// `zero_address()`.
     Zero,
     /// The token of a strategy-declared asset (`self.<asset attr>`, `self.initial.asset`).
@@ -740,6 +743,7 @@ impl Provenance {
             Self::Holder => "the holder",
             Self::Contract => "a pinned contract",
             Self::PinnedRead => "a pinned read",
+            Self::ObservedRead => "an unpinned observed() read",
             Self::Zero => "zero_address()",
             Self::Asset => "an asset's token",
             Self::Declared => "a strategy-declared address",
@@ -826,23 +830,40 @@ impl RecipeType {
         }
     }
 
+    /// Rewrites every [`Provenance::PinnedRead`] leaf inside `self` to `provenance` (used when
+    /// stamping the return type of a provider read according to its [`ProviderPin`]).
+    #[must_use]
+    pub fn with_read_provenance(self, provenance: Provenance) -> Self {
+        match self {
+            Self::Address(Provenance::PinnedRead) => Self::Address(provenance),
+            Self::Asset(Provenance::PinnedRead) => Self::Asset(provenance),
+            Self::List(item) => Self::List(Box::new(item.with_read_provenance(provenance))),
+            Self::Map(key, value) => Self::Map(
+                Box::new(key.with_read_provenance(provenance)),
+                Box::new(value.with_read_provenance(provenance)),
+            ),
+            Self::Tuple(fields) => Self::Tuple(
+                fields
+                    .into_iter()
+                    .map(|(name, ty)| (name, ty.with_read_provenance(provenance)))
+                    .collect(),
+            ),
+            Self::Call(result) => Self::Call(Box::new(result.with_read_provenance(provenance))),
+            other => other,
+        }
+    }
+
     /// Whether a value of this type may stand where `expected` is wanted, without conversion.
     ///
-    /// Provenance is ignored; the numeric types `uint`, `quantity` and `bps` fit one another
-    /// (each is a `U256` at run time, and a fitting value keeps its own type, so a `uint`
-    /// never becomes a `bps`); [`RecipeType::Nothing`] fits anything; two fully named tuples
-    /// fit when they have the same field names, in any order. A fitting value keeps its own
-    /// type (so projections keep reading its own layout), and ABI encoding matches named fields
-    /// by name.
+    /// Provenance is ignored; `uint`, `quantity` and `bps` are distinct numeric units and do NOT
+    /// implicitly fit one another; [`RecipeType::Nothing`] fits anything; two fully named tuples
+    /// fit when they have the same field names, in any order.
     #[must_use]
     pub fn fits(&self, expected: &Self) -> bool {
         match (self, expected) {
             (Self::Nothing, _)
             | (Self::Address(_), Self::Address(_))
-            | (Self::Asset(_), Self::Asset(_))
-            | (Self::Uint | Self::Quantity | Self::Bps, Self::Uint | Self::Quantity | Self::Bps) => {
-                true
-            }
+            | (Self::Asset(_), Self::Asset(_)) => true,
             (Self::List(item), Self::List(want)) => item.fits(want),
             (Self::Map(key, value), Self::Map(want_key, want_value)) => {
                 key.fits(want_key) && value.fits(want_value)
@@ -873,9 +894,6 @@ impl RecipeType {
         Some(match (self, other) {
             (Self::Address(left), Self::Address(right)) => Self::Address(left.join(*right)),
             (Self::Asset(left), Self::Asset(right)) => Self::Asset(left.join(*right)),
-            (Self::Uint | Self::Quantity | Self::Bps, Self::Uint | Self::Quantity | Self::Bps) => {
-                Self::Uint
-            }
             (Self::List(left), Self::List(right)) => Self::List(Box::new(left.unify(right)?)),
             (Self::Map(left_key, left), Self::Map(right_key, right)) => Self::Map(
                 Box::new(left_key.unify(right_key)?),
@@ -927,16 +945,13 @@ impl RecipeType {
         match self {
             Self::Text => Some(Self::Text),
             Self::Address(provenance) => Some(Self::Address(*provenance)),
-            Self::Uint | Self::Quantity | Self::Bps => Some(Self::Uint),
+            Self::Uint => Some(Self::Uint),
             _ => None,
         }
     }
 
-    const fn is_numeric(&self) -> bool {
-        matches!(
-            self,
-            Self::Uint | Self::Quantity | Self::Bps | Self::Nothing
-        )
+    const fn is_arithmetic_numeric(&self) -> bool {
+        matches!(self, Self::Uint | Self::Quantity | Self::Nothing)
     }
 }
 
@@ -1689,7 +1704,15 @@ impl Checker<'_> {
                 format!("`plan.{field}` is not available to this action kind"),
             ));
         }
-        Ok((Slot::Plan(var), RecipeType::Uint))
+        let ty = match var {
+            PlanVar::Amount
+            | PlanVar::Amount0
+            | PlanVar::Amount1
+            | PlanVar::CoupledIncrease
+            | PlanVar::Observed => RecipeType::Quantity,
+            PlanVar::Deadline => RecipeType::Uint,
+        };
+        Ok((Slot::Plan(var), ty))
     }
 
     fn comprehension(&mut self, c: &Comprehension) -> Result<TypedExpr, Diagnostic> {
@@ -1827,7 +1850,7 @@ impl Checker<'_> {
             .iter()
             .zip(args)
             .map(|((_, param), arg)| {
-                coerce(
+                coerce_abi(
                     arg,
                     &RecipeType::of_shape(param, Provenance::PinnedRead),
                     DiagCode::E3101,
@@ -1849,16 +1872,112 @@ impl Checker<'_> {
     }
 }
 
-/// Whether `function` takes `args`, with the implicit coercions.
+/// Whether `function` takes `args`, with the implicit coercions (including `quantity`/`bps` ->
+/// ABI `uint` at the contract boundary).
 fn accepts(function: &AbiFunction, args: &[TypedExpr]) -> bool {
     match &function.inputs {
         AbiShape::Tuple(params) => {
             params.len() == args.len()
                 && params.iter().zip(args).all(|((_, param), arg)| {
-                    can_coerce(arg, &RecipeType::of_shape(param, Provenance::PinnedRead))
+                    can_coerce_abi(arg, &RecipeType::of_shape(param, Provenance::PinnedRead))
                 })
         }
         AbiShape::Scalar(_) | AbiShape::Array(_) | AbiShape::FixedArray(..) => false,
+    }
+}
+
+fn can_coerce_abi(expr: &TypedExpr, target: &RecipeType) -> bool {
+    if can_coerce(expr, target) {
+        return true;
+    }
+    match (&expr.ty, target) {
+        (RecipeType::Quantity | RecipeType::Bps, RecipeType::Uint) => true,
+        (RecipeType::List(item), RecipeType::List(want)) => {
+            matches!(
+                (&**item, &**want),
+                (RecipeType::Quantity | RecipeType::Bps, RecipeType::Uint)
+            )
+        }
+        (RecipeType::Tuple(fields), RecipeType::Tuple(want)) => {
+            if let Node::Tuple(items) = &expr.node {
+                literal_fields(items, want).is_some_and(|pairs| {
+                    pairs.iter().all(|(pos, want_ty)| {
+                        items
+                            .get(*pos)
+                            .is_some_and(|(_, field)| can_coerce_abi(field, want_ty))
+                    })
+                })
+            } else {
+                tuple_pairs(fields, want).is_some_and(|pairs| {
+                    pairs.iter().all(|(f, w)| {
+                        f.fits(w)
+                            || matches!(
+                                (f, w),
+                                (RecipeType::Quantity | RecipeType::Bps, RecipeType::Uint)
+                            )
+                    })
+                })
+            }
+        }
+        _ => false,
+    }
+}
+
+fn coerce_abi(
+    expr: TypedExpr,
+    target: &RecipeType,
+    code: DiagCode,
+) -> Result<TypedExpr, Diagnostic> {
+    if can_coerce(&expr, target) {
+        return coerce(expr, target, code);
+    }
+    if !can_coerce_abi(&expr, target) {
+        return Err(error(
+            code,
+            expr.span,
+            format!("expected `{target}`, found `{}`", expr.ty),
+        ));
+    }
+    match (&expr.ty, target) {
+        (RecipeType::Quantity | RecipeType::Bps, RecipeType::Uint) => Ok(TypedExpr {
+            ty: RecipeType::Uint,
+            ..expr
+        }),
+        (RecipeType::List(_), RecipeType::List(want_item)) => {
+            let span = expr.span;
+            if let Node::List(items) = expr.node {
+                let items = items
+                    .into_iter()
+                    .map(|item| coerce_abi(item, want_item, code))
+                    .collect::<Result<Vec<_>, _>>()?;
+                list(items, span)
+            } else {
+                Ok(TypedExpr {
+                    ty: RecipeType::List(Box::new(RecipeType::Uint)),
+                    ..expr
+                })
+            }
+        }
+        (RecipeType::Tuple(_), RecipeType::Tuple(want)) => {
+            let span = expr.span;
+            if let Node::Tuple(fields) = expr.node {
+                let order = literal_fields(&fields, want)
+                    .ok_or_else(|| error(code, span, format!("expected `{target}`")))?;
+                let mut slots: Vec<Option<(Option<String>, TypedExpr)>> =
+                    fields.into_iter().map(Some).collect();
+                let fields = order
+                    .into_iter()
+                    .filter_map(|(position, want)| {
+                        let (name, field) = slots.get_mut(position)?.take()?;
+                        Some(coerce_abi(field, want, code).map(|field| (name, field)))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(tuple(fields, span))
+            } else {
+                Ok(expr)
+            }
+        }
+        _ => Ok(expr),
     }
 }
 
@@ -2010,13 +2129,24 @@ fn binary(
             RecipeType::Bool,
         ),
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-            (numeric(lhs, op)?, numeric(rhs, op)?, RecipeType::Uint)
+            let (lhs, rhs, out_ty) = match_numeric_pair(lhs, rhs, op)?;
+            if op == BinaryOp::Div && out_ty == RecipeType::Quantity {
+                return Err(type_error(
+                    span,
+                    "implicit `/` on `quantity` is forbidden; use `mul_div` or `mul_div_up`",
+                ));
+            }
+            (lhs, rhs, out_ty)
         }
         BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
             if lhs.ty == RecipeType::Int && rhs.ty == RecipeType::Int {
                 (lhs, rhs, RecipeType::Bool)
+            } else if lhs.ty == RecipeType::Bps || rhs.ty == RecipeType::Bps {
+                let (lhs, rhs) = match_bps_pair(lhs, rhs, op)?;
+                (lhs, rhs, RecipeType::Bool)
             } else {
-                (numeric(lhs, op)?, numeric(rhs, op)?, RecipeType::Bool)
+                let (lhs, rhs, _) = match_numeric_pair(lhs, rhs, op)?;
+                (lhs, rhs, RecipeType::Bool)
             }
         }
         BinaryOp::Eq | BinaryOp::NotEq => {
@@ -2035,16 +2165,54 @@ fn binary(
     })
 }
 
-fn numeric(operand: TypedExpr, op: BinaryOp) -> Result<TypedExpr, Diagnostic> {
-    if operand.ty.is_numeric() || can_coerce(&operand, &RecipeType::Uint) {
-        return coerce(operand, &RecipeType::Uint, DiagCode::E3107);
+fn match_bps_pair(
+    lhs: TypedExpr,
+    rhs: TypedExpr,
+    op: BinaryOp,
+) -> Result<(TypedExpr, TypedExpr), Diagnostic> {
+    if can_coerce(&lhs, &RecipeType::Bps) && can_coerce(&rhs, &RecipeType::Bps) {
+        return Ok((
+            coerce(lhs, &RecipeType::Bps, DiagCode::E3107)?,
+            coerce(rhs, &RecipeType::Bps, DiagCode::E3107)?,
+        ));
     }
     Err(type_error(
-        operand.span,
+        lhs.span,
         format!(
-            "`{}` needs uint operands, not `{}`",
+            "cannot apply `{}` across `{}` and `{}` (basis points cannot mix with other units)",
             op.symbol(),
-            operand.ty
+            lhs.ty,
+            rhs.ty
+        ),
+    ))
+}
+
+fn match_numeric_pair(
+    lhs: TypedExpr,
+    rhs: TypedExpr,
+    op: BinaryOp,
+) -> Result<(TypedExpr, TypedExpr, RecipeType), Diagnostic> {
+    let want = if lhs.ty == RecipeType::Quantity || rhs.ty == RecipeType::Quantity {
+        RecipeType::Quantity
+    } else {
+        RecipeType::Uint
+    };
+    if (lhs.ty.is_arithmetic_numeric() || can_coerce(&lhs, &want))
+        && (rhs.ty.is_arithmetic_numeric() || can_coerce(&rhs, &want))
+        && can_coerce(&lhs, &want)
+        && can_coerce(&rhs, &want)
+    {
+        let lhs = coerce(lhs, &want, DiagCode::E3107)?;
+        let rhs = coerce(rhs, &want, DiagCode::E3107)?;
+        return Ok((lhs, rhs, want));
+    }
+    Err(type_error(
+        lhs.span,
+        format!(
+            "`{}` needs matching numeric operands (`uint` or `quantity`), not `{}` and `{}`",
+            op.symbol(),
+            lhs.ty,
+            rhs.ty
         ),
     ))
 }
@@ -2091,6 +2259,15 @@ fn comparable(
     ))
 }
 
+fn is_numeric_literal_coercible(expr: &TypedExpr, target: &RecipeType) -> bool {
+    matches!(target, RecipeType::Quantity | RecipeType::Bps)
+        && matches!(
+            &expr.node,
+            Node::Literal(Literal::Uint(_) | Literal::Text(_))
+        )
+        && can_coerce(expr, target)
+}
+
 fn conditional(
     condition: TypedExpr,
     then: TypedExpr,
@@ -2098,15 +2275,41 @@ fn conditional(
     span: SourceSpan,
 ) -> Result<TypedExpr, Diagnostic> {
     let condition = expect_bool(condition, "a condition")?;
-    let ty = then.ty.unify(&otherwise.ty).ok_or_else(|| {
-        type_error(
+    let (then, otherwise, ty) = if let Some(ty) = then.ty.unify(&otherwise.ty) {
+        (then, otherwise, ty)
+    } else if is_numeric_literal_coercible(&otherwise, &then.ty) {
+        let otherwise = coerce(otherwise, &then.ty, DiagCode::E3107)?;
+        let ty = then.ty.unify(&otherwise.ty).ok_or_else(|| {
+            type_error(
+                span,
+                format!(
+                    "the branches have different types: `{}` and `{}`",
+                    then.ty, otherwise.ty
+                ),
+            )
+        })?;
+        (then, otherwise, ty)
+    } else if is_numeric_literal_coercible(&then, &otherwise.ty) {
+        let then = coerce(then, &otherwise.ty, DiagCode::E3107)?;
+        let ty = then.ty.unify(&otherwise.ty).ok_or_else(|| {
+            type_error(
+                span,
+                format!(
+                    "the branches have different types: `{}` and `{}`",
+                    then.ty, otherwise.ty
+                ),
+            )
+        })?;
+        (then, otherwise, ty)
+    } else {
+        return Err(type_error(
             span,
             format!(
                 "the branches have different types: `{}` and `{}`",
                 then.ty, otherwise.ty
             ),
-        )
-    })?;
+        ));
+    };
     Ok(TypedExpr {
         ty,
         span,
@@ -2119,6 +2322,27 @@ fn conditional(
 }
 
 fn list(items: Vec<TypedExpr>, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
+    // Allow untyped integer literals (`1`, `"100"`) inside a list literal containing `quantity`
+    // or `bps` elements to adopt that unit, while still refusing non-literal unit mismatches
+    // (such as mixing `snapshot.timestamp` with `self.amount`).
+    let unit_target = items.iter().find_map(|item| match item.ty {
+        RecipeType::Quantity => Some(RecipeType::Quantity),
+        RecipeType::Bps => Some(RecipeType::Bps),
+        _ => None,
+    });
+    let items: Vec<TypedExpr> = match unit_target {
+        Some(target) => items
+            .into_iter()
+            .map(|item| {
+                if is_numeric_literal_coercible(&item, &target) {
+                    coerce(item, &target, DiagCode::E3107)
+                } else {
+                    Ok(item)
+                }
+            })
+            .collect::<Result<_, _>>()?,
+        None => items,
+    };
     let mut element = RecipeType::Nothing;
     for item in &items {
         element = element.unify(&item.ty).ok_or_else(|| {
@@ -2160,13 +2384,17 @@ fn expect_bool(expr: TypedExpr, what: &str) -> Result<TypedExpr, Diagnostic> {
 }
 
 /// Whether [`coerce`] turns `expr` into a `target`.
-fn can_coerce(expr: &TypedExpr, target: &RecipeType) -> bool {
+pub(crate) fn can_coerce(expr: &TypedExpr, target: &RecipeType) -> bool {
     if expr.ty.fits(target) {
         return true;
     }
     match (&expr.node, &expr.ty, target) {
         (_, RecipeType::Asset(_), RecipeType::Address(_))
-        | (_, RecipeType::Address(_), RecipeType::Asset(_)) => true,
+        | (_, RecipeType::Address(_), RecipeType::Asset(_))
+        | (Node::Literal(Literal::Uint(_)), RecipeType::Uint, RecipeType::Quantity) => true,
+        (Node::Literal(Literal::Uint(value)), RecipeType::Uint, RecipeType::Bps) => {
+            *value <= U256::from(10_000u64)
+        }
         (Node::Literal(Literal::Text(text)), _, RecipeType::Uint | RecipeType::Quantity) => {
             decimal(text).is_some()
         }
@@ -2206,10 +2434,14 @@ fn literal_fields<'w>(
 }
 
 /// Inserts the implicit conversions that make `expr` a `target` (design §3.4 "Coercions"):
-/// asset and address in either direction, a decimal string literal to a `uint`, and list and
-/// tuple literals element by element (tuple fields by name). Anything else is refused with
-/// `code`.
-fn coerce(expr: TypedExpr, target: &RecipeType, code: DiagCode) -> Result<TypedExpr, Diagnostic> {
+/// asset and address in either direction, a decimal string literal to a `uint`, an integer literal
+/// to `quantity` or validated `bps` (`0..=10000`), and list and tuple literals element by element
+/// (tuple fields by name). Anything else is refused with `code`.
+pub(crate) fn coerce(
+    expr: TypedExpr,
+    target: &RecipeType,
+    code: DiagCode,
+) -> Result<TypedExpr, Diagnostic> {
     if expr.ty.fits(target) {
         return Ok(expr);
     }
@@ -2222,6 +2454,16 @@ fn coerce(expr: TypedExpr, target: &RecipeType, code: DiagCode) -> Result<TypedE
     }
     let span = expr.span;
     match (expr.node, target) {
+        (Node::Literal(Literal::Uint(number)), RecipeType::Quantity) => Ok(TypedExpr {
+            ty: RecipeType::Quantity,
+            span,
+            node: Node::Literal(Literal::Uint(number)),
+        }),
+        (Node::Literal(Literal::Uint(number)), RecipeType::Bps) => Ok(TypedExpr {
+            ty: RecipeType::Bps,
+            span,
+            node: Node::Literal(Literal::Uint(number)),
+        }),
         (Node::Literal(Literal::Text(text)), RecipeType::Uint | RecipeType::Quantity) => {
             let number = decimal(&text).ok_or_else(|| {
                 error(
@@ -2231,7 +2473,11 @@ fn coerce(expr: TypedExpr, target: &RecipeType, code: DiagCode) -> Result<TypedE
                 )
             })?;
             Ok(TypedExpr {
-                ty: RecipeType::Uint,
+                ty: if *target == RecipeType::Quantity {
+                    RecipeType::Quantity
+                } else {
+                    RecipeType::Uint
+                },
                 span,
                 node: Node::Literal(Literal::Uint(number)),
             })
@@ -2371,8 +2617,9 @@ fn check_type(
 ) -> Result<(), Diagnostic> {
     match ty {
         RecipeType::Address(provenance)
-            if !provenance.is_proven()
-                && !recipients.iter().any(|exempt| matches_path(exempt, path)) =>
+            if !(provenance.is_proven()
+                || (*provenance == Provenance::Declared
+                    && recipients.iter().any(|exempt| matches_path(exempt, path)))) =>
         {
             Err(error(
                 DiagCode::E3108,
@@ -2899,7 +3146,7 @@ mod typecheck {
     #[test]
     fn quote_and_plan_roots() {
         let create = action(TransitionKey::Create);
-        assert_eq!(ty("plan.amount", &create), RecipeType::Uint);
+        assert_eq!(ty("plan.amount", &create), RecipeType::Quantity);
         assert_eq!(ty("plan.deadline", &create), RecipeType::Uint);
         assert_eq!(ty("quote.shares", &create), RecipeType::Uint);
         assert_eq!(code("quote.nope", &create), DiagCode::E2110);
@@ -2925,22 +3172,31 @@ mod typecheck {
             TransitionKey::Destroy,
         ];
         let table = [
-            ("amount", [true, true, true, false, false, false]),
-            ("amount0", [false; 6]),
+            (
+                "amount",
+                RecipeType::Quantity,
+                [true, true, true, false, false, false],
+            ),
+            ("amount0", RecipeType::Quantity, [false; 6]),
             (
                 "coupled_increase",
+                RecipeType::Quantity,
                 [false, false, false, true, false, false],
             ),
-            ("observed", [false, false, false, false, false, true]),
-            ("deadline", [true; 6]),
+            (
+                "observed",
+                RecipeType::Quantity,
+                [false, false, false, false, false, true],
+            ),
+            ("deadline", RecipeType::Uint, [true; 6]),
         ];
-        for (var, available) in table {
+        for (var, expected_ty, available) in table {
             for (kind, available) in kinds.iter().zip(available) {
                 let result = checked(&format!("plan.{var}"), &action(kind.clone()));
                 assert_eq!(
                     result.map(|typed| typed.ty).map_err(|diag| diag.code),
                     if available {
-                        Ok(RecipeType::Uint)
+                        Ok(expected_ty.clone())
                     } else {
                         Err(DiagCode::E4101)
                     },
@@ -2950,7 +3206,10 @@ mod typecheck {
         }
         let mut pair = action(TransitionKey::Increase);
         pair.funding = FundingMode::ClmmPair;
-        assert_eq!(ty("plan.amount0 + plan.amount1", &pair), RecipeType::Uint);
+        assert_eq!(
+            ty("plan.amount0 + plan.amount1", &pair),
+            RecipeType::Quantity
+        );
         let mut pair_decrease = action(TransitionKey::Decrease);
         pair_decrease.funding = FundingMode::ClmmPair;
         assert_eq!(code("plan.amount1", &pair_decrease), DiagCode::E4101);
@@ -3209,7 +3468,7 @@ mod typecheck {
         let create = action(TransitionKey::Create);
         assert_eq!(
             ty("plan.amount > 2 ? plan.amount - 2 : 0", &create),
-            RecipeType::Uint
+            RecipeType::Quantity
         );
         assert_eq!(
             ty(
@@ -3228,7 +3487,7 @@ mod typecheck {
         );
         assert_eq!(
             ty("[self.amount, 1]", &create),
-            RecipeType::List(Box::new(RecipeType::Uint))
+            RecipeType::List(Box::new(RecipeType::Quantity))
         );
         assert_eq!(ty("reversible()", &create), RecipeType::Reversibility);
         assert_eq!(
@@ -3241,7 +3500,7 @@ mod typecheck {
     }
 
     #[test]
-    fn numeric_types_fit_one_another() {
+    fn numeric_units_stay_separated() {
         let mut create = action(TransitionKey::Create);
         create.initial = InitialPolicy::Accepted;
         create.attrs.extend([
@@ -3255,23 +3514,48 @@ mod typecheck {
                 RecipeType::List(Box::new(RecipeType::Quantity)),
             ),
         ]);
+        // Valid same-unit and literal comparisons:
         for expr in [
-            "self.amount == self.share",
             "self.amount != 0",
             "0 == self.share",
-            "self.amount < self.share",
+            "self.share <= 10000",
             "contains(self.quantities, 0)",
             "contains([self.initial.amount], 5)",
+            "plan.amount > 2 ? plan.amount - 2 : 0",
         ] {
-            assert_eq!(ty(expr, &create), RecipeType::Bool, "{expr}");
+            assert!(
+                matches!(ty(expr, &create), RecipeType::Bool | RecipeType::Quantity),
+                "{expr}"
+            );
         }
-        assert_eq!(ty("get(self.amounts, \"k\", 0)", &create), RecipeType::Uint);
+        assert_eq!(
+            ty("get(self.amounts, \"k\", 0)", &create),
+            RecipeType::Quantity
+        );
         assert_eq!(
             ty("get(self.amounts, \"k\", self.amount)", &create),
             RecipeType::Quantity
         );
-        // A `uint` stays a `uint` where a `quantity` is expected: nothing becomes a `bps`.
-        assert_eq!(ty("true ? self.share : 20000", &create), RecipeType::Uint);
+        // Unit violations MUST fail:
+        for bad in [
+            "self.amount == self.share",
+            "self.amount < self.share",
+            "self.share + plan.amount",
+            "self.amount + snapshot.timestamp",
+            "self.amount / 2",
+            "true ? self.share : 20000",
+        ] {
+            assert_eq!(
+                code(bad, &create),
+                DiagCode::E3107,
+                "expected E3107 for {bad}"
+            );
+        }
+        assert!(!RecipeType::Uint.fits(&RecipeType::Bps));
+        assert!(!RecipeType::Bps.fits(&RecipeType::Uint));
+        assert!(!RecipeType::Quantity.fits(&RecipeType::Bps));
+        assert!(!RecipeType::Uint.fits(&RecipeType::Quantity));
+        assert!(!RecipeType::Quantity.fits(&RecipeType::Uint));
     }
 
     #[test]

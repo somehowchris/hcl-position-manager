@@ -86,7 +86,8 @@ pub use read::{AbiValue, ReadBatch, ReadCall, ReadCallId, ReadKind, ReadOutcome,
 pub use receipt::{IdBindingRule, OutputRule, Proceed, ReceiptRules, YieldRule};
 pub use resource::{
     AbsorbsDecl, Accrual, AttrKind, AttrRole, AttrSpec, DestroyMode, Discovery, FundingMode,
-    Fungibility, IdentityKind, InitialPolicy, ResourceSpec, ResourceSpecs, TransitionKey,
+    Fungibility, IdentityKind, InitialPolicy, MinChange, ResourceSpec, ResourceSpecs,
+    TransitionKey,
 };
 pub use state::{
     ApplyRun, BindingIdentity, BindingOrigin, BindingRecord, DropReason, EarmarkKind,
@@ -620,6 +621,7 @@ mod strategies {
             UnavailableReason::ArchiveUnavailable,
             UnavailableReason::ViewCallReverted,
             UnavailableReason::MissingWitness,
+            UnavailableReason::CodePin,
         ])
     }
 }

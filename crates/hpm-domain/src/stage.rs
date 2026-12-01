@@ -546,6 +546,8 @@ pub enum UnavailableReason {
     ViewCallReverted,
     /// Missing state witness in offline simulation mode.
     MissingWitness,
+    /// Dynamic target failed its inclusion-time code pin (`E6101`).
+    CodePin,
 }
 
 /// Error returned when [`Known::accept_stale`] refuses to promote an observation.

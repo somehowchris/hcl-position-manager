@@ -1258,15 +1258,155 @@ pub(crate) fn validate_canonical_relative_path(rel: &str) -> Result<Vec<&str>, S
     Ok(segments)
 }
 
+/// Maximum size of a confined module, ABI, or bytecode file read from disk (16 MiB).
+const MAX_CONFINED_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Structured error from [`read_confined_regular_file_bytes`] distinguishing missing files from
+/// symlink/traversal violations so callers never fall through on security rejections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConfinedReadError {
+    /// Target file or parent directory does not exist (`ENOENT`).
+    NotFound(String),
+    /// Non-canonical path, traversal (`..`), symlink (`ELOOP`), or non-regular file rejected.
+    SymlinkOrTraversal(String),
+    /// File exceeded [`MAX_CONFINED_FILE_BYTES`].
+    TooLarge(String),
+    /// Any other I/O or platform error.
+    Other(String),
+}
+
+impl core::fmt::Display for ConfinedReadError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotFound(m)
+            | Self::SymlinkOrTraversal(m)
+            | Self::TooLarge(m)
+            | Self::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+/// Top-level `module "<alias>" { source = "...", version = "...", sha256 = "..." }` declaration
+/// exported for schema 2.0.0 provider loading (`design §3.2`, PR-16/PR-17).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ModuleAliasDecl {
+    /// Alias label declared on the `module` block.
+    pub alias: String,
+    /// Workspace-relative canonical module source path.
+    pub source: String,
+    /// Optional declared semantic version string (checked against `protocols/manifest.toml` in v2).
+    pub version: Option<(String, SourceSpan)>,
+    /// Required SHA-256 content pin (`sha256:...`), if validly parsed.
+    pub sha256: Option<(B256, SourceSpan)>,
+    /// Span of the `module` block.
+    pub span: SourceSpan,
+    /// Span of the `source` attribute.
+    pub source_span: SourceSpan,
+}
+
+fn extract_optional_module_str(
+    arena: &AstArena,
+    block: &crate::ast::BlockNode,
+    alias: &str,
+    attr_name: &str,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<(String, SourceSpan)> {
+    let attr = arena.find_attr(block, attr_name)?;
+    let expr = arena.get_expr(attr.value)?;
+    if let ExprKind::String(sym) = expr.kind {
+        arena.resolve(sym).map(|s| (String::from(s), expr.span))
+    } else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!("`module \"{alias}\"` `{attr_name}` must be a string literal"),
+            )
+            .with_span(expr.span),
+        );
+        None
+    }
+}
+
+/// Extracts the top-level module alias map (`alias -> ModuleAliasDecl`) from a parsed strategy AST,
+/// rejecting duplicate aliases with `E2001` and missing/non-literal attributes with `E1003`/`E3004`.
+pub(crate) fn extract_module_alias_map(
+    arena: &AstArena,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> BTreeMap<String, ModuleAliasDecl> {
+    let mut aliases: BTreeMap<String, ModuleAliasDecl> = BTreeMap::new();
+    for block in arena
+        .blocks(&arena.top_blocks)
+        .filter(|b| b.kind == BlockKind::Module)
+    {
+        let Some((alias, label_span)) = require_single_label(arena, block, "module", diagnostics)
+        else {
+            continue;
+        };
+        if let Some(prev) = aliases.get(alias) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E2001,
+                    format!("duplicate `module` alias `{alias}`"),
+                )
+                .with_span(label_span)
+                .with_label(DiagnosticLabel {
+                    span: label_span,
+                    message: "redeclared here".to_owned(),
+                    is_primary: true,
+                })
+                .with_label(DiagnosticLabel {
+                    span: prev.span,
+                    message: "first declared here".to_owned(),
+                    is_primary: false,
+                }),
+            );
+            continue;
+        }
+        if arena.find_attr(block, "source").is_none() {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E1003,
+                    format!("`module \"{alias}\"` requires a `source` string literal"),
+                )
+                .with_span(block.ident_span),
+            );
+            continue;
+        }
+        let Some((src_str, source_span)) =
+            extract_optional_module_str(arena, block, alias, "source", diagnostics)
+        else {
+            continue;
+        };
+        let version = extract_optional_module_str(arena, block, alias, "version", diagnostics);
+        let sha256 = extract_optional_module_str(arena, block, alias, "sha256", diagnostics)
+            .and_then(|(raw, span)| {
+                parse_b256_literal(&raw, "sha256", span, diagnostics).map(|digest| (digest, span))
+            });
+        aliases.insert(
+            String::from(alias),
+            ModuleAliasDecl {
+                alias: String::from(alias),
+                source: src_str,
+                version,
+                sha256,
+                span: block.span,
+                source_span,
+            },
+        );
+    }
+    aliases
+}
+
 /// Resolves and reads `rel` beneath `base_dir` (or current working directory if `None`) using
 /// TOCTOU-free directory-relative `openat` + `O_NOFOLLOW` + `fstat` on Unix (`R3-M8`), rejecting
 /// non-canonical relative paths, symlinks in the base dir, ANY intermediate directory, or the
-/// leaf file, and non-regular files (directories, FIFOs, sockets, devices).
+/// leaf file, non-regular files, and files exceeding [`MAX_CONFINED_FILE_BYTES`].
 pub(crate) fn read_confined_regular_file_bytes(
     base_dir: Option<&Path>,
     rel: &str,
-) -> Result<Vec<u8>, String> {
-    let segments = validate_canonical_relative_path(rel)?;
+) -> Result<Vec<u8>, ConfinedReadError> {
+    let segments =
+        validate_canonical_relative_path(rel).map_err(ConfinedReadError::SymlinkOrTraversal)?;
     read_confined_segments_bytes(base_dir, rel, &segments)
 }
 
@@ -1275,18 +1415,28 @@ fn read_confined_segments_bytes(
     base_dir: Option<&Path>,
     rel: &str,
     segments: &[&str],
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ConfinedReadError> {
     use std::fs::File;
     use std::io::Read as _;
 
     use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+    use rustix::io::Errno;
+
+    let classify_errno = |err: Errno, detail: String| match err {
+        Errno::NOENT => ConfinedReadError::NotFound(detail),
+        Errno::LOOP | Errno::NOTDIR => ConfinedReadError::SymlinkOrTraversal(detail),
+        _ => ConfinedReadError::Other(detail),
+    };
 
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut dir_fd = match base_dir {
         Some(root) => openat(CWD, root, dir_flags, Mode::empty()).map_err(|err| {
-            format!(
-                "failed to open base directory `{}` without following symlinks: {err}",
-                root.display()
+            classify_errno(
+                err,
+                format!(
+                    "failed to open base directory `{}` without following symlinks: {err}",
+                    root.display()
+                ),
             )
         })?,
         None => openat(
@@ -1295,32 +1445,50 @@ fn read_confined_segments_bytes(
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|err| format!("failed to open working directory: {err}"))?,
+        .map_err(|err| {
+            ConfinedReadError::Other(format!("failed to open working directory: {err}"))
+        })?,
     };
 
     let Some((leaf, parents)) = segments.split_last() else {
-        return Err(format!("empty relative path `{rel}` rejected"));
+        return Err(ConfinedReadError::SymlinkOrTraversal(format!(
+            "empty relative path `{rel}` rejected"
+        )));
     };
     for seg in parents {
         dir_fd = openat(&dir_fd, *seg, dir_flags, Mode::empty()).map_err(|err| {
-            format!(
-                "confined directory open rejected component `{seg}` while resolving `{rel}`: {err}"
+            classify_errno(
+                err,
+                format!(
+                    "confined directory open rejected component `{seg}` while resolving `{rel}`: {err}"
+                ),
             )
         })?;
     }
 
     let leaf_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let file_fd = openat(&dir_fd, *leaf, leaf_flags, Mode::empty())
-        .map_err(|err| format!("confined file open rejected `{rel}`: {err}"))?;
-    let stat = fstat(&file_fd).map_err(|err| format!("failed to fstat `{rel}`: {err}"))?;
+    let file_fd = openat(&dir_fd, *leaf, leaf_flags, Mode::empty()).map_err(|err| {
+        classify_errno(err, format!("confined file open rejected `{rel}`: {err}"))
+    })?;
+    let stat = fstat(&file_fd)
+        .map_err(|err| ConfinedReadError::Other(format!("failed to fstat `{rel}`: {err}")))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(format!("path `{rel}` is not a regular file"));
+        return Err(ConfinedReadError::SymlinkOrTraversal(format!(
+            "path `{rel}` is not a regular file"
+        )));
     }
 
-    let mut file = File::from(file_fd);
+    let limit_plus_one =
+        u64::try_from(MAX_CONFINED_FILE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut file = File::from(file_fd).take(limit_plus_one);
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)
-        .map_err(|err| format!("failed reading `{rel}`: {err}"))?;
+        .map_err(|err| ConfinedReadError::Other(format!("failed reading `{rel}`: {err}")))?;
+    if buf.len() > MAX_CONFINED_FILE_BYTES {
+        return Err(ConfinedReadError::TooLarge(format!(
+            "file `{rel}` exceeds maximum allowed size of {MAX_CONFINED_FILE_BYTES} bytes"
+        )));
+    }
     Ok(buf)
 }
 
@@ -1329,10 +1497,10 @@ fn read_confined_segments_bytes(
     _base_dir: Option<&Path>,
     rel: &str,
     _segments: &[&str],
-) -> Result<Vec<u8>, String> {
-    Err(format!(
+) -> Result<Vec<u8>, ConfinedReadError> {
+    Err(ConfinedReadError::Other(format!(
         "cannot read `{rel}`: TOCTOU-free O_NOFOLLOW directory-relative open requires Unix; use in-memory RegistryOnly modules on non-Unix targets"
-    ))
+    )))
 }
 
 fn read_safe_module_file(

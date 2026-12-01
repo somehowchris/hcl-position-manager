@@ -74,6 +74,7 @@ pub fn run(
             ProtocolModuleKind::Catalog => {
                 catalog_modules_count = catalog_modules_count.saturating_add(1);
             }
+            ProtocolModuleKind::Provider => {}
         }
         for slug in &entry.protocols {
             protocols_set.insert(String::from(slug.as_str()));
@@ -158,6 +159,7 @@ pub fn run(
             ProtocolModuleKind::Archetype => "archetype",
             ProtocolModuleKind::Protocol => "protocol",
             ProtocolModuleKind::Catalog => "catalog",
+            ProtocolModuleKind::Provider => "provider",
         };
         let sha_short: String = entry.sha256.chars().take(12).collect();
         let proto_summary = if entry.protocols.is_empty() {

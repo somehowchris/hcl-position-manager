@@ -1044,7 +1044,8 @@ mod tests {
     fn checked_u256_arithmetic() {
         assert_eq!(value("7 / 2"), uint(3));
         assert_eq!(value("5 - 5"), uint(0));
-        assert_eq!(value("\"10\" * 3 + plan.amount"), uint(530));
+        assert_eq!(value("\"10\" * 3 + 500"), uint(530));
+        assert_eq!(value("plan.amount + \"30\""), uint(530));
         assert_eq!(
             failure("max_uint256() + 1"),
             RecipeError::Overflow { op: "+" }
