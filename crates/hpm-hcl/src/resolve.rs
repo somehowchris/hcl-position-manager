@@ -14,29 +14,33 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, U256};
 use hpm_domain::{
-    BlockRef, Bps, Chain, DiagCode, MandateV2, MetamorphicPolicy, ResourceAddress,
+    AssetId, BlockRef, Bps, Chain, DiagCode, MandateV2, MetamorphicPolicy, ResourceAddress,
     UnavailableReason,
 };
 use hpm_execution_ir::model::{
-    AmountSource, ApprovalSpec, AttrKind, AttrName, BucketId, ChangeReason, CodeIdentity,
-    DesiredResource, Enforced, FlowAmount, FlowSpec, GateOutcome, Observed, ObservedState,
-    PreconditionOutcome, ReadBatch, ReadCall, ReadCallId, ReadEntry, ReadOutcome, ReadResult,
-    ReadValues, ReceiptRules, RecipeHandle, RequestQuantity, ResolvedTransition,
-    ResourceObservation, TransitionKey, TransitionRequest, YieldAsset, YieldSpec,
+    AbiValue, AmountSource, ApprovalSpec, AttrKind, AttrName, BucketId, ChangeReason, CodeIdentity,
+    DesiredResource, Enforced, FlowAmount, FlowSpec, GateOutcome, IdBindingRule, Observed,
+    ObservedState, PreconditionOutcome, RateKind, ReadBatch, ReadCall, ReadCallId, ReadEntry,
+    ReadOutcome, ReadResult, ReadValues, ReceiptRules, RecipeHandle, RequestQuantity,
+    ResolvedTransition, ResourceObservation, TransitionKey, TransitionRequest, YieldAsset,
+    YieldClass, YieldRule, YieldSpec,
 };
 
 use crate::observe::{
     ActionScopeCtx, PinRequirement, PinStepOutcome, VerifiedPinKey, asset_address,
     build_contract_maps, collect_provider_call_quote_deps, copy_attr_name, copy_read_map,
-    copy_transition_key, copy_type_ref, decode_call_outcome, desired_attrs_to_recipe,
-    enqueue_pin_reads_or_record, evaluate_pin_step, expr_uses_plan_var, holder_address,
-    lookup_verified_pin, prepare_call_and_pin, prepare_provider_eth_call,
+    copy_resource_address, copy_transition_key, copy_type_ref, decode_call_outcome,
+    desired_attrs_to_recipe, enqueue_pin_reads_or_record, evaluate_pin_step, expr_uses_plan_var,
+    holder_address, lookup_verified_pin, prepare_call_and_pin, prepare_provider_eth_call,
     primary_observed_quantity, read_entry_unavailable_reason, recipe_error_to_unavailable,
     record_verified_pin, validate_and_dedup_results,
 };
-use crate::provider::{CompiledProvider, CompiledResource, ProviderAction, YieldEnforcementMode};
+use crate::provider::{
+    CompiledProvider, CompiledResource, ProviderAction, YieldAssetForm, YieldEnforcementMode,
+    copy_event,
+};
 use crate::recipe::{
-    Node, PlanValues, PlanVar, RecipeError, RecipeValue, Scope, Slot, TypedExpr, eval,
+    MapKey, Node, PlanValues, PlanVar, RecipeError, RecipeValue, Scope, Slot, TypedExpr, eval,
 };
 use crate::v2::CompiledStrategy;
 
@@ -681,20 +685,21 @@ pub(crate) fn recompute_read_call_ids(
     };
     let scope = ctx.to_scope();
     for read_spec in &obs_recipe.reads {
+        if read_spec.for_each.is_some() {
+            continue;
+        }
+        let Some(call_spec) = read_spec.call() else {
+            continue;
+        };
         if !matches!(
             reads.get(read_spec.name.as_str()),
             Some(ReadEntry::Single(Observed::Known(_)))
         ) {
             continue;
         }
-        if let Ok((_, eth_call)) = prepare_provider_eth_call(
-            &read_spec.call,
-            provider,
-            desired.chain,
-            &scope,
-            reads,
-            None,
-        ) {
+        if let Ok((_, eth_call)) =
+            prepare_provider_eth_call(call_spec, provider, desired.chain, &scope, reads, None)
+        {
             out.insert(String::from(read_spec.name.as_str()), eth_call.id);
         }
     }
@@ -737,13 +742,17 @@ fn collect_ready_pre_route_quotes(active: &ActiveRequest<'_>) -> Vec<usize> {
             continue;
         };
         // Skip quotes whose plan variable is unavailable pre-route (e.g. bucket-funded increase).
-        if active.plan.amount.is_none()
-            && (expr_uses_plan_var(&quote_spec.call.call, PlanVar::Amount)
+        let needs_unbound = |var: PlanVar| {
+            expr_uses_plan_var(&quote_spec.call.call, var)
                 || quote_spec
                     .call
                     .target
                     .as_ref()
-                    .is_some_and(|t| expr_uses_plan_var(t, PlanVar::Amount)))
+                    .is_some_and(|t| expr_uses_plan_var(t, var))
+        };
+        if (active.plan.amount.is_none() && needs_unbound(PlanVar::Amount))
+            || (active.plan.amount0.is_none() && needs_unbound(PlanVar::Amount0))
+            || (active.plan.amount1.is_none() && needs_unbound(PlanVar::Amount1))
         {
             continue;
         }
@@ -781,11 +790,44 @@ fn unavailable_quote_dependency(
     fallback
 }
 
+fn eval_active_vars(
+    active: &ActiveRequest<'_>,
+    max_slippage_bps: Bps,
+    quotes: &ReadValues,
+) -> BTreeMap<String, RecipeValue> {
+    let mut vars_map: BTreeMap<String, RecipeValue> = BTreeMap::new();
+    let observe_vars = active
+        .resource
+        .observation(active.chain)
+        .map_or(&[][..], |o| o.vars.as_slice());
+    for (name, expr) in observe_vars.iter().chain(active.action.vars.iter()) {
+        let ctx = ActionScopeCtx {
+            holder: active.holder,
+            block: &active.block,
+            max_slippage_bps,
+            desired: active.desired,
+            attrs: &active.attrs,
+            contracts: &active.contracts,
+            deployments: &active.deployments,
+            reads: &active.res_obs.reads,
+            quotes: Some(quotes),
+            vars: Some(&vars_map),
+            plan: active.plan,
+        };
+        if let Ok(val) = eval(expr, &ctx.to_scope()) {
+            vars_map.insert(String::from(name.as_str()), val);
+        }
+    }
+    vars_map
+}
+
 fn resolve_active(
     mut active: ActiveRequest<'_>,
     max_slippage_bps: Bps,
 ) -> Result<ResolvedTransition, ResolveError> {
     let quotes = ReadValues::from(std::mem::take(&mut active.resolved_quotes));
+    let vars_map = eval_active_vars(&active, max_slippage_bps, &quotes);
+
     let ctx = ActionScopeCtx {
         holder: active.holder,
         block: &active.block,
@@ -796,7 +838,7 @@ fn resolve_active(
         deployments: &active.deployments,
         reads: &active.res_obs.reads,
         quotes: Some(&quotes),
-        vars: None,
+        vars: Some(&vars_map),
         plan: active.plan,
     };
     let scope = ctx.to_scope();
@@ -810,10 +852,22 @@ fn resolve_active(
     };
 
     let consumes = resolve_consumes(&active, &scope, bucket_id)?;
-    let yields = resolve_yields(active.action, &scope, bucket_id)?;
+    let mut yields = resolve_yields(active.action, &scope, bucket_id)?;
     let approvals = resolve_approvals(active.action, &scope, bucket_id)?;
     let preconditions =
         resolve_early_preconditions(active.action, &scope, &active.res_obs.reads, &quotes);
+    let receipt_rules = resolve_receipt_rules(&active, &scope)?;
+    for idx in 0..receipt_rules.yields.len() {
+        let rule_idx = u16::try_from(idx).map_err(|_| ResolveError::InvalidOutput {
+            field: "yields_discovered",
+        })?;
+        yields.push(YieldSpec {
+            asset: YieldAsset::Discovered { rule: rule_idx },
+            class: YieldClass::Discovered,
+            enforced: Enforced::None,
+            rate: RateKind::Variable,
+        });
+    }
 
     let RecipeValue::Reversibility(reversibility) = eval(&active.action.reversibility, &scope)?
     else {
@@ -846,10 +900,225 @@ fn resolve_active(
         followed_by,
         completion: active.action.completion,
         reversibility,
-        receipt_rules: ReceiptRules::default(),
+        receipt_rules,
         gas_hint: active.action.gas_hint,
         recipe,
     })
+}
+
+fn resolve_receipt_rules(
+    active: &ActiveRequest<'_>,
+    scope: &Scope<'_>,
+) -> Result<ReceiptRules, ResolveError> {
+    let binds = active.action.binds.as_ref().map(|b| IdBindingRule {
+        emitter: b.emitter,
+        to: active.holder,
+    });
+
+    let mut yields = Vec::with_capacity(active.action.yields_discovered.len());
+    for yd in &active.action.yields_discovered {
+        let (emitters, origin_keys) = resolve_yield_emitters(&yd.emitters, scope)?;
+
+        let mut filter = Vec::with_capacity(yd.filter.len());
+        for (field_name, expr) in &yd.filter {
+            let val = eval(expr, scope)?;
+            let abi_val = recipe_value_to_abi_filter(&val).ok_or(ResolveError::InvalidOutput {
+                field: "yields_discovered.filter",
+            })?;
+            filter.push((String::from(field_name.as_str()), abi_val));
+        }
+
+        let resolved_asset = resolve_yield_asset_form(&yd.asset_form, active, &origin_keys);
+
+        yields.push(YieldRule {
+            source: copy_resource_address(&active.request.resource),
+            policy: None,
+            event: copy_event(&yd.event),
+            emitters,
+            filter,
+            asset_field: resolved_asset.asset_field,
+            amount_field: String::from(yd.amount_field.as_str()),
+            native_alias: resolved_asset.native_alias,
+            program_assets: resolved_asset.program_assets,
+        });
+    }
+
+    Ok(ReceiptRules {
+        binds,
+        yields,
+        outputs: Vec::new(),
+    })
+}
+
+type ResolvedEmitters = (BTreeMap<Address, Address>, BTreeMap<Address, String>);
+
+struct ResolvedYieldAsset {
+    asset_field: Option<String>,
+    native_alias: Option<Address>,
+    program_assets: BTreeMap<(Address, U256), AssetId>,
+}
+
+fn resolve_yield_emitters(
+    expr: &TypedExpr,
+    scope: &Scope<'_>,
+) -> Result<ResolvedEmitters, ResolveError> {
+    let mut emitters: BTreeMap<Address, Address> = BTreeMap::new();
+    let mut origin_keys: BTreeMap<Address, String> = BTreeMap::new();
+    match eval(expr, scope)? {
+        RecipeValue::Map(entries) => {
+            for (k, v) in entries {
+                let emitter_addr = match k {
+                    MapKey::Address(a) => a,
+                    MapKey::Text(s) => {
+                        s.parse::<Address>()
+                            .map_err(|_| ResolveError::InvalidOutput {
+                                field: "yields_discovered.emitters",
+                            })?
+                    }
+                    MapKey::Uint(_) => {
+                        return Err(ResolveError::InvalidOutput {
+                            field: "yields_discovered.emitters",
+                        });
+                    }
+                };
+                let (origin_addr, origin_str) = match v {
+                    RecipeValue::Address(a) => (a, a.to_checksum(None)),
+                    RecipeValue::Asset(a) => {
+                        let addr = asset_address(a).ok_or(ResolveError::InvalidOutput {
+                            field: "yields_discovered.emitters",
+                        })?;
+                        (addr, addr.to_checksum(None))
+                    }
+                    RecipeValue::Text(s) => {
+                        let addr = s.parse::<Address>().unwrap_or(Address::ZERO);
+                        (addr, s)
+                    }
+                    _ => {
+                        return Err(ResolveError::InvalidOutput {
+                            field: "yields_discovered.emitters",
+                        });
+                    }
+                };
+                emitters.insert(emitter_addr, origin_addr);
+                origin_keys.insert(emitter_addr, origin_str);
+            }
+        }
+        RecipeValue::Tuple(fields) if fields.is_empty() => {}
+        _ => {
+            return Err(ResolveError::InvalidOutput {
+                field: "yields_discovered.emitters",
+            });
+        }
+    }
+    Ok((emitters, origin_keys))
+}
+
+fn resolve_yield_asset_form(
+    form: &YieldAssetForm,
+    active: &ActiveRequest<'_>,
+    origin_keys: &BTreeMap<Address, String>,
+) -> ResolvedYieldAsset {
+    match form {
+        YieldAssetForm::LogEmitter => ResolvedYieldAsset {
+            asset_field: None,
+            native_alias: None,
+            program_assets: BTreeMap::new(),
+        },
+        YieldAssetForm::LogField(field) => ResolvedYieldAsset {
+            asset_field: Some(String::from(field.as_str())),
+            native_alias: None,
+            program_assets: BTreeMap::new(),
+        },
+        YieldAssetForm::NativeIf {
+            field,
+            wrapped_map_read,
+        } => {
+            let mut alias: Option<Address> = None;
+            if let Some(ReadEntry::Keyed(map)) = active.res_obs.reads.get(wrapped_map_read.as_str())
+            {
+                for orig_key in origin_keys.values() {
+                    if let Some(Observed::Known(AbiValue::Address(addr))) =
+                        map.get(orig_key.as_str())
+                    {
+                        alias = Some(*addr);
+                        break;
+                    }
+                }
+                if alias.is_none() {
+                    for obs in map.values() {
+                        if let Observed::Known(AbiValue::Address(addr)) = obs {
+                            alias = Some(*addr);
+                            break;
+                        }
+                    }
+                }
+            }
+            ResolvedYieldAsset {
+                asset_field: Some(String::from(field.as_str())),
+                native_alias: alias,
+                program_assets: BTreeMap::new(),
+            }
+        }
+        YieldAssetForm::ProgramTable {
+            table_read,
+            program_id_field,
+            asset_component,
+        } => {
+            let mut programs: BTreeMap<(Address, U256), AssetId> = BTreeMap::new();
+            if let Some(ReadEntry::Keyed(table)) = active.res_obs.reads.get(table_read.as_str()) {
+                for (emitter_addr, orig_key) in origin_keys {
+                    let prefix = format!("{orig_key}/");
+                    for (entry_key, obs) in table {
+                        let Some(pid_str) = entry_key.strip_prefix(prefix.as_str()) else {
+                            continue;
+                        };
+                        let Ok(pid) = U256::from_str_radix(pid_str, 10) else {
+                            continue;
+                        };
+                        let Observed::Known(val) = obs else {
+                            continue;
+                        };
+                        let token_addr = match (asset_component.as_deref(), val) {
+                            (None, AbiValue::Address(addr)) => Some(*addr),
+                            (Some(comp), AbiValue::Tuple(fields)) => fields
+                                .iter()
+                                .find(|(n, _)| n.as_deref() == Some(comp))
+                                .and_then(|(_, v)| match v {
+                                    AbiValue::Address(addr) => Some(*addr),
+                                    _ => None,
+                                }),
+                            _ => None,
+                        };
+                        if let Some(token) = token_addr {
+                            programs
+                                .insert((*emitter_addr, pid), AssetId::erc20(active.chain, token));
+                        }
+                    }
+                }
+            }
+            ResolvedYieldAsset {
+                asset_field: Some(String::from(program_id_field.as_str())),
+                native_alias: None,
+                program_assets: programs,
+            }
+        }
+    }
+}
+
+fn recipe_value_to_abi_filter(val: &RecipeValue) -> Option<AbiValue> {
+    match val {
+        RecipeValue::Bool(b) => Some(AbiValue::Bool(*b)),
+        RecipeValue::Uint(u) => Some(AbiValue::Uint(*u, 256)),
+        RecipeValue::Int(i) => Some(AbiValue::Int(*i, 256)),
+        RecipeValue::Address(a) => Some(AbiValue::Address(*a)),
+        RecipeValue::Asset(a) => asset_address(*a).map(AbiValue::Address),
+        RecipeValue::FixedBytes(b, n) => Some(AbiValue::FixedBytes(*b, *n)),
+        RecipeValue::Bytes(b) => Some(AbiValue::Bytes(alloy_primitives::Bytes::copy_from_slice(
+            b.as_ref(),
+        ))),
+        RecipeValue::Text(s) => Some(AbiValue::Text(String::from(s.as_str()))),
+        _ => None,
+    }
 }
 
 fn resolve_consumes(

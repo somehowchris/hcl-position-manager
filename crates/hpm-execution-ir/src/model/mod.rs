@@ -41,6 +41,7 @@ pub mod observed;
 pub mod plan;
 pub mod read;
 pub mod receipt;
+pub mod receipt_decode;
 pub mod resource;
 pub mod serde_pairs;
 pub mod state;
@@ -74,9 +75,9 @@ pub use intent::{
 pub use inventory::{Free, Inventory, InventoryEntry, InventoryHold, InventoryKey, ReservePolicy};
 pub use observed::{
     AbsorbTarget, AccountObservation, CanaryProbe, CanaryRead, ChainObservation, ChainRulesProbe,
-    CodeIdentity, CustomDrift, Holding, NftCustody, Observed, ObservedAttr, ObservedState,
-    ObservedWeights, PrecompileClass, PriceSource, ReadEntry, ReadValues, ReferencePrice,
-    ResourceObservation,
+    CodeIdentity, CustomDrift, Holding, ManifestProxyEvidence, NftCustody, Observed, ObservedAttr,
+    ObservedState, ObservedWeights, PrecompileClass, PriceSource, ReadEntry, ReadValues,
+    ReferencePrice, ResourceObservation, VerifiedDiamondFacet,
 };
 pub use plan::{
     Credit, HolderRef, PlanInputs, RouteAnswer, RouteAnswers, RouteQuery, RouteQueryId,
@@ -84,6 +85,7 @@ pub use plan::{
 };
 pub use read::{AbiValue, ReadBatch, ReadCall, ReadCallId, ReadKind, ReadOutcome, ReadResult};
 pub use receipt::{IdBindingRule, OutputRule, Proceed, ReceiptRules, YieldRule};
+pub use receipt_decode::{DecodableLog, DecodeError, DecodedLogs, SwapSurplus, decode_logs};
 pub use resource::{
     AbsorbsDecl, Accrual, AttrKind, AttrRole, AttrSpec, DestroyMode, Discovery, FundingMode,
     Fungibility, IdentityKind, InitialPolicy, MinChange, ResourceSpec, ResourceSpecs,
@@ -358,6 +360,7 @@ macro_rules! canonical_keys {
 
 canonical_keys!(
     u8,
+    VerifiedDiamondFacet,
     u16,
     u32,
     u64,

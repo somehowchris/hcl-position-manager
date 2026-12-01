@@ -1596,6 +1596,10 @@ mod tests {
             },
             abi: Arc::new(abi),
             proxy_mode: ProxyVerificationMode::None,
+            implementation_address: None,
+            beacon_address: None,
+            beacon_codehash: None,
+            first_block: None,
             commitment_digest: B256::ZERO,
             span: SourceSpan::new(FileId(0), 0, 0),
         };
