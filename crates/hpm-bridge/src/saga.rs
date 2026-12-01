@@ -20,6 +20,7 @@ use std::fmt;
 use std::path::Path;
 
 use alloy_consensus::{Signed, TxEip1559};
+use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, TxKind, U256, keccak256};
 use hpm_domain::{
     AssetId, AssetKind, AsyncExecutionStrategy, BoundaryId, CanonicalWriter, Chain, ExecutionId,
@@ -372,6 +373,10 @@ pub struct ActiveSubmissionClaimRecord {
     /// `verify_and_commit_post_async_settled` verifies EVERY hash directly from this row!
     #[serde(default)]
     pub bound_tx_hashes: Vec<B256>,
+    /// Exact destination transaction nonces bound alongside `bound_tx_hashes` so canonical
+    /// nonce-supersession recovery can verify `finalized_nonce > max(bound_nonces)` cleanly.
+    #[serde(default)]
+    pub bound_nonces: Vec<u64>,
     /// Cryptographic envelope authentication bit (`R5-M2`).
     ///
     /// Set to `true` EXCLUSIVELY by [`CrossChainSagaStore::bind_submission_claim_envelopes`],
@@ -1027,12 +1032,17 @@ impl CrossChainSagaStore {
         }
 
         self.mutate_saga(saga_id, |rec| {
-            if rec.state != SagaState::Created {
+            if !matches!(
+                rec.state,
+                SagaState::Created | SagaState::SourceBroadcasted | SagaState::SourceReorged
+            ) {
                 return Err(BridgeError::IllegalSagaTransition {
                     saga_id,
                     from: rec.state,
                     attempted: "record_source_broadcasted",
-                    detail: Cow::Borrowed("source broadcast requires Created state"),
+                    detail: Cow::Borrowed(
+                        "source broadcast/RBF requires Created, SourceBroadcasted, or SourceReorged state",
+                    ),
                 });
             }
             rec.state = SagaState::SourceBroadcasted;
@@ -2050,7 +2060,9 @@ impl CrossChainSagaStore {
                     now_unix_secs,
                 )?;
                 validate_claim_record_matches_auth(&stored, &auth)?;
-                if let Some(bytes) = stage_bound_claim_update(&mut stored, &auth.tx_hashes)? {
+                if let Some(bytes) =
+                    stage_bound_claim_update(&mut stored, &auth.tx_hashes, &auth.nonces)?
+                {
                     staged.push((saga_id, bytes));
                 }
             }
@@ -2170,6 +2182,7 @@ impl CrossChainSagaStore {
                 validate_claim_record_matches_auth(&stored, &auth)?;
                 if stored.bound_tx_hashes.is_empty() {
                     stored.bound_tx_hashes = Vec::from(auth.tx_hashes.as_slice());
+                    stored.bound_nonces = Vec::from(auth.nonces.as_slice());
                     stored.envelopes_authenticated = true;
                     staged.push((saga_id, serialize_json(&stored)?));
                 } else if !stored.envelopes_authenticated
@@ -2266,6 +2279,7 @@ impl CrossChainSagaStore {
                     )?;
                     validate_claim_record_matches_auth(&stored, &auth)?;
                     stored.bound_tx_hashes = Vec::from(auth.tx_hashes.as_slice());
+                    stored.bound_nonces = Vec::from(auth.nonces.as_slice());
                     stored.envelopes_authenticated = true;
                     staged.push((saga_id, serialize_json(&stored)?));
                 } else {
@@ -2284,8 +2298,9 @@ impl CrossChainSagaStore {
                             ),
                         });
                     }
-                    if !validated.envelopes_authenticated {
+                    if !validated.envelopes_authenticated || validated.bound_nonces.is_empty() {
                         validated.envelopes_authenticated = true;
+                        validated.bound_nonces = Vec::from(auth.nonces.as_slice());
                         staged.push((saga_id, serialize_json(&validated)?));
                     }
                 }
@@ -2685,6 +2700,75 @@ impl CrossChainSagaStore {
         Ok(updated)
     }
 
+    /// Deterministically recovers a stuck `PostAsyncApproved` saga whose bound destination
+    /// transaction(s) canonically reverted onchain (`status == 0`) or were permanently
+    /// nonce-superseded (`finalized_nonce > max(bound_nonces)` with zero canonical receipts for
+    /// any bound hash), eliminating permanent saga deadlocks without EVER releasing credit while
+    /// a bound transaction is still pending or succeeded!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if the claim is missing/unauthenticated, ANY bound tx succeeded
+    /// canonically, no canonical revert or finalized nonce-supersession is proven onchain, or
+    /// concurrent store state changed.
+    pub async fn reconcile_failed_bound_claim_to_hold(
+        &self,
+        saga_id: B256,
+        claim_id: B256,
+        erpc: &ErpcClient,
+        note: String,
+        now_unix_secs: u64,
+    ) -> Result<SagaRecord, BridgeError> {
+        let pre = self.precheck_settlement_state(saga_id, claim_id)?;
+        verify_bound_claim_failed_or_superseded(saga_id, &pre, erpc).await?;
+
+        let write_txn = self.begin_immediate_write()?;
+        let updated = {
+            let mut sagas = write_txn
+                .open_table(BRIDGE_SAGAS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
+            let receipt_res = write_txn
+                .open_table(RECEIPT_RES_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
+            let mut claims = write_txn
+                .open_table(SUBMISSION_CLAIMS_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
+
+            let mut saga = load_saga_from_table(&sagas, saga_id)?;
+            let (_, verified_claim) = validate_settlement_commit_ready(
+                &saga,
+                &receipt_res,
+                &claims,
+                claim_id,
+                pre.arrival_blk,
+            )?;
+            if verified_claim.bound_tx_hashes != pre.bound_tx_hashes
+                || verified_claim.expected_sender != pre.expected_sender
+            {
+                return Err(BridgeError::ApprovalInvalid {
+                    saga_id,
+                    detail: Cow::Borrowed(
+                        "submission claim changed concurrently during failed-claim recovery",
+                    ),
+                });
+            }
+
+            saga.state = SagaState::RecoverableCustodyHold;
+            saga.status_note = Some(note);
+            saga.updated_at_unix_secs = now_unix_secs;
+            let saga_bytes = serialize_json(&saga)?;
+            sagas
+                .insert(&saga_id.0, saga_bytes.as_slice())
+                .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
+            let _ = claims.remove(&saga_id.0).map_err(|e| {
+                BridgeError::Storage(format!("submission_claims remove failed: {e}"))
+            })?;
+            saga
+        };
+        commit_write(write_txn)?;
+        Ok(updated)
+    }
+
     fn precheck_settlement_state(
         &self,
         saga_id: B256,
@@ -2720,6 +2804,7 @@ impl CrossChainSagaStore {
             arrival_blk,
             expected_sender: claim.expected_sender,
             bound_tx_hashes: claim.bound_tx_hashes,
+            bound_nonces: claim.bound_nonces,
         })
     }
 
@@ -3434,6 +3519,7 @@ where
         total_bundle_txs: attestation.total_bundle_txs(),
         sealed_bundle_digest: attestation.sealed_bundle_digest(),
         bound_tx_hashes: Vec::new(),
+        bound_nonces: Vec::new(),
         envelopes_authenticated: false,
         dst_asset: saga.expected_dst_asset,
         recipient: saga.recipient,
@@ -3564,6 +3650,79 @@ struct SettlementPrecheck {
     arrival_blk: u64,
     expected_sender: Address,
     bound_tx_hashes: Vec<B256>,
+    bound_nonces: Vec<u64>,
+}
+
+async fn verify_bound_claim_failed_or_superseded(
+    saga_id: B256,
+    pre: &SettlementPrecheck,
+    erpc: &ErpcClient,
+) -> Result<(), BridgeError> {
+    let mut any_reverted = false;
+    let mut all_missing = true;
+    for &tx_hash in &pre.bound_tx_hashes {
+        let maybe_canonical = erpc.get_receipt_canonical(pre.dst_chain, tx_hash).await?;
+        if let Some(canonical) = maybe_canonical {
+            all_missing = false;
+            if canonical.receipt.from != pre.expected_sender {
+                return Err(BridgeError::ApprovalInvalid {
+                    saga_id,
+                    detail: Cow::Borrowed(
+                        "destination receipt sender disagrees with REVM-attested expected_sender",
+                    ),
+                });
+            }
+            if canonical.receipt.status() {
+                return Err(BridgeError::IllegalSagaTransition {
+                    saga_id,
+                    from: SagaState::PostAsyncApproved,
+                    attempted: "reconcile_failed_bound_claim_to_hold",
+                    detail: Cow::Borrowed(
+                        "bound destination transaction succeeded onchain; settle or audit instead of releasing to hold",
+                    ),
+                });
+            }
+            any_reverted = true;
+        }
+    }
+    if any_reverted {
+        return Ok(());
+    }
+    let Some(max_nonce) = pre.bound_nonces.iter().copied().max() else {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: SagaState::PostAsyncApproved,
+            attempted: "reconcile_failed_bound_claim_to_hold",
+            detail: Cow::Borrowed(
+                "bound destination transaction has not reverted and lacks bound_nonces for nonce-supersession proof",
+            ),
+        });
+    };
+    if !all_missing {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: SagaState::PostAsyncApproved,
+            attempted: "reconcile_failed_bound_claim_to_hold",
+            detail: Cow::Borrowed("bound destination bundle is still pending settlement"),
+        });
+    }
+    let finalized_hdr = erpc
+        .fetch_snapshot_header(pre.dst_chain, BlockNumberOrTag::Finalized)
+        .await?;
+    let finalized_nonce = erpc
+        .get_transaction_count_pinned(&finalized_hdr, pre.expected_sender)
+        .await?;
+    if finalized_nonce <= max_nonce {
+        return Err(BridgeError::IllegalSagaTransition {
+            saga_id,
+            from: SagaState::PostAsyncApproved,
+            attempted: "reconcile_failed_bound_claim_to_hold",
+            detail: Cow::Borrowed(
+                "bound destination transaction is still pending (finalized sender nonce has not surpassed bound nonce)",
+            ),
+        });
+    }
+    Ok(())
 }
 
 struct AuthenticatedBundleEnvelopes {
@@ -3573,6 +3732,7 @@ struct AuthenticatedBundleEnvelopes {
     sealed_bundle_digest: B256,
     total_bundle_txs: u32,
     tx_hashes: Vec<B256>,
+    nonces: Vec<u64>,
 }
 
 fn authenticate_bundle_signed_envelopes_once(
@@ -3603,9 +3763,11 @@ fn authenticate_bundle_signed_envelopes_once(
         });
     }
     let mut tx_hashes = Vec::with_capacity(bundle.transactions.len());
+    let mut nonces = Vec::with_capacity(bundle.transactions.len());
     for (sealed, raw) in bundle.transactions.iter().zip(signed_raw_txs.iter()) {
         let tx_hash = authenticate_single_signed_envelope(context_saga_id, bundle, sealed, raw)?;
         tx_hashes.push(tx_hash);
+        nonces.push(sealed.nonce);
     }
     validate_bound_tx_hashes_slice(context_saga_id, total_bundle_txs, &tx_hashes)?;
     Ok(AuthenticatedBundleEnvelopes {
@@ -3615,6 +3777,7 @@ fn authenticate_bundle_signed_envelopes_once(
         sealed_bundle_digest,
         total_bundle_txs,
         tx_hashes,
+        nonces,
     })
 }
 
@@ -3659,9 +3822,11 @@ fn validate_unique_claim_batch_against_bundle(
 fn stage_bound_claim_update(
     stored: &mut ActiveSubmissionClaimRecord,
     authenticated_hashes: &[B256],
+    authenticated_nonces: &[u64],
 ) -> Result<Option<Vec<u8>>, BridgeError> {
     if stored.bound_tx_hashes.is_empty() {
         stored.bound_tx_hashes = Vec::from(authenticated_hashes);
+        stored.bound_nonces = Vec::from(authenticated_nonces);
         stored.envelopes_authenticated = true;
         Ok(Some(serialize_json(stored)?))
     } else if stored.bound_tx_hashes.as_slice() != authenticated_hashes {
@@ -3671,10 +3836,13 @@ fn stage_bound_claim_update(
                 "submission claim already bound to a different transaction hash set",
             ),
         })
-    } else if stored.envelopes_authenticated {
+    } else if stored.envelopes_authenticated && !stored.bound_nonces.is_empty() {
         Ok(None)
     } else {
         stored.envelopes_authenticated = true;
+        if stored.bound_nonces.is_empty() {
+            stored.bound_nonces = Vec::from(authenticated_nonces);
+        }
         Ok(Some(serialize_json(stored)?))
     }
 }

@@ -455,39 +455,12 @@ impl Broadcaster {
             ClaimBindingCheck::AllowUnbound,
         )?;
 
-        // R6-M1: Check onchain receipt AND sender nonce BEFORE binding any unbound persisted claim
-        // so a nonce already consumed during the outage fails closed WITHOUT stranding credit!
+        // R6-M1: Check onchain receipt across EVERY submitted attempt hash AND sender nonce BEFORE
+        // binding any unbound persisted claim so a nonce already consumed during the outage fails
+        // closed WITHOUT stranding credit!
         let rpc_client = self.tx_client_for(entry.chain)?;
-        let maybe_receipt = self
-            .erpc
-            .get_receipt_canonical(entry.chain, entry.raw_tx_digest)
-            .await?;
-        if maybe_receipt.is_some() {
-            return Err(ExecError::JournalTransitionError {
-                execution_id,
-                tx_index,
-                detail: Cow::Borrowed(
-                    "transaction already has an onchain receipt; reconcile instead of resuming",
-                ),
-            });
-        }
-        let latest_header = self
-            .erpc
-            .fetch_snapshot_header(entry.chain, BlockNumberOrTag::Latest)
-            .await?;
-        let onchain_nonce = self
-            .erpc
-            .get_transaction_count_pinned(&latest_header, entry.sender)
-            .await?;
-        if onchain_nonce > entry.nonce {
-            return Err(ExecError::JournalTransitionError {
-                execution_id,
-                tx_index,
-                detail: Cow::Borrowed(
-                    "sender onchain nonce already surpassed leased nonce; reconcile instead of resuming",
-                ),
-            });
-        }
+        self.ensure_no_attempt_has_receipt(&entry).await?;
+        let onchain_nonce = self.ensure_nonce_unconsumed(&entry).await?;
 
         // Re-verify persisted deadlines, atomically bind any unbound recovery claims across ALL
         // required boundaries (`R6-M1` / `R6-M2`), and confirm live bound claims IMMEDIATELY BEFORE send!
@@ -535,6 +508,207 @@ impl Broadcaster {
             tx_envelope_hash: entry.tx_envelope_hash,
             raw_eip2718: raw_bytes,
         })
+    }
+
+    /// Re-broadcasts a `Reorged` or mempool-dropped `Broadcasted` journal entry after verifying
+    /// that NONE of its submitted attempt hashes has a canonical receipt, `onchain_nonce <= nonce`,
+    /// deadlines are live, and Wave 1+ bound saga claims are still active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if the entry is missing, not `Reorged`/`Broadcasted`, expired,
+    /// already mined/consumed, fails live claim checks, or RPC submission fails.
+    pub async fn rebroadcast_unconfirmed_entry(
+        &self,
+        execution_id: ExecutionId,
+        tx_index: u32,
+        saga_store: Option<&CrossChainSagaStore>,
+        caller_now_unix_secs: u64,
+    ) -> Result<BroadcastedTx, ExecError> {
+        let Some(entry) = self.journal.load_entry(execution_id, tx_index)? else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("cannot rebroadcast missing journal entry"),
+            });
+        };
+        if !matches!(
+            entry.state,
+            TxJournalState::Broadcasted { .. } | TxJournalState::Reorged { .. }
+        ) {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed(
+                    "rebroadcast_unconfirmed_entry requires Broadcasted or Reorged state",
+                ),
+            });
+        }
+        validate_entry_recovery_metadata(&entry)?;
+        let pre_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
+        verify_entry_deadlines(&entry, pre_now)?;
+        let rpc_client = self.tx_client_for(entry.chain)?;
+        self.ensure_no_attempt_has_receipt(&entry).await?;
+        let _onchain_nonce = self.ensure_nonce_unconsumed(&entry).await?;
+
+        let send_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
+        verify_entry_deadlines(&entry, send_now)?;
+        verify_persisted_claims_live(
+            execution_id,
+            entry.wave,
+            &entry.required_boundaries,
+            &entry.boundary_claim_refs,
+            saga_store,
+            send_now,
+            ClaimBindingCheck::RequireBoundTx {
+                tx_index,
+                expected_tx_hash: entry.raw_tx_digest,
+            },
+        )?;
+        let raw_bytes = Bytes::from(entry.raw_eip2718);
+        let rpc_tx_hash = send_raw_tx_and_verify_hash(
+            rpc_client,
+            entry.chain,
+            tx_index,
+            &raw_bytes,
+            entry.raw_tx_digest,
+        )
+        .await?;
+        let _updated =
+            self.journal
+                .mark_broadcasted(execution_id, tx_index, rpc_tx_hash, send_now)?;
+        Ok(BroadcastedTx {
+            tx_index,
+            nonce: entry.nonce,
+            tx_hash: rpc_tx_hash,
+            tx_envelope_hash: entry.tx_envelope_hash,
+            raw_eip2718: raw_bytes,
+        })
+    }
+
+    /// Replaces an unconfirmed (`ReservedPendingBroadcast` | `Broadcasted` | `Reorged`) journal
+    /// entry at the exact same `(chain, sender, nonce)` with a fee-bumped signed EIP-1559
+    /// transaction, enforcing `>= 12.5%` bump on BOTH `maxFeePerGas` AND `maxPriorityFeePerGas`,
+    /// non-self-replacement, canonical receipt/nonce absence across all prior attempts, and
+    /// durable `mark_replaced` journaling before `eth_sendRawTransaction`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if the entry cannot be replaced, the replacement envelope fails
+    /// decoding/sender/chain/nonce verification, fee bumps are insufficient, any prior attempt
+    /// already landed onchain, or RPC broadcast fails.
+    pub async fn replace_unconfirmed_entry(
+        &self,
+        execution_id: ExecutionId,
+        tx_index: u32,
+        replacement_raw_eip2718: Bytes,
+        caller_now_unix_secs: u64,
+    ) -> Result<BroadcastedTx, ExecError> {
+        let Some(entry) = self.journal.load_entry(execution_id, tx_index)? else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("cannot replace missing journal entry"),
+            });
+        };
+        if !entry.state.is_pending_reconciliation() {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("cannot replace Confirmed or already-Replaced tx"),
+            });
+        }
+        let (tx, signer, tx_hash) =
+            crate::signer::decode_and_recover_eip1559_raw_rlp(&replacement_raw_eip2718)?;
+        if tx.chain_id != entry.chain.chain_id().0 {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed(
+                    "replacement transaction chain_id disagrees with journaled chain",
+                ),
+            });
+        }
+        if signer != entry.sender {
+            return Err(ExecError::SenderMismatch {
+                expected: entry.sender,
+                signer,
+            });
+        }
+        if tx.nonce != entry.nonce {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("replacement transaction nonce disagrees with leased nonce"),
+            });
+        }
+        let rpc_client = self.tx_client_for(entry.chain)?;
+        self.ensure_no_attempt_has_receipt(&entry).await?;
+        let _onchain_nonce = self.ensure_nonce_unconsumed(&entry).await?;
+        let now = self.effective_now_unix_secs(caller_now_unix_secs)?;
+        let _replaced = self.journal.mark_replaced(
+            execution_id,
+            tx_index,
+            tx_hash,
+            tx.max_fee_per_gas,
+            tx.max_priority_fee_per_gas,
+            now,
+        )?;
+        let rpc_tx_hash = send_raw_tx_and_verify_hash(
+            rpc_client,
+            entry.chain,
+            tx_index,
+            &replacement_raw_eip2718,
+            tx_hash,
+        )
+        .await?;
+        Ok(BroadcastedTx {
+            tx_index,
+            nonce: entry.nonce,
+            tx_hash: rpc_tx_hash,
+            tx_envelope_hash: entry.tx_envelope_hash,
+            raw_eip2718: replacement_raw_eip2718,
+        })
+    }
+
+    async fn ensure_no_attempt_has_receipt(&self, entry: &JournalEntry) -> Result<(), ExecError> {
+        for tx_hash in attempt_hashes(entry) {
+            let maybe_receipt = self
+                .erpc
+                .get_receipt_canonical(entry.chain, tx_hash)
+                .await?;
+            if maybe_receipt.is_some() {
+                return Err(ExecError::JournalTransitionError {
+                    execution_id: entry.execution_id,
+                    tx_index: entry.tx_index,
+                    detail: Cow::Borrowed(
+                        "transaction already has an onchain receipt; reconcile instead of resuming",
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_nonce_unconsumed(&self, entry: &JournalEntry) -> Result<u64, ExecError> {
+        let latest_header = self
+            .erpc
+            .fetch_snapshot_header(entry.chain, BlockNumberOrTag::Latest)
+            .await?;
+        let onchain_nonce = self
+            .erpc
+            .get_transaction_count_pinned(&latest_header, entry.sender)
+            .await?;
+        if onchain_nonce > entry.nonce {
+            return Err(ExecError::JournalTransitionError {
+                execution_id: entry.execution_id,
+                tx_index: entry.tx_index,
+                detail: Cow::Borrowed(
+                    "sender onchain nonce already surpassed leased nonce; reconcile instead of resuming",
+                ),
+            });
+        }
+        Ok(onchain_nonce)
     }
 
     fn bind_unbound_claims_for_recovery(
@@ -1251,6 +1425,10 @@ fn validate_resumable_entry(entry: &JournalEntry) -> Result<(), ExecError> {
             ),
         });
     }
+    validate_entry_recovery_metadata(entry)
+}
+
+fn validate_entry_recovery_metadata(entry: &JournalEntry) -> Result<(), ExecError> {
     if entry.schema_version < CURRENT_JOURNAL_SCHEMA_VERSION
         || entry.bundle_expires_at_unix_secs == 0
         || entry.approval_expires_at_unix_secs == 0

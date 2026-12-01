@@ -1108,4 +1108,364 @@ fn unavailable_rpc_observations_keep_their_distinct_reasons() {
     );
     assert!(error("request payload too large").is_payload_limit());
     assert!(!error("invalid calldata includes address 0x413").is_payload_limit());
+    assert_eq!(
+        error("block is not canonical after reorg").unavailable_reason(),
+        None
+    );
+    assert_eq!(error("non-canonical block").unavailable_reason(), None);
+}
+
+fn mock_log(block_number: u64, block_hash: B256) -> Value {
+    json!({
+        "address": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+        "topics": [],
+        "data": "0x",
+        "blockHash": block_hash,
+        "blockNumber": format!("0x{block_number:x}"),
+        "transactionHash": B256::repeat_byte(0xaa),
+        "transactionIndex": "0x0",
+        "logIndex": "0x0",
+        "removed": false
+    })
+}
+
+#[tokio::test]
+async fn checked_log_ranges_use_block_hash_for_single_block_and_reject_orphaned_logs() {
+    let chain = Chain::Base;
+    let tip_hash = B256::repeat_byte(0x11);
+    let parent_hash = B256::repeat_byte(0x22);
+    let orphan_hash = B256::repeat_byte(0xee);
+    let mode = Arc::new(AtomicUsize::new(0));
+    let saw_block_hash_filter = Arc::new(AtomicBool::new(false));
+    let (url, _) = spawn_scripted_erpc(chain, {
+        let mode = Arc::clone(&mode);
+        let saw_block_hash_filter = Arc::clone(&saw_block_hash_filter);
+        move |id, method, params| {
+            if method == "eth_getLogs" {
+                let flt = params.first().unwrap();
+                match mode.load(Ordering::SeqCst) {
+                    // Mode 0: single-block query must use blockHash pin, not fromBlock/toBlock.
+                    0 => {
+                        assert_eq!(flt.get("blockHash"), Some(&json!(tip_hash)));
+                        assert!(flt.get("fromBlock").is_none());
+                        assert!(flt.get("toBlock").is_none());
+                        saw_block_hash_filter.store(true, Ordering::SeqCst);
+                        return rpc_result(id, json!([mock_log(100, tip_hash)]));
+                    }
+                    // Mode 1: parent block (99) log with mismatched blockHash != parent_hash.
+                    1 => return rpc_result(id, json!([mock_log(99, orphan_hash)])),
+                    // Mode 2: two logs at block 98 with conflicting blockHashes.
+                    2 => {
+                        return rpc_result(
+                            id,
+                            json!([
+                                mock_log(98, B256::repeat_byte(0x33)),
+                                mock_log(98, orphan_hash)
+                            ]),
+                        );
+                    }
+                    // Mode 3: historical block 95 log with orphaned blockHash != canonical header.
+                    _ => return rpc_result(id, json!([mock_log(95, orphan_hash)])),
+                }
+            }
+            let num_hex = params
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or("0x64")
+                .trim_start_matches("0x");
+            let num = u64::from_str_radix(num_hex, 16).unwrap_or(100);
+            let mut resp = indexed_block(id, num, 12_000 + num);
+            let hash = match num {
+                100 => tip_hash,
+                99 => parent_hash,
+                95 => B256::repeat_byte(0x95),
+                _ => B256::repeat_byte(0x33),
+            };
+            set_block_field(&mut resp, "hash", json!(hash));
+            set_block_field(&mut resp, "parentHash", json!(parent_hash));
+            resp
+        }
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Number(100))
+        .await
+        .unwrap();
+
+    // 1. Single-block query uses AtBlockHash.
+    let single = client
+        .get_logs_range_checked(&header, Filter::new(), 100)
+        .await
+        .unwrap();
+    assert_eq!(single.len(), 1);
+    assert!(saw_block_hash_filter.load(Ordering::SeqCst));
+
+    // 2. Parent-block hash mismatch fails closed with ReorgDetected.
+    mode.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        client
+            .get_logs_range_checked(&header, Filter::new(), 95)
+            .await,
+        Err(RpcError::ReorgDetected { expected, observed, .. })
+            if expected == parent_hash && observed == orphan_hash
+    ));
+
+    // 3. Conflicting block hashes for the same block_number fail closed with ReorgDetected.
+    mode.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        client
+            .get_logs_range_checked(&header, Filter::new(), 95)
+            .await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+
+    // 4. Orphaned earlier log (< header.block_number - 1) fails canonicality verification.
+    mode.store(3, Ordering::SeqCst);
+    assert!(matches!(
+        client
+            .get_logs_range_checked(&header, Filter::new(), 95)
+            .await,
+        Err(RpcError::ReorgDetected { expected, observed, .. })
+            if expected == B256::repeat_byte(0x95) && observed == orphan_hash
+    ));
+}
+
+#[tokio::test]
+async fn nonce_search_excludes_arbitrum_system_and_retryable_tx_types() {
+    let chain = Chain::ArbitrumOne;
+    let from = Address::repeat_byte(0x77);
+    let eoa_tx = B256::repeat_byte(0x88);
+    let (url, _) = spawn_scripted_erpc(chain, move |id, method, params| {
+        assert_eq!(method, "eth_getBlockByNumber");
+        let is_latest = params.first().and_then(Value::as_str) == Some("0xa");
+        let mut response = indexed_block(id, if is_latest { 10 } else { 9 }, 200);
+        set_block_field(
+            &mut response,
+            "hash",
+            json!(B256::repeat_byte(if is_latest { 0x11 } else { 0x22 })),
+        );
+        if params.get(1).and_then(Value::as_bool) == Some(true) {
+            if is_latest {
+                // Every Arbitrum Nitro system/deposit/retryable tx type (0x64..=0x6a), including
+                // missing nonce (null) and zero nonce, must be skipped without error or false hit.
+                set_block_field(
+                    &mut response,
+                    "transactions",
+                    json!([
+                        {"hash": B256::repeat_byte(0x01), "type": "0x64", "from": from, "nonce": null},
+                        {"hash": B256::repeat_byte(0x02), "type": "0x65", "from": from, "nonce": "0x0"},
+                        {"hash": B256::repeat_byte(0x03), "type": "0x66", "from": from, "nonce": null},
+                        {"hash": B256::repeat_byte(0x04), "type": "0x68", "from": from, "nonce": "0x0"},
+                        {"hash": B256::repeat_byte(0x05), "type": "0x69", "from": from, "nonce": "0x0"},
+                        {"hash": B256::repeat_byte(0x06), "type": "0x6a", "from": from, "nonce": null}
+                    ]),
+                );
+            } else {
+                set_block_field(
+                    &mut response,
+                    "transactions",
+                    json!([{"hash": eoa_tx, "type": "0x2", "from": from, "nonce": "0x0"}]),
+                );
+            }
+        }
+        response
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    assert_eq!(
+        client
+            .find_tx_by_nonce(chain, from, 0, 9..=10)
+            .await
+            .unwrap(),
+        Some(eoa_tx)
+    );
+}
+
+#[tokio::test]
+async fn pinned_reads_map_canonicality_errors_to_reorg_and_multicall_splits_on_gas_cap() {
+    let chain = Chain::EthereumMainnet;
+    let mode = Arc::new(AtomicUsize::new(0));
+    let (url, _) = spawn_scripted_erpc(chain, {
+        let mode = Arc::clone(&mode);
+        move |id, method, params| {
+            if method == "eth_call" {
+                if mode.load(Ordering::SeqCst) == 0 {
+                    return rpc_error(id, -32000, "block is not canonical");
+                }
+                let data = hex::decode(
+                    params
+                        .first()
+                        .and_then(|tx| tx.get("input"))
+                        .and_then(Value::as_str)
+                        .unwrap(),
+                )
+                .unwrap();
+                let batch = aggregate3Call::abi_decode(&data).unwrap();
+                if batch.calls.len() > 4 {
+                    return rpc_error(id, -32000, "gas required exceeds allowance");
+                }
+                let [calls @ .., _, _, _] = batch.calls.as_slice() else {
+                    return rpc_error(id, -32602, "missing context");
+                };
+                let mut results = calls
+                    .iter()
+                    .map(|c| Result3 {
+                        success: true,
+                        returnData: c.callData.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                results.extend(
+                    [
+                        U256::from(21_000_000).to_be_bytes::<32>(),
+                        U256::from(0x6700_0000).to_be_bytes::<32>(),
+                        B256::repeat_byte(0x22).0,
+                    ]
+                    .map(|w| Result3 {
+                        success: true,
+                        returnData: w.to_vec().into(),
+                    }),
+                );
+                return rpc_result(
+                    id,
+                    json!(format!(
+                        "0x{}",
+                        hex::encode(aggregate3Call::abi_encode_returns(&results))
+                    )),
+                );
+            }
+            if method == "eth_getCode" {
+                return rpc_error(id, -32000, "block is not currently canonical");
+            }
+            build_mock_rpc_response(id, method, params)
+        }
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+
+    // Canonicality errors map directly to ReorgDetected on pinned reads.
+    assert!(matches!(
+        client
+            .eth_call_pinned(&header, Address::repeat_byte(1), Bytes::from_static(&[1, 2, 3, 4]))
+            .await,
+        Err(RpcError::ReorgDetected { expected, .. }) if expected == header.block_hash
+    ));
+    assert!(matches!(
+        client
+            .get_code_pinned_uncached(&header, Address::repeat_byte(1))
+            .await,
+        Err(RpcError::ReorgDetected { expected, .. }) if expected == header.block_hash
+    ));
+    assert!(matches!(
+        client
+            .eth_call_pinned_request(chain, header.block_hash, TransactionRequest::default())
+            .await,
+        Err(RpcError::ReorgDetected { expected, .. }) if expected == header.block_hash
+    ));
+
+    // Multicall3 splits on gas-cap errors when slice.len() > 1.
+    mode.store(1, Ordering::SeqCst);
+    let calls = [1_u8, 2].map(|b| MulticallRequest {
+        target: Address::repeat_byte(b),
+        call_data: Bytes::from(vec![b; 4]),
+        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+    });
+    let res = client
+        .multicall3_pinned_checked(&header, &calls)
+        .await
+        .unwrap();
+    assert_eq!(res.len(), 2);
+}
+
+#[tokio::test]
+async fn strict_erpc_http_client_enforces_request_timeout_and_redacts_unparsed_urls() {
+    let err = ErpcConfig::from_base_url(
+        "http://user:topsecret@[invalid-host:4000?api_key=leak",
+        &[Chain::EthereumMainnet],
+    )
+    .unwrap_err();
+    let rendered = err.to_string();
+    assert!(!rendered.contains("topsecret"));
+    assert!(!rendered.contains("leak"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _stalled = tokio::spawn(async move {
+        let Ok((_stream, _)) = listener.accept().await else {
+            return;
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    });
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1")).unwrap();
+    let config = ErpcConfig::from_endpoints(
+        BTreeMap::from([(Chain::EthereumMainnet, url)]),
+        ErpcEndpointPolicy::LoopbackOrClusterInternal,
+        PathValidationMode::RequireErpcChainPath,
+    )
+    .unwrap()
+    .with_timeouts(
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_millis(150),
+    );
+    let client = ErpcClient::new(config).unwrap();
+    let start = std::time::Instant::now();
+    let err = client
+        .fetch_snapshot_header(Chain::EthereumMainnet, BlockNumberOrTag::Latest)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RpcError::RpcCallFailed { .. }));
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn eth_call_pinned_coalescer_handles_concurrent_failure_without_evicting_next_leader() {
+    let chain = Chain::EthereumMainnet;
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let (url, _) = spawn_scripted_erpc(chain, {
+        let attempt = Arc::clone(&attempt);
+        move |id, method, params| {
+            if method == "eth_call" {
+                let n = attempt.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return rpc_error(id, -32000, "temporary upstream failure");
+                }
+                return rpc_result(
+                    id,
+                    json!("0x000000000000000000000000000000000000000000000000000000000000002a"),
+                );
+            }
+            build_mock_rpc_response(id, method, params)
+        }
+    })
+    .await
+    .unwrap();
+    let client = Arc::new(test_client(chain, url).unwrap());
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    let target = Address::repeat_byte(0x42);
+    let calldata = Bytes::from_static(&[0x18, 0x16, 0x0d, 0xdd]);
+
+    // First call fails and cleans up its entry cleanly.
+    assert!(
+        client
+            .eth_call_pinned(&header, target, Bytes::clone(&calldata))
+            .await
+            .is_err()
+    );
+    // Subsequent concurrent calls succeed and coalesce properly.
+    let (r1, r2) = tokio::join!(
+        client.eth_call_pinned(&header, target, Bytes::clone(&calldata)),
+        client.eth_call_pinned(&header, target, Bytes::clone(&calldata)),
+    );
+    assert_eq!(U256::from_be_slice(&r1.unwrap()), U256::from(42u64));
+    assert_eq!(U256::from_be_slice(&r2.unwrap()), U256::from(42u64));
 }

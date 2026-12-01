@@ -465,15 +465,21 @@ impl<'a> DeltaSyncEngine<'a> {
 
         let mut found_ancestor: Option<(u64, B256)> = None;
         loop {
-            if let Some(journal_hdr) = self.store.journal().block_header(chain, cursor)?
-                && let Ok(canonical_hdr) = self
+            if let Some(journal_hdr) = self.store.journal().block_header(chain, cursor)? {
+                match self
                     .client
                     .fetch_snapshot_header(chain, BlockNumberOrTag::Number(cursor))
                     .await
-                && canonical_hdr.block_hash == journal_hdr.block_hash.to_b256()
-            {
-                found_ancestor = Some((cursor, canonical_hdr.block_hash));
-                break;
+                {
+                    Ok(canonical_hdr) => {
+                        if canonical_hdr.block_hash == journal_hdr.block_hash.to_b256() {
+                            found_ancestor = Some((cursor, canonical_hdr.block_hash));
+                            break;
+                        }
+                    }
+                    Err(hpm_rpc::RpcError::BlockNotFound { .. }) => {}
+                    Err(err) => return Err(IndexerError::Rpc(err)),
+                }
             }
             if cursor <= min_search || cursor == 0 {
                 break;
@@ -534,6 +540,12 @@ impl<'a> DeltaSyncEngine<'a> {
                 })
             },
         )?;
+
+        // Update `latest-chain-{cid}.rkyv` immediately after rollback AND purge reorged
+        // history/timestamp/checkpoint/watermark caches from `ancestor_block + 1`!
+        let _ = self.store.write_snapshot_files(chain, working)?;
+        self.store
+            .invalidate_history_caches_from_block(chain, ancestor_block.saturating_add(1))?;
 
         Ok(ReorgRecoveryReport {
             rolled_back_from_block: local_tip,
@@ -1347,6 +1359,11 @@ fn decode_balancer_refresh_delta(
             u64::try_from(normalized)
                 .map_err(|_| IndexerError::Overflow("Balancer amplification exceeds u64"))?
         }
+        _ if prev_amplification > 0 => {
+            return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                "Balancer StablePool getAmplificationParameter failed on refresh; refusing silent WeightedPool downgrade",
+            )));
+        }
         _ => 0,
     };
 
@@ -1596,13 +1613,15 @@ fn decode_erc4626_refresh_delta(
     ) {
         U256::ZERO
     } else {
+        // Fail closed to `U256::ZERO` on revert/decode error so a paused or broken vault is NEVER
+        // advertised with stale open deposit capacity!
         results
             .get(2)
             .filter(|r| r.succeeded)
             .and_then(|r| {
                 erc4626_abi::maxDepositCall::abi_decode_returns(r.return_data.as_ref()).ok()
             })
-            .unwrap_or_else(|| prev_max_deposit.to_u256())
+            .unwrap_or(U256::ZERO)
     };
     let vault_underlying_bal = results
         .get(3)
@@ -1792,8 +1811,13 @@ fn build_block_delta(
 
         if topic0 == uni_v2_abi::Sync::SIGNATURE_HASH
             && let Some(&row_u32) = lookup.uni_v2.get(&emitter)
-            && let Ok(decoded) = uni_v2_abi::Sync::decode_log_data(log.data())
         {
+            let decoded = uni_v2_abi::Sync::decode_log_data(log.data()).map_err(|e| {
+                IndexerError::AbiDecode {
+                    context: "UniV2.Sync",
+                    detail: Cow::Owned(e.to_string()),
+                }
+            })?;
             let row =
                 usize::try_from(row_u32).map_err(|_| IndexerError::Overflow("uni_v2 row index"))?;
             let prev_r0 = working.uni_v2.reserve0.get(row).copied().unwrap_or(0);
@@ -1812,8 +1836,13 @@ fn build_block_delta(
 
         if topic0 == solidly_v2_abi::Sync::SIGNATURE_HASH
             && let Some(&row_u32) = lookup.aero_v2.get(&emitter)
-            && let Ok(decoded) = solidly_v2_abi::Sync::decode_log_data(log.data())
         {
+            let decoded = solidly_v2_abi::Sync::decode_log_data(log.data()).map_err(|e| {
+                IndexerError::AbiDecode {
+                    context: "SolidlyV2.Sync",
+                    detail: Cow::Owned(e.to_string()),
+                }
+            })?;
             let row = usize::try_from(row_u32)
                 .map_err(|_| IndexerError::Overflow("aero_v2 row index"))?;
             let prev_r0 = working
@@ -1838,8 +1867,13 @@ fn build_block_delta(
 
         if topic0 == uni_v3_abi::Swap::SIGNATURE_HASH
             && let Some((tag, row_u32)) = lookup_clmm_v3_or_aero(lookup, emitter)
-            && let Ok(decoded) = uni_v3_abi::Swap::decode_log_data(log.data())
         {
+            let decoded = uni_v3_abi::Swap::decode_log_data(log.data()).map_err(|e| {
+                IndexerError::AbiDecode {
+                    context: "CLMM.Swap",
+                    detail: Cow::Owned(e.to_string()),
+                }
+            })?;
             let prev = read_clmm_point(working, tag, row_u32)?;
             let next = ClmmStatePoint {
                 sqrt_price_x96: U256Bytes::from(U256::from(decoded.sqrtPriceX96)),
@@ -1855,9 +1889,13 @@ fn build_block_delta(
 
         if topic0 == univ3_ext::Mint::SIGNATURE_HASH
             && let Some((tag, row_u32)) = lookup_clmm_v3_or_aero(lookup, emitter)
-            && let Ok(decoded) =
-                univ3_ext::Mint::decode_raw_log(log.topics().iter().copied(), &log.data().data)
         {
+            let decoded =
+                univ3_ext::Mint::decode_raw_log(log.topics().iter().copied(), &log.data().data)
+                    .map_err(|e| IndexerError::AbiDecode {
+                        context: "CLMM.Mint",
+                        detail: Cow::Owned(e.to_string()),
+                    })?;
             let delta_i128 = i128::try_from(decoded.amount)
                 .map_err(|_| IndexerError::Overflow("CLMM Mint amount exceeds i128::MAX"))?;
             apply_clmm_liquidity_delta(
@@ -1877,9 +1915,13 @@ fn build_block_delta(
 
         if topic0 == univ3_ext::Burn::SIGNATURE_HASH
             && let Some((tag, row_u32)) = lookup_clmm_v3_or_aero(lookup, emitter)
-            && let Ok(decoded) =
-                univ3_ext::Burn::decode_raw_log(log.topics().iter().copied(), &log.data().data)
         {
+            let decoded =
+                univ3_ext::Burn::decode_raw_log(log.topics().iter().copied(), &log.data().data)
+                    .map_err(|e| IndexerError::AbiDecode {
+                        context: "CLMM.Burn",
+                        detail: Cow::Owned(e.to_string()),
+                    })?;
             let signed_amt = i128::try_from(decoded.amount)
                 .map_err(|_| IndexerError::Overflow("CLMM Burn amount exceeds i128::MAX"))?;
             let neg_delta = signed_amt
@@ -1903,8 +1945,24 @@ fn build_block_delta(
         if topic0 == uni_v4_abi::Swap::SIGNATURE_HASH
             && let Some(&pool_id) = log.topics().get(1)
             && let Some(&row_u32) = lookup.uni_v4_by_id.get(&pool_id)
-            && let Ok(decoded) = uni_v4_abi::Swap::decode_log_data(log.data())
         {
+            let row =
+                usize::try_from(row_u32).map_err(|_| IndexerError::Overflow("uni_v4 row index"))?;
+            if working
+                .uni_v4
+                .clmm
+                .addresses
+                .get(row)
+                .is_none_or(|a| a.to_address() != emitter)
+            {
+                continue;
+            }
+            let decoded = uni_v4_abi::Swap::decode_log_data(log.data()).map_err(|e| {
+                IndexerError::AbiDecode {
+                    context: "UniV4.Swap",
+                    detail: Cow::Owned(e.to_string()),
+                }
+            })?;
             let prev = read_clmm_point(working, PoolKindTag::UniV4, row_u32)?;
             let next = ClmmStatePoint {
                 sqrt_price_x96: U256Bytes::from(U256::from(decoded.sqrtPriceX96)),
@@ -1921,8 +1979,25 @@ fn build_block_delta(
         if topic0 == uni_v4_abi::ModifyLiquidity::SIGNATURE_HASH
             && let Some(&pool_id) = log.topics().get(1)
             && let Some(&row_u32) = lookup.uni_v4_by_id.get(&pool_id)
-            && let Ok(decoded) = uni_v4_abi::ModifyLiquidity::decode_log_data(log.data())
         {
+            let row =
+                usize::try_from(row_u32).map_err(|_| IndexerError::Overflow("uni_v4 row index"))?;
+            if working
+                .uni_v4
+                .clmm
+                .addresses
+                .get(row)
+                .is_none_or(|a| a.to_address() != emitter)
+            {
+                continue;
+            }
+            let decoded =
+                uni_v4_abi::ModifyLiquidity::decode_log_data(log.data()).map_err(|e| {
+                    IndexerError::AbiDecode {
+                        context: "UniV4.ModifyLiquidity",
+                        detail: Cow::Owned(e.to_string()),
+                    }
+                })?;
             let delta_i128 = i128::try_from(decoded.liquidityDelta).map_err(|_| {
                 IndexerError::Overflow("UniV4 ModifyLiquidity liquidityDelta exceeds i128")
             })?;

@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use alloy_primitives::{Address, B256, U256};
 use hpm_bridge::{ActiveSubmissionClaimRecord, BoundarySubmissionClaim, CrossChainSagaStore};
 use hpm_domain::{
-    AssetKind, BlockRef, BoundaryId, Chain, ExecutableId, ExecutionId, IntentId, RunId,
-    SimulationCertificate,
+    AssetKind, BlockRef, BoundaryId, CanonicalWriter, Chain, ExecutableId, ExecutionId, IntentId,
+    RunId, SimulationCertificate,
 };
 use hpm_execution_ir::model::{
     ApprovedExecutable, EoaTx, ExportNonce, FeeCeiling, GateCertificate, PendingRecord,
@@ -39,6 +39,7 @@ use crate::journal::{
 use crate::signer::{CANCEL_GAS_LIMIT, SignedEnvelope, TxFees, cancel_tx, eoa_tx};
 
 const ERC20_APPROVE_SELECTOR: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
+const ERC20_INCREASE_ALLOWANCE_SELECTOR: [u8; 4] = [0x39, 0x50, 0x93, 0x51];
 const ERC20_TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
 const ERC20_TRANSFER_FROM_SELECTOR: [u8; 4] = [0x23, 0xb8, 0x72, 0xdd];
 
@@ -69,6 +70,7 @@ pub struct VerifiedExecutionTicket {
     tx_count: u32,
     expires_at_unix_secs: u64,
     min_boundary_approval_expires_at: Option<u64>,
+    min_expiring_boundary_id: Option<BoundaryId>,
     required_boundaries: Vec<BoundaryId>,
     boundary_claim_refs: Vec<PersistedBoundaryClaimRef>,
 }
@@ -161,8 +163,12 @@ impl VerifiedExecutionTicket {
         if let Some(boundary_exp) = self.min_boundary_approval_expires_at
             && now_unix_secs >= boundary_exp
         {
+            let boundary_id = match self.min_expiring_boundary_id {
+                Some(id) => id,
+                None => BoundaryId(0),
+            };
             return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id: BoundaryId(0),
+                boundary_id,
                 detail: Cow::Borrowed(
                     "post-async saga approval expired before transaction submission",
                 ),
@@ -289,7 +295,7 @@ pub fn verify_pre_broadcast_gate(
         });
     }
 
-    let (receipt_gate, min_boundary_approval_expires_at, claim_refs) =
+    let (receipt_gate, min_boundary_approval_expires_at, min_expiring_boundary_id, claim_refs) =
         if bundle.wave > 0 || !bundle.required_boundaries.is_empty() {
             let Some(store) = saga_store else {
                 let first_b = bundle
@@ -301,7 +307,7 @@ pub fn verify_pre_broadcast_gate(
                     boundary_id: first_b,
                 });
             };
-            let (min_exp, refs) = verify_required_boundaries_live(
+            let verified = verify_required_boundaries_live(
                 bundle,
                 cert,
                 exec_id,
@@ -309,9 +315,13 @@ pub fn verify_pre_broadcast_gate(
                 store,
                 boundary_claims,
             )?;
-            (ReceiptGate::Settled, min_exp, refs)
+            let (exp_ts, exp_id) = match verified.min_expiry {
+                Some((id, ts)) => (Some(ts), Some(id)),
+                None => (None, None),
+            };
+            (ReceiptGate::Settled, exp_ts, exp_id, verified.claim_refs)
         } else {
-            (ReceiptGate::NotRequired, None, Vec::new())
+            (ReceiptGate::NotRequired, None, None, Vec::new())
         };
 
     let kernel_result = evaluate_approval_gate(
@@ -339,6 +349,7 @@ pub fn verify_pre_broadcast_gate(
         tx_count,
         expires_at_unix_secs: cert.expires_at_unix_secs,
         min_boundary_approval_expires_at,
+        min_expiring_boundary_id,
         required_boundaries: Vec::from(bundle.required_boundaries.as_slice()),
         boundary_claim_refs: claim_refs,
     })
@@ -461,6 +472,11 @@ pub(crate) fn verify_persisted_claims_live(
     Ok(())
 }
 
+struct VerifiedBoundaryClaims {
+    min_expiry: Option<(BoundaryId, u64)>,
+    claim_refs: Vec<PersistedBoundaryClaimRef>,
+}
+
 fn verify_required_boundaries_live(
     bundle: &LoweredBundle,
     cert: &SimulationCertificate,
@@ -468,7 +484,7 @@ fn verify_required_boundaries_live(
     now_unix_secs: u64,
     saga_store: &CrossChainSagaStore,
     boundary_claims: &[BoundarySubmissionClaim],
-) -> Result<(Option<u64>, Vec<PersistedBoundaryClaimRef>), ExecError> {
+) -> Result<VerifiedBoundaryClaims, ExecError> {
     if bundle.required_boundaries.is_empty() {
         return Err(ExecError::InvalidBoundaryReservation {
             boundary_id: BoundaryId(0),
@@ -488,7 +504,7 @@ fn verify_required_boundaries_live(
         }
     }
 
-    let mut min_expiry: Option<u64> = None;
+    let mut min_expiry: Option<(BoundaryId, u64)> = None;
     let mut live_claims: Vec<ActiveSubmissionClaimRecord> =
         Vec::with_capacity(bundle.required_boundaries.len());
     let mut claim_refs: Vec<PersistedBoundaryClaimRef> =
@@ -539,7 +555,10 @@ fn verify_required_boundaries_live(
             });
         }
         let exp = live.approval_expires_at_unix_secs;
-        min_expiry = Some(min_expiry.map_or(exp, |cur| cur.min(exp)));
+        min_expiry = Some(match min_expiry {
+            Some((cur_id, cur_exp)) if cur_exp <= exp => (cur_id, cur_exp),
+            _ => (required_id, exp),
+        });
         claim_refs.push(PersistedBoundaryClaimRef {
             boundary_id: required_id,
             saga_id: live.saga_id,
@@ -551,7 +570,10 @@ fn verify_required_boundaries_live(
     }
 
     verify_bundle_debits_within_approved_spend(bundle, &live_claims)?;
-    Ok((min_expiry, claim_refs))
+    Ok(VerifiedBoundaryClaims {
+        min_expiry,
+        claim_refs,
+    })
 }
 
 fn verify_bundle_debits_within_approved_spend(
@@ -683,16 +705,102 @@ fn verify_bundle_erc20_debits(
         )?;
     }
     let mut payload_debits: BTreeMap<Address, U256> = BTreeMap::new();
-    for_each_payload_call(&bundle.payload, |target, calldata| {
-        check_single_erc20_call(target, calldata, approved_erc20, &mut payload_debits)
-    })
+    match &bundle.payload {
+        LoweredPayload::Multicall3 { .. } | LoweredPayload::RawCalldata { .. } => {
+            for_each_payload_call(&bundle.payload, |target, calldata| {
+                check_single_erc20_call(target, calldata, approved_erc20, &mut payload_debits)
+            })
+        }
+        LoweredPayload::Weiroll { commands, state }
+        | LoweredPayload::Makina {
+            commands, state, ..
+        } => verify_weiroll_erc20_commands(commands, state, approved_erc20, &mut payload_debits),
+    }
+}
+
+fn verify_weiroll_erc20_commands(
+    commands: &[B256],
+    state: &[bytes::Bytes],
+    approved_erc20: &BTreeMap<Address, (BoundaryId, U256)>,
+    cumulative_debits: &mut BTreeMap<Address, U256>,
+) -> Result<(), ExecError> {
+    const WEIROLL_EXTENDED_FLAG: u8 = 0x40;
+    const WEIROLL_DYNAMIC_FLAG: u8 = 0x80;
+
+    for cmd in commands {
+        let raw = cmd.as_slice();
+        let Some(sel) = raw.get(0..4) else {
+            continue;
+        };
+        let Some(target_bytes) = raw.get(12..32) else {
+            continue;
+        };
+        let target = Address::from_slice(target_bytes);
+        let Some(&(boundary_id, max_approved)) = approved_erc20.get(&target) else {
+            continue;
+        };
+        let amount_arg_byte = if sel == ERC20_APPROVE_SELECTOR
+            || sel == ERC20_INCREASE_ALLOWANCE_SELECTOR
+            || sel == ERC20_TRANSFER_SELECTOR
+        {
+            6usize
+        } else if sel == ERC20_TRANSFER_FROM_SELECTOR {
+            7usize
+        } else {
+            continue;
+        };
+        let flags = raw.get(4).copied().unwrap_or(0);
+        if (flags & WEIROLL_EXTENDED_FLAG) != 0 {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id,
+                detail: Cow::Borrowed(
+                    "extended Weiroll/Makina ERC-20 debit command cannot be statically bounded",
+                ),
+            });
+        }
+        let slot_byte = raw.get(amount_arg_byte).copied().unwrap_or(u8::MAX);
+        if (slot_byte & WEIROLL_DYNAMIC_FLAG) != 0 {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id,
+                detail: Cow::Borrowed(
+                    "dynamic Weiroll/Makina ERC-20 debit slot cannot be statically bounded",
+                ),
+            });
+        }
+        let Some(slot_bytes) = state.get(usize::from(slot_byte)) else {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id,
+                detail: Cow::Borrowed(
+                    "Weiroll/Makina ERC-20 debit references out-of-bounds state slot",
+                ),
+            });
+        };
+        let Ok(word): Result<[u8; 32], _> = slot_bytes.as_ref().try_into() else {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id,
+                detail: Cow::Borrowed(
+                    "Weiroll/Makina ERC-20 debit state slot is not a 32-byte U256 word",
+                ),
+            });
+        };
+        let amount = U256::from_be_bytes(word);
+        accumulate_erc20_debit(
+            target,
+            boundary_id,
+            amount,
+            max_approved,
+            cumulative_debits,
+            "bundle Weiroll/Makina ERC-20 debit exceeds approved boundary spend",
+        )?;
+    }
+    Ok(())
 }
 
 fn check_single_erc20_call(
     target: Address,
     calldata: &[u8],
     approved_erc20: &BTreeMap<Address, (BoundaryId, U256)>,
-    cumulative_transfers: &mut BTreeMap<Address, U256>,
+    cumulative_debits: &mut BTreeMap<Address, U256>,
 ) -> Result<(), ExecError> {
     let Some(&(boundary_id, max_approved)) = approved_erc20.get(&target) else {
         return Ok(());
@@ -700,53 +808,76 @@ fn check_single_erc20_call(
     let Some(sel) = calldata.get(..4) else {
         return Ok(());
     };
-    if sel == ERC20_APPROVE_SELECTOR {
-        if let Some(amt) = decode_abi_u256_word(calldata, 36)
-            && amt > max_approved
-        {
+    if sel == ERC20_APPROVE_SELECTOR || sel == ERC20_INCREASE_ALLOWANCE_SELECTOR {
+        let Some(amt) = decode_abi_u256_word(calldata, 36) else {
             return Err(ExecError::InvalidBoundaryReservation {
                 boundary_id,
                 detail: Cow::Borrowed(
-                    "bundle ERC-20 approve amount exceeds approved boundary spend",
+                    "truncated ERC-20 approve/increaseAllowance calldata (< 68 bytes)",
                 ),
             });
-        }
+        };
+        accumulate_erc20_debit(
+            target,
+            boundary_id,
+            amt,
+            max_approved,
+            cumulative_debits,
+            "bundle ERC-20 approve/debit exceeds approved boundary spend",
+        )?;
     } else if sel == ERC20_TRANSFER_SELECTOR {
-        if let Some(amt) = decode_abi_u256_word(calldata, 36) {
-            accumulate_erc20_transfer(
-                target,
+        let Some(amt) = decode_abi_u256_word(calldata, 36) else {
+            return Err(ExecError::InvalidBoundaryReservation {
                 boundary_id,
-                amt,
-                max_approved,
-                cumulative_transfers,
-            )?;
-        }
-    } else if sel == ERC20_TRANSFER_FROM_SELECTOR
-        && let Some(amt) = decode_abi_u256_word(calldata, 68)
-    {
-        accumulate_erc20_transfer(target, boundary_id, amt, max_approved, cumulative_transfers)?;
+                detail: Cow::Borrowed("truncated ERC-20 transfer calldata (< 68 bytes)"),
+            });
+        };
+        accumulate_erc20_debit(
+            target,
+            boundary_id,
+            amt,
+            max_approved,
+            cumulative_debits,
+            "bundle ERC-20 transfer debit exceeds approved boundary spend",
+        )?;
+    } else if sel == ERC20_TRANSFER_FROM_SELECTOR {
+        let Some(amt) = decode_abi_u256_word(calldata, 68) else {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id,
+                detail: Cow::Borrowed("truncated ERC-20 transferFrom calldata (< 100 bytes)"),
+            });
+        };
+        accumulate_erc20_debit(
+            target,
+            boundary_id,
+            amt,
+            max_approved,
+            cumulative_debits,
+            "bundle ERC-20 transfer debit exceeds approved boundary spend",
+        )?;
     }
     Ok(())
 }
 
-fn accumulate_erc20_transfer(
+fn accumulate_erc20_debit(
     token: Address,
     boundary_id: BoundaryId,
     amount: U256,
     max_approved: U256,
-    cumulative_transfers: &mut BTreeMap<Address, U256>,
+    cumulative_debits: &mut BTreeMap<Address, U256>,
+    exceeded_detail: &'static str,
 ) -> Result<(), ExecError> {
-    let entry = cumulative_transfers.entry(token).or_insert(U256::ZERO);
+    let entry = cumulative_debits.entry(token).or_insert(U256::ZERO);
     *entry = entry
         .checked_add(amount)
         .ok_or(ExecError::InvalidBoundaryReservation {
             boundary_id,
-            detail: Cow::Borrowed("bundle ERC-20 transfer sum overflow"),
+            detail: Cow::Borrowed("bundle ERC-20 spend/approval sum overflow"),
         })?;
     if *entry > max_approved {
         return Err(ExecError::InvalidBoundaryReservation {
             boundary_id,
-            detail: Cow::Borrowed("bundle ERC-20 transfer debit exceeds approved boundary spend"),
+            detail: Cow::Borrowed(exceeded_detail),
         });
     }
     Ok(())
@@ -875,6 +1006,33 @@ impl AuthorisedAttempt {
     }
 }
 
+/// Computes the canonical domain-separated BLAKE3 digest committing every field of a
+/// [`GateCertificate`] (`executable`, `intent`, `plan_block`, `gate_block`, `signed_tx_hash`,
+/// `gas_used`, and `outcome_digest`).
+#[must_use]
+pub fn compute_gate_certificate_digest(cert: &GateCertificate) -> B256 {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/gate-certificate-digest");
+    w.write_b256(cert.executable.0)
+        .write_b256(cert.intent.0)
+        .write_u64(cert.plan_block.chain.chain_id().0)
+        .write_u64(cert.plan_block.number)
+        .write_b256(cert.plan_block.hash)
+        .write_b256(cert.plan_block.parent_hash)
+        .write_b256(cert.plan_block.state_root)
+        .write_u64(cert.plan_block.timestamp)
+        .write_u64(cert.gate_block.chain.chain_id().0)
+        .write_u64(cert.gate_block.number)
+        .write_b256(cert.gate_block.hash)
+        .write_b256(cert.gate_block.parent_hash)
+        .write_b256(cert.gate_block.state_root)
+        .write_u64(cert.gate_block.timestamp)
+        .write_u64(u64::from(cert.signed_tx_hash.is_some()))
+        .write_b256(cert.signed_tx_hash.unwrap_or(B256::ZERO))
+        .write_u64(cert.gas_used)
+        .write_b256(cert.outcome_digest);
+    w.finalize()
+}
+
 /// Proof that one approved EOA executable passed its gate with these exact signed bytes (design
 /// §5.10, §7.3 step 7).
 ///
@@ -885,6 +1043,7 @@ pub struct ExecutableAuthorization {
     attempt: AuthorisedAttempt,
     gate_block: u64,
     gate_timestamp: u64,
+    certificate_digest: B256,
 }
 
 impl ExecutableAuthorization {
@@ -905,6 +1064,12 @@ impl ExecutableAuthorization {
     #[must_use]
     pub const fn gate_timestamp(&self) -> u64 {
         self.gate_timestamp
+    }
+
+    /// Authenticated BLAKE3 digest over all [`GateCertificate`] fields bound by the gate.
+    #[must_use]
+    pub const fn certificate_digest(&self) -> B256 {
+        self.certificate_digest
     }
 }
 
@@ -997,11 +1162,42 @@ pub fn verify_executable_gate(
     check_ceilings(exe, signed, fee_ceiling, gas_ceiling)?;
     check_cancel_headroom(exe, signed.fees(), cancel_ceiling)?;
     check_gas_used(exe, cert.gas_used, gas_ceiling, signed.gas_limit())?;
+    let certificate_digest = compute_gate_certificate_digest(cert);
     Ok(ExecutableAuthorization {
         attempt: AuthorisedAttempt::new(approval, exe, tx, AttemptKind::Submit, signed),
         gate_block: cert.gate_block.number,
         gate_timestamp: cert.gate_block.timestamp,
+        certificate_digest,
     })
+}
+
+/// Runs [`verify_executable_gate`] and additionally authenticates `cert` against an externally
+/// held `expected_certificate_digest` computed by [`compute_gate_certificate_digest`].
+///
+/// # Errors
+///
+/// Returns every error of [`verify_executable_gate`], plus [`ExecError::GateFailed`] with
+/// [`GateFailureReason::CertificateDigestMismatch`] if `cert` was tampered with.
+pub fn verify_executable_gate_with_digest(
+    approval: &PlanApproval,
+    exe: &SealedExecutable,
+    cert: &GateCertificate,
+    expected_certificate_digest: B256,
+    journal: &ExecutionJournal,
+    now_secs: u64,
+    signed: &SignedEnvelope,
+) -> Result<ExecutableAuthorization, ExecError> {
+    let auth = verify_executable_gate(approval, exe, cert, journal, now_secs, signed)?;
+    if auth.certificate_digest() != expected_certificate_digest {
+        return Err(gate_failed(
+            exe,
+            GateFailureReason::CertificateDigestMismatch {
+                expected: expected_certificate_digest,
+                observed: auth.certificate_digest(),
+            },
+        ));
+    }
+    Ok(auth)
 }
 
 /// The gate of a re-price: the same bytes and nonce as `exe`, sent with higher fees within the
@@ -1252,7 +1448,8 @@ fn approved_slot<'a>(
     Ok(slot)
 }
 
-/// `cert` certifies `exe`, for the approved intent, at blocks of `exe`'s chain.
+/// `cert` certifies `exe`, for the approved intent, at pinned non-zero blocks of `exe`'s chain
+/// with a non-zero `outcome_digest`.
 fn check_certificate_binding(
     approval: &PlanApproval,
     exe: &SealedExecutable,
@@ -1273,6 +1470,12 @@ fn check_certificate_binding(
                 certified: cert.intent,
             },
         ));
+    }
+    if cert.outcome_digest.is_zero() {
+        return Err(gate_failed(exe, GateFailureReason::EmptyOutcomeDigest));
+    }
+    if cert.plan_block.hash.is_zero() || cert.gate_block.hash.is_zero() {
+        return Err(gate_failed(exe, GateFailureReason::EmptyBlockHash));
     }
     [cert.plan_block.chain, cert.gate_block.chain]
         .into_iter()
@@ -2691,5 +2894,207 @@ pub(crate) mod tests {
                 (U256::from(9_u8), 2)
             ]
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers approve/increaseAllowance/transfer accumulation, truncated calldata, and Weiroll/Makina checks"
+    )]
+    fn wave1_erc20_static_gate_accumulates_approvals_rejects_short_calldata_and_weiroll() {
+        let token = address!("0x00000000000000000000000000000000000000a1");
+        let spender = address!("0x00000000000000000000000000000000000000b2");
+        let max_approved = U256::from(1_000u64);
+        let approved = BTreeMap::from([(token, (BoundaryId(7), max_approved))]);
+
+        let encode_2arg = |sel: [u8; 4], amt: U256| -> Vec<u8> {
+            let mut cd = Vec::with_capacity(68);
+            cd.extend_from_slice(&sel);
+            cd.extend_from_slice(&[0u8; 12]);
+            cd.extend_from_slice(spender.as_slice());
+            cd.extend_from_slice(&amt.to_be_bytes::<32>());
+            cd
+        };
+
+        // 1. Multiple approve() calls summing above max_approved MUST fail closed!
+        let mut cum = BTreeMap::new();
+        check_single_erc20_call(
+            token,
+            &encode_2arg(ERC20_APPROVE_SELECTOR, U256::from(600u64)),
+            &approved,
+            &mut cum,
+        )
+        .expect("first approve <= 1000");
+        assert!(
+            check_single_erc20_call(
+                token,
+                &encode_2arg(ERC20_APPROVE_SELECTOR, U256::from(500u64)),
+                &approved,
+                &mut cum,
+            )
+            .is_err(),
+            "split approve(600) + approve(500) must exceed 1000 cap"
+        );
+
+        // 2. approve(600) + transfer(500) MUST accumulate together and fail closed!
+        let mut cum2 = BTreeMap::new();
+        check_single_erc20_call(
+            token,
+            &encode_2arg(ERC20_APPROVE_SELECTOR, U256::from(600u64)),
+            &approved,
+            &mut cum2,
+        )
+        .expect("approve 600");
+        assert!(
+            check_single_erc20_call(
+                token,
+                &encode_2arg(ERC20_TRANSFER_SELECTOR, U256::from(500u64)),
+                &approved,
+                &mut cum2,
+            )
+            .is_err(),
+            "approve(600) + transfer(500) must accumulate and exceed 1000 cap"
+        );
+
+        // 3. increaseAllowance (0x39509351) MUST accumulate and fail closed above cap!
+        let mut cum3 = BTreeMap::new();
+        assert!(
+            check_single_erc20_call(
+                token,
+                &encode_2arg(ERC20_INCREASE_ALLOWANCE_SELECTOR, U256::from(1_001u64)),
+                &approved,
+                &mut cum3,
+            )
+            .is_err(),
+            "increaseAllowance(1001) must exceed 1000 cap"
+        );
+
+        // 4. Truncated <68B approve/transfer/increaseAllowance & <100B transferFrom MUST fail closed!
+        for short_cd in [
+            vec![0x09, 0x5e, 0xa7, 0xb3, 0x00, 0x01],
+            vec![0x39, 0x50, 0x93, 0x51, 0x00],
+            vec![0xa9, 0x05, 0x9c, 0xbb, 0x00],
+            vec![0x23, 0xb8, 0x72, 0xdd, 0x00, 0x01, 0x02],
+        ] {
+            let mut c = BTreeMap::new();
+            assert!(
+                check_single_erc20_call(token, &short_cd, &approved, &mut c).is_err(),
+                "truncated ERC-20 calldata must fail closed"
+            );
+        }
+
+        // 5. Benign zero-reset approve(0) + approve(1000) passes cleanly!
+        let mut cum_ok = BTreeMap::new();
+        check_single_erc20_call(
+            token,
+            &encode_2arg(ERC20_APPROVE_SELECTOR, U256::ZERO),
+            &approved,
+            &mut cum_ok,
+        )
+        .expect("approve(0)");
+        check_single_erc20_call(
+            token,
+            &encode_2arg(ERC20_APPROVE_SELECTOR, U256::from(1_000u64)),
+            &approved,
+            &mut cum_ok,
+        )
+        .expect("approve(1000)");
+
+        // 6. Weiroll/Makina ERC-20 static command > cap AND dynamic slot BOTH fail closed!
+        let mut cmd_bytes = [0xffu8; 32];
+        cmd_bytes[0..4].copy_from_slice(&ERC20_APPROVE_SELECTOR);
+        cmd_bytes[4] = 0x01; // plain CALL
+        cmd_bytes[5] = 0; // arg0 = state[0] (spender)
+        cmd_bytes[6] = 1; // arg1 = state[1] (amount)
+        cmd_bytes[12..32].copy_from_slice(token.as_slice());
+        let state_over = vec![
+            bytes::Bytes::from(vec![0u8; 32]),
+            bytes::Bytes::copy_from_slice(&U256::from(1_500u64).to_be_bytes::<32>()),
+        ];
+        let mut w_cum = BTreeMap::new();
+        assert!(
+            verify_weiroll_erc20_commands(
+                &[B256::from(cmd_bytes)],
+                &state_over,
+                &approved,
+                &mut w_cum,
+            )
+            .is_err(),
+            "Weiroll ERC-20 approve(1500) must fail closed"
+        );
+        let mut dyn_cmd = cmd_bytes;
+        dyn_cmd[6] = 0x81; // dynamic slot
+        assert!(
+            verify_weiroll_erc20_commands(
+                &[B256::from(dyn_cmd)],
+                &state_over,
+                &approved,
+                &mut BTreeMap::new(),
+            )
+            .is_err(),
+            "Weiroll dynamic ERC-20 amount slot must fail closed"
+        );
+    }
+
+    #[test]
+    fn executable_gate_rejects_zero_outcome_digest_zero_block_hash_and_tampered_digest() {
+        let run = run();
+        let exe = run.exe(0);
+        let signed = run.sign(exe);
+
+        // Zero outcome_digest MUST fail closed with EmptyOutcomeDigest.
+        let zero_outcome = run.gate_step(0, |cert| cert.outcome_digest = B256::ZERO);
+        assert!(matches!(
+            zero_outcome,
+            Err(ExecError::GateFailed {
+                reason: GateFailureReason::EmptyOutcomeDigest,
+                ..
+            })
+        ));
+
+        // Zero plan/gate block hash MUST fail closed with EmptyBlockHash.
+        let zero_block = run.gate_step(0, |cert| cert.gate_block.hash = B256::ZERO);
+        assert!(matches!(
+            zero_block,
+            Err(ExecError::GateFailed {
+                reason: GateFailureReason::EmptyBlockHash,
+                ..
+            })
+        ));
+
+        // Valid certificate binds canonical BLAKE3 digest; tampering fails verify_executable_gate_with_digest.
+        let cert = Run::certificate(exe, &signed);
+        let expected_digest = compute_gate_certificate_digest(&cert);
+        assert!(!expected_digest.is_zero());
+        let auth = verify_executable_gate_with_digest(
+            &run.approval,
+            exe,
+            &cert,
+            expected_digest,
+            &run.journal,
+            NOW,
+            &signed,
+        )
+        .expect("matching digest passes");
+        assert_eq!(auth.certificate_digest(), expected_digest);
+
+        let mut tampered = cert;
+        tampered.outcome_digest = B256::repeat_byte(0xee);
+        let mismatch = verify_executable_gate_with_digest(
+            &run.approval,
+            exe,
+            &tampered,
+            expected_digest,
+            &run.journal,
+            NOW,
+            &signed,
+        );
+        assert!(matches!(
+            mismatch,
+            Err(ExecError::GateFailed {
+                reason: GateFailureReason::CertificateDigestMismatch { .. },
+                ..
+            })
+        ));
     }
 }

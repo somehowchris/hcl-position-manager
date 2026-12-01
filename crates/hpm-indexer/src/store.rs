@@ -1036,6 +1036,10 @@ impl IndexerStore {
     /// # Errors
     ///
     /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on `redb` update failure.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "purges block headers, ts_to_block, historical checkpoints, and log watermarks atomically on reorg"
+    )]
     pub fn invalidate_history_caches_from_block(
         &self,
         chain: Chain,
@@ -1070,7 +1074,10 @@ impl IndexerStore {
                 })?;
             }
 
-            // 2. Purge ts_to_block rows resolving to any block >= from_block.
+            // 2. Purge ts_to_block rows resolving to any block >= from_block - 1!
+            //    A cached `ts_to_block(T) == from_block - 1` depended on `block[from_block].ts > T`,
+            //    so if `from_block` reorged and its timestamp dropped, `from_block - 1` is stale!
+            let ts_cutoff = from_block.saturating_sub(1);
             let mut ts_table = write_txn
                 .open_table(TS_RESOLUTION_CACHE_TABLE)
                 .map_err(|e| {
@@ -1083,7 +1090,7 @@ impl IndexerStore {
                 let (k, v) = entry.map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("iter ts cache invalidate: {e}")))
                 })?;
-                if decode_cached_header(v.value())?.block_number >= from_block {
+                if decode_cached_header(v.value())?.block_number >= ts_cutoff {
                     ts_keys.push(k.value());
                 }
             }
@@ -1123,6 +1130,38 @@ impl IndexerStore {
         write_txn.commit().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("commit history invalidation: {e}")))
         })?;
+
+        // 4. Purge log watermarks >= from_block in `meta_db` so reorged blocks are re-scanned!
+        let meta_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin watermark invalidation: {e}")))
+        })?;
+        {
+            let mut wm_table = meta_txn.open_table(LOG_WATERMARK_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open watermark invalidate: {e}")))
+            })?;
+            let mut wm_keys = Vec::new();
+            for entry in wm_table
+                .range((cid, [0u8; 20], [0u8; 32])..=(cid, [0xFFu8; 20], [0xFFu8; 32]))
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("range watermark invalidate: {e}")))
+                })?
+            {
+                let (k, v) = entry.map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("iter watermark invalidate: {e}")))
+                })?;
+                if v.value() >= from_block {
+                    wm_keys.push(k.value());
+                }
+            }
+            for k in wm_keys {
+                let _ = wm_table.remove(k).map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("remove watermark invalidate: {e}")))
+                })?;
+            }
+        }
+        meta_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit watermark invalidation: {e}")))
+        })?;
         Ok(())
     }
 
@@ -1147,8 +1186,36 @@ impl IndexerStore {
         let Some(active) = self.active_snapshot(chain) else {
             return Ok(None);
         };
-        if tip.block_number <= active.header.block_number {
+        if tip.block_number == active.header.block_number
+            && tip.block_hash == active.header.block_hash
+        {
             return Ok(Some(active));
+        }
+        if tip.block_number <= active.header.block_number {
+            // Active snapshot is either ahead of a rolled-back journal tip OR on an orphaned fork
+            // hash at the same height! Try recovering from the committed generation snapshot first;
+            // otherwise fail closed (NEVER serve an orphaned fork snapshot!).
+            if let Some(generation) = self.journal.current_generation(chain)? {
+                let gen_path = self.snapshot_dir.join(&generation.snapshot_file);
+                if gen_path.is_file() {
+                    let recovered = Self::load_snapshot_file(&gen_path)?;
+                    if recovered.header.block_number == tip.block_number
+                        && recovered.header.block_hash == tip.block_hash
+                    {
+                        let (arc, _) = self.publish_snapshot(chain, recovered)?;
+                        return Ok(Some(arc));
+                    }
+                }
+            }
+            return Err(IndexerError::PoolState(
+                hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                    "active snapshot ({}, {}) disagrees with committed journal tip ({}, {})",
+                    active.header.block_number,
+                    active.header.block_hash,
+                    tip.block_number,
+                    tip.block_hash
+                )),
+            ));
         }
 
         let working = PoolSnapshot::clone(active.as_ref());
@@ -1246,32 +1313,63 @@ impl IndexerStore {
                 candidates[1] = Some(gp.as_path());
             }
 
-            let mut loaded_fallback: Option<PoolSnapshot> = None;
+            let mut best_canonical_ancestor: Option<PoolSnapshot> = None;
+            let mut no_journal_fallback: Option<PoolSnapshot> = None;
+            let mut saw_any_candidate = false;
             let mut matched_tip = false;
+
             for cand in candidates.into_iter().flatten() {
+                saw_any_candidate = true;
                 let snap = Self::load_snapshot_file(cand)?;
-                let is_tip_match = journal_tip.is_some_and(|tip| {
-                    snap.header.block_number == tip.block_number
+                if let Some(tip) = journal_tip {
+                    if snap.header.block_number == tip.block_number
                         && snap.header.block_hash == tip.block_hash
-                });
-                if is_tip_match {
-                    let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
-                    matched_tip = true;
-                    break;
-                }
-                if loaded_fallback.is_none() {
-                    loaded_fallback = Some(snap);
+                    {
+                        // If the matching snapshot came from `gen_path` (e.g. crash right after
+                        // rollback committed `gen-N.rkyv` before updating `latest-chain-N.rkyv`),
+                        // atomically repair `latest-chain-{cid}.rkyv` so the orphaned file cannot
+                        // linger on disk!
+                        if cand != latest_path.as_path() {
+                            snap.write_rkyv_file(&latest_path)?;
+                        }
+                        let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
+                        matched_tip = true;
+                        break;
+                    }
+                    // Only consider a candidate as a replay base if its `(block_number, block_hash)`
+                    // actually matches a surviving canonical block in `RedbJournal` (NEVER pick an
+                    // orphaned fork snapshot from stale `latest-chain-{cid}.rkyv`!).
+                    if snap.header.block_number < tip.block_number
+                        && self
+                            .journal
+                            .block_header(chain, snap.header.block_number)?
+                            .is_some_and(|hdr| hdr.block_hash == snap.header.block_hash)
+                        && best_canonical_ancestor
+                            .as_ref()
+                            .is_none_or(|prev| snap.header.block_number > prev.header.block_number)
+                    {
+                        best_canonical_ancestor = Some(snap);
+                    }
+                } else if no_journal_fallback.is_none() {
+                    no_journal_fallback = Some(snap);
                 }
             }
 
-            if !matched_tip && let Some(snap) = loaded_fallback {
-                if let Some(tip) = journal_tip
-                    && tip.block_number > snap.header.block_number
-                {
-                    let caught_up =
-                        self.replay_ahead_of_snapshot_journal(chain, snap, tip.block_number)?;
-                    let _ = self.publish_snapshot(chain, caught_up)?;
-                } else {
+            if !matched_tip {
+                if let Some(tip) = journal_tip {
+                    if let Some(snap) = best_canonical_ancestor {
+                        let caught_up =
+                            self.replay_ahead_of_snapshot_journal(chain, snap, tip.block_number)?;
+                        let _ = self.publish_snapshot(chain, caught_up)?;
+                    } else if saw_any_candidate {
+                        return Err(IndexerError::PoolState(
+                            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                                "no on-disk snapshot for {chain} matches committed journal tip ({}, {}) or any surviving ancestor",
+                                tip.block_number, tip.block_hash
+                            )),
+                        ));
+                    }
+                } else if let Some(snap) = no_journal_fallback {
                     let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
                 }
             }

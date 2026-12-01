@@ -719,6 +719,13 @@ impl ExecutionJournal {
                     entry.updated_at_unix_secs = now_unix_secs;
                     Ok(())
                 }
+                TxJournalState::Reorged {
+                    tx_hash: existing, ..
+                } if existing == tx_hash => {
+                    entry.state = TxJournalState::Broadcasted { tx_hash };
+                    entry.updated_at_unix_secs = now_unix_secs;
+                    Ok(())
+                }
                 TxJournalState::Broadcasted { tx_hash: existing } if existing == tx_hash => Ok(()),
                 _ => Err(ExecError::JournalTransitionError {
                     execution_id,
@@ -826,9 +833,10 @@ impl ExecutionJournal {
     }
 
     /// Transitions an unconfirmed (`ReservedPendingBroadcast` | `Broadcasted` | `Reorged`) entry
-    /// to `Replaced`, strictly enforcing the `>= 12.5%` checked integer EIP-1559 fee bump rule
-    /// (`replacement_max_fee_per_gas * 8 >= current_max_fee_per_gas * 9`) and releasing the lease
-    /// as [`LeaseStatus::ReleasedReplaced`].
+    /// to `Replaced`, strictly enforcing non-self-replacement (`replacement_tx_hash` differs from
+    /// the current and any superseded attempt hashes) and the `>= 12.5%` checked integer EIP-1559
+    /// fee bump rule on BOTH `max_fee_per_gas` AND `max_priority_fee_per_gas`, and releasing the
+    /// lease as [`LeaseStatus::ReleasedReplaced`].
     ///
     /// # Errors
     ///
@@ -839,6 +847,7 @@ impl ExecutionJournal {
         tx_index: u32,
         replacement_tx_hash: B256,
         replacement_max_fee_per_gas: u128,
+        replacement_max_priority_fee_per_gas: u128,
         now_unix_secs: u64,
     ) -> Result<JournalEntry, ExecError> {
         if replacement_tx_hash.is_zero() {
@@ -861,15 +870,31 @@ impl ExecutionJournal {
                     detail: Cow::Borrowed("cannot replace Confirmed or already-Replaced tx"),
                 });
             }
-            let min_required = min_replacement_fee_bump(entry.max_fee_per_gas)?;
-            if replacement_max_fee_per_gas < min_required {
-                return Err(ExecError::FeeBumpInsufficient {
-                    fee: FeeKind::MaxFee,
-                    current: entry.max_fee_per_gas,
-                    replacement: replacement_max_fee_per_gas,
-                    min_required,
+            if replacement_tx_hash == entry.raw_tx_digest
+                || entry.executable.as_ref().is_some_and(|rec| {
+                    rec.superseded
+                        .iter()
+                        .any(|prev| prev.tx_hash == replacement_tx_hash)
+                })
+            {
+                return Err(ExecError::JournalTransitionError {
+                    execution_id,
+                    tx_index,
+                    detail: Cow::Borrowed(
+                        "replacement_tx_hash cannot self-replace an existing attempt hash",
+                    ),
                 });
             }
+            check_fee_bump(
+                TxFees {
+                    max_fee_per_gas: entry.max_fee_per_gas,
+                    max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
+                },
+                TxFees {
+                    max_fee_per_gas: replacement_max_fee_per_gas,
+                    max_priority_fee_per_gas: replacement_max_priority_fee_per_gas,
+                },
+            )?;
             let original_tx_hash = entry.raw_tx_digest;
             entry.state = TxJournalState::Replaced {
                 original_tx_hash,
@@ -958,13 +983,15 @@ impl ExecutionJournal {
         let table = read_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
             ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
         })?;
+        let start_key = encode_journal_key(execution_id, 0);
+        let end_key = encode_journal_key(execution_id, u32::MAX);
         let mut out = Vec::new();
         for row in table
-            .iter()
-            .map_err(|e| ExecError::JournalStorage(format!("journal iter failed: {e}")))?
+            .range(&start_key..=&end_key)
+            .map_err(|e| ExecError::JournalStorage(format!("journal range failed: {e}")))?
         {
             let (_k, v) = row.map_err(|e| {
-                ExecError::JournalStorage(format!("journal iter entry failed: {e}"))
+                ExecError::JournalStorage(format!("journal range entry failed: {e}"))
             })?;
             let entry: JournalEntry = serde_json::from_slice(v.value())
                 .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?;

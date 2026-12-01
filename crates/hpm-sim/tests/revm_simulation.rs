@@ -153,6 +153,36 @@ sol! {
         DiamondFacetCheck[] calldata diamondChecks
     ) external view;
     function assertPostConditions(PostConditionBundle calldata bundle) external view;
+    struct SnapshotMaxSpendCheck {
+        address token;
+        address account;
+        uint256 maxSpend;
+    }
+    struct SnapshotBalanceDeltaCheck {
+        address token;
+        address account;
+        uint256 minIncrease;
+        uint256 maxDecrease;
+    }
+    struct SnapshotPostConditionBundle {
+        uint256 deadline;
+        CodehashCheck[] codeChecks;
+        BeaconCodehashCheck[] beaconChecks;
+        DiamondFacetCheck[] diamondChecks;
+        BalanceFloorCheck[] balanceFloors;
+        SnapshotMaxSpendCheck[] snapshotMaxSpends;
+        SnapshotBalanceDeltaCheck[] snapshotBalanceDeltas;
+        ZeroAllowanceCheck[] zeroAllowances;
+        AaveHealthCheck[] aaveHealthChecks;
+        CompoundLiquidityCheck[] compoundLiquidityChecks;
+        DebtTokenCapCheck[] debtTokenCaps;
+    }
+    function snapshotBalances(address account, address[] calldata tokens) external;
+    function assertSnapshotMaxSpends(SnapshotMaxSpendCheck[] calldata checks) external view;
+    function assertSnapshotBalanceDeltas(SnapshotBalanceDeltaCheck[] calldata checks) external view;
+    function assertSnapshotPostConditions(SnapshotPostConditionBundle calldata bundle) external view;
+    function approve(address spender, uint256 amount) external returns (bool);
+    function increaseAllowance(address spender, uint256 addedValue) external returns (bool);
     function execute(bytes32[] calldata commands, bytes[] memory state) external payable returns (bytes[] memory);
 }
 
@@ -2461,6 +2491,9 @@ fn multicall3_erc20_false_and_void_return_allowlist_and_reverted_safe_log_rollba
     mc3_erc20_false.payload = LoweredPayload::Multicall3 {
         calls: erc20_mc3_calls,
     };
+    mc3_erc20_false
+        .verified_codehashes
+        .insert(PROXY_ADDR, keccak256(&mc3_false_code));
     let req = default_sim_request(0xF8, hdr, mandate, AssetId::native(Chain::EthereumMainnet));
     let out_false = sim
         .simulate_bundle(&mc3_erc20_false, &req)
@@ -2482,6 +2515,10 @@ fn multicall3_erc20_false_and_void_return_allowlist_and_reverted_safe_log_rollba
     // ERC-20 transfer returning empty `[]` on NON-allowlisted token -> MUST FAIL; once allowlisted -> PASS!
     let mut mc3_void_bundle = mc3_erc20_false;
     mc3_void_bundle.target_address = BEACON_ADDR;
+    mc3_void_bundle.verified_codehashes.clear();
+    mc3_void_bundle
+        .verified_codehashes
+        .insert(BEACON_ADDR, keccak256(&mc3_void_code));
     mc3_void_bundle.transactions = vec![SealedTxEnvelope {
         to: BEACON_ADDR,
         value: U256::ZERO,
@@ -2536,7 +2573,7 @@ fn reverted_child_safe_failure_log_is_rolled_back_and_does_not_block_cert() {
         snap,
         WitnessMissPolicy::FailClosed,
     )));
-    let reverted_safe_bundle = build_raw_bundle(
+    let mut reverted_safe_bundle = build_raw_bundle(
         &hdr,
         &mandate,
         vec![RawCallTx {
@@ -2548,6 +2585,12 @@ fn reverted_child_safe_failure_log_is_rolled_back_and_does_not_block_cert() {
         5_000_000_000,
         1_000_000_000,
     );
+    reverted_safe_bundle
+        .verified_codehashes
+        .insert(GUARD, keccak256(&catching_outer));
+    reverted_safe_bundle
+        .verified_codehashes
+        .insert(SAFE_PROXY, keccak256(&reverting_safe));
     let mut req_safe =
         default_sim_request(0xF9, hdr, mandate, AssetId::native(Chain::EthereumMainnet));
     req_safe.managed_accounts.insert(SAFE_PROXY);
@@ -3928,6 +3971,9 @@ fn minor2_multicall3_optional_claim_allow_failure_does_not_block() {
     opt_bundle.payload = LoweredPayload::Multicall3 {
         calls: optional_calls,
     };
+    opt_bundle
+        .verified_codehashes
+        .insert(PROXY_ADDR, keccak256(&mc3_stub));
     let req = default_sim_request(0xF7, hdr, mandate, AssetId::native(Chain::EthereumMainnet));
     let out_opt = sim
         .simulate_bundle(&opt_bundle, &req)
@@ -4810,7 +4856,7 @@ fn r3b2_certify_wave_spend_attestation_authenticates_revm_debit_and_rejects_tamp
         mapping_slot_address(SENDER, 0),
         U256::from(10_000u64),
     );
-    let erc20_bundle = build_raw_bundle(
+    let mut erc20_bundle = build_raw_bundle(
         &hdr,
         &default_mandate(500),
         vec![RawCallTx {
@@ -4830,6 +4876,9 @@ fn r3b2_certify_wave_spend_attestation_authenticates_revm_debit_and_rejects_tamp
         5_000_000_000,
         1_000_000_000,
     );
+    erc20_bundle
+        .verified_codehashes
+        .insert(TOKEN, keccak256(&erc20_code));
     let build_erc20_req = |track_safe_proxy: bool| {
         let mut r = default_sim_request(
             0xC8,
@@ -4984,10 +5033,11 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
         .iter()
         .find_map(|(a, v)| (*a == token_out).then_some(*v))
         .expect("local gross");
+    let local_net = local_gross.saturating_sub(local_cand.plan.gas_cost_out_token);
     local_cand.revm_verified = RevmVerificationState::Verified {
-        observed_net_out: local_gross,
+        observed_net_out: local_net,
         observed_gas_used: local_cand.plan.expected_gas_units,
-        observed_net_value_base: local_gross,
+        observed_net_value_base: local_net,
     };
 
     // Payable minimal ERC-20 mock: balanceOf(address) -> sload(acct), setBalance(address,uint256) -> sstore(acct, amt).
@@ -5010,7 +5060,7 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
         snap.insert_empty_account(COINBASE);
         snap.insert_contract(TOKEN, &payable_erc20_bytes, U256::ZERO, 1);
 
-        let bundle = build_raw_bundle(
+        let mut bundle = build_raw_bundle(
             &hdr,
             &mandate,
             vec![RawCallTx {
@@ -5022,6 +5072,9 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
             2_000_000_000,
             1_000_000_000,
         );
+        bundle
+            .verified_codehashes
+            .insert(TOKEN, keccak256(&payable_erc20_bytes));
         let mut sim_req = default_sim_request(0xC3, hdr, mandate.clone(), token_in);
         sim_req.allowed_recipients.insert(SENDER);
         sim_req.allowed_recipients.insert(TOKEN);
@@ -5239,6 +5292,15 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
     }];
     side_bundle.payload = LoweredPayload::Multicall3 { calls: side_calls };
     side_bundle.postcondition_commitment = None;
+    side_bundle
+        .verified_codehashes
+        .insert(PROXY_ADDR, keccak256(&mc3_side_call_code));
+    side_bundle
+        .verified_codehashes
+        .insert(TOKEN, keccak256(&payable_erc20_bytes));
+    side_bundle
+        .verified_codehashes
+        .insert(BEACON_ADDR, keccak256(&noop_side_contract));
     side_bundle.validate_sealed_invariants().expect(
         "R5-m1: 2-call Multicall3 bundle must pass sealed invariants so REVM executes both calls",
     );
@@ -5301,5 +5363,828 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
     assert!(
         matches!(err_side, Err(SimError::ContextMismatch(ref msg)) if msg.contains("unattributed side call")),
         "R4-M4 / R5-m1: non-canonical side call executed in REVM MUST fail closed inside verify_single_quote_call_frames, got {err_side:?}"
+    );
+}
+
+/// Builds a minimal contract that handles `allowance(owner, spender)` (`0xdd62ed3e` -> returns
+/// `sload(spender)`) and silent non-emitting `approve(spender, amount)` (`0x095ea7b3`) /
+/// `increaseAllowance(spender, amount)` (`0x39509351`) -> `sstore(spender, amount)` + return `true`.
+fn build_silent_approval_token_bytecode() -> Vec<u8> {
+    // 00: PUSH1 0x00 CALLDATALOAD PUSH1 0xe0 SHR  (selector on stack)
+    // 06: PUSH4 0xdd62ed3e EQ PUSH1 0x17 JUMPI    (allowance -> 0x17)
+    // 0e: PUSH1 0x24 CALLDATALOAD PUSH1 0x04 CALLDATALOAD SSTORE
+    // 15: PUSH1 0x01 PUSH1 0x00 MSTORE PUSH1 0x20 PUSH1 0x00 RETURN
+    // 1f: JUMPDEST (allowance: spender is arg1 at offset 0x24)
+    // 20: PUSH1 0x24 CALLDATALOAD SLOAD PUSH1 0x00 MSTORE PUSH1 0x20 PUSH1 0x00 RETURN
+    let mut code = vec![
+        0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0xdd, 0x62, 0xed, 0x3e, 0x14, 0x60, 0x00, 0x57,
+        0x60, 0x24, 0x35, 0x60, 0x04, 0x35, 0x55, 0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60,
+        0x00, 0xf3,
+    ];
+    let allow_pc = u8::try_from(code.len()).expect("pc fits u8");
+    if let Some(b) = code.get_mut(13) {
+        *b = allow_pc;
+    }
+    code.extend_from_slice(&[
+        0x5b, 0x60, 0x24, 0x35, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    ]);
+    code
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests third-party non-DoS, reverting custody allowance fail-closed, and silent frame detection"
+)]
+fn w3_third_party_approval_ignored_and_silent_or_reverting_custody_approval_fails_closed() {
+    let mandate = default_mandate(500);
+    let hdr = mainnet_header();
+
+    // 1. Third-party non-custody Approval(RECEIVER, ATTACKER, MAX) MUST NOT DoS certification.
+    let third_party_code = build_emit_approval_log_bytecode(RECEIVER, ATTACKER, U256::MAX);
+    let mut snap_tp = OfflineWitnessSnapshot::pinned_to(hdr);
+    snap_tp.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap_tp.insert_empty_account(COINBASE);
+    snap_tp.insert_contract(TOKEN, &third_party_code, U256::ZERO, 1);
+    let mut bundle_tp = build_raw_bundle(
+        &hdr,
+        &mandate,
+        vec![RawCallTx {
+            to: TOKEN,
+            value: U256::ZERO,
+            call_data: Bytes::from_static(&[0x09, 0x5e, 0xa7, 0xb3]),
+        }],
+        100_000,
+        5_000_000_000,
+        1_000_000_000,
+    );
+    bundle_tp
+        .verified_codehashes
+        .insert(TOKEN, keccak256(&third_party_code));
+    let req = default_sim_request(
+        0xD1,
+        hdr,
+        mandate.clone(),
+        AssetId::native(Chain::EthereumMainnet),
+    );
+    let out_tp = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snap_tp,
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&bundle_tp, &req)
+    .expect("third-party approval sim");
+    assert!(
+        out_tp.report.certificate.is_some(),
+        "third-party non-custody Approval(MAX) must NOT DoS certification; alerts={:?}",
+        out_tp.report.risk_alerts
+    );
+
+    // 2. Malicious token emitting Approval(SENDER, ATTACKER, 0) while reverting allowance() MUST fail closed!
+    let spoofed_zero_code = build_emit_approval_log_bytecode(SENDER, ATTACKER, U256::ZERO);
+    let mut snap_rev = OfflineWitnessSnapshot::pinned_to(hdr);
+    snap_rev.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap_rev.insert_empty_account(COINBASE);
+    snap_rev.insert_contract(TOKEN, &spoofed_zero_code, U256::ZERO, 1);
+    let mut bundle_rev = bundle_tp.clone();
+    bundle_rev.verified_codehashes.clear();
+    bundle_rev
+        .verified_codehashes
+        .insert(TOKEN, keccak256(&spoofed_zero_code));
+    let out_rev = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snap_rev,
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&bundle_rev, &req)
+    .expect("reverting allowance sim");
+    assert!(
+        out_rev.report.certificate.is_none(),
+        "reverting custody allowance() must fail closed even when Approval logged 0"
+    );
+    assert!(
+        out_rev
+            .report
+            .risk_alerts
+            .iter()
+            .any(|a| a.blocks_approval && a.alert_id.starts_with("E5010-ALLOWANCE-FAILED")),
+        "expected E5010-ALLOWANCE-FAILED alert, got {:?}",
+        out_rev.report.risk_alerts
+    );
+
+    // 3. Silent non-emitting increaseAllowance(ATTACKER, 500) by custody SENDER MUST be caught via CallFrame!
+    let silent_code = build_silent_approval_token_bytecode();
+    let mut snap_silent = OfflineWitnessSnapshot::pinned_to(hdr);
+    snap_silent.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap_silent.insert_empty_account(COINBASE);
+    snap_silent.insert_contract(TOKEN, &silent_code, U256::ZERO, 1);
+    let mut bundle_silent = build_raw_bundle(
+        &hdr,
+        &mandate,
+        vec![RawCallTx {
+            to: TOKEN,
+            value: U256::ZERO,
+            call_data: Bytes::from(
+                increaseAllowanceCall {
+                    spender: ATTACKER,
+                    addedValue: U256::from(500u64),
+                }
+                .abi_encode(),
+            ),
+        }],
+        100_000,
+        5_000_000_000,
+        1_000_000_000,
+    );
+    bundle_silent
+        .verified_codehashes
+        .insert(TOKEN, keccak256(&silent_code));
+    let out_silent = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snap_silent,
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&bundle_silent, &req)
+    .expect("silent increaseAllowance sim");
+    assert!(
+        out_silent.report.certificate.is_none(),
+        "silent non-emitting custody increaseAllowance must block certification"
+    );
+    assert!(
+        out_silent.report.risk_alerts.iter().any(|a| {
+            a.blocks_approval
+                && matches!(
+                    a.kind,
+                    AnomalyKind::UnexpectedApproval { spender, .. } if spender == ATTACKER
+                )
+        }),
+        "expected UnexpectedApproval for silent increaseAllowance, got {:?}",
+        out_silent.report.risk_alerts
+    );
+}
+
+#[test]
+fn w3_empty_code_pins_fail_closed_under_require_manifest_for_certification() {
+    let mandate = default_mandate(500);
+    let hdr = mainnet_header();
+    let noop_contract = vec![0x00u8]; // STOP
+
+    let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+    snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap.insert_empty_account(COINBASE);
+    snap.insert_contract(TOKEN, &noop_contract, U256::ZERO, 1);
+
+    let bundle = build_raw_bundle(
+        &hdr,
+        &mandate,
+        vec![RawCallTx {
+            to: TOKEN,
+            value: U256::ZERO,
+            call_data: Bytes::new(),
+        }],
+        100_000,
+        5_000_000_000,
+        1_000_000_000,
+    );
+    assert!(bundle.verified_codehashes.is_empty());
+    assert_eq!(bundle.sealed_code_pins.len(), 0);
+
+    let strict_req =
+        default_sim_request(0xD2, hdr, mandate, AssetId::native(Chain::EthereumMainnet));
+    let out_strict = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snap.clone(),
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&bundle, &strict_req)
+    .expect("strict sim");
+    assert!(
+        out_strict.report.certificate.is_none(),
+        "empty code pins MUST NOT bypass CALL frame verification under RequireManifestForCertification"
+    );
+    assert!(
+        out_strict
+            .report
+            .risk_alerts
+            .iter()
+            .any(|a| a.blocks_approval && a.alert_id.starts_with("E3031-UNVERIFIED-CALL")),
+        "expected E3031-UNVERIFIED-CALL alert, got {:?}",
+        out_strict.report.risk_alerts
+    );
+
+    let mut dry_req = strict_req;
+    dry_req.registry_enforcement = RegistryEnforcement::AllowUnregisteredDryRun;
+    let out_dry = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snap,
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&bundle, &dry_req)
+    .expect("dry-run sim");
+    assert!(
+        !out_dry
+            .report
+            .risk_alerts
+            .iter()
+            .any(|a| a.alert_id.starts_with("E3031")),
+        "AllowUnregisteredDryRun allows unpinned CALL dry-run"
+    );
+}
+
+/// Builds a minimal EIP-1967 `BeaconProxy` runtime that reads `SLOAD(EIP1967_BEACON_SLOT)`,
+/// `STATICCALL`s `implementation()` (`0x5c60da1b`) on the beacon, and `DELEGATECALL`s the returned
+/// implementation with empty calldata.
+fn build_real_beacon_proxy_bytecode() -> Vec<u8> {
+    let mut code = Vec::new();
+    // 1. Store selector `0x5c60da1b` at memory[0..4] (PUSH4 0x5c60da1b, PUSH1 0xe0, SHL, PUSH1 0, MSTORE)
+    code.extend_from_slice(&[
+        0x63, 0x5c, 0x60, 0xda, 0x1b, 0x60, 0xe0, 0x1b, 0x60, 0x00, 0x52,
+    ]);
+    // 2. STATICCALL(gas, beacon, 0, 4, 0, 32)
+    // Stack bottom-to-top before STATICCALL: retSize=32, retOff=0, argSize=4, argOff=0, addr=sload(slot), gas=GAS
+    code.extend_from_slice(&[0x60, 0x20, 0x60, 0x00, 0x60, 0x04, 0x60, 0x00]);
+    code.push(0x7F);
+    code.extend_from_slice(EIP1967_BEACON_SLOT.as_slice());
+    code.extend_from_slice(&[0x54, 0x5A, 0xFA, 0x50]); // SLOAD, GAS, STATICCALL, POP
+    // 3. DELEGATECALL(gas, mload(0), 0, 0, 0, 0)
+    code.extend_from_slice(&[
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x51, 0x5A, 0xF4, 0x50, 0x00,
+    ]);
+    code
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers both verified EIP-7702 delegated EOA call and real BeaconProxy STATICCALL+DELEGATECALL"
+)]
+fn w3_eip7702_delegated_eoa_and_beacon_proxy_do_not_false_positive() {
+    let mandate = default_mandate(500);
+    let hdr = mainnet_header();
+    let noop_impl = vec![0x00u8];
+    let impl_hash = keccak256(&noop_impl);
+
+    // 1. EIP-7702 delegated EOA called directly MUST certify with zero false E3031-DRIFT!
+    let eip7702_eoa = Address::repeat_byte(0x77);
+    let designator = eip7702_designator_bytes(IMPL_V1_ADDR);
+    let mut snap_7702 = OfflineWitnessSnapshot::pinned_to(hdr);
+    snap_7702.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap_7702.insert_empty_account(COINBASE);
+    snap_7702.insert_contract(eip7702_eoa, &designator, U256::ZERO, 1);
+    snap_7702.insert_contract(IMPL_V1_ADDR, &noop_impl, U256::ZERO, 1);
+
+    let mut bundle_7702 = build_raw_bundle(
+        &hdr,
+        &mandate,
+        vec![RawCallTx {
+            to: eip7702_eoa,
+            value: U256::ZERO,
+            call_data: Bytes::new(),
+        }],
+        100_000,
+        5_000_000_000,
+        1_000_000_000,
+    );
+    bundle_7702.sealed_code_pins.push(SealedCodePin {
+        address: eip7702_eoa,
+        expected_runtime_codehash: eip7702_designator_codehash(IMPL_V1_ADDR),
+        invoked_selectors: Vec::new(),
+        proxy: SealedProxyExpectation::Eip7702DelegatedEoa {
+            expected_delegate_address: IMPL_V1_ADDR,
+            expected_delegate_codehash: impl_hash,
+        },
+    });
+    let req = default_sim_request(
+        0xD3,
+        hdr,
+        mandate.clone(),
+        AssetId::native(Chain::EthereumMainnet),
+    );
+    let out_7702 = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snap_7702,
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&bundle_7702, &req)
+    .expect("EIP-7702 call sim");
+    assert!(
+        out_7702.report.certificate.is_some(),
+        "verified EIP-7702 delegated EOA call must not trigger false E3031-DRIFT; alerts={:?}",
+        out_7702.report.risk_alerts
+    );
+
+    // 2. Real EIP-1967 BeaconProxy STATICCALLing beacon.implementation() + DELEGATECALLing impl
+    //    MUST NOT trigger false E3031-UNVERIFIED-CALL on BEACON_ADDR!
+    let beacon_code = common::decode_bytecode(common::MOCK_BEACON_HEX);
+    let beacon_proxy_code = build_real_beacon_proxy_bytecode();
+    let mut snap_b = OfflineWitnessSnapshot::pinned_to(hdr);
+    snap_b.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap_b.insert_empty_account(COINBASE);
+    snap_b.insert_contract(PROXY_ADDR, &beacon_proxy_code, U256::ZERO, 1);
+    snap_b.insert_storage(
+        PROXY_ADDR,
+        U256::from_be_bytes(EIP1967_BEACON_SLOT.0),
+        U256::from_be_slice(BEACON_ADDR.into_word().as_slice()),
+    );
+    snap_b.insert_contract(BEACON_ADDR, &beacon_code, U256::ZERO, 1);
+    snap_b.insert_storage(
+        BEACON_ADDR,
+        U256::ZERO,
+        U256::from_be_slice(IMPL_V1_ADDR.into_word().as_slice()),
+    );
+    snap_b.insert_contract(IMPL_V1_ADDR, &noop_impl, U256::ZERO, 1);
+
+    let mut bundle_b = build_raw_bundle(
+        &hdr,
+        &mandate,
+        vec![RawCallTx {
+            to: PROXY_ADDR,
+            value: U256::ZERO,
+            call_data: Bytes::new(),
+        }],
+        200_000,
+        5_000_000_000,
+        1_000_000_000,
+    );
+    bundle_b.sealed_code_pins.push(SealedCodePin {
+        address: PROXY_ADDR,
+        expected_runtime_codehash: keccak256(&beacon_proxy_code),
+        invoked_selectors: Vec::new(),
+        proxy: SealedProxyExpectation::Eip1967Beacon {
+            expected_beacon_address: Some(BEACON_ADDR),
+            expected_beacon_codehash: Some(keccak256(&beacon_code)),
+            expected_impl_address: Some(IMPL_V1_ADDR),
+            expected_impl_codehash: impl_hash,
+        },
+    });
+    let out_b = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snap_b,
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&bundle_b, &req)
+    .expect("real BeaconProxy sim");
+    assert!(
+        out_b.report.certificate.is_some(),
+        "real BeaconProxy STATICCALL to verified beacon must not false-positive E3031-UNVERIFIED-CALL; alerts={:?}",
+        out_b.report.risk_alerts
+    );
+}
+
+/// Builds a batch contract that executes 2 or 3 sequential plain `CALL`s with fixed targets and
+/// calldata, reverting if any subcall fails, and returning `abi.encode(Mc3Res[])`.
+fn build_fixed_batch_executor_bytecode(calls: &[(Address, &[u8])]) -> Vec<u8> {
+    let mut code = Vec::new();
+    let mut data_section = Vec::new();
+    let mut patch_positions: Vec<(usize, usize)> = Vec::new();
+    for &(target, cd) in calls {
+        let data_off = data_section.len();
+        data_section.extend_from_slice(cd);
+        // CODECOPY(destOffset=0, offset=data_start+data_off, size=cd.len())
+        let cd_len = u16::try_from(cd.len()).expect("cd len fits u16");
+        code.extend_from_slice(&[0x61]);
+        code.extend_from_slice(&cd_len.to_be_bytes());
+        let patch_at = code.len() + 1;
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x60, 0x00, 0x39]);
+        patch_positions.push((patch_at, data_off));
+        // CALL(gas, target, 0, 0, cd_len, 0, 0)
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x61]);
+        code.extend_from_slice(&cd_len.to_be_bytes());
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x73]);
+        code.extend_from_slice(target.as_slice());
+        // GAS CALL ISZERO PUSH2 revert_pc JUMPI (we'll halt on failure with 0xFE/revert inline:
+        // PUSH1 0x00 PUSH1 0x00 REVERT only if ISZERO; simpler: JUMPI over 5-byte revert)
+        // After CALL: stack=[ok]. PUSH1 (pc+9) JUMPI PUSH1 0 PUSH1 0 REVERT JUMPDEST
+        let ok_target = u16::try_from(code.len() + 11).expect("pc fits u16");
+        code.extend_from_slice(&[0x5A, 0xF1, 0x61]);
+        code.extend_from_slice(&ok_target.to_be_bytes());
+        code.extend_from_slice(&[0x57, 0x60, 0x00, 0x60, 0x00, 0xFD, 0x5B]);
+    }
+    let ok_ret = encode_ok_mc3_results(calls.len());
+    let ret_off = data_section.len();
+    data_section.extend_from_slice(&ok_ret);
+    let ret_len = u16::try_from(ok_ret.len()).expect("ret len fits u16");
+    code.extend_from_slice(&[0x61]);
+    code.extend_from_slice(&ret_len.to_be_bytes());
+    let ret_patch = code.len() + 1;
+    code.extend_from_slice(&[0x61, 0x00, 0x00, 0x60, 0x00, 0x39]);
+    patch_positions.push((ret_patch, ret_off));
+    code.extend_from_slice(&[0x61]);
+    code.extend_from_slice(&ret_len.to_be_bytes());
+    code.extend_from_slice(&[0x60, 0x00, 0xF3]);
+
+    let data_start = code.len();
+    for (patch_at, rel_off) in patch_positions {
+        let abs = u16::try_from(data_start + rel_off).expect("abs offset fits u16");
+        let bytes = abs.to_be_bytes();
+        if let Some(slot) = code.get_mut(patch_at..patch_at + 2) {
+            slot.copy_from_slice(&bytes);
+        }
+    }
+    code.extend_from_slice(&data_section);
+    code
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end EIP-1153 snapshot guard valid and tampered overwrite cases"
+)]
+fn w3_eip1153_snapshot_guard_entrypoints_verify_preceding_snapshot_frame() {
+    // Assert canonical selectors match HpmPostConditionGuard.sol (DD-19).
+    assert_eq!(snapshotBalancesCall::SELECTOR, [0x0e, 0xd2, 0xa9, 0xbc]);
+    assert_eq!(
+        assertSnapshotMaxSpendsCall::SELECTOR,
+        [0x10, 0xd5, 0x54, 0x42]
+    );
+    assert_eq!(
+        assertSnapshotBalanceDeltasCall::SELECTOR,
+        [0x8c, 0x65, 0xeb, 0x82]
+    );
+    assert_eq!(
+        assertSnapshotPostConditionsCall::SELECTOR,
+        [0x2c, 0x30, 0x8f, 0x15]
+    );
+
+    let hdr = mainnet_header();
+    let mandate = default_mandate(500);
+    let guard_code = common::guard_runtime_code();
+    let erc20_code = common::decode_bytecode(common::MOCK_ERC20_HEX);
+    assert_eq!(
+        keccak256(&guard_code),
+        CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH
+    );
+
+    let snap_cd = snapshotBalancesCall {
+        account: SENDER,
+        tokens: vec![TOKEN],
+    }
+    .abi_encode();
+    let mint_cd = setBalanceCall {
+        account: SENDER,
+        amount: U256::from(1_500u64),
+    }
+    .abi_encode();
+    let assert_cd = assertSnapshotPostConditionsCall {
+        bundle: SnapshotPostConditionBundle {
+            deadline: U256::from(hdr.timestamp + 600),
+            codeChecks: Vec::new(),
+            beaconChecks: Vec::new(),
+            diamondChecks: Vec::new(),
+            balanceFloors: Vec::new(),
+            snapshotMaxSpends: Vec::new(),
+            snapshotBalanceDeltas: vec![SnapshotBalanceDeltaCheck {
+                token: TOKEN,
+                account: SENDER,
+                minIncrease: U256::from(500u64),
+                maxDecrease: U256::ZERO,
+            }],
+            zeroAllowances: Vec::new(),
+            aaveHealthChecks: Vec::new(),
+            compoundLiquidityChecks: Vec::new(),
+            debtTokenCaps: Vec::new(),
+        },
+    }
+    .abi_encode();
+
+    let assert_digest = PostConditionCommitment::compute_checks_digest(&assert_cd);
+    let run_case = |calls: Vec<(Address, Vec<u8>)>| {
+        let refs: Vec<(Address, &[u8])> = calls.iter().map(|(a, d)| (*a, d.as_slice())).collect();
+        let batch_code = build_fixed_batch_executor_bytecode(&refs);
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap.insert_empty_account(COINBASE);
+        snap.insert_contract(PROXY_ADDR, &batch_code, U256::ZERO, 1);
+        snap.insert_contract(GUARD, &guard_code, U256::ZERO, 1);
+        snap.insert_contract(TOKEN, &erc20_code, U256::ZERO, 1);
+        snap.insert_storage(TOKEN, mapping_slot_address(SENDER, 0), U256::from(1_000u64));
+
+        let mc3_calls: Vec<Multicall3Call> = calls
+            .into_iter()
+            .map(|(target, data)| Multicall3Call {
+                target,
+                allow_failure: false,
+                value: U256::ZERO,
+                call_data: Bytes::from(data),
+            })
+            .collect();
+        let sealed_data = encode_mc3_calls_for_test(&mc3_calls);
+        let mut bundle = build_raw_bundle(
+            &hdr,
+            &mandate,
+            vec![RawCallTx {
+                to: PROXY_ADDR,
+                value: U256::ZERO,
+                call_data: sealed_data,
+            }],
+            500_000,
+            5_000_000_000,
+            1_000_000_000,
+        );
+        bundle.target = ExecutionTarget::Multicall3;
+        bundle.executor = PROXY_ADDR;
+        let guard_call_idx = u32::try_from(mc3_calls.len().saturating_sub(1)).expect("idx");
+        bundle.payload = LoweredPayload::Multicall3 { calls: mc3_calls };
+        bundle.postcondition_commitment = Some(PostConditionCommitment {
+            guard_address: GUARD,
+            mandatory_guard_call_index: guard_call_idx,
+            min_output_check_count: 1,
+            health_check_count: 0,
+            codehash_pin_count: 0,
+            checks_digest: assert_digest,
+        });
+        bundle
+            .verified_codehashes
+            .insert(PROXY_ADDR, keccak256(&batch_code));
+        bundle
+            .verified_codehashes
+            .insert(GUARD, keccak256(&guard_code));
+        bundle
+            .verified_codehashes
+            .insert(TOKEN, keccak256(&erc20_code));
+
+        let mut req = default_sim_request(
+            0xD4,
+            hdr,
+            mandate.clone(),
+            AssetId::native(Chain::EthereumMainnet),
+        );
+        req.postcondition_enforcement = PostConditionEnforcement::MandatoryForStateChanging;
+        req.tracked_balances.push(TrackedBalanceQuery {
+            account: SENDER,
+            token: TOKEN,
+        });
+        req.asset_prices.insert(
+            AssetId::erc20(Chain::EthereumMainnet, TOKEN),
+            AssetBasePrice::one(),
+        );
+        Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::FailClosed,
+        )))
+        .simulate_bundle(&bundle, &req)
+        .expect("snapshot guard sim")
+    };
+
+    // Valid batch-start snapshotBalances -> swap -> assertSnapshotPostConditions certifies!
+    let out_ok = run_case(vec![
+        (GUARD, snap_cd.clone()),
+        (TOKEN, mint_cd.clone()),
+        (GUARD, assert_cd.clone()),
+    ]);
+    assert!(
+        out_ok.report.certificate.is_some(),
+        "valid EIP-1153 snapshotBalances + assertSnapshotPostConditions must certify; alerts={:?}",
+        out_ok.report.risk_alerts
+    );
+
+    // Re-snapshotting AFTER mutation overwrites transient slot -> FC-10 MUST fail closed!
+    let out_tampered = run_case(vec![
+        (GUARD, snap_cd.clone()),
+        (TOKEN, mint_cd),
+        (GUARD, snap_cd),
+        (GUARD, assert_cd),
+    ]);
+    assert!(
+        out_tampered.report.certificate.is_none(),
+        "post-mutation snapshotBalances overwrite must fail closed under FC-10"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end regression test verifying net-vs-gross quote accounting and REVM gas scaling"
+)]
+fn w3_external_quote_no_double_gas_deduction_and_scales_with_revm_gas() {
+    use hpm_pool_state::{
+        AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
+        PoolLocator, PoolSnapshot, PoolSnapshotHeader, SubgraphFilterFlags, TokenFlags, TokenId,
+        TokenMeta, UniV2SoA,
+    };
+    use hpm_routing::{
+        ConvexRouter, ExternalQuoteOptIn, ExternalQuoteSubmission, ProtocolMask,
+        RevmVerificationState, RouteRequest, SwapRouter, TokenDemand,
+        compute_external_calldata_hash,
+    };
+
+    let hdr = mainnet_header();
+    let mandate = default_mandate(500);
+    let token_in = AssetId::native(Chain::EthereumMainnet);
+    let token_out = AssetId::erc20(Chain::EthereumMainnet, TOKEN);
+    let amount_in = U256::from(1_000_000_000_000_000_000u128);
+    let snap_header = PoolSnapshotHeader::from_block_ref(hdr.to_block_ref());
+    let tokens = vec![
+        TokenMeta {
+            address: AddressBytes::from(Address::ZERO),
+            decimals: 18,
+            flags: TokenFlags::new(0),
+            custody_kind: CustodyKind::Native,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+        },
+        TokenMeta {
+            address: AddressBytes::from(TOKEN),
+            decimals: 18,
+            flags: TokenFlags::new(0),
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+        },
+    ];
+    let locators = vec![PoolLocator {
+        protocol_tag: PoolKindTag::UniV2,
+        flags: PoolFlags::new(
+            PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+        ),
+        row_index: 0,
+    }];
+    let pair_tokens: [&[TokenId]; 1] = [&[TokenId(0), TokenId(1)]];
+    let csr = PoolGraphCsr::build(2, &pair_tokens, locators).expect("build csr");
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    bitmaps.liquid_tier_pools.insert(0);
+    let mut pool_snap = PoolSnapshot::new(snap_header, tokens, csr, bitmaps);
+    pool_snap.uni_v2 = UniV2SoA {
+        pool_ids: vec![PoolId(0)],
+        addresses: vec![AddressBytes::from(PROXY_ADDR)],
+        reserve0: vec![100_000_000_000_000_000_000u128],
+        reserve1: vec![100_000_000_000_000_000_000u128],
+        fee_bps: vec![30],
+        gas_overhead: vec![110_000],
+    };
+    let route_req = RouteRequest {
+        chain_id: Chain::EthereumMainnet.chain_id(),
+        snapshot_block: hdr.to_block_ref(),
+        demands: smallvec::smallvec![TokenDemand::simple(
+            token_in,
+            token_out,
+            amount_in,
+            U256::from(900_000_000_000_000_000u128),
+        )],
+        base_currency: token_in,
+        max_hops: 2,
+        max_splits: 2,
+        max_slippage_bps: 100,
+        gas_price_wei: 50_000_000_000,
+        l1_base_fee_wei: None,
+        exclude_protocols: ProtocolMask::NONE,
+        budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
+        top_m_candidates: 1,
+        filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
+        netting: hpm_routing::NettingMode::RouterCow,
+        allowed_pools: None,
+        path_families: hpm_routing::PathFamilies::Mixed,
+    };
+    let mut local_cand = ConvexRouter::new()
+        .route(&pool_snap, &route_req)
+        .expect("route")
+        .finalists
+        .into_iter()
+        .next()
+        .expect("finalist");
+    assert!(local_cand.plan.gas_cost_out_token > U256::ZERO);
+    let observed_net = U256::from(950_000_000_000_000_000u128);
+    let doubled_gas = local_cand.plan.expected_gas_units.saturating_mul(2);
+    local_cand.revm_verified = RevmVerificationState::Verified {
+        observed_net_out: observed_net,
+        observed_gas_used: doubled_gas,
+        observed_net_value_base: observed_net,
+    };
+
+    let payable_erc20: Vec<u8> = vec![
+        0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x70, 0xa0, 0x82, 0x31, 0x14, 0x60, 0x17, 0x57,
+        0x60, 0x24, 0x35, 0x60, 0x04, 0x35, 0x55, 0x00, 0x5b, 0x60, 0x04, 0x35, 0x54, 0x60, 0x00,
+        0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    ];
+    let mut cd = Vec::with_capacity(68);
+    cd.extend_from_slice(&[0xe3, 0x04, 0x43, 0xbc]);
+    cd.extend_from_slice(&[0u8; 12]);
+    cd.extend_from_slice(SENDER.as_slice());
+    cd.extend_from_slice(&observed_net.to_be_bytes::<32>());
+    let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+    snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap.insert_empty_account(COINBASE);
+    snap.insert_contract(TOKEN, &payable_erc20, U256::ZERO, 1);
+    let mut bundle = build_raw_bundle(
+        &hdr,
+        &mandate,
+        vec![RawCallTx {
+            to: TOKEN,
+            value: amount_in,
+            call_data: Bytes::from(cd.clone()),
+        }],
+        200_000,
+        2_000_000_000,
+        1_000_000_000,
+    );
+    bundle
+        .verified_codehashes
+        .insert(TOKEN, keccak256(&payable_erc20));
+    let mut sim_req = default_sim_request(0xD5, hdr, mandate, token_in);
+    sim_req.allowed_recipients.insert(SENDER);
+    sim_req.allowed_recipients.insert(TOKEN);
+    sim_req.tracked_balances.push(TrackedBalanceQuery {
+        account: SENDER,
+        token: TOKEN,
+    });
+    sim_req.asset_prices.insert(token_in, AssetBasePrice::one());
+    sim_req
+        .asset_prices
+        .insert(token_out, AssetBasePrice::one());
+    let verified =
+        hpm_sim::simulate_verified_external_quote(hpm_sim::VerifiedExternalQuoteRequest {
+            bundle: &bundle,
+            sim_request: &sim_req,
+            backend: SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+                snap,
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            )),
+            snapshot: &pool_snap,
+            quoted_target: TOKEN,
+            quoted_calldata: &cd,
+            recipient: SENDER,
+            input_token: token_in,
+            output_token: token_out,
+            expected_input_amount: amount_in,
+        })
+        .expect("verified receipt");
+    let sub = ExternalQuoteSubmission {
+        source: SwapRouter::ExternalOneInchV6,
+        snapshot_block_hash: hdr.block_hash,
+        token_in,
+        token_out,
+        amount_in,
+        target: TOKEN,
+        calldata_hash: compute_external_calldata_hash(&cd),
+        quoted_gross_out: observed_net,
+        quoted_gas_units: 100_000,
+        quote_latency_us: 1_000,
+        block_delta: 0,
+    };
+    let cmp = hpm_sim::compare_local_vs_external_quote(
+        &local_cand,
+        &sub,
+        Some(&verified.receipt),
+        ExternalQuoteOptIn::AllowedOneInchV6,
+    )
+    .expect("comparison");
+    assert_eq!(
+        cmp.local_net_out, observed_net,
+        "local_net_out MUST NOT double-deduct gas_cost_out_token from observed_net_out"
+    );
+    assert_eq!(
+        cmp.local_gross_out,
+        observed_net.saturating_add(
+            local_cand
+                .plan
+                .gas_cost_out_token
+                .saturating_mul(U256::from(2u64))
+        ),
+        "local_gross_out must reflect REVM-observed local_obs_gas (2x expected gas)"
+    );
+}
+
+#[test]
+fn w3_inspector_max_frames_halts_cleanly_without_corrupting_parent_stack() {
+    let hdr = mainnet_header();
+    let mandate = default_mandate(500);
+    // Recursive contract: unconditionally CALLs itself, then returns 1.
+    // CALL(gas=GAS, addr=ADDRESS, value=0, argOff=0, argSize=0, retOff=0, retSize=0), POP, STOP
+    let recursive_code: Vec<u8> = vec![
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x30, 0x5A, 0xF1, 0x50, 0x00,
+    ];
+    // Outer caller catches inner CALL failure and returns true (STOP).
+    let mut outer_code: Vec<u8> = vec![
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73,
+    ];
+    outer_code.extend_from_slice(TOKEN.as_slice());
+    outer_code.extend_from_slice(&[0x5A, 0xF1, 0x50, 0x00]);
+
+    let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+    snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap.insert_empty_account(COINBASE);
+    snap.insert_contract(GUARD, &outer_code, U256::ZERO, 1);
+    snap.insert_contract(TOKEN, &recursive_code, U256::ZERO, 1);
+
+    let mut bundle = build_raw_bundle(
+        &hdr,
+        &mandate,
+        vec![RawCallTx {
+            to: GUARD,
+            value: U256::ZERO,
+            call_data: Bytes::new(),
+        }],
+        500_000,
+        5_000_000_000,
+        1_000_000_000,
+    );
+    bundle
+        .verified_codehashes
+        .insert(GUARD, keccak256(&outer_code));
+    bundle
+        .verified_codehashes
+        .insert(TOKEN, keccak256(&recursive_code));
+    let mut req = default_sim_request(0xD6, hdr, mandate, AssetId::native(Chain::EthereumMainnet));
+    req.max_call_frames = 3;
+
+    let res = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        snap,
+        WitnessMissPolicy::FailClosed,
+    )))
+    .simulate_bundle(&bundle, &req);
+    assert!(
+        matches!(res, Err(SimError::ResourceBudgetExceeded)),
+        "pipeline MUST fail closed with ResourceBudgetExceeded when max_call_frames is exceeded, got {res:?}"
     );
 }

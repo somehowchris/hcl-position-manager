@@ -2721,9 +2721,12 @@ async fn live_mainnet_rpc_fork_real_eoa_weth_wrap_and_guard() {
     // No public default: the only Ethereum endpoints that run a whole fork proof are archive
     // providers that need a key, and publicnode answers forwarded receipt polls with HTTP 403
     // (design §11.2). CI filters this proof out when the variable is unset.
-    let fork_url = std::env::var("HPM_MAINNET_FORK_URL").expect(
-        "HPM_MAINNET_FORK_URL must name an archive-capable Ethereum RPC; there is no public default",
-    );
+    let fork_url = std::env::var("HPM_MAINNET_FORK_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .expect(
+            "HPM_MAINNET_FORK_URL must name a non-empty archive-capable Ethereum RPC; there is no public default",
+        );
     let report = run_live_rpc_fork_proof(Chain::EthereumMainnet, fork_url, POINT_ONE_ETH)
         .await
         .expect("live Mainnet fork WETH9 wrap + HpmPostConditionGuard proof");

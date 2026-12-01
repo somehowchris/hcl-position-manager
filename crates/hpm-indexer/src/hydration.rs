@@ -1618,6 +1618,29 @@ fn approx_token_value_e18(amount: U256, meta: Option<&TokenMeta>) -> u128 {
     u128::try_from(val).unwrap_or(u128::MAX)
 }
 
+/// Estimates active in-range CLMM TVL in `1e18` base units from virtual liquidity `L` and
+/// `sqrtPriceX96` via exact integer virtual reserves `amount0 = floor(L * 2^96 / sqrtP)` and
+/// `amount1 = floor(L * sqrtP / 2^96)`, normalized by token decimals and price hints.
+fn approx_clmm_in_range_tvl_e18(
+    liquidity: u128,
+    sqrt_price_x96: U256,
+    meta0: Option<&TokenMeta>,
+    meta1: Option<&TokenMeta>,
+) -> u128 {
+    if liquidity == 0 || sqrt_price_x96.is_zero() {
+        return 0;
+    }
+    let liq = U256::from(liquidity);
+    let amount0 = liq
+        .checked_shl(96)
+        .and_then(|num| num.checked_div(sqrt_price_x96))
+        .unwrap_or(U256::ZERO);
+    let amount1 = liq
+        .checked_mul(sqrt_price_x96)
+        .map_or(U256::ZERO, |prod| prod >> 96);
+    approx_token_value_e18(amount0, meta0).saturating_add(approx_token_value_e18(amount1, meta1))
+}
+
 fn token_meta_for(metas: &[TokenMeta], id: TokenId) -> Option<&TokenMeta> {
     usize::try_from(id.0).ok().and_then(|i| metas.get(i))
 }
@@ -1785,11 +1808,18 @@ fn decode_pass1_pool(
             let live_ts =
                 admission.positive_tick_spacing(live_ts, "UniV3 tickSpacing must be > 0")?;
             let fee_cap_ppm = admission.checked_fee_cap_ppm(live_fee)?;
+            let sqrt_price_x96 = U256::from(s0.sqrtPriceX96);
+            let tvl_e18 = approx_clmm_in_range_tvl_e18(
+                liq,
+                sqrt_price_x96,
+                token_meta_for(token_metas, t0),
+                token_meta_for(token_metas, t1),
+            );
             Ok(HydratedPoolData::Clmm {
                 tag: PoolKindTag::UniV3,
                 address: *address,
                 tokens: [t0, t1],
-                sqrt_price_x96: U256::from(s0.sqrtPriceX96),
+                sqrt_price_x96,
                 tick: s0.tick.as_i32(),
                 liquidity: liq,
                 fee_ppm: live_fee,
@@ -1798,7 +1828,7 @@ fn decode_pass1_pool(
                 tick_window_words: *tick_window_words,
                 hydrated_word_bounds: TickWordCoverage::None,
                 ticks: Vec::new(),
-                tvl_e18: liq,
+                tvl_e18,
             })
         }
         PoolSeed::AeroCl {
@@ -1835,11 +1865,18 @@ fn decode_pass1_pool(
             let live_ts =
                 admission.positive_tick_spacing(live_ts, "AeroCL tickSpacing must be > 0")?;
             let fee_cap_ppm = admission.checked_fee_cap_ppm(live_fee)?;
+            let sqrt_price_x96 = U256::from(s0.sqrtPriceX96);
+            let tvl_e18 = approx_clmm_in_range_tvl_e18(
+                liq,
+                sqrt_price_x96,
+                token_meta_for(token_metas, t0),
+                token_meta_for(token_metas, t1),
+            );
             Ok(HydratedPoolData::Clmm {
                 tag: PoolKindTag::AeroCl,
                 address: *address,
                 tokens: [t0, t1],
-                sqrt_price_x96: U256::from(s0.sqrtPriceX96),
+                sqrt_price_x96,
                 tick: s0.tick.as_i32(),
                 liquidity: liq,
                 fee_ppm: live_fee,
@@ -1848,7 +1885,7 @@ fn decode_pass1_pool(
                 tick_window_words: *tick_window_words,
                 hydrated_word_bounds: TickWordCoverage::None,
                 ticks: Vec::new(),
-                tvl_e18: liq,
+                tvl_e18,
             })
         }
         PoolSeed::UniV4 {
@@ -1859,6 +1896,7 @@ fn decode_pass1_pool(
             tick_window_words,
             ..
         } => {
+            const UNIV4_DYNAMIC_FEE_FLAG: u32 = 0x80_0000;
             if pool_key.tick_spacing <= 0 {
                 return Err(Cow::Borrowed("UniV4 tick_spacing must be > 0").into());
             }
@@ -1877,8 +1915,23 @@ fn decode_pass1_pool(
             let liq = uni_v4_abi::getLiquidityCall::abi_decode_returns(raw_liq)
                 .map_err(|e| Cow::Owned(format!("UniV4.getLiquidity decode: {e}")))?;
             let fee_ppm = s0.lpFee.to::<u32>();
-            let effective_fee = if fee_ppm == 0 { pool_key.fee } else { fee_ppm };
+            // Dynamic-fee UniV4 pools carry `0x800000` in `pool_key.fee`: ALWAYS use live
+            // `s0.lpFee` (even when `0`), NEVER fall back to the `0x800000` flag bit!
+            let effective_fee = if (pool_key.fee & UNIV4_DYNAMIC_FEE_FLAG) != 0 {
+                fee_ppm
+            } else if fee_ppm == 0 {
+                pool_key.fee
+            } else {
+                fee_ppm
+            };
             let fee_cap_ppm = admission.checked_fee_cap_ppm(effective_fee)?;
+            let sqrt_price_x96 = U256::from(s0.sqrtPriceX96);
+            let tvl_e18 = approx_clmm_in_range_tvl_e18(
+                liq,
+                sqrt_price_x96,
+                token_meta_for(token_metas, t0),
+                token_meta_for(token_metas, t1),
+            );
             Ok(HydratedPoolData::UniV4 {
                 state_view: *state_view,
                 pool_manager: *pool_manager,
@@ -1886,7 +1939,7 @@ fn decode_pass1_pool(
                 pool_key: *pool_key,
                 hook_policy: *hook_policy,
                 tokens: [t0, t1],
-                sqrt_price_x96: U256::from(s0.sqrtPriceX96),
+                sqrt_price_x96,
                 tick: s0.tick.as_i32(),
                 liquidity: liq,
                 fee_ppm: effective_fee,
@@ -1895,7 +1948,7 @@ fn decode_pass1_pool(
                 tick_window_words: *tick_window_words,
                 hydrated_word_bounds: TickWordCoverage::None,
                 ticks: Vec::new(),
-                tvl_e18: liq,
+                tvl_e18,
             })
         }
         PoolSeed::CurveNg { address, coins, .. } => Ok(decode_pass1_curve_ng(
@@ -2010,13 +2063,15 @@ fn decode_pass1_pool(
             ) {
                 U256::ZERO
             } else {
+                // Fail closed to `U256::ZERO` on revert/decode error so paused/capped vaults are
+                // NEVER advertised with unlimited `U256::MAX` deposit capacity!
                 results
                     .get(2)
                     .filter(|r| r.succeeded)
                     .and_then(|r| {
                         erc4626_abi::maxDepositCall::abi_decode_returns(r.return_data.as_ref()).ok()
                     })
-                    .unwrap_or(U256::MAX)
+                    .unwrap_or(U256::ZERO)
             };
             let vault_underlying_bal = results.get(3).filter(|r| r.succeeded).and_then(|r| {
                 erc20_abi::balanceOfCall::abi_decode_returns(r.return_data.as_ref()).ok()
@@ -2264,6 +2319,7 @@ fn decode_pass1_balancer(
     let (balances, scaling_factors, swap_fee_wad) =
         decode_balancer_balances_and_scaling(vault_binding, tokens, results)?;
 
+    let mut weights_ok = false;
     let weights_wad = match results.get(1) {
         Some(r) if r.succeeded => {
             let w =
@@ -2276,6 +2332,7 @@ fn decode_pass1_balancer(
                     "Balancer.getNormalizedWeights length mismatch",
                 ));
             }
+            weights_ok = true;
             w
         }
         _ => {
@@ -2285,6 +2342,7 @@ fn decode_pass1_balancer(
         }
     };
 
+    let mut amp_ok = false;
     let amplification = match results.get(4) {
         Some(r) if r.succeeded => {
             let amp = balancer_ext::getAmplificationParameterCall::abi_decode_returns(
@@ -2298,11 +2356,21 @@ fn decode_pass1_balancer(
                 .value
                 .checked_div(amp.precision)
                 .ok_or(Cow::Borrowed("Balancer amplification division error"))?;
-            u64::try_from(normalized)
-                .map_err(|_| Cow::Borrowed("Balancer amplification exceeds u64"))?
+            let val = u64::try_from(normalized)
+                .map_err(|_| Cow::Borrowed("Balancer amplification exceeds u64"))?;
+            amp_ok = val > 0;
+            val
         }
         _ => 0,
     };
+
+    // Fail closed if BOTH `getNormalizedWeights` and `getAmplificationParameter` failed/zeroed:
+    // never silently downgrade a StablePool (or broken pool) to an equal-weight WeightedPool!
+    if !weights_ok && !amp_ok {
+        return Err(Cow::Borrowed(
+            "Balancer pool failed both getNormalizedWeights and getAmplificationParameter",
+        ));
+    }
 
     let mut tvl: u128 = 0;
     for (tid, bal) in token_ids.iter().zip(balances.iter()) {

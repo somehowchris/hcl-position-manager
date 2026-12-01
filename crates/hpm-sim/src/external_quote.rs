@@ -8,6 +8,7 @@
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{AssetId, AssetKind, CanonicalWriter, ExecutionTarget, SimulationReport};
 use hpm_execution_ir::LoweredBundle;
+use hpm_kernel::{Rounding, checked_mul_div_u256};
 use hpm_pool_state::PoolSnapshot;
 use hpm_routing::{
     EXTERNAL_QUOTE_RECEIPT_DOMAIN, ExternalQuoteComparison, ExternalQuoteOptIn,
@@ -468,7 +469,7 @@ pub fn compare_local_vs_external_quote(
     }
     validate_external_quote_submission_parity(local, external)?;
 
-    let (local_obs_out, local_obs_gas) = match local.revm_verified {
+    let (local_net_out, local_obs_gas) = match local.revm_verified {
         RevmVerificationState::Verified {
             observed_net_out,
             observed_gas_used,
@@ -527,7 +528,12 @@ pub fn compare_local_vs_external_quote(
         ));
     }
 
-    let local_net_out = local_obs_out.saturating_sub(local.plan.gas_cost_out_token);
+    // `RevmVerificationState::Verified::observed_net_out` is already net-of-gas (matching
+    // `VerifiedExternalQuoteReceipt::to_revm_verification_state` and `rerank_candidates_with_revm`),
+    // so NEVER subtract `local.plan.gas_cost_out_token` a second time. Reconstruct local gross
+    // output using the REVM-observed `local_obs_gas` scaled to output-token fee units.
+    let local_obs_gas_cost_out = compute_revm_local_gas_cost_out(local, local_obs_gas, receipt)?;
+    let local_gross_out = local_net_out.saturating_add(local_obs_gas_cost_out);
     let external_net_out = receipt
         .output_amount_credited()
         .saturating_sub(receipt.fee_in_output_units());
@@ -546,7 +552,7 @@ pub fn compare_local_vs_external_quote(
         token_in: external.token_in,
         token_out: external.token_out,
         amount_in: external.amount_in,
-        local_gross_out: local_obs_out,
+        local_gross_out,
         local_gas_units: local_obs_gas,
         local_net_out,
         local_solve_us: local.plan.telemetry.total_solve_us,
@@ -562,6 +568,40 @@ pub fn compare_local_vs_external_quote(
         external_receipt_digest: receipt.receipt_digest(),
         revm_verified: receipt.to_revm_verification_state(),
     })
+}
+
+fn compute_revm_local_gas_cost_out(
+    local: &RouteCandidate,
+    local_obs_gas: u64,
+    receipt: &VerifiedExternalQuoteReceipt,
+) -> Result<U256, RoutingError> {
+    if local.plan.expected_gas_units > 0 && !local.plan.gas_cost_out_token.is_zero() {
+        let scaled = checked_mul_div_u256(
+            *local.plan.gas_cost_out_token.as_limbs(),
+            [local_obs_gas, 0, 0, 0],
+            [local.plan.expected_gas_units, 0, 0, 0],
+            Rounding::Up,
+        )
+        .map_err(|_| {
+            RoutingError::ExternalQuoteUnverified("local REVM gas cost scaling overflowed U256")
+        })?;
+        return Ok(U256::from_limbs(scaled));
+    }
+    if receipt.revm_gas_used() > 0 && !receipt.fee_in_output_units().is_zero() {
+        let scaled = checked_mul_div_u256(
+            *receipt.fee_in_output_units().as_limbs(),
+            [local_obs_gas, 0, 0, 0],
+            [receipt.revm_gas_used(), 0, 0, 0],
+            Rounding::Up,
+        )
+        .map_err(|_| {
+            RoutingError::ExternalQuoteUnverified(
+                "local REVM gas cost derivation from receipt overflowed U256",
+            )
+        })?;
+        return Ok(U256::from_limbs(scaled));
+    }
+    Ok(local.plan.gas_cost_out_token)
 }
 
 fn write_asset(w: &mut CanonicalWriter, asset: AssetId) {

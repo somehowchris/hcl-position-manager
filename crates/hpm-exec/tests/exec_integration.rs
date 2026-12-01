@@ -24,7 +24,7 @@ use hpm_domain::{
 };
 use hpm_domain::{ExecutableId, IntentId, RunId};
 use hpm_exec::{
-    AttemptKind, GateFailureReason, MAX_GATE_AGE_SECS, ReceiptLog, SignedEnvelope, TxFees,
+    AttemptKind, FeeKind, GateFailureReason, MAX_GATE_AGE_SECS, ReceiptLog, SignedEnvelope, TxFees,
     executable_row, sign_cancel, sign_eoa_executable, verify_cancel, verify_executable_gate,
     verify_reprice,
 };
@@ -1121,6 +1121,9 @@ async fn b1_boundary_gate_rejects_erc20_calldata_debit_exceeding_approved_spend(
     );
     bundle.target_address = usdc_base;
     bundle.native_value = U256::ZERO;
+    bundle
+        .verified_codehashes
+        .insert(usdc_base, keccak256(TEST_ERC20_MOCK_BYTECODE));
     if let Some(tx0) = bundle.transactions.first_mut() {
         tx0.to = usdc_base;
         tx0.value = U256::ZERO;
@@ -1559,7 +1562,14 @@ async fn superseded_journal_entry_cannot_clobber_newer_nonce_lease() {
 
     let _ = broadcaster
         .journal()
-        .mark_replaced(exec_a, 0, B256::repeat_byte(0xBB), 90_000_000_000, now + 5)
+        .mark_replaced(
+            exec_a,
+            0,
+            B256::repeat_byte(0xBB),
+            90_000_000_000,
+            2_250_000_000,
+            now + 5,
+        )
         .expect("replace exec_a");
 
     let auth_b = BroadcastAuthorization {
@@ -1714,6 +1724,10 @@ async fn external_unsigned_wallet_export_and_tampered_signed_tx_rejection() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests maxFee, priorityFee, self-replacement, and exact 12.5% boundary checks"
+)]
 async fn journal_replacement_enforces_minimum_12_5_percent_fee_bump() {
     let dir = TempDir::new().expect("create tempdir");
     let state = Arc::new(MockRpcState::default());
@@ -1760,12 +1774,20 @@ async fn journal_replacement_enforces_minimum_12_5_percent_fee_bump() {
 
     let err = broadcaster
         .journal()
-        .mark_replaced(exec_id, 0, repl_hash, 89_999_999_999, now + 5)
-        .expect_err("sub-12.5% replacement rejected");
+        .mark_replaced(
+            exec_id,
+            0,
+            repl_hash,
+            89_999_999_999,
+            2_250_000_000,
+            now + 5,
+        )
+        .expect_err("sub-12.5% maxFee replacement rejected");
     assert!(
         matches!(
             err,
             ExecError::FeeBumpInsufficient {
+                fee: FeeKind::MaxFee,
                 min_required: 90_000_000_000,
                 ..
             }
@@ -1773,10 +1795,58 @@ async fn journal_replacement_enforces_minimum_12_5_percent_fee_bump() {
         "expected FeeBumpInsufficient(90 gwei), got {err:?}"
     );
 
+    // Sub-12.5% priority fee bump MUST also be rejected even when maxFee is bumped!
+    let prio_err = broadcaster
+        .journal()
+        .mark_replaced(
+            exec_id,
+            0,
+            repl_hash,
+            90_000_000_000,
+            2_249_999_999,
+            now + 5,
+        )
+        .expect_err("sub-12.5% priorityFee replacement rejected");
+    assert!(
+        matches!(
+            prio_err,
+            ExecError::FeeBumpInsufficient {
+                fee: FeeKind::PriorityFee,
+                min_required: 2_250_000_000,
+                ..
+            }
+        ),
+        "expected PriorityFee FeeBumpInsufficient(2.25 gwei), got {prio_err:?}"
+    );
+
+    // Self-replacement (same tx hash) MUST be rejected!
+    let self_err = broadcaster
+        .journal()
+        .mark_replaced(
+            exec_id,
+            0,
+            orig_hash,
+            90_000_000_000,
+            2_250_000_000,
+            now + 5,
+        )
+        .expect_err("self-replacement rejected");
+    assert!(
+        matches!(self_err, ExecError::JournalTransitionError { .. }),
+        "expected self-replacement JournalTransitionError, got {self_err:?}"
+    );
+
     let updated = broadcaster
         .journal()
-        .mark_replaced(exec_id, 0, repl_hash, 90_000_000_000, now + 6)
-        .expect("exact 12.5% replacement succeeds");
+        .mark_replaced(
+            exec_id,
+            0,
+            repl_hash,
+            90_000_000_000,
+            2_250_000_000,
+            now + 6,
+        )
+        .expect("exact 12.5% replacement on both fees succeeds");
     assert_eq!(
         updated.state,
         TxJournalState::Replaced {
@@ -3417,9 +3487,18 @@ async fn assert_concurrent_replaced_backfill_race_is_atomic(
     .await?;
     let (_, _, race_raw) = seed_legacy_two_tx_wave1_rows(&race_db, signer, bundle, blk, now)?;
     let race_journal = Arc::new(ExecutionJournal::open(&race_db).map_err(|e| e.to_string())?);
+    let bumped_prio =
+        min_replacement_fee_bump(bundle.max_priority_fee_per_gas).map_err(|e| e.to_string())?;
     let j_repl = Arc::clone(&race_journal);
     let repl_handle = std::thread::spawn(move || {
-        j_repl.mark_replaced(exec_id, 1, B256::repeat_byte(0xE6), bumped, now + 5)
+        j_repl.mark_replaced(
+            exec_id,
+            1,
+            B256::repeat_byte(0xE6),
+            bumped,
+            bumped_prio,
+            now + 5,
+        )
     });
     let backfill_res =
         race_journal.backfill_legacy_broadcast_metadata(BackfillLegacyBroadcastRequest {
@@ -3505,8 +3584,17 @@ async fn r5_m5_replaced_legacy_row_rejected_atomically_with_zero_saga_mutation()
 
     // 1. Replace legacy tx #1 (Broadcasted -> Replaced) BEFORE backfill!
     let bumped = min_replacement_fee_bump(bundle.max_fee_per_gas).expect("fee bump");
+    let bumped_prio =
+        min_replacement_fee_bump(bundle.max_priority_fee_per_gas).expect("priority fee bump");
     let replaced = journal
-        .mark_replaced(exec_id, 1, B256::repeat_byte(0xE5), bumped, now + 4)
+        .mark_replaced(
+            exec_id,
+            1,
+            B256::repeat_byte(0xE5),
+            bumped,
+            bumped_prio,
+            now + 4,
+        )
         .expect("mark_replaced transitions legacy Broadcasted row -> Replaced");
     assert!(matches!(replaced.state, TxJournalState::Replaced { .. }));
 
@@ -5309,5 +5397,150 @@ mod desired_state {
                 if tx_hash == original.tx_hash() && block_hash == new_block),
             "the superseded attempt is found again after the reorg: {again:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn w3_resume_pending_broadcast_checks_superseded_attempt_receipts() {
+        let run = V2Run::start(41).await;
+        let original = run.sign(V2_FEES);
+        let _sent = run.submit(&original).await.expect("submit original");
+
+        // Fail RPC on replacement send so the row stays ReservedPendingBroadcast with `original`
+        // recorded in `executable.superseded`!
+        let bumped = run.sign(TxFees {
+            max_fee_per_gas: 2_300_000_000,
+            max_priority_fee_per_gas: 1_200_000,
+        });
+        let auth = verify_reprice(
+            &run.approval,
+            &run.exe,
+            run.broadcaster.journal(),
+            V2_NOW,
+            &bumped,
+        )
+        .expect("re-price gate");
+        run.state.fail_send_raw_once.store(true, Ordering::SeqCst);
+        let _err = run
+            .broadcaster
+            .submit_replacement(&auth, bumped.clone())
+            .await
+            .expect_err("simulated crash before replacement broadcast");
+
+        // Meanwhile the SUPERSEDED `original` attempt lands onchain!
+        run.land(original.tx_hash()).await;
+        let (id, index) = executable_row(run.exe.id);
+        let resume_err = run
+            .broadcaster
+            .resume_pending_broadcast(id, index, None, None, V2_NOW + 5)
+            .await
+            .expect_err(
+                "resume_pending_broadcast MUST fail closed when a superseded attempt landed",
+            );
+        assert!(
+            matches!(resume_err, ExecError::JournalTransitionError { .. }),
+            "expected JournalTransitionError on mined superseded attempt, got {resume_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn w3_rebroadcast_and_replace_unconfirmed_entry_recovers_reorged_tx() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = Arc::new(MockRpcState::default());
+        let url = spawn_mock_rpc_server(Arc::clone(&state))
+            .await
+            .expect("spawn RPC");
+        let signer = deterministic_signer(42).expect("signer");
+        let now = 1_764_370_500;
+        let clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now)));
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("recover.redb")).expect("open journal"),
+            clock,
+        )
+        .expect("broadcaster");
+
+        let mut bundle =
+            sample_raw_bundle(Chain::Base, signer.address(), 77, 0, Vec::new(), now + 120);
+        bundle.max_fee_per_gas = 80_000_000_000;
+        bundle.max_priority_fee_per_gas = 2_000_000_000;
+        let cert = issue_valid_certificate(&bundle);
+        let exec_id = bundle.compute_execution_id();
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let sent = broadcaster
+            .broadcast_bundle(&auth, &signer)
+            .await
+            .expect("initial broadcast");
+        let orig_hash = sent.transactions.first().expect("tx0").tx_hash;
+
+        // Confirm then evict via reorg so entry is in `Reorged` state.
+        let evicted = B256::repeat_byte(0xAA);
+        let _ = broadcaster
+            .journal()
+            .mark_confirmed(
+                exec_id,
+                0,
+                TxConfirmation {
+                    tx_hash: orig_hash,
+                    block_hash: evicted,
+                    block_number: 100,
+                    execution_status: ReceiptExecutionStatus::Succeeded,
+                    now_unix_secs: now + 2,
+                    logs: Vec::new(),
+                },
+            )
+            .expect("confirm");
+        let _ = broadcaster
+            .journal()
+            .mark_reorged(exec_id, 0, evicted, now + 3)
+            .expect("reorg");
+
+        // 1. Rebroadcasting the Reorged entry succeeds and restores Broadcasted state!
+        let rebroadcasted = broadcaster
+            .rebroadcast_unconfirmed_entry(exec_id, 0, None, now + 4)
+            .await
+            .expect("rebroadcast Reorged entry");
+        assert_eq!(rebroadcasted.tx_hash, orig_hash);
+
+        // 2. Replacing with a bumped EIP-1559 tx succeeds and transitions to Replaced!
+        let mut repl_bundle = bundle.clone();
+        repl_bundle.max_fee_per_gas = 90_000_000_000;
+        repl_bundle.max_priority_fee_per_gas = 2_250_000_000;
+        let repl_tx = sign_sealed_tx_to_raw_rlp(
+            &signer,
+            Chain::Base,
+            repl_bundle.transactions.first().expect("tx0"),
+            Eip1559FeeParams {
+                max_fee_per_gas: repl_bundle.max_fee_per_gas,
+                max_priority_fee_per_gas: repl_bundle.max_priority_fee_per_gas,
+                gas_limit: repl_bundle.gas_limit,
+            },
+        )
+        .expect("sign replacement");
+        let replaced = broadcaster
+            .replace_unconfirmed_entry(exec_id, 0, repl_tx.raw_eip2718.clone(), now + 5)
+            .await
+            .expect("replace Broadcasted entry");
+        assert_eq!(replaced.tx_hash, repl_tx.tx_hash);
+        let final_entry = broadcaster
+            .journal()
+            .load_entry(exec_id, 0)
+            .expect("load")
+            .expect("entry");
+        assert!(matches!(
+            final_entry.state,
+            TxJournalState::Replaced {
+                original_tx_hash,
+                replacement_tx_hash,
+                ..
+            } if original_tx_hash == orig_hash && replacement_tx_hash == repl_tx.tx_hash
+        ));
     }
 }
