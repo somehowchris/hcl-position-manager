@@ -18,7 +18,7 @@ module "aero" {
 module "uniswap_v3" {
   source  = "protocols/uniswap_v3/provider.hcl"
   version = "2.0.0"
-  sha256  = "sha256:e20bb7a06d28f19e701afd3f070fedd2d170bf75e4f4bef7ecb7d3743d280d8a"
+  sha256  = "sha256:e1564106db771243fe34f031b0da549f160de9ac728d2e487f17305fb964a638"
 }
 
 module "weth" {
