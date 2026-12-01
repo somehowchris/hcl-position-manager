@@ -19,7 +19,8 @@ use alloy_rpc_types_eth::TransactionReceipt;
 use bytes::Bytes;
 use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore, SagaRecord};
 use hpm_domain::{BoundaryId, Chain, ExecutableId, ExecutionId};
-use hpm_execution_ir::LoweredBundle;
+use hpm_execution_ir::model::FeeCeiling;
+use hpm_execution_ir::{LoweredBundle, SealedTxEnvelope};
 use hpm_rpc::{CanonicalReceipt, ErpcClient, RpcError, build_strict_erpc_http_client};
 
 use crate::error::{ExecError, ExpiryWitness, GateFailureReason};
@@ -586,22 +587,42 @@ impl Broadcaster {
         })
     }
 
-    /// Replaces an unconfirmed (`ReservedPendingBroadcast` | `Broadcasted` | `Reorged`) journal
-    /// entry at the exact same `(chain, sender, nonce)` with a fee-bumped signed EIP-1559
-    /// transaction, enforcing `>= 12.5%` bump on BOTH `maxFeePerGas` AND `maxPriorityFeePerGas`,
-    /// non-self-replacement, canonical receipt/nonce absence across all prior attempts, and
-    /// durable `mark_replaced` journaling before `eth_sendRawTransaction`.
+    /// Re-prices an unconfirmed (`ReservedPendingBroadcast` | `Broadcasted` | `Reorged`) bundle
+    /// journal entry at the exact same `(chain, sender, nonce)` with a fee-bumped signed EIP-1559
+    /// transaction carrying the EXACT approved `(to, value, input, gas_limit)` payload.
+    ///
+    /// Strictly enforces BEFORE any journal mutation or RPC send:
+    /// - Entry is a pending bundle row (`entry.executable.is_none()` — executable rows MUST go
+    ///   through [`Self::submit_replacement`] with a verified [`ReplacementAuthorization`]).
+    /// - Replacement decodes as a valid EIP-1559 tx for `(chain, sender, nonce)` with empty
+    ///   access list, `maxPriorityFeePerGas <= maxFeePerGas`, and identical `(to, value, input,
+    ///   gas_limit)` matching both the journaled approved bytes AND `entry.tx_envelope_hash`
+    ///   (changed payloads/cancels are forbidden here and MUST use the separately authorized
+    ///   cancel path!).
+    /// - Replacement fees fit within `fee_ceiling` and bump BOTH `maxFeePerGas` and
+    ///   `maxPriorityFeePerGas` by `>= 12.5%` (non-self-replacement).
+    /// - Live [`BroadcastClock`] is strictly `< bundle_expires_at_unix_secs` and
+    ///   `< approval_expires_at_unix_secs`, and Wave 1+ persisted saga claims are verified live
+    ///   and bound to the replacement hash.
+    /// - Neither the current attempt nor any prior superseded attempt has a canonical receipt,
+    ///   and `onchain_nonce <= entry.nonce`.
+    /// - Stages BOTH the superseded attempt and the signed replacement in a recoverable
+    ///   `ReservedPendingBroadcast` state BEFORE calling `eth_sendRawTransaction` (retaining the
+    ///   `Active` nonce lease until canonical reconciliation/inclusion!), then marks `Broadcasted`
+    ///   only after RPC acceptance.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecError`] if the entry cannot be replaced, the replacement envelope fails
-    /// decoding/sender/chain/nonce verification, fee bumps are insufficient, any prior attempt
-    /// already landed onchain, or RPC broadcast fails.
+    /// Returns [`ExecError`] if the entry cannot be repriced, the replacement alters any approved
+    /// payload field, exceeds `fee_ceiling`, fails fee-bump/expiry/Wave 1+ checks, any prior
+    /// attempt already landed onchain, or RPC broadcast fails.
     pub async fn replace_unconfirmed_entry(
         &self,
         execution_id: ExecutionId,
         tx_index: u32,
         replacement_raw_eip2718: Bytes,
+        fee_ceiling: &FeeCeiling,
+        saga_store: Option<&CrossChainSagaStore>,
         caller_now_unix_secs: u64,
     ) -> Result<BroadcastedTx, ExecError> {
         let Some(entry) = self.journal.load_entry(execution_id, tx_index)? else {
@@ -611,63 +632,66 @@ impl Broadcaster {
                 detail: Cow::Borrowed("cannot replace missing journal entry"),
             });
         };
-        if !entry.state.is_pending_reconciliation() {
-            return Err(ExecError::JournalTransitionError {
-                execution_id,
+        let replacement =
+            verify_bundle_reprice_envelope(&entry, replacement_raw_eip2718, fee_ceiling)?;
+
+        let pre_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
+        verify_entry_deadlines(&entry, pre_now)?;
+        verify_persisted_claims_live(
+            execution_id,
+            entry.wave,
+            &entry.required_boundaries,
+            &entry.boundary_claim_refs,
+            saga_store,
+            pre_now,
+            ClaimBindingCheck::RequireBoundTx {
                 tx_index,
-                detail: Cow::Borrowed("cannot replace Confirmed or already-Replaced tx"),
-            });
-        }
-        let (tx, signer, tx_hash) =
-            crate::signer::decode_and_recover_eip1559_raw_rlp(&replacement_raw_eip2718)?;
-        if tx.chain_id != entry.chain.chain_id().0 {
-            return Err(ExecError::JournalTransitionError {
-                execution_id,
-                tx_index,
-                detail: Cow::Borrowed(
-                    "replacement transaction chain_id disagrees with journaled chain",
-                ),
-            });
-        }
-        if signer != entry.sender {
-            return Err(ExecError::SenderMismatch {
-                expected: entry.sender,
-                signer,
-            });
-        }
-        if tx.nonce != entry.nonce {
-            return Err(ExecError::JournalTransitionError {
-                execution_id,
-                tx_index,
-                detail: Cow::Borrowed("replacement transaction nonce disagrees with leased nonce"),
-            });
-        }
+                expected_tx_hash: replacement.tx_hash(),
+            },
+        )?;
+
         let rpc_client = self.tx_client_for(entry.chain)?;
         self.ensure_no_attempt_has_receipt(&entry).await?;
         let _onchain_nonce = self.ensure_nonce_unconsumed(&entry).await?;
-        let now = self.effective_now_unix_secs(caller_now_unix_secs)?;
-        let _replaced = self.journal.mark_replaced(
+
+        let send_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
+        verify_entry_deadlines(&entry, send_now)?;
+        verify_persisted_claims_live(
+            execution_id,
+            entry.wave,
+            &entry.required_boundaries,
+            &entry.boundary_claim_refs,
+            saga_store,
+            send_now,
+            ClaimBindingCheck::RequireBoundTx {
+                tx_index,
+                expected_tx_hash: replacement.tx_hash(),
+            },
+        )?;
+
+        let _staged = self.journal.stage_bundle_replacement(
             execution_id,
             tx_index,
-            tx_hash,
-            tx.max_fee_per_gas,
-            tx.max_priority_fee_per_gas,
-            now,
+            &replacement,
+            send_now,
         )?;
         let rpc_tx_hash = send_raw_tx_and_verify_hash(
             rpc_client,
             entry.chain,
             tx_index,
-            &replacement_raw_eip2718,
-            tx_hash,
+            replacement.raw_eip2718(),
+            replacement.tx_hash(),
         )
         .await?;
+        let _updated =
+            self.journal
+                .mark_broadcasted(execution_id, tx_index, rpc_tx_hash, send_now)?;
         Ok(BroadcastedTx {
             tx_index,
             nonce: entry.nonce,
             tx_hash: rpc_tx_hash,
             tx_envelope_hash: entry.tx_envelope_hash,
-            raw_eip2718: replacement_raw_eip2718,
+            raw_eip2718: replacement.raw_eip2718().slice(..),
         })
     }
 
@@ -969,7 +993,7 @@ impl Broadcaster {
         auth: &BroadcastAuthorization<'_>,
         ticket: &VerifiedExecutionTicket,
         tx_index: u32,
-        sealed: &hpm_execution_ir::SealedTxEnvelope,
+        sealed: &SealedTxEnvelope,
         raw_bytes: &Bytes,
         expected_tx_hash: B256,
     ) -> Result<BroadcastedTx, ExecError> {
@@ -1373,13 +1397,114 @@ async fn send_raw_tx_and_verify_hash(
 /// The hashes of every attempt `entry` sent: its current signed bytes, then the attempts they
 /// replaced, newest first.
 fn attempt_hashes(entry: &JournalEntry) -> impl Iterator<Item = B256> + '_ {
-    std::iter::once(entry.raw_tx_digest).chain(entry.executable.iter().flat_map(|record| {
-        record
-            .superseded
-            .iter()
-            .rev()
-            .map(|attempt| attempt.tx_hash)
-    }))
+    std::iter::once(entry.raw_tx_digest)
+        .chain(entry.executable.iter().flat_map(|record| {
+            record
+                .superseded
+                .iter()
+                .rev()
+                .map(|attempt| attempt.tx_hash)
+        }))
+        .chain(
+            entry
+                .superseded_attempts
+                .iter()
+                .rev()
+                .map(|attempt| attempt.tx_hash),
+        )
+}
+
+/// Validates that `replacement_raw_eip2718` is a strictly fee-only re-price of the approved
+/// bundle transaction persisted in `entry`, matching `(chain, sender, nonce, to, value, input,
+/// gas_limit)`, `entry.tx_envelope_hash`, and `fee_ceiling`.
+fn verify_bundle_reprice_envelope(
+    entry: &JournalEntry,
+    replacement_raw_eip2718: Bytes,
+    fee_ceiling: &FeeCeiling,
+) -> Result<SignedEnvelope, ExecError> {
+    if entry.executable.is_some() {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: entry.execution_id,
+            tx_index: entry.tx_index,
+            detail: Cow::Borrowed(
+                "executable rows must be replaced via submit_replacement with a ReplacementAuthorization",
+            ),
+        });
+    }
+    if !entry.state.is_pending_reconciliation() {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: entry.execution_id,
+            tx_index: entry.tx_index,
+            detail: Cow::Borrowed("cannot replace Confirmed or already-Replaced tx"),
+        });
+    }
+    validate_entry_recovery_metadata(entry)?;
+    let orig = SignedEnvelope::decode(entry.chain, Bytes::copy_from_slice(&entry.raw_eip2718))?;
+    if orig.sender() != entry.sender || orig.nonce() != entry.nonce {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: entry.execution_id,
+            tx_index: entry.tx_index,
+            detail: Cow::Borrowed("journaled raw_eip2718 disagrees with persisted sender or nonce"),
+        });
+    }
+    let replacement = SignedEnvelope::decode(entry.chain, replacement_raw_eip2718)?;
+    if replacement.sender() != entry.sender {
+        return Err(ExecError::SenderMismatch {
+            expected: entry.sender,
+            signer: replacement.sender(),
+        });
+    }
+    if replacement.nonce() != entry.nonce {
+        return Err(ExecError::EnvelopeTampered {
+            tx_index: entry.tx_index,
+            field: "nonce",
+        });
+    }
+    if replacement.to() != orig.to() {
+        return Err(ExecError::EnvelopeTampered {
+            tx_index: entry.tx_index,
+            field: "to",
+        });
+    }
+    if replacement.value() != orig.value() {
+        return Err(ExecError::EnvelopeTampered {
+            tx_index: entry.tx_index,
+            field: "value",
+        });
+    }
+    if replacement.input() != orig.input() {
+        return Err(ExecError::EnvelopeTampered {
+            tx_index: entry.tx_index,
+            field: "input",
+        });
+    }
+    if replacement.gas_limit() != orig.gas_limit() {
+        return Err(ExecError::EnvelopeTampered {
+            tx_index: entry.tx_index,
+            field: "gas_limit",
+        });
+    }
+    let recomputed_envelope_hash = SealedTxEnvelope {
+        to: replacement.to(),
+        value: replacement.value(),
+        nonce: replacement.nonce(),
+        data: Bytes::copy_from_slice(replacement.input()),
+    }
+    .tx_digest(entry.chain, entry.sender);
+    if recomputed_envelope_hash != entry.tx_envelope_hash {
+        return Err(ExecError::EnvelopeTampered {
+            tx_index: entry.tx_index,
+            field: "tx_envelope_hash",
+        });
+    }
+    replacement
+        .fees()
+        .within(fee_ceiling)
+        .map_err(|breach| ExecError::AboveCeiling {
+            executable: ExecutableId(entry.execution_id.0),
+            breach,
+        })?;
+    Ok(replacement)
 }
 
 /// The logs of a canonical receipt of `entry`'s transaction in block `block_hash`, refusing a

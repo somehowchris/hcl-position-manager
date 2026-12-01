@@ -960,6 +960,37 @@ pub const fn cctp_mint_and_withdraw_topic() -> B256 {
     raw_sol::MintAndWithdraw::SIGNATURE_HASH
 }
 
+/// Minimum byte length (`228`) of a Circle CCTP v2 `BurnMessageV2` body without `hookData`.
+///
+/// Layout: `version(4) | burnToken(32) | mintRecipient(32) | amount(32) | messageSender(32) |
+/// maxFee(32) | feeExecuted(32) | expirationBlock(32)`.
+pub const CCTP_V2_BURN_MESSAGE_MIN_LEN: usize = 228;
+const CCTP_V2_BURN_IMMUTABLE_PREFIX_END: usize = 164;
+
+/// Computes the canonical digest over the immutable fields of a Circle CCTP v2 `BurnMessageV2`.
+///
+/// Covers `version`, `burnToken`, `mintRecipient`, `amount`, `messageSender`, `maxFee`, and
+/// optional trailing `hookData`, explicitly excluding the attestation-mutable `feeExecuted`
+/// (`[164..196]`) and `expirationBlock` (`[196..228]`) fields populated off-chain by Circle Iris.
+///
+/// Returns `None` if `body.len() < CCTP_V2_BURN_MESSAGE_MIN_LEN` (`228` bytes).
+#[must_use]
+pub fn hash_cctp_v2_immutable_burn_body(body: &[u8]) -> Option<B256> {
+    let prefix = body.get(..CCTP_V2_BURN_IMMUTABLE_PREFIX_END)?;
+    let hook_data = body.get(CCTP_V2_BURN_MESSAGE_MIN_LEN..)?;
+    let mut w = hpm_domain::CanonicalWriter::new("hpm.dev/v1/cctp-v2-immutable-burn-body");
+    w.write_bytes(prefix).write_bytes(hook_data);
+    Some(w.finalize())
+}
+
+fn decode_cctp_v2_burn_mint_recipient(body: &[u8]) -> Option<Address> {
+    if body.len() < CCTP_V2_BURN_MESSAGE_MIN_LEN {
+        return None;
+    }
+    let word = B256::from_slice(body.get(36..68)?);
+    b256_to_address_strict(word)
+}
+
 /// Decoded CCTP v2 `MessageReceived` event fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodedCctpMessageReceived {
@@ -969,22 +1000,30 @@ pub struct DecodedCctpMessageReceived {
     pub nonce: B256,
     /// Executed finality threshold (`1000` fast / `2000` standard).
     pub finality_threshold_executed: u32,
-    /// Keccak-256 digest of `ev.messageBody` used to correlate `EMPTY_NONCE` source burns.
+    /// Raw Keccak-256 digest of `ev.messageBody`.
     pub message_body_hash: B256,
+    /// Immutable `BurnMessageV2` body digest excluding Iris-populated `feeExecuted` and
+    /// `expirationBlock`, or `None` if `ev.messageBody` is shorter than 228 bytes.
+    pub immutable_burn_body_hash: Option<B256>,
+    /// Strict 20-byte `mintRecipient` decoded from `BurnMessageV2[36..68]`, if present.
+    pub burn_mint_recipient: Option<Address>,
 }
 
 /// Computes the canonical deterministic correlation digest for live Circle CCTP v2 burns whose
 /// source `MessageSent` carries `EMPTY_NONCE = bytes32(0)` before Circle Iris assigns a nonce.
+///
+/// `immutable_burn_body_hash` MUST come from [`hash_cctp_v2_immutable_burn_body`] so Iris-populated
+/// `feeExecuted` and `expirationBlock` attestation fields never break source-to-destination linking.
 #[must_use]
 pub fn compute_cctp_v2_body_correlation(
     source_domain: u32,
     destination_domain: u32,
-    message_body_hash: B256,
+    immutable_burn_body_hash: B256,
 ) -> B256 {
     let mut w = hpm_domain::CanonicalWriter::new("hpm.dev/v1/cctp-v2-body-correlation");
     w.write_u32(source_domain)
         .write_u32(destination_domain)
-        .write_b256(message_body_hash);
+        .write_b256(immutable_burn_body_hash);
     w.finalize()
 }
 
@@ -1004,11 +1043,14 @@ pub fn decode_cctp_message_received(
                 detail: e.to_string().into(),
             }
         })?;
+    let body = ev.messageBody.as_ref();
     Ok(DecodedCctpMessageReceived {
         source_domain: ev.sourceDomain,
         nonce: ev.nonce,
         finality_threshold_executed: ev.finalityThresholdExecuted,
-        message_body_hash: alloy_primitives::keccak256(ev.messageBody.as_ref()),
+        message_body_hash: alloy_primitives::keccak256(body),
+        immutable_burn_body_hash: hash_cctp_v2_immutable_burn_body(body),
+        burn_mint_recipient: decode_cctp_v2_burn_mint_recipient(body),
     })
 }
 
@@ -1737,8 +1779,11 @@ pub struct DecodedCctpSourceMessage {
     /// on the source chain (Circle Iris populates the non-zero nonce off-chain for destination
     /// `receiveMessage`).
     pub nonce: B256,
-    /// Keccak-256 digest of `messageBody` (`bytes[148..]`) for full CCTP v2 messages (`len > 148`).
+    /// Canonical digest over the immutable `BurnMessageV2` fields (`bytes[148..]`, excluding
+    /// Iris-mutable `feeExecuted` and `expirationBlock`) for valid `BurnMessageV2` bodies (`>= 228` B).
     pub message_body_hash: Option<B256>,
+    /// Strict 20-byte `mintRecipient` decoded from `BurnMessageV2[36..68]`, if present.
+    pub burn_mint_recipient: Option<Address>,
 }
 
 /// Decodes Circle CCTP v2 `MessageSent(bytes message)` header (`R2-B3`).
@@ -1757,15 +1802,15 @@ pub fn decode_cctp_source_message_sent(
     let src_bytes: [u8; 4] = msg.get(4..8)?.try_into().ok()?;
     let dst_bytes: [u8; 4] = msg.get(8..12)?.try_into().ok()?;
     let nonce = B256::from_slice(msg.get(12..44)?);
-    let message_body_hash = msg
-        .get(148..)
-        .filter(|body| !body.is_empty())
-        .map(alloy_primitives::keccak256);
+    let body = msg.get(148..);
+    let message_body_hash = body.and_then(hash_cctp_v2_immutable_burn_body);
+    let burn_mint_recipient = body.and_then(decode_cctp_v2_burn_mint_recipient);
     Some(DecodedCctpSourceMessage {
         source_domain: u32::from_be_bytes(src_bytes),
         destination_domain: u32::from_be_bytes(dst_bytes),
         nonce,
         message_body_hash,
+        burn_mint_recipient,
     })
 }
 

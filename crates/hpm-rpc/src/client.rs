@@ -727,7 +727,7 @@ impl ErpcClient {
             return Ok(Vec::new());
         }
         let mut all_results = Vec::with_capacity(calls.len());
-        let checks = context.map(|_| block_context_calls());
+        let checks = context.map(block_context_calls);
         let suffix = checks.as_ref().map_or(&[][..], |probes| probes.as_slice());
         for batch in partition_with_suffix(calls, suffix) {
             let mut batch_res = self
@@ -1036,9 +1036,20 @@ impl ErpcClient {
 }
 
 fn is_non_eoa_nonce_tx(chain: Chain, kind: U64) -> bool {
-    (matches!(chain, Chain::Base | Chain::Optimism) && kind == U64::from(0x7e_u8))
-        || (matches!(chain, Chain::ArbitrumOne)
-            && (0x64_u64..=0x6a_u64).contains(&kind.to::<u64>()))
+    match chain {
+        Chain::Base | Chain::Optimism => kind == U64::from(0x7e_u8),
+        // Arbitrum Nitro non-EOA-nonce system/deposit/contract/retryable tx types
+        // (`core/types/arb_types.go`):
+        // - 0x64: ArbitrumDepositTx (no Nonce field)
+        // - 0x66: ArbitrumContractTx (RequestId, no Nonce field; aliased L1 contract)
+        // - 0x68: ArbitrumRetryTx (ticket retry counter, not sender EOA nonce)
+        // - 0x69: ArbitrumSubmitRetryableTx (RequestId, no Nonce field)
+        // - 0x6a: ArbitrumInternalTx (ArbOS system tx, no Nonce field)
+        // Notably 0x65 (ArbitrumUnsignedTx) carries & checks the sender's sequential EOA nonce
+        // (`SkipNonceChecks = false`) and MUST NOT be excluded!
+        Chain::ArbitrumOne => matches!(kind.to::<u64>(), 0x64 | 0x66 | 0x68 | 0x69 | 0x6a),
+        Chain::EthereumMainnet => false,
+    }
 }
 
 fn snapshot_header(chain: Chain, header: &Header) -> SnapshotHeader {

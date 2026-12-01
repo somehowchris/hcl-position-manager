@@ -727,18 +727,18 @@ fn build_cctp_v2_mock_state(
         block_hashes,
         logs: vec![
             make_rpc_log(
-                CCTP_V2_MESSAGE_TRANSMITTER,
-                msg_raw.topics(),
-                msg_raw.data.as_ref(),
+                CCTP_V2_TOKEN_MESSENGER,
+                mint_raw.topics(),
+                mint_raw.data.as_ref(),
                 blk_hash,
                 blk_num,
                 tx_hash,
                 0,
             ),
             make_rpc_log(
-                CCTP_V2_TOKEN_MESSENGER,
-                mint_raw.topics(),
-                mint_raw.data.as_ref(),
+                CCTP_V2_MESSAGE_TRANSMITTER,
+                msg_raw.topics(),
+                msg_raw.data.as_ref(),
                 blk_hash,
                 blk_num,
                 tx_hash,
@@ -2220,18 +2220,18 @@ fn build_arrival_probe_and_logs(
                 },
                 vec![
                     make_rpc_log(
-                        CCTP_V2_MESSAGE_TRANSMITTER,
-                        msg_raw.topics(),
-                        msg_raw.data.as_ref(),
+                        CCTP_V2_TOKEN_MESSENGER,
+                        mint_raw.topics(),
+                        mint_raw.data.as_ref(),
                         blk_hash,
                         blk_num,
                         tx_hash,
                         log_idx,
                     ),
                     make_rpc_log(
-                        CCTP_V2_TOKEN_MESSENGER,
-                        mint_raw.topics(),
-                        mint_raw.data.as_ref(),
+                        CCTP_V2_MESSAGE_TRANSMITTER,
+                        msg_raw.topics(),
+                        msg_raw.data.as_ref(),
                         blk_hash,
                         blk_num,
                         tx_hash,
@@ -5691,10 +5691,35 @@ fn w3_across_native_eth_relay_transfer_from_stargate_and_cctp_asset_validation()
     reason = "verifies live Circle EMPTY_NONCE source MessageSent decoding and body-correlated destination arrival"
 )]
 async fn w3_cctp_v2_empty_nonce_source_burn_and_body_correlated_destination_arrival() {
-    use hpm_bridge::{compute_cctp_v2_body_correlation, decode_cctp_source_message_sent};
+    use hpm_bridge::{
+        CCTP_V2_BURN_MESSAGE_MIN_LEN, compute_cctp_v2_body_correlation,
+        decode_cctp_source_message_sent,
+    };
 
-    // Build a realistic 180-byte live Circle CCTP v2 source message with EMPTY_NONCE = bytes32(0)!
-    let mut full_msg = vec![0u8; 180];
+    // Build a realistic Circle CCTP v2 BurnMessageV2 body (228 bytes) + 148-byte MessageV2 header
+    // with EMPTY_NONCE = bytes32(0)!
+    let delivered = U256::from(5_000_000_000u64);
+    let mut src_body = vec![0u8; CCTP_V2_BURN_MESSAGE_MIN_LEN];
+    if let Some(s) = src_body.get_mut(0..4) {
+        s.copy_from_slice(&1u32.to_be_bytes()); // BurnMessageV2 version = 1
+    }
+    if let Some(s) = src_body.get_mut(4..36) {
+        s.copy_from_slice(USDC_ETH.into_word().as_slice()); // burnToken
+    }
+    if let Some(s) = src_body.get_mut(36..68) {
+        s.copy_from_slice(TEST_RECIPIENT.into_word().as_slice()); // mintRecipient
+    }
+    if let Some(s) = src_body.get_mut(68..100) {
+        s.copy_from_slice(&delivered.to_be_bytes::<32>()); // amount
+    }
+    if let Some(s) = src_body.get_mut(100..132) {
+        s.copy_from_slice(TEST_SENDER.into_word().as_slice()); // messageSender
+    }
+    if let Some(s) = src_body.get_mut(132..164) {
+        s.copy_from_slice(&U256::from(1_000_000u64).to_be_bytes::<32>()); // maxFee
+    }
+    // Source chain emits feeExecuted = 0 [164..196] and expirationBlock = 0 [196..228].
+    let mut full_msg = vec![0u8; 148 + src_body.len()];
     if let Some(s) = full_msg.get_mut(..4) {
         s.copy_from_slice(&1u32.to_be_bytes());
     }
@@ -5705,9 +5730,8 @@ async fn w3_cctp_v2_empty_nonce_source_burn_and_body_correlated_destination_arri
         s.copy_from_slice(&cctp_domain(Chain::Base).to_be_bytes());
     }
     // bytes[12..44] intentionally left ALL ZERO (`EMPTY_NONCE` emitted by live MessageTransmitterV2!)
-    let body = b"live-circle-cctp-v2-burn-message";
-    if let Some(s) = full_msg.get_mut(148..180) {
-        s.copy_from_slice(body);
+    if let Some(s) = full_msg.get_mut(148..) {
+        s.copy_from_slice(&src_body);
     }
 
     let msg_sent = MessageSent {
@@ -5724,12 +5748,11 @@ async fn w3_cctp_v2_empty_nonce_source_burn_and_body_correlated_destination_arri
         body_hash,
     );
 
-    // Destination MessageReceived carries Iris-populated non-zero nonce + identical messageBody!
+    // Destination MessageReceived carries Iris-populated non-zero nonce + identical BurnMessageV2!
     let iris_nonce = B256::repeat_byte(0x9E);
     let blk_num = 3_900u64;
     let blk_hash = B256::repeat_byte(0xE1);
     let tx_hash = B256::repeat_byte(0xE2);
-    let delivered = U256::from(5_000_000_000u64);
     let mut st = finalized_mock_state(blk_num, blk_hash, delivered);
     let msg_recv = MessageReceived {
         caller: TEST_SENDER,
@@ -5737,7 +5760,7 @@ async fn w3_cctp_v2_empty_nonce_source_burn_and_body_correlated_destination_arri
         nonce: iris_nonce,
         sender: CCTP_V2_TOKEN_MESSENGER.into_word(),
         finalityThresholdExecuted: 1_000,
-        messageBody: AlloyBytes::copy_from_slice(body),
+        messageBody: AlloyBytes::from(src_body),
     }
     .encode_log_data();
     let mint = MintAndWithdraw {
@@ -5747,19 +5770,20 @@ async fn w3_cctp_v2_empty_nonce_source_burn_and_body_correlated_destination_arri
         feeCollected: U256::ZERO,
     }
     .encode_log_data();
+    // Circle MessageTransmitterV2.receiveMessage emits MintAndWithdraw BEFORE MessageReceived!
     st.logs.push(make_rpc_log(
-        CCTP_V2_MESSAGE_TRANSMITTER,
-        msg_recv.topics(),
-        msg_recv.data.as_ref(),
+        CCTP_V2_TOKEN_MESSENGER,
+        mint.topics(),
+        mint.data.as_ref(),
         blk_hash,
         blk_num,
         tx_hash,
         0,
     ));
     st.logs.push(make_rpc_log(
-        CCTP_V2_TOKEN_MESSENGER,
-        mint.topics(),
-        mint.data.as_ref(),
+        CCTP_V2_MESSAGE_TRANSMITTER,
+        msg_recv.topics(),
+        msg_recv.data.as_ref(),
         blk_hash,
         blk_num,
         tx_hash,
@@ -6316,5 +6340,392 @@ async fn w3_source_refund_handles_across_native_rejects_deferred_and_requires_ev
             refunded_amount,
             ..
         } if src_tx_hash == tx_everclear && refunded_amount == U256::from(5_000_000u64)
+    ));
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture mirroring the 8 explicit Circle BurnMessageV2 wire fields"
+)]
+fn build_cctp_v2_burn_message_body(
+    burn_token: Address,
+    mint_recipient: Address,
+    amount: U256,
+    message_sender: Address,
+    max_fee: U256,
+    fee_executed: U256,
+    expiration_block: U256,
+    hook_data: &[u8],
+) -> Vec<u8> {
+    let mut body = vec![0u8; hpm_bridge::CCTP_V2_BURN_MESSAGE_MIN_LEN + hook_data.len()];
+    if let Some(s) = body.get_mut(0..4) {
+        s.copy_from_slice(&1u32.to_be_bytes());
+    }
+    if let Some(s) = body.get_mut(4..36) {
+        s.copy_from_slice(burn_token.into_word().as_slice());
+    }
+    if let Some(s) = body.get_mut(36..68) {
+        s.copy_from_slice(mint_recipient.into_word().as_slice());
+    }
+    if let Some(s) = body.get_mut(68..100) {
+        s.copy_from_slice(&amount.to_be_bytes::<32>());
+    }
+    if let Some(s) = body.get_mut(100..132) {
+        s.copy_from_slice(message_sender.into_word().as_slice());
+    }
+    if let Some(s) = body.get_mut(132..164) {
+        s.copy_from_slice(&max_fee.to_be_bytes::<32>());
+    }
+    if let Some(s) = body.get_mut(164..196) {
+        s.copy_from_slice(&fee_executed.to_be_bytes::<32>());
+    }
+    if let Some(s) = body.get_mut(196..228) {
+        s.copy_from_slice(&expiration_block.to_be_bytes::<32>());
+    }
+    if let Some(s) = body.get_mut(228..) {
+        s.copy_from_slice(hook_data);
+    }
+    body
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Wave-5 regression test covering CCTP v2 Iris-populated feeExecuted/expirationBlock matching and ambiguous duplicate burn fail-closed"
+)]
+async fn w5_cctp_v2_empty_nonce_matches_iris_populated_fields_and_rejects_ambiguous_duplicates() {
+    use hpm_bridge::{
+        compute_cctp_v2_body_correlation, decode_cctp_source_message_sent,
+        hash_cctp_v2_immutable_burn_body,
+    };
+
+    let burned = U256::from(5_000_000_000u64);
+    let fee_executed = U256::from(500_000u64);
+    let delivered = burned - fee_executed;
+    let hook_data = b"hpm-cctp-hook-v2";
+
+    // Source BurnMessageV2 has feeExecuted = 0 and expirationBlock = 0.
+    let src_body = build_cctp_v2_burn_message_body(
+        USDC_ETH,
+        TEST_RECIPIENT,
+        burned,
+        TEST_SENDER,
+        U256::from(1_000_000u64),
+        U256::ZERO,
+        U256::ZERO,
+        hook_data,
+    );
+    // Destination attested BurnMessageV2 has Iris-populated feeExecuted & expirationBlock!
+    let dst_body = build_cctp_v2_burn_message_body(
+        USDC_ETH,
+        TEST_RECIPIENT,
+        burned,
+        TEST_SENDER,
+        U256::from(1_000_000u64),
+        fee_executed,
+        U256::from(25_123_456u64),
+        hook_data,
+    );
+    assert_ne!(src_body, dst_body, "mutable Iris fields changed full body");
+    assert_eq!(
+        hash_cctp_v2_immutable_burn_body(&src_body),
+        hash_cctp_v2_immutable_burn_body(&dst_body),
+        "immutable burn-body digest must ignore feeExecuted and expirationBlock"
+    );
+
+    let mut full_src_msg = vec![0u8; 148 + src_body.len()];
+    if let Some(s) = full_src_msg.get_mut(..4) {
+        s.copy_from_slice(&1u32.to_be_bytes());
+    }
+    if let Some(s) = full_src_msg.get_mut(4..8) {
+        s.copy_from_slice(&cctp_domain(Chain::EthereumMainnet).to_be_bytes());
+    }
+    if let Some(s) = full_src_msg.get_mut(8..12) {
+        s.copy_from_slice(&cctp_domain(Chain::Base).to_be_bytes());
+    }
+    if let Some(s) = full_src_msg.get_mut(148..) {
+        s.copy_from_slice(&src_body);
+    }
+    let msg_sent = MessageSent {
+        message: AlloyBytes::from(full_src_msg),
+    }
+    .encode_log_data();
+    let decoded_src = decode_cctp_source_message_sent(msg_sent.topics(), msg_sent.data.as_ref())
+        .expect("decode source MessageSent");
+    let corr_digest = compute_cctp_v2_body_correlation(
+        cctp_domain(Chain::EthereumMainnet),
+        cctp_domain(Chain::Base),
+        decoded_src.message_body_hash.expect("immutable body hash"),
+    );
+
+    let iris_nonce_1 = B256::repeat_byte(0xA1);
+    let iris_nonce_2 = B256::repeat_byte(0xA2);
+    let blk_num = 4_100u64;
+    let blk_hash = B256::repeat_byte(0xD1);
+    let tx_hash_1 = B256::repeat_byte(0xD2);
+    let tx_hash_2 = B256::repeat_byte(0xD3);
+    let mut st = finalized_mock_state(blk_num, blk_hash, delivered * U256::from(2u64));
+    let mint_1 = MintAndWithdraw {
+        mintRecipient: TEST_RECIPIENT,
+        amount: delivered,
+        mintToken: USDC_BASE,
+        feeCollected: fee_executed,
+    }
+    .encode_log_data();
+    let msg_recv_1 = MessageReceived {
+        caller: TEST_SENDER,
+        sourceDomain: cctp_domain(Chain::EthereumMainnet),
+        nonce: iris_nonce_1,
+        sender: CCTP_V2_TOKEN_MESSENGER.into_word(),
+        finalityThresholdExecuted: 1_000,
+        messageBody: AlloyBytes::from(dst_body.clone()),
+    }
+    .encode_log_data();
+    st.logs.push(make_rpc_log(
+        CCTP_V2_TOKEN_MESSENGER,
+        mint_1.topics(),
+        mint_1.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_hash_1,
+        0,
+    ));
+    st.logs.push(make_rpc_log(
+        CCTP_V2_MESSAGE_TRANSMITTER,
+        msg_recv_1.topics(),
+        msg_recv_1.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_hash_1,
+        1,
+    ));
+    st.eth_call_responses.insert(
+        (
+            CCTP_V2_MESSAGE_TRANSMITTER,
+            format!(
+                "0x{}",
+                hex::encode(encode_cctp_v2_used_nonces(iris_nonce_1))
+            ),
+        ),
+        format!("0x{}", hex::encode(U256::from(1u64).abi_encode())),
+    );
+
+    let state = Arc::new(AsyncMutex::new(st));
+    let url = spawn_bridge_mock_rpc(Arc::clone(&state))
+        .await
+        .expect("spawn RPC");
+    let erpc = build_bridge_erpc(Chain::Base, url).expect("erpc");
+    let verifier = ArrivalVerifier::new(&erpc);
+    let req = ArrivalVerificationRequest {
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+        recipient: TEST_RECIPIENT,
+        min_amount_out: delivered,
+        probe: ArrivalProtocolProbe::CctpV2 {
+            message_transmitter: CCTP_V2_MESSAGE_TRANSMITTER,
+            token_messenger: CCTP_V2_TOKEN_MESSENGER,
+            nonce: corr_digest,
+        },
+    };
+    let window = ArrivalScanWindow {
+        from_block: blk_num,
+        to_block: blk_num + 5,
+        policy: ConfirmationPolicy::Finalized,
+    };
+
+    // 1. Unique receive with Iris-populated feeExecuted & expirationBlock matches cleanly!
+    let out = verifier
+        .verify_arrival(&req, &window)
+        .await
+        .expect("receive with populated feeExecuted/expirationBlock must match");
+    assert!(matches!(
+        out,
+        ArrivalCheckOutcome::Finalized(ref arr) if arr.delivered_amount() == delivered
+    ));
+
+    // 2. Adding a SECOND identical burn receive (distinct Iris nonce, same immutable burn fields)
+    //    MUST fail closed as ambiguous rather than arbitrarily picking the first!
+    let msg_recv_2 = MessageReceived {
+        caller: TEST_SENDER,
+        sourceDomain: cctp_domain(Chain::EthereumMainnet),
+        nonce: iris_nonce_2,
+        sender: CCTP_V2_TOKEN_MESSENGER.into_word(),
+        finalityThresholdExecuted: 1_000,
+        messageBody: AlloyBytes::from(dst_body),
+    }
+    .encode_log_data();
+    {
+        let mut locked = state.lock().await;
+        locked.logs.push(make_rpc_log(
+            CCTP_V2_TOKEN_MESSENGER,
+            mint_1.topics(),
+            mint_1.data.as_ref(),
+            blk_hash,
+            blk_num,
+            tx_hash_2,
+            2,
+        ));
+        locked.logs.push(make_rpc_log(
+            CCTP_V2_MESSAGE_TRANSMITTER,
+            msg_recv_2.topics(),
+            msg_recv_2.data.as_ref(),
+            blk_hash,
+            blk_num,
+            tx_hash_2,
+            3,
+        ));
+    }
+    let ambig = verifier.verify_arrival(&req, &window).await;
+    assert!(
+        matches!(
+            ambig,
+            Err(BridgeError::ArrivalVerificationFailed {
+                protocol: BridgeProtocol::CctpV2,
+                ..
+            })
+        ),
+        "ambiguous duplicate empty-nonce CCTP burns must fail closed, got {ambig:?}"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Wave-5 regression test covering batched CCTP v2 receives to same recipient & token in one tx"
+)]
+async fn w5_cctp_v2_batched_receives_credit_each_message_its_exact_paired_mint() {
+    let blk_num = 4_200u64;
+    let blk_hash = B256::repeat_byte(0xF1);
+    let tx_hash = B256::repeat_byte(0xF2);
+    let nonce_1 = B256::repeat_byte(0x11);
+    let nonce_2 = B256::repeat_byte(0x22);
+    let amt_1 = U256::from(1_000_000_000u64);
+    let amt_2 = U256::from(2_750_000_000u64);
+
+    let mut st = finalized_mock_state(blk_num, blk_hash, amt_1 + amt_2);
+    // Two batched `receiveMessage` calls in the EXACT SAME transaction targeting the SAME
+    // `(TEST_RECIPIENT, USDC_BASE)` with different amounts:
+    //   Call 1: log 0 = MintAndWithdraw(amt_1), log 1 = MessageReceived(nonce_1)
+    //   Call 2: log 2 = MintAndWithdraw(amt_2), log 3 = MessageReceived(nonce_2)
+    let mint_1 = MintAndWithdraw {
+        mintRecipient: TEST_RECIPIENT,
+        amount: amt_1,
+        mintToken: USDC_BASE,
+        feeCollected: U256::ZERO,
+    }
+    .encode_log_data();
+    let recv_1 = MessageReceived {
+        caller: TEST_SENDER,
+        sourceDomain: cctp_domain(Chain::EthereumMainnet),
+        nonce: nonce_1,
+        sender: CCTP_V2_TOKEN_MESSENGER.into_word(),
+        finalityThresholdExecuted: 2_000,
+        messageBody: AlloyBytes::new(),
+    }
+    .encode_log_data();
+    let mint_2 = MintAndWithdraw {
+        mintRecipient: TEST_RECIPIENT,
+        amount: amt_2,
+        mintToken: USDC_BASE,
+        feeCollected: U256::ZERO,
+    }
+    .encode_log_data();
+    let recv_2 = MessageReceived {
+        caller: TEST_SENDER,
+        sourceDomain: cctp_domain(Chain::EthereumMainnet),
+        nonce: nonce_2,
+        sender: CCTP_V2_TOKEN_MESSENGER.into_word(),
+        finalityThresholdExecuted: 2_000,
+        messageBody: AlloyBytes::new(),
+    }
+    .encode_log_data();
+
+    st.logs.push(make_rpc_log(
+        CCTP_V2_TOKEN_MESSENGER,
+        mint_1.topics(),
+        mint_1.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_hash,
+        0,
+    ));
+    st.logs.push(make_rpc_log(
+        CCTP_V2_MESSAGE_TRANSMITTER,
+        recv_1.topics(),
+        recv_1.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_hash,
+        1,
+    ));
+    st.logs.push(make_rpc_log(
+        CCTP_V2_TOKEN_MESSENGER,
+        mint_2.topics(),
+        mint_2.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_hash,
+        2,
+    ));
+    st.logs.push(make_rpc_log(
+        CCTP_V2_MESSAGE_TRANSMITTER,
+        recv_2.topics(),
+        recv_2.data.as_ref(),
+        blk_hash,
+        blk_num,
+        tx_hash,
+        3,
+    ));
+    for n in [nonce_1, nonce_2] {
+        st.eth_call_responses.insert(
+            (
+                CCTP_V2_MESSAGE_TRANSMITTER,
+                format!("0x{}", hex::encode(encode_cctp_v2_used_nonces(n))),
+            ),
+            format!("0x{}", hex::encode(U256::from(1u64).abi_encode())),
+        );
+    }
+
+    let url = spawn_bridge_mock_rpc(Arc::new(AsyncMutex::new(st)))
+        .await
+        .expect("spawn RPC");
+    let erpc = build_bridge_erpc(Chain::Base, url).expect("erpc");
+    let verifier = ArrivalVerifier::new(&erpc);
+    let window = ArrivalScanWindow {
+        from_block: blk_num,
+        to_block: blk_num + 5,
+        policy: ConfirmationPolicy::Finalized,
+    };
+
+    let make_req = |n: B256, min_out: U256| ArrivalVerificationRequest {
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+        recipient: TEST_RECIPIENT,
+        min_amount_out: min_out,
+        probe: ArrivalProtocolProbe::CctpV2 {
+            message_transmitter: CCTP_V2_MESSAGE_TRANSMITTER,
+            token_messenger: CCTP_V2_TOKEN_MESSENGER,
+            nonce: n,
+        },
+    };
+
+    let out_1 = verifier
+        .verify_arrival(&make_req(nonce_1, amt_1), &window)
+        .await
+        .expect("verify message 1");
+    assert!(matches!(
+        out_1,
+        ArrivalCheckOutcome::Finalized(ref arr) if arr.delivered_amount() == amt_1 && arr.dst_log_index() == 0
+    ));
+
+    let out_2 = verifier
+        .verify_arrival(&make_req(nonce_2, amt_2), &window)
+        .await
+        .expect("verify message 2");
+    assert!(matches!(
+        out_2,
+        ArrivalCheckOutcome::Finalized(ref arr) if arr.delivered_amount() == amt_2 && arr.dst_log_index() == 2
     ));
 }
