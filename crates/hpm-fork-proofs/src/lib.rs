@@ -51,12 +51,12 @@ pub use fixtures::{
     WETH9_CREATION_HEX, WETH9_RUNTIME_HEX, build_erc4626_vault_initcode, decode_hex_bytecode,
     runtime_codehash_from_hex,
 };
+pub use funding::{
+    FUNDING_GAS_LIMIT, FreshKey, FundedAccount, FundingLeg, LegReceipt, Spend, fund,
+};
 pub use guard::{
     EnsuredGuard, GuardPin, GuardPinRefusal, GuardProvenance, ensure_guard, guard_create2_recipe,
     guard_deployment_calldata, guard_pin,
-};
-pub use funding::{
-    FUNDING_GAS_LIMIT, FreshKey, FundedAccount, FundingLeg, LegReceipt, Spend, fund,
 };
 pub use harness::CallOutcome;
 pub use harness::{

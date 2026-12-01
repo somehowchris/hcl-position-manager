@@ -252,7 +252,9 @@ fn example_named_pools(hcl: &str) -> Vec<&str> {
     hcl.lines()
         .filter_map(|line| {
             let rest = line.trim_start().strip_prefix("{ pool = aero.pool.")?;
-            rest.split([',', ' ', '\t']).next().filter(|s| !s.is_empty())
+            rest.split([',', ' ', '\t'])
+                .next()
+                .filter(|s| !s.is_empty())
         })
         .collect()
 }
@@ -572,7 +574,11 @@ async fn check_twap(fork: &Fork<'_>, ledger: &mut Ledger) {
         .iter()
         .map(|row| row.contract.address)
         .collect();
-    assert_eq!(pools.len(), 11, "Appendix A.7 lists eleven allocation pools");
+    assert_eq!(
+        pools.len(),
+        11,
+        "Appendix A.7 lists eleven allocation pools"
+    );
     pools.extend(FIXTURE_POOLS.iter().map(|pool| pool.address));
     pools.sort_unstable();
     pools.dedup();

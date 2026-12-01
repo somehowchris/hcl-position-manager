@@ -915,12 +915,12 @@ impl EphemeralAnvilHarness {
                 message,
                 data,
                 ..
-            }) => revert_data(code, data).map(CallOutcome::Reverted).ok_or_else(|| {
-                ForkProofError::NodeRpc {
+            }) => revert_data(code, data)
+                .map(CallOutcome::Reverted)
+                .ok_or_else(|| ForkProofError::NodeRpc {
                     method: NodeMethod::Call.name(),
                     detail: format!("error {code}: {message}"),
-                }
-            }),
+                }),
             Err(err) => Err(err.into()),
         }
     }
