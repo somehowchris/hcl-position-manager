@@ -2818,7 +2818,9 @@ fn probe_proxy_state(
         diamond_facets: Vec::new(),
     };
     match &spec.mode {
-        ProxyVerificationMode::None => {}
+        // Plain code, and an account the node runs natively: the code and address are the
+        // whole identity.
+        ProxyVerificationMode::None | ProxyVerificationMode::NativePrecompile { .. } => {}
         ProxyVerificationMode::Eip1967 { .. } => {
             let slot_u256 = U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0);
             let slot_val = overlay.storage_ref(spec.address, slot_u256)?;

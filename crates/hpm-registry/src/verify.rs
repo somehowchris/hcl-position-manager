@@ -1,5 +1,6 @@
-//! Live bytecode verification, 6-kind proxy resolution, CREATE2 `SELFDESTRUCT` scanner (`E3033`),
-//! and EIP-7702 delegated EOA detector (`E3034`).
+//! Live bytecode verification, 6-kind proxy resolution, native-precompile code identity (Base B20
+//! tokens), CREATE2 `SELFDESTRUCT` scanner (`E3033`), and EIP-7702 delegated EOA detector
+//! (`E3034`).
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, b256, keccak256};
 use hpm_domain::{DiagCode, MetamorphicPolicy};
@@ -97,10 +98,18 @@ pub const COMPTROLLER_IMPL_SELECTOR: [u8; 4] = [0xbb, 0x82, 0xaa, 0x5e];
 /// 4-byte selector for EIP-2535 `facetAddress(bytes4)` (`0xcdffacc6`).
 pub const FACET_ADDRESS_SELECTOR: [u8; 4] = [0xcd, 0xff, 0xac, 0xc6];
 
+/// The whole runtime code of a native precompile account: the one byte `0xef`, which EIP-3541
+/// forbids any deployment from writing, so only the node sets it (design Appendix A.2).
+pub const NATIVE_PRECOMPILE_CODE: [u8; 1] = [0xef];
+
+/// `keccak256(0xef)`, the codehash of every native precompile account (design Appendix A.2).
+pub const NATIVE_PRECOMPILE_CODEHASH: B256 =
+    b256!("309b8896ee4c1ff7ec1966155373dee42663b6b40c3fedc70ba501684848d2a3");
+
 /// Closed enum matching all proxy kinds present in `contracts/manifest.toml`.
 #[expect(
     clippy::exhaustive_enums,
-    reason = "closed ontology covering all 6 live proxy architectures plus non-proxy"
+    reason = "closed ontology covering all 6 live proxy architectures, non-proxy code and native precompiles"
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ProxyKind {
@@ -118,6 +127,55 @@ pub enum ProxyKind {
     CompoundUnitroller,
     /// Compound/Moonwell `MErc20Delegator`.
     CompoundMTokenDelegator,
+    /// An account the node runs natively (a Base B20 token): its code is exactly
+    /// [`NATIVE_PRECOMPILE_CODE`] and its address belongs to a [`PrecompileClass`]. There is no
+    /// implementation to pin; what it runs changes only with a network upgrade (design §5.9).
+    NativePrecompile,
+}
+
+/// Which addresses the node runs as one kind of native precompile (design §5.9 "Code identity").
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "Base's B20 tokens are the only native precompile class this change pins"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrecompileClass {
+    /// A Base B20 token: the address is `0xb2`, nine zero bytes, then a variant byte the node
+    /// dispatches to a token precompile (`0x00` asset, `0x01` stablecoin), exactly the addresses
+    /// `B20Variant::from_address` accepts in `base/base@990694f`
+    /// (`crates/common/precompiles/src/b20_factory/variant.rs`, the rev `base-common-evm` pins).
+    /// An address with an unknown variant byte holds the structural prefix but runs no
+    /// precompile, so it is not of this class.
+    B20,
+}
+
+impl PrecompileClass {
+    /// The class whose precompile the node runs at `address`, if any.
+    #[must_use]
+    pub const fn of_address(address: Address) -> Option<Self> {
+        if is_b20_token_address(address) {
+            Some(Self::B20)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the node runs `address` as a precompile of this class.
+    #[must_use]
+    pub const fn contains(self, address: Address) -> bool {
+        match self {
+            Self::B20 => is_b20_token_address(address),
+        }
+    }
+}
+
+/// `0xb2`, nine zero bytes, then the asset (`0x00`) or stablecoin (`0x01`) variant byte.
+const fn is_b20_token_address(address: Address) -> bool {
+    matches!(
+        address.0.0,
+        [0xb2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00 | 0x01, ..]
+    )
 }
 
 /// Pinned EIP-2535 Diamond selector -> `(facet_address, facet_codehash)` commitment.
@@ -131,7 +189,8 @@ pub struct DiamondFacetPin {
     pub expected_facet_codehash: B256,
 }
 
-/// Closed verification mode covering all 6 live proxy kinds, direct bytecode, and EIP-7702 EOAs.
+/// Closed verification mode covering all 6 live proxy kinds, direct bytecode, EIP-7702 EOAs and
+/// native precompile accounts.
 #[expect(
     clippy::exhaustive_enums,
     reason = "closed proxy verification ontology aligned 1:1 with SPEC-01 and SPEC-05"
@@ -176,6 +235,23 @@ pub enum ProxyVerificationMode {
         /// Pinned runtime codehash of the authorized delegate contract.
         expected_delegate_codehash: B256,
     },
+    /// Native precompile account (design §5.9 "Code identity"): the code is exactly
+    /// [`NATIVE_PRECOMPILE_CODE`] and the address belongs to `class`.
+    NativePrecompile {
+        /// The class the address must belong to.
+        class: PrecompileClass,
+    },
+}
+
+impl ProxyVerificationMode {
+    /// The native-precompile mode for `address`, if the node runs a precompile there.
+    #[must_use]
+    pub const fn native_precompile_at(address: Address) -> Option<Self> {
+        match PrecompileClass::of_address(address) {
+            Some(class) => Some(Self::NativePrecompile { class }),
+            None => None,
+        }
+    }
 }
 
 /// Policy governing how upgraded mutable proxy implementations are handled.
@@ -378,7 +454,8 @@ pub fn verify_beacon_runtime_bytecode(
 }
 
 /// Verifies live runtime bytecode, CREATE2 `SELFDESTRUCT` guard (`E3033`), unexpected EIP-7702
-/// delegation guard (`E3034`), and all 6 live proxy verification modes (`E3031`/`E3032`).
+/// delegation guard (`E3034`), all 6 live proxy verification modes and the native-precompile mode
+/// (`E3031`/`E3032`).
 ///
 /// # Errors
 ///
@@ -493,7 +570,58 @@ pub fn verify_live_contract(
                 detail: "unexpected EIP-7702 fallthrough".to_owned(),
             })
         }
+        ProxyVerificationMode::NativePrecompile { class } => {
+            verify_native_precompile(obs, *class, actual_codehash)
+        }
     }
+}
+
+/// A native precompile account holds exactly the marker code, sits at an address of its class,
+/// and runs no implementation (`E3031` for other code, `E3032` for another address or an
+/// implementation observation).
+fn verify_native_precompile(
+    obs: &LiveContractObservation<'_>,
+    class: PrecompileClass,
+    actual_codehash: B256,
+) -> Result<LiveVerificationReceipt, RegistryError> {
+    if obs.runtime_bytecode != NATIVE_PRECOMPILE_CODE {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3031,
+            address: obs.address,
+            detail: format!(
+                "a native {class:?} precompile's code is exactly 0xef; observed {} bytes",
+                obs.runtime_bytecode.len()
+            ),
+        });
+    }
+    if !class.contains(obs.address) {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: obs.address,
+            detail: format!(
+                "{} holds 0xef but the node runs no {class:?} precompile there",
+                obs.address
+            ),
+        });
+    }
+    if obs.observed_implementation.is_some() || obs.implementation_runtime_bytecode.is_some() {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: obs.address,
+            detail: format!(
+                "a native {class:?} precompile runs no implementation, yet one was observed: {:?}",
+                obs.observed_implementation
+            ),
+        });
+    }
+    Ok(LiveVerificationReceipt {
+        address: obs.address,
+        verified_codehash: actual_codehash,
+        verified_implementation: None,
+        verified_impl_codehash: None,
+        verified_facets: Vec::new(),
+        requires_reapproval: false,
+    })
 }
 
 fn verify_compound_unitroller(
@@ -928,4 +1056,342 @@ fn verify_single_impl(
         verified_facets: Vec::new(),
         requires_reapproval: drifted,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::address;
+
+    use super::*;
+
+    /// Seven B20 tokens live on Base at block 64,184,800 (design Appendix A.5): asset
+    /// tokens, variant byte `0x00`.
+    const B20_ASSET_TOKENS: [Address; 7] = [
+        address!("0xb200000000000000000000C2e324d24d7eEcd1fb"),
+        address!("0xb200000000000000000000d9192b6B456483C2E8"),
+        address!("0xb2000000000000000000002D0BA3164cc74f58B7"),
+        address!("0xb2000000000000000000008bC8786B856E61707C"),
+        address!("0xB200000000000000000000Ab99cFa739E253872B"),
+        address!("0xb20000000000000000000078ee7ce2fE4908108C"),
+        address!("0xb2000000000000000000001e800a7f5189430cD0"),
+    ];
+    /// A stablecoin-variant B20 address (variant byte `0x01`).
+    const B20_STABLECOIN: Address = address!("0xb200000000000000000001aaaaaaaaaaaaaaaaaa");
+    /// The B20 factory: a precompile address, but not a token's.
+    const B20_FACTORY: Address = address!("0xB20F000000000000000000000000000000000000");
+    /// Base's activation registry: its code is `0xef` too, but it is no B20 token.
+    const ACTIVATION_REGISTRY: Address = address!("0x8453000000000000000000000000000000000001");
+    const B20: ProxyVerificationMode = ProxyVerificationMode::NativePrecompile {
+        class: PrecompileClass::B20,
+    };
+
+    fn observation(address: Address, code: &[u8], expected: B256) -> LiveContractObservation<'_> {
+        LiveContractObservation {
+            address,
+            expected_codehash: expected,
+            runtime_bytecode: code,
+            observed_implementation: None,
+            implementation_runtime_bytecode: None,
+            unitroller_slot2_address: None,
+            diamond_facets: &[],
+        }
+    }
+
+    fn verify(obs: &LiveContractObservation<'_>) -> Result<LiveVerificationReceipt, RegistryError> {
+        verify_live_contract(
+            &B20,
+            obs,
+            MetamorphicPolicy::RejectSelfDestruct,
+            MutableProxyPolicy::PinImplementationStrict,
+        )
+    }
+
+    /// Verifies `code` at `address` against the marker codehash.
+    fn verify_marker_pin(
+        address: Address,
+        code: &[u8],
+    ) -> Result<LiveVerificationReceipt, RegistryError> {
+        verify(&observation(address, code, NATIVE_PRECOMPILE_CODEHASH))
+    }
+
+    fn refused_with(
+        result: &Result<LiveVerificationReceipt, RegistryError>,
+        code: DiagCode,
+    ) -> bool {
+        matches!(result, Err(RegistryError::VerificationFailed { code: c, .. }) if *c == code)
+    }
+
+    /// `base` with byte `index` replaced by `value`.
+    fn with_byte(base: Address, index: usize, value: u8) -> Address {
+        let mut bytes = base.into_array();
+        if let Some(byte) = bytes.get_mut(index) {
+            *byte = value;
+        }
+        Address::from(bytes)
+    }
+
+    #[test]
+    fn native_precompile_codehash_is_the_hash_of_its_one_byte_code() {
+        assert_eq!(
+            keccak256(NATIVE_PRECOMPILE_CODE),
+            NATIVE_PRECOMPILE_CODEHASH
+        );
+    }
+
+    #[test]
+    fn native_precompile_code_0xef_at_a_b20_address_passes() {
+        for token in B20_ASSET_TOKENS.into_iter().chain([B20_STABLECOIN]) {
+            let receipt = verify_marker_pin(token, &NATIVE_PRECOMPILE_CODE);
+            assert_eq!(
+                receipt.ok(),
+                Some(LiveVerificationReceipt {
+                    address: token,
+                    verified_codehash: NATIVE_PRECOMPILE_CODEHASH,
+                    verified_implementation: None,
+                    verified_impl_codehash: None,
+                    verified_facets: Vec::new(),
+                    requires_reapproval: false,
+                }),
+                "{token} holds a B20 token"
+            );
+        }
+    }
+
+    /// Any code but the one byte `0xef` fails, whether the pin is the marker hash (the codehash
+    /// check refuses it) or the hash of that code (the precompile check refuses it).
+    #[test]
+    fn native_precompile_any_other_code_fails() {
+        let token = B20_ASSET_TOKENS[0];
+        let clone = [
+            [0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73].as_slice(),
+            token.as_slice(),
+            [
+                0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b,
+                0xf3,
+            ]
+            .as_slice(),
+        ]
+        .concat();
+        let mut codes: Vec<Vec<u8>> = (0..=u8::MAX)
+            .filter(|&byte| byte != 0xef)
+            .map(|byte| vec![byte])
+            .collect();
+        codes.extend([
+            vec![0xef, 0x00],
+            vec![0x00, 0xef],
+            vec![0xef, 0xef],
+            vec![0x60, 0x00, 0x60, 0x00, 0xf3],
+            clone,
+        ]);
+        for code in &codes {
+            // A lone `SELFDESTRUCT` is refused by the metamorphic scan before any pin is read.
+            let expected = if code.as_slice() == [0xff] {
+                DiagCode::E3033
+            } else {
+                DiagCode::E3031
+            };
+            assert!(
+                refused_with(&verify_marker_pin(token, code), expected),
+                "code {} under the marker pin",
+                hex::encode(code)
+            );
+            assert!(
+                refused_with(
+                    &verify(&observation(token, code, keccak256(code))),
+                    expected
+                ),
+                "code {} pinned to its own hash",
+                hex::encode(code)
+            );
+        }
+        assert!(
+            refused_with(&verify_marker_pin(token, &[]), DiagCode::E3031),
+            "an empty account is no precompile"
+        );
+    }
+
+    #[test]
+    fn native_precompile_an_eip7702_designator_fails_as_delegation() {
+        let token = B20_ASSET_TOKENS[0];
+        let designator = eip7702_designator_bytes(B20_FACTORY);
+        assert!(refused_with(
+            &verify(&observation(token, &designator, keccak256(designator))),
+            DiagCode::E3034
+        ));
+    }
+
+    #[test]
+    fn native_precompile_a_pin_other_than_the_marker_hash_fails() {
+        let token = B20_ASSET_TOKENS[0];
+        let other = keccak256([0xef, 0x00]);
+        assert!(refused_with(
+            &verify(&observation(token, &NATIVE_PRECOMPILE_CODE, other)),
+            DiagCode::E3031
+        ));
+        assert!(refused_with(
+            &verify(&observation(token, &NATIVE_PRECOMPILE_CODE, B256::ZERO)),
+            DiagCode::E3031
+        ));
+    }
+
+    /// `0xef` outside the B20 range fails: another first byte, a non-zero byte among the nine
+    /// after it, a variant byte the node does not dispatch, the B20 factory and Base's
+    /// activation registry.
+    #[test]
+    fn native_precompile_any_other_prefix_fails() {
+        let token = B20_ASSET_TOKENS[0];
+        let mut others: Vec<Address> = (0..=u8::MAX)
+            .filter(|&byte| byte != 0xb2)
+            .map(|byte| with_byte(token, 0, byte))
+            .collect();
+        for index in 1..=9 {
+            others.extend((1..=u8::MAX).map(|byte| with_byte(token, index, byte)));
+        }
+        others.extend((0x02..=u8::MAX).map(|variant| with_byte(token, 10, variant)));
+        others.extend([B20_FACTORY, ACTIVATION_REGISTRY, Address::ZERO]);
+        assert_eq!(others.len(), 255 + 9 * 255 + 254 + 3);
+        for address in others {
+            assert_eq!(PrecompileClass::of_address(address), None, "{address}");
+            assert!(!PrecompileClass::B20.contains(address), "{address}");
+            assert_eq!(
+                ProxyVerificationMode::native_precompile_at(address),
+                None,
+                "{address}"
+            );
+            assert!(
+                refused_with(
+                    &verify_marker_pin(address, &NATIVE_PRECOMPILE_CODE),
+                    DiagCode::E3032
+                ),
+                "{address}"
+            );
+        }
+    }
+
+    /// Only the eleven address bytes the node dispatches on decide the class; the nine bytes of
+    /// the token's hash tail do not.
+    #[test]
+    fn native_precompile_class_ignores_the_hash_tail() {
+        let token = B20_ASSET_TOKENS[0];
+        for index in 11..20 {
+            for byte in [0x00, 0x5a, 0xff] {
+                let address = with_byte(token, index, byte);
+                assert_eq!(
+                    PrecompileClass::of_address(address),
+                    Some(PrecompileClass::B20),
+                    "{address}"
+                );
+                assert_eq!(
+                    ProxyVerificationMode::native_precompile_at(address),
+                    Some(B20),
+                    "{address}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_precompile_runs_no_implementation() {
+        let token = B20_ASSET_TOKENS[0];
+        let mut with_address =
+            observation(token, &NATIVE_PRECOMPILE_CODE, NATIVE_PRECOMPILE_CODEHASH);
+        with_address.observed_implementation = Some(B20_FACTORY);
+        assert!(refused_with(&verify(&with_address), DiagCode::E3032));
+        let mut with_code = observation(token, &NATIVE_PRECOMPILE_CODE, NATIVE_PRECOMPILE_CODEHASH);
+        with_code.implementation_runtime_bytecode = Some(&NATIVE_PRECOMPILE_CODE);
+        assert!(refused_with(&verify(&with_code), DiagCode::E3032));
+    }
+
+    /// A manifest entry of kind `NativePrecompile`, as the registry would load it.
+    fn native_precompile_entry(address: Address) -> crate::registry::VerifiedContract {
+        crate::registry::VerifiedContract {
+            id: hpm_domain::ContractId::new("b20_token_test").unwrap(),
+            protocol: "base".to_owned(),
+            version: "denim".to_owned(),
+            tier: 1,
+            archetype: hpm_domain::ProtocolArchetype::BasePredeploy,
+            chain_id: hpm_domain::ChainId(8453),
+            address,
+            abi_path: String::new(),
+            abi_sha256: B256::ZERO,
+            codehash: NATIVE_PRECOMPILE_CODEHASH,
+            proxy_kind: ProxyKind::NativePrecompile,
+            implementation: None,
+            implementation_codehash: None,
+            beacon_address: None,
+            beacon_codehash: None,
+            verified_at_block: 64_184_800,
+            status: crate::manifest::DeploymentStatus::Deployed,
+            deployment: None,
+            first_block: None,
+            abi: alloy_json_abi::JsonAbi::default(),
+        }
+    }
+
+    /// A manifest entry of this kind verifies in the native-precompile mode of its address's
+    /// class, and no other mode overrides it.
+    #[test]
+    fn native_precompile_manifest_kind_maps_to_its_mode() {
+        let token = native_precompile_entry(B20_ASSET_TOKENS[0]);
+        assert_eq!(
+            token.default_proxy_verification_mode(Vec::new()).ok(),
+            Some(B20)
+        );
+        assert!(token.validate_proxy_mode(&B20).is_ok());
+        for other in [
+            ProxyVerificationMode::None,
+            ProxyVerificationMode::Eip1967 {
+                expected_impl_codehash: NATIVE_PRECOMPILE_CODEHASH,
+            },
+        ] {
+            assert!(
+                matches!(
+                    token.validate_proxy_mode(&other),
+                    Err(RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        ..
+                    })
+                ),
+                "{other:?} does not override a native precompile pin"
+            );
+        }
+
+        let registry = native_precompile_entry(ACTIVATION_REGISTRY);
+        assert!(matches!(
+            registry.default_proxy_verification_mode(Vec::new()),
+            Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                ..
+            })
+        ));
+        assert!(matches!(
+            registry.validate_proxy_mode(&B20),
+            Err(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                ..
+            })
+        ));
+    }
+
+    /// The manifest spells the kind `NativePrecompile`; a mode serialises with its class.
+    #[test]
+    fn native_precompile_serde_names() {
+        assert_eq!(
+            serde_json::to_string(&ProxyKind::NativePrecompile)
+                .ok()
+                .as_deref(),
+            Some("\"NativePrecompile\"")
+        );
+        assert_eq!(
+            serde_json::to_string(&B20).ok().as_deref(),
+            Some(r#"{"proxy_kind":"native_precompile","class":"b20"}"#)
+        );
+        assert_eq!(
+            serde_json::from_str::<ProxyVerificationMode>(
+                r#"{"proxy_kind":"native_precompile","class":"b20"}"#
+            )
+            .ok(),
+            Some(B20)
+        );
+    }
 }
