@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, U256};
-use hpm_domain::{Chain, ResourceAddress, ResourceTypeRef, RunId};
+use hpm_domain::{Chain, ResourceAddress, ResourceTypeRef, RunId, UnavailableReason};
 use hpm_execution_ir::model::{
     ApplyRun, AttrName, BindingIdentity, BindingRecord, BucketDestination, ChainObservation,
     DesiredResource, DestroyMode, Discovery, Fungibility, IdentityKind, IntentKind, Management,
@@ -74,7 +74,9 @@ enum Present<'a> {
     Yes(&'a ResourceObservation),
     /// `present` is known false.
     No(&'a ResourceObservation),
-    /// `present` could not be read.
+    /// `present` failed its code pin (`E6101`).
+    CodePin,
+    /// `present` could not be read (`E6001`).
     Unavailable,
     /// The observation has no entry for the position at all.
     NotObserved,
@@ -178,6 +180,7 @@ pub(super) fn classify(
     );
     match row {
         (_, _, _, Pending::Yes, _) => Verdict::Blocked(DiffError::Pending),
+        (_, _, Present::CodePin, Pending::No, _) => Verdict::Blocked(DiffError::CodePin),
         (_, _, Present::Unavailable, Pending::No, _) => unknown_presence(),
         // The last row ("nothing"), ahead of a missing observation: a position that is neither
         // declared nor managed needs no observation, so the observer may leave it unread.
@@ -198,8 +201,8 @@ pub(super) fn classify(
             Pending::No,
             custody,
         ) => converge(inputs, desired, binding, observation, custody),
-        (Some(desired), Binding::Managed(binding), Present::No(_), Pending::No, _) => {
-            or_blocked(recreate(inputs, desired, binding))
+        (Some(desired), Binding::Managed(binding), Present::No(observation), Pending::No, _) => {
+            or_blocked(recreate(inputs, desired, binding, observation))
         }
         (Some(_), Binding::Unmanaged, _, Pending::No, _) => import(ImportReason::Unmanaged),
         (Some(_), Binding::Mismatched(mismatch), _, Pending::No, _) => {
@@ -288,6 +291,10 @@ const fn present(observation: Option<&ResourceObservation>) -> Present<'_> {
             },
         ) => Present::No(observation),
         Some(ResourceObservation {
+            present: Observed::Unavailable(UnavailableReason::CodePin),
+            ..
+        }) => Present::CodePin,
+        Some(ResourceObservation {
             present: Observed::Unavailable(_),
             ..
         }) => Present::Unavailable,
@@ -369,7 +376,11 @@ fn new_position(
             return Err(DiffError::ImportRequired(ImportReason::Unbound(unbound)));
         }
     }
-    attr::create_quantity(desired, spec)
+    let quantity = attr::create_quantity(desired, spec)?;
+    if quantity.is_some() {
+        attr::create_code_pin_block(desired, spec, observation)?;
+    }
+    Ok(quantity)
 }
 
 /// The ids discovery found for a desired bound position that no binding of the same resource
@@ -476,16 +487,18 @@ fn recreate(
     inputs: &Inputs<'_>,
     desired: &DesiredResource,
     binding: &BindingRecord,
+    observation: &ResourceObservation,
 ) -> Result<Verdict, DiffError> {
     let spec = inputs.spec(&desired.type_ref)?;
     if (spec.identity, spec.fungibility) != (IdentityKind::Derived, Fungibility::Fungible) {
         return Err(DiffError::Absent);
     }
+    let create = attr::create_quantity(desired, spec)?;
+    if create.is_some() {
+        attr::create_code_pin_block(desired, spec, observation)?;
+    }
     let outcome = Outcome {
-        changes: attr::create_quantity(desired, spec)?
-            .map(Change::create)
-            .into_iter()
-            .collect(),
+        changes: create.map(Change::create).into_iter().collect(),
         drift_blocked: Vec::new(),
         basis: attr::absent_basis(spec, binding)?,
     };

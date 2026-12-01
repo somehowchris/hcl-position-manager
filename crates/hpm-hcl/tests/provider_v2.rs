@@ -105,7 +105,10 @@ fn declarations_bind_resources_to_file_and_asset_units() {
         vault.spec.attrs.get(&amount).expect("amount").kind,
         AttrKind::Quantity {
             tolerance_bps: Bps::new(10).expect("valid basis points"),
-            min_change: U256::from(2),
+            min_change: hpm_execution_ir::model::MinChange::Decimal {
+                mantissa: U256::from(2),
+                scale: 0,
+            },
             accrual: Accrual::Up,
         },
     );
@@ -126,7 +129,11 @@ fn schema_rejects_invalid_units_roles_and_duplicate_fields() {
             DiagCode::E3101,
         ),
         (
-            r#"amount = { type = "quantity", role = "target", of = "token", min_change = "1.01" }"#,
+            r#"amount = { type = "quantity", role = "target", unit = "shares", min_change = "1.01" }"#,
+            DiagCode::E3101,
+        ),
+        (
+            r#"amount = { type = "quantity", role = "target", of = "token", min_change = "10." }"#,
             DiagCode::E3101,
         ),
         (

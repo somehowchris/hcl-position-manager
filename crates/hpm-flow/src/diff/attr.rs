@@ -7,12 +7,14 @@
 //! is Kernel D's (`hpm_kernel::policy_math`), which works in `u128`, so every amount it compares
 //! is narrowed first and one that does not fit blocks the position with `E6112`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use alloy_primitives::U256;
-use hpm_domain::Bps;
+use hpm_domain::{Bps, UnavailableReason};
 use hpm_execution_ir::model::{
     Accrual, AttrKind, AttrName, AttrRole, AttrValue, BindingRecord, ChangeReason, CustomDrift,
-    DesiredResource, IdentityKind, Observed, ObservedAttr, ObservedWeights, RequestQuantity,
-    ResourceObservation, ResourceSpec, TransitionKey, WeightMap,
+    DesiredResource, IdentityKind, MinChange, Observed, ObservedAttr, ObservedWeights,
+    RequestQuantity, ResourceObservation, ResourceSpec, TransitionKey, WeightMap,
 };
 use hpm_kernel::{KernelMathError, deviation_exceeds, share_within_tolerance, split_exact_u128};
 
@@ -96,7 +98,7 @@ struct Quantity<'a> {
     /// Drift tolerance.
     tolerance_bps: Bps,
     /// Smallest change worth a transaction.
-    min_change: U256,
+    min_change: MinChange,
     /// Whether the amount grows by itself.
     accrual: Accrual,
 }
@@ -182,12 +184,37 @@ pub(super) fn absent_basis(
     Ok((accrues && binding.basis != Some(U256::ZERO)).then_some(U256::ZERO))
 }
 
+/// Blocks a `Create` with `E6101` if any declared attribute of `desired` was observed
+/// `Unavailable(CodePin)` (for example a named pool whose code failed its manifest pin, which
+/// needs no bound id to read; design §5.4.1, R5.1-15).
+///
+/// Missing attributes and other unavailability reasons do not block `Create` here, because
+/// before a position exists its reads may require an id that has not been minted yet.
+pub(super) fn create_code_pin_block(
+    desired: &DesiredResource,
+    spec: &ResourceSpec,
+    observation: &ResourceObservation,
+) -> Result<(), DiffError> {
+    for name in spec.attrs.keys() {
+        if desired.attrs.contains_key(name)
+            && matches!(
+                observation.attrs.get(name),
+                Some(Observed::Unavailable(UnavailableReason::CodePin))
+            )
+        {
+            return Err(attr_error(name, AttrProblem::CodePin));
+        }
+    }
+    Ok(())
+}
+
 /// The per-attribute diff of one managed position that the chain holds and whose identity
 /// matches the declared one ([`identity_mismatch`] found no differing attribute).
 ///
-/// The quantity target converges first, then every other target in attribute order. Every
-/// value a rule reads must be known (`E6001`) and of its attribute's kind (`E3107`), or the
-/// whole position is blocked.
+/// The quantity target converges first, then every other target in attribute order. An
+/// attribute observed unavailable blocks its own transition (`E6101` for `CodePin`, else
+/// `E6001`) and every action whose `followed_by` names it, while other attributes still diff
+/// normally (design §5.4.1, R5.1-01).
 pub(super) fn converge(
     desired: &DesiredResource,
     spec: &ResourceSpec,
@@ -195,18 +222,39 @@ pub(super) fn converge(
     binding: &BindingRecord,
 ) -> Result<Outcome, DiffError> {
     let mut outcome = Outcome::default();
+    let mut unavailable: BTreeMap<&AttrName, bool> = BTreeMap::new();
     if let Some(quantity) = quantity_target(spec)?
         && let Some(declared) = desired.attrs.get(quantity.name)
     {
         let AttrValue::Quantity(target) = declared else {
             return Err(shape(quantity.name, ShapeProblem::DeclaredNotQuantity));
         };
-        let ObservedAttr::Quantity(amount) = known_attr(observation, quantity.name)? else {
-            return Err(shape(quantity.name, ShapeProblem::ObservedNotQuantity));
-        };
-        let step = converge_quantity(quantity, *target, *amount, binding.basis)?;
-        outcome.changes.extend(step.change);
-        outcome.basis = step.basis;
+        match observation.attrs.get(quantity.name) {
+            Some(Observed::Known(ObservedAttr::Quantity(amount))) => {
+                let decimals = desired.quantity_decimals.get(quantity.name).copied();
+                let min_change = quantity
+                    .min_change
+                    .resolve(decimals)
+                    .ok_or_else(|| shape(quantity.name, ShapeProblem::MissingQuantityDecimals))?;
+                let step =
+                    converge_quantity(quantity, min_change, *target, *amount, binding.basis)?;
+                outcome.changes.extend(step.change);
+                outcome.basis = step.basis;
+            }
+            Some(Observed::Known(_)) => {
+                return Err(shape(quantity.name, ShapeProblem::ObservedNotQuantity));
+            }
+            Some(Observed::Unavailable(UnavailableReason::CodePin)) => {
+                unavailable.insert(quantity.name, true);
+                outcome
+                    .drift_blocked
+                    .push(attr_error(quantity.name, AttrProblem::CodePin));
+            }
+            Some(Observed::Unavailable(_)) | None => {
+                unavailable.insert(quantity.name, false);
+                outcome.drift_blocked.push(unobserved(quantity.name));
+            }
+        }
     }
     for (name, attr) in &spec.attrs {
         if attr.role != AttrRole::Target || matches!(attr.kind, AttrKind::Quantity { .. }) {
@@ -215,7 +263,22 @@ pub(super) fn converge(
         let Some(declared) = desired.attrs.get(name) else {
             continue;
         };
-        match (&attr.kind, declared, known_attr(observation, name)?) {
+        let observed = match observation.attrs.get(name) {
+            Some(Observed::Known(value)) => value,
+            Some(Observed::Unavailable(UnavailableReason::CodePin)) => {
+                unavailable.insert(name, true);
+                outcome
+                    .drift_blocked
+                    .push(attr_error(name, AttrProblem::CodePin));
+                continue;
+            }
+            Some(Observed::Unavailable(_)) | None => {
+                unavailable.insert(name, false);
+                outcome.drift_blocked.push(unobserved(name));
+                continue;
+            }
+        };
+        match (&attr.kind, declared, observed) {
             (
                 AttrKind::Weights { tolerance_bps, .. },
                 AttrValue::Weights(weights),
@@ -236,7 +299,77 @@ pub(super) fn converge(
             _ => return Err(shape(name, ShapeProblem::KindMismatch)),
         }
     }
+    if !unavailable.is_empty() {
+        filter_followed_by_unavailable(&mut outcome, &spec.followed_by, &unavailable);
+    }
     Ok(outcome)
+}
+
+/// Suppresses any transition in `outcome.changes` whose `followed_by` chain names an unavailable
+/// attribute, recording the corresponding blocked entry with that attribute's code (`E6101` or
+/// `E6001`).
+fn filter_followed_by_unavailable<'a>(
+    outcome: &mut Outcome,
+    followed_by: &'a BTreeMap<TransitionKey, Vec<AttrName>>,
+    unavailable: &BTreeMap<&'a AttrName, bool>,
+) {
+    let changes = core::mem::take(&mut outcome.changes);
+    let mut kept = Vec::with_capacity(changes.len());
+    for change in changes {
+        if let Some((dependency, code_pin)) =
+            followed_by_unavailable(&change.transition, followed_by, unavailable)
+        {
+            let blocked_attr = match change.reason {
+                ChangeReason::Drift { attr } | ChangeReason::Replace { attr } => attr,
+                _ => match change.transition {
+                    TransitionKey::Update(attr) => attr,
+                    _ => dependency.clone(),
+                },
+            };
+            outcome.drift_blocked.push(DiffError::Attr {
+                attr: blocked_attr,
+                problem: AttrProblem::FollowedByUnavailable {
+                    dependency: dependency.clone(),
+                    code_pin,
+                },
+            });
+        } else {
+            kept.push(change);
+        }
+    }
+    outcome.changes = kept;
+}
+
+/// Returns the first unavailable attribute reachable from `transition` via `followed_by`
+/// (preferring a `CodePin` failure if multiple unreachable attributes exist).
+fn followed_by_unavailable<'a>(
+    transition: &TransitionKey,
+    followed_by: &'a BTreeMap<TransitionKey, Vec<AttrName>>,
+    unavailable: &BTreeMap<&'a AttrName, bool>,
+) -> Option<(&'a AttrName, bool)> {
+    let mut visited: BTreeSet<&'a AttrName> = BTreeSet::new();
+    let mut stack: Vec<&'a AttrName> = followed_by
+        .get(transition)
+        .map_or_default(|deps| deps.iter().collect());
+    let mut first_unobserved: Option<&'a AttrName> = None;
+    while let Some(dep) = stack.pop() {
+        if !visited.insert(dep) {
+            continue;
+        }
+        if let Some(&is_code_pin) = unavailable.get(dep) {
+            if is_code_pin {
+                return Some((dep, true));
+            }
+            first_unobserved.get_or_insert(dep);
+        }
+        if let Some((_, next_deps)) = followed_by
+            .iter()
+            .find(|(key, _)| matches!(key, TransitionKey::Update(name) if name == dep))
+        {
+            stack.extend(next_deps.iter());
+        }
+    }
+    first_unobserved.map(|dep| (dep, false))
 }
 
 /// The first identity attribute, in attribute order, whose observed value differs from the
@@ -268,6 +401,9 @@ pub(super) fn identity_mismatch<'a>(
             Observed::Known(
                 ObservedAttr::Quantity(_) | ObservedAttr::Weights(_) | ObservedAttr::Custom(_),
             ) => return Err(shape(name, ShapeProblem::IdentityNotExact)),
+            Observed::Unavailable(UnavailableReason::CodePin) => {
+                return Err(attr_error(name, AttrProblem::CodePin));
+            }
             Observed::Unavailable(_) => return Err(unobserved(name)),
         }
     }
@@ -293,13 +429,14 @@ struct QuantityStep {
 ///   amount as its basis and decreases nothing until that basis is written back.
 fn converge_quantity(
     quantity: Quantity<'_>,
+    min_change: U256,
     target: U256,
     observed: U256,
     basis: Option<U256>,
 ) -> Result<QuantityStep, DiffError> {
     match quantity.accrual {
         Accrual::None => {
-            let change = if !deviates(quantity, Amount::Observed, observed, target)? {
+            let change = if !deviates(quantity, min_change, Amount::Observed, observed, target)? {
                 None
             } else if observed < target {
                 Some(drift(
@@ -323,27 +460,28 @@ fn converge_quantity(
         }
         Accrual::Up => {
             let lowered = basis.map_or(observed, |basis| basis.min(observed));
-            let change =
-                if observed < target && deviates(quantity, Amount::Observed, observed, target)? {
-                    Some(drift(
-                        quantity.name,
-                        TransitionKey::Increase,
-                        target,
-                        observed,
-                    ))
-                } else if basis.is_some()
-                    && lowered > target
-                    && deviates(quantity, Amount::Basis, lowered, target)?
-                {
-                    Some(drift(
-                        quantity.name,
-                        TransitionKey::Decrease,
-                        lowered,
-                        target,
-                    ))
-                } else {
-                    None
-                };
+            let change = if observed < target
+                && deviates(quantity, min_change, Amount::Observed, observed, target)?
+            {
+                Some(drift(
+                    quantity.name,
+                    TransitionKey::Increase,
+                    target,
+                    observed,
+                ))
+            } else if basis.is_some()
+                && lowered > target
+                && deviates(quantity, min_change, Amount::Basis, lowered, target)?
+            {
+                Some(drift(
+                    quantity.name,
+                    TransitionKey::Decrease,
+                    lowered,
+                    target,
+                ))
+            } else {
+                None
+            };
             Ok(QuantityStep {
                 change,
                 basis: (basis != Some(lowered)).then_some(lowered),
@@ -359,18 +497,19 @@ fn converge_quantity(
 /// blocks. Only then are `amount` (of kind `kind`) and `target` narrowed to `u128` (`E6112`).
 fn deviates(
     quantity: Quantity<'_>,
+    min_change: U256,
     kind: Amount,
     amount: U256,
     target: U256,
 ) -> Result<bool, DiffError> {
     let change = amount.abs_diff(target);
-    if change.is_zero() || change < quantity.min_change {
+    if change.is_zero() || change < min_change {
         return Ok(false);
     }
     let amount = narrow(quantity.name, kind, amount)?;
     let target = narrow(quantity.name, Amount::Target, target)?;
     // `min_change <= change`, and two `u128` amounts differ by at most `u128::MAX`.
-    let min_change = u128::try_from(quantity.min_change).unwrap_or(u128::MAX);
+    let min_change = u128::try_from(min_change).unwrap_or(u128::MAX);
     deviation_exceeds(amount, target, quantity.tolerance_bps.raw(), min_change)
         .map_err(|error| kernel(quantity.name, error))
 }
@@ -436,14 +575,17 @@ fn custom_drift(attr: &AttrName, verdict: &CustomDrift, outcome: &mut Outcome) {
     }
 }
 
-/// The known observed value of `attr`; `E6001` when the observation lacks it or could not read
-/// it.
+/// The known observed value of `attr`; `E6101` when its code pin failed, else `E6001` when
+/// missing or unavailable.
 fn known_attr<'o>(
     observation: &'o ResourceObservation,
     attr: &AttrName,
 ) -> Result<&'o ObservedAttr, DiffError> {
     match observation.attrs.get(attr) {
         Some(Observed::Known(value)) => Ok(value),
+        Some(Observed::Unavailable(UnavailableReason::CodePin)) => {
+            Err(attr_error(attr, AttrProblem::CodePin))
+        }
         Some(Observed::Unavailable(_)) | None => Err(unobserved(attr)),
     }
 }

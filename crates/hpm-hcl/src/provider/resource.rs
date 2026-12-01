@@ -6,7 +6,7 @@ use alloy_primitives::{B256, U256};
 use hpm_domain::{Bps, Chain, DiagCode, Diagnostic, ResourceAddress, ResourceTypeRef, SourceSpan};
 use hpm_execution_ir::model::{
     AbsorbsDecl, Accrual, AttrKind, AttrName, AttrRole, AttrSpec, DestroyMode, Discovery,
-    FundingMode, Fungibility, IdentityKind, InitialPolicy, ResourceSpec, TransitionKey,
+    FundingMode, Fungibility, IdentityKind, InitialPolicy, MinChange, ResourceSpec, TransitionKey,
 };
 
 use super::{ProviderNamespaces, ProviderObservation, error, observe, required_attr, string};
@@ -409,17 +409,28 @@ fn quantity(
                 )
             })
     })?;
-    let min_change = object.get("min_change").map_or(Ok(U256::ZERO), |&id| {
-        let (raw, span) = string(arena, id, span)?;
-        if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(error(
-                DiagCode::E3101,
-                span,
-                "min_change requires a decimal integer in smallest units",
-            ));
-        }
-        U256::from_str_radix(raw, 10).map_err(|err| error(DiagCode::E3101, span, err.to_string()))
-    })?;
+    let min_change = object
+        .get("min_change")
+        .map_or(Ok(MinChange::ZERO), |&id| {
+            let (raw, span) = string(arena, id, span)?;
+            match unit {
+                QuantityUnit::Asset => {
+                    MinChange::parse_decimal(raw).map_err(|msg| error(DiagCode::E3101, span, msg))
+                }
+                QuantityUnit::Shares | QuantityUnit::Liquidity => {
+                    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(error(
+                            DiagCode::E3101,
+                            span,
+                            "min_change for shares/liquidity requires an integer in smallest units",
+                        ));
+                    }
+                    U256::from_str_radix(raw, 10)
+                        .map(MinChange::Raw)
+                        .map_err(|err| error(DiagCode::E3101, span, err.to_string()))
+                }
+            }
+        })?;
     Ok((
         SchemaField::Quantity { asset, unit },
         AttrKind::Quantity {

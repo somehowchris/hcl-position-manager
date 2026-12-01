@@ -110,6 +110,9 @@ pub(crate) enum DiffError {
     /// A value the lifecycle row needs was not read at the pinned block (`E6001`).
     #[error("{0} is not known at the pinned block")]
     Unobserved(Unobserved),
+    /// The position's presence read failed its code pin (`E6101`).
+    #[error("whether the position exists failed its code pin at the pinned block")]
+    CodePin,
     /// The position must be imported before `hpm` manages it (`E6104`).
     #[error("import required: {0}")]
     ImportRequired(ImportReason),
@@ -145,6 +148,7 @@ impl DiffError {
         match self {
             Self::Pending => DiagCode::E6106,
             Self::Unobserved(_) => DiagCode::E6001,
+            Self::CodePin => DiagCode::E6101,
             Self::ImportRequired(_) => DiagCode::E6104,
             Self::Absent => DiagCode::E6102,
             Self::Exposed(exposure) => exposure.diag_code(),
@@ -159,6 +163,15 @@ impl DiffError {
 pub(crate) enum AttrProblem {
     /// The observed value is missing or unavailable (`E6001`).
     Unobserved,
+    /// A dynamic target for this attribute failed its code pin (`E6101`).
+    CodePin,
+    /// An action whose `followed_by` names an unavailable attribute (`E6101` or `E6001`).
+    FollowedByUnavailable {
+        /// The unavailable attribute named by `followed_by`.
+        dependency: AttrName,
+        /// Whether the dependency failed a code pin (`E6101`) vs other unavailability (`E6001`).
+        code_pin: bool,
+    },
     /// The provider's `drift` verdict blocks the update, for the reason given (`E6103`).
     DriftBlocked(String),
     /// The amount does not fit the 128-bit range of the tolerance math (`E6112`).
@@ -174,7 +187,11 @@ impl AttrProblem {
     #[must_use]
     pub(crate) const fn diag_code(&self) -> DiagCode {
         match self {
-            Self::Unobserved => DiagCode::E6001,
+            Self::Unobserved
+            | Self::FollowedByUnavailable {
+                code_pin: false, ..
+            } => DiagCode::E6001,
+            Self::CodePin | Self::FollowedByUnavailable { code_pin: true, .. } => DiagCode::E6101,
             Self::DriftBlocked(_) => DiagCode::E6103,
             Self::OutOfRange(_)
             | Self::Kernel(KernelMathError::Overflow | KernelMathError::Underflow) => {
@@ -194,6 +211,21 @@ impl fmt::Display for AttrProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unobserved => f.write_str("the observed value is not known at the pinned block"),
+            Self::CodePin => f.write_str("code pin failed at the pinned block"),
+            Self::FollowedByUnavailable {
+                dependency,
+                code_pin: true,
+            } => write!(
+                f,
+                "blocked because `followed_by` attribute `{dependency}` failed its code pin"
+            ),
+            Self::FollowedByUnavailable {
+                dependency,
+                code_pin: false,
+            } => write!(
+                f,
+                "blocked because `followed_by` attribute `{dependency}` is not known at the pinned block"
+            ),
             Self::DriftBlocked(reason) => write!(f, "cannot be updated: {reason}"),
             Self::OutOfRange(amount) => write!(f, "{amount} exceeds the 128-bit planning range"),
             Self::Shape(problem) => problem.fmt(f),
@@ -242,6 +274,9 @@ pub(crate) enum ShapeProblem {
     KindMismatch,
     /// The schema declares a second quantity target; each action has one `plan.amount`.
     SecondQuantityTarget,
+    /// A decimal `min_change` threshold could not be scaled because the desired resource lacks
+    /// asset decimals (or scaling overflowed).
+    MissingQuantityDecimals,
 }
 
 impl fmt::Display for ShapeProblem {
@@ -252,6 +287,9 @@ impl fmt::Display for ShapeProblem {
             Self::IdentityNotExact => "an identity attribute must be observed as an exact value",
             Self::KindMismatch => "the declared and observed values must have the attribute's kind",
             Self::SecondQuantityTarget => "a resource declares at most one quantity target",
+            Self::MissingQuantityDecimals => {
+                "a decimal min_change threshold requires valid asset decimals on the desired resource"
+            }
         })
     }
 }
