@@ -147,7 +147,8 @@ target/debug/hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl \
 
 # 10: Base Beefy CLM vs self-managed auto-compound crossover under elevated gas
 target/debug/hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl \
-  --var principal_usdc=200 --var self_gas_cost_usdc=5 --var execution_mode=auto
+  --var principal_usdc=200 --var self_gas_cost_usdc=5 \
+  --var beefy_amortized_gas_usdc=0 --var execution_mode=auto
 
 # 11: 3-chain Circle CCTP v2 DAO treasury routing (Mainnet -> Base + Arbitrum AsyncBoundaries)
 target/debug/hpm plan examples/11-multichain-cctp-treasury-bridge.hcl \
