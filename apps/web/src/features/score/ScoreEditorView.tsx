@@ -517,7 +517,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
 
   if (!catalogResult.ok) {
     return (
-      <div key="score-offline" className="space-y-6">
+      <div key="score-offline" className="workbench-content workbench-route-content space-y-6">
         <OfflineStateCard
           onRetry={refreshCatalog}
           status={catalogResult.status}
@@ -644,16 +644,18 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
 
   return (
     <div key="score-live" className="score-workbench">
-      {isDemo && <DemoModeBanner />}
-
-      <header className="score-heading">
-        <h1 className="type-page-title">{t("score.titleLead")}</h1>
-        <p className="type-body-sm text-ink-2">{t("score.titleContext")}</p>
-      </header>
-
-      <div className="score-sheet">
-        <div className="score-toolbar">
-          <div className="score-actions" role="group" aria-label={t("score.actionsLabel")} data-ui-actions="score-actions">
+      <header className="operate-hero-band score-heading">
+        <div className="workbench-content operate-hero-inner score-heading-inner">
+          <div className="min-w-0">
+            <h1 className="type-page-title">{t("score.titleLead")}</h1>
+            <p className="operate-hero-subtitle type-body-sm">{t("score.titleContext")}</p>
+          </div>
+          <div
+            className="operate-glass-tray score-actions"
+            role="group"
+            aria-label={t("score.actionsLabel")}
+            data-ui-actions="score-actions"
+          >
             {CHECK_ACTIONS.map((action) => (
               <button
                 key={action}
@@ -664,7 +666,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                 onClick={() => {
                   if (!busyAction) void runCheck[action]();
                 }}
-                className={primaryCheck === action ? "score-action firn-pill-cta" : "score-action firn-ghost-btn"}
+                className={primaryCheck === action ? "score-action operate-poppy-btn" : "score-action operate-glass-btn"}
               >
                 {t(`score.${action}`)}
               </button>
@@ -674,17 +676,25 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                 href={reviewHref}
                 data-testid="score-open-review-link"
                 data-variant="primary"
-                className="score-action firn-pill-cta"
+                className="score-action operate-poppy-btn"
               >
                 {t("score.openReviewDesk")}
               </Link>
             )}
           </div>
-          <div role="status" data-state={bannerGlyph} data-testid="score-status-banner" className="score-status type-body-sm">
-            <StatusGlyph state={bannerGlyph} size={16} decorative />
-            <span>{bannerText}</span>
-          </div>
         </div>
+      </header>
+
+      <div className="workbench-content workbench-route-content score-body space-y-4">
+        {isDemo && <DemoModeBanner />}
+
+        <div className="score-sheet">
+          <div className="score-toolbar">
+            <div role="status" data-state={bannerGlyph} data-testid="score-status-banner" className="score-status type-body-sm">
+              <StatusGlyph state={bannerGlyph} size={16} decorative />
+              <span>{bannerText}</span>
+            </div>
+          </div>
 
         {/* Review Desk deep link: saffron notice when the step is highlighted; a quiet informational
             banner when the step lives in the reviewed plan's strategy, not in this source yet. */}
@@ -737,9 +747,12 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
         <div className="score-layout">
           <section aria-labelledby="score-source-title" className="score-source">
             <div className="score-source-header">
-              <h2 id="score-source-title" className="score-source-label type-hash">strategy.hcl</h2>
+              <div className="flex items-center gap-2 min-w-0">
+                <h2 id="score-source-title" className="score-source-label type-hash">strategy.hcl</h2>
+                <span className="operate-eyebrow-pill type-hash">HCL v1.0</span>
+              </div>
               <div className="flex flex-wrap items-center gap-3">
-                <span className="hidden sm:inline-flex items-center gap-2 type-caption text-ink-3" aria-label={t("score.shortcutsLabel")}>
+                <span className="score-shortcut-hints hidden sm:inline-flex items-center gap-2 type-caption" aria-label={t("score.shortcutsLabel")}>
                   <span className="inline-flex items-center gap-1">
                     <Kbd>⌘↵</Kbd> {t("score.compile")}
                   </span>
@@ -753,7 +766,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                     type="button"
                     data-testid="score-reset-draft-btn"
                     onClick={handleResetDraft}
-                    className="firn-ghost-btn score-inline-action type-caption text-ink-2 hover:text-ink"
+                    className="operate-glass-btn score-reset-btn type-caption"
                   >
                     {t("score.resetDraft")}
                   </button>
@@ -1049,7 +1062,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                           {isProviderV2 && (
                             <span
                               data-testid={`module-v2-badge-${mod.id}`}
-                              className="rounded-full border border-saffron-ink/40 bg-saffron-wash px-2 py-0.5 type-caption font-medium text-saffron-ink"
+                              className="rounded-md border border-saffron-ink/40 bg-saffron-wash px-2 py-0.5 type-caption font-medium text-saffron-ink"
                             >
                               {t("score.schemaV2Badge")}
                             </span>
@@ -1107,6 +1120,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
               </div>
             </details>
           </aside>
+        </div>
         </div>
       </div>
     </div>
