@@ -848,84 +848,41 @@ fn wei_to_token_units_ceil(
     // Fallback ONLY to the deepest verified, hook-safe active direct pool quoting
     // `native -> target_token`, computing a conservative ceiling (`>= 1` on nonzero gas).
     if let Some(native_tid) = native_tid_opt
-        && let Some(pools) = snapshot.pools_for_token(native_tid)
+        && let Some(best_pid) = select_deepest_verified_gas_pool(snapshot, native_tid, target_token)
     {
-        let mut best: Option<(bool, u64, PoolId)> = None;
-        for &pid in pools {
-            if !snapshot.bitmaps.active_pools.contains(pid.0)
-                || !snapshot.bitmaps.hook_safe_pools.contains(pid.0)
-            {
-                continue;
-            }
-            let Some(loc) = snapshot.csr.locator(pid) else {
-                continue;
+        // Compute a conservative ceiling: probe a reference spot notional (`>= 0.001 ETH`)
+        // when available so sub-unit L2 gas fees round UP cleanly instead of truncating to 0.
+        let probe_wei = total_wei.max(U256::from(1_000_000_000_000_000u64));
+        let probe_ceil = hpm_protocols::math::quote_pool_swap(
+            snapshot,
+            best_pid,
+            native_tid,
+            target_token,
+            probe_wei,
+        )
+        .ok()
+        .filter(|q| !q.amount_out.is_zero())
+        .and_then(|q| u256_mul_div_ceil(total_wei, q.amount_out, probe_wei).ok());
+
+        if let Ok(direct) = hpm_protocols::math::quote_pool_swap(
+            snapshot,
+            best_pid,
+            native_tid,
+            target_token,
+            total_wei,
+        ) {
+            let direct_ceil = if direct.amount_out.is_zero() {
+                U256::from(1u64)
+            } else {
+                direct.amount_out.saturating_add(U256::from(1u64))
             };
-            if !loc.flags.contains(PoolFlags::ACTIVE)
-                || !loc.flags.contains(PoolFlags::VERIFIED_CODEHASH)
-                || !loc.flags.contains(PoolFlags::HOOK_SAFE)
-                || loc.flags.contains(PoolFlags::PAUSED)
-            {
-                continue;
-            }
-            if !snapshot
-                .csr
-                .tokens_for_pool(pid)
-                .is_some_and(|toks| toks.contains(&target_token))
-            {
-                continue;
-            }
-            let depth = fast_pool_depth_score(snapshot, pid);
-            if depth == 0 {
-                continue;
-            }
-            let is_liquid = snapshot.bitmaps.liquid_tier_pools.contains(pid.0);
-            let better = match best {
-                None => true,
-                Some((best_liq, best_depth, best_pid)) => {
-                    (is_liquid, depth) > (best_liq, best_depth)
-                        || ((is_liquid, depth) == (best_liq, best_depth) && pid.0 < best_pid.0)
-                }
-            };
-            if better {
-                best = Some((is_liquid, depth, pid));
-            }
+            let conservative = probe_ceil
+                .map_or(direct_ceil, |p| p.max(direct.amount_out))
+                .max(U256::from(1u64));
+            return Ok(conservative);
         }
-
-        if let Some((_, _, best_pid)) = best {
-            // Compute a conservative ceiling: probe a reference spot notional (`>= 0.001 ETH`)
-            // when available so sub-unit L2 gas fees round UP cleanly instead of truncating to 0.
-            let probe_wei = total_wei.max(U256::from(1_000_000_000_000_000u64));
-            let probe_ceil = hpm_protocols::math::quote_pool_swap(
-                snapshot,
-                best_pid,
-                native_tid,
-                target_token,
-                probe_wei,
-            )
-            .ok()
-            .filter(|q| !q.amount_out.is_zero())
-            .and_then(|q| u256_mul_div_ceil(total_wei, q.amount_out, probe_wei).ok());
-
-            if let Ok(direct) = hpm_protocols::math::quote_pool_swap(
-                snapshot,
-                best_pid,
-                native_tid,
-                target_token,
-                total_wei,
-            ) {
-                let direct_ceil = if direct.amount_out.is_zero() {
-                    U256::from(1u64)
-                } else {
-                    direct.amount_out.saturating_add(U256::from(1u64))
-                };
-                let conservative = probe_ceil
-                    .map_or(direct_ceil, |p| p.max(direct.amount_out))
-                    .max(U256::from(1u64));
-                return Ok(conservative);
-            }
-            if let Some(p) = probe_ceil {
-                return Ok(p.max(U256::from(1u64)));
-            }
+        if let Some(p) = probe_ceil {
+            return Ok(p.max(U256::from(1u64)));
         }
     }
 
@@ -937,6 +894,53 @@ fn wei_to_token_units_ceil(
     Err(RoutingError::InvalidSnapshot(
         "cannot convert non-zero gas wei to target token without verified native/target price hints or active native pool",
     ))
+}
+
+fn select_deepest_verified_gas_pool(
+    snapshot: &PoolSnapshot,
+    native_tid: TokenId,
+    target_token: TokenId,
+) -> Option<PoolId> {
+    type PoolRank = (bool, u64, std::cmp::Reverse<u32>);
+    let pools = snapshot.pools_for_token(native_tid)?;
+    let mut best: Option<(PoolRank, PoolId)> = None;
+    for &pid in pools {
+        if !snapshot.bitmaps.active_pools.contains(pid.0)
+            || !snapshot.bitmaps.hook_safe_pools.contains(pid.0)
+        {
+            continue;
+        }
+        let Some(loc) = snapshot.csr.locator(pid) else {
+            continue;
+        };
+        if !loc.flags.contains(PoolFlags::ACTIVE)
+            || !loc.flags.contains(PoolFlags::VERIFIED_CODEHASH)
+            || !loc.flags.contains(PoolFlags::HOOK_SAFE)
+            || loc.flags.contains(PoolFlags::PAUSED)
+        {
+            continue;
+        }
+        if !snapshot
+            .csr
+            .tokens_for_pool(pid)
+            .is_some_and(|toks| toks.contains(&target_token))
+        {
+            continue;
+        }
+        let depth = fast_pool_depth_score(snapshot, pid);
+        if depth == 0 {
+            continue;
+        }
+        let rank = (
+            snapshot.bitmaps.liquid_tier_pools.contains(pid.0),
+            depth,
+            std::cmp::Reverse(pid.0),
+        );
+        if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+            best = Some((rank, pid));
+        }
+    }
+    best.map(|(_, pid)| pid)
 }
 
 #[cfg(test)]

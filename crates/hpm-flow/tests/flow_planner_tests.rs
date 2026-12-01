@@ -3937,6 +3937,10 @@ proptest! {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "regression fixture constructing distinct OffchainRead and ERC-20 Deposit/Withdraw IR graphs"
+)]
 #[test]
 fn from_action_graph_encodes_offchain_read_args_and_resolves_erc20_deposit_withdraw_asset() {
     let usdc_base = base_usdc();
@@ -4099,6 +4103,10 @@ fn from_action_graph_encodes_offchain_read_args_and_resolves_erc20_deposit_withd
     assert!(out.arena.get(GraphIdx(read_b.0)).unwrap().is_active());
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "regression fixture verifying cumulative Wave 0 ERC-20 spend tracking across two parallel pre-async actions"
+)]
 #[test]
 fn parallel_pre_async_tracks_cumulative_wave0_erc20_spend_preventing_double_spend() {
     let usdc_eth = eth_usdc();

@@ -1919,6 +1919,10 @@ fn encode_offchain_read_args(graph: &ActionGraph, ir: &IrNode) -> Bytes {
 }
 
 /// Maps an `IrOp` into its corresponding `(FlowNodeKind, FlowNodePayload)`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive single-dispatch mapping across all IrOp variants"
+)]
 fn map_ir_op(
     graph: &ActionGraph,
     ir: &IrNode,

@@ -330,6 +330,10 @@ fn consolidate_same_direction_bridges(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single cohesive cycle-checked contraction pass preserving edges, resources, and boundaries"
+)]
 fn consolidate_bridge_group(
     arena: &mut FlowDagArena,
     indices: &[GraphIdx],
@@ -747,12 +751,11 @@ struct PreAsyncContext {
     cross_chain_coupled: Vec<bool>,
 }
 
-fn vertex_asset_spends(
-    vertex: &crate::dag::FlowVertex,
-    owner: Address,
-) -> smallvec::SmallVec<[((Chain, Address, AssetId), u128); 2]> {
-    let mut spends: smallvec::SmallVec<[((Chain, Address, AssetId), u128); 2]> =
-        smallvec::SmallVec::new();
+type AssetSpendKey = (Chain, Address, AssetId);
+type VertexAssetSpends = smallvec::SmallVec<[(AssetSpendKey, u128); 2]>;
+
+fn vertex_asset_spends(vertex: &crate::dag::FlowVertex, owner: Address) -> VertexAssetSpends {
+    let mut spends: VertexAssetSpends = smallvec::SmallVec::new();
     let payload_spend = match &vertex.payload {
         FlowNodePayload::SwapLeg {
             asset_in,
