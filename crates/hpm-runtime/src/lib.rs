@@ -22,12 +22,14 @@ pub mod state;
 pub use config::{DEFAULT_MAX_CALL_FRAMES, DEFAULT_MAX_STALE_BLOCKS, RuntimeConfig};
 pub use error::RuntimeError;
 pub use runtime::{
-    AccountingEvaluationInput, AdvanceSagaRequest, AnalyzeWalletHistoryRequest, ApprovalGrant,
-    ExecuteApprovedRequest, ExecutionSigningInput, ExternalQuoteCompareOutput,
-    ExternalQuoteCompareRequest, HpmRuntime, LowerAndSimulateOutput, LowerAndSimulateRequest,
-    PlanAndRouteOutput, PlanAndRouteRequest, PlanInput, PostAsyncReapproval,
-    PostAsyncResimAndApproval, SagaAdvanceOutcome, SimulationContextInput, WalletAnalyticsBundle,
+    AccountingEvaluationInput, AdvanceSagaRequest, AnalyzeWalletHistoryRequest,
+    ExternalQuoteCompareOutput, ExternalQuoteCompareRequest, HpmRuntime, LowerAndSimulateOutput,
+    LowerAndSimulateRequest, PlanAndRouteOutput, PlanAndRouteRequest, PlanInput,
+    PostAsyncReapproval, PostAsyncResimAndApproval, SagaAdvanceOutcome, SimulationContextInput,
+    WalletAnalyticsBundle,
 };
+#[cfg(feature = "execution")]
+pub use runtime::{ApprovalGrant, ExecuteApprovedRequest, ExecutionSigningInput};
 
 /// Canonical schema version exposed by the runtime orchestrator.
 pub const RUNTIME_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;

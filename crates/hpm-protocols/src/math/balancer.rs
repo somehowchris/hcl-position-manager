@@ -185,6 +185,11 @@ pub fn quote_balancer_pool_slice(
     idx_out: usize,
     amount_in: U256,
 ) -> Result<BalancerSwapQuote, ProtocolError> {
+    if idx_in == idx_out {
+        return Err(ProtocolError::InvalidParameters(
+            "Balancer idx_in and idx_out must be distinct",
+        ));
+    }
     if view.amplification > 0 {
         // Balancer ComposableStable / Stable v3 uses StableSwap invariant with `A_PRECISION = 100`
         // and `fee` mapped from 1e18 WAD -> 1e10 Curve fee units (rounded UP).
@@ -276,4 +281,30 @@ pub fn quote_balancer_pool_slice(
         },
         amount_in,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weighted_balancer_rejects_self_swap_idx_in_eq_idx_out() {
+        let wad = U256::from(1_000_000_000_000_000_000u64);
+        let bals = [U256::from(100u64) * wad, U256::from(100u64) * wad];
+        let weights = [
+            U256::from(500_000_000_000_000_000u64),
+            U256::from(500_000_000_000_000_000u64),
+        ];
+        let scales = [wad, wad];
+        let view = BalancerPoolView {
+            balances: &bals,
+            weights_wad: &weights,
+            scaling_factors: &scales,
+            swap_fee_wad: 3_000_000_000_000_000,
+            amplification: 0,
+        };
+        let err = quote_balancer_pool_slice(&view, 0, 0, wad)
+            .expect_err("self-swap idx_in == idx_out MUST fail closed");
+        assert!(matches!(err, ProtocolError::InvalidParameters(_)));
+    }
 }

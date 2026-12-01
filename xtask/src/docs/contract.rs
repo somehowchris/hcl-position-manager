@@ -389,17 +389,26 @@ pub(super) fn assert_built_site(dist_public: &Path, vocs_package: &Path) -> Resu
 }
 
 /// Every `.html` file under `dir`, except rustdoc's pages and our generated rustdoc index.
+/// Uses `symlink_metadata` so symlinks in the built output fail closed instead of being followed.
 fn collect_pages(root: &Path, dir: &Path, out: &mut Vec<BuiltPage>) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let path = entry.path();
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink forbidden in built docs output: {}",
+                path.display()
+            ));
+        }
         let rel = path
             .strip_prefix(root)
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        if path.is_dir() {
+        if meta.is_dir() {
             if rel != "rustdoc" {
                 collect_pages(root, &path, out)?;
             }
@@ -689,14 +698,32 @@ fn jsx_leak(rel: &str, text: &str) -> Option<String> {
 /// Every Markdown twin under `assets/md` and every top-level `llms*.txt` that carries JSX.
 fn markdown_jsx_violations(dist_public: &Path) -> Result<Vec<String>, String> {
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut dirs = vec![dist_public.join("assets").join("md")];
+    let md_root = dist_public.join("assets").join("md");
+    let mut dirs = match fs::symlink_metadata(&md_root) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "symlink forbidden in built docs output: {}",
+                md_root.display()
+            ));
+        }
+        Ok(meta) if meta.is_dir() => vec![md_root],
+        Ok(_) => Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("metadata {}: {e}", md_root.display())),
+    };
     while let Some(dir) = dirs.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
+        let entries = fs::read_dir(&dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
         for entry in entries {
             let path = entry.map_err(|e| format!("dir entry error: {e}"))?.path();
-            if path.is_dir() {
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("metadata {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "symlink forbidden in built docs output: {}",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
                 dirs.push(path);
             } else if path.extension().is_some_and(|ext| ext == "md") {
                 files.push(path);
@@ -785,15 +812,18 @@ fn slot_wiring_violations(read: impl Fn(&str) -> Result<String, String>) -> Vec<
 /// When the theme asset compiles `light-dark()` to Lightning CSS switches, every
 /// [`LIGHTNING_TOGGLES`] entry that Vocs' stylesheets no longer provide.
 fn lightning_toggle_violations(css: &str, vocs_css: &str) -> Vec<String> {
-    if !css.contains(LIGHTNING_VAR) {
+    let css_clean = without_css_comments(css);
+    if !css_clean.contains(LIGHTNING_VAR) {
         return Vec::new();
     }
+    let vocs_clean = without_css_comments(vocs_css);
     LIGHTNING_TOGGLES
         .iter()
         .filter(|(context, declaration, _)| {
-            !vocs_css.match_indices(context).any(|(idx, _)| {
-                let rule = vocs_css.get(idx..).unwrap_or("");
-                rule.get(..rule.find('}').unwrap_or(rule.len()))
+            !vocs_clean.match_indices(context).any(|(idx, _)| {
+                let rule = vocs_clean.get(idx..).unwrap_or("");
+                let end = find_closing_brace_outside_strings(rule).unwrap_or(rule.len());
+                rule.get(..end)
                     .is_some_and(|body| body.contains(declaration))
             })
         })
@@ -803,6 +833,29 @@ fn lightning_toggle_violations(css: &str, vocs_css: &str) -> Vec<String> {
             )
         })
         .collect()
+}
+
+fn find_closing_brace_outside_strings(css: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in css.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '}' => return Some(idx),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// `css` without its comments; quoted strings are kept as written.
@@ -1199,12 +1252,35 @@ fn ident_at(text: &str, at: usize) -> &str {
         .unwrap_or("")
 }
 
-/// Every attribute name inside an attribute selector of `css` (`[name]`, `[name=value]`, …).
+/// Every attribute name inside an attribute selector of `css` (`[name]`, `[name=value]`, …),
+/// ignoring `[` tokens inside quoted CSS strings (`#582` #18).
 fn attribute_names(css: &str) -> BTreeSet<&str> {
-    css.match_indices('[')
-        .map(|(idx, _)| ident_at(css, idx.saturating_add(1)))
-        .filter(|name| !name.is_empty())
-        .collect()
+    let mut out = BTreeSet::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in css.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => {
+                let name = ident_at(css, idx.saturating_add(1));
+                if !name.is_empty() {
+                    out.insert(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Every attribute the theme names that no page renders. A [`CLIENT_ONLY_HOOKS`] entry passes
@@ -1297,12 +1373,26 @@ fn has_attribute(open: &str, name: &str) -> bool {
 }
 
 /// Every complex selector of the minified `css`, one per comma-separated item of each rule's
-/// prelude. At-rule preludes (`@media …`) are skipped; the rules inside them are not.
+/// prelude, skipping braces/semicolons inside quoted CSS strings (`#582` #18). At-rule preludes
+/// (`@media …`) are skipped; the rules inside them are not.
 fn selectors(css: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut prelude_start = 0_usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (idx, ch) in css.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == open {
+                quote = None;
+            }
+            continue;
+        }
         match ch {
+            '"' | '\'' => quote = Some(ch),
             '{' => {
                 let prelude = css.get(prelude_start..idx).unwrap_or("").trim();
                 if !prelude.starts_with('@') {
@@ -1441,17 +1531,42 @@ fn required_structure(
     (elements, children)
 }
 
-/// Index of the `>` that ends the tag starting at `tag` (`<…`), outside double-quoted values.
+/// Index of the `>` that ends the tag starting at `tag` (`<…`), outside single- or double-quoted
+/// attribute values (`#582` #11).
 fn tag_end(tag: &str) -> usize {
-    let mut quoted = false;
+    let mut quote: Option<char> = None;
     for (idx, ch) in tag.char_indices() {
-        match ch {
-            '"' => quoted = !quoted,
-            '>' if !quoted => return idx,
-            _ => {}
+        match quote {
+            Some(open) if ch == open => quote = None,
+            None if matches!(ch, '"' | '\'') => quote = Some(ch),
+            None if ch == '>' => return idx,
+            Some(_) | None => {}
         }
     }
     tag.len()
+}
+
+/// Finds the byte offset of an ASCII-case-insensitive closing tag `</name` followed by HTML
+/// tag delimiter whitespace, `/`, or `>` (`#582` #11).
+fn find_raw_text_end_tag(body: &str, lower_name: &str) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let needle = lower_name.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = body.get(from..).and_then(|s| s.find("</")) {
+        let start = from.saturating_add(rel);
+        let after = start.saturating_add(2);
+        let end = after.saturating_add(needle.len());
+        if let Some(cand) = bytes.get(after..end)
+            && cand.eq_ignore_ascii_case(needle)
+        {
+            let next = bytes.get(end).copied();
+            if next.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/' | b'>')) {
+                return Some(start);
+            }
+        }
+        from = after;
+    }
+    None
 }
 
 /// Every element of `html` as its opening tag (from `<` up to, not including, `>`) and the index
@@ -1488,10 +1603,9 @@ fn elements(html: &str) -> Vec<Element<'_>> {
             pos = at.saturating_add(end).saturating_add(1);
             let lower = name.to_ascii_lowercase();
             if RAW_TEXT_ELEMENTS.contains(&lower.as_str()) {
-                let closing = format!("</{lower}");
                 pos = html
                     .get(pos..)
-                    .and_then(|body| body.find(&closing))
+                    .and_then(|body| find_raw_text_end_tag(body, &lower))
                     .map_or(html.len(), |found| pos.saturating_add(found));
             } else if !(tag.ends_with('/') || VOID_ELEMENTS.contains(&lower.as_str())) {
                 open.push((index, name));

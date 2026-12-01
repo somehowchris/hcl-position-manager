@@ -113,6 +113,7 @@ fn copy_portfolio_snapshot(
     chain_filter: Option<&str>,
     protocol_filter: Option<&str>,
 ) -> PortfolioSnapshotDto {
+    let filtered = chain_filter.is_some() || protocol_filter.is_some();
     let positions: Vec<PositionNodeDto> = src
         .positions
         .iter()
@@ -124,48 +125,212 @@ fn copy_portfolio_snapshot(
         .map(copy_position_node)
         .collect();
 
+    let block_refs: Vec<crate::dto::BlockRefDto> = src
+        .block_refs
+        .iter()
+        .filter(|b| chain_filter.is_none_or(|c| b.chain.eq_ignore_ascii_case(c)))
+        .map(|b| crate::dto::BlockRefDto {
+            chain: String::from(b.chain.as_str()),
+            chain_id: b.chain_id,
+            number: b.number,
+            hash: String::from(b.hash.as_str()),
+            parent_hash: String::from(b.parent_hash.as_str()),
+            state_root: String::from(b.state_root.as_str()),
+            timestamp: b.timestamp,
+        })
+        .collect();
+
+    if !filtered {
+        return PortfolioSnapshotDto {
+            schema_version: String::from(src.schema_version.as_str()),
+            owner: String::from(src.owner.as_str()),
+            base_currency: String::from(src.base_currency.as_str()),
+            block_refs,
+            observed_unix_ms: src.observed_unix_ms,
+            total_dual_valuation: copy_dual_valuation(&src.total_dual_valuation),
+            total_principal_base: copy_signed_amt(&src.total_principal_base),
+            total_accrued_yield_base: copy_signed_amt(&src.total_accrued_yield_base),
+            total_incentives_base: copy_signed_amt(&src.total_incentives_base),
+            total_fees_base: copy_signed_amt(&src.total_fees_base),
+            total_realized_pnl_base: copy_signed_amt(&src.total_realized_pnl_base),
+            total_unrealized_pnl_base: copy_signed_amt(&src.total_unrealized_pnl_base),
+            positions,
+            completeness: String::from(src.completeness.as_str()),
+            claim_graph: src
+                .claim_graph
+                .as_ref()
+                .map(|cg| crate::dto::ClaimGraphSummaryDto {
+                    base_currency: String::from(cg.base_currency.as_str()),
+                    held_root_count: cg.held_root_count,
+                    excluded_look_through_count: cg.excluded_look_through_count,
+                    gross_mark_base: String::from(cg.gross_mark_base.as_str()),
+                    gross_realizable_base: String::from(cg.gross_realizable_base.as_str()),
+                    total_liabilities_base: String::from(cg.total_liabilities_base.as_str()),
+                    net_mark_base: String::from(cg.net_mark_base.as_str()),
+                    net_realizable_base: String::from(cg.net_realizable_base.as_str()),
+                    capacity_haircut_base: String::from(cg.capacity_haircut_base.as_str()),
+                }),
+        };
+    }
+
+    let denom = src.total_principal_base.denom.as_str();
+    let total_principal_base = sum_filtered_signed(&positions, denom, |p| &p.principal_base);
+    let total_accrued_yield_base =
+        sum_filtered_signed(&positions, denom, |p| &p.accrued_yield_base);
+    let total_incentives_base = sum_filtered_signed(&positions, denom, |p| &p.incentives_base);
+    let total_fees_base = sum_filtered_signed(&positions, denom, |p| &p.fees_base);
+    let total_realized_pnl_base = sum_filtered_signed(&positions, denom, |p| &p.realized_pnl_base);
+    let total_unrealized_pnl_base =
+        sum_filtered_signed(&positions, denom, |p| &p.unrealized_pnl_base);
+    let (total_dual_valuation, claim_graph) =
+        recompute_filtered_valuation(src.base_currency.as_str(), &positions);
+
     PortfolioSnapshotDto {
         schema_version: String::from(src.schema_version.as_str()),
         owner: String::from(src.owner.as_str()),
         base_currency: String::from(src.base_currency.as_str()),
-        block_refs: src
-            .block_refs
-            .iter()
-            .map(|b| crate::dto::BlockRefDto {
-                chain: String::from(b.chain.as_str()),
-                chain_id: b.chain_id,
-                number: b.number,
-                hash: String::from(b.hash.as_str()),
-                parent_hash: String::from(b.parent_hash.as_str()),
-                state_root: String::from(b.state_root.as_str()),
-                timestamp: b.timestamp,
-            })
-            .collect(),
+        block_refs,
         observed_unix_ms: src.observed_unix_ms,
-        total_dual_valuation: copy_dual_valuation(&src.total_dual_valuation),
-        total_principal_base: copy_signed_amt(&src.total_principal_base),
-        total_accrued_yield_base: copy_signed_amt(&src.total_accrued_yield_base),
-        total_incentives_base: copy_signed_amt(&src.total_incentives_base),
-        total_fees_base: copy_signed_amt(&src.total_fees_base),
-        total_realized_pnl_base: copy_signed_amt(&src.total_realized_pnl_base),
-        total_unrealized_pnl_base: copy_signed_amt(&src.total_unrealized_pnl_base),
+        total_dual_valuation,
+        total_principal_base,
+        total_accrued_yield_base,
+        total_incentives_base,
+        total_fees_base,
+        total_realized_pnl_base,
+        total_unrealized_pnl_base,
         positions,
         completeness: String::from(src.completeness.as_str()),
-        claim_graph: src
-            .claim_graph
-            .as_ref()
-            .map(|cg| crate::dto::ClaimGraphSummaryDto {
-                base_currency: String::from(cg.base_currency.as_str()),
-                held_root_count: cg.held_root_count,
-                excluded_look_through_count: cg.excluded_look_through_count,
-                gross_mark_base: String::from(cg.gross_mark_base.as_str()),
-                gross_realizable_base: String::from(cg.gross_realizable_base.as_str()),
-                total_liabilities_base: String::from(cg.total_liabilities_base.as_str()),
-                net_mark_base: String::from(cg.net_mark_base.as_str()),
-                net_realizable_base: String::from(cg.net_realizable_base.as_str()),
-                capacity_haircut_base: String::from(cg.capacity_haircut_base.as_str()),
-            }),
+        claim_graph,
     }
+}
+
+fn sum_filtered_signed(
+    positions: &[PositionNodeDto],
+    denom: &str,
+    field: impl Fn(&PositionNodeDto) -> &crate::dto::SignedBaseAmountWire,
+) -> crate::dto::SignedBaseAmountWire {
+    let mut sum = 0i128;
+    for pos in positions {
+        if pos.is_look_through_only {
+            continue;
+        }
+        if let Ok(val) = field(pos).raw_signed.trim().parse::<i128>() {
+            sum = sum.saturating_add(val);
+        }
+    }
+    let raw = format!("{sum}");
+    crate::dto::SignedBaseAmountWire {
+        denom: String::from(denom),
+        display: String::from(raw.as_str()),
+        raw_signed: raw,
+    }
+}
+
+fn parse_u256_dec(s: &str) -> Option<alloy_primitives::U256> {
+    alloy_primitives::U256::from_str_radix(s.trim(), 10).ok()
+}
+
+fn recompute_filtered_valuation(
+    base_currency: &str,
+    positions: &[PositionNodeDto],
+) -> (
+    crate::dto::DualValuationDto,
+    Option<crate::dto::ClaimGraphSummaryDto>,
+) {
+    let mut held_root_count = 0usize;
+    let mut excluded_look_through_count = 0usize;
+    let mut gross_mark = alloy_primitives::U256::ZERO;
+    let mut gross_realizable = alloy_primitives::U256::ZERO;
+    let mut any_mark = false;
+    let mut any_realizable = false;
+    let mut all_marks_known = true;
+    let mut all_realizable_known = true;
+    let mut slippage = alloy_primitives::U256::ZERO;
+    let mut exit_fees = alloy_primitives::U256::ZERO;
+    let mut gas_cost = alloy_primitives::U256::ZERO;
+    let mut leak = alloy_primitives::U256::ZERO;
+
+    for pos in positions {
+        if pos.is_look_through_only {
+            excluded_look_through_count = excluded_look_through_count.saturating_add(1);
+            continue;
+        }
+        held_root_count = held_root_count.saturating_add(1);
+        let dv = &pos.dual_valuation;
+        if let Some(m) = dv.onchain_mark_base.as_deref().and_then(parse_u256_dec) {
+            gross_mark = gross_mark.saturating_add(m);
+            any_mark = true;
+        } else {
+            all_marks_known = false;
+        }
+        if let Some(r) = dv.swap_realizable_base.as_deref().and_then(parse_u256_dec) {
+            gross_realizable = gross_realizable.saturating_add(r);
+            any_realizable = true;
+        } else {
+            all_realizable_known = false;
+        }
+        let fb = &dv.friction_breakdown;
+        slippage = slippage.saturating_add(parse_u256_dec(&fb.slippage_base).unwrap_or_default());
+        exit_fees = exit_fees
+            .saturating_add(parse_u256_dec(&fb.protocol_exit_fees_base).unwrap_or_default());
+        gas_cost = gas_cost.saturating_add(parse_u256_dec(&fb.gas_cost_base).unwrap_or_default());
+        leak = leak.saturating_add(parse_u256_dec(&fb.unexplained_leak_base).unwrap_or_default());
+    }
+
+    let complete = held_root_count > 0 && all_marks_known && all_realizable_known;
+    let gap = (any_mark && any_realizable).then(|| gross_mark.saturating_sub(gross_realizable));
+    let gap_bps = gap.and_then(|g| {
+        if gross_mark.is_zero() {
+            Some(0u32)
+        } else {
+            g.checked_mul(alloy_primitives::U256::from(10_000u64))
+                .and_then(|num| num.checked_div(gross_mark))
+                .and_then(|q| u32::try_from(q).ok())
+        }
+    });
+    let outcome = |all_known: bool| -> &'static str {
+        if held_root_count == 0 {
+            "unpriced"
+        } else if all_known {
+            "valued"
+        } else {
+            "incomplete"
+        }
+    };
+    let dv = crate::dto::DualValuationDto {
+        base_currency: String::from(base_currency),
+        mark_outcome: String::from(outcome(all_marks_known)),
+        unwind_outcome: String::from(outcome(all_realizable_known)),
+        onchain_mark_base: any_mark.then(|| format!("{gross_mark}")),
+        swap_realizable_base: any_realizable.then(|| format!("{gross_realizable}")),
+        joint_realizable_base: any_realizable.then(|| format!("{gross_realizable}")),
+        inefficiency_gap_base: gap.map(|g| format!("{g}")),
+        inefficiency_gap_bps: gap_bps,
+        friction_breakdown: crate::dto::FrictionBreakdownDto {
+            slippage_base: format!("{slippage}"),
+            protocol_exit_fees_base: format!("{exit_fees}"),
+            gas_cost_base: format!("{gas_cost}"),
+            unexplained_leak_base: format!("{leak}"),
+        },
+        status: String::from(if complete { "nominal" } else { "incomplete" }),
+        completeness: String::from(if held_root_count == 0 || complete {
+            "complete"
+        } else {
+            "partial"
+        }),
+    };
+    let cg = Some(crate::dto::ClaimGraphSummaryDto {
+        base_currency: String::from(base_currency),
+        held_root_count,
+        excluded_look_through_count,
+        gross_mark_base: format!("{gross_mark}"),
+        gross_realizable_base: format!("{gross_realizable}"),
+        total_liabilities_base: String::from("0"),
+        net_mark_base: format!("{gross_mark}"),
+        net_realizable_base: format!("{gross_realizable}"),
+        capacity_haircut_base: String::from("0"),
+    });
+    (dv, cg)
 }
 
 fn copy_signed_amt(a: &crate::dto::SignedBaseAmountWire) -> crate::dto::SignedBaseAmountWire {
@@ -448,7 +613,7 @@ pub async fn post_analyze(
     } else {
         canonical_usdc_for_chain(chain)
     };
-    let base_decimals = infer_base_currency_decimals(chain, base_currency);
+    let base_decimals = infer_base_currency_decimals(chain, base_currency, &instance, &trace_id)?;
 
     // Enforce O(1) time-span, cadence, checkpoint-count, and block-span ceilings BEFORE any
     // schedule allocation or RPC call (`Blocker 2`).
@@ -671,14 +836,112 @@ pub(crate) fn is_strictly_loopback_url(url: &Url) -> bool {
     }
 }
 
-fn infer_base_currency_decimals(chain: hpm_domain::Chain, base_currency: AssetId) -> u8 {
-    match base_currency.kind {
-        AssetKind::Native => 18,
-        AssetKind::Erc20(addr) => canonical_oracle_token_specs(chain)
-            .into_iter()
-            .find_map(|(tok, dec)| (tok == addr).then_some(dec))
-            .unwrap_or(6),
+/// Resolves canonical token decimals across Ethereum Mainnet, Base, Optimism, and Arbitrum One,
+/// returning `None` for unrecognized arbitrary ERC-20 addresses so callers fail closed instead of
+/// mis-scaling unknown tokens (`#588` P1).
+pub(crate) fn canonical_token_decimals(chain: hpm_domain::Chain, asset: AssetId) -> Option<u8> {
+    const OP_CANONICAL_DECIMALS: &[(alloy_primitives::Address, u8)] = &[
+        (
+            alloy_primitives::address!("0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85"),
+            6,
+        ),
+        (
+            alloy_primitives::address!("0x7F5c764cBc14f9669B88837ca1490cCa17c31607"),
+            6,
+        ),
+        (
+            alloy_primitives::address!("0x94b008aA00579c1307B0EF2c499aD98a8ce58e58"),
+            6,
+        ),
+        (
+            alloy_primitives::address!("0x4200000000000000000000000000000000000006"),
+            18,
+        ),
+        (
+            alloy_primitives::address!("0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1"),
+            18,
+        ),
+        (
+            alloy_primitives::address!("0x1F32b1c2345538c0c6f582fCB022739c4A194Ebb"),
+            18,
+        ),
+        (
+            alloy_primitives::address!("0x68f180fcCe6836688e9084f035309E29Bf0A2095"),
+            8,
+        ),
+    ];
+    const ARB_CANONICAL_DECIMALS: &[(alloy_primitives::Address, u8)] = &[
+        (
+            alloy_primitives::address!("0xaf88d065e77c8cC2239327C5EDb3A432268e5831"),
+            6,
+        ),
+        (
+            alloy_primitives::address!("0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8"),
+            6,
+        ),
+        (
+            alloy_primitives::address!("0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9"),
+            6,
+        ),
+        (
+            alloy_primitives::address!("0x82aF49447D8a07e3bd95BD0d56f35241523fBab1"),
+            18,
+        ),
+        (
+            alloy_primitives::address!("0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1"),
+            18,
+        ),
+        (
+            alloy_primitives::address!("0x5979D7b546E38E414F7E9822514be443A4800529"),
+            18,
+        ),
+        (
+            alloy_primitives::address!("0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f"),
+            8,
+        ),
+        (
+            alloy_primitives::address!("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"),
+            8,
+        ),
+    ];
+
+    match asset.kind {
+        AssetKind::Native => Some(18),
+        AssetKind::Erc20(addr) => {
+            if let Some(dec) = canonical_oracle_token_specs(chain)
+                .into_iter()
+                .find_map(|(tok, dec)| (tok == addr).then_some(dec))
+            {
+                return Some(dec);
+            }
+            let table: &[(alloy_primitives::Address, u8)] = match chain {
+                hpm_domain::Chain::Optimism => OP_CANONICAL_DECIMALS,
+                hpm_domain::Chain::ArbitrumOne => ARB_CANONICAL_DECIMALS,
+                hpm_domain::Chain::EthereumMainnet | hpm_domain::Chain::Base => &[],
+            };
+            table
+                .iter()
+                .find_map(|&(tok, dec)| (tok == addr).then_some(dec))
+        }
     }
+}
+
+fn infer_base_currency_decimals(
+    chain: hpm_domain::Chain,
+    base_currency: AssetId,
+    instance: &str,
+    trace_id: &str,
+) -> Result<u8, ApiError> {
+    canonical_token_decimals(chain, base_currency).ok_or_else(|| ApiError::BadRequest {
+        diag_code: DiagCode::E1003,
+        title: "Unknown Base Currency Decimals",
+        detail: format!(
+            "base_currency `{base_currency}` on `{}` is not a recognized canonical asset with verified decimals",
+            chain.slug()
+        ),
+        instance: String::from(instance),
+        trace_id: String::from(trace_id),
+    })
 }
 
 /// Exact resolved block boundaries for a historical analytics request (`M8`).

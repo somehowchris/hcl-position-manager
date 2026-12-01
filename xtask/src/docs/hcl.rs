@@ -59,10 +59,28 @@ fn emit_hcl_schema_json(files: &mut GeneratedFiles) -> Result<(), String> {
             "max_comprehension_items": MAX_COMPREHENSION_ITEMS,
         },
         "chains": ["mainnet", "base", "optimism", "arbitrum"],
-        "execution_backends": ["weiroll", "makina", "makina-core-v2", "makina-medici", "makina-x", "multicall3", "raw_calldata"],
+        "execution_backends": [
+            "weiroll",
+            "makina",
+            "makina_core_v2",
+            "makina_medici_v1",
+            "makina_x",
+            "multicall3",
+            "raw",
+            "raw_calldata",
+        ],
         "async_strategies": ["parallel_pre_async", "sequential_source_first"],
         "contract_binding_modes": ["JsonAbi (Mode A)", "RawBytecode (Mode B)", "VerifiedHash (Mode C)"],
-        "proxy_kinds": ["none", "eip1967_transparent", "eip1967_uups", "eip1967_beacon", "eip1167_clone", "eip2535_diamond", "compound_unitroller"],
+        "proxy_kinds": [
+            "none",
+            "eip1967",
+            "eip1967_beacon",
+            "eip1167_clone",
+            "compound_mtoken_delegator",
+            "compound_unitroller",
+            "eip2535_diamond",
+            "eip7702_delegated_eoa",
+        ],
         "blocks": blocks,
         "builtins": builtins,
     });
@@ -70,10 +88,11 @@ fn emit_hcl_schema_json(files: &mut GeneratedFiles) -> Result<(), String> {
     let mut json_str = serde_json::to_string_pretty(&schema)
         .map_err(|e| format!("failed encoding hcl.schema.json: {e}"))?;
     json_str.push('\n');
-    files.insert(
+    super::insert_unique(
+        files,
         String::from("docs/public/schemas/hcl.schema.json"),
         json_str,
-    );
+    )?;
     Ok(())
 }
 

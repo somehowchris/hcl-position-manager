@@ -486,11 +486,30 @@ fn finalize_held_aggregation(
         ValuationOutcome::Incomplete
     };
 
+    // Track mark-level and realizable-level insolvency explicitly so underwater portfolios
+    // (`liabilities >= gross_mark` or `liabilities >= gross_realizable` with nonzero debt) are
+    // NEVER misclassified as `Nominal` with `0 bps` spread!
+    let mark_insolvent = !unrepaid_liabilities_base.is_zero()
+        && mark_outcome == ValuationOutcome::Valued
+        && unrepaid_liabilities_base >= acc.sum_mark;
+    let realizable_insolvent = !unrepaid_liabilities_base.is_zero()
+        && unwind_outcome == ValuationOutcome::Valued
+        && unrepaid_liabilities_base >= acc.sum_realizable;
+    let is_insolvent = mark_insolvent || realizable_insolvent;
+
     let (gap_base, gap_bps) =
         if mark_outcome == ValuationOutcome::Valued && unwind_outcome == ValuationOutcome::Valued {
-            let signed = SignedU256::from_diff(net_mark, net_realizable);
-            let bps = compute_gap_bps_u256(net_mark, net_realizable)?;
-            (Some(signed.to_raw_signed_string()), Some(bps))
+            if mark_insolvent {
+                // Both `net_mark` and `net_realizable` saturated to 0; preserve the true gross
+                // economic exit spread `(sum_mark - sum_realizable)` and report 100% (`10_000 bps`)
+                // net-equity wipeout rather than a misleading `0 bps`.
+                let signed = SignedU256::from_diff(acc.sum_mark, acc.sum_realizable);
+                (Some(signed.to_raw_signed_string()), Some(BPS_DENOMINATOR))
+            } else {
+                let signed = SignedU256::from_diff(net_mark, net_realizable);
+                let bps = compute_gap_bps_u256(net_mark, net_realizable)?;
+                (Some(signed.to_raw_signed_string()), Some(bps))
+            }
         } else {
             (None, None)
         };
@@ -504,7 +523,7 @@ fn finalize_held_aggregation(
             ValuationCompleteness::Unavailable
         };
 
-    let status = if acc.has(HeldValuationAcc::FLAG_TRAP) {
+    let status = if acc.has(HeldValuationAcc::FLAG_TRAP) || is_insolvent {
         InefficiencyStatus::CriticalAnomalyOrTrap
     } else if let Some(bps) = gap_bps {
         classify_spread_status(bps, policy)

@@ -357,6 +357,19 @@ fn inventory_in_flight_holds_follow_the_pending_state() {
         Vec::new(),
         "the balance reflects it"
     );
+    // Same-height fork reorg: block number equals the pinned observation, but block_hash differs,
+    // so the observed balance does NOT reflect this transaction and the InFlight hold MUST stay!
+    let same_height_fork = PendingState::Included {
+        tx_hash: B256::repeat_byte(0x7c),
+        block: PLAN_BLOCK + 5,
+        block_hash: B256::repeat_byte(0xff),
+        success: true,
+    };
+    assert_eq!(
+        at(same_height_fork),
+        in_flight(PLAN_BLOCK),
+        "same-height fork block_hash mismatch must retain InFlight hold"
+    );
     assert_eq!(
         at(PendingState::Settled {
             block: PLAN_BLOCK + 3

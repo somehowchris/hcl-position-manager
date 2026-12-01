@@ -154,7 +154,7 @@ pub(crate) struct Sighting {
 }
 
 /// A sighting in a file the allowlist does not let name that account.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Violation {
     /// Workspace-relative path as `git ls-files` prints it.
     path: String,
@@ -193,11 +193,12 @@ enum Entry {
     Gitlink,
 }
 
-/// A path in the index and how the index records it.
+/// A path in the index and how the index records it (with all staged blob object IDs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Tracked {
     path: String,
     entry: Entry,
+    blob_oids: Vec<String>,
 }
 
 /// The attributes that make the working tree differ from the commit, which `check-attr` reports.
@@ -238,6 +239,30 @@ struct Scan {
 }
 
 impl Scan {
+    /// Scans an additional byte buffer for `path` (e.g. a staged blob differing from worktree)
+    /// without double-counting `self.files`.
+    fn scan_bytes_only(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+        held_out: &[HeldOut],
+        allowlist: &[Holder],
+    ) {
+        let text = readable(bytes);
+        let holder = allowlist.iter().find(|holder| holder.path == path);
+        for sighting in sightings(&text, held_out) {
+            match holder {
+                Some(holder) if holder.names.permits(sighting.id) => {
+                    self.allowlisted_holders.insert(holder.path);
+                }
+                _ => self.violations.push(Violation {
+                    path: String::from(path),
+                    sighting,
+                }),
+            }
+        }
+    }
+
     /// Scans one file's bytes against `held_out`, honouring `allowlist` by exact path and account.
     fn file(&mut self, path: &str, bytes: &[u8], held_out: &[HeldOut], allowlist: &[Holder]) {
         self.files = self.files.saturating_add(1);
@@ -393,17 +418,61 @@ fn check_tree(
             .filter(|tracked| tracked.entry == Entry::File)
             .map(|tracked| tracked.path.as_str()),
     )?;
-    for Tracked { path, entry } in tracked {
+    let all_blob_oids: BTreeSet<&str> = tracked
+        .iter()
+        .filter(|t| t.entry == Entry::File)
+        .flat_map(|t| t.blob_oids.iter().map(String::as_str))
+        .collect();
+    let staged_blobs = read_staged_blobs(root, &all_blob_oids)?;
+
+    for Tracked {
+        path,
+        entry,
+        blob_oids,
+    } in tracked
+    {
         match entry {
             Entry::Symlink => scan.symlinks.push(path),
             Entry::Gitlink => scan.submodules.push(path),
             Entry::File => match read_tracked(root, &path)? {
-                WorkTree::Content(bytes) => scan.file(&path, &bytes, held_out, allowlist),
+                WorkTree::Content(bytes) => {
+                    scan.file(&path, &bytes, held_out, allowlist);
+                    for oid in &blob_oids {
+                        if let Some(blob) = staged_blobs.get(oid.as_str())
+                            && blob.as_slice() != bytes.as_slice()
+                        {
+                            scan.scan_bytes_only(&path, blob, held_out, allowlist);
+                        }
+                    }
+                }
                 WorkTree::Symlink => scan.symlinks.push(path),
-                WorkTree::Missing => {}
+                WorkTree::Missing => {
+                    let mut scanned_staged = false;
+                    for oid in &blob_oids {
+                        if let Some(blob) = staged_blobs.get(oid.as_str()) {
+                            if scanned_staged {
+                                scan.scan_bytes_only(&path, blob, held_out, allowlist);
+                            } else {
+                                scan.file(&path, blob, held_out, allowlist);
+                                scanned_staged = true;
+                            }
+                        }
+                    }
+                    if !scanned_staged {
+                        return Err(HeldoutError::Read {
+                            path,
+                            source: io::Error::new(
+                                io::ErrorKind::NotFound,
+                                "tracked file missing from working tree and staged object store",
+                            ),
+                        });
+                    }
+                }
             },
         }
     }
+    scan.violations.sort();
+    scan.violations.dedup();
     if !scan.violations.is_empty()
         || !scan.symlinks.is_empty()
         || !scan.submodules.is_empty()
@@ -518,21 +587,109 @@ fn tracked_files(workspace_root: &Path) -> Result<Vec<Tracked>, HeldoutError> {
             stderr: String::from(String::from_utf8_lossy(&output.stderr).trim()),
         });
     }
-    let mut tracked: BTreeMap<String, Entry> = BTreeMap::new();
+    let mut tracked: BTreeMap<String, (Entry, Vec<String>)> = BTreeMap::new();
     for record in output.stdout.split(|&byte| byte == 0) {
         if record.is_empty() {
             continue;
         }
-        let Tracked { path, entry } = parse_stage_record(record)?;
-        let slot = tracked.entry(path).or_insert(entry);
-        if entry == Entry::Symlink {
-            *slot = Entry::Symlink;
+        let Tracked {
+            path,
+            entry,
+            blob_oids,
+        } = parse_stage_record(record)?;
+        let slot = tracked.entry(path).or_insert((entry, Vec::new()));
+        // Strict priority: Symlink > Gitlink > File so conflict stages never shadow symlinks or gitlinks.
+        slot.0 = match (slot.0, entry) {
+            (Entry::Symlink, _) | (_, Entry::Symlink) => Entry::Symlink,
+            (Entry::Gitlink, _) | (_, Entry::Gitlink) => Entry::Gitlink,
+            (Entry::File, Entry::File) => Entry::File,
+        };
+        for oid in blob_oids {
+            if !slot.1.contains(&oid) {
+                slot.1.push(oid);
+            }
         }
     }
     Ok(tracked
         .into_iter()
-        .map(|(path, entry)| Tracked { path, entry })
+        .map(|(path, (entry, blob_oids))| Tracked {
+            path,
+            entry,
+            blob_oids,
+        })
         .collect())
+}
+
+/// Reads all staged blob contents for `oids` in one `git cat-file --batch` invocation.
+fn read_staged_blobs(
+    workspace_root: &Path,
+    oids: &BTreeSet<&str>,
+) -> Result<BTreeMap<String, Vec<u8>>, HeldoutError> {
+    if oids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut child = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .current_dir(workspace_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(HeldoutError::GitSpawn)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        for oid in oids {
+            let _ = writeln!(stdin, "{oid}");
+        }
+    }
+    let output = child.wait_with_output().map_err(HeldoutError::GitSpawn)?;
+    if !output.status.success() {
+        return Err(HeldoutError::GitFailed {
+            status: output.status.to_string(),
+            stderr: String::from(String::from_utf8_lossy(&output.stderr).trim()),
+        });
+    }
+    let mut blobs = BTreeMap::new();
+    let buf = output.stdout.as_slice();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let Some(nl_rel) = buf
+            .get(pos..)
+            .and_then(|s| s.iter().position(|&b| b == b'\n'))
+        else {
+            break;
+        };
+        let header =
+            std::str::from_utf8(buf.get(pos..pos.saturating_add(nl_rel)).unwrap_or_default())
+                .unwrap_or_default();
+        pos = pos.saturating_add(nl_rel).saturating_add(1);
+        let mut parts = header.split_whitespace();
+        let Some(oid) = parts.next() else {
+            continue;
+        };
+        let Some(kind_or_missing) = parts.next() else {
+            continue;
+        };
+        if kind_or_missing == "missing" {
+            continue;
+        }
+        let Some(size_str) = parts.next() else {
+            continue;
+        };
+        let Ok(size) = size_str.parse::<usize>() else {
+            continue;
+        };
+        let end = pos.saturating_add(size);
+        let Some(content) = buf.get(pos..end) else {
+            break;
+        };
+        if kind_or_missing == "blob" {
+            blobs.insert(String::from(oid), content.to_vec());
+        }
+        // Each record is terminated by a trailing `\n`.
+        pos = end.saturating_add(1);
+    }
+    Ok(blobs)
 }
 
 /// One `<mode> <object> <stage>\t<path>` record of `git ls-files --stage`.
@@ -544,10 +701,9 @@ fn parse_stage_record(record: &[u8]) -> Result<Tracked, HeldoutError> {
         .ok_or_else(malformed)?;
     let (meta, path) = record.split_at(tab);
     let path = path.get(1..).ok_or_else(malformed)?;
-    let mode = meta
-        .split(|&byte| byte == b' ')
-        .next()
-        .ok_or_else(malformed)?;
+    let mut meta_parts = meta.split(|&byte| byte == b' ');
+    let mode = meta_parts.next().ok_or_else(malformed)?;
+    let oid_bytes = meta_parts.next().ok_or_else(malformed)?;
     let entry = match mode {
         b"100644" | b"100755" => Entry::File,
         b"120000" => Entry::Symlink,
@@ -556,20 +712,40 @@ fn parse_stage_record(record: &[u8]) -> Result<Tracked, HeldoutError> {
     };
     let path = String::from_utf8(path.to_vec())
         .map_err(|err| HeldoutError::NonUtf8Path(err.into_bytes()))?;
-    Ok(Tracked { path, entry })
+    let blob_oids = if entry == Entry::File {
+        let oid = String::from_utf8(oid_bytes.to_vec()).map_err(|_| malformed())?;
+        vec![oid]
+    } else {
+        Vec::new()
+    };
+    Ok(Tracked {
+        path,
+        entry,
+        blob_oids,
+    })
 }
 
-/// What the working tree holds at a path the index records as a regular file. A symlink there is
-/// reported, never followed; a deleted file has nothing to read.
+/// What the working tree holds at a path the index records as a regular file. Every path
+/// component is checked via `symlink_metadata` so symlinked parent directories are reported
+/// rather than followed.
 fn read_tracked(workspace_root: &Path, path: &str) -> Result<WorkTree, HeldoutError> {
-    let full = workspace_root.join(path);
     let read_err = |source: io::Error| HeldoutError::Read {
         path: String::from(path),
         source,
     };
-    match fs::symlink_metadata(&full) {
+    let mut cur = workspace_root.to_path_buf();
+    for component in Path::new(path).components() {
+        cur.push(component);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.is_symlink() => return Ok(WorkTree::Symlink),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(WorkTree::Missing),
+            Err(source) => return Err(read_err(source)),
+        }
+    }
+    match fs::symlink_metadata(&cur) {
         Ok(meta) if meta.is_symlink() => Ok(WorkTree::Symlink),
-        Ok(meta) if meta.is_file() => fs::read(&full).map(WorkTree::Content).map_err(read_err),
+        Ok(meta) if meta.is_file() => fs::read(&cur).map(WorkTree::Content).map_err(read_err),
         Ok(_) => Ok(WorkTree::Missing),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(WorkTree::Missing),
         Err(source) => Err(read_err(source)),
@@ -646,8 +822,8 @@ const fn joins(byte: u8) -> bool {
 }
 
 /// Spellings that render as nothing between two pieces of an address on a page: zero-width
-/// characters, a word joiner, a byte-order mark, a soft hyphen, and their HTML references.
-const INVISIBLE: [&[u8]; 14] = [
+/// characters, a word joiner, a byte-order mark, a soft hyphen, and their HTML named references.
+const INVISIBLE: [&[u8]; 16] = [
     "\u{200b}".as_bytes(),
     "\u{200c}".as_bytes(),
     "\u{200d}".as_bytes(),
@@ -657,24 +833,62 @@ const INVISIBLE: [&[u8]; 14] = [
     b"&shy;",
     b"&ZeroWidthSpace;",
     b"&NoBreak;",
-    b"&#8203;",
-    b"&#x200b;",
-    b"&#x200B;",
-    b"&#173;",
-    b"&#xad;",
+    b"&zwj;",
+    b"&zwnj;",
+    b"&NegativeVeryThinSpace;",
+    b"&NegativeThinSpace;",
+    b"&NegativeMediumSpace;",
+    b"&NegativeThickSpace;",
+    b"&ZeroWidthNonJoiner;",
 ];
 
-/// Longest HTML tag read as a separator (`<wbr/>`, `</span><span class="x">`).
-const MAX_TAG: usize = 64;
+/// Longest HTML/JSX tag read as a separator (`<wbr/>`, `<span class="...tailwind...">`).
+const MAX_TAG: usize = 512;
 
-/// The length of an [`INVISIBLE`] spelling or of an HTML tag (`<` up to [`MAX_TAG`] bytes on one
-/// line `>`, such as `<wbr/>`) at the start of `rest`.
+/// Matches an HTML5 numeric character reference (`&#...;` or `&#x...;`, optional `;`, arbitrary
+/// leading zeros) whose decoded code point is a zero-width / invisible separator character.
+fn invisible_numeric_ref_len(rest: &[u8]) -> Option<usize> {
+    let (prefix_len, radix) = if rest.starts_with(b"&#x") || rest.starts_with(b"&#X") {
+        (3usize, 16u32)
+    } else if rest.starts_with(b"&#") {
+        (2usize, 10u32)
+    } else {
+        return None;
+    };
+    let body = rest.get(prefix_len..)?;
+    let mut digits = 0usize;
+    let mut val = 0u32;
+    for &b in body {
+        let Some(d) = char::from(b).to_digit(radix) else {
+            break;
+        };
+        digits = digits.saturating_add(1);
+        val = val.saturating_mul(radix).saturating_add(d);
+    }
+    if digits == 0 {
+        return None;
+    }
+    if !matches!(val, 0x00ad | 0x200b | 0x200c | 0x200d | 0x2060 | 0xfeff) {
+        return None;
+    }
+    let mut consumed = prefix_len.saturating_add(digits);
+    if body.get(digits) == Some(&b';') {
+        consumed = consumed.saturating_add(1);
+    }
+    Some(consumed)
+}
+
+/// The length of an [`INVISIBLE`] spelling, an invisible numeric HTML reference, or an HTML/JSX
+/// tag (`<` up to [`MAX_TAG`] bytes on one line `>`, such as `<wbr/>`) at the start of `rest`.
 fn separator_len(rest: &[u8]) -> Option<usize> {
     if let Some(invisible) = INVISIBLE
         .iter()
         .find(|invisible| rest.starts_with(invisible))
     {
         return Some(invisible.len());
+    }
+    if let Some(len) = invisible_numeric_ref_len(rest) {
+        return Some(len);
     }
     let body = rest.strip_prefix(b"<")?;
     let close = body
@@ -879,8 +1093,78 @@ fn unescaped(text: &[u8]) -> Cow<'_, [u8]> {
 }
 
 /// The ASCII letter or digit an escape at the start of `rest` spells, and the escape's length.
+///
+/// Supports:
+/// - Rust `\u{...}` with embedded `_` separators (`1..=6` hex digits, starting with a hex digit).
+/// - HTML5 numeric character references `&#50`, `&#000000050;`, `&#x32`, `&#X00000032;` with
+///   arbitrary leading zeros and optional trailing semicolon.
+/// - `\xNN`, `\uNNNN`, and URL `%NN`.
 fn decode_escape(rest: &[u8]) -> Option<(u8, usize)> {
+    // 1. Rust `\u{...}` supporting `_` separators after the first hex digit.
+    if let Some(body) = rest.strip_prefix(b"\\u{") {
+        let mut idx = 0usize;
+        let mut hex_count = 0usize;
+        let mut val = 0u32;
+        while let Some(&b) = body.get(idx) {
+            if b == b'}' {
+                break;
+            }
+            if b == b'_' {
+                if hex_count == 0 {
+                    return None;
+                }
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            let d = char::from(b).to_digit(16)?;
+            hex_count = hex_count.saturating_add(1);
+            if hex_count > 6 {
+                return None;
+            }
+            val = val.saturating_mul(16).saturating_add(d);
+            idx = idx.saturating_add(1);
+        }
+        if (1..=6).contains(&hex_count) && body.get(idx) == Some(&b'}') {
+            let byte = u8::try_from(val).ok().filter(u8::is_ascii_alphanumeric)?;
+            return Some((byte, 3usize.saturating_add(idx).saturating_add(1)));
+        }
+        return None;
+    }
+
+    // 2. HTML5 numeric character references (`&#...`, `&#x...`, `&#X...`) with arbitrary leading
+    //    zeros and optional `;`.
+    if rest.starts_with(b"&#") {
+        let (prefix_len, radix) = if rest.starts_with(b"&#x") || rest.starts_with(b"&#X") {
+            (3usize, 16u32)
+        } else {
+            (2usize, 10u32)
+        };
+        let body = rest.get(prefix_len..)?;
+        let mut count = 0usize;
+        let mut val = 0u32;
+        for &b in body {
+            let Some(d) = char::from(b).to_digit(radix) else {
+                break;
+            };
+            count = count.saturating_add(1);
+            val = val.saturating_mul(radix).saturating_add(d);
+        }
+        if count == 0 {
+            return None;
+        }
+        let mut consumed = prefix_len.saturating_add(count);
+        if body.get(count) == Some(&b';') {
+            consumed = consumed.saturating_add(1);
+        }
+        let byte = u8::try_from(val).ok().filter(u8::is_ascii_alphanumeric)?;
+        return Some((byte, consumed));
+    }
+
+    // 3. Fixed-width escapes: `\xNN`, `\uNNNN`, `%NN`.
     ESCAPES.iter().find_map(|escape| {
+        if escape.prefix == b"\\u{" || escape.prefix.starts_with(b"&#") {
+            return None;
+        }
         let body = rest.strip_prefix(escape.prefix)?;
         let count = body
             .iter()
@@ -1515,11 +1799,17 @@ mod tests {
             ("120000", Entry::Symlink),
             ("160000", Entry::Gitlink),
         ] {
+            let expected_oids = if entry == Entry::File {
+                vec![object.clone()]
+            } else {
+                Vec::new()
+            };
             assert_eq!(
                 parse(mode, "dir/a b\tc.rs").ok(),
                 Some(Tracked {
                     path: String::from("dir/a b\tc.rs"),
-                    entry
+                    entry,
+                    blob_oids: expected_oids,
                 }),
                 "{mode}"
             );
@@ -1705,6 +1995,54 @@ mod tests {
             err.to_string()
                 .contains("crates/hpm-domain/src/holder.rs:1: held-out benchmark address HO-02"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn heldout_catches_underscore_unicode_long_html_refs_invisible_entities_and_noscript_html() {
+        let reg = registry();
+        let raw = format!("0x{}", planted_pairs().concat());
+        let first_hex = raw.get(2..3).unwrap_or_default();
+        let rest_hex = raw.get(3..).unwrap_or_default();
+        let first_byte = raw.as_bytes().get(2).copied().unwrap_or_default();
+
+        // 1. Rust `\u{3_2}` underscore escape inside unicode escape.
+        let rust_u = format!(
+            "0x\\u{{{:x}_{:x}}}{rest_hex}",
+            first_byte >> 4,
+            first_byte & 0x0f
+        );
+        assert!(
+            !sightings(rust_u.as_bytes(), &reg).is_empty(),
+            "Rust \\u{{x_y}} escape must be caught: {rust_u}"
+        );
+
+        // 2. HTML5 >8-digit padded numeric ref and semicolon-less numeric ref.
+        let html_padded = format!("0x&#000000000{first_byte};{rest_hex}");
+        assert!(
+            !sightings(html_padded.as_bytes(), &reg).is_empty(),
+            "HTML5 >8-digit padded numeric ref must be caught: {html_padded}"
+        );
+        let html_no_semi = format!("0x&#{first_byte}{rest_hex}");
+        assert!(
+            !sightings(html_no_semi.as_bytes(), &reg).is_empty(),
+            "HTML5 semicolon-less numeric ref must be caught: {html_no_semi}"
+        );
+
+        // 3. Previously unlisted invisible entity `&NegativeVeryThinSpace;` and `&zwj;`.
+        let with_zwj = format!("0x{first_hex}&zwj;&NegativeVeryThinSpace;{rest_hex}");
+        assert!(
+            !sightings(with_zwj.as_bytes(), &reg).is_empty(),
+            "invisible HTML5 entities must not split heldout detection: {with_zwj}"
+        );
+
+        // 4. `<noscript>` with >64-byte Tailwind tag and entity split.
+        let noscript = format!(
+            "<html><body><noscript><span class=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\">0x{first_hex}</span>&NegativeVeryThinSpace;<span>{rest_hex}</span></noscript></body></html>"
+        );
+        assert!(
+            !super::page_sightings(noscript.as_bytes(), &reg).is_empty(),
+            "noscript HTML must be tokenized/decoded through page_text: {noscript}"
         );
     }
 

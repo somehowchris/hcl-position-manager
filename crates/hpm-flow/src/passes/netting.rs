@@ -652,12 +652,29 @@ fn try_net_pair(
         .estimated_gas_saved_units
         .saturating_add(GAS_SAVED_PER_NETTED_PAIR);
 
-    let saved = apply_bps_u128(
-        net_res.netted,
-        config.assumed_netting_fee_bps,
-        Rounding::Down,
-    )?;
-    acc.estimated_slippage_saved_base = acc.estimated_slippage_saved_base.saturating_add(saved);
+    // Convert netted volume into `base_currency` smallest units before adding to
+    // `estimated_slippage_saved_base` — NEVER sum raw heterogeneous native token amounts!
+    let saved_base = if ctx.asset == config.base_currency {
+        apply_bps_u128(
+            net_res.netted,
+            config.assumed_netting_fee_bps,
+            Rounding::Down,
+        )?
+    } else if let Some(&(base_num, asset_den)) = config.asset_base_prices.get(&ctx.asset)
+        && asset_den > 0
+    {
+        let netted_in_base =
+            checked_mul_div_u128(net_res.netted, base_num, asset_den, Rounding::Down)?;
+        apply_bps_u128(
+            netted_in_base,
+            config.assumed_netting_fee_bps,
+            Rounding::Down,
+        )?
+    } else {
+        0
+    };
+    acc.estimated_slippage_saved_base =
+        acc.estimated_slippage_saved_base.saturating_add(saved_base);
     Ok(())
 }
 

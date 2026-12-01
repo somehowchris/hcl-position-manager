@@ -4,7 +4,7 @@
 //! - Zero first-party `dyn`, zero `unsafe`, zero non-test `unwrap`/`expect`/`panic!`/`as` casts
 //! - Zero `println!`/`eprintln!`/`dbg!` (buffered `std::io::Write` to `stdout`/`stderr`)
 //! - Strict `INV-CLI-04` RPC-only data plane (15 banned non-RPC third-party vendors rejected)
-//! - Strict `INV-CLI-05` opt-in `--compare-1inch` always locally REVM 42 simulated
+//! - Strict `INV-CLI-05` opt-in `--compare-1inch` always locally REVM 43 simulated
 //! - Strict `INV-CLI-06` zero `--private-key` / `--mnemonic` / `--passphrase` CLI flags; non-echoing
 //!   `rustix::termios` + `Zeroizing<String>` passphrase custody
 //! - Strict `INV-CLI-07` explicit `approval_digest` confirmation (never self-approves)
@@ -41,7 +41,7 @@ use crate::tty::InteractivePolicy;
 #[command(
     name = "hpm",
     version,
-    about = "HCL Position Manager — Terraform-style multi-chain DeFi compiler, local REVM 42 simulator, and RPC-only historical analytics CLI",
+    about = "HCL Position Manager — Terraform-style multi-chain DeFi compiler, local REVM 43 simulator, and RPC-only historical analytics CLI",
     propagate_version = true
 )]
 pub struct Cli {
@@ -153,7 +153,7 @@ pub enum Command {
     Index(IndexArgs),
     /// Compile, optimize 5-pass Flow DAG, route via convex solver, and render ASCII Flow DAG.
     Plan(PlanArgs),
-    /// Lower concrete bytes + run local REVM 42 certification + 6-Zone Pre-Execution Safety Screen.
+    /// Lower concrete bytes + run local REVM 43 certification + 6-Zone Pre-Execution Safety Screen.
     Simulate(SimulateArgs),
     /// Terraform-style desired HCL vs live observed onchain position diff.
     Diff(DiffArgs),

@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["execution"]
+# Enables custody-bearing broadcast/signing orchestration (`hpm-exec`). Zero-custody crates such as
+# `hpm-api` MUST depend on `hpm-runtime` with `default-features = false` (`INV-CLI-06`).
+execution = ["dep:hpm-exec"]
+
 [dependencies]
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
@@ -13,7 +19,7 @@ bytes.workspace = true
 hpm-accounting.workspace = true
 hpm-bridge.workspace = true
 hpm-domain.workspace = true
-hpm-exec.workspace = true
+hpm-exec = { workspace = true, optional = true }
 hpm-execution-ir.workspace = true
 hpm-flow.workspace = true
 hpm-hcl.workspace = true
@@ -45,3 +51,7 @@ proptest.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "runtime_lifecycle"
+required-features = ["execution"]
