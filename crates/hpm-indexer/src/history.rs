@@ -38,8 +38,9 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::discovery::{
     DiscoveredInteraction, DiscoveredPosition, DiscoveredPositionKind, InteractionDirection,
-    PositionActivityStatus, TxLogKey, WalletLogFootprint, WalletLogScanBounds,
-    execute_pinned_discovery_probes, interaction_tx_key, scan_wallet_log_footprint,
+    LendingAccountObservation, PositionActivityStatus, TxLogKey, WalletLogFootprint,
+    WalletLogScanBounds, execute_pinned_discovery_probes, interaction_tx_key,
+    scan_wallet_log_footprint,
 };
 use crate::error::IndexerError;
 use crate::store::IndexerStore;
@@ -524,6 +525,12 @@ pub async fn bracket_archive_block_range(
     }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OracleReorgPolicy {
+    Ignore,
+    Propagate,
+}
+
 /// Queries the manifest-verified onchain `AaveV3Oracle` at EACH checkpoint's exact canonical
 /// EIP-1898 [`SnapshotHeader`] (100% RPC-only, zero third-party price APIs, zero head-price
 /// backfill!).
@@ -531,10 +538,6 @@ pub async fn bracket_archive_block_range(
 /// Missing, reverted, or zero oracle responses at block `B` are strictly omitted so
 /// [`HistoricalPricingTable::price_at`] returns [`Known::Unknown`]
 /// ([`UnknownReason::MissingOraclePrice`]) honestly.
-#[expect(
-    clippy::too_many_lines,
-    reason = "batches canonical EIP-1898 pinned Multicall3 AaveV3Oracle queries per checkpoint block with checked 512-bit base-currency conversion"
-)]
 pub async fn fetch_canonical_block_pricing(
     client: &ErpcClient,
     registry: &ContractRegistry,
@@ -542,19 +545,58 @@ pub async fn fetch_canonical_block_pricing(
     base_currency: AssetId,
     base_decimals: u8,
 ) -> CanonicalPricingReport {
+    match fetch_canonical_block_pricing_inner(
+        client,
+        registry,
+        headers,
+        base_currency,
+        base_decimals,
+        OracleReorgPolicy::Ignore,
+    )
+    .await
+    {
+        Ok((report, _)) => report,
+        Err(_) => CanonicalPricingReport {
+            table: HistoricalPricingTable::strict_canonical_aave_oracle(
+                base_currency,
+                base_decimals,
+            ),
+            blocks_queried: 0,
+            blocks_priced: 0,
+            total_quotes_resolved: 0,
+        },
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "batches canonical EIP-1898 pinned Multicall3 AaveV3Oracle queries per checkpoint block with checked 512-bit base-currency and USD-e8 conversion"
+)]
+async fn fetch_canonical_block_pricing_inner(
+    client: &ErpcClient,
+    registry: &ContractRegistry,
+    headers: &[SnapshotHeader],
+    base_currency: AssetId,
+    base_decimals: u8,
+    reorg_policy: OracleReorgPolicy,
+) -> Result<(CanonicalPricingReport, BTreeMap<u64, AssetBasePrice>), IndexerError> {
     let mut table =
         HistoricalPricingTable::strict_canonical_aave_oracle(base_currency, base_decimals);
+    let mut usd_e8_by_block: BTreeMap<u64, AssetBasePrice> = BTreeMap::new();
     let mut blocks_queried: usize = 0;
     let mut blocks_priced: usize = 0;
     let mut total_quotes_resolved: usize = 0;
 
     let Some(first_hdr) = headers.first() else {
-        return CanonicalPricingReport {
-            table,
-            blocks_queried,
-            blocks_priced,
-            total_quotes_resolved,
-        };
+        return Ok((
+            CanonicalPricingReport {
+                table,
+                blocks_queried,
+                blocks_priced,
+                total_quotes_resolved,
+            },
+            usd_e8_by_block,
+        ));
     };
     let chain = first_hdr.chain;
 
@@ -562,39 +604,51 @@ pub async fn fetch_canonical_block_pricing(
         Chain::EthereumMainnet => "aave_v3_oracle_eth",
         Chain::Base => "aave_v3_oracle_base",
         Chain::Optimism | Chain::ArbitrumOne => {
-            return CanonicalPricingReport {
+            return Ok((
+                CanonicalPricingReport {
+                    table,
+                    blocks_queried,
+                    blocks_priced,
+                    total_quotes_resolved,
+                },
+                usd_e8_by_block,
+            ));
+        }
+    };
+    let Ok(oracle_cid) = ContractId::new(oracle_id_str) else {
+        return Ok((
+            CanonicalPricingReport {
                 table,
                 blocks_queried,
                 blocks_priced,
                 total_quotes_resolved,
-            };
-        }
-    };
-    let Ok(oracle_cid) = ContractId::new(oracle_id_str) else {
-        return CanonicalPricingReport {
-            table,
-            blocks_queried,
-            blocks_priced,
-            total_quotes_resolved,
-        };
+            },
+            usd_e8_by_block,
+        ));
     };
     let Some(oracle_entry) = registry.get_by_id(&oracle_cid) else {
-        return CanonicalPricingReport {
-            table,
-            blocks_queried,
-            blocks_priced,
-            total_quotes_resolved,
-        };
+        return Ok((
+            CanonicalPricingReport {
+                table,
+                blocks_queried,
+                blocks_priced,
+                total_quotes_resolved,
+            },
+            usd_e8_by_block,
+        ));
     };
 
     let token_specs = canonical_oracle_token_specs(chain);
     if token_specs.is_empty() {
-        return CanonicalPricingReport {
-            table,
-            blocks_queried,
-            blocks_priced,
-            total_quotes_resolved,
-        };
+        return Ok((
+            CanonicalPricingReport {
+                table,
+                blocks_queried,
+                blocks_priced,
+                total_quotes_resolved,
+            },
+            usd_e8_by_block,
+        ));
     }
 
     let mut calls = Vec::with_capacity(token_specs.len());
@@ -617,12 +671,15 @@ pub async fn fetch_canonical_block_pricing(
     let wad = U256::from(1_000_000_000_000_000_000u128);
     let base_unit = pow10_u256(base_decimals);
     let Some(base_unit_wad) = base_unit.checked_mul(wad) else {
-        return CanonicalPricingReport {
-            table,
-            blocks_queried,
-            blocks_priced,
-            total_quotes_resolved,
-        };
+        return Ok((
+            CanonicalPricingReport {
+                table,
+                blocks_queried,
+                blocks_priced,
+                total_quotes_resolved,
+            },
+            usd_e8_by_block,
+        ));
     };
 
     let mut seen_blocks: BTreeSet<u64> = BTreeSet::new();
@@ -632,10 +689,18 @@ pub async fn fetch_canonical_block_pricing(
         }
         blocks_queried = blocks_queried.saturating_add(1);
 
-        let Ok(results) = client.multicall3_pinned(hdr, &calls).await else {
-            // Archive state unavailable or oracle call failed at this canonical block: omit
-            // quotes cleanly so historical checkpoint reports honest Unknown(MissingOraclePrice).
-            continue;
+        let results = match client.multicall3_pinned(hdr, &calls).await {
+            Ok(res) => res,
+            Err(err @ RpcError::ReorgDetected { .. })
+                if reorg_policy == OracleReorgPolicy::Propagate =>
+            {
+                return Err(IndexerError::Rpc(err));
+            }
+            Err(_) => {
+                // Archive state unavailable or oracle call failed at this canonical block: omit
+                // quotes cleanly so historical checkpoint reports honest Unknown(MissingOraclePrice).
+                continue;
+            }
         };
 
         let mut usd_e8_by_token: BTreeMap<Address, (u8, U256)> = BTreeMap::new();
@@ -662,18 +727,42 @@ pub async fn fetch_canonical_block_pricing(
             &usd_e8_by_token,
         );
 
+        let base_usd_e8 = match base_currency.kind {
+            AssetKind::Native => usd_e8_by_token.get(&weth_addr).map(|&(_, p)| p),
+            AssetKind::Erc20(base_addr) => usd_e8_by_token.get(&base_addr).map(|&(_, p)| p),
+        };
+        if let Some(denom_usd_e8) = base_usd_e8.filter(|p| !p.is_zero())
+            && let Ok(usd_price_base_e18) = checked_mul_div_u256_val(
+                U256::from(100_000_000u64),
+                base_unit_wad,
+                denom_usd_e8,
+                Rounding::Down,
+            )
+        {
+            let _ = usd_e8_by_block.insert(
+                hdr.block_number,
+                AssetBasePrice {
+                    decimals: 8,
+                    price_base_e18: usd_price_base_e18,
+                },
+            );
+        }
+
         if quotes_at_block > 0 {
             blocks_priced = blocks_priced.saturating_add(1);
             total_quotes_resolved = total_quotes_resolved.saturating_add(quotes_at_block);
         }
     }
 
-    CanonicalPricingReport {
-        table,
-        blocks_queried,
-        blocks_priced,
-        total_quotes_resolved,
-    }
+    Ok((
+        CanonicalPricingReport {
+            table,
+            blocks_queried,
+            blocks_priced,
+            total_quotes_resolved,
+        },
+        usd_e8_by_block,
+    ))
 }
 
 /// Inserts canonical-block `AaveV3Oracle` quotes into `table` strictly when the denominator asset
@@ -901,6 +990,10 @@ impl WalletHistoryReport {
     ///   succeeds AND `completeness != ValuationCompleteness::Unavailable`.
     /// - Missing archive state or unpriced assets yield `None` (NEVER fabricating `0`!).
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "maps all checkpoints, cashflows, completeness states, and unique per-NFT position layers"
+    )]
     pub fn to_accounting_checkpoints(
         &self,
         max_stale_blocks: u64,
@@ -955,9 +1048,18 @@ impl WalletHistoryReport {
             };
 
             let mut position_layers = Vec::with_capacity(cp.balances.len());
+            let mut pos_id_counts: BTreeMap<(ProtocolId, Address), usize> = BTreeMap::new();
             for bal in &cp.balances {
-                let Ok(pos_id) = PositionId::new(format!("{:?}_{:x}", bal.protocol, bal.contract))
-                else {
+                let occ = pos_id_counts
+                    .entry((bal.protocol, bal.contract))
+                    .and_modify(|c| *c = c.saturating_add(1))
+                    .or_insert(0);
+                let raw_id = if *occ == 0 {
+                    format!("{:?}_{:x}", bal.protocol, bal.contract)
+                } else {
+                    format!("{:?}_{:x}_{}", bal.protocol, bal.contract, *occ)
+                };
+                let Ok(pos_id) = PositionId::new(raw_id) else {
                     continue;
                 };
                 let layer_mark = bal.value_base.clone().accept_stale(max_stale_blocks).ok();
@@ -1057,16 +1159,24 @@ pub async fn resolve_block_by_timestamp_cached(
         if canonical_ok
             && let Some(next_blk) = cached.block_number.checked_add(1)
             && next_blk <= high_block
-            && let Some(next_hdr) = store.get_cached_block_header(chain, next_blk)?
         {
-            canonical_ok = verify_cached_header_or_invalidate(
-                client,
-                store,
-                chain,
-                &next_hdr,
-                &mut rpc_calls_used,
-            )
-            .await?;
+            // Require a verified canonical `next_blk` header with `timestamp > target_unix_secs`
+            // whenever `next_blk <= high_block`! If `next_blk` is absent from cache (e.g. purged
+            // on reorg or `high_block` widened), fall through to verified binary search rather
+            // than serving a potentially stale `ts_to_block` hit!
+            if let Some(next_hdr) = store.get_cached_block_header(chain, next_blk)? {
+                canonical_ok = next_hdr.timestamp > target_unix_secs
+                    && verify_cached_header_or_invalidate(
+                        client,
+                        store,
+                        chain,
+                        &next_hdr,
+                        &mut rpc_calls_used,
+                    )
+                    .await?;
+            } else {
+                canonical_ok = false;
+            }
         }
         if canonical_ok {
             return Ok(TimestampBlockResolution {
@@ -1416,23 +1526,35 @@ pub async fn reconstruct_wallet_history(
 
         // Canonical-block onchain oracle pricing (`Blocker 3` / `Major 8`): when enabled, query
         // `AaveV3Oracle` strictly at each checkpoint & cashflow block's canonical EIP-1898 header!
-        let fetched_canonical_pricing: Option<HistoricalPricingTable> =
-            match req.pricing.canonical_oracle_mode {
-                CanonicalOraclePricingMode::ManualOnly => None,
-                CanonicalOraclePricingMode::AaveV3AtCheckpointBlock { base_decimals } => {
-                    let oracle_headers: Vec<SnapshotHeader> =
-                        block_hdr_map.values().copied().collect();
-                    let report = fetch_canonical_block_pricing(
-                        client,
-                        registry,
-                        &oracle_headers,
-                        req.base_currency,
-                        base_decimals,
-                    )
-                    .await;
-                    Some(report.table)
+        let (fetched_canonical_pricing, usd_e8_by_block): (
+            Option<HistoricalPricingTable>,
+            BTreeMap<u64, AssetBasePrice>,
+        ) = match req.pricing.canonical_oracle_mode {
+            CanonicalOraclePricingMode::ManualOnly => (None, BTreeMap::new()),
+            CanonicalOraclePricingMode::AaveV3AtCheckpointBlock { base_decimals } => {
+                let oracle_headers: Vec<SnapshotHeader> = block_hdr_map.values().copied().collect();
+                match fetch_canonical_block_pricing_inner(
+                    client,
+                    registry,
+                    &oracle_headers,
+                    req.base_currency,
+                    base_decimals,
+                    OracleReorgPolicy::Propagate,
+                )
+                .await
+                {
+                    Ok((report, usd_map)) => (Some(report.table), usd_map),
+                    Err(IndexerError::Rpc(err @ RpcError::ReorgDetected { .. })) => {
+                        store.invalidate_history_caches_from_block(req.chain, scan_from)?;
+                        if attempt == 0 {
+                            continue 'attempt;
+                        }
+                        return Err(IndexerError::Rpc(err));
+                    }
+                    Err(err) => return Err(err),
                 }
-            };
+            }
+        };
 
         let mut all_cashflows = Vec::with_capacity(external_indices.len());
         for idx in external_indices {
@@ -1491,6 +1613,13 @@ pub async fn reconstruct_wallet_history(
                 .collect();
             prev_block = Some(block_num);
 
+            // Slice log footprint strictly up to `block_num` BEFORE checking the persistent redb
+            // cache so `cp_fingerprint` binds BOTH `scan_from` AND the exact discovered asset/NFT
+            // footprint at `block_num` (wider lookbacks never serve incomplete narrow-scan rows!).
+            let cp_footprint = footprint.at_block(block_num);
+            let cp_fingerprint =
+                compute_checkpoint_probe_fingerprint(probe_fingerprint, scan_from, &cp_footprint);
+
             // Try persistent redb historical checkpoint cache first when enabled — ALWAYS
             // verifying live canonicality via `erpc.verify_header_canonical`. On reorg, restart
             // the entire branch atomically instead of mixing a replacement header with old logs!
@@ -1500,7 +1629,7 @@ pub async fn reconstruct_wallet_history(
                     store.get_raw_historical_checkpoint(req.chain, req.owner, block_num)?
                 && let Ok(cached) = decode_cached_checkpoint(&raw_bytes)
                 && cached.block_hash == hdr.block_hash.0
-                && cached.probe_fingerprint == probe_fingerprint
+                && cached.probe_fingerprint == cp_fingerprint
             {
                 let mut verify_rpcs = 0usize;
                 if verify_cached_header_or_invalidate(
@@ -1529,9 +1658,6 @@ pub async fn reconstruct_wallet_history(
             let (native_balance, raw_positions, origin) = if let Some((nat, pos)) = cached_hit {
                 (nat, pos, CacheOrigin::RedbCache)
             } else {
-                // Slice log footprint strictly up to `block_num` so earlier checkpoints never observe
-                // future NFT transfers or future contract touches!
-                let cp_footprint = footprint.at_block(block_num);
                 // Execute EIP-1898-pinned archive probes at `hdr`.
                 let (nat, pos, _failed) = match execute_pinned_discovery_probes(
                     client,
@@ -1556,7 +1682,7 @@ pub async fn reconstruct_wallet_history(
                     && should_cache_checkpoint(&nat, &pos)
                 {
                     let archived =
-                        CachedCheckpointPayload::from_runtime(&hdr, probe_fingerprint, &nat, &pos);
+                        CachedCheckpointPayload::from_runtime(&hdr, cp_fingerprint, &nat, &pos);
                     if let Ok(encoded) = rkyv::to_bytes::<RkyvError>(&archived) {
                         pending_cache_writes.push((block_num, encoded));
                     }
@@ -1572,6 +1698,7 @@ pub async fn reconstruct_wallet_history(
                 Address::ZERO,
             );
             let native_value_base = value_quantity_with_price(native_balance.clone(), native_price);
+            let usd_e8_price = usd_e8_by_block.get(&block_num).copied();
 
             let mut balances = Vec::with_capacity(raw_positions.len());
             for pos in raw_positions {
@@ -1581,7 +1708,7 @@ pub async fn reconstruct_wallet_history(
                     block_num,
                     pos.contract,
                 );
-                let value_base = compute_position_value_base(&pos, price);
+                let value_base = compute_position_value_base(&pos, price, usd_e8_price);
                 balances.push(HistoricalBalanceEntry {
                     contract: pos.contract,
                     protocol: pos.protocol,
@@ -1948,38 +2075,228 @@ fn value_quantity_with_price(quantity: Known<U256>, price: Known<AssetBasePrice>
     })
 }
 
+const fn dup_known_u256(val: &Known<U256>) -> Known<U256> {
+    ArchivedKnownU256::from_known(val).into_known()
+}
+
+fn scale_by_exchange_rate(qty: Known<U256>, rate: Option<&Known<U256>>) -> Known<U256> {
+    let Some(rate_k) = rate else {
+        return qty;
+    };
+    qty.and_then(|shares| {
+        if shares.is_zero() {
+            return Known::Known(U256::ZERO);
+        }
+        dup_known_u256(rate_k).and_then(|r| {
+            let wad = U256::from(1_000_000_000_000_000_000u128);
+            checked_mul_div_u256_val(shares, r, wad, Rounding::Down).map_or(
+                Known::Unavailable(UnavailableReason::MissingWitness),
+                Known::Known,
+            )
+        })
+    })
+}
+
+const fn propagate_lending_detail_status(
+    detail: Option<&Known<LendingAccountObservation>>,
+) -> Option<Known<U256>> {
+    match detail {
+        Some(Known::Unavailable(r)) => Some(Known::Unavailable(match r {
+            UnavailableReason::RpcTimeout => UnavailableReason::RpcTimeout,
+            UnavailableReason::ArchiveUnavailable => UnavailableReason::ArchiveUnavailable,
+            UnavailableReason::ViewCallReverted => UnavailableReason::ViewCallReverted,
+            _ => UnavailableReason::MissingWitness,
+        })),
+        Some(Known::Unknown(r)) => Some(Known::Unknown(match r {
+            UnknownReason::UnboundInput => UnknownReason::UnboundInput,
+            UnknownReason::MissingOraclePrice => UnknownReason::MissingOraclePrice,
+            _ => UnknownReason::NotYetObserved,
+        })),
+        Some(Known::Unsupported(r)) => Some(Known::Unsupported(match r {
+            UnsupportedReason::ChainUnsupported => UnsupportedReason::ChainUnsupported,
+            _ => UnsupportedReason::ProtocolUnsupported,
+        })),
+        _ => None,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive honest valuation across all 9 DiscoveredPositionKind archetypes"
+)]
 fn compute_position_value_base(
     pos: &DiscoveredPosition,
     price: Known<AssetBasePrice>,
+    usd_e8_price: Option<AssetBasePrice>,
 ) -> Known<U256> {
-    // 1. For vault shares with a Known exchange rate, scale shares -> underlying first.
-    let gross_qty = if pos.kind == DiscoveredPositionKind::VaultShares
-        && let Some(rate) = &pos.exchange_rate_e18
-    {
-        pos.balance_or_shares.clone().and_then(|shares| {
-            rate.clone().and_then(|r| {
-                let wad = U256::from(1_000_000_000_000_000_000u128);
-                checked_mul_div_u256_val(shares, r, wad, Rounding::Down).map_or(
-                    Known::Unavailable(UnavailableReason::MissingWitness),
-                    Known::Known,
-                )
+    match pos.kind {
+        // CLMM NFTs carry virtual liquidity `L` (or NFPM token count), NEVER a fungible token
+        // amount priceable by `price(nfpm_address)`! Only closed zero-balance NFTs value as 0.
+        DiscoveredPositionKind::ClmmNft => {
+            if let Some(Known::Unavailable(r)) = &pos.clmm_detail {
+                return Known::Unavailable(match r {
+                    UnavailableReason::RpcTimeout => UnavailableReason::RpcTimeout,
+                    UnavailableReason::ArchiveUnavailable => UnavailableReason::ArchiveUnavailable,
+                    UnavailableReason::ViewCallReverted => UnavailableReason::ViewCallReverted,
+                    _ => UnavailableReason::MissingWitness,
+                });
+            }
+            dup_known_u256(&pos.balance_or_shares).and_then(|qty| {
+                let no_fees = !matches!(
+                    pos.clmm_detail,
+                    Some(Known::Known(c)) if c.tokens_owed0 > 0 || c.tokens_owed1 > 0
+                );
+                if pos.status == PositionActivityStatus::HistoricalClosed
+                    && qty.is_zero()
+                    && no_fees
+                {
+                    Known::Known(U256::ZERO)
+                } else {
+                    Known::Unsupported(UnsupportedReason::ProtocolUnsupported)
+                }
             })
-        })
-    } else {
-        pos.balance_or_shares.clone()
-    };
+        }
 
-    // 2. For lending accounts carrying same-unit collateral & debt (e.g. Aave getUserAccountData),
-    //    deduct debt monotonically via Known::and_then so debt is NEVER omitted from net equity!
-    let net_qty = if pos.kind == DiscoveredPositionKind::LendingAccount
-        && let Some(debt) = &pos.debt_amount
-    {
-        gross_qty.and_then(|coll| debt.clone().map(|d| coll.saturating_sub(d)))
-    } else {
-        gross_qty
-    };
+        // LendingAccount:
+        // - Aave v3/v4 `getUserAccountData` returns USD-e8 (`1e8 = $1.00`): convert directly via
+        //   canonical `usd_e8_price`, NEVER via `price(aave_pool_address)`!
+        // - Moonwell Comptroller `getAccountLiquidity` returns borrow capacity / shortfall (NOT
+        //   net collateral equity): return `Known::Unsupported` when non-zero!
+        DiscoveredPositionKind::LendingAccount => {
+            if let Some(err) = propagate_lending_detail_status(pos.lending_detail.as_ref()) {
+                return err;
+            }
+            if matches!(pos.protocol, ProtocolId::AaveV3 | ProtocolId::AaveV4) {
+                let coll = dup_known_u256(&pos.balance_or_shares);
+                let debt = pos
+                    .debt_amount
+                    .as_ref()
+                    .map_or(Known::Known(U256::ZERO), dup_known_u256);
+                let net_usd_e8 = coll.and_then(|c| {
+                    debt.and_then(|d| {
+                        if c.is_zero() && d.is_zero() {
+                            Known::Known(U256::ZERO)
+                        } else if d > c {
+                            Known::Unsupported(UnsupportedReason::ProtocolUnsupported)
+                        } else {
+                            Known::Known(c.saturating_sub(d))
+                        }
+                    })
+                });
+                let usd_price = usd_e8_price.map_or(
+                    Known::Unknown(UnknownReason::MissingOraclePrice),
+                    Known::Known,
+                );
+                return value_quantity_with_price(net_usd_e8, usd_price);
+            }
+            // Non-Aave LendingAccount (e.g. Moonwell Comptroller): borrow capacity != net equity!
+            let is_zero = matches!(
+                pos.lending_detail,
+                Some(Known::Known(l))
+                    if l.total_collateral_base.is_zero()
+                        && l.total_debt_base.is_zero()
+                        && l.available_borrows_base.is_zero()
+            ) || (pos.lending_detail.is_none()
+                && matches!(pos.balance_or_shares, Known::Known(v) if v.is_zero())
+                && pos
+                    .debt_amount
+                    .as_ref()
+                    .is_none_or(|d| matches!(d, Known::Known(v) if v.is_zero())));
+            if is_zero {
+                Known::Known(U256::ZERO)
+            } else {
+                Known::Unsupported(UnsupportedReason::ProtocolUnsupported)
+            }
+        }
 
-    value_quantity_with_price(net_qty, price)
+        // Morpho Blue `position(marketId, user)` returns `(supplyShares, borrowShares, collateral)`
+        // across distinct loan & collateral assets + share indexes: never drop collateral or ignore
+        // borrow shares, and never fabricate a value from `price(morpho_singleton)`!
+        DiscoveredPositionKind::MorphoMarket => {
+            if let Some(err) = propagate_lending_detail_status(pos.lending_detail.as_ref()) {
+                return err;
+            }
+            let supply = dup_known_u256(&pos.balance_or_shares);
+            let borrow = pos
+                .debt_amount
+                .as_ref()
+                .map_or(Known::Known(U256::ZERO), dup_known_u256);
+            let collateral = match pos.lending_detail {
+                Some(Known::Known(l)) => l.total_collateral_base,
+                _ => U256::ZERO,
+            };
+            supply.and_then(|s| {
+                borrow.and_then(|b| {
+                    if s.is_zero() && b.is_zero() && collateral.is_zero() {
+                        Known::Known(U256::ZERO)
+                    } else {
+                        Known::Unsupported(UnsupportedReason::ProtocolUnsupported)
+                    }
+                })
+            })
+        }
+
+        // LendingMarket (e.g. Moonwell mToken, Aave single reserve): scale shares by
+        // `exchange_rate_e18` if present, deduct `debt_amount` monotonically, and NEVER report a
+        // borrow-only / net-debt position as `Known(0)`!
+        DiscoveredPositionKind::LendingMarket => {
+            let gross_coll = scale_by_exchange_rate(
+                dup_known_u256(&pos.balance_or_shares),
+                pos.exchange_rate_e18.as_ref(),
+            );
+            let net_qty = if let Some(debt) = &pos.debt_amount {
+                gross_coll.and_then(|coll| {
+                    dup_known_u256(debt).and_then(|d| {
+                        if d > coll {
+                            Known::Unsupported(UnsupportedReason::ProtocolUnsupported)
+                        } else {
+                            Known::Known(coll.saturating_sub(d))
+                        }
+                    })
+                })
+            } else {
+                gross_coll
+            };
+            value_quantity_with_price(net_qty, price)
+        }
+
+        // StakedGauge: value staked LP/tokens AND never silently drop non-zero/unverified
+        // `claimable_rewards` (which accrue in a separate incentive token)!
+        DiscoveredPositionKind::StakedGauge => {
+            if let Some(rew) = &pos.claimable_rewards {
+                match dup_known_u256(rew) {
+                    Known::Known(v) if !v.is_zero() => {
+                        return Known::Unknown(UnknownReason::MissingOraclePrice);
+                    }
+                    Known::Stale { value, .. } if !value.is_zero() => {
+                        return Known::Unknown(UnknownReason::MissingOraclePrice);
+                    }
+                    Known::Unavailable(r) => return Known::Unavailable(r),
+                    Known::Unknown(r) => return Known::Unknown(r),
+                    Known::Unsupported(r) => return Known::Unsupported(r),
+                    _ => {}
+                }
+            }
+            let gross_qty = scale_by_exchange_rate(
+                dup_known_u256(&pos.balance_or_shares),
+                pos.exchange_rate_e18.as_ref(),
+            );
+            value_quantity_with_price(gross_qty, price)
+        }
+
+        // VaultShares, TokenBalance (incl. wstETH/Curve LP with exchange_rate_e18), YieldToken,
+        // and MakinaVault: apply `exchange_rate_e18` consistently whenever present!
+        DiscoveredPositionKind::VaultShares
+        | DiscoveredPositionKind::TokenBalance
+        | DiscoveredPositionKind::YieldToken
+        | DiscoveredPositionKind::MakinaVault => {
+            let gross_qty = scale_by_exchange_rate(
+                dup_known_u256(&pos.balance_or_shares),
+                pos.exchange_rate_e18.as_ref(),
+            );
+            value_quantity_with_price(gross_qty, price)
+        }
+    }
 }
 
 fn aggregate_checkpoint_mark(
@@ -2167,6 +2484,8 @@ struct CachedPositionPayload {
     debt_amount: Option<ArchivedKnownU256>,
     claimable_rewards: Option<ArchivedKnownU256>,
     exchange_rate_e18: Option<ArchivedKnownU256>,
+    lending_collateral_bytes: Option<[u8; 32]>,
+    lending_available_bytes: Option<[u8; 32]>,
     first_seen_block: Option<u64>,
     last_seen_block: Option<u64>,
 }
@@ -2248,6 +2567,14 @@ impl CachedCheckpointPayload {
                     .exchange_rate_e18
                     .as_ref()
                     .map(ArchivedKnownU256::from_known),
+                lending_collateral_bytes: match p.lending_detail {
+                    Some(Known::Known(l)) => Some(l.total_collateral_base.to_be_bytes::<32>()),
+                    _ => None,
+                },
+                lending_available_bytes: match p.lending_detail {
+                    Some(Known::Known(l)) => Some(l.available_borrows_base.to_be_bytes::<32>()),
+                    _ => None,
+                },
                 first_seen_block: p.first_seen_block,
                 last_seen_block: p.last_seen_block,
             })
@@ -2265,20 +2592,42 @@ impl CachedCheckpointPayload {
         let positions = self
             .positions
             .into_iter()
-            .map(|p| DiscoveredPosition {
-                protocol: u16_to_protocol(p.protocol_discriminant),
-                contract: Address::new(p.contract),
-                kind: u8_to_pos_kind(p.kind_discriminant),
-                status: u8_to_status(p.status_discriminant),
-                balance_or_shares: p.balance_or_shares.into_known(),
-                debt_amount: p.debt_amount.map(ArchivedKnownU256::into_known),
-                claimable_rewards: p.claimable_rewards.map(ArchivedKnownU256::into_known),
-                exchange_rate_e18: p.exchange_rate_e18.map(ArchivedKnownU256::into_known),
-                clmm_detail: None,
-                lending_detail: None,
-                yield_tag: u8_to_yield(p.yield_discriminant),
-                first_seen_block: p.first_seen_block,
-                last_seen_block: p.last_seen_block,
+            .map(|p| {
+                let debt_amount = p.debt_amount.map(ArchivedKnownU256::into_known);
+                let lending_detail = match (p.lending_collateral_bytes, p.lending_available_bytes) {
+                    (Some(coll), Some(avail)) => {
+                        let debt_val = match debt_amount {
+                            Some(Known::Known(d)) => d,
+                            _ => U256::ZERO,
+                        };
+                        Some(Known::Known(LendingAccountObservation {
+                            total_collateral_base: U256::from_be_bytes(coll),
+                            total_debt_base: debt_val,
+                            available_borrows_base: U256::from_be_bytes(avail),
+                            health_factor_wad: if debt_val.is_zero() {
+                                U256::MAX
+                            } else {
+                                U256::ZERO
+                            },
+                        }))
+                    }
+                    _ => None,
+                };
+                DiscoveredPosition {
+                    protocol: u16_to_protocol(p.protocol_discriminant),
+                    contract: Address::new(p.contract),
+                    kind: u8_to_pos_kind(p.kind_discriminant),
+                    status: u8_to_status(p.status_discriminant),
+                    balance_or_shares: p.balance_or_shares.into_known(),
+                    debt_amount,
+                    claimable_rewards: p.claimable_rewards.map(ArchivedKnownU256::into_known),
+                    exchange_rate_e18: p.exchange_rate_e18.map(ArchivedKnownU256::into_known),
+                    clmm_detail: None,
+                    lending_detail,
+                    yield_tag: u8_to_yield(p.yield_discriminant),
+                    first_seen_block: p.first_seen_block,
+                    last_seen_block: p.last_seen_block,
+                }
             })
             .collect();
         (nat, positions)
@@ -2297,13 +2646,38 @@ fn compute_history_probe_fingerprint(
     sorted_tokens.dedup();
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"hpm.indexer.checkpoint.v1");
+    hasher.update(b"hpm.indexer.checkpoint.v2");
     for pid in proto_ids {
         hasher.update(&pid.to_le_bytes());
     }
     hasher.update(&[0xff]);
     for tok in sorted_tokens {
         hasher.update(tok.as_slice());
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Binds the per-checkpoint cache fingerprint to `scan_from` AND the exact sorted checkpoint log
+/// footprint (`touched_contracts`, `nft_holdings`) so a wider lookback query NEVER receives a
+/// stale incomplete cache hit produced by a narrower earlier scan!
+fn compute_checkpoint_probe_fingerprint(
+    base_probe_fingerprint: [u8; 32],
+    scan_from: u64,
+    cp_footprint: &WalletLogFootprint,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hpm.indexer.checkpoint.footprint.v2");
+    hasher.update(&base_probe_fingerprint);
+    hasher.update(&scan_from.to_le_bytes());
+    hasher.update(&[0xfe]);
+    for &addr in cp_footprint.touched_contracts.keys() {
+        hasher.update(addr.as_slice());
+    }
+    hasher.update(&[0xfd]);
+    for (&(nfpm, token_id), &(_, held_now, _, _)) in &cp_footprint.nft_holdings {
+        hasher.update(nfpm.as_slice());
+        hasher.update(&token_id.to_be_bytes::<32>());
+        hasher.update(&[u8::from(held_now)]);
     }
     *hasher.finalize().as_bytes()
 }
@@ -2674,5 +3048,118 @@ mod tests {
             table.price_at(25_000_001, Address::ZERO),
             Known::Known(_)
         ));
+    }
+
+    #[test]
+    fn w3_compute_position_value_base_handles_aave_usd_e8_lending_debt_morpho_clmm_lst_and_gauges()
+    {
+        let usdc_usd_e8_price = AssetBasePrice {
+            decimals: 8,
+            price_base_e18: U256::from(1_000_000u64) * U256::from(1_000_000_000_000_000_000u128),
+        };
+        let unit_6dec_price = AssetBasePrice {
+            decimals: 6,
+            price_base_e18: U256::from(1_000_000u64) * U256::from(1_000_000_000_000_000_000u128),
+        };
+        let bogus_pool_price = Known::Known(AssetBasePrice {
+            decimals: 18,
+            price_base_e18: U256::from(999_000_000u64) * U256::from(1_000_000_000_000_000_000u128),
+        });
+
+        let base_pos = |protocol, kind| DiscoveredPosition {
+            protocol,
+            contract: Address::repeat_byte(0xAB),
+            kind,
+            status: PositionActivityStatus::Active,
+            balance_or_shares: Known::Known(U256::ZERO),
+            debt_amount: None,
+            claimable_rewards: None,
+            exchange_rate_e18: None,
+            clmm_detail: None,
+            lending_detail: None,
+            yield_tag: YieldComponentKind::NativeYield,
+            first_seen_block: Some(100),
+            last_seen_block: Some(100),
+        };
+
+        // 1. Aave LendingAccount converts USD-e8 directly (never using `bogus_pool_price`!).
+        //    $1,000 collateral - $400 debt = $600 => 600_000_000 USDC base units!
+        let mut aave = base_pos(ProtocolId::AaveV3, DiscoveredPositionKind::LendingAccount);
+        aave.balance_or_shares = Known::Known(U256::from(100_000_000_000u64));
+        aave.debt_amount = Some(Known::Known(U256::from(40_000_000_000u64)));
+        assert_eq!(
+            compute_position_value_base(&aave, bogus_pool_price.clone(), Some(usdc_usd_e8_price)),
+            Known::Known(U256::from(600_000_000u64))
+        );
+        // Without canonical USD-e8 conversion, Aave reports MissingOraclePrice (never pool price!).
+        assert_eq!(
+            compute_position_value_base(&aave, bogus_pool_price.clone(), None),
+            Known::Unknown(UnknownReason::MissingOraclePrice)
+        );
+
+        // 2. Active CLMM NFT returns Unsupported (never multiplies raw L by price(nfpm_address)!).
+        let mut clmm = base_pos(ProtocolId::UniswapV3, DiscoveredPositionKind::ClmmNft);
+        clmm.balance_or_shares = Known::Known(U256::from(123_456u64));
+        assert_eq!(
+            compute_position_value_base(&clmm, bogus_pool_price.clone(), Some(usdc_usd_e8_price)),
+            Known::Unsupported(UnsupportedReason::ProtocolUnsupported)
+        );
+        // Closed zero-balance CLMM NFT values cleanly as 0.
+        clmm.status = PositionActivityStatus::HistoricalClosed;
+        clmm.balance_or_shares = Known::Known(U256::ZERO);
+        assert_eq!(
+            compute_position_value_base(&clmm, bogus_pool_price.clone(), Some(usdc_usd_e8_price)),
+            Known::Known(U256::ZERO)
+        );
+
+        // 3. LendingMarket borrow-only position (balance=0, debt=500) returns Unsupported (NOT 0!).
+        let mut borrow_only = base_pos(
+            ProtocolId::MoonwellCore,
+            DiscoveredPositionKind::LendingMarket,
+        );
+        borrow_only.debt_amount = Some(Known::Known(U256::from(500_000_000u64)));
+        assert_eq!(
+            compute_position_value_base(&borrow_only, Known::Known(unit_6dec_price), None),
+            Known::Unsupported(UnsupportedReason::ProtocolUnsupported)
+        );
+        // LendingMarket with 1000 shares @ 1.2x exchange_rate (=1200) - 500 debt = 700!
+        borrow_only.balance_or_shares = Known::Known(U256::from(1_000_000_000u64));
+        borrow_only.exchange_rate_e18 =
+            Some(Known::Known(U256::from(1_200_000_000_000_000_000u128)));
+        assert_eq!(
+            compute_position_value_base(&borrow_only, Known::Known(unit_6dec_price), None),
+            Known::Known(U256::from(700_000_000u64))
+        );
+
+        // 4. Morpho collateral-only position returns Unsupported (NOT 0!).
+        let mut morpho = base_pos(ProtocolId::MorphoBlue, DiscoveredPositionKind::MorphoMarket);
+        morpho.lending_detail = Some(Known::Known(LendingAccountObservation {
+            total_collateral_base: U256::from(5_000_000u64),
+            total_debt_base: U256::ZERO,
+            available_borrows_base: U256::ZERO,
+            health_factor_wad: U256::MAX,
+        }));
+        assert_eq!(
+            compute_position_value_base(&morpho, bogus_pool_price, Some(usdc_usd_e8_price)),
+            Known::Unsupported(UnsupportedReason::ProtocolUnsupported)
+        );
+
+        // 5. TokenBalance with LST exchange_rate_e18 = 1.15 scales 1000 -> 1150!
+        let mut lst = base_pos(ProtocolId::Lido, DiscoveredPositionKind::TokenBalance);
+        lst.balance_or_shares = Known::Known(U256::from(1_000_000_000u64));
+        lst.exchange_rate_e18 = Some(Known::Known(U256::from(1_150_000_000_000_000_000u128)));
+        assert_eq!(
+            compute_position_value_base(&lst, Known::Known(unit_6dec_price), None),
+            Known::Known(U256::from(1_150_000_000u64))
+        );
+
+        // 6. StakedGauge with non-zero claimable_rewards refuses silent omission!
+        let mut gauge = base_pos(ProtocolId::AerodromeV2, DiscoveredPositionKind::StakedGauge);
+        gauge.balance_or_shares = Known::Known(U256::from(1_000_000u64));
+        gauge.claimable_rewards = Some(Known::Known(U256::from(42u64)));
+        assert_eq!(
+            compute_position_value_base(&gauge, Known::Known(unit_6dec_price), None),
+            Known::Unknown(UnknownReason::MissingOraclePrice)
+        );
     }
 }
