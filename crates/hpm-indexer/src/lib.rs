@@ -19,6 +19,7 @@ pub mod error;
 pub mod history;
 pub mod hydration;
 pub mod merkl;
+pub mod pool_discovery;
 pub mod store;
 
 pub use delta_sync::{
@@ -44,6 +45,10 @@ pub use hydration::{
     compute_univ4_pool_id, fee_caps_from_keys, hydrate_latest_pool_snapshot, hydrate_pool_snapshot,
     hydrate_pool_snapshot_with, hydrate_pool_snapshot_with_fee_cap_keys, univ4_fee_cap_address,
     univ4_pool_id_fee_cap_address,
+};
+pub use pool_discovery::{
+    DEFAULT_DISCOVERY_LOG_LOOKBACK_BLOCKS, DEFAULT_MAX_POOLS_PER_FACTORY, PoolDiscoveryConfig,
+    PoolDiscoveryReport, discover_chain_pools,
 };
 pub use store::{
     AeroV2AuxDelta, ArchivedPoolSeedPayload, BalancerAuxDelta, CachedHeaderRecord,

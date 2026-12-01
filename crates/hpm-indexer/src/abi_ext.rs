@@ -58,6 +58,8 @@ pub mod univ3_ext {
     use alloy_sol_types::sol;
 
     sol! {
+        /// `UniswapV3Factory.getPool(address,address,uint24)`.
+        function getPool(address tokenA, address tokenB, uint24 fee) external view returns (address);
         /// `UniswapV3Pool.liquidity()`.
         function liquidity() external view returns (uint128);
         /// `UniswapV3Pool.fee()`.
