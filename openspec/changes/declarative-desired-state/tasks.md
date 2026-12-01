@@ -111,7 +111,7 @@ Branch `feat/ds-03-revm43` · lane SIM · requires PR-02 · ≈500 lines plus `C
 
 Branch `feat/ds-04-sim-split` · lane SIM · stack base PR-03 · ≈4,500 lines moved, under 150 non-move lines · no fork proof · single task. Independent of PR-06: whichever merges second rebases (if PR-06 is first, the move is redone on top; the guard constant and `resolve_trusted_guard_codehash` lines move with the rest).
 
-- [ ] 4.1 **Split `pipeline.rs`.** Owns `crates/hpm-sim/src/pipeline.rs` → `crates/hpm-sim/src/pipeline/{mod,request,fc10_guard,prestate,observe,execute,report,certificate}.rs`, `crates/hpm-sim/src/lib.rs`. In: §5.9 SIM-02. Deps: PR-03.
+- [x] 4.1 **Split `pipeline.rs`.** Owns `crates/hpm-sim/src/pipeline.rs` → `crates/hpm-sim/src/pipeline/{mod,request,fc10_guard,prestate,observe,execute,report,certificate}.rs`, `crates/hpm-sim/src/lib.rs`. In: §5.9 SIM-02. Deps: PR-03.
   Tests: none new; every existing `hpm-sim` and `hpm-fork-proofs` test unchanged. Verify: `cargo nextest run -p hpm-sim -p hpm-fork-proofs --locked`; `git diff main --color-moved=dimmed-zebra --stat`; `diff <(git show main:crates/hpm-sim/src/pipeline.rs | grep -v '^\s*$' | sort) <(cat crates/hpm-sim/src/pipeline/*.rs | grep -v '^\s*$' | sort)` shows only `mod`, `use` and visibility lines.
   Done: public API unchanged (re-exports), no behaviour change.
 
