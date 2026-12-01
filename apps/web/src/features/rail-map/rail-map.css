@@ -1,9 +1,9 @@
 /* Execution Rail Map stylesheet — 100% canonical OKLCH tokens (zero raw hex/rgb). */
 .rail-workbench {
   --rail-stage: color-mix(in oklch, var(--paper) 62%, var(--sheet));
-  --rail-focus-surface: var(--glacier-field);
-  --rail-focus-ink: var(--on-glacier);
-  --rail-focus-meta: var(--field-ink-2);
+  --rail-focus-surface: var(--sheet);
+  --rail-focus-ink: var(--ink);
+  --rail-focus-meta: var(--ink-2);
   --rail-line: color-mix(in oklch, var(--line-control) 52%, var(--rule));
   container: rail-workbench / inline-size;
 }
@@ -19,6 +19,7 @@
   grid-area: schedule;
 }
 
+/* Neutral Firn surface + Geist sans title (strict Three Voices & One Cobalt compliance). */
 .rail-selection {
   grid-area: selection;
   display: flex;
@@ -27,18 +28,24 @@
   flex-wrap: wrap;
   gap: .5rem 1.25rem;
   min-inline-size: 0;
-  padding: .95rem 1.2rem;
-  border-radius: .75rem;
-  background: var(--rail-focus-surface);
+  padding: .85rem 1.15rem;
+  border: 1px solid var(--rule);
+  border-inline-start: 3px solid var(--glacier);
+  border-radius: .625rem;
+  background: color-mix(in oklch, var(--rail-focus-surface) 92%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   color: var(--rail-focus-ink);
+  box-shadow: var(--shadow-card);
 }
 
 .rail-selection-title {
-  margin-block: .25rem 0;
-  font-family: var(--font-display);
-  font-size: clamp(1.55rem, 2.5vw, 2.35rem);
-  line-height: 1.04;
-  letter-spacing: -.025em;
+  margin-block: .18rem 0;
+  font-family: var(--font-sans);
+  font-size: clamp(1.125rem, 1.75vw, 1.375rem);
+  font-weight: 600;
+  line-height: 1.28;
+  letter-spacing: -.015em;
   text-wrap: balance;
   overflow-wrap: anywhere;
 }
@@ -60,11 +67,11 @@
 }
 
 .rail-selection-actions :where(button, a):hover:not(:disabled) {
-  background-color: var(--field-wash);
+  background-color: var(--well);
 }
 
 .rail-selection :focus-visible {
-  outline-color: var(--rail-focus-ink);
+  outline-color: var(--ring);
 }
 
 .rail-selection-actions [data-slot="status-badge"] {
@@ -85,7 +92,7 @@
   padding: .25rem .45rem .25rem .85rem;
   border: 1px solid var(--rule);
   border-block-end: 0;
-  border-radius: .75rem .75rem 0 0;
+  border-radius: .625rem .625rem 0 0;
   background: var(--sheet);
 }
 
@@ -102,7 +109,7 @@
   isolation: isolate;
   user-select: none;
   border: 1px solid var(--rule);
-  border-radius: 0 0 .75rem .75rem;
+  border-radius: 0 0 .625rem .625rem;
   background: var(--rail-stage);
 }
 

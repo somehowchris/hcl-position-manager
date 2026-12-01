@@ -419,7 +419,7 @@ export interface HistoricalAnalyticsPayload {
 
 export interface ProtocolModuleEntry {
   readonly id: string;
-  readonly kind: "archetype" | "protocol" | "catalog";
+  readonly kind: "archetype" | "protocol" | "catalog" | "provider";
   readonly path: string;
   readonly version: string;
   readonly sha256: string;

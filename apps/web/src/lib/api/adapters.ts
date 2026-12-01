@@ -192,7 +192,7 @@ function assetLabelFromId(assetId: string): { symbol: string; decimals: number }
 
 export function formatModuleImportSnippet(mod: ProtocolModuleEntry): string {
   if (mod.importSnippet) return mod.importSnippet;
-  const alias = mod.protocols[0] ?? mod.id.replace(/^(protocol_|archetype_)/, "");
+  const alias = mod.protocols[0] ?? mod.id.replace(/^(protocol_|archetype_|provider_)/, "");
   return [
     `module "${alias}" {`,
     `  source  = "${mod.path}"`,
