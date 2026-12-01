@@ -718,14 +718,29 @@ mod offline {
 
     #[test]
     fn bytes_after_a_halt_cannot_run_until_a_jumpdest() {
-        for tail in [METAROUTER_TAIL, DATA_SECTION_TAIL] {
-            let code = code_with_tail(tail);
-            assert!(
-                scan_evm_bytecode_for_selfdestruct(&code),
-                "the registry's scan flags {tail}"
-            );
-            assert!(!reachable_selfdestruct(&code), "no flagged byte can run");
-        }
+        // CBOR metadata trailer (`METAROUTER_TAIL`) is stripped by `hpm-registry`'s scanner so
+        // `0xff` bytes inside an IPFS metadata hash never trigger a false E3033 positive!
+        let meta_code = code_with_tail(METAROUTER_TAIL);
+        assert!(
+            !scan_evm_bytecode_for_selfdestruct(&meta_code),
+            "CBOR metadata trailer {METAROUTER_TAIL} must be stripped before SELFDESTRUCT scan"
+        );
+        assert!(
+            !reachable_selfdestruct(&meta_code),
+            "no flagged byte can run"
+        );
+
+        // Unreachable non-metadata data section (`DATA_SECTION_TAIL`) before the metadata trailer
+        // is still flagged by the flat scanner and proven unreachable by `reachable_selfdestruct`.
+        let data_code = code_with_tail(DATA_SECTION_TAIL);
+        assert!(
+            scan_evm_bytecode_for_selfdestruct(&data_code),
+            "the registry's scan flags non-metadata dead data section {DATA_SECTION_TAIL}"
+        );
+        assert!(
+            !reachable_selfdestruct(&data_code),
+            "no flagged byte can run"
+        );
         assert!(
             reachable_selfdestruct(&code_with_tail("fe5bff")),
             "a JUMPDEST makes what follows reachable"
@@ -791,7 +806,7 @@ mod offline {
         let id = "gas_price_oracle_base";
         let (mut pin, mut observed) =
             proxy_running(&registry, id, entry(&registry, id).implementation.unwrap());
-        observed.code = code_with_tail(METAROUTER_TAIL);
+        observed.code = code_with_tail(DATA_SECTION_TAIL);
         pin.codehash = keccak256(&observed.code);
         assert_eq!(
             verify_entry(&pin, &observed).unwrap(),
@@ -811,27 +826,27 @@ mod offline {
 
     #[test]
     fn plain_entries_verify_and_a_dead_byte_hit_is_named() {
-        let clean = code_with_tail(
+        for clean_tail in [
             "fea1646970667358221220000000000000000000000000000000000000000000000000000000000000000000000029",
-        );
-        let (pin, observed) = plain(&clean);
-        assert_eq!(verify_entry(&pin, &observed).unwrap(), VERIFIED);
-
-        for tail in [METAROUTER_TAIL, DATA_SECTION_TAIL] {
-            let (pin, observed) = plain(&code_with_tail(tail));
-            assert_eq!(
-                verify_entry(&pin, &observed).unwrap(),
-                Held {
-                    outcome: PinOutcome::Verified,
-                    scan: SelfDestructScan::DeadBytesOnly
-                }
-            );
+            METAROUTER_TAIL,
+        ] {
+            let (pin, observed) = plain(&code_with_tail(clean_tail));
+            assert_eq!(verify_entry(&pin, &observed).unwrap(), VERIFIED);
         }
+
+        let (pin, observed) = plain(&code_with_tail(DATA_SECTION_TAIL));
+        assert_eq!(
+            verify_entry(&pin, &observed).unwrap(),
+            Held {
+                outcome: PinOutcome::Verified,
+                scan: SelfDestructScan::DeadBytesOnly
+            }
+        );
     }
 
     #[test]
     fn a_dead_byte_hit_does_not_excuse_other_code() {
-        let flagged = code_with_tail(METAROUTER_TAIL);
+        let flagged = code_with_tail(DATA_SECTION_TAIL);
         let (mut pin, observed) = plain(&flagged);
         pin.codehash = keccak256(b"other code");
         assert!(refused_with(
@@ -941,7 +956,7 @@ mod offline {
 
     #[test]
     fn a_beacon_flagged_on_dead_bytes_is_named() {
-        let beacon_code = code_with_tail(METAROUTER_TAIL);
+        let beacon_code = code_with_tail(DATA_SECTION_TAIL);
         let (pin, observed) = pinned_beacon_proxy(&beacon_code);
         assert_eq!(
             verify_entry(&pin, &observed).unwrap(),
@@ -993,7 +1008,7 @@ mod offline {
             Held::clean(PinOutcome::DiamondCodeOnly)
         );
 
-        let flagged = code_with_tail(METAROUTER_TAIL);
+        let flagged = code_with_tail(DATA_SECTION_TAIL);
         pin.codehash = keccak256(&flagged);
         let observed = Observed {
             code: flagged,

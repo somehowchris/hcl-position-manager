@@ -972,3 +972,109 @@ fn fee_cap_invariants_enforced_in_owned_and_archived_paths() {
         })
     ));
 }
+
+#[test]
+fn w3_reorg_rollback_restores_surviving_ancestor_same_second_timestamp_index() {
+    let dir = tempdir().unwrap();
+    let journal = RedbJournal::open(&dir.path().join("ts_rollback.redb")).unwrap();
+    let mut snap = sample_snapshot().unwrap();
+    let chain = Chain::Base;
+    let base_ts = 1_764_370_500u64;
+
+    let h099 = B256Bytes::from(B256::repeat_byte(0x19));
+    let h100 = B256Bytes::from(B256::repeat_byte(0x20));
+    let h101 = B256Bytes::from(B256::repeat_byte(0x21));
+    let h102 = B256Bytes::from(B256::repeat_byte(0x22));
+    let h103 = B256Bytes::from(B256::repeat_byte(0x23));
+
+    // Append blocks 99 (ts=T-1), 100 (ts=T), 101 (ts=T), 102 (ts=T), 103 (ts=T+1).
+    let rows = [
+        (
+            99u64,
+            h099,
+            B256Bytes::from(B256::repeat_byte(0x18)),
+            base_ts - 1,
+        ),
+        (100, h100, h099, base_ts),
+        (101, h101, h100, base_ts),
+        (102, h102, h101, base_ts),
+        (103, h103, h102, base_ts + 1),
+    ];
+    for (num, hash, parent, ts) in rows {
+        journal
+            .append_block_delta(
+                chain,
+                BlockHeaderRecord {
+                    block_number: num,
+                    block_hash: hash,
+                    parent_hash: parent,
+                    state_root: B256Bytes::from(B256::ZERO),
+                    timestamp: ts,
+                    base_fee_per_gas: 0,
+                },
+                &ReversibleBlockDelta {
+                    block_number: num,
+                    block_hash: hash,
+                    parent_hash: parent,
+                    uni_v2_deltas: Vec::new(),
+                    clmm_deltas: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+    snap.header.block_number = 103;
+    snap.header.block_hash = h103;
+    snap.header.parent_hash = h102;
+    snap.header.timestamp = base_ts + 1;
+
+    assert_eq!(
+        journal
+            .block_at_or_before_timestamp(chain, base_ts)
+            .unwrap(),
+        Some(102)
+    );
+    assert_eq!(
+        journal
+            .block_at_or_before_timestamp(chain, base_ts + 1)
+            .unwrap(),
+        Some(103)
+    );
+
+    // Roll back to block 100 (same second `base_ts` as unwound blocks 101 & 102!):
+    // `TS_TO_BLOCK_TABLE[(cid, base_ts)]` MUST restore to `100` (never fall back to `99`!).
+    let _ = journal
+        .rollback_snapshot_to_block(chain, &mut snap, 100, h100, dir.path())
+        .unwrap();
+    assert_eq!(
+        journal
+            .block_at_or_before_timestamp(chain, base_ts)
+            .unwrap(),
+        Some(100),
+        "surviving ancestor sharing unwound Unix second MUST remain indexed"
+    );
+    assert_eq!(
+        journal
+            .block_at_or_before_timestamp(chain, base_ts + 1)
+            .unwrap(),
+        Some(100),
+        "unwound timestamp T+1 deleted so T+1 resolves to surviving block 100"
+    );
+    assert_eq!(
+        journal
+            .block_at_or_before_timestamp(chain, base_ts - 1)
+            .unwrap(),
+        Some(99)
+    );
+
+    // Roll back further to block 99: now ZERO surviving blocks have `base_ts`, so `(cid, base_ts)`
+    // is cleanly removed and `block_at_or_before_timestamp(base_ts)` resolves to `99`.
+    let _ = journal
+        .rollback_snapshot_to_block(chain, &mut snap, 99, h099, dir.path())
+        .unwrap();
+    assert_eq!(
+        journal
+            .block_at_or_before_timestamp(chain, base_ts)
+            .unwrap(),
+        Some(99)
+    );
+}

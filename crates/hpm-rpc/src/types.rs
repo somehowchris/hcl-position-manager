@@ -177,7 +177,9 @@ impl RpcError {
             Self::BlockNotFound { .. } => Some(UnavailableReason::ArchiveUnavailable),
             Self::RpcCallFailed { detail, .. } => {
                 let lower = detail.to_ascii_lowercase();
-                if [
+                if is_canonicality_failure(&lower) {
+                    None
+                } else if [
                     "missing trie node",
                     "pruned",
                     "archive",
@@ -224,6 +226,49 @@ impl RpcError {
             ]
             .iter()
             .any(|marker| lower.contains(marker))
+    }
+
+    /// Returns whether splitting a Multicall3 slice into smaller halves can recover from this
+    /// upstream error (size limits, gas-cap limits, or execution timeouts, never block-lookup,
+    /// canonicality, or execution reverts).
+    #[must_use]
+    pub(crate) fn is_multicall_splittable(&self) -> bool {
+        if self.is_payload_limit() {
+            return true;
+        }
+        let Self::RpcCallFailed { detail, .. } = self else {
+            return false;
+        };
+        let lower = detail.to_ascii_lowercase();
+        !is_block_lookup_failure(&lower)
+            && !lower.contains("revert")
+            && [
+                "out of gas",
+                "gas required exceeds allowance",
+                "execution aborted",
+                "gas limit",
+                "timed out",
+                "timeout",
+                "deadline exceeded",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+    }
+
+    pub(crate) fn map_pinned_canonicality(self, chain: Chain, expected: B256) -> Self {
+        if matches!(
+            &self,
+            Self::RpcCallFailed { detail, .. }
+                if is_canonicality_failure(&detail.to_ascii_lowercase())
+        ) {
+            Self::ReorgDetected {
+                chain,
+                expected,
+                observed: B256::ZERO,
+            }
+        } else {
+            self
+        }
     }
 
     pub(crate) fn can_retry_pinned_read(&self) -> bool {

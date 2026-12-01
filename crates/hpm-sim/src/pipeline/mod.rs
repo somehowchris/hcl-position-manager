@@ -157,7 +157,7 @@ impl Simulator {
         .with_prevrandao(req.prevrandao);
 
         let mut overlay = self.backend.into_candidate_overlay();
-        let verification_receipts = verify_pre_state_contracts(&chain_sim, &overlay, bundle, req)?;
+        let prestate = verify_pre_state_contracts(&chain_sim, &overlay, bundle, req)?;
 
         // Step 2: Pre-state observation (native ETH, ERC-20 balanceOf & allowance via REVM eth_call).
         let tracked_accounts = collect_tracked_accounts(bundle, req);
@@ -202,7 +202,7 @@ impl Simulator {
                 witness_pinning,
             },
             executed,
-            verification_receipts,
+            prestate,
         )?;
 
         // M15: Before issuing ANY live `ErpcForkDb` SimulationCertificate, live-revalidate that the

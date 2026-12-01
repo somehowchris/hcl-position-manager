@@ -13,12 +13,13 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{AccountStack, AssetId, BlockRef, Chain, DiagCode};
 use hpm_execution_ir::model::{
-    BoundCall, BoundKind, SealedExecutable, SwapBatchSpec, YieldClassMap,
+    AbiShape, BoundCall, BoundKind, SealedExecutable, SwapBatchSpec, YieldClassMap,
 };
 
 use crate::enforcement::bound_label;
@@ -44,6 +45,10 @@ pub struct RoundLoweringRequest<'a> {
     pub plan_block: &'a BlockRef,
     /// The bound calls in execution order; `calls[k].index == k`.
     pub calls: &'a [BoundCall],
+    /// Parameter ABI shapes (`AbiShape::Tuple`) keyed by `call.index` for exact `NativeArg`
+    /// `ArgPath` decoding. Any call declaring a `BoundSource::Arg` bound without a matching
+    /// entry fails closed with `E7100` (`NotInCalldata`).
+    pub call_shapes: &'a BTreeMap<u16, AbiShape>,
     /// Command-batch swaps of the round (refused until the swap-batch encoder lands).
     pub swap_batches: &'a [SwapBatchSpec],
     /// The approval's expiry (`plan block timestamp + validity`, §7.2): every declared deadline

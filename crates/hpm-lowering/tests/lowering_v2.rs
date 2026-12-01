@@ -12,11 +12,11 @@ use hpm_domain::{
     EoaCode, ExecutableId, IntentId, RunId, SafeAccount, SafePin, SafeVersion,
 };
 use hpm_execution_ir::model::{
-    AbiValue, ApprovalSpec, ApprovedExecutable, ArgPath, BalanceCheckSpec, BoundCall, BoundKind,
-    BoundSource, CodeIdentity, DeclaredBound, EnforcementMode, Envelope, EoaTx, FeeCeiling,
-    GuardCheckRef, GuardSection, IntentIndex, MultiSendCall, PerLegSpec, PlanApproval, RateKind,
-    ReadBackSpec, SafeExecutable, SafeTx, SealedExecutable, SimOnlyReason, StepBound,
-    SwapBatchSpec, TokenStandard, VenueKind, VenueSpec, YieldClass, YieldClassMap,
+    AbiScalar, AbiShape, AbiValue, ApprovalSpec, ApprovedExecutable, ArgPath, BalanceCheckSpec,
+    BoundCall, BoundKind, BoundSource, CodeIdentity, DeclaredBound, EnforcementMode, Envelope,
+    EoaTx, FeeCeiling, GuardCheckRef, GuardSection, IntentIndex, MultiSendCall, PerLegSpec,
+    PlanApproval, RateKind, ReadBackSpec, SafeExecutable, SafeTx, SealedExecutable, SimOnlyReason,
+    StepBound, SwapBatchSpec, TokenStandard, VenueKind, VenueSpec, YieldClass, YieldClassMap,
 };
 use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
 use hpm_lowering::v2::{
@@ -223,9 +223,69 @@ fn approve_call(
     }
 }
 
+/// Exact parameter `AbiShape` for each test fixture function selector.
+fn shape_for_call(call: &BoundCall) -> Option<AbiShape> {
+    let field = |name: &str, scalar: AbiScalar| (Some(name.to_owned()), AbiShape::Scalar(scalar));
+    let selector = call.calldata.first_chunk::<4>().copied()?;
+    let fields = match selector {
+        approveCall::SELECTOR => vec![
+            field("spender", AbiScalar::Address),
+            field("amount", AbiScalar::Uint(256)),
+        ],
+        supplyCall::SELECTOR => vec![
+            field("asset", AbiScalar::Address),
+            field("amount", AbiScalar::Uint(256)),
+            field("onBehalfOf", AbiScalar::Address),
+            field("referralCode", AbiScalar::Uint(16)),
+        ],
+        withdrawCall::SELECTOR => vec![
+            field("asset", AbiScalar::Address),
+            field("amount", AbiScalar::Uint(256)),
+            field("to", AbiScalar::Address),
+        ],
+        depositCall::SELECTOR => vec![
+            field("assets", AbiScalar::Uint(256)),
+            field("receiver", AbiScalar::Address),
+        ],
+        mintCall::SELECTOR => vec![
+            field("shares", AbiScalar::Uint(256)),
+            field("receiver", AbiScalar::Address),
+        ],
+        redeemCall::SELECTOR => vec![
+            field("shares", AbiScalar::Uint(256)),
+            field("receiver", AbiScalar::Address),
+            field("owner", AbiScalar::Address),
+        ],
+        vault_exit::withdrawCall::SELECTOR => vec![
+            field("assets", AbiScalar::Uint(256)),
+            field("receiver", AbiScalar::Address),
+            field("owner", AbiScalar::Address),
+        ],
+        claimCall::SELECTOR => vec![field("recipient", AbiScalar::Address)],
+        swapCall::SELECTOR => vec![
+            field("amountIn", AbiScalar::Uint(256)),
+            field("minOut", AbiScalar::Uint(256)),
+            field("recipient", AbiScalar::Address),
+            field("deadline", AbiScalar::Uint(256)),
+        ],
+        pokeCall::SELECTOR => Vec::new(),
+        transferCall::SELECTOR => vec![
+            field("to", AbiScalar::Address),
+            field("amount", AbiScalar::Uint(256)),
+        ],
+        increaseAllowanceCall::SELECTOR => vec![
+            field("spender", AbiScalar::Address),
+            field("addedValue", AbiScalar::Uint(256)),
+        ],
+        _ => return None,
+    };
+    Some(AbiShape::Tuple(fields))
+}
+
 /// The step bounds of one call on the EOA holder.
 fn assign(call: &BoundCall, classes: &YieldClassMap) -> Result<Vec<StepBound>, RoundLoweringError> {
-    assign_enforcement(&eoa(), call, classes, None, DEADLINE)
+    let shape = shape_for_call(call);
+    assign_enforcement(&eoa(), call, shape.as_ref(), classes, None, DEADLINE)
 }
 
 /// The mode the step gives `kind`.
@@ -1137,7 +1197,14 @@ fn enforcement_refuses_a_safe_stack_and_a_guard_on_an_eoa() {
         observed(),
     );
     assert_eq!(
-        assign_enforcement(&safe(), &call, &YieldClassMap::default(), None, DEADLINE),
+        assign_enforcement(
+            &safe(),
+            &call,
+            None,
+            &YieldClassMap::default(),
+            None,
+            DEADLINE
+        ),
         Err(RoundLoweringError::UnsupportedLayering(
             Layering::SafeHolder
         )),
@@ -1163,6 +1230,7 @@ fn enforcement_refuses_a_safe_stack_and_a_guard_on_an_eoa() {
     let refused = assign_enforcement(
         &eoa(),
         &call,
+        None,
         &YieldClassMap::default(),
         Some(&guard),
         DEADLINE,
@@ -1618,6 +1686,7 @@ struct Round {
     stack: AccountStack,
     block: BlockRef,
     calls: Vec<BoundCall>,
+    call_shapes: BTreeMap<u16, AbiShape>,
     swaps: Vec<SwapBatchSpec>,
     classes: YieldClassMap,
     policy: LoweringPolicy,
@@ -1626,10 +1695,15 @@ struct Round {
 
 impl Round {
     fn new(calls: Vec<BoundCall>, classes: YieldClassMap) -> Self {
+        let call_shapes = calls
+            .iter()
+            .filter_map(|call| shape_for_call(call).map(|shape| (call.index, shape)))
+            .collect();
         Self {
             stack: eoa(),
             block: plan_block(),
             calls,
+            call_shapes,
             swaps: Vec::new(),
             classes,
             policy: LoweringPolicy::default(),
@@ -1643,6 +1717,7 @@ impl Round {
             chain: Chain::Base,
             plan_block: &self.block,
             calls: &self.calls,
+            call_shapes: &self.call_shapes,
             swap_batches: &self.swaps,
             deadline: DEADLINE,
             first_nonce: self.first_nonce,
@@ -2660,5 +2735,186 @@ fn row_variable_rate_deposit_is_refused_on_an_eoa() {
         unenforceable(&round.lower().map(|_| Vec::new())),
         Some(Unenforceable::RateNotFixed),
         "a variable-rate deposit is the donation attack DD-42 refuses"
+    );
+}
+
+#[test]
+fn enforcement_closes_inv_ds_06_wrong_slot_and_missing_shape_bypasses() {
+    // Bypass attempt 1: minOut = 0 in calldata, while amountIn = 95 happens to match declared minOut=95!
+    let spoofed_min_out = bound_call(
+        0,
+        ROUTER,
+        swap_calldata(95, 0, HOLDER, DEADLINE),
+        vec![
+            min_received(RECEIPT, 95, YieldClass::Market, arg("minOut")),
+            declared(engine_deadline(), arg("deadline")),
+        ],
+        observed(),
+    );
+    assert_eq!(
+        unenforceable(&assign(&spoofed_min_out, &YieldClassMap::default())),
+        Some(Unenforceable::NotInCalldata),
+        "minOut=0 must be refused even when amountIn equals the declared min_received"
+    );
+
+    // Bypass attempt 2: deadline = U256::MAX in calldata, while amountIn = DEADLINE!
+    let spoofed_deadline = bound_call(
+        0,
+        ROUTER,
+        swapCall {
+            amountIn: U256::from(DEADLINE),
+            minOut: U256::from(95_u8),
+            recipient: HOLDER,
+            deadline: U256::MAX,
+        }
+        .abi_encode(),
+        vec![
+            min_received(RECEIPT, 95, YieldClass::Market, arg("minOut")),
+            declared(engine_deadline(), arg("deadline")),
+        ],
+        observed(),
+    );
+    assert_eq!(
+        unenforceable(&assign(&spoofed_deadline, &YieldClassMap::default())),
+        Some(Unenforceable::NotInCalldata),
+        "deadline=MAX must be refused even when amountIn equals DEADLINE"
+    );
+
+    // Missing ABI shape fails closed when any BoundSource::Arg is declared.
+    let valid_swap = bound_call(
+        0,
+        ROUTER,
+        swap_calldata(100, 95, HOLDER, DEADLINE),
+        vec![
+            min_received(RECEIPT, 95, YieldClass::Market, arg("minOut")),
+            declared(engine_deadline(), arg("deadline")),
+        ],
+        observed(),
+    );
+    assert_eq!(
+        unenforceable(&assign_enforcement(
+            &eoa(),
+            &valid_swap,
+            None,
+            &YieldClassMap::default(),
+            None,
+            DEADLINE,
+        )),
+        Some(Unenforceable::NotInCalldata),
+        "NativeArg without an AbiShape must fail closed"
+    );
+}
+
+#[test]
+fn consumed_under_rejects_duplicate_max_spent() {
+    let dup_consumer = bound_call(
+        1,
+        POOL,
+        depositCall {
+            assets: U256::from(100_u8),
+            receiver: HOLDER,
+        }
+        .abi_encode(),
+        vec![
+            max_spent(TOKEN, 100, arg("assets")),
+            max_spent(TOKEN, 100, arg("assets")),
+        ],
+        observed(),
+    );
+    let dup_round = Round::new(
+        vec![
+            approve_call(0, TOKEN, POOL, 200, TokenStandard::Erc20),
+            dup_consumer,
+        ],
+        YieldClassMap::default(),
+    );
+    assert_eq!(
+        unenforceable(&dup_round.lower().map(|_| Vec::new())),
+        Some(Unenforceable::DuplicateBound),
+        "duplicate MaxSpent bounds on one consumer call must fail closed"
+    );
+}
+
+#[test]
+fn consumed_under_rejects_u256_overflow_and_unlimited_approvals() {
+    // 1. Two consumer MaxSpent bounds whose sum overflows U256 must fail closed (checked_add),
+    //    never saturating to U256::MAX.
+    let half_plus = (U256::MAX >> 1) + U256::from(1_u8);
+    let approve_big = BoundCall {
+        approval: Some(ApprovalSpec {
+            token: TOKEN,
+            spender: POOL,
+            standard: TokenStandard::Erc20,
+            amount: half_plus,
+        }),
+        ..bound_call(
+            0,
+            TOKEN,
+            approveCall {
+                spender: POOL,
+                amount: half_plus,
+            }
+            .abi_encode(),
+            Vec::new(),
+            observed(),
+        )
+    };
+    let consumer_call = |index: u16| {
+        bound_call(
+            index,
+            POOL,
+            depositCall {
+                assets: half_plus,
+                receiver: HOLDER,
+            }
+            .abi_encode(),
+            vec![declared(
+                BoundKind::MaxSpent {
+                    asset: erc20(TOKEN),
+                    amount: half_plus,
+                },
+                arg("assets"),
+            )],
+            observed(),
+        )
+    };
+    let overflow_round = Round::new(
+        vec![approve_big, consumer_call(1), consumer_call(2)],
+        YieldClassMap::default(),
+    );
+    assert_eq!(
+        unenforceable(&overflow_round.lower().map(|_| Vec::new())),
+        Some(Unenforceable::ApprovalExceedsBound),
+        "summing consumer MaxSpent bounds must fail closed on U256 overflow"
+    );
+
+    // 3. U256::MAX unlimited ERC-20 approval is unconditionally rejected.
+    let unlimited_approve = BoundCall {
+        approval: Some(ApprovalSpec {
+            token: TOKEN,
+            spender: POOL,
+            standard: TokenStandard::Erc20,
+            amount: U256::MAX,
+        }),
+        ..bound_call(
+            0,
+            TOKEN,
+            approveCall {
+                spender: POOL,
+                amount: U256::MAX,
+            }
+            .abi_encode(),
+            Vec::new(),
+            observed(),
+        )
+    };
+    let unlimited_round = Round::new(
+        vec![unlimited_approve, consumer_call(1), consumer_call(2)],
+        YieldClassMap::default(),
+    );
+    assert_eq!(
+        unenforceable(&unlimited_round.lower().map(|_| Vec::new())),
+        Some(Unenforceable::Vacuous),
+        "U256::MAX unlimited approval must be unconditionally refused"
     );
 }

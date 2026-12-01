@@ -367,6 +367,20 @@ pub enum GateFailureReason {
     /// `Exported` pending record there, a re-price an unconfirmed journal row.
     #[error("no transaction of this executable is outstanding at its nonce")]
     NotOutstanding,
+    /// The gate certificate carried an all-zero `outcome_digest`.
+    #[error("the gate certificate has an empty outcome digest")]
+    EmptyOutcomeDigest,
+    /// The gate certificate carried an all-zero `plan_block.hash` or `gate_block.hash`.
+    #[error("the gate certificate has an empty plan or gate block hash")]
+    EmptyBlockHash,
+    /// The gate certificate digest disagreed with the caller's expected authenticated digest.
+    #[error("the gate certificate digest {observed} does not match expected {expected}")]
+    CertificateDigestMismatch {
+        /// Expected authenticated certificate digest.
+        expected: B256,
+        /// Recomputed digest over the presented [`GateCertificate`].
+        observed: B256,
+    },
 }
 
 /// What is out of order in a run (`E8103`).

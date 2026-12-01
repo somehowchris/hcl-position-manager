@@ -20,7 +20,10 @@ sol! {
     error DeadlineExpired(uint256 nowTs, uint256 deadline);
     error ZeroAddressNotAllowed();
     error InvalidExpectedCodehash(address target);
+    error EmptyContractCode(address target);
     error CodehashMismatch(address target, bytes32 expected, bytes32 actual);
+    error BeaconProxyBindingUnverifiable(address proxy, bytes4 selector);
+    error BeaconProxyMismatch(address proxy, address expectedBeacon, address actualBeacon);
     error BeaconImplementationCodehashMismatch(
         address beacon, address implementation, bytes32 expected, bytes32 actual
     );
@@ -52,6 +55,8 @@ sol! {
     error MinLiquidityNotMet(
         address comptroller, address account, uint256 minLiquidity, uint256 actualLiquidity
     );
+    error SnapshotMissing(address caller, address token, address account);
+    error SnapshotBalanceTooLarge(address token, address account);
 }
 
 /// Decoded ERC-20 `Transfer(from, to, value)` log entry.
@@ -361,6 +366,10 @@ fn decode_registry_custom_error(
 }
 
 fn decode_post_condition_guard_error(raw: &[u8]) -> Option<String> {
+    decode_guard_identity_error(raw).or_else(|| decode_guard_balance_and_lending_error(raw))
+}
+
+fn decode_guard_identity_error(raw: &[u8]) -> Option<String> {
     if let Ok(e) = DeadlineExpired::abi_decode(raw) {
         return Some(format!(
             "DeadlineExpired(nowTs={}, deadline={})",
@@ -373,10 +382,25 @@ fn decode_post_condition_guard_error(raw: &[u8]) -> Option<String> {
     if let Ok(e) = InvalidExpectedCodehash::abi_decode(raw) {
         return Some(format!("InvalidExpectedCodehash(target={})", e.target));
     }
+    if let Ok(e) = EmptyContractCode::abi_decode(raw) {
+        return Some(format!("EmptyContractCode(target={})", e.target));
+    }
     if let Ok(e) = CodehashMismatch::abi_decode(raw) {
         return Some(format!(
             "CodehashMismatch(target={}, expected={}, actual={})",
             e.target, e.expected, e.actual
+        ));
+    }
+    if let Ok(e) = BeaconProxyBindingUnverifiable::abi_decode(raw) {
+        return Some(format!(
+            "BeaconProxyBindingUnverifiable(proxy={}, selector={})",
+            e.proxy, e.selector
+        ));
+    }
+    if let Ok(e) = BeaconProxyMismatch::abi_decode(raw) {
+        return Some(format!(
+            "BeaconProxyMismatch(proxy={}, expectedBeacon={}, actualBeacon={})",
+            e.proxy, e.expectedBeacon, e.actualBeacon
         ));
     }
     if let Ok(e) = BeaconImplementationCodehashMismatch::abi_decode(raw) {
@@ -391,6 +415,10 @@ fn decode_post_condition_guard_error(raw: &[u8]) -> Option<String> {
             e.diamond, e.selector, e.facet, e.expected, e.actual
         ));
     }
+    None
+}
+
+fn decode_guard_balance_and_lending_error(raw: &[u8]) -> Option<String> {
     if let Ok(e) = MinBalanceNotMet::abi_decode(raw) {
         return Some(format!(
             "MinBalanceNotMet(token={}, account={}, minExpected={}, actual={})",
@@ -455,6 +483,18 @@ fn decode_post_condition_guard_error(raw: &[u8]) -> Option<String> {
         return Some(format!(
             "MinLiquidityNotMet(comptroller={}, account={}, minLiquidity={}, actualLiquidity={})",
             e.comptroller, e.account, e.minLiquidity, e.actualLiquidity
+        ));
+    }
+    if let Ok(e) = SnapshotMissing::abi_decode(raw) {
+        return Some(format!(
+            "SnapshotMissing(caller={}, token={}, account={})",
+            e.caller, e.token, e.account
+        ));
+    }
+    if let Ok(e) = SnapshotBalanceTooLarge::abi_decode(raw) {
+        return Some(format!(
+            "SnapshotBalanceTooLarge(token={}, account={})",
+            e.token, e.account
         ));
     }
     None

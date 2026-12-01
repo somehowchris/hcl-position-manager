@@ -353,15 +353,16 @@ pub fn extract_eip7702_delegate(runtime_bytecode: &[u8]) -> Option<Address> {
     Some(Address::from_slice(addr_bytes))
 }
 
-/// Statically walks EVM runtime bytecode skipping `PUSH1`..`PUSH32` (`0x60..=0x7f`) immediate
-/// data bytes and returns `true` iff an executable `SELFDESTRUCT` (`0xFF`) opcode is present.
+/// Scans EVM runtime bytecode for executable `SELFDESTRUCT` (`0xFF`) opcodes.
 ///
-/// Properly skipping push immediates avoids false positives when `0xFF` appears inside constants
-/// (such as bitmasks or metadata), while catching real metamorphic `SELFDESTRUCT` traps (`E3033`).
+/// Skips `PUSH1`..`PUSH32` (`0x60..=0x7f`) immediate bytes and validated trailing Solidity CBOR
+/// metadata to avoid false positives on constants or metadata hashes while catching real
+/// metamorphic `SELFDESTRUCT` traps (`E3033`).
 #[must_use]
 pub fn scan_evm_bytecode_for_selfdestruct(runtime_bytecode: &[u8]) -> bool {
+    let executable = strip_solidity_cbor_metadata(runtime_bytecode);
     let mut pc: usize = 0;
-    while let Some(&opcode) = runtime_bytecode.get(pc) {
+    while let Some(&opcode) = executable.get(pc) {
         if opcode == 0xFF {
             return true;
         }
@@ -374,6 +375,160 @@ pub fn scan_evm_bytecode_for_selfdestruct(runtime_bytecode: &[u8]) -> bool {
         pc = pc.saturating_add(step);
     }
     false
+}
+
+fn strip_solidity_cbor_metadata(runtime_bytecode: &[u8]) -> &[u8] {
+    let Some(meta_end) = runtime_bytecode.len().checked_sub(2) else {
+        return runtime_bytecode;
+    };
+    let Some([hi, lo]) = runtime_bytecode.get(meta_end..) else {
+        return runtime_bytecode;
+    };
+    let meta_len = usize::from(u16::from_be_bytes([*hi, *lo]));
+    if meta_len < 4 {
+        return runtime_bytecode;
+    }
+    let Some(meta_start) = meta_end.checked_sub(meta_len) else {
+        return runtime_bytecode;
+    };
+    if meta_start == 0 {
+        return runtime_bytecode;
+    }
+    let Some(meta) = runtime_bytecode.get(meta_start..meta_end) else {
+        return runtime_bytecode;
+    };
+    if !is_valid_solidity_cbor_metadata(meta) {
+        return runtime_bytecode;
+    }
+    let Some(code_prefix) = runtime_bytecode.get(..meta_start) else {
+        return runtime_bytecode;
+    };
+    if !ends_aligned_at_terminator(code_prefix) {
+        return runtime_bytecode;
+    }
+    code_prefix
+}
+
+fn ends_aligned_at_terminator(prefix: &[u8]) -> bool {
+    let mut pc: usize = 0;
+    let mut last_opcode: Option<u8> = None;
+    while let Some(&opcode) = prefix.get(pc) {
+        last_opcode = Some(opcode);
+        let step: usize = if (0x60..=0x7F).contains(&opcode) {
+            usize::from(opcode.wrapping_sub(0x60)).saturating_add(2)
+        } else {
+            1
+        };
+        pc = pc.saturating_add(step);
+    }
+    pc == prefix.len() && matches!(last_opcode, Some(0x00 | 0x56 | 0xf3 | 0xfd | 0xfe))
+}
+
+fn read_cbor_head(bytes: &[u8], pos: &mut usize) -> Option<(u8, usize)> {
+    let &first = bytes.get(*pos)?;
+    *pos = pos.checked_add(1)?;
+    let major = first >> 5;
+    let info = first & 0x1f;
+    let arg = match info {
+        0..=23 => usize::from(info),
+        24 => {
+            let &b = bytes.get(*pos)?;
+            *pos = pos.checked_add(1)?;
+            usize::from(b)
+        }
+        25 => {
+            let end = pos.checked_add(2)?;
+            let [hi, lo] = bytes.get(*pos..end)? else {
+                return None;
+            };
+            *pos = end;
+            usize::from(u16::from_be_bytes([*hi, *lo]))
+        }
+        _ => return None,
+    };
+    Some((major, arg))
+}
+
+fn is_valid_solidity_cbor_metadata(meta: &[u8]) -> bool {
+    let mut pos: usize = 0;
+    let Some((major, map_len)) = read_cbor_head(meta, &mut pos) else {
+        return false;
+    };
+    if major != 5 || map_len == 0 || map_len > 6 {
+        return false;
+    }
+    for _ in 0..map_len {
+        let Some((key_major, key_len)) = read_cbor_head(meta, &mut pos) else {
+            return false;
+        };
+        if key_major != 3 {
+            return false;
+        }
+        let Some(key_end) = pos.checked_add(key_len) else {
+            return false;
+        };
+        let Some(key_bytes) = meta.get(pos..key_end) else {
+            return false;
+        };
+        let Ok(key) = core::str::from_utf8(key_bytes) else {
+            return false;
+        };
+        pos = key_end;
+
+        let Some((val_major, val_arg)) = read_cbor_head(meta, &mut pos) else {
+            return false;
+        };
+        match key {
+            "ipfs" => {
+                if val_major != 2 || val_arg != 34 {
+                    return false;
+                }
+                let Some(val_end) = pos.checked_add(val_arg) else {
+                    return false;
+                };
+                if meta.get(pos..val_end).is_none() {
+                    return false;
+                }
+                pos = val_end;
+            }
+            "bzzr0" | "bzzr1" => {
+                if val_major != 2 || val_arg != 32 {
+                    return false;
+                }
+                let Some(val_end) = pos.checked_add(val_arg) else {
+                    return false;
+                };
+                if meta.get(pos..val_end).is_none() {
+                    return false;
+                }
+                pos = val_end;
+            }
+            "solc" => {
+                let valid = (val_major == 2 && val_arg == 3)
+                    || (val_major == 3 && (1..=32).contains(&val_arg));
+                if !valid {
+                    return false;
+                }
+                let Some(val_end) = pos.checked_add(val_arg) else {
+                    return false;
+                };
+                let Some(val_bytes) = meta.get(pos..val_end) else {
+                    return false;
+                };
+                if val_major == 3 && core::str::from_utf8(val_bytes).is_err() {
+                    return false;
+                }
+                pos = val_end;
+            }
+            "experimental" => {
+                if val_major != 7 || (val_arg != 20 && val_arg != 21) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    pos == meta.len()
 }
 
 /// Verifies the live intermediate EIP-1967 Beacon contract's runtime bytecode against its pinned
@@ -822,6 +977,7 @@ fn verify_eip1167_clone(
             detail: format!("EIP-1167 clone target {parsed_target} has empty runtime bytecode"),
         });
     }
+    reject_eip7702_impl(parsed_target, impl_bytes, "EIP-1167 clone target")?;
     check_metamorphic(parsed_target, impl_bytes, metamorphic_policy)?;
     let impl_hash = keccak256(impl_bytes);
     let drifted = impl_hash != expected_impl_codehash;
@@ -934,6 +1090,11 @@ fn verify_diamond_facets(
                 ),
             });
         }
+        reject_eip7702_impl(
+            observed.facet_address,
+            &observed.facet_runtime_bytecode,
+            "Diamond facet",
+        )?;
         check_metamorphic(
             observed.facet_address,
             &observed.facet_runtime_bytecode,
@@ -972,6 +1133,21 @@ fn verify_diamond_facets(
         verified_facets,
         requires_reapproval: any_drifted,
     })
+}
+
+fn reject_eip7702_impl(
+    address: Address,
+    bytecode: &[u8],
+    role: &'static str,
+) -> Result<(), RegistryError> {
+    if let Some(delegate) = extract_eip7702_delegate(bytecode) {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            address,
+            detail: format!("{role} {address} has unexpected EIP-7702 delegation to {delegate}"),
+        });
+    }
+    Ok(())
 }
 
 fn check_metamorphic(
@@ -1036,6 +1212,7 @@ fn verify_single_impl(
             detail: format!("proxy implementation {impl_addr} has empty bytecode"),
         });
     }
+    reject_eip7702_impl(impl_addr, impl_bytes, "proxy implementation")?;
     check_metamorphic(impl_addr, impl_bytes, metamorphic_policy)?;
     let actual_impl_hash = keccak256(impl_bytes);
     let drifted = actual_impl_hash != expected_impl_codehash;

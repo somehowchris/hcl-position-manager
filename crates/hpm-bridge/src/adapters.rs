@@ -68,6 +68,17 @@ pub const OP_L2_STANDARD_BRIDGE_PREDEPLOY: Address =
 pub const OP_L2_CROSS_DOMAIN_MESSENGER_PREDEPLOY: Address =
     address!("4200000000000000000000000000000000000007");
 
+/// Canonical native USDC ERC-20 token address per supported EVM chain.
+#[must_use]
+pub const fn canonical_usdc(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::EthereumMainnet => Some(address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")),
+        Chain::Base => Some(address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")),
+        Chain::Optimism => Some(address!("0b2C639c533813f4Aa9D7837CAf62653d097Ff85")),
+        Chain::ArbitrumOne => Some(address!("af88d065e77c8cC2239327C5EDb3A432268e5831")),
+    }
+}
+
 /// Canonical 7-day OP Stack L2 -> L1 fault-proof challenge window in seconds.
 pub const OP_STACK_SEVEN_DAY_CHALLENGE_SECS: u64 = 7 * 24 * 60 * 60;
 
@@ -932,16 +943,39 @@ fn build_across_v3_quote(
     })?;
 
     let mut calls = Vec::with_capacity(2);
-    let (input_token, native_val) = push_erc20_approve_if_needed(
+    let (input_token, native_val) = if let Some(tok) = push_erc20_approve_if_needed(
         &mut calls,
         req.src_asset,
         src_contract.address,
         req.amount_in,
-    )
-    .map_or((Address::ZERO, req.amount_in), |tok| (tok, U256::ZERO));
+    ) {
+        (tok, U256::ZERO)
+    } else {
+        let weth = crate::verifier::canonical_wrapped_native(req.src_chain);
+        if weth.is_zero() {
+            return Err(BridgeError::UnsupportedCorridor {
+                protocol: BridgeProtocol::AcrossV3,
+                src_chain: req.src_chain,
+                dst_chain: req.dst_chain,
+                detail: "no canonical wrapped native token for Across v3 source chain",
+            });
+        }
+        (weth, req.amount_in)
+    };
     let output_token = match req.dst_asset.kind {
         AssetKind::Erc20(tok) => tok,
-        AssetKind::Native => Address::ZERO,
+        AssetKind::Native => {
+            let weth = crate::verifier::canonical_wrapped_native(req.dst_chain);
+            if weth.is_zero() {
+                return Err(BridgeError::UnsupportedCorridor {
+                    protocol: BridgeProtocol::AcrossV3,
+                    src_chain: req.src_chain,
+                    dst_chain: req.dst_chain,
+                    detail: "no canonical wrapped native token for Across v3 destination chain",
+                });
+            }
+            weth
+        }
     };
 
     let deposit_calldata = encode_across_deposit_v3(&AcrossV3DepositParams {
@@ -1014,28 +1048,47 @@ const fn cctp_messenger_ref(chain: Chain) -> Result<VerifiedBridgeContractRef, B
     }
 }
 
+fn require_canonical_usdc_pair(
+    protocol: BridgeProtocol,
+    req: &BridgeQuoteRequest,
+    non_erc20_detail: &'static str,
+    non_usdc_detail: &'static str,
+) -> Result<(Address, Address), BridgeError> {
+    let (AssetKind::Erc20(src_tok), AssetKind::Erc20(dst_tok)) =
+        (req.src_asset.kind, req.dst_asset.kind)
+    else {
+        return Err(BridgeError::UnsupportedCorridor {
+            protocol,
+            src_chain: req.src_chain,
+            dst_chain: req.dst_chain,
+            detail: non_erc20_detail,
+        });
+    };
+    if canonical_usdc(req.src_chain) != Some(src_tok)
+        || canonical_usdc(req.dst_chain) != Some(dst_tok)
+    {
+        return Err(BridgeError::UnsupportedCorridor {
+            protocol,
+            src_chain: req.src_chain,
+            dst_chain: req.dst_chain,
+            detail: non_usdc_detail,
+        });
+    }
+    Ok((src_tok, dst_tok))
+}
+
 fn build_cctp_v2_quote(
     req: &BridgeQuoteRequest,
     params: &BridgeBuildParams,
 ) -> Result<BridgeQuote, BridgeError> {
     let src_contract = cctp_messenger_ref(req.src_chain)?;
     let dst_contract = cctp_messenger_ref(req.dst_chain)?;
-    let AssetKind::Erc20(burn_token) = req.src_asset.kind else {
-        return Err(BridgeError::UnsupportedCorridor {
-            protocol: BridgeProtocol::CctpV2,
-            src_chain: req.src_chain,
-            dst_chain: req.dst_chain,
-            detail: "CCTP v2 bridges native ERC-20 USDC only (not native ETH)",
-        });
-    };
-    if !matches!(req.dst_asset.kind, AssetKind::Erc20(_)) {
-        return Err(BridgeError::UnsupportedCorridor {
-            protocol: BridgeProtocol::CctpV2,
-            src_chain: req.src_chain,
-            dst_chain: req.dst_chain,
-            detail: "CCTP v2 destination asset must be ERC-20 USDC",
-        });
-    }
+    let (burn_token, _dst_token) = require_canonical_usdc_pair(
+        BridgeProtocol::CctpV2,
+        req,
+        "CCTP v2 bridges native ERC-20 USDC only (not native ETH)",
+        "CCTP v2 source and destination assets must be canonical chain-native USDC",
+    )?;
 
     let max_fee = req.amount_in.checked_sub(params.min_amount_out).ok_or(
         BridgeError::QuoteConstraintViolated {
@@ -1138,6 +1191,13 @@ fn build_stargate_v2_quote(
     req: &BridgeQuoteRequest,
     params: &BridgeBuildParams,
 ) -> Result<BridgeQuote, BridgeError> {
+    // Only StargatePoolUSDC contracts are manifest-pinned; fail closed on native ETH or non-USDC!
+    let _ = require_canonical_usdc_pair(
+        BridgeProtocol::StargateV2,
+        req,
+        "manifest-pinned Stargate v2 pools support canonical ERC-20 USDC only (not native ETH)",
+        "Stargate v2 USDC pool rejects non-USDC ERC-20 assets",
+    )?;
     let src_contract = stargate_pool_ref(req.src_chain)?;
     let dst_contract = stargate_pool_ref(req.dst_chain)?;
     let mut calls = Vec::with_capacity(2);
@@ -1626,12 +1686,18 @@ fn build_superchain_erc20_quote(
         src_contract: VerifiedBridgeContractRef {
             chain: req.src_chain,
             address: SUPERCHAIN_TOKEN_BRIDGE_PREDEPLOY,
-            manifest_id: Cow::Borrowed("superchain_token_bridge_base"),
+            manifest_id: Cow::Borrowed(match req.src_chain {
+                Chain::Optimism => "superchain_token_bridge_op",
+                _ => "superchain_token_bridge_base",
+            }),
         },
         dst_contract: VerifiedBridgeContractRef {
             chain: req.dst_chain,
             address: SUPERCHAIN_TOKEN_BRIDGE_PREDEPLOY,
-            manifest_id: Cow::Borrowed("superchain_token_bridge_base"),
+            manifest_id: Cow::Borrowed(match req.dst_chain {
+                Chain::Optimism => "superchain_token_bridge_op",
+                _ => "superchain_token_bridge_base",
+            }),
         },
         amount_in: req.amount_in,
         expected_amount_out: params.expected_amount_out,

@@ -20,15 +20,13 @@
 //! | recipient | `NativeArg`, and the address must be the holder |
 //! | code identity | `SimulationGateOnly(CodeIdentityOnEoa)`; a call target without a pin, or two identities for one address, is refused |
 //!
-//! **What "native argument" checks.** A [`BoundCall`] carries exact calldata but no ABI, so the
-//! argument an [`ArgPath`] names cannot be located here. A `NativeArg` mode is assigned when the
-//! bound is non-vacuous (a minimum of zero, a maximum of `U256::MAX`, a deadline after the round
-//! deadline and a recipient other than the holder are vacuous) and its value appears as a
-//! 32-byte ABI word of the calldata. The word check is a necessary condition only: it catches a
-//! bound that disagrees with the bytes, not a value that sits in another argument, so a
-//! vacuous argument (a min-out of zero, a deadline of `2²⁵⁶ − 1`, a foreign recipient) passes
-//! when the declared value happens to equal another word. The gate simulation measures what
-//! each step actually does (§5.9).
+//! **What "native argument" checks.** A `NativeArg` mode is assigned only when the bound is
+//! non-vacuous (a minimum of zero, a maximum of `U256::MAX`, a deadline after the round deadline
+//! and a recipient other than the holder are vacuous), the call's parameter [`AbiShape`] is
+//! provided, and decoding the call's ABI-encoded arguments at the exact [`ArgPath`] yields the
+//! bound's exact scalar value and canonical type (`uintN` for amounts/deadlines, `address` for
+//! recipients). A missing ABI shape, unknown path, truncated payload, dirty padding bits, or value
+//! sitting in a different argument fails closed with [`Unenforceable::NotInCalldata`].
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -38,8 +36,9 @@ use std::fmt;
 use alloy_primitives::{Address, U256};
 use hpm_domain::{AccountStack, AssetId, AssetKind};
 use hpm_execution_ir::model::{
-    ApprovalSpec, ArgPath, BalanceCheckSpec, BoundCall, BoundKind, BoundSource, CodeIdentity,
-    DeclaredBound, EnforcementMode, RateKind, SimOnlyReason, StepBound, YieldClass, YieldClassMap,
+    AbiScalar, AbiShape, ApprovalSpec, ArgPath, ArgStep, BalanceCheckSpec, BoundCall, BoundKind,
+    BoundSource, CodeIdentity, DeclaredBound, EnforcementMode, RateKind, SimOnlyReason, StepBound,
+    YieldClass, YieldClassMap,
 };
 
 use crate::approval_allowance;
@@ -90,6 +89,9 @@ pub enum Unenforceable {
     /// The balance check's floor does not guarantee the minimum over the balance before the
     /// batch.
     FloorBelowBound,
+    /// A single call declares duplicate `MaxSpent` bounds for the same asset, which would inflate
+    /// approval consumption caps.
+    DuplicateBound,
 }
 
 impl fmt::Display for Unenforceable {
@@ -100,7 +102,7 @@ impl fmt::Display for Unenforceable {
             Self::Vacuous => "the bound is vacuous",
             Self::DeadlineMismatch => "the deadline is not the approval's expiry",
             Self::ForeignRecipient => "the recipient is not the holder",
-            Self::NotInCalldata => "the bound's value is not in the calldata",
+            Self::NotInCalldata => "the bound's value does not match the decoded ABI argument",
             Self::RateNotFixed => "the protocol rate is not declared fixed",
             Self::TargetNotManifestPinned => "the target is not manifest-pinned",
             Self::MarketNeedsArgument => "a market step needs a native argument",
@@ -110,12 +112,16 @@ impl fmt::Display for Unenforceable {
             Self::ApprovalExceedsBound => "the approval exceeds the bound",
             Self::AllowanceMayChange => "a call to the token may change the allowance first",
             Self::FloorBelowBound => "the balance floor does not guarantee the minimum",
+            Self::DuplicateBound => "the call declares duplicate max-spent bounds for one asset",
         })
     }
 }
 
 /// Assigns one enforcement mode to every bound of `call` (§6.1).
 ///
+/// `abi_shape` is the parameter tuple [`AbiShape`] of `call` used to decode `NativeArg` bounds at
+/// their exact [`ArgPath`] (pass `None` only when `call` has no `BoundSource::Arg` bounds; any
+/// `BoundSource::Arg` bound without an ABI shape fails closed with `NotInCalldata`).
 /// `deadline` is the round deadline (the approval's expiry): every declared deadline must equal
 /// it, and it is the engine's own deadline bound of a step whose provider declares none.
 /// `guard` is the decoded guard of a Safe batch; a sequential holder has none. Returns the
@@ -135,12 +141,15 @@ impl fmt::Display for Unenforceable {
 pub fn assign_enforcement(
     stack: &AccountStack,
     call: &BoundCall,
+    abi_shape: Option<&AbiShape>,
     classes: &YieldClassMap,
     guard: Option<&DecodedGuardDetails>,
     deadline: u64,
 ) -> Result<Vec<StepBound>, RoundLoweringError> {
     match (stack, guard) {
-        (AccountStack::Eoa(eoa), None) => assign_eoa(eoa.address, call, classes, deadline),
+        (AccountStack::Eoa(eoa), None) => {
+            assign_eoa(eoa.address, call, abi_shape, classes, deadline)
+        }
         (AccountStack::Eoa(_), Some(_)) => Err(RoundLoweringError::UnsupportedLayering(
             Layering::GuardOnSequentialHolder,
         )),
@@ -154,12 +163,14 @@ pub fn assign_enforcement(
 pub(crate) fn assign_eoa(
     holder: Address,
     call: &BoundCall,
+    abi_shape: Option<&AbiShape>,
     classes: &YieldClassMap,
     round_deadline: u64,
 ) -> Result<Vec<StepBound>, RoundLoweringError> {
     EoaStep {
         holder,
         call,
+        abi_shape,
         classes,
         round_deadline,
     }
@@ -277,6 +288,9 @@ fn allowance_cap(
         .and_then(approval_allowance)
         .filter(|_| governing.index == approval_call)
         .ok_or(Unenforceable::ApprovalMissing)?;
+    if allowance == U256::MAX {
+        return Err(Unenforceable::Vacuous);
+    }
     if between
         .iter()
         .any(|call| call.target == token && call.approval.is_none())
@@ -294,13 +308,15 @@ fn allowance_cap(
 ///
 /// The consumers of `calls[a]`'s approval are the later calls to its spender, up to the next
 /// approval of the same token and spender; together their declared max-spent bounds of the
-/// token cap the approval. A revocation (zero) always passes. Allowances set by an earlier plan
-/// are outside the round and stay with flow and the gate.
+/// token cap the approval. Unlimited (`U256::MAX`) approvals, duplicate `(call, asset)` max-spent
+/// entries, and `U256` summation overflows are unconditionally rejected fail-closed. A revocation
+/// (zero) always passes. Allowances set by an earlier plan are outside the round and stay with
+/// flow and the gate.
 ///
 /// # Errors
 ///
-/// Returns [`RoundLoweringError::UnenforceableBound`] (`E7100`, `ApprovalExceedsBound`) on the
-/// first approval above its consumers' total, with that total as the bound.
+/// Returns [`RoundLoweringError::UnenforceableBound`] (`E7100`) on any unlimited approval,
+/// duplicate consumer bound, summation overflow, or approval exceeding its consumers' total.
 pub(crate) fn verify_exact_approvals(calls: &[BoundCall]) -> Result<(), RoundLoweringError> {
     for (position, call) in calls.iter().enumerate() {
         let Some((spec, allowance)) = call
@@ -311,8 +327,18 @@ pub(crate) fn verify_exact_approvals(calls: &[BoundCall]) -> Result<(), RoundLow
             continue;
         };
         let asset = AssetId::erc20(call.chain, spec.token);
+        if allowance == U256::MAX {
+            return Err(refuse(
+                call.index,
+                BoundKind::MaxSpent {
+                    asset,
+                    amount: U256::MAX,
+                },
+                Unenforceable::Vacuous,
+            ));
+        }
         let later = calls.get(position.saturating_add(1)..).unwrap_or_default();
-        let consumed = consumed_under(later, spec, asset);
+        let consumed = consumed_under(call.index, later, spec, asset)?;
         if allowance > consumed {
             return Err(refuse(
                 call.index,
@@ -329,25 +355,55 @@ pub(crate) fn verify_exact_approvals(calls: &[BoundCall]) -> Result<(), RoundLow
 
 /// The total of `asset` the consumers of the approval `spec` may spend: the declared max-spent
 /// bounds of the calls to its spender among `later`, up to the next approval of the same pair.
-fn consumed_under(later: &[BoundCall], spec: &ApprovalSpec, asset: AssetId) -> U256 {
-    later
-        .iter()
-        .take_while(|call| {
-            !call
-                .approval
-                .as_ref()
-                .is_some_and(|next| next.token == spec.token && next.spender == spec.spender)
-        })
-        .filter(|call| call.target == spec.spender)
-        .flat_map(|call| &call.bounds)
-        .filter_map(|declared| match declared.kind {
-            BoundKind::MaxSpent {
+///
+/// Rejects duplicate `MaxSpent` entries for `(call, asset)` and fails closed on `U256` addition
+/// overflow instead of saturating to `U256::MAX`.
+fn consumed_under(
+    approval_call: u16,
+    later: &[BoundCall],
+    spec: &ApprovalSpec,
+    asset: AssetId,
+) -> Result<U256, RoundLoweringError> {
+    let mut total = U256::ZERO;
+    for call in later.iter().take_while(|call| {
+        !call
+            .approval
+            .as_ref()
+            .is_some_and(|next| next.token == spec.token && next.spender == spec.spender)
+    }) {
+        if call.target != spec.spender {
+            continue;
+        }
+        let mut seen_for_call = false;
+        for declared in &call.bounds {
+            if let BoundKind::MaxSpent {
                 asset: spent,
                 amount,
-            } if spent == asset => Some(amount),
-            _ => None,
-        })
-        .fold(U256::ZERO, U256::saturating_add)
+            } = declared.kind
+                && spent == asset
+            {
+                if seen_for_call {
+                    return Err(refuse(
+                        call.index,
+                        BoundKind::MaxSpent { asset, amount },
+                        Unenforceable::DuplicateBound,
+                    ));
+                }
+                seen_for_call = true;
+                total = total.checked_add(amount).ok_or_else(|| {
+                    refuse(
+                        approval_call,
+                        BoundKind::MaxSpent {
+                            asset,
+                            amount: U256::MAX,
+                        },
+                        Unenforceable::ApprovalExceedsBound,
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// Short name of a bound kind, for messages.
@@ -374,6 +430,7 @@ fn refuse(call: u16, bound: BoundKind, reason: Unenforceable) -> RoundLoweringEr
 struct EoaStep<'a> {
     holder: Address,
     call: &'a BoundCall,
+    abi_shape: Option<&'a AbiShape>,
     classes: &'a YieldClassMap,
     round_deadline: u64,
 }
@@ -468,7 +525,9 @@ impl EoaStep<'_> {
         }
         match (asset.kind, by) {
             (AssetKind::Native, BoundSource::TxValue) => Err(Unenforceable::TxValueMode),
-            (AssetKind::Erc20(_), BoundSource::Arg { path }) => self.native_arg(path, amount),
+            (AssetKind::Erc20(_), BoundSource::Arg { path }) => {
+                self.native_arg(path, ExpectedArg::Uint(amount))
+            }
             (AssetKind::Erc20(_), BoundSource::Allowance { approval_call }) => {
                 Ok(EnforcementMode::Allowance {
                     approval_call: *approval_call,
@@ -500,7 +559,7 @@ impl EoaStep<'_> {
             return Err(Unenforceable::Vacuous);
         }
         match by {
-            BoundSource::Arg { path } => self.native_arg(path, amount),
+            BoundSource::Arg { path } => self.native_arg(path, ExpectedArg::Uint(amount)),
             BoundSource::None => without_argument,
             BoundSource::TxValue | BoundSource::Allowance { .. } => {
                 Err(Unenforceable::SourceMismatch)
@@ -523,7 +582,7 @@ impl EoaStep<'_> {
             Ordering::Equal => {}
         }
         match by {
-            BoundSource::Arg { path } => self.native_arg(path, U256::from(unix)),
+            BoundSource::Arg { path } => self.native_arg(path, ExpectedArg::Uint(U256::from(unix))),
             BoundSource::None => no_deadline_argument(pricing),
             BoundSource::TxValue | BoundSource::Allowance { .. } => {
                 Err(Unenforceable::SourceMismatch)
@@ -552,9 +611,7 @@ impl EoaStep<'_> {
             return Err(Unenforceable::ForeignRecipient);
         }
         match by {
-            BoundSource::Arg { path } => {
-                self.native_arg(path, U256::from_be_bytes(address.into_word().0))
-            }
+            BoundSource::Arg { path } => self.native_arg(path, ExpectedArg::Address(address)),
             BoundSource::TxValue | BoundSource::Allowance { .. } | BoundSource::None => {
                 Err(Unenforceable::SourceMismatch)
             }
@@ -644,9 +701,17 @@ impl EoaStep<'_> {
         }
     }
 
-    /// `NativeArg` when `value` is an ABI word of the calldata (a necessary condition).
-    fn native_arg(&self, path: &ArgPath, value: U256) -> Result<EnforcementMode, Unenforceable> {
-        if carries_word(&self.call.calldata, value) {
+    /// `NativeArg` when `self.abi_shape` is present and decoding `self.call.calldata[4..]` at the
+    /// exact `path` yields `expected` with canonical ABI typing and zero dirty padding bits.
+    fn native_arg(
+        &self,
+        path: &ArgPath,
+        expected: ExpectedArg,
+    ) -> Result<EnforcementMode, Unenforceable> {
+        let Some(shape) = self.abi_shape else {
+            return Err(Unenforceable::NotInCalldata);
+        };
+        if matches_arg_at_path(&self.call.calldata, shape, path, expected) {
             Ok(EnforcementMode::NativeArg {
                 call: self.call.index,
                 path: path.clone(),
@@ -753,36 +818,427 @@ fn bounds_yield(bounds: &[StepBound], asset: AssetId, class: YieldClass) -> bool
     }
 }
 
-/// Whether `value` is one of the 32-byte ABI words after the selector of `calldata`.
-///
-/// Every head word, tuple member and word of a dynamic array sits at a 32-byte boundary after
-/// the selector. Calldata nested in a `bytes` argument (a multicall's inner call) starts with
-/// its own 4-byte selector, so its words sit off that grid and are not found: such a bound is
-/// refused (`NotInCalldata`), which fails closed.
-fn carries_word(calldata: &[u8], value: U256) -> bool {
-    let word = value.to_be_bytes::<32>();
-    calldata
-        .get(4..)
-        .is_some_and(|args| args.as_chunks::<32>().0.contains(&word))
+/// Expected scalar value and canonical ABI kind for an exact `NativeArg` decoding check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedArg {
+    /// Unsigned integer (`uint8`..=`uint256`).
+    Uint(U256),
+    /// 20-byte EVM `address` with 12 leading zero padding bytes.
+    Address(Address),
+}
+
+/// Maximum nesting depth permitted for an [`AbiShape`] during ABI decoding.
+const MAX_ABI_SHAPE_DEPTH: usize = 32;
+
+/// Validates `shape` structurally (scalar bit/byte widths and nesting depth).
+fn validate_abi_shape(shape: &AbiShape, depth: usize) -> bool {
+    if depth > MAX_ABI_SHAPE_DEPTH {
+        return false;
+    }
+    match shape {
+        AbiShape::Scalar(scalar) => match scalar {
+            AbiScalar::Bool | AbiScalar::Address | AbiScalar::Bytes | AbiScalar::String => true,
+            AbiScalar::Uint(bits) | AbiScalar::Int(bits) => {
+                (8..=256).contains(bits) && bits.is_multiple_of(8)
+            }
+            AbiScalar::FixedBytes(bytes) => (1..=32).contains(bytes),
+        },
+        AbiShape::Tuple(fields) => fields
+            .iter()
+            .all(|(_, field)| validate_abi_shape(field, depth.saturating_add(1))),
+        AbiShape::Array(inner) | AbiShape::FixedArray(inner, _) => {
+            validate_abi_shape(inner, depth.saturating_add(1))
+        }
+    }
+}
+
+/// Whether `shape` is dynamic under the Solidity ABI specification.
+fn abi_is_dynamic(shape: &AbiShape) -> bool {
+    match shape {
+        AbiShape::Scalar(AbiScalar::Bytes | AbiScalar::String) | AbiShape::Array(_) => true,
+        AbiShape::Scalar(_) => false,
+        AbiShape::FixedArray(inner, len) => *len > 0 && abi_is_dynamic(inner),
+        AbiShape::Tuple(fields) => fields.iter().any(|(_, field)| abi_is_dynamic(field)),
+    }
+}
+
+/// Byte size of `shape`'s head slot inside an enclosing tuple or array (32 for dynamic types,
+/// or the exact static byte width for static types).
+fn abi_head_size(shape: &AbiShape) -> Option<usize> {
+    if abi_is_dynamic(shape) {
+        return Some(32);
+    }
+    match shape {
+        AbiShape::Scalar(_) | AbiShape::Array(_) => Some(32),
+        AbiShape::FixedArray(inner, len) => abi_head_size(inner)?.checked_mul(usize::from(*len)),
+        AbiShape::Tuple(fields) => {
+            let mut total = 0_usize;
+            for (_, field) in fields {
+                total = total.checked_add(abi_head_size(field)?)?;
+            }
+            Some(total)
+        }
+    }
+}
+
+/// Decodes a 32-byte big-endian ABI word at `offset` as a `usize` offset/length.
+fn read_abi_usize(args: &[u8], offset: usize) -> Option<usize> {
+    let end = offset.checked_add(32)?;
+    let word = args.get(offset..end)?;
+    let value = U256::from_be_slice(word);
+    usize::try_from(value).ok()
+}
+
+/// Dereferences a dynamic child's relative offset against `base`, or returns `child_head` for a
+/// static child.
+fn resolve_child_body(
+    args: &[u8],
+    base: usize,
+    child_head: usize,
+    child_shape: &AbiShape,
+) -> Option<usize> {
+    if abi_is_dynamic(child_shape) {
+        let rel_off = read_abi_usize(args, child_head)?;
+        let target = base.checked_add(rel_off)?;
+        (target <= args.len()).then_some(target)
+    } else {
+        Some(child_head)
+    }
+}
+
+/// Resolves one step of `path` inside a container (`Tuple`, `FixedArray`, or `Array`), returning
+/// the child shape and the start offset of the child's body in `args`.
+fn step_abi_container<'a>(
+    args: &[u8],
+    container: &'a AbiShape,
+    body_start: usize,
+    step: ArgStep<'_>,
+) -> Option<(&'a AbiShape, usize)> {
+    match container {
+        AbiShape::Tuple(fields) => {
+            let total_head = abi_head_size_tuple(fields)?;
+            if body_start.checked_add(total_head)? > args.len() {
+                return None;
+            }
+            let idx = match step {
+                ArgStep::Field(name) => {
+                    let mut matched = None;
+                    for (i, (field_name, _)) in fields.iter().enumerate() {
+                        if field_name.as_deref() == Some(name) {
+                            if matched.is_some() {
+                                return None;
+                            }
+                            matched = Some(i);
+                        }
+                    }
+                    matched?
+                }
+                ArgStep::Index(i) => {
+                    let idx = usize::try_from(i).ok()?;
+                    (idx < fields.len()).then_some(idx)?
+                }
+            };
+            let mut rel_head = 0_usize;
+            for (_, field) in fields.get(..idx)? {
+                rel_head = rel_head.checked_add(abi_head_size(field)?)?;
+            }
+            let child_head = body_start.checked_add(rel_head)?;
+            let child_shape = &fields.get(idx)?.1;
+            let next_body = resolve_child_body(args, body_start, child_head, child_shape)?;
+            Some((child_shape, next_body))
+        }
+        AbiShape::FixedArray(inner, len) => {
+            let ArgStep::Index(i) = step else {
+                return None;
+            };
+            let idx = usize::try_from(i).ok()?;
+            let count = usize::from(*len);
+            if idx >= count {
+                return None;
+            }
+            let elem_head_sz = abi_head_size(inner)?;
+            if body_start.checked_add(elem_head_sz.checked_mul(count)?)? > args.len() {
+                return None;
+            }
+            let child_head = body_start.checked_add(elem_head_sz.checked_mul(idx)?)?;
+            let next_body = resolve_child_body(args, body_start, child_head, inner)?;
+            Some((inner.as_ref(), next_body))
+        }
+        AbiShape::Array(inner) => {
+            let ArgStep::Index(i) = step else {
+                return None;
+            };
+            let idx = usize::try_from(i).ok()?;
+            let array_len = read_abi_usize(args, body_start)?;
+            if idx >= array_len {
+                return None;
+            }
+            let elems_base = body_start.checked_add(32)?;
+            let elem_head_sz = abi_head_size(inner)?;
+            if elems_base.checked_add(elem_head_sz.checked_mul(array_len)?)? > args.len() {
+                return None;
+            }
+            let child_head = elems_base.checked_add(elem_head_sz.checked_mul(idx)?)?;
+            let next_body = resolve_child_body(args, elems_base, child_head, inner)?;
+            Some((inner.as_ref(), next_body))
+        }
+        AbiShape::Scalar(_) => None,
+    }
+}
+
+/// Total head size of a tuple's inline parameter head table (ignoring whether the tuple itself is
+/// dynamic, because its members' heads start at its body).
+fn abi_head_size_tuple(fields: &[(Option<String>, AbiShape)]) -> Option<usize> {
+    let mut total = 0_usize;
+    for (_, field) in fields {
+        total = total.checked_add(abi_head_size(field)?)?;
+    }
+    Some(total)
+}
+
+/// Decodes `calldata[4..]` strictly according to `shape` at exact `path` and verifies canonical
+/// scalar equality against `expected`.
+fn matches_arg_at_path(
+    calldata: &[u8],
+    shape: &AbiShape,
+    path: &ArgPath,
+    expected: ExpectedArg,
+) -> bool {
+    let Some(args) = calldata.get(4..) else {
+        return false;
+    };
+    if !matches!(shape, AbiShape::Tuple(_)) || !validate_abi_shape(shape, 0) {
+        return false;
+    }
+    let mut cur_shape = shape;
+    let mut body_start = 0_usize;
+    let mut stepped = false;
+    for step in path.steps() {
+        let Some((next_shape, next_body)) = step_abi_container(args, cur_shape, body_start, step)
+        else {
+            return false;
+        };
+        cur_shape = next_shape;
+        body_start = next_body;
+        stepped = true;
+    }
+    if !stepped {
+        return false;
+    }
+    let AbiShape::Scalar(scalar) = *cur_shape else {
+        return false;
+    };
+    let Some(end) = body_start.checked_add(32) else {
+        return false;
+    };
+    let Some(word) = args.get(body_start..end) else {
+        return false;
+    };
+    match (scalar, expected) {
+        (AbiScalar::Uint(bits), ExpectedArg::Uint(target)) => {
+            let observed = U256::from_be_slice(word);
+            if bits < 256
+                && observed
+                    .checked_shr(usize::from(bits))
+                    .is_some_and(|hi| !hi.is_zero())
+            {
+                return false;
+            }
+            observed == target
+        }
+        (AbiScalar::Address, ExpectedArg::Address(target)) => {
+            word.get(..12) == Some([0_u8; 12].as_slice())
+                && word.get(12..32) == Some(target.as_slice())
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::address;
+    use alloy_sol_types::{SolCall, sol};
+
     use super::*;
 
+    sol! {
+        struct DynamicSwapParams {
+            bytes path;
+            address recipient;
+            uint256 deadline;
+            uint256 amountIn;
+            uint256 amountOutMinimum;
+        }
+        struct BatchLeg {
+            bytes data;
+            uint128 minOut;
+        }
+        function exactInput(DynamicSwapParams params) external returns (uint256);
+        function batchSwap(BatchLeg[] legs) external;
+    }
+
     #[test]
-    fn enforcement_word_search_is_word_aligned() {
+    fn abi_path_decoder_rejects_same_value_in_wrong_argument_slot() {
+        let shape = AbiShape::Tuple(vec![
+            (
+                Some("amountIn".to_owned()),
+                AbiShape::Scalar(AbiScalar::Uint(256)),
+            ),
+            (
+                Some("minOut".to_owned()),
+                AbiShape::Scalar(AbiScalar::Uint(256)),
+            ),
+            (
+                Some("recipient".to_owned()),
+                AbiShape::Scalar(AbiScalar::Address),
+            ),
+            (
+                Some("deadline".to_owned()),
+                AbiShape::Scalar(AbiScalar::Uint(256)),
+            ),
+        ]);
+        let holder = address!("00000000000000000000000000000000000000a0");
         let mut calldata = vec![0xaa, 0xbb, 0xcc, 0xdd];
-        calldata.extend_from_slice(&U256::from(7_u8).to_be_bytes::<32>());
-        calldata.extend_from_slice(&U256::from(9_u8).to_be_bytes::<32>());
-        assert!(carries_word(&calldata, U256::from(7_u8)), "first word");
-        assert!(carries_word(&calldata, U256::from(9_u8)), "second word");
-        assert!(!carries_word(&calldata, U256::from(8_u8)), "absent value");
-        let shifted = calldata.get(1..).unwrap_or_default();
+        // amountIn = 95, minOut = 0, recipient = holder, deadline = U256::MAX
+        calldata.extend_from_slice(&U256::from(95_u8).to_be_bytes::<32>());
+        calldata.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+        calldata.extend_from_slice(holder.into_word().as_slice());
+        calldata.extend_from_slice(&U256::MAX.to_be_bytes::<32>());
+
+        let amount_in_path = ArgPath::new("amountIn").expect("valid path");
+        let min_out_path = ArgPath::new("minOut").expect("valid path");
+        let deadline_path = ArgPath::new("deadline").expect("valid path");
+        let recipient_path = ArgPath::new("recipient").expect("valid path");
+
+        assert!(matches_arg_at_path(
+            &calldata,
+            &shape,
+            &amount_in_path,
+            ExpectedArg::Uint(U256::from(95_u8)),
+        ));
         assert!(
-            !carries_word(shifted, U256::from(9_u8)),
-            "a value off the word grid is not an argument"
+            !matches_arg_at_path(
+                &calldata,
+                &shape,
+                &min_out_path,
+                ExpectedArg::Uint(U256::from(95_u8)),
+            ),
+            "minOut=0 must NOT pass even though amountIn=95 is another 32-byte word"
         );
-        assert!(!carries_word(&[0x01], U256::ZERO), "no selector, no words");
+        assert!(
+            !matches_arg_at_path(
+                &calldata,
+                &shape,
+                &deadline_path,
+                ExpectedArg::Uint(U256::from(95_u8)),
+            ),
+            "deadline=MAX must NOT pass even though amountIn equals the declared value"
+        );
+        assert!(matches_arg_at_path(
+            &calldata,
+            &shape,
+            &recipient_path,
+            ExpectedArg::Address(holder),
+        ));
+        assert!(
+            !matches_arg_at_path(
+                &calldata,
+                &shape,
+                &recipient_path,
+                ExpectedArg::Uint(U256::from_be_bytes(holder.into_word().0)),
+            ),
+            "address scalar must not match Uint bound"
+        );
+    }
+
+    #[test]
+    fn abi_path_decoder_handles_dynamic_structs_and_dynamic_arrays() {
+        let holder = address!("00000000000000000000000000000000000000a0");
+        let encoded_struct = exactInputCall {
+            params: DynamicSwapParams {
+                path: vec![0x01, 0x02, 0x03].into(),
+                recipient: holder,
+                deadline: U256::from(1_794_001_800_u64),
+                amountIn: U256::from(1_000_u64),
+                amountOutMinimum: U256::from(950_u64),
+            },
+        }
+        .abi_encode();
+        let struct_shape = AbiShape::Tuple(vec![(
+            Some("params".to_owned()),
+            AbiShape::Tuple(vec![
+                (Some("path".to_owned()), AbiShape::Scalar(AbiScalar::Bytes)),
+                (
+                    Some("recipient".to_owned()),
+                    AbiShape::Scalar(AbiScalar::Address),
+                ),
+                (
+                    Some("deadline".to_owned()),
+                    AbiShape::Scalar(AbiScalar::Uint(256)),
+                ),
+                (
+                    Some("amountIn".to_owned()),
+                    AbiShape::Scalar(AbiScalar::Uint(256)),
+                ),
+                (
+                    Some("amountOutMinimum".to_owned()),
+                    AbiShape::Scalar(AbiScalar::Uint(256)),
+                ),
+            ]),
+        )]);
+        assert!(matches_arg_at_path(
+            &encoded_struct,
+            &struct_shape,
+            &ArgPath::new("params.amountOutMinimum").expect("path"),
+            ExpectedArg::Uint(U256::from(950_u64)),
+        ));
+        assert!(!matches_arg_at_path(
+            &encoded_struct,
+            &struct_shape,
+            &ArgPath::new("params.amountOutMinimum").expect("path"),
+            ExpectedArg::Uint(U256::from(1_000_u64)),
+        ));
+        assert!(matches_arg_at_path(
+            &encoded_struct,
+            &struct_shape,
+            &ArgPath::new("params.recipient").expect("path"),
+            ExpectedArg::Address(holder),
+        ));
+
+        let encoded_array = batchSwapCall {
+            legs: vec![
+                BatchLeg {
+                    data: vec![0xaa, 0xbb].into(),
+                    minOut: 111,
+                },
+                BatchLeg {
+                    data: vec![0xcc, 0xdd, 0xee].into(),
+                    minOut: 222,
+                },
+            ],
+        }
+        .abi_encode();
+        let array_shape = AbiShape::Tuple(vec![(
+            Some("legs".to_owned()),
+            AbiShape::Array(Box::new(AbiShape::Tuple(vec![
+                (Some("data".to_owned()), AbiShape::Scalar(AbiScalar::Bytes)),
+                (
+                    Some("minOut".to_owned()),
+                    AbiShape::Scalar(AbiScalar::Uint(128)),
+                ),
+            ]))),
+        )]);
+        assert!(matches_arg_at_path(
+            &encoded_array,
+            &array_shape,
+            &ArgPath::new("legs[1].minOut").expect("path"),
+            ExpectedArg::Uint(U256::from(222_u64)),
+        ));
+        assert!(!matches_arg_at_path(
+            &encoded_array,
+            &array_shape,
+            &ArgPath::new("legs[1].minOut").expect("path"),
+            ExpectedArg::Uint(U256::from(111_u64)),
+        ));
     }
 }

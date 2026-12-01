@@ -800,21 +800,36 @@ impl EphemeralAnvilHarness {
         self.writes.require_usable()?;
         let start = Instant::now();
         loop {
-            let maybe: Result<Option<TransactionReceipt>, LinkError> = self
-                .link
-                .request(NodeMethod::GetTransactionReceipt, (tx_hash,))
-                .await;
+            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+                return Err(ForkProofError::Timeout {
+                    detail: format!("timed out waiting for receipt of tx {tx_hash}"),
+                });
+            };
+            let Ok(maybe) = tokio::time::timeout(
+                remaining,
+                self.link.request::<_, Option<TransactionReceipt>>(
+                    NodeMethod::GetTransactionReceipt,
+                    (tx_hash,),
+                ),
+            )
+            .await
+            else {
+                self.node.require_running()?;
+                return Err(ForkProofError::Timeout {
+                    detail: format!("timed out waiting for receipt of tx {tx_hash}"),
+                });
+            };
             self.node.require_running()?;
             if let Some(receipt) = maybe? {
                 self.writes.settled(tx_hash);
                 return Ok(receipt);
             }
-            if start.elapsed() >= timeout {
+            let Some(sleep_rem) = timeout.checked_sub(start.elapsed()) else {
                 return Err(ForkProofError::Timeout {
                     detail: format!("timed out waiting for receipt of tx {tx_hash}"),
                 });
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            tokio::time::sleep(Duration::from_millis(25).min(sleep_rem)).await;
         }
     }
 
@@ -1437,10 +1452,23 @@ impl EphemeralAnvilHarness {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         loop {
-            if let Ok(head) = self
-                .erpc
-                .fetch_snapshot_header(self.chain, BlockNumberOrTag::Latest)
-                .await
+            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+                if let Some(status) = self.node.exit_status()? {
+                    return self.exited_early(status);
+                }
+                return Err(ForkProofError::Timeout {
+                    detail: format!(
+                        "ephemeral anvil pid {} on port {port} listens but did not serve a header within {timeout:?}",
+                        self.node.pid()
+                    ),
+                });
+            };
+            if let Ok(Ok(head)) = tokio::time::timeout(
+                remaining,
+                self.erpc
+                    .fetch_snapshot_header(self.chain, BlockNumberOrTag::Latest),
+            )
+            .await
             {
                 if let Some(status) = self.node.exit_status()? {
                     return self.exited_early(status);
@@ -1451,15 +1479,15 @@ impl EphemeralAnvilHarness {
             if let Some(status) = self.node.exit_status()? {
                 return self.exited_early(status);
             }
-            if start.elapsed() >= timeout {
+            let Some(sleep_rem) = timeout.checked_sub(start.elapsed()) else {
                 return Err(ForkProofError::Timeout {
                     detail: format!(
                         "ephemeral anvil pid {} on port {port} listens but did not serve a header within {timeout:?}",
                         self.node.pid()
                     ),
                 });
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            tokio::time::sleep(Duration::from_millis(20).min(sleep_rem)).await;
         }
     }
 
