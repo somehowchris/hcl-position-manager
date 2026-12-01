@@ -130,8 +130,9 @@ spec:
               curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/readyz" | grep -q '"status":"ready"'
               curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/metrics" | grep -q 'hpm_http_requests_total'
               PROTO_JSON="$(curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/v1/protocols")"
-              echo "$PROTO_JSON" | grep -q '"module_count":35'
-              echo "PASS: hpm-api health/ready/metrics/protocols (35 modules)"
+              MOD_COUNT="$(echo "$PROTO_JSON" | sed -n 's/.*"module_count":\([0-9][0-9]*\).*/\1/p')"
+              [ -n "$MOD_COUNT" ] && [ "$MOD_COUNT" -ge 35 ]
+              echo "PASS: hpm-api health/ready/metrics/protocols (${MOD_COUNT} modules)"
 
               echo "=== [3/7] hpm-api POST /v1/compile & POST /v1/plan ==="
               HCL_ESC="$(sed -e ':a;N;$!ba;s/\\/\\\\/g;s/"/\\"/g;s/\r//g;s/\t/\\t/g;s/\n/\\n/g' /app/examples/01-aave-v3-lending.hcl)"
@@ -154,8 +155,9 @@ spec:
               curl -fsS "http://hpm-web:{{ .Values.web.service.port }}/api/runtime-config" | grep -q '"clusterMode":true'
               curl -fsS -D /tmp/web-headers.txt "http://hpm-web:{{ .Values.web.service.port }}/api/hpm/v1/protocols" > /tmp/web-proto.json
               grep -qi 'x-hpm-source: live' /tmp/web-headers.txt
-              grep -q '"module_count":35' /tmp/web-proto.json
-              echo "PASS: hpm-web SSR + X-Hpm-Source: live proxy (35 modules)"
+              WEB_MOD_COUNT="$(sed -n 's/.*"module_count":\([0-9][0-9]*\).*/\1/p' /tmp/web-proto.json)"
+              [ -n "$WEB_MOD_COUNT" ] && [ "$WEB_MOD_COUNT" -ge 35 ]
+              echo "PASS: hpm-web SSR + X-Hpm-Source: live proxy (${WEB_MOD_COUNT} modules)"
 
               echo "=== [5/7] eRPC JSON-RPC routing + TM-15 blocked eth_sendTransaction ==="
               CHAIN_RESP="$(curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/1" \

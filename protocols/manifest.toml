@@ -318,3 +318,21 @@ version = "1.0.0"
 sha256 = "5833311c9c54acd6e524566d31217e860e3e02842f891263c523a9539df41c2c"
 depends_on = ["protocols/archetypes/erc4626_vault.hcl", "protocols/archetypes/lending_aave.hcl", "protocols/archetypes/liquid_staking.hcl", "protocols/archetypes/stableswap_dex.hcl", "protocols/archetypes/weighted_dex.hcl", "protocols/archetypes/clmm_dex.hcl"]
 protocols = ["moonwell_metamorpho", "metamorpho", "curve_cryptoswap", "balancer_v2", "spark", "compound_v3", "fluid", "euler_v2", "sky", "ethena", "etherfi", "rocket_pool", "coinbase_wrapped", "usual", "lombard", "convex", "aura", "yearn_v3", "frax", "silo", "gearbox", "maverick_v2", "pancakeswap_v3", "sushiswap", "seamless", "extra_finance", "curve_llamalend", "gyroscope", "across_v3", "cctp_v2", "stargate_v2", "chainlink_ccip", "everclear", "relay", "hyperlane", "superchain_erc20", "op_stack_native_bridge"]
+
+[[modules]]
+id = "provider_aave_v3"
+kind = "provider"
+path = "protocols/aave_v3/provider.hcl"
+version = "2.0.0"
+sha256 = "4b89f1c52d966bbc309c54272a103c72f66bc143804acebbe3de44c786d5002d"
+depends_on = []
+protocols = ["aave_v3"]
+
+[[modules]]
+id = "provider_erc4626"
+kind = "provider"
+path = "protocols/archetypes/erc4626/provider.hcl"
+version = "2.0.0"
+sha256 = "af9e2ec5e5f6e3c18d652272210d575990fa7d3a221c58790222f7488e22fe74"
+depends_on = []
+protocols = ["erc4626"]

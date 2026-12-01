@@ -480,6 +480,7 @@ pub fn build_protocol_catalog(
             ProtocolModuleKind::Catalog => {
                 catalog_module_count = catalog_module_count.saturating_add(1);
             }
+            ProtocolModuleKind::Provider => {}
         }
         for slug in &entry.protocols {
             let _ = protocol_slugs.insert(String::from(slug.as_str()));
