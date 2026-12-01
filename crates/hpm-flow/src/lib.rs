@@ -26,6 +26,7 @@ pub mod diff;
 pub mod error;
 pub mod passes;
 pub mod planner;
+pub mod route_fill;
 
 /// Canonical schema version emitted by the flow planner (`"1.0.0"`).
 pub const FLOW_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
@@ -40,6 +41,11 @@ pub use dag::{
 pub use diff::{DiffSet, diff};
 pub use error::FlowGraphError;
 pub use passes::netting::{validate_rewrite_witness, validate_rewrite_witness_against_nodes};
+pub use passes::residual::{
+    BucketSupply, DustPolicy, IntentDemand, ResidualExtractInput, ResidualExtractionReport,
+    SkippedDustResidual, SkippedSelfSwap, extract_residual_queries_from_arena,
+    extract_residual_route_queries,
+};
 pub use passes::swap_merge::compute_strongest_child_aggregate_floor;
 pub use passes::{
     BundleGuardRequirement, DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI,
@@ -51,3 +57,4 @@ pub use planner::{
     FlowPlanOutput, FlowPlanner, VerifiedBundleAttestation, compute_plan_id,
     recompute_plan_output_approval_eligibility,
 };
+pub use route_fill::{FilledRouteRecord, RouteFillConfig, RouteFillReport, fill_routed_queries};
