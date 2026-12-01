@@ -2,8 +2,9 @@
 
 use alloy_eips::{BlockId, RpcBlockHash};
 use alloy_primitives::B256;
+use alloy_rpc_types_eth::TransactionReceipt;
 use bytes::Bytes;
-use hpm_domain::{BlockRef, Chain, DiagCode};
+use hpm_domain::{BlockRef, Chain, DiagCode, UnavailableReason};
 
 /// Pinned EVM block header driving EIP-1898 block-hash pinned reads (`SPEC-08 §3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -66,6 +67,15 @@ pub enum PinnedCallOutcome {
     Reverted(Bytes),
 }
 
+/// A mined receipt paired with the canonical header that contains it.
+#[derive(Debug)]
+pub struct CanonicalReceipt {
+    /// The receipt, including its execution status.
+    pub receipt: TransactionReceipt,
+    /// Revalidated header matching the receipt's block hash and height.
+    pub header: SnapshotHeader,
+}
+
 /// Concrete error enum for `hpm-rpc` operations (zero `anyhow`, zero panics).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -109,6 +119,26 @@ pub enum RpcError {
         /// Observed block hash.
         observed: B256,
     },
+    /// A read returned block context inconsistent with its pinned header.
+    #[error("block context mismatch on {chain} at height {block}: {detail}")]
+    BlockContextMismatch {
+        /// Network where the read ran.
+        chain: Chain,
+        /// Height of the expected block.
+        block: u64,
+        /// The inconsistent field or probe.
+        detail: &'static str,
+    },
+    /// A node returned an unidentifiable receipt for a requested transaction.
+    #[error("invalid receipt for {tx_hash} on {chain}: {detail}")]
+    InvalidReceipt {
+        /// Network where the receipt was requested.
+        chain: Chain,
+        /// Transaction hash requested by the caller.
+        tx_hash: B256,
+        /// The missing or inconsistent receipt field.
+        detail: &'static str,
+    },
     /// Failed to ABI-decode `Multicall3.aggregate3` response.
     #[error("Multicall3 response decode error: {0}")]
     MulticallDecode(String),
@@ -133,9 +163,93 @@ impl RpcError {
     #[must_use]
     pub const fn diag_code(&self) -> DiagCode {
         match self {
+            Self::BlockContextMismatch { .. } => DiagCode::E6100,
             Self::ReorgDetected { .. } => DiagCode::E7003,
             Self::BlockNotFound { .. } => DiagCode::E7002,
             _ => DiagCode::E6002,
         }
     }
+
+    /// Classifies a failed node observation for callers that preserve unavailable values.
+    #[must_use]
+    pub fn unavailable_reason(&self) -> Option<UnavailableReason> {
+        match self {
+            Self::BlockNotFound { .. } => Some(UnavailableReason::ArchiveUnavailable),
+            Self::RpcCallFailed { detail, .. } => {
+                let lower = detail.to_ascii_lowercase();
+                if [
+                    "missing trie node",
+                    "pruned",
+                    "archive",
+                    "state not available",
+                    "historical state",
+                    "header not found",
+                    "unknown block",
+                ]
+                .iter()
+                .any(|marker| lower.contains(marker))
+                {
+                    Some(UnavailableReason::ArchiveUnavailable)
+                } else if lower.contains("revert") {
+                    Some(UnavailableReason::ViewCallReverted)
+                } else {
+                    Some(UnavailableReason::RpcTimeout)
+                }
+            }
+            Self::ChunkLimitExhausted { .. } => Some(UnavailableReason::RpcTimeout),
+            _ => None,
+        }
+    }
+
+    /// Returns whether smaller requests can resolve this upstream size-limit failure.
+    #[must_use]
+    pub fn is_payload_limit(&self) -> bool {
+        let Self::RpcCallFailed { detail, .. } = self else {
+            return false;
+        };
+        let lower = detail.to_ascii_lowercase();
+        !is_block_lookup_failure(&lower)
+            && [
+                "-32005",
+                "payload too large",
+                "entity too large",
+                "request too large",
+                "response size exceeded",
+                "response too large",
+                "query returned more than",
+                "too many results",
+                "block range too",
+                "status code 413",
+                "http error 413",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+    }
+
+    pub(crate) fn can_retry_pinned_read(&self) -> bool {
+        let Self::RpcCallFailed { detail, .. } = self else {
+            return false;
+        };
+        let lower = detail.to_ascii_lowercase();
+        !is_canonicality_failure(&lower)
+            && (lower.contains("unknown block") || lower.contains("header not found"))
+    }
+}
+
+fn is_block_lookup_failure(lower: &str) -> bool {
+    is_canonicality_failure(lower)
+        || ["unknown block", "header not found", "block not found"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+}
+
+fn is_canonicality_failure(lower: &str) -> bool {
+    [
+        "not canonical",
+        "not currently canonical",
+        "non-canonical",
+        "reorg",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
