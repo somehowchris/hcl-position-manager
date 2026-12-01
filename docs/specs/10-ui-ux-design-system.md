@@ -236,62 +236,62 @@ Single canonical source of truth generated from `apps/web/src/styles/tokens.ts` 
   [data-scheme="dark"]  { color-scheme: dark; }
 
   :root {
-    /* Surfaces — Warm Sunlit Bone Paper / Alpine Basalt Night */
-    --canvas:        light-dark(oklch(0.964 0.013 82),  oklch(0.158 0.024 262));
-    --surface:       light-dark(oklch(0.994 0.004 85),  oklch(0.200 0.026 262));
-    --raised:        light-dark(oklch(1.000 0.000 0),   oklch(0.240 0.026 262));
-    --well:          light-dark(oklch(0.940 0.016 82),  oklch(0.128 0.022 262));
+    /* Surfaces — Gonuova Sunlit Cream Parchment / Velvet Obsidian-Plum Night */
+    --canvas:        light-dark(oklch(0.952 0.016 76),  oklch(0.170 0.022 334));
+    --surface:       light-dark(oklch(0.990 0.005 76),  oklch(0.214 0.026 334));
+    --raised:        light-dark(oklch(1.000 0.000 0),   oklch(0.256 0.028 334));
+    --well:          light-dark(oklch(0.926 0.018 70),  oklch(0.138 0.020 334));
 
     /* Editorial Surface Aliases (ADR-026) */
     --paper:         var(--canvas);
     --sheet:         var(--surface);
 
     /* Ink Ramp & Editorial Hairlines */
-    --ink:           light-dark(oklch(0.190 0.016 262), oklch(0.962 0.010 84));
-    --ink-2:         light-dark(oklch(0.415 0.016 262), oklch(0.790 0.014 255));
-    --ink-3:         light-dark(oklch(0.505 0.014 262), oklch(0.660 0.014 255));
-    --line-hair:     light-dark(oklch(0.865 0.014 82),  oklch(0.300 0.022 262));
-    --line-control:  light-dark(oklch(0.580 0.016 262), oklch(0.555 0.020 262));
-    --ring-hair:     light-dark(oklch(0.190 0.016 262 / 0.08), oklch(1 0 0 / 0.09));
+    --ink:           light-dark(oklch(0.185 0.024 332), oklch(0.962 0.010 74));
+    --ink-2:         light-dark(oklch(0.410 0.024 336), oklch(0.794 0.018 355));
+    --ink-3:         light-dark(oklch(0.498 0.020 340), oklch(0.668 0.018 352));
+    --line-hair:     light-dark(oklch(0.855 0.016 62),  oklch(0.315 0.026 336));
+    --line-control:  light-dark(oklch(0.562 0.024 338), oklch(0.568 0.026 342));
+    --ring-hair:     light-dark(oklch(0.185 0.024 332 / 0.10), oklch(0.962 0.010 74 / 0.12));
     --rule:          var(--line-hair);
 
-    /* Firn & Ice Brand Cobalt-Glacier (ADR-026 — AAA on canvas/surface & field) */
-    --glacier:       light-dark(oklch(0.435 0.195 264), oklch(0.720 0.135 258));
-    --glacier-field: light-dark(oklch(0.420 0.190 264), oklch(0.325 0.135 264));
-    --on-glacier:    light-dark(oklch(0.985 0.006 85),  oklch(0.975 0.008 84));
+    /* Brand Identity — Gonuova Velvet Dusk Plum & Radiant Poppy-Vermilion */
+    --glacier:       light-dark(oklch(0.310 0.082 338), oklch(0.760 0.135 36));
+    --glacier-field: light-dark(oklch(0.208 0.038 329), oklch(0.200 0.039 327));
+    --on-glacier:    light-dark(oklch(0.980 0.009 76),  oklch(0.978 0.008 76));
 
-    /* Cherenkov Signal (signal-ink != signal-core in BOTH schemes) */
-    --signal-core:   light-dark(oklch(0.800 0.135 222), oklch(0.840 0.115 218));
-    --signal-ink:    light-dark(oklch(0.475 0.125 248), oklch(0.730 0.092 242));
-    --signal-wash:   light-dark(oklch(0.945 0.028 228), oklch(0.265 0.055 242));
+    /* Live Signal (signal-ink != signal-core in BOTH schemes) */
+    --signal-core:   light-dark(oklch(0.795 0.115 34),  oklch(0.840 0.115 218));
+    --signal-ink:    light-dark(oklch(0.460 0.148 30),  oklch(0.742 0.095 240));
+    --signal-wash:   light-dark(oklch(0.938 0.030 38),  oklch(0.278 0.050 338));
     --on-signal:     light-dark(var(--ink), var(--well));
 
     /* Six Semantic Pastel Families */
-    --lagoon-wash:   light-dark(oklch(0.945 0.028 178), oklch(0.265 0.040 185));
-    --lagoon-ink:    light-dark(oklch(0.455 0.080 180), oklch(0.770 0.110 174));
-    --lagoon-mark:   light-dark(oklch(0.595 0.105 178), oklch(0.720 0.110 178));
+    --lagoon-wash:   light-dark(oklch(0.942 0.028 178), oklch(0.272 0.040 185));
+    --lagoon-ink:    light-dark(oklch(0.450 0.078 180), oklch(0.775 0.110 174));
+    --lagoon-mark:   light-dark(oklch(0.588 0.104 178), oklch(0.725 0.110 178));
 
-    --ember-wash:    light-dark(oklch(0.948 0.024 44),  oklch(0.265 0.045 40));
-    --ember-ink:     light-dark(oklch(0.485 0.145 38),  oklch(0.800 0.110 45));
-    --ember-mark:    light-dark(oklch(0.610 0.155 40),  oklch(0.720 0.140 42));
+    --ember-wash:    light-dark(oklch(0.942 0.028 40),  oklch(0.272 0.048 36));
+    --ember-ink:     light-dark(oklch(0.475 0.150 36),  oklch(0.805 0.115 42));
+    --ember-mark:    light-dark(oklch(0.600 0.172 36),  oklch(0.725 0.145 38));
 
-    --saffron-wash:  light-dark(oklch(0.955 0.042 86),  oklch(0.265 0.040 80));
-    --saffron-ink:   light-dark(oklch(0.465 0.095 74),  oklch(0.860 0.120 85));
-    --saffron-mark:  light-dark(oklch(0.785 0.142 82),  oklch(0.820 0.140 82));
+    --saffron-wash:  light-dark(oklch(0.950 0.042 86),  oklch(0.272 0.040 80));
+    --saffron-ink:   light-dark(oklch(0.458 0.095 74),  oklch(0.862 0.120 85));
+    --saffron-mark:  light-dark(oklch(0.785 0.142 82),  oklch(0.822 0.140 82));
 
-    --garnet-wash:   light-dark(oklch(0.940 0.028 12),  oklch(0.265 0.070 10));
-    --garnet-ink:    light-dark(oklch(0.440 0.172 10),  oklch(0.760 0.130 10));
-    --garnet-mark:   light-dark(oklch(0.485 0.192 10),  oklch(0.620 0.200 8));
+    --garnet-wash:   light-dark(oklch(0.936 0.028 12),  oklch(0.272 0.072 12));
+    --garnet-ink:    light-dark(oklch(0.435 0.170 10),  oklch(0.770 0.132 12));
+    --garnet-mark:   light-dark(oklch(0.480 0.190 10),  oklch(0.630 0.200 10));
 
-    --lilac-wash:    light-dark(oklch(0.948 0.024 300), oklch(0.265 0.050 300));
-    --lilac-ink:     light-dark(oklch(0.465 0.132 300), oklch(0.800 0.100 300));
-    --lilac-mark:    light-dark(oklch(0.615 0.122 300), oklch(0.720 0.120 300));
+    --lilac-wash:    light-dark(oklch(0.942 0.026 320), oklch(0.272 0.052 318));
+    --lilac-ink:     light-dark(oklch(0.455 0.122 318), oklch(0.804 0.100 318));
+    --lilac-mark:    light-dark(oklch(0.595 0.124 320), oklch(0.725 0.120 318));
 
-    --slate-mark:    light-dark(oklch(0.530 0.032 262), oklch(0.620 0.030 255));
+    --slate-mark:    light-dark(oklch(0.518 0.032 336), oklch(0.632 0.030 338));
 
     /* Per-Scheme CVD+ High-Lightness-Separation Marks */
-    --cvd-gain-mark: light-dark(oklch(0.385 0.064 215), oklch(0.600 0.095 200));
-    --cvd-loss-mark: light-dark(oklch(0.615 0.142 58),  oklch(0.860 0.115 75));
+    --cvd-gain-mark: light-dark(oklch(0.382 0.064 215), oklch(0.605 0.095 200));
+    --cvd-loss-mark: light-dark(oklch(0.610 0.142 58),  oklch(0.862 0.115 75));
 
     /* Per-scheme glow primitives (outside light-dark() because box-shadow is non-color) */
     --glow-stroke:   0 0 0 1.5px var(--signal-ink);

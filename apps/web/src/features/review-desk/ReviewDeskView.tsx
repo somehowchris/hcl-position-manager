@@ -27,6 +27,7 @@ import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { useGlowClaim } from "@/components/glacier/GlowProvider";
 import { StatusBadge, StatusGlyph } from "@/components/glacier/StatusGlyph";
 import {
+  AlpineBrandMark,
   DemoModeBanner,
   EmptyStateCard,
   OfflineStateCard,
@@ -278,6 +279,74 @@ const OUTCOME_KEYS: Record<ValuationOutcomeKind, MessageKey> = {
   no_executable_route: "review.outcome.noRoute",
   incomplete: "review.outcome.incomplete",
 };
+
+const VERIFICATION_STACK: readonly {
+  readonly id: string;
+  readonly label: string;
+  readonly glyph: React.ReactNode;
+}[] = [
+  {
+    id: "revm",
+    label: "REVM 43",
+    glyph: (
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M8 1.75L13.5 4.85V11.15L8 14.25L2.5 11.15V4.85L8 1.75Z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+        <path d="M8 1.75V8M8 8L13.5 4.85M8 8L2.5 4.85" stroke="currentColor" strokeWidth="1.2" />
+      </svg>
+    ),
+  },
+  {
+    id: "aave",
+    label: "Aave v3",
+    glyph: (
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M3 13.25L8 2.75L13 13.25" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        <path d="M5.5 9.25H10.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+    ),
+  },
+  {
+    id: "pendle",
+    label: "Pendle v4",
+    glyph: (
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.4" />
+        <path d="M8 2.5V8L11.75 10.25" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+    ),
+  },
+  {
+    id: "across",
+    label: "Across v3",
+    glyph: (
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M2.25 11.25C4.5 6.25 11.5 6.25 13.75 11.25" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        <path d="M4.25 12.75C6 9.5 10 9.5 11.75 12.75" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+        <circle cx="8" cy="4.25" r="1.4" fill="currentColor" />
+      </svg>
+    ),
+  },
+  {
+    id: "uniswap",
+    label: "Uniswap v4",
+    glyph: (
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M2.5 12.5C5.25 12.5 5.75 3.5 8 3.5C10.25 3.5 10.75 12.5 13.5 12.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="2.5" y1="12.5" x2="13.5" y2="12.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+      </svg>
+    ),
+  },
+  {
+    id: "safe",
+    label: "Safe 1.4.1",
+    glyph: (
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <rect x="2.5" y="2.5" width="11" height="11" rx="2.25" stroke="currentColor" strokeWidth="1.4" />
+        <rect x="6" y="6" width="4" height="4" rx="0.75" fill="currentColor" />
+      </svg>
+    ),
+  },
+];
 
 export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskViewProps) {
   const { locale, t } = usePreferences();
@@ -1127,6 +1196,16 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     : "/score";
 
   const hasPanorama = (verdict.code === "ready_to_sign" || Boolean(sealed)) && !isPreviewOnly;
+  const exitPillMetric =
+    review.swapRealizableBase !== null
+      ? `${formatDecimalString(review.swapRealizableBase, { locale })} ${ccy}`
+      : t("fin.exitUnavailable");
+  const flowPillMetric =
+    soloGapBps !== null
+      ? `−${formatBps(soloGapBps, locale, { decimals: 0 })}`
+      : `${formatInteger(review.sankeyNodes.length, locale)}`;
+  const assetsPillMetric = `${formatInteger(review.flows.length, locale)} ${t("review.assetsShort")}`;
+  const guardsPillMetric = `${guardsPassed}/${review.guards.length}`;
   const exportAction = (
     <button
       type="button"
@@ -1146,6 +1225,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   return (
     <div
       key={`review-${review.planId}`}
+      data-panorama={hasPanorama ? "true" : undefined}
       className="review-desk pb-36 sm:pb-28 lg:pb-8 min-w-0"
       onFocusCapture={revealFocusedControl}
     >
@@ -1355,7 +1435,62 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         )}
       </div>
 
-      <div className="workbench-content review-workspace" data-panorama={hasPanorama}>
+      {hasPanorama && (
+        <section aria-label={t("review.stackAria")} className="review-stack-strip">
+          <div className="workbench-content">
+            <ul className="review-stack-list">
+              {VERIFICATION_STACK.map((item) => (
+                <li key={item.id} className="review-stack-item">
+                  {item.glyph}
+                  <span>{item.label}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </section>
+      )}
+
+      <div
+        className={hasPanorama ? "review-constellation-band" : "workbench-content review-workspace-top"}
+        data-sealed={verifiedPayloadPanel ? "true" : undefined}
+      >
+        {hasPanorama && !verifiedPayloadPanel && (
+          <svg
+            className="review-constellation-rays"
+            viewBox="0 0 1440 620"
+            preserveAspectRatio="xMidYMid slice"
+            aria-hidden="true"
+          >
+            {/* Primary diagonal radial spokes sweeping edge-to-edge from centerpiece card ports */}
+            <line x1="512" y1="210" x2="-180" y2="52" className="review-ray-primary" vectorEffect="non-scaling-stroke" />
+            <line x1="512" y1="418" x2="-180" y2="576" className="review-ray-primary" vectorEffect="non-scaling-stroke" />
+            <line x1="928" y1="210" x2="1620" y2="52" className="review-ray-primary" vectorEffect="non-scaling-stroke" />
+            <line x1="928" y1="418" x2="1620" y2="576" className="review-ray-primary" vectorEffect="non-scaling-stroke" />
+            {/* Secondary architectural mid-datum rays */}
+            <line x1="512" y1="314" x2="-180" y2="314" className="review-ray-secondary" vectorEffect="non-scaling-stroke" />
+            <line x1="928" y1="314" x2="1620" y2="314" className="review-ray-secondary" vectorEffect="non-scaling-stroke" />
+            {/* Crisp dusk-plum & poppy-vermilion constellation nodes placed along each spoke */}
+            <circle cx="512" cy="210" r="3.5" className="review-ray-dot" />
+            <circle cx="452" cy="196" r="3.5" className="review-ray-dot-poppy" />
+            <circle cx="240" cy="148" r="3.5" className="review-ray-dot" />
+            <circle cx="56" cy="106" r="3" className="review-ray-dot-muted" />
+            <circle cx="512" cy="418" r="3.5" className="review-ray-dot" />
+            <circle cx="452" cy="432" r="3.5" className="review-ray-dot-poppy" />
+            <circle cx="240" cy="480" r="3.5" className="review-ray-dot" />
+            <circle cx="56" cy="522" r="3" className="review-ray-dot-muted" />
+            <circle cx="928" cy="210" r="3.5" className="review-ray-dot" />
+            <circle cx="988" cy="196" r="3.5" className="review-ray-dot-poppy" />
+            <circle cx="1200" cy="148" r="3.5" className="review-ray-dot" />
+            <circle cx="1384" cy="106" r="3" className="review-ray-dot-muted" />
+            <circle cx="928" cy="418" r="3.5" className="review-ray-dot" />
+            <circle cx="988" cy="432" r="3.5" className="review-ray-dot-poppy" />
+            <circle cx="1200" cy="480" r="3.5" className="review-ray-dot" />
+            <circle cx="1384" cy="522" r="3" className="review-ray-dot-muted" />
+            <circle cx="320" cy="314" r="2.75" className="review-ray-dot-muted" />
+            <circle cx="1120" cy="314" r="2.75" className="review-ray-dot-muted" />
+          </svg>
+        )}
+        <div className={hasPanorama ? "workbench-content" : undefined}>
         <div
           className={hasPanorama ? "review-certificate-scene" : undefined}
           data-sealed={verifiedPayloadPanel ? "true" : undefined}
@@ -1364,111 +1499,127 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         <aside aria-labelledby="review-export-title">
           <EditorialSheet elevated className="review-decision" data-testid="review-decision">
             <header className="review-decision-heading">
-              <h2 id="review-export-title" className="type-title review-anchor" tabIndex={-1}>{t("review.signRailTitle")}</h2>
+              <div className="flex items-center gap-2 min-w-0">
+                {hasPanorama && <AlpineBrandMark size={18} />}
+                <h2 id="review-export-title" className="type-title review-anchor" tabIndex={-1}>{t("review.signRailTitle")}</h2>
+              </div>
               <span data-testid="sign-rail-status" className="inline-flex items-center gap-1.5 type-caption font-medium text-ink">
                 <StatusGlyph state={railStatus.state} size={14} decorative />
                 {t(railStatus.key)}
               </span>
             </header>
             <div className="review-decision-body">
-              {/* The export summary describes the reviewed simulation. Joint stays in the evidence panel. */}
-              <dl className="review-decision-values type-body-sm">
-                <div className="review-decision-amount">
-                  <dt className="text-ink-2">
-                    <span>{t("review.realizableExit")}</span>
-                    <span className="block type-caption text-ink-3">{soloBasisLabel}</span>
-                  </dt>
-                  <dd>
-                    <Amount
-                      value={review.swapRealizableBase}
-                      denom={ccy}
-                      outcome={review.unwindOutcome}
-                      data-testid="rail-exit-figure"
-                      className="type-figure"
-                    />
-                  </dd>
-                </div>
-                <div className="flex items-baseline justify-between gap-2">
-                  <dt className="text-ink-2">{t("review.accountingMark")}</dt>
-                  <dd>
-                    <Amount value={review.onchainMarkBase} denom={ccy} outcome={review.markOutcome} className="type-body-sm" />
-                  </dd>
-                </div>
-                <div className="flex items-baseline justify-between gap-2">
-                  <dt className="text-ink-2">{t("review.inefficiencyGap")}</dt>
-                  <dd className="inline-flex items-baseline gap-1.5" data-testid="rail-gap-figure">
-                    <Amount
-                      value={soloGapBase}
-                      denom={ccy}
-                      signed
-                      outcome={review.unwindOutcome}
-                      className="type-body-sm"
-                    />
-                    {soloGapBps !== null && (
-                      <span className="type-caption text-ink-2" data-ui-number="true">
-                        ({formatBps(soloGapBps, locale, { decimals: 0 })})
-                      </span>
-                    )}
-                  </dd>
-                </div>
-              </dl>
-              {!verdict.isHazardSlab && (
-                <div
-                  data-testid="certificate-expiry-box"
-                  className={`review-decision-certificate space-y-2 border-t pt-3.5 ${
-                    isExpired && ttlVisible
-                      ? "border-garnet-ink"
-                      : isExpiringSoon
-                        ? "border-saffron-ink"
-                        : "border-rule"
-                  }`}
-                >
-                  <dl>
-                    <div className="flex items-baseline justify-between gap-2">
-                      <dt className="type-body-sm text-ink-2">{t("review.certificate")}</dt>
-                      <dd>
-                        <time
-                          data-testid="certificate-countdown-time"
-                          dateTime={expiresAt && ttlVisible ? new Date(expiresAt * 1000).toISOString() : undefined}
-                          className={`type-body-sm tabular-nums font-medium ${
-                            isExpired && ttlVisible ? "text-garnet-ink" : isExpiringSoon ? "text-saffron-ink" : "text-ink-2"
-                          }`}
-                        >
-                          {countdownText}
-                        </time>
-                      </dd>
-                    </div>
-                  </dl>
-                  {ttlVisible && remainingSecs !== null && !isPreviewOnly && (
-                    <div
-                      role="meter"
-                      data-testid="certificate-ttl-meter"
-                      aria-label={t("review.cert.ttlLabel")}
-                      aria-valuemin={0}
-                      aria-valuemax={totalTtlSecs}
-                      aria-valuenow={remainingSecs}
-                      aria-valuetext={countdownText}
-                      className="firn-ttl-track"
-                    >
-                      <div
-                        className="firn-ttl-fill"
-                        data-tone={isExpired ? "expired" : isExpiringSoon ? "warn" : "rest"}
-                        style={{ width: `${Math.round(remainingRatio * 100)}%` }}
+              <div className="review-decision-chamber">
+                {hasPanorama && !verifiedPayloadPanel && (
+                  <div className="review-chamber-pill" data-ui-number="true">
+                    <span>{soloBasisLabel}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {guardsPassed}/{review.guards.length} {t("review.guardsShort")}
+                    </span>
+                  </div>
+                )}
+                {/* The export summary describes the reviewed simulation. Joint stays in the evidence panel. */}
+                <dl className="review-decision-values type-body-sm">
+                  <div className="review-decision-amount">
+                    <dt className="text-ink-2">
+                      <span>{t("review.realizableExit")}</span>
+                      {!(hasPanorama && !verifiedPayloadPanel) && (
+                        <span className="block type-caption text-ink-3">{soloBasisLabel}</span>
+                      )}
+                    </dt>
+                    <dd>
+                      <Amount
+                        value={review.swapRealizableBase}
+                        denom={ccy}
+                        outcome={review.unwindOutcome}
+                        data-testid="rail-exit-figure"
+                        className="type-figure"
                       />
-                    </div>
-                  )}
-                  {ttlVisible && expiresAt !== null && !isExpired && (
-                    <p className={`type-caption ${isExpiringSoon ? "text-saffron-ink" : "text-ink-3"}`}>
-                      {isExpiringSoon
-                        ? t("review.expirySoonWarning")
-                        : `${t("review.expiresAt")} ${formatUtcTimeOnly(expiresAt)}`}
+                    </dd>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <dt className="text-ink-2">{t("review.accountingMark")}</dt>
+                    <dd>
+                      <Amount value={review.onchainMarkBase} denom={ccy} outcome={review.markOutcome} className="type-body-sm" />
+                    </dd>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <dt className="text-ink-2">{t("review.inefficiencyGap")}</dt>
+                    <dd className="inline-flex items-baseline gap-1.5" data-testid="rail-gap-figure">
+                      <Amount
+                        value={soloGapBase}
+                        denom={ccy}
+                        signed
+                        outcome={review.unwindOutcome}
+                        className="type-body-sm"
+                      />
+                      {soloGapBps !== null && (
+                        <span className="type-caption text-ink-2" data-ui-number="true">
+                          ({formatBps(soloGapBps, locale, { decimals: 0 })})
+                        </span>
+                      )}
+                    </dd>
+                  </div>
+                </dl>
+                {!verdict.isHazardSlab && (
+                  <div
+                    data-testid="certificate-expiry-box"
+                    className={`review-decision-certificate space-y-2 border-t pt-3.5 ${
+                      isExpired && ttlVisible
+                        ? "border-garnet-ink"
+                        : isExpiringSoon
+                          ? "border-saffron-ink"
+                          : "border-rule"
+                    }`}
+                  >
+                    <dl>
+                      <div className="flex items-baseline justify-between gap-2">
+                        <dt className="type-body-sm text-ink-2">{t("review.certificate")}</dt>
+                        <dd>
+                          <time
+                            data-testid="certificate-countdown-time"
+                            dateTime={expiresAt && ttlVisible ? new Date(expiresAt * 1000).toISOString() : undefined}
+                            className={`type-body-sm tabular-nums font-medium ${
+                              isExpired && ttlVisible ? "text-garnet-ink" : isExpiringSoon ? "text-saffron-ink" : "text-ink-2"
+                            }`}
+                          >
+                            {countdownText}
+                          </time>
+                        </dd>
+                      </div>
+                    </dl>
+                    {ttlVisible && remainingSecs !== null && !isPreviewOnly && (
+                      <div
+                        role="meter"
+                        data-testid="certificate-ttl-meter"
+                        aria-label={t("review.cert.ttlLabel")}
+                        aria-valuemin={0}
+                        aria-valuemax={totalTtlSecs}
+                        aria-valuenow={remainingSecs}
+                        aria-valuetext={countdownText}
+                        className="firn-ttl-track"
+                      >
+                        <div
+                          className="firn-ttl-fill"
+                          data-tone={isExpired ? "expired" : isExpiringSoon ? "warn" : "rest"}
+                          style={{ width: `${Math.round(remainingRatio * 100)}%` }}
+                        />
+                      </div>
+                    )}
+                    {ttlVisible && expiresAt !== null && !isExpired && (
+                      <p className={`type-caption ${isExpiringSoon ? "text-saffron-ink" : "text-ink-3"}`}>
+                        {isExpiringSoon
+                          ? t("review.expirySoonWarning")
+                          : `${t("review.expiresAt")} ${formatUtcTimeOnly(expiresAt)}`}
+                      </p>
+                    )}
+                    <p className="sr-only" role="status" aria-live="polite" data-testid="ttl-live-region">
+                      {ttlAnnouncement}
                     </p>
-                  )}
-                  <p className="sr-only" role="status" aria-live="polite" data-testid="ttl-live-region">
-                    {ttlAnnouncement}
-                  </p>
-                </div>
-              )}
+                  </div>
+                )}
+              </div>
               {verdict.isHazardSlab ? (
                 <div className="review-decision-actions space-y-3" data-ui-actions="hazard-rail-actions">
                   <p id="export-lock-reason" data-testid="export-lock-reason" className="type-body-sm font-medium text-garnet-ink">
@@ -1489,8 +1640,8 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                 </div>
               ) : (
                 <>
-                  {/* ONE primary Cobalt pill ("Export unsigned payload") + secondary Export/Download inside Certificate */}
-                  <div className="review-decision-actions space-y-2.5" data-ui-actions="review-sign-rail">
+                  {/* ONE primary Cobalt action in hero + architectural Cobalt export bar & Download inside Certificate */}
+                  <div className="review-decision-actions space-y-2" data-ui-actions="review-sign-rail">
                     {unwindMode === "joint" && (
                       <p className="type-caption text-ink-2" data-testid="certified-basis-note">
                         {t("review.certifiedBasisNote")}
@@ -1516,9 +1667,12 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                         disabled={!exportUnlocked || isVerifying}
                         aria-describedby={lockDescribedBy}
                         onClick={handleCopyUnsigned}
-                        className="review-desktop-export firn-ghost-btn border border-line-control rounded-full w-full px-4 py-2.5 type-body-sm font-medium text-ink min-h-11"
+                        className="review-desktop-export review-card-cta w-full min-h-11 px-4 py-2.5 type-body-medium"
                       >
-                        {isVerifying ? t("review.export.verifying") : t("review.signAction")}
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path d="M4.5 11.5L11.5 4.5M11.5 4.5H6M11.5 4.5V10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                        <span>{isVerifying ? t("review.export.verifying") : t("review.signAction")}</span>
                       </button>
                     )}
 
@@ -1540,7 +1694,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                       disabled={!exportUnlocked || isVerifying}
                       aria-describedby={lockDescribedBy}
                       onClick={handleDownloadUnsigned}
-                      className="firn-ghost-btn rounded-full w-full type-caption min-h-11"
+                      className="firn-ghost-btn rounded-lg w-full type-caption min-h-10"
                     >
                       {t("review.downloadUnsigned")}
                     </button>
@@ -1921,42 +2075,128 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
           <nav aria-label={t("review.evidenceNavigation")} className="review-evidence-branches">
             <ul>
               <li>
-                <a href="#review-zone2" onClick={() => setComparatorTab("bridge")}>{t("review.tab.comparator")}</a>
-                <svg className="review-branch-connector" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
-                  <path d="M 0 16 C 46 16, 56 22, 100 22" fill="none" stroke="currentColor" strokeWidth="1.25" vectorEffect="non-scaling-stroke" />
-                </svg>
-                <span className="review-branch-port" aria-hidden="true" />
+                <a
+                  href="#review-zone2"
+                  aria-label={t("review.tab.comparator")}
+                  onClick={() => setComparatorTab("bridge")}
+                  className="review-cobalt-pill"
+                >
+                  <span className="review-pill-icon" aria-hidden="true">
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+                      <path d="M2.5 11.5L6.5 7.5L9.5 10.5L13.5 4.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </span>
+                  <span className="review-pill-label">{t("review.tab.comparator")}</span>
+                  <span className="review-pill-metric" aria-hidden="true" data-ui-number="true">
+                    · {exitPillMetric}
+                  </span>
+                </a>
               </li>
               <li>
-                <span className="review-branch-port" aria-hidden="true" />
-                <svg className="review-branch-connector" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
-                  <path d="M 0 22 C 44 22, 54 16, 100 16" fill="none" stroke="currentColor" strokeWidth="1.25" vectorEffect="non-scaling-stroke" />
-                </svg>
-                <a href="#review-zone2" onClick={() => setComparatorTab("sankey")}>{t("review.tab.sankey")}</a>
+                <a
+                  href="#review-zone2"
+                  aria-label={t("review.tab.sankey")}
+                  onClick={() => setComparatorTab("sankey")}
+                  className="review-cobalt-pill"
+                >
+                  <span className="review-pill-icon" aria-hidden="true">
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+                      <path d="M2.5 4.5H6C8 4.5 8 11.5 10 11.5H13.5M2.5 11.5H6C8 11.5 8 4.5 10 4.5H13.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                    </svg>
+                  </span>
+                  <span className="review-pill-label">{t("review.tab.sankey")}</span>
+                  <span className="review-pill-metric" aria-hidden="true" data-ui-number="true">
+                    · {flowPillMetric}
+                  </span>
+                </a>
               </li>
               <li>
-                <a href="#review-zone1">{t("review.zone1")}</a>
-                <svg className="review-branch-connector" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
-                  <path d="M 0 16 C 46 16, 56 10, 100 10" fill="none" stroke="currentColor" strokeWidth="1.25" vectorEffect="non-scaling-stroke" />
-                </svg>
-                <span className="review-branch-port" aria-hidden="true" />
+                <a
+                  href="#review-zone1"
+                  aria-label={t("review.zone1")}
+                  className="review-cobalt-pill"
+                >
+                  <span className="review-pill-icon" aria-hidden="true">
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+                      <path d="M3 5.5H13M10.5 3L13 5.5L10.5 8M13 10.5H3M5.5 8L3 10.5L5.5 13" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </span>
+                  <span className="review-pill-label">{t("review.zone1")}</span>
+                  <span className="review-pill-metric" aria-hidden="true" data-ui-number="true">
+                    · {assetsPillMetric}
+                  </span>
+                </a>
               </li>
               <li>
-                <span className="review-branch-port" aria-hidden="true" />
-                <svg className="review-branch-connector" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
-                  <path d="M 0 10 C 44 10, 54 16, 100 16" fill="none" stroke="currentColor" strokeWidth="1.25" vectorEffect="non-scaling-stroke" />
-                </svg>
-                <a href="#review-zone3">{t("review.zone3")}</a>
+                <a
+                  href="#review-zone3"
+                  aria-label={t("review.zone3")}
+                  className="review-cobalt-pill"
+                >
+                  <span className="review-pill-icon" aria-hidden="true">
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+                      <path d="M8 2L13 4.25V8C13 11 10.8 13.25 8 14C5.2 13.25 3 11 3 8V4.25L8 2Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+                      <path d="M5.75 8.25L7.25 9.75L10.25 6.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </span>
+                  <span className="review-pill-label">{t("review.zone3")}</span>
+                  <span className="review-pill-metric" aria-hidden="true" data-ui-number="true">
+                    · {guardsPillMetric}
+                  </span>
+                </a>
               </li>
             </ul>
           </nav>
         )}
+        {hasPanorama && !verifiedPayloadPanel && (
+          <div className="review-constellation-satellites" aria-hidden="true">
+            <span className="review-satellite-pill review-satellite-ul" data-ui-number="true">
+              {t("review.pinnedAt")} {pinnedBlocksDisplay}
+            </span>
+            <span className="review-satellite-pill review-satellite-ur" data-ui-number="true">
+              {t("review.satelliteGas")} · {formatDecimalString(review.gasBreakdown.totalFeeBase, { locale })} {ccy}
+            </span>
+            <span className="review-satellite-pill review-satellite-ll">
+              {t("review.satelliteZeroCustody")}
+            </span>
+            <span className="review-satellite-pill review-satellite-lr">
+              {t("review.satelliteLocalRevm")}
+            </span>
+          </div>
+        )}
         </div>
+        </div>
+      </div>
 
+      <div className="workbench-content review-workspace" data-panorama={hasPanorama}>
         <div className="review-lifecycle">
           <StepStrip steps={stepItems} ariaLabel={t("step.lifecycleLabel")} />
           <p className="type-caption text-ink-2">{t("fin.zeroCustodyNote")}</p>
         </div>
+
+        {hasPanorama && (
+          <section className="review-editorial-statement" aria-labelledby="review-editorial-heading">
+            <svg
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              aria-hidden="true"
+              className="review-editorial-star"
+            >
+              <path
+                d="M12 1.5C12.85 7.4 16.6 11.15 22.5 12C16.6 12.85 12.85 16.6 12 22.5C11.15 16.6 7.4 12.85 1.5 12C7.4 11.15 11.15 7.4 12 1.5Z"
+                fill="currentColor"
+              />
+            </svg>
+            <h2 id="review-editorial-heading" className="review-editorial-heading">
+              {t("review.statementLead")}{" "}
+              <em className="review-editorial-em">{t("review.statementEm")}</em>{" "}
+              {t("review.statementTail")}
+            </h2>
+            <p className="review-editorial-sub type-body-sm">{t("review.statementSub")}</p>
+          </section>
+        )}
 
         <div className="review-analysis space-y-10 min-w-0">
           {/* Dual valuation: Firn & Ice comparator + Gap Lens + Proceeds Bridge */}

@@ -47,30 +47,33 @@ if [[ -f "${WEB_TOKENS}" ]]; then
   python3 "${VALIDATOR}" --check --check-parity "${WEB_TOKENS}"
 fi
 
-# 4. Fail closed if ANY raw #hex, rgb(), rgba(), hsl(), or hsla() color literal appears in apps/web/src/**/*.css,
-#    or if any stylesheet outside tokens.css overrides core surface/ice tokens with unverified values.
+# 4. Fail closed if ANY raw #hex, rgb(), rgba(), hsl(), or hsla() color literal appears in
+#    apps/web/src/**/*.css OR apps/web/src/components/affectui/*.tsx (preventing inline-CSS bypass),
+#    or if any stylesheet outside tokens.css overrides .firn-fill-ice.
 if [[ -d "${WEB_SRC}" ]]; then
   echo ""
-  echo "Auditing all stylesheets under ${WEB_SRC} for zero raw hex/rgb/hsl overrides..."
+  echo "Auditing all stylesheets & Affect UI components under ${WEB_SRC} for zero raw hex/rgb/hsl overrides..."
   python3 - "${WEB_SRC}" <<'PYEOF'
 import pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1])
 css_files = sorted(root.rglob("*.css"))
+affectui_dir = root / "components" / "affectui"
+affectui_tsx = sorted(affectui_dir.glob("*.tsx")) if affectui_dir.is_dir() else []
 violations: list[str] = []
 
-comment_re = re.compile(r"/\*.*?\*/", re.DOTALL)
+block_comment_re = re.compile(r"/\*.*?\*/", re.DOTALL)
+line_comment_re = re.compile(r"(?m)//.*$")
 raw_color_re = re.compile(r"(#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(|\bhsla?\s*\()", re.IGNORECASE)
 ice_override_re = re.compile(r"\.firn-fill-ice\s*\{[^}]*\}", re.DOTALL)
+
+def strip_keep_lines(match: re.Match[str]) -> str:
+    return "\n" * match.group(0).count("\n")
 
 for path in css_files:
     rel = path.relative_to(root.parent.parent.parent)
     text = path.read_text(encoding="utf-8")
-    # Preserve line numbers when stripping comments
-    def strip_keep_lines(match: re.Match[str]) -> str:
-        return "\n" * match.group(0).count("\n")
-
-    cleaned = comment_re.sub(strip_keep_lines, text)
+    cleaned = block_comment_re.sub(strip_keep_lines, text)
     for lineno, line in enumerate(cleaned.splitlines(), start=1):
         for m in raw_color_re.finditer(line):
             violations.append(f"{rel}:{lineno}: raw color literal '{m.group(0)}' forbidden (route through tokens.css OKLCH variables)")
@@ -78,12 +81,23 @@ for path in css_files:
         for m in ice_override_re.finditer(cleaned):
             violations.append(f"{rel}: overriding .firn-fill-ice outside tokens.css is forbidden (breaks Lagoon Ice vs Ember Cost separation)")
 
+for path in affectui_tsx:
+    rel = path.relative_to(root.parent.parent.parent)
+    text = path.read_text(encoding="utf-8")
+    cleaned = line_comment_re.sub("", block_comment_re.sub(strip_keep_lines, text))
+    for lineno, line in enumerate(cleaned.splitlines(), start=1):
+        for m in raw_color_re.finditer(line):
+            violations.append(f"{rel}:{lineno}: raw color literal '{m.group(0)}' forbidden in Affect UI component (route through tokens.css / affectui.css OKLCH variables)")
+
 if violations:
     print("PALETTE AUDIT FAILED:", file=sys.stderr)
     for v in violations:
         print(f"  - {v}", file=sys.stderr)
     sys.exit(1)
 
-print(f"OK: Audited {len(css_files)} CSS files under apps/web/src — 0 raw hex/rgb/hsl literals, 0 .firn-fill-ice overrides.")
+print(
+    f"OK: Audited {len(css_files)} CSS files and {len(affectui_tsx)} Affect UI TSX files under apps/web/src "
+    "— 0 raw hex/rgb/hsl literals, 0 .firn-fill-ice overrides."
+)
 PYEOF
 fi

@@ -24,8 +24,11 @@
 
 .history-header h1 {
   color: var(--history-heading);
-  font-size: clamp(2.4rem, 4.1vw, 3.75rem);
-  line-height: .98;
+  font-family: var(--font-sans);
+  font-size: clamp(2.15rem, 3.6vw, 3.25rem);
+  font-weight: 400;
+  letter-spacing: -0.032em;
+  line-height: 1.04;
 }
 
 .history-header p {
@@ -235,20 +238,24 @@
   margin-block-end: .5rem;
 }
 
-.history-equity-plot {
+.history-plot-stack {
   min-inline-size: 0;
   border: 1px solid var(--rule);
-  border-block-end: 0;
-  border-radius: .75rem .75rem 0 0;
+  border-radius: .625rem;
+  overflow: hidden;
+  background: var(--sheet);
+  box-shadow: var(--shadow-card);
+}
+
+.history-equity-plot {
+  min-inline-size: 0;
   background: linear-gradient(0deg, var(--sheet), color-mix(in oklch, var(--sheet) 92%, var(--well)));
   -webkit-tap-highlight-color: transparent;
 }
 
 .history-gap-plot {
   background: var(--sheet);
-  border: 1px solid var(--rule);
   border-block-start: 1px solid var(--rule);
-  border-radius: 0 0 .75rem .75rem;
 }
 
 .history-gap-plot > p {

@@ -320,6 +320,17 @@ const CORE_EN = {
   "review.hazard.no": "No",
   "review.sealed.expired": "The certificate expired after export. Re-simulate before signing.",
   "review.sealed.transactions": "tx",
+  "review.stackAria": "Supported verification stack",
+  "review.guardsShort": "guards",
+  "review.assetsShort": "assets",
+  "review.satelliteZeroCustody": "Zero key custody · EIP\u20111559",
+  "review.satelliteLocalRevm": "Local REVM · Exact approvals",
+  "review.satelliteGas": "Gas & L1",
+  "review.statementLead": "Verifying",
+  "review.statementEm": "realizable",
+  "review.statementTail": "value before signing",
+  "review.statementSub":
+    "Every figure below is simulated locally in REVM against the pinned block — net of slippage, exit fees, and L1 data gas.",
 
   // Rail Map (/rails)
   "rails.titleLead": "Execution Rail Map",
@@ -739,6 +750,17 @@ const CORE_DE: Record<CoreKey, string> = {
   "review.hazard.no": "Nein",
   "review.sealed.expired": "Das Zertifikat ist nach dem Export abgelaufen. Vor dem Signieren neu simulieren.",
   "review.sealed.transactions": "Tx",
+  "review.stackAria": "Unterstützter Prüf-Stack",
+  "review.guardsShort": "Prüfungen",
+  "review.assetsShort": "Werte",
+  "review.satelliteZeroCustody": "Keine Verwahrung · EIP\u20111559",
+  "review.satelliteLocalRevm": "Lokale REVM · Exakte Freigaben",
+  "review.satelliteGas": "Gas & L1",
+  "review.statementLead": "Verifiziert",
+  "review.statementEm": "realisierbaren",
+  "review.statementTail": "Erlös vor dem Signieren",
+  "review.statementSub":
+    "Jeder Wert unten wird lokal in REVM gegen den fixierten Block simuliert — nach Slippage, Ausstiegsgebühren und L1-Datengas.",
 
   // Rail Map (/rails)
   "rails.titleLead": "Ausführungsgraph",

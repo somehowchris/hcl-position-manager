@@ -138,6 +138,18 @@ test("Strata reveals the selected layer detail on a phone and falls back to the 
   await expect(ancestor).toHaveAttribute("aria-pressed", "true");
   await expect(inspector.getByText(/Beefy CLM ERC-20 Wrapper/).first()).toBeVisible();
 
+  // WAI-ARIA treegrid roving tabIndex: strictly ONE row tab stop in tbody; toggles stay tabindex="-1"
+  const treeBody = page.getByTestId("strata-treegrid").locator("tbody");
+  await expect(treeBody.locator('[data-testid^="strata-select-"][tabindex="0"]')).toHaveCount(1);
+  await expect(treeBody.locator('[data-testid^="strata-toggle-"][tabindex="0"]')).toHaveCount(0);
+  await ancestor.focus();
+  await ancestor.press("ArrowRight");
+  await expect(selectedLeaf).toBeVisible();
+  await ancestor.press("ArrowDown");
+  await expect(selectedLeaf).toBeFocused();
+  await expect(selectedLeaf).toHaveAttribute("tabindex", "0");
+  await expect(ancestor).toHaveAttribute("tabindex", "-1");
+
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
 });
 

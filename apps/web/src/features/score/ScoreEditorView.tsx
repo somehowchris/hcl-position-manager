@@ -46,6 +46,7 @@ const KIND_ORDER: Record<ProtocolModuleEntry["kind"], number> = {
   archetype: 0,
   protocol: 1,
   catalog: 2,
+  provider: 3,
 };
 
 const KIND_LABEL: Record<"all" | ProtocolModuleEntry["kind"], MessageKey> = {
@@ -53,6 +54,7 @@ const KIND_LABEL: Record<"all" | ProtocolModuleEntry["kind"], MessageKey> = {
   protocol: "score.kind.protocol",
   archetype: "score.kind.archetype",
   catalog: "score.kind.catalog",
+  provider: "score.kind.provider",
 };
 
 const SCORE_DRAFT_KEY = "hpm.score.source.v1";
@@ -250,7 +252,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   const [simStale, setSimStale] = useState(false);
   const [diagnostics, setDiagnostics] = useState<readonly HclDiagnosticItem[]>([]);
   const [catalogSearch, setCatalogSearch] = useState("");
-  const [catalogKind, setCatalogKind] = useState<"all" | "protocol" | "archetype" | "catalog">(
+  const [catalogKind, setCatalogKind] = useState<"all" | ProtocolModuleEntry["kind"]>(
     "all",
   );
   const [activeTab, setActiveTab] = useState<ResultTab>("diagnostics");
@@ -437,12 +439,16 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     const controller = new AbortController();
     activeRequestRef.current = controller;
     setBusyAction("plan");
+    // Replanning invalidates any prior simulation & Review Desk handoff immediately.
+    setSimStale(true);
     const res = await planHclSource(hclSource, controller.signal);
     if (reqRevision !== sourceRevisionRef.current || controller.signal.aborted) return;
     if (!res.ok) {
       setStatusBanner({ kind: "error", title: res.title, detail: res.detail });
     } else {
       setPlanStale(false);
+      setSimStale(true);
+      setLastSimMeta(null);
       setLastPlanMeta({
         planId: res.data.planId,
         waves: res.data.waves,
@@ -461,7 +467,11 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     activeRequestRef.current = controller;
     setBusyAction("simulate");
     setSimStale(true);
-    const res = await simulateHclSource(hclSource, "base", controller.signal);
+    const activePlanId =
+      lastPlanMeta && !planStale && SIMULATION_ID.test(lastPlanMeta.planId)
+        ? lastPlanMeta.planId
+        : null;
+    const res = await simulateHclSource(hclSource, "base", controller.signal, activePlanId);
     if (reqRevision !== sourceRevisionRef.current || controller.signal.aborted) return;
     if (!res.ok) {
       setStatusBanner({ kind: "error", title: res.title, detail: res.detail });
@@ -475,14 +485,18 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
         spreadBps: res.data.spreadBps,
         simulationMode: res.data.simulationMode,
       });
+      if (lastPlanMeta && !planStale && SIMULATION_ID.test(res.data.planId)) {
+        setLastPlanMeta((prev) => (prev ? { ...prev, planId: res.data.planId } : prev));
+      }
       setStatusBanner({ kind: "sim", passed: res.data.passed });
       setActiveTab("trace");
     }
     setBusyAction(null);
-  }, [hclSource]);
+  }, [hclSource, lastPlanMeta, planStale]);
 
   const handleInsertModule = useCallback(
     (mod: ProtocolModuleEntry) => {
+      if (mod.kind === "provider") return;
       const snippet = formatModuleImportSnippet(mod);
       updateDraft(`${snippet}\n\n${hclSource}`);
       setStatusBanner({ kind: "inserted", id: mod.id, path: mod.path });
@@ -552,8 +566,12 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
             : "succeeded";
 
   const reviewHref =
-    lastSimMeta && !simStale && busyAction !== "simulate" &&
-    SIMULATION_ID.test(lastSimMeta.planId) && SIMULATION_ID.test(lastSimMeta.executionId)
+    lastSimMeta &&
+    !simStale &&
+    busyAction !== "simulate" &&
+    (!lastPlanMeta || planStale || lastSimMeta.planId === lastPlanMeta.planId) &&
+    SIMULATION_ID.test(lastSimMeta.planId) &&
+    SIMULATION_ID.test(lastSimMeta.executionId)
       ? `/?${new URLSearchParams({ plan: lastSimMeta.planId, execution: lastSimMeta.executionId })}`
       : null;
   const primaryCheck = reviewHref ? null : busyAction ?? (
@@ -1000,7 +1018,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                   aria-label={t("score.filterLabel")}
                   className="score-catalog-filters"
                 >
-                  {(["all", "protocol", "archetype", "catalog"] as const).map((k) => (
+                  {(["all", "protocol", "archetype", "catalog", "provider"] as const).map((k) => (
                     <button
                       key={k}
                       type="button"
@@ -1018,13 +1036,26 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                   aria-label={t("score.catalogListAria")}
                   className="score-catalog-list divide-y divide-rule"
                 >
-                  {filteredModules.map((mod) => (
+                  {filteredModules.map((mod) => {
+                    const isProviderV2 = mod.kind === "provider";
+                    const v2HintId = `score-v2-hint-${mod.id}`;
+                    return (
                     <li key={mod.id} className="score-module">
                       <div className="flex items-baseline justify-between gap-2">
                         <span className="min-w-0 truncate type-body-sm font-medium text-ink" title={mod.id}>
                           {mod.id}
                         </span>
-                        <span className="shrink-0 type-caption text-ink-3">{t(KIND_LABEL[mod.kind])}</span>
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          {isProviderV2 && (
+                            <span
+                              data-testid={`module-v2-badge-${mod.id}`}
+                              className="rounded-full border border-saffron-ink/40 bg-saffron-wash px-2 py-0.5 type-caption font-medium text-saffron-ink"
+                            >
+                              {t("score.schemaV2Badge")}
+                            </span>
+                          )}
+                          <span className="type-caption text-ink-3">{t(KIND_LABEL[mod.kind])}</span>
+                        </span>
                       </div>
                       <div className="flex items-center justify-between gap-2">
                         <span
@@ -1047,8 +1078,11 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                           <button
                             type="button"
                             data-testid={`insert-module-${mod.id}`}
+                            disabled={isProviderV2}
+                            aria-describedby={isProviderV2 ? v2HintId : undefined}
+                            title={isProviderV2 ? t("score.v2InsertDisabledHint") : undefined}
                             onClick={() => handleInsertModule(mod)}
-                            className="firn-ghost-btn score-inline-action type-caption text-ink"
+                            className="firn-ghost-btn score-inline-action type-caption text-ink disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             {t("score.insertModule")}
                           </button>
@@ -1061,8 +1095,14 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                           </button>
                         </span>
                       </div>
+                      {isProviderV2 && (
+                        <p id={v2HintId} className="type-caption text-ink-2">
+                          {t("score.v2InsertDisabledHint")}
+                        </p>
+                      )}
                     </li>
-                  ))}
+                    );
+                  })}
                 </ul>
               </div>
             </details>
