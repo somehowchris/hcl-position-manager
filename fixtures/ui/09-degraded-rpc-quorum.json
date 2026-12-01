@@ -118,7 +118,7 @@
     "components": [
       {
         "component": "contract_registry",
-        "detail": "122 verified contracts loaded",
+        "detail": "158 verified contracts loaded",
         "status": "ready"
       },
       {
@@ -135,7 +135,7 @@
     "protocol_modules": 35,
     "schema_version": "1.0.0",
     "status": "degraded",
-    "verified_contracts": 122
+    "verified_contracts": 158
   },
   "scenario": "degraded_rpc_quorum",
   "schema_version": "1.0.0",

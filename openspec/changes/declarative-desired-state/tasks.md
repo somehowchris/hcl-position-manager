@@ -160,13 +160,13 @@ Branch `feat/ds-06-guard` · lane PROOF · stack base PR-05 (no longer requires 
 
 Branch `feat/ds-07-pins` · lane PINS · requires PR-05, PR-06 · ≈2,000 lines plus ABI JSON · fork proof: `manifest_live_pins` · parallel: 7.1 ∥ 7.2 → 7.3.
 
-- [ ] 7.1 **Interface ABIs.** Owns `contracts/abis/aero/*.json`, `contracts/abis/aero-cl/*.json`, `contracts/abis/safe/*.json` (all new). In: §5.11 (sources and commits); Appendix A. Deps: —.
+- [x] 7.1 **Interface ABIs.** Owns `contracts/abis/aero/*.json`, `contracts/abis/aero-cl/*.json`, `contracts/abis/safe/*.json` (all new). In: §5.11 (sources and commits); Appendix A. Deps: —.
   Tests: covered by `verify-contracts` (parse, `abi_sha256`). Verify: `jq -e .` on each file; `cargo run --locked -p xtask -- verify-contracts` (after 7.2).
   Done: `jq -S .abi` output of `dromos-labs/metadex-public@2ce1816` and `metadex-slipstream-public@f99f209` interfaces and `safe-global/safe-deployments@7dcfd95` v1.4.1; interfaces only (ADR-017).
-- [ ] 7.2 **Manifest entries.** Owns `contracts/manifest.{toml,json}`, `crates/hpm-domain/src/ids.rs` (`ProtocolArchetype::{VoteEscrowStake, CommandRouter, SmartAccount, SmartAccountFactory, MultiSendCallOnly, Eip7702Delegate, BasePredeploy}`). In: Appendix A.1 to A.3; §5.9 "Upgrades the pin does not know"; DD-45. Deps: PR-06.
+- [x] 7.2 **Manifest entries.** Owns `contracts/manifest.{toml,json}`, `crates/hpm-domain/src/ids.rs` (`ProtocolArchetype::{VoteEscrowStake, CommandRouter, SmartAccount, SmartAccountFactory, MultiSendCallOnly, Eip7702Delegate, BasePredeploy}`). In: Appendix A.1 to A.3; §5.9 "Upgrades the pin does not know"; DD-45. Deps: PR-06.
   Tests: registry load test over the new entries. Verify: `cargo run --locked -p xtask -- verify-contracts && cargo nextest run -p hpm-registry -p hpm-api --locked`; `G-UI`; `G-DOCS`.
   Done: every row of A.1 (including the seven Metarouter libraries) and A.3 with full codehashes and `proxy_kind = "None"`; `first_block` on the sAERO escrow and the CL position manager (start of the operator and ownership scans); Base predeploys (`L1Block`, `GasPriceOracle`, the B20 factory, the activation and policy registries) as `BasePredeploy` entries read at the pin; `verified_blocks."8453" = 64184800`; pre-merger entries untouched; no `Eip7702Delegate` entry (DD-37).
-- [ ] 7.3 **Live pin proof.** Owns `crates/hpm-fork-proofs/tests/manifest_live_pins.rs` (new). In: §11.8 (DS-1 row); proofs map G7. Deps: 7.2, PR-05.
+- [x] 7.3 **Live pin proof.** Owns `crates/hpm-fork-proofs/tests/manifest_live_pins.rs` (new). In: §11.8 (DS-1 row); proofs map G7. Deps: 7.2, PR-05.
   Tests: every Base manifest entry passes `verify_live_contract` at the pin on base-anvil; a `predicted` entry passes only without code or with the pinned code. Verify: `G-FORK(manifest_live_pins)`.
   Done: data-driven over the manifest, so later pins are covered without edits.
 

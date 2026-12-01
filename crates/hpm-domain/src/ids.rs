@@ -834,4 +834,65 @@ pub enum ProtocolArchetype {
     PostConditionGuard,
     /// Deterministic `CREATE2` deployment proxy (`0x4e59…956C`), the guard's factory.
     DeterministicDeployer,
+    /// Vote-escrow staking: the ERC-721 collection whose tokens lock a governance token for
+    /// voting power, and the token it locks.
+    VoteEscrowStake,
+    /// Command-byte batch router (one call runs an encoded command list), with the libraries it
+    /// links and runs by `DELEGATECALL` and its route quoter: all part of a batch's code identity.
+    CommandRouter,
+    /// Smart-contract account code: the Safe singleton its proxies delegate to, and the modules a
+    /// Safe runs (fallback handler, simulation accessor).
+    SmartAccount,
+    /// Factory that deploys smart-account proxies (Safe `SafeProxyFactory`).
+    SmartAccountFactory,
+    /// Batch library a smart account `DELEGATECALL`s to run a list of plain `CALL`s, refusing a
+    /// nested `DELEGATECALL` (Safe `MultiSendCallOnly`).
+    MultiSendCallOnly,
+    /// Code an EIP-7702 delegated account may designate. Only a pinned delegate makes such an
+    /// account acceptable (DD-37); no delegate is pinned yet.
+    Eip7702Delegate,
+    /// A Base predeploy or native precompile, pinned at a block: its code changes only with a
+    /// network upgrade, so every Base observation compares it (design §5.9).
+    BasePredeploy,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProtocolArchetype;
+
+    /// The manifest spells an archetype by its variant name (`archetype = "SmartAccount"`), and
+    /// the registry parses it through serde: every pin kind of design §5.11 round-trips.
+    #[test]
+    fn pin_archetypes_round_trip_by_their_manifest_names() {
+        let named = [
+            (ProtocolArchetype::PostConditionGuard, "PostConditionGuard"),
+            (
+                ProtocolArchetype::DeterministicDeployer,
+                "DeterministicDeployer",
+            ),
+            (ProtocolArchetype::VoteEscrowStake, "VoteEscrowStake"),
+            (ProtocolArchetype::CommandRouter, "CommandRouter"),
+            (ProtocolArchetype::SmartAccount, "SmartAccount"),
+            (
+                ProtocolArchetype::SmartAccountFactory,
+                "SmartAccountFactory",
+            ),
+            (ProtocolArchetype::MultiSendCallOnly, "MultiSendCallOnly"),
+            (ProtocolArchetype::Eip7702Delegate, "Eip7702Delegate"),
+            (ProtocolArchetype::BasePredeploy, "BasePredeploy"),
+        ];
+        for (archetype, name) in named {
+            let json = serde_json::to_string(&archetype).unwrap();
+            assert_eq!(json, format!("\"{name}\""));
+            let parsed: ProtocolArchetype = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, archetype);
+        }
+    }
+
+    /// An archetype the taxonomy does not name is refused, so a typo in the manifest cannot load.
+    #[test]
+    fn an_unknown_archetype_name_is_refused() {
+        assert!(serde_json::from_str::<ProtocolArchetype>("\"SafeSingleton\"").is_err());
+        assert!(serde_json::from_str::<ProtocolArchetype>("\"smart_account\"").is_err());
+    }
 }
