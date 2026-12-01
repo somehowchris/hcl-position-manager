@@ -1121,29 +1121,45 @@ impl<'a> ArrivalVerifier<'a> {
 
         let expected_src_domain = cctp_domain(req.src_chain);
         let expected_dst_domain = cctp_domain(req.dst_chain);
-        let matched_tx = self
+        let Some(matched) = self
             .match_cctp_message_received_tx(
                 req.dst_chain,
                 window,
                 message_transmitter,
                 expected_src_domain,
                 expected_dst_domain,
+                req.recipient,
                 nonce,
             )
-            .await?;
-        let Some((msg_block_hash, msg_block_num, msg_tx_hash, resolved_iris_nonce)) = matched_tx
+            .await?
         else {
             return Ok(FillScanResult::Pending);
         };
 
-        // Require matching MintAndWithdraw in the EXACT SAME block & transaction!
-        let mut mint_scan = LogScanRequest::new(req.dst_chain, msg_block_num, msg_block_num);
+        // In Circle's `MessageTransmitterV2.receiveMessage()`, `TokenMessengerV2` emits
+        // `MintAndWithdraw` inside `handleReceive*Message()` strictly BEFORE `MessageTransmitterV2`
+        // emits `MessageReceived`. Bound the scan strictly to `(prev_msg_log_index, matched.log_index)`
+        // so batched receives to the same `(recipient, token)` in one tx NEVER cross-credit!
+        let prev_msg_log_index = self
+            .find_previous_cctp_message_received_log_index(
+                req.dst_chain,
+                message_transmitter,
+                matched.block_hash,
+                matched.block_number,
+                matched.tx_hash,
+                matched.log_index,
+            )
+            .await?;
+
+        let mut mint_scan =
+            LogScanRequest::new(req.dst_chain, matched.block_number, matched.block_number);
         mint_scan.addresses.push(token_messenger);
         mint_scan.topics[0] = Some(vec![cctp_mint_and_withdraw_topic()]);
         mint_scan.topics[1] = Some(vec![req.recipient.into_word()]);
         mint_scan.topics[2] = Some(vec![expected_usdc.into_word()]);
 
         let mint_logs = self.erpc.get_logs_adaptive(&mint_scan).await?;
+        let mut paired_mint: Option<(u64, U256)> = None;
         for log in &mint_logs {
             if log.removed || log.address() != token_messenger {
                 continue;
@@ -1151,7 +1167,15 @@ impl<'a> ArrivalVerifier<'a> {
             let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
                 continue;
             };
-            if tx_hash != msg_tx_hash || block_hash != msg_block_hash {
+            if tx_hash != matched.tx_hash
+                || block_hash != matched.block_hash
+                || block_number != matched.block_number
+            {
+                continue;
+            }
+            if log_index >= matched.log_index
+                || prev_msg_log_index.is_some_and(|prev| log_index <= prev)
+            {
                 continue;
             }
             let mint = decode_cctp_mint_and_withdraw(log.topics(), log.data().data.as_ref())?;
@@ -1161,29 +1185,44 @@ impl<'a> ArrivalVerifier<'a> {
                     detail: Cow::Borrowed("CCTP v2 MintAndWithdraw recipient or token mismatch"),
                 });
             }
-            let receipt_key = SourceBridgeCorrelationId::CctpMessageNonce(nonce)
-                .canonical_receipt_key(req.src_chain, req.dst_chain);
-            return Ok(FillScanResult::FoundWithCctpNonce(
-                CandidateFill {
-                    receipt_key,
-                    tx_hash,
-                    log_index,
-                    block_hash,
-                    block_number,
-                    delivered_amount: mint.amount,
-                },
-                resolved_iris_nonce,
-            ));
+            if paired_mint.is_some() {
+                return Err(BridgeError::ArrivalVerificationFailed {
+                    protocol: BridgeProtocol::CctpV2,
+                    detail: Cow::Borrowed(
+                        "ambiguous CCTP v2 arrival: multiple MintAndWithdraw logs inside single MessageReceived window",
+                    ),
+                });
+            }
+            paired_mint = Some((log_index, mint.amount));
         }
 
-        Err(BridgeError::ArrivalVerificationFailed {
-            protocol: BridgeProtocol::CctpV2,
-            detail: Cow::Borrowed(
-                "MessageReceived observed without matching MintAndWithdraw in same transaction",
-            ),
-        })
+        let Some((mint_log_index, delivered_amount)) = paired_mint else {
+            return Err(BridgeError::ArrivalVerificationFailed {
+                protocol: BridgeProtocol::CctpV2,
+                detail: Cow::Borrowed(
+                    "MessageReceived observed without uniquely paired MintAndWithdraw in its execution window",
+                ),
+            });
+        };
+        let receipt_key = SourceBridgeCorrelationId::CctpMessageNonce(nonce)
+            .canonical_receipt_key(req.src_chain, req.dst_chain);
+        Ok(FillScanResult::FoundWithCctpNonce(
+            CandidateFill {
+                receipt_key,
+                tx_hash: matched.tx_hash,
+                log_index: mint_log_index,
+                block_hash: matched.block_hash,
+                block_number: matched.block_number,
+                delivered_amount,
+            },
+            matched.resolved_iris_nonce,
+        ))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "strict CCTP v2 MessageReceived scan binding source/destination domains, recipient, and unambiguous 1:1 correlation"
+    )]
     async fn match_cctp_message_received_tx(
         &self,
         dst_chain: Chain,
@@ -1191,19 +1230,21 @@ impl<'a> ArrivalVerifier<'a> {
         message_transmitter: Address,
         expected_src_domain: u32,
         expected_dst_domain: u32,
+        expected_recipient: Address,
         nonce: B256,
-    ) -> Result<Option<(B256, u64, B256, B256)>, BridgeError> {
+    ) -> Result<Option<MatchedCctpMessageReceived>, BridgeError> {
         let mut msg_scan = LogScanRequest::new(dst_chain, window.from_block, window.to_block);
         msg_scan.addresses.push(message_transmitter);
         msg_scan.topics[0] = Some(vec![cctp_message_received_topic()]);
         msg_scan.topics[2] = Some(vec![nonce]);
 
         let msg_logs = self.erpc.get_logs_adaptive(&msg_scan).await?;
+        let mut exact_match: Option<MatchedCctpMessageReceived> = None;
         for log in &msg_logs {
             if log.removed || log.address() != message_transmitter {
                 continue;
             }
-            let Some((block_hash, block_number, tx_hash, _)) = extract_log_meta(log) else {
+            let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
                 continue;
             };
             let decoded = decode_cctp_message_received(log.topics(), log.data().data.as_ref())?;
@@ -1211,36 +1252,105 @@ impl<'a> ArrivalVerifier<'a> {
                 && !decoded.nonce.is_zero()
                 && decoded.nonce == nonce
             {
-                return Ok(Some((block_hash, block_number, tx_hash, decoded.nonce)));
+                if exact_match.is_some() {
+                    return Err(BridgeError::ArrivalVerificationFailed {
+                        protocol: BridgeProtocol::CctpV2,
+                        detail: Cow::Borrowed(
+                            "ambiguous CCTP v2 arrival: duplicate MessageReceived events for identical nonce",
+                        ),
+                    });
+                }
+                exact_match = Some(MatchedCctpMessageReceived {
+                    block_hash,
+                    block_number,
+                    tx_hash,
+                    log_index,
+                    resolved_iris_nonce: decoded.nonce,
+                });
             }
         }
+        if let Some(matched) = exact_match {
+            return Ok(Some(matched));
+        }
+
         // Fallback for live Circle CCTP v2 source burns where `MessageSent` carried
-        // `EMPTY_NONCE = bytes32(0)` and `nonce` holds the deterministic body-bound correlation
-        // digest: scan destination `MessageReceived` logs and discover the Iris-assigned nonce!
+        // `EMPTY_NONCE = bytes32(0)` and `nonce` holds the immutable `BurnMessageV2` body
+        // correlation digest (excluding Iris-populated `feeExecuted` and `expirationBlock`).
+        // Require a strictly unambiguous 1:1 match across the scan window!
         let mut body_scan = LogScanRequest::new(dst_chain, window.from_block, window.to_block);
         body_scan.addresses.push(message_transmitter);
         body_scan.topics[0] = Some(vec![cctp_message_received_topic()]);
         let body_logs = self.erpc.get_logs_adaptive(&body_scan).await?;
+        let mut body_match: Option<MatchedCctpMessageReceived> = None;
         for log in &body_logs {
             if log.removed || log.address() != message_transmitter {
                 continue;
             }
-            let Some((block_hash, block_number, tx_hash, _)) = extract_log_meta(log) else {
+            let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
                 continue;
             };
             let decoded = decode_cctp_message_received(log.topics(), log.data().data.as_ref())?;
             if decoded.source_domain == expected_src_domain
                 && !decoded.nonce.is_zero()
-                && compute_cctp_v2_body_correlation(
-                    decoded.source_domain,
-                    expected_dst_domain,
-                    decoded.message_body_hash,
-                ) == nonce
+                && decoded.burn_mint_recipient == Some(expected_recipient)
+                && decoded.immutable_burn_body_hash.is_some_and(|body_hash| {
+                    compute_cctp_v2_body_correlation(
+                        decoded.source_domain,
+                        expected_dst_domain,
+                        body_hash,
+                    ) == nonce
+                })
             {
-                return Ok(Some((block_hash, block_number, tx_hash, decoded.nonce)));
+                if body_match.is_some() {
+                    return Err(BridgeError::ArrivalVerificationFailed {
+                        protocol: BridgeProtocol::CctpV2,
+                        detail: Cow::Borrowed(
+                            "ambiguous CCTP v2 empty-nonce arrival: multiple destination MessageReceived events match the same immutable burn fields without distinct nonce identity",
+                        ),
+                    });
+                }
+                body_match = Some(MatchedCctpMessageReceived {
+                    block_hash,
+                    block_number,
+                    tx_hash,
+                    log_index,
+                    resolved_iris_nonce: decoded.nonce,
+                });
             }
         }
-        Ok(None)
+        Ok(body_match)
+    }
+
+    async fn find_previous_cctp_message_received_log_index(
+        &self,
+        dst_chain: Chain,
+        message_transmitter: Address,
+        block_hash: B256,
+        block_number: u64,
+        tx_hash: B256,
+        msg_log_index: u64,
+    ) -> Result<Option<u64>, BridgeError> {
+        let mut scan = LogScanRequest::new(dst_chain, block_number, block_number);
+        scan.addresses.push(message_transmitter);
+        scan.topics[0] = Some(vec![cctp_message_received_topic()]);
+        let logs = self.erpc.get_logs_adaptive(&scan).await?;
+        let mut prev: Option<u64> = None;
+        for log in &logs {
+            if log.removed
+                || log.address() != message_transmitter
+                || log.block_hash != Some(block_hash)
+                || log.block_number != Some(block_number)
+                || log.transaction_hash != Some(tx_hash)
+            {
+                continue;
+            }
+            if let Some(idx) = log.log_index
+                && idx < msg_log_index
+            {
+                prev = Some(prev.map_or(idx, |cur| cur.max(idx)));
+            }
+        }
+        Ok(prev)
     }
 
     async fn scan_stargate_v2_fill(
@@ -2630,7 +2740,7 @@ fn extract_cctp_source_id(
     let want_src_dom = cctp_domain(src_chain);
     let want_dst_dom = cctp_domain(dst_chain);
     // Verify DepositForBurn logs in the same tx match destination domain & recipient!
-    let mut saw_matching_burn = false;
+    let mut matching_burns = 0usize;
     for log in logs {
         if log.removed {
             continue;
@@ -2641,9 +2751,10 @@ fn extract_cctp_source_id(
             if dom != want_dst_dom || rcpt != expected_recipient {
                 return None;
             }
-            saw_matching_burn = true;
+            matching_burns = matching_burns.saturating_add(1);
         }
     }
+    let mut matched: Option<SourceBridgeCorrelationId> = None;
     for log in logs {
         if log.removed || log.address() != emitter {
             continue;
@@ -2652,24 +2763,32 @@ fn extract_cctp_source_id(
             && msg.source_domain == want_src_dom
             && msg.destination_domain == want_dst_dom
         {
-            if !msg.nonce.is_zero() {
-                return Some(SourceBridgeCorrelationId::CctpMessageNonce(msg.nonce));
+            let candidate = if !msg.nonce.is_zero() {
+                SourceBridgeCorrelationId::CctpMessageNonce(msg.nonce)
+            } else if matching_burns == 1
+                && msg.burn_mint_recipient == Some(expected_recipient)
+                && let Some(body_hash) = msg.message_body_hash
+            {
+                // Live Circle CCTP v2 `MessageTransmitterV2.sendMessage()` emits `EMPTY_NONCE =
+                // bytes32(0)` on the source chain: bind strictly to `(source_domain,
+                // destination_domain, immutable_burn_body_hash)` AND require a unique matching
+                // `DepositForBurn` + matching `BurnMessageV2.mintRecipient`!
+                SourceBridgeCorrelationId::CctpMessageNonce(compute_cctp_v2_body_correlation(
+                    msg.source_domain,
+                    msg.destination_domain,
+                    body_hash,
+                ))
+            } else {
+                continue;
+            };
+            if matched.is_some() {
+                // Ambiguous multiple matching CCTP MessageSent events in one source tx: fail closed!
+                return None;
             }
-            // Live Circle CCTP v2 `MessageTransmitterV2.sendMessage()` emits `EMPTY_NONCE =
-            // bytes32(0)` on the source chain: bind strictly to `(source_domain,
-            // destination_domain, keccak256(message_body))` AND require matching `DepositForBurn`!
-            if saw_matching_burn && let Some(body_hash) = msg.message_body_hash {
-                return Some(SourceBridgeCorrelationId::CctpMessageNonce(
-                    compute_cctp_v2_body_correlation(
-                        msg.source_domain,
-                        msg.destination_domain,
-                        body_hash,
-                    ),
-                ));
-            }
+            matched = Some(candidate);
         }
     }
-    None
+    matched
 }
 
 fn extract_stargate_source_id(
@@ -2847,6 +2966,14 @@ fn extract_op_stack_source_id(logs: &[Log], emitter: Address) -> Option<SourceBr
         }
     }
     None
+}
+
+struct MatchedCctpMessageReceived {
+    block_hash: B256,
+    block_number: u64,
+    tx_hash: B256,
+    log_index: u64,
+    resolved_iris_nonce: B256,
 }
 
 enum FillScanResult {
