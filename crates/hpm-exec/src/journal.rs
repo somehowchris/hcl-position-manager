@@ -708,7 +708,25 @@ impl ExecutionJournal {
             }
             if entry.raw_tx_digest == replacement_hash
                 && entry.state == TxJournalState::ReservedPendingBroadcast
+                && let Some(prev) = entry.superseded_attempts.last()
             {
+                let Some(persisted_ceiling) = entry.approved_fee_ceiling else {
+                    return Err(fail(
+                        "legacy journal entry lacks persisted approved_fee_ceiling; refusing uncapped fee replacement",
+                    ));
+                };
+                fees.within(&persisted_ceiling)
+                    .map_err(|breach| ExecError::AboveCeiling {
+                        executable: ExecutableId(entry.execution_id.0),
+                        breach,
+                    })?;
+                check_fee_bump(
+                    TxFees {
+                        max_fee_per_gas: prev.max_fee_per_gas,
+                        max_priority_fee_per_gas: prev.max_priority_fee_per_gas,
+                    },
+                    fees,
+                )?;
                 return Ok(());
             }
             if !entry.state.is_pending_reconciliation() {
@@ -1635,7 +1653,7 @@ fn executable_reserve_request(
 
 /// Checks that `offered` bumps both fees of `current` by [`min_replacement_fee_bump`], which a
 /// node requires to replace a pending transaction at the same nonce.
-fn check_fee_bump(current: TxFees, offered: TxFees) -> Result<(), ExecError> {
+pub(crate) fn check_fee_bump(current: TxFees, offered: TxFees) -> Result<(), ExecError> {
     for (fee, current, replacement) in [
         (
             FeeKind::MaxFee,

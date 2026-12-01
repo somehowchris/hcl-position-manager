@@ -10,7 +10,7 @@
 //!   [`hpm_pool_state::RedbJournal::rollback_snapshot_to_block`].
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -23,8 +23,9 @@ use hashbrown::HashMap;
 use hpm_domain::Chain;
 use hpm_pool_state::{
     AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, ClmmDelta, ClmmSoA,
-    JournalGeneration, PoolKindTag, PoolSnapshot, ReversibleBlockDelta, TickWordCoverage,
-    U256Bytes, UniV2Delta, VaultPauseState, apply_forward_delta,
+    JournalGeneration, PoolBitmaps, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator, PoolSnapshot,
+    RangeU32, ReversibleBlockDelta, TickWordCoverage, TokenId, TokenMeta, U256Bytes, UniV2Delta,
+    VaultPauseState, apply_forward_delta,
 };
 use hpm_protocols::abi::{
     erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_cl as solidly_cl_abi,
@@ -41,11 +42,20 @@ use hpm_rpc::{
 use crate::abi_ext::{balancer_ext, curve_ng_ext, pendle_ext, univ3_ext};
 use crate::error::IndexerError;
 use crate::hydration::{
-    BalancerVaultBinding, compute_erc4626_max_redeem, compute_univ4_pool_id, tick_to_word_pos,
+    BalancerVaultBinding, BytecodeCheckPolicy, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, HubTokenClass,
+    HydrationConfig, HydrationRequest, HydrationStrictness, PoolSeed, TickHydrationMode, TokenSeed,
+    compute_erc4626_max_redeem, compute_univ4_pool_id, hydrate_pool_snapshot_with,
+    tick_to_word_pos,
+};
+use crate::pool_discovery::{
+    TokenCachePolicy, collect_seed_tokens, is_canonical_hub_token,
+    probe_factory_creations_to_seeds, reconstruct_seed_ref, resolve_chain_pendle_router,
+    resolve_chain_univ4_state_view, resolve_discovered_tokens,
 };
 use crate::store::{
     AeroV2AuxDelta, BalancerAuxDelta, ClmmTickNetAuxDelta, CurveNgAuxDelta, Erc4626AuxDelta,
-    IndexerStore, PendleAuxDelta, PersistedFactoryCreation, ReversibleAuxiliaryDelta,
+    IndexerStore, PendleAuxDelta, PersistedDiscoveredPool, PersistedFactoryCreation,
+    ReversibleAuxiliaryDelta, StructuralSnapshotSwap,
 };
 
 /// Default maximum reorg rollback search depth (`SPEC-06 §3.5`: 128 unfinalized blocks).
@@ -201,6 +211,8 @@ pub struct DeltaSyncEngine<'a> {
     store: &'a IndexerStore,
     config: DeltaSyncConfig,
     watched_factories: Vec<WatchedFactory>,
+    state_view_addr: Option<Address>,
+    pendle_router_addr: Option<Address>,
 }
 
 impl<'a> DeltaSyncEngine<'a> {
@@ -216,19 +228,22 @@ impl<'a> DeltaSyncEngine<'a> {
             store,
             config,
             watched_factories: Vec::new(),
+            state_view_addr: None,
+            pendle_router_addr: None,
         }
     }
 
     /// Configures verified factory/singleton addresses whose pool-creation logs are decoded,
-    /// reported in [`DeltaSyncReport::factory_pool_creations`], persisted in [`IndexerStore`],
-    /// and rolled back cleanly on L1/L2 reorgs.
+    /// probed & hydrated into the active [`PoolSnapshot`] + [`IndexerStore`], reported in
+    /// [`DeltaSyncReport::factory_pool_creations`], and rolled back cleanly on L1/L2 reorgs.
     #[must_use]
     pub fn with_watched_factories(mut self, factories: Vec<WatchedFactory>) -> Self {
         self.watched_factories = factories;
         self
     }
 
-    /// Populates watched factories automatically from `contracts/manifest.toml` via
+    /// Populates watched factories (and chain `StateView` / Pendle router addresses for live
+    /// incremental hydration) automatically from `contracts/manifest.toml` via
     /// [`factories_for_chain`].
     #[must_use]
     pub fn with_registry_factories(mut self, registry: &ContractRegistry, chain: Chain) -> Self {
@@ -242,6 +257,8 @@ impl<'a> DeltaSyncEngine<'a> {
             })
             .collect();
         self.watched_factories = factories;
+        self.state_view_addr = resolve_chain_univ4_state_view(registry, chain);
+        self.pendle_router_addr = resolve_chain_pendle_router(registry, chain);
         self
     }
 
@@ -310,12 +327,12 @@ impl<'a> DeltaSyncEngine<'a> {
         }
 
         // Build lookup indices over all 9 indexed pool families + watched factories for O(1) log dispatch.
-        let lookup =
+        let mut lookup =
             PoolAddressLookup::from_snapshot(&working, self.store, chain, &self.watched_factories)?;
 
         // Pin canonical contiguous headers FIRST, fetch logs AFTER, and verify canonicality
         // + exact log blockHash parity before applying a single block (`M9`).
-        let (headers, logs_by_block) = self
+        let (headers, mut logs_by_block) = self
             .fetch_verified_headers_and_logs(
                 chain,
                 &mut working,
@@ -334,20 +351,43 @@ impl<'a> DeltaSyncEngine<'a> {
         let mut factory_pool_creations: Vec<PersistedFactoryCreation> = Vec::new();
         let mut last_snapshot_path: Option<PathBuf> = None;
 
-        for hdr in &headers {
+        for (idx, hdr) in headers.iter().enumerate() {
             let block_logs = logs_by_block
                 .get(&hdr.block_number)
                 .map_or(&[][..], Vec::as_slice);
-            let (counts, block_creations, snap_path) = self
+            let block_log_count = block_logs.len();
+            let (counts, block_creations, new_watch_addrs, snap_path) = self
                 .apply_and_journal_single_block(chain, &mut working, &lookup, hdr, block_logs)
                 .await?;
             blocks_applied = blocks_applied.saturating_add(1);
-            logs_processed = logs_processed.saturating_add(block_logs.len());
+            logs_processed = logs_processed.saturating_add(block_log_count);
             uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
             clmm_updates = clmm_updates.saturating_add(counts.clmm);
             auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
             factory_pool_creations.extend(block_creations);
             last_snapshot_path = Some(snap_path);
+
+            if !new_watch_addrs.is_empty() {
+                // Rebuild O(1) pool address lookup immediately so subsequent blocks in this
+                // sync pass dispatch swaps/syncs on newly created & hydrated pools.
+                lookup = PoolAddressLookup::from_snapshot(
+                    &working,
+                    self.store,
+                    chain,
+                    &self.watched_factories,
+                )?;
+                if let Some(remaining_headers) = headers.get(idx.saturating_add(1)..)
+                    && !remaining_headers.is_empty()
+                {
+                    self.fetch_and_merge_new_pool_logs(
+                        chain,
+                        remaining_headers,
+                        &new_watch_addrs,
+                        &mut logs_by_block,
+                    )
+                    .await?;
+                }
+            }
         }
 
         let published_arc = self.store.set_active_snapshot_in_memory(chain, working)?;
@@ -517,6 +557,7 @@ impl<'a> DeltaSyncEngine<'a> {
             curve_ng_deltas: Vec::new(),
             balancer_deltas: Vec::new(),
             pendle_deltas: Vec::new(),
+            structural_swap: None,
         };
         self.store.append_block_delta_atomic(
             chain,
@@ -610,35 +651,36 @@ impl<'a> DeltaSyncEngine<'a> {
             "L1/L2 chain reorg detected — executing single-txn crash-atomic redb/rkyv rollback"
         );
 
-        let (generation, unwound) = self.store.journal().rollback_snapshot_to_block_with_aux(
-            chain,
-            working,
-            ancestor_block,
-            ancestor_bytes,
-            self.store.snapshot_dir(),
-            |staged, raw_aux_rows| {
-                let mut decoded_aux = Vec::with_capacity(raw_aux_rows.len());
-                for (blk_num, raw) in raw_aux_rows {
+        let (generation, unwound) = self
+            .store
+            .journal()
+            .rollback_snapshot_to_block_per_block_with_aux(
+                chain,
+                working,
+                ancestor_block,
+                ancestor_bytes,
+                self.store.snapshot_dir(),
+                |staged, blk_num, raw| {
                     let aux = IndexerStore::decode_auxiliary_delta_bytes(raw).map_err(|e| {
                         hpm_pool_state::PoolStateError::JournalIntegrity(format!(
                             "decode atomic aux delta for block {blk_num}: {e}"
                         ))
                     })?;
-                    if aux.block_number != *blk_num {
+                    if aux.block_number != blk_num {
                         return Err(hpm_pool_state::PoolStateError::JournalIntegrity(format!(
                             "atomic aux delta block_number {} != key {blk_num}",
                             aux.block_number
                         )));
                     }
-                    decoded_aux.push(aux);
-                }
-                apply_reverse_auxiliary_deltas(staged, &decoded_aux).map_err(|e| {
-                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
-                        "reverse atomic aux delta application failed: {e}"
-                    ))
-                })
-            },
-        )?;
+                    apply_reverse_auxiliary_deltas(staged, std::slice::from_ref(&aux)).map_err(
+                        |e| {
+                            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                                "reverse atomic aux delta application failed: {e}"
+                            ))
+                        },
+                    )
+                },
+            )?;
 
         // Update `latest-chain-{cid}.rkyv` immediately after rollback AND purge reorged
         // history/timestamp/checkpoint/watermark caches from `ancestor_block + 1`!
@@ -655,6 +697,10 @@ impl<'a> DeltaSyncEngine<'a> {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "applies primary/aux block deltas, refreshes non-log pools, hydrates live factory creations, and commits atomically"
+    )]
     async fn apply_and_journal_single_block(
         &self,
         chain: Chain,
@@ -662,7 +708,15 @@ impl<'a> DeltaSyncEngine<'a> {
         lookup: &PoolAddressLookup,
         header: &SnapshotHeader,
         logs: &[Log],
-    ) -> Result<(BlockApplyCounts, Vec<PersistedFactoryCreation>, PathBuf), IndexerError> {
+    ) -> Result<
+        (
+            BlockApplyCounts,
+            Vec<PersistedFactoryCreation>,
+            Vec<Address>,
+            PathBuf,
+        ),
+        IndexerError,
+    > {
         // Guard against torn or unpinned eth_getLogs reads across an in-flight reorg (`M9`).
         for log in logs {
             if log.block_hash != Some(header.block_hash) {
@@ -676,6 +730,11 @@ impl<'a> DeltaSyncEngine<'a> {
 
         let (delta, mut aux_delta, factory_creations) =
             build_block_delta(working, lookup, header, logs)?;
+        let pre_block_snapshot_rkyv = if factory_creations.is_empty() {
+            None
+        } else {
+            Some(working.to_rkyv_bytes()?.into_vec())
+        };
         // Refresh CurveNg, Balancer, Pendle, and ERC-4626 state pinned to `header.block_hash`
         // so `snapshot.header` NEVER advances with stale non-log reserves or share prices (`M10`).
         self.refresh_non_log_pools_pinned(chain, working, header, &mut aux_delta)
@@ -698,6 +757,17 @@ impl<'a> DeltaSyncEngine<'a> {
         working.header.timestamp = header.timestamp;
         working.validate_invariants()?;
 
+        // Live fail-closed hydration of newly created factory pools: merge into `working`, persist
+        // into `DISCOVERED_POOL_SEEDS_TABLE`, and record an exact reversible `StructuralSnapshotSwap`
+        // so L1/L2 reorgs unwind newly added pools inductively without advancing factory watermarks
+        // past any unhydrated creation.
+        let live_hyd = if factory_creations.is_empty() {
+            LiveFactoryHydrationResult::default()
+        } else {
+            self.hydrate_and_merge_factory_creations(chain, working, header, &factory_creations)
+                .await?
+        };
+
         let hdr_record = BlockHeaderRecord {
             block_number: header.block_number,
             block_hash: B256Bytes::from(header.block_hash),
@@ -711,20 +781,312 @@ impl<'a> DeltaSyncEngine<'a> {
         //    so primary and auxiliary rollback data can NEVER tear or be truncated concurrently.
         // 2. Durably write `.rkyv` snapshot files per block (if crash precedes step 2, startup
         //    and retry reconcile ahead-of-snapshot journal deltas seamlessly!).
-        self.store
-            .append_block_delta_atomic(chain, hdr_record, &delta, &aux_delta)?;
+        if live_hyd.hydrated_seeds.is_empty() {
+            self.store
+                .append_block_delta_atomic(chain, hdr_record, &delta, &aux_delta)?;
+        } else {
+            let pre_bytes = pre_block_snapshot_rkyv.ok_or(IndexerError::InvalidInput(
+                Cow::Borrowed("missing pre-block snapshot archive for structural factory swap"),
+            ))?;
+            let post_bytes = working.to_rkyv_bytes()?.into_vec();
+            let swap_delta = ReversibleBlockDelta {
+                block_number: header.block_number,
+                block_hash: B256Bytes::from(header.block_hash),
+                parent_hash: B256Bytes::from(header.parent_hash),
+                uni_v2_deltas: Vec::new(),
+                clmm_deltas: Vec::new(),
+            };
+            let swap_aux = ReversibleAuxiliaryDelta {
+                block_number: header.block_number,
+                block_hash: B256Bytes::from(header.block_hash),
+                aero_v2_deltas: Vec::new(),
+                erc4626_deltas: Vec::new(),
+                clmm_tick_net_deltas: Vec::new(),
+                curve_ng_deltas: Vec::new(),
+                balancer_deltas: Vec::new(),
+                pendle_deltas: Vec::new(),
+                structural_swap: Some(StructuralSnapshotSwap {
+                    pre_block_snapshot_rkyv: pre_bytes,
+                    post_block_snapshot_rkyv: post_bytes,
+                }),
+            };
+            self.store
+                .append_block_delta_atomic(chain, hdr_record, &swap_delta, &swap_aux)?;
+            self.store
+                .upsert_discovered_pools(chain, &live_hyd.hydrated_seeds)?;
+            self.store
+                .register_refresh_metadata_from_seeds(chain, &live_hyd.hydrated_pool_seeds)?;
+        }
         if !factory_creations.is_empty() {
             self.store
                 .record_factory_creations(chain, &factory_creations)?;
         }
-        for wf in &self.watched_factories {
-            self.store
-                .set_factory_watermark(chain, wf.address, header.block_number)?;
-        }
+        self.advance_safe_factory_watermarks(
+            chain,
+            working,
+            header.block_number,
+            &live_hyd.unhydrated_factories,
+        )?;
         let snap_path = self.store.write_snapshot_files(chain, working)?;
         let _ = self.store.cache_block_header(header);
 
-        Ok((counts, factory_creations, snap_path))
+        Ok((
+            counts,
+            factory_creations,
+            live_hyd.new_watch_addresses,
+            snap_path,
+        ))
+    }
+
+    async fn fetch_and_merge_new_pool_logs(
+        &self,
+        chain: Chain,
+        remaining_headers: &[SnapshotHeader],
+        new_watch_addrs: &[Address],
+        logs_by_block: &mut BTreeMap<u64, Vec<Log>>,
+    ) -> Result<(), IndexerError> {
+        let (Some(first_hdr), Some(last_hdr)) =
+            (remaining_headers.first(), remaining_headers.last())
+        else {
+            return Ok(());
+        };
+        if new_watch_addrs.is_empty() {
+            return Ok(());
+        }
+        let mut scan_req =
+            LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
+        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+        scan_req.addresses = new_watch_addrs.to_vec();
+        scan_req.topics[0] = Some(delta_sync_topic0s());
+        let raw_logs = self.client.get_logs_adaptive(&scan_req).await?;
+
+        let mut expected_hash_by_block: HashMap<u64, B256> =
+            HashMap::with_capacity(remaining_headers.len());
+        for h in remaining_headers {
+            self.client.verify_header_canonical(h).await?;
+            expected_hash_by_block.insert(h.block_number, h.block_hash);
+        }
+
+        let mut touched_blocks: BTreeSet<u64> = BTreeSet::new();
+        for log in raw_logs {
+            if log.removed {
+                continue;
+            }
+            let Some(blk) = log.block_number else {
+                continue;
+            };
+            let Some(&expected_hash) = expected_hash_by_block.get(&blk) else {
+                continue;
+            };
+            if log.block_hash != Some(expected_hash) {
+                return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                    chain,
+                    expected: expected_hash,
+                    observed: log.block_hash.unwrap_or(B256::ZERO),
+                }));
+            }
+            let entry = logs_by_block.entry(blk).or_default();
+            let dup = entry.iter().any(|existing| {
+                existing.transaction_hash == log.transaction_hash
+                    && existing.log_index == log.log_index
+            });
+            if !dup {
+                entry.push(log);
+                touched_blocks.insert(blk);
+            }
+        }
+        for blk in touched_blocks {
+            if let Some(block_logs) = logs_by_block.get_mut(&blk) {
+                block_logs.sort_unstable_by_key(|l| (l.transaction_index, l.log_index));
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates pinned factory probing, token resolution, FailClosed hydration, snapshot merge, and unhydrated factory tracking"
+    )]
+    async fn hydrate_and_merge_factory_creations(
+        &self,
+        chain: Chain,
+        working: &mut PoolSnapshot,
+        header: &SnapshotHeader,
+        factory_creations: &[PersistedFactoryCreation],
+    ) -> Result<LiveFactoryHydrationResult, IndexerError> {
+        let mut out = LiveFactoryHydrationResult::default();
+        let pendle_router = self
+            .pendle_router_addr
+            .or_else(|| first_known_pendle_router(working, self.store, chain))
+            .unwrap_or(Address::ZERO);
+        let probed = probe_factory_creations_to_seeds(
+            self.client,
+            header,
+            factory_creations,
+            self.state_view_addr,
+            pendle_router,
+            DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
+        )
+        .await?;
+
+        let mut seen_keys: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut candidate_records: Vec<PersistedDiscoveredPool> = Vec::new();
+        let mut candidate_seeds: Vec<PoolSeed> = Vec::new();
+        for rec in probed {
+            let key = rec.seed.storage_key_hash();
+            if !seen_keys.insert(key) {
+                continue;
+            }
+            let seed = reconstruct_seed_ref(&rec.seed);
+            if is_seed_already_indexed(working, &seed)? {
+                continue;
+            }
+            candidate_records.push(rec);
+            candidate_seeds.push(seed);
+        }
+
+        let mut newly_hydrated_curve_factories: BTreeSet<Address> = BTreeSet::new();
+        if !candidate_seeds.is_empty() {
+            let mut token_addrs: BTreeSet<Address> = BTreeSet::new();
+            for seed in &candidate_seeds {
+                collect_seed_tokens(seed, &mut token_addrs);
+            }
+            let mut token_seeds: Vec<TokenSeed> = Vec::with_capacity(token_addrs.len());
+            let mut missing_tokens: BTreeSet<Address> = BTreeSet::new();
+            for &addr in &token_addrs {
+                if let Some(tid) = working.token_id(addr)
+                    && let Some(meta) = working.token_meta(tid)
+                {
+                    let is_hub = is_canonical_hub_token(chain, addr);
+                    token_seeds.push(TokenSeed {
+                        address: addr,
+                        decimals: meta.decimals,
+                        flags: meta.flags,
+                        custody_kind: meta.custody_kind,
+                        base_price_hint_e18: meta.base_price_hint_e18,
+                        hub_class: if is_hub {
+                            HubTokenClass::Hub
+                        } else {
+                            HubTokenClass::Standard
+                        },
+                    });
+                } else {
+                    missing_tokens.insert(addr);
+                }
+            }
+            if !missing_tokens.is_empty() {
+                let resolved = resolve_discovered_tokens(
+                    self.client,
+                    header,
+                    chain,
+                    &missing_tokens,
+                    Some(self.store),
+                    TokenCachePolicy::ReuseCached,
+                )
+                .await?;
+                token_seeds.extend(resolved);
+            }
+
+            let mut fee_caps: BTreeMap<Address, u32> = BTreeMap::new();
+            for (rec, seed) in candidate_records.iter().zip(candidate_seeds.iter()) {
+                if let Some(cap_addr) = seed.fee_cap_address() {
+                    fee_caps.insert(cap_addr, rec.fee_cap_ppm);
+                }
+            }
+
+            let hyd_cfg = HydrationConfig {
+                bytecode_policy: BytecodeCheckPolicy::VerifyNonEmptyAndPinned,
+                tick_mode: TickHydrationMode::HydrateActiveWindow,
+                ..HydrationConfig::new(chain)
+            };
+            let req = HydrationRequest {
+                config: hyd_cfg,
+                strictness: HydrationStrictness::FailClosed,
+                tokens: &token_seeds,
+                pools: &candidate_seeds,
+                fee_caps: &fee_caps,
+                registry: None,
+            };
+            let hyd_report = hydrate_pool_snapshot_with(self.client, header, &req).await?;
+            if hyd_report.hydrated_pools > 0 {
+                let addition = Arc::try_unwrap(hyd_report.snapshot).map_err(|_| {
+                    IndexerError::InvalidInput(Cow::Borrowed(
+                        "freshly hydrated factory snapshot unexpectedly shared",
+                    ))
+                })?;
+                let mut watch_set: BTreeSet<Address> = BTreeSet::new();
+                for (rec, seed) in candidate_records.into_iter().zip(candidate_seeds) {
+                    if is_seed_already_indexed(&addition, &seed)? {
+                        if seed.kind_tag() == PoolKindTag::CurveNg {
+                            newly_hydrated_curve_factories.insert(rec.factory_address.to_address());
+                        }
+                        collect_watch_addresses_for_seed(&seed, &mut watch_set);
+                        out.hydrated_seeds.push(rec);
+                        out.hydrated_pool_seeds.push(seed);
+                    }
+                }
+                if !out.hydrated_seeds.is_empty() {
+                    merge_hydrated_pools_into_snapshot(working, addition)?;
+                    out.new_watch_addresses = watch_set.into_iter().collect();
+                }
+            }
+        }
+
+        // Mark EVERY factory with an unhydrated creation in this block so its discovery watermark
+        // is NEVER advanced past a pool that failed probing or FailClosed hydration.
+        for ev in factory_creations {
+            let factory = ev.factory.to_address();
+            let hydrated_ok = if ev.pool_kind == PoolKindTag::CurveNg {
+                newly_hydrated_curve_factories.contains(&factory)
+            } else {
+                is_creation_already_indexed(working, ev)?
+            };
+            if !hydrated_ok {
+                out.unhydrated_factories.insert(factory);
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn advance_safe_factory_watermarks(
+        &self,
+        chain: Chain,
+        working: &PoolSnapshot,
+        block_number: u64,
+        unhydrated_in_block: &BTreeSet<Address>,
+    ) -> Result<(), IndexerError> {
+        if self.watched_factories.is_empty() {
+            return Ok(());
+        }
+        let persisted_creations = self.store.load_factory_creations(chain)?;
+        for wf in &self.watched_factories {
+            if unhydrated_in_block.contains(&wf.address) {
+                continue;
+            }
+            let existing_wm = self.store.get_factory_watermark(chain, wf.address)?;
+            let wm_floor = existing_wm.unwrap_or(0);
+            let mut has_pending_unhydrated = false;
+            for ev in &persisted_creations {
+                if ev.factory.to_address() != wf.address || ev.block_number <= wm_floor {
+                    continue;
+                }
+                if ev.pool_kind == PoolKindTag::CurveNg {
+                    if ev.block_number < block_number {
+                        has_pending_unhydrated = true;
+                        break;
+                    }
+                } else if !is_creation_already_indexed(working, ev)? {
+                    has_pending_unhydrated = true;
+                    break;
+                }
+            }
+            if !has_pending_unhydrated {
+                self.store
+                    .set_factory_watermark(chain, wf.address, block_number)?;
+            }
+        }
+        Ok(())
     }
 
     async fn resolve_balancer_refresh_bindings(
@@ -2289,6 +2651,7 @@ fn build_block_delta(
         curve_ng_deltas: Vec::new(),
         balancer_deltas: Vec::new(),
         pendle_deltas: Vec::new(),
+        structural_swap: None,
     };
 
     Ok((delta, aux_delta, factory_creations))
@@ -2786,7 +3149,7 @@ fn apply_clmm_liquidity_delta(
 fn insert_clmm_tick_entry(
     table: &mut ClmmSoA,
     row: usize,
-    range: hpm_pool_state::RangeU32,
+    range: RangeU32,
     tick_idx: i32,
     liq_net: i128,
     liq_gross: u128,
@@ -2847,7 +3210,7 @@ fn insert_clmm_tick_entry(
 fn remove_clmm_tick_entry(
     table: &mut ClmmSoA,
     row: usize,
-    range: hpm_pool_state::RangeU32,
+    range: RangeU32,
     flat_idx: usize,
 ) -> Result<(), IndexerError> {
     let old_end_u32 = range
@@ -2880,7 +3243,7 @@ fn remove_clmm_tick_entry(
 
 fn find_clmm_tick_flat_idx(
     table: &ClmmSoA,
-    range: hpm_pool_state::RangeU32,
+    range: RangeU32,
     tick_idx: i32,
     row: usize,
     protocol: PoolKindTag,
@@ -3434,10 +3797,81 @@ fn apply_pendle_delta_reverse(
     Ok(())
 }
 
+fn apply_structural_swap_forward(
+    working: &mut PoolSnapshot,
+    aux: &ReversibleAuxiliaryDelta,
+    swap: &StructuralSnapshotSwap,
+) -> Result<(), IndexerError> {
+    let pre_snap = PoolSnapshot::from_rkyv_bytes(&swap.pre_block_snapshot_rkyv)?;
+    let post_snap = PoolSnapshot::from_rkyv_bytes(&swap.post_block_snapshot_rkyv)?;
+    if post_snap.header.block_number != aux.block_number
+        || post_snap.header.block_hash != aux.block_hash
+    {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "structural swap post-snapshot ({}, {}) != aux ({}, {})",
+                post_snap.header.block_number,
+                post_snap.header.block_hash,
+                aux.block_number,
+                aux.block_hash
+            )),
+        ));
+    }
+    if working.header.block_number != pre_snap.header.block_number
+        || working.header.block_hash != pre_snap.header.block_hash
+    {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "structural swap pre-snapshot ({}, {}) != working ({}, {}) applying block {}",
+                pre_snap.header.block_number,
+                pre_snap.header.block_hash,
+                working.header.block_number,
+                working.header.block_hash,
+                aux.block_number
+            )),
+        ));
+    }
+    *working = post_snap;
+    Ok(())
+}
+
+fn apply_structural_swap_reverse(
+    working: &mut PoolSnapshot,
+    aux: &ReversibleAuxiliaryDelta,
+    swap: &StructuralSnapshotSwap,
+) -> Result<(), IndexerError> {
+    let pre_snap = PoolSnapshot::from_rkyv_bytes(&swap.pre_block_snapshot_rkyv)?;
+    let post_snap = PoolSnapshot::from_rkyv_bytes(&swap.post_block_snapshot_rkyv)?;
+    if post_snap.header.block_number != aux.block_number
+        || post_snap.header.block_hash != aux.block_hash
+        || pre_snap.header.block_hash != post_snap.header.parent_hash
+    {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "structural swap header mismatch rolling back block {}",
+                aux.block_number
+            )),
+        ));
+    }
+    if !snapshot_tables_equal(working, &post_snap) {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "structural swap post-state mismatch rolling back block {}",
+                aux.block_number
+            )),
+        ));
+    }
+    *working = pre_snap;
+    Ok(())
+}
+
 pub(crate) fn apply_forward_auxiliary_delta(
     working: &mut PoolSnapshot,
     aux: &ReversibleAuxiliaryDelta,
 ) -> Result<(), IndexerError> {
+    if let Some(swap) = &aux.structural_swap {
+        return apply_structural_swap_forward(working, aux, swap);
+    }
     for d in &aux.aero_v2_deltas {
         let row =
             usize::try_from(d.row_index).map_err(|_| IndexerError::Overflow("aero_v2 row"))?;
@@ -3515,6 +3949,10 @@ fn apply_reverse_auxiliary_deltas(
     reverse_deltas: &[ReversibleAuxiliaryDelta],
 ) -> Result<(), IndexerError> {
     for aux in reverse_deltas {
+        if let Some(swap) = &aux.structural_swap {
+            apply_structural_swap_reverse(working, aux, swap)?;
+            continue;
+        }
         for d in aux.pendle_deltas.iter().rev() {
             apply_pendle_delta_reverse(working, d, aux.block_number)?;
         }
@@ -3607,5 +4045,564 @@ fn apply_reverse_auxiliary_deltas(
             *r1 = d.prev_reserve1;
         }
     }
+    Ok(())
+}
+
+#[derive(Default)]
+struct LiveFactoryHydrationResult {
+    hydrated_seeds: Vec<PersistedDiscoveredPool>,
+    hydrated_pool_seeds: Vec<PoolSeed>,
+    new_watch_addresses: Vec<Address>,
+    unhydrated_factories: BTreeSet<Address>,
+}
+
+fn snapshot_tables_equal(lhs: &PoolSnapshot, rhs: &PoolSnapshot) -> bool {
+    lhs.tokens == rhs.tokens
+        && lhs.csr == rhs.csr
+        && lhs.uni_v2 == rhs.uni_v2
+        && lhs.aero_v2 == rhs.aero_v2
+        && lhs.uni_v3 == rhs.uni_v3
+        && lhs.aero_cl == rhs.aero_cl
+        && lhs.uni_v4 == rhs.uni_v4
+        && lhs.curve_ng == rhs.curve_ng
+        && lhs.balancer == rhs.balancer
+        && lhs.pendle == rhs.pendle
+        && lhs.erc4626 == rhs.erc4626
+}
+
+fn first_known_pendle_router(
+    working: &PoolSnapshot,
+    store: &IndexerStore,
+    chain: Chain,
+) -> Option<Address> {
+    for addr in &working.pendle.addresses {
+        if let Ok(Some(router)) = store.get_pendle_router(chain, addr.to_address())
+            && !router.is_zero()
+        {
+            return Some(router);
+        }
+    }
+    None
+}
+
+fn is_creation_already_indexed(
+    working: &PoolSnapshot,
+    ev: &PersistedFactoryCreation,
+) -> Result<bool, IndexerError> {
+    let found = match ev.pool_kind {
+        PoolKindTag::UniV2 => working.uni_v2.addresses.contains(&ev.pool_address),
+        PoolKindTag::AeroV2 => working.aero_v2.addresses.contains(&ev.pool_address),
+        PoolKindTag::UniV3 => working.uni_v3.addresses.contains(&ev.pool_address),
+        PoolKindTag::AeroCl => working.aero_cl.addresses.contains(&ev.pool_address),
+        PoolKindTag::UniV4 => {
+            if let Some(target_id) = ev.pool_id {
+                let target = target_id.to_b256();
+                let mut matched = false;
+                for key in &working.uni_v4.pool_keys {
+                    if compute_univ4_pool_id(key)? == target {
+                        matched = true;
+                        break;
+                    }
+                }
+                matched
+            } else {
+                false
+            }
+        }
+        PoolKindTag::CurveNg => working.curve_ng.addresses.contains(&ev.pool_address),
+        PoolKindTag::Balancer => working.balancer.addresses.contains(&ev.pool_address),
+        PoolKindTag::Pendle => working.pendle.addresses.contains(&ev.pool_address),
+        PoolKindTag::Erc4626 => working.erc4626.vault_addresses.contains(&ev.pool_address),
+    };
+    Ok(found)
+}
+
+fn is_seed_already_indexed(working: &PoolSnapshot, seed: &PoolSeed) -> Result<bool, IndexerError> {
+    let found = match seed {
+        PoolSeed::UniV2 { address, .. } => working
+            .uni_v2
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::AeroV2 { address, .. } => working
+            .aero_v2
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::UniV3 { address, .. } => working
+            .uni_v3
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::AeroCl { address, .. } => working
+            .aero_cl
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::UniV4 { pool_key, .. } => {
+            let target = compute_univ4_pool_id(pool_key)?;
+            let mut matched = false;
+            for key in &working.uni_v4.pool_keys {
+                if compute_univ4_pool_id(key)? == target {
+                    matched = true;
+                    break;
+                }
+            }
+            matched
+        }
+        PoolSeed::CurveNg { address, .. } => working
+            .curve_ng
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::Balancer { address, .. } => working
+            .balancer
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::Pendle { market, .. } => working
+            .pendle
+            .addresses
+            .contains(&AddressBytes::from(*market)),
+        PoolSeed::Erc4626 { vault, .. } => working
+            .erc4626
+            .vault_addresses
+            .contains(&AddressBytes::from(*vault)),
+    };
+    Ok(found)
+}
+
+fn collect_watch_addresses_for_seed(seed: &PoolSeed, out: &mut BTreeSet<Address>) {
+    match seed {
+        PoolSeed::UniV2 { address, .. }
+        | PoolSeed::AeroV2 { address, .. }
+        | PoolSeed::UniV3 { address, .. }
+        | PoolSeed::AeroCl { address, .. }
+        | PoolSeed::CurveNg { address, .. } => {
+            out.insert(*address);
+        }
+        PoolSeed::UniV4 { pool_manager, .. } => {
+            out.insert(*pool_manager);
+        }
+        PoolSeed::Balancer {
+            address,
+            vault_binding,
+            ..
+        } => {
+            out.insert(*address);
+            match *vault_binding {
+                BalancerVaultBinding::V2 { vault, .. } | BalancerVaultBinding::V3 { vault } => {
+                    out.insert(vault);
+                }
+            }
+        }
+        PoolSeed::Pendle { market, .. } => {
+            out.insert(*market);
+        }
+        PoolSeed::Erc4626 { vault, .. } => {
+            out.insert(*vault);
+        }
+    }
+}
+
+fn reconcile_fee_caps(
+    dst_fees: &[u32],
+    dst_caps: &mut Vec<u32>,
+    src_fees: &[u32],
+    src_caps: Vec<u32>,
+) {
+    match (dst_caps.is_empty(), src_caps.is_empty()) {
+        (true, true) => {}
+        (true, false) => {
+            if !dst_fees.is_empty() {
+                dst_caps.extend_from_slice(dst_fees);
+            }
+            dst_caps.extend(src_caps);
+        }
+        (false, true) => {
+            dst_caps.extend_from_slice(src_fees);
+        }
+        (false, false) => {
+            dst_caps.extend(src_caps);
+        }
+    }
+}
+
+fn rebase_pool_ids(
+    dst: &mut Vec<PoolId>,
+    src: Vec<PoolId>,
+    base_pools: u32,
+) -> Result<(), IndexerError> {
+    dst.reserve(src.len());
+    for pid in src {
+        let shifted = base_pools
+            .checked_add(pid.0)
+            .ok_or(IndexerError::Overflow("merged PoolId overflow"))?;
+        dst.push(PoolId(shifted));
+    }
+    Ok(())
+}
+
+fn merge_clmm_soa(dst: &mut ClmmSoA, src: ClmmSoA, base_pools: u32) -> Result<(), IndexerError> {
+    let base_ticks = u32::try_from(dst.ticks.tick_idx.len())
+        .map_err(|_| IndexerError::Overflow("clmm ticks"))?;
+    rebase_pool_ids(&mut dst.pool_ids, src.pool_ids, base_pools)?;
+    dst.addresses.extend(src.addresses);
+    dst.sqrt_price_x96.extend(src.sqrt_price_x96);
+    dst.tick.extend(src.tick);
+    dst.liquidity.extend(src.liquidity);
+    reconcile_fee_caps(
+        &dst.fee_ppm,
+        &mut dst.fee_cap_ppm,
+        &src.fee_ppm,
+        src.fee_cap_ppm,
+    );
+    dst.fee_ppm.extend(src.fee_ppm);
+    dst.tick_spacing.extend(src.tick_spacing);
+    dst.tick_page_range.reserve(src.tick_page_range.len());
+    for range in src.tick_page_range {
+        let start = base_ticks
+            .checked_add(range.start)
+            .ok_or(IndexerError::Overflow("clmm tick_page_range start"))?;
+        dst.tick_page_range.push(RangeU32 {
+            start,
+            len: range.len,
+        });
+    }
+    dst.hydrated_word_bounds.extend(src.hydrated_word_bounds);
+    dst.ticks.tick_idx.extend(src.ticks.tick_idx);
+    dst.ticks.liquidity_net.extend(src.ticks.liquidity_net);
+    dst.ticks.liquidity_gross.extend(src.ticks.liquidity_gross);
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "merges tokens, CSR hypergraph, bitmaps, and all 9 SoA tables with zero clones and strict invariant checks"
+)]
+fn merge_hydrated_pools_into_snapshot(
+    working: &mut PoolSnapshot,
+    addition: PoolSnapshot,
+) -> Result<(), IndexerError> {
+    if addition.csr.num_pools == 0 {
+        return Ok(());
+    }
+
+    let base_num_pools = working.csr.num_pools;
+    let header = working.header;
+
+    // 1. Merge token metadata table, preserving every existing `TokenId(0..working.tokens.len())`.
+    let mut merged_tokens: Vec<TokenMeta> = std::mem::take(&mut working.tokens);
+    let mut addr_to_tid: HashMap<Address, TokenId> =
+        HashMap::with_capacity(merged_tokens.len().saturating_add(addition.tokens.len()));
+    for (idx, meta) in merged_tokens.iter().enumerate() {
+        let tid = TokenId(u32::try_from(idx).map_err(|_| IndexerError::Overflow("token id u32"))?);
+        addr_to_tid.insert(meta.address.to_address(), tid);
+    }
+    let mut token_remap: Vec<TokenId> = Vec::with_capacity(addition.tokens.len());
+    for meta in addition.tokens {
+        let addr = meta.address.to_address();
+        if let Some(&existing_tid) = addr_to_tid.get(&addr) {
+            token_remap.push(existing_tid);
+        } else {
+            let new_tid = TokenId(
+                u32::try_from(merged_tokens.len())
+                    .map_err(|_| IndexerError::Overflow("merged token count u32"))?,
+            );
+            addr_to_tid.insert(addr, new_tid);
+            merged_tokens.push(meta);
+            token_remap.push(new_tid);
+        }
+    }
+
+    // 2. Capture per-family starting row offsets before appending `addition`'s SoA rows.
+    let base_rows = [
+        u32::try_from(working.uni_v2.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("uni_v2 base rows"))?,
+        u32::try_from(working.aero_v2.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("aero_v2 base rows"))?,
+        u32::try_from(working.uni_v3.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("uni_v3 base rows"))?,
+        u32::try_from(working.aero_cl.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("aero_cl base rows"))?,
+        u32::try_from(working.uni_v4.clmm.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("uni_v4 base rows"))?,
+        u32::try_from(working.curve_ng.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("curve_ng base rows"))?,
+        u32::try_from(working.balancer.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("balancer base rows"))?,
+        u32::try_from(working.pendle.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("pendle base rows"))?,
+        u32::try_from(working.erc4626.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("erc4626 base rows"))?,
+    ];
+
+    // 3. Rebuild combined CSR hypergraph (existing pools keep PoolId 0..base_num_pools).
+    let total_pools_u32 = base_num_pools
+        .checked_add(addition.csr.num_pools)
+        .ok_or(IndexerError::Overflow("merged pool count u32"))?;
+    let total_pools_us =
+        usize::try_from(total_pools_u32).map_err(|_| IndexerError::Overflow("merged pools us"))?;
+    let mut pool_token_vecs: Vec<Vec<TokenId>> = Vec::with_capacity(total_pools_us);
+    for pid_raw in 0..base_num_pools {
+        let toks =
+            working
+                .csr
+                .tokens_for_pool(PoolId(pid_raw))
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "working CSR pool tokens missing during merge",
+                )))?;
+        pool_token_vecs.push(toks.to_vec());
+    }
+    for add_raw in 0..addition.csr.num_pools {
+        let toks =
+            addition
+                .csr
+                .tokens_for_pool(PoolId(add_raw))
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "addition CSR pool tokens missing during merge",
+                )))?;
+        let mut remapped = Vec::with_capacity(toks.len());
+        for &tid in toks {
+            let idx =
+                usize::try_from(tid.0).map_err(|_| IndexerError::Overflow("addition token idx"))?;
+            let mapped = *token_remap
+                .get(idx)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "addition token remap out of bounds",
+                )))?;
+            remapped.push(mapped);
+        }
+        pool_token_vecs.push(remapped);
+    }
+
+    let mut locators: Vec<PoolLocator> = std::mem::take(&mut working.csr.pool_locator);
+    locators.reserve(addition.csr.pool_locator.len());
+    for mut loc in addition.csr.pool_locator {
+        let row_offset =
+            *base_rows
+                .get(loc.protocol_tag.index())
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "protocol tag index out of bounds during merge",
+                )))?;
+        loc.row_index = row_offset
+            .checked_add(loc.row_index)
+            .ok_or(IndexerError::Overflow("merged PoolLocator row_index"))?;
+        locators.push(loc);
+    }
+
+    let num_tokens_u32 = u32::try_from(merged_tokens.len())
+        .map_err(|_| IndexerError::Overflow("merged num_tokens u32"))?;
+    let pool_token_slices: Vec<&[TokenId]> = pool_token_vecs.iter().map(Vec::as_slice).collect();
+    let merged_csr = PoolGraphCsr::build(num_tokens_u32, &pool_token_slices, locators)?;
+
+    // 4. Rebuild combined Roaring bitmaps preserving existing + newly hydrated liquid/hub flags.
+    let mut bitmaps = PoolBitmaps::from_csr(&merged_csr);
+    let old_bitmaps = std::mem::take(&mut working.bitmaps);
+    bitmaps.liquid_tier_pools = old_bitmaps.liquid_tier_pools;
+    bitmaps.touching_hubs = old_bitmaps.touching_hubs;
+    for pid in &addition.bitmaps.liquid_tier_pools {
+        let shifted = base_num_pools
+            .checked_add(pid)
+            .ok_or(IndexerError::Overflow("merged liquid_tier pid"))?;
+        bitmaps.liquid_tier_pools.insert(shifted);
+    }
+    for pid in &addition.bitmaps.touching_hubs {
+        let shifted = base_num_pools
+            .checked_add(pid)
+            .ok_or(IndexerError::Overflow("merged touching_hubs pid"))?;
+        bitmaps.touching_hubs.insert(shifted);
+    }
+
+    // 5. Move all 9 SoA tables out of `working` and append `addition`'s rows with zero clones.
+    let mut uni_v2 = std::mem::take(&mut working.uni_v2);
+    rebase_pool_ids(
+        &mut uni_v2.pool_ids,
+        addition.uni_v2.pool_ids,
+        base_num_pools,
+    )?;
+    uni_v2.addresses.extend(addition.uni_v2.addresses);
+    uni_v2.reserve0.extend(addition.uni_v2.reserve0);
+    uni_v2.reserve1.extend(addition.uni_v2.reserve1);
+    uni_v2.fee_bps.extend(addition.uni_v2.fee_bps);
+    uni_v2.gas_overhead.extend(addition.uni_v2.gas_overhead);
+
+    let mut aero_v2 = std::mem::take(&mut working.aero_v2);
+    rebase_pool_ids(
+        &mut aero_v2.pool_ids,
+        addition.aero_v2.pool_ids,
+        base_num_pools,
+    )?;
+    aero_v2.addresses.extend(addition.aero_v2.addresses);
+    aero_v2.curve_kind.extend(addition.aero_v2.curve_kind);
+    aero_v2.reserve0.extend(addition.aero_v2.reserve0);
+    aero_v2.reserve1.extend(addition.aero_v2.reserve1);
+    aero_v2.dec0_scale.extend(addition.aero_v2.dec0_scale);
+    aero_v2.dec1_scale.extend(addition.aero_v2.dec1_scale);
+    reconcile_fee_caps(
+        &aero_v2.fee_ppm,
+        &mut aero_v2.fee_cap_ppm,
+        &addition.aero_v2.fee_ppm,
+        addition.aero_v2.fee_cap_ppm,
+    );
+    aero_v2.fee_ppm.extend(addition.aero_v2.fee_ppm);
+
+    let mut uni_v3 = std::mem::take(&mut working.uni_v3);
+    merge_clmm_soa(&mut uni_v3, addition.uni_v3, base_num_pools)?;
+
+    let mut aero_cl = std::mem::take(&mut working.aero_cl);
+    merge_clmm_soa(&mut aero_cl, addition.aero_cl, base_num_pools)?;
+
+    let mut uni_v4 = std::mem::take(&mut working.uni_v4);
+    uni_v4.pool_keys.extend(addition.uni_v4.pool_keys);
+    uni_v4.hook_policy.extend(addition.uni_v4.hook_policy);
+    merge_clmm_soa(&mut uni_v4.clmm, addition.uni_v4.clmm, base_num_pools)?;
+
+    let mut curve_ng = std::mem::take(&mut working.curve_ng);
+    let curve_base_bal = u32::try_from(curve_ng.balances.len())
+        .map_err(|_| IndexerError::Overflow("curve_ng base balances"))?;
+    rebase_pool_ids(
+        &mut curve_ng.pool_ids,
+        addition.curve_ng.pool_ids,
+        base_num_pools,
+    )?;
+    curve_ng.addresses.extend(addition.curve_ng.addresses);
+    curve_ng
+        .coin_range
+        .reserve(addition.curve_ng.coin_range.len());
+    for range in addition.curve_ng.coin_range {
+        let start = curve_base_bal
+            .checked_add(range.start)
+            .ok_or(IndexerError::Overflow("curve_ng coin_range start"))?;
+        curve_ng.coin_range.push(RangeU32 {
+            start,
+            len: range.len,
+        });
+    }
+    curve_ng.balances.extend(addition.curve_ng.balances);
+    curve_ng.stored_rates.extend(addition.curve_ng.stored_rates);
+    curve_ng.initial_a.extend(addition.curve_ng.initial_a);
+    curve_ng.future_a.extend(addition.curve_ng.future_a);
+    curve_ng
+        .initial_a_time
+        .extend(addition.curve_ng.initial_a_time);
+    curve_ng
+        .future_a_time
+        .extend(addition.curve_ng.future_a_time);
+    curve_ng.fee.extend(addition.curve_ng.fee);
+    curve_ng
+        .offpeg_fee_multiplier
+        .extend(addition.curve_ng.offpeg_fee_multiplier);
+    curve_ng.admin_fee.extend(addition.curve_ng.admin_fee);
+
+    let mut balancer = std::mem::take(&mut working.balancer);
+    let bal_base_tok = u32::try_from(balancer.balances.len())
+        .map_err(|_| IndexerError::Overflow("balancer base balances"))?;
+    rebase_pool_ids(
+        &mut balancer.pool_ids,
+        addition.balancer.pool_ids,
+        base_num_pools,
+    )?;
+    balancer.addresses.extend(addition.balancer.addresses);
+    balancer
+        .token_range
+        .reserve(addition.balancer.token_range.len());
+    for range in addition.balancer.token_range {
+        let start = bal_base_tok
+            .checked_add(range.start)
+            .ok_or(IndexerError::Overflow("balancer token_range start"))?;
+        balancer.token_range.push(RangeU32 {
+            start,
+            len: range.len,
+        });
+    }
+    balancer.balances.extend(addition.balancer.balances);
+    balancer.weights_wad.extend(addition.balancer.weights_wad);
+    balancer
+        .scaling_factors
+        .extend(addition.balancer.scaling_factors);
+    balancer.swap_fee_wad.extend(addition.balancer.swap_fee_wad);
+    balancer
+        .amplification
+        .extend(addition.balancer.amplification);
+
+    let mut pendle = std::mem::take(&mut working.pendle);
+    rebase_pool_ids(
+        &mut pendle.pool_ids,
+        addition.pendle.pool_ids,
+        base_num_pools,
+    )?;
+    pendle.addresses.extend(addition.pendle.addresses);
+    pendle.total_pt.extend(addition.pendle.total_pt);
+    pendle.total_sy.extend(addition.pendle.total_sy);
+    pendle.total_lp.extend(addition.pendle.total_lp);
+    pendle.expiry.extend(addition.pendle.expiry);
+    pendle.scalar_root.extend(addition.pendle.scalar_root);
+    pendle.initial_anchor.extend(addition.pendle.initial_anchor);
+    pendle
+        .ln_fee_rate_root
+        .extend(addition.pendle.ln_fee_rate_root);
+    pendle
+        .reserve_fee_percent
+        .extend(addition.pendle.reserve_fee_percent);
+    pendle
+        .last_ln_implied_rate
+        .extend(addition.pendle.last_ln_implied_rate);
+    pendle
+        .py_index_stored
+        .extend(addition.pendle.py_index_stored);
+    pendle
+        .py_index_last_updated
+        .extend(addition.pendle.py_index_last_updated);
+
+    let mut erc4626 = std::mem::take(&mut working.erc4626);
+    rebase_pool_ids(
+        &mut erc4626.pool_ids,
+        addition.erc4626.pool_ids,
+        base_num_pools,
+    )?;
+    erc4626
+        .vault_addresses
+        .extend(addition.erc4626.vault_addresses);
+    erc4626
+        .asset_token
+        .reserve(addition.erc4626.asset_token.len());
+    for tid in addition.erc4626.asset_token {
+        let idx =
+            usize::try_from(tid.0).map_err(|_| IndexerError::Overflow("erc4626 asset tid"))?;
+        let mapped = *token_remap
+            .get(idx)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "erc4626 asset remap out of bounds",
+            )))?;
+        erc4626.asset_token.push(mapped);
+    }
+    erc4626
+        .share_token
+        .reserve(addition.erc4626.share_token.len());
+    for tid in addition.erc4626.share_token {
+        let idx =
+            usize::try_from(tid.0).map_err(|_| IndexerError::Overflow("erc4626 share tid"))?;
+        let mapped = *token_remap
+            .get(idx)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "erc4626 share remap out of bounds",
+            )))?;
+        erc4626.share_token.push(mapped);
+    }
+    erc4626.total_assets.extend(addition.erc4626.total_assets);
+    erc4626.total_supply.extend(addition.erc4626.total_supply);
+    erc4626.max_deposit.extend(addition.erc4626.max_deposit);
+    erc4626.max_redeem.extend(addition.erc4626.max_redeem);
+    erc4626.entry_fee_bps.extend(addition.erc4626.entry_fee_bps);
+    erc4626.exit_fee_bps.extend(addition.erc4626.exit_fee_bps);
+    erc4626.pause_state.extend(addition.erc4626.pause_state);
+
+    let mut merged = PoolSnapshot::new(header, merged_tokens, merged_csr, bitmaps);
+    merged.uni_v2 = uni_v2;
+    merged.aero_v2 = aero_v2;
+    merged.uni_v3 = uni_v3;
+    merged.aero_cl = aero_cl;
+    merged.uni_v4 = uni_v4;
+    merged.curve_ng = curve_ng;
+    merged.balancer = balancer;
+    merged.pendle = pendle;
+    merged.erc4626 = erc4626;
+    merged.validate_invariants()?;
+    *working = merged;
     Ok(())
 }

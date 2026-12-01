@@ -1807,6 +1807,10 @@ const fn default_src_emitter_for(protocol: BridgeProtocol) -> Address {
     clippy::too_many_arguments,
     reason = "test fixture builder encoding canonical source bridge receipts"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "encodes source-tx receipts across all 4 bridge protocols including canonical CCTP BurnMessageV2 + DepositForBurn"
+)]
 fn encode_source_receipt_json(
     protocol: BridgeProtocol,
     emitter: Address,
@@ -1822,13 +1826,14 @@ fn encode_source_receipt_json(
         ReceiptStatusHex::Succeeded => "0x1",
         ReceiptStatusHex::Reverted => "0x0",
     };
-    let raw_log = match (protocol, corr) {
+    let mut logs_json: Vec<Value> = Vec::new();
+    match (protocol, corr) {
         (BridgeProtocol::AcrossV3, SourceBridgeCorrelationId::AcrossDepositId(dep_id)) => {
             let out_tok = match dst_asset.kind {
                 AssetKind::Erc20(t) => t,
                 AssetKind::Native => canonical_wrapped_native(dst_asset.chain),
             };
-            V3FundsDeposited {
+            let raw_log = V3FundsDeposited {
                 inputToken: USDC_ETH,
                 outputToken: out_tok,
                 inputAmount: U256::from(10_000_000u64),
@@ -1843,10 +1848,44 @@ fn encode_source_receipt_json(
                 exclusiveRelayer: Address::ZERO,
                 message: AlloyBytes::new(),
             }
-            .encode_log_data()
+            .encode_log_data();
+            logs_json.push(make_rpc_log(
+                emitter,
+                raw_log.topics(),
+                raw_log.data.as_ref(),
+                blk_hash,
+                blk_num,
+                tx_hash,
+                0,
+            ));
         }
         (BridgeProtocol::CctpV2, SourceBridgeCorrelationId::CctpMessageNonce(nonce)) => {
-            let mut msg = vec![0u8; 48];
+            alloy_sol_types::sol! {
+                event DepositForBurn(
+                    address indexed burnToken,
+                    uint256 amount,
+                    address indexed depositor,
+                    bytes32 mintRecipient,
+                    uint32 destinationDomain,
+                    bytes32 destinationTokenMessenger,
+                    bytes32 destinationCaller,
+                    uint256 maxFee,
+                    uint32 indexed minFinalityThreshold,
+                    bytes hookData
+                );
+            }
+            let burn_amount = U256::from(10_000_000u64);
+            let body = build_cctp_v2_burn_message_body(
+                USDC_ETH,
+                recipient,
+                burn_amount,
+                TEST_SENDER,
+                U256::ZERO,
+                U256::ZERO,
+                U256::ZERO,
+                &[],
+            );
+            let mut msg = vec![0u8; 148 + body.len()];
             if let Some(dst) = msg.get_mut(..4) {
                 dst.copy_from_slice(&1u32.to_be_bytes());
             }
@@ -1859,25 +1898,61 @@ fn encode_source_receipt_json(
             if let Some(dst) = msg.get_mut(12..44) {
                 dst.copy_from_slice(nonce.as_slice());
             }
-            MessageSent {
+            if let Some(dst) = msg.get_mut(148..) {
+                dst.copy_from_slice(&body);
+            }
+            let dfb_log = DepositForBurn {
+                burnToken: USDC_ETH,
+                amount: burn_amount,
+                depositor: TEST_SENDER,
+                mintRecipient: recipient.into_word(),
+                destinationDomain: cctp_domain(dst_asset.chain),
+                destinationTokenMessenger: CCTP_V2_TOKEN_MESSENGER.into_word(),
+                destinationCaller: B256::ZERO,
+                maxFee: U256::ZERO,
+                minFinalityThreshold: 1_000,
+                hookData: AlloyBytes::new(),
+            }
+            .encode_log_data();
+            let msg_log = MessageSent {
                 message: AlloyBytes::from(msg),
             }
-            .encode_log_data()
+            .encode_log_data();
+            logs_json.push(make_rpc_log(
+                CCTP_V2_TOKEN_MESSENGER,
+                dfb_log.topics(),
+                dfb_log.data.as_ref(),
+                blk_hash,
+                blk_num,
+                tx_hash,
+                0,
+            ));
+            logs_json.push(make_rpc_log(
+                emitter,
+                msg_log.topics(),
+                msg_log.data.as_ref(),
+                blk_hash,
+                blk_num,
+                tx_hash,
+                1,
+            ));
         }
-        _ => MessageSent {
-            message: AlloyBytes::new(),
+        _ => {
+            let raw_log = MessageSent {
+                message: AlloyBytes::new(),
+            }
+            .encode_log_data();
+            logs_json.push(make_rpc_log(
+                emitter,
+                raw_log.topics(),
+                raw_log.data.as_ref(),
+                blk_hash,
+                blk_num,
+                tx_hash,
+                0,
+            ));
         }
-        .encode_log_data(),
-    };
-    let log_json = make_rpc_log(
-        emitter,
-        raw_log.topics(),
-        raw_log.data.as_ref(),
-        blk_hash,
-        blk_num,
-        tx_hash,
-        0,
-    );
+    }
     json!({
         "transactionHash": format!("{tx_hash:#x}"),
         "transactionIndex": "0x0",
@@ -1889,7 +1964,7 @@ fn encode_source_receipt_json(
         "gasUsed": "0x5208",
         "effectiveGasPrice": "0x3b9aca00",
         "contractAddress": Value::Null,
-        "logs": [log_json],
+        "logs": logs_json,
         "logsBloom": format!("0x{}", "00".repeat(256)),
         "type": "0x2",
         "status": status_hex
@@ -7243,4 +7318,240 @@ async fn w6_cctp_legacy_full_body_correlation_matches_arrival_and_reconciles_in_
         .expect("legacy-bound saga reserves credit cleanly");
     assert!(matches!(reserved, ReservationCasOutcome::Reserved(_)));
     store.verify_store_invariants().expect("invariants pass");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Wave-7 Round-2 #5 regression test verifying nonzero-nonce CCTP source receipts require a canonical DepositForBurn matching amount and recipient"
+)]
+async fn w7_cctp_nonzero_nonce_requires_canonical_deposit_for_burn_and_body_parity() {
+    alloy_sol_types::sol! {
+        event DepositForBurn(
+            address indexed burnToken,
+            uint256 amount,
+            address indexed depositor,
+            bytes32 mintRecipient,
+            uint32 destinationDomain,
+            bytes32 destinationTokenMessenger,
+            bytes32 destinationCaller,
+            uint256 maxFee,
+            uint32 indexed minFinalityThreshold,
+            bytes hookData
+        );
+    }
+    let dir = TempDir::new().expect("tempdir");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
+    let store = CrossChainSagaStore::open(dir.path().join("w7_cctp_nz.redb")).expect("open store");
+
+    let saga_id = B256::repeat_byte(0x91);
+    let src_tx = B256::repeat_byte(0x92);
+    let blk_num = 26_525_100u64;
+    let blk_hash = B256::repeat_byte(0x93);
+    let nonce = B256::repeat_byte(0x44);
+    let burned = U256::from(25_000_000u64);
+
+    let build_msg_sent = |with_burn_body: bool| {
+        let body = if with_burn_body {
+            build_cctp_v2_burn_message_body(
+                USDC_ETH,
+                TEST_RECIPIENT,
+                burned,
+                TEST_SENDER,
+                U256::from(50_000u64),
+                U256::ZERO,
+                U256::ZERO,
+                &[],
+            )
+        } else {
+            vec![0xAB; 32]
+        };
+        let mut full_msg = vec![0u8; 148 + body.len()];
+        if let Some(s) = full_msg.get_mut(..4) {
+            s.copy_from_slice(&1u32.to_be_bytes());
+        }
+        if let Some(s) = full_msg.get_mut(4..8) {
+            s.copy_from_slice(&cctp_domain(Chain::EthereumMainnet).to_be_bytes());
+        }
+        if let Some(s) = full_msg.get_mut(8..12) {
+            s.copy_from_slice(&cctp_domain(Chain::Base).to_be_bytes());
+        }
+        if let Some(s) = full_msg.get_mut(12..44) {
+            s.copy_from_slice(nonce.as_slice());
+        }
+        if let Some(s) = full_msg.get_mut(148..) {
+            s.copy_from_slice(&body);
+        }
+        MessageSent {
+            message: AlloyBytes::from(full_msg),
+        }
+        .encode_log_data()
+    };
+
+    let _ = store
+        .create_saga(CreateSagaRequest {
+            saga_id,
+            boundary_id: BoundaryId(91),
+            protocol: BridgeProtocol::CctpV2,
+            strategy: AsyncExecutionStrategy::SequentialSourceFirst,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: TEST_SENDER,
+            recipient: TEST_RECIPIENT,
+            expected_src_emitter: CCTP_V2_MESSAGE_TRANSMITTER,
+            expected_dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+            expected_dst_emitter: CCTP_V2_MESSAGE_TRANSMITTER,
+            expected_source_bridge_id: None,
+            amount_in: burned,
+            min_amount_out: U256::from(24_900_000u64),
+            fill_deadline_unix_secs: 2_000,
+            sla_timeout_unix_secs: 1_500,
+            now_unix_secs: 1_000,
+        })
+        .expect("create saga");
+    let _ = store
+        .record_source_broadcasted(
+            saga_id,
+            SourceBroadcastRecord {
+                source_exec_id: ExecutionId(B256::repeat_byte(0x94)),
+                approval_expires_at_unix_secs: 1_200,
+                source_nonce_lease_digest: B256::repeat_byte(0x95),
+                source_tx_hash: src_tx,
+                now_unix_secs: 1_010,
+            },
+        )
+        .expect("broadcast");
+
+    let build_receipt = |dfb_opt: Option<(Address, U256)>, with_burn_body: bool| {
+        let mut logs = Vec::new();
+        if let Some((dfb_emitter, dfb_amt)) = dfb_opt {
+            let dfb = DepositForBurn {
+                burnToken: USDC_ETH,
+                amount: dfb_amt,
+                depositor: TEST_SENDER,
+                mintRecipient: TEST_RECIPIENT.into_word(),
+                destinationDomain: cctp_domain(Chain::Base),
+                destinationTokenMessenger: CCTP_V2_TOKEN_MESSENGER.into_word(),
+                destinationCaller: B256::ZERO,
+                maxFee: U256::from(50_000u64),
+                minFinalityThreshold: 1_000,
+                hookData: AlloyBytes::new(),
+            }
+            .encode_log_data();
+            logs.push(make_rpc_log(
+                dfb_emitter,
+                dfb.topics(),
+                dfb.data.as_ref(),
+                blk_hash,
+                blk_num,
+                src_tx,
+                0,
+            ));
+        }
+        let msg_log = build_msg_sent(with_burn_body);
+        logs.push(make_rpc_log(
+            CCTP_V2_MESSAGE_TRANSMITTER,
+            msg_log.topics(),
+            msg_log.data.as_ref(),
+            blk_hash,
+            blk_num,
+            src_tx,
+            1,
+        ));
+        json!({
+            "transactionHash": format!("{src_tx:#x}"),
+            "transactionIndex": "0x0",
+            "blockHash": format!("{blk_hash:#x}"),
+            "blockNumber": format!("{blk_num:#x}"),
+            "from": format!("{TEST_SENDER:#x}"),
+            "to": format!("{CCTP_V2_TOKEN_MESSENGER:#x}"),
+            "cumulativeGasUsed": "0x5208",
+            "gasUsed": "0x5208",
+            "effectiveGasPrice": "0x1",
+            "contractAddress": null,
+            "logs": logs,
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "status": "0x1",
+            "type": "0x2",
+        })
+    };
+
+    let verifier = ArrivalVerifier::new(&rpc.erpc);
+
+    // 1. Zero DepositForBurn events on nonzero-nonce path MUST fail closed!
+    {
+        let mut st = rpc.state.lock().await;
+        st.block_hashes.insert(blk_num, blk_hash);
+        st.receipts.insert(src_tx, build_receipt(None, true));
+    }
+    let err_missing_burn = verifier
+        .verify_source_tx_confirmation(&store, saga_id, 1_020)
+        .await
+        .expect_err("nonzero-nonce MessageSent without DepositForBurn must fail closed");
+    assert!(matches!(
+        err_missing_burn,
+        BridgeError::ArrivalVerificationFailed {
+            protocol: BridgeProtocol::CctpV2,
+            ..
+        }
+    ));
+
+    // 2. Spoofed DepositForBurn emitter on nonzero-nonce path MUST fail closed!
+    {
+        let mut st = rpc.state.lock().await;
+        st.receipts.insert(
+            src_tx,
+            build_receipt(Some((Address::repeat_byte(0xAA), burned)), true),
+        );
+    }
+    let _ = verifier
+        .verify_source_tx_confirmation(&store, saga_id, 1_020)
+        .await
+        .expect_err("nonzero-nonce with spoofed DepositForBurn emitter must fail closed");
+
+    // 3. Canonical DepositForBurn but non-BurnMessageV2 body MUST fail closed!
+    {
+        let mut st = rpc.state.lock().await;
+        st.receipts.insert(
+            src_tx,
+            build_receipt(Some((CCTP_V2_TOKEN_MESSENGER, burned)), false),
+        );
+    }
+    let _ = verifier
+        .verify_source_tx_confirmation(&store, saga_id, 1_020)
+        .await
+        .expect_err("nonzero-nonce with non-BurnMessageV2 body must fail closed");
+
+    // 4. Canonical DepositForBurn with amount mismatch MUST fail closed!
+    {
+        let mut st = rpc.state.lock().await;
+        st.receipts.insert(
+            src_tx,
+            build_receipt(
+                Some((CCTP_V2_TOKEN_MESSENGER, burned - U256::from(1u64))),
+                true,
+            ),
+        );
+    }
+    let _ = verifier
+        .verify_source_tx_confirmation(&store, saga_id, 1_020)
+        .await
+        .expect_err("nonzero-nonce with mismatched DepositForBurn amount must fail closed");
+
+    // 5. Canonical DepositForBurn matching BurnMessageV2 recipient + amount SUCCEEDS!
+    {
+        let mut st = rpc.state.lock().await;
+        st.receipts.insert(
+            src_tx,
+            build_receipt(Some((CCTP_V2_TOKEN_MESSENGER, burned)), true),
+        );
+    }
+    let conf = verifier
+        .verify_source_tx_confirmation(&store, saga_id, 1_020)
+        .await
+        .expect("nonzero-nonce with canonical DepositForBurn and matching BurnMessageV2 succeeds");
+    assert_eq!(
+        conf.source_bridge_id(),
+        SourceBridgeCorrelationId::CctpMessageNonce(nonce)
+    );
 }
