@@ -301,14 +301,19 @@ fn parse_rust(file: &str, source: &str) -> Result<syn::File, WatchError> {
 /// `MAINNET` field, then the [`CONFIG_FUNCTIONS`] of `impl ChainConfig`.
 fn mainnet_schedule(file: &str, source: &str) -> Result<Schedule, WatchError> {
     let parsed = parse_rust(file, source)?;
-    let consts: BTreeMap<String, &Expr> = parsed
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Const(item) => Some((item.ident.to_string(), item.expr.as_ref())),
-            _ => None,
-        })
-        .collect();
+    let mut consts: BTreeMap<String, &Expr> = BTreeMap::new();
+    for item in &parsed.items {
+        if let Item::Const(c) = item {
+            let name = c.ident.to_string();
+            if consts.insert(name.clone(), c.expr.as_ref()).is_some() {
+                return Err(WatchError::Unsupported {
+                    file: String::from(file),
+                    field: name,
+                    kind: "duplicate `const` definition (e.g. conditional `#[cfg]` pair)",
+                });
+            }
+        }
+    }
     let no_schedule = || WatchError::NoSchedule {
         file: String::from(file),
     };
@@ -350,10 +355,10 @@ fn mainnet_schedule(file: &str, source: &str) -> Result<Schedule, WatchError> {
             activations = activations.saturating_add(1);
             Entry::Value(evaluator.eval(&name, &field.expr, 0)?)
         } else {
-            evaluator.eval(&name, &field.expr, 0).map_or_else(
-                |_| Entry::Tokens(evaluator.tokens_with_consts(&field.expr)),
-                Entry::Value,
-            )
+            match evaluator.eval(&name, &field.expr, 0) {
+                Ok(val) => Entry::Value(val),
+                Err(_) => Entry::Tokens(evaluator.tokens_with_consts(&name, &field.expr)?),
+            }
         };
         schedule.push((name, entry));
     }
@@ -361,18 +366,26 @@ fn mainnet_schedule(file: &str, source: &str) -> Result<Schedule, WatchError> {
         return Err(no_schedule());
     }
     for function in CONFIG_FUNCTIONS {
-        let found = parsed.items.iter().find_map(|item| match item {
-            Item::Impl(block)
-                if block.trait_.is_none() && names_type(&block.self_ty, "ChainConfig") =>
+        let mut matches: Vec<String> = Vec::new();
+        for item in &parsed.items {
+            if let Item::Impl(block) = item
+                && block.trait_.is_none()
+                && names_type(&block.self_ty, "ChainConfig")
             {
-                impl_function(&block.items, function)
+                matches.extend(impl_functions(&block.items, function));
             }
-            _ => None,
-        });
+        }
+        if matches.len() > 1 {
+            return Err(WatchError::Unsupported {
+                file: String::from(file),
+                field: format!("ChainConfig::{function}"),
+                kind: "duplicate method definition across impl blocks",
+            });
+        }
         schedule.push(function_entry(
             file,
             &format!("ChainConfig::{function}"),
-            found,
+            matches.into_iter().next(),
         )?);
     }
     Ok(schedule)
@@ -384,42 +397,60 @@ fn ladder_functions(file: &str, source: &str) -> Result<Schedule, WatchError> {
     let parsed = parse_rust(file, source)?;
     let mut functions = Schedule::new();
     for function in LADDER_TRAIT_FUNCTIONS {
-        let found = parsed.items.iter().find_map(|item| match item {
-            Item::Trait(definition) if definition.ident == LADDER_TRAIT => {
-                definition.items.iter().find_map(|item| match item {
-                    TraitItem::Fn(method) if method.sig.ident == function => {
+        let mut matches: Vec<String> = Vec::new();
+        for item in &parsed.items {
+            if let Item::Trait(definition) = item
+                && definition.ident == LADDER_TRAIT
+            {
+                for t_item in &definition.items {
+                    if let TraitItem::Fn(method) = t_item
+                        && method.sig.ident == function
+                    {
                         let mut method = method.clone();
                         method.attrs.retain(not_doc);
-                        Some(method.to_token_stream().to_string())
+                        matches.push(method.to_token_stream().to_string());
                     }
-                    _ => None,
-                })
+                }
             }
-            _ => None,
-        });
+        }
+        if matches.len() > 1 {
+            return Err(WatchError::Unsupported {
+                file: String::from(file),
+                field: format!("{LADDER_TRAIT}::{function}"),
+                kind: "duplicate trait method definition",
+            });
+        }
         functions.push(function_entry(
             file,
             &format!("{LADDER_TRAIT}::{function}"),
-            found,
+            matches.into_iter().next(),
         )?);
     }
     for function in LADDER_IMPL_FUNCTIONS {
-        let found = parsed.items.iter().find_map(|item| match item {
-            Item::Impl(block)
-                if block.trait_.as_ref().is_some_and(|(_, path, _)| {
+        let mut matches: Vec<String> = Vec::new();
+        for item in &parsed.items {
+            if let Item::Impl(block) = item
+                && block.trait_.as_ref().is_some_and(|(_, path, _)| {
                     path.segments
                         .last()
                         .is_some_and(|last| last.ident == LADDER_TRAIT)
-                }) && names_type(&block.self_ty, "BaseUpgrade") =>
+                })
+                && names_type(&block.self_ty, "BaseUpgrade")
             {
-                impl_function(&block.items, function)
+                matches.extend(impl_functions(&block.items, function));
             }
-            _ => None,
-        });
+        }
+        if matches.len() > 1 {
+            return Err(WatchError::Unsupported {
+                file: String::from(file),
+                field: format!("BaseUpgrade::{function}"),
+                kind: "duplicate impl method definition",
+            });
+        }
         functions.push(function_entry(
             file,
             &format!("BaseUpgrade::{function}"),
-            found,
+            matches.into_iter().next(),
         )?);
     }
     Ok(functions)
@@ -430,16 +461,19 @@ fn names_type(ty: &Type, name: &str) -> bool {
     matches!(ty, Type::Path(path) if path.path.segments.last().is_some_and(|last| last.ident == name))
 }
 
-/// The tokens of `function` in an impl block, without its doc comments.
-fn impl_function(items: &[ImplItem], function: &str) -> Option<String> {
-    items.iter().find_map(|item| match item {
-        ImplItem::Fn(method) if method.sig.ident == function => {
-            let mut method = method.clone();
-            method.attrs.retain(not_doc);
-            Some(method.to_token_stream().to_string())
-        }
-        _ => None,
-    })
+/// All token definitions of `function` in an impl block, without doc comments.
+fn impl_functions(items: &[ImplItem], function: &str) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ImplItem::Fn(method) if method.sig.ident == function => {
+                let mut method = method.clone();
+                method.attrs.retain(not_doc);
+                Some(method.to_token_stream().to_string())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether `attr` is anything but a doc comment (`///` or `#[doc = …]`).
@@ -469,17 +503,25 @@ struct Evaluator<'a> {
 
 impl Evaluator<'_> {
     /// The tokens of `expr`, followed by ` where NAME = <tokens>` for every constant of the file
-    /// it names (followed through, each once), so a change behind a name still shows.
-    fn tokens_with_consts(&self, expr: &Expr) -> String {
+    /// it names (followed through, each once), so a change behind a name still shows. Fails closed
+    /// with [`WatchError::ConstCycle`] if more than [`MAX_CONST_DEPTH`] referenced constants are
+    /// encountered instead of silently truncating.
+    fn tokens_with_consts(&self, field: &str, expr: &Expr) -> Result<String, WatchError> {
         let mut text = expr.to_token_stream().to_string();
         let mut named = Vec::new();
         let mut pending = vec![expr.to_token_stream()];
         while let Some(stream) = pending.pop() {
             for ident in idents(stream) {
-                if named.contains(&ident) || named.len() >= MAX_CONST_DEPTH {
+                if named.contains(&ident) {
                     continue;
                 }
                 if let Some(value) = self.consts.get(&ident) {
+                    if named.len() >= MAX_CONST_DEPTH {
+                        return Err(WatchError::ConstCycle {
+                            file: String::from(self.file),
+                            field: String::from(field),
+                        });
+                    }
                     pending.push(value.to_token_stream());
                     named.push(ident);
                 }
@@ -493,7 +535,7 @@ impl Evaluator<'_> {
                 text.push_str(&value.to_token_stream().to_string());
             }
         }
-        text
+        Ok(text)
     }
 
     fn unsupported(&self, field: &str, kind: &'static str) -> WatchError {
@@ -676,9 +718,12 @@ fn anvil_provenance(
         ));
     }
     let (manifest_file, manifest) = &build.manifest;
-    found.extend(overrides_in(
+    let parsed_manifest = parse_toml(manifest_file, manifest)?;
+    found.extend(overrides_in(manifest_file, &parsed_manifest, names));
+    found.extend(crate::base_rev::manifest_substitutes_and_pins(
         manifest_file,
-        &parse_toml(manifest_file, manifest)?,
+        &parsed_manifest,
+        commit,
         names,
     ));
     for (file, text) in &build.configs {

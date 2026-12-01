@@ -1721,22 +1721,55 @@ pub(crate) fn overrides_in(file: &str, table: &Table, names: &BTreeSet<String>) 
     messages
 }
 
+/// Inspects a manifest (e.g. `base-anvil`'s `Cargo.toml`) for renamed-fork substitutes targeting
+/// any package name in `names` AND for `base/base` git dependencies pinned to a ref other than
+/// `commit`.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary-crate private module; plain `pub` trips unreachable_pub"
+)]
+pub(crate) fn manifest_substitutes_and_pins(
+    file: &str,
+    table: &Table,
+    commit: CommitId<'_>,
+    names: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut messages = Vec::new();
+    substitutes(table, "", names, &mut |key, detail| {
+        messages.push(format!("{file}: {key} {detail}"));
+    });
+    let mut base_deps = Vec::new();
+    base_dependencies(table, "", &mut base_deps);
+    for dep in base_deps {
+        if !dep.reference.pins(commit) {
+            messages.push(format!(
+                "{file}: {} (package `{}`) points to `base/base` with {:?} instead of rev `{commit}`",
+                dep.key, dep.package, dep.reference
+            ));
+        }
+    }
+    messages
+}
+
 /// Cargo's home as Cargo finds it: `$CARGO_HOME` (relative to the working directory), else
-/// `$HOME/.cargo`.
+/// `$HOME/.cargo`, canonicalized when it exists so symlinked `$CARGO_HOME` paths match
+/// canonicalized checkout manifest paths.
 fn cargo_home() -> Result<PathBuf, BaseRevError> {
     let non_empty = |key| env::var_os(key).filter(|value: &OsString| !value.is_empty());
-    if let Some(home) = non_empty("CARGO_HOME").map(PathBuf::from) {
-        return Ok(if home.is_absolute() {
+    let raw = if let Some(home) = non_empty("CARGO_HOME").map(PathBuf::from) {
+        if home.is_absolute() {
             home
         } else {
             env::current_dir()
                 .map_err(|_| BaseRevError::NoCargoHome)?
                 .join(home)
-        });
-    }
-    non_empty("HOME")
-        .map(|home| PathBuf::from(home).join(".cargo"))
-        .ok_or(BaseRevError::NoCargoHome)
+        }
+    } else {
+        non_empty("HOME")
+            .map(|home| PathBuf::from(home).join(".cargo"))
+            .ok_or(BaseRevError::NoCargoHome)?
+    };
+    Ok(raw.canonicalize().unwrap_or(raw))
 }
 
 /// `cargo metadata --locked --format-version 1` of the workspace, run with the Cargo that runs
