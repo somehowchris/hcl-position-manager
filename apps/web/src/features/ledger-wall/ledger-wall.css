@@ -1,0 +1,361 @@
+/* Portfolio Fleet Ledger Wall stylesheet — 100% canonical OKLCH tokens, Three Voices numerals. */
+.portfolio-ledger-columns {
+  grid-template-columns: var(--ledger-columns);
+}
+
+.portfolio-ledger-row {
+  position: relative;
+  min-block-size: 44px;
+}
+
+.portfolio-ledger-row[aria-selected="true"] {
+  background-color: var(--viz-selection);
+}
+
+.portfolio-ledger-row[aria-selected="true"]::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  border-inline-start: 3px solid var(--signal-ink);
+  pointer-events: none;
+}
+
+.portfolio-ledger-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: .2rem;
+  min-block-size: 1.75rem;
+  min-inline-size: 1.75rem;
+  padding-inline: .2rem;
+  border-radius: .25rem;
+  transition: color 120ms var(--ease-enter), background-color 120ms var(--ease-enter);
+}
+
+.portfolio-ledger-sort-btn:hover {
+  color: var(--ink);
+  background-color: var(--well);
+}
+
+.portfolio-ledger-label {
+  display: none;
+}
+
+@media (width < 80rem) {
+  .portfolio-ledger-head {
+    position: absolute;
+    overflow: hidden;
+    clip-path: inset(50%);
+    inline-size: 1px;
+    block-size: 1px;
+  }
+
+  .portfolio-ledger-head button {
+    display: none;
+  }
+
+  .portfolio-ledger-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: .4rem .9rem;
+    min-block-size: 134px;
+    padding-block: .7rem;
+  }
+
+  .portfolio-ledger-name {
+    grid-column: 1 / -1;
+  }
+
+  .portfolio-ledger-chain, .portfolio-ledger-value {
+    text-align: start;
+  }
+
+  .portfolio-ledger-value {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .portfolio-ledger-label {
+    display: block;
+    color: var(--ink-2);
+    font-size: .75rem;
+    line-height: 1.35;
+  }
+
+  .portfolio-ledger-risk {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+  }
+}
+
+/* Harmonized open Glacier paper editorial header (no bolted-on dark slab on light pages). */
+.fleet-overview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: clamp(1rem, 3vw, 3rem);
+  padding-block: clamp(.35rem, 1.15vw, 1rem) clamp(1rem, 2vw, 1.5rem);
+  border-block-end: 1px solid var(--rule);
+  color: var(--ink);
+  background: transparent;
+}
+
+.fleet-overview-heading h1 {
+  color: var(--ink);
+  font-size: clamp(2.4rem, 4.1vw, 3.75rem);
+  line-height: .98;
+  text-wrap: balance;
+}
+
+.fleet-overview-heading p {
+  margin-block-start: .65rem;
+  color: var(--ink-2);
+  font-size: .875rem;
+}
+
+.fleet-overview-values {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: end;
+  gap: clamp(1rem, 2vw, 2rem);
+  min-inline-size: 0;
+  padding-inline-start: clamp(1rem, 2vw, 1.75rem);
+  border-inline-start: 1px solid var(--rule);
+}
+
+.fleet-overview-values dt,
+.fleet-selected-point dt {
+  color: var(--ink-2);
+  font-size: .75rem;
+  line-height: 1.3;
+}
+
+.fleet-primary-value dd {
+  margin-block-start: .2rem;
+}
+
+/* Three Voices Rule: Geist tabular lining numerals for every figure (never Instrument Serif). */
+.fleet-primary-value bdi {
+  font-family: var(--font-sans);
+  font-size: clamp(2.15rem, 3.4vw, 3.1rem);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums lining-nums;
+  letter-spacing: -.03em;
+  line-height: 1;
+}
+
+.fleet-valuation-comparison {
+  display: grid;
+  gap: .35rem;
+  padding-inline-start: .95rem;
+  border-inline-start: 1px solid var(--rule);
+}
+
+.fleet-valuation-comparison dd {
+  color: var(--ink);
+  font-size: .875rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.fleet-gap-detail {
+  display: block;
+  color: var(--ink-2);
+  font-size: .75rem;
+  font-weight: 400;
+}
+
+.fleet-analysis {
+  display: grid;
+  grid-template-columns: minmax(0, 1.72fr) minmax(0, 1fr);
+  align-items: start;
+  gap: clamp(1rem, 3vw, 2.75rem);
+}
+
+.fleet-gap-field,
+.fleet-exceptions {
+  min-inline-size: 0;
+  padding-block-start: .95rem;
+}
+
+.fleet-exceptions {
+  border-block-start: 1px solid var(--rule);
+}
+
+.fleet-plate-heading {
+  margin-block-end: .35rem;
+  color: var(--ink);
+  font: 500 1.0625rem/1.4 var(--font-sans);
+  letter-spacing: -.01em;
+}
+
+.fleet-gap-plot {
+  cursor: crosshair;
+}
+
+.fleet-gap-plot .viz-scatter-outlier {
+  cursor: pointer;
+}
+
+.fleet-plot-selection {
+  fill: none;
+  stroke: var(--signal-ink);
+}
+
+.fleet-plot-selection line {
+  stroke-width: 1.25;
+  stroke-dasharray: 2.5 3;
+}
+
+.fleet-plot-selection circle {
+  stroke-width: 2;
+}
+
+.fleet-selected-point {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: clamp(.75rem, 2vw, 1.5rem);
+  row-gap: .35rem;
+  margin-block-start: .65rem;
+  padding-block: .5rem;
+  border-block: 1px solid var(--rule);
+  font-size: .8125rem;
+}
+
+.fleet-selected-pick {
+  display: flex;
+  flex: 1 1 12rem;
+  align-items: flex-start;
+  gap: .45rem;
+  min-inline-size: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.fleet-selected-pick > :first-child {
+  flex-shrink: 0;
+}
+
+.fleet-selected-point dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 .9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.fleet-selected-point dd {
+  color: var(--ink);
+}
+
+.fleet-selected-point button {
+  min-block-size: 2.25rem;
+  padding-inline: .35rem;
+  color: var(--glacier);
+  font-weight: 600;
+  text-decoration-line: underline;
+  text-underline-offset: .18em;
+}
+
+.fleet-exception-count {
+  margin-inline-start: .25rem;
+  color: var(--garnet-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.fleet-health {
+  padding-block-end: .35rem;
+  color: var(--ink-2);
+}
+
+.fleet-quick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+  min-block-size: 1.75rem;
+  padding-inline: .65rem;
+  padding-block: .2rem;
+  border-radius: 9999px;
+  border: 1px solid var(--rule);
+  background: var(--sheet);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: .75rem;
+  transition: background-color 120ms var(--ease-enter), border-color 120ms var(--ease-enter), color 120ms var(--ease-enter);
+}
+
+.fleet-quick-chip:hover {
+  background: var(--well);
+  color: var(--ink);
+}
+
+.fleet-quick-chip[aria-pressed="true"] {
+  background: var(--viz-selection);
+  border-color: var(--glacier);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+@media (pointer: coarse), (max-width: 63.99rem) {
+  .fleet-quick-chip,
+  .fleet-selected-point button {
+    min-block-size: 2.75rem;
+  }
+}
+
+@media (width < 58rem) {
+  .fleet-analysis {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (width < 48rem) {
+  .fleet-overview {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
+  }
+
+  .fleet-overview-values {
+    padding-inline-start: 0;
+    padding-block-start: .85rem;
+    border-inline-start: 0;
+    border-block-start: 1px solid var(--rule);
+  }
+}
+
+@media (width < 36rem) {
+  .fleet-overview {
+    gap: 1rem;
+  }
+
+  .fleet-overview-values {
+    grid-template-columns: minmax(0, .95fr) minmax(0, 1fr);
+    align-items: start;
+    gap: .65rem;
+  }
+
+  .fleet-primary-value dd > span > span {
+    flex-wrap: wrap;
+    gap: .2rem .35rem;
+  }
+
+  .fleet-chart-note {
+    max-inline-size: 60ch;
+  }
+}
+
+@media (forced-colors: active) {
+  .fleet-overview {
+    border-block-end: 1px solid ButtonBorder;
+  }
+
+  .portfolio-ledger-row[aria-selected="true"]::before {
+    border-color: Highlight;
+    forced-color-adjust: none;
+  }
+
+  .fleet-plot-selection {
+    stroke: Highlight;
+  }
+}

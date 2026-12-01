@@ -19,6 +19,8 @@ const CORE_EN = {
   "app.subtitle": "HCL Position Manager",
   "app.skipToContent": "Skip to main content",
   "nav.primaryLabel": "Primary workstation views",
+  "nav.group.execution": "Execution",
+  "nav.group.portfolio": "Portfolio",
   "nav.reviewDesk": "Review Desk",
   "nav.railMap": "Rail Map",
   "nav.strata": "Strata",
@@ -149,7 +151,15 @@ const CORE_EN = {
   "review.sankeyCaptionLead": "Dual-band flow decomposition.",
   "review.sankeyCaptionBody":
     "Outer stippled firn band shows accounting mark; inner solid ice band shows realizable unwind; friction exits downward.",
-  "review.signRailTitle": "Sign Rail",
+  "review.signRailTitle": "Unsigned export",
+  "review.goToCertificate": "View certificate",
+  "review.inspectReceipt": "Inspect receipt ↓",
+  "review.copyPayloadAgain": "Copy payload again",
+  "review.evidenceNavigation": "Review evidence",
+  "review.handoff.unavailable": "This simulation is unavailable",
+  "review.handoff.detail": "The latest review does not match the plan and execution you opened. Return to your draft to simulate again, or open the latest review explicitly.",
+  "review.handoff.backToScore": "Return to strategy",
+  "review.handoff.openLatest": "Open latest review",
   "review.certificate": "Simulation certificate",
   "review.expiresAt": "Expires",
   "review.expiresIn": "expires in",
@@ -402,8 +412,7 @@ const CORE_EN = {
 
   // Score Editor (/score)
   "score.titleLead": "Strategy Editor",
-  "score.titleContext":
-    "Write HCL strategies with verified SHA\u2011256 protocol modules, live compiler diagnostics, and local REVM certification.",
+  "score.titleContext": "Write an HCL strategy and verify it before review.",
   "score.compile": "Compile",
   "score.plan": "Plan DAG",
   "score.simulate": "Simulate REVM",
@@ -429,6 +438,8 @@ const CORE_DE: Record<CoreKey, string> = {
   "app.subtitle": "HCL-Positionsverwaltung",
   "app.skipToContent": "Zum Hauptinhalt springen",
   "nav.primaryLabel": "Hauptansichten der Arbeitsstation",
+  "nav.group.execution": "Ausführung",
+  "nav.group.portfolio": "Portfolio",
   "nav.reviewDesk": "Prüfpult",
   "nav.railMap": "Ausführungsgraph",
   "nav.strata": "Positionsstruktur",
@@ -559,7 +570,15 @@ const CORE_DE: Record<CoreKey, string> = {
   "review.sankeyCaptionLead": "Zweiband-Flusszerlegung.",
   "review.sankeyCaptionBody":
     "Äusseres gerastertes Firnband zeigt den Buchwert; inneres Eisband zeigt den realisierbaren Erlös; Ausstiegskosten fliessen nach unten ab.",
-  "review.signRailTitle": "Signaturleiste",
+  "review.signRailTitle": "Unsignierter Export",
+  "review.goToCertificate": "Zertifikat ansehen",
+  "review.inspectReceipt": "Beleg prüfen ↓",
+  "review.copyPayloadAgain": "Payload erneut kopieren",
+  "review.evidenceNavigation": "Prüfnachweise",
+  "review.handoff.unavailable": "Diese Simulation ist nicht verfügbar",
+  "review.handoff.detail": "Die aktuelle Prüfung gehört zu einem anderen Plan oder einer anderen Ausführung. Kehre zum Entwurf zurück und simuliere erneut, oder öffne die aktuelle Prüfung.",
+  "review.handoff.backToScore": "Zurück zur Strategie",
+  "review.handoff.openLatest": "Aktuelle Prüfung öffnen",
   "review.certificate": "Simulationszertifikat",
   "review.expiresAt": "Gültig bis",
   "review.expiresIn": "läuft ab in",
@@ -812,8 +831,7 @@ const CORE_DE: Record<CoreKey, string> = {
 
   // Score Editor (/score)
   "score.titleLead": "Strategie-Editor",
-  "score.titleContext":
-    "HCL-Strategien mit SHA\u2011256-geprüften Protokollmodulen, Live-Diagnosen und lokaler REVM-Zertifizierung.",
+  "score.titleContext": "Schreiben und prüfen Sie eine HCL-Strategie vor der Freigabeprüfung.",
   "score.compile": "Kompilieren",
   "score.plan": "DAG planen",
   "score.simulate": "REVM simulieren",

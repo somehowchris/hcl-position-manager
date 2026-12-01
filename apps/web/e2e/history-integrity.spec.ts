@@ -1,0 +1,213 @@
+import { expect, test, type Page } from "@playwright/test";
+import {
+  buildHistoricalAnalyzeFixture,
+  HISTORY_FIXTURE_ADDRESS,
+  fillHistoryFixtureDates,
+  installFixtureRoutes,
+} from "./fixtures/scenarios";
+import { waitForStableRender } from "./helpers/audit";
+
+const ANALYZE = "**/api/hpm/v1/analyze";
+
+async function openHistory(page: Page) {
+  await page.goto("/analytics/history", { waitUntil: "domcontentloaded" });
+  await page.locator('[data-app-ready="true"]').waitFor();
+  await waitForStableRender(page);
+  await page.getByTestId("history-address-input").fill(HISTORY_FIXTURE_ADDRESS);
+  await fillHistoryFixtureDates(page);
+}
+
+async function runAnalysis(page: Page) {
+  await page.getByTestId("history-run-btn").click();
+  await expect(page.getByTestId("history-query-summary")).toBeVisible();
+}
+
+test("History retains completed provenance and locks exports while another request is pending", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  await runAnalysis(page);
+
+  const csv = page.getByTestId("history-export-csv");
+  const json = page.getByTestId("history-export-json");
+  await expect(csv).toBeEnabled();
+  await expect(json).toBeEnabled();
+
+  await page.getByTestId("history-edit-query-btn").click();
+  await page.locator("#history-to").fill("2026-11-29");
+  await expect(page.getByTestId("history-stale-notice")).toBeVisible();
+  await expect(csv).toBeDisabled();
+
+  let completeResponse: () => void = () => {};
+  const pendingResponse = new Promise<void>((resolve) => { completeResponse = resolve; });
+  await page.route(ANALYZE, async (route) => {
+    await pendingResponse;
+    const body = buildHistoricalAnalyzeFixture(route.request().postDataJSON());
+    const historyExport = body.export as { to_unix_secs: number };
+    historyExport.to_unix_secs -= 1;
+    await route.fulfill({ json: body });
+  });
+  await page.getByTestId("history-run-btn").click();
+
+  try {
+    await expect(page.getByTestId("history-retained-result")).toContainText("previous result");
+    await expect(page.getByTestId("history-provenance")).toContainText("2026-11-28");
+    await expect(page.getByTestId("history-nav-svg")).toBeVisible();
+    await expect(csv).toBeDisabled();
+    await expect(json).toBeDisabled();
+  } finally {
+    completeResponse();
+  }
+
+  const mismatch = page.getByTestId("history-response-mismatch");
+  await expect(mismatch).toContainText("2026-11-29T23:59:58Z");
+  await expect(mismatch).toContainText("2026-11-29T23:59:59Z");
+  await expect(page.getByTestId("history-retained-result")).toHaveCount(0);
+  await expect(csv).toBeDisabled();
+  await expect(json).toBeDisabled();
+});
+
+test("History checks both wallet identities, chain, and raw cost-basis method", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.route(ANALYZE, async (route) => {
+    const body = buildHistoricalAnalyzeFixture(route.request().postDataJSON());
+    body.address = `0x${"1".repeat(40)}`;
+    body.chain = "mainnet";
+    const historyExport = body.export as Record<string, unknown>;
+    historyExport.cost_basis_method = "unknown";
+    await route.fulfill({ json: body });
+  });
+  await openHistory(page);
+  await runAnalysis(page);
+
+  const mismatch = page.getByTestId("history-response-mismatch");
+  await expect(mismatch).toContainText("wallet differs");
+  await expect(mismatch).toContainText("Ethereum Mainnet ≠ Base");
+  await expect(mismatch).toContainText("— ≠ FIFO");
+  await expect(page.getByTestId("history-export-csv")).toBeDisabled();
+  await expect(page.getByTestId("history-export-json")).toBeDisabled();
+});
+
+test("History keeps the last result during a failure and reconnects with the same query", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  await runAnalysis(page);
+  const csv = page.getByTestId("history-export-csv");
+  await expect(csv).toBeEnabled();
+
+  const attempts: unknown[] = [];
+  await page.route(ANALYZE, async (route) => {
+    attempts.push(route.request().postDataJSON());
+    if (attempts.length === 1) {
+      await route.fulfill({ status: 503, json: { code: "HPM-API-OFFLINE" } });
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.getByTestId("history-edit-query-btn").click();
+  await expect(page.getByTestId("history-address-input")).toBeFocused();
+  await page.getByTestId("history-run-btn").click();
+  await expect(page.getByTestId("history-retained-result")).toContainText("latest query failed");
+  await expect(page.getByTestId("history-nav-svg")).toBeVisible();
+  await expect(csv).toBeDisabled();
+
+  await page.getByRole("button", { name: "Retry query" }).click();
+  await expect(page.getByTestId("history-query-summary")).toBeVisible();
+  await expect(csv).toBeEnabled();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toEqual(attempts[0]);
+});
+
+test("History validates real calendar dates and sends inclusive UTC endpoints", async ({ page }) => {
+  await installFixtureRoutes(page);
+  const requests: unknown[] = [];
+  await page.route(ANALYZE, async (route) => {
+    requests.push(route.request().postDataJSON());
+    await route.fallback();
+  });
+  await openHistory(page);
+  await expect(page.locator('option[value="specific_id"]')).toBeDisabled();
+
+  const from = page.locator("#history-from");
+  const to = page.locator("#history-to");
+  const run = page.getByTestId("history-run-btn");
+  await expect(from).toHaveAttribute("type", "date");
+  await expect(to).toHaveAttribute("type", "date");
+  await from.fill("");
+  await run.click();
+  await expect(from).toBeFocused();
+  await expect(from).toHaveAttribute("aria-invalid", "true");
+
+  await from.fill("2026-11-29");
+  await run.click();
+  await expect(to).toBeFocused();
+  await expect(to).toHaveAttribute("aria-invalid", "true");
+  expect(requests).toHaveLength(0);
+
+  await to.fill("2026-11-29");
+  await runAnalysis(page);
+  expect(requests).toEqual([
+    expect.objectContaining({
+      from_unix_secs: Date.parse("2026-11-29T00:00:00Z") / 1000,
+      to_unix_secs: Date.parse("2026-11-29T23:59:59Z") / 1000,
+    }),
+  ]);
+});
+
+test("Populated History keeps responsive plot axes and working checkpoint details", async ({ page, baseURL }) => {
+  if (!baseURL) throw new Error("Playwright base URL is required");
+  const url = new URL(baseURL);
+  await page.context().addCookies([
+    { name: "hpm_scheme", value: "dark", domain: url.hostname, path: "/" },
+    { name: "hpm_cvd", value: "plus", domain: url.hostname, path: "/" },
+  ]);
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  await runAnalysis(page);
+  await expect(page.locator("html")).toHaveAttribute("data-scheme", "dark");
+  await expect(page.locator("html")).toHaveAttribute("data-cvd", "plus");
+
+  const nav = page.getByTestId("history-nav-svg");
+  const pin = page.getByTestId("history-pin-summary");
+  const initialPin = await pin.innerText();
+  const selector = page.getByTestId("history-checkpoint-selector");
+  await expect(selector).toHaveAttribute("aria-valuetext", /USDC/);
+  await page.getByTestId("history-mode-twr").click();
+  await expect(selector).toHaveAttribute("aria-valuetext", /TWR index/);
+  await selector.focus();
+  await selector.press("Home");
+  await expect(selector).toHaveAttribute("aria-valuenow", "1");
+  await expect(pin).toHaveText(initialPin);
+  await nav.locator(".viz-timeline-hit > rect").nth(4).hover();
+  await expect(selector).toHaveAttribute("aria-valuenow", "1");
+  await selector.press("Enter");
+  await expect(pin).toContainText("2026-09-01");
+  await expect(page.getByTestId("history-pinned-card")).toContainText("2026-09-01");
+
+  await page.getByRole("button", { name: "Per period" }).click();
+  const period = page.getByTestId("history-period-svg");
+  const plotWidth = (viewBox: string | null) => viewBox?.split(" ")[2];
+  for (const width of [1440, 1024, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    const navSize = await nav.boundingBox();
+    expect(navSize?.width).toBeDefined();
+    await expect.poll(async () => plotWidth(await period.getAttribute("viewBox")))
+      .toBe(String(Math.round(navSize!.width)));
+    await expect.poll(async () => await page.evaluate(() => document.documentElement.scrollWidth))
+      .toBe(width);
+  }
+
+  await page.emulateMedia({ forcedColors: "active" });
+  await nav.locator(".viz-timeline-hit > rect").nth(4).click();
+  await expect(pin).not.toContainText("2026-09-01");
+  await page.getByRole("button", { name: "View pinned details" }).click();
+  await expect(page.getByTestId("history-pinned-card")).toBeFocused();
+  await expect.poll(async () => await page.evaluate(() => document.documentElement.scrollWidth))
+    .toBe(320);
+
+  await page.getByTestId("history-tab-reconcile").click();
+  await page.locator("#reconcile-csv").fill("date,nav_usdc\n2026-11-28,90419.31");
+  const compare = page.getByRole("region", { name: "Reconciliation comparison" });
+  await expect(compare.getByRole("cell", { name: "2026-11-28" })).toBeVisible();
+  await expect.poll(async () => await page.evaluate(() => document.documentElement.scrollWidth))
+    .toBe(320);
+});

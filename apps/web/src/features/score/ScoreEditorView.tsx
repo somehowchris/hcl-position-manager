@@ -7,7 +7,7 @@
  * - Strictly live protocol catalog from `GET /api/hpm/v1/protocols` (SSR-first, honest 503 offline state).
  * - Builds the starter strategy from loaded SHA-256 module hashes (zero hardcoded digests or
  *   wallet addresses: `owner` is left for the operator to fill in).
- * - Open editorial layout: catalog and editor sit on paper; the inspector is the only elevated card.
+ * - Source, results and verified protocol modules share a single work surface.
  * - Line-wrapping Geist Mono CodeMirror 6 editor with inline `miette` highlights.
  * - `/score?step=<id>` deep links (from the Review Desk HazardSlab) highlight the referenced
  *   line. When the step belongs to the reviewed plan rather than the starter template, a quiet
@@ -19,14 +19,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
+import { Kbd } from "@/components/affectui/kbd-tooltip-clean";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
+import type { StatusGlyphState } from "@/lib/domain/glyphForState";
 import { DemoModeBanner, OfflineStateCard } from "@/components/glacier/BrandArt";
-import {
-  EditorialSheet,
-  HairlineRows,
-  PageHeader,
-  type HairlineRow,
-} from "@/components/glacier/Surfaces";
+import { HairlineRows, type HairlineRow } from "@/components/glacier/Surfaces";
 import { HclCodeMirror } from "@/features/score/HclCodeMirror";
 import { formatModuleImportSnippet } from "@/lib/api/adapters";
 import {
@@ -39,6 +36,7 @@ import type { ApiResult, HclDiagnosticItem, ProtocolModuleEntry } from "@/lib/ap
 import { formatBps, formatInteger } from "@/lib/format/amount";
 import { humanizeIdentifier } from "@/lib/format/evm";
 import type { MessageKey } from "@/lib/i18n/messages";
+import "./score-workspace.css";
 
 export interface ScoreEditorViewProps {
   readonly initialResult: ApiResult<readonly ProtocolModuleEntry[]>;
@@ -56,6 +54,45 @@ const KIND_LABEL: Record<"all" | ProtocolModuleEntry["kind"], MessageKey> = {
   archetype: "score.kind.archetype",
   catalog: "score.kind.catalog",
 };
+
+const SCORE_DRAFT_KEY = "hpm.score.source.v1";
+const EMPTY_DIAGNOSTICS: readonly HclDiagnosticItem[] = [];
+const SIMULATION_ID = /^0x[0-9a-f]{64}$/i;
+const RESULT_TABS = ["diagnostics", "stages", "effects", "trace"] as const;
+type ResultTab = (typeof RESULT_TABS)[number];
+const TAB_LABEL: Record<ResultTab, MessageKey> = {
+  diagnostics: "score.tabDiagnostics",
+  stages: "score.tabStages",
+  effects: "score.tabEffects",
+  trace: "score.tabTrace",
+};
+let tabDraft: string | null = null;
+
+function readDraft(): string | null {
+  try {
+    return tabDraft ?? window.sessionStorage.getItem(SCORE_DRAFT_KEY);
+  } catch {
+    return tabDraft;
+  }
+}
+
+function rememberDraft(source: string): void {
+  tabDraft = source;
+  try {
+    window.sessionStorage.setItem(SCORE_DRAFT_KEY, source);
+  } catch {
+    // The in-memory draft still survives route changes when session storage is unavailable.
+  }
+}
+
+function clearDraft(): void {
+  tabDraft = null;
+  try {
+    window.sessionStorage.removeItem(SCORE_DRAFT_KEY);
+  } catch {
+    // Best-effort clear when session storage is unavailable.
+  }
+}
 
 function sortCanonically(list: readonly ProtocolModuleEntry[]): readonly ProtocolModuleEntry[] {
   return [...list].sort((a, b) => {
@@ -167,43 +204,15 @@ function escapeRegExp(text: string): string {
  * cannot be located honestly (e.g. a DAG node index with no source span in this file).
  */
 function findFocusLine(source: string, stepId: string): number | null {
-  const lines = source.split("\n");
   const id = stepId.trim();
-  if (!id) return null;
-  const isCode = (line: string) => !line.trimStart().startsWith("#") && !line.trimStart().startsWith("//");
-  const stripped = id.replace(/^(?:hazard_|alert_|step_|call_|action_|use_)/i, "");
-  const candidates = Array.from(new Set([id, stripped])).filter((c) => c.length >= 3 && !/^n-\d+$/.test(c));
-
-  // 1. A block declared with that name: `use "x" {`, `action "x"`, `position "x"`, `module "x"`.
-  for (const c of candidates) {
-    const decl = new RegExp(`^\\s*[a-z_]+\\s+"${escapeRegExp(c)}"`, "i");
-    const idx = lines.findIndex((l) => decl.test(l));
-    if (idx >= 0) return idx + 1;
-  }
-  // 2. Any reference to it (`"x"` literal or `.x` traversal).
-  for (const c of candidates) {
-    const ref = new RegExp(`"${escapeRegExp(c)}"|\\.${escapeRegExp(c)}\\b`);
-    const idx = lines.findIndex((l) => isCode(l) && ref.test(l));
-    if (idx >= 0) return idx + 1;
-  }
-  // 3. Alert-kind heuristics: point at the call that produced the anomaly.
-  const lower = id.toLowerCase();
-  const heuristics: readonly (readonly [RegExp, RegExp])[] = [
-    [/approv|allowance/, /\bapprove\b|allowance/i],
-    [/codehash|untrusted_code|delegatecall/, /delegatecall|codehash/i],
-    [/drain|net_value|slippage|min_out/, /min_out|min_balance|slippage/i],
-    [/bridge/, /\bbridge\b|across/i],
-  ];
-  for (const [kindRe, lineRe] of heuristics) {
-    if (!kindRe.test(lower)) continue;
-    const idx = lines.findIndex((l) => isCode(l) && lineRe.test(l));
-    if (idx >= 0) return idx + 1;
-  }
-  return null;
+  if (!id || /^n-\d+$/.test(id)) return null;
+  const declaration = new RegExp(`^\\s*(?:action|use|position)\\s+"${escapeRegExp(id)}"\\s*\\{`);
+  const matches = source.split("\n").flatMap((line, index) => (declaration.test(line) ? [index + 1] : []));
+  return matches.length === 1 ? (matches[0] ?? null) : null;
 }
 
 type StatusBanner =
-  | { readonly kind: "ready"; readonly modules: number }
+  | { readonly kind: "ready" }
   | { readonly kind: "modified" }
   | { readonly kind: "offline" }
   | { readonly kind: "error"; readonly title: string; readonly detail: string }
@@ -211,13 +220,19 @@ type StatusBanner =
       readonly kind: "compile";
       readonly ok: boolean;
       readonly diagnostics: number;
-      readonly programId: string;
     }
   | { readonly kind: "plan"; readonly waves: number; readonly bundles: number }
-  | { readonly kind: "sim"; readonly passed: boolean; readonly gas: number }
+  | { readonly kind: "sim"; readonly passed: boolean }
   | { readonly kind: "inserted"; readonly id: string; readonly path: string };
 
 type CompileState = "uncompiled" | "clean" | "diagnostics" | "stale";
+type CheckAction = "compile" | "plan" | "simulate";
+const CHECK_ACTIONS = ["compile", "plan", "simulate"] as const;
+const BUSY_LABEL: Record<CheckAction, MessageKey> = {
+  compile: "score.compiling",
+  plan: "score.planning",
+  simulate: "score.simulating",
+};
 
 export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   const { locale, t } = usePreferences();
@@ -238,16 +253,13 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   const [catalogKind, setCatalogKind] = useState<"all" | "protocol" | "archetype" | "catalog">(
     "all",
   );
-  const [activeTab, setActiveTab] = useState<"diagnostics" | "stages" | "effects" | "trace">(
-    "diagnostics",
-  );
+  const [activeTab, setActiveTab] = useState<ResultTab>("diagnostics");
   const [statusBanner, setStatusBanner] = useState<StatusBanner>(
-    initialResult.ok ? { kind: "ready", modules: initialModules.length } : { kind: "offline" },
+    initialResult.ok ? { kind: "ready" } : { kind: "offline" },
   );
   const [lastCompileMeta, setLastCompileMeta] = useState<{
     programId: string;
     positions: number;
-    actions: number;
     calls: number;
   } | null>(null);
   const [lastPlanMeta, setLastPlanMeta] = useState<{
@@ -256,20 +268,29 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     bundles: number;
   } | null>(null);
   const [lastSimMeta, setLastSimMeta] = useState<{
+    planId: string;
+    executionId: string;
     passed: boolean;
     gasUsed: number;
     spreadBps: number | null;
-    approvalDigest: string;
     simulationMode: string;
   } | null>(null);
-  const [busyAction, setBusyAction] = useState<"compile" | "plan" | "simulate" | null>(null);
+  const [busyAction, setBusyAction] = useState<CheckAction | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [focus, setFocus] = useState<{ readonly id: string; readonly line: number | null } | null>(
-    null,
+  const [focusId, setFocusId] = useState<string | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<{ line: number; col: number; nonce: number } | null>(null);
+  const jumpToDiagnostic = useCallback((line: number, col: number) => {
+    setJumpTarget((prev) => ({ line, col, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, []);
+  const focus = useMemo(
+    () => focusId ? { id: focusId, line: findFocusLine(hclSource, focusId) } : null,
+    [focusId, hclSource],
   );
   /** Monotonic source revision + AbortController so in-flight responses for older HCL NEVER overwrite "Modified" (Astra hold #6). */
   const sourceRevisionRef = useRef(0);
   const activeRequestRef = useRef<AbortController | null>(null);
+  const hasDraftRef = useRef(false);
+  const tabListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(
     () => () => {
@@ -278,48 +299,53 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     [],
   );
 
-  // Immediately invalidate in-flight compile/plan/sim requests and mark prior results stale on ANY source edit.
-  const handleSourceChange = useCallback(
-    (next: string) => {
-      sourceRevisionRef.current += 1;
-      activeRequestRef.current?.abort();
-      activeRequestRef.current = null;
-      setBusyAction(null);
-      setHclSource(next);
-      setCompileState((prev) => (prev === "uncompiled" ? "uncompiled" : "stale"));
-      if (lastPlanMeta) setPlanStale(true);
-      if (lastSimMeta) setSimStale(true);
-      setStatusBanner({ kind: "modified" });
-    },
-    [lastPlanMeta, lastSimMeta],
-  );
+  const invalidateChecks = useCallback(() => {
+    sourceRevisionRef.current += 1;
+    activeRequestRef.current?.abort();
+    activeRequestRef.current = null;
+    setBusyAction(null);
+    setCompileState((prev) => (prev === "uncompiled" ? "uncompiled" : "stale"));
+    setPlanStale(true);
+    setSimStale(true);
+  }, []);
+
+  // The source is the only state that persists. Checks stay bound to the revision that ran them.
+  const updateDraft = useCallback((next: string) => {
+    invalidateChecks();
+    hasDraftRef.current = true;
+    rememberDraft(next);
+    setHclSource(next);
+  }, [invalidateChecks]);
+
+  const handleSourceChange = useCallback((next: string) => {
+    updateDraft(next);
+    setStatusBanner({ kind: "modified" });
+  }, [updateDraft]);
 
   // `/score?step=<id>` deep link (read client-side to avoid a Suspense/CSR bailout).
   useEffect(() => {
-    const stepId = new URLSearchParams(window.location.search).get("step");
-    if (!stepId) return;
-    setFocus({ id: stepId, line: findFocusLine(hclSource, stepId) });
-    // Resolve against the source present on arrival; the effect below handles pasted sources.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const draft = readDraft();
+    if (draft !== null) {
+      hasDraftRef.current = true;
+      setHclSource(draft);
+      setStatusBanner({ kind: "modified" });
+    }
+    // Restore source before resolving a step, so starter line numbers cannot mask the draft.
+    setFocusId(new URLSearchParams(window.location.search).get("step"));
   }, []);
-
-  // An unresolved step resolves once the operator pastes / loads the reviewed strategy. A resolved
-  // marker never moves on later edits.
-  useEffect(() => {
-    if (!focus || focus.line !== null) return;
-    const line = findFocusLine(hclSource, focus.id);
-    if (line !== null) setFocus({ id: focus.id, line });
-  }, [hclSource, focus]);
 
   const refreshCatalog = useCallback(async () => {
     const fresh = await fetchProtocolCatalog();
     setCatalogResult(fresh);
     if (fresh.ok) {
       const sorted = sortCanonically(fresh.data);
-      setHclSource((prev) => (prev.includes("sha256:") ? prev : buildStarterHcl(sorted)));
-      setStatusBanner({ kind: "ready", modules: sorted.length });
+      if (!hasDraftRef.current) {
+        invalidateChecks();
+        setHclSource(buildStarterHcl(sorted));
+        setStatusBanner({ kind: "ready" });
+      }
     }
-  }, []);
+  }, [invalidateChecks]);
 
   // Only refresh client-side if SSR failed or was mocked (preserves CLS = 0.0000!)
   useEffect(() => {
@@ -330,28 +356,39 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
       setCatalogResult(fresh);
       if (fresh.ok) {
         const sorted = sortCanonically(fresh.data);
-        setHclSource((prev) => (prev.includes("sha256:") ? prev : buildStarterHcl(sorted)));
-        setStatusBanner({ kind: "ready", modules: sorted.length });
+        if (!hasDraftRef.current) {
+          invalidateChecks();
+          setHclSource(buildStarterHcl(sorted));
+          setStatusBanner({ kind: "ready" });
+        }
       }
     });
     return () => {
       mounted = false;
     };
-  }, [initialResult]);
+  }, [initialResult, invalidateChecks]);
 
   const modules = useMemo(
     () => (catalogResult.ok ? sortCanonically(catalogResult.data) : []),
     [catalogResult],
   );
-  const isDemo = catalogResult.ok && catalogResult.source === "demo";
+  const starterHcl = useMemo(() => buildStarterHcl(modules), [modules]);
+  const isDirtyDraft = hclSource !== starterHcl;
 
-  const totalProtocols = useMemo(() => {
-    const unique = new Set<string>();
-    for (const m of modules) {
-      for (const p of m.protocols) unique.add(p);
-    }
-    return unique.size;
-  }, [modules]);
+  const handleResetDraft = useCallback(() => {
+    clearDraft();
+    hasDraftRef.current = false;
+    invalidateChecks();
+    setCompileState("uncompiled");
+    setDiagnostics([]);
+    setLastCompileMeta(null);
+    setLastPlanMeta(null);
+    setLastSimMeta(null);
+    setHclSource(starterHcl);
+    setStatusBanner({ kind: "ready" });
+  }, [invalidateChecks, starterHcl]);
+
+  const isDemo = catalogResult.ok && catalogResult.source === "demo";
 
   const filteredModules = useMemo(() => {
     const q = catalogSearch.trim().toLowerCase();
@@ -382,14 +419,12 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
       setLastCompileMeta({
         programId: res.data.programId,
         positions: res.data.positionsCount,
-        actions: res.data.actionsCount,
         calls: res.data.contractCallsCount,
       });
       setStatusBanner({
         kind: "compile",
         ok: res.data.ok,
         diagnostics: res.data.diagnostics.length,
-        programId: res.data.programId,
       });
       setActiveTab("diagnostics");
     }
@@ -425,6 +460,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     const controller = new AbortController();
     activeRequestRef.current = controller;
     setBusyAction("simulate");
+    setSimStale(true);
     const res = await simulateHclSource(hclSource, "base", controller.signal);
     if (reqRevision !== sourceRevisionRef.current || controller.signal.aborted) return;
     if (!res.ok) {
@@ -432,13 +468,14 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     } else {
       setSimStale(false);
       setLastSimMeta({
+        planId: res.data.planId,
+        executionId: res.data.executionId,
         passed: res.data.passed,
         gasUsed: res.data.gasUsed,
         spreadBps: res.data.spreadBps,
-        approvalDigest: res.data.approvalDigest,
         simulationMode: res.data.simulationMode,
       });
-      setStatusBanner({ kind: "sim", passed: res.data.passed, gas: res.data.gasUsed });
+      setStatusBanner({ kind: "sim", passed: res.data.passed });
       setActiveTab("trace");
     }
     setBusyAction(null);
@@ -446,18 +483,11 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
 
   const handleInsertModule = useCallback(
     (mod: ProtocolModuleEntry) => {
-      sourceRevisionRef.current += 1;
-      activeRequestRef.current?.abort();
-      activeRequestRef.current = null;
-      setBusyAction(null);
       const snippet = formatModuleImportSnippet(mod);
-      setHclSource((prev) => `${snippet}\n\n${prev}`);
-      setCompileState((prev) => (prev === "uncompiled" ? "uncompiled" : "stale"));
-      if (lastPlanMeta) setPlanStale(true);
-      if (lastSimMeta) setSimStale(true);
+      updateDraft(`${snippet}\n\n${hclSource}`);
       setStatusBanner({ kind: "inserted", id: mod.id, path: mod.path });
     },
-    [lastPlanMeta, lastSimMeta],
+    [hclSource, updateDraft],
   );
 
   const handleCopyModule = useCallback(async (mod: ProtocolModuleEntry) => {
@@ -485,9 +515,10 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   }
 
   const bannerText = (() => {
+    if (busyAction) return t(BUSY_LABEL[busyAction]);
     switch (statusBanner.kind) {
       case "ready":
-        return `${t("score.statusReady")} · ${formatInteger(statusBanner.modules, locale)} ${t("score.statusModulesLoaded")} · ${t("score.statusNotCompiled")}`;
+        return `${t("score.statusReady")} · ${t("score.statusNotCompiled")}`;
       case "modified":
         return t("score.statusModified");
       case "offline":
@@ -495,28 +526,61 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
       case "error":
         return `${statusBanner.title}: ${statusBanner.detail}`;
       case "compile":
-        return `${statusBanner.ok ? t("score.compilePassed") : t("score.compileDiagnostics")} (${formatInteger(statusBanner.diagnostics, locale)} ${t("score.diagnosticsCount")}) · ${statusBanner.programId.slice(0, 14)}…`;
+        return statusBanner.diagnostics > 0
+          ? `${t("score.compileDiagnostics")} (${formatInteger(statusBanner.diagnostics, locale)})`
+          : t(statusBanner.ok ? "score.compilePassed" : "score.compileDiagnostics");
       case "plan":
         return `${t("score.planDone")}: ${formatInteger(statusBanner.waves, locale)} ${t("score.waves")} · ${formatInteger(statusBanner.bundles, locale)} ${t("score.bundles")}.`;
       case "sim":
-        return statusBanner.passed
-          ? `${t("score.simPassed")} (${formatInteger(statusBanner.gas, locale)} ${t("score.gas")}).`
-          : t("score.simBlocked");
+        return t(statusBanner.passed ? "score.simPassed" : "score.simBlocked");
       case "inserted":
         return `${t("score.inserted")} "${statusBanner.id}" (${statusBanner.path}) — ${t("score.statusModified")}`;
     }
   })();
 
   const bannerGlyph =
-    statusBanner.kind === "ready"
+    busyAction ? "live" : statusBanner.kind === "ready"
       ? "queued"
       : statusBanner.kind === "modified" || statusBanner.kind === "inserted"
         ? "caution"
-        : diagnostics.some((d) => d.severity === "error")
+        : (statusBanner.kind === "sim" && !statusBanner.passed) ||
+            (statusBanner.kind === "compile" && !statusBanner.ok)
           ? "failed"
-          : diagnostics.length > 0 || statusBanner.kind === "error" || statusBanner.kind === "offline"
+          : (statusBanner.kind === "compile" && diagnostics.length > 0) ||
+              statusBanner.kind === "error" || statusBanner.kind === "offline"
             ? "caution"
             : "succeeded";
+
+  const reviewHref =
+    lastSimMeta && !simStale && busyAction !== "simulate" &&
+    SIMULATION_ID.test(lastSimMeta.planId) && SIMULATION_ID.test(lastSimMeta.executionId)
+      ? `/?${new URLSearchParams({ plan: lastSimMeta.planId, execution: lastSimMeta.executionId })}`
+      : null;
+  const primaryCheck = reviewHref ? null : busyAction ?? (
+    lastPlanMeta && !planStale ? "simulate" : compileState === "clean" ? "plan" : "compile"
+  );
+  const runCheck: Record<CheckAction, () => Promise<void>> = {
+    compile: handleCompile,
+    plan: handlePlan,
+    simulate: handleSimulate,
+  };
+
+  function navigateResults(event: React.KeyboardEvent<HTMLDivElement>): void {
+    const index = RESULT_TABS.indexOf(activeTab);
+    let nextIndex: number;
+    switch (event.key) {
+      case "ArrowRight": nextIndex = (index + 1) % RESULT_TABS.length; break;
+      case "ArrowLeft": nextIndex = (index + RESULT_TABS.length - 1) % RESULT_TABS.length; break;
+      case "Home": nextIndex = 0; break;
+      case "End": nextIndex = RESULT_TABS.length - 1; break;
+      default: return;
+    }
+    const next = RESULT_TABS[nextIndex];
+    if (!next) return;
+    event.preventDefault();
+    setActiveTab(next);
+    tabListRef.current?.querySelector<HTMLButtonElement>(`#score-result-${next}`)?.focus();
+  }
 
   const stageRows: HairlineRow[] = [
     ...(lastCompileMeta
@@ -561,383 +625,448 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   ];
 
   return (
-    <div key="score-live" className="space-y-5">
+    <div key="score-live" className="score-workbench">
       {isDemo && <DemoModeBanner />}
 
-      <PageHeader
-        title={t("score.titleLead")}
-        subtitle={t("score.titleContext")}
-        rightSlot={
-          <div className="flex flex-wrap items-center gap-2" data-ui-actions="score-actions">
-            <button
-              type="button"
-              data-testid="score-compile-btn"
-              disabled={busyAction !== null}
-              onClick={handleCompile}
-              className="firn-ghost-btn type-body-sm min-h-10"
-            >
-              {busyAction === "compile" ? t("score.compiling") : t("score.compile")}
-            </button>
-            <button
-              type="button"
-              data-testid="score-plan-btn"
-              disabled={busyAction !== null}
-              onClick={handlePlan}
-              className="firn-ghost-btn type-body-sm min-h-10"
-            >
-              {busyAction === "plan" ? t("score.planning") : t("score.plan")}
-            </button>
-            <button
-              type="button"
-              data-testid="score-simulate-btn"
-              data-variant="primary"
-              disabled={busyAction !== null}
-              onClick={handleSimulate}
-              className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-10"
-            >
-              {busyAction === "simulate" ? t("score.simulating") : t("score.simulate")}
-            </button>
+      <header className="score-heading">
+        <h1 className="type-page-title">{t("score.titleLead")}</h1>
+        <p className="type-body-sm text-ink-2">{t("score.titleContext")}</p>
+      </header>
+
+      <div className="score-sheet">
+        <div className="score-toolbar">
+          <div className="score-actions" role="group" aria-label={t("score.actionsLabel")} data-ui-actions="score-actions">
+            {CHECK_ACTIONS.map((action) => (
+              <button
+                key={action}
+                type="button"
+                data-testid={`score-${action}-btn`}
+                data-variant={primaryCheck === action ? "primary" : undefined}
+                aria-disabled={busyAction !== null}
+                onClick={() => {
+                  if (!busyAction) void runCheck[action]();
+                }}
+                className={primaryCheck === action ? "score-action firn-pill-cta" : "score-action firn-ghost-btn"}
+              >
+                {t(`score.${action}`)}
+              </button>
+            ))}
+            {reviewHref && (
+              <Link
+                href={reviewHref}
+                data-testid="score-open-review-link"
+                data-variant="primary"
+                className="score-action firn-pill-cta"
+              >
+                {t("score.openReviewDesk")}
+              </Link>
+            )}
           </div>
-        }
-      />
-
-      {/* Honest neutral status row (never a warning triangle when there are 0 diagnostics) */}
-      <div
-        data-testid="score-status-banner"
-        className="flex flex-wrap items-center justify-between gap-3 border-y border-rule py-2.5"
-      >
-        <div role="status" className="flex items-center gap-2.5 min-w-0">
-          <StatusGlyph state={bannerGlyph} size={16} decorative />
-          <span className="type-body-sm text-ink min-w-0 truncate">{bannerText}</span>
+          <div role="status" data-state={bannerGlyph} data-testid="score-status-banner" className="score-status type-body-sm">
+            <StatusGlyph state={bannerGlyph} size={16} decorative />
+            <span>{bannerText}</span>
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-3 shrink-0">
-          {lastSimMeta && (
-            <Link
-              href="/"
-              data-testid="score-open-review-link"
-              className="type-caption font-medium text-glacier hover:underline underline-offset-4"
-            >
-              {t("score.openReviewDesk")} →
-            </Link>
-          )}
-          <span className="type-caption text-ink-3" data-ui-number="true">
-            {formatInteger(modules.length, locale)} {t("score.modulesCount")} ·{" "}
-            {formatInteger(totalProtocols, locale)} {t("score.protocolsCount")}
-          </span>
-        </div>
-      </div>
 
-      {/* Review Desk deep link: saffron notice when the step is highlighted; a quiet informational
-          banner when the step lives in the reviewed plan's strategy, not in this source yet. */}
-      {focus && (
-        <div
-          role="status"
-          data-testid="score-focus-notice"
-          data-focus-state={focus.line !== null ? "found" : "reviewing"}
-          className={`flex flex-wrap items-start justify-between gap-3 border-b pb-2.5 ${
-            focus.line !== null ? "border-saffron-mark" : "border-rule"
-          }`}
-        >
-          <p
-            className={`flex items-start gap-2 type-body-sm min-w-0 ${
-              focus.line !== null ? "text-saffron-ink" : "text-ink-2"
+        {/* Review Desk deep link: saffron notice when the step is highlighted; a quiet informational
+            banner when the step lives in the reviewed plan's strategy, not in this source yet. */}
+        {focus && (
+          <div
+            role="status"
+            data-testid="score-focus-notice"
+            data-focus-state={focus.line !== null ? "found" : "reviewing"}
+            className={`score-focus-notice ${
+              focus.line !== null ? "border-saffron-mark" : "border-rule"
             }`}
           >
-            <StatusGlyph
-              state={focus.line !== null ? "caution" : "queued"}
-              size={16}
-              decorative
-              className="mt-0.5"
-            />
-            {focus.line !== null ? (
-              <span className="min-w-0">
-                {t("score.focusLead")} <code className="type-hash text-ink">{focus.id}</code>{" "}
-                {t("score.focusFound")}{" "}
-                <span className="font-medium text-ink" data-ui-number="true">
-                  {formatInteger(focus.line, locale)}
+            <p
+              className={`flex items-start gap-2 type-body-sm min-w-0 ${
+                focus.line !== null ? "text-saffron-ink" : "text-ink-2"
+              }`}
+            >
+              <StatusGlyph
+                state={focus.line !== null ? "caution" : "queued"}
+                size={16}
+                decorative
+                className="mt-0.5"
+              />
+              {focus.line !== null ? (
+                <span className="min-w-0">
+                  {t("score.focusLead")} <code className="type-hash text-ink">{focus.id}</code>{" "}
+                  {t("score.focusFound")}{" "}
+                  <span className="font-medium text-ink" data-ui-number="true">
+                    {formatInteger(focus.line, locale)}
+                  </span>
+                  .
                 </span>
-                .
-              </span>
-            ) : (
-              <span className="min-w-0">
-                {t("score.focusReviewingLead")} <code className="type-hash text-ink">{focus.id}</code>{" "}
-                {t("score.focusReviewingTail")}
-              </span>
-            )}
-          </p>
-          <button
-            type="button"
-            onClick={() => setFocus(null)}
-            className="firn-ghost-btn type-caption min-h-8 shrink-0"
-          >
-            {t("score.focusDismiss")}
-          </button>
-        </div>
-      )}
-
-      {/* Catalog (3) + editor (5) on open paper; inspector (4) is the single elevated card */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12 items-start">
-        <aside aria-label={t("score.catalogTitle")} className="xl:col-span-3 min-w-0">
-          <EditorialSheet data-testid="adr025-catalog-drawer" className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="type-body-medium text-ink">{t("score.catalogTitle")}</h2>
-              <span className="type-caption text-ink-3" data-ui-number="true">
-                {filteredModules.length} / {modules.length}
-              </span>
-            </div>
-
-            <input
-              type="search"
-              aria-label={t("score.catalogSearch")}
-              data-testid="catalog-search-input"
-              value={catalogSearch}
-              onChange={(ev) => setCatalogSearch(ev.target.value)}
-              placeholder={t("score.catalogSearch")}
-              className="w-full rounded-lg border border-line-control bg-sheet px-3 py-1.5 type-caption text-ink placeholder:text-ink-3 min-h-9"
-            />
-
-            {/* One-line underline filter tabs (never wrap) */}
-            <div
-              role="group"
-              aria-label={t("score.filterLabel")}
-              className="flex flex-nowrap items-center gap-3 overflow-x-auto border-b border-rule whitespace-nowrap"
+              ) : (
+                <span className="min-w-0">
+                  {t("score.focusReviewingLead")} <code className="type-hash text-ink">{focus.id}</code>{" "}
+                  {t("score.focusReviewingTail")}
+                </span>
+              )}
+            </p>
+            <button
+              type="button"
+              onClick={() => setFocusId(null)}
+              className="firn-ghost-btn score-inline-action type-caption shrink-0"
             >
-              {(["all", "protocol", "archetype", "catalog"] as const).map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  aria-pressed={catalogKind === k}
-                  onClick={() => setCatalogKind(k)}
-                  className="firn-tab type-caption shrink-0 whitespace-nowrap"
-                >
-                  {t(KIND_LABEL[k])}
-                </button>
-              ))}
-            </div>
-
-            <ul
-              tabIndex={0}
-              aria-label={t("score.catalogListAria")}
-              style={{ contain: "layout paint" }}
-              className="h-112 overflow-y-auto divide-y divide-rule pe-1"
-            >
-              {filteredModules.map((mod) => (
-                <li key={mod.id} className="py-1 space-y-0.5">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="min-w-0 truncate type-body-sm font-medium text-ink" title={mod.id}>
-                      {mod.id}
-                    </span>
-                    <span className="shrink-0 type-caption text-ink-3">{t(KIND_LABEL[mod.kind])}</span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className="min-w-0 truncate type-caption text-ink-3"
-                      title={[
-                        `sha256:${mod.sha256}`,
-                        ...mod.protocols.map((p) => humanizeIdentifier(p)),
-                      ].join(" · ")}
-                    >
-                      <span className="type-hash">sha256:{mod.sha256.slice(0, 8)}…</span>
-                      {mod.protocols.length > 0 && (
-                        <span className="text-ink-2">
-                          {" · "}
-                          {mod.protocols.slice(0, 2).map((p) => humanizeIdentifier(p)).join(", ")}
-                          {mod.protocols.length > 2 ? ` +${mod.protocols.length - 2}` : ""}
-                        </span>
-                      )}
-                    </span>
-                    <span className="flex shrink-0 items-center gap-0.5">
-                      <button
-                        type="button"
-                        data-testid={`insert-module-${mod.id}`}
-                        onClick={() => handleInsertModule(mod)}
-                        className="firn-ghost-btn type-caption px-2 py-1 min-h-8 text-ink"
-                      >
-                        {t("score.insertModule")}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleCopyModule(mod)}
-                        className="firn-ghost-btn type-caption px-2 py-1 min-h-8"
-                      >
-                        {copiedId === mod.id ? t("fin.copied") : t("score.copySnippet")}
-                      </button>
-                    </span>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </EditorialSheet>
-        </aside>
-
-        {/* Editor gets the room (9 of 12 columns); inspector sits beneath it */}
-        <div className="xl:col-span-9 min-w-0 space-y-8">
-        <section aria-label={t("score.editorFile")} className="min-w-0 space-y-2 border-t border-rule pt-6">
-          <div className="flex items-baseline justify-between gap-2">
-            <h2 className="type-body-medium text-ink">{t("score.editorFile")}</h2>
-            <span className="type-hash text-ink-3">strategy.hcl</span>
+              {t("score.focusDismiss")}
+            </button>
           </div>
-          <HclCodeMirror
-            value={hclSource}
-            diagnostics={diagnostics}
-            onChange={handleSourceChange}
-            focusLine={focus?.line ?? null}
-            contentAriaLabel={t("score.editorAria")}
-            regionAriaLabel={t("score.editorRegion")}
-          />
-        </section>
+        )}
 
-        {/* The ONE elevated card on this view: inspector tabs */}
-        <section aria-label={t("score.inspectorAria")} className="min-w-0">
-          <EditorialSheet elevated className="p-4 sm:p-5 space-y-4">
+        <div className="score-layout">
+          <section aria-labelledby="score-source-title" className="score-source">
+            <div className="score-source-header">
+              <h2 id="score-source-title" className="score-source-label type-hash">strategy.hcl</h2>
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="hidden sm:inline-flex items-center gap-2 type-caption text-ink-3" aria-label={t("score.shortcutsLabel")}>
+                  <span className="inline-flex items-center gap-1">
+                    <Kbd>⌘↵</Kbd> {t("score.compile")}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1">
+                    <Kbd>⇧⌘↵</Kbd> {t("score.simulate")}
+                  </span>
+                </span>
+                {isDirtyDraft && (
+                  <button
+                    type="button"
+                    data-testid="score-reset-draft-btn"
+                    onClick={handleResetDraft}
+                    className="firn-ghost-btn score-inline-action type-caption text-ink-2 hover:text-ink"
+                  >
+                    {t("score.resetDraft")}
+                  </button>
+                )}
+              </div>
+            </div>
+            <HclCodeMirror
+              value={hclSource}
+              diagnostics={compileState === "stale" ? EMPTY_DIAGNOSTICS : diagnostics}
+              onChange={handleSourceChange}
+              recordExternalEdit={statusBanner.kind === "inserted"}
+              focusLine={focus?.line ?? null}
+              jumpTo={jumpTarget}
+              onCompileShortcut={() => {
+                if (!busyAction) void handleCompile();
+              }}
+              onSimulateShortcut={() => {
+                if (!busyAction) void handleSimulate();
+              }}
+              contentAriaLabel={t("score.editorAria")}
+              regionAriaLabel={t("score.editorRegion")}
+            />
+          </section>
+
+          <section aria-labelledby="score-results-title" className="score-results">
+            <h2 id="score-results-title" className="score-section-title">{t("score.resultsTitle")}</h2>
+            {(() => {
+              const compileStepState: StatusGlyphState =
+                busyAction === "compile"
+                  ? "live"
+                  : compileState === "clean"
+                    ? "succeeded"
+                    : compileState === "diagnostics"
+                      ? "failed"
+                      : compileState === "stale"
+                        ? "caution"
+                        : "queued";
+              const planStepState: StatusGlyphState =
+                busyAction === "plan"
+                  ? "live"
+                  : lastPlanMeta
+                    ? planStale
+                      ? "caution"
+                      : "succeeded"
+                    : "queued";
+              const simStepState: StatusGlyphState =
+                busyAction === "simulate"
+                  ? "live"
+                  : lastSimMeta
+                    ? simStale
+                      ? "caution"
+                      : lastSimMeta.passed
+                        ? "succeeded"
+                        : "failed"
+                    : "queued";
+              const reviewStepState: StatusGlyphState = reviewHref ? "awaiting-approval" : "not-started";
+              const pipelineSteps: readonly { id: string; label: string; state: StatusGlyphState }[] = [
+                { id: "compile", label: t("score.compile"), state: compileStepState },
+                { id: "plan", label: t("score.plan"), state: planStepState },
+                { id: "simulate", label: t("score.simulate"), state: simStepState },
+                { id: "review", label: t("score.pipelineReview"), state: reviewStepState },
+              ];
+              return (
+                <ol className="score-pipeline" aria-label={t("score.pipelineAria")}>
+                  {pipelineSteps.map((step, idx) => (
+                    <li
+                      key={step.id}
+                      className="score-pipeline-step"
+                      data-active={step.state === "succeeded" || step.state === "live" || step.state === "awaiting-approval" ? "true" : undefined}
+                    >
+                      <StatusGlyph state={step.state} size={14} decorative />
+                      <span className="tabular-nums text-ink-3" aria-hidden="true">{idx + 1}.</span>
+                      <span className="truncate">{step.label}</span>
+                    </li>
+                  ))}
+                </ol>
+              );
+            })()}
             <div
               role="tablist"
               aria-label={t("score.inspectorAria")}
-              className="flex flex-nowrap items-center gap-4 overflow-x-auto border-b border-rule whitespace-nowrap"
+              ref={tabListRef}
+              onKeyDown={navigateResults}
+              className="score-result-tabs"
             >
-              {(
-                [
-                  { id: "diagnostics", label: t("score.tabDiagnostics") },
-                  { id: "stages", label: t("score.tabStages") },
-                  { id: "effects", label: t("score.tabEffects") },
-                  { id: "trace", label: t("score.tabTrace") },
-                ] as const
-              ).map((tab) => (
+              {RESULT_TABS.map((tab) => (
                 <button
-                  key={tab.id}
+                  key={tab}
+                  id={`score-result-${tab}`}
                   type="button"
                   role="tab"
-                  aria-selected={activeTab === tab.id}
-                  onClick={() => setActiveTab(tab.id)}
-                  className="firn-tab type-caption shrink-0"
+                  aria-selected={activeTab === tab}
+                  aria-controls={`score-panel-${tab}`}
+                  tabIndex={activeTab === tab ? 0 : -1}
+                  onClick={() => setActiveTab(tab)}
+                  className="score-tab firn-tab type-caption"
                 >
-                  {tab.label}
+                  {t(TAB_LABEL[tab])}
                 </button>
               ))}
             </div>
 
-            {activeTab === "diagnostics" && (
-              <div data-testid="score-diagnostics-panel" className="space-y-2.5">
-                {compileState === "uncompiled" ? (
-                  <p className="flex items-center gap-2 type-body-sm text-ink-2">
-                    <StatusGlyph state="queued" size={16} decorative />
-                    <span>{t("score.notYetCompiledBody")}</span>
-                  </p>
-                ) : compileState === "stale" ? (
-                  <p className="flex items-center gap-2 type-body-sm font-medium text-saffron-ink">
-                    <StatusGlyph state="caution" size={16} decorative />
-                    <span>{t("score.statusModified")}</span>
-                  </p>
-                ) : diagnostics.length === 0 ? (
-                  <p className="flex items-center gap-2 type-body-sm font-medium text-ink">
-                    <StatusGlyph state="succeeded" size={16} decorative />
-                    <span>{t("score.noErrors")}</span>
-                  </p>
-                ) : (
-                  <ul className="divide-y divide-rule">
-                    {diagnostics.map((d) => (
-                      <li key={d.id} className="py-3 space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={`inline-flex items-center gap-1.5 type-hash font-medium ${
-                              d.severity === "error" ? "text-ember-ink" : "text-saffron-ink"
-                            }`}
-                          >
-                            <StatusGlyph state={d.severity === "error" ? "failed" : "caution"} size={14} decorative />
-                            {d.code}
-                          </span>
-                          <span className="type-hash text-ink-2" data-ui-number="true">
-                            {t("score.lineLabel")} {d.line}:{d.col}
-                          </span>
-                        </div>
-                        <p className="type-body-sm font-medium text-ink">{d.message}</p>
-                        <p className="type-caption text-ink-2">{d.help}</p>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-
-            {activeTab === "stages" &&
-              (stageRows.length > 0 ? (
-                <div className="space-y-2.5">
-                  {(compileState === "stale" || planStale) && (
-                    <p className="flex items-center gap-2 type-caption font-medium text-saffron-ink">
-                      <StatusGlyph state="caution" size={14} decorative />
-                      <span>{t("score.staleResultsNote")}</span>
+            {RESULT_TABS.filter((tab) => tab !== activeTab).map((tab) => (
+              <div key={tab} id={`score-panel-${tab}`} role="tabpanel" aria-labelledby={`score-result-${tab}`} hidden />
+            ))}
+            <div id={`score-panel-${activeTab}`} role="tabpanel" aria-labelledby={`score-result-${activeTab}`} tabIndex={0} className="score-result-panel">
+              {activeTab === "diagnostics" && (
+                <div data-testid="score-diagnostics-panel" className="space-y-2.5">
+                  {compileState === "uncompiled" ? (
+                    <p className="flex items-center gap-2 type-body-sm text-ink-2">
+                      <StatusGlyph state="queued" size={16} decorative />
+                      <span>{t("score.notYetCompiledBody")}</span>
                     </p>
+                  ) : compileState === "stale" ? (
+                    <p className="flex items-center gap-2 type-body-sm font-medium text-saffron-ink">
+                      <StatusGlyph state="caution" size={16} decorative />
+                      <span>{t("score.statusModified")}</span>
+                    </p>
+                  ) : compileState === "clean" && diagnostics.length === 0 ? (
+                    <p className="flex items-center gap-2 type-body-sm font-medium text-ink">
+                      <StatusGlyph state="succeeded" size={16} decorative />
+                      <span>{t("score.noErrors")}</span>
+                    </p>
+                  ) : diagnostics.length === 0 ? (
+                    <p className="flex items-center gap-2 type-body-sm font-medium text-ember-ink">
+                      <StatusGlyph state="failed" size={16} decorative />
+                      <span>{t("score.compileFailedNoDiag")}</span>
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-rule">
+                      {diagnostics.map((d) => (
+                        <li key={d.id} className="py-3 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className={`inline-flex items-center gap-1.5 type-hash font-medium ${
+                                d.severity === "error" ? "text-ember-ink" : "text-saffron-ink"
+                              }`}
+                            >
+                              <StatusGlyph state={d.severity === "error" ? "failed" : "caution"} size={14} decorative />
+                              {d.code}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => jumpToDiagnostic(d.line, d.col)}
+                              aria-label={`${t("score.jumpToLine")} ${d.line}:${d.col}`}
+                              className="score-diag-jump type-hash"
+                              data-ui-number="true"
+                            >
+                              {t("score.lineLabel")} {d.line}:{d.col}
+                            </button>
+                          </div>
+                          <p className="type-body-sm font-medium text-ink">{d.message}</p>
+                          <p className="type-caption text-ink-2">{d.help}</p>
+                        </li>
+                      ))}
+                    </ul>
                   )}
-                  <HairlineRows rows={stageRows} />
                 </div>
-              ) : (
-                <p className="type-body-sm text-ink-2">{t("score.stagesEmpty")}</p>
-              ))}
+              )}
 
-            {activeTab === "effects" && (
-              <HairlineRows
-                layout="stack"
-                rows={[
-                  { id: "approval", term: t("score.approvalPolicy"), detail: t("score.approvalPolicyBody") },
-                  { id: "custody", term: t("score.custody"), detail: t("fin.zeroCustodyNote") },
-                ]}
-              />
-            )}
-
-            {activeTab === "trace" && (
-              <div className="space-y-3" data-testid="revm-trace-waterfall">
-                {lastSimMeta ? (
-                  <>
-                    {simStale && (
+              {activeTab === "stages" &&
+                (stageRows.length > 0 ? (
+                  <div className="space-y-2.5">
+                    {(compileState === "stale" || planStale) && (
                       <p className="flex items-center gap-2 type-caption font-medium text-saffron-ink">
                         <StatusGlyph state="caution" size={14} decorative />
                         <span>{t("score.staleResultsNote")}</span>
                       </p>
                     )}
-                    <div className="flex items-baseline justify-between gap-2">
-                      <span className="type-body-sm font-medium text-ink">{t("score.revmSim")}</span>
-                      <span className="type-hash text-ink" data-ui-number="true">
-                        {formatInteger(lastSimMeta.gasUsed, locale)} {t("score.gas")}
-                      </span>
-                    </div>
-                    <HairlineRows
-                      rows={[
-                        {
-                          id: "status",
-                          term: t("score.statusLabel"),
-                          detail: lastSimMeta.passed ? t("status.finalSealed") : t("status.failed"),
-                        },
-                        {
-                          id: "mode",
-                          term: t("score.mode"),
-                          detail: humanizeIdentifier(lastSimMeta.simulationMode),
-                        },
-                        ...(lastSimMeta.spreadBps !== null
-                          ? [
-                              {
-                                id: "spread",
-                                term: t("score.exitSpread"),
-                                detail: (
-                                  <span data-ui-number="true">
-                                    {formatBps(lastSimMeta.spreadBps, locale, { decimals: 0 })}
-                                  </span>
-                                ),
-                              },
-                            ]
-                          : []),
-                      ]}
-                    />
-                    <Link href="/" className="firn-pill-cta w-full px-4 py-2.5 type-body-sm min-h-10">
-                      {t("score.openReviewDesk")}
-                    </Link>
-                  </>
+                    <HairlineRows rows={stageRows} />
+                  </div>
                 ) : (
-                  <p className="type-body-sm text-ink-2">{t("score.traceEmpty")}</p>
-                )}
+                  <p className="type-body-sm text-ink-2">{t("score.stagesEmpty")}</p>
+                ))}
+
+              {activeTab === "effects" && (
+                <HairlineRows
+                  layout="stack"
+                  rows={[
+                    { id: "approval", term: t("score.approvalPolicy"), detail: t("score.approvalPolicyBody") },
+                    { id: "custody", term: t("score.custody"), detail: t("fin.zeroCustodyNote") },
+                  ]}
+                />
+              )}
+
+              {activeTab === "trace" && (
+                <div className="space-y-3" data-testid="revm-trace-waterfall">
+                  {lastSimMeta ? (
+                    <>
+                      {simStale && (
+                        <p className="flex items-center gap-2 type-caption font-medium text-saffron-ink">
+                          <StatusGlyph state="caution" size={14} decorative />
+                          <span>{t("score.staleResultsNote")}</span>
+                        </p>
+                      )}
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="type-body-sm font-medium text-ink">{t("score.revmSim")}</span>
+                        <span className="type-hash text-ink" data-ui-number="true">
+                          {formatInteger(lastSimMeta.gasUsed, locale)} {t("score.gas")}
+                        </span>
+                      </div>
+                      <HairlineRows
+                        rows={[
+                          {
+                            id: "status",
+                            term: t("score.statusLabel"),
+                            detail: lastSimMeta.passed ? t("score.simPassed") : t("status.failed"),
+                          },
+                          {
+                            id: "mode",
+                            term: t("score.mode"),
+                            detail: humanizeIdentifier(lastSimMeta.simulationMode),
+                          },
+                          ...(lastSimMeta.spreadBps !== null
+                            ? [
+                                {
+                                  id: "spread",
+                                  term: t("score.exitSpread"),
+                                  detail: (
+                                    <span data-ui-number="true">
+                                      {formatBps(lastSimMeta.spreadBps, locale, { decimals: 0 })}
+                                    </span>
+                                  ),
+                                },
+                              ]
+                            : []),
+                        ]}
+                      />
+                    </>
+                  ) : (
+                    <p className="type-body-sm text-ink-2">{t("score.traceEmpty")}</p>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+
+          <aside aria-label={t("score.catalogTitle")} className="score-catalog">
+            <details data-testid="adr025-catalog-drawer" className="group">
+              <summary className="score-catalog-summary">
+                <span>{t("score.catalogTitle")}</span>
+                <span className="flex items-center gap-2 type-caption text-ink-3" data-ui-number="true">
+                  {formatInteger(filteredModules.length, locale)} / {formatInteger(modules.length, locale)}
+                  <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" className="group-open:rotate-180" fill="none">
+                    <path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                </span>
+              </summary>
+              <div className="score-catalog-body">
+                <input
+                  type="search"
+                  aria-label={t("score.catalogSearch")}
+                  data-testid="catalog-search-input"
+                  value={catalogSearch}
+                  onChange={(ev) => setCatalogSearch(ev.target.value)}
+                  placeholder={t("score.catalogSearch")}
+                  className="score-catalog-search type-caption"
+                />
+
+                <div
+                  role="group"
+                  aria-label={t("score.filterLabel")}
+                  className="score-catalog-filters"
+                >
+                  {(["all", "protocol", "archetype", "catalog"] as const).map((k) => (
+                    <button
+                      key={k}
+                      type="button"
+                      aria-pressed={catalogKind === k}
+                      onClick={() => setCatalogKind(k)}
+                      className="score-tab firn-tab type-caption"
+                    >
+                      {t(KIND_LABEL[k])}
+                    </button>
+                  ))}
+                </div>
+
+                <ul
+                  tabIndex={0}
+                  aria-label={t("score.catalogListAria")}
+                  className="score-catalog-list divide-y divide-rule"
+                >
+                  {filteredModules.map((mod) => (
+                    <li key={mod.id} className="score-module">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="min-w-0 truncate type-body-sm font-medium text-ink" title={mod.id}>
+                          {mod.id}
+                        </span>
+                        <span className="shrink-0 type-caption text-ink-3">{t(KIND_LABEL[mod.kind])}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className="min-w-0 truncate type-caption text-ink-3"
+                          title={[
+                            `sha256:${mod.sha256}`,
+                            ...mod.protocols.map((p) => humanizeIdentifier(p)),
+                          ].join(" · ")}
+                        >
+                          <span className="type-hash">sha256:{mod.sha256.slice(0, 8)}…</span>
+                          {mod.protocols.length > 0 && (
+                            <span className="text-ink-2">
+                              {" · "}
+                              {mod.protocols.slice(0, 2).map((p) => humanizeIdentifier(p)).join(", ")}
+                              {mod.protocols.length > 2 ? ` +${mod.protocols.length - 2}` : ""}
+                            </span>
+                          )}
+                        </span>
+                        <span className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            data-testid={`insert-module-${mod.id}`}
+                            onClick={() => handleInsertModule(mod)}
+                            className="firn-ghost-btn score-inline-action type-caption text-ink"
+                          >
+                            {t("score.insertModule")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyModule(mod)}
+                            className="firn-ghost-btn score-inline-action type-caption"
+                          >
+                            {copiedId === mod.id ? t("fin.copied") : t("score.copySnippet")}
+                          </button>
+                        </span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
               </div>
-            )}
-          </EditorialSheet>
-        </section>
+            </details>
+          </aside>
         </div>
       </div>
     </div>

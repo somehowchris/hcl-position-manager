@@ -3,6 +3,7 @@ import { cookies } from "next/headers";
 import { GeistSans } from "geist/font/sans";
 import { GeistMono } from "geist/font/mono";
 import "@/styles/tokens.css";
+import "@/styles/visualizations.css";
 import {
   PreferencesProvider,
   type PreferenceState,
@@ -74,7 +75,7 @@ export default async function RootLayout({
           crossOrigin="anonymous"
         />
       </head>
-      <body className="font-sans bg-paper text-ink">
+      <body className="viz-workbench font-sans bg-paper text-ink">
         <PreferencesProvider initial={initial}>
           <AppShell>{children}</AppShell>
         </PreferencesProvider>
