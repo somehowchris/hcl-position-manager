@@ -27,9 +27,10 @@ use hpm_domain::{
 use hpm_execution_ir::model::{
     AbiScalar, AbiShape, AbiValue, AbsorbTarget, AccountDecl, AttrKind, AttrName, AttrValue,
     BindingIdentity, CodeIdentity, DesiredResource, DesiredState, Holding, IdentityKind,
-    NftCustody, Observed, ObservedAttr, ObservedState, OperatorScan, PrecompileClass, ReadBatch,
-    ReadCall, ReadCallId, ReadEntry, ReadKind, ReadOutcome, ReadResult, ReadValues,
-    ResourceObservation, StateSnapshot, TokenStandard, TransitionKey,
+    ManifestProxyEvidence, NftCustody, Observed, ObservedAttr, ObservedState, OperatorScan,
+    PrecompileClass, ReadBatch, ReadCall, ReadCallId, ReadEntry, ReadKind, ReadOutcome, ReadResult,
+    ReadValues, ResourceObservation, StateSnapshot, TokenStandard, TransitionKey,
+    VerifiedDiamondFacet,
 };
 use hpm_registry::{
     COMPOUND_UNITROLLER_IMPL_SLOT, COMPTROLLER_IMPL_SELECTOR, EIP1967_BEACON_SLOT,
@@ -37,7 +38,7 @@ use hpm_registry::{
     LiveContractObservation, MutableProxyPolicy, ObservedDiamondFacet, ProxyVerificationMode,
     extract_eip1167_clone_target, extract_eip7702_delegate, scan_evm_bytecode_for_selfdestruct,
     verify::{NATIVE_PRECOMPILE_CODE, PrecompileClass as RegistryPrecompileClass},
-    verify_live_contract,
+    verify_beacon_runtime_bytecode, verify_live_contract,
 };
 
 use crate::abi_shape::decode_outputs;
@@ -1938,6 +1939,7 @@ fn verify_manifest_contract_step(
                 contract_id.as_str(),
                 *expected_codehash,
                 proxy_mode,
+                None,
                 &LiveContractObservation {
                     address: contract.address,
                     expected_codehash: *expected_codehash,
@@ -2146,28 +2148,18 @@ fn verify_single_impl_proxy_step(
         _ => return PinStepOutcome::Failed,
     };
 
-    let impl_code_call = ReadCall::new(chain, ReadKind::Code { address: impl_addr });
-    let Some(impl_outcome) = answered.get(&impl_code_call.id) else {
-        return PinStepOutcome::NeedReads(vec![impl_code_call]);
-    };
-    let ReadOutcome::Returned(impl_code) = impl_outcome else {
-        return PinStepOutcome::Failed;
-    };
-
-    finalize_manifest_live(
+    verify_impl_and_finalize(
+        contract,
         contract_id,
         expected_codehash,
         proxy_mode,
-        &LiveContractObservation {
-            address: addr,
-            expected_codehash,
-            runtime_bytecode: proxy_bytes,
-            observed_implementation: Some(impl_addr),
-            implementation_runtime_bytecode: Some(impl_code.as_ref()),
-            unitroller_slot2_address: unitroller_slot2,
-            diamond_facets: &[],
-        },
+        proxy_bytes,
+        chain,
+        answered,
         metamorphic,
+        impl_addr,
+        unitroller_slot2,
+        None,
     )
 }
 
@@ -2188,6 +2180,12 @@ fn verify_beacon_proxy_step(
     if !bytecode_is_clean(proxy_bytes, metamorphic) || keccak256(proxy_bytes) != expected_codehash {
         return PinStepOutcome::Failed;
     }
+    // Fail closed if the manifest entry lacks explicit beacon address or codehash pins.
+    let (Some(expected_beacon_addr), Some(expected_beacon_codehash)) =
+        (contract.beacon_address, contract.beacon_codehash)
+    else {
+        return PinStepOutcome::Failed;
+    };
     let beacon_slot_id = ReadCallId::of(
         chain,
         &ReadKind::Storage {
@@ -2198,6 +2196,9 @@ fn verify_beacon_proxy_step(
     let Some(beacon_addr) = decode_word_address(answered.get(&beacon_slot_id)) else {
         return PinStepOutcome::Failed;
     };
+    if beacon_addr != expected_beacon_addr {
+        return PinStepOutcome::Failed;
+    }
     let beacon_code_call = ReadCall::new(
         chain,
         ReadKind::Code {
@@ -2211,38 +2212,71 @@ fn verify_beacon_proxy_step(
             calldata: Bytes::copy_from_slice(&IMPLEMENTATION_SELECTOR),
         },
     );
+    let beacon_code_id = beacon_code_call.id;
+    let beacon_impl_id = beacon_impl_call.id;
     let mut missing = Vec::new();
-    if !answered.contains_key(&beacon_code_call.id) {
+    if !answered.contains_key(&beacon_code_id) {
         missing.push(beacon_code_call);
     }
-    if !answered.contains_key(&beacon_impl_call.id) {
+    if !answered.contains_key(&beacon_impl_id) {
         missing.push(beacon_impl_call);
     }
     if !missing.is_empty() {
         return PinStepOutcome::NeedReads(missing);
     }
-    let beacon_code_id = ReadCallId::of(
-        chain,
-        &ReadKind::Code {
-            address: beacon_addr,
-        },
-    );
     let Some(ReadOutcome::Returned(beacon_code)) = answered.get(&beacon_code_id) else {
         return PinStepOutcome::Failed;
     };
-    if !bytecode_is_clean(beacon_code.as_ref(), metamorphic) {
+    let Ok(verified_beacon_hash) = verify_beacon_runtime_bytecode(
+        contract.address,
+        beacon_addr,
+        expected_beacon_addr,
+        expected_beacon_codehash,
+        beacon_code.as_ref(),
+        metamorphic,
+    ) else {
         return PinStepOutcome::Failed;
-    }
-    let beacon_impl_id = ReadCallId::of(
-        chain,
-        &ReadKind::EthCall {
-            target: beacon_addr,
-            calldata: Bytes::copy_from_slice(&IMPLEMENTATION_SELECTOR),
-        },
-    );
+    };
     let Some(impl_addr) = decode_word_address(answered.get(&beacon_impl_id)) else {
         return PinStepOutcome::Failed;
     };
+    verify_impl_and_finalize(
+        contract,
+        contract_id,
+        expected_codehash,
+        proxy_mode,
+        proxy_bytes,
+        chain,
+        answered,
+        metamorphic,
+        impl_addr,
+        None,
+        Some((beacon_addr, verified_beacon_hash)),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared implementation bytecode fetch and final manifest verification step"
+)]
+fn verify_impl_and_finalize(
+    contract: &CompiledContract,
+    contract_id: &str,
+    expected_codehash: B256,
+    proxy_mode: &ProxyVerificationMode,
+    proxy_bytes: &[u8],
+    chain: Chain,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    metamorphic: MetamorphicPolicy,
+    impl_addr: Address,
+    unitroller_slot2: Option<Address>,
+    verified_beacon: Option<(Address, B256)>,
+) -> PinStepOutcome {
+    if let Some(expected_impl) = contract.implementation_address
+        && impl_addr != expected_impl
+    {
+        return PinStepOutcome::Failed;
+    }
     let impl_code_call = ReadCall::new(chain, ReadKind::Code { address: impl_addr });
     let Some(impl_outcome) = answered.get(&impl_code_call.id) else {
         return PinStepOutcome::NeedReads(vec![impl_code_call]);
@@ -2254,13 +2288,14 @@ fn verify_beacon_proxy_step(
         contract_id,
         expected_codehash,
         proxy_mode,
+        verified_beacon,
         &LiveContractObservation {
             address: contract.address,
             expected_codehash,
             runtime_bytecode: proxy_bytes,
             observed_implementation: Some(impl_addr),
             implementation_runtime_bytecode: Some(impl_code.as_ref()),
-            unitroller_slot2_address: None,
+            unitroller_slot2_address: unitroller_slot2,
             diamond_facets: &[],
         },
         metamorphic,
@@ -2337,6 +2372,7 @@ fn verify_diamond_proxy_step(
         contract_id,
         expected_codehash,
         proxy_mode,
+        None,
         &LiveContractObservation {
             address: contract.address,
             expected_codehash,
@@ -2354,23 +2390,75 @@ fn finalize_manifest_live(
     contract_id: &str,
     expected_codehash: B256,
     proxy_mode: &ProxyVerificationMode,
+    verified_beacon: Option<(Address, B256)>,
     obs: &LiveContractObservation<'_>,
     metamorphic: MetamorphicPolicy,
 ) -> PinStepOutcome {
-    match verify_live_contract(
+    let Ok(receipt) = verify_live_contract(
         proxy_mode,
         obs,
         metamorphic,
         MutableProxyPolicy::PinImplementationStrict,
-    ) {
-        Ok(_) => PinStepOutcome::Verified(Box::new(VerifiedPinOutcome::Single(
-            CodeIdentity::Manifest {
-                id: String::from(contract_id),
-                codehash: expected_codehash,
-            },
-        ))),
-        Err(_) => PinStepOutcome::Failed,
-    }
+    ) else {
+        return PinStepOutcome::Failed;
+    };
+    let proxy = match proxy_mode {
+        ProxyVerificationMode::None | ProxyVerificationMode::NativePrecompile { .. } => None,
+        ProxyVerificationMode::Eip1967 { .. }
+        | ProxyVerificationMode::Eip1167Clone { .. }
+        | ProxyVerificationMode::CompoundMTokenDelegator { .. }
+        | ProxyVerificationMode::CompoundUnitroller { .. }
+        | ProxyVerificationMode::Eip7702DelegatedEoa { .. } => {
+            let (Some(implementation), Some(implementation_codehash)) = (
+                receipt.verified_implementation,
+                receipt.verified_impl_codehash,
+            ) else {
+                return PinStepOutcome::Failed;
+            };
+            Some(ManifestProxyEvidence::SingleImpl {
+                implementation,
+                implementation_codehash,
+            })
+        }
+        ProxyVerificationMode::Eip1967Beacon { .. } => {
+            let (Some((beacon, beacon_codehash)), Some(implementation), Some(impl_hash)) = (
+                verified_beacon,
+                receipt.verified_implementation,
+                receipt.verified_impl_codehash,
+            ) else {
+                return PinStepOutcome::Failed;
+            };
+            Some(ManifestProxyEvidence::Beacon {
+                beacon,
+                beacon_codehash,
+                implementation,
+                implementation_codehash: impl_hash,
+            })
+        }
+        ProxyVerificationMode::Eip2535Diamond { .. } => {
+            if receipt.verified_facets.is_empty() {
+                return PinStepOutcome::Failed;
+            }
+            let mut facets: Vec<VerifiedDiamondFacet> = receipt
+                .verified_facets
+                .into_iter()
+                .map(|pin| VerifiedDiamondFacet {
+                    selector: pin.selector,
+                    facet_address: pin.expected_facet_address,
+                    facet_codehash: pin.expected_facet_codehash,
+                })
+                .collect();
+            facets.sort();
+            Some(ManifestProxyEvidence::Diamond { facets })
+        }
+    };
+    PinStepOutcome::Verified(Box::new(VerifiedPinOutcome::Single(
+        CodeIdentity::Manifest {
+            id: String::from(contract_id),
+            codehash: expected_codehash,
+            proxy: proxy.map(Box::new),
+        },
+    )))
 }
 
 fn encode_facet_address_call(selector: [u8; 4]) -> Bytes {
@@ -2444,7 +2532,8 @@ const fn code_identity_rank(id: &CodeIdentity) -> u8 {
         CodeIdentity::Attested { .. } => 1,
         CodeIdentity::Clone { .. } => 2,
         CodeIdentity::NativePrecompile { .. } => 3,
-        CodeIdentity::Manifest { .. } => 4,
+        CodeIdentity::Manifest { proxy: None, .. } => 4,
+        CodeIdentity::Manifest { proxy: Some(_), .. } => 5,
     }
 }
 
@@ -2459,6 +2548,102 @@ pub(crate) fn upgrade_code_identity(
         .is_none_or(|existing| code_identity_rank(candidate) > code_identity_rank(existing));
     if should_replace {
         code_out.insert((chain, address), copy_code_identity(candidate));
+    }
+}
+
+fn manifest_proxy_evidence_matches(
+    contract: &CompiledContract,
+    proxy_mode: &ProxyVerificationMode,
+    stored_proxy: Option<&ManifestProxyEvidence>,
+) -> bool {
+    match proxy_mode {
+        ProxyVerificationMode::None | ProxyVerificationMode::NativePrecompile { .. } => {
+            stored_proxy.is_none()
+        }
+        ProxyVerificationMode::Eip1967 {
+            expected_impl_codehash,
+        }
+        | ProxyVerificationMode::Eip1167Clone {
+            expected_impl_codehash,
+        }
+        | ProxyVerificationMode::CompoundMTokenDelegator {
+            expected_impl_codehash,
+        }
+        | ProxyVerificationMode::CompoundUnitroller {
+            expected_impl_codehash,
+        } => {
+            let Some(ManifestProxyEvidence::SingleImpl {
+                implementation,
+                implementation_codehash,
+            }) = stored_proxy
+            else {
+                return false;
+            };
+            !implementation.is_zero()
+                && *implementation_codehash == *expected_impl_codehash
+                && contract
+                    .implementation_address
+                    .is_none_or(|expected| *implementation == expected)
+        }
+        ProxyVerificationMode::Eip7702DelegatedEoa {
+            expected_delegate_codehash,
+        } => {
+            let Some(ManifestProxyEvidence::SingleImpl {
+                implementation,
+                implementation_codehash,
+            }) = stored_proxy
+            else {
+                return false;
+            };
+            !implementation.is_zero() && *implementation_codehash == *expected_delegate_codehash
+        }
+        ProxyVerificationMode::Eip1967Beacon {
+            expected_impl_codehash,
+        } => {
+            let (
+                Some(expected_beacon),
+                Some(expected_beacon_hash),
+                Some(ManifestProxyEvidence::Beacon {
+                    beacon,
+                    beacon_codehash,
+                    implementation,
+                    implementation_codehash,
+                }),
+            ) = (
+                contract.beacon_address,
+                contract.beacon_codehash,
+                stored_proxy,
+            )
+            else {
+                return false;
+            };
+            !beacon.is_zero()
+                && !implementation.is_zero()
+                && *beacon == expected_beacon
+                && *beacon_codehash == expected_beacon_hash
+                && *implementation_codehash == *expected_impl_codehash
+                && contract
+                    .implementation_address
+                    .is_none_or(|expected| *implementation == expected)
+        }
+        ProxyVerificationMode::Eip2535Diamond { selector_facets } => {
+            if selector_facets.is_empty() {
+                return false;
+            }
+            let Some(ManifestProxyEvidence::Diamond { facets }) = stored_proxy else {
+                return false;
+            };
+            selector_facets.iter().all(|pin| {
+                facets.iter().any(|f| {
+                    (f.selector, f.facet_address, f.facet_codehash)
+                        == (
+                            pin.selector,
+                            pin.expected_facet_address,
+                            pin.expected_facet_codehash,
+                        )
+                })
+            })
+        }
     }
 }
 
@@ -2480,6 +2665,7 @@ pub(crate) fn obs_code_satisfies_requirement(
             CodeIdentity::Manifest {
                 id: stored_id,
                 codehash: stored_hash,
+                proxy: stored_proxy,
             },
         ) => {
             let contract = provider
@@ -2488,7 +2674,7 @@ pub(crate) fn obs_code_satisfies_requirement(
             let ContractSource::VerifiedHash {
                 contract_id,
                 expected_codehash,
-                ..
+                proxy_mode,
             } = &contract.source
             else {
                 return None;
@@ -2496,6 +2682,7 @@ pub(crate) fn obs_code_satisfies_requirement(
             if contract.address == target
                 && stored_id.as_str() == contract_id.as_str()
                 && *stored_hash == *expected_codehash
+                && manifest_proxy_evidence_matches(contract, proxy_mode, stored_proxy.as_deref())
             {
                 Some(copy_code_identity(stored))
             } else {
@@ -3238,9 +3425,16 @@ pub(crate) const fn copy_unavailable_reason(reason: &UnavailableReason) -> Unava
 
 pub(crate) fn copy_code_identity(id: &CodeIdentity) -> CodeIdentity {
     match id {
-        CodeIdentity::Manifest { id, codehash } => CodeIdentity::Manifest {
+        CodeIdentity::Manifest {
+            id,
+            codehash,
+            proxy,
+        } => CodeIdentity::Manifest {
             id: String::from(id.as_str()),
             codehash: *codehash,
+            proxy: proxy
+                .as_deref()
+                .map(|ev| Box::new(copy_manifest_proxy_evidence(ev))),
         },
         CodeIdentity::Clone { implementation } => CodeIdentity::Clone {
             implementation: *implementation,
@@ -3251,6 +3445,34 @@ pub(crate) fn copy_code_identity(id: &CodeIdentity) -> CodeIdentity {
             upgrade: String::from(upgrade.as_str()),
         },
         CodeIdentity::Observed(hash) => CodeIdentity::Observed(*hash),
+    }
+}
+
+fn copy_manifest_proxy_evidence(ev: &ManifestProxyEvidence) -> ManifestProxyEvidence {
+    match ev {
+        ManifestProxyEvidence::SingleImpl {
+            implementation,
+            implementation_codehash,
+        } => ManifestProxyEvidence::SingleImpl {
+            implementation: *implementation,
+            implementation_codehash: *implementation_codehash,
+        },
+        ManifestProxyEvidence::Beacon {
+            beacon,
+            beacon_codehash,
+            implementation,
+            implementation_codehash,
+        } => ManifestProxyEvidence::Beacon {
+            beacon: *beacon,
+            beacon_codehash: *beacon_codehash,
+            implementation: *implementation,
+            implementation_codehash: *implementation_codehash,
+        },
+        ManifestProxyEvidence::Diamond { facets } => {
+            let mut copy = Vec::with_capacity(facets.len());
+            copy.extend_from_slice(facets);
+            ManifestProxyEvidence::Diamond { facets: copy }
+        }
     }
 }
 

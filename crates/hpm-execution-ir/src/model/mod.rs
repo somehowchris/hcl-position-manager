@@ -74,9 +74,9 @@ pub use intent::{
 pub use inventory::{Free, Inventory, InventoryEntry, InventoryHold, InventoryKey, ReservePolicy};
 pub use observed::{
     AbsorbTarget, AccountObservation, CanaryProbe, CanaryRead, ChainObservation, ChainRulesProbe,
-    CodeIdentity, CustomDrift, Holding, NftCustody, Observed, ObservedAttr, ObservedState,
-    ObservedWeights, PrecompileClass, PriceSource, ReadEntry, ReadValues, ReferencePrice,
-    ResourceObservation,
+    CodeIdentity, CustomDrift, Holding, ManifestProxyEvidence, NftCustody, Observed, ObservedAttr,
+    ObservedState, ObservedWeights, PrecompileClass, PriceSource, ReadEntry, ReadValues,
+    ReferencePrice, ResourceObservation, VerifiedDiamondFacet,
 };
 pub use plan::{
     Credit, HolderRef, PlanInputs, RouteAnswer, RouteAnswers, RouteQuery, RouteQueryId,
@@ -358,6 +358,7 @@ macro_rules! canonical_keys {
 
 canonical_keys!(
     u8,
+    VerifiedDiamondFacet,
     u16,
     u32,
     u64,

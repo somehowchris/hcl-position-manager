@@ -30,9 +30,9 @@ use hpm_execution_ir::model::{
     AbiScalar, AbiShape, AbiValue, AbsorbTarget, ArgPath, AttrName, BindingIdentity, BindingOrigin,
     BindingRecord, BoundKind, BoundSource, BucketId, ChainObservation, ChainRulesProbe,
     ChangeReason, CodeIdentity, Enforced, Finality, FlowAmount, Holding, Intent, IntentIndex,
-    IntentKind, IntentSet, IntentStatus, Management, Observed, ObservedAttr, ObservedState,
-    ReadCallId, ReadKind, ReadOutcome, ReadResult, RequestQuantity, Reversibility, RoundPlan,
-    StateSnapshot, SwapGroup, TransitionKey, TransitionRequest,
+    IntentKind, IntentSet, IntentStatus, Management, ManifestProxyEvidence, Observed, ObservedAttr,
+    ObservedState, ReadCallId, ReadKind, ReadOutcome, ReadResult, RequestQuantity, Reversibility,
+    RoundPlan, StateSnapshot, SwapGroup, TransitionKey, TransitionRequest,
 };
 use hpm_hcl::abi_shape::encode_call;
 use hpm_hcl::{
@@ -40,7 +40,9 @@ use hpm_hcl::{
     ImportVerdict, ModuleResolutionPolicy, ObservationParts, ObservationSession, ObserveError,
     ResolveError, TransitionResolver, compile_any, evaluate_import,
 };
-use hpm_registry::{ContractRegistry, EIP1967_IMPLEMENTATION_SLOT};
+use hpm_registry::{
+    ContractRegistry, EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT, IMPLEMENTATION_SELECTOR,
+};
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -3168,7 +3170,8 @@ position "p" {{
                 impl_addr,
                 CodeIdentity::Manifest {
                     id: "w5_pin_impl".to_owned(),
-                    codehash: impl_hash
+                    codehash: impl_hash,
+                    proxy: None,
                 }
             ),
         ]
@@ -3292,4 +3295,479 @@ position "p" {{
     assert_eq!(bound_same_bad.calls, Vec::new());
     assert_eq!(bound_same_bad.blocked.len(), 1);
     assert_eq!(bound_same_bad.blocked[0].1, DiagCode::E6101);
+}
+
+fn build_beacon_registry_and_strategy(
+    proxy_addr: Address,
+    proxy_code: &[u8],
+    pinned_beacon: Option<(Address, B256)>,
+    impl_addr: Address,
+    impl_code: &[u8],
+) -> CompiledStrategy {
+    let root = repo_root();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let abis_dir = tmp.path().join("abis/standards");
+    std::fs::create_dir_all(&abis_dir).expect("mkdir abis");
+    let erc20_src = std::fs::read(root.join("contracts/abis/standards/ERC20.json")).expect("erc20");
+    std::fs::write(abis_dir.join("ERC20.json"), &erc20_src).expect("write erc20");
+    let erc20_sha = hex::encode(Sha256::digest(&erc20_src));
+    let erc20_entries = serde_json::from_slice::<Vec<serde_json::Value>>(&erc20_src)
+        .expect("json")
+        .len();
+
+    let proxy_hash = keccak256(proxy_code);
+    let impl_hash = keccak256(impl_code);
+    let beacon_lines = match pinned_beacon {
+        Some((addr, hash)) => format!(
+            "beacon_address = \"{}\"\nbeacon_codehash = \"{hash}\"\n",
+            addr.to_checksum(None)
+        ),
+        None => String::new(),
+    };
+    let manifest = format!(
+        r#"schema_version = "1.0.0"
+hash_algorithm = "sha256"
+codehash_algorithm = "keccak256"
+verification_policy = "rpc-only-codehash-plus-sourcify-abi"
+
+[verified_blocks]
+"8453" = 64184800
+
+[[standards]]
+id = "erc20"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "{erc20_sha}"
+abi_entries = {erc20_entries}
+
+[[contracts]]
+id = "w6_beacon_proxy_base"
+protocol = "test"
+version = "1.0.0"
+tier = 1
+archetype = "LendingPool"
+chain_id = 8453
+chain_name = "base"
+address = "{proxy_addr}"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "{erc20_sha}"
+abi_entries = {erc20_entries}
+abi_source = "test-fixture"
+codehash = "{proxy_hash}"
+proxy_kind = "Eip1967Beacon"
+{beacon_lines}implementation = "{impl_addr}"
+implementation_codehash = "{impl_hash}"
+verified_at_block = 64184800
+verified_rpc = "http://127.0.0.1:8545"
+source_repo = "test/beacon"
+"#
+    );
+    std::fs::write(tmp.path().join("manifest.toml"), manifest).expect("write manifest");
+    let reg = ContractRegistry::load_from_dir(tmp.path()).expect("load beacon registry");
+
+    let provider_src = format!(
+        r#"protocol "w6_beacon" {{
+  version = "1.0.0"
+  chains  = ["base"]
+}}
+contract "vault" {{
+  chain         = "base"
+  address       = "{proxy_addr}"
+  registry_ref  = "w6_beacon_proxy_base"
+  verified_hash = "{proxy_hash}"
+}}
+resource "pos" {{
+  identity = "derived"
+  chains   = ["base"]
+  schema {{
+    amount = {{ type = "quantity", role = "target", unit = "shares" }}
+  }}
+  observe {{
+    read "bal" {{
+      call = vault::balanceOf(self.account)
+    }}
+    present = read.bal > 0
+    state {{ amount = read.bal }}
+  }}
+  action "increase" {{
+    reversibility = reversible()
+    quote "preview" {{
+      call = vault::balanceOf(self.account)
+    }}
+    call "touch" {{
+      call = vault::transfer(self.account, plan.amount)
+    }}
+  }}
+}}
+"#
+    );
+    let provider_pin = sha_pin(&provider_src);
+    let strategy_src = format!(
+        r#"workspace "w6_beacon_ws" {{
+  schema_version = "2.0.0"
+  base_currency  = asset.usdc
+  account        = account.holder
+}}
+account "holder" {{
+  kind    = "eoa"
+  address = "{HOLDER}"
+  chains  = ["base"]
+}}
+asset "usdc" {{
+  chain    = "base"
+  address  = "{USDC_BASE}"
+  decimals = 6
+}}
+module "b" {{
+  source  = "protocols/w6_beacon/provider.hcl"
+  version = "1.0.0"
+  sha256  = "{provider_pin}"
+}}
+risk_mandate "guard" {{
+  chains           = ["base"]
+  protocols        = ["w6_beacon"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(50)
+}}
+position "p" {{
+  type   = b.pos
+  chain  = "base"
+  amount = 100
+}}
+"#
+    );
+    let mut modules = BTreeMap::new();
+    modules.insert("protocols/w6_beacon/provider.hcl".to_owned(), provider_src);
+    compile_v2_strategy(&strategy_src, modules, &reg)
+}
+
+#[test]
+fn p0_2_beacon_proxy_pin_rejects_rogue_tampered_and_unpinned_beacons() {
+    let proxy_addr = address!("0x7111111111111111111111111111111111111111");
+    let pinned_beacon_addr = address!("0x7222222222222222222222222222222222222222");
+    let rogue_beacon_addr = address!("0x7333333333333333333333333333333333333333");
+    let impl_addr = address!("0x7444444444444444444444444444444444444444");
+
+    let proxy_code: &[u8] = &[0x60, 0x01, 0x60, 0x00, 0xf3];
+    let pinned_beacon_code: &[u8] = &[0x60, 0x02, 0x60, 0x00, 0xf3];
+    let tampered_beacon_code: &[u8] = &[0x60, 0x09, 0x60, 0x00, 0xf3];
+    let impl_code: &[u8] = &[0x60, 0x03, 0x60, 0x00, 0xf3];
+    let pinned_beacon_hash = keccak256(pinned_beacon_code);
+    let impl_hash = keccak256(impl_code);
+
+    let drive = |strategy: &CompiledStrategy,
+                 slot_beacon: Address,
+                 beacon_code_reply: &[u8]|
+     -> ObservationParts {
+        let records = StateSnapshot::default();
+        let blocks = BTreeMap::from([(Chain::Base, base_block())]);
+        let mut session = ObservationSession::new(strategy, &records, &blocks).expect("session");
+        while let Some(batch) = session.next_batch() {
+            let results: Vec<ReadResult> = batch
+                .calls
+                .iter()
+                .map(|c| {
+                    let outcome = match &c.kind {
+                        ReadKind::Code { address } if *address == proxy_addr => {
+                            ReadOutcome::Returned(Bytes::copy_from_slice(proxy_code))
+                        }
+                        ReadKind::Storage { address, slot }
+                            if *address == proxy_addr && *slot == EIP1967_BEACON_SLOT =>
+                        {
+                            ReadOutcome::Returned(abi_word_addr(slot_beacon))
+                        }
+                        ReadKind::Code { address } if *address == slot_beacon => {
+                            ReadOutcome::Returned(Bytes::copy_from_slice(beacon_code_reply))
+                        }
+                        ReadKind::EthCall { target, calldata }
+                            if *target == slot_beacon
+                                && calldata.as_ref() == IMPLEMENTATION_SELECTOR =>
+                        {
+                            // Even a rogue/tampered beacon returns the valid pinned implementation!
+                            ReadOutcome::Returned(abi_word_addr(impl_addr))
+                        }
+                        ReadKind::Code { address } if *address == impl_addr => {
+                            ReadOutcome::Returned(Bytes::copy_from_slice(impl_code))
+                        }
+                        ReadKind::EthCall { target, calldata }
+                            if *target == proxy_addr && calldata.starts_with(&SEL_BALANCE_OF) =>
+                        {
+                            ReadOutcome::Returned(abi_word_u256(U256::from(50_u64)))
+                        }
+                        ReadKind::NativeBalance { .. } => {
+                            ReadOutcome::Returned(abi_word_u256(U256::from(1_000_u64)))
+                        }
+                        ReadKind::EthCall { target, calldata }
+                            if *target == USDC_BASE && calldata.starts_with(&SEL_BALANCE_OF) =>
+                        {
+                            ReadOutcome::Returned(abi_word_u256(U256::from(1_000_u64)))
+                        }
+                        _ => ReadOutcome::Unavailable(UnavailableReason::MissingWitness),
+                    };
+                    ReadResult { id: c.id, outcome }
+                })
+                .collect();
+            session.ingest(results).expect("ingest");
+        }
+        session.finish().expect("finish")
+    };
+
+    let strategy_pinned = build_beacon_registry_and_strategy(
+        proxy_addr,
+        proxy_code,
+        Some((pinned_beacon_addr, pinned_beacon_hash)),
+        impl_addr,
+        impl_code,
+    );
+    let addr = ResourceAddress::new("p", None).expect("addr");
+
+    // 1. Happy path: pinned beacon address & codehash + pinned impl -> succeeds & records full Beacon evidence!
+    let ok_parts = drive(&strategy_pinned, pinned_beacon_addr, pinned_beacon_code);
+    assert_eq!(ok_parts.resources[&addr].present, Observed::Known(true));
+    assert_eq!(
+        ok_parts.code.get(&(Chain::Base, proxy_addr)),
+        Some(&CodeIdentity::Manifest {
+            id: "w6_beacon_proxy_base".to_owned(),
+            codehash: keccak256(proxy_code),
+            proxy: Some(Box::new(ManifestProxyEvidence::Beacon {
+                beacon: pinned_beacon_addr,
+                beacon_codehash: pinned_beacon_hash,
+                implementation: impl_addr,
+                implementation_codehash: impl_hash,
+            })),
+        })
+    );
+
+    // 2. Rogue beacon address (different address returning valid pinned impl) -> MUST fail closed with CodePin!
+    let rogue_parts = drive(&strategy_pinned, rogue_beacon_addr, pinned_beacon_code);
+    assert_eq!(
+        rogue_parts.resources[&addr].present,
+        Observed::Unavailable(UnavailableReason::CodePin),
+        "rogue beacon address returning valid implementation must fail closed with CodePin"
+    );
+    assert!(
+        !rogue_parts.code.contains_key(&(Chain::Base, proxy_addr)),
+        "rogue beacon must never record a verified CodeIdentity"
+    );
+
+    // 3. Tampered beacon bytecode at pinned address (still returning valid impl) -> MUST fail closed with CodePin!
+    let tampered_parts = drive(&strategy_pinned, pinned_beacon_addr, tampered_beacon_code);
+    assert_eq!(
+        tampered_parts.resources[&addr].present,
+        Observed::Unavailable(UnavailableReason::CodePin),
+        "tampered beacon codehash must fail closed with CodePin"
+    );
+
+    // 4. Unpinned beacon manifest entry (beacon_address/beacon_codehash omitted) -> MUST fail closed with CodePin!
+    let strategy_unpinned =
+        build_beacon_registry_and_strategy(proxy_addr, proxy_code, None, impl_addr, impl_code);
+    let unpinned_parts = drive(&strategy_unpinned, pinned_beacon_addr, pinned_beacon_code);
+    assert_eq!(
+        unpinned_parts.resources[&addr].present,
+        Observed::Unavailable(UnavailableReason::CodePin),
+        "Eip1967Beacon manifest entry without beacon pins must fail closed with CodePin"
+    );
+}
+
+#[test]
+fn p0_3_deserialized_legacy_manifest_identity_lacking_proxy_evidence_fails_closed() {
+    // Part 1: EIP-1967 proxy (`aave_v3_pool_base`)
+    let strategy = compile_aave_example01();
+    let (fresh_parts, _) =
+        drive_aave_observe(&strategy, U256::ZERO, U256::ZERO, CLEAN_RUNTIME_CODE);
+    let fresh_obs = parts_to_observed_state(fresh_parts, base_block());
+
+    // Fresh observation records full SingleImpl proxy verification evidence.
+    assert_eq!(
+        fresh_obs.chains[&Chain::Base].code.get(&AAVE_POOL_BASE),
+        Some(&CodeIdentity::Manifest {
+            id: "aave_v3_pool_base".to_owned(),
+            codehash: keccak256(AAVE_POOL_PROXY_CODE),
+            proxy: Some(Box::new(ManifestProxyEvidence::SingleImpl {
+                implementation: AAVE_POOL_IMPL_BASE,
+                implementation_codehash: keccak256(AAVE_POOL_IMPL_CODE),
+            })),
+        })
+    );
+
+    // Simulate deserializing a legacy serialized ObservedState whose `Manifest` entry lacks `proxy`.
+    let mut legacy_json: serde_json::Value =
+        serde_json::to_value(&fresh_obs).expect("serialize obs");
+    let chains_arr = legacy_json["chains"]
+        .as_array_mut()
+        .expect("chains pairs array");
+    for pair in chains_arr {
+        let code_pairs = pair[1]["code"].as_array_mut().expect("code pairs array");
+        for entry in code_pairs {
+            if let Some(manifest_obj) = entry[1].get_mut("manifest").and_then(|v| v.as_object_mut())
+            {
+                manifest_obj.remove("proxy");
+            }
+        }
+    }
+    let legacy_obs: ObservedState =
+        serde_json::from_value(legacy_json).expect("deserialize legacy obs");
+    assert!(
+        matches!(
+            legacy_obs.chains[&Chain::Base].code.get(&AAVE_POOL_BASE),
+            Some(CodeIdentity::Manifest { proxy: None, .. })
+        ),
+        "legacy deserialized Manifest entry must have proxy: None"
+    );
+
+    let addr = ResourceAddress::new("usdc_supply", None).expect("addr");
+    let req = TransitionRequest {
+        resource: addr,
+        transition: TransitionKey::Create,
+        reason: ChangeReason::Create,
+        quantity: RequestQuantity::Delta(U256::from(5_000_000_000_u64)),
+    };
+    let mut resolver = TransitionResolver::new(&strategy, &legacy_obs, vec![req], 1_750_000_600);
+    assert!(resolver.next_batch().is_none());
+    let tr = resolver.finish().pop().expect("one").expect("resolved");
+    let set = IntentSet {
+        intents: vec![Intent {
+            index: IntentIndex(0),
+            kind: IntentKind::Transition(Box::new(tr)),
+            status: IntentStatus::Executable,
+            inputs: Vec::new(),
+        }],
+        buckets: Vec::new(),
+        spend_ceilings: BTreeMap::new(),
+    };
+    let round = RoundPlan {
+        order: vec![IntentIndex(0)],
+        bucket_amounts: BTreeMap::new(),
+        coupled_increase: BTreeMap::new(),
+        swap_groups: Vec::new(),
+    };
+
+    // CallBinder MUST reject the legacy `proxy: None` entry and demand live proxy verification!
+    let mut binder_tampered = CallBinder::new(&strategy, &legacy_obs, &set, &round, 1_750_000_600);
+    let batch1 = binder_tampered
+        .next_batch()
+        .expect("legacy Manifest without proxy evidence must trigger live proxy verification");
+    assert!(batch1.calls.iter().any(|c| {
+        c.kind
+            == ReadKind::Storage {
+                address: AAVE_POOL_BASE,
+                slot: EIP1967_IMPLEMENTATION_SLOT,
+            }
+    }));
+    // Answer round 1 with valid proxy code + impl slot, then round 2 with tampered impl code.
+    let ans1: Vec<ReadResult> = batch1
+        .calls
+        .iter()
+        .map(|c| ReadResult {
+            id: c.id,
+            outcome: answer_aave_read(
+                &c.kind,
+                U256::ZERO,
+                U256::ZERO,
+                CLEAN_RUNTIME_CODE,
+                U256::ZERO,
+                U256::ZERO,
+            ),
+        })
+        .collect();
+    binder_tampered.ingest(ans1).expect("ingest r1");
+    let batch2 = binder_tampered
+        .next_batch()
+        .expect("round 2 must request implementation bytecode");
+    let ans2: Vec<ReadResult> = batch2
+        .calls
+        .iter()
+        .map(|c| ReadResult {
+            id: c.id,
+            outcome: ReadOutcome::Returned(Bytes::copy_from_slice(&[0x60, 0xee, 0x60, 0x00, 0xf3])),
+        })
+        .collect();
+    binder_tampered.ingest(ans2).expect("ingest r2");
+    assert!(binder_tampered.next_batch().is_none());
+    let bound_tampered = binder_tampered.finish().expect("finish");
+    assert_eq!(bound_tampered.calls, Vec::new());
+    assert_eq!(bound_tampered.blocked.len(), 1);
+    assert_eq!(bound_tampered.blocked[0].1, DiagCode::E6101);
+
+    // Part 2: EIP-1967 Beacon proxy (`TransitionResolver` quote + `CallBinder` write)
+    let proxy_addr = address!("0x8111111111111111111111111111111111111111");
+    let beacon_addr = address!("0x8222222222222222222222222222222222222222");
+    let impl_addr = address!("0x8333333333333333333333333333333333333333");
+    let proxy_code: &[u8] = &[0x60, 0x11, 0x60, 0x00, 0xf3];
+    let beacon_code: &[u8] = &[0x60, 0x22, 0x60, 0x00, 0xf3];
+    let impl_code: &[u8] = &[0x60, 0x33, 0x60, 0x00, 0xf3];
+    let beacon_strategy = build_beacon_registry_and_strategy(
+        proxy_addr,
+        proxy_code,
+        Some((beacon_addr, keccak256(beacon_code))),
+        impl_addr,
+        impl_code,
+    );
+    let pos_addr = ResourceAddress::new("p", None).expect("addr");
+    let legacy_beacon_obs = ObservedState {
+        chains: BTreeMap::from([(
+            Chain::Base,
+            ChainObservation {
+                block: base_block(),
+                base_fee_per_gas: 1_000_000,
+                priority_fee_per_gas: 1_000,
+                accounts: BTreeMap::new(),
+                balances: BTreeMap::new(),
+                allowances: BTreeMap::new(),
+                nft_approvals: BTreeMap::new(),
+                resources: BTreeMap::from([(
+                    pos_addr.clone(),
+                    hpm_execution_ir::model::ResourceObservation {
+                        present: Observed::Known(true),
+                        attrs: BTreeMap::new(),
+                        absorbs: None,
+                        origin_assets: BTreeMap::new(),
+                        discovered: None,
+                        valuation: Vec::new(),
+                        estimates: Vec::new(),
+                        reads: hpm_execution_ir::model::ReadValues::default(),
+                    },
+                )]),
+                prices: BTreeMap::new(),
+                code: BTreeMap::from([(
+                    proxy_addr,
+                    CodeIdentity::Manifest {
+                        id: "w6_beacon_proxy_base".to_owned(),
+                        codehash: keccak256(proxy_code),
+                        proxy: None, // Legacy deserialized entry lacking Beacon evidence!
+                    },
+                )]),
+                nft_custody: BTreeMap::new(),
+                outflows: BTreeMap::new(),
+                chain_rules: ChainRulesProbe::default(),
+            },
+        )]),
+    };
+    let inc_req = TransitionRequest {
+        resource: pos_addr,
+        transition: TransitionKey::Increase,
+        reason: ChangeReason::Drift {
+            attr: AttrName::new("amount").expect("attr"),
+        },
+        quantity: RequestQuantity::Delta(U256::from(10_u64)),
+    };
+    // TransitionResolver quote MUST NOT accept legacy `proxy: None` for a Beacon contract!
+    let mut b_res = TransitionResolver::new(
+        &beacon_strategy,
+        &legacy_beacon_obs,
+        vec![inc_req],
+        1_750_000_600,
+    );
+    let q_batch = b_res
+        .next_batch()
+        .expect("quote on legacy beacon Manifest must demand fresh beacon verification");
+    assert!(
+        q_batch.calls.iter().any(|c| {
+            c.kind
+                == ReadKind::Storage {
+                    address: proxy_addr,
+                    slot: EIP1967_BEACON_SLOT,
+                }
+        }),
+        "TransitionResolver must request live EIP1967_BEACON_SLOT read when cached Manifest lacks Beacon evidence"
+    );
 }
