@@ -1427,7 +1427,7 @@ fn apply_op(
             resplit(txn, scope, target, *from, *to)
         }
         StateOp::ReleaseEarmarks { policy, reason } => {
-            let released = released_sources(policy, *reason, policies)?;
+            let released = released_sources(policy, reason, policies)?;
             release(txn, scope, policy, released)
         }
     }
@@ -1488,8 +1488,8 @@ fn unspent_earmarks(
 enum Released<'a> {
     /// Every earmark: the policy is removed.
     All,
-    /// Earmarks whose source is not in the policy's `scope`: their source is removed.
-    OutsideScope(&'a [ResourceAddress]),
+    /// Earmarks of the named source that was removed or detached from the policy.
+    Source(&'a ResourceAddress),
 }
 
 impl Released<'_> {
@@ -1497,26 +1497,31 @@ impl Released<'_> {
     fn covers(self, record: &EarmarkRecord) -> bool {
         match self {
             Self::All => true,
-            Self::OutsideScope(scope) => !scope.contains(&record.source),
+            Self::Source(source) => &record.source == source,
         }
     }
 }
 
 /// The earmarks of `policy` a release for `reason` frees, checked against the desired policies:
-/// a removed policy must be gone from them, and the policy of a removed source must still be in
-/// them.
+/// a removed policy must be gone from them, and the policy of a removed or detached source must
+/// still be in them without listing that source.
 fn released_sources<'a>(
     policy: &str,
-    reason: ReleaseReason,
-    policies: &'a BTreeMap<String, CompiledPolicy>,
+    reason: &'a ReleaseReason,
+    policies: &BTreeMap<String, CompiledPolicy>,
 ) -> Result<Released<'a>, StateError> {
     match (reason, policies.get(policy)) {
         (ReleaseReason::PolicyRemoved, None) => Ok(Released::All),
         (ReleaseReason::PolicyRemoved, Some(_)) => {
             Err(policy_refused(policy, PolicyRefusal::StillDesired))
         }
-        (ReleaseReason::SourceRemoved, Some(desired)) => Ok(Released::OutsideScope(&desired.scope)),
-        (ReleaseReason::SourceRemoved, None) => {
+        (ReleaseReason::SourceRemoved { source }, Some(desired)) => {
+            if desired.sources.contains(source) {
+                return Err(policy_refused(policy, PolicyRefusal::SourceStillAttached));
+            }
+            Ok(Released::Source(source))
+        }
+        (ReleaseReason::SourceRemoved { .. }, None) => {
             Err(policy_refused(policy, PolicyRefusal::NotDesired))
         }
     }

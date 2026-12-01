@@ -831,7 +831,7 @@ impl RecipeType {
     }
 
     /// Rewrites every [`Provenance::PinnedRead`] leaf inside `self` to `provenance` (used when
-    /// stamping the return type of a provider read according to its [`ProviderPin`]).
+    /// stamping the return type of a provider read according to its [`crate::provider::ProviderPin`]).
     #[must_use]
     pub fn with_read_provenance(self, provenance: Provenance) -> Self {
         match self {

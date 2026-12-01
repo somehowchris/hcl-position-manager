@@ -456,6 +456,8 @@ reasons! {
         SharesCannotSplit => "the policy's leg shares cannot split the earmark",
         /// A policy released as removed is still desired.
         StillDesired => "a removed policy is not in the desired state",
+        /// A source released as removed is still attached to the desired policy.
+        SourceStillAttached => "a removed source is no longer attached to the policy",
     }
 }
 

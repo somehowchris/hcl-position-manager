@@ -177,7 +177,14 @@ fn cli_protocols_verify_reports_all_35_modules_and_130_plus_bindings() -> TestRe
     let val = parse_stdout_json(&out_json)?;
 
     ensure_eq!(val.get("verified").and_then(Value::as_bool), Some(true));
-    ensure_eq!(val.get("modules_count").and_then(Value::as_u64), Some(35));
+    let modules_count = val
+        .get("modules_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    ensure!(
+        modules_count >= 37,
+        "expected >=37 ADR-025/v2 protocol modules (35 v1 + >=2 providers), got {modules_count}"
+    );
     let proto_count = val
         .get("protocols_declared_count")
         .and_then(Value::as_u64)
@@ -1396,9 +1403,13 @@ async fn cli_serve_wiring_boots_hpm_api_endpoints() -> TestResult {
         .json()
         .await
         .map_err(|e| format!("parse /v1/protocols: {e}"))?;
-    ensure_eq!(
-        proto_json.get("module_count").and_then(Value::as_u64),
-        Some(35)
+    let module_count = proto_json
+        .get("module_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    ensure!(
+        module_count >= 37,
+        "expected >=37 ADR-025/v2 protocol modules (35 v1 + >=2 providers), got {module_count}"
     );
 
     // Verify `X-HPM-Session` enforcement on protected routes (`#428 Major 1` / `#434 §2`)

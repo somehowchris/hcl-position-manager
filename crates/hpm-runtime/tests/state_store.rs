@@ -348,7 +348,7 @@ fn policy(id: PolicyId, shares: &[u32]) -> CompiledPolicy {
         name: "compound".into(),
         version: "2".into(),
         mandate: "default".into(),
-        scope: vec![position("vault")],
+        sources: vec![position("vault")],
         trigger: Trigger::ThresholdOptimal {
             max_fee_drag_bps: Bps::new(100).expect("bps"),
             min_interval_secs: 0,
@@ -2069,6 +2069,7 @@ fn state_store_release_for_a_removed_source_keeps_the_sources_in_scope() {
     let at = PLAN_BLOCK + 1;
     let kept = earmark_key_of(source, 0, 1, 0);
     let gone = earmark_key_of(source, 0, 2, 0);
+    let other_detached = earmark_key_of(source, 0, 3, 0);
     harvest(
         &store,
         source,
@@ -2080,11 +2081,16 @@ fn state_store_release_for_a_removed_source_keeps_the_sources_in_scope() {
                 source: position("other"),
                 ..earmark(gone, "compound", at, 40)
             },
+            EarmarkRecord {
+                source: position("third"),
+                ..earmark(other_detached, "compound", at, 25)
+            },
         ],
     );
     let run = apply_run(run_id(0xa1), HOLDER, 1);
     store.begin_run(&run).expect("run begins");
-    // The desired policy still scopes `position.vault` only: `position.other` was removed.
+    // The desired policy still attaches `position.vault` only: `position.other` and
+    // `position.third` are detached.
     let desired = BTreeMap::from([("compound".to_owned(), policy(policy_id(0x01), &[10_000]))]);
     let release = |reason| {
         [StateOp::ReleaseEarmarks {
@@ -2092,13 +2098,26 @@ fn state_store_release_for_a_removed_source_keeps_the_sources_in_scope() {
             reason,
         }]
     };
+    // Releasing `position.other` frees ONLY `position.other`, leaving both `position.vault`
+    // (still attached) and `position.third` (another detached source) untouched.
     store
-        .apply_state_ops(run.run, &release(ReleaseReason::SourceRemoved), &desired)
+        .apply_state_ops(
+            run.run,
+            &release(ReleaseReason::SourceRemoved {
+                source: position("other"),
+            }),
+            &desired,
+        )
         .expect("released");
     assert_eq!(
         earmark_of(&store, &kept).spent,
         Vec::new(),
-        "the source still in scope keeps its earmark"
+        "the source still attached keeps its earmark"
+    );
+    assert_eq!(
+        earmark_of(&store, &other_detached).spent,
+        Vec::new(),
+        "an unmentioned detached source keeps its earmark until named"
     );
     let released = earmark_of(&store, &gone);
     assert!(matches!(
@@ -2119,7 +2138,9 @@ fn state_store_release_for_a_removed_source_keeps_the_sources_in_scope() {
     let error = store
         .apply_state_ops(
             run.run,
-            &release(ReleaseReason::SourceRemoved),
+            &release(ReleaseReason::SourceRemoved {
+                source: position("third"),
+            }),
             &BTreeMap::new(),
         )
         .expect_err("a removed source names a desired policy");
@@ -2132,7 +2153,37 @@ fn state_store_release_for_a_removed_source_keeps_the_sources_in_scope() {
         )
         .expect("the removed policy releases everything");
     assert_eq!(earmark_of(&store, &kept).state, EarmarkState::Exhausted);
+    assert_eq!(
+        earmark_of(&store, &other_detached).state,
+        EarmarkState::Exhausted
+    );
     store.verify_invariants().expect("conservation holds");
+}
+
+#[test]
+fn state_store_release_refuses_source_still_attached() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = apply_run(run_id(0xa2), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let desired = BTreeMap::from([("compound".to_owned(), policy(policy_id(0x01), &[10_000]))]);
+    let ops = [StateOp::ReleaseEarmarks {
+        policy: "compound".into(),
+        reason: ReleaseReason::SourceRemoved {
+            source: position("vault"),
+        },
+    }];
+    let error = store
+        .apply_state_ops(run.run, &ops, &desired)
+        .expect_err("a still-attached source cannot be released as removed");
+    assert_eq!(error.diag_code(), DiagCode::E5038);
+    assert!(matches!(
+        error,
+        StateError::PolicyOp {
+            reason: PolicyRefusal::SourceStillAttached,
+            ..
+        }
+    ));
 }
 
 #[test]

@@ -1302,11 +1302,12 @@ fn decode_probe_result(
             let Ok(d) = aave_v4_abi::getUserAccountDataCall::abi_decode_returns(raw) else {
                 return false;
             };
+            let total_debt_base = d.total_debt_value_unscaled_ceil();
             acc.balance_or_shares = Some(Known::Known(d.totalCollateralValue));
-            acc.debt_amount = Some(Known::Known(d.totalDebtValue));
+            acc.debt_amount = Some(Known::Known(total_debt_base));
             acc.lending_detail = Some(Known::Known(LendingAccountObservation {
                 total_collateral_base: d.totalCollateralValue,
-                total_debt_base: d.totalDebtValue,
+                total_debt_base,
                 available_borrows_base: U256::ZERO,
                 health_factor_wad: d.healthFactor,
             }));
@@ -3134,6 +3135,56 @@ fn extract_aave_v4_legs(
                 alt_counterparty: None,
                 amount: ev.drawnShares,
             },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    #[test]
+    fn aave_v4_spoke_account_data_unscales_ray_debt_ceil() {
+        let ray = U256::from(10_u128).pow(U256::from(27_u64));
+        let probe = hpm_protocols::discovery::probe_aave_v4_spoke_account(
+            Address::repeat_byte(0x44),
+            Address::repeat_byte(0x11),
+        );
+        let encoded = aave_v4_abi::getUserAccountDataCall::abi_encode_returns(
+            &aave_v4_abi::getUserAccountDataReturn {
+                riskPremium: U256::from(100_u64),
+                avgCollateralFactor: U256::from(8_000_u64),
+                healthFactor: U256::from(2_u64) * U256::from(10_u128).pow(U256::from(18_u64)),
+                totalCollateralValue: U256::from(5_000_000_000_u64),
+                // 2_000_000_000 * 1e27 + 1 wei in Ray -> ceiling unscale = 2_000_000_001
+                totalDebtValue: U256::from(2_000_000_000_u64) * ray + U256::from(1_u64),
+                activeCollateralCount: U256::from(1_u64),
+                borrowedCount: U256::from(1_u64),
+            },
+        );
+        let res = MulticallResult {
+            succeeded: true,
+            return_data: Bytes::from(encoded),
+        };
+        let mut acc = PositionAccumulator::new(&probe, None);
+        assert!(decode_probe_result(&probe, &res, None, &mut acc));
+        assert_eq!(
+            acc.balance_or_shares,
+            Some(Known::Known(U256::from(5_000_000_000_u64)))
+        );
+        assert_eq!(
+            acc.debt_amount,
+            Some(Known::Known(U256::from(2_000_000_001_u64)))
+        );
+        assert_eq!(
+            acc.lending_detail,
+            Some(Known::Known(LendingAccountObservation {
+                total_collateral_base: U256::from(5_000_000_000_u64),
+                total_debt_base: U256::from(2_000_000_001_u64),
+                available_borrows_base: U256::ZERO,
+                health_factor_wad: U256::from(2_u64) * U256::from(10_u128).pow(U256::from(18_u64)),
+            }))
         );
     }
 }
