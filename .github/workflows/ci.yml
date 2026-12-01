@@ -32,6 +32,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Strict Clippy (Zero Warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Strict Clippy on Zero-Custody hpm-runtime (--no-default-features)
+        run: cargo clippy -p hpm-runtime --no-default-features --all-targets --locked -- -D warnings
       - name: Build Rustdoc (Zero Warnings & Zero Broken Links)
         env:
           RUSTDOCFLAGS: "-D warnings -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
@@ -59,6 +61,10 @@ jobs:
         run: cargo test --doc --workspace --locked
       - name: Run Compiled Rust SDK Examples (hpm-examples)
         run: cargo nextest run -p hpm-examples --locked
+      - name: Run Strategy Returns Standalone Example Tests
+        run: cargo nextest run --manifest-path examples/strategy-returns/Cargo.toml --locked
+      - name: Run Atomic Strategies Standalone Example Tests
+        run: cargo nextest run --manifest-path examples/atomic-strategies/Cargo.toml --locked
 
   workspace-invariants:
     name: Xtask & Dependency Stack Invariants
