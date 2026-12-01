@@ -3,20 +3,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hpm_domain::{Chain, DiagCode, Diagnostic, SourceSpan};
-use hpm_execution_ir::model::AttrRole;
+use hpm_execution_ir::model::{AttrKind, AttrRole};
 
+use super::action::{compile_vars, copy_recipe_type};
 use super::resource::{attributes, boolean_attr, children, label, only_block, validate_fields};
-use super::{ProviderCall, ProviderNamespaces, ResourceHeader, error, required_attr};
+use super::{ProviderCall, ProviderNamespaces, ResourceHeader, SchemaField, error, required_attr};
 use crate::ast::{
     AstArena, BlockKind, BlockNode, ExprId, ExprKind, ObjectKeyKind, TraversalOpKind,
 };
-use crate::recipe::{self, Env, RecipeType, Site, TypedExpr};
+use crate::recipe::{self, Env, Node, RecipeType, Site, Slot, TypedExpr};
 
 /// Typed observation for one resource on one chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderObservation {
     /// Reads in dependency order.
     pub reads: Vec<ProviderRead>,
+    /// Observe-scoped `vars` evaluated after `reads`.
+    pub vars: Vec<(String, TypedExpr)>,
     /// Predicate that establishes the instance's presence.
     pub present: TypedExpr,
     /// Observed values of target attributes.
@@ -50,29 +53,36 @@ pub(super) fn compile(
     header: &ResourceHeader,
     namespaces: &ProviderNamespaces,
     chain: Chain,
-) -> Result<ProviderObservation, Diagnostic> {
+) -> Result<(ProviderObservation, Env), Diagnostic> {
     let observe = only_block(arena, block, BlockKind::Observe)?;
     validate_fields(arena, observe, &["present"])?;
     let state = only_block(arena, observe, BlockKind::State)?;
     let mut pending = BTreeMap::new();
-    for read in children(arena, observe) {
-        match read.kind {
-            BlockKind::State => continue,
+    for child in children(arena, observe) {
+        match child.kind {
+            BlockKind::State | BlockKind::Vars => continue,
             BlockKind::ReadV2 => {}
-            _ => {
+            BlockKind::Discover | BlockKind::Drift => {
                 return Err(error(
                     DiagCode::E1212,
-                    read.ident_span,
+                    child.ident_span,
                     "this observation block requires a later provider pass",
                 ));
             }
+            _ => {
+                return Err(error(
+                    DiagCode::E1001,
+                    child.ident_span,
+                    "unexpected block inside `observe`",
+                ));
+            }
         }
-        validate_read(arena, read)?;
-        let name = label(arena, read, 0)?;
-        if pending.insert(name, read).is_some() {
+        validate_read(arena, child)?;
+        let name = label(arena, child, 0)?;
+        if pending.insert(name, child).is_some() {
             return Err(error(
                 DiagCode::E2105,
-                read.ident_span,
+                child.ident_span,
                 format!("read {name} is repeated"),
             ));
         }
@@ -95,14 +105,19 @@ pub(super) fn compile(
         &mut env,
         &pending,
     )?;
+    let vars = compile_vars(arena, observe, &mut env)?;
     let expr = required_attr(arena, observe, "present")?;
     let present = typed(arena, expr, &env, &RecipeType::Bool)?;
     let state = compile_state(arena, state, header, &env)?;
-    Ok(ProviderObservation {
-        reads,
-        present,
-        state,
-    })
+    Ok((
+        ProviderObservation {
+            reads,
+            vars,
+            present,
+            state,
+        },
+        env,
+    ))
 }
 
 fn validate_read(arena: &AstArena, block: &BlockNode) -> Result<(), Diagnostic> {
@@ -172,7 +187,8 @@ fn compile_reads(
                 "expected a typed ABI call",
             ));
         };
-        env.reads.insert(String::from(name), (**result).clone());
+        env.reads
+            .insert(String::from(name), copy_recipe_type(result));
         let requirement = if boolean_attr(arena, block, "optional")? == Some(true) {
             ReadRequirement::Optional
         } else {
@@ -224,7 +240,30 @@ fn compile_state(
                 "state field has no declared schema type",
             ));
         };
-        let expr = typed(arena, attr.value, env, &kind.recipe_type())?;
+        let expr = match kind {
+            SchemaField::Quantity { .. } => {
+                let checked = recipe::typecheck(&recipe::lower(arena, attr.value)?, env)?;
+                match checked.ty {
+                    RecipeType::Quantity => checked,
+                    RecipeType::Uint
+                        if !matches!(checked.node, Node::Slot(Slot::Timestamp | Slot::Number)) =>
+                    {
+                        checked
+                    }
+                    _ => {
+                        return Err(error(
+                            DiagCode::E3101,
+                            checked.span,
+                            format!(
+                                "state quantity field `{name}` expects `quantity` or non-snapshot `uint`, got `{}`",
+                                checked.ty
+                            ),
+                        ));
+                    }
+                }
+            }
+            _ => typed(arena, attr.value, env, &kind.recipe_type())?,
+        };
         if state.insert(String::from(name), expr).is_some() {
             return Err(error(
                 DiagCode::E2105,
@@ -234,7 +273,13 @@ fn compile_state(
         }
     }
     for (name, spec) in &header.spec.attrs {
-        if spec.role == AttrRole::Target && !state.contains_key(name.as_str()) {
+        // Optional targets and term-computed attributes (whose observed value comes from drift)
+        // are not required in `observe.state`.
+        if spec.role == AttrRole::Target
+            && spec.required
+            && !matches!(spec.kind, AttrKind::Term)
+            && !state.contains_key(name.as_str())
+        {
             return Err(error(
                 DiagCode::E2110,
                 block.ident_span,
