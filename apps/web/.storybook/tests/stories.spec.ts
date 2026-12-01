@@ -8,13 +8,28 @@ async function captureCanvas(page: Page, info: TestInfo, name = "canvas.png") {
   await page.screenshot({ path: info.outputPath(name), fullPage: true, animations: "disabled" });
 }
 
+async function analyzeStoryA11y(page: Page) {
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    try {
+      return await new AxeBuilder({ page }).include("#storybook-root").withTags(axeTags).analyze();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.includes("Axe is already running") || attempt === 29) {
+        throw error;
+      }
+      await page.waitForTimeout(150);
+    }
+  }
+  throw new Error("unreachable");
+}
+
 test.afterEach(async ({ page, baseURL }, info) => {
   if (info.status !== "passed") return;
   const unexpectedRequests = (await page.requests()).map((request) => new URL(request.url()))
     .filter((url) => url.origin !== baseURL || url.pathname.startsWith("/api/"));
   expect(unexpectedRequests.map(String)).toEqual([]);
   await expect(page.locator(".viz-workbench")).toHaveCSS("font-family", /^Geist/);
-  const a11y = await new AxeBuilder({ page }).include("#storybook-root").withTags(axeTags).analyze();
+  const a11y = await analyzeStoryA11y(page);
   expect(a11y.violations).toEqual([]);
   await captureCanvas(page, info);
 });
