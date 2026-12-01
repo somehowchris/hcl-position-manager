@@ -1686,23 +1686,51 @@ async fn w7b_curve_ng_five_creations_partial_hydration_pins_watermark_and_full_f
             .abi_encode(),
     );
 
-    // Block 1001: BOTH factories emit 5 `PlainPoolDeployed` events.
-    // - `factory_partial`: pool_count() == 5, pool_list(0..5) returns `partial_pools`, but ONLY 4
-    //   hydrate (`partial_pools[4]` has no bytecode -> rejected by FailClosed!).
-    // - `factory_full`: pool_count() == 5, pool_list(0..5) returns `full_pools`, and ALL 5 hydrate
-    //   (proving the old 4-pool cap is gone!).
+    // Block 1001: BOTH factories have `pool_count() == 6` where slot 0 is an OLDER previously-
+    // unindexed valid Curve NG pool and slots 1..=5 are the 5 creations emitted in block 1001!
+    // - `factory_partial`: slot 0 is a valid older unindexed pool, slots 1..=4 hydrate, slot 5
+    //   (`partial_pools[4]`) has no bytecode -> ONLY 4 of 5 current creations hydrate! Slot 0 MUST
+    //   NOT be probed or counted toward block 1001's 5-creation quota, so watermark stays `None`!
+    // - `factory_full`: slot 0 is a valid older unindexed pool, slots 1..=5 ALL hydrate -> exactly
+    //   all 5 current creations hydrate (proving the old 4-pool cap is gone and slot 0 is NOT
+    //   erroneously included!), and watermark advances cleanly to 1001 & 1002!
+    let older_partial_pool = address!("C000000000000000000000000000000000000001");
+    let older_full_pool = address!("C000000000000000000000000000000000000002");
+
     rpc.answer(
         h1001,
         factory_partial,
         curve_ng_ext::pool_countCall {}.abi_encode(),
-        U256::from(5u64).abi_encode(),
+        U256::from(6u64).abi_encode(),
     );
     rpc.answer(
         h1001,
         factory_full,
         curve_ng_ext::pool_countCall {}.abi_encode(),
-        U256::from(5u64).abi_encode(),
+        U256::from(6u64).abi_encode(),
     );
+
+    // Seed slot 0 on BOTH factories as valid older unindexed pools — if probe window over-reaches
+    // past `pool_count - events_in_block`, slot 0 would falsely satisfy the 5-pool count!
+    for (factory, older_pool) in [
+        (factory_partial, older_partial_pool),
+        (factory_full, older_full_pool),
+    ] {
+        rpc.answer(
+            h1001,
+            factory,
+            curve_ng_ext::pool_listCall { index: U256::ZERO }.abi_encode(),
+            older_pool.abi_encode(),
+        );
+        rpc.answer(
+            h1001,
+            factory,
+            curve_ng_ext::get_coinsCall { pool: older_pool }.abi_encode(),
+            vec![T0, T1].abi_encode(),
+        );
+        seed_curve_pool_calls(&mut rpc, h1001, older_pool);
+        seed_curve_pool_calls(&mut rpc, h1002, older_pool);
+    }
 
     let mut log_idx = 0u64;
     for (idx, &pool) in partial_pools.iter().enumerate() {
@@ -1710,7 +1738,7 @@ async fn w7b_curve_ng_five_creations_partial_hydration_pins_watermark_and_full_f
             h1001,
             factory_partial,
             curve_ng_ext::pool_listCall {
-                index: U256::from(idx),
+                index: U256::from(idx + 1),
             }
             .abi_encode(),
             pool.abi_encode(),
@@ -1721,7 +1749,7 @@ async fn w7b_curve_ng_five_creations_partial_hydration_pins_watermark_and_full_f
             curve_ng_ext::get_coinsCall { pool }.abi_encode(),
             vec![T0, T1].abi_encode(),
         );
-        // Only the first 4 of 5 pools have valid code & Curve NG state!
+        // Only the first 4 of 5 current-block pools have valid code & Curve NG state!
         if idx < 4 {
             seed_curve_pool_calls(&mut rpc, h1001, pool);
             seed_curve_pool_calls(&mut rpc, h1002, pool);
@@ -1749,7 +1777,7 @@ async fn w7b_curve_ng_five_creations_partial_hydration_pins_watermark_and_full_f
             h1001,
             factory_full,
             curve_ng_ext::pool_listCall {
-                index: U256::from(idx),
+                index: U256::from(idx + 1),
             }
             .abi_encode(),
             pool.abi_encode(),
@@ -1858,10 +1886,20 @@ async fn w7b_curve_ng_five_creations_partial_hydration_pins_watermark_and_full_f
     let rep_1001 = engine.sync_to_block(Chain::Base, 1001).await.unwrap();
     assert_eq!(rep_1001.factory_pool_creations.len(), 10);
     // 4 hydrated from `factory_partial` + all 5 hydrated from `factory_full` = 9 Curve NG pools!
+    // Neither older slot-0 unindexed pool may be included!
     assert_eq!(
         rep_1001.snapshot.curve_ng.addresses.len(),
         9,
-        "probe window must cover all 5 Curve NG creations (not capped at 4!)"
+        "probe window must cover strictly the 5 current-block creations (not capped at 4 and never over-reaching into slot 0!)"
+    );
+    assert!(
+        !rep_1001
+            .snapshot
+            .curve_ng
+            .addresses
+            .iter()
+            .any(|a| a.to_address() == older_partial_pool || a.to_address() == older_full_pool),
+        "older slot-0 unindexed Curve NG pools must NOT be counted toward block 1001's creations"
     );
     assert_eq!(
         store

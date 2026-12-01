@@ -11208,3 +11208,192 @@ fn w7b_open_resetting_chain_recovers_from_journal_integrity_mismatch_and_unlinks
         .expect("sibling Arbitrum snapshot must survive Base recovery");
     assert_eq!(arb_snap.header.block_number, 2_000);
 }
+
+#[test]
+fn w7c_open_purges_orphaned_journal_and_discovery_state_after_interrupted_reset() {
+    use hpm_pool_state::{
+        PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolLocator, PoolSnapshotHeader, TokenId,
+        TokenMeta,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let base_b1000 = synthetic_block(1_000, 0x10, B256::repeat_byte(0x09), 1_750_000_000);
+    let arb_b2000 = synthetic_block(2_000, 0x20, B256::repeat_byte(0x1F), 1_750_000_000);
+    let factory = address!("F100000000000000000000000000000000000001");
+    let pool_seed = hpm_indexer::PersistedDiscoveredPool {
+        discovered_block: 1_000,
+        factory_address: AddressBytes::from(factory),
+        fee_cap_ppm: 3_000,
+        seed: hpm_indexer::ArchivedPoolSeedPayload::UniV2 {
+            address: AddressBytes::from(address!("3333333333333333333333333333333333333333")),
+            token0: AddressBytes::from(address!("1111111111111111111111111111111111111111")),
+            token1: AddressBytes::from(address!("2222222222222222222222222222222222222222")),
+            fee_bps: 30,
+            gas_overhead: 90_000,
+            expected_codehash: None,
+        },
+    };
+
+    let make_snap = |blk: &MockBlock, cid: u64, r0: u128| -> PoolSnapshot {
+        let asset_a = address!("1111111111111111111111111111111111111111");
+        let asset_b = address!("2222222222222222222222222222222222222222");
+        let pool_addr = address!("3333333333333333333333333333333333333333");
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(asset_a),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(asset_b),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let csr = PoolGraphCsr::build(
+            2,
+            &[&[TokenId(0), TokenId(1)]],
+            vec![PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags: PoolFlags::new(
+                    PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+                ),
+                row_index: 0,
+            }],
+        )
+        .unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader {
+            chain_id: cid,
+            block_number: blk.number,
+            block_hash: B256Bytes::from(blk.hash),
+            parent_hash: B256Bytes::from(blk.parent_hash),
+            state_root: B256Bytes::from(blk.state_root),
+            timestamp: blk.timestamp,
+        };
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        snap.uni_v2.pool_ids.push(PoolId(0));
+        snap.uni_v2.addresses.push(AddressBytes::from(pool_addr));
+        snap.uni_v2.reserve0.push(r0);
+        snap.uni_v2.reserve1.push(r0);
+        snap.uni_v2.fee_bps.push(30);
+        snap.uni_v2.gas_overhead.push(90_000);
+        snap.validate_invariants().unwrap();
+        snap
+    };
+
+    // Simulate a crash right after snapshot unlink (leaving stale journal + stale discovery
+    // seeds/watermarks on disk for Chain::Base, while Chain::ArbitrumOne has a healthy snapshot!).
+    {
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let _ = store
+            .publish_snapshot(
+                Chain::Base,
+                make_snap(&base_b1000, Chain::Base.chain_id().0, 1_000),
+            )
+            .unwrap();
+        let _ = store
+            .publish_snapshot(
+                Chain::ArbitrumOne,
+                make_snap(&arb_b2000, Chain::ArbitrumOne.chain_id().0, 2_000),
+            )
+            .unwrap();
+
+        for (chain, blk) in [(Chain::Base, &base_b1000), (Chain::ArbitrumOne, &arb_b2000)] {
+            let hdr = BlockHeaderRecord {
+                block_number: blk.number,
+                block_hash: B256Bytes::from(blk.hash),
+                parent_hash: B256Bytes::from(blk.parent_hash),
+                state_root: B256Bytes::from(blk.state_root),
+                timestamp: blk.timestamp,
+                base_fee_per_gas: 1,
+            };
+            let delta = ReversibleBlockDelta {
+                block_number: blk.number,
+                block_hash: B256Bytes::from(blk.hash),
+                parent_hash: B256Bytes::from(blk.parent_hash),
+                uni_v2_deltas: Vec::new(),
+                clmm_deltas: Vec::new(),
+            };
+            let aux = ReversibleAuxiliaryDelta {
+                block_number: blk.number,
+                block_hash: B256Bytes::from(blk.hash),
+                aero_v2_deltas: Vec::new(),
+                erc4626_deltas: Vec::new(),
+                clmm_tick_net_deltas: Vec::new(),
+                curve_ng_deltas: Vec::new(),
+                balancer_deltas: Vec::new(),
+                pendle_deltas: Vec::new(),
+                structural_swap: None,
+            };
+            store
+                .append_block_delta_atomic(chain, hdr, &delta, &aux)
+                .unwrap();
+            store
+                .upsert_discovered_pools(chain, std::slice::from_ref(&pool_seed))
+                .unwrap();
+            store
+                .set_factory_watermark(chain, factory, blk.number)
+                .unwrap();
+        }
+
+        // Simulate crash immediately after Step 1 (unlinking Base snapshot file) BEFORE clearing
+        // discovery metadata or journal!
+        let latest_base = store
+            .snapshot_dir()
+            .join(format!("latest-chain-{}.rkyv", Chain::Base.chain_id().0));
+        std::fs::remove_file(&latest_base).unwrap();
+    }
+
+    // Ordinary `IndexerStore::open` MUST automatically purge Base's orphaned journal & stale
+    // discovery seeds/watermarks while leaving Arbitrum 100% untouched!
+    let reopened = IndexerStore::open(dir.path()).unwrap();
+    assert!(reopened.active_snapshot(Chain::Base).is_none());
+    assert!(
+        reopened
+            .journal()
+            .latest_block(Chain::Base)
+            .unwrap()
+            .is_none(),
+        "orphaned journal for snapshot-less Base must be purged on open"
+    );
+    assert_eq!(
+        reopened.load_discovered_pools(Chain::Base).unwrap().len(),
+        0,
+        "stale discovered pool seeds for snapshot-less Base must be purged on open"
+    );
+    assert_eq!(
+        reopened
+            .get_factory_watermark(Chain::Base, factory)
+            .unwrap(),
+        None,
+        "stale factory watermark for snapshot-less Base must be purged on open"
+    );
+
+    // Arbitrum remains completely intact!
+    assert_eq!(
+        reopened
+            .active_snapshot(Chain::ArbitrumOne)
+            .unwrap()
+            .header
+            .block_number,
+        2_000
+    );
+    assert_eq!(
+        reopened
+            .load_discovered_pools(Chain::ArbitrumOne)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .get_factory_watermark(Chain::ArbitrumOne, factory)
+            .unwrap(),
+        Some(2_000)
+    );
+}

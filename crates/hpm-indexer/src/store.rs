@@ -1164,14 +1164,23 @@ impl IndexerStore {
         Ok(versioned_path)
     }
 
-    /// Atomically resets ALL persisted journal state, discovery seeds/watermarks, factory creation
-    /// records, refresh metadata, history caches, in-memory active snapshot, and
-    /// `latest-chain-{cid}.rkyv` for `chain` prior to a full rehydration or deep-reorg rebuild,
+    /// Crash-safely resets ALL persisted snapshot files, discovery seeds/watermarks, factory
+    /// creation records, refresh metadata, history caches, in-memory active snapshot, and
+    /// `RedbJournal` state for `chain` prior to a full rehydration or deep-reorg rebuild,
     /// leaving all other chains untouched.
     ///
-    /// Guarantees that publishing a fresh baseline snapshot at a new block height/fork after
-    /// `--full-rehydrate` or `DeepReorgBeyondJournal` leaves ZERO stale `RedbJournal` generations
-    /// or cached discovery watermarks that would trigger `JournalIntegrity` on restart.
+    /// Exact crash-safe sequence across `snapshots/`, `history_cache.redb`, and `index.redb`:
+    /// 1. Evict in-memory snapshot and unlink ALL on-disk `.rkyv` snapshot files for `chain` FIRST
+    ///    (so an interruption can NEVER reactivate an old snapshot).
+    /// 2. Clear all 9 per-chain discovery/cache/metadata tables in `history_cache.redb` in ONE
+    ///    ACID write transaction SECOND.
+    /// 3. Clear all `RedbJournal` tables for `chain` in `index.redb` in ONE ACID write transaction
+    ///    LAST.
+    ///
+    /// Combined with `recover_published_snapshots` purging any orphaned residual journal or
+    /// discovery metadata whenever a chain has no snapshot file on disk, a crash between ANY two
+    /// steps recovers cleanly on the next ordinary [`Self::open`] without stale seeds/watermarks
+    /// or `JournalIntegrity` errors.
     ///
     /// # Errors
     ///
@@ -1179,10 +1188,10 @@ impl IndexerStore {
     pub fn reset_chain_state_for_rehydrate(&self, chain: Chain) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
 
-        // 1. Crash-safe order (Wave-7b): evict the active in-memory snapshot and unlink ALL
-        //    on-disk `.rkyv` snapshot files for `chain` FIRST (`latest-chain-{cid}.rkyv`, any
-        //    committed generation snapshot file, and versioned `chain-{cid}-block-*.rkyv` files)
-        //    so a crash mid-reset can NEVER reactivate an old snapshot via `no_journal_fallback`!
+        // 1. Evict the active in-memory snapshot and unlink ALL on-disk `.rkyv` snapshot files
+        //    for `chain` FIRST (`latest-chain-{cid}.rkyv`, any committed generation snapshot file,
+        //    and versioned `chain-{cid}-block-*.rkyv` files) so a crash mid-reset can NEVER
+        //    reactivate an old snapshot via `no_journal_fallback`!
         let _ = self.active_snapshots.remove_sync(&chain);
         let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
         remove_file_if_exists(&latest_path)?;
@@ -1205,12 +1214,8 @@ impl IndexerStore {
             }
         }
 
-        // 2. Atomically clear `RedbJournal` (`blocks`, `block_deltas`, `aux_deltas`,
-        //    `ts_to_block`, `generations`) for `chain` in ONE ACID write transaction.
-        self.journal.reset_chain(chain)?;
-
-        // 3. Atomically clear all 9 per-chain discovery/cache/metadata tables in `meta_db` in ONE
-        //    ACID write transaction.
+        // 2. Clear all 9 per-chain discovery/cache/metadata tables in `meta_db` in ONE ACID write
+        //    transaction SECOND (before clearing `RedbJournal`).
         let write_txn = self
             .meta_db
             .begin_write()
@@ -1266,6 +1271,50 @@ impl IndexerStore {
             .commit()
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit chain reset txn: {e}"))))?;
 
+        // 3. Clear `RedbJournal` (`blocks`, `block_deltas`, `aux_deltas`, `ts_to_block`,
+        //    `generations`) for `chain` in ONE ACID write transaction LAST.
+        self.journal.reset_chain(chain)?;
+
+        Ok(())
+    }
+
+    fn purge_orphaned_discovery_metadata(&self, chain: Chain) -> Result<(), IndexerError> {
+        let cid = chain.chain_id().0;
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin orphan discovery purge txn: {e}")))
+        })?;
+        {
+            clear_meta_range_table(
+                &write_txn,
+                POOL_REFRESH_META_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_u64_table(
+                &write_txn,
+                FACTORY_WATERMARK_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                DISCOVERED_POOL_SEEDS_TABLE,
+                (cid, [0u8; 32])..=(cid, [0xFFu8; 32]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                DISCOVERED_TOKENS_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                FACTORY_CREATION_EVENTS_TABLE,
+                (cid, 0u64, 0u64)..=(cid, u64::MAX, u64::MAX),
+            )?;
+        }
+        write_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!(
+                "commit orphan discovery purge txn: {e}"
+            )))
+        })?;
         Ok(())
     }
 
@@ -2531,12 +2580,22 @@ impl IndexerStore {
             }
 
             if !matched_tip {
-                if let Some(tip) = journal_tip {
+                if !saw_any_candidate {
+                    // Wave-7c crash-safe orphan purge: when a chain has NO snapshot file on disk
+                    // (e.g. crash right after snapshot unlink during `reset_chain_state_for_rehydrate`),
+                    // purge any orphaned residual `RedbJournal` entries and pool-discovery
+                    // seeds/watermarks/tokens/creations for `chain` so the next ordinary `hpm index`
+                    // starts completely clean (while keeping historical archive caches intact!).
+                    if journal_tip.is_some() {
+                        self.journal.reset_chain(chain)?;
+                    }
+                    self.purge_orphaned_discovery_metadata(chain)?;
+                } else if let Some(tip) = journal_tip {
                     if let Some(snap) = best_canonical_ancestor {
                         let caught_up =
                             self.replay_ahead_of_snapshot_journal(chain, snap, tip.block_number)?;
                         let _ = self.publish_snapshot(chain, caught_up)?;
-                    } else if saw_any_candidate {
+                    } else {
                         return Err(IndexerError::PoolState(
                             hpm_pool_state::PoolStateError::JournalIntegrity(format!(
                                 "no on-disk snapshot for {chain} matches committed journal tip ({}, {}) or any surviving ancestor",
