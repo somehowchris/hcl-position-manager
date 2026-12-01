@@ -15,8 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, U256};
 use hpm_domain::{
-    AssetId, BlockRef, Bps, Chain, ContractId, DiagCode, MetamorphicPolicy, ResourceAddress,
-    UnavailableReason,
+    AssetId, BlockRef, Bps, Chain, DiagCode, MetamorphicPolicy, ResourceAddress, UnavailableReason,
 };
 use hpm_execution_ir::model::{
     ApprovalSpec, ArgPath, BoundCall, BoundKind, BoundSource, BucketId, CodeIdentity,
@@ -26,14 +25,16 @@ use hpm_execution_ir::model::{
     SwapBatchSpec, TokenStandard, TransitionKey, YieldClass,
 };
 
-use crate::contracts::ContractSource;
 use crate::observe::{
-    ActionScopeCtx, ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_SELECTOR, asset_address,
-    build_contract_maps, collect_provider_call_quote_deps, copy_code_identity, copy_read_map,
-    copy_resource_address, copy_transition_key, decode_call_outcome, desired_attrs_to_recipe,
-    encode_addr_u256_call, holder_address, is_native_asset, prepare_provider_call,
-    primary_observed_quantity, read_entry_unavailable_reason, recipe_error_to_unavailable,
-    validate_and_dedup_results, verify_call_pin,
+    ActionScopeCtx, ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_SELECTOR, PinRequirement,
+    PinStepOutcome, VerifiedPinKey, asset_address, build_contract_maps,
+    collect_provider_call_quote_deps, copy_pin_requirement, copy_read_map, copy_resource_address,
+    copy_transition_key, copy_verified_pin_key, decode_call_outcome, desired_attrs_to_recipe,
+    encode_addr_u256_call, enqueue_pin_reads_or_record, evaluate_pin_step, holder_address,
+    is_native_asset, lookup_verified_pin, prepare_call_and_pin, primary_observed_quantity,
+    read_entry_unavailable_reason, recipe_error_to_unavailable, record_verified_pin,
+    resolve_call_target_address, resolve_pin_requirement, strongest_verified_code,
+    validate_and_dedup_results,
 };
 use crate::provider::{
     ActionBoundKind, ActionBoundSpec, BoundBySpec, CallNamespace, CompiledProvider, ProviderAction,
@@ -206,15 +207,31 @@ pub struct CallBinder<'a> {
     ordered_chains: Vec<Chain>,
     transitions: BTreeMap<IntentIndex, BoundTransitionState<'a>>,
     answered: BTreeMap<ReadCallId, ReadOutcome>,
-    verified_code: BTreeMap<(Chain, Address), CodeIdentity>,
+    verified_pins: BTreeMap<VerifiedPinKey, CodeIdentity>,
+    failed_pins: BTreeSet<VerifiedPinKey>,
+    phase: BindPhase,
     in_flight: Option<InFlightBindBatch>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindPhase {
+    Quotes,
+    WritePins,
+    Done,
+}
+
 #[derive(Debug)]
-struct InFlightBindBatch {
-    chain: Chain,
-    expected: BTreeSet<ReadCallId>,
-    entries: Vec<PendingBindQuote>,
+enum InFlightBindBatch {
+    Quotes {
+        chain: Chain,
+        expected: BTreeSet<ReadCallId>,
+        entries: Vec<PendingBindQuote>,
+    },
+    WritePins {
+        chain: Chain,
+        expected: BTreeSet<ReadCallId>,
+        entries: Vec<PendingWritePin>,
+    },
 }
 
 #[derive(Debug)]
@@ -222,9 +239,41 @@ struct PendingBindQuote {
     intent: IntentIndex,
     quote_idx: usize,
     target: Address,
+    requirement: PinRequirement,
     eth_call_id: ReadCallId,
-    code_call_id: Option<ReadCallId>,
-    impl_check: Option<(Address, ContractId, ReadCallId)>,
+}
+
+#[derive(Debug)]
+struct PendingWritePin {
+    intent: IntentIndex,
+    target: Address,
+    requirement: PinRequirement,
+}
+
+/// Per-intent staging buffers committed atomically only after every call and `verify` binds.
+#[derive(Default)]
+struct StagedIntent {
+    calls: Vec<BoundCall>,
+    order: Vec<BoundUnit>,
+    coverage: Vec<BoundLegCoverage>,
+    approval_indices: Vec<((Chain, Address, Address), u16)>,
+}
+
+impl StagedIntent {
+    fn commit(
+        self,
+        calls: &mut Vec<BoundCall>,
+        order: &mut Vec<BoundUnit>,
+        coverage: &mut Vec<BoundLegCoverage>,
+        approval_call_indices: &mut BTreeMap<(Chain, Address, Address), u16>,
+    ) {
+        calls.extend(self.calls);
+        order.extend(self.order);
+        coverage.extend(self.coverage);
+        for (key, idx) in self.approval_indices {
+            approval_call_indices.insert(key, idx);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -339,30 +388,53 @@ impl<'a> CallBinder<'a> {
             ordered_chains,
             transitions,
             answered: BTreeMap::new(),
-            verified_code: BTreeMap::new(),
+            verified_pins: BTreeMap::new(),
+            failed_pins: BTreeSet::new(),
+            phase: BindPhase::Quotes,
             in_flight: None,
         }
     }
 
-    /// Returns the next deduplicated [`ReadBatch`] for post-route action quotes, or `None` when
-    /// binding is ready to finish (or an initialization error occurred).
+    /// Returns the next deduplicated [`ReadBatch`] for post-route action quotes or unverified
+    /// write/verify code pins, or `None` when binding is ready to finish (or an initialization
+    /// error occurred).
     pub fn next_batch(&mut self) -> Option<ReadBatch> {
         if self.init_error.is_some() || self.in_flight.is_some() {
             return None;
         }
-        let chains_len = self.ordered_chains.len();
-        for idx in 0..chains_len {
-            let Some(&chain) = self.ordered_chains.get(idx) else {
-                break;
-            };
-            if let Some(batch) = self.plan_quote_batch_for_chain(chain) {
-                return Some(batch);
+        loop {
+            match self.phase {
+                BindPhase::Quotes => {
+                    let chains_len = self.ordered_chains.len();
+                    for idx in 0..chains_len {
+                        let Some(&chain) = self.ordered_chains.get(idx) else {
+                            break;
+                        };
+                        if let Some(batch) = self.plan_quote_batch_for_chain(chain) {
+                            return Some(batch);
+                        }
+                    }
+                    self.phase = BindPhase::WritePins;
+                }
+                BindPhase::WritePins => {
+                    let chains_len = self.ordered_chains.len();
+                    for idx in 0..chains_len {
+                        let Some(&chain) = self.ordered_chains.get(idx) else {
+                            break;
+                        };
+                        if let Some(batch) = self.plan_write_pin_batch_for_chain(chain) {
+                            return Some(batch);
+                        }
+                    }
+                    self.phase = BindPhase::Done;
+                    return None;
+                }
+                BindPhase::Done => return None,
             }
         }
-        None
     }
 
-    /// Ingests raw [`ReadResult`]s for the active quote batch.
+    /// Ingests raw [`ReadResult`]s for the active quote or pin-verification batch.
     ///
     /// # Errors
     ///
@@ -375,23 +447,33 @@ impl<'a> CallBinder<'a> {
         let Some(batch) = self.in_flight.take() else {
             return Err(BindError::UnexpectedIngest);
         };
-        let ingested =
-            validate_and_dedup_results(&batch.expected, results).map_err(|err| match err {
-                crate::observe::ObserveError::UnexpectedReadResult { id } => {
-                    BindError::UnexpectedReadResult { id }
-                }
-                crate::observe::ObserveError::MissingReadResult { id } => {
-                    BindError::MissingReadResult { id }
-                }
-                crate::observe::ObserveError::InconsistentReadResult { id } => {
-                    BindError::InconsistentReadResult { id }
-                }
-                _ => BindError::UnexpectedIngest,
-            })?;
+        let expected = match &batch {
+            InFlightBindBatch::Quotes { expected, .. }
+            | InFlightBindBatch::WritePins { expected, .. } => expected,
+        };
+        let ingested = validate_and_dedup_results(expected, results).map_err(|err| match err {
+            crate::observe::ObserveError::UnexpectedReadResult { id } => {
+                BindError::UnexpectedReadResult { id }
+            }
+            crate::observe::ObserveError::MissingReadResult { id } => {
+                BindError::MissingReadResult { id }
+            }
+            crate::observe::ObserveError::InconsistentReadResult { id } => {
+                BindError::InconsistentReadResult { id }
+            }
+            _ => BindError::UnexpectedIngest,
+        })?;
         for (id, outcome) in ingested {
             self.answered.insert(id, outcome);
         }
-        self.apply_quote_entries(batch.chain, &batch.entries);
+        match batch {
+            InFlightBindBatch::Quotes { chain, entries, .. } => {
+                self.apply_quote_entries(chain, &entries);
+            }
+            InFlightBindBatch::WritePins { chain, entries, .. } => {
+                self.apply_write_pin_entries(chain, &entries);
+            }
+        }
         Ok(())
     }
 
@@ -528,7 +610,7 @@ impl<'a> CallBinder<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "dispatches binding for one round intent without cloning binder tables"
+        reason = "dispatches atomic per-intent binding without cloning binder tables"
     )]
     fn bind_single_intent(
         &self,
@@ -541,64 +623,23 @@ impl<'a> CallBinder<'a> {
         blocked_map: &mut BTreeMap<IntentIndex, (DiagCode, String)>,
     ) -> Result<(), BindError> {
         let intent_idx = intent.index;
-        match &intent.kind {
+        let base_call_idx = calls.len();
+        let mut staged = StagedIntent::default();
+        let commit = match &intent.kind {
             IntentKind::Approve(spec) => {
-                let call_idx = next_call_index(calls)?;
-                let chain = self.infer_approval_chain(spec);
-                let calldata =
-                    encode_addr_u256_call(ERC20_APPROVE_SELECTOR, spec.spender, spec.amount);
-                let pins = self.lookup_pin_list(chain, spec.token);
-                approval_call_indices.insert((chain, spec.token, spec.spender), call_idx);
-                calls.push(BoundCall {
-                    index: call_idx,
-                    chain,
-                    intent: intent_idx,
-                    target: spec.token,
-                    value: U256::ZERO,
-                    calldata,
-                    bounds: Vec::new(),
-                    pins,
-                    approval: Some(*spec),
-                    verify: Vec::new(),
-                });
-                order.push(BoundUnit::Call(call_idx));
-                Ok(())
+                self.stage_approve_intent(intent_idx, spec, base_call_idx, &mut staged)?;
+                true
             }
             IntentKind::Revoke(spec) => {
-                let call_idx = next_call_index(calls)?;
-                let chain = self.infer_approval_chain(spec);
-                let (spender_arg, amount_arg) = match spec.standard {
-                    TokenStandard::Erc20 => (spec.spender, U256::ZERO),
-                    TokenStandard::Erc721 => (Address::ZERO, spec.amount),
-                };
-                let calldata =
-                    encode_addr_u256_call(ERC20_APPROVE_SELECTOR, spender_arg, amount_arg);
-                let pins = self.lookup_pin_list(chain, spec.token);
-                calls.push(BoundCall {
-                    index: call_idx,
-                    chain,
-                    intent: intent_idx,
-                    target: spec.token,
-                    value: U256::ZERO,
-                    calldata,
-                    bounds: Vec::new(),
-                    pins,
-                    approval: Some(ApprovalSpec {
-                        token: spec.token,
-                        spender: spender_arg,
-                        standard: spec.standard,
-                        amount: amount_arg,
-                    }),
-                    verify: Vec::new(),
-                });
-                order.push(BoundUnit::Call(call_idx));
-                Ok(())
+                self.stage_revoke_intent(intent_idx, spec, base_call_idx, &mut staged)?;
+                true
             }
             IntentKind::Transfer(transfer) => {
-                self.bind_transfer_intent(intent, transfer, calls, order, coverage)
+                self.bind_transfer_intent(intent, transfer, base_call_idx, &mut staged)?;
+                true
             }
-            IntentKind::StateOnly(_) => Ok(()),
-            IntentKind::Swap(_) => Err(BindError::SwapGroupsReserved),
+            IntentKind::StateOnly(_) => true,
+            IntentKind::Swap(_) => return Err(BindError::SwapGroupsReserved),
             IntentKind::Transition(_) => {
                 let Some(state) = self.transitions.get(&intent_idx) else {
                     return Err(BindError::UnknownIntent { index: intent_idx });
@@ -624,26 +665,95 @@ impl<'a> CallBinder<'a> {
                     intent,
                     state,
                     &scope,
+                    &quotes,
                     approval_call_indices,
-                    calls,
-                    order,
-                    coverage,
+                    base_call_idx,
+                    &mut staged,
                     blocked_map,
-                )
+                )?
             }
+        };
+        if commit {
+            staged.commit(calls, order, coverage, approval_call_indices);
         }
+        Ok(())
+    }
+
+    fn stage_approve_intent(
+        &self,
+        intent_idx: IntentIndex,
+        spec: &ApprovalSpec,
+        base_call_idx: usize,
+        staged: &mut StagedIntent,
+    ) -> Result<(), BindError> {
+        let call_idx = next_staged_call_index(base_call_idx, staged.calls.len())?;
+        let chain = self.infer_approval_chain(spec);
+        let calldata = encode_addr_u256_call(ERC20_APPROVE_SELECTOR, spec.spender, spec.amount);
+        let pins = self.lookup_pin_list(chain, spec.token);
+        staged
+            .approval_indices
+            .push(((chain, spec.token, spec.spender), call_idx));
+        staged.calls.push(BoundCall {
+            index: call_idx,
+            chain,
+            intent: intent_idx,
+            target: spec.token,
+            value: U256::ZERO,
+            calldata,
+            bounds: Vec::new(),
+            pins,
+            approval: Some(*spec),
+            verify: Vec::new(),
+        });
+        staged.order.push(BoundUnit::Call(call_idx));
+        Ok(())
+    }
+
+    fn stage_revoke_intent(
+        &self,
+        intent_idx: IntentIndex,
+        spec: &ApprovalSpec,
+        base_call_idx: usize,
+        staged: &mut StagedIntent,
+    ) -> Result<(), BindError> {
+        let call_idx = next_staged_call_index(base_call_idx, staged.calls.len())?;
+        let chain = self.infer_approval_chain(spec);
+        let (spender_arg, amount_arg) = match spec.standard {
+            TokenStandard::Erc20 => (spec.spender, U256::ZERO),
+            TokenStandard::Erc721 => (Address::ZERO, spec.amount),
+        };
+        let calldata = encode_addr_u256_call(ERC20_APPROVE_SELECTOR, spender_arg, amount_arg);
+        let pins = self.lookup_pin_list(chain, spec.token);
+        staged.calls.push(BoundCall {
+            index: call_idx,
+            chain,
+            intent: intent_idx,
+            target: spec.token,
+            value: U256::ZERO,
+            calldata,
+            bounds: Vec::new(),
+            pins,
+            approval: Some(ApprovalSpec {
+                token: spec.token,
+                spender: spender_arg,
+                standard: spec.standard,
+                amount: amount_arg,
+            }),
+            verify: Vec::new(),
+        });
+        staged.order.push(BoundUnit::Call(call_idx));
+        Ok(())
     }
 
     fn bind_transfer_intent(
         &self,
         intent: &Intent,
         transfer: &hpm_execution_ir::model::TransferIntent,
-        calls: &mut Vec<BoundCall>,
-        order: &mut Vec<BoundUnit>,
-        coverage: &mut Vec<BoundLegCoverage>,
+        base_call_idx: usize,
+        staged: &mut StagedIntent,
     ) -> Result<(), BindError> {
         let token = asset_address(transfer.asset).ok_or(BindError::NativeTransferReserved)?;
-        let call_idx = next_call_index(calls)?;
+        let call_idx = next_staged_call_index(base_call_idx, staged.calls.len())?;
         let chain = transfer.asset.chain;
         let calldata = encode_addr_u256_call(ERC20_TRANSFER_SELECTOR, transfer.to, transfer.amount);
         let pins = self.lookup_pin_list(chain, token);
@@ -664,7 +774,7 @@ impl<'a> CallBinder<'a> {
                 by: BoundSource::None,
             },
         ];
-        calls.push(BoundCall {
+        staged.calls.push(BoundCall {
             index: call_idx,
             chain,
             intent: intent.index,
@@ -676,9 +786,9 @@ impl<'a> CallBinder<'a> {
             approval: None,
             verify: Vec::new(),
         });
-        order.push(BoundUnit::Call(call_idx));
+        staged.order.push(BoundUnit::Call(call_idx));
         if !intent.inputs.is_empty() {
-            coverage.push(BoundLegCoverage {
+            staged.coverage.push(BoundLegCoverage {
                 intent: intent.index,
                 unit: BoundUnit::Call(call_idx),
                 asset: transfer.asset,
@@ -688,50 +798,52 @@ impl<'a> CallBinder<'a> {
         Ok(())
     }
 
+    /// Stages all calls, bounds, pins, verify read-backs, and coverage for one transition intent.
+    /// Returns `Ok(true)` iff EVERY call and `verify` bound cleanly; returns `Ok(false)` after
+    /// recording the block reason in `blocked_map` so callers discard all staged state atomically.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodes all calls, bounds, pins, and verify read-backs for one transition intent"
+        reason = "stages all calls, bounds, pins, and verify read-backs for one transition intent atomically"
     )]
     fn bind_transition_calls(
         &self,
         intent: &Intent,
         state: &BoundTransitionState<'_>,
         scope: &Scope<'_>,
+        quotes: &ReadValues,
         approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
-        calls: &mut Vec<BoundCall>,
-        order: &mut Vec<BoundUnit>,
-        coverage: &mut Vec<BoundLegCoverage>,
+        base_call_idx: usize,
+        staged: &mut StagedIntent,
         blocked_map: &mut BTreeMap<IntentIndex, (DiagCode, String)>,
-    ) -> Result<(), BindError> {
+    ) -> Result<bool, BindError> {
         let call_count = state.action.calls.len();
         let mut first_call_idx: Option<u16> = None;
 
         for (pos, call_spec) in state.action.calls.iter().enumerate() {
-            let call_idx = next_call_index(calls)?;
+            let call_idx = next_staged_call_index(base_call_idx, staged.calls.len())?;
             if first_call_idx.is_none() {
                 first_call_idx = Some(call_idx);
             }
 
             let (target, pins) = match resolve_call_target_and_pins(
                 &call_spec.call,
-                state.provider,
-                state.chain,
+                state,
                 scope,
                 self.obs,
-                &self.verified_code,
+                &self.verified_pins,
             ) {
                 Ok(pair) => pair,
                 Err(reason) => {
                     blocked_map.insert(state.intent, (DiagCode::E6101, reason));
-                    return Ok(());
+                    return Ok(false);
                 }
             };
 
-            let calldata = match eval_call_calldata(call_spec, state, scope)? {
+            let calldata = match eval_call_calldata(call_spec, state, scope, quotes)? {
                 Ok(bytes) => bytes,
                 Err((code, reason)) => {
                     blocked_map.insert(state.intent, (code, reason));
-                    return Ok(());
+                    return Ok(false);
                 }
             };
 
@@ -760,12 +872,18 @@ impl<'a> CallBinder<'a> {
             }
 
             let verify = if pos.saturating_add(1) == call_count {
-                eval_verifies(state, scope)?
+                match eval_verifies(state, scope, quotes, self.obs, &self.verified_pins)? {
+                    Ok(specs) => specs,
+                    Err((code, reason)) => {
+                        blocked_map.insert(state.intent, (code, reason));
+                        return Ok(false);
+                    }
+                }
             } else {
                 Vec::new()
             };
 
-            calls.push(BoundCall {
+            staged.calls.push(BoundCall {
                 index: call_idx,
                 chain: state.chain,
                 intent: state.intent,
@@ -777,7 +895,7 @@ impl<'a> CallBinder<'a> {
                 approval: None,
                 verify,
             });
-            order.push(BoundUnit::Call(call_idx));
+            staged.order.push(BoundUnit::Call(call_idx));
         }
 
         if let Some(unit_idx) = first_call_idx
@@ -785,7 +903,7 @@ impl<'a> CallBinder<'a> {
             && let Some(flow) = state.resolved.consumes.first()
             && let Some(amount) = state.plan.amount
         {
-            coverage.push(BoundLegCoverage {
+            staged.coverage.push(BoundLegCoverage {
                 intent: state.intent,
                 unit: BoundUnit::Call(unit_idx),
                 asset: flow.asset,
@@ -793,7 +911,7 @@ impl<'a> CallBinder<'a> {
             });
         }
 
-        Ok(())
+        Ok(true)
     }
 
     fn plan_quote_batch_for_chain(&mut self, chain: Chain) -> Option<ReadBatch> {
@@ -832,7 +950,7 @@ impl<'a> CallBinder<'a> {
             if !batch_calls.is_empty() {
                 let expected: BTreeSet<ReadCallId> = batch_calls.keys().copied().collect();
                 let calls: Vec<ReadCall> = batch_calls.into_values().collect();
-                self.in_flight = Some(InFlightBindBatch {
+                self.in_flight = Some(InFlightBindBatch::Quotes {
                     chain,
                     expected,
                     entries,
@@ -870,7 +988,6 @@ impl<'a> CallBinder<'a> {
         let Some(quote_spec) = state.action.quotes.get(quote_idx) else {
             return;
         };
-        state.remaining_quotes.retain(|&idx| idx != quote_idx);
 
         // Propagate any already-unavailable quote dependency.
         let mut deps = BTreeSet::new();
@@ -879,6 +996,7 @@ impl<'a> CallBinder<'a> {
             if let Some(entry) = state.resolved_quotes.get(dep)
                 && let Some(reason) = read_entry_unavailable_reason(entry)
             {
+                state.remaining_quotes.retain(|&idx| idx != quote_idx);
                 state.resolved_quotes.insert(
                     String::from(quote_spec.name.as_str()),
                     ReadEntry::Single(Observed::Unavailable(reason)),
@@ -903,63 +1021,70 @@ impl<'a> CallBinder<'a> {
             plan: state.plan,
         };
         let scope = ctx.to_scope();
-        match prepare_provider_call(
+        let (target, eth_call, requirement) = match prepare_call_and_pin(
             &quote_spec.call,
             state.provider,
             chain,
             &scope,
             &state.res_obs.reads,
-            None,
+            &state.read_call_ids,
         ) {
+            Ok(triple) => triple,
             Err(reason) => {
+                state.remaining_quotes.retain(|&idx| idx != quote_idx);
                 state.resolved_quotes.insert(
                     String::from(quote_spec.name.as_str()),
                     ReadEntry::Single(Observed::Unavailable(reason)),
                 );
                 *resolved_inline = true;
+                return;
             }
-            Ok(prep) => {
-                let already_pinned = self
-                    .obs
-                    .chains
-                    .get(&chain)
-                    .is_some_and(|co| co.code.contains_key(&prep.target))
-                    || self.verified_code.contains_key(&(chain, prep.target));
+        };
 
-                if !self.answered.contains_key(&prep.eth_call.id) {
-                    batch_calls.entry(prep.eth_call.id).or_insert(prep.eth_call);
-                }
-                let code_call_id = if !already_pinned && let Some(code_call) = prep.code_call {
-                    let id = code_call.id;
-                    if !self.answered.contains_key(&id) {
-                        batch_calls.entry(id).or_insert(code_call);
-                    }
-                    Some(id)
-                } else {
-                    None
-                };
-                let impl_check = if !already_pinned
-                    && let Some((impl_addr, impl_id, impl_code_call)) = prep.impl_code_call
-                {
-                    let id = impl_code_call.id;
-                    if !self.answered.contains_key(&id) {
-                        batch_calls.entry(id).or_insert(impl_code_call);
-                    }
-                    Some((impl_addr, impl_id, id))
-                } else {
-                    None
-                };
+        let already_pinned = lookup_verified_pin(
+            self.obs,
+            &self.verified_pins,
+            &state.block,
+            target,
+            &requirement,
+            state.provider,
+        )
+        .is_some();
 
-                entries.push(PendingBindQuote {
-                    intent: intent_idx,
-                    quote_idx,
-                    target: prep.target,
-                    eth_call_id: prep.eth_call_id,
-                    code_call_id,
-                    impl_check,
-                });
-            }
+        if !already_pinned
+            && !enqueue_pin_reads_or_record(
+                &state.block,
+                target,
+                &requirement,
+                state.provider,
+                &self.answered,
+                self.metamorphic,
+                &mut self.verified_pins,
+                None,
+                batch_calls,
+            )
+        {
+            state.remaining_quotes.retain(|&idx| idx != quote_idx);
+            state.resolved_quotes.insert(
+                String::from(quote_spec.name.as_str()),
+                ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
+            );
+            *resolved_inline = true;
+            return;
         }
+
+        let eth_call_id = eth_call.id;
+        if !self.answered.contains_key(&eth_call_id) {
+            batch_calls.entry(eth_call_id).or_insert(eth_call);
+        }
+
+        entries.push(PendingBindQuote {
+            intent: intent_idx,
+            quote_idx,
+            target,
+            requirement,
+            eth_call_id,
+        });
     }
 
     fn apply_quote_entries(&mut self, chain: Chain, entries: &[PendingBindQuote]) {
@@ -971,57 +1096,192 @@ impl<'a> CallBinder<'a> {
                 continue;
             };
 
-            let already_pinned = self
-                .obs
-                .chains
-                .get(&chain)
-                .is_some_and(|co| co.code.contains_key(&entry.target))
-                || self.verified_code.contains_key(&(chain, entry.target));
+            let already_pinned = lookup_verified_pin(
+                self.obs,
+                &self.verified_pins,
+                &state.block,
+                entry.target,
+                &entry.requirement,
+                state.provider,
+            )
+            .is_some();
 
             if !already_pinned {
-                let quotes_val = ReadValues::from(copy_read_map(&state.resolved_quotes));
-                let ctx = ActionScopeCtx {
-                    holder: state.holder,
-                    block: &state.block,
-                    max_slippage_bps: self.max_slippage_bps,
-                    desired: state.desired,
-                    attrs: &state.attrs,
-                    contracts: &state.contracts,
-                    deployments: &state.deployments,
-                    reads: &state.res_obs.reads,
-                    quotes: Some(&quotes_val),
-                    vars: None,
-                    plan: state.plan,
-                };
-                let scope = ctx.to_scope();
-                let ok = verify_call_pin(
-                    &quote_spec.call,
+                match evaluate_pin_step(
+                    &entry.requirement,
                     state.provider,
                     chain,
                     entry.target,
-                    entry.code_call_id,
-                    entry.impl_check.as_ref(),
                     &self.answered,
-                    &scope,
-                    &state.read_call_ids,
                     self.metamorphic,
-                    &mut self.verified_code,
-                );
-                if !ok {
-                    state.resolved_quotes.insert(
-                        String::from(quote_spec.name.as_str()),
-                        ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
-                    );
-                    continue;
+                ) {
+                    PinStepOutcome::NeedReads(_) => continue,
+                    PinStepOutcome::Failed => {
+                        state.remaining_quotes.retain(|&idx| idx != entry.quote_idx);
+                        state.resolved_quotes.insert(
+                            String::from(quote_spec.name.as_str()),
+                            ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
+                        );
+                        continue;
+                    }
+                    PinStepOutcome::Verified(verified) => {
+                        record_verified_pin(
+                            &state.block,
+                            entry.target,
+                            &entry.requirement,
+                            *verified,
+                            &mut self.verified_pins,
+                            None,
+                        );
+                    }
                 }
             }
 
+            state.remaining_quotes.retain(|&idx| idx != entry.quote_idx);
             let decoded =
                 decode_call_outcome(self.answered.get(&entry.eth_call_id), &quote_spec.call.call);
             state.resolved_quotes.insert(
                 String::from(quote_spec.name.as_str()),
                 ReadEntry::Single(decoded),
             );
+        }
+    }
+
+    fn plan_write_pin_batch_for_chain(&mut self, chain: Chain) -> Option<ReadBatch> {
+        let block = self.obs.block(chain).copied()?;
+        let EvaluatedPreconditions {
+            vars: evaluated_vars,
+            blocked: blocked_map,
+        } = self.evaluate_late_preconditions();
+
+        let mut batch_calls: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
+        let mut entries: Vec<PendingWritePin> = Vec::new();
+        let mut seen_keys: BTreeSet<VerifiedPinKey> = BTreeSet::new();
+        let empty_vars = BTreeMap::new();
+
+        for &intent_idx in &self.round.order {
+            if blocked_map.contains_key(&intent_idx) {
+                continue;
+            }
+            let Some(state) = self.transitions.get(&intent_idx) else {
+                continue;
+            };
+            if state.chain != chain {
+                continue;
+            }
+            let vars = evaluated_vars.get(&intent_idx).unwrap_or(&empty_vars);
+            let quotes = ReadValues::from(copy_read_map(&state.resolved_quotes));
+            let ctx = ActionScopeCtx {
+                holder: state.holder,
+                block: &state.block,
+                max_slippage_bps: self.max_slippage_bps,
+                desired: state.desired,
+                attrs: &state.attrs,
+                contracts: &state.contracts,
+                deployments: &state.deployments,
+                reads: &state.res_obs.reads,
+                quotes: Some(&quotes),
+                vars: Some(vars),
+                plan: state.plan,
+            };
+            let scope = ctx.to_scope();
+            for call_spec in &state.action.calls {
+                schedule_write_pin_check(
+                    intent_idx,
+                    &call_spec.call,
+                    state,
+                    &scope,
+                    self.obs,
+                    &self.answered,
+                    self.metamorphic,
+                    &mut self.verified_pins,
+                    &mut self.failed_pins,
+                    &mut seen_keys,
+                    &mut batch_calls,
+                    &mut entries,
+                );
+            }
+            for ver in &state.action.verifies {
+                schedule_write_pin_check(
+                    intent_idx,
+                    &ver.call,
+                    state,
+                    &scope,
+                    self.obs,
+                    &self.answered,
+                    self.metamorphic,
+                    &mut self.verified_pins,
+                    &mut self.failed_pins,
+                    &mut seen_keys,
+                    &mut batch_calls,
+                    &mut entries,
+                );
+            }
+        }
+
+        if batch_calls.is_empty() {
+            return None;
+        }
+        let expected: BTreeSet<ReadCallId> = batch_calls.keys().copied().collect();
+        let calls: Vec<ReadCall> = batch_calls.into_values().collect();
+        self.in_flight = Some(InFlightBindBatch::WritePins {
+            chain,
+            expected,
+            entries,
+        });
+        Some(ReadBatch {
+            chain,
+            block,
+            calls,
+        })
+    }
+
+    fn apply_write_pin_entries(&mut self, chain: Chain, entries: &[PendingWritePin]) {
+        for entry in entries {
+            let Some(state) = self.transitions.get(&entry.intent) else {
+                continue;
+            };
+            let key = VerifiedPinKey::new(
+                &state.block,
+                entry.target,
+                copy_pin_requirement(&entry.requirement),
+            );
+            if lookup_verified_pin(
+                self.obs,
+                &self.verified_pins,
+                &state.block,
+                entry.target,
+                &entry.requirement,
+                state.provider,
+            )
+            .is_some()
+                || self.failed_pins.contains(&key)
+            {
+                continue;
+            }
+            match evaluate_pin_step(
+                &entry.requirement,
+                state.provider,
+                chain,
+                entry.target,
+                &self.answered,
+                self.metamorphic,
+            ) {
+                PinStepOutcome::NeedReads(_) => {}
+                PinStepOutcome::Failed => {
+                    self.failed_pins.insert(key);
+                }
+                PinStepOutcome::Verified(verified) => {
+                    record_verified_pin(
+                        &state.block,
+                        entry.target,
+                        &entry.requirement,
+                        *verified,
+                        &mut self.verified_pins,
+                        None,
+                    );
+                }
+            }
         }
     }
 
@@ -1049,11 +1309,9 @@ impl<'a> CallBinder<'a> {
 
     fn lookup_pin_list(&self, chain: Chain, addr: Address) -> Vec<(Address, CodeIdentity)> {
         self.obs
-            .chains
-            .get(&chain)
-            .and_then(|co| co.code.get(&addr))
-            .or_else(|| self.verified_code.get(&(chain, addr)))
-            .map_or_else(Vec::new, |pin| vec![(addr, copy_code_identity(pin))])
+            .block(chain)
+            .and_then(|block| strongest_verified_code(self.obs, &self.verified_pins, block, addr))
+            .map_or_else(Vec::new, |pin| vec![(addr, pin)])
     }
 }
 
@@ -1255,19 +1513,109 @@ fn eval_action_vars(
     (vars, failures)
 }
 
-fn resolve_call_target_and_pins(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "schedules write/verify pin verification reads without cloning binder tables"
+)]
+fn schedule_write_pin_check(
+    intent_idx: IntentIndex,
     call: &crate::provider::ProviderCall,
-    provider: &CompiledProvider,
-    chain: Chain,
+    state: &BoundTransitionState<'_>,
     scope: &Scope<'_>,
     obs: &ObservedState,
-    verified_code: &BTreeMap<(Chain, Address), CodeIdentity>,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    metamorphic: MetamorphicPolicy,
+    verified_pins: &mut BTreeMap<VerifiedPinKey, CodeIdentity>,
+    failed_pins: &mut BTreeSet<VerifiedPinKey>,
+    seen_keys: &mut BTreeSet<VerifiedPinKey>,
+    batch_calls: &mut BTreeMap<ReadCallId, ReadCall>,
+    entries: &mut Vec<PendingWritePin>,
+) {
+    let Ok(target) = resolve_call_target_address(
+        call,
+        state.provider,
+        state.chain,
+        scope,
+        &state.res_obs.reads,
+        None,
+    ) else {
+        return;
+    };
+    let Ok(requirement) = resolve_pin_requirement(
+        call,
+        state.provider,
+        state.chain,
+        target,
+        scope,
+        &state.read_call_ids,
+    ) else {
+        return;
+    };
+    let key = VerifiedPinKey::new(&state.block, target, copy_pin_requirement(&requirement));
+    if lookup_verified_pin(
+        obs,
+        verified_pins,
+        &state.block,
+        target,
+        &requirement,
+        state.provider,
+    )
+    .is_some()
+        || failed_pins.contains(&key)
+        || !seen_keys.insert(copy_verified_pin_key(&key))
+    {
+        return;
+    }
+
+    match evaluate_pin_step(
+        &requirement,
+        state.provider,
+        state.chain,
+        target,
+        answered,
+        metamorphic,
+    ) {
+        PinStepOutcome::Failed => {
+            failed_pins.insert(key);
+        }
+        PinStepOutcome::Verified(verified) => {
+            record_verified_pin(
+                &state.block,
+                target,
+                &requirement,
+                *verified,
+                verified_pins,
+                None,
+            );
+        }
+        PinStepOutcome::NeedReads(pin_reads) => {
+            for rc in pin_reads {
+                if !answered.contains_key(&rc.id) {
+                    batch_calls.entry(rc.id).or_insert(rc);
+                }
+            }
+            entries.push(PendingWritePin {
+                intent: intent_idx,
+                target,
+                requirement,
+            });
+        }
+    }
+}
+
+fn resolve_call_target_and_pins(
+    call: &crate::provider::ProviderCall,
+    state: &BoundTransitionState<'_>,
+    scope: &Scope<'_>,
+    obs: &ObservedState,
+    verified_pins: &BTreeMap<VerifiedPinKey, CodeIdentity>,
 ) -> Result<(Address, Vec<(Address, CodeIdentity)>), String> {
-    match &call.target {
+    let target = match &call.target {
         None => {
-            let resolved = provider
+            let resolved = state
+                .provider
                 .namespaces
-                .resolve(call.namespace.as_str(), chain, call.call.span)
+                .resolve(call.namespace.as_str(), state.chain, call.call.span)
                 .map_err(|d| d.message)?;
             let CallNamespace::Contract(contract) = resolved else {
                 return Err(format!(
@@ -1275,56 +1623,76 @@ fn resolve_call_target_and_pins(
                     call.namespace
                 ));
             };
-            let mut pins = Vec::new();
-            if let ContractSource::VerifiedHash {
-                contract_id,
-                expected_codehash,
-                ..
-            } = &contract.source
-            {
-                pins.push((
-                    contract.address,
-                    CodeIdentity::Manifest {
-                        id: String::from(contract_id.as_str()),
-                        codehash: *expected_codehash,
-                    },
+            contract.address
+        }
+        Some(target_expr) => match eval(target_expr, scope) {
+            Ok(RecipeValue::Address(addr)) => addr,
+            Ok(RecipeValue::Asset(asset)) => asset_address(asset)
+                .ok_or_else(|| String::from("native asset cannot be a dynamic call target"))?,
+            Ok(_) => {
+                return Err(String::from(
+                    "dynamic call target did not evaluate to address",
                 ));
             }
-            Ok((contract.address, pins))
-        }
-        Some(target_expr) => {
-            let target = match eval(target_expr, scope) {
-                Ok(RecipeValue::Address(addr)) => addr,
-                Ok(RecipeValue::Asset(asset)) => asset_address(asset)
-                    .ok_or_else(|| String::from("native asset cannot be a dynamic call target"))?,
-                Ok(_) => {
-                    return Err(String::from(
-                        "dynamic call target did not evaluate to address",
-                    ));
-                }
-                Err(err) => return Err(err.to_string()),
-            };
-            let pin = obs
-                .chains
-                .get(&chain)
-                .and_then(|co| co.code.get(&target))
-                .or_else(|| verified_code.get(&(chain, target)))
-                .ok_or_else(|| {
-                    format!("missing verified code pin for target {target} on {chain}")
-                })?;
-            let mut pins = vec![(target, copy_code_identity(pin))];
-            if let CodeIdentity::Clone { implementation } = pin
-                && let Some(impl_pin) = obs
-                    .chains
-                    .get(&chain)
-                    .and_then(|co| co.code.get(implementation))
-                    .or_else(|| verified_code.get(&(chain, *implementation)))
-            {
-                pins.push((*implementation, copy_code_identity(impl_pin)));
-            }
-            Ok((target, pins))
-        }
+            Err(err) => return Err(err.to_string()),
+        },
+    };
+
+    let requirement = resolve_pin_requirement(
+        call,
+        state.provider,
+        state.chain,
+        target,
+        scope,
+        &state.read_call_ids,
+    )
+    .map_err(|reason| {
+        format!(
+            "code pin requirement unavailable ({reason:?}) for target {target} on {}",
+            state.chain
+        )
+    })?;
+
+    let pin = lookup_verified_pin(
+        obs,
+        verified_pins,
+        &state.block,
+        target,
+        &requirement,
+        state.provider,
+    )
+    .ok_or_else(|| {
+        format!(
+            "missing or unsatisfied code pin ({requirement:?}) for target {target} on {}",
+            state.chain
+        )
+    })?;
+
+    let mut pins = vec![(target, pin)];
+    if let PinRequirement::CloneOf {
+        impl_address,
+        impl_id,
+    } = &requirement
+    {
+        let impl_req = PinRequirement::Manifest(String::from(impl_id.as_str()));
+        let impl_pin = lookup_verified_pin(
+            obs,
+            verified_pins,
+            &state.block,
+            *impl_address,
+            &impl_req,
+            state.provider,
+        )
+        .ok_or_else(|| {
+            format!(
+                "missing verified implementation manifest pin `{impl_id}` for {impl_address} on {}",
+                state.chain
+            )
+        })?;
+        pins.push((*impl_address, impl_pin));
     }
+
+    Ok((target, pins))
 }
 
 struct EvaluatedPreconditions {
@@ -1485,47 +1853,59 @@ fn eval_bound_kind(
 fn eval_verifies(
     state: &BoundTransitionState<'_>,
     scope: &Scope<'_>,
-) -> Result<Vec<ReadBackSpec>, BindError> {
+    quotes: &ReadValues,
+    obs: &ObservedState,
+    verified_pins: &BTreeMap<VerifiedPinKey, CodeIdentity>,
+) -> Result<Result<Vec<ReadBackSpec>, (DiagCode, String)>, BindError> {
     let mut specs = Vec::with_capacity(state.action.verifies.len());
     for ver in &state.action.verifies {
-        let target = if let Some(expr) = &ver.call.target {
-            match eval(expr, scope)? {
-                RecipeValue::Address(a) => a,
-                RecipeValue::Asset(a) => {
-                    asset_address(a).ok_or(BindError::Recipe(RecipeError::NativeAsset))?
-                }
-                _ => {
-                    return Err(BindError::InvalidBound {
-                        field: "verify.target",
-                    });
-                }
+        let (target, _) =
+            match resolve_call_target_and_pins(&ver.call, state, scope, obs, verified_pins) {
+                Ok(pair) => pair,
+                Err(reason) => return Ok(Err((DiagCode::E6101, reason))),
+            };
+        let calldata = match eval(&ver.call.call, scope) {
+            Ok(RecipeValue::Call(bytes)) => bytes,
+            Ok(_) => {
+                return Err(BindError::InvalidBound {
+                    field: "verify.call",
+                });
             }
-        } else {
-            let resolved = state
-                .provider
-                .namespaces
-                .resolve(ver.call.namespace.as_str(), state.chain, ver.call.call.span)
-                .map_err(|_| BindError::InvalidBound {
-                    field: "verify.target",
-                })?;
-            match resolved {
-                CallNamespace::Contract(c) => c.address,
-                CallNamespace::Interface { .. } => {
-                    return Err(BindError::InvalidBound {
-                        field: "verify.target",
-                    });
-                }
+            Err(err @ RecipeError::Unavailable { .. }) => {
+                let reason =
+                    recipe_error_to_unavailable(&err, &state.res_obs.reads, Some(quotes), None);
+                let code = if reason == UnavailableReason::CodePin {
+                    DiagCode::E6101
+                } else {
+                    DiagCode::E6001
+                };
+                return Ok(Err((
+                    code,
+                    format!("verify `{}` unavailable ({err})", ver.name),
+                )));
             }
-        };
-        let RecipeValue::Call(calldata) = eval(&ver.call.call, scope)? else {
-            return Err(BindError::InvalidBound {
-                field: "verify.call",
-            });
+            Err(err) => return Err(BindError::Recipe(err)),
         };
         let expect_expr = match &ver.expected {
             VerifyExpectation::Equals(expr) | VerifyExpectation::AtLeast(expr) => expr,
         };
-        let expect = eval(expect_expr, scope)?.into_abi()?;
+        let expect = match eval(expect_expr, scope) {
+            Ok(val) => val.into_abi()?,
+            Err(err @ RecipeError::Unavailable { .. }) => {
+                let reason =
+                    recipe_error_to_unavailable(&err, &state.res_obs.reads, Some(quotes), None);
+                let code = if reason == UnavailableReason::CodePin {
+                    DiagCode::E6101
+                } else {
+                    DiagCode::E6001
+                };
+                return Ok(Err((
+                    code,
+                    format!("verify `{}` expectation unavailable ({err})", ver.name),
+                )));
+            }
+            Err(err) => return Err(BindError::Recipe(err)),
+        };
         let reason = match eval(&ver.reason, scope)? {
             RecipeValue::Text(text) => text,
             _ => String::from(ver.name.as_str()),
@@ -1538,39 +1918,40 @@ fn eval_verifies(
             reason,
         });
     }
-    Ok(specs)
+    Ok(Ok(specs))
 }
 
 fn eval_call_calldata(
     call_spec: &crate::provider::ActionCallSpec,
     state: &BoundTransitionState<'_>,
     scope: &Scope<'_>,
+    quotes: &ReadValues,
 ) -> Result<Result<alloy_primitives::Bytes, (DiagCode, String)>, BindError> {
     match eval(&call_spec.call.call, scope) {
         Ok(RecipeValue::Call(bytes)) => Ok(Ok(bytes)),
         Ok(_) => Err(BindError::InvalidBound {
             field: "call.calldata",
         }),
-        Err(RecipeError::Unavailable { what }) => {
-            let is_code_pin = what
-                .strip_prefix("quote.")
-                .and_then(|q| state.resolved_quotes.get(q))
-                .and_then(read_entry_unavailable_reason)
-                == Some(UnavailableReason::CodePin);
-            let code = if is_code_pin {
+        Err(err @ RecipeError::Unavailable { .. }) => {
+            let reason =
+                recipe_error_to_unavailable(&err, &state.res_obs.reads, Some(quotes), None);
+            let code = if reason == UnavailableReason::CodePin {
                 DiagCode::E6101
             } else {
                 DiagCode::E6001
             };
             Ok(Err((
                 code,
-                format!("call `{}` unavailable ({what})", call_spec.name),
+                format!("call `{}` unavailable ({err})", call_spec.name),
             )))
         }
         Err(err) => Err(BindError::Recipe(err)),
     }
 }
 
-fn next_call_index(calls: &[BoundCall]) -> Result<u16, BindError> {
-    u16::try_from(calls.len()).map_err(|_| BindError::CallLimitExceeded)
+fn next_staged_call_index(committed_len: usize, staged_len: usize) -> Result<u16, BindError> {
+    committed_len
+        .checked_add(staged_len)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or(BindError::CallLimitExceeded)
 }
