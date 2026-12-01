@@ -1,5 +1,6 @@
 /*
- * hpm docs theme for Vocs 2.14.1, built on the Glacier Ledger palette.
+ * hpm docs theme for Vocs 2.14.1, unified with the Glacier Ledger Gonuova Dusk-Plum x
+ * Poppy-Vermilion x Lonser Boxy Architecture x Alpine Sunset Glass visual language.
  *
  * Vocs loads this file (docs/pages/_root.css) and Vite bundles it after the Vocs stylesheet.
  * Every rule in Vocs' main stylesheet sits in a cascade layer, so the plain rules below win
@@ -11,9 +12,6 @@
  * neither switch: Vocs' stylesheet flips them on :root, for a dark OS and for [data-vocs-theme].
  * `cargo run -p xtask -- docs check` lints this file; `docs assemble` checks the built site,
  * those switches included.
- *
- * The look: no gradients, no boxed tables, quiet inline code, prose at a readable measure,
- * and table rows with room to breathe.
  */
 @import '../glacier-tokens.generated.css';
 
@@ -23,13 +21,12 @@
   --vocs-background-color-primary: var(--gl-canvas);
   --vocs-background-color-surface: var(--gl-surface);
   --vocs-background-color-surfaceMuted: var(--gl-well);
-  /* Like Vocs: the tint equals the page in light and sits one step above the sheet in dark. */
-  --vocs-background-color-surfaceTint: light-dark(var(--gl-canvas), var(--gl-raised));
-  --vocs-background-color-code-block: var(--gl-canvas);
+  --vocs-background-color-surfaceTint: light-dark(var(--gl-well), var(--gl-raised));
+  --vocs-background-color-code-block: var(--gl-surface);
   /* The quiet literal wash: ink at 5.5% in light and 7.5% in dark, visible on every surface. */
   --vocs-background-color-inline-code: light-dark(
-    color-mix(in oklab, var(--gl-ink) 5.5%, transparent),
-    color-mix(in oklab, var(--gl-ink) 7.5%, transparent)
+    color-mix(in oklch, var(--gl-ink) 5.5%, transparent),
+    color-mix(in oklch, var(--gl-ink) 7.5%, transparent)
   );
   --vocs-background-color-code-highlighted: var(--gl-signal-wash);
   /* The OpenAPI deep-link flash, a Vocs grey under 3.5:1 behind secondary text, as that wash. */
@@ -38,12 +35,16 @@
   --vocs-text-color-primary: var(--gl-ink);
   --vocs-text-color-heading: var(--gl-ink);
   --vocs-text-color-link: var(--gl-ink);
-  --vocs-text-color-link-hover: var(--gl-ink-2);
+  --vocs-text-color-link-hover: light-dark(var(--gl-ember-ink), var(--gl-glacier));
   --vocs-text-color-secondary: var(--gl-ink-2);
   --vocs-text-color-quote: var(--gl-ink-2);
   --vocs-text-color-muted: var(--gl-ink-3);
 
-  /* Status text on Vocs badges (OpenAPI methods, response codes, "Required"). Tints stay Vocs'. */
+  /* Status text & semantic tints on Vocs badges (OpenAPI methods, response codes, "Required"). */
+  --vocs-color-blue: var(--gl-signal-ink);
+  --vocs-color-green: var(--gl-lagoon-ink);
+  --vocs-color-yellow: var(--gl-saffron-ink);
+  --vocs-color-red: var(--gl-ember-ink);
   --vocs-color-info: var(--gl-signal-ink);
   --vocs-color-success: var(--gl-lagoon-ink);
   --vocs-color-warning: var(--gl-saffron-ink);
@@ -59,6 +60,10 @@
   --vocs-leading-h3: 1.25;
   --vocs-leading-table: 1.6;
   --vocs-text-code-block: 13px;
+
+  caret-color: var(--gl-signal-ink);
+  accent-color: var(--gl-glacier);
+  scrollbar-color: var(--gl-line-control) transparent;
 }
 
 /* Table text is 15px from tablet up; phones keep the Vocs default of 14px. */
@@ -68,7 +73,40 @@
   }
 }
 
-/* 2. Chrome --------------------------------------------------------------------------------- */
+::selection {
+  background-color: var(--gl-signal-wash);
+  color: var(--gl-ink);
+}
+
+html {
+  background-color: var(--gl-canvas);
+}
+
+/* 2. Chrome: Alpine Sunset Glass topbar, warm recessed sidebar, warm paper canvas ----------- */
+
+/* Frosted glass topbar with crisp Lonser architectural hairline across all viewports. */
+[data-v-gutter-top] {
+  background-color: color-mix(in oklch, var(--gl-canvas) 84%, transparent);
+  backdrop-filter: blur(14px) saturate(135%);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
+  border-bottom: 1px solid var(--gl-line-hair);
+}
+
+[data-v-gutter-logo] {
+  background-color: var(--gl-well);
+  border-bottom: 1px solid var(--gl-line-hair);
+  border-right: 1px solid var(--gl-line-hair);
+}
+
+[data-v-gutter-left] {
+  background-color: var(--gl-well);
+}
+
+[data-v-surface-bg] {
+  background-color: var(--gl-canvas);
+  border-top-width: 0;
+  border-top-left-radius: 0;
+}
 
 /*
  * Vocs draws two gradient fades around the sidebar nav (Layout.client.tsx: data-v-sidebar-curtain
@@ -81,18 +119,30 @@
   display: none;
 }
 
-/* The active row keeps its accent text (Vocs `text-accent8!`) without the tinted pill. */
+/* Active sidebar row: boxy dusk-plum / poppy-coral highlight + Vocs accent8 text. */
 [data-v-sidebar-item][data-active] {
-  background-color: transparent;
-  font-weight: 500;
+  background-color: light-dark(
+    color-mix(in oklch, var(--gl-glacier) 8%, transparent),
+    color-mix(in oklch, var(--gl-glacier) 14%, transparent)
+  );
+  border-radius: 0.375rem;
+  font-weight: 600;
 }
 
 [data-v-sidebar-footer-content] {
-  border-top: 1px solid var(--vocs-border-color-primary);
+  background-color: var(--gl-well);
+  border-top: 1px solid var(--gl-line-hair);
   padding-top: 0.5rem;
 }
 
-/* Pager links stay plain text on every width; Vocs boxes them on small screens. */
+/* Active topnav tab speaks in poppy-vermilion (light) and luminous poppy-coral (dark). */
+a[data-v-active='true'] {
+  border-bottom-color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  color: var(--gl-ink);
+  font-weight: 600;
+}
+
+/* Pager links stay clean on every width; crisp boxy hover accent. */
 [data-v-pagination] a {
   border-width: 0;
   padding: 0;
@@ -106,7 +156,7 @@ a[data-v-active][target='_blank'] > svg {
   color: var(--vocs-text-color-muted);
 }
 
-/* 3. Prose ---------------------------------------------------------------------------------- */
+/* 3. Prose & Boxy Code Blocks --------------------------------------------------------------- */
 
 /* Sections are separated by space (Vocs keeps its mt-10 gap), not by a hairline. */
 article[data-v-content] > h2[data-v] {
@@ -119,12 +169,41 @@ article[data-v-content] > :is(p, ul, ol, blockquote) {
   max-width: 68ch;
 }
 
+/* Editorial prose links: dusk-plum ink with warm poppy-vermilion/coral underline & hover. */
+article[data-v-content] a[data-v],
+article[data-v-content] [data-v-link] {
+  text-decoration-color: color-mix(
+    in oklch,
+    light-dark(var(--gl-ember-ink), var(--gl-glacier)) 52%,
+    var(--gl-line-hair)
+  );
+  text-underline-offset: 3px;
+}
+
+article[data-v-content] a[data-v]:hover,
+article[data-v-content] [data-v-link]:hover {
+  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  text-decoration-color: currentColor;
+  text-decoration-style: solid;
+}
+
+/* Lonser boxy code blocks: crisp alabaster / dusk-plum surface with specular top edge. */
+pre[data-v] {
+  background-color: var(--gl-surface);
+  border: 1px solid var(--gl-line-hair);
+  border-radius: 0.5rem;
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklch, var(--gl-raised) 65%, transparent),
+    0 1px 2px color-mix(in oklch, var(--gl-glacier-field) 5%, transparent);
+}
+
 /* 4. Inline code ---------------------------------------------------------------------------- */
 
 /* A literal is a quiet tint, not a chip. */
 article[data-v-content] :not(pre) > code[data-v] {
   border-width: 0;
-  padding: 0.1em 0.25em;
+  border-radius: 0.25rem;
+  padding: 0.1em 0.3em;
   font-weight: 400;
 }
 
@@ -334,13 +413,13 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   }
 }
 
-/* 6. Components ----------------------------------------------------------------------------- */
+/* 6. Components & OpenAPI Surfaces ---------------------------------------------------------- */
 
 .hpm-badge-supported,
 .hpm-badge-roadmap {
   display: inline-block;
-  padding: 1px 9px;
-  border-radius: 999px;
+  padding: 1px 8px;
+  border-radius: 0.375rem;
   font-size: 12px;
   font-weight: 500;
   line-height: 1.6;
@@ -350,11 +429,41 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 .hpm-badge-supported {
   background-color: var(--gl-lagoon-wash);
   color: var(--gl-lagoon-ink);
+  border: 1px solid color-mix(in oklch, var(--gl-lagoon-ink) 24%, transparent);
 }
 
 .hpm-badge-roadmap {
   background-color: var(--gl-saffron-wash);
   color: var(--gl-saffron-ink);
+  border: 1px solid color-mix(in oklch, var(--gl-saffron-ink) 28%, transparent);
+}
+
+[data-v-badge] {
+  border-radius: 0.375rem;
+}
+
+/* Boxy architectural OpenAPI panels in warm alabaster / dusk-plum surfaces. */
+[data-v-openapi-overview] {
+  background-color: var(--gl-surface);
+  border-color: var(--gl-line-hair);
+  border-radius: 0.625rem;
+  box-shadow: inset 0 1px 0 color-mix(in oklch, var(--gl-raised) 60%, transparent);
+}
+
+[data-v-openapi-overview] [data-v-openapi-disclosure-trigger]:hover {
+  background-color: var(--gl-well);
+}
+
+[data-v-openapi-overview-endpoint],
+[data-v-openapi-endpoint] {
+  background-color: var(--gl-surface);
+  border-color: var(--gl-line-hair);
+  border-radius: 0.5rem;
+}
+
+[data-v-openapi-overview-endpoint]:hover {
+  background-color: var(--gl-well);
+  border-color: var(--gl-glacier);
 }
 
 .hpm-screenshot-figure {
@@ -365,8 +474,9 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   display: block;
   width: 100%;
   height: auto;
-  border-radius: 6px;
-  border: 1px solid var(--vocs-border-color-primary);
+  border-radius: 0.625rem;
+  border: 1px solid var(--gl-line-hair);
+  box-shadow: 0 14px 34px -20px color-mix(in oklch, var(--gl-glacier-field) 32%, transparent);
 }
 
 .hpm-screenshot-figure figcaption {
@@ -386,7 +496,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 }
 
 .hpm-outline-link:hover {
-  color: var(--vocs-text-color-heading);
+  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
 }
 
 /*
@@ -398,134 +508,344 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   font-style: italic;
 }
 
-/* 7. Landing: an open hero and a hairline-separated directory ------------------------------- */
+/* 7. Landing: Gonuova Velvet Dusk-Plum Panorama Hero & Lonser Boxy Directory ---------------- */
+
+[data-layout='minimal'] article[data-v-content] {
+  max-width: 68rem;
+}
 
 .hpm-hero {
-  margin: 1.5rem 0 3.5rem;
+  margin: 0.5rem 0 2.75rem;
+}
+
+.hpm-hero-chamber {
+  background-color: var(--gl-glacier-field);
+  color: var(--gl-on-glacier);
+  border: 1px solid color-mix(in oklch, var(--gl-on-glacier) 18%, var(--gl-glacier-field));
+  border-radius: 0.75rem;
+  overflow: hidden;
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklch, var(--gl-on-glacier) 18%, transparent),
+    0 24px 52px -26px color-mix(in oklch, var(--gl-glacier-field) 56%, transparent);
+}
+
+.hpm-hero-body {
+  padding: clamp(2.5rem, 5vw, 3.75rem) clamp(1.5rem, 4.5vw, 3.5rem) 0.25rem;
+  text-align: center;
 }
 
 .hpm-hero-title {
-  margin: 0 0 1rem;
-  font-size: clamp(2.25rem, 4.4vw, 3.25rem);
-  font-weight: 600;
-  line-height: 1.08;
-  letter-spacing: -0.03em;
+  margin: 0 auto 1rem;
+  max-width: 22ch;
+  font-size: clamp(2.35rem, 4.8vw, 3.65rem);
+  font-weight: 500;
+  line-height: 1.04;
+  letter-spacing: -0.032em;
+  color: var(--gl-on-glacier);
   text-wrap: balance;
 }
 
 .hpm-hero-desc {
-  margin: 0 0 2rem;
-  max-width: 54ch;
-  font-size: 1.125rem;
+  margin: 0 auto 2rem;
+  max-width: 56ch;
+  font-size: clamp(1rem, 1.45vw, 1.125rem);
   line-height: 1.65;
-  color: var(--vocs-text-color-secondary);
+  color: color-mix(in oklch, var(--gl-on-glacier) 82%, var(--gl-glacier-field));
   text-wrap: pretty;
 }
 
 .hpm-hero-actions {
   display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 0.75rem;
-  margin-bottom: 1.5rem;
 }
 
+/* Lonser twin boxy tactile CTAs inside the dusk-plum chamber. */
 .hpm-btn-primary,
 .hpm-btn-secondary {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   min-height: 2.75rem;
-  padding: 0 1.25rem;
-  border-radius: 9999px;
+  padding: 0 1.4rem;
+  border-radius: 0.375rem;
   font-size: 0.875rem;
   font-weight: 500;
+  letter-spacing: -0.005em;
   text-decoration: none;
-  transition-property: opacity, border-color;
-  transition-duration: 120ms;
-  transition-timing-function: ease-out;
+  transition-property: opacity, transform, border-color, background-color;
+  transition-duration: 140ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* One primary pill per view, in the Glacier Ledger CTA colours (tokens.css --cta-bg, --cta-fg). */
 .hpm-btn-primary {
-  border: 1px solid var(--gl-cta-bg);
-  background-color: var(--gl-cta-bg);
-  color: var(--gl-cta-fg);
+  background-color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  color: light-dark(var(--gl-on-glacier), var(--gl-canvas));
+  border: 1px solid color-mix(in oklch, var(--gl-on-glacier) 22%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in oklch, var(--gl-on-glacier) 24%, transparent);
 }
 
-/* Glacier Ledger hover and focus (DESIGN.md, Hover / Focus). */
 .hpm-btn-primary:hover {
-  opacity: 0.92;
+  opacity: 0.94;
+  transform: translateY(-1px);
+}
+
+.hpm-btn-secondary {
+  background-color: var(--gl-on-glacier);
+  color: var(--gl-glacier-field);
+  border: 1px solid color-mix(in oklch, var(--gl-on-glacier) 88%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in oklch, var(--gl-on-glacier) 98%, transparent);
+}
+
+.hpm-btn-secondary:hover {
+  opacity: 0.94;
+  transform: translateY(-1px);
 }
 
 .hpm-btn-primary:focus-visible,
 .hpm-btn-secondary:focus-visible {
-  outline: 2px solid var(--gl-signal-ink);
+  outline: 2px solid var(--gl-on-glacier);
   outline-offset: 3px;
 }
 
-.hpm-btn-secondary {
-  border: 1px solid var(--vocs-border-color-primary);
-  background-color: transparent;
-  color: var(--vocs-text-color-heading);
+.hpm-hero-horizon-wrap {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  line-height: 0;
 }
 
-.hpm-btn-secondary:hover {
-  border-color: var(--vocs-text-color-secondary);
+.hpm-hero-horizon {
+  display: block;
+  width: 100%;
+  height: clamp(13rem, 30vw, 23.5rem);
+  object-fit: cover;
+  object-position: center top;
+}
+
+/* Quiet protocol & quick-link strip directly below the hero chamber. */
+.hpm-hero-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
+  padding: 1.1rem 0.25rem 0;
+  border-bottom: 1px solid var(--gl-line-hair);
+  padding-bottom: 1.1rem;
 }
 
 .hpm-hero-links {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.25rem 0.75rem;
+  gap: 0.25rem 0.65rem;
   margin: 0;
   font-size: 0.875rem;
-  color: var(--vocs-text-color-secondary);
+  font-weight: 500;
+  color: var(--gl-ink-2);
 }
 
-.hpm-hero-links a,
-.hpm-directory-title a {
+.hpm-hero-links a {
+  color: var(--gl-ink);
   text-decoration-line: underline;
-  text-decoration-color: var(--vocs-border-color-primary);
+  text-decoration-color: color-mix(
+    in oklch,
+    light-dark(var(--gl-ember-ink), var(--gl-glacier)) 48%,
+    var(--gl-line-hair)
+  );
   text-decoration-thickness: 1px;
   text-underline-offset: 4px;
+  transition: color 120ms, text-decoration-color 120ms;
 }
 
-.hpm-hero-links a:hover,
-.hpm-directory-title a:hover {
-  color: var(--vocs-text-color-heading);
+.hpm-hero-links a:hover {
+  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
   text-decoration-color: currentColor;
 }
 
+.hpm-hero-protocols {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.6rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: light-dark(color-mix(in oklch, var(--gl-glacier) 84%, var(--gl-ink)), var(--gl-ink-2));
+}
+
+.hpm-hero-protocol-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  white-space: nowrap;
+}
+
+.hpm-hero-dot {
+  color: var(--gl-ink-3);
+}
+
+/* Lonser boxy architectural 2x2 directory cards. */
 .hpm-directory {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  column-gap: 3rem;
-  row-gap: 2.5rem;
-  margin: 0 0 3.5rem;
+  gap: 1.15rem;
+  margin: 0 0 3rem;
 }
 
 .hpm-directory-item {
-  padding-top: 1.25rem;
-  border-top: 1px solid var(--vocs-border-color-primary);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  background-color: var(--gl-surface);
+  border: 1px solid var(--gl-line-hair);
+  border-radius: 0.625rem;
+  padding: 1.35rem 1.5rem;
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklch, var(--gl-raised) 60%, transparent),
+    0 1px 2px color-mix(in oklch, var(--gl-glacier-field) 5%, transparent);
+  transition-property: border-color, box-shadow, transform;
+  transition-duration: 140ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hpm-directory-item:hover,
+.hpm-directory-item:focus-within {
+  border-color: var(--gl-glacier);
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklch, var(--gl-raised) 72%, transparent),
+    0 12px 26px -18px color-mix(in oklch, var(--gl-glacier-field) 32%, transparent);
+}
+
+.hpm-directory-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
 }
 
 .hpm-directory-title {
-  margin: 0 0 0.5rem;
+  margin: 0;
   font-size: 1.0625rem;
   font-weight: 600;
   line-height: 1.35;
+  letter-spacing: -0.012em;
+  color: var(--gl-ink);
+}
+
+.hpm-directory-link {
+  color: var(--gl-ink);
+  text-decoration: none;
+}
+
+.hpm-directory-link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 0.625rem;
+}
+
+.hpm-directory-link:focus-visible {
+  outline: none;
+}
+
+.hpm-directory-item:focus-within {
+  outline: 2px solid var(--gl-signal-ink);
+  outline-offset: 2px;
+}
+
+.hpm-directory-arrow {
+  flex-shrink: 0;
+  color: var(--gl-ink-3);
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms;
+}
+
+.hpm-directory-item:hover .hpm-directory-arrow,
+.hpm-directory-item:focus-within .hpm-directory-arrow {
+  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  transform: translateX(3px);
 }
 
 .hpm-directory-summary {
   margin: 0;
   font-size: 0.9375rem;
-  line-height: 1.65;
+  line-height: 1.6;
   color: var(--vocs-text-color-secondary);
+}
+
+/* Landing "Core guarantees" architectural 3-column ledger row (pure Markdown in index.mdx). */
+[data-layout='minimal'] article[data-v-content] > h2[data-v] {
+  border-top: 1px solid var(--gl-line-hair);
+  padding-top: 2rem;
+  margin-top: 0;
+  font-size: 1.375rem;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--gl-ink);
+}
+
+[data-layout='minimal'] article[data-v-content] > ul[data-v] {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.15rem;
+  max-width: none;
+  list-style: none;
+  padding-inline-start: 0;
+  margin-top: 1.25rem;
+}
+
+[data-layout='minimal'] article[data-v-content] > ul[data-v] > li[data-v] {
+  margin-bottom: 0;
+  background-color: var(--gl-surface);
+  border: 1px solid var(--gl-line-hair);
+  border-radius: 0.625rem;
+  padding: 1.2rem 1.35rem;
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  color: var(--gl-ink-2);
+  box-shadow: inset 0 1px 0 color-mix(in oklch, var(--gl-raised) 60%, transparent);
+}
+
+[data-layout='minimal'] article[data-v-content] > ul[data-v] strong[data-v] {
+  color: var(--gl-ink);
+  font-weight: 600;
+}
+
+@media (width <= 860px) {
+  [data-layout='minimal'] article[data-v-content] > ul[data-v] {
+    grid-template-columns: 1fr;
+  }
+
+  .hpm-hero-strip {
+    justify-content: center;
+    text-align: center;
+  }
 }
 
 @media (width <= 680px) {
   .hpm-directory {
     grid-template-columns: 1fr;
-    row-gap: 2rem;
+    gap: 0.9rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hpm-btn-primary,
+  .hpm-btn-secondary,
+  .hpm-directory-item,
+  .hpm-directory-arrow {
+    transition-duration: 0ms;
+  }
+
+  .hpm-btn-primary:hover,
+  .hpm-btn-secondary:hover,
+  .hpm-directory-item:hover .hpm-directory-arrow {
+    transform: none;
   }
 }
