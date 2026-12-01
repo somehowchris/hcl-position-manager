@@ -99,6 +99,19 @@ pub fn parse_base_currency(
 ) -> Result<AssetId, ApiError> {
     let trimmed = raw.trim();
     if let Ok(parsed) = AssetId::parse(trimmed) {
+        if parsed.chain != chain {
+            return Err(ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Base Currency Chain Mismatch",
+                detail: format!(
+                    "base_currency `{trimmed}` belongs to chain `{}` which disagrees with request chain `{}`",
+                    parsed.chain.slug(),
+                    chain.slug()
+                ),
+                instance: String::from(instance),
+                trace_id: String::from(trace_id),
+            });
+        }
         return Ok(parsed);
     }
     match trimmed.to_ascii_uppercase().as_str() {

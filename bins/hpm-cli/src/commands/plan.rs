@@ -14,23 +14,28 @@ use std::time::Duration;
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, keccak256};
 use clap::Args;
-use hpm_domain::{AssetId, AssetKind, Chain, ExecutionTarget, FileId, PlanResponse, SourceFile};
+use hpm_domain::{
+    AssetId, AssetKind, Chain, DiagCode, ExecutionTarget, FileId, Known, PlanResponse,
+    RawCalldataPolicy, SourceFile,
+};
 use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
 use hpm_hcl::{CompileMode, CompiledProgram, compile_source, render_envelope};
 use hpm_indexer::IndexerStore;
+use hpm_indexer::history::fetch_canonical_block_pricing;
 use hpm_lowering::{
     AtomicityRequirement, CallFailureMode, CallKind, CallerContextRequirement, CodehashCheck,
-    LoweringCall, LoweringRequest, PostConditionBundle, ReturnCaptureMode, SafeErc20ReturnPolicy,
-    build_post_condition_guard_spec,
+    LoweringCall, LoweringPolicy, LoweringRequest, PostConditionBundle, PostConditionGuardPolicy,
+    ReturnCaptureMode, SafeErc20ReturnPolicy, build_post_condition_guard_spec,
 };
 use hpm_pool_state::{PoolSnapshot, SubgraphFilterFlags};
 use hpm_routing::{
     ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission, ProtocolMask,
-    RouteCandidate, RouteRequest, RoutingResult, TokenDemand, compute_external_calldata_hash,
+    RevmVerificationState, RouteCandidate, RouteRequest, RoutingResult, TokenDemand,
+    compute_external_calldata_hash,
 };
 use hpm_runtime::{
-    ExternalQuoteCompareRequest, HpmRuntime, PlanAndRouteRequest, PlanInput, RuntimeConfig,
-    SimulationContextInput,
+    ExternalQuoteCompareRequest, HpmRuntime, LowerAndSimulateRequest, PlanAndRouteRequest,
+    PlanInput, RuntimeConfig, SimulationContextInput,
 };
 use hpm_sim::{
     AssetBasePrice, BaseL1FeeConfig, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
@@ -42,7 +47,7 @@ use smallvec::SmallVec;
 use crate::error::CliError;
 use crate::lowering_bridge::{
     CANONICAL_MULTICALL3, DEFAULT_PREVIEW_SENDER, build_simulation_mandate, current_unix_secs,
-    infer_primary_chain,
+    estimate_bundle_gas_limit, infer_primary_chain, translate_compiled_calls, weth_for_chain,
 };
 use crate::output::{
     EvaluatedOutputJson, JsonMode, OutputFormat, TerminalStyle, build_evaluated_outputs_json,
@@ -262,7 +267,7 @@ pub async fn run(
     let route_request =
         build_optional_route_request(args, chain, base.asset_id, active_snapshot.as_deref())?;
 
-    let planned = runtime.plan_and_route(PlanAndRouteRequest {
+    let mut planned = runtime.plan_and_route(PlanAndRouteRequest {
         input: PlanInput::Compiled {
             program: &program,
             default_target: Some(target),
@@ -286,8 +291,9 @@ pub async fn run(
             chain,
             sender,
             base_currency: base.asset_id,
+            base_decimals: base.decimals,
             snapshot: active_snapshot.as_deref(),
-            local_route: planned.route.as_ref(),
+            local_route: planned.route.as_mut(),
             program_id: planned.plan.program_id,
             plan_id: planned.plan.response.plan_id,
             erpc_base_url,
@@ -420,8 +426,9 @@ struct OneInchCompareCtx<'a> {
     chain: Chain,
     sender: Address,
     base_currency: AssetId,
+    base_decimals: u8,
     snapshot: Option<&'a PoolSnapshot>,
-    local_route: Option<&'a RoutingResult>,
+    local_route: Option<&'a mut RoutingResult>,
     program_id: hpm_domain::ProgramId,
     plan_id: hpm_domain::PlanId,
     erpc_base_url: &'a str,
@@ -453,8 +460,8 @@ async fn run_opt_in_one_inch_revm_compare(
             "--compare-1inch requires an active PoolSnapshot in IndexerStore (`hpm index`) to pin snapshot_block_hash for local REVM verification",
         ));
     };
-    let Some(local_cand): Option<&RouteCandidate> =
-        ctx.local_route.and_then(|r| r.finalists.first())
+    let Some(local_cand): Option<&mut RouteCandidate> =
+        ctx.local_route.and_then(|r| r.finalists.first_mut())
     else {
         return Err(CliError::usage(
             "--compare-1inch requires a local convex route candidate for apples-to-apples Stage-5 REVM comparison",
@@ -580,8 +587,6 @@ async fn run_opt_in_one_inch_revm_compare(
     }
     let router_code = erpc.get_code_pinned(&header, router_target).await?;
     let router_codehash = keccak256(router_code.as_ref());
-    let mc3_code = erpc.get_code_pinned(&header, CANONICAL_MULTICALL3).await?;
-    let mc3_codehash = keccak256(mc3_code.as_ref());
     let nonce = erpc.get_transaction_count_pinned(&header, sender).await?;
 
     let selector_arr: [u8; 4] = [
@@ -596,33 +601,72 @@ async fn run_opt_in_one_inch_revm_compare(
     };
     let expires_at = header.timestamp.saturating_add(600);
     let mut verified_codehashes = BTreeMap::new();
-    verified_codehashes.insert(CANONICAL_MULTICALL3, mc3_codehash);
-    verified_codehashes.insert(guard_address, guard_codehash);
     verified_codehashes.insert(router_target, router_codehash);
-
-    let guard_bundle = PostConditionBundle {
-        deadline: U256::from(expires_at),
-        codeChecks: vec![CodehashCheck {
-            target: router_target,
-            expectedHash: router_codehash,
-        }],
-        ..PostConditionBundle::default()
-    };
 
     // Bind `--compare-1inch` strictly to the governing strategy mandate (never runtime default).
     let sim_mandate = build_simulation_mandate(chain, ctx.program)?;
     let sim_mandate_hash = sim_mandate.canonical_hash();
 
+    let live_rt = HpmRuntime::new(
+        RuntimeConfig::strict_defaults(base_currency)?,
+        Arc::clone(&ctx.contracts),
+    )
+    .with_erpc(Arc::clone(&erpc));
+
+    // Fetch canonical AaveV3Oracle asset prices at the exact pinned snapshot block instead of
+    // fabricating 1:1 prices for heterogeneous `token_in` / `token_out` pairs.
+    let asset_prices = fetch_pinned_block_asset_prices(
+        erpc.as_ref(),
+        ctx.contracts.as_ref(),
+        header,
+        base_currency,
+        ctx.base_decimals,
+    )
+    .await;
+
+    // Stage-5 REVM verification of the local candidate at the exact pinned snapshot block BEFORE
+    // comparing against the external 1inch quote (zero fabricated `Verified` status!).
+    if matches!(
+        local_cand.revm_verified,
+        RevmVerificationState::PendingSimulation
+    ) {
+        let local_mandate = build_simulation_mandate(chain, ctx.program)?;
+        verify_local_candidate_at_pinned_block(LocalVerifyCtx {
+            program: ctx.program,
+            program_id: ctx.program_id,
+            plan_id: ctx.plan_id,
+            chain,
+            sender,
+            nonce,
+            base_currency,
+            token_in_addr,
+            token_out_addr,
+            guard_address,
+            guard_codehash,
+            header,
+            expires_at,
+            mandate: local_mandate,
+            erpc: erpc.as_ref(),
+            live_rt: &live_rt,
+            asset_prices: &asset_prices,
+            local_cand,
+        })
+        .await?;
+    }
+
+    // Lower external 1inch swap quote as a single raw-calldata EOA transaction (`ExecutionTarget::RawCalldata`)
+    // because `Multicall3` forbids opaque `raw_calldata_override` (`E5005`), while preserving
+    // strict `RegistryEnforcement::RequireManifestForCertification` and onchain guard verification above.
     let lowering_req = LoweringRequest {
         bundle_id: 999,
         program_id: ctx.program_id,
         wave: 0,
         required_boundaries: Vec::new(),
         chain,
-        target: ExecutionTarget::Multicall3,
+        target: ExecutionTarget::RawCalldata,
         sender,
-        executor: CANONICAL_MULTICALL3,
-        target_address: CANONICAL_MULTICALL3,
+        executor: sender,
+        target_address: router_target,
         native_value,
         nonce,
         max_fee_per_gas: header.base_fee_per_gas.saturating_mul(2).max(2_000_000_000),
@@ -655,24 +699,18 @@ async fn run_opt_in_one_inch_revm_compare(
             caller_context: CallerContextRequirement::ContextAgnostic,
             failure_mode: CallFailureMode::MustSucceed,
         }],
-        post_condition_guard: Some(build_post_condition_guard_spec(
-            guard_address,
-            &guard_bundle,
-        )),
+        post_condition_guard: None,
         makina: None,
     };
 
-    let live_rt = HpmRuntime::new(
-        RuntimeConfig::strict_defaults(base_currency)?,
-        ctx.contracts,
-    )
-    .with_erpc(erpc);
-    let fork_db = live_rt.build_live_fork_db(header)?;
+    let ext_lowering_policy = LoweringPolicy {
+        raw_calldata: RawCalldataPolicy::Allowed,
+        post_condition_guard_policy: PostConditionGuardPolicy::AllowUnguardedSequential,
+        erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+        ..LoweringPolicy::default()
+    };
 
-    let mut asset_prices = BTreeMap::new();
-    asset_prices.insert(base_currency, AssetBasePrice::one());
-    asset_prices.insert(token_in, AssetBasePrice::one());
-    asset_prices.insert(token_out, AssetBasePrice::one());
+    let fork_db = live_rt.build_live_fork_db(header)?;
 
     let mut allowed_recipients = BTreeSet::new();
     allowed_recipients.insert(sender);
@@ -694,8 +732,8 @@ async fn run_opt_in_one_inch_revm_compare(
         base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
         mandate: sim_mandate,
         base_currency: Some(base_currency),
-        postcondition_enforcement: Some(PostConditionEnforcement::MandatoryForStateChanging),
-        registry_enforcement: Some(RegistryEnforcement::AllowUnregisteredDryRun),
+        postcondition_enforcement: Some(PostConditionEnforcement::AllowUnguardedDryRun),
+        registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
         contract_checks: Vec::new(),
         tracked_balances: vec![
             TrackedBalanceQuery {
@@ -728,7 +766,7 @@ async fn run_opt_in_one_inch_revm_compare(
                 external_submission: &submission,
                 external_calldata: &calldata,
                 external_lowering_request: &lowering_req,
-                lowering_policy: None,
+                lowering_policy: Some(&ext_lowering_policy),
                 backend: fork_db,
                 sim_context: sim_ctx,
                 recipient: sender,
@@ -737,10 +775,261 @@ async fn run_opt_in_one_inch_revm_compare(
                 now_unix_secs: current_unix_secs(),
             })?;
 
-    // Keep loopback relay alive until REVM 42 has completed all fork reads.
+    // Keep loopback relay alive until REVM 43 has completed all fork reads.
     drop(managed);
 
     Ok(compared.comparison)
+}
+
+async fn fetch_pinned_block_asset_prices(
+    erpc: &hpm_rpc::ErpcClient,
+    registry: &hpm_registry::ContractRegistry,
+    header: hpm_rpc::SnapshotHeader,
+    base_currency: AssetId,
+    base_decimals: u8,
+) -> BTreeMap<AssetId, AssetBasePrice> {
+    let report =
+        fetch_canonical_block_pricing(erpc, registry, &[header], base_currency, base_decimals)
+            .await;
+    let wad = U256::from(1_000_000_000_000_000_000u128);
+    let mut prices = BTreeMap::new();
+    for (&(blk, token_addr), price_known) in &report.table.by_block_and_token {
+        if blk != header.block_number {
+            continue;
+        }
+        let Known::Known(quote) = price_known else {
+            continue;
+        };
+        let Some(token_unit) = U256::from(10u64).checked_pow(U256::from(quote.decimals)) else {
+            continue;
+        };
+        let Some(den) = token_unit.checked_mul(wad) else {
+            continue;
+        };
+        if !den.is_zero() && !quote.price_base_e18.is_zero() {
+            let _ = prices.insert(
+                AssetId::erc20(header.chain, token_addr),
+                AssetBasePrice {
+                    num: quote.price_base_e18,
+                    den,
+                },
+            );
+        }
+    }
+    if let Some(Known::Known(native_quote)) = report.table.native_by_block.get(&header.block_number)
+        && let Some(native_unit) = U256::from(10u64).checked_pow(U256::from(native_quote.decimals))
+        && let Some(den) = native_unit.checked_mul(wad)
+        && !den.is_zero()
+        && !native_quote.price_base_e18.is_zero()
+    {
+        let _ = prices.insert(
+            AssetId::native(header.chain),
+            AssetBasePrice {
+                num: native_quote.price_base_e18,
+                den,
+            },
+        );
+    }
+    let _ = prices.insert(base_currency, AssetBasePrice::one());
+    let weth_asset = AssetId::erc20(header.chain, weth_for_chain(header.chain));
+    let native_asset = AssetId::native(header.chain);
+    if base_currency == native_asset {
+        let _ = prices.entry(weth_asset).or_insert_with(AssetBasePrice::one);
+    } else if base_currency == weth_asset {
+        let _ = prices
+            .entry(native_asset)
+            .or_insert_with(AssetBasePrice::one);
+    }
+    prices
+}
+
+struct LocalVerifyCtx<'a> {
+    program: &'a CompiledProgram,
+    program_id: hpm_domain::ProgramId,
+    plan_id: hpm_domain::PlanId,
+    chain: Chain,
+    sender: Address,
+    nonce: u64,
+    base_currency: AssetId,
+    token_in_addr: Address,
+    token_out_addr: Address,
+    guard_address: Address,
+    guard_codehash: B256,
+    header: hpm_rpc::SnapshotHeader,
+    expires_at: u64,
+    mandate: hpm_domain::RiskMandate,
+    erpc: &'a hpm_rpc::ErpcClient,
+    live_rt: &'a HpmRuntime,
+    asset_prices: &'a BTreeMap<AssetId, AssetBasePrice>,
+    local_cand: &'a mut RouteCandidate,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "cohesive pinned-block local REVM verification before comparing against external 1inch quote"
+)]
+async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Result<(), CliError> {
+    if ctx.program.contract_calls.is_empty() {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-05: --compare-1inch requires locally REVM-verified local candidate, but strategy has zero executable contract_calls",
+        ));
+    }
+    let translated = translate_compiled_calls(ctx.program, ctx.chain)?;
+    let mc3_code = ctx
+        .erpc
+        .get_code_pinned(&ctx.header, CANONICAL_MULTICALL3)
+        .await?;
+    let mc3_codehash = keccak256(mc3_code.as_ref());
+
+    let mut verified_codehashes = BTreeMap::new();
+    verified_codehashes.insert(CANONICAL_MULTICALL3, mc3_codehash);
+    verified_codehashes.insert(ctx.guard_address, ctx.guard_codehash);
+    let mut sealed_code_pins = Vec::new();
+    let mut guard_code_checks = Vec::new();
+    let mut allowed_recipients = BTreeSet::new();
+    allowed_recipients.insert(ctx.sender);
+    allowed_recipients.insert(CANONICAL_MULTICALL3);
+    allowed_recipients.insert(ctx.guard_address);
+    for (target, selectors) in translated.target_selectors {
+        let code = ctx.erpc.get_code_pinned(&ctx.header, target).await?;
+        let codehash = keccak256(code.as_ref());
+        verified_codehashes.insert(target, codehash);
+        allowed_recipients.insert(target);
+        guard_code_checks.push(CodehashCheck {
+            target,
+            expectedHash: codehash,
+        });
+        sealed_code_pins.push(SealedCodePin {
+            address: target,
+            expected_runtime_codehash: codehash,
+            invoked_selectors: selectors,
+            proxy: SealedProxyExpectation::None,
+        });
+    }
+
+    let guard_bundle = PostConditionBundle {
+        deadline: U256::from(ctx.expires_at),
+        codeChecks: guard_code_checks,
+        ..PostConditionBundle::default()
+    };
+    let gas_limit = estimate_bundle_gas_limit(&translated.calls);
+    let local_req = LoweringRequest {
+        bundle_id: 0,
+        program_id: ctx.program_id,
+        wave: 0,
+        required_boundaries: Vec::new(),
+        chain: ctx.chain,
+        target: ExecutionTarget::Multicall3,
+        sender: ctx.sender,
+        executor: CANONICAL_MULTICALL3,
+        target_address: CANONICAL_MULTICALL3,
+        native_value: translated.total_native_value,
+        nonce: ctx.nonce,
+        max_fee_per_gas: ctx
+            .header
+            .base_fee_per_gas
+            .saturating_mul(2)
+            .max(2_000_000_000),
+        max_priority_fee_per_gas: 1_000_000_000,
+        gas_limit,
+        block_ref: ctx.header.to_block_ref(),
+        verified_codehashes,
+        verified_impl_codehashes: BTreeMap::new(),
+        sealed_code_pins,
+        mandate_hash: ctx.mandate.canonical_hash(),
+        expires_at_unix_secs: ctx.expires_at,
+        atomicity: AtomicityRequirement::AtomicSingleTx,
+        calls: translated.calls,
+        post_condition_guard: Some(build_post_condition_guard_spec(
+            ctx.guard_address,
+            &guard_bundle,
+        )),
+        makina: None,
+    };
+    let mut local_prices = BTreeMap::new();
+    for (&k, &v) in ctx.asset_prices {
+        let _ = local_prices.insert(k, v);
+    }
+    let fork_db = ctx.live_rt.build_live_fork_db(ctx.header)?;
+    let sim_out = ctx.live_rt.lower_and_simulate(LowerAndSimulateRequest {
+        lowering_request: &local_req,
+        lowering_policy: None,
+        plan_output: None,
+        accounting: None,
+        backend: fork_db,
+        sim_context: SimulationContextInput {
+            plan_id: ctx.plan_id,
+            header: ctx.header,
+            block_mode: SimulationBlockMode::HypotheticalChildBlock {
+                next_block_number: ctx.header.block_number.saturating_add(1),
+                next_timestamp: ctx.header.timestamp.saturating_add(12),
+                next_base_fee: None,
+            },
+            beneficiary: Address::ZERO,
+            prevrandao: ctx
+                .header
+                .prevrandao
+                .filter(|p| !p.is_zero())
+                .unwrap_or_else(|| B256::repeat_byte(0x42)),
+            base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
+            mandate: ctx.mandate,
+            base_currency: Some(ctx.base_currency),
+            postcondition_enforcement: Some(PostConditionEnforcement::MandatoryForStateChanging),
+            registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
+            contract_checks: Vec::new(),
+            tracked_balances: vec![
+                TrackedBalanceQuery {
+                    account: ctx.sender,
+                    token: ctx.token_in_addr,
+                },
+                TrackedBalanceQuery {
+                    account: ctx.sender,
+                    token: ctx.token_out_addr,
+                },
+            ],
+            tracked_allowances: Vec::new(),
+            allowed_spenders: BTreeSet::new(),
+            allowed_recipients,
+            managed_accounts: BTreeSet::new(),
+            void_return_erc20_allowlist: hpm_sim::default_void_return_erc20_allowlist(ctx.chain),
+            expected_safe_module: None,
+            asset_prices: local_prices,
+            realizable_unwind_override_base: None,
+            health_readings: Vec::new(),
+            health_probes: Vec::new(),
+            expected_outputs: Vec::new(),
+            max_call_frames: None,
+        },
+        now_unix_secs: current_unix_secs(),
+        expected_approval_digest: None,
+    })?;
+
+    let report = &sim_out.simulation.report;
+    if report.success && report.certificate.is_some() {
+        let out_asset_str = AssetId::erc20(ctx.chain, ctx.token_out_addr).to_string();
+        let observed_net_out = report
+            .token_deltas
+            .iter()
+            .filter(|d| d.account == ctx.sender && d.asset.to_string() == out_asset_str)
+            .find_map(|d| U256::from_str(d.delta_raw_signed.trim().trim_start_matches('+')).ok())
+            .unwrap_or(U256::ZERO);
+        let observed_net_value_base = report
+            .dual_valuation
+            .onchain_mark_base
+            .as_deref()
+            .and_then(|s| U256::from_str(s.trim()).ok())
+            .unwrap_or(U256::ZERO);
+        ctx.local_cand.revm_verified = RevmVerificationState::Verified {
+            observed_net_out,
+            observed_gas_used: report.gas_breakdown.tx_gas_used,
+            observed_net_value_base,
+        };
+    } else {
+        ctx.local_cand.revm_verified = RevmVerificationState::Rejected {
+            diag_code: DiagCode::E5010,
+        };
+    }
+    Ok(())
 }
 
 fn resolve_explicit_guard_address(raw: Option<&str>) -> Result<Address, CliError> {

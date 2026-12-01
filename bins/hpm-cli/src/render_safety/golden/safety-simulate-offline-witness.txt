@@ -1,4 +1,4 @@
-╭─ HPM PRE-EXECUTION SAFETY GATE ──────────────────────────────────── [SIMULATED: OFFLINE WITNESS · REVM 42] ─╮
+╭─ HPM PRE-EXECUTION SAFETY GATE ──────────────────────────────────── [SIMULATED: OFFLINE WITNESS · REVM 43] ─╮
 │ Plan: 0xfefefefe…fefefe │ Bundle: B0 (wave 0) │ Backend: Multicall3 │ Async: parallel_pre_async
 │ Pin: base #63456538 (0xbabababa…bababa) │ Base Currency: ETH (18 dec)
 │ Mode: offline_witness (live broadcast blocked) │ Guard Status: offline_witness_only
@@ -10,7 +10,7 @@
 │  ▸ Accounting vs Unwind Spread   : ◐ unavailable (0 bps) [░░░░░░░░░░░░░░░░] ◐ INCOMPLETE
 │  ▸ Friction Breakdown            : slippage=0.000000 ETH · exit_fee=0.000000 ETH · gas=0.000084 ETH · leak=0.000000 ETH
 ├─ 3. HAZARD ALERTS & SCAM/DRAIN INVARIANT GUARD ──────────────────────────────────────────┤
-│  [● PASS] Simulation Purity           : 100% local REVM 42 (0 external sim APIs)
+│  [● PASS] Simulation Purity           : 100% local REVM 43 (0 external sim APIs)
 │  [● PASS] Codehash Pin Manifest       : 0 verified codehash pin(s) sealed in bundle
 │  [● PASS] Hazard & Drain Invariants   : 0 alerts (drain cap, approvals, recipients clean)
 ├─ 4. GAS + BASE L1 DA & OPERATOR FEE BREAKDOWN ───────────────────────────────────────────┤

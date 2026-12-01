@@ -133,7 +133,11 @@ impl EventBus {
         session_key: Option<String>,
         data: serde_json::Value,
     ) -> u64 {
-        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
+        // Allocate `seq`, append to `ring`, and publish on `self.tx` atomically under `self.ring`
+        // so concurrent publishers NEVER insert out-of-order seqs into the ring buffer or broadcast
+        // `seq = N + 1` ahead of `seq = N` (which caused SSE `ev.seq <= last_sent_seq` drops!).
+        let mut ring = self.ring.lock();
+        let seq = self.next_seq.load(Ordering::Relaxed);
         let envelope = Arc::new(StreamEventEnvelope {
             schema_version: String::from(SCHEMA_VERSION),
             seq,
@@ -144,14 +148,14 @@ impl EventBus {
             session_key,
             data,
         });
-        {
-            let mut ring = self.ring.lock();
-            if ring.len() >= self.capacity {
-                let _ = ring.pop_front();
-            }
-            ring.push_back(Arc::clone(&envelope));
+        if ring.len() >= self.capacity {
+            let _ = ring.pop_front();
         }
+        ring.push_back(Arc::clone(&envelope));
         let _ = self.tx.send(envelope);
+        self.next_seq
+            .store(seq.saturating_add(1), Ordering::Release);
+        drop(ring);
         seq
     }
 

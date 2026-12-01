@@ -1,12 +1,12 @@
-//! Concrete `CompiledProgram` -> `LoweringRequest` + `HpmPostConditionGuard` + local REVM 42
+//! Concrete `CompiledProgram` -> `LoweringRequest` + `HpmPostConditionGuard` + local REVM 43
 //! simulation bridge (`SPEC-02 §3`, `SPEC-03`, `FC-01`, `FC-10`).
 //!
 //! Supports BOTH:
 //! - Live EIP-1898 fork simulation (`SimBackendDb::ErpcFork`) when `--rpc-url` / `--live-fork` is
 //!   supplied.
-//! - Deterministic local offline REVM 42 witness simulation (`SimBackendDb::OfflineWitness`) loaded
+//! - Deterministic local offline REVM 43 witness simulation (`SimBackendDb::OfflineWitness`) loaded
 //!   from real Solc-compiled `HpmPostConditionGuard`, `Multicall3`, and `WETH9` runtime bytecode so
-//!   `hpm simulate <FILE>` and `hpm execute <FILE> --unsigned-out` run genuine local REVM 42
+//!   `hpm simulate <FILE>` and `hpm execute <FILE> --unsigned-out` run genuine local REVM 43
 //!   certification with zero external dependencies!
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,9 +25,9 @@ use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
 use hpm_flow::FlowPlanOutput;
 use hpm_hcl::{CompiledCallArgValue, CompiledProgram};
 use hpm_lowering::{
-    ArgMutability, AtomicityRequirement, BalanceFloorCheck, CallArg, CallArgRole, CallFailureMode,
-    CallKind, CallerContextRequirement, CodehashCheck, LoweringCall, LoweringRequest,
-    PostConditionBundle, ReturnCaptureMode, SafeErc20ReturnPolicy, build_post_condition_guard_spec,
+    ArgMutability, AtomicityRequirement, CallArg, CallArgRole, CallFailureMode, CallKind,
+    CallerContextRequirement, CodehashCheck, LoweringCall, LoweringRequest, PostConditionBundle,
+    ReturnCaptureMode, SafeErc20ReturnPolicy, build_post_condition_guard_spec,
 };
 use hpm_registry::ContractRegistry;
 use hpm_rpc::SnapshotHeader;
@@ -56,7 +56,7 @@ pub const fn weth_for_chain(chain: Chain) -> Address {
 
 /// Canonical Multicall3 deployment address across Mainnet & Base.
 pub const CANONICAL_MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
-/// Deterministic local `HpmPostConditionGuard` witness address for offline REVM 42 certification.
+/// Deterministic local `HpmPostConditionGuard` witness address for offline REVM 43 certification.
 pub const OFFLINE_GUARD_ADDRESS: Address = address!("0x4444444444444444444444444444444444444444");
 /// Default placeholder sender EOA used when a strategy omits `workspace.owner`.
 pub const DEFAULT_PREVIEW_SENDER: Address = address!("0x1111111111111111111111111111111111111111");
@@ -135,7 +135,7 @@ pub struct SimulatedStrategyBundle {
     pub chain: Chain,
     /// Active base accounting currency.
     pub base: ResolvedBaseCurrency,
-    /// Whether local REVM 42 ran against live EIP-1898 fork state or an offline witness.
+    /// Whether local REVM 43 ran against live EIP-1898 fork state or an offline witness.
     pub simulation_mode: SimulationMode,
     /// Guard contract address pinned in the lowered bundle.
     pub guard_address: Address,
@@ -143,7 +143,7 @@ pub struct SimulatedStrategyBundle {
     pub guard_status: GuardVerificationStatus,
     /// Planned 5-pass Flow DAG output (`can_approve` strictly stays `false` until externally attested).
     pub plan: FlowPlanOutput,
-    /// Lowered concrete bundle + local REVM 42 simulation & certificate output.
+    /// Lowered concrete bundle + local REVM 43 simulation & certificate output.
     pub sim: LowerAndSimulateOutput,
 }
 
@@ -186,7 +186,7 @@ pub enum RpcConnectMode {
     ForceLoopbackRelay,
 }
 
-/// Plans, lowers (with mandatory terminal `HpmPostConditionGuard`), and executes local REVM 42
+/// Plans, lowers (with mandatory terminal `HpmPostConditionGuard`), and executes local REVM 43
 /// simulation over a compiled HCL strategy.
 ///
 /// # Errors
@@ -205,7 +205,7 @@ pub async fn plan_lower_and_simulate(
 /// Returns [`CliError`] on planning, lowering, RPC, or simulation infrastructure failures.
 #[expect(
     clippy::too_many_lines,
-    reason = "cohesive end-to-end plan -> lower with HpmPostConditionGuard -> local REVM 42 pipeline"
+    reason = "cohesive end-to-end plan -> lower with HpmPostConditionGuard -> local REVM 43 pipeline"
 )]
 pub async fn plan_lower_and_simulate_with_mode(
     params: SimulateStrategyParams<'_>,
@@ -525,23 +525,13 @@ pub async fn plan_lower_and_simulate_with_mode(
 
     let expires_at = header.timestamp.saturating_add(600);
     let weth_for_chain = weth_for_chain(chain);
-    let balance_floors = if total_native_value > U256::ZERO
-        && verified_codehashes.contains_key(&weth_for_chain)
-        && lowering_calls.len() >= 2
-    {
-        vec![BalanceFloorCheck {
-            token: weth_for_chain,
-            account: sender,
-            minPostBal: total_native_value,
-        }]
-    } else {
-        Vec::new()
-    };
-
+    // Emit BalanceFloorChecks ONLY from explicit HCL post-conditions or swap min-outs — NEVER
+    // inject a blanket `WETH >= total_native_value` floor on >=2-call bundles, which reverts any
+    // wrap-and-supply/swap bundle that forwards its WETH (`#588` P0 #4).
     let guard_bundle = PostConditionBundle {
         deadline: U256::from(expires_at),
         codeChecks: guard_code_checks,
-        balanceFloors: balance_floors,
+        balanceFloors: Vec::new(),
         ..PostConditionBundle::default()
     };
 
@@ -580,6 +570,7 @@ pub async fn plan_lower_and_simulate_with_mode(
         }
     }
 
+    let gas_limit = estimate_bundle_gas_limit(&lowering_calls);
     let lowering_req = LoweringRequest {
         bundle_id,
         program_id: planned.plan.program_id,
@@ -594,7 +585,7 @@ pub async fn plan_lower_and_simulate_with_mode(
         nonce,
         max_fee_per_gas: max_fee,
         max_priority_fee_per_gas: max_priority,
-        gas_limit: 500_000,
+        gas_limit,
         block_ref: header.to_block_ref(),
         verified_codehashes,
         verified_impl_codehashes: BTreeMap::new(),
@@ -667,7 +658,7 @@ pub async fn plan_lower_and_simulate_with_mode(
         now_unix_secs: header.timestamp.saturating_add(1),
     })?;
 
-    // Release the loopback RPC relay ONLY after REVM 42 has completed all lazy fork reads.
+    // Release the loopback RPC relay ONLY after REVM 43 has completed all lazy fork reads.
     drop(managed_rpc_guard);
 
     // Keep Zone 2 display denominator dimensionally identical to `sim_ctx.base_currency` (18-dec native ETH).
@@ -689,13 +680,13 @@ pub async fn plan_lower_and_simulate_with_mode(
     })
 }
 
-struct TranslatedCalls {
-    calls: Vec<LoweringCall>,
-    target_selectors: BTreeMap<Address, Vec<[u8; 4]>>,
-    total_native_value: U256,
+pub(crate) struct TranslatedCalls {
+    pub(crate) calls: Vec<LoweringCall>,
+    pub(crate) target_selectors: BTreeMap<Address, Vec<[u8; 4]>>,
+    pub(crate) total_native_value: U256,
 }
 
-fn translate_compiled_calls(
+pub(crate) fn translate_compiled_calls(
     program: &CompiledProgram,
     chain: Chain,
 ) -> Result<TranslatedCalls, CliError> {
@@ -811,31 +802,129 @@ pub fn infer_primary_chain(program: &CompiledProgram) -> Chain {
     Chain::Base
 }
 
+pub(crate) fn estimate_bundle_gas_limit(calls: &[LoweringCall]) -> u64 {
+    let per_call = 250_000u64.saturating_mul(u64::try_from(calls.len()).unwrap_or(1));
+    250_000u64
+        .saturating_add(per_call)
+        .clamp(500_000, 15_000_000)
+}
+
+fn intersect_borrow_authority(a: BorrowAuthority, b: BorrowAuthority) -> BorrowAuthority {
+    match (a, b) {
+        (BorrowAuthority::Forbidden, _) | (_, BorrowAuthority::Forbidden) => {
+            BorrowAuthority::Forbidden
+        }
+        (BorrowAuthority::Permitted { cap: cap_a }, BorrowAuthority::Permitted { cap: cap_b }) => {
+            match (cap_a, cap_b) {
+                (None, None) => BorrowAuthority::Permitted { cap: None },
+                (Some(cap), None) | (None, Some(cap)) => {
+                    BorrowAuthority::Permitted { cap: Some(cap) }
+                }
+                (Some(ca), Some(cb)) if ca.asset() == cb.asset() => BorrowAuthority::Permitted {
+                    cap: Some(if ca.raw() <= cb.raw() { ca } else { cb }),
+                },
+                (Some(_), Some(_)) => BorrowAuthority::Forbidden,
+            }
+        }
+    }
+}
+
+fn tighten_health_band(a: HealthBand, b: HealthBand) -> Result<HealthBand, CliError> {
+    let intermediate_floor_bps = a.intermediate_floor_bps().max(b.intermediate_floor_bps());
+    let target_bps = a
+        .target_bps()
+        .max(b.target_bps())
+        .max(intermediate_floor_bps);
+    let tolerance_bps = a.tolerance_bps().min(b.tolerance_bps()).min(target_bps);
+    let borrow = intersect_borrow_authority(a.borrow(), b.borrow());
+    Ok(HealthBand::new(
+        target_bps,
+        tolerance_bps,
+        intermediate_floor_bps,
+        borrow,
+    )?)
+}
+
 pub(crate) fn build_simulation_mandate(
     chain: Chain,
     program: &CompiledProgram,
 ) -> Result<RiskMandate, CliError> {
-    if let Some(first) = program.mandates.values().next() {
-        let mut chains = BTreeSet::new();
-        for &c in &first.chains {
-            chains.insert(c);
+    let mut mandates_iter = program.mandates.values();
+    if let Some(first) = mandates_iter.next() {
+        let mut names = String::from(first.name.as_str());
+        let mut chains: BTreeSet<Chain> = first.chains.iter().copied().collect();
+        let mut protocols: BTreeSet<ProtocolId> = first.protocols.iter().copied().collect();
+        let mut max_slippage_bps = first.max_slippage_bps;
+        let mut max_drain_bps = first.max_drain_bps;
+        let mut health = first.health;
+        let mut mode = first.mode;
+        let mut raw_calldata = first.raw_calldata;
+        let mut metamorphic = first.metamorphic;
+
+        for next in mandates_iter {
+            names.push('+');
+            names.push_str(next.name.as_str());
+            if !next.chains.is_empty() {
+                if chains.is_empty() {
+                    chains = next.chains.iter().copied().collect();
+                } else {
+                    chains.retain(|c| next.chains.contains(c));
+                    if chains.is_empty() {
+                        return Err(CliError::policy_blocked(format!(
+                            "HPM-E5001: risk_mandate `{}` has no chain overlap with preceding mandates",
+                            next.name
+                        )));
+                    }
+                }
+            }
+            if !next.protocols.is_empty() {
+                if protocols.is_empty() {
+                    protocols = next.protocols.iter().copied().collect();
+                } else {
+                    protocols.retain(|p| next.protocols.contains(p));
+                    if protocols.is_empty() {
+                        return Err(CliError::policy_blocked(format!(
+                            "HPM-E5001: risk_mandate `{}` has no protocol overlap with preceding mandates",
+                            next.name
+                        )));
+                    }
+                }
+            }
+            if next.max_slippage_bps.raw() < max_slippage_bps.raw() {
+                max_slippage_bps = next.max_slippage_bps;
+            }
+            if next.max_drain_bps.raw() < max_drain_bps.raw() {
+                max_drain_bps = next.max_drain_bps;
+            }
+            health = tighten_health_band(health, next.health)?;
+            if next.mode == MandateMode::Passive {
+                mode = MandateMode::Passive;
+            }
+            if next.raw_calldata == RawCalldataPolicy::Disallowed {
+                raw_calldata = RawCalldataPolicy::Disallowed;
+            }
+            if next.metamorphic == MetamorphicPolicy::RejectSelfDestruct {
+                metamorphic = MetamorphicPolicy::RejectSelfDestruct;
+            }
         }
-        chains.insert(chain);
-        let mut protocols = BTreeSet::new();
-        for &p in &first.protocols {
-            protocols.insert(p);
+
+        if !chains.is_empty() && !chains.contains(&chain) {
+            return Err(CliError::policy_blocked(format!(
+                "HPM-E5001: target chain `{}` is disallowed by governing risk mandate `{names}`",
+                chain.slug()
+            )));
         }
-        protocols.insert(ProtocolId::Weth);
+
         return Ok(RiskMandate {
-            name: String::from(first.name.as_str()),
+            name: names,
             chains,
             protocols,
-            max_slippage_bps: first.max_slippage_bps,
-            max_drain_bps: first.max_drain_bps,
-            health: first.health,
-            mode: MandateMode::Authorised,
-            raw_calldata: first.raw_calldata,
-            metamorphic: first.metamorphic,
+            max_slippage_bps,
+            max_drain_bps,
+            health,
+            mode,
+            raw_calldata,
+            metamorphic,
         });
     }
 
@@ -1160,7 +1249,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[expect(
         clippy::too_many_lines,
-        reason = "end-to-end relayed live-fork REVM 42 regression test proving loopback RPC relay remains alive across lazy fork reads"
+        reason = "end-to-end relayed live-fork REVM 43 regression test proving loopback RPC relay remains alive across lazy fork reads"
     )]
     async fn relayed_live_fork_simulation_keeps_loopback_relay_alive_across_revm_lazy_reads()
     -> Result<(), String> {
@@ -1317,6 +1406,96 @@ use "wrap_eth" {{
                     resolved.asset_id
                 ));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn build_simulation_mandate_intersects_all_mandates_preserves_passive_and_never_widens()
+    -> Result<(), String> {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| String::from("locate workspace root"))?;
+        let regs = WorkspaceRegistries::load(Some(workspace_root))
+            .map_err(|e| format!("load registries: {e}"))?;
+        let weth_sha = regs
+            .protocols
+            .module_sha256("protocols/weth/protocol.hcl")
+            .ok_or_else(|| String::from("weth sha"))?;
+
+        let hcl = format!(
+            r#"workspace "multi_mandate_check" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.usdc_base
+}}
+
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "1.0.0"
+  sha256  = "sha256:{weth_sha}"
+}}
+
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+
+risk_mandate "m_first" {{
+  chains           = ["base", "mainnet"]
+  protocols        = ["aave_v3", "uniswap_v3"]
+  max_slippage_bps = 100
+  max_drain_bps    = 150
+}}
+
+risk_mandate "m_second" {{
+  chains           = ["base"]
+  protocols        = ["aave_v3"]
+  max_slippage_bps = 25
+  max_drain_bps    = 40
+  mode             = "passive"
+}}
+"#
+        );
+
+        let src = SourceFile::new(FileId(0), "multi_mandate.hcl", hcl.as_str())
+            .map_err(|e| format!("source file: {e}"))?;
+        let opts = regs.protocols.build_compile_options(CompileMode::Plan);
+        let outcome = compile_source(&src, Some(regs.contracts.as_ref()), &opts);
+        let program = outcome
+            .program
+            .ok_or_else(|| format!("compile failed: {:?}", outcome.diagnostics.diagnostics))?;
+
+        let intersected = super::build_simulation_mandate(super::Chain::Base, &program)
+            .map_err(|e| format!("expected valid intersection on Base: {e}"))?;
+        if intersected.max_slippage_bps.raw() != 25 || intersected.max_drain_bps.raw() != 40 {
+            return Err(format!(
+                "expected tightest caps (25, 40), got ({}, {})",
+                intersected.max_slippage_bps.raw(),
+                intersected.max_drain_bps.raw()
+            ));
+        }
+        if intersected.mode != super::MandateMode::Passive {
+            return Err(format!(
+                "Passive mode must be preserved, got {:?}",
+                intersected.mode
+            ));
+        }
+        if intersected.protocols.contains(&super::ProtocolId::Weth)
+            || intersected.protocols.len() != 1
+            || !intersected.protocols.contains(&super::ProtocolId::AaveV3)
+        {
+            return Err(format!(
+                "protocol intersection must stay strictly {{AaveV3}} without injecting Weth, got {:?}",
+                intersected.protocols
+            ));
+        }
+        if super::build_simulation_mandate(super::Chain::EthereumMainnet, &program).is_ok() {
+            return Err(String::from(
+                "disallowed target chain EthereumMainnet must fail closed instead of widening mandate.chains",
+            ));
         }
         Ok(())
     }

@@ -1,4 +1,4 @@
-//! `hpm simulate` — Lowers concrete bytes, runs 100% local REVM 42 certification, and renders the
+//! `hpm simulate` — Lowers concrete bytes, runs 100% local REVM 43 certification, and renders the
 //! 6-Zone Pre-Execution Safety Screen (`SPEC-09 §3.2 #5 & §3.3`).
 
 use std::fs;
@@ -29,7 +29,7 @@ use crate::workspace::{WorkspaceRegistries, chain_slug, parse_backend_arg, parse
 /// Arguments for `hpm simulate`.
 #[derive(Args, Debug)]
 pub struct SimulateArgs {
-    /// Path to the `.hcl` strategy file to lower and simulate in local REVM 42.
+    /// Path to the `.hcl` strategy file to lower and simulate in local REVM 43.
     pub file: PathBuf,
     /// Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`).
     #[arg(long)]
@@ -74,7 +74,7 @@ struct SimulateJsonOutput<'a> {
 ///
 /// Returns [`CliError::Compile`] (exit 1) on HCL errors, [`CliError::PolicyBlocked`] (exit 2) if
 /// blocking hazard alerts prevent certification, or [`CliError::SimulationRevert`] (exit 3) if
-/// local REVM 42 execution reverts.
+/// local REVM 43 execution reverts.
 pub async fn run(
     args: &SimulateArgs,
     workspace_root: Option<&Path>,
@@ -209,7 +209,7 @@ fn emit_simulation_output(
     if !certified {
         if !report_succeeded {
             return Err(CliError::sim_revert(
-                "local REVM 42 execution reverted or failed post-condition guard",
+                "local REVM 43 execution reverted or failed post-condition guard",
             ));
         }
         return Err(CliError::policy_blocked(

@@ -1312,7 +1312,7 @@ impl ApprovalDeltaWire {
 pub struct GasBreakdownDto {
     /// Network slug.
     pub chain: String,
-    /// Exact `tx_gas_used()` from REVM 42.
+    /// Exact `tx_gas_used()` from REVM 43.
     pub tx_gas_used: u64,
     /// Transaction gas limit.
     pub gas_limit: u64,
@@ -1480,7 +1480,7 @@ impl SimulationCertificateDto {
     }
 }
 
-/// Complete local REVM 42 [`SimulationReport`] DTO (`SPEC-03 §3.3`).
+/// Complete local REVM 43 [`SimulationReport`] DTO (`SPEC-03 §3.3`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct SimulationReportDto {
     /// Canonical JSON schema version (`"1.0.0"`).
@@ -1864,7 +1864,7 @@ pub struct SimulateResponse {
     /// Strictly fail-closed signing eligibility (`true` ONLY when `simulation_mode == "live_fork"`,
     /// `guard_verified_onchain == true`, AND `can_approve == true`!).
     pub signable: bool,
-    /// Full local REVM 42 simulation report.
+    /// Full local REVM 43 simulation report.
     pub report: SimulationReportDto,
     /// Cryptographically bound simulation certificate (`None` if simulation reverted or blocked).
     pub certificate: Option<SimulationCertificateDto>,

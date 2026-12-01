@@ -291,6 +291,18 @@ async fn connect_parsed_via_relay(
     })
 }
 
+/// Formats a canonical eRPC project/chain endpoint URL matching `infra/erpc/erpc.yaml`
+/// (`<base>/main/evm/<chain_id>`), avoiding duplicate `/main` segments if already present.
+#[must_use]
+pub(crate) fn format_erpc_chain_endpoint(base_url: &str, chain: Chain) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    if trimmed.ends_with("/main") {
+        format!("{trimmed}/evm/{}", chain.chain_id().0)
+    } else {
+        format!("{trimmed}/main/evm/{}", chain.chain_id().0)
+    }
+}
+
 /// Connects a multi-chain strictly RPC-only [`ManagedMultiChainErpc`] covering Ethereum Mainnet
 /// and Base for `hpm serve`.
 ///
@@ -329,14 +341,14 @@ pub async fn connect_multi_chain_rpc(
             } else {
                 let (local_base, tx) = spawn_loopback_rpc_relay(parsed).await?;
                 shutdown_txs.push(tx);
-                let url = Url::parse(&format!("{local_base}/evm/{}", chain.chain_id().0)).map_err(
-                    |_| CliError::rpc_or_index("invalid relayed RPC URL (URL redacted)"),
-                )?;
+                let url =
+                    Url::parse(&format_erpc_chain_endpoint(&local_base, chain)).map_err(|_| {
+                        CliError::rpc_or_index("invalid relayed RPC URL (URL redacted)")
+                    })?;
                 endpoints.insert(chain, url);
             }
         } else {
-            let trimmed = erpc_base_url.trim_end_matches('/');
-            let url = Url::parse(&format!("{trimmed}/evm/{}", chain.chain_id().0))
+            let url = Url::parse(&format_erpc_chain_endpoint(erpc_base_url, chain))
                 .map_err(|_| CliError::rpc_or_index("invalid erpc URL syntax (URL redacted)"))?;
             endpoints.insert(chain, url);
         }
@@ -615,6 +627,24 @@ mod tests {
         {
             return Err(format!(
                 "malformed RPC URL error leaked raw input/credentials: {err}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn format_erpc_chain_endpoint_always_includes_main_segment_once() -> Result<(), String> {
+        let base = super::format_erpc_chain_endpoint("http://127.0.0.1:4000", super::Chain::Base);
+        if base != "http://127.0.0.1:4000/main/evm/8453" {
+            return Err(format!("unexpected Base eRPC URL: {base}"));
+        }
+        let with_main = super::format_erpc_chain_endpoint(
+            "http://127.0.0.1:4000/main/",
+            super::Chain::EthereumMainnet,
+        );
+        if with_main != "http://127.0.0.1:4000/main/evm/1" {
+            return Err(format!(
+                "unexpected Mainnet eRPC URL with /main: {with_main}"
             ));
         }
         Ok(())
