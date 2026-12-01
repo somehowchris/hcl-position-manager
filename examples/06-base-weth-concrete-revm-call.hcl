@@ -87,6 +87,7 @@ locals {
   retained_gas_eth    = min(input.total_eth, input.gas_reserve_eth)
   wrap_eth            = sub(input.total_eth, local.retained_gas_eth)
   total_accounted_eth = add(local.wrap_eth, local.retained_gas_eth)
+  should_wrap         = local.wrap_eth > units("0", asset.eth_base)
 }
 
 position "eth_wallet" {
@@ -108,7 +109,9 @@ use "weth_position" {
 }
 
 # Concrete ABI-typed payable call #1: wrap `wrap_eth` native ETH via `WETH9.deposit()`.
+# Gated by `when = local.should_wrap` so `total_eth <= gas_reserve_eth` emits zero gas-burning tx.
 call "weth_deposit" {
+  when  = local.should_wrap
   chain = "base"
   call  = weth_base::deposit()
   value = local.wrap_eth
@@ -116,6 +119,7 @@ call "weth_deposit" {
 
 # Concrete ABI-typed call #2: sweep newly minted WETH9 atomically to `recipient` (`owner`).
 call "weth_deliver_to_owner" {
+  when  = local.should_wrap
   chain = "base"
   call  = weth_base::transfer(input.recipient, local.wrap_eth)
 }
@@ -133,6 +137,11 @@ output "retained_gas_eth" {
 output "total_accounted_eth" {
   value       = local.total_accounted_eth
   description = "Verified dust-free integer sum `wrap_eth + retained_gas_eth == total_eth`"
+}
+
+output "should_wrap" {
+  value       = local.should_wrap
+  description = "Whether `total_eth` exceeds `gas_reserve_eth` and emits the atomic WETH9 deposit + transfer calls"
 }
 
 output "recipient" {

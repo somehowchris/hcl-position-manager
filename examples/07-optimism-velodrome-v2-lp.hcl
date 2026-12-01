@@ -122,10 +122,11 @@ input "velo_swap_fee_bps" {
 locals {
   # Dust-free 50/50 integer split: USDT swap leg absorbs the 0..1 micro-USDC remainder so
   # `usdc_leg_amount + usdt_swap_in_usdc == total_capital_usdc` identically for EVERY input.
+  # Require BOTH legs > 0 so a 1-micro-USDC dust input never emits a single-sided 0-USDC LP deposit.
   usdc_leg_amount   = mul_div_down(input.total_capital_usdc, 1, 2)
   usdt_swap_in_usdc = sub(input.total_capital_usdc, local.usdc_leg_amount)
   split_sum_usdc    = add(local.usdc_leg_amount, local.usdt_swap_in_usdc)
-  should_deploy_lp  = input.total_capital_usdc > units("0", asset.usdc_op)
+  should_deploy_lp  = local.usdc_leg_amount > units("0", asset.usdc_op) && local.usdt_swap_in_usdc > units("0", asset.usdc_op)
 
   # Optimism L2 + L1 DA total gas cost and conservative ceiling swap friction.
   total_claim_gas_usdc      = add(input.op_l2_gas_usdc, input.op_l1_da_gas_usdc)
@@ -221,6 +222,11 @@ output "usdt_swap_in_usdc" {
 output "split_sum_usdc" {
   value       = local.split_sum_usdc
   description = "Verified dust-free integer sum `usdc_leg_amount + usdt_swap_in_usdc == total_capital_usdc`"
+}
+
+output "should_deploy_lp" {
+  value       = local.should_deploy_lp
+  description = "Whether both 50/50 stablecoin legs are non-zero (guards against single-sided 1-micro-USDC dust deposits)"
 }
 
 output "total_claim_gas_usdc" {
