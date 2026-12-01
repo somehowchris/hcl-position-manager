@@ -680,3 +680,154 @@ fn registry_shares_arc_abis_and_exposes_zero_clone_abi_ref() {
     let (_, weth_by_path) = registry.abi_arc(&weth.abi_path).unwrap();
     assert!(std::sync::Arc::ptr_eq(&weth_arc, &weth_by_path));
 }
+
+#[test]
+fn proxy_impl_clone_target_and_diamond_facet_reject_eip7702_even_under_reapproval() {
+    let proxy_addr = address!("1000000000000000000000000000000000000001");
+    let impl_addr = address!("2000000000000000000000000000000000000002");
+    let evil_delegate = address!("3000000000000000000000000000000000000003");
+    let eip7702_impl = eip7702_designator_bytes(evil_delegate);
+    let benign_proxy = [0x60u8, 0x80, 0x60, 0x40, 0x52, 0x00];
+    let pinned_impl_hash = keccak256([0x60u8, 0x01, 0x00]);
+
+    // 1. Single-impl proxy (EIP-1967 / Beacon / Unitroller / MToken) upgraded to EIP-7702 EOA.
+    let err_eip1967 = verify_live_contract(
+        &ProxyVerificationMode::Eip1967 {
+            expected_impl_codehash: pinned_impl_hash,
+        },
+        &LiveContractObservation {
+            address: proxy_addr,
+            expected_codehash: keccak256(benign_proxy),
+            runtime_bytecode: &benign_proxy,
+            observed_implementation: Some(impl_addr),
+            implementation_runtime_bytecode: Some(&eip7702_impl),
+            unitroller_slot2_address: None,
+            diamond_facets: &[],
+        },
+        MetamorphicPolicy::RejectSelfDestruct,
+        MutableProxyPolicy::AllowUpgradedWithReapproval,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err_eip1967,
+        RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            ..
+        }
+    ));
+
+    // 2. EIP-1167 minimal clone whose target became an EIP-7702 delegated EOA.
+    let mut clone_code = Vec::with_capacity(45);
+    clone_code.extend_from_slice(&[0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73]);
+    clone_code.extend_from_slice(impl_addr.as_slice());
+    clone_code.extend_from_slice(&[
+        0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b, 0xf3,
+    ]);
+    let err_clone = verify_live_contract(
+        &ProxyVerificationMode::Eip1167Clone {
+            expected_impl_codehash: pinned_impl_hash,
+        },
+        &LiveContractObservation {
+            address: proxy_addr,
+            expected_codehash: keccak256(&clone_code),
+            runtime_bytecode: &clone_code,
+            observed_implementation: Some(impl_addr),
+            implementation_runtime_bytecode: Some(&eip7702_impl),
+            unitroller_slot2_address: None,
+            diamond_facets: &[],
+        },
+        MetamorphicPolicy::RejectSelfDestruct,
+        MutableProxyPolicy::AllowUpgradedWithReapproval,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err_clone,
+        RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            ..
+        }
+    ));
+
+    // 3. EIP-2535 Diamond whose facet upgraded to an EIP-7702 delegated EOA.
+    let selector = [0xaa, 0xbb, 0xcc, 0xdd];
+    let err_diamond = verify_live_contract(
+        &ProxyVerificationMode::Eip2535Diamond {
+            selector_facets: vec![DiamondFacetPin {
+                selector,
+                expected_facet_address: impl_addr,
+                expected_facet_codehash: pinned_impl_hash,
+            }],
+        },
+        &LiveContractObservation {
+            address: proxy_addr,
+            expected_codehash: keccak256(benign_proxy),
+            runtime_bytecode: &benign_proxy,
+            observed_implementation: None,
+            implementation_runtime_bytecode: None,
+            unitroller_slot2_address: None,
+            diamond_facets: &[ObservedDiamondFacet {
+                selector,
+                facet_address: impl_addr,
+                facet_runtime_bytecode: eip7702_impl.to_vec(),
+            }],
+        },
+        MetamorphicPolicy::RejectSelfDestruct,
+        MutableProxyPolicy::AllowUpgradedWithReapproval,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err_diamond,
+        RegistryError::VerificationFailed {
+            code: DiagCode::E3034,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn selfdestruct_scanner_strips_solidity_cbor_metadata_without_hiding_real_opcodes() {
+    // Construct canonical Solidity 0.8 CBOR metadata:
+    // { "ipfs": <34 bytes with 0xFF inside hash>, "solc": 0x00081c }
+    let mut cbor = Vec::new();
+    cbor.push(0xa2); // map(2)
+    cbor.push(0x64); // tstr(4) "ipfs"
+    cbor.extend_from_slice(b"ipfs");
+    cbor.extend_from_slice(&[0x58, 0x22]); // bstr(34)
+    cbor.extend_from_slice(&[0x12, 0x20]); // sha2-256 multihash prefix
+    cbor.extend_from_slice(&[0xab, 0xcd, 0xFF, 0x11]); // contains 0xFF!
+    cbor.extend_from_slice(&[0x42; 28]);
+    cbor.push(0x64); // tstr(4) "solc"
+    cbor.extend_from_slice(b"solc");
+    cbor.extend_from_slice(&[0x43, 0x00, 0x08, 0x1c]); // bstr(3)
+    let cbor_len = u16::try_from(cbor.len()).unwrap();
+
+    // 1. Benign contract terminated by INVALID (0xfe) + CBOR metadata containing 0xFF -> SAFE.
+    let mut benign = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x00, 0xfe];
+    benign.extend_from_slice(&cbor);
+    benign.extend_from_slice(&cbor_len.to_be_bytes());
+    assert!(!scan_evm_bytecode_for_selfdestruct(&benign));
+
+    // 2. Real executable SELFDESTRUCT before valid CBOR metadata -> STILL DETECTED.
+    let mut malicious = vec![0x60, 0x00, 0xFF, 0xfe];
+    malicious.extend_from_slice(&cbor);
+    malicious.extend_from_slice(&cbor_len.to_be_bytes());
+    assert!(scan_evm_bytecode_for_selfdestruct(&malicious));
+
+    // 3. Unterminated code prefix followed by CBOR-like bytes containing 0xFF -> DETECTED.
+    let mut unterminated = vec![0x60, 0x00]; // no STOP/RETURN/REVERT/INVALID/JUMP
+    unterminated.extend_from_slice(&cbor);
+    unterminated.extend_from_slice(&cbor_len.to_be_bytes());
+    assert!(scan_evm_bytecode_for_selfdestruct(&unterminated));
+
+    // 4. Non-Solidity CBOR key attempting to smuggle 0xFF -> DETECTED.
+    let mut bogus_cbor = Vec::new();
+    bogus_cbor.push(0xa1);
+    bogus_cbor.push(0x64);
+    bogus_cbor.extend_from_slice(b"evil");
+    bogus_cbor.extend_from_slice(&[0x42, 0x5b, 0xFF]);
+    let bogus_len = u16::try_from(bogus_cbor.len()).unwrap();
+    let mut smuggled = vec![0x60, 0x00, 0xfe];
+    smuggled.extend_from_slice(&bogus_cbor);
+    smuggled.extend_from_slice(&bogus_len.to_be_bytes());
+    assert!(scan_evm_bytecode_for_selfdestruct(&smuggled));
+}
