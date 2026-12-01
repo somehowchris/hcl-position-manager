@@ -23,12 +23,15 @@ use hpm_hcl::{CompileMode, CompiledProgram, compile_source, render_envelope};
 use hpm_indexer::IndexerStore;
 use hpm_indexer::history::fetch_canonical_block_pricing;
 use hpm_lowering::{
-    ArgMutability, AtomicityRequirement, CallArg, CallArgRole, CallFailureMode, CallKind,
-    CallerContextRequirement, CodehashCheck, LoweringCall, LoweringPolicy, LoweringRequest,
+    AtomicityRequirement, CallFailureMode, CallKind, CallerContextRequirement, CodehashCheck,
+    EncodedSwapBatch, LoweringCall, LoweringPolicy, LoweringRequest, MAINNET_USDT_ADDRESS,
     PostConditionBundle, PostConditionGuardPolicy, ReturnCaptureMode, SafeErc20ReturnPolicy,
-    build_post_condition_guard_spec,
+    SwapBatchLeg, SwapBatchLowering, SwapBatchPlan, SwapVenueEncoding,
+    build_post_condition_guard_spec, resolve_manifest_router,
 };
-use hpm_pool_state::{PoolKindTag, PoolSnapshot, SubgraphFilterFlags};
+use hpm_pool_state::{
+    HookPolicy, PoolKindTag, PoolSnapshot, SolidlyCurveKind, SubgraphFilterFlags,
+};
 use hpm_routing::{
     ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission, ProtocolMask,
     RevmVerificationState, RouteCandidate, RouteRequest, RoutingResult, SwapLeg, TokenDemand,
@@ -39,7 +42,7 @@ use hpm_runtime::{
     PlanInput, RuntimeConfig, SimulationContextInput,
 };
 use hpm_sim::{
-    AssetBasePrice, BaseL1FeeConfig, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+    AssetBasePrice, BaseL1FeeConfig, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, CallFrameKind,
     PostConditionEnforcement, RegistryEnforcement, SimulationBlockMode, TrackedBalanceQuery,
 };
 use serde::{Deserialize, Serialize};
@@ -48,7 +51,7 @@ use smallvec::SmallVec;
 use crate::error::CliError;
 use crate::lowering_bridge::{
     CANONICAL_MULTICALL3, DEFAULT_PREVIEW_SENDER, build_simulation_mandate, current_unix_secs,
-    estimate_bundle_gas_limit, infer_primary_chain, translate_compiled_calls, weth_for_chain,
+    estimate_bundle_gas_limit, infer_primary_chain, weth_for_chain,
 };
 use crate::output::{
     EvaluatedOutputJson, JsonMode, OutputFormat, TerminalStyle, build_evaluated_outputs_json,
@@ -633,7 +636,6 @@ async fn run_opt_in_one_inch_revm_compare(
     ) {
         let local_mandate = build_simulation_mandate(chain, ctx.program)?;
         verify_local_candidate_at_pinned_block(LocalVerifyCtx {
-            program: ctx.program,
             program_id: ctx.program_id,
             plan_id: ctx.plan_id,
             chain,
@@ -848,7 +850,6 @@ async fn fetch_pinned_block_asset_prices(
 }
 
 struct LocalVerifyCtx<'a> {
-    program: &'a CompiledProgram,
     program_id: hpm_domain::ProgramId,
     plan_id: hpm_domain::PlanId,
     chain: Chain,
@@ -869,73 +870,6 @@ struct LocalVerifyCtx<'a> {
     live_rt: &'a HpmRuntime,
     asset_prices: &'a BTreeMap<AssetId, AssetBasePrice>,
     local_cand: &'a mut RouteCandidate,
-}
-
-enum LocalCandidateExecutable {
-    DirectRawCall {
-        target: Address,
-        selector: [u8; 4],
-        calldata: Vec<u8>,
-        native_value: U256,
-    },
-    Multicall3 {
-        calls: Vec<LoweringCall>,
-        target_selectors: BTreeMap<Address, Vec<[u8; 4]>>,
-        total_native_value: U256,
-    },
-}
-
-fn selector_of(sig: &str) -> [u8; 4] {
-    let hash = keccak256(sig.as_bytes());
-    let mut out = [0u8; 4];
-    if let Some(prefix) = hash.as_slice().get(..4) {
-        out.copy_from_slice(prefix);
-    }
-    out
-}
-
-fn b256_address(addr: Address) -> B256 {
-    B256::left_padding_from(addr.as_slice())
-}
-
-fn b256_u256(value: U256) -> B256 {
-    B256::from(value.to_be_bytes::<32>())
-}
-
-fn b256_signed_i128(value: i128) -> B256 {
-    let mut bytes = [if value < 0 { 0xffu8 } else { 0x00u8 }; 32];
-    if let Some(tail) = bytes.get_mut(16..32) {
-        tail.copy_from_slice(&value.to_be_bytes());
-    }
-    B256::from(bytes)
-}
-
-const fn static_word_arg(word: B256, role: CallArgRole) -> CallArg {
-    CallArg::StaticWord {
-        word,
-        role,
-        mutability: ArgMutability::Pinned,
-    }
-}
-
-fn encode_static_calldata(selector: [u8; 4], words: &[B256]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4usize.saturating_add(words.len().saturating_mul(32)));
-    out.extend_from_slice(&selector);
-    for w in words {
-        out.extend_from_slice(w.as_slice());
-    }
-    out
-}
-
-fn find_manifest_router(
-    contracts: &hpm_registry::ContractRegistry,
-    chain: Chain,
-    abi_path: &str,
-) -> Option<Address> {
-    contracts
-        .iter_contracts()
-        .find(|c| c.chain_id == chain.chain_id() && c.abi_path == abi_path)
-        .map(|c| c.address)
 }
 
 const fn asset_contract_addr(asset: AssetId) -> Option<Address> {
@@ -995,156 +929,337 @@ fn validate_local_candidate_plan_parity(
     Ok(())
 }
 
-struct SynthesizedLeg {
-    target: Address,
-    selector: [u8; 4],
-    words: Vec<(B256, CallArgRole)>,
-    native_value: U256,
-}
-
-struct LegSynthCtx<'a> {
-    snapshot: &'a PoolSnapshot,
-    contracts: &'a hpm_registry::ContractRegistry,
+fn resolve_solidly_v2_venue(
+    leg: &SwapLeg,
+    row: usize,
+    snapshot: &PoolSnapshot,
+    contracts: &hpm_registry::ContractRegistry,
     chain: Chain,
-    recipient: Address,
-    owner: Address,
-    expires_at: u64,
+) -> Result<SwapVenueEncoding, CliError> {
+    let (router_abi, factory_abi) = match chain {
+        Chain::Optimism => (
+            "abis/velodrome/Router.json",
+            "abis/velodrome/PoolFactory.json",
+        ),
+        _ => (
+            "abis/aerodrome/Router.json",
+            "abis/aerodrome/PoolFactory.json",
+        ),
+    };
+    let router = resolve_manifest_router(contracts, chain, router_abi).ok_or_else(|| {
+        CliError::policy_blocked(format!(
+            "INV-CLI-05: AeroV2/Solidly leg for pool {:#x} on {chain} has no manifest-verified router ({router_abi})",
+            leg.pool_address
+        ))
+    })?;
+    let factory = resolve_manifest_router(contracts, chain, factory_abi).ok_or_else(|| {
+        CliError::policy_blocked(format!(
+            "INV-CLI-05: AeroV2/Solidly leg for pool {:#x} on {chain} has no manifest-verified factory ({factory_abi})",
+            leg.pool_address
+        ))
+    })?;
+    let curve = snapshot
+        .aero_v2
+        .curve_kind
+        .get(row)
+        .copied()
+        .ok_or_else(|| {
+            CliError::policy_blocked(format!(
+                "INV-CLI-05: AeroV2 pool {:#x} missing curve_kind row {row} in pinned PoolSnapshot",
+                leg.pool_address
+            ))
+        })?;
+    Ok(SwapVenueEncoding::AeroV2 {
+        router,
+        factory,
+        stable: curve == SolidlyCurveKind::Stable,
+    })
 }
 
-fn synthesize_clmm_leg_call(
+fn resolve_univ4_venue(
+    leg: &SwapLeg,
+    row: usize,
+    snapshot: &PoolSnapshot,
+    contracts: &hpm_registry::ContractRegistry,
+    chain: Chain,
+) -> Result<SwapVenueEncoding, CliError> {
+    let universal_router =
+        resolve_manifest_router(contracts, chain, "abis/uniswap/UniversalRouter.json").ok_or_else(
+            || {
+                CliError::policy_blocked(format!(
+                    "INV-CLI-05: UniV4 leg for pool {:#x} on {chain} has no manifest-verified UniversalRouter",
+                    leg.pool_address
+                ))
+            },
+        )?;
+    let hook_policy = snapshot
+        .uni_v4
+        .hook_policy
+        .get(row)
+        .copied()
+        .unwrap_or(HookPolicy::Denied);
+    if matches!(hook_policy, HookPolicy::Denied) {
+        return Err(CliError::policy_blocked(format!(
+            "INV-CLI-05: UniV4 pool {:#x} has HookPolicy::Denied; refusing swap calldata synthesis",
+            leg.pool_address
+        )));
+    }
+    let key = snapshot.uni_v4.pool_keys.get(row).ok_or_else(|| {
+        CliError::policy_blocked(format!(
+            "INV-CLI-05: UniV4 pool {:#x} missing PoolKey row {row} in pinned PoolSnapshot",
+            leg.pool_address
+        ))
+    })?;
+    let currency0 = key.currency0.to_address();
+    let currency1 = key.currency1.to_address();
+    if currency0.is_zero() || currency1.is_zero() {
+        return Err(CliError::policy_blocked(format!(
+            "INV-CLI-05: UniV4 pool {:#x} uses native ETH currency0; refusing unverified native swap synthesis",
+            leg.pool_address
+        )));
+    }
+    Ok(SwapVenueEncoding::UniV4 {
+        universal_router,
+        currency0,
+        currency1,
+        fee_ppm: key.fee,
+        tick_spacing: key.tick_spacing,
+        hooks: key.hooks.to_address(),
+    })
+}
+
+fn resolve_pendle_venue(
     leg: &SwapLeg,
     in_addr: Address,
     out_addr: Address,
+    snapshot: &PoolSnapshot,
+    contracts: &hpm_registry::ContractRegistry,
+    chain: Chain,
+) -> Result<SwapVenueEncoding, CliError> {
+    let router = resolve_manifest_router(contracts, chain, "abis/pendle/PendleRouterV4.json")
+        .ok_or_else(|| {
+            CliError::policy_blocked(format!(
+                "INV-CLI-05: Pendle leg for market {:#x} on {chain} has no manifest-verified PendleRouterV4",
+                leg.pool_address
+            ))
+        })?;
+    let pool_tokens = snapshot.csr.tokens_for_pool(leg.pool_id).ok_or_else(|| {
+        CliError::policy_blocked(format!(
+            "INV-CLI-05: Pendle market {:#x} missing CSR token incidence",
+            leg.pool_address
+        ))
+    })?;
+    let (Some(&pt_tok), Some(&sy_tok)) = (pool_tokens.first(), pool_tokens.get(1)) else {
+        return Err(CliError::policy_blocked(format!(
+            "INV-CLI-05: Pendle market {:#x} must expose exactly [PT, SY] tokens",
+            leg.pool_address
+        )));
+    };
+    let in_tok = snapshot.token_id(in_addr).ok_or_else(|| {
+        CliError::policy_blocked("INV-CLI-05: Pendle leg token_in missing from snapshot")
+    })?;
+    let out_tok = snapshot.token_id(out_addr).ok_or_else(|| {
+        CliError::policy_blocked("INV-CLI-05: Pendle leg token_out missing from snapshot")
+    })?;
+    let sy_to_pt = if in_tok == sy_tok && out_tok == pt_tok {
+        true
+    } else if in_tok == pt_tok && out_tok == sy_tok {
+        false
+    } else {
+        return Err(CliError::policy_blocked(format!(
+            "INV-CLI-05: Pendle market {:#x} leg tokens do not match [PT, SY] pair",
+            leg.pool_address
+        )));
+    };
+    Ok(SwapVenueEncoding::Pendle {
+        router,
+        market: leg.pool_address,
+        sy_to_pt,
+    })
+}
+
+fn resolve_curve_ng_venue(
+    leg: &SwapLeg,
+    in_addr: Address,
+    out_addr: Address,
+    snapshot: &PoolSnapshot,
+) -> Result<SwapVenueEncoding, CliError> {
+    let pool_tokens = snapshot.csr.tokens_for_pool(leg.pool_id).ok_or_else(|| {
+        CliError::policy_blocked(format!(
+            "INV-CLI-05: CurveNg pool {:#x} missing CSR token incidence",
+            leg.pool_address
+        ))
+    })?;
+    let in_tok = snapshot.token_id(in_addr).ok_or_else(|| {
+        CliError::policy_blocked("INV-CLI-05: CurveNg leg token_in missing from snapshot")
+    })?;
+    let out_tok = snapshot.token_id(out_addr).ok_or_else(|| {
+        CliError::policy_blocked("INV-CLI-05: CurveNg leg token_out missing from snapshot")
+    })?;
+    let i_idx = pool_tokens
+        .iter()
+        .position(|&t| t == in_tok)
+        .ok_or_else(|| {
+            CliError::policy_blocked("INV-CLI-05: CurveNg token_in absent from pool coins")
+        })?;
+    let j_idx = pool_tokens
+        .iter()
+        .position(|&t| t == out_tok)
+        .ok_or_else(|| {
+            CliError::policy_blocked("INV-CLI-05: CurveNg token_out absent from pool coins")
+        })?;
+    let i = i128::try_from(i_idx)
+        .map_err(|_| CliError::policy_blocked("INV-CLI-05: CurveNg coin index i overflow"))?;
+    let j = i128::try_from(j_idx)
+        .map_err(|_| CliError::policy_blocked("INV-CLI-05: CurveNg coin index j overflow"))?;
+    Ok(SwapVenueEncoding::CurveNg { i, j })
+}
+
+fn resolve_erc4626_venue(
+    leg: &SwapLeg,
     row: usize,
-    ctx: &LegSynthCtx<'_>,
-) -> Option<SynthesizedLeg> {
-    match leg.protocol_tag {
-        PoolKindTag::UniV3 => {
-            let router = find_manifest_router(
-                ctx.contracts,
-                ctx.chain,
-                "abis/uniswap/UniswapV3SwapRouter02.json",
-            )?;
-            let fee = *ctx.snapshot.uni_v3.fee_ppm.get(row)?;
-            let selector = selector_of(
-                "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))",
-            );
-            Some(SynthesizedLeg {
-                target: router,
-                selector,
-                words: vec![
-                    (b256_address(in_addr), CallArgRole::TokenAddress),
-                    (b256_address(out_addr), CallArgRole::TokenAddress),
-                    (b256_u256(U256::from(fee)), CallArgRole::TickOrParam),
-                    (b256_address(ctx.recipient), CallArgRole::Recipient),
-                    (b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
-                    (b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
-                    (b256_u256(U256::ZERO), CallArgRole::TickOrParam),
-                ],
-                native_value: U256::ZERO,
-            })
-        }
-        PoolKindTag::AeroCl => {
-            let router =
-                find_manifest_router(ctx.contracts, ctx.chain, "abis/aerodrome/CLSwapRouter.json")?;
-            let tick_spacing = *ctx.snapshot.aero_cl.tick_spacing.get(row)?;
-            let selector = selector_of(
-                "exactInputSingle((address,address,int24,address,uint256,uint256,uint256,uint160))",
-            );
-            Some(SynthesizedLeg {
-                target: router,
-                selector,
-                words: vec![
-                    (b256_address(in_addr), CallArgRole::TokenAddress),
-                    (b256_address(out_addr), CallArgRole::TokenAddress),
-                    (
-                        b256_signed_i128(i128::from(tick_spacing)),
-                        CallArgRole::TickOrParam,
-                    ),
-                    (b256_address(ctx.recipient), CallArgRole::Recipient),
-                    (b256_u256(U256::from(ctx.expires_at)), CallArgRole::Deadline),
-                    (b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
-                    (b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
-                    (b256_u256(U256::ZERO), CallArgRole::TickOrParam),
-                ],
-                native_value: U256::ZERO,
-            })
-        }
-        _ => None,
+    in_addr: Address,
+    out_addr: Address,
+    snapshot: &PoolSnapshot,
+) -> Result<SwapVenueEncoding, CliError> {
+    let asset_tok = snapshot
+        .erc4626
+        .asset_token
+        .get(row)
+        .copied()
+        .ok_or_else(|| CliError::policy_blocked("INV-CLI-05: ERC-4626 missing asset_token row"))?;
+    let share_tok = snapshot
+        .erc4626
+        .share_token
+        .get(row)
+        .copied()
+        .ok_or_else(|| CliError::policy_blocked("INV-CLI-05: ERC-4626 missing share_token row"))?;
+    let in_tok = snapshot.token_id(in_addr).ok_or_else(|| {
+        CliError::policy_blocked("INV-CLI-05: ERC-4626 leg token_in missing from snapshot")
+    })?;
+    let out_tok = snapshot.token_id(out_addr).ok_or_else(|| {
+        CliError::policy_blocked("INV-CLI-05: ERC-4626 leg token_out missing from snapshot")
+    })?;
+    if in_tok == asset_tok && out_tok == share_tok {
+        Ok(SwapVenueEncoding::Erc4626 { is_deposit: true })
+    } else if in_tok == share_tok && out_tok == asset_tok {
+        Ok(SwapVenueEncoding::Erc4626 { is_deposit: false })
+    } else {
+        Err(CliError::policy_blocked(format!(
+            "INV-CLI-05: ERC-4626 vault {:#x} leg tokens do not match (asset, share)",
+            leg.pool_address
+        )))
     }
 }
 
-fn synthesize_swap_leg_call(leg: &SwapLeg, ctx: &LegSynthCtx<'_>) -> Option<SynthesizedLeg> {
-    let in_addr = asset_contract_addr(leg.token_in)?;
-    let out_addr = asset_contract_addr(leg.token_out)?;
-    let loc = ctx.snapshot.csr.locator(leg.pool_id)?;
-    let row = usize::try_from(loc.row_index).ok()?;
+fn resolve_swap_leg_venue(
+    leg: &SwapLeg,
+    snapshot: &PoolSnapshot,
+    contracts: &hpm_registry::ContractRegistry,
+    chain: Chain,
+) -> Result<SwapVenueEncoding, CliError> {
+    let in_addr = asset_contract_addr(leg.token_in).ok_or_else(|| {
+        CliError::policy_blocked(format!(
+            "INV-CLI-05: local route leg for pool {:#x} uses native asset without ERC-20 wrapper; refusing unverified fallback",
+            leg.pool_address
+        ))
+    })?;
+    let out_addr = asset_contract_addr(leg.token_out).ok_or_else(|| {
+        CliError::policy_blocked(format!(
+            "INV-CLI-05: local route leg for pool {:#x} outputs native asset without ERC-20 wrapper; refusing unverified fallback",
+            leg.pool_address
+        ))
+    })?;
+    let loc = snapshot.csr.locator(leg.pool_id).ok_or_else(|| {
+        CliError::policy_blocked(format!(
+            "INV-CLI-05: local route leg pool {:?} ({:#x}) missing from pinned PoolSnapshot CSR",
+            leg.pool_id, leg.pool_address
+        ))
+    })?;
+    let row = usize::try_from(loc.row_index).map_err(|_| {
+        CliError::policy_blocked("INV-CLI-05: pool snapshot row_index overflows usize")
+    })?;
 
     match leg.protocol_tag {
-        PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
-            synthesize_clmm_leg_call(leg, in_addr, out_addr, row, ctx)
+        PoolKindTag::UniV2 => {
+            let router =
+                resolve_manifest_router(contracts, chain, "abis/uniswap/UniswapV2Router02.json")
+                    .ok_or_else(|| {
+                        CliError::policy_blocked(format!(
+                            "INV-CLI-05: UniV2 leg for pool {:#x} on {chain} has no manifest-verified UniswapV2Router02",
+                            leg.pool_address
+                        ))
+                    })?;
+            Ok(SwapVenueEncoding::UniV2 { router })
         }
-        PoolKindTag::Erc4626 => {
-            let asset_tok = *ctx.snapshot.erc4626.asset_token.get(row)?;
-            let share_tok = *ctx.snapshot.erc4626.share_token.get(row)?;
-            let in_tok = ctx.snapshot.token_id(in_addr)?;
-            let out_tok = ctx.snapshot.token_id(out_addr)?;
-            if in_tok == asset_tok && out_tok == share_tok {
-                Some(SynthesizedLeg {
-                    target: leg.pool_address,
-                    selector: selector_of("deposit(uint256,address)"),
-                    words: vec![
-                        (b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
-                        (b256_address(ctx.recipient), CallArgRole::Recipient),
-                    ],
-                    native_value: U256::ZERO,
-                })
-            } else if in_tok == share_tok && out_tok == asset_tok {
-                Some(SynthesizedLeg {
-                    target: leg.pool_address,
-                    selector: selector_of("redeem(uint256,address,address)"),
-                    words: vec![
-                        (b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
-                        (b256_address(ctx.recipient), CallArgRole::Recipient),
-                        (b256_address(ctx.owner), CallArgRole::GenericStaticWord),
-                    ],
-                    native_value: U256::ZERO,
-                })
-            } else {
-                None
-            }
+        PoolKindTag::AeroV2 => resolve_solidly_v2_venue(leg, row, snapshot, contracts, chain),
+        PoolKindTag::UniV3 => {
+            let router =
+                resolve_manifest_router(contracts, chain, "abis/uniswap/UniswapV3SwapRouter02.json")
+                    .ok_or_else(|| {
+                        CliError::policy_blocked(format!(
+                            "INV-CLI-05: UniV3 leg for pool {:#x} on {chain} has no manifest-verified UniswapV3SwapRouter02",
+                            leg.pool_address
+                        ))
+                    })?;
+            let fee_ppm = snapshot.uni_v3.fee_ppm.get(row).copied().ok_or_else(|| {
+                CliError::policy_blocked(format!(
+                    "INV-CLI-05: UniV3 pool {:#x} missing fee_ppm row {row}",
+                    leg.pool_address
+                ))
+            })?;
+            Ok(SwapVenueEncoding::UniV3 { router, fee_ppm })
         }
-        PoolKindTag::CurveNg => {
-            let pool_tokens = ctx.snapshot.csr.tokens_for_pool(leg.pool_id)?;
-            let in_tok = ctx.snapshot.token_id(in_addr)?;
-            let out_tok = ctx.snapshot.token_id(out_addr)?;
-            let i_idx = pool_tokens.iter().position(|&t| t == in_tok)?;
-            let j_idx = pool_tokens.iter().position(|&t| t == out_tok)?;
-            let i_val = i128::try_from(i_idx).ok()?;
-            let j_val = i128::try_from(j_idx).ok()?;
-            Some(SynthesizedLeg {
-                target: leg.pool_address,
-                selector: selector_of("exchange(int128,int128,uint256,uint256)"),
-                words: vec![
-                    (b256_signed_i128(i_val), CallArgRole::TickOrParam),
-                    (b256_signed_i128(j_val), CallArgRole::TickOrParam),
-                    (b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
-                    (b256_u256(leg.min_amount_out), CallArgRole::MinOutput),
-                ],
-                native_value: U256::ZERO,
+        PoolKindTag::AeroCl => {
+            let router =
+                resolve_manifest_router(contracts, chain, "abis/aerodrome/CLSwapRouter.json")
+                    .ok_or_else(|| {
+                        CliError::policy_blocked(format!(
+                            "INV-CLI-05: AeroCl leg for pool {:#x} on {chain} has no manifest-verified CLSwapRouter",
+                            leg.pool_address
+                        ))
+                    })?;
+            let tick_spacing =
+                snapshot
+                    .aero_cl
+                    .tick_spacing
+                    .get(row)
+                    .copied()
+                    .ok_or_else(|| {
+                        CliError::policy_blocked(format!(
+                            "INV-CLI-05: AeroCl pool {:#x} missing tick_spacing row {row}",
+                            leg.pool_address
+                        ))
+                    })?;
+            Ok(SwapVenueEncoding::AeroCl {
+                router,
+                tick_spacing,
             })
         }
-        PoolKindTag::UniV2
-        | PoolKindTag::AeroV2
-        | PoolKindTag::UniV4
-        | PoolKindTag::Balancer
-        | PoolKindTag::Pendle => None,
+        PoolKindTag::CurveNg => resolve_curve_ng_venue(leg, in_addr, out_addr, snapshot),
+        PoolKindTag::Erc4626 => resolve_erc4626_venue(leg, row, in_addr, out_addr, snapshot),
+        PoolKindTag::Pendle => {
+            resolve_pendle_venue(leg, in_addr, out_addr, snapshot, contracts, chain)
+        }
+        PoolKindTag::UniV4 => resolve_univ4_venue(leg, row, snapshot, contracts, chain),
+        PoolKindTag::Balancer => {
+            let router = resolve_manifest_router(contracts, chain, "abis/tier2/BalancerV3Router.json")
+                .ok_or_else(|| {
+                    CliError::policy_blocked(format!(
+                        "INV-CLI-05: Balancer pool {:#x} on {chain} has no manifest-verified BalancerV3Router; refusing unverified fallback to strategy contract_calls",
+                        leg.pool_address
+                    ))
+                })?;
+            Ok(SwapVenueEncoding::Balancer {
+                router,
+                pool: leg.pool_address,
+            })
+        }
     }
 }
 
 struct LocalCandidateBuildInput<'a> {
     local_cand: &'a RouteCandidate,
-    program: &'a CompiledProgram,
     snapshot: &'a PoolSnapshot,
     contracts: &'a hpm_registry::ContractRegistry,
     chain: Chain,
@@ -1155,158 +1270,46 @@ struct LocalCandidateBuildInput<'a> {
     expires_at: u64,
 }
 
-fn assemble_multicall3_synthesized_legs(
-    sender: Address,
-    in_addr: Address,
-    amount_in: U256,
-    synthesized: Vec<(&SwapLeg, SynthesizedLeg)>,
-) -> LocalCandidateExecutable {
-    let transfer_from_sel = selector_of("transferFrom(address,address,uint256)");
-    let approve_sel = selector_of("approve(address,uint256)");
-    let mut calls = Vec::with_capacity(synthesized.len().saturating_mul(2).saturating_add(1));
-    let mut target_selectors: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
-    let mut record_sel = |addr: Address, sel: [u8; 4]| {
-        let entry = target_selectors.entry(addr).or_default();
-        if !entry.contains(&sel) {
-            entry.push(sel);
-        }
-    };
-    record_sel(in_addr, transfer_from_sel);
-    calls.push(LoweringCall {
-        target: in_addr,
-        selector: Some(transfer_from_sel),
-        raw_calldata_override: None,
-        call_kind: CallKind::Call,
-        native_value: U256::ZERO,
-        args: vec![
-            static_word_arg(b256_address(sender), CallArgRole::GenericStaticWord),
-            static_word_arg(b256_address(CANONICAL_MULTICALL3), CallArgRole::Recipient),
-            static_word_arg(b256_u256(amount_in), CallArgRole::BoundedAmount),
-        ],
-        return_mode: ReturnCaptureMode::Discard,
-        caller_context: CallerContextRequirement::ContextAgnostic,
-        failure_mode: CallFailureMode::MustSucceed,
-    });
-    for (leg, synth) in synthesized {
-        if let Some(leg_in_addr) = asset_contract_addr(leg.token_in) {
-            record_sel(leg_in_addr, approve_sel);
-            calls.push(LoweringCall {
-                target: leg_in_addr,
-                selector: Some(approve_sel),
-                raw_calldata_override: None,
-                call_kind: CallKind::Call,
-                native_value: U256::ZERO,
-                args: vec![
-                    static_word_arg(b256_address(synth.target), CallArgRole::Spender),
-                    static_word_arg(b256_u256(leg.amount_in), CallArgRole::BoundedAmount),
-                ],
-                return_mode: ReturnCaptureMode::Discard,
-                caller_context: CallerContextRequirement::ContextAgnostic,
-                failure_mode: CallFailureMode::MustSucceed,
-            });
-        }
-        record_sel(synth.target, synth.selector);
-        calls.push(LoweringCall {
-            target: synth.target,
-            selector: Some(synth.selector),
-            raw_calldata_override: None,
-            call_kind: if synth.native_value > U256::ZERO {
-                CallKind::CallWithValue
-            } else {
-                CallKind::Call
-            },
-            native_value: synth.native_value,
-            args: synth
-                .words
-                .into_iter()
-                .map(|(w, role)| static_word_arg(w, role))
-                .collect(),
-            return_mode: ReturnCaptureMode::Discard,
-            caller_context: CallerContextRequirement::ContextAgnostic,
-            failure_mode: CallFailureMode::MustSucceed,
-        });
-    }
-    LocalCandidateExecutable::Multicall3 {
-        calls,
-        target_selectors,
-        total_native_value: U256::ZERO,
-    }
-}
-
-/// Derives the local executable directly from `local_cand.plan.legs` when supported, falling back
-/// to strategy `contract_calls` ONLY when a leg uses an exotic venue not directly synthesizable —
-/// and in BOTH cases requiring full post-simulation pool-frame, input-debit, and output-credit
-/// verification via [`reconcile_local_candidate_simulation`].
+/// Derives the local executable STRICTLY from `local_cand.plan.legs` via the shared canonical
+/// [`SwapBatchLowering::encode_route_plan_calls`] encoder.
+///
+/// FAILS CLOSED whenever any leg's venue cannot be synthesized directly from `local_cand.plan.legs`
+/// and the manifest — NEVER falls back to unrelated strategy `program.contract_calls`!
 fn build_local_candidate_executable(
     input: &LocalCandidateBuildInput<'_>,
-) -> Result<LocalCandidateExecutable, CliError> {
+) -> Result<EncodedSwapBatch, CliError> {
     let legs = &input.local_cand.plan.legs;
-    if let [single] = legs.as_slice() {
-        let synth_ctx = LegSynthCtx {
-            snapshot: input.snapshot,
-            contracts: input.contracts,
-            chain: input.chain,
-            recipient: input.sender,
-            owner: input.sender,
-            expires_at: input.expires_at,
-        };
-        if let Some(synth) = synthesize_swap_leg_call(single, &synth_ctx) {
-            let raw_words: Vec<B256> = synth.words.iter().map(|(w, _)| *w).collect();
-            return Ok(LocalCandidateExecutable::DirectRawCall {
-                target: synth.target,
-                selector: synth.selector,
-                calldata: encode_static_calldata(synth.selector, &raw_words),
-                native_value: synth.native_value,
-            });
-        }
+    let mut batch_legs = Vec::with_capacity(legs.len());
+    for leg in legs {
+        let venue = resolve_swap_leg_venue(leg, input.snapshot, input.contracts, input.chain)?;
+        batch_legs.push(SwapBatchLeg {
+            pool_address: leg.pool_address,
+            token_in: leg.token_in,
+            token_out: leg.token_out,
+            amount_in: leg.amount_in,
+            min_amount_out: leg.min_amount_out,
+            venue,
+        });
     }
 
-    if legs.len() > 1
-        && let Some(in_addr) = asset_contract_addr(input.token_in)
-    {
-        let mut synthesized = Vec::with_capacity(legs.len());
-        let mut all_ok = true;
-        for leg in legs {
-            let leg_recipient = if leg.token_out == input.token_out {
-                input.sender
-            } else {
-                CANONICAL_MULTICALL3
-            };
-            let synth_ctx = LegSynthCtx {
-                snapshot: input.snapshot,
-                contracts: input.contracts,
-                chain: input.chain,
-                recipient: leg_recipient,
-                owner: CANONICAL_MULTICALL3,
-                expires_at: input.expires_at,
-            };
-            if let Some(synth) = synthesize_swap_leg_call(leg, &synth_ctx) {
-                synthesized.push((leg, synth));
-            } else {
-                all_ok = false;
-                break;
-            }
-        }
-        if all_ok && !synthesized.is_empty() {
-            return Ok(assemble_multicall3_synthesized_legs(
-                input.sender,
-                in_addr,
-                input.amount_in,
-                synthesized,
-            ));
-        }
-    }
+    let mut zero_reset_tokens = BTreeSet::new();
+    zero_reset_tokens.insert((Chain::EthereumMainnet, MAINNET_USDT_ADDRESS));
 
-    if input.program.contract_calls.is_empty() {
-        return Err(CliError::policy_blocked(
-            "INV-CLI-05: local route candidate uses venues without direct calldata synthesis and strategy defines zero executable contract_calls",
-        ));
-    }
-    let translated = translate_compiled_calls(input.program, input.chain)?;
-    Ok(LocalCandidateExecutable::Multicall3 {
-        calls: translated.calls,
-        target_selectors: translated.target_selectors,
-        total_native_value: translated.total_native_value,
+    SwapBatchLowering::encode_route_plan_calls(&SwapBatchPlan {
+        chain: input.chain,
+        holder: input.sender,
+        executor: CANONICAL_MULTICALL3,
+        token_in: input.token_in,
+        token_out: input.token_out,
+        total_amount_in: input.amount_in,
+        deadline: input.expires_at,
+        legs: &batch_legs,
+        zero_reset_tokens: &zero_reset_tokens,
+    })
+    .map_err(|err| {
+        CliError::policy_blocked(format!(
+            "INV-CLI-05: failed synthesizing local candidate swap batch from RoutePlan legs (refusing fallback to unrelated strategy contract_calls): {err}"
+        ))
     })
 }
 
@@ -1428,12 +1431,35 @@ struct LocalReconcileInput<'a> {
     call_frames: &'a [hpm_sim::CallFrame],
 }
 
-/// Fail-closed local-candidate REVM reconciliation (`#613` #2 & #3):
+fn verify_candidate_pool_frames(
+    legs: &[SwapLeg],
+    call_frames: &[hpm_sim::CallFrame],
+) -> Result<(), CliError> {
+    for leg in legs {
+        let pool_addr = leg.pool_address;
+        let leg_executed = call_frames.iter().any(|f| {
+            f.target == pool_addr
+                && f.committed
+                && f.succeeded
+                && matches!(f.kind, CallFrameKind::Call | CallFrameKind::DelegateCall)
+        });
+        if !leg_executed {
+            return Err(CliError::policy_blocked(format!(
+                "INV-CLI-05: local REVM simulation never committed a state-changing call to candidate route pool {:#x} (StaticCall/reverted frames are rejected)",
+                leg.pool_address
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Fail-closed local-candidate REVM reconciliation (`#613` #2 & #3, `#633` P1 #9):
 /// 1. Proves pinned snapshot block & route-plan input/output parity.
-/// 2. Proves every `SwapLeg::pool_address` of `local_cand.plan.legs` executed and committed inside
-///    the REVM `call_frames` trace (rejecting unrelated strategy calls!).
+/// 2. Proves every `SwapLeg::pool_address` of `local_cand.plan.legs` executed a state-changing
+///    call (`Call` / `DelegateCall`, NEVER read-only `StaticCall`) and committed inside the REVM
+///    `call_frames` trace.
 /// 3. Proves sender's `token_in` debit strictly equals `expected_amount_in` and sender's
-///    `token_out` gross credit is strictly positive.
+///    `token_out` gross credit is strictly positive and meets every terminal leg's `min_amount_out`.
 /// 4. Deducts REVM's native gas fee converted into `token_out` units via
 ///    `convert_wei_fee_to_token_units_ceil` (identical pricing basis as external 1inch receipts)
 ///    so both sides are ranked fairly after gas!
@@ -1469,20 +1495,7 @@ fn reconcile_local_candidate_simulation(
             },
         )?;
 
-    // 1. Prove every candidate SwapLeg pool actually executed & committed in REVM call_frames.
-    for leg in &input.local_cand.plan.legs {
-        let pool_addr = leg.pool_address;
-        let leg_executed = input
-            .call_frames
-            .iter()
-            .any(|f| f.target == pool_addr && f.committed && f.succeeded);
-        if !leg_executed {
-            return Err(CliError::policy_blocked(format!(
-                "INV-CLI-05: local REVM simulation never committed a call to candidate route pool {:#x}; refusing to attribute unrelated strategy calls to local_cand",
-                leg.pool_address
-            )));
-        }
-    }
+    verify_candidate_pool_frames(&input.local_cand.plan.legs, input.call_frames)?;
 
     // 2. Prove sender's input token debit strictly matches `expected_amount_in`.
     let observed_input_debited = extract_local_input_debit(
@@ -1498,13 +1511,25 @@ fn reconcile_local_candidate_simulation(
         )));
     }
 
-    // 3. Prove sender's output token gross credit is strictly positive.
+    // 3. Prove sender's output token gross credit is strictly positive and meets every terminal
+    //    leg's `min_amount_out` floor.
     let observed_gross_out = extract_local_output_credit(
         input.report,
         input.sender,
         input.token_out,
         revm_total_native_fee_wei,
     )?;
+    let mut terminal_min_out = U256::ZERO;
+    for leg in &input.local_cand.plan.legs {
+        if leg.token_out == input.token_out {
+            terminal_min_out = terminal_min_out.saturating_add(leg.min_amount_out);
+        }
+    }
+    if observed_gross_out < terminal_min_out {
+        return Err(CliError::policy_blocked(format!(
+            "INV-CLI-05: local REVM sender output credit ({observed_gross_out}) fell below terminal route min_amount_out ({terminal_min_out})"
+        )));
+    }
 
     // 4. Convert local REVM native gas fee into output-token units using the IDENTICAL pinned
     //    `PoolSnapshot` pricing basis used by `hpm-sim::simulate_verified_external_quote`, and
@@ -1566,7 +1591,6 @@ async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Resu
 
     let executable = build_local_candidate_executable(&LocalCandidateBuildInput {
         local_cand: ctx.local_cand,
-        program: ctx.program,
         snapshot: ctx.snapshot,
         contracts: ctx.contracts,
         chain: ctx.chain,
@@ -1598,11 +1622,12 @@ async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Resu
     let max_priority_fee_per_gas = 1_000_000_000u128;
 
     let (local_req, lowering_policy_opt, postcondition_enforcement) = match executable {
-        LocalCandidateExecutable::DirectRawCall {
+        EncodedSwapBatch::DirectRawCall {
             target,
             selector,
             calldata,
             native_value,
+            ..
         } => {
             let code = ctx.erpc.get_code_pinned(&ctx.header, target).await?;
             let codehash = keccak256(code.as_ref());
@@ -1671,10 +1696,11 @@ async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Resu
                 PostConditionEnforcement::AllowUnguardedDryRun,
             )
         }
-        LocalCandidateExecutable::Multicall3 {
+        EncodedSwapBatch::Multicall3 {
             calls,
             target_selectors,
             total_native_value,
+            ..
         } => {
             let mc3_code = ctx
                 .erpc
@@ -1737,9 +1763,13 @@ async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Resu
                 )),
                 makina: None,
             };
+            let policy = LoweringPolicy {
+                erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+                ..LoweringPolicy::default()
+            };
             (
                 req,
-                None,
+                Some(policy),
                 PostConditionEnforcement::MandatoryForStateChanging,
             )
         }
@@ -2211,12 +2241,14 @@ mod tests {
     #[test]
     #[expect(
         clippy::too_many_lines,
-        reason = "end-to-end fixture setup verifying direct local-candidate call synthesis"
+        reason = "end-to-end fixture setup verifying direct local-candidate call synthesis across UniV3 and UniV2"
     )]
     fn local_candidate_builder_derives_calls_directly_from_candidate_legs() -> Result<(), String> {
         use alloy_primitives::address;
-        use hpm_domain::{FileId, ProtocolId, SourceFile};
-        use hpm_hcl::{CompileOptions, compile_source};
+        use hpm_domain::ProtocolId;
+        use hpm_lowering::{
+            EncodedSwapBatch, UNIV2_SWAP_EXACT_TOKENS_SELECTOR, UNIV3_EXACT_INPUT_SINGLE_SELECTOR,
+        };
         use hpm_pool_state::{PoolId, PoolKindTag};
         use hpm_registry::ContractRegistry;
         use hpm_routing::{
@@ -2224,10 +2256,7 @@ mod tests {
         };
         use smallvec::smallvec;
 
-        use super::{
-            LocalCandidateBuildInput, LocalCandidateExecutable, build_local_candidate_executable,
-            selector_of,
-        };
+        use super::{LocalCandidateBuildInput, build_local_candidate_executable};
 
         let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -2289,28 +2318,8 @@ mod tests {
             revm_verified: RevmVerificationState::PendingSimulation,
         };
 
-        // Strategy with ZERO `call` blocks — candidate executable MUST still derive directly from
-        // `local_cand.plan.legs` instead of failing or misattributing unrelated strategy calls!
-        let empty_calls_hcl = r#"workspace "route_only" {
-  schema_version  = "1.0.0"
-  default_backend = "multicall3"
-  async_strategy  = "sequential_source_first"
-}
-asset "weth_base" {
-  chain    = "base"
-  address  = "0x4200000000000000000000000000000000000006"
-  decimals = 18
-}
-"#;
-        let source = SourceFile::new(FileId(1), "route_only.hcl", empty_calls_hcl)
-            .map_err(|e| format!("source file: {e}"))?;
-        let program = compile_source(&source, Some(&contracts), &CompileOptions::default())
-            .program
-            .ok_or_else(|| String::from("compile empty_calls_hcl"))?;
-
         let built = build_local_candidate_executable(&LocalCandidateBuildInput {
             local_cand: &local_cand,
-            program: &program,
             snapshot: &snap,
             contracts: &contracts,
             chain: Chain::Base,
@@ -2323,11 +2332,12 @@ asset "weth_base" {
         .map_err(|e| format!("build_local_candidate_executable failed: {e}"))?;
 
         match built {
-            LocalCandidateExecutable::DirectRawCall {
+            EncodedSwapBatch::DirectRawCall {
                 target,
                 selector,
                 calldata,
                 native_value,
+                ..
             } => {
                 let expected_router = address!("0x2626664c2603336E57B271c5C0b26F421741e481");
                 if target != expected_router {
@@ -2335,10 +2345,7 @@ asset "weth_base" {
                         "expected Base UniswapV3SwapRouter02 {expected_router:#x}, got {target:#x}"
                     ));
                 }
-                let expected_sel = selector_of(
-                    "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))",
-                );
-                if selector != expected_sel {
+                if selector != UNIV3_EXACT_INPUT_SINGLE_SELECTOR {
                     return Err(format!("unexpected selector: {selector:x?}"));
                 }
                 if calldata.len() != 4 + 7 * 32 {
@@ -2348,11 +2355,372 @@ asset "weth_base" {
                     return Err(format!("expected zero native value, got {native_value}"));
                 }
             }
-            LocalCandidateExecutable::Multicall3 { .. } => {
+            EncodedSwapBatch::Multicall3 { .. } => {
                 return Err(String::from(
                     "single-leg UniV3 candidate should synthesize DirectRawCall",
                 ));
             }
+        }
+
+        // UniV2 leg also synthesizes directly via shared `SwapBatchLowering`!
+        let v2_cand = RouteCandidate {
+            rank: 1,
+            plan: RoutePlan {
+                source: SwapRouter::LocalConvex,
+                snapshot_block_hash: block_hash,
+                legs: vec![SwapLeg {
+                    pool_id: PoolId(0),
+                    pool_address: v2_pool,
+                    protocol_tag: PoolKindTag::UniV2,
+                    protocol_id: ProtocolId::UniswapV2,
+                    token_in,
+                    token_out,
+                    amount_in,
+                    expected_amount_out: U256::from(2_550_000_000u128),
+                    min_amount_out: min_out,
+                    estimated_gas: 120_000,
+                    crossed_ticks: 0,
+                    split_index: 0,
+                }],
+                cow_netting: Vec::new(),
+                position_allocations: Vec::new(),
+                net_in_by_token: smallvec![(token_in, amount_in)],
+                net_out_by_token: smallvec![(token_out, U256::from(2_550_000_000u128))],
+                expected_gas_units: 120_000,
+                gas_cost_base: U256::ZERO,
+                gas_cost_out_token: U256::from(90_000u64),
+                net_output_after_gas: U256::from(2_549_910_000u128),
+                price_impact_bps: 8,
+                telemetry: SolverTelemetry::default(),
+            },
+            revm_verified: RevmVerificationState::PendingSimulation,
+        };
+        let built_v2 = build_local_candidate_executable(&LocalCandidateBuildInput {
+            local_cand: &v2_cand,
+            snapshot: &snap,
+            contracts: &contracts,
+            chain: Chain::Base,
+            sender,
+            token_in,
+            token_out,
+            amount_in,
+            expires_at: 1_740_000_600,
+        })
+        .map_err(|e| format!("UniV2 synthesis failed: {e}"))?;
+        match built_v2 {
+            EncodedSwapBatch::DirectRawCall {
+                target, selector, ..
+            } => {
+                let expected_v2_router = address!("0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24");
+                if target != expected_v2_router {
+                    return Err(format!(
+                        "expected Base UniswapV2Router02 {expected_v2_router:#x}, got {target:#x}"
+                    ));
+                }
+                if selector != UNIV2_SWAP_EXACT_TOKENS_SELECTOR {
+                    return Err(format!("unexpected UniV2 selector: {selector:x?}"));
+                }
+            }
+            EncodedSwapBatch::Multicall3 { .. } => {
+                return Err(String::from(
+                    "single-leg UniV2 candidate should synthesize DirectRawCall",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "P1 regression proving unsupported venues fail closed and Curve NG multi-leg uses 5-arg exchange with receiver = sender"
+    )]
+    fn p1_regressions_unsupported_venue_fails_closed_and_curve_ng_delivers_to_sender()
+    -> Result<(), String> {
+        use alloy_primitives::address;
+        use hpm_domain::{BlockRef, ProtocolId};
+        use hpm_lowering::{
+            ArgMutability, CURVE_NG_EXCHANGE_5ARG_SELECTOR, CallArg, CallArgRole, EncodedSwapBatch,
+        };
+        use hpm_pool_state::{
+            AddressBytes, BalancerSoA, ClmmSoA, CurveNgSoA, CustodyKind, PoolBitmaps, PoolFlags,
+            PoolGraphCsr, PoolId, PoolKindTag, PoolLocator, PoolSnapshotHeader, RangeU32,
+            TickPageStore, TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes,
+        };
+        use hpm_registry::ContractRegistry;
+        use hpm_routing::{
+            RevmVerificationState, RouteCandidate, RoutePlan, SolverTelemetry, SwapLeg, SwapRouter,
+        };
+        use smallvec::smallvec;
+
+        use super::{LocalCandidateBuildInput, build_local_candidate_executable};
+
+        let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| String::from("missing workspace root"))?;
+        let contracts = ContractRegistry::load_from_dir(&manifest_root.join("contracts"))
+            .map_err(|e| format!("load contracts: {e}"))?;
+
+        let chain = Chain::Base;
+        let block_hash = B256::repeat_byte(0x88);
+        let weth = address!("0x4200000000000000000000000000000000000006");
+        let usdc = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        let v3_pool = address!("0x2000000000000000000000000000000000000002");
+        let curve_pool = address!("0x36DfE783603522566C046Ba1Fa403C8c6F569220");
+        let bal_pool = address!("0x9999999999999999999999999999999999999999");
+        let sender = address!("0x3333333333333333333333333333333333333333");
+
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain,
+            number: 22_000_000,
+            hash: block_hash,
+            parent_hash: B256::repeat_byte(0xAA),
+            state_root: B256::repeat_byte(0xBB),
+            timestamp: 1_740_000_000,
+        });
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(weth),
+                decimals: 18,
+                flags: TokenFlags::new(0),
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(usdc),
+                decimals: 6,
+                flags: TokenFlags::new(0),
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        // Pool 0 = UniV3, Pool 1 = CurveNg, Pool 2 = Balancer
+        let active =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                flags: active,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::CurveNg,
+                flags: active,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::Balancer,
+                flags: active,
+                row_index: 0,
+            },
+        ];
+        let pair_tokens: [&[TokenId]; 3] = [
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+        ];
+        let csr = PoolGraphCsr::build(2, &pair_tokens, locators)
+            .map_err(|e| format!("build csr: {e}"))?;
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        snap.uni_v3 = ClmmSoA {
+            pool_ids: vec![PoolId(0)],
+            addresses: vec![AddressBytes::from(v3_pool)],
+            sqrt_price_x96: vec![U256Bytes::from(U256::from(1u128 << 96))],
+            tick: vec![0],
+            liquidity: vec![1_000_000_000_000_000_000u128],
+            fee_ppm: vec![500],
+            fee_cap_ppm: vec![500],
+            tick_spacing: vec![10],
+            tick_page_range: vec![RangeU32 { start: 0, len: 0 }],
+            hydrated_word_bounds: vec![TickWordCoverage::default()],
+            ticks: TickPageStore::default(),
+        };
+        snap.curve_ng = CurveNgSoA {
+            pool_ids: vec![PoolId(1)],
+            addresses: vec![AddressBytes::from(curve_pool)],
+            coin_range: vec![RangeU32 { start: 0, len: 2 }],
+            balances: vec![
+                U256Bytes::from(U256::from(1_000_000u64)),
+                U256Bytes::from(U256::from(1_000_000u64)),
+            ],
+            stored_rates: vec![
+                U256Bytes::from(U256::from(1_000_000_000_000_000_000u128)),
+                U256Bytes::from(U256::from(1_000_000_000_000_000_000u128)),
+            ],
+            initial_a: vec![10_000],
+            future_a: vec![10_000],
+            initial_a_time: vec![0],
+            future_a_time: vec![0],
+            fee: vec![4_000_000],
+            offpeg_fee_multiplier: vec![20_000_000_000],
+            admin_fee: vec![5_000_000_000],
+        };
+        snap.balancer = BalancerSoA {
+            pool_ids: vec![PoolId(2)],
+            addresses: vec![AddressBytes::from(bal_pool)],
+            token_range: vec![RangeU32 { start: 0, len: 2 }],
+            balances: vec![
+                U256Bytes::from(U256::from(1_000_000u64)),
+                U256Bytes::from(U256::from(1_000_000u64)),
+            ],
+            weights_wad: vec![
+                U256Bytes::from(U256::from(500_000_000_000_000_000u128)),
+                U256Bytes::from(U256::from(500_000_000_000_000_000u128)),
+            ],
+            scaling_factors: vec![
+                U256Bytes::from(U256::from(1_000_000_000_000_000_000u128)),
+                U256Bytes::from(U256::from(1_000_000_000_000_000_000u128)),
+            ],
+            swap_fee_wad: vec![3_000_000_000_000_000],
+            amplification: vec![0],
+        };
+
+        let token_in = AssetId::erc20(chain, weth);
+        let token_out = AssetId::erc20(chain, usdc);
+
+        // Regression 1 [P1 #9]: Unsupported venue (Balancer without manifest router) MUST fail
+        // closed rather than EVER falling back to unrelated `program.contract_calls`!
+        let unsupported_cand = RouteCandidate {
+            rank: 1,
+            plan: RoutePlan {
+                source: SwapRouter::LocalConvex,
+                snapshot_block_hash: block_hash,
+                legs: vec![SwapLeg {
+                    pool_id: PoolId(2),
+                    pool_address: bal_pool,
+                    protocol_tag: PoolKindTag::Balancer,
+                    protocol_id: ProtocolId::BalancerV3,
+                    token_in,
+                    token_out,
+                    amount_in: U256::from(1_000u64),
+                    expected_amount_out: U256::from(990u64),
+                    min_amount_out: U256::from(980u64),
+                    estimated_gas: 160_000,
+                    crossed_ticks: 0,
+                    split_index: 0,
+                }],
+                cow_netting: Vec::new(),
+                position_allocations: Vec::new(),
+                net_in_by_token: smallvec![(token_in, U256::from(1_000u64))],
+                net_out_by_token: smallvec![(token_out, U256::from(990u64))],
+                expected_gas_units: 160_000,
+                gas_cost_base: U256::ZERO,
+                gas_cost_out_token: U256::ZERO,
+                net_output_after_gas: U256::from(990u64),
+                price_impact_bps: 10,
+                telemetry: SolverTelemetry::default(),
+            },
+            revm_verified: RevmVerificationState::PendingSimulation,
+        };
+        if build_local_candidate_executable(&LocalCandidateBuildInput {
+            local_cand: &unsupported_cand,
+            snapshot: &snap,
+            contracts: &contracts,
+            chain,
+            sender,
+            token_in,
+            token_out,
+            amount_in: U256::from(1_000u64),
+            expires_at: 1_740_000_600,
+        })
+        .is_ok()
+        {
+            return Err(String::from(
+                "P1 #9 violation: unsupported venue MUST fail closed instead of falling back",
+            ));
+        }
+
+        // Regression 2 [P1 Curve NG]: Multi-leg route (UniV3 + CurveNg) inside Multicall3 MUST
+        // encode 5-arg `exchange(int128,int128,uint256,uint256,address)` with `_receiver = sender`
+        // so Curve NG output is NEVER trapped inside `Multicall3`!
+        let split_curve_cand = RouteCandidate {
+            rank: 1,
+            plan: RoutePlan {
+                source: SwapRouter::LocalConvex,
+                snapshot_block_hash: block_hash,
+                legs: vec![
+                    SwapLeg {
+                        pool_id: PoolId(0),
+                        pool_address: v3_pool,
+                        protocol_tag: PoolKindTag::UniV3,
+                        protocol_id: ProtocolId::UniswapV3,
+                        token_in,
+                        token_out,
+                        amount_in: U256::from(600u64),
+                        expected_amount_out: U256::from(595u64),
+                        min_amount_out: U256::from(590u64),
+                        estimated_gas: 120_000,
+                        crossed_ticks: 0,
+                        split_index: 0,
+                    },
+                    SwapLeg {
+                        pool_id: PoolId(1),
+                        pool_address: curve_pool,
+                        protocol_tag: PoolKindTag::CurveNg,
+                        protocol_id: ProtocolId::CurveStableSwapNg,
+                        token_in,
+                        token_out,
+                        amount_in: U256::from(400u64),
+                        expected_amount_out: U256::from(398u64),
+                        min_amount_out: U256::from(395u64),
+                        estimated_gas: 140_000,
+                        crossed_ticks: 0,
+                        split_index: 1,
+                    },
+                ],
+                cow_netting: Vec::new(),
+                position_allocations: Vec::new(),
+                net_in_by_token: smallvec![(token_in, U256::from(1_000u64))],
+                net_out_by_token: smallvec![(token_out, U256::from(993u64))],
+                expected_gas_units: 260_000,
+                gas_cost_base: U256::ZERO,
+                gas_cost_out_token: U256::ZERO,
+                net_output_after_gas: U256::from(993u64),
+                price_impact_bps: 7,
+                telemetry: SolverTelemetry::default(),
+            },
+            revm_verified: RevmVerificationState::PendingSimulation,
+        };
+        let built_split = build_local_candidate_executable(&LocalCandidateBuildInput {
+            local_cand: &split_curve_cand,
+            snapshot: &snap,
+            contracts: &contracts,
+            chain,
+            sender,
+            token_in,
+            token_out,
+            amount_in: U256::from(1_000u64),
+            expires_at: 1_740_000_600,
+        })
+        .map_err(|e| format!("multi-leg UniV3 + CurveNg synthesis failed: {e}"))?;
+
+        let EncodedSwapBatch::Multicall3 { calls, .. } = built_split else {
+            return Err(String::from(
+                "2-leg UniV3 + CurveNg split must lower to Multicall3",
+            ));
+        };
+        let curve_call = calls
+            .iter()
+            .find(|c| c.target == curve_pool)
+            .ok_or_else(|| String::from("missing Curve NG call in Multicall3 batch"))?;
+        if curve_call.selector != Some(CURVE_NG_EXCHANGE_5ARG_SELECTOR) {
+            return Err(format!(
+                "Curve NG leg MUST use 5-arg exchange selector {CURVE_NG_EXCHANGE_5ARG_SELECTOR:x?}, got {:x?}",
+                curve_call.selector
+            ));
+        }
+        let expected_receiver = CallArg::StaticWord {
+            word: B256::left_padding_from(sender.as_slice()),
+            role: CallArgRole::Recipient,
+            mutability: ArgMutability::Pinned,
+        };
+        if curve_call.args.len() != 5 || curve_call.args.get(4) != Some(&expected_receiver) {
+            return Err(format!(
+                "Curve NG 5-arg exchange MUST deliver directly to sender (arg[4] = {sender:#x}), got {:?}",
+                curve_call.args.get(4)
+            ));
         }
         Ok(())
     }
@@ -2490,6 +2858,26 @@ asset "weth_base" {
         if err_reverted_pool.is_ok() {
             return Err(String::from(
                 "uncommitted candidate pool call frame MUST be rejected",
+            ));
+        }
+
+        // 2b. [P1 #9] Read-only `StaticCall` to candidate `pool_address` MUST be rejected!
+        let mut static_frame = make_frame(pool_addr, true);
+        static_frame.kind = CallFrameKind::StaticCall;
+        let err_static_pool = reconcile_local_candidate_simulation(&LocalReconcileInput {
+            local_cand: &local_cand,
+            snapshot: &snap,
+            header_block_hash: block_hash,
+            sender,
+            token_in,
+            token_out,
+            expected_amount_in: amount_in,
+            report: &valid_report,
+            call_frames: &[static_frame],
+        });
+        if err_static_pool.is_ok() {
+            return Err(String::from(
+                "P1 #9 violation: read-only StaticCall frame targeting candidate pool_address MUST be rejected",
             ));
         }
 

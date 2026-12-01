@@ -3,6 +3,7 @@
 pub mod cross_chain;
 pub mod netting;
 pub mod pooling;
+pub mod residual;
 pub mod serialization;
 pub mod swap_merge;
 
