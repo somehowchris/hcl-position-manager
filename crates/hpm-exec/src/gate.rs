@@ -455,18 +455,14 @@ pub(crate) fn verify_persisted_claims_live(
             tx_index,
             expected_tx_hash,
         } = binding_check
+            && !live.is_tx_hash_bound_at(tx_index, expected_tx_hash)
         {
-            let idx = usize::try_from(tx_index).unwrap_or(usize::MAX);
-            if !live.envelopes_authenticated
-                || live.bound_tx_hashes.get(idx) != Some(&expected_tx_hash)
-            {
-                return Err(ExecError::InvalidBoundaryReservation {
-                    boundary_id: req_b,
-                    detail: Cow::Borrowed(
-                        "Wave 1+ submission claim is not cryptographically bound to this exact signed envelope hash; bind or reauthenticate envelopes before sending/resuming",
-                    ),
-                });
-            }
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: req_b,
+                detail: Cow::Borrowed(
+                    "Wave 1+ submission claim is not cryptographically bound to this exact signed envelope hash; bind or reauthenticate envelopes before sending/resuming",
+                ),
+            });
         }
     }
     Ok(())
@@ -1001,6 +997,7 @@ pub struct AuthorisedAttempt {
     kind: AttemptKind,
     expires_at_unix: u64,
     signed_tx_hash: B256,
+    approved_fee_ceiling: FeeCeiling,
 }
 
 impl AuthorisedAttempt {
@@ -1011,6 +1008,7 @@ impl AuthorisedAttempt {
         tx: &EoaTx,
         kind: AttemptKind,
         signed: &SignedEnvelope,
+        approved_fee_ceiling: FeeCeiling,
     ) -> Self {
         Self {
             run: approval.digest,
@@ -1023,7 +1021,14 @@ impl AuthorisedAttempt {
             kind,
             expires_at_unix: approval.expires_at_unix,
             signed_tx_hash: signed.tx_hash(),
+            approved_fee_ceiling,
         }
+    }
+
+    /// Approved EIP-1559 fee ceiling persisted alongside this attempt.
+    #[must_use]
+    pub const fn approved_fee_ceiling(&self) -> FeeCeiling {
+        self.approved_fee_ceiling
     }
 
     /// The run: the approval digest (DD-38).
@@ -1255,7 +1260,14 @@ pub fn verify_executable_gate(
     check_gas_used(exe, cert.gas_used, gas_ceiling, signed.gas_limit())?;
     let certificate_digest = compute_gate_certificate_digest(cert);
     Ok(ExecutableAuthorization {
-        attempt: AuthorisedAttempt::new(approval, exe, tx, AttemptKind::Submit, signed),
+        attempt: AuthorisedAttempt::new(
+            approval,
+            exe,
+            tx,
+            AttemptKind::Submit,
+            signed,
+            *fee_ceiling,
+        ),
         gate_block: cert.gate_block.number,
         gate_timestamp: cert.gate_block.timestamp,
         certificate_digest,
@@ -1346,6 +1358,7 @@ pub fn verify_reprice(
         tx,
         ReplacementKind::Reprice,
         signed,
+        *fee_ceiling,
     ))
 }
 
@@ -1406,6 +1419,7 @@ pub fn verify_cancel(
         tx,
         ReplacementKind::Cancel,
         signed,
+        *cancel_ceiling,
     ))
 }
 
@@ -1458,9 +1472,17 @@ const fn replacement(
     tx: &EoaTx,
     kind: ReplacementKind,
     signed: &SignedEnvelope,
+    approved_fee_ceiling: FeeCeiling,
 ) -> ReplacementAuthorization {
     ReplacementAuthorization {
-        attempt: AuthorisedAttempt::new(approval, exe, tx, kind.attempt_kind(), signed),
+        attempt: AuthorisedAttempt::new(
+            approval,
+            exe,
+            tx,
+            kind.attempt_kind(),
+            signed,
+            approved_fee_ceiling,
+        ),
     }
 }
 
@@ -1931,6 +1953,10 @@ pub(crate) mod tests {
             kind,
             expires_at_unix: EXPIRES,
             signed_tx_hash: signed.tx_hash(),
+            approved_fee_ceiling: FeeCeiling {
+                max_fee_per_gas: 5_000_000_000,
+                max_priority_fee_per_gas: 5_000_000,
+            },
         }
     }
 

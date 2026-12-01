@@ -73,6 +73,7 @@ pub struct VerifiedSourceConfirmation {
     source_block_hash: B256,
     source_block_number: u64,
     source_bridge_id: SourceBridgeCorrelationId,
+    legacy_source_bridge_id: Option<SourceBridgeCorrelationId>,
     verified_src_emitter: Address,
     verified_dst_asset: AssetId,
     verified_dst_emitter: Address,
@@ -127,6 +128,13 @@ impl VerifiedSourceConfirmation {
     #[must_use]
     pub const fn source_bridge_id(&self) -> SourceBridgeCorrelationId {
         self.source_bridge_id
+    }
+
+    /// Legacy pre-upgrade `SourceBridgeCorrelationId` (e.g., full-body CCTP v2 correlation)
+    /// accepted during in-flight saga reconciliation so pre-upgrade transfers never strand.
+    #[must_use]
+    pub const fn legacy_source_bridge_id(&self) -> Option<SourceBridgeCorrelationId> {
+        self.legacy_source_bridge_id
     }
 
     /// Source bridge contract emitter validated against the canonical source receipt (`R3-B3`).
@@ -1221,7 +1229,8 @@ impl<'a> ArrivalVerifier<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "strict CCTP v2 MessageReceived scan binding source/destination domains, recipient, and unambiguous 1:1 correlation"
+        clippy::too_many_lines,
+        reason = "strict CCTP v2 MessageReceived scan binding source/destination domains, recipient, and unambiguous 1:1 correlation across current and legacy digests"
     )]
     async fn match_cctp_message_received_tx(
         &self,
@@ -1274,8 +1283,11 @@ impl<'a> ArrivalVerifier<'a> {
         }
 
         // Fallback for live Circle CCTP v2 source burns where `MessageSent` carried
-        // `EMPTY_NONCE = bytes32(0)` and `nonce` holds the immutable `BurnMessageV2` body
-        // correlation digest (excluding Iris-populated `feeExecuted` and `expirationBlock`).
+        // `EMPTY_NONCE = bytes32(0)` and `nonce` holds either:
+        // - the canonical immutable `BurnMessageV2` body correlation digest (excluding Iris
+        //   `feeExecuted` and `expirationBlock`), OR
+        // - the legacy pre-upgrade full-body correlation digest (upgrade compatibility for
+        //   in-flight transfers persisted prior to immutable-body hashing).
         // Require a strictly unambiguous 1:1 match across the scan window!
         let mut body_scan = LogScanRequest::new(dst_chain, window.from_block, window.to_block);
         body_scan.addresses.push(message_transmitter);
@@ -1290,17 +1302,36 @@ impl<'a> ArrivalVerifier<'a> {
                 continue;
             };
             let decoded = decode_cctp_message_received(log.topics(), log.data().data.as_ref())?;
-            if decoded.source_domain == expected_src_domain
-                && !decoded.nonce.is_zero()
-                && decoded.burn_mint_recipient == Some(expected_recipient)
+            if decoded.source_domain != expected_src_domain || decoded.nonce.is_zero() {
+                continue;
+            }
+            let matches_immutable = decoded.burn_mint_recipient == Some(expected_recipient)
                 && decoded.immutable_burn_body_hash.is_some_and(|body_hash| {
                     compute_cctp_v2_body_correlation(
                         decoded.source_domain,
                         expected_dst_domain,
                         body_hash,
                     ) == nonce
-                })
-            {
+                });
+            let matches_legacy_full = decoded
+                .burn_mint_recipient
+                .is_none_or(|rcpt| rcpt == expected_recipient)
+                && ((!decoded.message_body_hash.is_zero()
+                    && compute_cctp_v2_body_correlation(
+                        decoded.source_domain,
+                        expected_dst_domain,
+                        decoded.message_body_hash,
+                    ) == nonce)
+                    || decoded
+                        .legacy_source_burn_body_hash
+                        .is_some_and(|body_hash| {
+                            compute_cctp_v2_body_correlation(
+                                decoded.source_domain,
+                                expected_dst_domain,
+                                body_hash,
+                            ) == nonce
+                        }));
+            if matches_immutable || matches_legacy_full {
                 if body_match.is_some() {
                     return Err(BridgeError::ArrivalVerificationFailed {
                         protocol: BridgeProtocol::CctpV2,
@@ -2466,12 +2497,13 @@ impl<'a> ArrivalVerifier<'a> {
 
         let (receipt, header) =
             fetch_verified_canonical_receipt(self.erpc, saga.src_chain, source_tx_hash).await?;
-        let (source_bridge_id, verified_recipient) = extract_source_bridge_id_from_receipt(
-            saga,
-            expected_dst_asset,
-            expected_src_emitter,
-            &receipt,
-        )?;
+        let (source_bridge_id, legacy_source_bridge_id, verified_recipient) =
+            extract_source_bridge_id_from_receipt(
+                saga,
+                expected_dst_asset,
+                expected_src_emitter,
+                &receipt,
+            )?;
         if verified_recipient != saga.recipient {
             return Err(BridgeError::ArrivalVerificationFailed {
                 protocol: saga.protocol,
@@ -2483,6 +2515,7 @@ impl<'a> ArrivalVerifier<'a> {
         if let Some(prebound) = saga.expected_source_bridge_id
             && saga.state != crate::saga::SagaState::SourceReorged
             && prebound != source_bridge_id
+            && legacy_source_bridge_id != Some(prebound)
         {
             return Err(BridgeError::ArrivalVerificationFailed {
                 protocol: saga.protocol,
@@ -2501,6 +2534,7 @@ impl<'a> ArrivalVerifier<'a> {
             source_block_hash: header.block_hash,
             source_block_number: header.block_number,
             source_bridge_id,
+            legacy_source_bridge_id,
             verified_src_emitter: expected_src_emitter,
             verified_dst_asset: expected_dst_asset,
             verified_dst_emitter: expected_dst_emitter,
@@ -2608,7 +2642,7 @@ fn relay_window_matching_transfer_index(
 /// requires `receipt.transaction_hash == tx_hash`, `receipt.status() == true`, non-zero block
 /// metadata, AND live canonical inclusion via `erpc.fetch_block_by_hash` +
 /// `erpc.verify_header_canonical` (`R2-B3`, `R2-M1`).
-pub(crate) async fn fetch_verified_canonical_receipt(
+async fn fetch_verified_canonical_receipt(
     erpc: &ErpcClient,
     chain: Chain,
     tx_hash: B256,
@@ -2638,7 +2672,14 @@ fn extract_source_bridge_id_from_receipt(
     expected_dst_asset: AssetId,
     expected_src_emitter: Address,
     receipt: &TransactionReceipt,
-) -> Result<(SourceBridgeCorrelationId, Address), BridgeError> {
+) -> Result<
+    (
+        SourceBridgeCorrelationId,
+        Option<SourceBridgeCorrelationId>,
+        Address,
+    ),
+    BridgeError,
+> {
     let logs = receipt.inner.logs();
     let found = match saga.protocol {
         BridgeProtocol::AcrossV3 => extract_across_source_id(
@@ -2648,7 +2689,7 @@ fn extract_source_bridge_id_from_receipt(
             expected_dst_asset,
             saga.recipient,
         )
-        .map(|id| (id, saga.recipient)),
+        .map(|id| (id, None, saga.recipient)),
         BridgeProtocol::CctpV2 => extract_cctp_source_id(
             logs,
             expected_src_emitter,
@@ -2656,10 +2697,10 @@ fn extract_source_bridge_id_from_receipt(
             saga.dst_chain,
             saga.recipient,
         )
-        .map(|id| (id, saga.recipient)),
+        .map(|(id, legacy_id)| (id, legacy_id, saga.recipient)),
         BridgeProtocol::StargateV2 => {
             extract_stargate_source_id(logs, expected_src_emitter, saga.dst_chain)
-                .map(|id| (id, saga.recipient))
+                .map(|id| (id, None, saga.recipient))
         }
         BridgeProtocol::ChainlinkCcip => extract_ccip_source_id(
             logs,
@@ -2667,7 +2708,8 @@ fn extract_source_bridge_id_from_receipt(
             saga.src_chain,
             saga.dst_chain,
             saga.recipient,
-        ),
+        )
+        .map(|(id, rcpt)| (id, None, rcpt)),
         BridgeProtocol::Everclear => extract_everclear_source_id(
             logs,
             expected_src_emitter,
@@ -2675,13 +2717,13 @@ fn extract_source_bridge_id_from_receipt(
             expected_dst_asset,
             saga.recipient,
         )
-        .map(|id| (id, saga.recipient)),
+        .map(|id| (id, None, saga.recipient)),
         BridgeProtocol::Relay => {
-            extract_relay_source_id(logs, expected_src_emitter).map(|id| (id, saga.recipient))
+            extract_relay_source_id(logs, expected_src_emitter).map(|id| (id, None, saga.recipient))
         }
         BridgeProtocol::Hyperlane => {
             extract_hyperlane_source_id(logs, expected_src_emitter, saga.dst_chain, saga.recipient)
-                .map(|id| (id, saga.recipient))
+                .map(|id| (id, None, saga.recipient))
         }
         BridgeProtocol::SuperchainErc20 => extract_superchain_source_id(
             logs,
@@ -2690,10 +2732,9 @@ fn extract_source_bridge_id_from_receipt(
             saga.dst_chain,
             saga.recipient,
         )
-        .map(|id| (id, saga.recipient)),
-        BridgeProtocol::NativeOpStack => {
-            extract_op_stack_source_id(logs, expected_src_emitter).map(|id| (id, saga.recipient))
-        }
+        .map(|id| (id, None, saga.recipient)),
+        BridgeProtocol::NativeOpStack => extract_op_stack_source_id(logs, expected_src_emitter)
+            .map(|id| (id, None, saga.recipient)),
     };
     found.ok_or(BridgeError::ArrivalVerificationFailed {
         protocol: saga.protocol,
@@ -2736,25 +2777,28 @@ fn extract_cctp_source_id(
     src_chain: Chain,
     dst_chain: Chain,
     expected_recipient: Address,
-) -> Option<SourceBridgeCorrelationId> {
+) -> Option<(SourceBridgeCorrelationId, Option<SourceBridgeCorrelationId>)> {
     let want_src_dom = cctp_domain(src_chain);
     let want_dst_dom = cctp_domain(dst_chain);
-    // Verify DepositForBurn logs in the same tx match destination domain & recipient!
+    // Filter source `DepositForBurn` logs STRICTLY by the canonical Circle `TokenMessengerV2`
+    // emitter address, rejecting arbitrary/spoofed emitters and verifying exact burn amount!
+    let mut canonical_burn_amount: Option<U256> = None;
     let mut matching_burns = 0usize;
     for log in logs {
-        if log.removed {
+        if log.removed || log.address() != crate::adapters::CCTP_V2_TOKEN_MESSENGER {
             continue;
         }
-        if let Some((dom, rcpt, _)) =
+        if let Some((dom, rcpt, amount)) =
             decode_cctp_source_deposit_for_burn(log.topics(), log.data().data.as_ref())
         {
-            if dom != want_dst_dom || rcpt != expected_recipient {
+            if dom != want_dst_dom || rcpt != expected_recipient || amount.is_zero() {
                 return None;
             }
+            canonical_burn_amount = Some(amount);
             matching_burns = matching_burns.saturating_add(1);
         }
     }
-    let mut matched: Option<SourceBridgeCorrelationId> = None;
+    let mut matched: Option<(SourceBridgeCorrelationId, Option<SourceBridgeCorrelationId>)> = None;
     for log in logs {
         if log.removed || log.address() != emitter {
             continue;
@@ -2764,20 +2808,39 @@ fn extract_cctp_source_id(
             && msg.destination_domain == want_dst_dom
         {
             let candidate = if !msg.nonce.is_zero() {
-                SourceBridgeCorrelationId::CctpMessageNonce(msg.nonce)
+                // If canonical DepositForBurn & BurnMessageV2 amount are present, enforce parity!
+                if let (Some(dep_amt), Some(msg_amt)) = (canonical_burn_amount, msg.burn_amount)
+                    && dep_amt != msg_amt
+                {
+                    return None;
+                }
+                (SourceBridgeCorrelationId::CctpMessageNonce(msg.nonce), None)
             } else if matching_burns == 1
+                && canonical_burn_amount.is_some()
                 && msg.burn_mint_recipient == Some(expected_recipient)
+                && msg.burn_amount == canonical_burn_amount
                 && let Some(body_hash) = msg.message_body_hash
             {
                 // Live Circle CCTP v2 `MessageTransmitterV2.sendMessage()` emits `EMPTY_NONCE =
                 // bytes32(0)` on the source chain: bind strictly to `(source_domain,
-                // destination_domain, immutable_burn_body_hash)` AND require a unique matching
-                // `DepositForBurn` + matching `BurnMessageV2.mintRecipient`!
-                SourceBridgeCorrelationId::CctpMessageNonce(compute_cctp_v2_body_correlation(
-                    msg.source_domain,
-                    msg.destination_domain,
-                    body_hash,
-                ))
+                // destination_domain, immutable_burn_body_hash)`, require a unique canonical
+                // `TokenMessengerV2::DepositForBurn` with matching `(destinationDomain,
+                // mintRecipient, amount)`, and expose the legacy full-body correlation digest
+                // for in-flight upgrade reconciliation!
+                let immutable_id =
+                    SourceBridgeCorrelationId::CctpMessageNonce(compute_cctp_v2_body_correlation(
+                        msg.source_domain,
+                        msg.destination_domain,
+                        body_hash,
+                    ));
+                let legacy_id = msg.legacy_full_body_hash.map(|legacy_hash| {
+                    SourceBridgeCorrelationId::CctpMessageNonce(compute_cctp_v2_body_correlation(
+                        msg.source_domain,
+                        msg.destination_domain,
+                        legacy_hash,
+                    ))
+                });
+                (immutable_id, legacy_id)
             } else {
                 continue;
             };
