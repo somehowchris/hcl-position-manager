@@ -1,0 +1,3273 @@
+//! State store suite (tasks 20.1, 20.2, 20.3 and 20.5; design §5.3.4, §8).
+//!
+//! - Tables and codec: key encodings sort as specified, a store or record of another schema
+//!   version is `E8105`, and a second process gets `StateError::Locked`.
+//! - Store and pending machine: every transition of §8.2 accepted and every other refused;
+//!   `settle` writes everything in one transaction and repeats safely; runs, reservations and
+//!   state-only operations.
+//! - Recovery and invariants: `drop_reorged`, `unsettled_sources`, `mark_final` and
+//!   `verify_invariants` (which runs `verify_round_conservation` on every earmark).
+//! - Crash-order replays of §8.1: every prefix of a run's write order recovers to the state an
+//!   uninterrupted run reaches.
+
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration tests assert loudly on fixture setup and on a recovery that does not converge"
+)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
+
+use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
+use hpm_domain::{
+    AccountStack, AssetId, BlockRef, Bps, Chain, DiagCode, EarmarkKey, EoaAccount, EoaCode,
+    ExecutableId, IntentId, PolicyId, ResourceAddress, ResourceTypeRef, RunId,
+};
+use hpm_execution_ir::model::{
+    ApplyRun, BindingIdentity, BindingOrigin, BindingRecord, BoundKind, ChainObservation,
+    ChainRulesProbe, CompiledPolicy, Destination, DistributionLeg, DropReason, EarmarkKind,
+    EarmarkRecord, EarmarkSpend, EarmarkState, EnforcementMode, Envelope, EoaTx, ExportNonce,
+    Finality, Free, IntentSet, InventoryKey, LegWeights, Management, Observed, ObservedState,
+    PLAN_ARTIFACT_SCHEMA, PendingKind, PendingRecord, PendingState, PlanApproval, PlanArtifact,
+    RECORD_SCHEMA_VERSION, ReceiptRules, ReleaseReason, ReservePolicy, RunState, SealedExecutable,
+    SimOnlyReason, SpendDestination, StateOp, StepBound, Trigger, Unmatched,
+};
+use hpm_runtime::inventory::{HolderEarmarks, compute_inventory, derive_holds};
+use hpm_runtime::state::codec::{
+    SCHEMA_VERSION_KEY, binding_key, earmark_key, pending_key, run_key, workspace_key,
+};
+use hpm_runtime::state::{
+    ConservationBreach, PendingMove, PendingStateKind, PolicyRefusal, RecordRefusal, RunRefusal,
+    SettleOutcome, ShowKey, StateError, StateStore, StoreItem, Table, pending_move, remaining,
+};
+use proptest::prelude::*;
+use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
+
+const HOLDER: Address = address!("0x1111111111111111111111111111111111111111");
+const OTHER_HOLDER: Address = address!("0x2222222222222222222222222222222222222222");
+const TOKEN: Address = address!("0x00000000000000000000000000000000000000a1");
+const VAULT: Address = address!("0x00000000000000000000000000000000000000b2");
+const PLAN_BLOCK: u64 = 64_184_800;
+const PLAN_TIME: u64 = 1_764_000_000;
+const LOCK_PROBE: &str = "HPM_STATE_STORE_LOCK_PROBE";
+
+const RAW_META: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("meta");
+const RAW_BINDINGS: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("bindings");
+const RAW_EARMARKS: TableDefinition<'_, &[u8; 48], &[u8]> = TableDefinition::new("earmarks");
+
+// --- Fixtures -----------------------------------------------------------------------------
+
+/// A store in a fresh temporary directory.
+struct Fixture {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("state.redb");
+        Self { _dir: dir, path }
+    }
+
+    fn open(&self) -> StateStore {
+        StateStore::open(&self.path).expect("store opens")
+    }
+}
+
+const fn usdc() -> AssetId {
+    AssetId::erc20(Chain::Base, TOKEN)
+}
+
+fn position(name: &str) -> ResourceAddress {
+    format!("position.{name}").parse().expect("valid address")
+}
+
+const fn run_id(byte: u8) -> RunId {
+    RunId(B256::repeat_byte(byte))
+}
+
+const fn intent() -> IntentId {
+    IntentId(B256::repeat_byte(0x1d))
+}
+
+fn block(number: u64) -> BlockRef {
+    BlockRef {
+        chain: Chain::Base,
+        number,
+        hash: block_hash(number),
+        parent_hash: block_hash(number.saturating_sub(1)),
+        state_root: B256::repeat_byte(0x5e),
+        timestamp: PLAN_TIME + (number - PLAN_BLOCK) * 2,
+    }
+}
+
+fn block_hash(number: u64) -> B256 {
+    keccak256(number.to_be_bytes())
+}
+
+fn tx_hash(run: RunId, step: u16) -> B256 {
+    keccak256([run.0.as_slice(), b"tx", &step.to_be_bytes()].concat())
+}
+
+fn executable_id(run: RunId, step: u16) -> ExecutableId {
+    ExecutableId(keccak256([run.0.as_slice(), &step.to_be_bytes()].concat()))
+}
+
+fn sealed(run: RunId, holder: Address, step: u16) -> SealedExecutable {
+    SealedExecutable {
+        id: executable_id(run, step),
+        step,
+        chain: Chain::Base,
+        envelope: Envelope::Eoa(EoaTx {
+            from: holder,
+            nonce: nonce(step),
+            to: VAULT,
+            value: U256::ZERO,
+            data: Bytes::new(),
+        }),
+        bounds: vec![StepBound {
+            bound: BoundKind::MaxSpent {
+                asset: usdc(),
+                amount: U256::from(1_000_u32),
+            },
+            mode: EnforcementMode::SimulationGateOnly(SimOnlyReason::NoDeadlineArg),
+        }],
+        code_pins: Vec::new(),
+        gas_ceiling: 200_000,
+        deadline: PLAN_TIME + 600,
+        verify: Vec::new(),
+        intents: Vec::new(),
+    }
+}
+
+fn nonce(step: u16) -> u64 {
+    7 + u64::from(step)
+}
+
+fn apply_run(run: RunId, holder: Address, steps: u16) -> ApplyRun {
+    let executables: Vec<SealedExecutable> =
+        (0..steps).map(|step| sealed(run, holder, step)).collect();
+    let approved = executables
+        .iter()
+        .map(|sealed| hpm_execution_ir::model::ApprovedExecutable {
+            id: sealed.id,
+            gas_ceiling: sealed.gas_ceiling,
+        })
+        .collect();
+    ApplyRun {
+        schema_version: RECORD_SCHEMA_VERSION,
+        run,
+        intent: intent(),
+        artifact: PlanArtifact {
+            schema: PLAN_ARTIFACT_SCHEMA.into(),
+            intent_id: intent(),
+            workspace: "suite".into(),
+            desired_digest: B256::repeat_byte(0xde),
+            mandate_hash: B256::repeat_byte(0x3a),
+            providers: Vec::new(),
+            account: AccountStack::Eoa(EoaAccount {
+                address: holder,
+                code: EoaCode::Empty,
+            }),
+            blocks: BTreeMap::from([(Chain::Base, block(PLAN_BLOCK))]),
+            inputs_digest: B256::repeat_byte(0x1a),
+            intent_set: IntentSet {
+                intents: Vec::new(),
+                buckets: Vec::new(),
+                spend_ceilings: BTreeMap::new(),
+            },
+            intents: Vec::new(),
+            next_round: Vec::new(),
+            executables,
+            simulation: Vec::new(),
+            approval: PlanApproval {
+                intent_id: intent(),
+                executables: approved,
+                fee_ceilings: BTreeMap::new(),
+                cancel_fee_ceilings: BTreeMap::new(),
+                expires_at_unix: PLAN_TIME + 600,
+                digest: run,
+            },
+        },
+        next_step: 0,
+        state: RunState::Active,
+        started_at_unix: PLAN_TIME,
+    }
+}
+
+fn pending(run: &ApplyRun, step: u16, kind: PendingKind, state: PendingState) -> PendingRecord {
+    PendingRecord {
+        schema_version: RECORD_SCHEMA_VERSION,
+        executable: executable_id(run.run, step),
+        run: run.run,
+        intent: run.intent,
+        step,
+        chain: Chain::Base,
+        holder: run.artifact.account.holder(),
+        kind,
+        rules: ReceiptRules::default(),
+        spends: vec![(usdc(), U256::from(1_000_u32))],
+        state,
+    }
+}
+
+fn written(run: RunId, step: u16) -> PendingState {
+    PendingState::Written {
+        signed_tx_hash: Some(tx_hash(run, step)),
+    }
+}
+
+fn broadcast(run: RunId, step: u16) -> PendingState {
+    PendingState::Broadcast {
+        tx_hash: tx_hash(run, step),
+        nonce: nonce(step),
+    }
+}
+
+fn included(run: RunId, step: u16, number: u64) -> PendingState {
+    PendingState::Included {
+        tx_hash: tx_hash(run, step),
+        block: number,
+        block_hash: block_hash(number),
+        success: true,
+    }
+}
+
+/// The block step `step` of a run is included in.
+fn step_number(step: u16) -> u64 {
+    PLAN_BLOCK + 10 + u64::from(step) * 10
+}
+
+fn outcome(number: u64) -> SettleOutcome {
+    SettleOutcome {
+        block: number,
+        block_hash: block_hash(number),
+        timestamp: block(number).timestamp,
+        binding: None,
+        basis: None,
+        earmarks: Vec::new(),
+        spends: Vec::new(),
+    }
+}
+
+fn type_ref() -> ResourceTypeRef {
+    ResourceTypeRef {
+        module_source: "protocols/example/provider.hcl".into(),
+        module_sha256: B256::repeat_byte(0x01),
+        resource: "vault_position".into(),
+    }
+}
+
+fn binding(
+    name: &str,
+    holder: Address,
+    origin: BindingOrigin,
+    finality: Finality,
+) -> BindingRecord {
+    BindingRecord {
+        schema_version: RECORD_SCHEMA_VERSION,
+        workspace: "suite".into(),
+        address: position(name),
+        type_ref: type_ref(),
+        chain: Chain::Base,
+        holder,
+        identity: BindingIdentity::Derived {
+            key_digest: B256::repeat_byte(0x44),
+        },
+        management: Management::Managed,
+        origin,
+        basis: None,
+        last_intent: None,
+        finality,
+        updated_at_block: PLAN_BLOCK,
+        operators: None,
+    }
+}
+
+fn settled_at(number: u64) -> Finality {
+    Finality::Settled {
+        block: number,
+        block_hash: block_hash(number),
+    }
+}
+
+fn earmark_key_of(run: RunId, step: u16, log_index: u32, leg: u16) -> EarmarkKey {
+    EarmarkKey {
+        chain: Chain::Base,
+        tx_hash: tx_hash(run, step),
+        log_index,
+        leg,
+        part: 0,
+    }
+}
+
+const fn policy_id(byte: u8) -> PolicyId {
+    PolicyId(B256::repeat_byte(byte))
+}
+
+fn earmark(key: EarmarkKey, policy: &str, number: u64, received: u128) -> EarmarkRecord {
+    EarmarkRecord {
+        schema_version: RECORD_SCHEMA_VERSION,
+        key,
+        policy: policy.into(),
+        policy_id: policy_id(0x01),
+        source: position("vault"),
+        origin: VAULT,
+        origin_assets: vec![usdc()],
+        asset: usdc(),
+        received,
+        leg: key.leg,
+        kind: EarmarkKind::Harvest,
+        locked_to: None,
+        reserved: None,
+        spent: Vec::new(),
+        state: EarmarkState::Spendable,
+        block: number,
+        block_hash: block_hash(number),
+        timestamp: block(number).timestamp,
+    }
+}
+
+fn spend(run: RunId, step: u16, number: u64, amount: u128) -> EarmarkSpend {
+    EarmarkSpend {
+        run,
+        executable: executable_id(run, step),
+        amount,
+        tx_hash: tx_hash(run, step),
+        timestamp: block(number).timestamp,
+        destination: SpendDestination::Bucket(hpm_execution_ir::model::BucketDestination::Hold),
+    }
+}
+
+fn policy(id: PolicyId, shares: &[u32]) -> CompiledPolicy {
+    CompiledPolicy {
+        id,
+        name: "compound".into(),
+        version: "2".into(),
+        mandate: "default".into(),
+        scope: vec![position("vault")],
+        trigger: Trigger::ThresholdOptimal {
+            max_fee_drag_bps: Bps::new(100).expect("bps"),
+            min_interval_secs: 0,
+        },
+        legs: shares
+            .iter()
+            .zip(0_u16..)
+            .map(|(&share, index)| DistributionLeg {
+                index,
+                share: Bps::new(share).expect("bps"),
+                to: Destination::Hold,
+                as_asset: Some(usdc()),
+                weights: LegWeights::Equal,
+                unmatched: Unmatched::Hold,
+                min: None,
+            })
+            .collect(),
+    }
+}
+
+/// Writes, sends and includes step `step` of `run` in block `number`, then settles `outcome`.
+fn land(store: &StateStore, run: &ApplyRun, step: u16, kind: PendingKind, settle: &SettleOutcome) {
+    let record = pending(run, step, kind, written(run.run, step));
+    store.write_pending(&record).expect("pending written");
+    store
+        .mark_pending(record.executable, broadcast(run.run, step))
+        .expect("broadcast");
+    store
+        .mark_pending(record.executable, included(run.run, step, settle.block))
+        .expect("included");
+    store.settle(record.executable, settle).expect("settled");
+}
+
+/// A finished one-step harvest run of `holder` that settles `earmarks` in block `number`.
+fn harvest(
+    store: &StateStore,
+    run: RunId,
+    holder: Address,
+    number: u64,
+    earmarks: Vec<EarmarkRecord>,
+) -> ApplyRun {
+    let record = apply_run(run, holder, 1);
+    store.begin_run(&record).expect("run begins");
+    let kind = PendingKind::Harvest {
+        resources: vec![position("vault")],
+    };
+    land(
+        store,
+        &record,
+        0,
+        kind,
+        &SettleOutcome {
+            earmarks,
+            ..outcome(number)
+        },
+    );
+    store
+        .advance_run(run, 1, RunState::Finished)
+        .expect("run finishes");
+    record
+}
+
+fn snapshot(store: &StateStore) -> hpm_execution_ir::model::StateSnapshot {
+    store.snapshot(Chain::Base, HOLDER).expect("snapshot")
+}
+
+fn earmark_of(store: &StateStore, key: &EarmarkKey) -> EarmarkRecord {
+    snapshot(store)
+        .earmarks
+        .into_iter()
+        .find(|earmark| earmark.key == *key)
+        .expect("earmark stored")
+}
+
+fn pending_state(store: &StateStore, exec: ExecutableId) -> PendingState {
+    snapshot(store)
+        .pending
+        .into_iter()
+        .find(|record| record.executable == exec)
+        .expect("pending stored")
+        .state
+}
+
+fn aborted() -> RunState {
+    RunState::Aborted {
+        code: DiagCode::E8102,
+        reason: "a step reverted".into(),
+    }
+}
+
+const fn swap() -> PendingKind {
+    PendingKind::Swap {
+        buckets: Vec::new(),
+    }
+}
+
+/// `(earmarked, held, free)` of the holder's USDC on Base, with `balance` observed at block
+/// `number`, from the store's snapshot.
+fn usdc_inventory(store: &StateStore, number: u64, balance: u128) -> (U256, U256, Free) {
+    let records = snapshot(store);
+    let chain = ChainObservation {
+        block: block(number),
+        base_fee_per_gas: 0,
+        priority_fee_per_gas: 0,
+        accounts: BTreeMap::new(),
+        balances: BTreeMap::from([((HOLDER, usdc()), Observed::Known(U256::from(balance)))]),
+        allowances: BTreeMap::new(),
+        nft_approvals: BTreeMap::new(),
+        resources: BTreeMap::new(),
+        prices: BTreeMap::new(),
+        code: BTreeMap::new(),
+        nft_custody: BTreeMap::new(),
+        outflows: BTreeMap::new(),
+        chain_rules: ChainRulesProbe::default(),
+    };
+    let observed = ObservedState {
+        chains: BTreeMap::from([(Chain::Base, chain)]),
+    };
+    let inventory = compute_inventory(
+        &observed,
+        &ReservePolicy {
+            reserves: BTreeMap::new(),
+        },
+        &derive_holds(&records, &observed),
+        HolderEarmarks {
+            holder: HOLDER,
+            records: &records.earmarks,
+        },
+    );
+    let entry = inventory
+        .get(&InventoryKey {
+            chain: Chain::Base,
+            account: HOLDER,
+            asset: usdc(),
+        })
+        .expect("usdc entry");
+    (entry.earmarked(), entry.held(), *entry.free())
+}
+
+// --- 20.1 Tables and codec ----------------------------------------------------------------
+
+fn chain_strategy() -> impl Strategy<Value = Chain> {
+    prop::sample::select(Chain::ALL.to_vec())
+}
+
+fn address_strategy() -> impl Strategy<Value = ResourceAddress> {
+    (
+        "[a-z_][a-z0-9_]{0,6}",
+        prop::option::of("[A-Za-z0-9_-]{1,8}"),
+    )
+        .prop_map(|(name, key)| {
+            ResourceAddress::new(&name, key.as_deref()).expect("generated address is valid")
+        })
+}
+
+fn holder_strategy() -> impl Strategy<Value = Address> {
+    prop::sample::select(vec![HOLDER, OTHER_HOLDER, VAULT])
+}
+
+proptest! {
+    #[test]
+    fn state_store_binding_keys_sort_by_chain_id_holder_and_address(
+        entries in prop::collection::vec((chain_strategy(), holder_strategy(), address_strategy()), 2..24),
+    ) {
+        let mut by_key = entries.clone();
+        by_key.sort_by_key(|a| binding_key(a.0, a.1, &a.2));
+        let mut by_fields = entries;
+        by_fields.sort_by(|a, b| (a.0.chain_id().0, a.1, &a.2).cmp(&(b.0.chain_id().0, b.1, &b.2)));
+        prop_assert_eq!(by_key, by_fields);
+    }
+
+    #[test]
+    fn state_store_earmark_keys_sort_like_earmark_key(
+        keys in prop::collection::vec(
+            (chain_strategy(), any::<[u8; 32]>(), any::<u32>(), any::<u16>(), any::<u16>()),
+            2..24,
+        ),
+    ) {
+        let keys: Vec<EarmarkKey> = keys
+            .into_iter()
+            .map(|(chain, hash, log_index, leg, part)| EarmarkKey { chain, tx_hash: B256::from(hash), log_index, leg, part })
+            .collect();
+        let mut by_bytes = keys.clone();
+        by_bytes.sort_by_key(earmark_key);
+        let mut by_order = keys;
+        by_order.sort();
+        prop_assert_eq!(by_bytes, by_order);
+    }
+
+    #[test]
+    fn state_store_runs_and_pending_records_sort_by_their_ids(
+        ids in prop::collection::vec(any::<[u8; 32]>(), 2..24),
+    ) {
+        let runs: Vec<RunId> = ids.iter().map(|id| RunId(B256::from(*id))).collect();
+        let mut by_bytes = runs.clone();
+        by_bytes.sort_by_key(run_key);
+        let mut by_id = runs;
+        by_id.sort();
+        prop_assert_eq!(by_bytes, by_id);
+        let executables: Vec<ExecutableId> = ids.iter().map(|id| ExecutableId(B256::from(*id))).collect();
+        let mut by_bytes = executables.clone();
+        by_bytes.sort_by_key(pending_key);
+        let mut by_id = executables;
+        by_id.sort();
+        prop_assert_eq!(by_bytes, by_id);
+    }
+}
+
+#[test]
+fn state_store_key_layouts_are_big_endian_and_fixed_width() {
+    let address = position("vault");
+    let key = binding_key(Chain::Base, HOLDER, &address);
+    let mut expected = 8453_u64.to_be_bytes().to_vec();
+    expected.extend_from_slice(HOLDER.as_slice());
+    expected.extend_from_slice(b"position.vault");
+    assert_eq!(key, expected);
+
+    let earmark = EarmarkKey {
+        chain: Chain::EthereumMainnet,
+        tx_hash: B256::repeat_byte(0xab),
+        log_index: 0x0102_0304,
+        leg: 0x0506,
+        part: 0x0708,
+    };
+    let mut expected = 1_u64.to_be_bytes().to_vec();
+    expected.extend_from_slice(&[0xab; 32]);
+    expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(earmark_key(&earmark).to_vec(), expected);
+    assert_eq!(workspace_key("main"), "workspace:main");
+    // Optimism (10) sorts before Base (8453) by chain id, although `Chain` declares it later.
+    assert!(binding_key(Chain::Optimism, HOLDER, &address) < key);
+}
+
+#[test]
+fn state_store_creates_five_tables_and_schema_version_one() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let db = redb::Database::open(&fixture.path).expect("raw open");
+    let txn = db.begin_read().expect("read");
+    let mut names: Vec<String> = txn
+        .list_tables()
+        .expect("tables")
+        .map(|table| table.name().to_owned())
+        .collect();
+    names.sort();
+    let mut expected: Vec<String> = Table::ALL
+        .iter()
+        .map(|table| table.name().to_owned())
+        .collect();
+    expected.sort();
+    assert_eq!(names, expected);
+    let meta = txn.open_table(RAW_META).expect("meta");
+    let version = meta.get(SCHEMA_VERSION_KEY).expect("get").expect("version");
+    assert_eq!(version.value(), b"1");
+}
+
+#[test]
+fn state_store_with_another_schema_version_is_e8105() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    {
+        let db = redb::Database::open(&fixture.path).expect("raw open");
+        let txn = db.begin_write().expect("write");
+        txn.open_table(RAW_META)
+            .expect("meta")
+            .insert(SCHEMA_VERSION_KEY, b"2".as_slice())
+            .expect("insert");
+        txn.commit().expect("commit");
+    }
+    let error = StateStore::open(&fixture.path).expect_err("another version is refused");
+    assert!(matches!(
+        error,
+        StateError::VersionMismatch {
+            item: StoreItem::Store,
+            found: 2,
+            expected: 1
+        }
+    ));
+    assert_eq!(error.diag_code(), DiagCode::E8105);
+}
+
+#[test]
+fn state_store_another_programs_redb_file_is_e8105() {
+    const FOREIGN: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("settings");
+    let fixture = Fixture::new();
+    {
+        let db = redb::Database::create(&fixture.path).expect("raw create");
+        let txn = db.begin_write().expect("write");
+        txn.open_table(FOREIGN)
+            .expect("table")
+            .insert("theme", b"dark".as_slice())
+            .expect("insert");
+        txn.commit().expect("commit");
+    }
+    let error = StateStore::open(&fixture.path).expect_err("a file with tables but no version");
+    assert!(matches!(
+        error,
+        StateError::VersionMismatch {
+            item: StoreItem::Store,
+            found: 0,
+            expected: 1
+        }
+    ));
+    assert_eq!(error.diag_code(), DiagCode::E8105);
+
+    let emptied = Fixture::new();
+    drop(emptied.open());
+    {
+        let db = redb::Database::open(&emptied.path).expect("raw open");
+        let txn = db.begin_write().expect("write");
+        txn.open_table(RAW_META)
+            .expect("meta")
+            .remove(SCHEMA_VERSION_KEY)
+            .expect("remove");
+        txn.commit().expect("commit");
+    }
+    let error = StateStore::open(&emptied.path).expect_err("a store that lost its version");
+    assert_eq!(error.diag_code(), DiagCode::E8105);
+}
+
+#[test]
+fn state_store_record_of_another_schema_version_is_e8105() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let record = binding(
+        "vault",
+        HOLDER,
+        BindingOrigin::Imported { block: PLAN_BLOCK },
+        settled_at(PLAN_BLOCK),
+    );
+    store.import_binding(&record).expect("imported");
+    drop(store);
+    {
+        let db = redb::Database::open(&fixture.path).expect("raw open");
+        let txn = db.begin_write().expect("write");
+        let mut future = serde_json::to_value(&record).expect("json");
+        let fields = future.as_object_mut().expect("a record is an object");
+        fields.insert("schema_version".into(), serde_json::json!(2));
+        fields.insert("field_of_version_2".into(), serde_json::json!(true));
+        let bytes = serde_json::to_vec(&future).expect("bytes");
+        let key = binding_key(Chain::Base, HOLDER, &record.address);
+        txn.open_table(RAW_BINDINGS)
+            .expect("bindings")
+            .insert(key.as_slice(), bytes.as_slice())
+            .expect("insert");
+        txn.commit().expect("commit");
+    }
+    let store = fixture.open();
+    let error = store
+        .snapshot(Chain::Base, HOLDER)
+        .expect_err("record refused");
+    assert!(matches!(
+        error,
+        StateError::VersionMismatch {
+            item: StoreItem::Record(Table::Bindings),
+            found: 2,
+            ..
+        }
+    ));
+    assert_eq!(error.diag_code(), DiagCode::E8105);
+    let refused = BindingRecord {
+        schema_version: 2,
+        ..record
+    };
+    assert!(matches!(
+        store.import_binding(&refused),
+        Err(StateError::VersionMismatch { found: 2, .. })
+    ));
+}
+
+#[test]
+fn state_store_second_handle_is_locked() {
+    let fixture = Fixture::new();
+    let _held = fixture.open();
+    let error = StateStore::open(&fixture.path).expect_err("second handle refused");
+    assert!(matches!(error, StateError::Locked { .. }));
+    assert_eq!(error.diag_code(), DiagCode::E8020);
+}
+
+#[test]
+fn state_store_second_process_is_locked() {
+    let fixture = Fixture::new();
+    let _held = fixture.open();
+    let marker = fixture.path.with_extension("locked");
+    let status = Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "state_store_lock_probe_in_child", "--nocapture"])
+        .env(LOCK_PROBE, &fixture.path)
+        .status()
+        .expect("child runs");
+    assert!(status.success(), "the child process failed: {status}");
+    assert!(marker.exists(), "the child process never saw the lock");
+}
+
+/// The child half of [`state_store_second_process_is_locked`]; a no-op in the suite itself.
+#[test]
+fn state_store_lock_probe_in_child() {
+    let Some(path) = std::env::var_os(LOCK_PROBE) else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let error = StateStore::open(&path).expect_err("the parent holds the store");
+    assert!(matches!(error, StateError::Locked { .. }), "{error}");
+    std::fs::write(path.with_extension("locked"), b"locked").expect("marker");
+}
+
+#[test]
+fn state_store_reopens_with_its_records() {
+    let fixture = Fixture::new();
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    {
+        let store = fixture.open();
+        store.begin_run(&run).expect("run begins");
+    }
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened).runs, vec![run]);
+    reopened.verify_invariants().expect("invariants hold");
+}
+
+// --- 20.2 Store API and the pending machine -----------------------------------------------
+
+/// One sample of every pending state and its shapes (a Safe batch written before its
+/// signatures, a Safe export, a failed receipt), each consistent with the others (same
+/// transaction).
+fn sample_states() -> Vec<PendingState> {
+    let run = run_id(0xa1);
+    vec![
+        written(run, 0),
+        PendingState::Written {
+            signed_tx_hash: None,
+        },
+        PendingState::Exported {
+            nonce: ExportNonce::Eoa(nonce(0)),
+            exported_at_block: PLAN_BLOCK,
+        },
+        PendingState::Exported {
+            nonce: ExportNonce::Safe(U256::from(4_u8)),
+            exported_at_block: PLAN_BLOCK,
+        },
+        broadcast(run, 0),
+        included(run, 0, PLAN_BLOCK + 1),
+        PendingState::Included {
+            tx_hash: tx_hash(run, 0),
+            block: PLAN_BLOCK + 1,
+            block_hash: block_hash(PLAN_BLOCK + 1),
+            success: false,
+        },
+        PendingState::Settled {
+            block: PLAN_BLOCK + 1,
+        },
+        PendingState::Reverted {
+            tx_hash: tx_hash(run, 0),
+            block: PLAN_BLOCK + 1,
+        },
+        PendingState::Dropped {
+            reason: DropReason::NonceConsumedByOther,
+        },
+        PendingState::Dropped {
+            reason: DropReason::ReorgedOut,
+        },
+        PendingState::Dropped {
+            reason: DropReason::Expired,
+        },
+        PendingState::Abandoned,
+    ]
+}
+
+/// The rows of design §8.2 as (from, to) state names; drops name their reason, and a failed
+/// receipt (`Included { success: false }`) has no row.
+const DESIGN_TABLE: &[(&str, &str)] = &[
+    ("written", "broadcast"),
+    ("written", "abandoned"),
+    ("exported", "broadcast"),
+    ("exported", "included"),
+    ("exported", "dropped:nonce_consumed_by_other"),
+    ("exported", "dropped:expired"),
+    ("broadcast", "included"),
+    ("broadcast", "reverted"),
+    ("broadcast", "dropped:nonce_consumed_by_other"),
+    ("broadcast", "dropped:expired"),
+    ("included", "broadcast"),
+    ("included", "settled"),
+    ("settled", "broadcast"),
+    // Extensions the store notes as deviations: a broadcast transaction whose block was
+    // reorganised and that never lands again is dropped as `ReorgedOut` (the reason the model
+    // names), and a reorg returns an exported transaction found by its Safe log to `Exported`.
+    ("broadcast", "dropped:reorged_out"),
+    ("included", "exported"),
+    ("settled", "exported"),
+];
+
+fn name(state: &PendingState) -> String {
+    let tag = serde_json::to_value(state).expect("json");
+    match state {
+        PendingState::Included { success: false, .. } => "included:failed".into(),
+        PendingState::Dropped { reason } => format!(
+            "dropped:{}",
+            serde_json::to_value(reason)
+                .expect("json")
+                .as_str()
+                .expect("text")
+        ),
+        PendingState::Abandoned => "abandoned".into(),
+        _ => tag
+            .as_object()
+            .and_then(|object| object.keys().next().cloned())
+            .expect("externally tagged"),
+    }
+}
+
+#[test]
+fn state_store_pending_transitions_are_exactly_the_design_table() {
+    let states = sample_states();
+    for from in &states {
+        for to in &states {
+            let expected = if from == to {
+                PendingMove::Repeat
+            } else if DESIGN_TABLE.contains(&(name(from).as_str(), name(to).as_str())) {
+                PendingMove::Allowed
+            } else {
+                PendingMove::Refused
+            };
+            assert_eq!(
+                pending_move(from, to),
+                expected,
+                "{} -> {}",
+                name(from),
+                name(to)
+            );
+        }
+    }
+}
+
+#[test]
+fn state_store_pending_transitions_keep_their_transaction() {
+    let run = run_id(0xa1);
+    let other = run_id(0xa2);
+    let cases = [
+        (written(run, 0), broadcast(other, 0)),
+        (broadcast(run, 0), included(other, 0, PLAN_BLOCK + 1)),
+        (
+            broadcast(run, 0),
+            PendingState::Included {
+                tx_hash: tx_hash(run, 0),
+                block: PLAN_BLOCK + 1,
+                block_hash: block_hash(PLAN_BLOCK + 1),
+                success: false,
+            },
+        ),
+        (
+            broadcast(run, 0),
+            PendingState::Reverted {
+                tx_hash: tx_hash(other, 0),
+                block: PLAN_BLOCK + 1,
+            },
+        ),
+        (included(run, 0, PLAN_BLOCK + 1), broadcast(other, 0)),
+        (
+            included(run, 0, PLAN_BLOCK + 1),
+            PendingState::Settled {
+                block: PLAN_BLOCK + 2,
+            },
+        ),
+        (
+            PendingState::Exported {
+                nonce: ExportNonce::Eoa(nonce(0)),
+                exported_at_block: PLAN_BLOCK,
+            },
+            PendingState::Broadcast {
+                tx_hash: tx_hash(run, 0),
+                nonce: nonce(0) + 1,
+            },
+        ),
+    ];
+    for (from, to) in cases {
+        assert_eq!(
+            pending_move(&from, &to),
+            PendingMove::Refused,
+            "{from:?} -> {to:?}"
+        );
+    }
+    let unsigned_safe_batch = PendingState::Written {
+        signed_tx_hash: None,
+    };
+    assert_eq!(
+        pending_move(&unsigned_safe_batch, &broadcast(run, 0)),
+        PendingMove::Allowed
+    );
+}
+
+#[test]
+fn state_store_mark_pending_walks_the_lifecycle_and_refuses_the_rest() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let record = pending(&run, 0, PendingKind::Approval, written(run.run, 0));
+    let exec = record.executable;
+    store.write_pending(&record).expect("written");
+
+    let refused = store
+        .mark_pending(exec, included(run.run, 0, PLAN_BLOCK + 1))
+        .expect_err("written cannot be included");
+    assert!(matches!(
+        refused,
+        StateError::PendingTransition {
+            from: PendingStateKind::Written,
+            to: PendingStateKind::Included,
+            ..
+        }
+    ));
+    assert_eq!(refused.diag_code(), DiagCode::E8103);
+    assert_eq!(pending_state(&store, exec), written(run.run, 0));
+
+    store
+        .mark_pending(exec, broadcast(run.run, 0))
+        .expect("broadcast");
+    store
+        .mark_pending(exec, broadcast(run.run, 0))
+        .expect("a repeat is a no-op");
+    store
+        .mark_pending(exec, included(run.run, 0, PLAN_BLOCK + 1))
+        .expect("included");
+    let settled = PendingState::Settled {
+        block: PLAN_BLOCK + 1,
+    };
+    assert!(matches!(
+        store.mark_pending(exec, settled),
+        Err(StateError::PendingTransition {
+            to: PendingStateKind::Settled,
+            ..
+        })
+    ));
+    store
+        .settle(exec, &outcome(PLAN_BLOCK + 1))
+        .expect("settled");
+    store
+        .settle(exec, &outcome(PLAN_BLOCK + 1))
+        .expect("settling again is a no-op");
+    assert_eq!(pending_state(&store, exec), settled);
+    assert!(matches!(
+        store.mark_pending(exec, broadcast(run.run, 0)),
+        Err(StateError::PendingTransition {
+            from: PendingStateKind::Settled,
+            ..
+        })
+    ));
+    assert!(matches!(
+        store.settle(exec, &outcome(PLAN_BLOCK + 2)),
+        Err(StateError::PendingTransition {
+            from: PendingStateKind::Settled,
+            ..
+        })
+    ));
+    assert!(matches!(
+        store.mark_pending(executable_id(run.run, 9), broadcast(run.run, 0)),
+        Err(StateError::PendingNotFound(_))
+    ));
+}
+
+#[test]
+fn state_store_exported_envelopes_resolve_by_nonce() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = apply_run(run_id(0xa1), HOLDER, 2);
+    store.begin_run(&run).expect("run begins");
+    let exported = |step| PendingState::Exported {
+        nonce: ExportNonce::Eoa(nonce(step)),
+        exported_at_block: PLAN_BLOCK,
+    };
+    let first = pending(&run, 0, PendingKind::Approval, exported(0));
+    store
+        .write_pending(&first)
+        .expect("exported before the file is written");
+    store
+        .mark_pending(first.executable, included(run.run, 0, PLAN_BLOCK + 3))
+        .expect("the wallet's transaction is found by nonce");
+    store
+        .drop_reorged(Chain::Base, block_hash(PLAN_BLOCK + 3))
+        .expect("its block was reorged");
+    assert_eq!(
+        pending_state(&store, first.executable),
+        broadcast(run.run, 0),
+        "the nonce comes from the export"
+    );
+
+    let second = pending(&run, 1, PendingKind::Approval, exported(1));
+    let early = store
+        .write_pending(&second)
+        .expect_err("step 0 is not included");
+    assert!(matches!(
+        early,
+        StateError::RunTransition {
+            reason: RunRefusal::NotNextStep,
+            ..
+        }
+    ));
+    assert_eq!(early.diag_code(), DiagCode::E8103);
+    store
+        .mark_pending(first.executable, included(run.run, 0, PLAN_BLOCK + 4))
+        .expect("included again");
+    store
+        .advance_run(run.run, 1, RunState::Active)
+        .expect("next step");
+    store.write_pending(&second).expect("exported");
+    assert!(matches!(
+        store.mark_pending(
+            second.executable,
+            PendingState::Dropped {
+                reason: DropReason::ReorgedOut
+            }
+        ),
+        Err(StateError::PendingTransition { .. })
+    ));
+    store
+        .mark_pending(
+            second.executable,
+            PendingState::Dropped {
+                reason: DropReason::NonceConsumedByOther,
+            },
+        )
+        .expect("other bytes used the nonce");
+}
+
+#[test]
+fn state_store_write_pending_needs_its_run_and_replaces_only_an_abandoned_record() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    let record = pending(&run, 0, PendingKind::Approval, written(run.run, 0));
+    assert!(matches!(
+        store.write_pending(&record),
+        Err(StateError::RunNotFound(_))
+    ));
+    store.begin_run(&run).expect("run begins");
+
+    let stray = PendingRecord {
+        executable: executable_id(run.run, 5),
+        ..record.clone()
+    };
+    let error = store.write_pending(&stray).expect_err("not in its run");
+    assert!(matches!(
+        error,
+        StateError::InvalidRecord {
+            reason: RecordRefusal::NotInRun
+        }
+    ));
+    assert_eq!(error.diag_code(), DiagCode::E8100);
+    let other_holder = PendingRecord {
+        holder: OTHER_HOLDER,
+        ..record.clone()
+    };
+    assert!(matches!(
+        store.write_pending(&other_holder),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::HolderDiffers
+        })
+    ));
+    let sent = PendingRecord {
+        state: broadcast(run.run, 0),
+        ..record.clone()
+    };
+    assert!(matches!(
+        store.write_pending(&sent),
+        Err(StateError::PendingTransition {
+            from: PendingStateKind::Absent,
+            to: PendingStateKind::Broadcast,
+            ..
+        })
+    ));
+
+    store.write_pending(&record).expect("written");
+    store
+        .write_pending(&record)
+        .expect("writing it again is a no-op");
+    let regated = PendingRecord {
+        state: PendingState::Written {
+            signed_tx_hash: Some(B256::repeat_byte(0x99)),
+        },
+        ..record.clone()
+    };
+    assert!(matches!(
+        store.write_pending(&regated),
+        Err(StateError::PendingExists(_))
+    ));
+    store
+        .mark_pending(record.executable, PendingState::Abandoned)
+        .expect("recovery found no journal row");
+    store
+        .write_pending(&regated)
+        .expect("the abandoned step resumes with a fresh gate");
+    assert_eq!(pending_state(&store, record.executable), regated.state);
+}
+
+#[test]
+fn state_store_settle_writes_every_record_in_one_transaction() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let old = run_id(0xb0);
+    let source = earmark_key_of(old, 0, 3, 0);
+    harvest(
+        &store,
+        old,
+        HOLDER,
+        PLAN_BLOCK + 1,
+        vec![earmark(source, "compound", PLAN_BLOCK + 1, 900)],
+    );
+
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    store
+        .reserve_earmarks(run.run, &[(source, 600)])
+        .expect("reserved");
+    let record = pending(
+        &run,
+        0,
+        PendingKind::Create {
+            resource: position("vault"),
+        },
+        written(run.run, 0),
+    );
+    store.write_pending(&record).expect("written");
+    store
+        .mark_pending(record.executable, broadcast(run.run, 0))
+        .expect("broadcast");
+    store
+        .mark_pending(record.executable, included(run.run, 0, PLAN_BLOCK + 5))
+        .expect("included");
+
+    let created = binding(
+        "vault",
+        HOLDER,
+        BindingOrigin::Created {
+            tx_hash: tx_hash(run.run, 0),
+        },
+        settled_at(PLAN_BLOCK + 5),
+    );
+    let proceed = earmark_key_of(run.run, 0, 1, 0);
+    let settle = SettleOutcome {
+        binding: Some(created.clone()),
+        basis: Some((position("vault"), U256::from(600_u32))),
+        earmarks: vec![earmark(proceed, "compound", PLAN_BLOCK + 5, 40)],
+        spends: vec![(source, spend(run.run, 0, PLAN_BLOCK + 5, 600))],
+        ..outcome(PLAN_BLOCK + 5)
+    };
+
+    let mut bad = settle.clone();
+    bad.earmarks.push(earmark(
+        earmark_key_of(old, 0, 9, 0),
+        "compound",
+        PLAN_BLOCK + 5,
+        1,
+    ));
+    let error = store
+        .settle(record.executable, &bad)
+        .expect_err("a foreign earmark is refused");
+    assert!(matches!(
+        error,
+        StateError::InvalidRecord {
+            reason: RecordRefusal::EarmarkNotOfReceipt
+        }
+    ));
+    let untouched = snapshot(&store);
+    assert!(
+        untouched.bindings.is_empty(),
+        "nothing of the refused settle is written"
+    );
+    assert_eq!(
+        pending_state(&store, record.executable),
+        included(run.run, 0, PLAN_BLOCK + 5)
+    );
+    assert_eq!(earmark_of(&store, &source).reserved, Some((run.run, 600)));
+
+    store.settle(record.executable, &settle).expect("settled");
+    store
+        .settle(record.executable, &settle)
+        .expect("settling again is a no-op");
+    let after = snapshot(&store);
+    let bound = after.bindings.get(&position("vault")).expect("bound");
+    assert_eq!(bound.basis, Some(U256::from(600_u32)));
+    assert_eq!(bound.last_intent, Some(run.intent));
+    assert_eq!(bound.finality, created.finality);
+    let drawn = earmark_of(&store, &source);
+    assert_eq!(
+        (
+            drawn.reserved,
+            drawn.spent.len(),
+            remaining(&drawn).expect("conserved")
+        ),
+        (None, 1, 300)
+    );
+    assert_eq!(drawn.state, EarmarkState::Spendable);
+    assert_eq!(earmark_of(&store, &proceed).received, 40);
+    store.verify_invariants().expect("invariants hold");
+}
+
+#[test]
+fn state_store_settle_of_a_destroy_drops_the_binding() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let imported = binding(
+        "vault",
+        HOLDER,
+        BindingOrigin::Imported { block: PLAN_BLOCK },
+        Finality::Final,
+    );
+    store.import_binding(&imported).expect("imported");
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    land(
+        &store,
+        &run,
+        0,
+        PendingKind::Destroy {
+            resource: position("vault"),
+        },
+        &outcome(PLAN_BLOCK + 2),
+    );
+    assert!(snapshot(&store).bindings.is_empty());
+}
+
+#[test]
+fn state_store_a_settled_binding_carries_its_receipt_block() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let record = pending(
+        &run,
+        0,
+        PendingKind::Create {
+            resource: position("vault"),
+        },
+        written(run.run, 0),
+    );
+    store.write_pending(&record).expect("written");
+    store
+        .mark_pending(record.executable, broadcast(run.run, 0))
+        .expect("broadcast");
+    store
+        .mark_pending(record.executable, included(run.run, 0, PLAN_BLOCK + 5))
+        .expect("included");
+    let stale = SettleOutcome {
+        binding: Some(binding(
+            "vault",
+            HOLDER,
+            BindingOrigin::Created {
+                tx_hash: tx_hash(run.run, 0),
+            },
+            settled_at(PLAN_BLOCK),
+        )),
+        ..outcome(PLAN_BLOCK + 5)
+    };
+    assert!(matches!(
+        store.settle(record.executable, &stale),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::NewBindingElsewhere
+        })
+    ));
+    let elsewhere = SettleOutcome {
+        binding: Some(binding(
+            "vault",
+            OTHER_HOLDER,
+            BindingOrigin::Created {
+                tx_hash: tx_hash(run.run, 0),
+            },
+            settled_at(PLAN_BLOCK + 5),
+        )),
+        ..outcome(PLAN_BLOCK + 5)
+    };
+    assert!(store.settle(record.executable, &elsewhere).is_err());
+    let unbound_basis = SettleOutcome {
+        basis: Some((position("vault"), U256::from(1_u8))),
+        ..outcome(PLAN_BLOCK + 5)
+    };
+    let error = store
+        .settle(record.executable, &unbound_basis)
+        .expect_err("no binding to update");
+    assert_eq!(error.diag_code(), DiagCode::E6102);
+
+    // A record of outcome must agree with the executable and its transaction.
+    let created = |name: &str, origin| SettleOutcome {
+        binding: Some(binding(name, HOLDER, origin, settled_at(PLAN_BLOCK + 5))),
+        ..outcome(PLAN_BLOCK + 5)
+    };
+    let this_tx = BindingOrigin::Created {
+        tx_hash: tx_hash(run.run, 0),
+    };
+    let contradictions = [
+        (created("other", this_tx), RecordRefusal::BindingNotNamed),
+        (
+            created(
+                "vault",
+                BindingOrigin::Created {
+                    tx_hash: B256::repeat_byte(0xee),
+                },
+            ),
+            RecordRefusal::NewBindingNotCreated,
+        ),
+        (
+            created("vault", BindingOrigin::Imported { block: PLAN_BLOCK }),
+            RecordRefusal::NewBindingNotCreated,
+        ),
+        (
+            SettleOutcome {
+                basis: Some((position("other"), U256::from(1_u8))),
+                ..outcome(PLAN_BLOCK + 5)
+            },
+            RecordRefusal::BasisNotNamed,
+        ),
+    ];
+    for (contradiction, expected) in &contradictions {
+        let error = store
+            .settle(record.executable, contradiction)
+            .expect_err("contradicts the executable");
+        assert!(
+            matches!(error, StateError::InvalidRecord { reason } if reason == *expected),
+            "{contradiction:?}: {error:?}"
+        );
+    }
+    store
+        .settle(record.executable, &created("vault", this_tx))
+        .expect("the create's own binding settles");
+}
+
+#[test]
+fn state_store_a_harvest_neither_creates_nor_updates_another_binding() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let harvest_run = apply_run(run_id(0xa2), OTHER_HOLDER, 1);
+    store.begin_run(&harvest_run).expect("run begins");
+    let harvest = PendingKind::Harvest {
+        resources: vec![position("vault")],
+    };
+    let harvested = pending(&harvest_run, 0, harvest, written(harvest_run.run, 0));
+    store.write_pending(&harvested).expect("written");
+    store
+        .mark_pending(harvested.executable, broadcast(harvest_run.run, 0))
+        .expect("broadcast");
+    store
+        .mark_pending(
+            harvested.executable,
+            included(harvest_run.run, 0, PLAN_BLOCK + 6),
+        )
+        .expect("included");
+    // A harvest names its position but creates no binding.
+    let minted = SettleOutcome {
+        binding: Some(binding(
+            "vault",
+            OTHER_HOLDER,
+            BindingOrigin::Created {
+                tx_hash: tx_hash(harvest_run.run, 0),
+            },
+            settled_at(PLAN_BLOCK + 6),
+        )),
+        ..outcome(PLAN_BLOCK + 6)
+    };
+    assert!(matches!(
+        store.settle(harvested.executable, &minted),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::NewBindingNotCreated
+        })
+    ));
+    // Nor does it update a position it does not name.
+    let other = binding(
+        "other",
+        OTHER_HOLDER,
+        BindingOrigin::Imported { block: PLAN_BLOCK },
+        Finality::Final,
+    );
+    store.import_binding(&other).expect("imported");
+    let unnamed = SettleOutcome {
+        binding: Some(BindingRecord {
+            basis: Some(U256::from(9_u8)),
+            ..other
+        }),
+        ..outcome(PLAN_BLOCK + 6)
+    };
+    assert!(matches!(
+        store.settle(harvested.executable, &unnamed),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::BindingNotNamed
+        })
+    ));
+}
+
+#[test]
+fn state_store_one_active_run_per_holder() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let first = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&first).expect("run begins");
+    store
+        .begin_run(&first)
+        .expect("beginning it again is a no-op");
+    let second = apply_run(run_id(0xa2), HOLDER, 1);
+    let error = store
+        .begin_run(&second)
+        .expect_err("one active run per holder");
+    assert!(
+        matches!(error, StateError::RunActive { holder: HOLDER, active } if active == first.run)
+    );
+    assert_eq!(error.diag_code(), DiagCode::E6106);
+    store
+        .begin_run(&apply_run(run_id(0xa3), OTHER_HOLDER, 1))
+        .expect("another holder runs in parallel");
+
+    let changed = ApplyRun {
+        started_at_unix: PLAN_TIME + 1,
+        ..first.clone()
+    };
+    assert!(matches!(
+        store.begin_run(&changed),
+        Err(StateError::RunExists(_))
+    ));
+    let unkeyed = ApplyRun {
+        run: run_id(0xa4),
+        ..second.clone()
+    };
+    assert!(matches!(
+        store.begin_run(&unkeyed),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::RunNotKeyedByDigest
+        })
+    ));
+
+    store
+        .advance_run(
+            first.run,
+            0,
+            RunState::Aborted {
+                code: DiagCode::E8102,
+                reason: "gate".into(),
+            },
+        )
+        .expect("aborted");
+    store
+        .begin_run(&second)
+        .expect("the holder's slot is free again");
+}
+
+#[test]
+fn state_store_runs_only_move_forward() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = apply_run(run_id(0xa1), HOLDER, 2);
+    store.begin_run(&run).expect("run begins");
+    let refused = |result: Result<(), StateError>, expected: RunRefusal| {
+        assert!(
+            matches!(result, Err(StateError::RunTransition { reason, .. }) if reason == expected),
+            "{result:?}, not {expected}"
+        );
+    };
+    let send = |step| {
+        let record = pending(&run, step, PendingKind::Approval, written(run.run, step));
+        store.write_pending(&record).expect("written");
+        store
+            .mark_pending(record.executable, broadcast(run.run, step))
+            .expect("broadcast");
+        store
+            .mark_pending(
+                record.executable,
+                included(run.run, step, step_number(step)),
+            )
+            .expect("included");
+    };
+    refused(
+        store.advance_run(run.run, 3, RunState::Active),
+        RunRefusal::PastLastStep,
+    );
+    refused(
+        store.advance_run(run.run, 1, RunState::Active),
+        RunRefusal::StepNotIncluded,
+    );
+    send(0);
+    refused(
+        store.advance_run(run.run, 2, RunState::Active),
+        RunRefusal::StepNotIncluded,
+    );
+    store
+        .advance_run(run.run, 1, RunState::Active)
+        .expect("step 0 is included");
+    store
+        .advance_run(run.run, 1, RunState::Active)
+        .expect("a repeat is a no-op");
+    refused(
+        store.advance_run(run.run, 0, RunState::Active),
+        RunRefusal::Backwards,
+    );
+    refused(
+        store.advance_run(run.run, 1, RunState::Finished),
+        RunRefusal::FinishBeforeLast,
+    );
+    send(1);
+    store
+        .advance_run(run.run, 2, RunState::Active)
+        .expect("step 1 is included");
+    refused(
+        store.advance_run(run.run, 2, RunState::Finished),
+        RunRefusal::NotAllSettled,
+    );
+    for step in 0..2 {
+        store
+            .settle(executable_id(run.run, step), &outcome(step_number(step)))
+            .expect("settled");
+    }
+    store
+        .advance_run(run.run, 2, RunState::Finished)
+        .expect("every executable has settled");
+    refused(
+        store.advance_run(run.run, 2, RunState::Active),
+        RunRefusal::Ended,
+    );
+    assert!(matches!(
+        store.advance_run(run_id(0xee), 1, RunState::Active),
+        Err(StateError::RunNotFound(_))
+    ));
+}
+
+#[test]
+fn state_store_reservations_of_one_run_are_released_without_touching_another() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let first_key = earmark_key_of(source, 0, 1, 0);
+    let second_key = earmark_key_of(source, 0, 2, 0);
+    harvest(
+        &store,
+        source,
+        HOLDER,
+        PLAN_BLOCK + 1,
+        vec![
+            earmark(first_key, "compound", PLAN_BLOCK + 1, 100),
+            earmark(second_key, "compound", PLAN_BLOCK + 1, 100),
+        ],
+    );
+    // Two runs of one intent id: the run id is the approval digest (DD-38).
+    let first = apply_run(run_id(0xa1), HOLDER, 1);
+    let second = apply_run(run_id(0xa2), HOLDER, 1);
+    assert_eq!(first.intent, second.intent);
+    store.begin_run(&first).expect("first run");
+    store
+        .reserve_earmarks(first.run, &[(first_key, 60)])
+        .expect("reserved");
+    store
+        .advance_run(
+            first.run,
+            0,
+            RunState::Aborted {
+                code: DiagCode::E8102,
+                reason: "gate".into(),
+            },
+        )
+        .expect("aborted");
+    store.begin_run(&second).expect("second run");
+    store
+        .reserve_earmarks(second.run, &[(second_key, 70)])
+        .expect("reserved");
+
+    store.release_reservations(first.run).expect("released");
+    store
+        .release_reservations(first.run)
+        .expect("releasing again is a no-op");
+    assert_eq!(earmark_of(&store, &first_key).reserved, None);
+    assert_eq!(
+        earmark_of(&store, &second_key).reserved,
+        Some((second.run, 70))
+    );
+}
+
+#[test]
+fn state_store_reservations_are_exact_and_fail_closed() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let key = earmark_key_of(source, 0, 1, 0);
+    let fresh = earmark_key_of(source, 0, 2, 0);
+    harvest(
+        &store,
+        source,
+        HOLDER,
+        PLAN_BLOCK + 1,
+        vec![
+            earmark(key, "compound", PLAN_BLOCK + 1, 100),
+            EarmarkRecord {
+                state: EarmarkState::Unsettled,
+                ..earmark(fresh, "compound", PLAN_BLOCK + 1, 100)
+            },
+        ],
+    );
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let over = store
+        .reserve_earmarks(run.run, &[(key, 101)])
+        .expect_err("over-reservation");
+    assert!(matches!(
+        over,
+        StateError::EarmarkOvercommitted {
+            wanted: 101,
+            available: 100,
+            ..
+        }
+    ));
+    assert_eq!(over.diag_code(), DiagCode::E6105);
+    assert!(matches!(
+        store.reserve_earmarks(run.run, &[(fresh, 1)]),
+        Err(StateError::EarmarkUnsettled(_))
+    ));
+    assert!(matches!(
+        store.reserve_earmarks(run.run, &[(key, 1), (key, 2)]),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::ReservationShape
+        })
+    ));
+    assert!(matches!(
+        store.reserve_earmarks(run.run, &[(key, 0)]),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::ReservationShape
+        })
+    ));
+
+    // DSE-009: 100 received, 60 reserved by the active run: only 40 are left for anything else.
+    store
+        .reserve_earmarks(run.run, &[(key, 60)])
+        .expect("reserved");
+    store
+        .reserve_earmarks(run.run, &[(key, 60)])
+        .expect("reserving it again is a no-op");
+    assert_eq!(remaining(&earmark_of(&store, &key)).expect("conserved"), 40);
+    let other = store
+        .reserve_earmarks(run.run, &[(key, 50)])
+        .expect_err("another amount");
+    assert!(matches!(other, StateError::EarmarkReserved { by, .. } if by == run.run));
+
+    let stranger = apply_run(run_id(0xa9), OTHER_HOLDER, 1);
+    store.begin_run(&stranger).expect("another holder");
+    assert!(matches!(
+        store.reserve_earmarks(stranger.run, &[(key, 1)]),
+        Err(StateError::EarmarkNotFound(_))
+    ));
+}
+
+/// A store with a settled harvest of policy `compound` (two legs of version 1, one earmark of
+/// version 2) and of policy `retired`, two imported bindings, and an open run.
+#[test]
+fn state_store_a_receipt_spends_only_settled_earmarks_towards_a_bucket() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let unsettled = earmark_key_of(source, 0, 1, 0);
+    let settled = earmark_key_of(source, 0, 2, 0);
+    harvest(
+        &store,
+        source,
+        HOLDER,
+        PLAN_BLOCK + 1,
+        vec![
+            EarmarkRecord {
+                state: EarmarkState::Unsettled,
+                ..earmark(unsettled, "compound", PLAN_BLOCK + 1, 100)
+            },
+            earmark(settled, "compound", PLAN_BLOCK + 1, 100),
+        ],
+    );
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let record = pending(&run, 0, swap(), written(run.run, 0));
+    store.write_pending(&record).expect("written");
+    store
+        .mark_pending(record.executable, broadcast(run.run, 0))
+        .expect("broadcast");
+    let number = PLAN_BLOCK + 5;
+    store
+        .mark_pending(record.executable, included(run.run, 0, number))
+        .expect("included");
+    let spending = |key, spend| SettleOutcome {
+        spends: vec![(key, spend)],
+        ..outcome(number)
+    };
+    let error = store
+        .settle(
+            record.executable,
+            &spending(unsettled, spend(run.run, 0, number, 100)),
+        )
+        .expect_err("not yet settle_confirmations deep");
+    assert!(matches!(error, StateError::EarmarkUnsettled(key) if key == unsettled));
+    assert_eq!(
+        earmark_of(&store, &unsettled).state,
+        EarmarkState::Unsettled,
+        "so a reorg of a spend can never make an unsettled earmark spendable"
+    );
+    for destination in [
+        SpendDestination::Released,
+        SpendDestination::Resplit {
+            to: policy_id(0x02),
+        },
+    ] {
+        let state_only = EarmarkSpend {
+            destination,
+            ..spend(run.run, 0, number, 10)
+        };
+        assert!(matches!(
+            store.settle(record.executable, &spending(settled, state_only)),
+            Err(StateError::InvalidRecord {
+                reason: RecordRefusal::SpendNotOwned
+            })
+        ));
+    }
+    store
+        .settle(
+            record.executable,
+            &spending(settled, spend(run.run, 0, number, 10)),
+        )
+        .expect("a bucket spend of a spendable earmark");
+}
+
+fn state_ops_store() -> (Fixture, StateStore, ApplyRun) {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    harvest(
+        &store,
+        source,
+        HOLDER,
+        at,
+        vec![
+            earmark(earmark_key_of(source, 0, 1, 0), "compound", at, 600),
+            earmark(earmark_key_of(source, 0, 1, 1), "compound", at, 401),
+            EarmarkRecord {
+                policy_id: policy_id(0x02),
+                ..earmark(earmark_key_of(source, 0, 2, 0), "compound", at, 50)
+            },
+            earmark(earmark_key_of(source, 0, 3, 0), "retired", at, 77),
+        ],
+    );
+    for name in ["vault", "old"] {
+        let imported = BindingOrigin::Imported { block: PLAN_BLOCK };
+        store
+            .import_binding(&binding(name, HOLDER, imported, Finality::Final))
+            .expect("imported");
+    }
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    (fixture, store, run)
+}
+
+fn compound_v2() -> BTreeMap<String, CompiledPolicy> {
+    BTreeMap::from([(
+        "compound".to_owned(),
+        policy(policy_id(0x02), &[5_000, 3_000, 2_000]),
+    )])
+}
+
+fn resplit_op() -> StateOp {
+    StateOp::ResplitEarmarks {
+        policy: "compound".into(),
+        from: policy_id(0x01),
+        to: policy_id(0x02),
+    }
+}
+
+#[test]
+fn state_store_state_ops_resplit_earmarks_with_conservation() {
+    let (_fixture, store, run) = state_ops_store();
+    let source = run_id(0xb0);
+    let reserved = earmark_key_of(source, 0, 1, 0);
+    store
+        .reserve_earmarks(run.run, &[(reserved, 100)])
+        .expect("the run reserves part of leg 0");
+    store
+        .apply_state_ops(run.run, &[resplit_op()], &compound_v2())
+        .expect("re-split");
+    let after = snapshot(&store);
+    store
+        .apply_state_ops(run.run, &[resplit_op()], &compound_v2())
+        .expect("re-splitting again is a no-op");
+    assert_eq!(snapshot(&store), after);
+
+    for (leg, amount, state) in [
+        (0, 500, EarmarkState::Spendable),
+        (1, 401, EarmarkState::Exhausted),
+    ] {
+        let parent = earmark_of(&store, &earmark_key_of(source, 0, 1, leg));
+        assert_eq!(parent.state, state);
+        assert!(matches!(
+            parent.spent.as_slice(),
+            [EarmarkSpend { destination: SpendDestination::Resplit { to }, timestamp, amount: moved, .. }]
+                if *to == policy_id(0x02) && *timestamp == PLAN_TIME && *moved == amount
+        ));
+    }
+    assert_eq!(
+        earmark_of(&store, &reserved).reserved,
+        Some((run.run, 100)),
+        "the run's own reservation is not re-split"
+    );
+    // The unreserved 500 splits 250/150/100 and 401 splits 200/120/81: one child per leg and
+    // parent, each at the next free part of its leg.
+    let children: Vec<(u32, u16, u16, u128)> = after
+        .earmarks
+        .iter()
+        .filter(|child| child.policy_id == policy_id(0x02) && child.key.log_index == 1)
+        .map(|child| {
+            (
+                child.key.log_index,
+                child.leg,
+                child.key.part,
+                child.received,
+            )
+        })
+        .collect();
+    assert_eq!(
+        children,
+        vec![
+            (1, 0, 1, 250),
+            (1, 0, 2, 200),
+            (1, 1, 1, 150),
+            (1, 1, 2, 120),
+            (1, 2, 0, 100),
+            (1, 2, 1, 81),
+        ]
+    );
+    assert_eq!(
+        earmark_of(&store, &earmark_key_of(source, 0, 2, 0)).spent,
+        Vec::new(),
+        "an earmark of the current version is not re-split"
+    );
+    store
+        .verify_invariants()
+        .expect("conservation holds across the edit");
+
+    let stale = BTreeMap::from([("compound".to_owned(), policy(policy_id(0x03), &[10_000]))]);
+    let error = store
+        .apply_state_ops(run.run, &[resplit_op()], &stale)
+        .expect_err("another version");
+    assert!(matches!(
+        error,
+        StateError::PolicyOp {
+            reason: PolicyRefusal::OtherVersion,
+            ..
+        }
+    ));
+    assert_eq!(error.diag_code(), DiagCode::E5038);
+}
+
+#[test]
+fn state_store_a_resplit_unlocks_a_residual_for_its_new_leg() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let key = earmark_key_of(source, 0, 1, 0);
+    let locked = EarmarkRecord {
+        kind: EarmarkKind::Residual,
+        locked_to: Some(hpm_execution_ir::model::BucketDestination::Hold),
+        ..earmark(key, "compound", PLAN_BLOCK + 1, 100)
+    };
+    harvest(&store, source, HOLDER, PLAN_BLOCK + 1, vec![locked]);
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    store
+        .apply_state_ops(run.run, &[resplit_op()], &compound_v2())
+        .expect("re-split");
+    let children: Vec<EarmarkRecord> = snapshot(&store)
+        .earmarks
+        .into_iter()
+        .filter(|record| record.policy_id == policy_id(0x02))
+        .collect();
+    assert_eq!(children.len(), 3);
+    assert!(
+        children
+            .iter()
+            .all(|child| child.kind == EarmarkKind::Residual && child.locked_to.is_none()),
+        "the new legs decide where a re-split residual goes"
+    );
+    store.verify_invariants().expect("conservation holds");
+}
+
+#[test]
+fn state_store_verify_invariants_checks_what_a_resplit_gave_its_children() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let key = earmark_key_of(source, 0, 1, 0);
+    harvest(
+        &store,
+        source,
+        HOLDER,
+        PLAN_BLOCK + 1,
+        vec![earmark(key, "compound", PLAN_BLOCK + 1, 100)],
+    );
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let desired = BTreeMap::from([(
+        "compound".to_owned(),
+        policy(policy_id(0x02), &[7_000, 3_000]),
+    )]);
+    store
+        .apply_state_ops(run.run, &[resplit_op()], &desired)
+        .expect("re-split");
+    store
+        .verify_invariants()
+        .expect("the children received 70 and 30");
+    let child = snapshot(&store)
+        .earmarks
+        .into_iter()
+        .find(|record| record.policy_id == policy_id(0x02))
+        .expect("a child");
+    drop(store);
+    // Each child is conserved on its own, so only the family check sees the extra tokens.
+    let db = redb::Database::open(&fixture.path).expect("raw open");
+    let txn = db.begin_write().expect("write");
+    let minted = EarmarkRecord {
+        received: 7_000,
+        ..child
+    };
+    let row = serde_json::json!({
+        "schema_version": 1,
+        "holder": HOLDER,
+        "resplit_from": key,
+        "record": minted,
+    });
+    txn.open_table(RAW_EARMARKS)
+        .expect("earmarks")
+        .insert(
+            &earmark_key(&minted.key),
+            serde_json::to_vec(&row).expect("bytes").as_slice(),
+        )
+        .expect("insert");
+    txn.commit().expect("commit");
+    drop(db);
+    let error = fixture
+        .open()
+        .verify_invariants()
+        .expect_err("the re-split minted tokens");
+    assert!(matches!(
+        error,
+        StateError::Conservation {
+            key: parent,
+            reason: ConservationBreach::ResplitChildren,
+        } if parent == key
+    ));
+}
+
+#[test]
+fn state_store_state_ops_release_unmanage_and_forget() {
+    let (_fixture, store, run) = state_ops_store();
+    let ops = [
+        StateOp::ReleaseEarmarks {
+            policy: "retired".into(),
+            reason: ReleaseReason::PolicyRemoved,
+        },
+        StateOp::Unmanage {
+            resource: position("vault"),
+            ends_at: None,
+        },
+        StateOp::Forget {
+            resource: position("old"),
+        },
+    ];
+    let retired = earmark_key_of(run_id(0xb0), 0, 3, 0);
+    store
+        .reserve_earmarks(run.run, &[(retired, 20)])
+        .expect("the run reserves part of the retired earmark");
+    store
+        .apply_state_ops(run.run, &ops, &BTreeMap::new())
+        .expect("applied");
+    let after = snapshot(&store);
+    store
+        .apply_state_ops(run.run, &ops, &BTreeMap::new())
+        .expect("applying again is a no-op");
+    assert_eq!(snapshot(&store), after);
+
+    let released = earmark_of(&store, &retired);
+    assert!(matches!(
+        released.spent.as_slice(),
+        [EarmarkSpend {
+            destination: SpendDestination::Released,
+            amount: 57,
+            ..
+        }]
+    ));
+    assert_eq!(
+        released.reserved,
+        Some((run.run, 20)),
+        "the reservation survives"
+    );
+    store
+        .release_reservations(run.run)
+        .expect("the run releases");
+    assert_eq!(
+        earmark_of(&store, &retired).state,
+        EarmarkState::Spendable,
+        "the reserved 20 return to the earmark"
+    );
+    assert_eq!(
+        after.bindings.get(&position("vault")).map(|b| b.management),
+        Some(Management::Unmanaged)
+    );
+    assert!(!after.bindings.contains_key(&position("old")));
+    store
+        .verify_invariants()
+        .expect("conservation holds across the release");
+
+    let missing = [StateOp::Unmanage {
+        resource: position("nowhere"),
+        ends_at: None,
+    }];
+    let error = store
+        .apply_state_ops(run.run, &missing, &BTreeMap::new())
+        .expect_err("unbound");
+    assert_eq!(error.diag_code(), DiagCode::E6102);
+}
+
+#[test]
+fn state_store_release_for_a_removed_source_keeps_the_sources_in_scope() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    let kept = earmark_key_of(source, 0, 1, 0);
+    let gone = earmark_key_of(source, 0, 2, 0);
+    harvest(
+        &store,
+        source,
+        HOLDER,
+        at,
+        vec![
+            earmark(kept, "compound", at, 100),
+            EarmarkRecord {
+                source: position("other"),
+                ..earmark(gone, "compound", at, 40)
+            },
+        ],
+    );
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    // The desired policy still scopes `position.vault` only: `position.other` was removed.
+    let desired = BTreeMap::from([("compound".to_owned(), policy(policy_id(0x01), &[10_000]))]);
+    let release = |reason| {
+        [StateOp::ReleaseEarmarks {
+            policy: "compound".into(),
+            reason,
+        }]
+    };
+    store
+        .apply_state_ops(run.run, &release(ReleaseReason::SourceRemoved), &desired)
+        .expect("released");
+    assert_eq!(
+        earmark_of(&store, &kept).spent,
+        Vec::new(),
+        "the source still in scope keeps its earmark"
+    );
+    let released = earmark_of(&store, &gone);
+    assert!(matches!(
+        released.spent.as_slice(),
+        [EarmarkSpend {
+            destination: SpendDestination::Released,
+            amount: 40,
+            ..
+        }]
+    ));
+    assert_eq!(released.state, EarmarkState::Exhausted);
+    store.verify_invariants().expect("conservation holds");
+
+    let error = store
+        .apply_state_ops(run.run, &release(ReleaseReason::PolicyRemoved), &desired)
+        .expect_err("the policy is still desired");
+    assert_eq!(error.diag_code(), DiagCode::E5038);
+    let error = store
+        .apply_state_ops(
+            run.run,
+            &release(ReleaseReason::SourceRemoved),
+            &BTreeMap::new(),
+        )
+        .expect_err("a removed source names a desired policy");
+    assert_eq!(error.diag_code(), DiagCode::E5038);
+    store
+        .apply_state_ops(
+            run.run,
+            &release(ReleaseReason::PolicyRemoved),
+            &BTreeMap::new(),
+        )
+        .expect("the removed policy releases everything");
+    assert_eq!(earmark_of(&store, &kept).state, EarmarkState::Exhausted);
+    store.verify_invariants().expect("conservation holds");
+}
+
+#[test]
+fn state_store_a_run_that_ends_releases_its_reservations() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let key = earmark_key_of(source, 0, 1, 0);
+    harvest(
+        &store,
+        source,
+        HOLDER,
+        PLAN_BLOCK + 1,
+        vec![earmark(key, "compound", PLAN_BLOCK + 1, 100)],
+    );
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    store
+        .reserve_earmarks(run.run, &[(key, 60)])
+        .expect("reserved");
+    let number = PLAN_BLOCK + 3;
+    land(
+        &store,
+        &run,
+        0,
+        swap(),
+        &SettleOutcome {
+            spends: vec![(key, spend(run.run, 0, number, 40))],
+            ..outcome(number)
+        },
+    );
+    assert_eq!(earmark_of(&store, &key).reserved, Some((run.run, 20)));
+    store
+        .advance_run(run.run, 1, RunState::Finished)
+        .expect("finished");
+    let left = earmark_of(&store, &key);
+    assert_eq!(
+        (
+            left.reserved,
+            remaining(&left).expect("conserved"),
+            left.state
+        ),
+        (None, 60, EarmarkState::Spendable),
+        "a finished run gives back what it reserved and did not spend"
+    );
+    store.verify_invariants().expect("invariants hold");
+
+    let next = apply_run(run_id(0xa2), HOLDER, 1);
+    store.begin_run(&next).expect("the next run begins");
+    store
+        .reserve_earmarks(next.run, &[(key, 60)])
+        .expect("the next run reserves what is left");
+    assert_eq!(
+        usdc_inventory(&store, number, 60),
+        (
+            U256::ZERO,
+            U256::from(1_000_u32),
+            Free::Overcommitted {
+                deficit: U256::from(940_u32)
+            }
+        ),
+        "an open run's reservation is its ActiveRun hold"
+    );
+    store
+        .advance_run(next.run, 0, aborted())
+        .expect("the run aborts");
+    assert_eq!(earmark_of(&store, &key).reserved, None);
+    assert_eq!(
+        usdc_inventory(&store, number, 60),
+        (U256::from(60_u8), U256::ZERO, Free::Available(U256::ZERO)),
+        "an aborted run's reservation is earmarked again, never free"
+    );
+    store.verify_invariants().expect("invariants hold");
+}
+
+#[test]
+fn state_store_forget_keeps_a_binding_an_executable_in_flight_may_settle() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    store
+        .import_binding(&binding(
+            "vault",
+            HOLDER,
+            BindingOrigin::Imported {
+                block: PLAN_BLOCK - 50,
+            },
+            Finality::Final,
+        ))
+        .expect("imported");
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let update = PendingKind::Update {
+        resource: position("vault"),
+    };
+    let record = pending(&run, 0, update, written(run.run, 0));
+    store.write_pending(&record).expect("written");
+    store
+        .mark_pending(record.executable, broadcast(run.run, 0))
+        .expect("broadcast");
+    let number = PLAN_BLOCK + 2;
+    store
+        .mark_pending(record.executable, included(run.run, 0, number))
+        .expect("included");
+    let error = store
+        .forget(Chain::Base, HOLDER, &position("vault"))
+        .expect_err("the update may still settle");
+    assert!(matches!(
+        error,
+        StateError::BindingInFlight { executable, .. } if executable == record.executable
+    ));
+    assert_eq!(error.diag_code(), DiagCode::E6106);
+    let forget = [StateOp::Forget {
+        resource: position("vault"),
+    }];
+    let error = store
+        .apply_state_ops(run.run, &forget, &BTreeMap::new())
+        .expect_err("the state op is refused the same way");
+    assert_eq!(error.diag_code(), DiagCode::E6106);
+    store
+        .forget(Chain::Base, HOLDER, &position("other"))
+        .expect("another position is not in flight");
+
+    let settle = SettleOutcome {
+        basis: Some((position("vault"), U256::from(1_500_u32))),
+        ..outcome(number)
+    };
+    store.settle(record.executable, &settle).expect("settled");
+    store
+        .forget(Chain::Base, HOLDER, &position("vault"))
+        .expect("forgotten once settled");
+    assert!(snapshot(&store).bindings.is_empty());
+}
+
+#[test]
+fn state_store_import_manage_and_forget_keep_bindings_by_chain_holder_and_address() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let created = binding(
+        "vault",
+        HOLDER,
+        BindingOrigin::Created {
+            tx_hash: B256::ZERO,
+        },
+        Finality::Final,
+    );
+    assert!(matches!(
+        store.import_binding(&created),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::NotImported
+        })
+    ));
+    let imported = BindingRecord {
+        workspace: "renamed-later".into(),
+        ..binding(
+            "vault",
+            HOLDER,
+            BindingOrigin::Imported { block: PLAN_BLOCK },
+            settled_at(PLAN_BLOCK),
+        )
+    };
+    store.import_binding(&imported).expect("imported");
+    store
+        .import_binding(&imported)
+        .expect("importing it again is a no-op");
+    let error = store
+        .import_binding(&BindingRecord {
+            basis: Some(U256::from(1_u8)),
+            ..imported.clone()
+        })
+        .expect_err("already bound");
+    assert_eq!(error.diag_code(), DiagCode::E6108);
+    // DD-40: the key has no workspace, so a plan under any workspace name finds the binding.
+    assert_eq!(
+        snapshot(&store).bindings.get(&position("vault")),
+        Some(&imported)
+    );
+    assert!(
+        store
+            .snapshot(Chain::Base, OTHER_HOLDER)
+            .expect("snapshot")
+            .bindings
+            .is_empty()
+    );
+    assert!(
+        store
+            .snapshot(Chain::EthereumMainnet, HOLDER)
+            .expect("snapshot")
+            .bindings
+            .is_empty()
+    );
+
+    store
+        .set_managed(
+            Chain::Base,
+            HOLDER,
+            &position("vault"),
+            Management::Unmanaged,
+        )
+        .expect("unmanaged");
+    assert_eq!(
+        snapshot(&store)
+            .bindings
+            .get(&position("vault"))
+            .map(|b| b.management),
+        Some(Management::Unmanaged)
+    );
+    assert_eq!(
+        store
+            .set_managed(
+                Chain::Base,
+                HOLDER,
+                &position("nowhere"),
+                Management::Managed
+            )
+            .expect_err("unbound")
+            .diag_code(),
+        DiagCode::E6102
+    );
+    store
+        .forget(Chain::Base, HOLDER, &position("vault"))
+        .expect("forgotten");
+    store
+        .forget(Chain::Base, HOLDER, &position("vault"))
+        .expect("forgetting again is a no-op");
+    assert!(snapshot(&store).bindings.is_empty());
+    drop(store);
+    let db = redb::Database::open(&fixture.path).expect("raw open");
+    let txn = db.begin_read().expect("read");
+    let meta = txn.open_table(RAW_META).expect("meta");
+    assert!(
+        meta.get(workspace_key("renamed-later").as_str())
+            .expect("get")
+            .is_some()
+    );
+}
+
+// --- 20.3 Recovery and invariants ---------------------------------------------------------
+
+#[test]
+fn state_store_drop_reorged_removes_what_the_block_created() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let old = run_id(0xb0);
+    let source = earmark_key_of(old, 0, 1, 0);
+    harvest(
+        &store,
+        old,
+        HOLDER,
+        PLAN_BLOCK + 1,
+        vec![earmark(source, "compound", PLAN_BLOCK + 1, 900)],
+    );
+
+    let reorged = PLAN_BLOCK + 5;
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    store
+        .reserve_earmarks(run.run, &[(source, 900)])
+        .expect("reserved");
+    let proceed = earmark_key_of(run.run, 0, 2, 0);
+    let settle = SettleOutcome {
+        binding: Some(binding(
+            "vault",
+            HOLDER,
+            BindingOrigin::Created {
+                tx_hash: tx_hash(run.run, 0),
+            },
+            settled_at(reorged),
+        )),
+        earmarks: vec![earmark(proceed, "compound", reorged, 40)],
+        spends: vec![(source, spend(run.run, 0, reorged, 900))],
+        ..outcome(reorged)
+    };
+    land(
+        &store,
+        &run,
+        0,
+        PendingKind::Create {
+            resource: position("vault"),
+        },
+        &settle,
+    );
+    assert_eq!(earmark_of(&store, &source).state, EarmarkState::Exhausted);
+    // The harvest's settled block, and the block the binding, the proceed and the spending
+    // transaction share, listed once.
+    assert_eq!(
+        store.unsettled_sources().expect("sources"),
+        vec![
+            (Chain::Base, block_hash(PLAN_BLOCK + 1), PLAN_BLOCK + 1),
+            (Chain::Base, block_hash(reorged), reorged)
+        ]
+    );
+
+    store
+        .drop_reorged(Chain::Base, block_hash(reorged))
+        .expect("dropped");
+    let after = snapshot(&store);
+    assert!(
+        after.bindings.is_empty(),
+        "the reorged create's binding is gone"
+    );
+    assert!(
+        after.earmarks.iter().all(|record| record.key != proceed),
+        "the reorged proceed is gone"
+    );
+    let restored = earmark_of(&store, &source);
+    assert_eq!(
+        (
+            restored.spent.len(),
+            restored.state,
+            remaining(&restored).expect("conserved")
+        ),
+        (0, EarmarkState::Spendable, 900)
+    );
+    assert_eq!(
+        pending_state(&store, executable_id(run.run, 0)),
+        broadcast(run.run, 0)
+    );
+    store.verify_invariants().expect("invariants hold");
+    store
+        .drop_reorged(Chain::Base, block_hash(reorged))
+        .expect("dropping again is a no-op");
+    assert_eq!(snapshot(&store), after);
+
+    // The same transaction lands again in another block and settles as before.
+    store
+        .mark_pending(executable_id(run.run, 0), included(run.run, 0, reorged + 1))
+        .expect("re-included");
+    let again = SettleOutcome {
+        binding: Some(binding(
+            "vault",
+            HOLDER,
+            BindingOrigin::Created {
+                tx_hash: tx_hash(run.run, 0),
+            },
+            settled_at(reorged + 1),
+        )),
+        earmarks: vec![earmark(proceed, "compound", reorged + 1, 40)],
+        spends: vec![(source, spend(run.run, 0, reorged + 1, 900))],
+        ..outcome(reorged + 1)
+    };
+    store
+        .settle(executable_id(run.run, 0), &again)
+        .expect("settled again");
+    store.verify_invariants().expect("invariants hold");
+}
+
+#[test]
+fn state_store_drop_reorged_returns_an_included_record_to_broadcast() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let record = pending(&run, 0, PendingKind::Approval, written(run.run, 0));
+    store.write_pending(&record).expect("written");
+    store
+        .mark_pending(record.executable, broadcast(run.run, 0))
+        .expect("broadcast");
+    store
+        .mark_pending(record.executable, included(run.run, 0, PLAN_BLOCK + 2))
+        .expect("included");
+    assert_eq!(
+        store.unsettled_sources().expect("sources"),
+        vec![(Chain::Base, block_hash(PLAN_BLOCK + 2), PLAN_BLOCK + 2)]
+    );
+    store
+        .drop_reorged(Chain::Base, block_hash(PLAN_BLOCK + 3))
+        .expect("another block");
+    assert_eq!(
+        pending_state(&store, record.executable),
+        included(run.run, 0, PLAN_BLOCK + 2)
+    );
+    store
+        .drop_reorged(Chain::Base, block_hash(PLAN_BLOCK + 2))
+        .expect("dropped");
+    assert_eq!(
+        pending_state(&store, record.executable),
+        broadcast(run.run, 0)
+    );
+    assert_eq!(store.unsettled_sources().expect("sources"), Vec::new());
+}
+
+#[test]
+fn state_store_drop_reorged_removes_a_released_earmark_of_the_block() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let key = earmark_key_of(source, 0, 3, 0);
+    harvest(
+        &store,
+        source,
+        HOLDER,
+        PLAN_BLOCK + 1,
+        vec![earmark(key, "retired", PLAN_BLOCK + 1, 77)],
+    );
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let release = [StateOp::ReleaseEarmarks {
+        policy: "retired".into(),
+        reason: ReleaseReason::PolicyRemoved,
+    }];
+    store
+        .apply_state_ops(run.run, &release, &BTreeMap::new())
+        .expect("released");
+    assert_eq!(earmark_of(&store, &key).state, EarmarkState::Exhausted);
+
+    store
+        .drop_reorged(Chain::Base, block_hash(PLAN_BLOCK + 1))
+        .expect("the harvest block was reorged");
+    assert_eq!(
+        snapshot(&store).earmarks,
+        Vec::new(),
+        "a release keeps no earmark of a reorged block"
+    );
+    let harvest_exec = executable_id(source, 0);
+    store
+        .mark_pending(harvest_exec, included(source, 0, PLAN_BLOCK + 2))
+        .expect("the harvest lands again");
+    let again = SettleOutcome {
+        earmarks: vec![earmark(key, "retired", PLAN_BLOCK + 2, 77)],
+        ..outcome(PLAN_BLOCK + 2)
+    };
+    store.settle(harvest_exec, &again).expect("settled again");
+    store.verify_invariants().expect("invariants hold");
+}
+
+const HARVEST_BLOCK: u64 = PLAN_BLOCK + 1;
+const SPEND_BLOCK: u64 = PLAN_BLOCK + 5;
+
+/// A harvest settles earmark E (100) in `HARVEST_BLOCK`; a later run reserves 60 of it and
+/// spends them in `SPEND_BLOCK`, a descendant, creating nothing. Returns E's key.
+fn spend_in_a_descendant(store: &StateStore) -> EarmarkKey {
+    let source = run_id(0xb0);
+    let key = earmark_key_of(source, 0, 1, 0);
+    harvest(
+        store,
+        source,
+        HOLDER,
+        HARVEST_BLOCK,
+        vec![earmark(key, "compound", HARVEST_BLOCK, 100)],
+    );
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    store
+        .reserve_earmarks(run.run, &[(key, 60)])
+        .expect("reserved");
+    land(
+        store,
+        &run,
+        0,
+        swap(),
+        &SettleOutcome {
+            spends: vec![(key, spend(run.run, 0, SPEND_BLOCK, 60))],
+            ..outcome(SPEND_BLOCK)
+        },
+    );
+    store
+        .advance_run(run.run, 1, RunState::Finished)
+        .expect("run finishes");
+    key
+}
+
+#[test]
+fn state_store_drop_reorged_drops_a_branch_in_any_order() {
+    let mut dropped = Vec::new();
+    for newest_first in [false, true] {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let key = spend_in_a_descendant(&store);
+        let mut sources = store.unsettled_sources().expect("sources");
+        assert_eq!(
+            sources,
+            vec![
+                (Chain::Base, block_hash(HARVEST_BLOCK), HARVEST_BLOCK),
+                (Chain::Base, block_hash(SPEND_BLOCK), SPEND_BLOCK),
+            ],
+            "the spending transaction's block is listed although it created nothing"
+        );
+        if newest_first {
+            sources.reverse();
+        }
+        // A reorg at the harvest's height removes both blocks.
+        for (chain, hash, _) in sources {
+            store.drop_reorged(chain, hash).expect("dropped");
+        }
+        store.verify_invariants().expect("invariants hold");
+        let after = snapshot(&store);
+        assert_eq!(
+            after.earmarks,
+            Vec::new(),
+            "the reorged harvest keeps no earmark"
+        );
+        for run in [run_id(0xb0), run_id(0xa1)] {
+            assert_eq!(
+                pending_state(&store, executable_id(run, 0)),
+                broadcast(run, 0)
+            );
+        }
+        // The harvest lands again and settles the same proceed.
+        let harvest_exec = executable_id(run_id(0xb0), 0);
+        store
+            .mark_pending(harvest_exec, included(run_id(0xb0), 0, SPEND_BLOCK + 1))
+            .expect("re-included");
+        let again = SettleOutcome {
+            earmarks: vec![earmark(key, "compound", SPEND_BLOCK + 1, 100)],
+            ..outcome(SPEND_BLOCK + 1)
+        };
+        store.settle(harvest_exec, &again).expect("settled again");
+        store.verify_invariants().expect("invariants hold");
+        dropped.push(snapshot(&store));
+    }
+    assert_eq!(
+        dropped.first(),
+        dropped.last(),
+        "both orders reach one store"
+    );
+}
+
+#[test]
+fn state_store_drop_reorged_restores_a_destroyed_binding() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let imported = binding(
+        "vault",
+        HOLDER,
+        BindingOrigin::Imported {
+            block: PLAN_BLOCK - 100,
+        },
+        Finality::Final,
+    );
+    store.import_binding(&imported).expect("imported");
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let number = PLAN_BLOCK + 2;
+    let destroy = PendingKind::Destroy {
+        resource: position("vault"),
+    };
+    land(&store, &run, 0, destroy, &outcome(number));
+    assert!(snapshot(&store).bindings.is_empty());
+    assert_eq!(
+        store.unsettled_sources().expect("sources"),
+        vec![(Chain::Base, block_hash(number), number)],
+        "the destroy's block is re-verified"
+    );
+
+    store
+        .drop_reorged(Chain::Base, block_hash(number))
+        .expect("dropped");
+    let exec = executable_id(run.run, 0);
+    assert_eq!(pending_state(&store, exec), broadcast(run.run, 0));
+    assert_eq!(
+        snapshot(&store).bindings.get(&position("vault")),
+        Some(&imported),
+        "the position is still on chain, so its binding is back"
+    );
+    store
+        .mark_pending(
+            exec,
+            PendingState::Dropped {
+                reason: DropReason::ReorgedOut,
+            },
+        )
+        .expect("it never lands again");
+    assert_eq!(
+        snapshot(&store).bindings.get(&position("vault")),
+        Some(&imported)
+    );
+    store.verify_invariants().expect("invariants hold");
+}
+
+#[test]
+fn state_store_a_settled_transaction_is_reverified_until_final() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let number = PLAN_BLOCK + 2;
+    land(&store, &run, 0, PendingKind::Approval, &outcome(number));
+    let listed = vec![(Chain::Base, block_hash(number), number)];
+    assert_eq!(
+        store.unsettled_sources().expect("sources"),
+        listed,
+        "an approval leaves no binding or earmark, yet its block is listed"
+    );
+    store
+        .mark_final(Chain::Base, number - 1)
+        .expect("not yet safe");
+    assert_eq!(store.unsettled_sources().expect("sources"), listed);
+    store.mark_final(Chain::Base, number).expect("safe");
+    assert_eq!(store.unsettled_sources().expect("sources"), Vec::new());
+    store
+        .mark_final(Chain::Base, number - 1)
+        .expect("an older safe head never lowers the final block");
+    assert_eq!(store.unsettled_sources().expect("sources"), Vec::new());
+}
+
+#[test]
+fn state_store_drop_reorged_returns_an_exported_safe_transaction_to_its_export() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let number = PLAN_BLOCK + 3;
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let exported = PendingState::Exported {
+        nonce: ExportNonce::Safe(U256::from(4_u8)),
+        exported_at_block: PLAN_BLOCK,
+    };
+    let record = pending(&run, 0, PendingKind::Approval, exported);
+    store.write_pending(&record).expect("exported");
+    // §8.5: found by the Safe's `ExecutionSuccess` log, so no account nonce is ever known.
+    store
+        .mark_pending(record.executable, included(run.run, 0, number))
+        .expect("found by its log");
+    store
+        .settle(record.executable, &outcome(number))
+        .expect("settled");
+    let other = apply_run(run_id(0xa2), OTHER_HOLDER, 1);
+    store
+        .begin_run(&other)
+        .expect("another holder's run begins");
+    let create = PendingKind::Create {
+        resource: position("vault"),
+    };
+    let created = SettleOutcome {
+        binding: Some(binding(
+            "vault",
+            OTHER_HOLDER,
+            BindingOrigin::Created {
+                tx_hash: tx_hash(other.run, 0),
+            },
+            settled_at(number),
+        )),
+        ..outcome(number)
+    };
+    land(&store, &other, 0, create, &created);
+
+    store
+        .drop_reorged(Chain::Base, block_hash(number))
+        .expect("the whole block drops");
+    assert_eq!(pending_state(&store, record.executable), exported);
+    let other_records = store.snapshot(Chain::Base, OTHER_HOLDER).expect("snapshot");
+    assert!(other_records.bindings.is_empty());
+    assert_eq!(
+        other_records
+            .pending
+            .first()
+            .map(|other_record| other_record.state),
+        Some(broadcast(other.run, 0))
+    );
+    assert_eq!(store.unsettled_sources().expect("sources"), Vec::new());
+    assert!(matches!(
+        store.mark_pending(record.executable, exported),
+        Ok(())
+    ));
+    assert!(
+        matches!(
+            store.mark_pending(
+                record.executable,
+                PendingState::Exported {
+                    nonce: ExportNonce::Safe(U256::from(5_u8)),
+                    exported_at_block: PLAN_BLOCK,
+                }
+            ),
+            Err(StateError::PendingTransition {
+                from: PendingStateKind::Exported,
+                to: PendingStateKind::Exported,
+                ..
+            })
+        ),
+        "only write_pending and drop_reorged write an export"
+    );
+    store
+        .mark_pending(record.executable, included(run.run, 0, number + 1))
+        .expect("found again in another block");
+}
+
+#[test]
+fn state_store_mark_final_stops_reverifying_a_binding() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    store
+        .import_binding(&binding(
+            "vault",
+            HOLDER,
+            BindingOrigin::Imported { block: PLAN_BLOCK },
+            settled_at(PLAN_BLOCK),
+        ))
+        .expect("imported");
+    assert_eq!(store.unsettled_sources().expect("sources").len(), 1);
+    store
+        .mark_final(Chain::Base, PLAN_BLOCK - 1)
+        .expect("not yet safe");
+    assert_eq!(store.unsettled_sources().expect("sources").len(), 1);
+    store.mark_final(Chain::Base, PLAN_BLOCK).expect("safe");
+    assert_eq!(store.unsettled_sources().expect("sources"), Vec::new());
+    assert_eq!(
+        snapshot(&store)
+            .bindings
+            .get(&position("vault"))
+            .map(|b| b.finality),
+        Some(Finality::Final)
+    );
+}
+
+#[test]
+fn state_store_verify_invariants_runs_conservation_on_every_earmark() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    // Three earmarks; the one tampered with has the highest key, so a check that stopped at the
+    // first earmark would miss it.
+    let key = earmark_key_of(source, 0, 3, 0);
+    harvest(
+        &store,
+        source,
+        HOLDER,
+        PLAN_BLOCK + 1,
+        [1, 2, 3]
+            .map(|log| {
+                earmark(
+                    earmark_key_of(source, 0, log, 0),
+                    "compound",
+                    PLAN_BLOCK + 1,
+                    100,
+                )
+            })
+            .into(),
+    );
+    store.verify_invariants().expect("a healthy store");
+    drop(store);
+
+    let tamper = |record: &EarmarkRecord| {
+        let db = redb::Database::open(&fixture.path).expect("raw open");
+        let txn = db.begin_write().expect("write");
+        let row = serde_json::json!({ "schema_version": 1, "holder": HOLDER, "record": record });
+        let bytes = serde_json::to_vec(&row).expect("bytes");
+        txn.open_table(RAW_EARMARKS)
+            .expect("earmarks")
+            .insert(&earmark_key(&key), bytes.as_slice())
+            .expect("insert");
+        txn.commit().expect("commit");
+    };
+    let overspent = EarmarkRecord {
+        spent: vec![spend(source, 0, PLAN_BLOCK + 2, 101)],
+        ..earmark(key, "compound", PLAN_BLOCK + 1, 100)
+    };
+    tamper(&overspent);
+    let error = fixture.open().verify_invariants().expect_err("overspent");
+    assert!(matches!(
+        error,
+        StateError::Conservation {
+            reason: ConservationBreach::ClaimsExceedReceived,
+            ..
+        }
+    ));
+    assert_eq!(error.diag_code(), DiagCode::E6105);
+
+    let drained_but_spendable = EarmarkRecord {
+        spent: vec![spend(source, 0, PLAN_BLOCK + 2, 100)],
+        ..earmark(key, "compound", PLAN_BLOCK + 1, 100)
+    };
+    tamper(&drained_but_spendable);
+    assert!(matches!(
+        fixture.open().verify_invariants(),
+        Err(StateError::Conservation {
+            reason: ConservationBreach::StateMismatch,
+            ..
+        })
+    ));
+
+    let reserved_by_a_finished_run = EarmarkRecord {
+        reserved: Some((source, 10)),
+        ..earmark(key, "compound", PLAN_BLOCK + 1, 100)
+    };
+    tamper(&reserved_by_a_finished_run);
+    assert!(matches!(
+        fixture.open().verify_invariants(),
+        Err(StateError::Conservation {
+            reason: ConservationBreach::ReservedByEndedRun,
+            ..
+        })
+    ));
+
+    let misfiled = EarmarkRecord {
+        key: EarmarkKey { part: 7, ..key },
+        ..earmark(key, "compound", PLAN_BLOCK + 1, 100)
+    };
+    tamper(&misfiled);
+    let error = fixture.open().verify_invariants().expect_err("misfiled");
+    assert!(matches!(
+        error,
+        StateError::Misfiled {
+            table: Table::Earmarks
+        }
+    ));
+    assert_eq!(error.diag_code(), DiagCode::E8020);
+    assert_eq!(
+        StateError::EarmarkNotFound(key).to_string(),
+        format!("no earmark base:{}#3/0.0", tx_hash(source, 0)),
+        "an earmark key reads as chain:tx_hash#log_index/leg.part"
+    );
+    assert_eq!(
+        ShowKey(&key).to_string(),
+        format!("base:{}#3/0.0", tx_hash(source, 0))
+    );
+}
+
+// --- 20.5 Crash-order replays (§8.1) ------------------------------------------------------
+
+/// One durable write of a run.
+#[derive(Clone, Copy, Debug)]
+enum Write {
+    BeginRun,
+    Reserve,
+    Pending(u16),
+    Export(u16),
+    Broadcast(u16),
+    Include(u16),
+    Settle(u16),
+    Advance(u16),
+    Finish,
+}
+
+/// Who signs the run's executables, and what recovery finds for a record that was neither
+/// sent nor included when the process stopped (§8.5).
+#[derive(Clone, Copy, Debug)]
+enum World {
+    /// `hpm` signs; for a `Written` record the journal (`hpm-exec`'s) has no row, so the step is
+    /// abandoned and re-gated, or a row with the signed bytes, which are re-sent.
+    Signed { journal_row: bool },
+    /// The envelope is exported (`--unsigned-out`); for an `Exported` record the signed bytes
+    /// come back and are sent, or the nonce was used and the transaction is found by nonce.
+    External { found_by_nonce: bool },
+}
+
+const STEPS: u16 = 3;
+const RESERVED: u128 = 60;
+
+fn crash_run() -> ApplyRun {
+    apply_run(run_id(0xc1), HOLDER, STEPS)
+}
+
+/// The earmark a finished harvest left before the crash run; the run reserves `RESERVED` of
+/// it when it starts and step 0 spends 40.
+fn prior_earmark() -> EarmarkKey {
+    earmark_key_of(run_id(0xc0), 0, 1, 0)
+}
+
+/// A store holding the prior harvest.
+fn crash_store(fixture: &Fixture) -> StateStore {
+    let store = fixture.open();
+    harvest(
+        &store,
+        run_id(0xc0),
+        HOLDER,
+        PLAN_BLOCK + 1,
+        vec![earmark(prior_earmark(), "compound", PLAN_BLOCK + 1, 100)],
+    );
+    store
+}
+
+/// The run's writes, with each step's own writes in between.
+fn write_order(step_writes: impl Fn(u16) -> Vec<Write>) -> Vec<Write> {
+    let mut order = vec![Write::BeginRun, Write::Reserve];
+    order.extend((0..STEPS).flat_map(step_writes));
+    order.push(Write::Finish);
+    order
+}
+
+/// §8.1 read per executable: each receipt settles before the run moves on.
+fn settle_each_step() -> Vec<Write> {
+    write_order(|step| {
+        vec![
+            Write::Pending(step),
+            Write::Broadcast(step),
+            Write::Include(step),
+            Write::Settle(step),
+            Write::Advance(step),
+        ]
+    })
+}
+
+/// §5.3.8: the next executable waits only for its predecessor's inclusion, and every receipt
+/// settles after the last one.
+fn settle_after_the_last_step() -> Vec<Write> {
+    let mut order = write_order(|step| {
+        vec![
+            Write::Pending(step),
+            Write::Broadcast(step),
+            Write::Include(step),
+            Write::Advance(step),
+        ]
+    });
+    let finish = order.pop();
+    order.extend((0..STEPS).map(Write::Settle));
+    order.extend(finish);
+    order
+}
+
+/// §8.1's external signing: each envelope is exported, its signed bytes come back and are sent.
+fn export_each_step() -> Vec<Write> {
+    write_order(|step| {
+        vec![
+            Write::Export(step),
+            Write::Broadcast(step),
+            Write::Include(step),
+            Write::Settle(step),
+            Write::Advance(step),
+        ]
+    })
+}
+
+/// External signing where the signer sends the transaction itself, and `hpm` finds it by nonce.
+fn export_found_by_nonce() -> Vec<Write> {
+    write_order(|step| {
+        vec![
+            Write::Export(step),
+            Write::Include(step),
+            Write::Settle(step),
+            Write::Advance(step),
+        ]
+    })
+}
+
+/// Step 0 swaps reserved earmarks, step 1 creates the position, step 2 harvests it.
+fn step_kind(step: u16) -> PendingKind {
+    match step {
+        0 => swap(),
+        1 => PendingKind::Create {
+            resource: position("vault"),
+        },
+        _ => PendingKind::Harvest {
+            resources: vec![position("vault")],
+        },
+    }
+}
+
+fn step_outcome(run: RunId, step: u16) -> SettleOutcome {
+    let number = step_number(step);
+    match step {
+        0 => SettleOutcome {
+            spends: vec![(prior_earmark(), spend(run, 0, number, 40))],
+            ..outcome(number)
+        },
+        1 => SettleOutcome {
+            binding: Some(binding(
+                "vault",
+                HOLDER,
+                BindingOrigin::Created {
+                    tx_hash: tx_hash(run, 1),
+                },
+                settled_at(number),
+            )),
+            basis: Some((position("vault"), U256::from(1_000_u32))),
+            ..outcome(number)
+        },
+        _ => SettleOutcome {
+            earmarks: vec![
+                earmark(earmark_key_of(run, 2, 4, 0), "compound", number, 70),
+                earmark(earmark_key_of(run, 2, 4, 1), "compound", number, 30),
+            ],
+            ..outcome(number)
+        },
+    }
+}
+
+fn apply_write(store: &StateStore, write: Write) -> Result<(), StateError> {
+    let run = crash_run();
+    let exec = |step| executable_id(run.run, step);
+    match write {
+        Write::BeginRun => store.begin_run(&run),
+        Write::Reserve => store.reserve_earmarks(run.run, &[(prior_earmark(), RESERVED)]),
+        Write::Pending(step) => store.write_pending(&pending(
+            &run,
+            step,
+            step_kind(step),
+            written(run.run, step),
+        )),
+        Write::Export(step) => store.write_pending(&pending(
+            &run,
+            step,
+            step_kind(step),
+            PendingState::Exported {
+                nonce: ExportNonce::Eoa(nonce(step)),
+                exported_at_block: PLAN_BLOCK,
+            },
+        )),
+        Write::Broadcast(step) => store.mark_pending(exec(step), broadcast(run.run, step)),
+        Write::Include(step) => {
+            store.mark_pending(exec(step), included(run.run, step, step_number(step)))
+        }
+        Write::Settle(step) => store.settle(exec(step), &step_outcome(run.run, step)),
+        Write::Advance(step) => store.advance_run(run.run, step + 1, RunState::Active),
+        Write::Finish => store.advance_run(run.run, STEPS, RunState::Finished),
+    }
+}
+
+/// Recovery as `hpm apply` drives it (§8.5), reduced to the store's writes: it reads the
+/// snapshot and makes the next write until the run finishes. Every receipt in this world is
+/// deep enough to settle as soon as recovery sees it.
+fn recover(store: &StateStore, mut world: World) {
+    let run = crash_run();
+    for _ in 0..64 {
+        let records = snapshot(store);
+        let Some(stored) = records.runs.iter().find(|stored| stored.run == run.run) else {
+            apply_write(store, Write::BeginRun).expect("the run starts");
+            continue;
+        };
+        let state_of = |step| {
+            records
+                .pending
+                .iter()
+                .find(|record| record.executable == executable_id(run.run, step))
+                .map(|record| record.state)
+        };
+        let reserved = records.earmarks.iter().any(|record| {
+            record.key == prior_earmark()
+                && matches!(record.reserved, Some((by, _)) if by == run.run)
+        });
+        let included =
+            (0..STEPS).find(|&step| matches!(state_of(step), Some(PendingState::Included { .. })));
+        let step = stored.next_step;
+        let next = match (included, state_of(step), world) {
+            _ if stored.state == RunState::Finished => return,
+            (Some(included), _, _) => Write::Settle(included),
+            _ if step == STEPS => Write::Finish,
+            // A fresh gate: the run reserves what it consumes before its first step.
+            (None, None | Some(PendingState::Abandoned), _) if step == 0 && !reserved => {
+                Write::Reserve
+            }
+            (None, None | Some(PendingState::Abandoned), World::Signed { .. }) => {
+                Write::Pending(step)
+            }
+            (None, None, World::External { .. }) => Write::Export(step),
+            (None, Some(PendingState::Written { .. }), World::Signed { journal_row: true }) => {
+                Write::Broadcast(step)
+            }
+            (None, Some(PendingState::Written { .. }), World::Signed { journal_row: false }) => {
+                store
+                    .mark_pending(executable_id(run.run, step), PendingState::Abandoned)
+                    .expect("abandoned");
+                // Every record written from here on gets its journal row before the send.
+                world = World::Signed { journal_row: true };
+                continue;
+            }
+            (None, Some(PendingState::Exported { .. }), World::External { found_by_nonce }) => {
+                if found_by_nonce {
+                    Write::Include(step)
+                } else {
+                    Write::Broadcast(step)
+                }
+            }
+            (None, Some(PendingState::Broadcast { .. }), _) => Write::Include(step),
+            (None, Some(PendingState::Settled { .. }), _) => Write::Advance(step),
+            (None, Some(other), _) => panic!("a run without failures never reaches {other:?}"),
+        };
+        apply_write(store, next).expect("recovery write");
+    }
+    panic!("recovery did not converge");
+}
+
+#[test]
+fn state_store_every_prefix_of_the_write_order_recovers() {
+    let reference = {
+        let fixture = Fixture::new();
+        let store = crash_store(&fixture);
+        for write in settle_each_step() {
+            apply_write(&store, write).expect("uninterrupted run");
+        }
+        store.verify_invariants().expect("invariants hold");
+        snapshot(&store)
+    };
+    assert_eq!(reference.bindings.len(), 1);
+    assert_eq!(reference.earmarks.len(), 3);
+    assert!(
+        reference
+            .pending
+            .iter()
+            .all(|record| matches!(record.state, PendingState::Settled { .. }))
+    );
+    let prior = reference
+        .earmarks
+        .iter()
+        .find(|record| record.key == prior_earmark())
+        .expect("the prior earmark");
+    assert_eq!(
+        (prior.reserved, remaining(prior).expect("conserved")),
+        (None, 60),
+        "the finished run spent 40 and released the 20 it reserved and did not spend"
+    );
+
+    let signed = [
+        World::Signed { journal_row: false },
+        World::Signed { journal_row: true },
+    ];
+    let external = [
+        World::External {
+            found_by_nonce: false,
+        },
+        World::External {
+            found_by_nonce: true,
+        },
+    ];
+    let cases = [
+        (settle_each_step(), signed),
+        (settle_after_the_last_step(), signed),
+        (export_each_step(), external),
+        (export_found_by_nonce(), external),
+    ];
+    for (order, worlds) in cases {
+        for prefix in 0..=order.len() {
+            for world in worlds {
+                let fixture = Fixture::new();
+                {
+                    let store = crash_store(&fixture);
+                    for &write in order.iter().take(prefix) {
+                        apply_write(&store, write).expect("prefix");
+                    }
+                    if let Some(&last) = prefix.checked_sub(1).and_then(|last| order.get(last)) {
+                        apply_write(&store, last).expect("the last write repeats safely");
+                    }
+                } // crash: the process ends, nothing else is written
+                let store = fixture.open();
+                store
+                    .verify_invariants()
+                    .expect("every prefix is consistent");
+                recover(&store, world);
+                store
+                    .verify_invariants()
+                    .expect("the recovered store is consistent");
+                assert_eq!(
+                    snapshot(&store),
+                    reference,
+                    "prefix {prefix} of {order:?} in {world:?}"
+                );
+            }
+        }
+    }
+}

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use alloy_dyn_abi::{DynSolType, DynSolValue};
-use alloy_json_abi::{Function, JsonAbi, StateMutability};
+use alloy_json_abi::{Function, JsonAbi, Param, StateMutability};
 use alloy_primitives::{Address, B256, I256, U256, keccak256};
 use hpm_domain::{
     CanonicalWriter, Chain, ContractId, DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel,
@@ -124,6 +124,9 @@ pub struct ResolvedAbiCall {
     pub outputs: SmallVec<[IrType; 4]>,
     /// Output parameter names (empty string when unnamed in ABI).
     pub output_names: SmallVec<[String; 4]>,
+    /// The resolved overload's output parameters as the ABI declares them, struct component
+    /// names included (`abi_shape::shape_of_params` builds the recipe's output shape from them).
+    pub output_params: Vec<Param>,
     /// State mutability of the resolved overload.
     pub mutability: StateMutability,
 }
@@ -1390,6 +1393,7 @@ fn build_resolved_abi_call(
         output_sol_types,
         outputs,
         output_names,
+        output_params: selected.outputs.clone(),
         mutability: selected.state_mutability,
     })
 }

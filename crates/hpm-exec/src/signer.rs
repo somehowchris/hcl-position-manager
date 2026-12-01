@@ -7,21 +7,25 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use alloy_consensus::{SignableTransaction, Signed, TxEip1559};
 use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Signature, TxKind, U256, keccak256};
 use alloy_signer::SignerSync;
+use alloy_signer::k256::elliptic_curve::rand_core::OsRng;
 use alloy_signer_local::PrivateKeySigner;
 use bytes::Bytes;
 use hpm_domain::{Chain, ExecutionId};
 use hpm_execution_ir::SealedTxEnvelope;
+use hpm_execution_ir::model::{Envelope, EoaTx, FeeCeiling, SealedExecutable};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::error::ExecError;
+use crate::error::{ApprovalMismatchReason, CeilingBreach, EnvelopeField, ExecError};
 
 /// Zeroizing 32-byte private key container with strictly redacted `Debug` & `Display`.
 ///
@@ -702,6 +706,363 @@ pub fn verify_signed_tx_matches_sealed(
     Ok(tx_hash)
 }
 
+/// Gas limit of the zero-value self-send that cancels an expired EOA transaction (DD-42).
+///
+/// A transfer to an account without code costs exactly the intrinsic 21 000 gas, and the gate
+/// refuses EIP-7702-delegated holders (DD-37), so the cancel never needs more.
+pub const CANCEL_GAS_LIMIT: u64 = 21_000;
+
+/// The EIP-1559 fees one transaction offers: what DD-05 keeps out of the executable id and the
+/// approval caps per chain ([`FeeCeiling`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxFees {
+    /// `maxFeePerGas` in wei.
+    pub max_fee_per_gas: u128,
+    /// `maxPriorityFeePerGas` in wei.
+    pub max_priority_fee_per_gas: u128,
+}
+
+impl TxFees {
+    /// Checks both fees against `ceiling`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first fee above its ceiling.
+    pub const fn within(self, ceiling: &FeeCeiling) -> Result<(), CeilingBreach> {
+        if self.max_fee_per_gas > ceiling.max_fee_per_gas {
+            return Err(CeilingBreach::MaxFee {
+                offered: self.max_fee_per_gas,
+                ceiling: ceiling.max_fee_per_gas,
+            });
+        }
+        if self.max_priority_fee_per_gas > ceiling.max_priority_fee_per_gas {
+            return Err(CeilingBreach::PriorityFee {
+                offered: self.max_priority_fee_per_gas,
+                ceiling: ceiling.max_priority_fee_per_gas,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// One signed EIP-1559 transaction of an executable: the exact bytes the gate certifies and
+/// `Broadcaster::submit_executable` journals and sends (design §5.10).
+///
+/// The fields are private and come from decoding the signed bytes, so the fees, gas limit and
+/// hash a gate checks are the ones the network will see. It is built by [`sign_eoa_executable`],
+/// [`sign_cancel`] or, for bytes an external wallet signed, [`SignedEnvelope::decode`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedEnvelope {
+    chain: Chain,
+    sender: Address,
+    to: Address,
+    tx: TxEip1559,
+    tx_hash: B256,
+    raw: Bytes,
+}
+
+impl SignedEnvelope {
+    /// Decodes externally signed EIP-2718 bytes (`hpm apply --submit-signed`) and recovers their
+    /// signer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::RlpDecodeError`] or [`ExecError::SignerError`] for bytes that are not
+    /// one signed EIP-1559 transaction, and [`ExecError::ForeignEnvelope`] for one on another
+    /// chain, one that creates a contract, one that carries an access list and one whose priority
+    /// fee is above its fee cap.
+    pub fn decode(chain: Chain, raw: Bytes) -> Result<Self, ExecError> {
+        let (tx, sender, tx_hash) = decode_and_recover_eip1559_raw_rlp(&raw)?;
+        Self::checked(chain, sender, tx, tx_hash, raw)
+    }
+
+    /// Wraps a transaction this crate signed.
+    fn from_signed(chain: Chain, signed: SignedEip1559Tx) -> Result<Self, ExecError> {
+        Self::checked(
+            chain,
+            signed.sender,
+            signed.tx,
+            signed.tx_hash,
+            signed.raw_eip2718,
+        )
+    }
+
+    fn checked(
+        chain: Chain,
+        sender: Address,
+        tx: TxEip1559,
+        tx_hash: B256,
+        raw: Bytes,
+    ) -> Result<Self, ExecError> {
+        let refuse = |field| Err(ExecError::ForeignEnvelope { field });
+        let TxKind::Call(to) = tx.to else {
+            return refuse(EnvelopeField::To);
+        };
+        if tx.chain_id != chain.chain_id().0 {
+            return refuse(EnvelopeField::ChainId);
+        }
+        if !tx.access_list.0.is_empty() {
+            return refuse(EnvelopeField::AccessList);
+        }
+        if tx.max_priority_fee_per_gas > tx.max_fee_per_gas {
+            return refuse(EnvelopeField::MaxPriorityFeePerGas);
+        }
+        Ok(Self {
+            chain,
+            sender,
+            to,
+            tx,
+            tx_hash,
+            raw,
+        })
+    }
+
+    /// Chain the transaction is signed for.
+    #[must_use]
+    pub const fn chain(&self) -> Chain {
+        self.chain
+    }
+
+    /// The recovered signer.
+    #[must_use]
+    pub const fn sender(&self) -> Address {
+        self.sender
+    }
+
+    /// Account nonce.
+    #[must_use]
+    pub const fn nonce(&self) -> u64 {
+        self.tx.nonce
+    }
+
+    /// Called address (never a contract creation).
+    #[must_use]
+    pub const fn to(&self) -> Address {
+        self.to
+    }
+
+    /// Native value.
+    #[must_use]
+    pub const fn value(&self) -> U256 {
+        self.tx.value
+    }
+
+    /// Calldata.
+    #[must_use]
+    pub fn input(&self) -> &[u8] {
+        self.tx.input.as_ref()
+    }
+
+    /// Offered fees.
+    #[must_use]
+    pub const fn fees(&self) -> TxFees {
+        TxFees {
+            max_fee_per_gas: self.tx.max_fee_per_gas,
+            max_priority_fee_per_gas: self.tx.max_priority_fee_per_gas,
+        }
+    }
+
+    /// Gas limit.
+    #[must_use]
+    pub const fn gas_limit(&self) -> u64 {
+        self.tx.gas_limit
+    }
+
+    /// `keccak256` of the signed bytes.
+    #[must_use]
+    pub const fn tx_hash(&self) -> B256 {
+        self.tx_hash
+    }
+
+    /// The exact EIP-2718 bytes `eth_sendRawTransaction` receives.
+    #[must_use]
+    pub const fn raw_eip2718(&self) -> &Bytes {
+        &self.raw
+    }
+
+    /// The first field in which this envelope is not `expected` on `chain`, if any (fees and
+    /// gas limit are not compared: DD-05 keeps them out of the executable id).
+    #[must_use]
+    pub fn differs_from(&self, chain: Chain, expected: &EoaTx) -> Option<EnvelopeField> {
+        if self.chain != chain {
+            Some(EnvelopeField::ChainId)
+        } else if self.sender != expected.from {
+            Some(EnvelopeField::From)
+        } else if self.tx.nonce != expected.nonce {
+            Some(EnvelopeField::Nonce)
+        } else if self.to != expected.to {
+            Some(EnvelopeField::To)
+        } else if self.tx.value != expected.value {
+            Some(EnvelopeField::Value)
+        } else if self.input() != expected.data.as_ref() {
+            Some(EnvelopeField::Input)
+        } else {
+            None
+        }
+    }
+}
+
+/// The EOA transaction of `exe`, or [`ApprovalMismatchReason::SafeEnvelope`].
+///
+/// # Errors
+///
+/// Returns [`ExecError::ApprovalMismatch`] for a Safe executable.
+pub(crate) const fn eoa_tx(exe: &SealedExecutable) -> Result<&EoaTx, ExecError> {
+    match &exe.envelope {
+        Envelope::Eoa(tx) => Ok(tx),
+        Envelope::Safe(_) => Err(ExecError::ApprovalMismatch {
+            executable: exe.id,
+            reason: ApprovalMismatchReason::SafeEnvelope,
+        }),
+    }
+}
+
+/// The zero-value self-send at `tx`'s nonce that cancels it once its approval expired (DD-42).
+#[must_use]
+pub const fn cancel_tx(tx: &EoaTx) -> EoaTx {
+    EoaTx {
+        from: tx.from,
+        nonce: tx.nonce,
+        to: tx.from,
+        value: U256::ZERO,
+        data: AlloyBytes::new(),
+    }
+}
+
+/// Signs the EOA transaction of `exe` with `fees` and `gas_limit` (design §5.10).
+///
+/// The gate ([`crate::verify_executable_gate`]) then checks the fees and gas limit against the
+/// approval; this function only checks that `signer` is the executable's sender.
+///
+/// # Errors
+///
+/// Returns [`ExecError::ApprovalMismatch`] for a Safe executable, [`ExecError::SenderMismatch`]
+/// when `signer` is not the executable's sender, and the signing errors of
+/// [`sign_eoa_tx_to_raw_rlp`].
+pub fn sign_eoa_executable(
+    signer: &ExecutionSigner,
+    exe: &SealedExecutable,
+    fees: &TxFees,
+    gas_limit: u64,
+) -> Result<SignedEnvelope, ExecError> {
+    sign_for(signer, exe.chain, eoa_tx(exe)?, fees, gas_limit)
+}
+
+/// Signs the zero-value self-send that cancels the EOA transaction of `exe` at its nonce, with
+/// [`CANCEL_GAS_LIMIT`] (DD-42). [`crate::verify_cancel`] decides whether it may be sent.
+///
+/// # Errors
+///
+/// As [`sign_eoa_executable`].
+pub fn sign_cancel(
+    signer: &ExecutionSigner,
+    exe: &SealedExecutable,
+    fees: &TxFees,
+) -> Result<SignedEnvelope, ExecError> {
+    let cancel = cancel_tx(eoa_tx(exe)?);
+    sign_for(signer, exe.chain, &cancel, fees, CANCEL_GAS_LIMIT)
+}
+
+fn sign_for(
+    signer: &ExecutionSigner,
+    chain: Chain,
+    tx: &EoaTx,
+    fees: &TxFees,
+    gas_limit: u64,
+) -> Result<SignedEnvelope, ExecError> {
+    if signer.address() != tx.from {
+        return Err(ExecError::SenderMismatch {
+            expected: tx.from,
+            signer: signer.address(),
+        });
+    }
+    let unsigned = TxEip1559 {
+        chain_id: chain.chain_id().0,
+        nonce: tx.nonce,
+        gas_limit,
+        max_fee_per_gas: fees.max_fee_per_gas,
+        max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+        to: TxKind::Call(tx.to),
+        value: tx.value,
+        access_list: AccessList::default(),
+        input: AlloyBytes::clone(&tx.data),
+    };
+    SignedEnvelope::from_signed(chain, sign_eoa_tx_to_raw_rlp(signer, &unsigned)?)
+}
+
+/// Writes a fresh secp256k1 key to a new Web3 V3 keystore at `path`, encrypted with
+/// `passphrase`, and returns its address (design §5.10).
+///
+/// This is how fork proofs and Safe owners get keys: the key is generated and encrypted inside
+/// this crate and never leaves it, and no command takes a key in a flag (`INV-CLI-06`). The file
+/// is created exclusively (an existing file is never overwritten) and, on Unix, readable by its
+/// owner only. A [`KeystoreSigner`] over `path` and the same passphrase signs with the key.
+///
+/// # Errors
+///
+/// Returns [`ExecError::KeystoreError`] if `passphrase` is empty, or `path` exists, has no UTF-8
+/// file name, or cannot be created or written; a partly written file is removed.
+pub fn write_encrypted_keystore(
+    path: &Path,
+    passphrase: &SecretPassphrase,
+) -> Result<Address, ExecError> {
+    if passphrase.as_slice().is_empty() {
+        return Err(ExecError::KeystoreError(Cow::Borrowed(
+            "keystore passphrase must not be empty",
+        )));
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(ExecError::KeystoreError(Cow::Borrowed(
+            "keystore path needs a UTF-8 file name",
+        )))?;
+    let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    create_owner_only(path)?;
+    let written = encrypt_fresh_key(dir, name, passphrase);
+    if written.is_err() {
+        // Best effort: the error below is the one worth reporting.
+        drop(fs::remove_file(path));
+    }
+    written
+}
+
+/// Creates `path`, failing if it exists; on Unix with mode `0600`.
+fn create_owner_only(path: &Path) -> Result<(), ExecError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path).map(drop).map_err(|e| {
+        ExecError::KeystoreError(Cow::Owned(format!(
+            "cannot create keystore {}: {e}",
+            path.display()
+        )))
+    })
+}
+
+fn encrypt_fresh_key(
+    dir: &Path,
+    name: &str,
+    passphrase: &SecretPassphrase,
+) -> Result<Address, ExecError> {
+    let fresh = PrivateKeySigner::random_with(&mut OsRng);
+    let mut key = fresh.to_bytes();
+    let written = PrivateKeySigner::encrypt_keystore(
+        dir,
+        &mut OsRng,
+        key.as_slice(),
+        passphrase.as_slice(),
+        Some(name),
+    );
+    key.0.zeroize();
+    drop(fresh);
+    let (stored, _uuid) = written.map_err(|_| {
+        ExecError::KeystoreError(Cow::Borrowed("failed writing the encrypted keystore"))
+    })?;
+    Ok(stored.address())
+}
+
 const fn validate_fee_params(fees: Eip1559FeeParams) -> Result<(), ExecError> {
     if fees.gas_limit == 0 {
         return Err(ExecError::SignerError(Cow::Borrowed(
@@ -770,4 +1131,286 @@ fn derive_address_from_material(key: &SecretKeyMaterial) -> Result<Address, Exec
     let addr = ephemeral.address();
     drop(ephemeral);
     Ok(addr)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "fixtures shared with the gate, journal and broadcaster tests; `pub` would trip unreachable_pub"
+)]
+pub(crate) mod tests {
+    use alloy_primitives::{address, bytes};
+    use hpm_domain::ExecutableId;
+    use hpm_execution_ir::model::IntentIndex;
+
+    use super::*;
+
+    /// A local signer over the scalar `seed` (never zero).
+    pub(crate) fn local_signer(seed: u8) -> ExecutionSigner {
+        let mut scalar = [0_u8; 32];
+        if let Some(last) = scalar.last_mut() {
+            *last = seed.max(1);
+        }
+        ExecutionSigner::LocalPrivateKey(
+            LocalPrivateKeySigner::from_zeroized_bytes(&mut scalar).expect("valid scalar"),
+        )
+    }
+
+    /// An EOA executable of `from` at `step` and `nonce`, calling a fixed target.
+    pub(crate) fn eoa_executable(from: Address, step: u16, nonce: u64) -> SealedExecutable {
+        SealedExecutable {
+            id: ExecutableId(B256::repeat_byte(
+                0x10_u8.wrapping_add(u8::try_from(step).unwrap_or(0)),
+            )),
+            step,
+            chain: Chain::Base,
+            envelope: Envelope::Eoa(EoaTx {
+                from,
+                nonce,
+                to: address!("0x00000000000000000000000000000000000000a1"),
+                value: U256::from(7_u8),
+                data: bytes!(
+                    "0x095ea7b3000000000000000000000000000000000000000000000000000000000000002a"
+                ),
+            }),
+            bounds: Vec::new(),
+            code_pins: Vec::new(),
+            gas_ceiling: 180_000,
+            deadline: 1_794_001_800,
+            verify: Vec::new(),
+            intents: vec![IntentIndex(u32::from(step))],
+        }
+    }
+
+    pub(crate) const FEES: TxFees = TxFees {
+        max_fee_per_gas: 2_000_000_000,
+        max_priority_fee_per_gas: 1_000_000,
+    };
+
+    fn passphrase(text: &str) -> SecretPassphrase {
+        SecretPassphrase::from_string(text.to_owned())
+    }
+
+    #[test]
+    fn keystore_write_then_load_signs_with_the_fresh_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("owner.json");
+        let address = write_encrypted_keystore(&path, &passphrase("correct horse")).expect("write");
+        assert!(!address.is_zero(), "a fresh key has an address");
+
+        let signer = ExecutionSigner::KeystoreFile(
+            KeystoreSigner::new(
+                path,
+                address,
+                KeystorePassphraseSource::InMemory(passphrase("correct horse")),
+            )
+            .expect("keystore exists"),
+        );
+        let exe = eoa_executable(address, 0, 3);
+        let envelope = sign_eoa_executable(&signer, &exe, &FEES, 90_000).expect("sign");
+        assert_eq!(envelope.sender(), address, "the keystore key signs");
+        let decoded = SignedEnvelope::decode(Chain::Base, Bytes::clone(envelope.raw_eip2718()))
+            .expect("decode");
+        assert_eq!(
+            decoded, envelope,
+            "decoding the signed bytes gives the same envelope"
+        );
+    }
+
+    #[test]
+    fn keystore_wrong_passphrase_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("owner.json");
+        let address = write_encrypted_keystore(&path, &passphrase("right")).expect("write");
+        let signer = KeystoreSigner::new(
+            path,
+            address,
+            KeystorePassphraseSource::InMemory(passphrase("wrong")),
+        )
+        .expect("keystore exists");
+        let err = signer
+            .sign_prehash(&B256::repeat_byte(1))
+            .expect_err("a wrong passphrase cannot decrypt");
+        assert!(matches!(err, ExecError::KeystoreError(_)), "{err:?}");
+    }
+
+    #[test]
+    fn keystore_is_never_overwritten_and_keys_are_fresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("a.json");
+        let second = dir.path().join("b.json");
+        let a = write_encrypted_keystore(&first, &passphrase("p")).expect("write a");
+        let b = write_encrypted_keystore(&second, &passphrase("p")).expect("write b");
+        assert_ne!(a, b, "every call generates a fresh key");
+
+        let before = fs::read(&first).expect("read");
+        let err = write_encrypted_keystore(&first, &passphrase("p")).expect_err("exists");
+        assert!(matches!(err, ExecError::KeystoreError(_)), "{err:?}");
+        assert_eq!(
+            fs::read(&first).expect("read"),
+            before,
+            "the existing key is untouched"
+        );
+
+        let missing_dir = dir.path().join("missing").join("c.json");
+        assert!(
+            write_encrypted_keystore(&missing_dir, &passphrase("p")).is_err(),
+            "a missing directory fails"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keystore_file_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("owner.json");
+        let _address = write_encrypted_keystore(&path, &passphrase("p")).expect("write");
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+    }
+
+    #[test]
+    fn signed_envelope_compares_bytes_not_fees() {
+        let signer = local_signer(3);
+        let exe = eoa_executable(signer.address(), 0, 9);
+        let tx = eoa_tx(&exe).expect("an EOA executable");
+        let cheap = sign_eoa_executable(&signer, &exe, &FEES, 90_000).expect("sign");
+        let dear = TxFees {
+            max_fee_per_gas: 3_000_000_000,
+            max_priority_fee_per_gas: 2_000_000,
+        };
+        let repriced = sign_eoa_executable(&signer, &exe, &dear, 95_000).expect("sign");
+        assert_ne!(
+            cheap.tx_hash(),
+            repriced.tx_hash(),
+            "fees change the signed hash"
+        );
+        assert_eq!(cheap.differs_from(Chain::Base, tx), None, "{cheap:?}");
+        assert_eq!(repriced.differs_from(Chain::Base, tx), None, "{repriced:?}");
+        assert_eq!(repriced.fees(), dear, "fees come from the signed bytes");
+        assert_eq!(
+            repriced.gas_limit(),
+            95_000,
+            "gas limit comes from the signed bytes"
+        );
+
+        let mut other = tx.clone();
+        other.nonce = 10;
+        assert_eq!(
+            cheap.differs_from(Chain::Base, &other),
+            Some(EnvelopeField::Nonce)
+        );
+        assert_eq!(
+            cheap.differs_from(Chain::Optimism, tx),
+            Some(EnvelopeField::ChainId)
+        );
+
+        let cancel = sign_cancel(&signer, &exe, &FEES).expect("sign cancel");
+        assert_eq!(
+            cancel.differs_from(Chain::Base, &cancel_tx(tx)),
+            None,
+            "{cancel:?}"
+        );
+        assert_eq!(cancel.to(), signer.address(), "a self-send");
+        assert_eq!(cancel.gas_limit(), CANCEL_GAS_LIMIT, "intrinsic gas only");
+
+        let stranger = local_signer(4);
+        assert!(
+            matches!(
+                sign_eoa_executable(&stranger, &exe, &FEES, 90_000),
+                Err(ExecError::SenderMismatch { .. })
+            ),
+            "only the executable's sender signs it"
+        );
+        assert!(
+            matches!(
+                SignedEnvelope::decode(Chain::Optimism, Bytes::clone(cheap.raw_eip2718())),
+                Err(ExecError::ForeignEnvelope {
+                    field: EnvelopeField::ChainId
+                })
+            ),
+            "bytes signed for Base are not an Optimism envelope"
+        );
+    }
+
+    /// Signs `tx` with `signer` without the local signer's fee checks, as an external wallet
+    /// might.
+    fn externally_signed(signer: &ExecutionSigner, tx: TxEip1559) -> Bytes {
+        let signature = signer
+            .sign_prehash(&tx.signature_hash())
+            .expect("sign prehash");
+        assemble_signed_eip1559(tx, signature, signer.address())
+            .expect("assemble")
+            .raw_eip2718
+    }
+
+    #[test]
+    fn signed_envelope_decode_refuses_bytes_no_gate_accepts() {
+        let signer = local_signer(3);
+        let call = TxEip1559 {
+            chain_id: Chain::Base.chain_id().0,
+            nonce: 9,
+            gas_limit: 90_000,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+            to: TxKind::Call(signer.address()),
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            input: AlloyBytes::new(),
+        };
+        let decoded = SignedEnvelope::decode(Chain::Base, externally_signed(&signer, call.clone()))
+            .expect("a plain call decodes");
+        assert_eq!(
+            (decoded.sender(), decoded.to(), decoded.nonce()),
+            (signer.address(), signer.address(), 9)
+        );
+        let cases = [
+            (
+                TxEip1559 {
+                    to: TxKind::Create,
+                    ..call.clone()
+                },
+                EnvelopeField::To,
+            ),
+            (
+                TxEip1559 {
+                    access_list: AccessList(vec![alloy_eips::eip2930::AccessListItem {
+                        address: signer.address(),
+                        storage_keys: Vec::new(),
+                    }]),
+                    ..call.clone()
+                },
+                EnvelopeField::AccessList,
+            ),
+            (
+                TxEip1559 {
+                    max_priority_fee_per_gas: 2_000_000_001,
+                    ..call
+                },
+                EnvelopeField::MaxPriorityFeePerGas,
+            ),
+        ];
+        for (tx, field) in cases {
+            let refused = SignedEnvelope::decode(Chain::Base, externally_signed(&signer, tx));
+            assert!(
+                matches!(refused, Err(ExecError::ForeignEnvelope { field: found }) if found == field),
+                "{field}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn keystore_refuses_an_empty_passphrase() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("owner.json");
+        let refused = write_encrypted_keystore(&path, &passphrase(""))
+            .expect_err("an empty passphrase protects nothing");
+        assert!(
+            matches!(refused, ExecError::KeystoreError(_)),
+            "{refused:?}"
+        );
+        assert!(!path.exists(), "no file is created");
+    }
 }

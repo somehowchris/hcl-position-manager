@@ -18,7 +18,8 @@ use hpm_kernel::{Rounding, apply_bps_u256, checked_mul_div_u256};
 use smallvec::SmallVec;
 
 use crate::ast::{
-    AstArena, BinaryOpKind, ExprId, ExprKind, ObjectKeyKind, TraversalOpKind, UnaryOpKind,
+    AstArena, BinaryOpKind, ExprId, ExprKind, ObjectKeyKind, TraversalOpKind, TraversalOpNode,
+    UnaryOpKind,
 };
 use crate::schema::parse_checked_address;
 
@@ -1063,47 +1064,248 @@ fn eval_traversal(
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let root_node = arena.get_expr(root)?;
-    let ops = arena.traversal_ops(ops_range);
+    let steps = arena
+        .traversal_ops(ops_range)
+        .iter()
+        .map(|op| traversal_step(arena, op, diagnostics))
+        .collect::<Option<SmallVec<[Step<'_>; 4]>>>()?;
 
-    let mut attr_names: SmallVec<[&str; 4]> = SmallVec::new();
-    for op in ops {
-        match op.kind {
-            TraversalOpKind::GetAttr(sym) => {
-                attr_names.push(arena.resolve(sym)?);
-            }
-            TraversalOpKind::LegacyIndex(idx) => {
-                // Support `.0`, `.1` tuple projections via string lookup.
-                let idx_str = match idx {
-                    0 => "0",
-                    1 => "1",
-                    2 => "2",
-                    3 => "3",
-                    _ => "",
-                };
-                attr_names.push(idx_str);
-            }
-            TraversalOpKind::Index(_) | TraversalOpKind::Splat => {
-                diagnostics.push(
-                    Diagnostic::new(
-                        DiagCode::E3004,
-                        "dynamic indexing or splat traversal is not supported in static references",
-                    )
-                    .with_span(op.span),
-                );
-                return None;
-            }
+    // The attribute path up to the first `[index]` names the value; the steps after it project
+    // into that value (design §3.1).
+    let path: SmallVec<[&str; 4]> = steps.iter().copied().map_while(Step::path_name).collect();
+    let projection = steps
+        .get(path.len()..)
+        .unwrap_or_default()
+        .iter()
+        .map(|&step| projection_key(arena, step, scope, diagnostics))
+        .collect::<Option<SmallVec<[Key<'_>; 4]>>>()?;
+
+    let base = if path.is_empty() {
+        // `x[i]`, `f(...)[i]`: the projection below indexes the evaluated root.
+        eval_expr_in_scope(arena, root, scope, diagnostics)?
+    } else if let ExprKind::Var(root_sym) = root_node.kind {
+        let root_name = arena.resolve(root_sym)?;
+        resolve_dotted_reference(root_name, &path, span, scope, diagnostics)?
+    } else {
+        // Support field projection on evaluated pure expressions (e.g.
+        // `optimal_compound_cadence(...).optimal_net_apy_bps`).
+        let value = eval_expr_in_scope(arena, root, scope, diagnostics)?;
+        project_const_map_fields(&value, &path, span, diagnostics)?
+    };
+    let mut value = project_const(base, &projection, span, diagnostics)?;
+    value.span = span;
+    Some(value)
+}
+
+/// One traversal operator after the root of a reference.
+#[derive(Clone, Copy, Debug)]
+enum Step<'a> {
+    /// `.field`
+    Field(&'a str),
+    /// The legacy `.i`.
+    Position(u64),
+    /// `[key]`
+    Index(ExprId),
+}
+
+impl<'a> Step<'a> {
+    /// The name an attribute-path step contributes (the legacy `.i` as its digit); `None` for an
+    /// `[index]`, which ends the path.
+    const fn path_name(self) -> Option<&'a str> {
+        match self {
+            Self::Field(name) => Some(name),
+            Self::Position(position) => Some(legacy_index_name(position)),
+            Self::Index(_) => None,
         }
     }
+}
 
-    if let ExprKind::Var(root_sym) = root_node.kind {
-        let root_name = arena.resolve(root_sym)?;
-        return resolve_dotted_reference(root_name, &attr_names, span, scope, diagnostics);
+/// The name a legacy `.0` to `.3` tuple projection looks up.
+const fn legacy_index_name(position: u64) -> &'static str {
+    match position {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        _ => "",
     }
+}
 
-    // Support field projection on evaluated pure expressions (e.g.
-    // `optimal_compound_cadence(...).optimal_net_apy_bps`).
-    let base = eval_expr_in_scope(arena, root, scope, diagnostics)?;
-    project_const_map_fields(&base, &attr_names, span, diagnostics)
+/// Classifies one traversal operator; a splat (`[*]`, `.*`) is `E3004`.
+fn traversal_step<'a>(
+    arena: &'a AstArena,
+    op: &TraversalOpNode,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Step<'a>> {
+    match op.kind {
+        TraversalOpKind::GetAttr(sym) => arena.resolve(sym).map(Step::Field),
+        TraversalOpKind::LegacyIndex(position) => Some(Step::Position(position)),
+        TraversalOpKind::Index(key) => Some(Step::Index(key)),
+        TraversalOpKind::Splat => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    "splat traversal (`[*]`, `.*`) is not supported in static references",
+                )
+                .with_span(op.span),
+            );
+            None
+        }
+    }
+}
+
+/// The key of one projection step after the first `[index]`.
+#[derive(Debug)]
+enum Key<'a> {
+    /// `.field`: an object entry by name.
+    Field(&'a str),
+    /// The legacy `.i`: a list position.
+    Position(u64),
+    /// `[key]`: an evaluated constant string key or integer position.
+    Value(ConstValue),
+}
+
+/// The key a projection step looks up; an `[index]` must be a compile-time constant (`E3004`).
+fn projection_key<'a>(
+    arena: &AstArena,
+    step: Step<'a>,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Key<'a>> {
+    let key_expr = match step {
+        Step::Field(name) => return Some(Key::Field(name)),
+        Step::Position(position) => return Some(Key::Position(position)),
+        Step::Index(key_expr) => key_expr,
+    };
+    let key = eval_expr_in_scope(arena, key_expr, scope, diagnostics)?;
+    if let EvalPayload::Const(value) = key.payload {
+        return Some(Key::Value(value));
+    }
+    diagnostics.push(index_refused(
+        "an index must be a compile-time constant string or integer",
+        key.span,
+    ));
+    None
+}
+
+/// `base` projected through `keys`, walking the constant by reference and copying only the value
+/// found.
+fn project_const(
+    base: TypedValue,
+    keys: &[Key<'_>],
+    span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    if keys.is_empty() {
+        return Some(base);
+    }
+    let Some(value) = base.as_const() else {
+        diagnostics.push(index_refused(
+            "cannot index a value that is not a compile-time constant",
+            span,
+        ));
+        return None;
+    };
+    match walk_const(value, keys, span) {
+        Ok(found) => Some(constant_at(found, span)),
+        Err(diagnostic) => {
+            diagnostics.push(diagnostic);
+            None
+        }
+    }
+}
+
+/// A copy of `value` as a typed constant at `span`.
+fn constant_at(value: &ConstValue, span: SourceSpan) -> TypedValue {
+    let copied = copy_const_value(value);
+    let ty = infer_const_type(&copied);
+    TypedValue::constant(copied, ty, span)
+}
+
+/// Follows `keys` from `value`: an object entry by name or string key, a list element by
+/// position; `E2002` for a missing entry and `E3004` for every other failed step.
+fn walk_const<'v>(
+    value: &'v ConstValue,
+    keys: &[Key<'_>],
+    span: SourceSpan,
+) -> Result<&'v ConstValue, Diagnostic> {
+    keys.iter()
+        .try_fold(value, |current, key| lookup_const(current, key, span))
+}
+
+fn lookup_const<'v>(
+    value: &'v ConstValue,
+    key: &Key<'_>,
+    span: SourceSpan,
+) -> Result<&'v ConstValue, Diagnostic> {
+    match (value, key) {
+        (ConstValue::Map(entries), Key::Field(name)) => {
+            map_entry(entries, name).ok_or_else(|| unresolved_diag("field", name, span))
+        }
+        (ConstValue::Map(entries), Key::Value(ConstValue::String(name))) => {
+            map_entry(entries, name).ok_or_else(|| unresolved_diag("key", name, span))
+        }
+        (ConstValue::Map(_), _) => Err(index_refused("an object is indexed by a string key", span)),
+        (_, Key::Field(name)) => Err(index_refused(
+            format!("cannot access field `.{name}` on non-object constant value"),
+            span,
+        )),
+        (ConstValue::List(items), Key::Position(position)) => {
+            list_element(items, U256::from(*position), span)
+        }
+        (ConstValue::List(items), Key::Value(ConstValue::Uint256(position))) => {
+            list_element(items, *position, span)
+        }
+        (ConstValue::List(_), Key::Value(ConstValue::Int256(position)))
+            if position.is_negative() =>
+        {
+            Err(index_refused(
+                format!("index {position} is negative; a list position is 0 or more"),
+                span,
+            ))
+        }
+        (ConstValue::List(items), Key::Value(ConstValue::Int256(position))) => {
+            list_element(items, position.into_raw(), span)
+        }
+        (ConstValue::List(_), _) => Err(index_refused(
+            "a list is indexed by an integer position",
+            span,
+        )),
+        (_, _) => Err(index_refused(
+            "only a constant list or object can be indexed",
+            span,
+        )),
+    }
+}
+
+fn map_entry<'v>(entries: &'v [(ConstMapKey, ConstValue)], name: &str) -> Option<&'v ConstValue> {
+    entries.iter().find_map(|(key, value)| {
+        matches!(key, ConstMapKey::String(entry) if entry == name).then_some(value)
+    })
+}
+
+fn list_element(
+    items: &[ConstValue],
+    position: U256,
+    span: SourceSpan,
+) -> Result<&ConstValue, Diagnostic> {
+    usize::try_from(position)
+        .ok()
+        .and_then(|position| items.get(position))
+        .ok_or_else(|| {
+            index_refused(
+                format!(
+                    "index {position} is out of range for a list of {} elements",
+                    items.len()
+                ),
+                span,
+            )
+        })
+}
+
+/// `E3004`: a traversal step that cannot be taken.
+fn index_refused(message: impl Into<String>, span: SourceSpan) -> Diagnostic {
+    Diagnostic::new(DiagCode::E3004, message).with_span(span)
 }
 
 fn copy_const_value(val: &ConstValue) -> ConstValue {
@@ -1175,7 +1377,7 @@ fn project_const_map_fields(
         return None;
     }
 
-    let Some(mut current) = base.as_const() else {
+    let Some(current) = base.as_const() else {
         diagnostics.push(
             Diagnostic::new(
                 DiagCode::E3004,
@@ -1189,31 +1391,14 @@ fn project_const_map_fields(
         return None;
     };
 
-    for &field in fields {
-        let ConstValue::Map(entries) = current else {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3004,
-                    format!("cannot access field `.{field}` on non-object constant value"),
-                )
-                .with_span(span),
-            );
-            return None;
-        };
-        let found = entries.iter().find_map(|(k, v)| match k {
-            ConstMapKey::String(s) if s == field => Some(v),
-            _ => None,
-        });
-        let Some(next_val) = found else {
-            diagnostics.push(unresolved_diag("field", field, span));
-            return None;
-        };
-        current = next_val;
+    let keys: SmallVec<[Key<'_>; 4]> = fields.iter().map(|&field| Key::Field(field)).collect();
+    match walk_const(current, &keys, span) {
+        Ok(found) => Some(constant_at(found, span)),
+        Err(diagnostic) => {
+            diagnostics.push(diagnostic);
+            None
+        }
     }
-
-    let copied = copy_const_value(current);
-    let ty = infer_const_type(&copied);
-    Some(TypedValue::constant(copied, ty, span))
 }
 
 fn resolve_action_output_ref(
@@ -1450,6 +1635,9 @@ fn reject_namespaced_pure_call(
     diagnostics: &mut DiagnosticEnvelope,
 ) {
     let ns_str = arena.resolve(ns_sym).unwrap_or("");
+    if crate::parser::is_refused_namespace(ns_str) {
+        return;
+    }
     let fn_str = arena.resolve(fc.name_sym).unwrap_or("");
     diagnostics.push(
         Diagnostic::new(

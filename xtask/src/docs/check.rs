@@ -6,7 +6,7 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use hpm_hcl::{CompileMode, compile_str};
+use hpm_hcl::{CompileMode, compile_any_str};
 use hpm_protocols::ProtocolModuleRegistry;
 use hpm_registry::ContractRegistry;
 
@@ -441,7 +441,7 @@ fn check_fenced_hcl_blocks(
                     .find_map(|tok| tok.strip_prefix("expect-error="))
                 {
                     stats.expect_error = stats.expect_error.saturating_add(1);
-                    let outcome = compile_str(&rel, body, Some(&contracts), &compile_opts);
+                    let outcome = compile_any_str(&rel, body, Some(&contracts), &compile_opts);
                     let matched = outcome
                         .diagnostics
                         .diagnostics
@@ -460,8 +460,8 @@ fn check_fenced_hcl_blocks(
                     }
                 } else {
                     stats.valid = stats.valid.saturating_add(1);
-                    let outcome = compile_str(&rel, body, Some(&contracts), &compile_opts);
-                    if outcome.diagnostics.has_errors() || outcome.program.is_none() {
+                    let outcome = compile_any_str(&rel, body, Some(&contracts), &compile_opts);
+                    if outcome.diagnostics.has_errors() || outcome.file.is_none() {
                         let errs: Vec<String> = outcome
                             .diagnostics
                             .diagnostics

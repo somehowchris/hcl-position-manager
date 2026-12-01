@@ -39,14 +39,16 @@ use crate::eval::{
     eval_expr_ssa_in_scope, join_provenance, materialize_value_in_graph, parse_decimal_to_u256,
     parse_raw_u256,
 };
-use crate::parser::parse_source;
+use crate::parser::{ParseOutput, parse_source};
 use crate::schema::{
     allowed_attrs_for_block, check_allowed_attributes, check_legacy_string_call,
     default_receipt_standard_for_protocol, parse_chain_slug, parse_checked_address,
     parse_execution_target, parse_protocol_archetype, parse_protocol_slug, parse_receipt_standard,
-    parse_yield_component_kind, protocol_requires_fungible_input, require_single_label,
+    parse_yield_component_kind, protocol_requires_fungible_input, report_stray_top_level_attrs,
+    require_single_label,
 };
 use crate::template::{ScheduledBlock, expand_uses_pass, load_modules_pass};
+use crate::v2::{SchemaGeneration, compile_v2};
 
 /// Compilation mode determining whether unbound `input`/`var` parameters emit warning `W2005`
 /// (`Check`) or hard error `E2006` (`Plan`).
@@ -370,32 +372,35 @@ impl CompileOutcome {
     }
 }
 
-/// Runs the full 6-pass Stage-1 HCL compiler over `source`.
+/// Compiles `source` and returns the schema 1.x outcome.
+///
+/// The file's `workspace.schema_version` selects the compiler (design §2.3). A schema 2.0.0
+/// strategy yields its diagnostics and never a program here; [`crate::compile_any`] returns both
+/// kinds.
 #[must_use]
 pub fn compile_source(
     source: &SourceFile,
     registry: Option<&ContractRegistry>,
     options: &CompileOptions,
 ) -> CompileOutcome {
-    // Pass 1 & 2: Span-preserving parse with multi-block recovery -> flat-arena AST.
     let parsed = parse_source(source);
+    match SchemaGeneration::of(&parsed.arena) {
+        SchemaGeneration::V1 => compile_parsed(parsed, registry, options),
+        SchemaGeneration::V2 { version_span } => compile_v2(parsed, version_span).into_v1_outcome(),
+    }
+}
+
+/// Runs the full 6-pass Stage-1 HCL compiler over a parsed schema 1.x file.
+pub(crate) fn compile_parsed(
+    parsed: ParseOutput,
+    registry: Option<&ContractRegistry>,
+    options: &CompileOptions,
+) -> CompileOutcome {
+    // Pass 1 & 2 (span-preserving parse with multi-block recovery) produced `parsed`.
     let mut diagnostics = parsed.diagnostics;
 
     // Report any stray top-level attributes cleanly as schema errors (`E1001`).
-    for &attr_id in &parsed.arena.top_attrs {
-        if let Some(attr) = parsed.arena.get_attr(attr_id) {
-            let key = parsed.arena.resolve(attr.key).unwrap_or("");
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E1001,
-                    format!(
-                        "unexpected top-level attribute `{key}`; wrap attributes inside a block"
-                    ),
-                )
-                .with_span(attr.span),
-            );
-        }
-    }
+    report_stray_top_level_attrs(&parsed.arena, &mut diagnostics);
 
     // Pre-pass: gather assets from root so `use`/`module` parameter expressions can reference `asset.*`.
     let mut state = CompilerState::new(registry, options);
@@ -1228,6 +1233,7 @@ impl<'a> CompilerState<'a> {
                 }
                 BlockKind::RiskMandate => {
                     self.compile_risk_mandate_block(arena, block, diagnostics);
+                    crate::v2::refuse_in_v1(arena, block, diagnostics);
                 }
                 BlockKind::Unknown(sym) => {
                     let bad_kw = arena.resolve(sym).unwrap_or("<unknown>");
@@ -1244,8 +1250,11 @@ impl<'a> CompilerState<'a> {
                         }),
                     );
                 }
-                _ => {}
+                _ => crate::v2::refuse_in_v1(arena, block, diagnostics),
             }
+        }
+        for arena in arenas {
+            crate::v2::refuse_nested_compounds_in_v1(arena, diagnostics);
         }
     }
 
@@ -1279,14 +1288,17 @@ impl<'a> CompilerState<'a> {
         }
         *workspace_state = WorkspacePresence::Seen;
         self.workspace.name = name.to_owned();
-        if let Some((ver, _)) = attr_string(
+        if let Some((ver, span)) = attr_string(
             arena,
             block,
             "schema_version",
             self.eval_scope(),
             diagnostics,
         ) {
-            self.workspace.schema_version = ver;
+            match crate::v2::foreign_schema_version(&ver, span) {
+                Some(refusal) => diagnostics.push(refusal),
+                None => self.workspace.schema_version = ver,
+            }
         }
         if let Some((backend_s, sp)) = attr_string(
             arena,
@@ -1752,6 +1764,10 @@ impl<'a> CompilerState<'a> {
         seen: &mut BTreeMap<String, SourceSpan>,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<RawPosition> {
+        if arena.find_attr(block, "type").is_some() {
+            // A schema 2.0.0 position: `refuse_in_v1` reports it once (`E1203`).
+            return None;
+        }
         let (raw_name, label_span) = require_single_label(arena, block, "position", diagnostics)?;
         let name = prefix_name(sb.instance_prefix.as_deref(), raw_name);
         check_allowed_attributes(
@@ -2260,6 +2276,9 @@ impl<'a> CompilerState<'a> {
         };
 
         let contract_alias = arena.resolve(ns_sym).unwrap_or("");
+        if crate::parser::is_refused_namespace(contract_alias) {
+            return None;
+        }
         if self.resolve_contract_scoped(contract_alias).is_none() {
             diagnostics.push(
                 Diagnostic::new(

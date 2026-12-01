@@ -15,23 +15,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes};
 use alloy_rpc_client::RpcClient;
+use alloy_rpc_types_eth::TransactionReceipt;
 use bytes::Bytes;
 use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore, SagaRecord};
-use hpm_domain::{BoundaryId, Chain, ExecutionId};
+use hpm_domain::{BoundaryId, Chain, ExecutableId, ExecutionId};
 use hpm_execution_ir::LoweredBundle;
-use hpm_rpc::{ErpcClient, RpcError, build_strict_erpc_http_client};
+use hpm_rpc::{CanonicalReceipt, ErpcClient, RpcError, build_strict_erpc_http_client};
 
-use crate::error::ExecError;
+use crate::error::{ExecError, ExpiryWitness, GateFailureReason};
 use crate::gate::{
-    BroadcastAuthorization, ClaimBindingCheck, VerifiedExecutionTicket,
+    AuthorisedAttempt, BroadcastAuthorization, ClaimBindingCheck, ExecutableAuthorization,
+    MAX_GATE_AGE_SECS, ReplacementAuthorization, VerifiedExecutionTicket,
     verify_broadcast_authorization_at, verify_persisted_claims_live,
 };
 use crate::journal::{
-    CURRENT_JOURNAL_SCHEMA_VERSION, ExecutionJournal, JournalEntry, ReceiptExecutionStatus,
-    SealedTxReservation, TxConfirmation, TxJournalState,
+    AttemptKind, CURRENT_JOURNAL_SCHEMA_VERSION, ExecutableReservation, ExecutionJournal,
+    JournalEntry, ReceiptExecutionStatus, ReceiptLog, SealedTxReservation, TxConfirmation,
+    TxJournalState, executable_row,
 };
 use crate::signer::{
-    Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, SignedEip1559Tx,
+    Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, SignedEip1559Tx, SignedEnvelope,
     UnsignedEip1559Envelope, build_unsigned_eip1559_envelope, sign_sealed_tx_to_raw_rlp,
     verify_signed_tx_matches_sealed,
 };
@@ -69,6 +72,29 @@ pub struct BroadcastReceipt {
     pub transactions: Vec<BroadcastedTx>,
 }
 
+/// What [`Broadcaster::submit_executable`] or [`Broadcaster::submit_replacement`] sent.
+///
+/// One attempt at an executable's nonce, journaled and accepted by the node, not yet included
+/// (design §13.1, exec → runtime). The runtime polls [`Broadcaster::reconcile_journal_entry`] on
+/// the row [`crate::executable_row`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubmitOutcome {
+    /// The executable.
+    pub executable: ExecutableId,
+    /// Its step in the run.
+    pub step: u16,
+    /// What was sent.
+    pub attempt: AttemptKind,
+    /// Its chain.
+    pub chain: Chain,
+    /// Its sender.
+    pub sender: Address,
+    /// The nonce used.
+    pub nonce: u64,
+    /// Hash of the sent transaction.
+    pub tx_hash: B256,
+}
+
 /// Crash-recovery reconciliation result for a pending [`JournalEntry`].
 #[expect(
     clippy::exhaustive_enums,
@@ -86,6 +112,9 @@ pub enum ReconciliationOutcome {
         block_number: u64,
         /// EVM execution receipt status (`1` = success, `0` = reverted).
         evm_succeeded: bool,
+        /// Every log of the receipt, in block order (journal schema 3; empty for a bundle row
+        /// confirmed before it).
+        logs: Vec<ReceiptLog>,
     },
     /// Previously confirmed block hash was evicted by a chain reorg; journal marked `Reorged`.
     Reorged {
@@ -862,6 +891,7 @@ impl Broadcaster {
             block_hash,
             block_number,
             execution_status,
+            logs,
         } = entry.state
         {
             let live_header = self
@@ -882,6 +912,7 @@ impl Broadcaster {
                 block_hash,
                 block_number,
                 evm_succeeded: execution_status.is_succeeded(),
+                logs,
             });
         }
 
@@ -889,56 +920,30 @@ impl Broadcaster {
             .await
     }
 
+    /// Looks for a receipt of every attempt `entry` sent (its current bytes first, then, for an
+    /// executable row, the attempts they replaced, newest first), confirms the one found, and
+    /// otherwise reports the account nonce.
     async fn reconcile_unconfirmed_entry(
         &self,
         entry: &JournalEntry,
         now_unix_secs: u64,
     ) -> Result<ReconciliationOutcome, ExecError> {
-        let canonical = self
-            .erpc
-            .get_receipt_canonical(entry.chain, entry.raw_tx_digest)
-            .await
-            .map_err(|error| match error {
-                RpcError::InvalidReceipt { .. } => ExecError::BroadcastFailed {
-                    chain: entry.chain,
-                    tx_index: entry.tx_index,
-                    detail: error.to_string(),
-                },
-                _ => error.into(),
-            })?;
-        if let Some(canonical) = canonical {
-            let receipt = canonical.receipt;
-            if receipt.from != entry.sender {
-                return Err(ExecError::SenderMismatch {
-                    expected: entry.sender,
-                    signer: receipt.from,
-                });
+        for tx_hash in attempt_hashes(entry) {
+            let canonical = self
+                .erpc
+                .get_receipt_canonical(entry.chain, tx_hash)
+                .await
+                .map_err(|error| match error {
+                    RpcError::InvalidReceipt { .. } => ExecError::BroadcastFailed {
+                        chain: entry.chain,
+                        tx_index: entry.tx_index,
+                        detail: error.to_string(),
+                    },
+                    _ => error.into(),
+                })?;
+            if let Some(canonical) = canonical {
+                return self.confirm_canonical_receipt(entry, tx_hash, &canonical, now_unix_secs);
             }
-            let block_hash = canonical.header.block_hash;
-            let block_number = canonical.header.block_number;
-            let execution_status = if receipt.status() {
-                ReceiptExecutionStatus::Succeeded
-            } else {
-                ReceiptExecutionStatus::Reverted
-            };
-            let _ = self.journal.mark_confirmed(
-                entry.execution_id,
-                entry.tx_index,
-                TxConfirmation {
-                    tx_hash: entry.raw_tx_digest,
-                    block_hash,
-                    block_number,
-                    execution_status,
-                    now_unix_secs,
-                },
-            )?;
-
-            return Ok(ReconciliationOutcome::Confirmed {
-                tx_hash: entry.raw_tx_digest,
-                block_hash,
-                block_number,
-                evm_succeeded: execution_status.is_succeeded(),
-            });
         }
 
         // No receipt found — inspect canonical latest onchain nonce via EIP-1898-pinned header.
@@ -962,6 +967,198 @@ impl Broadcaster {
                 onchain_nonce,
             })
         }
+    }
+
+    /// Verifies that a canonical `receipt` of attempt `tx_hash` matches the journaled sender and
+    /// journals the confirmation with its validated logs.
+    fn confirm_canonical_receipt(
+        &self,
+        entry: &JournalEntry,
+        tx_hash: B256,
+        canonical: &CanonicalReceipt,
+        now_unix_secs: u64,
+    ) -> Result<ReconciliationOutcome, ExecError> {
+        let receipt = &canonical.receipt;
+        if receipt.from != entry.sender {
+            return Err(ExecError::SenderMismatch {
+                expected: entry.sender,
+                signer: receipt.from,
+            });
+        }
+        let block_hash = canonical.header.block_hash;
+        let block_number = canonical.header.block_number;
+        let logs = receipt_logs(receipt, entry, block_hash)?;
+
+        let execution_status = if receipt.status() {
+            ReceiptExecutionStatus::Succeeded
+        } else {
+            ReceiptExecutionStatus::Reverted
+        };
+        let confirmed = self.journal.mark_confirmed(
+            entry.execution_id,
+            entry.tx_index,
+            TxConfirmation {
+                tx_hash,
+                block_hash,
+                block_number,
+                execution_status,
+                now_unix_secs,
+                logs,
+            },
+        )?;
+        let TxJournalState::Confirmed { logs, .. } = confirmed.state else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id: entry.execution_id,
+                tx_index: entry.tx_index,
+                detail: Cow::Borrowed("mark_confirmed returned an unconfirmed row"),
+            });
+        };
+
+        Ok(ReconciliationOutcome::Confirmed {
+            tx_hash,
+            block_hash,
+            block_number,
+            evm_succeeded: execution_status.is_succeeded(),
+            logs,
+        })
+    }
+
+    /// Journals and sends one executable the gate authorised (design §5.10, §8.1).
+    ///
+    /// `signed` must be the envelope `auth` certifies. In order: the approval must not have
+    /// expired by the broadcaster's clock, which must also be within [`crate::MAX_GATE_AGE_SECS`]
+    /// of the gate block's timestamp, as at the gate; one nonce lease and one
+    /// `ReservedPendingBroadcast` row (`executable_id ‖ 0`) with the raw signed bytes are
+    /// committed durably; the clock is checked again; the bytes are sent and the row marked
+    /// `Broadcasted`. It returns as soon as
+    /// the node accepts the transaction and never waits for a receipt: the runtime polls
+    /// [`Self::reconcile_journal_entry`]. A crash after the reservation is recovered by
+    /// [`Self::resume_pending_broadcast`] from the journaled bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::GateFailed`] (`E8102`) for an envelope the gate did not authorise or
+    /// a gate that went stale, [`ExecError::ApprovalExpired`] (`E8101`) at or after the expiry,
+    /// the journal's errors
+    /// (`E8020`: a nonce held by another executable, a row already past its reservation) and
+    /// [`ExecError::BroadcastFailed`] when the node refuses the bytes.
+    pub async fn submit_executable(
+        &self,
+        auth: &ExecutableAuthorization,
+        signed: SignedEnvelope,
+    ) -> Result<SubmitOutcome, ExecError> {
+        self.journal_and_send(auth.attempt(), Some(auth.gate_timestamp()), &signed)
+            .await
+    }
+
+    /// Journals and sends a re-price or a cancel at an executable's nonce (design §5.10, DD-42).
+    ///
+    /// The executable's row keeps one lease; its signed bytes are replaced in one write
+    /// transaction that keeps the replaced hash, so whichever attempt lands is reconciled. A
+    /// re-price is not sent at or after the expiry; a cancel of a nonce that was only exported
+    /// creates the row. A re-price never follows a cancel.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::submit_executable`], and [`ExecError::FeeBumpInsufficient`] (`E8020`) unless
+    /// both fees rise by [`crate::min_replacement_fee_bump`].
+    pub async fn submit_replacement(
+        &self,
+        auth: &ReplacementAuthorization,
+        signed: SignedEnvelope,
+    ) -> Result<SubmitOutcome, ExecError> {
+        self.journal_and_send(auth.attempt(), None, &signed).await
+    }
+
+    /// Journals and sends `attempt` with `signed`, within its send window and, for a submit,
+    /// while the clock is within [`crate::MAX_GATE_AGE_SECS`] of its gate block's timestamp
+    /// `gate_timestamp`.
+    async fn journal_and_send(
+        &self,
+        attempt: &AuthorisedAttempt,
+        gate_timestamp: Option<u64>,
+        signed: &SignedEnvelope,
+    ) -> Result<SubmitOutcome, ExecError> {
+        if signed.tx_hash() != attempt.signed_tx_hash() {
+            return Err(ExecError::GateFailed {
+                executable: attempt.executable(),
+                reason: GateFailureReason::AuthorisedOtherBytes {
+                    authorised: attempt.signed_tx_hash(),
+                    presented: signed.tx_hash(),
+                },
+            });
+        }
+        let rpc_client = self.tx_client_for(attempt.chain())?;
+        let reserve_now = self.within_send_window(attempt, gate_timestamp)?;
+        self.journal.reserve_attempt(&ExecutableReservation {
+            attempt,
+            signed,
+            now_unix_secs: reserve_now,
+        })?;
+        let send_now = self.within_send_window(attempt, gate_timestamp)?;
+        let (execution_id, tx_index) = executable_row(attempt.executable());
+        tracing::info!(
+            executable = %attempt.executable(),
+            step = attempt.step(),
+            attempt = ?attempt.kind(),
+            chain = %attempt.chain(),
+            nonce = attempt.nonce(),
+            tx_hash = %signed.tx_hash(),
+            "journaled ReservedPendingBroadcast; submitting eth_sendRawTransaction"
+        );
+        let tx_hash = send_raw_tx_and_verify_hash(
+            rpc_client,
+            attempt.chain(),
+            tx_index,
+            signed.raw_eip2718(),
+            signed.tx_hash(),
+        )
+        .await?;
+        let _entry = self
+            .journal
+            .mark_broadcasted(execution_id, tx_index, tx_hash, send_now)?;
+        Ok(SubmitOutcome {
+            executable: attempt.executable(),
+            step: attempt.step(),
+            attempt: attempt.kind(),
+            chain: attempt.chain(),
+            sender: attempt.sender(),
+            nonce: attempt.nonce(),
+            tx_hash,
+        })
+    }
+
+    /// The clock's time, refusing it at or after `attempt`'s send deadline (`E8101`), then more
+    /// than [`crate::MAX_GATE_AGE_SECS`] from `gate_timestamp` (`E8102`).
+    fn within_send_window(
+        &self,
+        attempt: &AuthorisedAttempt,
+        gate_timestamp: Option<u64>,
+    ) -> Result<u64, ExecError> {
+        let now = self.clock.now_unix_secs()?;
+        if let Some(expires_at_unix) = attempt.send_before()
+            && now >= expires_at_unix
+        {
+            return Err(ExecError::ApprovalExpired {
+                executable: attempt.executable(),
+                expires_at_unix,
+                observed_unix: now,
+                witness: ExpiryWitness::LocalClock,
+            });
+        }
+        if let Some(gate_unix) = gate_timestamp
+            && now.abs_diff(gate_unix) > MAX_GATE_AGE_SECS
+        {
+            return Err(ExecError::GateFailed {
+                executable: attempt.executable(),
+                reason: GateFailureReason::GateStale {
+                    gate_unix,
+                    now_unix: now,
+                    max_age_secs: MAX_GATE_AGE_SECS,
+                },
+            });
+        }
+        Ok(now)
     }
 
     fn tx_client_for(&self, chain: Chain) -> Result<&RpcClient, ExecError> {
@@ -999,6 +1196,51 @@ async fn send_raw_tx_and_verify_hash(
     Ok(rpc_tx_hash)
 }
 
+/// The hashes of every attempt `entry` sent: its current signed bytes, then the attempts they
+/// replaced, newest first.
+fn attempt_hashes(entry: &JournalEntry) -> impl Iterator<Item = B256> + '_ {
+    std::iter::once(entry.raw_tx_digest).chain(entry.executable.iter().flat_map(|record| {
+        record
+            .superseded
+            .iter()
+            .rev()
+            .map(|attempt| attempt.tx_hash)
+    }))
+}
+
+/// The logs of a canonical receipt of `entry`'s transaction in block `block_hash`, refusing a
+/// removed log and one that names another transaction or block.
+fn receipt_logs(
+    receipt: &TransactionReceipt,
+    entry: &JournalEntry,
+    block_hash: B256,
+) -> Result<Vec<ReceiptLog>, ExecError> {
+    receipt
+        .logs()
+        .iter()
+        .map(|log| {
+            let foreign = log.removed
+                || log
+                    .transaction_hash
+                    .is_some_and(|hash| hash != receipt.transaction_hash)
+                || log.block_hash.is_some_and(|hash| hash != block_hash);
+            match (log.log_index, foreign) {
+                (Some(log_index), false) => Ok(ReceiptLog {
+                    log_index,
+                    address: log.inner.address,
+                    topics: log.inner.data.topics().to_vec(),
+                    data: AlloyBytes::clone(&log.inner.data.data),
+                }),
+                _ => Err(ExecError::BroadcastFailed {
+                    chain: entry.chain,
+                    tx_index: entry.tx_index,
+                    detail: "receipt log is removed, unindexed or of another transaction or block"
+                        .to_owned(),
+                }),
+            }
+        })
+        .collect()
+}
 fn validate_resumable_entry(entry: &JournalEntry) -> Result<(), ExecError> {
     if entry.state != TxJournalState::ReservedPendingBroadcast {
         return Err(ExecError::JournalTransitionError {
@@ -1268,7 +1510,16 @@ fn extract_consistent_saga_claim_id(
     })
 }
 
-const fn verify_entry_deadlines(entry: &JournalEntry, now_unix_secs: u64) -> Result<(), ExecError> {
+/// The persisted deadlines of `entry` have not passed. A cancel has none: it is only ever sent
+/// after its approval expired (DD-42).
+fn verify_entry_deadlines(entry: &JournalEntry, now_unix_secs: u64) -> Result<(), ExecError> {
+    if entry
+        .executable
+        .as_ref()
+        .is_some_and(|record| record.attempt == AttemptKind::Cancel)
+    {
+        return Ok(());
+    }
     if now_unix_secs >= entry.bundle_expires_at_unix_secs {
         return Err(ExecError::CertificateExpired {
             now_unix_secs,

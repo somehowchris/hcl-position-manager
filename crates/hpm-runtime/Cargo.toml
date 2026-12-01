@@ -28,6 +28,10 @@ parking_lot.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 url.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hpm-kernel.workspace = true
 
 [dev-dependencies]
 alloy-sol-types.workspace = true
@@ -37,6 +41,7 @@ serde_json.workspace = true
 smallvec.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

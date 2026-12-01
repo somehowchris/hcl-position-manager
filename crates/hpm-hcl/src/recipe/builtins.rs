@@ -1,0 +1,1328 @@
+//! Core recipe builtins (design §3.4 builtin table): each builtin's type rule and evaluation,
+//! dispatched by a `match` on [`BuiltinId`].
+//!
+//! The kernel-backed builtins (`weights_to_amounts`, `weights_observed`, `week_floor`,
+//! `ve_extension_weeks`, `ve_end_for_weeks`, `term_weeks`) land in PR-50 and `erc721_minted`
+//! with the receipt rules of PR-37; until then they are [`RESERVED_BUILTINS`], refused with
+//! `E1212`. Numeric builtins call `hpm-kernel`.
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+
+use alloy_primitives::{Address, B256, Bytes, U256};
+use hpm_domain::{AssetId, Bps, DiagCode, Diagnostic, SourceSpan};
+use hpm_execution_ir::model::Reversibility;
+use hpm_kernel::{BPS_DENOMINATOR, KernelMathError, Rounding, checked_mul_div_u256};
+
+use super::eval::{MapKey, RecipeError, RecipeValue, Scope};
+use super::{
+    Literal, MAX_COLLECTION, Node, Provenance, RecipeType, TypedExpr, coerce, error, map_key,
+};
+
+/// A core recipe builtin.
+#[expect(clippy::exhaustive_enums, reason = "closed core builtin set (§3.4)")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BuiltinId {
+    /// `min(uint, uint) -> uint`.
+    Min,
+    /// `max(uint, uint) -> uint`.
+    Max,
+    /// `mul_div(a, b, d) -> uint`: `⌊a·b/d⌋` with an exact 512-bit product.
+    MulDiv,
+    /// `mul_div_up(a, b, d) -> uint`: `⌈a·b/d⌉`.
+    MulDivUp,
+    /// `apply_bps(uint, bps) -> uint`: `⌊x·bps/10000⌋`.
+    ApplyBps,
+    /// `sum(list<uint>) -> uint`.
+    Sum,
+    /// `len(list or map) -> uint`.
+    Len,
+    /// `keys(map) -> list` in ascending key order; `keys(list)` is its indexes.
+    Keys,
+    /// `values(map) -> list` in ascending key order; `values(list)` is the list.
+    Values,
+    /// `contains(list, value)` or `contains(map, key) -> bool`.
+    Contains,
+    /// `range(n) -> list<uint>`: `0..n`, at most 256.
+    Range,
+    /// `zero_address() -> address`.
+    ZeroAddress,
+    /// `bytes32_zero() -> bytes32`.
+    Bytes32Zero,
+    /// `max_uint256() -> uint`.
+    MaxUint256,
+    /// `bytes(string hex) -> bytes`; `bytes("")` is empty.
+    Bytes,
+    /// `merge(list<map>) -> map`; a key in two maps is an error.
+    Merge,
+    /// `flatten(list<list>) -> list`.
+    Flatten,
+    /// `concat(list, list) -> list`.
+    Concat,
+    /// `get(map, key, default)`: the value, or `default` when the key is absent.
+    Get,
+    /// `join_key(a, b) -> string`: the canonical texts of `a` and `b` joined by `/`.
+    JoinKey,
+    /// `sort_by(list<tuple>, "field") -> list`: stable, ascending by an address or uint field.
+    SortBy,
+    /// `same_set(list<address>, list<address>) -> bool`.
+    SameSet,
+    /// `uint(string) -> uint`: canonical decimal text only.
+    Uint,
+    /// `min_out(uint) -> uint`: `⌊x·(10000 − slippage)/10000⌋` under the scoped mandate.
+    MinOut,
+    /// `max_in(uint) -> uint`: `⌈x·(10000 + slippage)/10000⌉` under the scoped mandate.
+    MaxIn,
+    /// `native_if(bool, address) -> asset`: the native asset when true, else the ERC-20.
+    NativeIf,
+    /// `reversible()`.
+    Reversible,
+    /// `permanent()`.
+    Permanent,
+    /// `locked_until(unix)`.
+    LockedUntil,
+    /// `queued_exit(seconds)`.
+    QueuedExit,
+}
+
+/// Builtins of the design's table that later PRs implement; a recipe naming one is `E1212`.
+pub const RESERVED_BUILTINS: [&str; 7] = [
+    "term_weeks",
+    "weights_to_amounts",
+    "weights_observed",
+    "week_floor",
+    "ve_extension_weeks",
+    "ve_end_for_weeks",
+    "erc721_minted",
+];
+
+impl BuiltinId {
+    /// Every core builtin.
+    pub const ALL: [Self; 30] = [
+        Self::Min,
+        Self::Max,
+        Self::MulDiv,
+        Self::MulDivUp,
+        Self::ApplyBps,
+        Self::Sum,
+        Self::Len,
+        Self::Keys,
+        Self::Values,
+        Self::Contains,
+        Self::Range,
+        Self::ZeroAddress,
+        Self::Bytes32Zero,
+        Self::MaxUint256,
+        Self::Bytes,
+        Self::Merge,
+        Self::Flatten,
+        Self::Concat,
+        Self::Get,
+        Self::JoinKey,
+        Self::SortBy,
+        Self::SameSet,
+        Self::Uint,
+        Self::MinOut,
+        Self::MaxIn,
+        Self::NativeIf,
+        Self::Reversible,
+        Self::Permanent,
+        Self::LockedUntil,
+        Self::QueuedExit,
+    ];
+
+    /// The name a recipe calls it by.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::MulDiv => "mul_div",
+            Self::MulDivUp => "mul_div_up",
+            Self::ApplyBps => "apply_bps",
+            Self::Sum => "sum",
+            Self::Len => "len",
+            Self::Keys => "keys",
+            Self::Values => "values",
+            Self::Contains => "contains",
+            Self::Range => "range",
+            Self::ZeroAddress => "zero_address",
+            Self::Bytes32Zero => "bytes32_zero",
+            Self::MaxUint256 => "max_uint256",
+            Self::Bytes => "bytes",
+            Self::Merge => "merge",
+            Self::Flatten => "flatten",
+            Self::Concat => "concat",
+            Self::Get => "get",
+            Self::JoinKey => "join_key",
+            Self::SortBy => "sort_by",
+            Self::SameSet => "same_set",
+            Self::Uint => "uint",
+            Self::MinOut => "min_out",
+            Self::MaxIn => "max_in",
+            Self::NativeIf => "native_if",
+            Self::Reversible => "reversible",
+            Self::Permanent => "permanent",
+            Self::LockedUntil => "locked_until",
+            Self::QueuedExit => "queued_exit",
+        }
+    }
+
+    /// The builtin a recipe name calls.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|id| id.name() == name)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Type rules
+// ---------------------------------------------------------------------------------------------
+
+/// Types a call of `id`, coercing its arguments to the builtin's parameters.
+pub(super) fn check(
+    id: BuiltinId,
+    args: Vec<TypedExpr>,
+    span: SourceSpan,
+) -> Result<TypedExpr, Diagnostic> {
+    let call = BuiltinCall { id, span };
+    let (args, ty) = match id {
+        BuiltinId::Min | BuiltinId::Max => (call.uints::<2>(args)?, RecipeType::Uint),
+        BuiltinId::MulDiv | BuiltinId::MulDivUp => (call.uints::<3>(args)?, RecipeType::Uint),
+        BuiltinId::ApplyBps => (call.apply_bps(args)?, RecipeType::Uint),
+        BuiltinId::MinOut | BuiltinId::MaxIn => (call.uints::<1>(args)?, RecipeType::Uint),
+        BuiltinId::Range => (call.uints::<1>(args)?, list_of(RecipeType::Uint)),
+        BuiltinId::LockedUntil | BuiltinId::QueuedExit => {
+            (call.uints::<1>(args)?, RecipeType::Reversibility)
+        }
+        BuiltinId::ZeroAddress => (call.none(args)?, RecipeType::Address(Provenance::Zero)),
+        BuiltinId::Bytes32Zero => (call.none(args)?, RecipeType::FixedBytes(32)),
+        BuiltinId::MaxUint256 => (call.none(args)?, RecipeType::Uint),
+        BuiltinId::Reversible | BuiltinId::Permanent => {
+            (call.none(args)?, RecipeType::Reversibility)
+        }
+        BuiltinId::Sum => call.sum(args)?,
+        BuiltinId::Len => call.len(args)?,
+        BuiltinId::Keys | BuiltinId::Values => call.keys_values(args)?,
+        BuiltinId::Contains => call.contains(args)?,
+        BuiltinId::Bytes => call.bytes(args)?,
+        BuiltinId::Uint => (call.typed(args, [RecipeType::Text])?, RecipeType::Uint),
+        BuiltinId::Merge => call.merge(args)?,
+        BuiltinId::Flatten => call.flatten(args)?,
+        BuiltinId::Concat => call.concat(args)?,
+        BuiltinId::Get => call.get(args)?,
+        BuiltinId::JoinKey => call.join_key(args)?,
+        BuiltinId::SortBy => call.sort_by(args)?,
+        BuiltinId::SameSet => (
+            call.typed(
+                args,
+                [
+                    list_of(RecipeType::address()),
+                    list_of(RecipeType::address()),
+                ],
+            )?,
+            RecipeType::Bool,
+        ),
+        BuiltinId::NativeIf => call.native_if(args)?,
+    };
+    Ok(TypedExpr {
+        ty,
+        span,
+        node: Node::Builtin { id, args },
+    })
+}
+
+fn list_of(item: RecipeType) -> RecipeType {
+    RecipeType::List(Box::new(item))
+}
+
+type Typed = (Vec<TypedExpr>, RecipeType);
+
+/// One builtin call being typed.
+#[derive(Clone, Copy, Debug)]
+struct BuiltinCall {
+    id: BuiltinId,
+    span: SourceSpan,
+}
+
+impl BuiltinCall {
+    fn arity<const N: usize>(self, args: Vec<TypedExpr>) -> Result<[TypedExpr; N], Diagnostic> {
+        let found = args.len();
+        args.try_into().map_err(|_| {
+            error(
+                DiagCode::E3101,
+                self.span,
+                format!("`{}` takes {N} argument(s), found {found}", self.id.name()),
+            )
+        })
+    }
+
+    fn mismatch(self, arg: &TypedExpr, expected: &str) -> Diagnostic {
+        error(
+            DiagCode::E3101,
+            arg.span,
+            format!(
+                "`{}` expects {expected}, found `{}`",
+                self.id.name(),
+                arg.ty
+            ),
+        )
+    }
+
+    fn none(self, args: Vec<TypedExpr>) -> Result<Vec<TypedExpr>, Diagnostic> {
+        let [] = self.arity::<0>(args)?;
+        Ok(Vec::new())
+    }
+
+    fn typed<const N: usize>(
+        self,
+        args: Vec<TypedExpr>,
+        params: [RecipeType; N],
+    ) -> Result<Vec<TypedExpr>, Diagnostic> {
+        self.arity::<N>(args)?
+            .into_iter()
+            .zip(params)
+            .map(|(arg, param)| coerce(arg, &param, DiagCode::E3101))
+            .collect()
+    }
+
+    fn uints<const N: usize>(self, args: Vec<TypedExpr>) -> Result<Vec<TypedExpr>, Diagnostic> {
+        self.typed(args, [const { RecipeType::Uint }; N])
+    }
+
+    fn apply_bps(self, args: Vec<TypedExpr>) -> Result<Vec<TypedExpr>, Diagnostic> {
+        let args = self.uints::<2>(args)?;
+        if let Some(bps) = args.get(1)
+            && let Node::Literal(Literal::Uint(value)) = &bps.node
+            && *value > U256::from(BPS_DENOMINATOR)
+        {
+            return Err(self.mismatch(bps, "basis points in 0..=10000"));
+        }
+        Ok(args)
+    }
+
+    /// The asset keeps the origin of the token address it is built from.
+    fn native_if(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let args = self.typed(args, [RecipeType::Bool, RecipeType::address()])?;
+        let provenance = match args.get(1).map(|token| &token.ty) {
+            Some(RecipeType::Address(provenance)) => *provenance,
+            _ => Provenance::Literal,
+        };
+        Ok((args, RecipeType::Asset(provenance)))
+    }
+
+    fn sum(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [list] = self.arity::<1>(args)?;
+        Ok((
+            vec![coerce(list, &list_of(RecipeType::Uint), DiagCode::E3101)?],
+            RecipeType::Uint,
+        ))
+    }
+
+    fn len(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [collection] = self.arity::<1>(args)?;
+        if !matches!(collection.ty, RecipeType::List(_) | RecipeType::Map(..)) {
+            return Err(self.mismatch(&collection, "a list or a map"));
+        }
+        Ok((vec![collection], RecipeType::Uint))
+    }
+
+    fn keys_values(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [collection] = self.arity::<1>(args)?;
+        let item = if self.id == BuiltinId::Keys {
+            collection.ty.key()
+        } else {
+            collection.ty.item()
+        }
+        .ok_or_else(|| self.mismatch(&collection, "a list or a map"))?;
+        Ok((vec![collection], list_of(item)))
+    }
+
+    fn contains(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [collection, needle] = self.arity::<2>(args)?;
+        let needle = match &collection.ty {
+            RecipeType::List(item) => {
+                let needle = coerce(needle, item, DiagCode::E3101)?;
+                // Elements are compared field by field in order, so a tuple needle must have
+                // the elements' layout, not just their field names.
+                if item.unify(&needle.ty).is_none() {
+                    return Err(self.mismatch(
+                        &needle,
+                        &format!("an element laid out as `{item}` (same fields, same order)"),
+                    ));
+                }
+                needle
+            }
+            RecipeType::Map(key, _) => map_key(needle, key)?,
+            _ => return Err(self.mismatch(&collection, "a list or a map")),
+        };
+        Ok((vec![collection, needle], RecipeType::Bool))
+    }
+
+    fn bytes(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [text] = self.arity::<1>(args)?;
+        let text = coerce(text, &RecipeType::Text, DiagCode::E3101)?;
+        if let Node::Literal(Literal::Text(hex)) = &text.node
+            && decode_hex(hex).is_none()
+        {
+            return Err(self.mismatch(&text, "hex text"));
+        }
+        Ok((vec![text], RecipeType::Bytes))
+    }
+
+    fn merge(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [maps] = self.arity::<1>(args)?;
+        let ty = match (&maps.ty, maps.ty.item()) {
+            (RecipeType::List(_), Some(map @ RecipeType::Map(..))) => map,
+            (RecipeType::List(_), Some(RecipeType::Nothing)) => {
+                RecipeType::Map(Box::new(RecipeType::Nothing), Box::new(RecipeType::Nothing))
+            }
+            _ => return Err(self.mismatch(&maps, "a list of maps")),
+        };
+        Ok((vec![maps], ty))
+    }
+
+    fn flatten(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [lists] = self.arity::<1>(args)?;
+        let ty = match (&lists.ty, lists.ty.item()) {
+            (RecipeType::List(_), Some(inner @ RecipeType::List(_))) => inner,
+            (RecipeType::List(_), Some(RecipeType::Nothing)) => list_of(RecipeType::Nothing),
+            _ => return Err(self.mismatch(&lists, "a list of lists")),
+        };
+        Ok((vec![lists], ty))
+    }
+
+    fn concat(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [left, right] = self.arity::<2>(args)?;
+        let ty = match (&left.ty, &right.ty) {
+            (RecipeType::List(_), RecipeType::List(_)) => left
+                .ty
+                .unify(&right.ty)
+                .ok_or_else(|| self.mismatch(&right, &format!("a list like `{}`", left.ty)))?,
+            (RecipeType::List(_), _) => return Err(self.mismatch(&right, "a list")),
+            _ => return Err(self.mismatch(&left, "a list")),
+        };
+        Ok((vec![left, right], ty))
+    }
+
+    fn get(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [map, key, default] = self.arity::<3>(args)?;
+        let RecipeType::Map(key_ty, value) = &map.ty else {
+            return Err(self.mismatch(&map, "a map"));
+        };
+        let key = map_key(key, key_ty)?;
+        let default = coerce(default, value, DiagCode::E3101)?;
+        let ty = value
+            .unify(&default.ty)
+            .ok_or_else(|| self.mismatch(&default, &format!("a `{value}` default")))?;
+        Ok((vec![map, key, default], ty))
+    }
+
+    fn join_key(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let parts = self.arity::<2>(args)?;
+        for part in &parts {
+            let canonical = matches!(part.ty, RecipeType::Text | RecipeType::Address(_))
+                || part.ty.fits(&RecipeType::Uint);
+            if !canonical {
+                return Err(self.mismatch(part, "a string, an address or a uint"));
+            }
+        }
+        Ok((parts.into(), RecipeType::Text))
+    }
+
+    fn sort_by(self, args: Vec<TypedExpr>) -> Result<Typed, Diagnostic> {
+        let [list, field] = self.arity::<2>(args)?;
+        let Node::Literal(Literal::Text(name)) = &field.node else {
+            return Err(self.mismatch(&field, "a field name as a string literal"));
+        };
+        let RecipeType::List(item) = &list.ty else {
+            return Err(self.mismatch(&list, "a list of tuples"));
+        };
+        let ty = list_of(
+            list.ty
+                .item()
+                .ok_or_else(|| self.mismatch(&list, "a list of tuples"))?,
+        );
+        let key = match &**item {
+            RecipeType::Tuple(fields) => fields
+                .iter()
+                .find(|(field, _)| field.as_deref() == Some(name.as_str()))
+                .map(|(_, ty)| ty),
+            RecipeType::Nothing => Some(&RecipeType::Uint),
+            _ => return Err(self.mismatch(&list, "a list of tuples")),
+        };
+        match key {
+            Some(
+                RecipeType::Address(_) | RecipeType::Uint | RecipeType::Quantity | RecipeType::Bps,
+            ) => {}
+            Some(other) => {
+                return Err(
+                    self.mismatch(&field, &format!("an address or uint field, not `{other}`"))
+                );
+            }
+            None => {
+                return Err(error(
+                    DiagCode::E3100,
+                    field.span,
+                    format!("`{}` has no field `{name}`", list.ty),
+                ));
+            }
+        }
+        Ok((vec![list, field], ty))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------------------------
+
+/// Evaluates `id` on its evaluated arguments: one arm per builtin, so a builtin added to
+/// [`BuiltinId`] does not compile until it is evaluated here.
+pub(super) fn apply(
+    id: BuiltinId,
+    args: Vec<RecipeValue>,
+    scope: &Scope<'_>,
+) -> Result<RecipeValue, RecipeError> {
+    let mut args = Args {
+        name: id.name(),
+        args: args.into_iter(),
+    };
+    let name = args.name;
+    let uint = RecipeValue::Uint;
+    match id {
+        BuiltinId::Min => Ok(uint(args.uint()?.min(args.uint()?))),
+        BuiltinId::Max => Ok(uint(args.uint()?.max(args.uint()?))),
+        BuiltinId::MulDiv => mul_div(name, args.uints()?, Rounding::Down).map(uint),
+        BuiltinId::MulDivUp => mul_div(name, args.uints()?, Rounding::Up).map(uint),
+        BuiltinId::ApplyBps => apply_bps(name, args.uint()?, args.uint()?).map(uint),
+        BuiltinId::MinOut => min_out(name, args.uint()?, scope.max_slippage_bps()).map(uint),
+        BuiltinId::MaxIn => max_in(name, args.uint()?, scope.max_slippage_bps()).map(uint),
+        BuiltinId::Sum => sum(name, args.list()?).map(uint),
+        BuiltinId::Uint => super::decimal(&args.text()?)
+            .map(uint)
+            .ok_or_else(|| RecipeError::invalid(name, "not canonical decimal text")),
+        BuiltinId::Len => Ok(uint(U256::from(args.collection_len()?))),
+        BuiltinId::Keys => keys(args.next()?),
+        BuiltinId::Values => values(args.next()?),
+        BuiltinId::Contains => contains(args.next()?, &args.next()?).map(RecipeValue::Bool),
+        BuiltinId::Range => range(args.uint()?),
+        BuiltinId::Merge => merge(args.list()?),
+        BuiltinId::Flatten => flatten(args.list()?),
+        BuiltinId::Concat => {
+            let mut left = args.list()?;
+            left.extend(args.list()?);
+            Ok(RecipeValue::List(left))
+        }
+        BuiltinId::Get => {
+            let mut map = args.map()?;
+            let key = MapKey::from_value(args.next()?)?;
+            let default = args.next()?;
+            Ok(map.remove(&key).unwrap_or(default))
+        }
+        BuiltinId::SortBy => {
+            let list = args.list()?;
+            sort_by(list, &args.text()?)
+        }
+        BuiltinId::SameSet => Ok(RecipeValue::Bool(
+            address_set(args.list()?)? == address_set(args.list()?)?,
+        )),
+        BuiltinId::ZeroAddress => Ok(RecipeValue::Address(Address::ZERO)),
+        BuiltinId::Bytes32Zero => Ok(RecipeValue::FixedBytes(B256::ZERO, 32)),
+        BuiltinId::MaxUint256 => Ok(uint(U256::MAX)),
+        BuiltinId::Bytes => decode_hex(&args.text()?)
+            .map(RecipeValue::Bytes)
+            .ok_or_else(|| RecipeError::invalid(name, "not hex text")),
+        BuiltinId::JoinKey => {
+            let left = canonical_text(args.next()?)?;
+            let right = canonical_text(args.next()?)?;
+            Ok(RecipeValue::Text(format!("{left}/{right}")))
+        }
+        BuiltinId::NativeIf => {
+            let native = args.bool()?;
+            let token = args.address()?;
+            let chain = scope.chain();
+            Ok(RecipeValue::Asset(if native {
+                AssetId::native(chain)
+            } else {
+                AssetId::erc20(chain, token)
+            }))
+        }
+        BuiltinId::Reversible => Ok(RecipeValue::Reversibility(Reversibility::Reversible)),
+        BuiltinId::Permanent => Ok(RecipeValue::Reversibility(Reversibility::Permanent)),
+        BuiltinId::LockedUntil => Ok(RecipeValue::Reversibility(Reversibility::LockedUntil(
+            args.u64()?,
+        ))),
+        BuiltinId::QueuedExit => Ok(RecipeValue::Reversibility(Reversibility::QueuedExit {
+            delay_secs: args.u64()?,
+        })),
+    }
+}
+
+/// Elements a call of `id` produced, for the evaluation's work budget
+/// ([`MAX_WORK`](super::MAX_WORK)): the length of what `range`, `flatten`, `concat` and `merge`
+/// build, and nothing for the builtins that return a scalar or an argument's own elements.
+pub(super) fn produced(id: BuiltinId, value: &RecipeValue) -> usize {
+    let builds = match id {
+        BuiltinId::Range | BuiltinId::Flatten | BuiltinId::Concat | BuiltinId::Merge => true,
+        BuiltinId::Min
+        | BuiltinId::Max
+        | BuiltinId::MulDiv
+        | BuiltinId::MulDivUp
+        | BuiltinId::ApplyBps
+        | BuiltinId::Sum
+        | BuiltinId::Len
+        | BuiltinId::Keys
+        | BuiltinId::Values
+        | BuiltinId::Contains
+        | BuiltinId::ZeroAddress
+        | BuiltinId::Bytes32Zero
+        | BuiltinId::MaxUint256
+        | BuiltinId::Bytes
+        | BuiltinId::Get
+        | BuiltinId::JoinKey
+        | BuiltinId::SortBy
+        | BuiltinId::SameSet
+        | BuiltinId::Uint
+        | BuiltinId::MinOut
+        | BuiltinId::MaxIn
+        | BuiltinId::NativeIf
+        | BuiltinId::Reversible
+        | BuiltinId::Permanent
+        | BuiltinId::LockedUntil
+        | BuiltinId::QueuedExit => false,
+    };
+    match value {
+        RecipeValue::List(items) if builds => items.len(),
+        RecipeValue::Map(entries) if builds => entries.len(),
+        _ => 0,
+    }
+}
+
+/// Evaluated arguments, taken in order.
+struct Args {
+    name: &'static str,
+    args: std::vec::IntoIter<RecipeValue>,
+}
+
+impl Args {
+    fn next(&mut self) -> Result<RecipeValue, RecipeError> {
+        self.args.next().ok_or(RecipeError::Kind {
+            expected: "another argument",
+        })
+    }
+
+    fn uint(&mut self) -> Result<U256, RecipeError> {
+        match self.next()? {
+            RecipeValue::Uint(value) => Ok(value),
+            _ => Err(RecipeError::Kind { expected: "a uint" }),
+        }
+    }
+
+    fn uints(&mut self) -> Result<[U256; 3], RecipeError> {
+        Ok([self.uint()?, self.uint()?, self.uint()?])
+    }
+
+    fn u64(&mut self) -> Result<u64, RecipeError> {
+        u64::try_from(self.uint()?).map_err(|_| RecipeError::Overflow { op: self.name })
+    }
+
+    fn bool(&mut self) -> Result<bool, RecipeError> {
+        match self.next()? {
+            RecipeValue::Bool(value) => Ok(value),
+            _ => Err(RecipeError::Kind { expected: "a bool" }),
+        }
+    }
+
+    fn address(&mut self) -> Result<Address, RecipeError> {
+        match self.next()? {
+            RecipeValue::Address(value) => Ok(value),
+            _ => Err(RecipeError::Kind {
+                expected: "an address",
+            }),
+        }
+    }
+
+    fn text(&mut self) -> Result<String, RecipeError> {
+        match self.next()? {
+            RecipeValue::Text(value) => Ok(value),
+            _ => Err(RecipeError::Kind {
+                expected: "a string",
+            }),
+        }
+    }
+
+    fn list(&mut self) -> Result<Vec<RecipeValue>, RecipeError> {
+        match self.next()? {
+            RecipeValue::List(items) => Ok(items),
+            _ => Err(RecipeError::Kind { expected: "a list" }),
+        }
+    }
+
+    fn map(&mut self) -> Result<BTreeMap<MapKey, RecipeValue>, RecipeError> {
+        match self.next()? {
+            RecipeValue::Map(entries) => Ok(entries),
+            _ => Err(RecipeError::Kind { expected: "a map" }),
+        }
+    }
+
+    fn collection_len(&mut self) -> Result<usize, RecipeError> {
+        match self.next()? {
+            RecipeValue::List(items) => Ok(items.len()),
+            RecipeValue::Map(entries) => Ok(entries.len()),
+            _ => Err(RecipeError::Kind {
+                expected: "a list or a map",
+            }),
+        }
+    }
+}
+
+/// `⌊a·b/d⌋` or `⌈a·b/d⌉` with an exact 512-bit product (kernel `checked_mul_div_u256`).
+fn mul_div(
+    name: &'static str,
+    [a, b, d]: [U256; 3],
+    rounding: Rounding,
+) -> Result<U256, RecipeError> {
+    checked_mul_div_u256(*a.as_limbs(), *b.as_limbs(), *d.as_limbs(), rounding)
+        .map(U256::from_limbs)
+        .map_err(|err| match err {
+            KernelMathError::DivisionByZero => RecipeError::DivisionByZero,
+            KernelMathError::Underflow => RecipeError::Negative { op: name },
+            KernelMathError::Overflow
+            | KernelMathError::InvalidBps
+            | KernelMathError::InvalidInput => RecipeError::Overflow { op: name },
+        })
+}
+
+/// `⌊amount·bps/10000⌋`; basis points over 10000 are refused.
+fn apply_bps(name: &'static str, amount: U256, bps: U256) -> Result<U256, RecipeError> {
+    let denominator = U256::from(BPS_DENOMINATOR);
+    if bps > denominator {
+        return Err(RecipeError::invalid(name, "basis points exceed 10000"));
+    }
+    mul_div(name, [amount, bps, denominator], Rounding::Down)
+}
+
+/// `⌊x·(10000 − slippage)/10000⌋`.
+fn min_out(name: &'static str, x: U256, slippage: Bps) -> Result<U256, RecipeError> {
+    let denominator = U256::from(BPS_DENOMINATOR);
+    let keep = denominator
+        .checked_sub(U256::from(slippage.raw()))
+        .ok_or(RecipeError::Negative { op: name })?;
+    mul_div(name, [x, keep, denominator], Rounding::Down)
+}
+
+/// `⌈x·(10000 + slippage)/10000⌉`.
+fn max_in(name: &'static str, x: U256, slippage: Bps) -> Result<U256, RecipeError> {
+    let denominator = U256::from(BPS_DENOMINATOR);
+    let pay = denominator
+        .checked_add(U256::from(slippage.raw()))
+        .ok_or(RecipeError::Overflow { op: name })?;
+    mul_div(name, [x, pay, denominator], Rounding::Up)
+}
+
+fn sum(name: &'static str, items: Vec<RecipeValue>) -> Result<U256, RecipeError> {
+    items
+        .into_iter()
+        .try_fold(U256::ZERO, |total, item| match item {
+            RecipeValue::Uint(value) => total
+                .checked_add(value)
+                .ok_or(RecipeError::Overflow { op: name }),
+            _ => Err(RecipeError::Kind { expected: "a uint" }),
+        })
+}
+
+/// `0..end`, at most [`MAX_COLLECTION`] elements (design §3.4).
+fn range(end: U256) -> Result<RecipeValue, RecipeError> {
+    let len = usize::try_from(end).unwrap_or(usize::MAX);
+    if len > MAX_COLLECTION {
+        return Err(RecipeError::TooLarge {
+            len,
+            max: MAX_COLLECTION,
+        });
+    }
+    Ok(RecipeValue::List(
+        (0..len)
+            .map(|index| RecipeValue::Uint(U256::from(index)))
+            .collect(),
+    ))
+}
+
+/// A map's keys in ascending order, or a list's indexes.
+fn keys(collection: RecipeValue) -> Result<RecipeValue, RecipeError> {
+    Ok(RecipeValue::List(match collection {
+        RecipeValue::Map(entries) => entries.into_keys().map(MapKey::into_value).collect(),
+        RecipeValue::List(items) => (0..items.len())
+            .map(|index| RecipeValue::Uint(U256::from(index)))
+            .collect(),
+        _ => return Err(not_a_collection()),
+    }))
+}
+
+/// A map's values in ascending key order, or a list itself.
+fn values(collection: RecipeValue) -> Result<RecipeValue, RecipeError> {
+    match collection {
+        RecipeValue::Map(entries) => Ok(RecipeValue::List(entries.into_values().collect())),
+        RecipeValue::List(items) => Ok(RecipeValue::List(items)),
+        _ => Err(not_a_collection()),
+    }
+}
+
+const fn not_a_collection() -> RecipeError {
+    RecipeError::Kind {
+        expected: "a list or a map",
+    }
+}
+
+/// Whether a list holds `needle` (the type checker made it the list's element layout), or a
+/// map has it as a key.
+fn contains(collection: RecipeValue, needle: &RecipeValue) -> Result<bool, RecipeError> {
+    match collection {
+        RecipeValue::List(items) => Ok(items.iter().any(|item| item == needle)),
+        RecipeValue::Map(entries) => Ok(entries.contains_key(&MapKey::from_ref(needle)?)),
+        _ => Err(not_a_collection()),
+    }
+}
+
+/// One map of every entry of `maps`; a key in two maps is refused.
+fn merge(maps: Vec<RecipeValue>) -> Result<RecipeValue, RecipeError> {
+    let mut merged = BTreeMap::new();
+    for map in maps {
+        let RecipeValue::Map(entries) = map else {
+            return Err(RecipeError::Kind { expected: "a map" });
+        };
+        for (key, value) in entries {
+            match merged.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(value);
+                }
+                Entry::Occupied(slot) => {
+                    return Err(RecipeError::DuplicateKey {
+                        key: slot.key().to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(RecipeValue::Map(merged))
+}
+
+/// The elements of `lists`, in order.
+fn flatten(lists: Vec<RecipeValue>) -> Result<RecipeValue, RecipeError> {
+    let mut flat = Vec::new();
+    for list in lists {
+        let RecipeValue::List(items) = list else {
+            return Err(RecipeError::Kind { expected: "a list" });
+        };
+        flat.extend(items);
+    }
+    Ok(RecipeValue::List(flat))
+}
+
+/// Canonical text of a `join_key` part: a string as is, an address checksummed, a uint in
+/// decimal.
+fn canonical_text(part: RecipeValue) -> Result<String, RecipeError> {
+    match part {
+        RecipeValue::Text(text) => Ok(text),
+        RecipeValue::Address(address) => Ok(address.to_checksum(None)),
+        RecipeValue::Uint(value) => Ok(value.to_string()),
+        _ => Err(RecipeError::Kind {
+            expected: "a string, an address or a uint",
+        }),
+    }
+}
+
+fn sort_by(list: Vec<RecipeValue>, field: &str) -> Result<RecipeValue, RecipeError> {
+    let mut keyed = list
+        .into_iter()
+        .map(|item| Ok((sort_key(&item, field)?, item)))
+        .collect::<Result<Vec<_>, RecipeError>>()?;
+    keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
+    Ok(RecipeValue::List(
+        keyed.into_iter().map(|(_, item)| item).collect(),
+    ))
+}
+
+fn sort_key(item: &RecipeValue, field: &str) -> Result<MapKey, RecipeError> {
+    let RecipeValue::Tuple(fields) = item else {
+        return Err(RecipeError::Kind {
+            expected: "a tuple",
+        });
+    };
+    let value = fields
+        .iter()
+        .find(|(name, _)| name.as_deref() == Some(field))
+        .map(|(_, value)| value)
+        .ok_or_else(|| RecipeError::MissingKey {
+            key: String::from(field),
+        })?;
+    match value {
+        RecipeValue::Address(_) | RecipeValue::Uint(_) => MapKey::from_ref(value),
+        _ => Err(RecipeError::Kind {
+            expected: "an address or uint field",
+        }),
+    }
+}
+
+fn address_set(items: Vec<RecipeValue>) -> Result<BTreeSet<Address>, RecipeError> {
+    items
+        .into_iter()
+        .map(|item| match item {
+            RecipeValue::Address(address) => Ok(address),
+            _ => Err(RecipeError::Kind {
+                expected: "an address",
+            }),
+        })
+        .collect()
+}
+
+/// Decodes hex text with an optional `0x` prefix; the empty text is empty bytes.
+fn decode_hex(text: &str) -> Option<Bytes> {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    hex::decode(digits).ok().map(Bytes::from)
+}
+
+#[cfg(test)]
+mod tests {
+    //! One test per core builtin (task 15.4), and properties of `sort_by` and `merge`.
+
+    use hpm_domain::{AssetId, Chain};
+    use hpm_execution_ir::model::TransitionKey;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::recipe::typecheck::{Fixture, HOLDER, POOL, TOKEN, action, checked};
+    use crate::recipe::{COLLECTION_CODE, Env};
+
+    fn create() -> Env {
+        action(TransitionKey::Create)
+    }
+
+    #[track_caller]
+    fn value(expr: &str) -> RecipeValue {
+        Fixture::new().eval(expr, &create()).expect(expr)
+    }
+
+    #[track_caller]
+    fn run_code(expr: &str) -> DiagCode {
+        Fixture::new()
+            .eval(expr, &create())
+            .expect_err(expr)
+            .diag_code()
+    }
+
+    #[track_caller]
+    fn type_code(expr: &str) -> DiagCode {
+        checked(expr, &create()).expect_err(expr).code
+    }
+
+    fn uint(value: u64) -> RecipeValue {
+        RecipeValue::Uint(U256::from(value))
+    }
+
+    fn uints(values: &[u64]) -> RecipeValue {
+        RecipeValue::List(values.iter().copied().map(uint).collect())
+    }
+
+    fn text(value: &str) -> RecipeValue {
+        RecipeValue::Text(String::from(value))
+    }
+
+    /// `{ a = 1, b = 2, c = 3 }` as a map.
+    const ABC: &str = "{ for i, n in [\"a\", \"b\", \"c\"] : n => i + 1 }";
+
+    #[test]
+    fn builtin_names_round_trip() {
+        for id in BuiltinId::ALL {
+            assert_eq!(BuiltinId::from_name(id.name()), Some(id));
+            assert!(!RESERVED_BUILTINS.contains(&id.name()));
+        }
+        assert_eq!(BuiltinId::from_name("frobnicate"), None);
+    }
+
+    #[test]
+    fn min() {
+        assert_eq!(value("min(3, 5)"), uint(3));
+        assert_eq!(type_code("min(3)"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn max() {
+        assert_eq!(value("max(3, \"5\")"), uint(5));
+        assert_eq!(type_code("max(3, true)"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn mul_div() {
+        assert_eq!(value("mul_div(10, 3, 4)"), uint(7));
+        assert_eq!(
+            value("mul_div(max_uint256(), 2, 2)"),
+            RecipeValue::Uint(U256::MAX)
+        );
+        assert_eq!(run_code("mul_div(1, 1, 0)"), DiagCode::E3107);
+        assert_eq!(run_code("mul_div(max_uint256(), 2, 1)"), DiagCode::E3107);
+    }
+
+    #[test]
+    fn mul_div_up() {
+        assert_eq!(value("mul_div_up(10, 3, 4)"), uint(8));
+        assert_eq!(value("mul_div_up(8, 3, 4)"), uint(6));
+        assert_eq!(run_code("mul_div_up(1, 1, 0)"), DiagCode::E3107);
+    }
+
+    #[test]
+    fn apply_bps() {
+        assert_eq!(value("apply_bps(10000, 50)"), uint(50));
+        assert_eq!(value("apply_bps(3, 5000)"), uint(1));
+        assert_eq!(type_code("apply_bps(1, 10001)"), DiagCode::E3101);
+        assert_eq!(run_code("apply_bps(1, 10000 + 1)"), DiagCode::E3107);
+    }
+
+    #[test]
+    fn sum() {
+        assert_eq!(value("sum([1, 2, self.amount])"), uint(503));
+        assert_eq!(value("sum([])"), uint(0));
+        assert_eq!(run_code("sum([max_uint256(), 1])"), DiagCode::E3107);
+        assert_eq!(type_code("sum([\"x\"])"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn len() {
+        assert_eq!(value("len([1, 2])"), uint(2));
+        assert_eq!(value(&format!("len({ABC})")), uint(3));
+        assert_eq!(type_code("len(self.asset)"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn keys() {
+        assert_eq!(
+            value(&format!("keys({ABC})")),
+            RecipeValue::List(vec![text("a"), text("b"), text("c")])
+        );
+        assert_eq!(value("keys([5, 6])"), uints(&[0, 1]));
+        assert_eq!(type_code("keys(1)"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn values() {
+        assert_eq!(value(&format!("values({ABC})")), uints(&[1, 2, 3]));
+        assert_eq!(value("values([5, 6])"), uints(&[5, 6]));
+        assert_eq!(type_code("values(true)"), DiagCode::E3101);
+        // A value the type checker would have refused fails instead of reading as empty.
+        for builtin in [super::keys, super::values] {
+            assert_eq!(
+                builtin(RecipeValue::Bool(true)).map_err(|err| err.diag_code()),
+                Err(DiagCode::E3107)
+            );
+        }
+    }
+
+    #[test]
+    fn contains() {
+        assert_eq!(value("contains([1, 2], 2)"), RecipeValue::Bool(true));
+        assert_eq!(value("contains([1, 2], 3)"), RecipeValue::Bool(false));
+        assert_eq!(
+            value(&format!("contains({ABC}, \"a\")")),
+            RecipeValue::Bool(true)
+        );
+        assert_eq!(
+            value(&format!("contains({ABC}, \"z\")")),
+            RecipeValue::Bool(false)
+        );
+        assert_eq!(
+            value("contains(read.pools, self.vault)"),
+            RecipeValue::Bool(true)
+        );
+        assert_eq!(type_code("contains([1], \"a\")"), DiagCode::E3101);
+        // Tuples are compared field by field in order, so a needle must have the elements'
+        // layout: a reordered one is refused rather than silently not found.
+        assert_eq!(
+            value("contains([{ a = 1, b = 2 }], { a = 1, b = 2 })"),
+            RecipeValue::Bool(true)
+        );
+        assert_eq!(
+            type_code("contains([{ a = 1, b = 2 }], { b = 2, a = 1 })"),
+            DiagCode::E3101
+        );
+    }
+
+    #[test]
+    fn range() {
+        assert_eq!(value("range(3)"), uints(&[0, 1, 2]));
+        assert_eq!(value("range(0)"), uints(&[]));
+        assert!(matches!(value("range(256)"), RecipeValue::List(items) if items.len() == 256));
+        assert_eq!(run_code("range(257)"), COLLECTION_CODE);
+    }
+
+    #[test]
+    fn zero_address() {
+        assert_eq!(value("zero_address()"), RecipeValue::Address(Address::ZERO));
+        assert_eq!(type_code("zero_address(1)"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn bytes32_zero() {
+        assert_eq!(
+            value("bytes32_zero()"),
+            RecipeValue::FixedBytes(B256::ZERO, 32)
+        );
+    }
+
+    #[test]
+    fn max_uint256() {
+        assert_eq!(value("max_uint256()"), RecipeValue::Uint(U256::MAX));
+    }
+
+    #[test]
+    fn bytes() {
+        assert_eq!(
+            value("bytes(\"0x0102\")"),
+            RecipeValue::Bytes(Bytes::from_static(&[1, 2]))
+        );
+        assert_eq!(value("bytes(\"\")"), RecipeValue::Bytes(Bytes::new()));
+        assert_eq!(type_code("bytes(\"0xzz\")"), DiagCode::E3101);
+        assert_eq!(type_code("bytes(1)"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn merge() {
+        let merged =
+            value("merge([{ for n in [\"a\"] : n => 1 }, { for n in [\"b\", \"c\"] : n => 2 }])");
+        assert_eq!(
+            merged,
+            value(&format!("{{ for k, v in {ABC} : k => v == 1 ? 1 : 2 }}"))
+        );
+        assert_eq!(
+            run_code("merge([{ for n in [\"a\"] : n => 1 }, { for n in [\"a\"] : n => 2 }])"),
+            DiagCode::E3107
+        );
+        assert_eq!(value("merge([])"), RecipeValue::Map(BTreeMap::new()));
+        assert_eq!(type_code("merge([1])"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn flatten() {
+        assert_eq!(value("flatten([[1], [2, 3], []])"), uints(&[1, 2, 3]));
+        assert_eq!(type_code("flatten([1])"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn concat() {
+        assert_eq!(value("concat([1], [2, 3])"), uints(&[1, 2, 3]));
+        assert_eq!(value("concat([], [2])"), uints(&[2]));
+        assert_eq!(type_code("concat([1], [\"a\"])"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn get() {
+        assert_eq!(value(&format!("get({ABC}, \"b\", 0)")), uint(2));
+        assert_eq!(value(&format!("get({ABC}, \"z\", 9)")), uint(9));
+        assert_eq!(
+            value("get(read.pools, self.vault, zero_address())"),
+            RecipeValue::Address(TOKEN)
+        );
+        assert_eq!(
+            value("get(read.pools, contract.token, zero_address())"),
+            RecipeValue::Address(Address::ZERO)
+        );
+        assert_eq!(
+            type_code(&format!("get({ABC}, \"b\", \"x\")")),
+            DiagCode::E3101
+        );
+    }
+
+    #[test]
+    fn join_key() {
+        assert_eq!(
+            value("join_key(self.account, 7)"),
+            text(&format!("{}/7", HOLDER.to_checksum(None)))
+        );
+        assert_eq!(value("join_key(\"a\", \"b\")"), text("a/b"));
+        assert_eq!(type_code("join_key(true, 1)"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn sort_by() {
+        let sorted =
+            value("sort_by([{ k = 3, v = 0 }, { k = 1, v = 1 }, { k = 3, v = 2 }], \"k\")");
+        let order = match sorted {
+            RecipeValue::List(items) => items
+                .into_iter()
+                .filter_map(|item| match item {
+                    RecipeValue::Tuple(fields) => fields.into_iter().nth(1).map(|(_, v)| v),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(order, vec![uint(1), uint(0), uint(2)]);
+        assert_eq!(
+            value("sort_by([{ gauge = contract.token }, { gauge = deployment.pool }], \"gauge\")"),
+            value("[{ gauge = contract.token }, { gauge = deployment.pool }]")
+        );
+        assert_eq!(type_code("sort_by([{ k = 1 }], \"j\")"), DiagCode::E3100);
+        assert_eq!(type_code("sort_by([{ k = true }], \"k\")"), DiagCode::E3101);
+        assert_eq!(
+            type_code("sort_by([{ k = 1 }], self.names[0])"),
+            DiagCode::E3101
+        );
+    }
+
+    #[test]
+    fn same_set() {
+        assert_eq!(
+            value(
+                "same_set([contract.token, deployment.pool], [deployment.pool, contract.token, contract.token])"
+            ),
+            RecipeValue::Bool(true)
+        );
+        assert_eq!(
+            value("same_set([contract.token], [deployment.pool])"),
+            RecipeValue::Bool(false)
+        );
+        assert_eq!(type_code("same_set([1], [2])"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn uint_parses_canonical_decimal_text() {
+        assert_eq!(value("uint(\"42\")"), uint(42));
+        assert_eq!(value("uint(\"0\")"), uint(0));
+        for bad in [
+            "uint(\"042\")",
+            "uint(\"\")",
+            "uint(\"0x2a\")",
+            "uint(\"-1\")",
+        ] {
+            assert_eq!(run_code(bad), DiagCode::E3107, "{bad}");
+        }
+        assert_eq!(type_code("uint(1)"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn min_out() {
+        assert_eq!(value("min_out(10000)"), uint(9950));
+        assert_eq!(value("min_out(1)"), uint(0));
+    }
+
+    #[test]
+    fn max_in() {
+        assert_eq!(value("max_in(10000)"), uint(10050));
+        assert_eq!(value("max_in(1)"), uint(2));
+        assert_eq!(run_code("max_in(max_uint256())"), DiagCode::E3107);
+    }
+
+    #[test]
+    fn native_if() {
+        assert_eq!(
+            value("native_if(true, contract.token)"),
+            RecipeValue::Asset(AssetId::native(Chain::Base))
+        );
+        assert_eq!(
+            value("native_if(false, contract.token)"),
+            RecipeValue::Asset(AssetId::erc20(Chain::Base, TOKEN))
+        );
+        assert_eq!(type_code("native_if(1, contract.token)"), DiagCode::E3101);
+    }
+
+    #[test]
+    fn reversible() {
+        assert_eq!(
+            value("reversible()"),
+            RecipeValue::Reversibility(Reversibility::Reversible)
+        );
+    }
+
+    #[test]
+    fn permanent() {
+        assert_eq!(
+            value("permanent()"),
+            RecipeValue::Reversibility(Reversibility::Permanent)
+        );
+    }
+
+    #[test]
+    fn locked_until() {
+        assert_eq!(
+            value("locked_until(snapshot.timestamp + 5)"),
+            RecipeValue::Reversibility(Reversibility::LockedUntil(1_700_000_005))
+        );
+        assert_eq!(
+            run_code("locked_until(\"18446744073709551616\")"),
+            DiagCode::E3107
+        );
+    }
+
+    #[test]
+    fn queued_exit() {
+        assert_eq!(
+            value("queued_exit(7)"),
+            RecipeValue::Reversibility(Reversibility::QueuedExit { delay_secs: 7 })
+        );
+        assert_eq!(type_code("queued_exit()"), DiagCode::E3101);
+    }
+
+    fn tagged(key: u8, tag: usize) -> RecipeValue {
+        RecipeValue::Tuple(vec![
+            (Some(String::from("k")), uint(u64::from(key))),
+            (
+                Some(String::from("tag")),
+                uint(u64::try_from(tag).expect("small")),
+            ),
+        ])
+    }
+
+    fn keyed_map(keys: &[u8]) -> RecipeValue {
+        RecipeValue::Map(
+            keys.iter()
+                .map(|key| (MapKey::Uint(U256::from(*key)), uint(u64::from(*key))))
+                .collect(),
+        )
+    }
+
+    proptest! {
+        #[test]
+        fn sort_by_is_stable(keys in vec(0u8..4, 0..40)) {
+            let fixture = Fixture::new();
+            let items = keys.iter().enumerate().map(|(tag, key)| tagged(*key, tag)).collect();
+            let sorted = apply(
+                BuiltinId::SortBy,
+                vec![RecipeValue::List(items), text("k")],
+                &fixture.scope(),
+            )
+            .expect("sorts");
+            let mut expected: Vec<(u8, usize)> = keys.iter().copied().zip(0..).collect();
+            expected.sort_by_key(|(key, _)| *key);
+            let expected = expected.into_iter().map(|(key, tag)| tagged(key, tag)).collect();
+            prop_assert_eq!(sorted, RecipeValue::List(expected));
+        }
+
+        #[test]
+        fn merge_rejects_duplicate_keys(
+            left in proptest::collection::btree_set(0u8..12, 0..6),
+            right in proptest::collection::btree_set(0u8..12, 0..6),
+        ) {
+            let fixture = Fixture::new();
+            let left: Vec<u8> = left.into_iter().collect();
+            let right: Vec<u8> = right.into_iter().collect();
+            let merged = apply(
+                BuiltinId::Merge,
+                vec![RecipeValue::List(vec![keyed_map(&left), keyed_map(&right)])],
+                &fixture.scope(),
+            );
+            let disjoint = left.iter().all(|key| !right.contains(key));
+            if disjoint {
+                let mut all = left;
+                all.extend(&right);
+                prop_assert_eq!(merged, Ok(keyed_map(&all)));
+            } else {
+                let duplicate = matches!(merged, Err(RecipeError::DuplicateKey { .. }));
+                prop_assert!(duplicate, "{:?}", merged);
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_addresses_are_distinct() {
+        assert_ne!(POOL, TOKEN);
+    }
+}

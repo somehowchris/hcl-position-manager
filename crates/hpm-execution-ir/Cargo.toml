@@ -13,6 +13,11 @@ hpm-domain.workspace = true
 serde.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
+alloy-json-abi.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

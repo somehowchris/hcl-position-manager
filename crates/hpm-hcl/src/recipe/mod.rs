@@ -1,0 +1,3543 @@
+//! Provider recipes: the typed expression language of provider bodies (design §3.4, §3.5,
+//! §5.1 "Recipe IR"; DD-03).
+//!
+//! A recipe goes through three pure steps:
+//!
+//! 1. [`lower`] turns a parsed HCL expression into a closed [`RecipeExpr`] tree. Builtins are
+//!    resolved to a [`BuiltinId`]; a builtin a later phase adds is refused with `E1212`.
+//! 2. [`typecheck`] types the tree against an [`Env`], which says where the expression sits
+//!    ([`Site`]) and what each root holds, and returns a [`TypedExpr`] whose roots are resolved
+//!    and whose implicit coercions are explicit [`Coercion`] nodes. Every `address` type
+//!    carries its [`Provenance`]; [`check_call_provenance`] refuses a call argument of
+//!    unproven origin (`E3108`, DD-44).
+//! 3. [`eval()`] evaluates a typed tree against a [`Scope`] of concrete values. It does no I/O:
+//!    an ABI call site evaluates to its calldata.
+//!
+//! The recipe IR never enters a digest or a file, so it has no serde form.
+
+#![deny(clippy::arithmetic_side_effects)]
+
+pub mod builtins;
+pub mod eval;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+use alloy_json_abi::JsonAbi;
+use alloy_primitives::{Address, U256};
+use hpm_domain::{DiagCode, Diagnostic, FileId, SourceSpan, Sym};
+use hpm_execution_ir::model::{
+    AbiScalar, AbiShape, ArgPath, ArgStep, FundingMode, IdentityKind, InitialPolicy, TransitionKey,
+};
+
+pub use builtins::{BuiltinId, RESERVED_BUILTINS};
+pub use eval::{
+    LogValues, MapKey, PendingValues, PlanValues, PoolValues, RecipeError, RecipeValue, Scope, eval,
+};
+
+use crate::abi_shape::{AbiFunction, AbiShapeError, canonical_digits, output_value_shape};
+use crate::ast::{AstArena, BinaryOpKind, ExprId, ExprKind, ObjectKeyKind, RangeSlice};
+use crate::ast::{TraversalOpKind, UnaryOpKind};
+
+/// Most elements a comprehension may iterate, and most a `range` may produce (design §3.4,
+/// `E2112`).
+pub const MAX_COLLECTION: usize = 256;
+
+/// Most elements one evaluation may produce in all: one per comprehension iteration and one per
+/// element a `range`, `flatten`, `concat` or `merge` returns.
+///
+/// Each comprehension is capped at [`MAX_COLLECTION`], but nesting multiplies the caps (three
+/// levels are 2²⁴ body evaluations); this budget bounds the whole evaluation instead. A full
+/// two-level nest over `range` produces 131,584 elements (each level's `range` and its
+/// iterations), so the budget, 2¹⁸, admits it twice over and stops a third level early. The
+/// outputs of `flatten`, `concat` and `merge` are not capped on their own (design §3.4 caps
+/// none of them), only counted here.
+pub const MAX_WORK: usize = 262_144;
+
+/// Code of [`MAX_COLLECTION`] and [`MAX_WORK`] overruns.
+///
+pub(crate) const COLLECTION_CODE: DiagCode = DiagCode::E2112;
+
+// ---------------------------------------------------------------------------------------------
+// The untyped tree
+// ---------------------------------------------------------------------------------------------
+
+/// A recipe expression as written (design §5.1 "Recipe IR").
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed recipe expression forms (§3.4)"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecipeExpr {
+    /// A literal.
+    Literal {
+        /// The value.
+        value: Literal,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// A root and its first field: `self.asset`, `read.reserve`, `plan.amount`.
+    Root {
+        /// The root keyword.
+        root: Root,
+        /// The field after it.
+        field: String,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// A comprehension variable.
+    Local {
+        /// Its name.
+        name: String,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// `base.name`: a tuple component by name.
+    Field {
+        /// The tuple.
+        base: Box<Self>,
+        /// Component name.
+        name: String,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// `base.0`: a tuple component by position.
+    Position {
+        /// The tuple.
+        base: Box<Self>,
+        /// Component position.
+        index: u32,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// `base[key]`: a list element, a map value or a tuple component.
+    Index {
+        /// The collection.
+        base: Box<Self>,
+        /// The index or key.
+        key: Box<Self>,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// `!x` or `-x`.
+    Unary {
+        /// The operator.
+        op: UnaryOp,
+        /// The operand.
+        operand: Box<Self>,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// `a op b`.
+    Binary {
+        /// The operator.
+        op: BinaryOp,
+        /// Left operand.
+        lhs: Box<Self>,
+        /// Right operand.
+        rhs: Box<Self>,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// `cond ? then : otherwise`.
+    Conditional {
+        /// The condition.
+        condition: Box<Self>,
+        /// Value when true.
+        then: Box<Self>,
+        /// Value when false.
+        otherwise: Box<Self>,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// `[a, b]`.
+    List {
+        /// The elements.
+        items: Vec<Self>,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// `{ name = value }`: a tuple with named fields.
+    Object {
+        /// The fields, in source order.
+        fields: Vec<(String, Self)>,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// A list or map `for` comprehension.
+    For(Box<Comprehension>),
+    /// A builtin call.
+    Builtin {
+        /// The builtin.
+        id: BuiltinId,
+        /// Its arguments.
+        args: Vec<Self>,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// An ABI call site `namespace::function(args)`.
+    Call {
+        /// The contract, deployment or interface namespace.
+        namespace: String,
+        /// The function name.
+        function: String,
+        /// Its arguments.
+        args: Vec<Self>,
+        /// Source span.
+        span: SourceSpan,
+    },
+}
+
+impl RecipeExpr {
+    /// Source span of the whole expression.
+    #[must_use]
+    pub fn span(&self) -> SourceSpan {
+        match self {
+            Self::Literal { span, .. }
+            | Self::Root { span, .. }
+            | Self::Local { span, .. }
+            | Self::Field { span, .. }
+            | Self::Position { span, .. }
+            | Self::Index { span, .. }
+            | Self::Unary { span, .. }
+            | Self::Binary { span, .. }
+            | Self::Conditional { span, .. }
+            | Self::List { span, .. }
+            | Self::Object { span, .. }
+            | Self::Builtin { span, .. }
+            | Self::Call { span, .. } => *span,
+            Self::For(comprehension) => comprehension.span,
+        }
+    }
+}
+
+/// `[for k, v in collection : value if filter]` or `{ for k, v in collection : key => value }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comprehension {
+    /// The key variable (`k`): a list index or a map key.
+    pub key_var: Option<String>,
+    /// The value variable (`v`).
+    pub value_var: String,
+    /// The collection iterated.
+    pub collection: RecipeExpr,
+    /// The key of a map comprehension; `None` builds a list.
+    pub key: Option<RecipeExpr>,
+    /// The element or value built.
+    pub value: RecipeExpr,
+    /// Elements are kept only where this holds.
+    pub filter: Option<RecipeExpr>,
+    /// Source span.
+    pub span: SourceSpan,
+}
+
+/// A literal value.
+#[expect(clippy::exhaustive_enums, reason = "closed recipe literal kinds")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Literal {
+    /// `true` or `false`.
+    Bool(bool),
+    /// An unsigned integer.
+    Uint(U256),
+    /// A string.
+    Text(String),
+    /// An address constant. HCL has no address literal; the provider compiler builds one for a
+    /// constant it resolves (for example an exported object's field), and its provenance is
+    /// [`Provenance::Literal`].
+    Address(Address),
+}
+
+/// A root of the recipe language (design §3.4 "Roots").
+#[expect(clippy::exhaustive_enums, reason = "closed recipe roots (§3.4)")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Root {
+    /// `self.<attr>`, `self.account`, `self.chain`, `self.id`, `self.initial`.
+    SelfRef,
+    /// `read.<name>`.
+    Read,
+    /// `snapshot.timestamp`, `snapshot.number`.
+    Snapshot,
+    /// `contract.<c>`.
+    Contract,
+    /// `deployment.<d>`.
+    Deployment,
+    /// `each.key`, `each.value`.
+    Each,
+    /// `quote.<name>`.
+    Quote,
+    /// `plan.<v>`.
+    Plan,
+    /// `vars.<name>`.
+    Vars,
+    /// `pending.id`, `pending.included_at`.
+    Pending,
+    /// `log.<field>`, `log.emitter`, `log.origin`.
+    Log,
+    /// `pool.address`, `pool.family`.
+    Pool,
+}
+
+impl Root {
+    /// Every root.
+    pub const ALL: [Self; 12] = [
+        Self::SelfRef,
+        Self::Read,
+        Self::Snapshot,
+        Self::Contract,
+        Self::Deployment,
+        Self::Each,
+        Self::Quote,
+        Self::Plan,
+        Self::Vars,
+        Self::Pending,
+        Self::Log,
+        Self::Pool,
+    ];
+
+    /// The keyword that names this root.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::SelfRef => "self",
+            Self::Read => "read",
+            Self::Snapshot => "snapshot",
+            Self::Contract => "contract",
+            Self::Deployment => "deployment",
+            Self::Each => "each",
+            Self::Quote => "quote",
+            Self::Plan => "plan",
+            Self::Vars => "vars",
+            Self::Pending => "pending",
+            Self::Log => "log",
+            Self::Pool => "pool",
+        }
+    }
+
+    /// The root a keyword names.
+    #[must_use]
+    pub fn from_keyword(keyword: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|root| root.keyword() == keyword)
+    }
+}
+
+/// A unary operator.
+#[expect(clippy::exhaustive_enums, reason = "closed HCL unary operators")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnaryOp {
+    /// `!x`.
+    Not,
+    /// `-x` (refused by the type checker: recipe integers are unsigned).
+    Neg,
+}
+
+/// A binary operator (design §3.4 "Operators").
+#[expect(clippy::exhaustive_enums, reason = "closed recipe binary operators")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinaryOp {
+    /// `==`.
+    Eq,
+    /// `!=`.
+    NotEq,
+    /// `<`.
+    Less,
+    /// `<=`.
+    LessEq,
+    /// `>`.
+    Greater,
+    /// `>=`.
+    GreaterEq,
+    /// `+`.
+    Add,
+    /// `-` (a negative result is an error, never a wrap).
+    Sub,
+    /// `*`.
+    Mul,
+    /// `/` (floors).
+    Div,
+    /// `&&`.
+    And,
+    /// `||`.
+    Or,
+}
+
+impl BinaryOp {
+    const fn symbol(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::NotEq => "!=",
+            Self::Less => "<",
+            Self::LessEq => "<=",
+            Self::Greater => ">",
+            Self::GreaterEq => ">=",
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::And => "&&",
+            Self::Or => "||",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lowering from the HCL AST
+// ---------------------------------------------------------------------------------------------
+
+/// Lowers the parsed expression `expr` of `arena` into a [`RecipeExpr`].
+///
+/// # Errors
+///
+/// Returns a diagnostic for a construct the recipe language does not have: `null`, string
+/// interpolation, `%`, a splat or a computed object key (`E3107`), a float (`E0104`), a root
+/// keyword without a field (`E2110`), an unknown builtin (`E2002`) or a builtin a later phase
+/// adds (`E1212`).
+pub fn lower(arena: &AstArena, expr: ExprId) -> Result<RecipeExpr, Diagnostic> {
+    Lowering { arena }.expr(expr)
+}
+
+struct Lowering<'a> {
+    arena: &'a AstArena,
+}
+
+impl Lowering<'_> {
+    fn expr(&self, id: ExprId) -> Result<RecipeExpr, Diagnostic> {
+        let node = self.arena.get_expr(id).ok_or_else(|| {
+            error(
+                DiagCode::E0001,
+                SourceSpan::new(FileId(0), 0, 0),
+                "malformed expression tree",
+            )
+        })?;
+        let span = node.span;
+        match node.kind {
+            ExprKind::Null => Err(type_error(span, "`null` has no recipe type")),
+            ExprKind::Bool(value) => Ok(literal(Literal::Bool(value), span)),
+            ExprKind::Int { value, .. } => Ok(literal(Literal::Uint(U256::from(value)), span)),
+            ExprKind::Float { .. } => Err(error(
+                DiagCode::E0104,
+                span,
+                "a recipe has no floating-point numbers",
+            )),
+            ExprKind::String(sym) => Ok(literal(Literal::Text(self.text(sym, span)?), span)),
+            ExprKind::TemplateString(_) => Err(type_error(
+                span,
+                "string interpolation is not part of the recipe language",
+            )),
+            ExprKind::Array(items) => Ok(RecipeExpr::List {
+                items: self.exprs(items)?,
+                span,
+            }),
+            ExprKind::Object(entries) => self.object(entries, span),
+            ExprKind::Var(sym) => self.var(sym, span),
+            ExprKind::Traversal { root, ops } => self.traversal(root, ops, span),
+            ExprKind::FuncCall { ns, name, args, .. } => self.call(ns, name, args, span),
+            ExprKind::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => Ok(RecipeExpr::Conditional {
+                condition: Box::new(self.expr(cond)?),
+                then: Box::new(self.expr(then_expr)?),
+                otherwise: Box::new(self.expr(else_expr)?),
+                span,
+            }),
+            ExprKind::Unary { op, expr } => Ok(RecipeExpr::Unary {
+                op: match op {
+                    UnaryOpKind::Not => UnaryOp::Not,
+                    UnaryOpKind::Neg => UnaryOp::Neg,
+                },
+                operand: Box::new(self.expr(expr)?),
+                span,
+            }),
+            ExprKind::Binary { op, lhs, rhs } => Ok(RecipeExpr::Binary {
+                op: binary_op(op, span)?,
+                lhs: Box::new(self.expr(lhs)?),
+                rhs: Box::new(self.expr(rhs)?),
+                span,
+            }),
+            ExprKind::ForExpr {
+                key_var,
+                value_var,
+                collection,
+                key_expr,
+                value_expr,
+                cond,
+            } => {
+                let key_var = key_var.map(|sym| self.local_name(sym, span)).transpose()?;
+                let value_var = self.local_name(value_var, span)?;
+                if key_var.as_deref() == Some(value_var.as_str()) {
+                    return Err(type_error(span, format!("`for` binds `{value_var}` twice")));
+                }
+                Ok(RecipeExpr::For(Box::new(Comprehension {
+                    key_var,
+                    value_var,
+                    collection: self.expr(collection)?,
+                    key: key_expr.map(|key| self.expr(key)).transpose()?,
+                    value: self.expr(value_expr)?,
+                    filter: cond.map(|filter| self.expr(filter)).transpose()?,
+                    span,
+                })))
+            }
+        }
+    }
+
+    fn exprs(&self, range: RangeSlice) -> Result<Vec<RecipeExpr>, Diagnostic> {
+        self.arena
+            .expr_list(range)
+            .iter()
+            .map(|id| self.expr(*id))
+            .collect()
+    }
+
+    fn text(&self, sym: Sym, span: SourceSpan) -> Result<String, Diagnostic> {
+        self.arena
+            .resolve(sym)
+            .map(String::from)
+            .ok_or_else(|| error(DiagCode::E0001, span, "unresolved symbol"))
+    }
+
+    fn local_name(&self, sym: Sym, span: SourceSpan) -> Result<String, Diagnostic> {
+        let name = self.text(sym, span)?;
+        if Root::from_keyword(&name).is_some() {
+            return Err(type_error(
+                span,
+                format!("`{name}` is a recipe root and cannot name a `for` variable"),
+            ));
+        }
+        Ok(name)
+    }
+
+    fn object(&self, entries: RangeSlice, span: SourceSpan) -> Result<RecipeExpr, Diagnostic> {
+        let mut fields: Vec<(String, RecipeExpr)> = Vec::new();
+        for entry in self.arena.object_entries(entries) {
+            let name = match entry.key {
+                ObjectKeyKind::Ident(sym) => self.text(sym, entry.key_span)?,
+                ObjectKeyKind::Expr(key) => match self.expr(key)? {
+                    RecipeExpr::Literal {
+                        value: Literal::Text(name),
+                        ..
+                    } => name,
+                    _ => {
+                        return Err(type_error(
+                            entry.key_span,
+                            "a tuple field is named by an identifier; build a keyed map with a `for` comprehension",
+                        ));
+                    }
+                },
+            };
+            if fields.iter().any(|(existing, _)| *existing == name) {
+                return Err(type_error(
+                    entry.key_span,
+                    format!("field `{name}` is set twice"),
+                ));
+            }
+            fields.push((name, self.expr(entry.value)?));
+        }
+        Ok(RecipeExpr::Object { fields, span })
+    }
+
+    fn var(&self, sym: Sym, span: SourceSpan) -> Result<RecipeExpr, Diagnostic> {
+        let name = self.text(sym, span)?;
+        if Root::from_keyword(&name).is_some() {
+            return Err(error(
+                DiagCode::E2110,
+                span,
+                format!("`{name}` needs a field, as in `{name}.<name>`"),
+            ));
+        }
+        Ok(RecipeExpr::Local { name, span })
+    }
+
+    fn root_keyword(&self, root: ExprId) -> Option<(Root, SourceSpan)> {
+        let node = self.arena.get_expr(root)?;
+        let ExprKind::Var(sym) = node.kind else {
+            return None;
+        };
+        Root::from_keyword(self.arena.resolve(sym)?).map(|keyword| (keyword, node.span))
+    }
+
+    fn traversal(
+        &self,
+        root: ExprId,
+        ops: RangeSlice,
+        span: SourceSpan,
+    ) -> Result<RecipeExpr, Diagnostic> {
+        let ops = self.arena.traversal_ops(ops);
+        let through = |end: u32| SourceSpan::new(span.file_id, span.start, end);
+        let (mut current, rest) = match self.root_keyword(root) {
+            Some((keyword, root_span)) => {
+                let named = ops
+                    .split_first()
+                    .and_then(|(first, rest)| match first.kind {
+                        TraversalOpKind::GetAttr(field) => Some((field, first.span, rest)),
+                        TraversalOpKind::Index(_)
+                        | TraversalOpKind::LegacyIndex(_)
+                        | TraversalOpKind::Splat => None,
+                    });
+                let Some((field, field_span, rest)) = named else {
+                    let name = keyword.keyword();
+                    return Err(error(
+                        DiagCode::E2110,
+                        root_span,
+                        format!("`{name}` needs a field, as in `{name}.<name>`"),
+                    ));
+                };
+                let root = RecipeExpr::Root {
+                    root: keyword,
+                    field: self.text(field, field_span)?,
+                    span: through(field_span.end),
+                };
+                (root, rest)
+            }
+            None => (self.expr(root)?, ops),
+        };
+        for op in rest {
+            let span = through(op.span.end);
+            current = match op.kind {
+                TraversalOpKind::GetAttr(name) => RecipeExpr::Field {
+                    base: Box::new(current),
+                    name: self.text(name, op.span)?,
+                    span,
+                },
+                TraversalOpKind::Index(key) => RecipeExpr::Index {
+                    base: Box::new(current),
+                    key: Box::new(self.expr(key)?),
+                    span,
+                },
+                TraversalOpKind::LegacyIndex(index) => RecipeExpr::Position {
+                    base: Box::new(current),
+                    index: u32::try_from(index)
+                        .map_err(|_| error(DiagCode::E3100, op.span, "tuple position too large"))?,
+                    span,
+                },
+                TraversalOpKind::Splat => {
+                    return Err(type_error(
+                        op.span,
+                        "splat is not part of the recipe language; use a `for` comprehension",
+                    ));
+                }
+            };
+        }
+        Ok(current)
+    }
+
+    fn call(
+        &self,
+        ns: Option<Sym>,
+        name: Sym,
+        args: RangeSlice,
+        span: SourceSpan,
+    ) -> Result<RecipeExpr, Diagnostic> {
+        let function = self.text(name, span)?;
+        let args = self.exprs(args)?;
+        if let Some(ns) = ns {
+            return Ok(RecipeExpr::Call {
+                namespace: self.text(ns, span)?,
+                function,
+                args,
+                span,
+            });
+        }
+        if let Some(id) = BuiltinId::from_name(&function) {
+            return Ok(RecipeExpr::Builtin { id, args, span });
+        }
+        if RESERVED_BUILTINS.contains(&function.as_str()) {
+            return Err(error(
+                DiagCode::E1212,
+                span,
+                format!("builtin `{function}` is not supported in this release"),
+            ));
+        }
+        Err(error(
+            DiagCode::E2002,
+            span,
+            format!("unknown recipe builtin `{function}`"),
+        ))
+    }
+}
+
+fn binary_op(op: BinaryOpKind, span: SourceSpan) -> Result<BinaryOp, Diagnostic> {
+    Ok(match op {
+        BinaryOpKind::Eq => BinaryOp::Eq,
+        BinaryOpKind::NotEq => BinaryOp::NotEq,
+        BinaryOpKind::Less => BinaryOp::Less,
+        BinaryOpKind::LessEq => BinaryOp::LessEq,
+        BinaryOpKind::Greater => BinaryOp::Greater,
+        BinaryOpKind::GreaterEq => BinaryOp::GreaterEq,
+        BinaryOpKind::Plus => BinaryOp::Add,
+        BinaryOpKind::Minus => BinaryOp::Sub,
+        BinaryOpKind::Mul => BinaryOp::Mul,
+        BinaryOpKind::Div => BinaryOp::Div,
+        BinaryOpKind::And => BinaryOp::And,
+        BinaryOpKind::Or => BinaryOp::Or,
+        BinaryOpKind::Mod => {
+            return Err(type_error(
+                span,
+                "operator `%` is not part of the recipe language",
+            ));
+        }
+    })
+}
+
+const fn literal(value: Literal, span: SourceSpan) -> RecipeExpr {
+    RecipeExpr::Literal { value, span }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------------------------
+
+/// Where an `address` value came from (design §3.5 "Address provenance", DD-44).
+#[expect(clippy::exhaustive_enums, reason = "closed address origins")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Provenance {
+    /// `self.account`: the holder.
+    Holder,
+    /// `contract.<c>` or `deployment.<d>`: a manifest-pinned contract.
+    Contract,
+    /// A value read from a pinned contract (every read target is pinned), including an
+    /// `attested_by` target.
+    PinnedRead,
+    /// `zero_address()`.
+    Zero,
+    /// The token of a strategy-declared asset (`self.<asset attr>`, `self.initial.asset`).
+    /// Strategy-declared tokens are pinned by `observed()` (design §3.3), and the call they are
+    /// passed to has a pinned target. An asset built from an address (`native_if`, the
+    /// address-to-asset coercion) keeps that address's origin instead.
+    Asset,
+    /// A strategy-declared `address` attribute: what the strategy file says, not proven.
+    Declared,
+    /// An address constant.
+    Literal,
+    /// A field of a matched event log.
+    Event,
+    /// A venue's candidate pool (`pool.address`).
+    Candidate,
+}
+
+impl Provenance {
+    /// Whether an address of this origin may be passed to a `call` (design §3.5).
+    #[must_use]
+    pub const fn is_proven(self) -> bool {
+        matches!(
+            self,
+            Self::Holder | Self::Contract | Self::PinnedRead | Self::Zero | Self::Asset
+        )
+    }
+
+    /// Origin of a value that is either `self` or `other`: the unproven one if either is.
+    #[must_use]
+    pub const fn join(self, other: Self) -> Self {
+        if self.is_proven() && !other.is_proven() {
+            other
+        } else {
+            self
+        }
+    }
+
+    const fn describe(self) -> &'static str {
+        match self {
+            Self::Holder => "the holder",
+            Self::Contract => "a pinned contract",
+            Self::PinnedRead => "a pinned read",
+            Self::Zero => "zero_address()",
+            Self::Asset => "an asset's token",
+            Self::Declared => "a strategy-declared address",
+            Self::Literal => "an address constant",
+            Self::Event => "an event field",
+            Self::Candidate => "a candidate pool",
+        }
+    }
+}
+
+/// The type of a recipe value (design §3.4 "Types").
+#[expect(clippy::exhaustive_enums, reason = "closed recipe types (§3.4)")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecipeType {
+    /// `bool`.
+    Bool,
+    /// `uint`: a `U256`.
+    Uint,
+    /// `int`: an `I256` (read from an ABI; recipes compare and pass it, never compute with it).
+    Int,
+    /// `address`, with where it came from.
+    Address(Provenance),
+    /// `bytes`.
+    Bytes,
+    /// `bytesN` (`bytes32` is `FixedBytes(32)`).
+    FixedBytes(u8),
+    /// `string`.
+    Text,
+    /// `asset`: native or an ERC-20 on `self.chain`, with the origin of its token address.
+    Asset(Provenance),
+    /// `quantity`: an amount in an asset's smallest units; usable as a `uint`.
+    Quantity,
+    /// `bps`: a basis-point share; usable as a `uint`.
+    Bps,
+    /// `list<T>`.
+    List(Box<Self>),
+    /// `map<K, V>`; keys are `string`, `address` or `uint`.
+    Map(Box<Self>, Box<Self>),
+    /// `tuple{…}`, with each field's name if it has one.
+    Tuple(Vec<(Option<String>, Self)>),
+    /// What `reversible()`, `permanent()`, `locked_until(t)` and `queued_exit(s)` build.
+    Reversibility,
+    /// An ABI call site whose result has this type. It is not a value: it only stands as the
+    /// `call` of a read, quote, call or verify block.
+    Call(Box<Self>),
+    /// The element type of an empty list literal; it fits any type.
+    Nothing,
+}
+
+impl RecipeType {
+    /// An `address` as an expected type; provenance is not part of assignability.
+    #[must_use]
+    pub const fn address() -> Self {
+        Self::Address(Provenance::Literal)
+    }
+
+    /// The recipe type of an ABI shape, with `provenance` on every address in it.
+    #[must_use]
+    pub fn of_shape(shape: &AbiShape, provenance: Provenance) -> Self {
+        match shape {
+            AbiShape::Scalar(scalar) => match *scalar {
+                AbiScalar::Bool => Self::Bool,
+                AbiScalar::Uint(_) => Self::Uint,
+                AbiScalar::Int(_) => Self::Int,
+                AbiScalar::Address => Self::Address(provenance),
+                AbiScalar::FixedBytes(len) => Self::FixedBytes(len),
+                AbiScalar::Bytes => Self::Bytes,
+                AbiScalar::String => Self::Text,
+            },
+            AbiShape::Tuple(components) => Self::Tuple(
+                components
+                    .iter()
+                    .map(|(name, component)| {
+                        (
+                            name.as_deref().map(String::from),
+                            Self::of_shape(component, provenance),
+                        )
+                    })
+                    .collect(),
+            ),
+            AbiShape::Array(element) | AbiShape::FixedArray(element, _) => {
+                Self::List(Box::new(Self::of_shape(element, provenance)))
+            }
+        }
+    }
+
+    /// Whether a value of this type may stand where `expected` is wanted, without conversion.
+    ///
+    /// Provenance is ignored; the numeric types `uint`, `quantity` and `bps` fit one another
+    /// (each is a `U256` at run time, and a fitting value keeps its own type, so a `uint`
+    /// never becomes a `bps`); [`RecipeType::Nothing`] fits anything; two fully named tuples
+    /// fit when they have the same field names, in any order. A fitting value keeps its own
+    /// type (so projections keep reading its own layout), and ABI encoding matches named fields
+    /// by name.
+    #[must_use]
+    pub fn fits(&self, expected: &Self) -> bool {
+        match (self, expected) {
+            (Self::Nothing, _)
+            | (Self::Address(_), Self::Address(_))
+            | (Self::Asset(_), Self::Asset(_))
+            | (Self::Uint | Self::Quantity | Self::Bps, Self::Uint | Self::Quantity | Self::Bps) => {
+                true
+            }
+            (Self::List(item), Self::List(want)) => item.fits(want),
+            (Self::Map(key, value), Self::Map(want_key, want_value)) => {
+                key.fits(want_key) && value.fits(want_value)
+            }
+            (Self::Tuple(fields), Self::Tuple(want)) => tuple_pairs(fields, want)
+                .is_some_and(|pairs| pairs.iter().all(|(field, want)| field.fits(want))),
+            _ => self == expected,
+        }
+    }
+
+    /// The type of a value that is either a `self` or an `other` value, if they are compatible.
+    ///
+    /// Two tuples unify only with the same field names in the same order: a projection reads a
+    /// field by position, so one type must describe both values' layouts.
+    #[must_use]
+    pub fn unify(&self, other: &Self) -> Option<Self> {
+        let same = match (self, other) {
+            (Self::Nothing, any) | (any, Self::Nothing) => any,
+            (Self::Call(_), _) | (_, Self::Call(_)) => return None,
+            _ if self == other => self,
+            _ => return self.unify_structure(other),
+        };
+        Some(same.clone())
+    }
+
+    /// [`RecipeType::unify`] for two different types that are not [`RecipeType::Nothing`].
+    fn unify_structure(&self, other: &Self) -> Option<Self> {
+        Some(match (self, other) {
+            (Self::Address(left), Self::Address(right)) => Self::Address(left.join(*right)),
+            (Self::Asset(left), Self::Asset(right)) => Self::Asset(left.join(*right)),
+            (Self::Uint | Self::Quantity | Self::Bps, Self::Uint | Self::Quantity | Self::Bps) => {
+                Self::Uint
+            }
+            (Self::List(left), Self::List(right)) => Self::List(Box::new(left.unify(right)?)),
+            (Self::Map(left_key, left), Self::Map(right_key, right)) => Self::Map(
+                Box::new(left_key.unify(right_key)?),
+                Box::new(left.unify(right)?),
+            ),
+            (Self::Tuple(left), Self::Tuple(right)) if left.len() == right.len() => Self::Tuple(
+                left.iter()
+                    .zip(right)
+                    .map(|((name, field), (other_name, other))| {
+                        (name == other_name).then_some(())?;
+                        Some((name.as_deref().map(String::from), field.unify(other)?))
+                    })
+                    .collect::<Option<_>>()?,
+            ),
+            _ => return None,
+        })
+    }
+
+    /// The element type of a list or the value type of a map.
+    #[must_use]
+    pub fn item(&self) -> Option<Self> {
+        match self {
+            Self::List(item) | Self::Map(_, item) => Some((**item).clone()),
+            _ => None,
+        }
+    }
+
+    /// The type of what indexes a list (`uint`) or a map (its key type).
+    #[must_use]
+    pub fn key(&self) -> Option<Self> {
+        match self {
+            Self::List(_) => Some(Self::Uint),
+            Self::Map(key, _) => Some((**key).clone()),
+            _ => None,
+        }
+    }
+
+    /// The type of a tuple's component at `position`.
+    #[must_use]
+    pub fn component(&self, position: usize) -> Option<Self> {
+        match self {
+            Self::Tuple(fields) => fields.get(position).map(|(_, field)| field.clone()),
+            _ => None,
+        }
+    }
+
+    /// The key type a map keyed by values of this type has, if any.
+    const fn as_map_key(&self) -> Option<Self> {
+        match self {
+            Self::Text => Some(Self::Text),
+            Self::Address(provenance) => Some(Self::Address(*provenance)),
+            Self::Uint | Self::Quantity | Self::Bps => Some(Self::Uint),
+            _ => None,
+        }
+    }
+
+    const fn is_numeric(&self) -> bool {
+        matches!(
+            self,
+            Self::Uint | Self::Quantity | Self::Bps | Self::Nothing
+        )
+    }
+}
+
+/// Pairs the fields of `fields` with those of `want`: by name when both are fully named (in
+/// `fields`' order), else by position with equal names.
+fn tuple_pairs<'t>(
+    fields: &'t [(Option<String>, RecipeType)],
+    want: &'t [(Option<String>, RecipeType)],
+) -> Option<Vec<(&'t RecipeType, &'t RecipeType)>> {
+    if fields.len() != want.len() {
+        return None;
+    }
+    let all_named = |list: &[(Option<String>, RecipeType)]| list.iter().all(|(n, _)| n.is_some());
+    if all_named(fields) && all_named(want) {
+        fields
+            .iter()
+            .map(|(name, field)| {
+                want.iter()
+                    .find(|(other, _)| other == name)
+                    .map(|(_, other)| (field, other))
+            })
+            .collect()
+    } else {
+        fields
+            .iter()
+            .zip(want)
+            .map(|((name, field), (other, want))| (name == other).then_some((field, want)))
+            .collect()
+    }
+}
+
+impl fmt::Display for RecipeType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bool => f.write_str("bool"),
+            Self::Uint => f.write_str("uint"),
+            Self::Int => f.write_str("int"),
+            Self::Address(_) => f.write_str("address"),
+            Self::Bytes => f.write_str("bytes"),
+            Self::FixedBytes(len) => write!(f, "bytes{len}"),
+            Self::Text => f.write_str("string"),
+            Self::Asset(_) => f.write_str("asset"),
+            Self::Quantity => f.write_str("quantity"),
+            Self::Bps => f.write_str("bps"),
+            Self::List(item) => write!(f, "list<{item}>"),
+            Self::Map(key, value) => write!(f, "map<{key}, {value}>"),
+            Self::Tuple(fields) => {
+                f.write_str("tuple{")?;
+                for (position, (name, field)) in fields.iter().enumerate() {
+                    if position > 0 {
+                        f.write_str(", ")?;
+                    }
+                    match name {
+                        Some(name) => write!(f, "{name}: {field}")?,
+                        None => write!(f, "{position}: {field}")?,
+                    }
+                }
+                f.write_str("}")
+            }
+            Self::Reversibility => f.write_str("reversibility"),
+            Self::Call(result) => write!(f, "call -> {result}"),
+            Self::Nothing => f.write_str("nothing"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The environment
+// ---------------------------------------------------------------------------------------------
+
+/// Where in a provider an expression sits; it decides which roots exist (design §3.4, §3.5).
+#[expect(clippy::exhaustive_enums, reason = "closed recipe sites")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Site {
+    /// `observe`, `import` and `valuation`: reads only.
+    Observe,
+    /// An action of this kind.
+    Action {
+        /// The action (its attribute, for `update`, is not consulted).
+        transition: TransitionKey,
+        /// Which part of the action.
+        part: ActionPart,
+    },
+    /// A venue's `eligibility` read template.
+    Eligibility,
+}
+
+/// Part of an action, for the roots that exist in one block only.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed action parts with their own roots"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActionPart {
+    /// The action body.
+    Body,
+    /// A deferred action's `settle` block: `pending.*` exists.
+    Settle,
+    /// A `yields_discovered` block: `log.*` exists.
+    YieldsDiscovered,
+}
+
+/// The functions of one contract, deployment or interface namespace, by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Namespace {
+    functions: BTreeMap<String, Vec<Arc<AbiFunction>>>,
+    unsupported: BTreeMap<String, AbiShapeError>,
+}
+
+impl Namespace {
+    /// Builds the namespace of every function of `abi`.
+    ///
+    /// A function whose parameters a recipe cannot use (a `function`-typed or `fixedMxN`
+    /// parameter) does not make the namespace unusable: it is recorded, and only a recipe that
+    /// calls a function of that name with no usable overload is refused with its error.
+    #[must_use]
+    pub fn from_abi(abi: &JsonAbi) -> Self {
+        let mut namespace = Self::default();
+        for function in abi.functions() {
+            match AbiFunction::from_function(function) {
+                Ok(function) => namespace.insert(function),
+                Err(err) => {
+                    namespace
+                        .unsupported
+                        .entry(String::from(function.name.as_str()))
+                        .or_insert(err);
+                }
+            }
+        }
+        namespace
+    }
+
+    /// Adds one function (an overload when the name exists).
+    pub fn insert(&mut self, function: AbiFunction) {
+        self.functions
+            .entry(String::from(function.name.as_str()))
+            .or_default()
+            .push(Arc::new(function));
+    }
+
+    /// The overloads of `name`.
+    #[must_use]
+    pub fn overloads(&self, name: &str) -> &[Arc<AbiFunction>] {
+        self.functions.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Why an overload of `name` could not be built, if one could not.
+    #[must_use]
+    pub fn unsupported(&self, name: &str) -> Option<&AbiShapeError> {
+        self.unsupported.get(name)
+    }
+}
+
+/// What the type checker knows about an expression's surroundings.
+///
+/// Built by the provider compiler per expression. Maps hold the types of what is visible
+/// there: `reads` holds only the reads an expression may see (earlier reads for a read's
+/// `target` and `pin`), `vars` only the vars declared before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Env {
+    /// Where the expression sits.
+    pub site: Site,
+    /// Whether `self.id` exists (bound identity).
+    pub identity: IdentityKind,
+    /// Whether `self.initial` exists.
+    pub initial: InitialPolicy,
+    /// Whether `plan.amount0` and `plan.amount1` exist.
+    pub funding: FundingMode,
+    /// `self.<attr>` types.
+    pub attrs: BTreeMap<String, RecipeType>,
+    /// `read.<name>` types.
+    pub reads: BTreeMap<String, RecipeType>,
+    /// `contract.<c>` names.
+    pub contracts: BTreeSet<String>,
+    /// `deployment.<d>` names.
+    pub deployments: BTreeSet<String>,
+    /// ABI call namespaces.
+    pub namespaces: BTreeMap<String, Namespace>,
+    /// The element type of the enclosing `for_each`, if any (`each.key` is a `string`).
+    pub each: Option<RecipeType>,
+    /// `quote.<name>` types.
+    pub quotes: BTreeMap<String, RecipeType>,
+    /// `vars.<name>` types.
+    pub vars: BTreeMap<String, RecipeType>,
+    /// `log.<field>` types of the matched event.
+    pub log: BTreeMap<String, RecipeType>,
+}
+
+impl Env {
+    /// An environment at `site` with nothing declared: derived identity, no `initial`, single
+    /// funding.
+    #[must_use]
+    pub const fn new(site: Site) -> Self {
+        Self {
+            site,
+            identity: IdentityKind::Derived,
+            initial: InitialPolicy::Refused,
+            funding: FundingMode::Single,
+            attrs: BTreeMap::new(),
+            reads: BTreeMap::new(),
+            contracts: BTreeSet::new(),
+            deployments: BTreeSet::new(),
+            namespaces: BTreeMap::new(),
+            each: None,
+            quotes: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            log: BTreeMap::new(),
+        }
+    }
+
+    const fn action(&self) -> Option<(&TransitionKey, ActionPart)> {
+        match &self.site {
+            Site::Action { transition, part } => Some((transition, *part)),
+            Site::Observe | Site::Eligibility => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The typed tree
+// ---------------------------------------------------------------------------------------------
+
+/// A type-checked recipe expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedExpr {
+    /// Its type.
+    pub ty: RecipeType,
+    /// Source span.
+    pub span: SourceSpan,
+    /// The resolved expression.
+    pub node: Node,
+}
+
+/// A resolved recipe expression.
+#[expect(clippy::exhaustive_enums, reason = "closed typed recipe forms")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Node {
+    /// A literal.
+    Literal(Literal),
+    /// A resolved root.
+    Slot(Slot),
+    /// A comprehension variable.
+    Local(String),
+    /// A tuple component, by position.
+    Field {
+        /// The tuple.
+        base: Box<TypedExpr>,
+        /// Component position.
+        position: usize,
+        /// The component's name in the tuple's type, if it has one. Evaluation checks that the
+        /// value's field at `position` has this name, so a value built in another field order
+        /// than its type fails instead of yielding the wrong field.
+        name: Option<String>,
+    },
+    /// A list element or a map value.
+    Index {
+        /// The collection.
+        base: Box<TypedExpr>,
+        /// The index or key.
+        key: Box<TypedExpr>,
+    },
+    /// `!x`.
+    Not(Box<TypedExpr>),
+    /// `a op b`.
+    Binary {
+        /// The operator.
+        op: BinaryOp,
+        /// Left operand.
+        lhs: Box<TypedExpr>,
+        /// Right operand.
+        rhs: Box<TypedExpr>,
+    },
+    /// `cond ? then : otherwise`.
+    Conditional {
+        /// The condition.
+        condition: Box<TypedExpr>,
+        /// Value when true.
+        then: Box<TypedExpr>,
+        /// Value when false.
+        otherwise: Box<TypedExpr>,
+    },
+    /// A list literal.
+    List(Vec<TypedExpr>),
+    /// A tuple literal.
+    Tuple(Vec<(Option<String>, TypedExpr)>),
+    /// A comprehension.
+    For(Box<TypedFor>),
+    /// A builtin call.
+    Builtin {
+        /// The builtin.
+        id: BuiltinId,
+        /// Its arguments, coerced to its parameters.
+        args: Vec<TypedExpr>,
+    },
+    /// An ABI call site.
+    Call {
+        /// The selected overload.
+        function: Arc<AbiFunction>,
+        /// Its arguments, coerced to its parameters.
+        args: Vec<TypedExpr>,
+    },
+    /// An implicit conversion (design §3.4 "Coercions").
+    Coerce {
+        /// The conversion.
+        coercion: Coercion,
+        /// The converted expression.
+        inner: Box<TypedExpr>,
+    },
+}
+
+/// A typed comprehension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedFor {
+    /// The key variable.
+    pub key_var: Option<String>,
+    /// The value variable.
+    pub value_var: String,
+    /// The collection iterated.
+    pub collection: TypedExpr,
+    /// The key of a map comprehension.
+    pub key: Option<TypedExpr>,
+    /// The element or value built.
+    pub value: TypedExpr,
+    /// The filter.
+    pub filter: Option<TypedExpr>,
+}
+
+/// A resolved root.
+#[expect(clippy::exhaustive_enums, reason = "closed resolved roots (§3.4)")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// `self.account`.
+    Account,
+    /// `self.chain`: the numeric chain id.
+    Chain,
+    /// `self.id`.
+    Id,
+    /// `self.initial`: `tuple{asset, amount}`.
+    Initial,
+    /// `self.<attr>`.
+    Attr(String),
+    /// `read.<name>`.
+    Read(String),
+    /// `snapshot.timestamp`.
+    Timestamp,
+    /// `snapshot.number`.
+    Number,
+    /// `contract.<c>`.
+    Contract(String),
+    /// `deployment.<d>`.
+    Deployment(String),
+    /// `each.key`.
+    EachKey,
+    /// `each.value`.
+    EachValue,
+    /// `quote.<name>`.
+    Quote(String),
+    /// `plan.<v>`.
+    Plan(PlanVar),
+    /// `vars.<name>`.
+    Var(String),
+    /// `pending.id`.
+    PendingId,
+    /// `pending.included_at`.
+    PendingIncludedAt,
+    /// `log.<field>`.
+    LogField(String),
+    /// `log.emitter`.
+    LogEmitter,
+    /// `log.origin`.
+    LogOrigin,
+    /// `pool.address`.
+    PoolAddress,
+    /// `pool.family`.
+    PoolFamily,
+}
+
+/// A plan variable (design §3.3 "Action kinds and plan variables").
+#[expect(clippy::exhaustive_enums, reason = "closed plan variables (§3.3)")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlanVar {
+    /// `plan.amount`: `create`, `increase`, `decrease`.
+    Amount,
+    /// `plan.amount0`: `create`, `increase` with `funding = clmm_pair`.
+    Amount0,
+    /// `plan.amount1`: `create`, `increase` with `funding = clmm_pair`.
+    Amount1,
+    /// `plan.coupled_increase`: `update`.
+    CoupledIncrease,
+    /// `plan.observed`: `destroy`.
+    Observed,
+    /// `plan.deadline`: every action.
+    Deadline,
+}
+
+impl PlanVar {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "amount" => Self::Amount,
+            "amount0" => Self::Amount0,
+            "amount1" => Self::Amount1,
+            "coupled_increase" => Self::CoupledIncrease,
+            "observed" => Self::Observed,
+            "deadline" => Self::Deadline,
+            _ => return None,
+        })
+    }
+
+    /// Whether an action of kind `transition` with `funding` gets this variable.
+    #[must_use]
+    pub const fn available(self, transition: &TransitionKey, funding: FundingMode) -> bool {
+        match self {
+            Self::Amount => matches!(
+                transition,
+                TransitionKey::Create | TransitionKey::Increase | TransitionKey::Decrease
+            ),
+            Self::Amount0 | Self::Amount1 => {
+                matches!(transition, TransitionKey::Create | TransitionKey::Increase)
+                    && matches!(funding, FundingMode::ClmmPair)
+            }
+            Self::CoupledIncrease => matches!(transition, TransitionKey::Update(_)),
+            Self::Observed => matches!(transition, TransitionKey::Destroy),
+            Self::Deadline => true,
+        }
+    }
+}
+
+/// An implicit conversion (design §3.4 "Coercions").
+#[expect(clippy::exhaustive_enums, reason = "closed implicit coercions (§3.4)")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Coercion {
+    /// An asset where an address is expected: its token address (a native asset is `E3101`).
+    AssetToAddress,
+    /// An address where an asset is expected: the ERC-20 at that address on `self.chain`.
+    AddressToAsset,
+    /// An address used as a key of a `string`-keyed map: its checksummed text.
+    AddressToText,
+}
+
+// ---------------------------------------------------------------------------------------------
+// The type checker
+// ---------------------------------------------------------------------------------------------
+
+/// Types `expr` in `env` (design §3.5).
+///
+/// # Errors
+///
+/// Returns the first diagnostic: an unknown root or field (`E2110`), a plan-stage value in an
+/// observe expression (`E4100`), a plan variable the action kind does not get (`E4101`), a
+/// `log` or `pending` expression outside its block (`E4102`), an unknown projection (`E3100`),
+/// a call or builtin argument that does not fit (`E3101`), an unknown ABI function (`E3002`) or
+/// any other type error (`E3107`).
+pub fn typecheck(expr: &RecipeExpr, env: &Env) -> Result<TypedExpr, Diagnostic> {
+    Checker {
+        env,
+        locals: Vec::new(),
+        abi_override: None,
+    }
+    .check(expr)
+}
+
+pub(crate) fn typecheck_with_abi(
+    expr: &RecipeExpr,
+    env: &Env,
+    name: &str,
+    abi: &Namespace,
+) -> Result<TypedExpr, Diagnostic> {
+    Checker {
+        env,
+        locals: Vec::new(),
+        abi_override: Some((name, abi)),
+    }
+    .check(expr)
+}
+
+struct Checker<'e> {
+    env: &'e Env,
+    locals: Vec<(String, RecipeType)>,
+    abi_override: Option<(&'e str, &'e Namespace)>,
+}
+
+impl Checker<'_> {
+    fn check(&mut self, expr: &RecipeExpr) -> Result<TypedExpr, Diagnostic> {
+        match expr {
+            RecipeExpr::Literal { value, span } => Ok(typed_literal(value, *span)),
+            RecipeExpr::Root { root, field, span } => self.root(*root, field, *span),
+            RecipeExpr::Local { name, span } => self.local(name, *span),
+            RecipeExpr::Field { base, name, span } => field(self.check(base)?, name, *span),
+            RecipeExpr::Position { base, index, span } => {
+                position(self.check(base)?, *index, *span)
+            }
+            RecipeExpr::Index { base, key, span } => {
+                index(self.check(base)?, self.check(key)?, *span)
+            }
+            RecipeExpr::Unary { op, operand, span } => unary(*op, self.check(operand)?, *span),
+            RecipeExpr::Binary { op, lhs, rhs, span } => {
+                binary(*op, self.check(lhs)?, self.check(rhs)?, *span)
+            }
+            RecipeExpr::Conditional {
+                condition,
+                then,
+                otherwise,
+                span,
+            } => conditional(
+                self.check(condition)?,
+                self.check(then)?,
+                self.check(otherwise)?,
+                *span,
+            ),
+            RecipeExpr::List { items, span } => list(self.checks(items)?, *span),
+            RecipeExpr::Object { fields, span } => {
+                let fields = fields
+                    .iter()
+                    .map(|(name, value)| {
+                        Ok((Some(String::from(name.as_str())), self.check(value)?))
+                    })
+                    .collect::<Result<Vec<_>, Diagnostic>>()?;
+                Ok(tuple(fields, *span))
+            }
+            RecipeExpr::For(comprehension) => self.comprehension(comprehension),
+            RecipeExpr::Builtin { id, args, span } => {
+                builtins::check(*id, self.checks(args)?, *span)
+            }
+            RecipeExpr::Call {
+                namespace,
+                function,
+                args,
+                span,
+            } => {
+                let args = self.checks(args)?;
+                self.call(namespace, function, args, *span)
+            }
+        }
+    }
+
+    fn checks(&mut self, exprs: &[RecipeExpr]) -> Result<Vec<TypedExpr>, Diagnostic> {
+        exprs.iter().map(|expr| self.check(expr)).collect()
+    }
+
+    fn local(&self, name: &str, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
+        let ty = self
+            .locals
+            .iter()
+            .rev()
+            .find(|(local, _)| local == name)
+            .map(|(_, ty)| ty.clone())
+            .ok_or_else(|| {
+                error(
+                    DiagCode::E2110,
+                    span,
+                    format!("unknown name `{name}`: not a recipe root or a `for` variable"),
+                )
+            })?;
+        Ok(TypedExpr {
+            ty,
+            span,
+            node: Node::Local(String::from(name)),
+        })
+    }
+
+    fn root(&self, root: Root, field: &str, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
+        let env = self.env;
+        let unknown = || unknown_field(root, field, span);
+        let named = |map: &BTreeMap<String, RecipeType>, slot: fn(String) -> Slot| {
+            declared(map, field)
+                .map(|ty| (slot(String::from(field)), ty))
+                .ok_or_else(unknown)
+        };
+        if env.site == Site::Eligibility
+            && matches!(root, Root::SelfRef | Root::Read | Root::Each | Root::Vars)
+        {
+            return Err(error(
+                DiagCode::E2110,
+                span,
+                format!(
+                    "`{}` does not exist in a venue's `eligibility`; it sees `pool`, `contract`, `deployment` and `snapshot`",
+                    root.keyword()
+                ),
+            ));
+        }
+        let (slot, ty) = match root {
+            Root::SelfRef => self.self_field(field).ok_or_else(unknown)?,
+            Root::Read => named(&env.reads, Slot::Read)?,
+            Root::Snapshot => match field {
+                "timestamp" => (Slot::Timestamp, RecipeType::Uint),
+                "number" => (Slot::Number, RecipeType::Uint),
+                _ => return Err(unknown()),
+            },
+            Root::Contract | Root::Deployment => {
+                let (declared, slot): (_, fn(String) -> Slot) = if root == Root::Contract {
+                    (&env.contracts, Slot::Contract)
+                } else {
+                    (&env.deployments, Slot::Deployment)
+                };
+                if !declared.contains(field) {
+                    return Err(unknown());
+                }
+                (
+                    slot(String::from(field)),
+                    RecipeType::Address(Provenance::Contract),
+                )
+            }
+            Root::Each => match (&env.each, field) {
+                (Some(_), "key") => (Slot::EachKey, RecipeType::Text),
+                (Some(value), "value") => (Slot::EachValue, value.clone()),
+                (Some(_), _) => return Err(unknown()),
+                (None, _) => {
+                    return Err(error(
+                        DiagCode::E2110,
+                        span,
+                        "`each` exists only inside a block with `for_each`",
+                    ));
+                }
+            },
+            Root::Quote | Root::Plan => self.plan_stage(root, field, span)?,
+            Root::Vars => named(&env.vars, Slot::Var)?,
+            Root::Pending => self.pending_root(field, span)?,
+            Root::Log => self.log_root(field, span)?,
+            Root::Pool => self.pool_root(field, span)?,
+        };
+        Ok(TypedExpr {
+            ty,
+            span,
+            node: Node::Slot(slot),
+        })
+    }
+
+    /// `pending.id` and `pending.included_at`: a deferred action's `settle` block only.
+    fn pending_root(
+        &self,
+        field: &str,
+        span: SourceSpan,
+    ) -> Result<(Slot, RecipeType), Diagnostic> {
+        let Some((_, ActionPart::Settle)) = self.env.action() else {
+            return Err(error(
+                DiagCode::E4102,
+                span,
+                "`pending` exists only inside a `settle` block",
+            ));
+        };
+        match field {
+            "id" => Ok((Slot::PendingId, RecipeType::Uint)),
+            "included_at" => Ok((Slot::PendingIncludedAt, RecipeType::Uint)),
+            _ => Err(unknown_field(Root::Pending, field, span)),
+        }
+    }
+
+    /// `log.<field>`, `log.emitter` and `log.origin`: a `yields_discovered` block only.
+    fn log_root(&self, field: &str, span: SourceSpan) -> Result<(Slot, RecipeType), Diagnostic> {
+        let Some((_, ActionPart::YieldsDiscovered)) = self.env.action() else {
+            return Err(error(
+                DiagCode::E4102,
+                span,
+                "`log` exists only inside a `yields_discovered` block",
+            ));
+        };
+        match field {
+            "emitter" => Ok((Slot::LogEmitter, RecipeType::Address(Provenance::Event))),
+            "origin" => Ok((Slot::LogOrigin, RecipeType::Text)),
+            _ => declared(&self.env.log, field)
+                .map(|ty| (Slot::LogField(String::from(field)), ty))
+                .ok_or_else(|| unknown_field(Root::Log, field, span)),
+        }
+    }
+
+    /// `pool.address` and `pool.family`: a venue's `eligibility` only.
+    fn pool_root(&self, field: &str, span: SourceSpan) -> Result<(Slot, RecipeType), Diagnostic> {
+        if self.env.site != Site::Eligibility {
+            return Err(error(
+                DiagCode::E2110,
+                span,
+                "`pool` exists only in a venue's `eligibility`",
+            ));
+        }
+        match field {
+            "address" => Ok((
+                Slot::PoolAddress,
+                RecipeType::Address(Provenance::Candidate),
+            )),
+            "family" => Ok((Slot::PoolFamily, RecipeType::Text)),
+            _ => Err(unknown_field(Root::Pool, field, span)),
+        }
+    }
+
+    fn self_field(&self, field: &str) -> Option<(Slot, RecipeType)> {
+        let env = self.env;
+        Some(match field {
+            "account" => (Slot::Account, RecipeType::Address(Provenance::Holder)),
+            "chain" => (Slot::Chain, RecipeType::Uint),
+            "id" => match env.identity {
+                IdentityKind::Bound => (Slot::Id, RecipeType::Uint),
+                IdentityKind::Derived => return None,
+            },
+            "initial" => match env.initial {
+                InitialPolicy::Accepted => (
+                    Slot::Initial,
+                    RecipeType::Tuple(vec![
+                        (
+                            Some(String::from("asset")),
+                            RecipeType::Asset(Provenance::Asset),
+                        ),
+                        (Some(String::from("amount")), RecipeType::Quantity),
+                    ]),
+                ),
+                InitialPolicy::Refused => return None,
+            },
+            attr => (Slot::Attr(String::from(attr)), declared(&env.attrs, attr)?),
+        })
+    }
+
+    fn plan_stage(
+        &self,
+        root: Root,
+        field: &str,
+        span: SourceSpan,
+    ) -> Result<(Slot, RecipeType), Diagnostic> {
+        let env = self.env;
+        let Some((transition, _)) = env.action() else {
+            return Err(error(
+                DiagCode::E4100,
+                span,
+                format!(
+                    "`{}.{field}` is a plan-stage value; an observe expression sees reads only",
+                    root.keyword()
+                ),
+            ));
+        };
+        if root == Root::Quote {
+            return declared(&env.quotes, field)
+                .map(|ty| (Slot::Quote(String::from(field)), ty))
+                .ok_or_else(|| {
+                    error(
+                        DiagCode::E2110,
+                        span,
+                        format!("unknown `quote.{field}` here"),
+                    )
+                });
+        }
+        let var = PlanVar::from_name(field).ok_or_else(|| {
+            error(
+                DiagCode::E2110,
+                span,
+                format!("unknown plan variable `plan.{field}`"),
+            )
+        })?;
+        if !var.available(transition, env.funding) {
+            return Err(error(
+                DiagCode::E4101,
+                span,
+                format!("`plan.{field}` is not available to this action kind"),
+            ));
+        }
+        Ok((Slot::Plan(var), RecipeType::Uint))
+    }
+
+    fn comprehension(&mut self, c: &Comprehension) -> Result<TypedExpr, Diagnostic> {
+        let collection = self.check(&c.collection)?;
+        let (Some(key_ty), Some(value_ty)) = (collection.ty.key(), collection.ty.item()) else {
+            return Err(type_error(
+                collection.span,
+                format!("`for` iterates a list or a map, not `{}`", collection.ty),
+            ));
+        };
+        let depth = self.locals.len();
+        if let Some(key_var) = &c.key_var {
+            self.locals.push((String::from(key_var.as_str()), key_ty));
+        }
+        self.locals
+            .push((String::from(c.value_var.as_str()), value_ty));
+        let body = self.comprehension_body(c);
+        self.locals.truncate(depth);
+        let (key, value, filter) = body?;
+        let item = Box::new(value.ty.clone());
+        let ty = match &key {
+            Some(key) => RecipeType::Map(
+                Box::new(key.ty.as_map_key().ok_or_else(|| {
+                    type_error(
+                        key.span,
+                        format!("a map key is a string, address or uint, not `{}`", key.ty),
+                    )
+                })?),
+                item,
+            ),
+            None => RecipeType::List(item),
+        };
+        Ok(TypedExpr {
+            ty,
+            span: c.span,
+            node: Node::For(Box::new(TypedFor {
+                key_var: c.key_var.as_deref().map(String::from),
+                value_var: String::from(c.value_var.as_str()),
+                collection,
+                key,
+                value,
+                filter,
+            })),
+        })
+    }
+
+    fn comprehension_body(
+        &mut self,
+        c: &Comprehension,
+    ) -> Result<(Option<TypedExpr>, TypedExpr, Option<TypedExpr>), Diagnostic> {
+        let key = c.key.as_ref().map(|key| self.check(key)).transpose()?;
+        let value = self.check(&c.value)?;
+        let filter = c
+            .filter
+            .as_ref()
+            .map(|filter| {
+                self.check(filter)
+                    .and_then(|filter| expect_bool(filter, "a `for` filter"))
+            })
+            .transpose()?;
+        Ok((key, value, filter))
+    }
+
+    fn call(
+        &self,
+        namespace: &str,
+        function: &str,
+        args: Vec<TypedExpr>,
+        span: SourceSpan,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let functions = match self.abi_override {
+            Some((name, abi)) if name == namespace => Some(abi),
+            Some(_) => None,
+            None => self.env.namespaces.get(namespace),
+        }
+        .ok_or_else(|| {
+            error(
+                DiagCode::E2110,
+                span,
+                format!("unknown namespace `{namespace}`"),
+            )
+        })?;
+        let overloads = functions.overloads(function);
+        if overloads.is_empty() {
+            return Err(functions.unsupported(function).map_or_else(
+                || {
+                    error(
+                        DiagCode::E3002,
+                        span,
+                        format!("`{namespace}` has no function `{function}`"),
+                    )
+                },
+                |err| {
+                    error(
+                        err.diag_code(),
+                        span,
+                        format!("`{namespace}::{function}` cannot be called from a recipe: {err}"),
+                    )
+                },
+            ));
+        }
+        let candidates: Vec<&Arc<AbiFunction>> = overloads
+            .iter()
+            .filter(|candidate| accepts(candidate, &args))
+            .collect();
+        let selected = match candidates.as_slice() {
+            [selected] => *selected,
+            [] => {
+                return Err(error(
+                    DiagCode::E3101,
+                    span,
+                    format!(
+                        "no overload of `{namespace}::{function}` accepts ({})",
+                        args.iter()
+                            .map(|arg| arg.ty.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ));
+            }
+            _ => {
+                return Err(error(
+                    DiagCode::E3101,
+                    span,
+                    format!(
+                        "ambiguous call: several overloads of `{namespace}::{function}` accept these arguments"
+                    ),
+                ));
+            }
+        };
+        let AbiShape::Tuple(params) = &selected.inputs else {
+            return Err(type_error(span, "function parameters are not a tuple"));
+        };
+        let args = params
+            .iter()
+            .zip(args)
+            .map(|((_, param), arg)| {
+                coerce(
+                    arg,
+                    &RecipeType::of_shape(param, Provenance::PinnedRead),
+                    DiagCode::E3101,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = RecipeType::of_shape(
+            output_value_shape(&selected.outputs),
+            Provenance::PinnedRead,
+        );
+        Ok(TypedExpr {
+            ty: RecipeType::Call(Box::new(result)),
+            span,
+            node: Node::Call {
+                function: Arc::clone(selected),
+                args,
+            },
+        })
+    }
+}
+
+/// Whether `function` takes `args`, with the implicit coercions.
+fn accepts(function: &AbiFunction, args: &[TypedExpr]) -> bool {
+    match &function.inputs {
+        AbiShape::Tuple(params) => {
+            params.len() == args.len()
+                && params.iter().zip(args).all(|((_, param), arg)| {
+                    can_coerce(arg, &RecipeType::of_shape(param, Provenance::PinnedRead))
+                })
+        }
+        AbiShape::Scalar(_) | AbiShape::Array(_) | AbiShape::FixedArray(..) => false,
+    }
+}
+
+fn typed_literal(value: &Literal, span: SourceSpan) -> TypedExpr {
+    let (ty, value) = match value {
+        Literal::Bool(flag) => (RecipeType::Bool, Literal::Bool(*flag)),
+        Literal::Uint(number) => (RecipeType::Uint, Literal::Uint(*number)),
+        Literal::Text(text) => (RecipeType::Text, Literal::Text(String::from(text.as_str()))),
+        Literal::Address(address) => (
+            RecipeType::Address(Provenance::Literal),
+            Literal::Address(*address),
+        ),
+    };
+    TypedExpr {
+        ty,
+        span,
+        node: Node::Literal(value),
+    }
+}
+
+fn field(base: TypedExpr, name: &str, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
+    let found = match &base.ty {
+        RecipeType::Tuple(fields) => fields
+            .iter()
+            .position(|(field, _)| field.as_deref() == Some(name)),
+        _ => None,
+    };
+    let Some(position) = found else {
+        return Err(error(
+            DiagCode::E3100,
+            span,
+            format!("`{}` has no field `{name}`", base.ty),
+        ));
+    };
+    component(base, position, span)
+}
+
+fn position(base: TypedExpr, index: u32, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
+    let position = usize::try_from(index).unwrap_or(usize::MAX);
+    match &base.ty {
+        RecipeType::Tuple(fields) if position < fields.len() => component(base, position, span),
+        _ => Err(error(
+            DiagCode::E3100,
+            span,
+            format!("`{}` has no component {index}", base.ty),
+        )),
+    }
+}
+
+/// The `position`th component of the tuple `base` (the caller checked it exists).
+fn component(base: TypedExpr, position: usize, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
+    let missing = || error(DiagCode::E3100, span, "no such component");
+    let RecipeType::Tuple(fields) = &base.ty else {
+        return Err(missing());
+    };
+    let name = fields
+        .get(position)
+        .ok_or_else(missing)?
+        .0
+        .as_deref()
+        .map(String::from);
+    let ty = base.ty.component(position).ok_or_else(missing)?;
+    Ok(TypedExpr {
+        ty,
+        span,
+        node: Node::Field {
+            base: Box::new(base),
+            position,
+            name,
+        },
+    })
+}
+
+fn index(base: TypedExpr, key: TypedExpr, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
+    let key = match &base.ty {
+        RecipeType::List(_) => coerce(key, &RecipeType::Uint, DiagCode::E3107)?,
+        RecipeType::Map(key_ty, _) => map_key(key, key_ty)?,
+        RecipeType::Tuple(_) => {
+            let Node::Literal(Literal::Uint(index)) = key.node else {
+                return Err(type_error(
+                    key.span,
+                    "a tuple is indexed by a constant position",
+                ));
+            };
+            let index = u32::try_from(index).unwrap_or(u32::MAX);
+            return position(base, index, span);
+        }
+        other => {
+            return Err(type_error(
+                base.span,
+                format!("`{other}` cannot be indexed"),
+            ));
+        }
+    };
+    let ty = base
+        .ty
+        .item()
+        .ok_or_else(|| type_error(base.span, format!("`{}` cannot be indexed", base.ty)))?;
+    Ok(TypedExpr {
+        ty,
+        span,
+        node: Node::Index {
+            base: Box::new(base),
+            key: Box::new(key),
+        },
+    })
+}
+
+/// Coerces `key` to a key of a map keyed by `key_ty`: an address indexes a `string`-keyed map
+/// by its checksummed text (design §3.4 "Coercions").
+fn map_key(key: TypedExpr, key_ty: &RecipeType) -> Result<TypedExpr, Diagnostic> {
+    match (&key.ty, key_ty) {
+        (RecipeType::Address(_), RecipeType::Text) => Ok(TypedExpr {
+            ty: RecipeType::Text,
+            span: key.span,
+            node: Node::Coerce {
+                coercion: Coercion::AddressToText,
+                inner: Box::new(key),
+            },
+        }),
+        _ => coerce(key, key_ty, DiagCode::E3107),
+    }
+}
+
+fn unary(op: UnaryOp, operand: TypedExpr, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
+    match op {
+        UnaryOp::Not => Ok(TypedExpr {
+            ty: RecipeType::Bool,
+            span,
+            node: Node::Not(Box::new(expect_bool(operand, "`!`")?)),
+        }),
+        UnaryOp::Neg => Err(type_error(
+            span,
+            "recipe integers are unsigned; unary `-` is not supported",
+        )),
+    }
+}
+
+fn binary(
+    op: BinaryOp,
+    lhs: TypedExpr,
+    rhs: TypedExpr,
+    span: SourceSpan,
+) -> Result<TypedExpr, Diagnostic> {
+    let (lhs, rhs, ty) = match op {
+        BinaryOp::And | BinaryOp::Or => (
+            expect_bool(lhs, op.symbol())?,
+            expect_bool(rhs, op.symbol())?,
+            RecipeType::Bool,
+        ),
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+            (numeric(lhs, op)?, numeric(rhs, op)?, RecipeType::Uint)
+        }
+        BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
+            if lhs.ty == RecipeType::Int && rhs.ty == RecipeType::Int {
+                (lhs, rhs, RecipeType::Bool)
+            } else {
+                (numeric(lhs, op)?, numeric(rhs, op)?, RecipeType::Bool)
+            }
+        }
+        BinaryOp::Eq | BinaryOp::NotEq => {
+            let (lhs, rhs) = comparable(lhs, rhs, op)?;
+            (lhs, rhs, RecipeType::Bool)
+        }
+    };
+    Ok(TypedExpr {
+        ty,
+        span,
+        node: Node::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        },
+    })
+}
+
+fn numeric(operand: TypedExpr, op: BinaryOp) -> Result<TypedExpr, Diagnostic> {
+    if operand.ty.is_numeric() || can_coerce(&operand, &RecipeType::Uint) {
+        return coerce(operand, &RecipeType::Uint, DiagCode::E3107);
+    }
+    Err(type_error(
+        operand.span,
+        format!(
+            "`{}` needs uint operands, not `{}`",
+            op.symbol(),
+            operand.ty
+        ),
+    ))
+}
+
+/// Makes the operands of `==` or `!=` the same scalar type.
+fn comparable(
+    lhs: TypedExpr,
+    rhs: TypedExpr,
+    op: BinaryOp,
+) -> Result<(TypedExpr, TypedExpr), Diagnostic> {
+    let scalar = |ty: &RecipeType| {
+        !matches!(
+            ty,
+            RecipeType::List(_)
+                | RecipeType::Map(..)
+                | RecipeType::Tuple(_)
+                | RecipeType::Call(_)
+                | RecipeType::Reversibility
+                | RecipeType::Nothing
+        )
+    };
+    if scalar(&lhs.ty) && scalar(&rhs.ty) {
+        if lhs.ty.fits(&rhs.ty) || rhs.ty.fits(&lhs.ty) {
+            return Ok((lhs, rhs));
+        }
+        // An asset meets an address as an asset, in either order, so a native asset compares
+        // unequal instead of failing to convert.
+        if let (RecipeType::Address(_), RecipeType::Asset(provenance)) = (&lhs.ty, &rhs.ty) {
+            let lhs = coerce(lhs, &RecipeType::Asset(*provenance), DiagCode::E3107)?;
+            return Ok((lhs, rhs));
+        }
+        if can_coerce(&rhs, &lhs.ty) {
+            let rhs = coerce(rhs, &lhs.ty, DiagCode::E3107)?;
+            return Ok((lhs, rhs));
+        }
+        if can_coerce(&lhs, &rhs.ty) {
+            let lhs = coerce(lhs, &rhs.ty, DiagCode::E3107)?;
+            return Ok((lhs, rhs));
+        }
+    }
+    Err(type_error(
+        lhs.span,
+        format!("cannot compare `{}` {} `{}`", lhs.ty, op.symbol(), rhs.ty),
+    ))
+}
+
+fn conditional(
+    condition: TypedExpr,
+    then: TypedExpr,
+    otherwise: TypedExpr,
+    span: SourceSpan,
+) -> Result<TypedExpr, Diagnostic> {
+    let condition = expect_bool(condition, "a condition")?;
+    let ty = then.ty.unify(&otherwise.ty).ok_or_else(|| {
+        type_error(
+            span,
+            format!(
+                "the branches have different types: `{}` and `{}`",
+                then.ty, otherwise.ty
+            ),
+        )
+    })?;
+    Ok(TypedExpr {
+        ty,
+        span,
+        node: Node::Conditional {
+            condition: Box::new(condition),
+            then: Box::new(then),
+            otherwise: Box::new(otherwise),
+        },
+    })
+}
+
+fn list(items: Vec<TypedExpr>, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
+    let mut element = RecipeType::Nothing;
+    for item in &items {
+        element = element.unify(&item.ty).ok_or_else(|| {
+            type_error(
+                item.span,
+                format!("a list element of type `{}` among `{element}`", item.ty),
+            )
+        })?;
+    }
+    Ok(TypedExpr {
+        ty: RecipeType::List(Box::new(element)),
+        span,
+        node: Node::List(items),
+    })
+}
+
+fn tuple(fields: Vec<(Option<String>, TypedExpr)>, span: SourceSpan) -> TypedExpr {
+    let ty = RecipeType::Tuple(
+        fields
+            .iter()
+            .map(|(name, field)| (name.as_deref().map(String::from), field.ty.clone()))
+            .collect(),
+    );
+    TypedExpr {
+        ty,
+        span,
+        node: Node::Tuple(fields),
+    }
+}
+
+fn expect_bool(expr: TypedExpr, what: &str) -> Result<TypedExpr, Diagnostic> {
+    if expr.ty == RecipeType::Bool {
+        return Ok(expr);
+    }
+    Err(type_error(
+        expr.span,
+        format!("{what} needs a bool, not `{}`", expr.ty),
+    ))
+}
+
+/// Whether [`coerce`] turns `expr` into a `target`.
+fn can_coerce(expr: &TypedExpr, target: &RecipeType) -> bool {
+    if expr.ty.fits(target) {
+        return true;
+    }
+    match (&expr.node, &expr.ty, target) {
+        (_, RecipeType::Asset(_), RecipeType::Address(_))
+        | (_, RecipeType::Address(_), RecipeType::Asset(_)) => true,
+        (Node::Literal(Literal::Text(text)), _, RecipeType::Uint | RecipeType::Quantity) => {
+            decimal(text).is_some()
+        }
+        (Node::List(items), _, RecipeType::List(item)) => {
+            items.iter().all(|element| can_coerce(element, item))
+        }
+        (Node::Tuple(fields), _, RecipeType::Tuple(want)) => literal_fields(fields, want)
+            .is_some_and(|pairs| {
+                pairs.iter().all(|(position, want)| {
+                    fields
+                        .get(*position)
+                        .is_some_and(|(_, field)| can_coerce(field, want))
+                })
+            }),
+        _ => false,
+    }
+}
+
+/// Pairs each field `want` names with the position of the literal field of that name; `None`
+/// unless the names match exactly (every wanted field present, nothing extra).
+fn literal_fields<'w>(
+    fields: &[(Option<String>, TypedExpr)],
+    want: &'w [(Option<String>, RecipeType)],
+) -> Option<Vec<(usize, &'w RecipeType)>> {
+    if fields.len() != want.len() {
+        return None;
+    }
+    want.iter()
+        .map(|(name, want)| {
+            let name = name.as_deref()?;
+            fields
+                .iter()
+                .position(|(field, _)| field.as_deref() == Some(name))
+                .map(|position| (position, want))
+        })
+        .collect()
+}
+
+/// Inserts the implicit conversions that make `expr` a `target` (design §3.4 "Coercions"):
+/// asset and address in either direction, a decimal string literal to a `uint`, and list and
+/// tuple literals element by element (tuple fields by name). Anything else is refused with
+/// `code`.
+fn coerce(expr: TypedExpr, target: &RecipeType, code: DiagCode) -> Result<TypedExpr, Diagnostic> {
+    if expr.ty.fits(target) {
+        return Ok(expr);
+    }
+    if !can_coerce(&expr, target) {
+        return Err(error(
+            code,
+            expr.span,
+            format!("expected `{target}`, found `{}`", expr.ty),
+        ));
+    }
+    let span = expr.span;
+    match (expr.node, target) {
+        (Node::Literal(Literal::Text(text)), RecipeType::Uint | RecipeType::Quantity) => {
+            let number = decimal(&text).ok_or_else(|| {
+                error(
+                    code,
+                    span,
+                    format!("`{text}` is not canonical decimal text"),
+                )
+            })?;
+            Ok(TypedExpr {
+                ty: RecipeType::Uint,
+                span,
+                node: Node::Literal(Literal::Uint(number)),
+            })
+        }
+        (Node::List(items), RecipeType::List(item)) => list(
+            items
+                .into_iter()
+                .map(|element| coerce(element, item, code))
+                .collect::<Result<_, _>>()?,
+            span,
+        ),
+        (Node::Tuple(fields), RecipeType::Tuple(want)) => {
+            let order = literal_fields(&fields, want)
+                .ok_or_else(|| error(code, span, format!("expected `{target}`")))?;
+            let mut slots: Vec<Option<(Option<String>, TypedExpr)>> =
+                fields.into_iter().map(Some).collect();
+            let fields = order
+                .into_iter()
+                .filter_map(|(position, want)| {
+                    let (name, field) = slots.get_mut(position)?.take()?;
+                    Some(coerce(field, want, code).map(|field| (name, field)))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(tuple(fields, span))
+        }
+        (node, _) => {
+            let inner = TypedExpr {
+                ty: expr.ty,
+                span,
+                node,
+            };
+            let (coercion, ty) = match inner.ty {
+                RecipeType::Asset(provenance) => {
+                    (Coercion::AssetToAddress, RecipeType::Address(provenance))
+                }
+                RecipeType::Address(provenance) => {
+                    (Coercion::AddressToAsset, RecipeType::Asset(provenance))
+                }
+                _ => return Ok(inner),
+            };
+            Ok(TypedExpr {
+                ty,
+                span,
+                node: Node::Coerce {
+                    coercion,
+                    inner: Box::new(inner),
+                },
+            })
+        }
+    }
+}
+
+/// Parses canonical decimal text ([`canonical_digits`]) into a `U256`.
+fn decimal(text: &str) -> Option<U256> {
+    U256::from_str_radix(canonical_digits(text)?, 10).ok()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Address provenance of call arguments
+// ---------------------------------------------------------------------------------------------
+
+/// Refuses an address argument of `call` whose origin is not proven (design §3.5 "Address
+/// provenance", DD-44, `E3108`).
+///
+/// Every address in the arguments must come from the holder, a pinned contract, a pinned read,
+/// `zero_address()` or an asset's token. An argument whose path is in `recipients` (the
+/// `arg(…)` paths of the call's `bound "recipient"` blocks) is exempt: the bound itself checks
+/// it against the declared recipient. List literal elements have exact paths
+/// (`params[0].recipient`); elements of a computed list never match an exempt index.
+///
+/// # Errors
+///
+/// Returns `E3108` naming the first unproven address, or `E3107` if `call` is not a call site.
+pub fn check_call_provenance(call: &TypedExpr, recipients: &[ArgPath]) -> Result<(), Diagnostic> {
+    let Node::Call { function, args } = &call.node else {
+        return Err(type_error(call.span, "an ABI call is expected here"));
+    };
+    let AbiShape::Tuple(params) = &function.inputs else {
+        return Err(type_error(call.span, "function parameters are not a tuple"));
+    };
+    for (position, ((name, _), arg)) in params.iter().zip(args).enumerate() {
+        let first = name
+            .as_deref()
+            .map_or(PathStep::Index(Some(position)), |name| {
+                PathStep::Field(String::from(name))
+            });
+        let mut path = vec![first];
+        check_arg(arg, &mut path, recipients)?;
+    }
+    Ok(())
+}
+
+/// One step of an argument path; `Index(None)` is an element of a computed list.
+#[derive(Debug)]
+enum PathStep {
+    Field(String),
+    Index(Option<usize>),
+}
+
+fn check_arg(
+    arg: &TypedExpr,
+    path: &mut Vec<PathStep>,
+    recipients: &[ArgPath],
+) -> Result<(), Diagnostic> {
+    match &arg.node {
+        Node::List(items) => items.iter().enumerate().try_for_each(|(index, item)| {
+            path.push(PathStep::Index(Some(index)));
+            let result = check_arg(item, path, recipients);
+            path.pop();
+            result
+        }),
+        Node::Tuple(fields) => {
+            fields
+                .iter()
+                .enumerate()
+                .try_for_each(|(position, (name, field))| {
+                    path.push(
+                        name.as_deref()
+                            .map_or(PathStep::Index(Some(position)), |name| {
+                                PathStep::Field(String::from(name))
+                            }),
+                    );
+                    let result = check_arg(field, path, recipients);
+                    path.pop();
+                    result
+                })
+        }
+        _ => check_type(&arg.ty, path, arg.span, recipients),
+    }
+}
+
+fn check_type(
+    ty: &RecipeType,
+    path: &mut Vec<PathStep>,
+    span: SourceSpan,
+    recipients: &[ArgPath],
+) -> Result<(), Diagnostic> {
+    match ty {
+        RecipeType::Address(provenance)
+            if !provenance.is_proven()
+                && !recipients.iter().any(|exempt| matches_path(exempt, path)) =>
+        {
+            Err(error(
+                DiagCode::E3108,
+                span,
+                format!(
+                    "argument `{}` is {}; a call takes only the holder, a pinned contract, a pinned read, zero_address() or a declared recipient",
+                    render_path(path),
+                    provenance.describe()
+                ),
+            ))
+        }
+        RecipeType::List(item) => {
+            path.push(PathStep::Index(None));
+            let result = check_type(item, path, span, recipients);
+            path.pop();
+            result
+        }
+        RecipeType::Tuple(fields) => {
+            fields
+                .iter()
+                .enumerate()
+                .try_for_each(|(position, (name, field))| {
+                    path.push(
+                        name.as_deref()
+                            .map_or(PathStep::Index(Some(position)), |name| {
+                                PathStep::Field(String::from(name))
+                            }),
+                    );
+                    let result = check_type(field, path, span, recipients);
+                    path.pop();
+                    result
+                })
+        }
+        _ => Ok(()),
+    }
+}
+
+fn matches_path(exempt: &ArgPath, path: &[PathStep]) -> bool {
+    let mut steps = exempt.steps();
+    path.iter().all(|step| match (step, steps.next()) {
+        (PathStep::Field(name), Some(ArgStep::Field(exempt))) => name == exempt,
+        (PathStep::Index(Some(index)), Some(ArgStep::Index(exempt))) => {
+            u32::try_from(*index).is_ok_and(|index| index == exempt)
+        }
+        _ => false,
+    }) && steps.next().is_none()
+}
+
+fn render_path(path: &[PathStep]) -> String {
+    let mut out = String::new();
+    for step in path {
+        match step {
+            PathStep::Field(name) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(name);
+            }
+            PathStep::Index(Some(index)) => {
+                out.push('[');
+                out.push_str(&index.to_string());
+                out.push(']');
+            }
+            PathStep::Index(None) => out.push_str("[*]"),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------------------------
+
+/// `E2110` for a field `root` does not have here.
+fn unknown_field(root: Root, field: &str, span: SourceSpan) -> Diagnostic {
+    error(
+        DiagCode::E2110,
+        span,
+        format!("unknown `{}.{field}` here", root.keyword()),
+    )
+}
+
+/// The type `map` declares for `name`.
+fn declared(map: &BTreeMap<String, RecipeType>, name: &str) -> Option<RecipeType> {
+    map.get(name).cloned()
+}
+
+fn error(code: DiagCode, span: SourceSpan, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(code, message).with_span(span)
+}
+
+fn type_error(span: SourceSpan, message: impl Into<String>) -> Diagnostic {
+    error(DiagCode::E3107, span, message)
+}
+
+#[cfg(test)]
+mod typecheck {
+    //! Type checker tests (task 15.2): every root of §3.4 positive and negative, every
+    //! coercion positive and negative, `E3107`, and address provenance (`E3108`).
+
+    use alloy_primitives::address;
+    use hpm_domain::SourceFile;
+    use hpm_execution_ir::model::AttrName;
+
+    use super::*;
+    use crate::parser::parse_source;
+
+    /// A pool-shaped namespace: a reserve view and two value-moving calls.
+    const POOL_ABI: &str = r#"[
+        { "type": "function", "name": "getReserveData", "stateMutability": "view",
+          "inputs": [{ "name": "asset", "type": "address" }],
+          "outputs": [{ "name": "", "type": "tuple", "components": [
+              { "name": "liquidityIndex", "type": "uint128" },
+              { "name": "receiptTokenAddress", "type": "address" } ] }] },
+        { "type": "function", "name": "supply", "stateMutability": "nonpayable",
+          "inputs": [{ "name": "asset", "type": "address" }, { "name": "amount", "type": "uint256" },
+                     { "name": "onBehalfOf", "type": "address" }, { "name": "referralCode", "type": "uint16" }],
+          "outputs": [] },
+        { "type": "function", "name": "withdraw", "stateMutability": "nonpayable",
+          "inputs": [{ "name": "asset", "type": "address" }, { "name": "amount", "type": "uint256" },
+                     { "name": "to", "type": "address" }],
+          "outputs": [{ "name": "", "type": "uint256" }] }
+    ]"#;
+
+    /// An ERC-20-shaped namespace with an overloaded `transfer`.
+    const TOKEN_ABI: &str = r#"[
+        { "type": "function", "name": "balanceOf", "stateMutability": "view",
+          "inputs": [{ "name": "account", "type": "address" }],
+          "outputs": [{ "name": "", "type": "uint256" }] },
+        { "type": "function", "name": "transfer", "stateMutability": "nonpayable",
+          "inputs": [{ "name": "to", "type": "address" }, { "name": "amount", "type": "uint256" }],
+          "outputs": [{ "name": "", "type": "bool" }] },
+        { "type": "function", "name": "transfer", "stateMutability": "nonpayable",
+          "inputs": [{ "name": "to", "type": "address" }, { "name": "amount", "type": "uint256" },
+                     { "name": "memo", "type": "bytes" }],
+          "outputs": [{ "name": "", "type": "bool" }] }
+    ]"#;
+
+    /// A call taking a tuple array.
+    const ALLOCATOR_ABI: &str = r#"[
+        { "type": "function", "name": "allocate", "stateMutability": "nonpayable",
+          "inputs": [
+              { "name": "id", "type": "uint256" },
+              { "name": "params", "type": "tuple[]", "components": [
+                  { "name": "chainId", "type": "uint256" },
+                  { "name": "recipient", "type": "address" },
+                  { "name": "data", "type": "bytes" } ] },
+              { "name": "small", "type": "uint8" } ],
+          "outputs": [] }
+    ]"#;
+
+    pub(in crate::recipe) const HOLDER: Address =
+        address!("0x1111111111111111111111111111111111111111");
+    pub(in crate::recipe) const TOKEN: Address =
+        address!("0x2222222222222222222222222222222222222222");
+    pub(in crate::recipe) const POOL: Address =
+        address!("0x3333333333333333333333333333333333333333");
+
+    /// Parses one HCL expression and lowers it.
+    pub(in crate::recipe) fn parse(expr: &str) -> Result<RecipeExpr, Diagnostic> {
+        let source = SourceFile::new(FileId(0), "recipe.hcl", format!("x = {expr}\n"))
+            .map_err(|err| Diagnostic::new(DiagCode::E8003, err.to_string()))?;
+        let parsed = parse_source(&source);
+        if let Some(diag) = parsed.diagnostics.diagnostics.into_iter().next() {
+            return Err(diag);
+        }
+        let attr = parsed
+            .arena
+            .top_attrs
+            .first()
+            .and_then(|id| parsed.arena.get_attr(*id))
+            .ok_or_else(|| Diagnostic::new(DiagCode::E0001, "no attribute"))?;
+        lower(&parsed.arena, attr.value)
+    }
+
+    fn namespace(abi: &str) -> Namespace {
+        Namespace::from_abi(&serde_json::from_str(abi).expect("ABI parses"))
+    }
+
+    fn named_tuple(fields: Vec<(&str, RecipeType)>) -> RecipeType {
+        RecipeType::Tuple(
+            fields
+                .into_iter()
+                .map(|(name, ty)| (Some(String::from(name)), ty))
+                .collect(),
+        )
+    }
+
+    /// An environment declaring one of everything the tests use.
+    pub(in crate::recipe) fn env(site: Site) -> Env {
+        let mut env = Env::new(site);
+        env.attrs = BTreeMap::from([
+            (String::from("asset"), RecipeType::Asset(Provenance::Asset)),
+            (String::from("amount"), RecipeType::Quantity),
+            (
+                String::from("vault"),
+                RecipeType::Address(Provenance::Declared),
+            ),
+            (
+                String::from("big"),
+                RecipeType::List(Box::new(RecipeType::Uint)),
+            ),
+            (
+                String::from("names"),
+                RecipeType::List(Box::new(RecipeType::Text)),
+            ),
+        ]);
+        env.reads = BTreeMap::from([
+            (
+                String::from("reserve"),
+                named_tuple(vec![
+                    ("liquidityIndex", RecipeType::Uint),
+                    (
+                        "receiptTokenAddress",
+                        RecipeType::Address(Provenance::PinnedRead),
+                    ),
+                ]),
+            ),
+            (String::from("balance"), RecipeType::Uint),
+            (
+                String::from("gauge"),
+                RecipeType::Map(
+                    Box::new(RecipeType::Text),
+                    Box::new(RecipeType::Address(Provenance::PinnedRead)),
+                ),
+            ),
+            (
+                String::from("pools"),
+                RecipeType::Map(
+                    Box::new(RecipeType::Text),
+                    Box::new(RecipeType::Address(Provenance::PinnedRead)),
+                ),
+            ),
+        ]);
+        env.contracts = BTreeSet::from([String::from("token")]);
+        env.deployments = BTreeSet::from([String::from("pool")]);
+        env.namespaces = BTreeMap::from([
+            (String::from("pool"), namespace(POOL_ABI)),
+            (String::from("erc20"), namespace(TOKEN_ABI)),
+            (String::from("allocator"), namespace(ALLOCATOR_ABI)),
+        ]);
+        env.quotes = BTreeMap::from([(String::from("shares"), RecipeType::Uint)]);
+        env.vars = BTreeMap::from([(String::from("weeks"), RecipeType::Uint)]);
+        env.log = BTreeMap::from([
+            (String::from("amount"), RecipeType::Uint),
+            (
+                String::from("token"),
+                RecipeType::Address(Provenance::Event),
+            ),
+        ]);
+        env
+    }
+
+    pub(in crate::recipe) fn observe() -> Env {
+        env(Site::Observe)
+    }
+
+    /// Concrete values for every root [`env`] declares.
+    pub(in crate::recipe) struct Fixture {
+        pub(in crate::recipe) block: hpm_domain::BlockRef,
+        pub(in crate::recipe) attrs: BTreeMap<String, RecipeValue>,
+        pub(in crate::recipe) reads: hpm_execution_ir::model::ReadValues,
+        pub(in crate::recipe) quotes: hpm_execution_ir::model::ReadValues,
+        pub(in crate::recipe) contracts: BTreeMap<String, Address>,
+        pub(in crate::recipe) deployments: BTreeMap<String, Address>,
+        pub(in crate::recipe) vars: BTreeMap<String, RecipeValue>,
+        pub(in crate::recipe) plan: PlanValues,
+    }
+
+    impl Fixture {
+        pub(in crate::recipe) fn new() -> Self {
+            use hpm_domain::{AssetId, BlockRef, Chain, UnavailableReason};
+            use hpm_execution_ir::model::{AbiValue, Observed, ReadEntry};
+
+            let reserve = AbiValue::Tuple(vec![
+                (
+                    Some(String::from("liquidityIndex")),
+                    AbiValue::Uint(U256::from(7), 128),
+                ),
+                (
+                    Some(String::from("receiptTokenAddress")),
+                    AbiValue::Address(TOKEN),
+                ),
+            ]);
+            let gauge = BTreeMap::from([
+                (String::from("a"), Observed::Known(AbiValue::Address(POOL))),
+                (
+                    POOL.to_checksum(None),
+                    Observed::Known(AbiValue::Address(TOKEN)),
+                ),
+                (
+                    String::from("b"),
+                    Observed::Unavailable(UnavailableReason::ViewCallReverted),
+                ),
+            ]);
+            Self {
+                block: BlockRef {
+                    chain: Chain::Base,
+                    number: 100,
+                    hash: alloy_primitives::B256::ZERO,
+                    parent_hash: alloy_primitives::B256::ZERO,
+                    state_root: alloy_primitives::B256::ZERO,
+                    timestamp: 1_700_000_000,
+                },
+                attrs: BTreeMap::from([
+                    (
+                        String::from("asset"),
+                        RecipeValue::Asset(AssetId::erc20(Chain::Base, TOKEN)),
+                    ),
+                    (String::from("amount"), RecipeValue::Uint(U256::from(500))),
+                    (String::from("vault"), RecipeValue::Address(POOL)),
+                    (String::from("big"), RecipeValue::List(Vec::new())),
+                    (
+                        String::from("names"),
+                        RecipeValue::List(
+                            ["c", "a", "b"]
+                                .into_iter()
+                                .map(|name| RecipeValue::Text(String::from(name)))
+                                .collect(),
+                        ),
+                    ),
+                ]),
+                reads: hpm_execution_ir::model::ReadValues::from(BTreeMap::from([
+                    (
+                        String::from("reserve"),
+                        ReadEntry::Single(Observed::Known(reserve)),
+                    ),
+                    (
+                        String::from("balance"),
+                        ReadEntry::Single(Observed::Known(AbiValue::Uint(U256::from(42), 256))),
+                    ),
+                    (String::from("gauge"), ReadEntry::Keyed(gauge)),
+                    (
+                        String::from("pools"),
+                        ReadEntry::Keyed(BTreeMap::from([(
+                            POOL.to_checksum(None),
+                            Observed::Known(AbiValue::Address(TOKEN)),
+                        )])),
+                    ),
+                ])),
+                quotes: hpm_execution_ir::model::ReadValues::from(BTreeMap::from([(
+                    String::from("shares"),
+                    ReadEntry::Single(Observed::Known(AbiValue::Uint(U256::from(9), 256))),
+                )])),
+                contracts: BTreeMap::from([(String::from("token"), TOKEN)]),
+                deployments: BTreeMap::from([(String::from("pool"), POOL)]),
+                vars: BTreeMap::from([(String::from("weeks"), RecipeValue::Uint(U256::from(4)))]),
+                plan: PlanValues {
+                    amount: Some(U256::from(500)),
+                    deadline: Some(1_700_000_600),
+                    ..PlanValues::default()
+                },
+            }
+        }
+
+        /// A scope over every value, under a 50 bps slippage mandate.
+        pub(in crate::recipe) fn scope(&self) -> Scope<'_> {
+            Scope::new(
+                HOLDER,
+                &self.block,
+                hpm_domain::Bps::new(50).expect("valid bps"),
+            )
+            .with_attrs(&self.attrs)
+            .with_reads(&self.reads)
+            .with_quotes(&self.quotes)
+            .with_contracts(&self.contracts)
+            .with_deployments(&self.deployments)
+            .with_vars(&self.vars)
+            .with_plan(self.plan)
+        }
+
+        /// Types `expr` in `env` and evaluates it in [`Fixture::scope`].
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "test helper: an expression that does not type is a bug in the test"
+        )]
+        pub(in crate::recipe) fn eval(
+            &self,
+            expr: &str,
+            env: &Env,
+        ) -> Result<RecipeValue, RecipeError> {
+            eval(&checked(expr, env).expect(expr), &self.scope())
+        }
+    }
+
+    pub(in crate::recipe) fn action(transition: TransitionKey) -> Env {
+        env(Site::Action {
+            transition,
+            part: ActionPart::Body,
+        })
+    }
+
+    fn part(part: ActionPart) -> Env {
+        env(Site::Action {
+            transition: TransitionKey::Harvest,
+            part,
+        })
+    }
+
+    fn update() -> TransitionKey {
+        TransitionKey::Update(AttrName::new("term").expect("valid name"))
+    }
+
+    /// Parses and types `expr` in `env`.
+    pub(in crate::recipe) fn checked(expr: &str, env: &Env) -> Result<TypedExpr, Diagnostic> {
+        typecheck(&parse(expr)?, env)
+    }
+
+    #[track_caller]
+    fn ty(expr: &str, env: &Env) -> RecipeType {
+        checked(expr, env).expect(expr).ty
+    }
+
+    #[track_caller]
+    fn code(expr: &str, env: &Env) -> DiagCode {
+        checked(expr, env).expect_err(expr).code
+    }
+
+    fn call_args(typed: &TypedExpr) -> &[TypedExpr] {
+        match &typed.node {
+            Node::Call { args, .. } => args,
+            _ => &[],
+        }
+    }
+
+    fn rhs(typed: &TypedExpr) -> Option<&TypedExpr> {
+        match &typed.node {
+            Node::Binary { rhs, .. } => Some(rhs),
+            _ => None,
+        }
+    }
+
+    fn span() -> SourceSpan {
+        SourceSpan::new(FileId(0), 0, 0)
+    }
+
+    #[test]
+    fn self_root() {
+        let observe = observe();
+        assert_eq!(
+            ty("self.asset", &observe),
+            RecipeType::Asset(Provenance::Asset)
+        );
+        assert_eq!(ty("self.amount", &observe), RecipeType::Quantity);
+        assert_eq!(
+            ty("self.account", &observe),
+            RecipeType::Address(Provenance::Holder)
+        );
+        assert_eq!(ty("self.chain", &observe), RecipeType::Uint);
+        assert_eq!(code("self.nope", &observe), DiagCode::E2110);
+        assert_eq!(code("self.id", &observe), DiagCode::E2110);
+        assert_eq!(code("self.initial", &observe), DiagCode::E2110);
+        assert_eq!(code("self", &observe), DiagCode::E2110);
+
+        let mut bound = observe;
+        bound.identity = IdentityKind::Bound;
+        bound.initial = InitialPolicy::Accepted;
+        assert_eq!(ty("self.id", &bound), RecipeType::Uint);
+        assert_eq!(ty("self.initial.amount", &bound), RecipeType::Quantity);
+        assert_eq!(
+            ty("self.initial.asset", &bound),
+            RecipeType::Asset(Provenance::Asset)
+        );
+    }
+
+    #[test]
+    fn read_root() {
+        let observe = observe();
+        assert_eq!(
+            ty("read.reserve.receiptTokenAddress", &observe),
+            RecipeType::Address(Provenance::PinnedRead)
+        );
+        assert_eq!(ty("read.reserve.0", &observe), RecipeType::Uint);
+        assert_eq!(
+            ty("read.reserve[1]", &observe),
+            RecipeType::Address(Provenance::PinnedRead)
+        );
+        assert_eq!(ty("read.balance > 0", &observe), RecipeType::Bool);
+        assert_eq!(code("read.missing", &observe), DiagCode::E2110);
+        assert_eq!(code("read.reserve.nope", &observe), DiagCode::E3100);
+        assert_eq!(code("read.reserve.2", &observe), DiagCode::E3100);
+        assert_eq!(code("read.balance.field", &observe), DiagCode::E3100);
+        assert_eq!(code("read", &observe), DiagCode::E2110);
+        assert_eq!(
+            code("read.balance", &env(Site::Eligibility)),
+            DiagCode::E2110
+        );
+    }
+
+    #[test]
+    fn snapshot_contract_and_deployment_roots() {
+        let observe = observe();
+        assert_eq!(ty("snapshot.timestamp", &observe), RecipeType::Uint);
+        assert_eq!(ty("snapshot.number", &observe), RecipeType::Uint);
+        assert_eq!(code("snapshot.hash", &observe), DiagCode::E2110);
+        assert_eq!(
+            ty("contract.token", &observe),
+            RecipeType::Address(Provenance::Contract)
+        );
+        assert_eq!(code("contract.pool", &observe), DiagCode::E2110);
+        assert_eq!(
+            ty("deployment.pool", &observe),
+            RecipeType::Address(Provenance::Contract)
+        );
+        assert_eq!(code("deployment.token", &observe), DiagCode::E2110);
+    }
+
+    #[test]
+    fn each_root() {
+        let mut inside = observe();
+        inside.each = Some(named_tuple(vec![
+            ("pool", RecipeType::Address(Provenance::Declared)),
+            ("share", RecipeType::Bps),
+        ]));
+        assert_eq!(ty("each.key", &inside), RecipeType::Text);
+        assert_eq!(
+            ty("each.value.pool", &inside),
+            RecipeType::Address(Provenance::Declared)
+        );
+        assert_eq!(code("each.index", &inside), DiagCode::E2110);
+        assert_eq!(code("each.value", &observe()), DiagCode::E2110);
+    }
+
+    #[test]
+    fn quote_and_plan_roots() {
+        let create = action(TransitionKey::Create);
+        assert_eq!(ty("plan.amount", &create), RecipeType::Uint);
+        assert_eq!(ty("plan.deadline", &create), RecipeType::Uint);
+        assert_eq!(ty("quote.shares", &create), RecipeType::Uint);
+        assert_eq!(code("quote.nope", &create), DiagCode::E2110);
+        assert_eq!(code("plan.bogus", &create), DiagCode::E2110);
+        for expr in ["plan.amount", "quote.shares", "plan.deadline"] {
+            assert_eq!(code(expr, &observe()), DiagCode::E4100, "{expr}");
+            assert_eq!(
+                code(expr, &env(Site::Eligibility)),
+                DiagCode::E4100,
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_variables_per_action_kind() {
+        let kinds = [
+            TransitionKey::Create,
+            TransitionKey::Increase,
+            TransitionKey::Decrease,
+            update(),
+            TransitionKey::Harvest,
+            TransitionKey::Destroy,
+        ];
+        let table = [
+            ("amount", [true, true, true, false, false, false]),
+            ("amount0", [false; 6]),
+            (
+                "coupled_increase",
+                [false, false, false, true, false, false],
+            ),
+            ("observed", [false, false, false, false, false, true]),
+            ("deadline", [true; 6]),
+        ];
+        for (var, available) in table {
+            for (kind, available) in kinds.iter().zip(available) {
+                let result = checked(&format!("plan.{var}"), &action(kind.clone()));
+                assert_eq!(
+                    result.map(|typed| typed.ty).map_err(|diag| diag.code),
+                    if available {
+                        Ok(RecipeType::Uint)
+                    } else {
+                        Err(DiagCode::E4101)
+                    },
+                    "plan.{var} in {kind:?}"
+                );
+            }
+        }
+        let mut pair = action(TransitionKey::Increase);
+        pair.funding = FundingMode::ClmmPair;
+        assert_eq!(ty("plan.amount0 + plan.amount1", &pair), RecipeType::Uint);
+        let mut pair_decrease = action(TransitionKey::Decrease);
+        pair_decrease.funding = FundingMode::ClmmPair;
+        assert_eq!(code("plan.amount1", &pair_decrease), DiagCode::E4101);
+    }
+
+    #[test]
+    fn vars_root() {
+        assert_eq!(
+            ty("vars.weeks", &action(TransitionKey::Create)),
+            RecipeType::Uint
+        );
+        assert_eq!(
+            code("vars.days", &action(TransitionKey::Create)),
+            DiagCode::E2110
+        );
+    }
+
+    #[test]
+    fn pending_root() {
+        let settle = part(ActionPart::Settle);
+        assert_eq!(ty("pending.id", &settle), RecipeType::Uint);
+        assert_eq!(ty("pending.included_at", &settle), RecipeType::Uint);
+        assert_eq!(code("pending.hash", &settle), DiagCode::E2110);
+        assert_eq!(code("pending.id", &part(ActionPart::Body)), DiagCode::E4102);
+        assert_eq!(code("pending.id", &observe()), DiagCode::E4102);
+    }
+
+    #[test]
+    fn log_root() {
+        let yields = part(ActionPart::YieldsDiscovered);
+        assert_eq!(ty("log.amount", &yields), RecipeType::Uint);
+        assert_eq!(
+            ty("log.emitter", &yields),
+            RecipeType::Address(Provenance::Event)
+        );
+        assert_eq!(ty("log.origin", &yields), RecipeType::Text);
+        assert_eq!(code("log.topic", &yields), DiagCode::E2110);
+        assert_eq!(code("log.amount", &part(ActionPart::Body)), DiagCode::E4102);
+        assert_eq!(
+            code("log.amount", &part(ActionPart::Settle)),
+            DiagCode::E4102
+        );
+        assert_eq!(code("log.amount", &observe()), DiagCode::E4102);
+    }
+
+    #[test]
+    fn pool_root() {
+        let eligibility = env(Site::Eligibility);
+        assert_eq!(
+            ty("pool.address", &eligibility),
+            RecipeType::Address(Provenance::Candidate)
+        );
+        assert_eq!(ty("pool.family", &eligibility), RecipeType::Text);
+        assert_eq!(code("pool.fee", &eligibility), DiagCode::E2110);
+        assert_eq!(code("pool.address", &observe()), DiagCode::E2110);
+        for root in ["self.account", "read.balance", "vars.weeks", "each.key"] {
+            assert_eq!(code(root, &eligibility), DiagCode::E2110, "{root}");
+        }
+        assert_eq!(
+            ty("contract.token == pool.address", &eligibility),
+            RecipeType::Bool
+        );
+    }
+
+    #[test]
+    fn unknown_names_and_locals() {
+        let observe = observe();
+        assert_eq!(code("nope", &observe), DiagCode::E2110);
+        assert_eq!(
+            ty("[for i, n in self.names : i]", &observe),
+            RecipeType::List(Box::new(RecipeType::Uint))
+        );
+        assert_eq!(
+            ty(
+                "{ for k, g in read.gauge : g => k if k != \"x\" }",
+                &observe
+            ),
+            RecipeType::Map(
+                Box::new(RecipeType::Address(Provenance::PinnedRead)),
+                Box::new(RecipeType::Text)
+            )
+        );
+        assert_eq!(
+            code("[for n in self.names : n] == i", &observe),
+            DiagCode::E2110
+        );
+        assert_eq!(
+            code("[for n in self.names : n if 1]", &observe),
+            DiagCode::E3107
+        );
+        assert_eq!(code("[for n in self.asset : n]", &observe), DiagCode::E3107);
+        assert_eq!(
+            code("[for self in self.names : 1]", &observe),
+            DiagCode::E3107
+        );
+        assert_eq!(
+            code("{ for n in self.names : true => n }", &observe),
+            DiagCode::E3107
+        );
+    }
+
+    #[test]
+    fn asset_to_address_coercion() {
+        let create = action(TransitionKey::Create);
+        let call = checked(
+            "pool::supply(self.asset, plan.amount, self.account, 0)",
+            &create,
+        )
+        .expect("types");
+        assert!(matches!(
+            call_args(&call).first().map(|arg| &arg.node),
+            Some(Node::Coerce {
+                coercion: Coercion::AssetToAddress,
+                ..
+            })
+        ));
+        assert_eq!(call.ty, RecipeType::Call(Box::new(named_tuple(vec![]))));
+        assert_eq!(
+            code("pool::supply(true, plan.amount, self.account, 0)", &create),
+            DiagCode::E3101
+        );
+    }
+
+    #[test]
+    fn address_to_asset_coercion() {
+        let observe = observe();
+        let typed =
+            checked("self.asset == read.reserve.receiptTokenAddress", &observe).expect("types");
+        assert!(matches!(
+            rhs(&typed),
+            Some(TypedExpr {
+                ty: RecipeType::Asset(Provenance::PinnedRead),
+                node: Node::Coerce {
+                    coercion: Coercion::AddressToAsset,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert_eq!(code("self.asset == 5", &observe), DiagCode::E3107);
+        assert_eq!(code("self.asset == [1]", &observe), DiagCode::E3107);
+    }
+
+    #[test]
+    fn contract_and_deployment_coerce_to_addresses() {
+        let observe = observe();
+        assert_eq!(
+            ty("erc20::balanceOf(deployment.pool)", &observe),
+            RecipeType::Call(Box::new(RecipeType::Uint))
+        );
+        assert_eq!(
+            ty(
+                "contract.token == read.reserve.receiptTokenAddress",
+                &observe
+            ),
+            RecipeType::Bool
+        );
+        assert_eq!(
+            code("erc20::balanceOf(self.chain)", &observe),
+            DiagCode::E3101
+        );
+    }
+
+    #[test]
+    fn decimal_string_coercion() {
+        let create = action(TransitionKey::Create);
+        let typed = checked("plan.amount + \"1000\"", &create).expect("types");
+        assert_eq!(
+            rhs(&typed).map(|rhs| &rhs.node),
+            Some(&Node::Literal(Literal::Uint(U256::from(1000))))
+        );
+        assert_eq!(
+            ty(
+                "pool::supply(self.asset, \"5\", self.account, \"0\")",
+                &create
+            ),
+            RecipeType::Call(Box::new(named_tuple(vec![])))
+        );
+        for bad in [
+            "plan.amount + \"1.5\"",
+            "plan.amount + \"0x10\"",
+            "plan.amount + \"01\"",
+        ] {
+            assert_eq!(code(bad, &create), DiagCode::E3107, "{bad}");
+        }
+        assert_eq!(
+            code("pool::supply(self.asset, \"-5\", self.account, 0)", &create),
+            DiagCode::E3101
+        );
+    }
+
+    #[test]
+    fn address_map_key_coercion() {
+        let observe = observe();
+        let typed = checked("read.gauge[self.vault]", &observe).expect("types");
+        assert!(matches!(
+            &typed.node,
+            Node::Index { key, .. }
+                if matches!(key.node, Node::Coerce { coercion: Coercion::AddressToText, .. })
+        ));
+        assert_eq!(
+            ty("read.gauge[\"0xabc\"]", &observe),
+            RecipeType::Address(Provenance::PinnedRead)
+        );
+        assert_eq!(code("read.gauge[true]", &observe), DiagCode::E3107);
+        assert_eq!(code("self.names[self.vault]", &observe), DiagCode::E3107);
+    }
+
+    #[test]
+    fn type_errors() {
+        let create = action(TransitionKey::Create);
+        for bad in [
+            "1 + true",
+            "self.asset > 1",
+            "!plan.amount",
+            "-1",
+            "1 % 2",
+            "null",
+            "[1, true]",
+            "true ? 1 : \"a\"",
+            "true ? self.asset : self.account",
+            "erc20::balanceOf(self.account) + 1",
+            "read.reserve == read.reserve",
+            "self.big.length",
+            "self.asset[0]",
+            "read.reserve[plan.amount]",
+            "read.gauge[*]",
+            "\"${self.asset}\"",
+        ] {
+            let found = checked(bad, &create).map_err(|diag| diag.code);
+            assert!(
+                matches!(found, Err(DiagCode::E3107 | DiagCode::E3100)),
+                "{bad}: {found:?}"
+            );
+        }
+        assert_eq!(code("1.5", &create), DiagCode::E0104);
+        assert_eq!(code("frobnicate(1)", &create), DiagCode::E2002);
+        assert_eq!(code("week_floor(1)", &create), DiagCode::E1212);
+        assert_eq!(
+            code("erc721_minted(contract.token)", &create),
+            DiagCode::E1212
+        );
+        assert_eq!(
+            code("vault::balanceOf(self.account)", &create),
+            DiagCode::E2110
+        );
+        assert_eq!(code("erc20::burn(1)", &create), DiagCode::E3002);
+        assert_eq!(
+            code("erc20::transfer(self.account)", &create),
+            DiagCode::E3101
+        );
+    }
+
+    #[test]
+    fn conditionals_lists_and_objects_unify() {
+        let create = action(TransitionKey::Create);
+        assert_eq!(
+            ty("plan.amount > 2 ? plan.amount - 2 : 0", &create),
+            RecipeType::Uint
+        );
+        assert_eq!(
+            ty(
+                "true ? self.account : read.reserve.receiptTokenAddress",
+                &create
+            ),
+            RecipeType::Address(Provenance::Holder)
+        );
+        assert_eq!(
+            ty("true ? self.account : self.vault", &create),
+            RecipeType::Address(Provenance::Declared)
+        );
+        assert_eq!(
+            ty("true ? [{ a = 1 }] : []", &create),
+            RecipeType::List(Box::new(named_tuple(vec![("a", RecipeType::Uint)])))
+        );
+        assert_eq!(
+            ty("[self.amount, 1]", &create),
+            RecipeType::List(Box::new(RecipeType::Uint))
+        );
+        assert_eq!(ty("reversible()", &create), RecipeType::Reversibility);
+        assert_eq!(
+            ty(
+                "true ? permanent() : locked_until(snapshot.timestamp)",
+                &create
+            ),
+            RecipeType::Reversibility
+        );
+    }
+
+    #[test]
+    fn numeric_types_fit_one_another() {
+        let mut create = action(TransitionKey::Create);
+        create.initial = InitialPolicy::Accepted;
+        create.attrs.extend([
+            (String::from("share"), RecipeType::Bps),
+            (
+                String::from("amounts"),
+                RecipeType::Map(Box::new(RecipeType::Text), Box::new(RecipeType::Quantity)),
+            ),
+            (
+                String::from("quantities"),
+                RecipeType::List(Box::new(RecipeType::Quantity)),
+            ),
+        ]);
+        for expr in [
+            "self.amount == self.share",
+            "self.amount != 0",
+            "0 == self.share",
+            "self.amount < self.share",
+            "contains(self.quantities, 0)",
+            "contains([self.initial.amount], 5)",
+        ] {
+            assert_eq!(ty(expr, &create), RecipeType::Bool, "{expr}");
+        }
+        assert_eq!(ty("get(self.amounts, \"k\", 0)", &create), RecipeType::Uint);
+        assert_eq!(
+            ty("get(self.amounts, \"k\", self.amount)", &create),
+            RecipeType::Quantity
+        );
+        // A `uint` stays a `uint` where a `quantity` is expected: nothing becomes a `bps`.
+        assert_eq!(ty("true ? self.share : 20000", &create), RecipeType::Uint);
+    }
+
+    #[test]
+    fn unusable_functions_do_not_poison_their_namespace() {
+        let abi = r#"[
+            { "type": "function", "name": "balanceOf", "stateMutability": "view",
+              "inputs": [{ "name": "account", "type": "address" }],
+              "outputs": [{ "name": "", "type": "uint256" }] },
+            { "type": "function", "name": "hook", "stateMutability": "nonpayable",
+              "inputs": [{ "name": "callback", "type": "function" }], "outputs": [] }
+        ]"#;
+        let mut create = action(TransitionKey::Create);
+        create
+            .namespaces
+            .insert(String::from("odd"), namespace(abi));
+        assert_eq!(
+            ty("odd::balanceOf(self.account)", &create),
+            RecipeType::Call(Box::new(RecipeType::Uint))
+        );
+        assert_eq!(code("odd::hook(self.account)", &create), DiagCode::E3001);
+        assert_eq!(code("odd::burn(1)", &create), DiagCode::E3002);
+    }
+
+    #[test]
+    fn the_empty_list_s_element_type_is_named_nothing() {
+        let create = action(TransitionKey::Create);
+        assert_eq!(ty("[]", &create).to_string(), "list<nothing>");
+    }
+
+    #[test]
+    fn overloads_are_chosen_by_arity_and_tuples_by_name() {
+        let create = action(TransitionKey::Create);
+        let short = checked("erc20::transfer(self.account, 1)", &create).expect("types");
+        let long =
+            checked("erc20::transfer(self.account, 1, bytes(\"\"))", &create).expect("types");
+        let selector = |typed: &TypedExpr| match &typed.node {
+            Node::Call { function, .. } => Some(function.selector),
+            _ => None,
+        };
+        assert_ne!(selector(&short), selector(&long));
+        let shuffled = checked(
+            "allocator::allocate(1, [{ data = bytes(\"\"), recipient = self.account, chainId = 8453 }], 0)",
+            &create,
+        )
+        .expect("types");
+        let params = RecipeType::List(Box::new(named_tuple(vec![
+            ("chainId", RecipeType::Uint),
+            ("recipient", RecipeType::address()),
+            ("data", RecipeType::Bytes),
+        ])));
+        assert!(
+            call_args(&shuffled)
+                .get(1)
+                .is_some_and(|arg| arg.ty.fits(&params))
+        );
+        for bad in [
+            "allocator::allocate(1, [{ chainId = 1, recipient = self.account }], 0)",
+            "allocator::allocate(1, [{ chainId = 1, recipient = self.account, data = bytes(\"\"), extra = 1 }], 0)",
+            "allocator::allocate(1, [{ chainId = 1, recipient = 2, data = bytes(\"\") }], 0)",
+        ] {
+            assert_eq!(code(bad, &create), DiagCode::E3101, "{bad}");
+        }
+    }
+
+    fn provenance(expr: &str, recipients: &[&str]) -> Result<(), DiagCode> {
+        let create = action(TransitionKey::Create);
+        let call = checked(expr, &create).map_err(|diag| diag.code)?;
+        let recipients: Vec<ArgPath> = recipients
+            .iter()
+            .map(|path| ArgPath::new(path).expect("valid path"))
+            .collect();
+        check_call_provenance(&call, &recipients).map_err(|diag| diag.code)
+    }
+
+    #[test]
+    fn provenance_accepts_the_holder_pinned_contracts_pinned_reads_and_zero() {
+        for expr in [
+            "erc20::transfer(self.account, 1)",
+            "erc20::transfer(contract.token, 1)",
+            "erc20::transfer(deployment.pool, 1)",
+            "erc20::transfer(read.reserve.receiptTokenAddress, 1)",
+            "erc20::transfer(zero_address(), 1)",
+            "pool::supply(self.asset, plan.amount, self.account, 0)",
+            "erc20::transfer(true ? self.account : contract.token, 1)",
+            "allocator::allocate(1, [for k, g in read.gauge : { chainId = 1, recipient = g, data = bytes(\"\") }], 0)",
+        ] {
+            assert_eq!(provenance(expr, &[]), Ok(()), "{expr}");
+        }
+    }
+
+    /// Pins the breadth of [`Provenance::Asset`] on purpose while the owner decides the
+    /// design §3.5 / DD-44 erratum (PR-15 `DEFECTS.md` 5): a strategy-declared asset's token
+    /// passes `E3108` in every address position, not only where a token is expected, while a
+    /// strategy-declared `address` attribute does not. If the owner keeps §3.5 as written, the
+    /// `Ok` rows below become `E3108` and §9.1's `pool::supply(self.asset, …)` needs another
+    /// form.
+    #[test]
+    fn provenance_accepts_a_declared_asset_s_token_in_any_address_position() {
+        let mut bound = action(TransitionKey::Create);
+        bound.initial = InitialPolicy::Accepted;
+        let check = |expr: &str| {
+            let call = checked(expr, &bound).map_err(|diag| diag.code)?;
+            check_call_provenance(&call, &[]).map_err(|diag| diag.code)
+        };
+        for expr in [
+            "pool::supply(self.asset, plan.amount, self.account, 0)",
+            "pool::supply(self.asset, plan.amount, self.asset, 0)",
+            "erc20::transfer(self.asset, 1)",
+            "erc20::transfer(self.initial.asset, 1)",
+        ] {
+            assert_eq!(check(expr), Ok(()), "{expr}");
+        }
+        assert_eq!(
+            check("erc20::transfer(self.vault, 1)"),
+            Err(DiagCode::E3108)
+        );
+    }
+
+    #[test]
+    fn provenance_refuses_a_literal_address_argument() {
+        let create = action(TransitionKey::Create);
+        let call = RecipeExpr::Call {
+            namespace: String::from("erc20"),
+            function: String::from("transfer"),
+            args: vec![
+                RecipeExpr::Literal {
+                    value: Literal::Address(TOKEN),
+                    span: span(),
+                },
+                RecipeExpr::Literal {
+                    value: Literal::Uint(U256::from(1)),
+                    span: span(),
+                },
+            ],
+            span: span(),
+        };
+        let typed = typecheck(&call, &create).expect("a literal address types");
+        assert_eq!(
+            check_call_provenance(&typed, &[]).map_err(|diag| diag.code),
+            Err(DiagCode::E3108)
+        );
+    }
+
+    #[test]
+    fn provenance_survives_branches_over_reordered_tuples() {
+        assert_eq!(
+            provenance(
+                "erc20::transfer((false ? { a = self.account, b = self.vault } : { b = self.vault, a = self.account }).a, 1)",
+                &[]
+            ),
+            Err(DiagCode::E3107)
+        );
+        assert_eq!(
+            provenance(
+                "erc20::transfer((false ? { a = self.account, b = self.vault } : { a = self.vault, b = self.account }).a, 1)",
+                &[]
+            ),
+            Err(DiagCode::E3108)
+        );
+    }
+
+    #[test]
+    fn provenance_survives_a_round_trip_through_an_asset() {
+        assert_eq!(
+            provenance("erc20::transfer(native_if(false, self.vault), 1)", &[]),
+            Err(DiagCode::E3108)
+        );
+        assert_eq!(
+            provenance("erc20::transfer(native_if(false, contract.token), 1)", &[]),
+            Ok(())
+        );
+        assert_eq!(
+            provenance(
+                "erc20::transfer(true ? self.asset : native_if(false, self.vault), 1)",
+                &[]
+            ),
+            Err(DiagCode::E3108)
+        );
+        let create = action(TransitionKey::Create);
+        let laundered = RecipeExpr::Call {
+            namespace: String::from("erc20"),
+            function: String::from("transfer"),
+            args: vec![
+                RecipeExpr::Builtin {
+                    id: BuiltinId::NativeIf,
+                    args: vec![
+                        RecipeExpr::Literal {
+                            value: Literal::Bool(false),
+                            span: span(),
+                        },
+                        RecipeExpr::Literal {
+                            value: Literal::Address(TOKEN),
+                            span: span(),
+                        },
+                    ],
+                    span: span(),
+                },
+                RecipeExpr::Literal {
+                    value: Literal::Uint(U256::from(1)),
+                    span: span(),
+                },
+            ],
+            span: span(),
+        };
+        let typed = typecheck(&laundered, &create).expect("types");
+        assert_eq!(
+            check_call_provenance(&typed, &[]).map_err(|diag| diag.code),
+            Err(DiagCode::E3108)
+        );
+    }
+
+    #[test]
+    fn provenance_refuses_declared_and_event_addresses() {
+        assert_eq!(
+            provenance("erc20::transfer(self.vault, 1)", &[]),
+            Err(DiagCode::E3108)
+        );
+        assert_eq!(
+            provenance("erc20::transfer(true ? self.account : self.vault, 1)", &[]),
+            Err(DiagCode::E3108)
+        );
+        assert_eq!(
+            provenance(
+                "allocator::allocate(1, [{ chainId = 1, recipient = self.vault, data = bytes(\"\") }], 0)",
+                &[]
+            ),
+            Err(DiagCode::E3108)
+        );
+        assert_eq!(
+            provenance(
+                "allocator::allocate(1, [for n in self.names : { chainId = 1, recipient = self.vault, data = bytes(\"\") }], 0)",
+                &["params[0].recipient"]
+            ),
+            Err(DiagCode::E3108)
+        );
+    }
+
+    #[test]
+    fn provenance_exempts_a_bound_recipient_argument() {
+        assert_eq!(
+            provenance("erc20::transfer(self.vault, 1)", &["to"]),
+            Ok(())
+        );
+        assert_eq!(
+            provenance("erc20::transfer(self.vault, 1)", &["amount"]),
+            Err(DiagCode::E3108)
+        );
+        assert_eq!(
+            provenance(
+                "allocator::allocate(1, [{ chainId = 1, recipient = self.vault, data = bytes(\"\") }], 0)",
+                &["params[0].recipient"]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            provenance(
+                "allocator::allocate(1, [{ chainId = 1, recipient = self.vault, data = bytes(\"\") }], 0)",
+                &["params[1].recipient"]
+            ),
+            Err(DiagCode::E3108)
+        );
+        let observe = observe();
+        let not_a_call = checked("self.account", &observe).expect("types");
+        assert_eq!(
+            check_call_provenance(&not_a_call, &[]).map_err(|diag| diag.code),
+            Err(DiagCode::E3107)
+        );
+    }
+}

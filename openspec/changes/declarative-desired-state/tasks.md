@@ -261,19 +261,19 @@ Branch `feat/ds-12-model-domain` · lane MODEL · requires — (startable now) �
 
 Branch `feat/ds-13-model-ir` · lane MODEL · stack base PR-12 · ≈2,800 lines · no fork proof · parallel: (13.1 ∥ 13.2) → 13.3 → (13.4 ∥ 13.5); `model/mod.rs` is append-only. After this PR, model changes are additive tasks named in later PRs only (§13.2 rule 1).
 
-- [ ] 13.1 **Desired state and resource specs.** Owns `crates/hpm-execution-ir/src/model/{mod,desired,resource,serde_pairs}.rs` (new), *(rev 4)* `crates/hpm-domain/src/canonical.rs` (one method, `CanonicalWriter::write_len(&mut self, len: usize) -> &mut Self`, writing a `u32` count; `policy.rs` and `account.rs` switch to it and their private `write_len` goes), `crates/hpm-execution-ir/src/lib.rs` (appended lines: `pub mod model;` and `pub use capabilities::holder_capabilities;`), `crates/hpm-execution-ir/Cargo.toml` (`serde_json` and `proptest` dev-dependencies, and the `alloy-json-abi` dependency that `YieldRule.event` needs, design §2.2). In: §4 (including "JSON-safe maps", "Integer widths", "Derives and keys", "Validated types", "Lint-shaped types" and "Checked arithmetic"), §4.2. Deps: PR-12.
+- [x] 13.1 **Desired state and resource specs.** Owns `crates/hpm-execution-ir/src/model/{mod,desired,resource,serde_pairs}.rs` (new), *(rev 4)* `crates/hpm-domain/src/canonical.rs` (one method, `CanonicalWriter::write_len(&mut self, len: usize) -> &mut Self`, writing a `u32` count; `policy.rs` and `account.rs` switch to it and their private `write_len` goes), `crates/hpm-execution-ir/src/lib.rs` (appended lines: `pub mod model;` and `pub use capabilities::holder_capabilities;`), `crates/hpm-execution-ir/Cargo.toml` (`serde_json` and `proptest` dev-dependencies, and the `alloy-json-abi` dependency that `YieldRule.event` needs, design §2.2). In: §4 (including "JSON-safe maps", "Integer widths", "Derives and keys", "Validated types", "Lint-shaped types" and "Checked arithmetic"), §4.2. Deps: PR-12.
   Tests: serde_json round-trip proptests for every type (maps with non-string keys go through `serde_pairs`); `DesiredState::digest` golden; `WeightMap` constructor rejects unsorted, duplicate, zero, short-sum and over-long input, and crafted JSON with the same defects fails to deserialise; `AttrName` likewise. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::desired)'`.
   Done: every type of §4.2 "Desired state" and "Resource specs" (`Fungibility`, `AbsorbsDecl`, `Discovery`, `InitialPolicy`, `FundingMode`: no `bool` fields); `model/mod.rs` starts with `#![deny(clippy::arithmetic_side_effects)]`. *(rev 5, follow-up commit)* `CompiledPolicy.sources` replaces `scope` (same type and the same place in `write_canonical`, so the `DesiredState::digest` golden is unchanged); `Destination::Source` documents "the source that earned the proceed".
-- [ ] 13.2 **Observation and reads.** Owns `model/{observed,read}.rs` (new). In: §4.2. Deps: PR-12.
+- [x] 13.2 **Observation and reads.** Owns `model/{observed,read}.rs` (new). In: §4.2. Deps: PR-12.
   Tests: `ObservedState::digest` golden and insertion-order independence; `ReadCallId` dedup key; `Observed::Unavailable` never compares equal to zero; `From<Observed<T>> for Known<T>`. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::observed)'`.
   Done: every type of §4.2 "Observation", including `Observed<T>` (two variants only), `AbsorbTarget`, `origin_assets`, `discovered`, `NftCustody`, `outflows`, `ChainRulesProbe`, `ReadKind::Logs` and `PriceSource::VenueTwap`; serde_json round trips.
-- [ ] 13.3 **Transitions, enforcement, intents.** Owns `model/{transition,enforcement,intent}.rs` (new). In: §4.2. Deps: 13.1, 13.2.
+- [x] 13.3 **Transitions, enforcement, intents.** Owns `model/{transition,enforcement,intent}.rs` (new). In: §4.2. Deps: 13.1, 13.2.
   Tests: serde_json round trips; exhaustive matches over `EnforcementMode` (including `Allowance`), `SimOnlyReason`, `BucketInput` and `IntentStatus` in tests; an invalid `ArgPath` in crafted JSON fails to deserialise. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::intent)'`.
   Done: every type of §4.2 "Transitions" (`RequestQuantity::{Pair, PairBucket}`, `PairSplit`, `AmountSource`, `RateKind`), "Enforcement" (`NoDeadlineArg`, snapshot sections) and "Intents" (`BucketInput`, `ProjectedKey`, `RoundOpener`, `StateOp::{ResplitEarmarks, ReleaseEarmarks}`). *(rev 5, follow-up commit)* `ReleaseReason::{PolicyRemoved, SourceRemoved { source: ResourceAddress }}` (no longer `Copy`): `SourceRemoved` names the one source whose earmarks it releases, removed or no longer attaching the policy; the serde round trips cover both arms.
-- [ ] 13.4 **Inventory, records, receipt rules.** Owns `model/{inventory,state,receipt}.rs` (new). In: §4.2. Deps: 13.3.
+- [x] 13.4 **Inventory, records, receipt rules.** Owns `model/{inventory,state,receipt}.rs` (new). In: §4.2. Deps: 13.3.
   Tests: `InventoryEntry::new` computes `Free` with checked math (`Available` never wraps; claims above the balance give `Overcommitted { deficit }`, an overflowing sum saturates the deficit; an unavailable balance gives `Free::Unavailable`); `Inventory` is `Serialize` only; records round trip with `schema_version`. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::state)'`.
   Done: every type of §4.2 "Inventory", "Records" (`RunId` keys, `PendingState::Exported` with `ExportNonce`, `Management`, `EarmarkKind`, `OperatorScan`, `SpendDestination`) and "Receipt rules" (data only; the decoder lands in PR-40).
-- [ ] 13.5 **Executables, approval and planning seam types.** Owns `model/{executable,approval,plan,abi}.rs` (new; `abi.rs` holds the data type `AbiShape`, which `ReadTemplate` needs and `hpm-hcl` cannot provide without a dependency cycle). In: §4.2 (including "Planning seam types"); §7.1. Deps: 13.3.
+- [x] 13.5 **Executables, approval and planning seam types.** Owns `model/{executable,approval,plan,abi}.rs` (new; `abi.rs` holds the data type `AbiShape`, which `ReadTemplate` needs and `hpm-hcl` cannot provide without a dependency cycle). In: §4.2 (including "Planning seam types"); §7.1. Deps: 13.3.
   Tests: `SafeTx` can represent only `Batch` and `Rejection` and carries no nonce; `PlanArtifact` JSON round trip with `schema = "hpm.plan/2"` and a canonical `intent_set`; an invalid `PoolKindSlug` in crafted JSON fails to deserialise. Verify: `cargo nextest run -p hpm-execution-ir --locked -E 'test(model::executable)'`; `G-DOCS`.
   Done: every type of §4.2 "Executables and approval" (`PoolKindSlug`, `LegKind::{Pool, WrapNative}`, `ReadTemplate`, `EligibilityTemplate`, `AbiShape`, `AbiScalar`, `ApprovedExecutable`, `cancel_fee_ceilings`; `Envelope::Safe` boxed) and the planning seam types (`HolderRef`, `Credit`, `RouteQueryId`, `RouteQuery`, `RouteDemand`, `RouteAnswers`, `VenueSeeds`, `YieldClassMap`, `PlanInputs`).
 
@@ -281,13 +281,13 @@ Branch `feat/ds-13-model-ir` · lane MODEL · stack base PR-12 · ≈2,800 lines
 
 Branch `feat/ds-14-hcl-grammar` · lane HCL · requires PR-12 · ≈1,800 lines · no fork proof · parallel: 14.1 → (14.2 ∥ 14.3). Single owner of `compiler.rs` and `src/v2/mod.rs` (§13.2 rule 3).
 
-- [ ] 14.1 **Block kinds and schemas.** Owns `crates/hpm-hcl/src/{ast,schema}.rs`. In: §3.1 (three file kinds). Deps: PR-12.
+- [x] 14.1 **Block kinds and schemas.** Owns `crates/hpm-hcl/src/{ast,schema}.rs`. In: §3.1 (three file kinds). Deps: PR-12.
   Tests: kind resolution by context (`call` in a provider action versus a v1 strategy; a provider file rejects `template`, `use` and `module` with `E1211`); label counts (`E1209`); unknown nested block inside `position` and `read` is `E1001`; *(rev 5)* `compound` resolves only under `position` (zero labels); in a schema-2.0.0 file it is `E1001` at the top level and inside `policy`, so a revision-4 `scope` block is `E1001`; `trigger` and `distribute` resolve under both `policy` and `compound`. Verify: `cargo nextest run -p hpm-hcl --locked -E 'binary(desired_v2_core)'`; `G-DOCS` (`hcl.schema.json`).
   Done: every `BlockKind` of §3.1 and its `BLOCK_SCHEMAS` row; *(rev 5)* `BlockKind::Compound`, no `BlockKind::Scope`, and the schema-table edits of design §1.5 (PR-14 erratum: `COMPOUND_ATTRS`, the `compound`, `policy`, `trigger` and `distribute` summaries, `(Compound, Zero)`), with `hcl.schema.json` regenerated.
-- [ ] 14.2 **Index traversal and namespace calls.** Owns `crates/hpm-hcl/src/{parser,eval}.rs` (index arm and `:889`). In: §3.1. Deps: 14.1.
+- [x] 14.2 **Index traversal and namespace calls.** Owns `crates/hpm-hcl/src/{parser,eval}.rs` (index arm and `:889`). In: §3.1. Deps: 14.1.
   Tests: `x["k"]` and `x[0]` evaluate; splat stays `E3004`; `a::b::f()` is `E1210`. Verify: `cargo nextest run -p hpm-hcl --locked`; *(rev 4)* `cargo run --locked -p xtask -- protocols pin --check`.
   Done: v1 suite unchanged. *(rev 4)* `xtask protocols pin` locates import pins with `hpm_hcl::parse_source` and requires a string literal's span to cover its quotes: every grammar change keeps provider and module files parseable and keeps that span (else every pin fails closed).
-- [ ] 14.3 **`compile_any` dispatch.** Owns `crates/hpm-hcl/src/{compiler.rs (one hook),lib.rs,v2/mod.rs (new)}`, `crates/hpm-hcl/tests/desired_v2_core.rs` (new), `xtask/src/docs/check.rs` (fenced-HCL compilation at `:194,213` switches to `compile_any`). In: §2.3; §5.1 "xtask". Deps: 14.1.
+- [x] 14.3 **`compile_any` dispatch.** Owns `crates/hpm-hcl/src/{compiler.rs (one hook),lib.rs,v2/mod.rs (new)}`, `crates/hpm-hcl/tests/desired_v2_core.rs` (new), `xtask/src/docs/check.rs` (fenced-HCL compilation at `:194,213` switches to `compile_any`). In: §2.3; §5.1 "xtask". Deps: 14.1.
   Tests: `"2.0.0"` selects the v2 pass list; v2 blocks in a v1 file and v1-only constructs in a v2 file are `E1203`; *(rev 5)* a `compound` block nested in a `position` of a schema-1.x file is `E1203`, at any depth and in a template body too (example 01 as it is on `main` plus one such block); every v1 example and every docs fence compiles as before. Verify: `cargo nextest run -p hpm-hcl -p hpm-cli -p xtask --locked`; `cargo run --locked -p xtask -- docs check`.
   Done: `CompiledFile::{V1, V2}`, `CompileOutcomeAny`; the v2 pass list is a skeleton returning diagnostics; public docs can carry schema-2.0.0 HCL once it compiles. *(rev 5)* `refuse_in_v1` (or the v1 pass that reaches nested blocks) refuses the schema-1.x `compound` block; the skeleton adds no per-block `E1212` (its single `E1212` refuses every schema-2.0.0 strategy; task 17.2 reserves `policy` and `compound` blocks).
 
@@ -295,16 +295,16 @@ Branch `feat/ds-14-hcl-grammar` · lane HCL · requires PR-12 · ≈1,800 lines 
 
 Branch `feat/ds-15-hcl-recipe` · lane HCL2 (develops in parallel with PR-14) · requires PR-13 · ≈2,800 lines · no fork proof · parallel: (15.1 ∥ 15.2) → 15.3 → 15.4.
 
-- [ ] 15.1 **ABI shapes.** Owns `crates/hpm-hcl/src/{abi_shape.rs (new),contracts.rs}`. In: §5.1 "ABI shapes". Deps: PR-13.
+- [x] 15.1 **ABI shapes.** Owns `crates/hpm-hcl/src/{abi_shape.rs (new),contracts.rs}`. In: §5.1 "ABI shapes". Deps: PR-13.
   Tests: decode a `getReserveData`-shaped tuple, nested arrays and named components; projections typed at compile time (`E3100`); named-tuple encoding rejects missing or extra fields (`E3101`). Verify: `cargo nextest run -p hpm-hcl --locked -E 'test(abi_shape)'`.
   Done: `ResolvedAbiCall.output_params`, the `AbiShape` builders and `to_dyn_sol_type` (the type itself is `hpm_execution_ir::model::abi`, task 13.5), `decode_outputs`.
-- [ ] 15.2 **Recipe types and typing.** Owns `crates/hpm-hcl/src/recipe/mod.rs` (new). In: §3.4, §3.5 (including "Address provenance"). Deps: PR-13.
+- [x] 15.2 **Recipe types and typing.** Owns `crates/hpm-hcl/src/recipe/mod.rs` (new). In: §3.4, §3.5 (including "Address provenance"). Deps: PR-13.
   Tests: one positive and one negative case per root of §3.4 (`E2110`, `E4100`, `E4101`, `E4102`) and per coercion; `E3107`; address provenance: holder, pinned contract, pinned read and `zero_address()` pass, a literal address argument is `E3108`. Verify: `cargo nextest run -p hpm-hcl --locked -E 'test(recipe::typecheck)'`.
   Done: closed `RecipeExpr`, `RecipeType` (addresses carry their provenance), `typecheck`.
-- [ ] 15.3 **Pure evaluator.** Owns `crates/hpm-hcl/src/recipe/eval.rs` (new). In: §3.4. Deps: 15.2.
+- [x] 15.3 **Pure evaluator.** Owns `crates/hpm-hcl/src/recipe/eval.rs` (new). In: §3.4. Deps: 15.2.
   Tests: checked U256 arithmetic (overflow and negative intermediates are typed errors); comprehensions capped at 256 (`E2112`); deterministic map order. Verify: `cargo nextest run -p hpm-hcl --locked -E 'test(recipe::eval)'`.
   Done: `eval(&TypedExpr, &Scope) -> Result<RecipeValue, RecipeError>`, no I/O.
-- [ ] 15.4 **Core builtins.** Owns `crates/hpm-hcl/src/recipe/builtins.rs` (new). In: §3.4 builtin table. Deps: 15.3.
+- [x] 15.4 **Core builtins.** Owns `crates/hpm-hcl/src/recipe/builtins.rs` (new). In: §3.4 builtin table. Deps: 15.3.
   Tests: one test per builtin; proptest that `sort_by` is stable and `merge` rejects duplicate keys. Verify: `cargo nextest run -p hpm-hcl --locked -E 'test(recipe::builtins)'`.
   Done: `match` on `BuiltinId` for `min`, `max`, `mul_div`, `mul_div_up`, `apply_bps`, `sum`, `len`, `keys`, `values`, `contains`, `range`, `zero_address`, `bytes32_zero`, `max_uint256`, `bytes`, `merge`, `flatten`, `concat`, `get`, `join_key`, `sort_by`, `same_set`, `uint`, `min_out`, `max_in`, `native_if`, and the reversibility constructors `reversible`, `permanent`, `locked_until`, `queued_exit`; the kernel-backed builtins land in PR-50.
 
@@ -383,31 +383,31 @@ Branch `feat/ds-19-observe` · lane RT · requires PR-13, PR-18 · ≈2,400 line
 
 Branch `feat/ds-20-state` · lane RT2 · requires PR-13, PR-08 · ≈2,500 lines · no fork proof · parallel: 20.1 → (20.2 ∥ 20.4) → 20.3 → 20.5.
 
-- [ ] 20.1 **Tables and codec.** Owns `crates/hpm-runtime/src/state/{mod,tables,codec}.rs` (new), `crates/hpm-runtime/Cargo.toml` (`redb`, `serde`, `serde_json`; appended lines only). In: §5.3.4; DD-13, DD-38, DD-40. Deps: PR-13.
+- [x] 20.1 **Tables and codec.** Owns `crates/hpm-runtime/src/state/{mod,tables,codec}.rs` (new), `crates/hpm-runtime/Cargo.toml` (`redb`, `serde`, `serde_json`; appended lines only). In: §5.3.4; DD-13, DD-38, DD-40. Deps: PR-13.
   Tests: key encodings sort as specified (`bindings` by chain, holder and address; `runs` by `RunId`); a store with another `schema_version` is `E8105`; a second process gets `StateError::Locked`. Verify: `cargo nextest run -p hpm-runtime --locked -E 'binary(state_store)'`.
   Done: five tables `meta`, `bindings`, `pending`, `earmarks`, `runs`; `Durability::Immediate`.
-- [ ] 20.2 **Store API and the pending machine.** Owns `crates/hpm-runtime/src/state/store.rs` (new). In: §5.3.4, §8.1 to §8.4. Deps: 20.1.
+- [x] 20.2 **Store API and the pending machine.** Owns `crates/hpm-runtime/src/state/store.rs` (new). In: §5.3.4, §8.1 to §8.4. Deps: 20.1.
   Tests: every transition of §8.2 accepted, including `Exported` and the expiry cancel, and every other one rejected (a closed transition function); `settle` writes pending, binding, earmarks, spends and basis in one transaction and is idempotent; reservations of one run are released without touching another run's (two runs of one intent id); a second `Active` run for the same holder is refused; `apply_state_ops` re-splits and releases earmarks with conservation. Verify: as 20.1.
   Done: every method of the `StateStore` seam.
-- [ ] 20.3 **Recovery and invariants.** Owns `crates/hpm-runtime/src/state/recover.rs` (new). In: §8.4 to §8.6. Deps: 20.2.
+- [x] 20.3 **Recovery and invariants.** Owns `crates/hpm-runtime/src/state/recover.rs` (new). In: §8.4 to §8.6. Deps: 20.2.
   Tests: `drop_reorged` removes the bindings and unspent earmarks a reorged block created; `verify_invariants` runs `verify_round_conservation` on every earmark. Verify: as 20.1.
   Done: `unsettled_sources`, `drop_reorged`, `verify_invariants`.
-- [ ] 20.4 **Inventory.** Owns `crates/hpm-runtime/src/inventory.rs` (new), `crates/hpm-runtime/tests/inventory.rs` (new). In: §5.3.3. Deps: 20.1.
+- [x] 20.4 **Inventory.** Owns `crates/hpm-runtime/src/inventory.rs` (new), `crates/hpm-runtime/tests/inventory.rs` (new). In: §5.3.3. Deps: 20.1.
   Tests: proptests: `free` never wraps; an `InFlight` hold stops counting once included at or below the observed block; `ActiveRun` holds are keyed by `RunId`; overcommitment blocks only that key (`E6105`); default gas reserves Base 0.002 ETH, Ethereum 0.02 ETH. Verify: `cargo nextest run -p hpm-runtime --locked -E 'binary(inventory)'`.
   Done: `derive_holds`, `compute_inventory` (infallible; one `Free` per key, design §5.3.3).
-- [ ] 20.5 **State test suite.** Owns `crates/hpm-runtime/tests/state_store.rs` (new). Deps: 20.3. Tests: crash-order replays of §8.1 (each prefix of the write order recovers). Verify: as 20.1; `G-ADR025(crates/hpm-runtime/src/{state/*,inventory}.rs)`. Done: green.
+- [x] 20.5 **State test suite.** Owns `crates/hpm-runtime/tests/state_store.rs` (new). Deps: 20.3. Tests: crash-order replays of §8.1 (each prefix of the write order recovers). Verify: as 20.1; `G-ADR025(crates/hpm-runtime/src/{state/*,inventory}.rs)`. Done: green.
 
 ## 21. PR-21 · DS-1 · Typed diff
 
 Branch `feat/ds-21-flow-diff` · lane FLOW · requires PR-13, PR-08 · ≈1,600 lines · no fork proof · parallel: (21.1 ∥ 21.2) → 21.3.
 
-- [ ] 21.1 **Lifecycle table.** Owns `crates/hpm-flow/src/diff/lifecycle.rs` (new). In: §5.4.1 table. Deps: PR-13.
+- [x] 21.1 **Lifecycle table.** Owns `crates/hpm-flow/src/diff/lifecycle.rs` (new). In: §5.4.1 table. Deps: PR-13.
   Tests: one test per row of the table, including any non-`Known` presence → `E6001` (*(rev 5)* `Unavailable(CodePin)` → `E6101`, the row before it; *(rev 5.1)* written by task 18.1, which adds the variant), pending → `E6106`, the bound rows decided by `discovered` (unbound match → `E6104`, empty with `initial` → `Create`, empty without `initial` → `E6104`), and a bound resource with an approved operator → `E6113` on its harvest and value-moving actions. Verify: `cargo nextest run -p hpm-flow --locked -E 'binary(diff_tests)'`.
   Done: one exhaustive `match` over `(desired, binding, present, pending, discovered)`.
-- [ ] 21.2 **Per-attribute rules.** Owns `crates/hpm-flow/src/diff/attr.rs` (new). In: §5.4.1 rules; DD-30. Deps: PR-13, PR-08.
+- [x] 21.2 **Per-attribute rules.** Owns `crates/hpm-flow/src/diff/attr.rs` (new). In: §5.4.1 rules; DD-30. Deps: PR-13, PR-08.
   Tests: accrual-up interest never triggers a decrease; an out-of-band withdrawal lowers the basis; weights drift on a missing key, idle amount or foreign key; term custom drift blocks or is due; *(rev 5)* an attribute observed `Unavailable` blocks its own update (`E6001`; *(rev 5.1)* `E6101` for `CodePin` from task 18.1) *(rev 5.1)* and every action whose `followed_by` names it (a term drift with an unavailable allocation is `Blocked(E6001)`), while the resource's other attributes are diffed as usual (design §5.4.1; PR-21 erratum, design §1.5). Verify: as 21.1.
   Done: identity → replace, quantity, weights, exact and term rules; policy-owned attributes skipped.
-- [ ] 21.3 **`diff` entry point.** Owns `crates/hpm-flow/src/{diff/mod.rs (new),lib.rs,error.rs}`, `crates/hpm-flow/tests/diff_tests.rs` (new). In: §5.4.1 seam. Deps: 21.1, 21.2.
+- [x] 21.3 **`diff` entry point.** Owns `crates/hpm-flow/src/{diff/mod.rs (new),lib.rs,error.rs}`, `crates/hpm-flow/tests/diff_tests.rs` (new). In: §5.4.1 seam. Deps: 21.1, 21.2.
   Tests: purity proptest (equal inputs give equal `DiffSet`; permuting map entries changes nothing). Verify: as 21.1; `G-ADR025(crates/hpm-flow/src/diff/*.rs)`.
   Done: `diff(...) -> DiffSet`.
 
@@ -435,16 +435,16 @@ Branch `feat/ds-22-flow-intents` · lane FLOW · stack base PR-21 · ≈2,600 li
 
 Branch `feat/ds-23-lowering-eoa` · lane LOW · requires PR-13 · ≈1,800 lines · no fork proof · parallel: 23.1 → (23.2 ∥ 23.3) → 23.4.
 
-- [ ] 23.1 **Enforcement assignment.** Owns `crates/hpm-lowering/src/enforcement.rs` (new). In: §6.1 (EOA column), §5.8 first bullet; DD-18. Deps: PR-13.
+- [x] 23.1 **Enforcement assignment.** Owns `crates/hpm-lowering/src/enforcement.rs` (new). In: §6.1 (EOA column), §5.8 first bullet; DD-18. Deps: PR-13.
   Tests: every EOA row of §6.1; vacuous native bounds (min-out 0, deadline `u256::MAX`, a foreign recipient) refused with `E7100`; `NativeCheck` for router balance checks; `ProtocolRateOnEoa` only for `RateKind::Fixed` on a manifest-pinned target (a variable-rate ERC-4626 `deposit` and every ERC-4626 exit are `E7100`); `NoDeadlineArg` for a non-market step without a deadline argument; `Allowance` enforces max-spent for `mint`. Verify: `cargo nextest run -p hpm-lowering --locked -E 'binary(lowering_v2)'`.
   Done: `assign_enforcement` (DD-42); the Safe column lands in PR-32.
-- [ ] 23.2 **EOA executables.** Owns `crates/hpm-lowering/src/{eoa.rs (new),v2.rs (new),lib.rs (export, approve standard in derive_call_economic_target)}`. In: §5.8 "EOA", "Approve standard". Deps: 23.1.
+- [x] 23.2 **EOA executables.** Owns `crates/hpm-lowering/src/{eoa.rs (new),v2.rs (new),lib.rs (export, approve standard in derive_call_economic_target)}`. In: §5.8 "EOA", "Approve standard". Deps: 23.1.
   Tests: one executable per call with consecutive nonces; spending an `Unenforced` credit from earlier in the round is `E7101`; an ERC-721 approve is never read as an amount; `build_cancel` is a 0-value self-send at the given nonce; Safe stacks return `Unsupported` until PR-32. Verify: as 23.1.
   Done: `lower_round` for EOA, `build_cancel`; no `RawCalldata` blanket refusal on this path.
-- [ ] 23.3 **Executable id and approval digest.** Owns `crates/hpm-lowering/src/seal.rs` (v2 functions). In: §5.8 "Executable id"; §7.1; DD-05. Deps: 23.1.
+- [x] 23.3 **Executable id and approval digest.** Owns `crates/hpm-lowering/src/seal.rs` (v2 functions). In: §5.8 "Executable id"; §7.1; DD-05. Deps: 23.1.
   Tests: the id is stable under fee and gas changes and changes with bytes, nonce, bounds, pins or plan block; approval digest golden including the cancel fee ceilings; the digest is the `RunId`. Verify: as 23.1.
   Done: `compute_executable_id`, `compute_approval_digest`.
-- [ ] 23.4 **Lowering test suite.** Owns `crates/hpm-lowering/tests/lowering_v2.rs` (new). Deps: 23.2, 23.3.
+- [x] 23.4 **Lowering test suite.** Owns `crates/hpm-lowering/tests/lowering_v2.rs` (new). Deps: 23.2, 23.3.
   Tests: §6.2 rows for `aave_v3.supply` and `erc4626.vault_position` from synthetic `BoundCall`s. Verify: as 23.1; `G-ADR025(crates/hpm-lowering/src/{enforcement,eoa,v2}.rs)`.
   Done: green.
 
@@ -452,19 +452,19 @@ Branch `feat/ds-23-lowering-eoa` · lane LOW · requires PR-13 · ≈1,800 lines
 
 Branch `feat/ds-24-exec` · lane EXEC · requires PR-13, PR-08 · ≈1,800 lines · no fork proof · parallel: 24.1 ∥ 24.3 ∥ 24.4 → 24.2 → 24.5.
 
-- [ ] 24.1 **Executable gate.** Owns `crates/hpm-exec/src/gate.rs`. In: §5.10, §7.3. Deps: PR-13, PR-08.
+- [x] 24.1 **Executable gate.** Owns `crates/hpm-exec/src/gate.rs`. In: §5.10, §7.3. Deps: PR-13, PR-08.
   Tests: one refusal per code `E8100` to `E8104`; a cancel is authorised only after expiry, for a `Broadcast` or `Exported` nonce, within the cancel fee ceiling; the payload matches at `:614-629` and `:640-657` are exhaustive (no `_ =>`). Verify: `cargo nextest run -p hpm-exec --locked -E 'test(executable_gate)'`.
   Done: `verify_executable_gate` builds the sealed `ExecutableAuthorization`.
-- [ ] 24.2 **Per-executable submit.** Owns `crates/hpm-exec/src/broadcaster.rs`. In: §5.10. Deps: 24.1, 24.3.
+- [x] 24.2 **Per-executable submit.** Owns `crates/hpm-exec/src/broadcaster.rs`. In: §5.10. Deps: 24.1, 24.3.
   Tests: one nonce lease and one journal row (with the raw signed bytes) per executable; re-pricing keeps the bytes and id within the ceiling; submit never waits for a receipt. Verify: `cargo nextest run -p hpm-exec --locked`.
   Done: `submit_executable`, `sign_eoa_executable`, cancel submission.
-- [ ] 24.3 **Journal v3.** Owns `crates/hpm-exec/src/journal.rs`. In: §5.10. Deps: PR-13.
+- [x] 24.3 **Journal v3.** Owns `crates/hpm-exec/src/journal.rs`. In: §5.10. Deps: PR-13.
   Tests: v2 journals migrate; `Confirmed` carries receipt logs. Verify: as 24.2.
   Done: `intent_id`, `step`, logs.
-- [ ] 24.4 **Encrypted keystores.** Owns `crates/hpm-exec/src/{signer,lib,error}.rs`. In: §5.10. Deps: —.
+- [x] 24.4 **Encrypted keystores.** Owns `crates/hpm-exec/src/{signer,lib,error}.rs`. In: §5.10. Deps: —.
   Tests: write then load a fresh key with a passphrase; wrong passphrase fails. Verify: `cargo nextest run -p hpm-exec --locked -E 'test(keystore)' && cargo run --locked -p xtask -- check-signer-isolation`.
   Done: `write_encrypted_keystore`; no CLI key flag anywhere.
-- [ ] 24.5 **Exec integration tests.** Owns `crates/hpm-exec/tests/exec_integration.rs`. Deps: 24.2. Tests: crash between reserve and send resumes from the journaled bytes. Verify: `cargo nextest run -p hpm-exec --locked`. Done: green.
+- [x] 24.5 **Exec integration tests.** Owns `crates/hpm-exec/tests/exec_integration.rs`. Deps: 24.2. Tests: crash between reserve and send resumes from the journaled bytes. Verify: `cargo nextest run -p hpm-exec --locked`. Done: green.
 
 ## 25. PR-25 · DS-1 · Simulator sequences
 

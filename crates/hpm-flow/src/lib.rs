@@ -22,6 +22,7 @@
 //!    verification vs. [`hpm_domain::AsyncExecutionStrategy::SequentialSourceFirst`]).
 
 pub mod dag;
+pub mod diff;
 pub mod error;
 pub mod passes;
 pub mod planner;
@@ -36,6 +37,7 @@ pub use dag::{
     ObservedPositionState, PositionChangeKind, PositionDiff, PreAsyncSafetyFlags,
     ReconciliationReport, mark_borrow_cap_enforced_by_guard, reconcile_positions,
 };
+pub use diff::{DiffSet, diff};
 pub use error::FlowGraphError;
 pub use passes::netting::{validate_rewrite_witness, validate_rewrite_witness_against_nodes};
 pub use passes::swap_merge::compute_strongest_child_aggregate_floor;
