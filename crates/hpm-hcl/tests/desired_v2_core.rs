@@ -1805,3 +1805,73 @@ template "t" {
         "compound nested in a schema-1.x position or template body is E1203"
     );
 }
+
+#[test]
+fn example_01_aave_supply_compiles_with_real_provider_and_checks_manifest_version() {
+    use std::collections::BTreeSet;
+
+    use alloy_primitives::address;
+    use hpm_domain::{AssetId, Chain, ResourceAddress};
+    use hpm_execution_ir::model::{AttrName, AttrValue};
+
+    let root = repo_root();
+    let registry = ContractRegistry::load_from_dir(&root.join("contracts")).expect("registry");
+    let options = repo_options(&root).expect("repo_options");
+    let fixture_path = root.join("crates/hpm-hcl/tests/fixtures/v2/01-aave-supply.hcl");
+    let text = std::fs::read_to_string(&fixture_path).expect("read 01-aave-supply.hcl");
+    let file = SourceFile::new(FileId(0), "01-aave-supply.hcl", text.as_str()).expect("source");
+    let outcome = compile_any(&file, Some(&registry), &options);
+    assert!(
+        !outcome.diagnostics.has_errors(),
+        "01-aave-supply.hcl must compile cleanly: {:?}",
+        outcome.diagnostics.diagnostics
+    );
+    let strategy = match outcome.file {
+        Some(CompiledFile::V2(strategy)) => strategy,
+        other => {
+            assert!(other.is_some(), "expected CompiledFile::V2");
+            return;
+        }
+    };
+    let mandate = strategy.mandate().expect("exactly one risk_mandate");
+    assert_eq!(mandate.chains(), &BTreeSet::from([Chain::Base]));
+    assert_eq!(mandate.protocols(), &BTreeSet::from(["aave_v3".to_owned()]));
+    assert!(strategy.desired.mandates.contains_key("guard"));
+    assert_eq!(strategy.desired.resources.len(), 1);
+    let addr = ResourceAddress::new("usdc_supply", None).expect("addr");
+    let res = strategy
+        .desired
+        .resources
+        .get(&addr)
+        .expect("usdc_supply resource");
+    let usdc = AssetId::erc20(
+        Chain::Base,
+        address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+    );
+    assert_eq!(res.chain, Chain::Base);
+    assert_eq!(res.type_ref.module_source, "protocols/aave_v3/provider.hcl");
+    assert_eq!(res.type_ref.resource, "supply");
+    let asset_attr = AttrName::new("asset").expect("attr");
+    let amount_attr = AttrName::new("amount").expect("attr");
+    assert_eq!(res.attrs.get(&asset_attr), Some(&AttrValue::Asset(usdc)));
+    assert_eq!(
+        res.attrs.get(&amount_attr),
+        Some(&AttrValue::Quantity(U256::from(25_000_000_000_u64)))
+    );
+    assert_eq!(res.quantity_decimals.get(&amount_attr).copied(), Some(6));
+    assert!(
+        strategy.providers.resource(&res.type_ref).is_some(),
+        "aave_v3.supply compiled into ProviderLibrary"
+    );
+
+    // Mismatched module version triggers E2106.
+    let bad_version = text.replace("  version = \"2.0.0\"", "  version = \"1.0.0\"");
+    let bad_file = SourceFile::new(FileId(0), "01-aave-supply.hcl", bad_version).expect("source");
+    let bad_outcome = compile_any(&bad_file, Some(&registry), &options);
+    assert_eq!(
+        count(&bad_outcome.diagnostics, DiagCode::E2106),
+        1,
+        "manifest version mismatch must emit E2106: {:?}",
+        bad_outcome.diagnostics.diagnostics
+    );
+}

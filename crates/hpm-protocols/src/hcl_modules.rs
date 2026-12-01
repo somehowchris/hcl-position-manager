@@ -19,7 +19,8 @@ use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use alloy_primitives::Address;
-use hpm_domain::{Chain, ContractId, Severity};
+use hpm_domain::{Chain, ContractId, FileId, Severity, SourceFile};
+use hpm_hcl::provider::{CompiledProvider, compile_provider};
 use hpm_hcl::{
     CompileMode, CompileOptions, CompileOutcome, CompiledProgram, ModuleResolutionPolicy,
     compile_str, extract_module_import_sources,
@@ -36,17 +37,19 @@ pub const PROTOCOLS_MANIFEST_SCHEMA_VERSION: &str = "1.0.0";
 /// Classification of a declarative `.hcl` module registered in `protocols/manifest.toml`.
 #[expect(
     clippy::exhaustive_enums,
-    reason = "closed 3-kind classification of declarative protocol HCL modules"
+    reason = "closed 4-kind classification of declarative protocol HCL modules"
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolModuleKind {
     /// Reusable cross-protocol archetype templates (`protocols/archetypes/*.hcl`).
     Archetype,
-    /// Concrete protocol definition (`protocols/<slug>/protocol.hcl`).
+    /// Concrete v1 protocol definition (`protocols/<slug>/protocol.hcl`).
     Protocol,
     /// Aggregate catalog declarations (`protocols/catalog.hcl`).
     Catalog,
+    /// Schema 2.0.0 declarative provider module (`protocols/**/provider.hcl`; imports nothing, DD-33).
+    Provider,
 }
 
 /// Single content-addressed entry in `protocols/manifest.toml`.
@@ -79,17 +82,38 @@ struct RawProtocolsManifest {
     modules: Vec<ProtocolModuleEntry>,
 }
 
+/// Per-provider verification row emitted by [`ProtocolModuleRegistry::verify_all_modules`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderVerificationReport {
+    /// Manifest module ID (e.g. `"provider_aave_v3"`).
+    pub id: String,
+    /// Canonical workspace-relative path (e.g. `"protocols/aave_v3/provider.hcl"`).
+    pub path: String,
+    /// Declared semantic version string.
+    pub version: String,
+    /// Number of typed resources declared in this provider module.
+    pub resources: usize,
+    /// `true` if at least one resource compiles executable onchain `action.call` recipes.
+    pub executable: bool,
+}
+
 /// Verification summary emitted by [`ProtocolModuleRegistry::verify_all_modules`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProtocolModuleVerificationSummary {
-    /// Total `.hcl` modules verified and compiled cleanly.
+    /// Total `.hcl` modules verified and compiled cleanly (v1 modules + v2 providers).
     pub modules_verified: usize,
     /// Archetype `.hcl` modules verified.
     pub archetypes_verified: usize,
-    /// Concrete protocol `.hcl` modules verified.
+    /// Concrete v1 protocol `.hcl` modules verified (`MIN_PROTOCOL_MODULES` counts these).
     pub protocol_modules_verified: usize,
     /// Catalog `.hcl` modules verified.
     pub catalog_modules_verified: usize,
+    /// Schema 2.0.0 provider `.hcl` modules verified (`kind = "provider"`).
+    pub providers_verified: usize,
+    /// Total typed provider resources compiled across all `Provider` modules.
+    pub provider_resources_verified: usize,
+    /// Per-provider verification reports in canonical path order.
+    pub provider_reports: Vec<ProviderVerificationReport>,
     /// Deduplicated set of all `protocol "<slug>"` declarations compiled across the registry.
     pub protocols_declared: BTreeSet<String>,
     /// Total verified contract declarations compiled across all standalone module compilations.
@@ -337,6 +361,32 @@ impl ProtocolModuleRegistry {
         program.ok_or_else(|| format_compile_failure(module_path, &diagnostics))
     }
 
+    /// Compiles a single registered schema-2.0.0 `Provider` `.hcl` module through
+    /// `hpm_hcl::provider::compile_provider` against `registry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::ProtocolModuleNotFound`] if `module_path` is not registered, or
+    /// [`ProtocolError::HclCompileFailed`] if provider compilation emits any error diagnostic.
+    pub fn compile_provider_module(
+        &self,
+        module_path: &str,
+        registry: &ContractRegistry,
+    ) -> Result<CompiledProvider, ProtocolError> {
+        let src = self.module_source(module_path).ok_or_else(|| {
+            ProtocolError::ProtocolModuleNotFound {
+                path: String::from(module_path),
+            }
+        })?;
+        let source_file = SourceFile::new(FileId(0), module_path, src).map_err(|err| {
+            ProtocolError::ProtocolModuleIo {
+                detail: format!("failed indexing provider `{module_path}`: {err}"),
+            }
+        })?;
+        compile_provider(&source_file, registry)
+            .map_err(|diagnostics| format_compile_failure(module_path, &diagnostics))
+    }
+
     /// Compiles an arbitrary user strategy `.hcl` source with ALL registered protocol and
     /// archetype modules automatically available for `module` / `use` composition.
     #[must_use]
@@ -372,6 +422,9 @@ impl ProtocolModuleRegistry {
             archetypes_verified: 0,
             protocol_modules_verified: 0,
             catalog_modules_verified: 0,
+            providers_verified: 0,
+            provider_resources_verified: 0,
+            provider_reports: Vec::new(),
             protocols_declared: BTreeSet::new(),
             contracts_verified: 0,
         };
@@ -391,6 +444,11 @@ impl ProtocolModuleRegistry {
                 });
             }
             validate_ast_import_edges_match_manifest(entry, src.as_str())?;
+
+            if entry.kind == ProtocolModuleKind::Provider {
+                self.verify_provider_entry(path.as_str(), entry, registry, &mut summary)?;
+                continue;
+            }
 
             let compiled = self.compile_module(path.as_str(), registry)?;
             for expected_slug in &entry.protocols {
@@ -425,10 +483,66 @@ impl ProtocolModuleRegistry {
                     summary.catalog_modules_verified =
                         summary.catalog_modules_verified.saturating_add(1);
                 }
+                ProtocolModuleKind::Provider => {}
             }
         }
 
         Ok(summary)
+    }
+
+    fn verify_provider_entry(
+        &self,
+        path: &str,
+        entry: &ProtocolModuleEntry,
+        registry: &ContractRegistry,
+        summary: &mut ProtocolModuleVerificationSummary,
+    ) -> Result<(), ProtocolError> {
+        if !entry.depends_on.is_empty() {
+            return Err(ProtocolError::ProtocolManifestParse {
+                detail: format!(
+                    "provider module '{}' must not declare depends_on (DD-33)",
+                    entry.path
+                ),
+            });
+        }
+        let compiled = self.compile_provider_module(path, registry)?;
+        for expected_slug in &entry.protocols {
+            let declared_slug = compiled.protocol.as_ref().map(|p| p.slug.as_str());
+            if declared_slug != Some(expected_slug.as_str()) {
+                return Err(ProtocolError::ProtocolManifestParse {
+                    detail: format!(
+                        "provider module '{}' lists protocol '{expected_slug}' in manifest.toml, but compiled provider declared {declared_slug:?}",
+                        entry.path
+                    ),
+                });
+            }
+        }
+        if let Some(proto) = &compiled.protocol {
+            summary
+                .protocols_declared
+                .insert(String::from(proto.slug.as_str()));
+        }
+        let resource_count = compiled.resources.len();
+        let executable = compiled
+            .resources
+            .values()
+            .any(|res| res.actions.values().any(|act| !act.calls.is_empty()));
+        summary.contracts_verified = summary
+            .contracts_verified
+            .saturating_add(compiled.namespaces.contract_count());
+        summary.modules_verified = summary.modules_verified.saturating_add(1);
+        summary.providers_verified = summary.providers_verified.saturating_add(1);
+        summary.provider_resources_verified = summary
+            .provider_resources_verified
+            .saturating_add(resource_count);
+        summary.provider_reports.push(ProviderVerificationReport {
+            id: String::from(entry.id.as_str()),
+            path: String::from(entry.path.as_str()),
+            version: String::from(entry.version.as_str()),
+            resources: resource_count,
+            executable,
+        });
+        Ok(())
     }
 }
 
@@ -468,12 +582,20 @@ pub fn derive_discovery_factories_from_compiled(
     bindings
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+/// Computes the lowercase 64-character hex SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     hex::encode(digest)
 }
 
-fn read_confined_regular_file_utf8(
+/// Reads a workspace-relative UTF-8 regular file without following symlinks (`O_NOFOLLOW`).
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::ProtocolModuleIo`] if any path component is invalid, is a symlink,
+/// is not a regular file, or cannot be read as UTF-8.
+pub fn read_confined_regular_file_utf8(
     workspace_root: &Path,
     rel: &str,
 ) -> Result<String, ProtocolError> {
@@ -627,7 +749,13 @@ fn validate_canonical_rel_module_path(rel: &str) -> Result<Vec<&str>, ProtocolEr
     Ok(segments)
 }
 
-fn validate_rel_module_path(rel: &str) -> Result<(), ProtocolError> {
+/// Validates that `rel` is a canonical forward-slash workspace-relative path without traversal
+/// segments, backslashes, or null bytes.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::ProtocolModuleIo`] if `rel` is malformed.
+pub fn validate_rel_module_path(rel: &str) -> Result<(), ProtocolError> {
     let _ = validate_canonical_rel_module_path(rel)?;
     Ok(())
 }
