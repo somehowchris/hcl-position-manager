@@ -22,7 +22,7 @@ use hpm_domain::Chain;
 use serde::Deserialize;
 use tokio::sync::OnceCell;
 
-use crate::guard::{ErpcConfig, build_strict_erpc_http_client};
+use crate::guard::{ErpcConfig, build_strict_erpc_http_client_with_timeouts};
 use crate::logs::{
     AdaptiveRangeCursor, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS, LogScanRequest, is_log_limit_error,
 };
@@ -69,17 +69,21 @@ struct CoalesceReadKey {
 /// daemon processes.
 const MAX_CODE_CACHE_ENTRIES: usize = 4_096;
 
-/// Drop guard removing an in-flight `read_coalescer` singleflight entry when the leader finishes
-/// or is cancelled, keeping coalescer memory strictly `O(in_flight)`.
+/// Drop guard removing an in-flight `read_coalescer` singleflight entry if the leader future is
+/// cancelled before normal async cleanup runs, comparing `Arc::ptr_eq` to prevent ABA deletion of
+/// a newer leader's cell.
 struct CoalesceCleanupGuard<'a> {
     map: &'a scc::HashMap<CoalesceReadKey, Arc<OnceCell<Bytes>>>,
     key: Option<CoalesceReadKey>,
+    cell: Arc<OnceCell<Bytes>>,
 }
 
 impl Drop for CoalesceCleanupGuard<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            let _ = self.map.remove_sync(&key);
+            let _ = self
+                .map
+                .remove_if_sync(&key, |v| Arc::ptr_eq(v, &self.cell));
         }
     }
 }
@@ -120,7 +124,10 @@ impl ErpcClient {
                 reason: "at least one chain endpoint must be configured".to_owned(),
             });
         }
-        let http_client = build_strict_erpc_http_client()?;
+        let http_client = build_strict_erpc_http_client_with_timeouts(
+            config.connect_timeout(),
+            config.request_timeout(),
+        )?;
         let mut clients = BTreeMap::new();
         for (&chain, url) in config.endpoints() {
             let client = RpcClient::new_http_with_client(http_client.clone(), url.clone());
@@ -293,10 +300,7 @@ impl ErpcClient {
             parent = Some(header.parent_hash);
 
             for tx in block.transactions {
-                if tx.from != from
-                    || (matches!(chain, Chain::Base | Chain::Optimism)
-                        && tx.kind == U64::from(0x7e_u8))
-                {
+                if tx.from != from || is_non_eoa_nonce_tx(chain, tx.kind) {
                     continue;
                 }
                 let observed_nonce = tx.nonce.ok_or(RpcError::BlockContextMismatch {
@@ -343,7 +347,8 @@ impl ErpcClient {
     ) -> Result<SnapshotHeader, RpcError> {
         let maybe_block: Option<Block> =
             retry_pinned_read(|| self.request(chain, "eth_getBlockByHash", (block_hash, false)))
-                .await?;
+                .await
+                .map_err(|err| err.map_pinned_canonicality(chain, block_hash))?;
         let blk = maybe_block.ok_or_else(|| RpcError::BlockNotFound {
             chain,
             selector: format!("{block_hash}"),
@@ -417,7 +422,9 @@ impl ErpcClient {
     ) -> Result<Bytes, RpcError> {
         let params = (address, header.eip1898_block_id());
         let bytes: AlloyBytes =
-            retry_pinned_read(|| self.request(header.chain, "eth_getCode", &params)).await?;
+            retry_pinned_read(|| self.request(header.chain, "eth_getCode", &params))
+                .await
+                .map_err(|err| err.map_pinned_canonicality(header.chain, header.block_hash))?;
         Ok(bytes.0)
     }
 
@@ -471,6 +478,7 @@ impl ErpcClient {
                 .await
         })
         .await
+        .map_err(|err| err.map_pinned_canonicality(header.chain, header.block_hash))
     }
 
     /// Reads native balance of `address` strictly pinned to `header`'s EIP-1898 `block_hash`.
@@ -484,7 +492,9 @@ impl ErpcClient {
         address: Address,
     ) -> Result<U256, RpcError> {
         let params = (address, header.eip1898_block_id());
-        retry_pinned_read(|| self.request(header.chain, "eth_getBalance", &params)).await
+        retry_pinned_read(|| self.request(header.chain, "eth_getBalance", &params))
+            .await
+            .map_err(|err| err.map_pinned_canonicality(header.chain, header.block_hash))
     }
 
     /// Reads the account transaction count (nonce) of `address` strictly pinned to `header`'s
@@ -501,7 +511,8 @@ impl ErpcClient {
         let params = (address, header.eip1898_block_id());
         let count: U64 =
             retry_pinned_read(|| self.request(header.chain, "eth_getTransactionCount", &params))
-                .await?;
+                .await
+                .map_err(|err| err.map_pinned_canonicality(header.chain, header.block_hash))?;
         Ok(count.to::<u64>())
     }
 
@@ -510,7 +521,8 @@ impl ErpcClient {
     ///
     /// # Errors
     ///
-    /// Returns [`RpcError::RpcCallFailed`] on upstream or execution revert error.
+    /// Returns [`RpcError::ReorgDetected`] on canonicality failure or [`RpcError::RpcCallFailed`]
+    /// on upstream or execution revert error.
     pub async fn eth_call_pinned(
         &self,
         header: &SnapshotHeader,
@@ -521,10 +533,10 @@ impl ErpcClient {
             chain: header.chain,
             block_hash: header.block_hash,
             target,
-            calldata: calldata.clone(),
+            calldata: Bytes::clone(&calldata),
         };
 
-        let (cell, _cleanup_guard) = if let Some(existing) = self
+        let (cell, mut cleanup_guard) = if let Some(existing) = self
             .read_coalescer
             .read_async(&key, |_, v| Arc::clone(v))
             .await
@@ -538,13 +550,12 @@ impl ErpcClient {
                 .await
                 .is_ok()
             {
-                (
-                    fresh,
-                    Some(CoalesceCleanupGuard {
-                        map: &self.read_coalescer,
-                        key: Some(key.clone()),
-                    }),
-                )
+                let guard = CoalesceCleanupGuard {
+                    map: &self.read_coalescer,
+                    key: Some(key.clone()),
+                    cell: Arc::clone(&fresh),
+                };
+                (fresh, Some(guard))
             } else {
                 let cell = self
                     .read_coalescer
@@ -562,10 +573,23 @@ impl ErpcClient {
             })
             .await;
 
+        if let Some(guard) = cleanup_guard.as_mut() {
+            let _ = guard.key.take();
+            let _ = self
+                .read_coalescer
+                .remove_if_async(&key, |v| Arc::ptr_eq(v, &cell))
+                .await;
+        }
+
         match result {
-            Ok(bytes) => Ok(bytes.clone()),
+            Ok(bytes) => Ok(Bytes::clone(bytes)),
             Err(err) => {
-                let _ = self.read_coalescer.remove_async(&key).await;
+                if cleanup_guard.is_none() {
+                    let _ = self
+                        .read_coalescer
+                        .remove_if_async(&key, |v| Arc::ptr_eq(v, &cell))
+                        .await;
+                }
                 Err(err)
             }
         }
@@ -579,8 +603,9 @@ impl ErpcClient {
     ///
     /// # Errors
     ///
-    /// Returns [`RpcError::UnconfiguredChain`] for an unconfigured chain or
-    /// [`RpcError::RpcCallFailed`] for transport, canonicality, or other upstream failures.
+    /// Returns [`RpcError::UnconfiguredChain`] for an unconfigured chain,
+    /// [`RpcError::ReorgDetected`] for canonicality failures, or
+    /// [`RpcError::RpcCallFailed`] for transport or other upstream failures.
     pub async fn eth_call_pinned_request(
         &self,
         chain: Chain,
@@ -597,7 +622,10 @@ impl ErpcClient {
                 Err(error) => {
                     if let Some(response) = error.as_error_resp()
                         && (response.code == 3
-                            || response.message.starts_with("execution reverted"))
+                            || response
+                                .message
+                                .to_ascii_lowercase()
+                                .contains("execution reverted"))
                     {
                         let data = response
                             .try_data_as::<AlloyBytes>()
@@ -614,6 +642,7 @@ impl ErpcClient {
             }
         })
         .await
+        .map_err(|err| err.map_pinned_canonicality(chain, block_hash))
     }
 
     /// Executes an archive-tier `eth_call` pinned explicitly to historical `block_number`
@@ -741,7 +770,7 @@ impl ErpcClient {
                     }
                     results.append(&mut decoded);
                 }
-                Err(err) if slice.len() > 1 && err.is_payload_limit() => {
+                Err(err) if slice.len() > 1 && err.is_multicall_splittable() => {
                     let mid = slice.len() / 2;
                     let (left, right) = slice.split_at(mid);
                     // Push right first so LIFO stack evaluates left before right (preserves order!).
@@ -803,22 +832,37 @@ impl ErpcClient {
     pub async fn get_logs_range_checked(
         &self,
         header: &SnapshotHeader,
-        filter: Filter,
+        mut filter: Filter,
         from_block: u64,
     ) -> Result<Vec<Log>, RpcError> {
-        let cursor = AdaptiveRangeCursor::new(
-            from_block,
-            header.block_number,
-            DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS,
-        )?;
-        let logs = self
-            .get_logs_with_filter(header.chain, filter, cursor)
-            .await?;
+        if from_block > header.block_number {
+            return Err(RpcError::InvalidRange(format!(
+                "from_block ({from_block}) > header.block_number ({})",
+                header.block_number
+            )));
+        }
+        let logs = if from_block == header.block_number {
+            filter.block_option = FilterBlockOption::AtBlockHash(header.block_hash);
+            retry_pinned_read(|| {
+                self.request::<_, Vec<Log>>(header.chain, "eth_getLogs", (&filter,))
+            })
+            .await
+            .map_err(|err| err.map_pinned_canonicality(header.chain, header.block_hash))?
+        } else {
+            let cursor = AdaptiveRangeCursor::new(
+                from_block,
+                header.block_number,
+                DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS,
+            )?;
+            self.get_logs_with_filter(header.chain, filter, cursor)
+                .await?
+        };
         let invalid_log = || RpcError::BlockContextMismatch {
             chain: header.chain,
             block: header.block_number,
             detail: "log has missing or out-of-range block identity",
         };
+        let mut observed_blocks: BTreeMap<u64, B256> = BTreeMap::new();
         for log in &logs {
             let number = log.block_number.ok_or_else(invalid_log)?;
             let hash = log
@@ -835,8 +879,45 @@ impl ErpcClient {
                     observed: hash,
                 });
             }
+            if header.block_number > 0
+                && number == header.block_number - 1
+                && hash != header.parent_hash
+            {
+                return Err(RpcError::ReorgDetected {
+                    chain: header.chain,
+                    expected: header.parent_hash,
+                    observed: hash,
+                });
+            }
+            if let Some(&prev_hash) = observed_blocks.get(&number) {
+                if prev_hash != hash {
+                    return Err(RpcError::ReorgDetected {
+                        chain: header.chain,
+                        expected: prev_hash,
+                        observed: hash,
+                    });
+                }
+            } else {
+                observed_blocks.insert(number, hash);
+            }
         }
         self.verify_header_canonical(header).await?;
+        let parent_checked_floor = header.block_number.saturating_sub(1);
+        for (number, hash) in observed_blocks {
+            if number >= parent_checked_floor {
+                continue;
+            }
+            let canonical = self
+                .fetch_snapshot_header(header.chain, BlockNumberOrTag::Number(number))
+                .await?;
+            if canonical.block_hash != hash {
+                return Err(RpcError::ReorgDetected {
+                    chain: header.chain,
+                    expected: canonical.block_hash,
+                    observed: hash,
+                });
+            }
+        }
         Ok(logs)
     }
 
@@ -943,13 +1024,21 @@ impl ErpcClient {
             self.request::<_, AlloyBytes>(chain, "eth_call", &params)
                 .await
         };
-        let bytes = if matches!(block_id, BlockId::Hash(_)) {
-            retry_pinned_read(read).await?
+        let bytes = if let BlockId::Hash(rpc_hash) = block_id {
+            retry_pinned_read(read)
+                .await
+                .map_err(|err| err.map_pinned_canonicality(chain, rpc_hash.block_hash))?
         } else {
             read().await?
         };
         Ok(bytes.0)
     }
+}
+
+fn is_non_eoa_nonce_tx(chain: Chain, kind: U64) -> bool {
+    (matches!(chain, Chain::Base | Chain::Optimism) && kind == U64::from(0x7e_u8))
+        || (matches!(chain, Chain::ArbitrumOne)
+            && (0x64_u64..=0x6a_u64).contains(&kind.to::<u64>()))
 }
 
 fn snapshot_header(chain: Chain, header: &Header) -> SnapshotHeader {

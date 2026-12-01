@@ -14,8 +14,9 @@ pub mod types;
 
 pub use client::ErpcClient;
 pub use guard::{
-    DEFAULT_ERPC_BASE_URL, ErpcConfig, ErpcEndpointPolicy, PathValidationMode,
-    build_strict_erpc_http_client, redact_url_for_debug, validate_erpc_url,
+    DEFAULT_ERPC_BASE_URL, DEFAULT_ERPC_CONNECT_TIMEOUT, DEFAULT_ERPC_REQUEST_TIMEOUT, ErpcConfig,
+    ErpcEndpointPolicy, PathValidationMode, build_strict_erpc_http_client,
+    build_strict_erpc_http_client_with_timeouts, redact_url_for_debug, validate_erpc_url,
 };
 pub use logs::{
     AdaptiveRangeCursor, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS, DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS,
