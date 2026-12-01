@@ -201,20 +201,24 @@ export function PageHeader({
   className = "",
 }: {
   readonly title: string;
-  readonly subtitle: string;
+  readonly subtitle?: React.ReactNode;
   readonly rightSlot?: React.ReactNode;
   readonly className?: string;
 }) {
   return (
     <header
       data-slot="page-header"
-      className={`viz-page-header flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between ${className}`.trim()}
+      className={`operate-hero-band viz-page-header ${className}`.trim()}
     >
-      <div className="space-y-1.5 min-w-0">
-        <h1 className="type-page-title text-ink">{title}</h1>
-        <p className="type-body text-ink-2 max-w-2xl">{subtitle}</p>
+      <div className="workbench-content operate-hero-inner flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div className="space-y-1.5 min-w-0">
+          <h1 className="type-page-title">{title}</h1>
+          {subtitle && (
+            <div className="operate-hero-subtitle type-body max-w-2xl">{subtitle}</div>
+          )}
+        </div>
+        {rightSlot && <div className="viz-page-actions shrink-0">{rightSlot}</div>}
       </div>
-      {rightSlot && <div className="viz-page-actions shrink-0">{rightSlot}</div>}
     </header>
   );
 }

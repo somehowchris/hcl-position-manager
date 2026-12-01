@@ -1,43 +1,54 @@
-/* Strategy Score Editor stylesheet — 100% canonical OKLCH tokens, zero empty card void. */
+/* Strategy Score Editor stylesheet — 100% canonical OKLCH tokens, Velvet Dusk-Plum IDE chrome. */
 .score-workbench {
+  min-inline-size: 0;
+}
+
+.score-body {
   container-type: inline-size;
   min-inline-size: 0;
 }
 
-.score-heading {
-  margin-block: .25rem 1.5rem;
+.score-heading-inner {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: .85rem 2rem;
 }
 
 .score-heading h1 {
   color: var(--ink);
   font-family: var(--font-sans);
-  font-size: clamp(2.15rem, 3.6vw, 3.25rem);
+  font-size: clamp(1.9rem, 3.1vw, 2.7rem);
   font-weight: 400;
-  letter-spacing: -0.032em;
-  line-height: 1.04;
+  letter-spacing: -0.03em;
+  line-height: 1.06;
   text-wrap: balance;
 }
 
 .score-heading p {
-  margin-block-start: .55rem;
-  max-inline-size: 67ch;
+  margin-block-start: .5rem;
+  max-inline-size: 62ch;
+  color: var(--ink-2);
   text-wrap: pretty;
 }
 
 .score-sheet {
-  --score-inset: clamp(.75rem, 2.05cqi, 1.5rem);
+  --score-inset: clamp(.75rem, 2.05cqi, 1.4rem);
   background: var(--sheet);
-  border: 1px solid var(--rule);
+  border: 1.25px solid color-mix(in oklch, var(--glacier) 24%, var(--rule));
   border-radius: .625rem;
   box-shadow: var(--shadow-card);
   overflow: clip;
 }
 
 .score-toolbar {
-  display: grid;
-  gap: .4rem .9rem;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  padding: .65rem var(--score-inset);
+  justify-content: space-between;
+  gap: .4rem .9rem;
+  padding: .5rem var(--score-inset);
+  background: color-mix(in oklch, var(--well) 46%, var(--sheet));
   border-block-end: 1px solid var(--rule);
 }
 
@@ -45,13 +56,13 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .25rem .35rem;
+  gap: .4rem;
   min-inline-size: 0;
 }
 
 .score-actions .score-action {
-  padding: .35rem .9rem;
-  min-block-size: 2.75rem;
+  padding: .35rem .95rem;
+  min-block-size: 2.5rem;
   font-size: .8125rem;
   line-height: 1.25;
   text-wrap: wrap;
@@ -59,7 +70,7 @@
 
 .score-actions .score-action[aria-disabled='true'] {
   cursor: not-allowed;
-  opacity: .65;
+  opacity: .56;
 }
 
 .score-status {
@@ -67,7 +78,7 @@
   align-items: start;
   gap: .55rem;
   min-inline-size: 0;
-  padding-block: .35rem;
+  padding-block: .15rem;
   color: var(--ink-2);
   overflow-wrap: anywhere;
 }
@@ -108,19 +119,60 @@
   min-inline-size: 0;
 }
 
+/* Velvet Dusk-Plum editor header bar directly crowning the CodeMirror HCL editor. */
 .score-source-header {
-  min-block-size: 2.75rem;
+  min-block-size: 2.85rem;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: .35rem .75rem;
-  padding-inline: var(--score-inset);
+  padding: .45rem var(--score-inset);
   border-block-end: 1px solid var(--rule);
+}
+
+@media (forced-colors: none) {
+  .score-source-header {
+    --ink: var(--field-ink);
+    --ink-2: var(--field-ink-2);
+    --ink-3: var(--field-ink-3);
+    --rule: var(--field-rule);
+    --well: var(--field-wash);
+    background: linear-gradient(
+      145deg,
+      color-mix(in oklch, var(--glacier) 74%, var(--glacier-field)),
+      var(--glacier-field)
+    );
+    color: var(--field-ink);
+    border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 30%, var(--field-rule));
+  }
+
+  [data-scheme="dark"] .score-source-header {
+    background: linear-gradient(
+      145deg,
+      color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
+      var(--glacier-field)
+    );
+  }
+
+  .score-source-header kbd {
+    background: color-mix(in oklch, var(--on-glacier) 12%, transparent);
+    border-color: color-mix(in oklch, var(--on-glacier) 28%, transparent);
+    color: var(--field-ink);
+  }
 }
 
 .score-source-label {
   color: var(--ink);
+}
+
+.score-shortcut-hints {
+  color: var(--ink-2);
+}
+
+.score-reset-btn {
+  min-block-size: 2rem;
+  padding: .2rem .65rem;
 }
 
 .score-workbench .score-source .glacier-cm-host {
@@ -221,8 +273,8 @@
   margin-block: .65rem .2rem;
   padding: .6rem .75rem;
   border: 1px solid var(--rule);
-  border-radius: .65rem;
-  background: color-mix(in oklch, var(--paper) 65%, var(--sheet));
+  border-radius: .375rem;
+  background: color-mix(in oklch, var(--well) 52%, var(--sheet));
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: .45rem .75rem;
@@ -276,7 +328,7 @@
   inline-size: 100%;
   min-block-size: 2.75rem;
   border: 1px solid var(--line-control);
-  border-radius: .5rem;
+  border-radius: .375rem;
   background: var(--sheet);
   color: var(--ink);
   padding: .35rem .65rem;
@@ -302,15 +354,18 @@
   padding-inline: .45rem;
 }
 
+@media (width < 52rem) {
+  .score-heading-inner {
+    grid-template-columns: minmax(0, 1fr);
+    gap: .75rem;
+  }
+
+  .score-actions .score-action {
+    min-block-size: 2.75rem;
+  }
+}
+
 @container (min-width: 52rem) {
-  .score-toolbar {
-    grid-template-columns: auto minmax(0, 1fr);
-  }
-
-  .score-status {
-    justify-self: end;
-  }
-
   /* Row 1 (`1fr`) absorbs height cleanly so a collapsed Protocol Modules drawer leaves ZERO dead void. */
   .score-layout {
     grid-template-columns: minmax(0, 1fr) minmax(20rem, .47fr);
@@ -335,5 +390,14 @@
   .score-result-panel {
     max-block-size: 22rem;
     overflow-y: auto;
+  }
+}
+
+@media (forced-colors: active) {
+  .score-sheet,
+  .score-source-header {
+    background: Canvas;
+    color: CanvasText;
+    border-color: ButtonBorder;
   }
 }
