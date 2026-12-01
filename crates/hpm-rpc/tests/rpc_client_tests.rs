@@ -13,7 +13,8 @@ use alloy_sol_types::SolCall;
 use bytes::Bytes;
 use hpm_domain::{Chain, DiagCode, UnavailableReason};
 use hpm_rpc::multicall::{
-    Result3, aggregate3Call, getBlockNumberCall, getCurrentBlockTimestampCall, getLastBlockHashCall,
+    ARB_SYS_ADDRESS, MULTICALL3_ADDRESS, Result3, aggregate3Call, arbBlockHashCall,
+    arbBlockNumberCall, getBlockNumberCall, getCurrentBlockTimestampCall, getLastBlockHashCall,
 };
 use hpm_rpc::{
     AdaptiveRangeCursor, ErpcClient, ErpcConfig, ErpcEndpointPolicy, LogScanRequest,
@@ -1237,6 +1238,7 @@ async fn nonce_search_excludes_arbitrum_system_and_retryable_tx_types() {
     let chain = Chain::ArbitrumOne;
     let from = Address::repeat_byte(0x77);
     let eoa_tx = B256::repeat_byte(0x88);
+    let unsigned_l1_to_l2_tx = B256::repeat_byte(0x65);
     let (url, _) = spawn_scripted_erpc(chain, move |id, method, params| {
         assert_eq!(method, "eth_getBlockByNumber");
         let is_latest = params.first().and_then(Value::as_str) == Some("0xa");
@@ -1248,14 +1250,15 @@ async fn nonce_search_excludes_arbitrum_system_and_retryable_tx_types() {
         );
         if params.get(1).and_then(Value::as_bool) == Some(true) {
             if is_latest {
-                // Every Arbitrum Nitro system/deposit/retryable tx type (0x64..=0x6a), including
-                // missing nonce (null) and zero nonce, must be skipped without error or false hit.
+                // Non-EOA-nonce Arbitrum Nitro system/deposit/contract/retryable tx types
+                // (0x64, 0x66, 0x68, 0x69, 0x6a) must be skipped without error or false hit, while
+                // 0x65 (ArbitrumUnsignedTx) carries & consumes sender nonce and MUST be found!
                 set_block_field(
                     &mut response,
                     "transactions",
                     json!([
                         {"hash": B256::repeat_byte(0x01), "type": "0x64", "from": from, "nonce": null},
-                        {"hash": B256::repeat_byte(0x02), "type": "0x65", "from": from, "nonce": "0x0"},
+                        {"hash": unsigned_l1_to_l2_tx, "type": "0x65", "from": from, "nonce": "0x7"},
                         {"hash": B256::repeat_byte(0x03), "type": "0x66", "from": from, "nonce": null},
                         {"hash": B256::repeat_byte(0x04), "type": "0x68", "from": from, "nonce": "0x0"},
                         {"hash": B256::repeat_byte(0x05), "type": "0x69", "from": from, "nonce": "0x0"},
@@ -1275,12 +1278,21 @@ async fn nonce_search_excludes_arbitrum_system_and_retryable_tx_types() {
     .await
     .unwrap();
     let client = test_client(chain, url).unwrap();
+    // 1. Non-nonce deposit/retryable/internal types with null/0 nonce never shadow EOA nonce 0.
     assert_eq!(
         client
             .find_tx_by_nonce(chain, from, 0, 9..=10)
             .await
             .unwrap(),
         Some(eoa_tx)
+    );
+    // 2. Positive lookup: 0x65 (ArbitrumUnsignedTx) IS recognized as nonce-consuming!
+    assert_eq!(
+        client
+            .find_tx_by_nonce(chain, from, 7, 9..=10)
+            .await
+            .unwrap(),
+        Some(unsigned_l1_to_l2_tx)
     );
 }
 
@@ -1468,4 +1480,135 @@ async fn eth_call_pinned_coalescer_handles_concurrent_failure_without_evicting_n
     );
     assert_eq!(U256::from_be_slice(&r1.unwrap()), U256::from(42u64));
     assert_eq!(U256::from_be_slice(&r2.unwrap()), U256::from(42u64));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Wave-5 regression test covering Arbitrum ArbSys L2 block number & parent hash multicall probes"
+)]
+async fn w5_checked_multicall_on_arbitrum_verifies_via_arbsys_l2_height_and_parent_hash() {
+    let chain = Chain::ArbitrumOne;
+    let l2_block_number = 320_000_000_u64;
+    let l1_block_number = 21_500_000_u64;
+    let l2_timestamp = 1_764_500_000_u64;
+    let l2_hash = B256::repeat_byte(0xaa);
+    let l2_parent_hash = B256::repeat_byte(0xbb);
+    let wrong_l2_height = Arc::new(AtomicBool::new(false));
+
+    let (url, _) = spawn_scripted_erpc(chain, {
+        let wrong_l2_height = Arc::clone(&wrong_l2_height);
+        move |id, method, params| {
+            if method == "eth_getBlockByNumber" {
+                let mut resp = indexed_block(id, l2_block_number, l2_timestamp);
+                set_block_field(&mut resp, "hash", json!(l2_hash));
+                set_block_field(&mut resp, "parentHash", json!(l2_parent_hash));
+                return resp;
+            }
+            if method == "eth_call" {
+                let data = hex::decode(
+                    params
+                        .first()
+                        .and_then(|tx| tx.get("input"))
+                        .and_then(Value::as_str)
+                        .unwrap(),
+                )
+                .unwrap();
+                let batch = aggregate3Call::abi_decode(&data).unwrap();
+                let [user_calls @ .., num_probe, ts_probe, parent_probe] = batch.calls.as_slice()
+                else {
+                    return rpc_error(id, -32602, "missing context probes");
+                };
+                // On Arbitrum One, block number & parent hash MUST target ArbSys (0x64), NOT
+                // Multicall3's L1 `block.number` / `getLastBlockHash()`!
+                assert_eq!(num_probe.target, ARB_SYS_ADDRESS);
+                assert_eq!(num_probe.callData.as_ref(), &arbBlockNumberCall::SELECTOR);
+                assert_eq!(ts_probe.target, MULTICALL3_ADDRESS);
+                assert_eq!(
+                    ts_probe.callData.as_ref(),
+                    &getCurrentBlockTimestampCall::SELECTOR
+                );
+                assert_eq!(parent_probe.target, ARB_SYS_ADDRESS);
+                let expected_parent_call = arbBlockHashCall {
+                    arbBlockNum: U256::from(l2_block_number - 1),
+                }
+                .abi_encode();
+                assert_eq!(
+                    parent_probe.callData.as_ref(),
+                    expected_parent_call.as_slice()
+                );
+
+                let mut results: Vec<Result3> = user_calls
+                    .iter()
+                    .map(|c| Result3 {
+                        success: true,
+                        returnData: c.callData.clone(),
+                    })
+                    .collect();
+                let returned_height = if wrong_l2_height.load(Ordering::SeqCst) {
+                    l1_block_number
+                } else {
+                    l2_block_number
+                };
+                results.extend(
+                    [
+                        U256::from(returned_height).to_be_bytes::<32>(),
+                        U256::from(l2_timestamp).to_be_bytes::<32>(),
+                        l2_parent_hash.0,
+                    ]
+                    .map(|word| Result3 {
+                        success: true,
+                        returnData: word.to_vec().into(),
+                    }),
+                );
+                return rpc_result(
+                    id,
+                    json!(format!(
+                        "0x{}",
+                        hex::encode(aggregate3Call::abi_encode_returns(&results))
+                    )),
+                );
+            }
+            build_mock_rpc_response(id, method, params)
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    assert_eq!(header.block_number, l2_block_number);
+
+    let calls = [MulticallRequest {
+        target: Address::repeat_byte(0x42),
+        call_data: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+    }];
+    let out = client
+        .multicall3_pinned_checked(&header, &calls)
+        .await
+        .expect("canonical Arbitrum L2 block must pass checked Multicall via ArbSys");
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out.first().unwrap().return_data.as_ref(),
+        &[0xde, 0xad, 0xbe, 0xef]
+    );
+
+    // Sanity check: mismatched block height from ArbSys still fails closed!
+    wrong_l2_height.store(true, Ordering::SeqCst);
+    let err = client
+        .multicall3_pinned_checked(&header, &calls)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RpcError::BlockContextMismatch {
+            chain: Chain::ArbitrumOne,
+            detail: "block number",
+            ..
+        }
+    ));
 }
