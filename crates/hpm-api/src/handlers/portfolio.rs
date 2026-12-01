@@ -95,30 +95,49 @@ pub async fn get_positions(
                 trace_id,
             });
         };
-        Some(parsed.slug())
+        Some(parsed)
     } else {
         None
     };
 
-    let current = state.portfolio();
+    let (current, claim_graph) = state.portfolio_with_claim_graph();
     Ok(Json(copy_portfolio_snapshot(
         current.as_ref(),
+        claim_graph.as_deref(),
         chain_filter,
         query.protocol.as_deref(),
     )))
 }
 
+fn copy_claim_graph_summary(
+    cg: &crate::dto::ClaimGraphSummaryDto,
+) -> crate::dto::ClaimGraphSummaryDto {
+    crate::dto::ClaimGraphSummaryDto {
+        base_currency: String::from(cg.base_currency.as_str()),
+        held_root_count: cg.held_root_count,
+        excluded_look_through_count: cg.excluded_look_through_count,
+        gross_mark_base: String::from(cg.gross_mark_base.as_str()),
+        gross_realizable_base: String::from(cg.gross_realizable_base.as_str()),
+        total_liabilities_base: String::from(cg.total_liabilities_base.as_str()),
+        net_mark_base: String::from(cg.net_mark_base.as_str()),
+        net_realizable_base: String::from(cg.net_realizable_base.as_str()),
+        capacity_haircut_base: String::from(cg.capacity_haircut_base.as_str()),
+    }
+}
+
 fn copy_portfolio_snapshot(
     src: &PortfolioSnapshotDto,
-    chain_filter: Option<&str>,
+    accounting_graph: Option<&hpm_accounting::ClaimGraph>,
+    chain_filter: Option<hpm_domain::Chain>,
     protocol_filter: Option<&str>,
 ) -> PortfolioSnapshotDto {
     let filtered = chain_filter.is_some() || protocol_filter.is_some();
+    let chain_slug = chain_filter.map(hpm_domain::Chain::slug);
     let positions: Vec<PositionNodeDto> = src
         .positions
         .iter()
         .filter(|pos| {
-            let chain_ok = chain_filter.is_none_or(|c| pos.chain.eq_ignore_ascii_case(c));
+            let chain_ok = chain_slug.is_none_or(|c| pos.chain.eq_ignore_ascii_case(c));
             let proto_ok = protocol_filter.is_none_or(|p| pos.protocol.eq_ignore_ascii_case(p));
             chain_ok && proto_ok
         })
@@ -128,7 +147,7 @@ fn copy_portfolio_snapshot(
     let block_refs: Vec<crate::dto::BlockRefDto> = src
         .block_refs
         .iter()
-        .filter(|b| chain_filter.is_none_or(|c| b.chain.eq_ignore_ascii_case(c)))
+        .filter(|b| chain_slug.is_none_or(|c| b.chain.eq_ignore_ascii_case(c)))
         .map(|b| crate::dto::BlockRefDto {
             chain: String::from(b.chain.as_str()),
             chain_id: b.chain_id,
@@ -140,7 +159,12 @@ fn copy_portfolio_snapshot(
         })
         .collect();
 
-    if !filtered {
+    let source_has_liabilities_or_haircut = has_source_liabilities_or_haircut(src);
+    let retained_entire_snapshot = positions.len() == src.positions.len()
+        && block_refs.len() == src.block_refs.len()
+        && (!src.positions.is_empty() || !source_has_liabilities_or_haircut);
+
+    if !filtered || (accounting_graph.is_none() && retained_entire_snapshot) {
         return PortfolioSnapshotDto {
             schema_version: String::from(src.schema_version.as_str()),
             owner: String::from(src.owner.as_str()),
@@ -156,20 +180,7 @@ fn copy_portfolio_snapshot(
             total_unrealized_pnl_base: copy_signed_amt(&src.total_unrealized_pnl_base),
             positions,
             completeness: String::from(src.completeness.as_str()),
-            claim_graph: src
-                .claim_graph
-                .as_ref()
-                .map(|cg| crate::dto::ClaimGraphSummaryDto {
-                    base_currency: String::from(cg.base_currency.as_str()),
-                    held_root_count: cg.held_root_count,
-                    excluded_look_through_count: cg.excluded_look_through_count,
-                    gross_mark_base: String::from(cg.gross_mark_base.as_str()),
-                    gross_realizable_base: String::from(cg.gross_realizable_base.as_str()),
-                    total_liabilities_base: String::from(cg.total_liabilities_base.as_str()),
-                    net_mark_base: String::from(cg.net_mark_base.as_str()),
-                    net_realizable_base: String::from(cg.net_realizable_base.as_str()),
-                    capacity_haircut_base: String::from(cg.capacity_haircut_base.as_str()),
-                }),
+            claim_graph: src.claim_graph.as_ref().map(copy_claim_graph_summary),
         };
     }
 
@@ -182,8 +193,14 @@ fn copy_portfolio_snapshot(
     let total_realized_pnl_base = sum_filtered_signed(&positions, denom, |p| &p.realized_pnl_base);
     let total_unrealized_pnl_base =
         sum_filtered_signed(&positions, denom, |p| &p.unrealized_pnl_base);
-    let (total_dual_valuation, claim_graph) =
-        recompute_filtered_valuation(src.base_currency.as_str(), &positions);
+    let (total_dual_valuation, claim_graph) = rebuild_filtered_valuation_and_claim_graph(
+        src,
+        accounting_graph,
+        chain_filter,
+        protocol_filter,
+        &positions,
+        block_refs.len(),
+    );
 
     PortfolioSnapshotDto {
         schema_version: String::from(src.schema_version.as_str()),
@@ -230,66 +247,151 @@ fn parse_u256_dec(s: &str) -> Option<alloy_primitives::U256> {
     alloy_primitives::U256::from_str_radix(s.trim(), 10).ok()
 }
 
-fn recompute_filtered_valuation(
-    base_currency: &str,
-    positions: &[PositionNodeDto],
-) -> (
-    crate::dto::DualValuationDto,
-    Option<crate::dto::ClaimGraphSummaryDto>,
-) {
-    let mut held_root_count = 0usize;
-    let mut excluded_look_through_count = 0usize;
-    let mut gross_mark = alloy_primitives::U256::ZERO;
-    let mut gross_realizable = alloy_primitives::U256::ZERO;
-    let mut any_mark = false;
-    let mut any_realizable = false;
-    let mut all_marks_known = true;
-    let mut all_realizable_known = true;
-    let mut slippage = alloy_primitives::U256::ZERO;
-    let mut exit_fees = alloy_primitives::U256::ZERO;
-    let mut gas_cost = alloy_primitives::U256::ZERO;
-    let mut leak = alloy_primitives::U256::ZERO;
+fn has_source_liabilities_or_haircut(src: &PortfolioSnapshotDto) -> bool {
+    src.claim_graph.as_ref().is_some_and(|cg| {
+        parse_u256_dec(&cg.total_liabilities_base).is_none_or(|v| !v.is_zero())
+            || parse_u256_dec(&cg.capacity_haircut_base).is_none_or(|v| !v.is_zero())
+    })
+}
 
+struct FilteredTotals {
+    held_root_count: usize,
+    excluded_look_through_count: usize,
+    gross_mark: alloy_primitives::U256,
+    gross_realizable: alloy_primitives::U256,
+    marks_valued: usize,
+    realizable_valued: usize,
+    slippage: alloy_primitives::U256,
+    exit_fees: alloy_primitives::U256,
+    gas_cost: alloy_primitives::U256,
+    leak: alloy_primitives::U256,
+}
+
+fn accumulate_filtered_totals(positions: &[PositionNodeDto]) -> FilteredTotals {
+    let mut acc = FilteredTotals {
+        held_root_count: 0,
+        excluded_look_through_count: 0,
+        gross_mark: alloy_primitives::U256::ZERO,
+        gross_realizable: alloy_primitives::U256::ZERO,
+        marks_valued: 0,
+        realizable_valued: 0,
+        slippage: alloy_primitives::U256::ZERO,
+        exit_fees: alloy_primitives::U256::ZERO,
+        gas_cost: alloy_primitives::U256::ZERO,
+        leak: alloy_primitives::U256::ZERO,
+    };
     for pos in positions {
         if pos.is_look_through_only {
-            excluded_look_through_count = excluded_look_through_count.saturating_add(1);
+            acc.excluded_look_through_count = acc.excluded_look_through_count.saturating_add(1);
             continue;
         }
-        held_root_count = held_root_count.saturating_add(1);
+        acc.held_root_count = acc.held_root_count.saturating_add(1);
         let dv = &pos.dual_valuation;
         if let Some(m) = dv.onchain_mark_base.as_deref().and_then(parse_u256_dec) {
-            gross_mark = gross_mark.saturating_add(m);
-            any_mark = true;
-        } else {
-            all_marks_known = false;
+            acc.gross_mark = acc.gross_mark.saturating_add(m);
+            acc.marks_valued = acc.marks_valued.saturating_add(1);
         }
         if let Some(r) = dv.swap_realizable_base.as_deref().and_then(parse_u256_dec) {
-            gross_realizable = gross_realizable.saturating_add(r);
-            any_realizable = true;
-        } else {
-            all_realizable_known = false;
+            acc.gross_realizable = acc.gross_realizable.saturating_add(r);
+            acc.realizable_valued = acc.realizable_valued.saturating_add(1);
         }
         let fb = &dv.friction_breakdown;
-        slippage = slippage.saturating_add(parse_u256_dec(&fb.slippage_base).unwrap_or_default());
-        exit_fees = exit_fees
+        acc.slippage = acc
+            .slippage
+            .saturating_add(parse_u256_dec(&fb.slippage_base).unwrap_or_default());
+        acc.exit_fees = acc
+            .exit_fees
             .saturating_add(parse_u256_dec(&fb.protocol_exit_fees_base).unwrap_or_default());
-        gas_cost = gas_cost.saturating_add(parse_u256_dec(&fb.gas_cost_base).unwrap_or_default());
-        leak = leak.saturating_add(parse_u256_dec(&fb.unexplained_leak_base).unwrap_or_default());
+        acc.gas_cost = acc
+            .gas_cost
+            .saturating_add(parse_u256_dec(&fb.gas_cost_base).unwrap_or_default());
+        acc.leak = acc
+            .leak
+            .saturating_add(parse_u256_dec(&fb.unexplained_leak_base).unwrap_or_default());
     }
+    acc
+}
 
-    let complete = held_root_count > 0 && all_marks_known && all_realizable_known;
-    let gap = (any_mark && any_realizable).then(|| gross_mark.saturating_sub(gross_realizable));
-    let gap_bps = gap.and_then(|g| {
-        if gross_mark.is_zero() {
-            Some(0u32)
+fn build_filtered_dual_valuation(
+    base_currency: &str,
+    acc: &FilteredTotals,
+    scoped_liabilities: Option<alloy_primitives::U256>,
+) -> crate::dto::DualValuationDto {
+    let friction_breakdown = crate::dto::FrictionBreakdownDto {
+        slippage_base: format!("{}", acc.slippage),
+        protocol_exit_fees_base: format!("{}", acc.exit_fees),
+        gas_cost_base: format!("{}", acc.gas_cost),
+        unexplained_leak_base: format!("{}", acc.leak),
+    };
+
+    // Fail closed when portfolio liabilities exist but cannot be attributed to this filtered
+    // subset (no backing `ClaimGraph` attached): NEVER report gross assets as net equity.
+    let Some(deducted_liabilities) = scoped_liabilities else {
+        return crate::dto::DualValuationDto {
+            base_currency: String::from(base_currency),
+            mark_outcome: String::from(if acc.held_root_count == 0 {
+                "unpriced"
+            } else {
+                "incomplete"
+            }),
+            unwind_outcome: String::from(if acc.held_root_count == 0 {
+                "unpriced"
+            } else {
+                "incomplete"
+            }),
+            onchain_mark_base: None,
+            swap_realizable_base: None,
+            joint_realizable_base: None,
+            inefficiency_gap_base: None,
+            inefficiency_gap_bps: None,
+            friction_breakdown,
+            status: String::from("incomplete"),
+            completeness: String::from(if acc.held_root_count == 0 {
+                "unavailable"
+            } else {
+                "partial"
+            }),
+        };
+    };
+
+    let any_mark = acc.marks_valued > 0;
+    let any_realizable = acc.realizable_valued > 0;
+    let all_marks_known = acc.marks_valued == acc.held_root_count;
+    let all_realizable_known = acc.realizable_valued == acc.held_root_count;
+
+    let net_mark = acc.gross_mark.saturating_sub(deducted_liabilities);
+    let net_realizable = acc.gross_realizable.saturating_sub(deducted_liabilities);
+    let mark_insolvent = !deducted_liabilities.is_zero()
+        && all_marks_known
+        && deducted_liabilities >= acc.gross_mark;
+    let realizable_insolvent = !deducted_liabilities.is_zero()
+        && all_realizable_known
+        && deducted_liabilities >= acc.gross_realizable;
+    let is_insolvent = mark_insolvent || realizable_insolvent;
+
+    let complete = acc.held_root_count > 0 && all_marks_known && all_realizable_known;
+    let (gap, gap_bps) = if complete {
+        if mark_insolvent {
+            (
+                Some(acc.gross_mark.saturating_sub(acc.gross_realizable)),
+                Some(10_000u32),
+            )
         } else {
-            g.checked_mul(alloy_primitives::U256::from(10_000u64))
-                .and_then(|num| num.checked_div(gross_mark))
-                .and_then(|q| u32::try_from(q).ok())
+            let g = net_mark.saturating_sub(net_realizable);
+            let bps = if net_mark.is_zero() {
+                Some(0u32)
+            } else {
+                g.checked_mul(alloy_primitives::U256::from(10_000u64))
+                    .and_then(|num| num.checked_div(net_mark))
+                    .and_then(|q| u32::try_from(q).ok())
+            };
+            (Some(g), bps)
         }
-    });
+    } else {
+        (None, None)
+    };
     let outcome = |all_known: bool| -> &'static str {
-        if held_root_count == 0 {
+        if acc.held_root_count == 0 {
             "unpriced"
         } else if all_known {
             "valued"
@@ -297,39 +399,100 @@ fn recompute_filtered_valuation(
             "incomplete"
         }
     };
-    let dv = crate::dto::DualValuationDto {
+    crate::dto::DualValuationDto {
         base_currency: String::from(base_currency),
         mark_outcome: String::from(outcome(all_marks_known)),
         unwind_outcome: String::from(outcome(all_realizable_known)),
-        onchain_mark_base: any_mark.then(|| format!("{gross_mark}")),
-        swap_realizable_base: any_realizable.then(|| format!("{gross_realizable}")),
-        joint_realizable_base: any_realizable.then(|| format!("{gross_realizable}")),
+        onchain_mark_base: any_mark.then(|| format!("{net_mark}")),
+        swap_realizable_base: any_realizable.then(|| format!("{net_realizable}")),
+        // FC-09 (M17): NEVER sum independently quoted position realizable values into
+        // `joint_realizable_base` without a dedicated portfolio-wide joint unwind quote.
+        joint_realizable_base: None,
         inefficiency_gap_base: gap.map(|g| format!("{g}")),
         inefficiency_gap_bps: gap_bps,
-        friction_breakdown: crate::dto::FrictionBreakdownDto {
-            slippage_base: format!("{slippage}"),
-            protocol_exit_fees_base: format!("{exit_fees}"),
-            gas_cost_base: format!("{gas_cost}"),
-            unexplained_leak_base: format!("{leak}"),
-        },
-        status: String::from(if complete { "nominal" } else { "incomplete" }),
-        completeness: String::from(if held_root_count == 0 || complete {
+        friction_breakdown,
+        status: String::from(if is_insolvent {
+            "critical_anomaly_or_trap"
+        } else if complete {
+            "nominal"
+        } else {
+            "incomplete"
+        }),
+        completeness: String::from(if acc.held_root_count == 0 || complete {
             "complete"
         } else {
             "partial"
         }),
-    };
-    let cg = Some(crate::dto::ClaimGraphSummaryDto {
-        base_currency: String::from(base_currency),
-        held_root_count,
-        excluded_look_through_count,
-        gross_mark_base: format!("{gross_mark}"),
-        gross_realizable_base: format!("{gross_realizable}"),
-        total_liabilities_base: String::from("0"),
-        net_mark_base: format!("{gross_mark}"),
-        net_realizable_base: format!("{gross_realizable}"),
-        capacity_haircut_base: String::from("0"),
-    });
+    }
+}
+
+fn rebuild_filtered_valuation_and_claim_graph(
+    src: &PortfolioSnapshotDto,
+    accounting_graph: Option<&hpm_accounting::ClaimGraph>,
+    chain_filter: Option<hpm_domain::Chain>,
+    protocol_filter: Option<&str>,
+    positions: &[PositionNodeDto],
+    filtered_block_refs_len: usize,
+) -> (
+    crate::dto::DualValuationDto,
+    Option<crate::dto::ClaimGraphSummaryDto>,
+) {
+    let acc = accumulate_filtered_totals(positions);
+    if let Some(graph) = accounting_graph {
+        return match graph.compute_scoped_nav(chain_filter, protocol_filter) {
+            Ok(nav) => {
+                let scoped_cg =
+                    crate::dto::ClaimGraphSummaryDto::from_accounting(graph.base_currency(), &nav);
+                let full_unchanged = positions.len() == src.positions.len()
+                    && filtered_block_refs_len == src.block_refs.len()
+                    && src
+                        .claim_graph
+                        .as_ref()
+                        .is_some_and(|orig| orig == &scoped_cg);
+                let dv = if full_unchanged {
+                    copy_dual_valuation(&src.total_dual_valuation)
+                } else {
+                    build_filtered_dual_valuation(
+                        src.base_currency.as_str(),
+                        &acc,
+                        Some(nav.deducted_liabilities_base),
+                    )
+                };
+                (dv, Some(scoped_cg))
+            }
+            Err(_) => (
+                build_filtered_dual_valuation(src.base_currency.as_str(), &acc, None),
+                None,
+            ),
+        };
+    }
+
+    if has_source_liabilities_or_haircut(src) {
+        return (
+            build_filtered_dual_valuation(src.base_currency.as_str(), &acc, None),
+            None,
+        );
+    }
+
+    let dv = build_filtered_dual_valuation(
+        src.base_currency.as_str(),
+        &acc,
+        Some(alloy_primitives::U256::ZERO),
+    );
+    let cg = src
+        .claim_graph
+        .as_ref()
+        .map(|_| crate::dto::ClaimGraphSummaryDto {
+            base_currency: String::from(src.base_currency.as_str()),
+            held_root_count: acc.held_root_count,
+            excluded_look_through_count: acc.excluded_look_through_count,
+            gross_mark_base: format!("{}", acc.gross_mark),
+            gross_realizable_base: format!("{}", acc.gross_realizable),
+            total_liabilities_base: String::from("0"),
+            net_mark_base: format!("{}", acc.gross_mark),
+            net_realizable_base: format!("{}", acc.gross_realizable),
+            capacity_haircut_base: String::from("0"),
+        });
     (dv, cg)
 }
 

@@ -8,8 +8,9 @@ publish.workspace = true
 
 [features]
 default = ["execution"]
-# Enables custody-bearing broadcast/signing orchestration (`hpm-exec`). Zero-custody crates such as
-# `hpm-api` MUST depend on `hpm-runtime` with `default-features = false` (`INV-CLI-06`).
+# Enables custody-bearing broadcast/signing orchestration (`hpm-exec`). Workspace root declares
+# `hpm-runtime` with `default-features = false` so zero-custody crates such as `hpm-api` inherit
+# non-custody mode by default (`INV-CLI-06`).
 execution = ["dep:hpm-exec"]
 
 [dependencies]

@@ -4441,5 +4441,319 @@ fn openapi_protocol_module_kind_documents_and_enumerates_provider() {
     );
 }
 
+fn make_test_position(
+    id: &str,
+    chain: &str,
+    protocol: &str,
+    mark: &str,
+    realizable: &str,
+) -> hpm_api::dto::PositionNodeDto {
+    let zero_signed = || hpm_api::dto::SignedBaseAmountWire {
+        denom: format!("{}", default_base_usdc()),
+        raw_signed: String::from("0"),
+        display: String::from("0"),
+    };
+    hpm_api::dto::PositionNodeDto {
+        position_id: String::from(id),
+        label: String::from(id),
+        chain: String::from(chain),
+        protocol: String::from(protocol),
+        layer_depth: 0,
+        layer_kind: String::from("funding_root"),
+        is_look_through_only: false,
+        receipt_asset: format!("{}", default_base_usdc()),
+        receipt_quantity_raw: String::from(mark),
+        base_currency: format!("{}", default_base_usdc()),
+        principal_base: zero_signed(),
+        accrued_yield_base: zero_signed(),
+        incentives_base: zero_signed(),
+        fees_base: zero_signed(),
+        realized_pnl_base: zero_signed(),
+        unrealized_pnl_base: zero_signed(),
+        yield_breakdown: Vec::new(),
+        dual_valuation: hpm_api::dto::DualValuationDto {
+            base_currency: format!("{}", default_base_usdc()),
+            mark_outcome: String::from("valued"),
+            unwind_outcome: String::from("valued"),
+            onchain_mark_base: Some(String::from(mark)),
+            swap_realizable_base: Some(String::from(realizable)),
+            joint_realizable_base: Some(String::from(realizable)),
+            inefficiency_gap_base: Some(String::from("10")),
+            inefficiency_gap_bps: Some(10),
+            friction_breakdown: hpm_api::dto::FrictionBreakdownDto {
+                slippage_base: String::from("10"),
+                protocol_exit_fees_base: String::from("0"),
+                gas_cost_base: String::from("0"),
+                unexplained_leak_base: String::from("0"),
+            },
+            status: String::from("nominal"),
+            completeness: String::from("complete"),
+        },
+        health_factor_bps: Some(18_000),
+        risk_flags: Vec::new(),
+        children: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricated_joint_quote() {
+    let state = build_test_state(ApiConfig::default());
+    let base_usdc = default_base_usdc();
+    let app = build_router(state.share());
+
+    // (a) Base-only indebted portfolio via `set_portfolio`: `?chain=base` retains every position
+    // and observed chain, so claim-graph debt and net NAV must NOT be zeroed out.
+    let mut base_only = empty_portfolio_snapshot(SYNTH_WALLET, base_usdc, 1_795_000_000_000);
+    base_only.positions = vec![make_test_position(
+        "base-aave",
+        "base",
+        "aave_v3",
+        "1000",
+        "980",
+    )];
+    base_only.total_dual_valuation.onchain_mark_base = Some(String::from("600"));
+    base_only.total_dual_valuation.swap_realizable_base = Some(String::from("580"));
+    base_only.total_dual_valuation.joint_realizable_base = Some(String::from("575"));
+    base_only.claim_graph = Some(hpm_api::dto::ClaimGraphSummaryDto {
+        base_currency: format!("{base_usdc}"),
+        held_root_count: 1,
+        excluded_look_through_count: 0,
+        gross_mark_base: String::from("1000"),
+        gross_realizable_base: String::from("980"),
+        total_liabilities_base: String::from("400"),
+        net_mark_base: String::from("600"),
+        net_realizable_base: String::from("580"),
+        capacity_haircut_base: String::from("0"),
+    });
+    state.set_portfolio(base_only);
+
+    let resp_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions?chain=base")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), StatusCode::OK);
+    let snap_a: PortfolioSnapshotDto =
+        serde_json::from_slice(&read_body_bytes(resp_a).await).unwrap();
+    let cg_a = snap_a
+        .claim_graph
+        .as_ref()
+        .expect("full-retention filter preserves claim_graph");
+    assert_eq!(cg_a.total_liabilities_base, "400");
+    assert_eq!(cg_a.net_mark_base, "600");
+    assert_eq!(cg_a.net_realizable_base, "580");
+    assert_eq!(
+        snap_a.total_dual_valuation.joint_realizable_base.as_deref(),
+        Some("575")
+    );
+
+    // (b) Multi-chain indebted portfolio WITHOUT an attached ClaimGraph: `?chain=base` selects a
+    // strict subset, so unattributable portfolio debt must fail closed (never fabricating zero
+    // debt or summing independent per-position quotes into `joint_realizable_base`).
+    let mut multi_dto = empty_portfolio_snapshot(SYNTH_WALLET, base_usdc, 1_795_000_000_000);
+    multi_dto.positions = vec![
+        make_test_position("base-aave", "base", "aave_v3", "1000", "980"),
+        make_test_position("base-aero", "base", "aerodrome_v2", "500", "490"),
+        make_test_position("eth-aave", "mainnet", "aave_v3", "2000", "1950"),
+    ];
+    multi_dto.claim_graph = Some(hpm_api::dto::ClaimGraphSummaryDto {
+        base_currency: format!("{base_usdc}"),
+        held_root_count: 3,
+        excluded_look_through_count: 0,
+        gross_mark_base: String::from("3500"),
+        gross_realizable_base: String::from("3420"),
+        total_liabilities_base: String::from("700"),
+        net_mark_base: String::from("2800"),
+        net_realizable_base: String::from("2720"),
+        capacity_haircut_base: String::from("0"),
+    });
+    state.set_portfolio(multi_dto.clone());
+
+    let resp_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions?chain=base")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::OK);
+    let snap_b: PortfolioSnapshotDto =
+        serde_json::from_slice(&read_body_bytes(resp_b).await).unwrap();
+    assert_eq!(snap_b.positions.len(), 2);
+    assert!(
+        snap_b.claim_graph.is_none(),
+        "strict subset of indebted DTO-only snapshot must omit claim_graph rather than zero debt"
+    );
+    assert!(snap_b.total_dual_valuation.onchain_mark_base.is_none());
+    assert!(snap_b.total_dual_valuation.swap_realizable_base.is_none());
+    assert!(snap_b.total_dual_valuation.joint_realizable_base.is_none());
+    assert_eq!(snap_b.total_dual_valuation.status, "incomplete");
+
+    // (c) Multi-chain indebted portfolio WITH a backing accounting `ClaimGraph`: `?chain=base`
+    // computes exact scoped liabilities (Base 400 only, excluding Mainnet 300) and leaves
+    // `joint_realizable_base == None` because no joint subset unwind quote was computed.
+    let mut graph = hpm_accounting::ClaimGraph::new(base_usdc);
+    let eth_usdc = AssetId::erc20(
+        Chain::EthereumMainnet,
+        address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+    );
+    let _ = graph
+        .upsert_claim(hpm_accounting::OwnershipClaim {
+            root: hpm_accounting::CustodyRootKey {
+                chain: Chain::Base,
+                owner: SYNTH_WALLET,
+                protocol: ProtocolId::AaveV3,
+                receipt_asset: base_usdc,
+                token_id: None,
+            },
+            standard: hpm_domain::ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(1000u64),
+            exit_capacity_quantity: None,
+            custody_mode: hpm_kernel::CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(1000u64),
+            realizable_value_base: U256::from(980u64),
+        })
+        .unwrap();
+    let _ = graph
+        .upsert_claim(hpm_accounting::OwnershipClaim {
+            root: hpm_accounting::CustodyRootKey {
+                chain: Chain::Base,
+                owner: SYNTH_WALLET,
+                protocol: ProtocolId::AerodromeV2,
+                receipt_asset: base_usdc,
+                token_id: None,
+            },
+            standard: hpm_domain::ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(500u64),
+            exit_capacity_quantity: None,
+            custody_mode: hpm_kernel::CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(500u64),
+            realizable_value_base: U256::from(490u64),
+        })
+        .unwrap();
+    let _ = graph
+        .upsert_claim(hpm_accounting::OwnershipClaim {
+            root: hpm_accounting::CustodyRootKey {
+                chain: Chain::EthereumMainnet,
+                owner: SYNTH_WALLET,
+                protocol: ProtocolId::AaveV3,
+                receipt_asset: eth_usdc,
+                token_id: None,
+            },
+            standard: hpm_domain::ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(2000u64),
+            exit_capacity_quantity: None,
+            custody_mode: hpm_kernel::CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(2000u64),
+            realizable_value_base: U256::from(1950u64),
+        })
+        .unwrap();
+    graph.add_liability(hpm_accounting::LiabilityClaim {
+        chain: Chain::Base,
+        owner: SYNTH_WALLET,
+        protocol: ProtocolId::AaveV3,
+        risk_account: B256::ZERO,
+        debt: hpm_domain::Debt {
+            asset: base_usdc,
+            raw: U256::from(400u64),
+        },
+        collateral_base: U256::from(1000u64),
+        debt_base: U256::from(400u64),
+        health: hpm_domain::Health::Ratio(
+            hpm_domain::Ratio::new(U256::from(25_000u64), U256::from(10_000u64)).unwrap(),
+        ),
+        debt_repayment_mode: hpm_accounting::DebtRepaymentMode::DeductFromGrossNav,
+    });
+    graph.add_liability(hpm_accounting::LiabilityClaim {
+        chain: Chain::EthereumMainnet,
+        owner: SYNTH_WALLET,
+        protocol: ProtocolId::AaveV3,
+        risk_account: B256::ZERO,
+        debt: hpm_domain::Debt {
+            asset: eth_usdc,
+            raw: U256::from(300u64),
+        },
+        collateral_base: U256::from(2000u64),
+        debt_base: U256::from(300u64),
+        health: hpm_domain::Health::Ratio(
+            hpm_domain::Ratio::new(U256::from(50_000u64), U256::from(10_000u64)).unwrap(),
+        ),
+        debt_repayment_mode: hpm_accounting::DebtRepaymentMode::DeductFromGrossNav,
+    });
+    state.set_portfolio_with_claim_graph(multi_dto, graph);
+
+    let resp_c = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions?chain=base")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_c.status(), StatusCode::OK);
+    let snap_c: PortfolioSnapshotDto =
+        serde_json::from_slice(&read_body_bytes(resp_c).await).unwrap();
+    assert_eq!(snap_c.positions.len(), 2);
+    let cg_c = snap_c
+        .claim_graph
+        .as_ref()
+        .expect("backed ClaimGraph yields exact scoped summary");
+    assert_eq!(cg_c.gross_mark_base, "1500");
+    assert_eq!(cg_c.gross_realizable_base, "1470");
+    assert_eq!(cg_c.total_liabilities_base, "400");
+    assert_eq!(cg_c.net_mark_base, "1100");
+    assert_eq!(cg_c.net_realizable_base, "1070");
+    assert_eq!(
+        snap_c.total_dual_valuation.onchain_mark_base.as_deref(),
+        Some("1100")
+    );
+    assert_eq!(
+        snap_c.total_dual_valuation.swap_realizable_base.as_deref(),
+        Some("1070")
+    );
+    assert!(
+        snap_c.total_dual_valuation.joint_realizable_base.is_none(),
+        "filtered multi-position slice must leave joint_realizable_base None without a joint unwind quote"
+    );
+
+    // (d) Protocol + chain filter (`?chain=base&protocol=aerodrome_v2`): deducts 0 Base Aero debt
+    // while excluding Base Aave debt (400) and Mainnet Aave debt (300).
+    let resp_d = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions?chain=base&protocol=aerodrome_v2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_d.status(), StatusCode::OK);
+    let snap_d: PortfolioSnapshotDto =
+        serde_json::from_slice(&read_body_bytes(resp_d).await).unwrap();
+    assert_eq!(snap_d.positions.len(), 1);
+    let cg_d = snap_d.claim_graph.as_ref().unwrap();
+    assert_eq!(cg_d.gross_mark_base, "500");
+    assert_eq!(cg_d.total_liabilities_base, "0");
+    assert_eq!(cg_d.net_mark_base, "500");
+    assert!(snap_d.total_dual_valuation.joint_realizable_base.is_none());
+}
+
 // Keep AssetId import used across address checks if needed
 const _: fn(Chain) -> AssetId = AssetId::native;

@@ -57,10 +57,10 @@ class LocalFork:
         self.mnemonic_path = mnemonic_path
         self.pin = PINS[chain]
         require(int(self.rpc("eth_chainId"), 16) == chain, "wrong chain")
-        fork = self.rpc("anvil_nodeInfo")["forkConfig"]
-        require(fork["forkBlockNumber"] == self.pin["block"], "wrong fork height")
+        latest_block = int(self.rpc("eth_blockNumber"), 16)
+        require(latest_block == self.pin["block"], "wrong fork height")
         block = self.rpc("eth_getBlockByNumber", hex(self.pin["block"]), False)
-        require(block["hash"] == self.pin["hash"], "wrong fork hash")
+        require(block is not None and block["hash"] == self.pin["hash"], "wrong fork hash")
         require(Path(mnemonic_path).is_file(), "supply a file for the ephemeral fork wallet")
         self.owner = command("cast", "wallet", "address", "--mnemonic", mnemonic_path)
         require(int(self.rpc("eth_getBalance", self.owner, "latest"), 16) >= 3 * 10**18,
@@ -119,9 +119,6 @@ class LocalFork:
                 receipt["proofInputHash"] = command("cast", "keccak", expected)
                 return receipt
             next_block = max(next_block, height + 1)
-            if attempt in (3, 15):
-                # A clock operation only. The mined transaction remains the exact signed payload.
-                self.rpc("evm_mine")
             time.sleep(0.1)
         raise RuntimeError("timed out waiting for the local receipt")
 
