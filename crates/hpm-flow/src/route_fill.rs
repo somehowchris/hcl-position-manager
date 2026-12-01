@@ -243,6 +243,13 @@ struct CheckedLegs {
     leg_spenders: Vec<Option<(Address, Address)>>,
 }
 
+const fn asset_ledger_key(asset: AssetId) -> Address {
+    match asset.kind {
+        AssetKind::Native => Address::ZERO,
+        AssetKind::Erc20(addr) => addr,
+    }
+}
+
 fn validate_query_legs(
     query: &RouteQuery,
     venue: &str,
@@ -253,7 +260,7 @@ fn validate_query_legs(
 ) -> Result<CheckedLegs, FlowGraphError> {
     let mut root_leg_ins: Vec<u128> = Vec::new();
     let mut terminal_leg_outs: Vec<u128> = Vec::new();
-    let mut produced_tokens: BTreeSet<AssetId> = BTreeSet::new();
+    let mut available_intermediate: BTreeMap<Address, U256> = BTreeMap::new();
     let mut leg_approvals: Vec<(Address, Address, u128)> = Vec::new();
     let mut leg_spenders: Vec<Option<(Address, Address)>> = Vec::with_capacity(legs.len());
 
@@ -290,19 +297,46 @@ fn validate_query_legs(
         }
         if leg.token_in == asset_in {
             root_leg_ins.push(leg_in);
-        } else if !produced_tokens.contains(&leg.token_in) {
+        } else {
+            let in_key = asset_ledger_key(leg.token_in);
+            let observed = available_intermediate
+                .get(&in_key)
+                .copied()
+                .unwrap_or(U256::ZERO);
+            let Some(remaining) = observed.checked_sub(leg.amount_in) else {
+                return Err(FlowGraphError::RewriteWitnessRejected {
+                    asset: leg.token_in,
+                    reason: format!(
+                        "RouteQueryId({}) leg #{idx} consumes {} of intermediate token {}, exceeding available quantity {observed} produced by earlier legs",
+                        query.id, leg.amount_in, leg.token_in
+                    ),
+                });
+            };
+            if let Some(slot) = available_intermediate.get_mut(&in_key) {
+                *slot = remaining;
+            }
+        }
+
+        if leg.token_out == asset_in {
             return Err(FlowGraphError::RewriteWitnessRejected {
-                asset: leg.token_in,
+                asset: leg.token_out,
                 reason: format!(
-                    "RouteQueryId({}) leg #{idx} consumes intermediate token {} not produced by an earlier leg",
-                    query.id, leg.token_in
+                    "RouteQueryId({}) leg #{idx} cycles output back into root input asset {}",
+                    query.id, asset_in
                 ),
             });
         }
         if leg.token_out == asset_out {
             terminal_leg_outs.push(leg_min_out);
         } else {
-            produced_tokens.insert(leg.token_out);
+            let out_key = asset_ledger_key(leg.token_out);
+            let entry = available_intermediate.entry(out_key).or_insert(U256::ZERO);
+            *entry = entry.checked_add(leg.min_out).ok_or_else(|| {
+                FlowGraphError::InvalidInput(format!(
+                    "RouteQueryId({}) leg #{idx} intermediate output sum overflowed U256",
+                    query.id
+                ))
+            })?;
         }
 
         let spender_opt = resolve_leg_approval(query, venue, leg, config)?;
@@ -1038,6 +1072,144 @@ mod tests {
                 requires_zero_reset: true,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "P1 regression testing intermediate double-spend rejection and conserved split acceptance"
+    )]
+    fn route_fill_rejects_intermediate_token_double_spend_fail_closed() -> Result<(), FlowGraphError>
+    {
+        let chain = Chain::Base;
+        let holder = HolderRef {
+            chain,
+            holder: HOLDER,
+        };
+        let weth = AssetId::erc20(chain, WETH);
+        let usdc = AssetId::erc20(chain, USDC);
+        let wsteth = AssetId::erc20(chain, WSTETH);
+
+        let query = RouteQuery {
+            id: RouteQueryId(0),
+            holder,
+            kind: RouteQueryKind::SpendBucket {
+                bucket: BucketId(B256::repeat_byte(0x07)),
+                asset_in: weth,
+                amount_in: U256::from(1_000u64),
+                asset_out: wsteth,
+            },
+            demand: IntentIndex(0),
+        };
+        let mut cfg = RouteFillConfig::new(ExecutionTarget::RawCalldata, HOLDER);
+        cfg.venue_spenders
+            .insert((chain, "uniswap_v3".to_owned()), ROUTER_V3);
+
+        // Leg 0 produces min_out = 2_000 USDC, but Legs 1 and 2 attempt to spend 1_200 + 1_200 = 2_400 USDC!
+        let mut double_spend = RouteAnswers::default();
+        double_spend.answers.insert(
+            RouteQueryId(0),
+            RouteAnswer::Routed {
+                venue: "uniswap_v3".to_owned(),
+                legs: vec![
+                    SwapLegSpec {
+                        kind: LegKind::Pool {
+                            pool_kind: v3_slug()?,
+                            pools: vec![POOL_A],
+                        },
+                        token_in: weth,
+                        token_out: usdc,
+                        amount_in: U256::from(1_000u64),
+                        min_out: U256::from(2_000u64),
+                    },
+                    SwapLegSpec {
+                        kind: LegKind::Pool {
+                            pool_kind: v3_slug()?,
+                            pools: vec![POOL_B],
+                        },
+                        token_in: usdc,
+                        token_out: wsteth,
+                        amount_in: U256::from(1_200u64),
+                        min_out: U256::from(350u64),
+                    },
+                    SwapLegSpec {
+                        kind: LegKind::Pool {
+                            pool_kind: v3_slug()?,
+                            pools: vec![POOL_A],
+                        },
+                        token_in: usdc,
+                        token_out: wsteth,
+                        amount_in: U256::from(1_200u64),
+                        min_out: U256::from(350u64),
+                    },
+                ],
+                amount_in: U256::from(1_000u64),
+                min_out: U256::from(700u64),
+            },
+        );
+        let mut arena = FlowDagArena::new();
+        let err = fill_routed_queries(
+            &mut arena,
+            std::slice::from_ref(&query),
+            &double_spend,
+            &cfg,
+        )
+        .err();
+        assert!(
+            matches!(
+                err,
+                Some(FlowGraphError::RewriteWitnessRejected { asset, .. }) if asset == usdc
+            ),
+            "intermediate token double-spend must be rejected fail-closed, got {err:?}"
+        );
+        assert_eq!(arena.node_count(), 0);
+
+        // Conserved split consuming 1_200 + 800 == 2_000 USDC succeeds cleanly!
+        let mut conserved = RouteAnswers::default();
+        conserved.answers.insert(
+            RouteQueryId(0),
+            RouteAnswer::Routed {
+                venue: "uniswap_v3".to_owned(),
+                legs: vec![
+                    SwapLegSpec {
+                        kind: LegKind::Pool {
+                            pool_kind: v3_slug()?,
+                            pools: vec![POOL_A],
+                        },
+                        token_in: weth,
+                        token_out: usdc,
+                        amount_in: U256::from(1_000u64),
+                        min_out: U256::from(2_000u64),
+                    },
+                    SwapLegSpec {
+                        kind: LegKind::Pool {
+                            pool_kind: v3_slug()?,
+                            pools: vec![POOL_B],
+                        },
+                        token_in: usdc,
+                        token_out: wsteth,
+                        amount_in: U256::from(1_200u64),
+                        min_out: U256::from(350u64),
+                    },
+                    SwapLegSpec {
+                        kind: LegKind::Pool {
+                            pool_kind: v3_slug()?,
+                            pools: vec![POOL_A],
+                        },
+                        token_in: usdc,
+                        token_out: wsteth,
+                        amount_in: U256::from(800u64),
+                        min_out: U256::from(230u64),
+                    },
+                ],
+                amount_in: U256::from(1_000u64),
+                min_out: U256::from(580u64),
+            },
+        );
+        let report = fill_routed_queries(&mut arena, &[query], &conserved, &cfg)?;
+        assert_eq!(report.filled.len(), 1);
+        assert_eq!(report.filled.first().map(|r| r.enforced_min_out), Some(580));
         Ok(())
     }
 }
