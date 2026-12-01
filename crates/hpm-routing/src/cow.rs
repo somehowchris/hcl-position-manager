@@ -5,7 +5,7 @@
 //! exact integer conservation via [`hpm_kernel::verify_netting_rewrite`] and deterministically
 //! allocating realized `U256` proceeds back to individual positions.
 
-use alloy_primitives::U256;
+use alloy_primitives::{U256, U512};
 use hpm_domain::{AssetId, AssetKind};
 use hpm_kernel::{
     CheckpointAttestation, NettingResult, RewriteProofInput, net_opposing_flows,
@@ -930,12 +930,85 @@ fn reference_clearing_ratio(
     Some((num, den))
 }
 
-/// Returns `(depth_a, rate_num_b, rate_den_a)` for a direct active pool between `(tok_a, tok_b)`.
-///
-/// Strictly restricts raw reserve ratio `r_b / r_a` to constant-product pools (`UniV2`,
-/// `AeroV2(Volatile)`) and `ERC-4626` linear exchange rates; for `AeroV2(Stable)` (`x^3*y+y^3*x=k`),
-/// evaluates an exact tiny marginal spot probe via `hpm_protocols::math::quote_pool_swap` so
-/// imbalanced stable pools (e.g. 90/10) report their true `~1.0` marginal rate rather than `r1/r0`.
+const fn narrow_u512_to_u256(value: U512) -> Option<U256> {
+    let [l0, l1, l2, l3, l4, l5, l6, l7] = value.into_limbs();
+    if (l4 | l5 | l6 | l7) != 0 {
+        None
+    } else {
+        Some(U256::from_limbs([l0, l1, l2, l3]))
+    }
+}
+
+/// Estimates a symmetric zero-fee mid-price ratio `(depth_a, num_b, den_a)` via a tiny round-trip
+/// probe (`A -> B` then `B -> A`) using exact integer `U512` geometric-mean cancellation of the
+/// pool's swap fee: `num_b / den_a = q_ab / isqrt(probe * q_ba)`.
+fn probe_spot_ratio_for_depth(
+    snapshot: &PoolSnapshot,
+    pid: PoolId,
+    tok_a: TokenId,
+    tok_b: TokenId,
+    depth_a: U256,
+) -> Option<(U256, U256, U256)> {
+    if depth_a.is_zero() {
+        return None;
+    }
+    let probe = depth_a
+        .checked_div(U256::from(10_000u64))
+        .unwrap_or(U256::ZERO)
+        .max(U256::from(1_000u64));
+    if probe >= depth_a {
+        return None;
+    }
+    let q_ab = hpm_protocols::math::quote_pool_swap(snapshot, pid, tok_a, tok_b, probe).ok()?;
+    if q_ab.amount_out.is_zero() {
+        return None;
+    }
+    let den_a = hpm_protocols::math::quote_pool_swap(snapshot, pid, tok_b, tok_a, q_ab.amount_out)
+        .ok()
+        .filter(|q_ba| !q_ba.amount_out.is_zero())
+        .and_then(|q_ba| {
+            let prod = U512::from(probe).saturating_mul(U512::from(q_ba.amount_out));
+            narrow_u512_to_u256(prod.root(2))
+        })
+        .filter(|d| !d.is_zero())
+        .unwrap_or(probe);
+    Some((depth_a, q_ab.amount_out, den_a))
+}
+
+/// Computes the exact zero-fee CLMM spot ratio `(depth_a, num_b, den_a)` directly from
+/// `sqrt_price_x96` (`token1 / token0 = sqrt_price_x96^2 / 2^192`, zero floats).
+fn direct_clmm_spot_ratio(
+    clmm: &hpm_pool_state::ClmmSoA,
+    row: usize,
+    idx_a: usize,
+    idx_b: usize,
+) -> Option<(U256, U256, U256)> {
+    let liq = *clmm.liquidity.get(row)?;
+    let sqrt_p = clmm.sqrt_price_x96.get(row)?.to_u256();
+    if liq == 0 || sqrt_p.is_zero() {
+        return None;
+    }
+    let p_sq = U512::from(sqrt_p).saturating_mul(U512::from(sqrt_p));
+    let q192 = U512::from_limbs([0, 0, 0, 1, 0, 0, 0, 0]);
+    let shift = p_sq.bit_len().saturating_sub(256);
+    let num_1_per_0 = narrow_u512_to_u256(p_sq.wrapping_shr(shift))?;
+    let den_1_per_0 = narrow_u512_to_u256(q192.wrapping_shr(shift))?;
+    if num_1_per_0.is_zero() || den_1_per_0.is_zero() {
+        return None;
+    }
+    let depth_a = U256::from(liq);
+    if idx_a == 0 && idx_b == 1 {
+        Some((depth_a, num_1_per_0, den_1_per_0))
+    } else if idx_a == 1 && idx_b == 0 {
+        Some((depth_a, den_1_per_0, num_1_per_0))
+    } else {
+        None
+    }
+}
+
+/// Returns `(depth_a, rate_num_b, rate_den_a)` for a direct active pool between `(tok_a, tok_b)`
+/// across all 9 protocol families (`UniV2`, `AeroV2`, `UniV3`, `AeroCl`, `UniV4`, `CurveNg`,
+/// `Balancer`, `Pendle`, `Erc4626`).
 fn direct_pool_spot_ratio(
     snapshot: &PoolSnapshot,
     pid: PoolId,
@@ -973,24 +1046,47 @@ fn direct_pool_spot_ratio(
             match kind {
                 hpm_pool_state::SolidlyCurveKind::Volatile => Some((r_a, r_b, r_a)),
                 hpm_pool_state::SolidlyCurveKind::Stable => {
-                    // Use a small marginal spot probe (`r_a / 10_000`) to capture the true flat
-                    // tangent slope of `x^3*y + y^3*x = k` even under imbalanced reserves (e.g. 90/10).
-                    let probe = r_a
-                        .checked_div(U256::from(10_000u64))
-                        .unwrap_or(U256::ZERO)
-                        .max(U256::from(1_000u64));
-                    if probe >= r_a {
-                        return None;
-                    }
-                    let q =
-                        hpm_protocols::math::quote_pool_swap(snapshot, pid, tok_a, tok_b, probe)
-                            .ok()?;
-                    if q.amount_out.is_zero() {
-                        return None;
-                    }
-                    Some((r_a, q.amount_out, probe))
+                    probe_spot_ratio_for_depth(snapshot, pid, tok_a, tok_b, r_a)
                 }
             }
+        }
+        PoolKindTag::UniV3 => direct_clmm_spot_ratio(&snapshot.uni_v3, row, idx_a, idx_b),
+        PoolKindTag::AeroCl => direct_clmm_spot_ratio(&snapshot.aero_cl, row, idx_a, idx_b),
+        PoolKindTag::UniV4 => {
+            if matches!(
+                snapshot.uni_v4.hook_policy.get(row).copied(),
+                Some(hpm_pool_state::HookPolicy::Denied) | None
+            ) {
+                return None;
+            }
+            direct_clmm_spot_ratio(&snapshot.uni_v4.clmm, row, idx_a, idx_b)
+        }
+        PoolKindTag::CurveNg => {
+            let range = *snapshot.curve_ng.coin_range.get(row)?;
+            let slot = usize::try_from(range.start).ok()?.checked_add(idx_a)?;
+            let bal_a = snapshot.curve_ng.balances.get(slot)?.to_u256();
+            probe_spot_ratio_for_depth(snapshot, pid, tok_a, tok_b, bal_a)
+        }
+        PoolKindTag::Balancer => {
+            let range = *snapshot.balancer.token_range.get(row)?;
+            let slot = usize::try_from(range.start).ok()?.checked_add(idx_a)?;
+            let bal_a = snapshot.balancer.balances.get(slot)?.to_u256();
+            probe_spot_ratio_for_depth(snapshot, pid, tok_a, tok_b, bal_a)
+        }
+        PoolKindTag::Pendle => {
+            let expiry = *snapshot.pendle.expiry.get(row)?;
+            if snapshot.header.timestamp >= expiry {
+                return None;
+            }
+            let raw = if idx_a == 0 {
+                *snapshot.pendle.total_pt.get(row)?
+            } else {
+                *snapshot.pendle.total_sy.get(row)?
+            };
+            if raw <= 0 {
+                return None;
+            }
+            probe_spot_ratio_for_depth(snapshot, pid, tok_a, tok_b, U256::from(raw.unsigned_abs()))
         }
         PoolKindTag::Erc4626 => {
             let asset_tok = *snapshot.erc4626.asset_token.get(row)?;
@@ -1005,7 +1101,6 @@ fn direct_pool_spot_ratio(
                 None
             }
         }
-        _ => None,
     }
 }
 
