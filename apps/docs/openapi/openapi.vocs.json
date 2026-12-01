@@ -2712,7 +2712,7 @@
             "type": "integer"
           },
           "module_count": {
-            "description": "Total verified `.hcl` modules (`35`).",
+            "description": "Total verified `.hcl` modules (archetypes, protocols, catalog, and schema-v2 providers).",
             "minimum": 0,
             "type": "integer"
           },
@@ -2785,8 +2785,8 @@
             "type": "string"
           },
           "kind": {
-            "description": "Module classification (`\"archetype\"`, `\"protocol\"`, `\"catalog\"`).",
-            "type": "string"
+            "$ref": "#/components/schemas/ProtocolModuleKindDto",
+            "description": "Module classification (`\"archetype\"`, `\"protocol\"`, `\"catalog\"`, `\"provider\"`)."
           },
           "path": {
             "description": "Canonical forward-slash workspace-relative path (e.g., `\"protocols/pendle_v4/protocol.hcl\"`).",
@@ -2819,6 +2819,16 @@
           "import_snippet"
         ],
         "type": "object"
+      },
+      "ProtocolModuleKindDto": {
+        "description": "Closed `OpenAPI` schema enumeration for [`ProtocolModuleDto::kind`] (`ADR-025`).",
+        "enum": [
+          "archetype",
+          "protocol",
+          "catalog",
+          "provider"
+        ],
+        "type": "string"
       },
       "ReadinessResponse": {
         "description": "Deep readiness probe response (`GET /readyz`).",
@@ -4698,7 +4708,7 @@
     },
     "/v1/protocols": {
       "get": {
-        "description": "Exposes all 35 SHA-256 `.hcl` modules, 58+ declared protocols, 130+ verified contract bindings,\ncopyable `module \"...\"` import snippets, and the acyclic `depends_on` DAG.",
+        "description": "Exposes all SHA-256 `.hcl` modules (archetypes, v1 protocol bindings, root catalog, and\nschema-v2 providers), 58+ declared protocols, 130+ verified contract bindings, copyable\n`module \"...\"` import snippets, and the acyclic `depends_on` DAG.",
         "operationId": "get_protocols",
         "responses": {
           "200": {
@@ -4715,7 +4725,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "summary": "Live ADR-025 declarative .hcl protocol module registry",
+        "summary": "Live ADR-025 declarative .hcl protocol & provider module registry",
         "tags": [
           "protocols"
         ]

@@ -7,8 +7,8 @@
     {
       "file": "openapi.json",
       "scenario": "OpenAPI 3.1.0 specification generated via utoipa 5",
-      "bytes": 165705,
-      "sha256": "3a04f1516c48225fe8c60b2c1cea90ef213cded4f0212a6cecd1d31d05ec78b1"
+      "bytes": 166181,
+      "sha256": "634b7225823cc09a337f4f07762eab21a76bc83f25eda514718d73d62e35b3ee"
     },
     {
       "file": "01-review-desk-dual-valuation.json",
