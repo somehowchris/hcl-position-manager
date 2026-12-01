@@ -36,9 +36,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hpm_domain::{FileId, SourceFile, SourceSpan};
 use hpm_hcl::{AstArena, BlockKind, BlockNode, ExprKind};
-use hpm_protocols::PROTOCOLS_MANIFEST_SCHEMA_VERSION;
+use hpm_protocols::hcl_modules::{
+    read_confined_regular_file_utf8, sha256_hex, validate_rel_module_path,
+};
+use hpm_protocols::{PROTOCOLS_MANIFEST_SCHEMA_VERSION, ProtocolModuleKind};
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
 use toml::Spanned;
 
 use crate::verify_protocols::{ParityError, check_disk_parity};
@@ -61,20 +63,6 @@ enum Mode {
     Check,
 }
 
-/// Classification of a manifest entry; any other `kind` is a manifest error.
-///
-/// `hpm_protocols::ProtocolModuleKind` has no `Provider` yet; the PR that adds it replaces this
-/// copy of the manifest model with the registry's own types (see the provider test).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ModuleKind {
-    Archetype,
-    Protocol,
-    Catalog,
-    /// A schema-2.0.0 provider file; it imports no other module (DD-33).
-    Provider,
-}
-
 #[derive(Debug, Deserialize)]
 struct RawManifest {
     schema_version: String,
@@ -86,7 +74,7 @@ struct RawManifest {
 #[derive(Debug, Deserialize)]
 struct RawModule {
     id: String,
-    kind: ModuleKind,
+    kind: ProtocolModuleKind,
     path: String,
     /// The pin, with the span of its literal in the manifest text.
     sha256: Spanned<String>,
@@ -301,7 +289,7 @@ fn check_imports(entry: &RawModule, imports: &[ImportPin]) -> Result<(), PinErro
         path: entry.path.clone(),
         detail,
     };
-    if entry.kind == ModuleKind::Provider && !imports.is_empty() {
+    if entry.kind == ProtocolModuleKind::Provider && !imports.is_empty() {
         return Err(import_err(String::from(
             "a provider module imports no other module (DD-33)",
         )));
@@ -518,32 +506,23 @@ fn splice(
     Ok(out)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-/// A manifest module path: `protocols/…/<name>.hcl`, forward slashes, no `.`, `..` or empty
-/// segment.
+/// A manifest module path: `protocols/…/<name>.hcl`, validated through `hpm_protocols`.
 fn validate_module_path(path: &str) -> Result<(), PinError> {
-    let well_formed = path.starts_with("protocols/")
-        && Path::new(path).extension().is_some_and(|ext| ext == "hcl")
-        && path
-            .split('/')
-            .all(|segment| !matches!(segment, "" | "." | ".."))
-        && !path.contains('\\');
-    if well_formed {
+    validate_rel_module_path(path)
+        .map_err(|err| PinError::Manifest(format!("invalid module path `{path}`: {err}")))?;
+    if path.starts_with("protocols/") && Path::new(path).extension().is_some_and(|ext| ext == "hcl")
+    {
         Ok(())
     } else {
         Err(PinError::Manifest(format!("invalid module path `{path}`")))
     }
 }
 
-/// Reads a workspace-relative file as UTF-8, refusing a symlink anywhere on its path.
+/// Reads a workspace-relative file as UTF-8 via `hpm_protocols`'s `O_NOFOLLOW` confined reader.
 fn read_confined(workspace_root: &Path, rel: &str) -> Result<String, PinError> {
-    let path = confined(workspace_root, rel)?;
-    fs::read_to_string(&path).map_err(|source| PinError::Io {
+    read_confined_regular_file_utf8(workspace_root, rel).map_err(|err| PinError::Io {
         path: String::from(rel),
-        source,
+        source: io::Error::other(err.to_string()),
     })
 }
 
@@ -850,13 +829,11 @@ mod tests {
         );
         assert!(pin(scratch.root(), Mode::Check).is_ok());
 
-        // `verify-protocols` has no provider kind yet. The PR that adds
-        // `ProtocolModuleKind::Provider` flips this assertion and replaces xtask's copy of the
-        // manifest model with the registry's types.
+        // `ProtocolModuleRegistry` now accepts `kind = "provider"` entries directly.
         let registry = ProtocolModuleRegistry::load_from_workspace(scratch.root());
         assert!(
-            registry.is_err(),
-            "the registry now accepts providers: {registry:?}"
+            registry.is_ok(),
+            "the registry accepts pinned providers: {registry:?}"
         );
     }
 

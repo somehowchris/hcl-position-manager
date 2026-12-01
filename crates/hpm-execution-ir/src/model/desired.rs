@@ -131,6 +131,21 @@ impl DesiredState {
         write_map(&mut w, &self.resources);
         write_map(&mut w, &self.policies);
         write_map(&mut w, &self.mandates);
+        let decimal_count = self
+            .resources
+            .values()
+            .filter(|res| !res.quantity_decimals.is_empty())
+            .count();
+        if decimal_count > 0 {
+            w.write_u8(1);
+            w.write_len(decimal_count);
+            for (addr, res) in &self.resources {
+                if !res.quantity_decimals.is_empty() {
+                    addr.write_canonical(&mut w);
+                    write_map(&mut w, &res.quantity_decimals);
+                }
+            }
+        }
         w.finalize()
     }
 }
@@ -233,6 +248,15 @@ pub struct DesiredResource {
     /// Declared attribute values, type-checked against the resource schema.
     #[serde(deserialize_with = "serde_pairs::unique_object::deserialize")]
     pub attrs: BTreeMap<AttrName, AttrValue>,
+    /// Asset decimals for declared quantity attributes, populated by the strategy compiler so
+    /// multi-asset providers scale decimal `min_change` thresholds accurately (e.g. 6 for USDC
+    /// vs 18 for WETH).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "serde_pairs::unique_object::deserialize"
+    )]
+    pub quantity_decimals: BTreeMap<AttrName, u8>,
     /// Funding of the first creation, if the schema accepts `initial`.
     pub initial: Option<InitialFunding>,
 }
@@ -954,18 +978,22 @@ pub(in crate::model) mod tests {
             chain(),
             text(),
             btree_map(attr_name(), attr_value(), 0..4),
+            btree_map(attr_name(), 0_u8..=18_u8, 0..2),
             option::of((asset(), u256())),
         )
-            .prop_map(|(address, type_ref, chain, account, attrs, initial)| {
-                DesiredResource {
-                    address,
-                    type_ref,
-                    chain,
-                    account,
-                    attrs,
-                    initial: initial.map(|(asset, amount)| InitialFunding { asset, amount }),
-                }
-            })
+            .prop_map(
+                |(address, type_ref, chain, account, attrs, quantity_decimals, initial)| {
+                    DesiredResource {
+                        address,
+                        type_ref,
+                        chain,
+                        account,
+                        attrs,
+                        quantity_decimals,
+                        initial: initial.map(|(asset, amount)| InitialFunding { asset, amount }),
+                    }
+                },
+            )
     }
 
     fn destination() -> impl Strategy<Value = Destination> {
@@ -1170,6 +1198,7 @@ pub(in crate::model) mod tests {
             chain: Chain::Base,
             account: "main".into(),
             attrs,
+            quantity_decimals: BTreeMap::new(),
             initial: Some(InitialFunding {
                 asset: USDC,
                 amount: U256::from(1_000_000_u64),

@@ -6,12 +6,54 @@ use alloy_primitives::{B256, U256};
 use hpm_domain::{Bps, Chain, DiagCode, Diagnostic, ResourceAddress, ResourceTypeRef, SourceSpan};
 use hpm_execution_ir::model::{
     AbsorbsDecl, Accrual, AttrKind, AttrName, AttrRole, AttrSpec, DestroyMode, Discovery,
-    FundingMode, Fungibility, IdentityKind, InitialPolicy, ResourceSpec, TransitionKey,
+    FundingMode, Fungibility, IdentityKind, InitialPolicy, MinChange, ResourceSpec, TransitionKey,
 };
 
+use super::action::{self, ProviderAction};
+use super::import::{self, ProviderImport, ProviderValuation};
 use super::{ProviderNamespaces, ProviderObservation, error, observe, required_attr, string};
 use crate::ast::{AstArena, BlockKind, BlockNode, ExprId, ExprKind, ObjectKeyKind};
-use crate::recipe::{Provenance, RecipeType};
+use crate::recipe::{Provenance, RecipeType, TypedExpr};
+
+/// Fully compiled provider resource (PR-16): schema, observations, absorbs, import, valuation,
+/// and typed actions across all declared chains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledResource {
+    /// Resource header, schema specification, and per-chain observations.
+    pub header: ResourceHeader,
+    /// Optional per-chain typed `absorbs` asset expression.
+    pub absorbs: BTreeMap<Chain, TypedExpr>,
+    /// Optional per-chain typed `import` block.
+    pub imports: BTreeMap<Chain, ProviderImport>,
+    /// Optional per-chain typed `valuation` block.
+    pub valuations: BTreeMap<Chain, ProviderValuation>,
+    /// Typed action recipes keyed by `(chain, transition_key)`.
+    pub actions: BTreeMap<(Chain, TransitionKey), ProviderAction>,
+}
+
+impl CompiledResource {
+    /// Returns the provider-independent [`ResourceSpec`].
+    #[must_use]
+    pub const fn spec(&self) -> &ResourceSpec {
+        &self.header.spec
+    }
+
+    /// Returns the typed observation recipe for `chain`.
+    #[must_use]
+    pub fn observation(&self, chain: Chain) -> Option<&ProviderObservation> {
+        self.header.observations.get(&chain)
+    }
+
+    /// Returns the typed action recipe for `(chain, key)`.
+    #[must_use]
+    pub fn action(&self, chain: Chain, key: &TransitionKey) -> Option<&ProviderAction> {
+        // BTreeMap<(Chain, TransitionKey), _> requires a key ref without cloning TransitionKey.
+        self.actions
+            .iter()
+            .find(|((c, k), _)| *c == chain && k == key)
+            .map(|(_, action)| action)
+    }
+}
 
 /// Provider schema retained for strategy argument typing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,11 +129,70 @@ pub(super) fn compile(
         .chains
         .iter()
         .map(|&chain| {
-            let observation = observe::compile(arena, block, &header, namespaces, chain)?;
+            let (observation, _env) = observe::compile(arena, block, &header, namespaces, chain)?;
             Ok((chain, observation))
         })
         .collect::<Result<_, _>>()?;
     Ok(header)
+}
+
+pub(super) fn compile_full(
+    arena: &AstArena,
+    block: &BlockNode,
+    source: &str,
+    sha256: B256,
+    namespaces: &ProviderNamespaces,
+) -> Result<CompiledResource, Diagnostic> {
+    for child in children(arena, block) {
+        if !matches!(
+            child.kind,
+            BlockKind::Schema
+                | BlockKind::Observe
+                | BlockKind::Import
+                | BlockKind::Valuation
+                | BlockKind::Transition
+        ) {
+            return Err(error(
+                DiagCode::E1001,
+                child.ident_span,
+                "unexpected child block inside `resource`",
+            ));
+        }
+    }
+    let mut header = compile_header(arena, block, source, sha256)?;
+    let chains: Vec<Chain> = header.spec.chains.iter().copied().collect();
+    let mut absorbs = BTreeMap::new();
+    let mut imports = BTreeMap::new();
+    let mut valuations = BTreeMap::new();
+    let mut actions = BTreeMap::new();
+
+    for chain in chains {
+        let (observation, obs_env) = observe::compile(arena, block, &header, namespaces, chain)?;
+        header.observations.insert(chain, observation);
+        if let Some(attr) = arena.find_attr(block, "absorbs") {
+            let asset = import::check_asset(arena, attr.value, &obs_env)?;
+            absorbs.insert(chain, asset);
+        }
+        if let Some(imp) = import::compile_import(arena, block, &obs_env)? {
+            imports.insert(chain, imp);
+        }
+        if let Some(val) = import::compile_valuation(arena, block, &obs_env)? {
+            valuations.insert(chain, val);
+        }
+        for (key, compiled_action) in
+            action::compile_all(arena, block, &header, &obs_env, namespaces, chain)?
+        {
+            actions.insert((chain, key), compiled_action);
+        }
+    }
+
+    Ok(CompiledResource {
+        header,
+        absorbs,
+        imports,
+        valuations,
+        actions,
+    })
 }
 
 fn compile_header(
@@ -135,16 +236,7 @@ fn compile_header(
             "a bound instance cannot represent a fungible balance",
         ));
     }
-    let funding = match optional_text(arena, block, "funding")? {
-        None | Some(("single", _)) => FundingMode::Single,
-        Some((_, span)) => {
-            return Err(error(
-                DiagCode::E1212,
-                span,
-                "only single-asset funding is available in this provider pass",
-            ));
-        }
-    };
+    let funding = parse_funding(arena, block)?;
     if let Some(attr) = arena.find_attr(block, "unmanage_ends_at") {
         return Err(error(
             DiagCode::E1212,
@@ -155,6 +247,19 @@ fn compile_header(
     let schema = only_block(arena, block, BlockKind::Schema)?;
     let (attrs, fields, initial) = compile_schema(arena, schema)?;
     let (transitions, followed_by) = transition_headers(arena, block, &attrs)?;
+
+    // Enforce E2111: bound resources that can create instances must declare `observe.discover`.
+    if identity == IdentityKind::Bound && transitions.contains(&TransitionKey::Create) {
+        let observe_block = only_block(arena, block, BlockKind::Observe)?;
+        let has_discover = children(arena, observe_block).any(|c| c.kind == BlockKind::Discover);
+        if !has_discover {
+            return Err(error(
+                DiagCode::E2111,
+                block.ident_span,
+                "bound resource with a `create` action requires `observe.discover`",
+            ));
+        }
+    }
 
     let destroy = match optional_text(arena, block, "destroy")? {
         Some(("action", _)) | None if transitions.contains(&TransitionKey::Destroy) => {
@@ -196,6 +301,36 @@ fn compile_header(
         fields,
         observations: BTreeMap::new(),
     })
+}
+
+fn parse_funding(arena: &AstArena, block: &BlockNode) -> Result<FundingMode, Diagnostic> {
+    let Some(attr) = arena.find_attr(block, "funding") else {
+        return Ok(FundingMode::Single);
+    };
+    let expr = arena
+        .get_expr(attr.value)
+        .ok_or_else(|| error(DiagCode::E3101, attr.span, "missing `funding` value"))?;
+    match expr.kind {
+        ExprKind::Object(_) => Err(error(
+            DiagCode::E1212,
+            expr.span,
+            "only single-asset funding is available in this provider pass",
+        )),
+        ExprKind::String(sym) => match arena.resolve(sym) {
+            Some("single") => Ok(FundingMode::Single),
+            Some(_) => Err(error(
+                DiagCode::E1212,
+                expr.span,
+                "only single-asset funding is available in this provider pass",
+            )),
+            None => Err(error(DiagCode::E3101, expr.span, "invalid funding string")),
+        },
+        _ => Err(error(
+            DiagCode::E3101,
+            expr.span,
+            "expected `\"single\"` or a funding object",
+        )),
+    }
 }
 
 fn identity(arena: &AstArena, block: &BlockNode) -> Result<IdentityKind, Diagnostic> {
@@ -409,17 +544,28 @@ fn quantity(
                 )
             })
     })?;
-    let min_change = object.get("min_change").map_or(Ok(U256::ZERO), |&id| {
-        let (raw, span) = string(arena, id, span)?;
-        if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(error(
-                DiagCode::E3101,
-                span,
-                "min_change requires a decimal integer in smallest units",
-            ));
-        }
-        U256::from_str_radix(raw, 10).map_err(|err| error(DiagCode::E3101, span, err.to_string()))
-    })?;
+    let min_change = object
+        .get("min_change")
+        .map_or(Ok(MinChange::ZERO), |&id| {
+            let (raw, span) = string(arena, id, span)?;
+            match unit {
+                QuantityUnit::Asset => {
+                    MinChange::parse_decimal(raw).map_err(|msg| error(DiagCode::E3101, span, msg))
+                }
+                QuantityUnit::Shares | QuantityUnit::Liquidity => {
+                    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(error(
+                            DiagCode::E3101,
+                            span,
+                            "min_change for shares/liquidity requires an integer in smallest units",
+                        ));
+                    }
+                    U256::from_str_radix(raw, 10)
+                        .map(MinChange::Raw)
+                        .map_err(|err| error(DiagCode::E3101, span, err.to_string()))
+                }
+            }
+        })?;
     Ok((
         SchemaField::Quantity { asset, unit },
         AttrKind::Quantity {
@@ -657,7 +803,7 @@ fn boolean(arena: &AstArena, id: ExprId, span: SourceSpan) -> Result<bool, Diagn
     ))
 }
 
-fn chain_set(
+pub(super) fn chain_set(
     arena: &AstArena,
     id: ExprId,
     span: SourceSpan,
@@ -670,7 +816,7 @@ fn chain_set(
         .collect()
 }
 
-fn string_set(
+pub(super) fn string_set(
     arena: &AstArena,
     id: ExprId,
     span: SourceSpan,
@@ -696,7 +842,11 @@ fn string_set(
     Ok(set)
 }
 
-fn strings(arena: &AstArena, id: ExprId, span: SourceSpan) -> Result<Vec<&str>, Diagnostic> {
+pub(super) fn strings(
+    arena: &AstArena,
+    id: ExprId,
+    span: SourceSpan,
+) -> Result<Vec<&str>, Diagnostic> {
     let Some(expr) = arena.get_expr(id) else {
         return Err(error(DiagCode::E3101, span, "expected a list of strings"));
     };
@@ -714,7 +864,7 @@ fn strings(arena: &AstArena, id: ExprId, span: SourceSpan) -> Result<Vec<&str>, 
         .collect()
 }
 
-fn object_fields(
+pub(super) fn object_fields(
     arena: &AstArena,
     id: ExprId,
     span: SourceSpan,
@@ -766,7 +916,7 @@ fn object_value(
     })
 }
 
-fn object_text<'a>(
+pub(super) fn object_text<'a>(
     arena: &'a AstArena,
     fields: &BTreeMap<&str, ExprId>,
     name: &str,

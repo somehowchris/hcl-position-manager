@@ -2133,6 +2133,7 @@ impl ProtocolModuleDto {
             ProtocolModuleKind::Archetype => "archetype",
             ProtocolModuleKind::Protocol => "protocol",
             ProtocolModuleKind::Catalog => "catalog",
+            ProtocolModuleKind::Provider => "provider",
         };
         let label = entry
             .protocols

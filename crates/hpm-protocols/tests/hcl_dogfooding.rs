@@ -71,13 +71,23 @@ fn sha_pin(reg: &ProtocolModuleRegistry, path: &str) -> String {
 #[test]
 fn all_workspace_protocol_hcl_modules_verify_and_compile_cleanly() {
     let (_root, contracts, protocols) = load_fixtures();
-    assert_eq!(protocols.len(), 35);
+    assert!(
+        protocols.len() >= 37,
+        "expected >= 37 protocol/provider modules, got {}",
+        protocols.len()
+    );
 
     let summary = protocols.verify_all_modules(&contracts).unwrap();
-    assert_eq!(summary.modules_verified, 35);
+    assert_eq!(summary.modules_verified, protocols.len());
     assert_eq!(summary.archetypes_verified, 13);
     assert_eq!(summary.protocol_modules_verified, 21);
     assert_eq!(summary.catalog_modules_verified, 1);
+    assert!(
+        summary.providers_verified >= 2,
+        "expected >= 2 v2 providers, got {}",
+        summary.providers_verified
+    );
+    assert!(summary.provider_resources_verified >= 2);
     assert!(
         summary.protocols_declared.len() >= 58,
         "expected >= 58 declared protocols, got {}",

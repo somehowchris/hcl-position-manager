@@ -20,6 +20,7 @@ use hpm_registry::ContractRegistry;
 
 const MIN_ARCHETYPES: usize = 13;
 const MIN_PROTOCOL_MODULES: usize = 21;
+const MIN_PROVIDERS: usize = 2;
 const MIN_DECLARED_PROTOCOLS: usize = 50;
 
 pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
@@ -54,6 +55,12 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
             summary.protocol_modules_verified
         ));
     }
+    if summary.providers_verified < MIN_PROVIDERS {
+        return Err(format!(
+            "expected at least {MIN_PROVIDERS} schema-2.0.0 provider modules, verified {}",
+            summary.providers_verified
+        ));
+    }
     if summary.protocols_declared.len() < MIN_DECLARED_PROTOCOLS {
         return Err(format!(
             "expected at least {MIN_DECLARED_PROTOCOLS} declared protocols across modules, found {}",
@@ -61,16 +68,34 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
         ));
     }
 
-    Ok(format!(
-        "verify-protocols OK: {}/{} HCL modules verified & compiled cleanly via hpm-hcl ({} archetypes, {} protocol modules, {} catalog), {} protocols declared, {} verified contract bindings checked, acyclic DAG, 0 SHA-256 mismatches",
+    let mut report = format!(
+        "verify-protocols OK: {}/{} HCL modules verified & compiled cleanly via hpm-hcl (v1: {} archetypes, {} protocol modules, {} catalog; v2 providers: {} providers, {} resources), {} protocols declared, {} verified contract bindings checked, acyclic DAG, 0 SHA-256 mismatches",
         summary.modules_verified,
         disk_hcl_files.len(),
         summary.archetypes_verified,
         summary.protocol_modules_verified,
         summary.catalog_modules_verified,
+        summary.providers_verified,
+        summary.provider_resources_verified,
         summary.protocols_declared.len(),
         summary.contracts_verified,
-    ))
+    );
+    if !summary.provider_reports.is_empty() {
+        report.push_str("\n  provider                  version  resources  executable  path");
+        for row in &summary.provider_reports {
+            use std::fmt::Write as _;
+            let _ = write!(
+                report,
+                "\n  {:<24}  {:<7}  {:<9}  {:<10}  {}",
+                row.id,
+                row.version,
+                row.resources,
+                if row.executable { "yes" } else { "no" },
+                row.path
+            );
+        }
+    }
+    Ok(report)
 }
 
 /// Failure of the disk-to-manifest parity check shared by `verify-protocols` and

@@ -63,6 +63,60 @@ impl<'a> CallNamespace<'a> {
 }
 
 impl ProviderNamespaces {
+    /// Number of verified manifest `contract` bindings declared in this provider module.
+    #[must_use]
+    pub fn contract_count(&self) -> usize {
+        self.contracts.len()
+    }
+
+    /// Returns a compiled contract by its provider-local alias.
+    #[must_use]
+    pub fn contract(&self, alias: &str) -> Option<&CompiledContract> {
+        self.contracts.get(alias)
+    }
+
+    /// Resolves a deployment name on `chain` to its compiled contract.
+    #[must_use]
+    pub fn deployment(&self, name: &str, chain: Chain) -> Option<&CompiledContract> {
+        let alias = self.deployments.get(name)?.get(&chain)?;
+        self.contracts.get(alias.as_str())
+    }
+
+    /// Looks up a compiled contract on `chain` by its manifest [`ContractId`].
+    #[must_use]
+    pub fn contract_by_id(&self, id: &ContractId, chain: Chain) -> Option<&CompiledContract> {
+        self.contracts.values().find(|c| {
+            c.chain == chain
+                && matches!(
+                    &c.source,
+                    ContractSource::VerifiedHash { contract_id, .. } if contract_id == id
+                )
+        })
+    }
+
+    /// Iterates `(alias, address)` for every `contract` declared on `chain`.
+    pub fn contract_addresses_on(
+        &self,
+        chain: Chain,
+    ) -> impl Iterator<Item = (&str, alloy_primitives::Address)> {
+        self.contracts
+            .iter()
+            .filter(move |(_, c)| c.chain == chain)
+            .map(|(alias, c)| (alias.as_str(), c.address))
+    }
+
+    /// Iterates `(name, address)` for every `deployment` bound on `chain`.
+    pub fn deployment_addresses_on(
+        &self,
+        chain: Chain,
+    ) -> impl Iterator<Item = (&str, alloy_primitives::Address)> {
+        self.deployments.iter().filter_map(move |(name, map)| {
+            let alias = map.get(&chain)?;
+            let contract = self.contracts.get(alias.as_str())?;
+            Some((name.as_str(), contract.address))
+        })
+    }
+
     /// Starts a type-checking environment with this provider's names available on the chain.
     #[must_use]
     pub fn recipe_env(&self, chain: Chain, site: Site) -> Env {

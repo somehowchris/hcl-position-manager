@@ -625,8 +625,11 @@ pub enum ExprKind {
     },
     /// Plain UTF-8 string literal (unescaped).
     String(Sym),
-    /// Interpolated or heredoc string template raw representation.
+    /// Plain literal heredoc text (unescaped, without heredoc markers).
     TemplateString(Sym),
+    /// Interpolated string or heredoc template parts (`ExprKind::String` literals and lowered
+    /// `${...}` interpolation expressions evaluated and concatenated in Stage 0).
+    TemplateParts(RangeSlice),
     /// Array literal `[e0, e1, ...]`.
     Array(RangeSlice),
     /// Object literal `{ k = v, ... }`.
