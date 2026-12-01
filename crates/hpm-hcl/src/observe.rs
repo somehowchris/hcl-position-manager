@@ -1,0 +1,2581 @@
+//! Sans-IO observation session for schema-2.0.0 strategies (design §5.1 "Observation session").
+//!
+//! [`ObservationSession`] plans deterministic, deduplicated [`ReadBatch`] layers per chain at
+//! caller-pinned blocks, verifies dynamic target code pins (including EIP-1167 `clone_of`
+//! implementation bytecode pins, Rev-5.1 P2-2), evaluates resource `vars`, `present`, `state`,
+//! `absorbs`, and `valuation`, schedules ERC-721 custody probes (DD-45) for bound positions, and
+//! collects the final balance and allowance layer (§5.1 step 6).
+//!
+//! Strictly sans-IO: performs zero networking, zero filesystem reads, zero `tokio`, zero `dyn`,
+//! and zero `unsafe`.
+//!
+//! ## Log Scan Encoding
+//!
+//! For [`ReadKind::Logs`] (`ApprovalForAll` operator scans), the executor encodes the discovered
+//! operator addresses in [`ReadOutcome::Returned`] as either empty bytes (no matching logs) or
+//! standard ABI-encoded `address[]`.
+
+#![deny(clippy::arithmetic_side_effects)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use alloy_primitives::{Address, B256, Bytes, U256, b256, keccak256};
+use hpm_domain::{
+    AssetId, AssetKind, BlockRef, Bps, Chain, ContractId, DiagCode, MetamorphicPolicy,
+    ResourceAddress, ResourceTypeRef, UnavailableReason,
+};
+use hpm_execution_ir::model::{
+    AbiScalar, AbiShape, AbiValue, AbsorbTarget, AccountDecl, AttrKind, AttrName, AttrValue,
+    BindingIdentity, CodeIdentity, DesiredResource, DesiredState, Holding, IdentityKind,
+    NftCustody, Observed, ObservedAttr, OperatorScan, PrecompileClass, ReadBatch, ReadCall,
+    ReadCallId, ReadEntry, ReadKind, ReadOutcome, ReadResult, ReadValues, ResourceObservation,
+    StateSnapshot, TokenStandard, TransitionKey,
+};
+use hpm_registry::{
+    extract_eip1167_clone_target, extract_eip7702_delegate, scan_evm_bytecode_for_selfdestruct,
+    verify::{NATIVE_PRECOMPILE_CODE, PrecompileClass as RegistryPrecompileClass},
+};
+
+use crate::abi_shape::decode_outputs;
+use crate::contracts::{CompiledContract, ContractSource};
+use crate::provider::{
+    CallNamespace, CompiledProvider, CompiledResource, ProviderCall, ProviderObservation,
+    ProviderPin,
+};
+use crate::recipe::{
+    self, Node, PlanValues, RecipeError, RecipeValue, Scope, Slot, TypedExpr, eval,
+};
+use crate::v2::CompiledStrategy;
+
+/// Standard ERC-20 `balanceOf(address)` 4-byte selector (`0x70a08231`).
+pub(crate) const ERC20_BALANCE_OF_SELECTOR: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
+/// Standard ERC-20 `allowance(address,address)` 4-byte selector (`0xdd62ed3e`).
+pub(crate) const ERC20_ALLOWANCE_SELECTOR: [u8; 4] = [0xdd, 0x62, 0xed, 0x3e];
+/// Standard ERC-20/ERC-721 `approve(address,uint256)` 4-byte selector (`0x095ea7b3`).
+pub(crate) const ERC20_APPROVE_SELECTOR: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
+/// Standard ERC-20 `transfer(address,uint256)` 4-byte selector (`0xa9059cbb`).
+pub(crate) const ERC20_TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
+/// Standard ERC-721 `getApproved(uint256)` 4-byte selector (`0x081812fc`).
+pub(crate) const ERC721_GET_APPROVED_SELECTOR: [u8; 4] = [0x08, 0x18, 0x12, 0xfc];
+/// Standard ERC-721 `isApprovedForAll(address,address)` 4-byte selector (`0xe985e9c5`).
+pub(crate) const ERC721_IS_APPROVED_FOR_ALL_SELECTOR: [u8; 4] = [0xe9, 0x85, 0xe9, 0xc5];
+/// `keccak256("ApprovalForAll(address,address,bool)")`.
+pub(crate) const ERC721_APPROVAL_FOR_ALL_TOPIC0: B256 =
+    b256!("17307eab39ab6107e8899845ad3d59bd9653f200f220920489ca2b5937696c31");
+
+/// Error returned by [`ObservationSession`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed observation session error taxonomy"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ObserveError {
+    /// Strategy does not declare exactly one risk mandate (`E5050`).
+    #[error("desired-state strategy must declare exactly one risk_mandate")]
+    MissingMandate,
+    /// Caller omitted the pinned block for a chain referenced by the strategy (`E6100`).
+    #[error("missing pinned block for chain {chain}")]
+    MissingBlock {
+        /// Chain lacking a pinned block reference.
+        chain: Chain,
+    },
+    /// Pinned block map key does not match `block.chain` (`E6100`).
+    #[error("pinned block for {expected} carries block reference for {actual}")]
+    BlockChainMismatch {
+        /// Map key chain.
+        expected: Chain,
+        /// Chain inside [`BlockRef`].
+        actual: Chain,
+    },
+    /// Desired resource refers to a provider type absent from the library (`E2100`).
+    #[error("unknown resource type `{resource}` from `{module_source}`")]
+    UnknownResourceType {
+        /// Module source path.
+        module_source: String,
+        /// Resource name.
+        resource: String,
+    },
+    /// Desired resource references an undeclared account (`E2102`).
+    #[error("resource `{address}` references unknown account `{account}`")]
+    MissingAccount {
+        /// Resource instance address.
+        address: ResourceAddress,
+        /// Missing account name.
+        account: String,
+    },
+    /// [`ObservationSession::finish`] called before all read batches were drained (`E6001`).
+    #[error("observation session still has pending read batches")]
+    Incomplete,
+    /// [`ObservationSession::ingest`] called when no batch was in flight (`E6100`).
+    #[error("cannot ingest read results when no read batch is in flight")]
+    UnexpectedIngest,
+    /// Ingested result carried a [`ReadCallId`] not requested in the active batch (`E6100`).
+    #[error("read result {id} was not requested in the active batch")]
+    UnexpectedReadResult {
+        /// Unexpected read call id.
+        id: ReadCallId,
+    },
+    /// Active batch contained a read id omitted from the ingested results (`E6100`).
+    #[error("missing read result for {id} in active batch")]
+    MissingReadResult {
+        /// Missing read call id.
+        id: ReadCallId,
+    },
+    /// Duplicate results for the same [`ReadCallId`] disagreed on their outcome (`E6100`).
+    #[error("conflicting duplicate read results for {id}")]
+    InconsistentReadResult {
+        /// Conflicting read call id.
+        id: ReadCallId,
+    },
+}
+
+impl ObserveError {
+    /// Stable diagnostic code for this error.
+    #[must_use]
+    pub const fn diag_code(&self) -> DiagCode {
+        match self {
+            Self::MissingMandate => DiagCode::E5050,
+            Self::MissingBlock { .. }
+            | Self::BlockChainMismatch { .. }
+            | Self::UnexpectedIngest
+            | Self::UnexpectedReadResult { .. }
+            | Self::MissingReadResult { .. }
+            | Self::InconsistentReadResult { .. } => DiagCode::E6100,
+            Self::UnknownResourceType { .. } => DiagCode::E2100,
+            Self::MissingAccount { .. } => DiagCode::E2102,
+            Self::Incomplete => DiagCode::E6001,
+        }
+    }
+}
+
+/// Completed observations produced by [`ObservationSession::finish`] (design §5.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservationParts {
+    /// Observed state of every desired resource instance.
+    pub resources: BTreeMap<ResourceAddress, ResourceObservation>,
+    /// Observed token and native balances by `(chain, holder, asset)`.
+    pub balances: BTreeMap<(Chain, Address, AssetId), Observed<U256>>,
+    /// Observed ERC-20 allowances by `(chain, owner, token, spender)`.
+    pub allowances: BTreeMap<(Chain, Address, Address, Address), Observed<U256>>,
+    /// Observed ERC-721 single-token approvals by `(chain, collection, id)`.
+    pub nft_approvals: BTreeMap<(Chain, Address, U256), Observed<Address>>,
+    /// Verified code identities recorded at the pinned block by `(chain, address)`.
+    pub code: BTreeMap<(Chain, Address), CodeIdentity>,
+    /// Observed ERC-721 custody state for bound NFT positions by `(chain, collection, id)` (DD-45).
+    pub nft_custody: BTreeMap<(Chain, Address, U256), NftCustody>,
+}
+
+/// Sans-IO session that drives pinned observation batches for a [`CompiledStrategy`].
+#[derive(Debug)]
+pub struct ObservationSession<'a> {
+    strategy: &'a CompiledStrategy,
+    max_slippage_bps: Bps,
+    metamorphic: MetamorphicPolicy,
+    blocks: BTreeMap<Chain, BlockRef>,
+    ordered_chains: Vec<Chain>,
+    instances: Vec<InstanceState<'a>>,
+    answered: BTreeMap<ReadCallId, ReadOutcome>,
+    in_flight: Option<InFlightBatch>,
+    phase: SessionPhase,
+    finalized_resources: BTreeMap<ResourceAddress, ResourceObservation>,
+    balances: BTreeMap<(Chain, Address, AssetId), Observed<U256>>,
+    allowances: BTreeMap<(Chain, Address, Address, Address), Observed<U256>>,
+    nft_approvals: BTreeMap<(Chain, Address, U256), Observed<Address>>,
+    code: BTreeMap<(Chain, Address), CodeIdentity>,
+    nft_custody: BTreeMap<(Chain, Address, U256), NftCustody>,
+    custody_states: Vec<CustodyState>,
+    tail_requests: BTreeMap<Chain, TailChainRequests>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionPhase {
+    Reads,
+    CustodyScan,
+    CustodyOperators,
+    BalancesAndAllowances,
+    Done,
+}
+
+#[derive(Debug)]
+enum InFlightBatch {
+    Reads {
+        chain: Chain,
+        expected: BTreeSet<ReadCallId>,
+        entries: Vec<PendingReadEntry>,
+    },
+    CustodyScan {
+        expected: BTreeSet<ReadCallId>,
+        indices: Vec<usize>,
+    },
+    CustodyOperators {
+        expected: BTreeSet<ReadCallId>,
+        indices: Vec<usize>,
+    },
+    Tail {
+        chain: Chain,
+        expected: BTreeSet<ReadCallId>,
+    },
+}
+
+#[derive(Debug)]
+struct PendingReadEntry {
+    instance_idx: usize,
+    read_idx: usize,
+    target: Address,
+    eth_call_id: ReadCallId,
+    code_call_id: Option<ReadCallId>,
+    impl_check: Option<(Address, ContractId, ReadCallId)>,
+}
+
+#[derive(Debug)]
+struct InstanceState<'a> {
+    address: &'a ResourceAddress,
+    desired: &'a DesiredResource,
+    provider: &'a CompiledProvider,
+    resource: &'a CompiledResource,
+    obs_recipe: &'a ProviderObservation,
+    holder: Address,
+    bound_id: Option<U256>,
+    binding_operators: Option<&'a OperatorScan>,
+    attrs: BTreeMap<String, RecipeValue>,
+    contracts: BTreeMap<String, Address>,
+    deployments: BTreeMap<String, Address>,
+    resolved_reads: BTreeMap<String, ReadEntry>,
+    read_call_ids: BTreeMap<String, ReadCallId>,
+    remaining_reads: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct CustodyState {
+    chain: Chain,
+    holder: Address,
+    collection: Address,
+    token_id: U256,
+    from_block: u64,
+    prior_operators: Vec<Address>,
+    get_approved_id: Option<ReadCallId>,
+    logs_id: Option<ReadCallId>,
+    approved_outcome: Option<Observed<Address>>,
+    candidate_operators: BTreeSet<Address>,
+    operator_calls: BTreeMap<Address, ReadCallId>,
+    logs_failed: Option<UnavailableReason>,
+    scan_done: bool,
+    ops_done: bool,
+}
+
+#[derive(Debug, Default)]
+struct TailChainRequests {
+    emitted: bool,
+    balances: Vec<(Address, AssetId, ReadCallId)>,
+    allowances: Vec<(Address, Address, Address, ReadCallId)>,
+    nft_approvals: Vec<(Address, U256, ReadCallId)>,
+}
+
+impl<'a> ObservationSession<'a> {
+    /// Creates a new sans-IO observation session for `strategy` pinned to `blocks`.
+    ///
+    /// Fails closed with [`ObserveError::MissingMandate`] (`E5050`) before scheduling any reads
+    /// if the strategy does not hold exactly one risk mandate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserveError`] if the mandate is missing/ambiguous, a required chain block is
+    /// missing or mismatched, or a desired resource references an unknown resource type or account.
+    pub fn new(
+        strategy: &'a CompiledStrategy,
+        records: &'a StateSnapshot,
+        blocks: &BTreeMap<Chain, BlockRef>,
+    ) -> Result<Self, ObserveError> {
+        let mandate = strategy
+            .mandate()
+            .map_err(|_| ObserveError::MissingMandate)?;
+        let max_slippage_bps = mandate.max_slippage_bps();
+        let metamorphic = if mandate.allow_metamorphic() {
+            MetamorphicPolicy::AllowExplicitlyWaived
+        } else {
+            MetamorphicPolicy::RejectSelfDestruct
+        };
+
+        let mut owned_blocks = BTreeMap::new();
+        for (&chain, block) in blocks {
+            if block.chain != chain {
+                return Err(ObserveError::BlockChainMismatch {
+                    expected: chain,
+                    actual: block.chain,
+                });
+            }
+            owned_blocks.insert(chain, *block);
+        }
+
+        let mut chain_set: BTreeSet<Chain> = owned_blocks.keys().copied().collect();
+        let mut instances = Vec::with_capacity(strategy.desired.resources.len());
+        let mut code = BTreeMap::new();
+
+        for (addr, desired) in &strategy.desired.resources {
+            if !owned_blocks.contains_key(&desired.chain) {
+                return Err(ObserveError::MissingBlock {
+                    chain: desired.chain,
+                });
+            }
+            chain_set.insert(desired.chain);
+            instances.push(build_instance_state(
+                strategy, records, addr, desired, &mut code,
+            )?);
+        }
+
+        let mut ordered_chains: Vec<Chain> = chain_set.into_iter().collect();
+        ordered_chains.sort_by_key(|c| c.chain_id().0);
+
+        Ok(Self {
+            strategy,
+            max_slippage_bps,
+            metamorphic,
+            blocks: owned_blocks,
+            ordered_chains,
+            instances,
+            answered: BTreeMap::new(),
+            in_flight: None,
+            phase: SessionPhase::Reads,
+            finalized_resources: BTreeMap::new(),
+            balances: BTreeMap::new(),
+            allowances: BTreeMap::new(),
+            nft_approvals: BTreeMap::new(),
+            code,
+            nft_custody: BTreeMap::new(),
+            custody_states: Vec::new(),
+            tail_requests: BTreeMap::new(),
+        })
+    }
+
+    /// Returns the next deduplicated [`ReadBatch`] to execute, or `None` when observation is
+    /// complete (or a batch is already in flight awaiting [`Self::ingest`]).
+    pub fn next_batch(&mut self) -> Option<ReadBatch> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        loop {
+            match self.phase {
+                SessionPhase::Reads => {
+                    if let Some(batch) = self.plan_next_read_batch() {
+                        return Some(batch);
+                    }
+                    self.finalize_read_phase();
+                    self.phase = SessionPhase::CustodyScan;
+                }
+                SessionPhase::CustodyScan => {
+                    if let Some(batch) = self.plan_next_custody_scan_batch() {
+                        return Some(batch);
+                    }
+                    self.phase = SessionPhase::CustodyOperators;
+                }
+                SessionPhase::CustodyOperators => {
+                    if let Some(batch) = self.plan_next_custody_ops_batch() {
+                        return Some(batch);
+                    }
+                    self.finalize_custody_phase();
+                    self.prepare_tail_requests();
+                    self.phase = SessionPhase::BalancesAndAllowances;
+                }
+                SessionPhase::BalancesAndAllowances => {
+                    if let Some(batch) = self.plan_next_tail_batch() {
+                        return Some(batch);
+                    }
+                    self.phase = SessionPhase::Done;
+                    return None;
+                }
+                SessionPhase::Done => return None,
+            }
+        }
+    }
+
+    /// Ingests raw [`ReadResult`]s for the active batch emitted by [`Self::next_batch`].
+    ///
+    /// Order-invariant and duplicate-tolerant: identical duplicates for the same [`ReadCallId`]
+    /// are accepted idempotently; conflicting duplicates, unknown ids, or missing batch ids fail
+    /// closed with `E6100`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserveError`] if no batch is in flight or the results are inconsistent with
+    /// the active batch.
+    pub fn ingest(&mut self, results: Vec<ReadResult>) -> Result<(), ObserveError> {
+        let Some(batch) = self.in_flight.take() else {
+            return Err(ObserveError::UnexpectedIngest);
+        };
+        let expected = match &batch {
+            InFlightBatch::Reads { expected, .. }
+            | InFlightBatch::CustodyScan { expected, .. }
+            | InFlightBatch::CustodyOperators { expected, .. }
+            | InFlightBatch::Tail { expected, .. } => expected,
+        };
+
+        let ingested = validate_and_dedup_results(expected, results)?;
+        for (id, outcome) in ingested {
+            self.answered.insert(id, outcome);
+        }
+
+        match batch {
+            InFlightBatch::Reads { chain, entries, .. } => {
+                self.apply_read_entries(chain, &entries);
+            }
+            InFlightBatch::CustodyScan { indices, .. } => {
+                self.apply_custody_scan_results(&indices);
+            }
+            InFlightBatch::CustodyOperators { indices, .. } => {
+                self.apply_custody_ops_results(&indices);
+            }
+            InFlightBatch::Tail { chain, .. } => {
+                self.apply_tail_results(chain);
+            }
+        }
+        Ok(())
+    }
+
+    /// Consumes a finished session and returns the canonical [`ObservationParts`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserveError::Incomplete`] (`E6001`) if any batches remain unexecuted or
+    /// uningested.
+    pub fn finish(mut self) -> Result<ObservationParts, ObserveError> {
+        if self.in_flight.is_some() {
+            return Err(ObserveError::Incomplete);
+        }
+        if self.phase != SessionPhase::Done && self.next_batch().is_some() {
+            return Err(ObserveError::Incomplete);
+        }
+        Ok(ObservationParts {
+            resources: self.finalized_resources,
+            balances: self.balances,
+            allowances: self.allowances,
+            nft_approvals: self.nft_approvals,
+            code: self.code,
+            nft_custody: self.nft_custody,
+        })
+    }
+
+    fn plan_next_read_batch(&mut self) -> Option<ReadBatch> {
+        let chains_len = self.ordered_chains.len();
+        let mut chain_pos = 0usize;
+        while chain_pos < chains_len {
+            let Some(&chain) = self.ordered_chains.get(chain_pos) else {
+                break;
+            };
+            chain_pos = chain_pos.saturating_add(1);
+            if let Some(batch) = self.plan_read_batch_for_chain(chain) {
+                return Some(batch);
+            }
+        }
+        None
+    }
+
+    fn plan_read_batch_for_chain(&mut self, chain: Chain) -> Option<ReadBatch> {
+        let block = *self.blocks.get(&chain)?;
+        loop {
+            let mut batch_calls: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
+            let mut entries: Vec<PendingReadEntry> = Vec::new();
+            let mut resolved_inline = false;
+
+            for inst_idx in 0..self.instances.len() {
+                let Some(inst) = self.instances.get(inst_idx) else {
+                    continue;
+                };
+                if inst.desired.chain != chain || inst.remaining_reads.is_empty() {
+                    continue;
+                }
+                let ready = collect_ready_reads(inst);
+                if ready.is_empty() {
+                    continue;
+                }
+                for read_idx in ready {
+                    self.schedule_or_resolve_read(
+                        inst_idx,
+                        read_idx,
+                        chain,
+                        &block,
+                        &mut batch_calls,
+                        &mut entries,
+                        &mut resolved_inline,
+                    );
+                }
+            }
+
+            if !batch_calls.is_empty() {
+                let expected: BTreeSet<ReadCallId> = batch_calls.keys().copied().collect();
+                let calls: Vec<ReadCall> = batch_calls.into_values().collect();
+                self.in_flight = Some(InFlightBatch::Reads {
+                    chain,
+                    expected,
+                    entries,
+                });
+                return Some(ReadBatch {
+                    chain,
+                    block,
+                    calls,
+                });
+            }
+
+            if !entries.is_empty() {
+                // Every call in this layer was already cached in `self.answered`.
+                self.apply_read_entries(chain, &entries);
+                resolved_inline = true;
+            }
+
+            if !resolved_inline {
+                return None;
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal DAG layer scheduler borrows session maps without cloning"
+    )]
+    fn schedule_or_resolve_read(
+        &mut self,
+        inst_idx: usize,
+        read_idx: usize,
+        chain: Chain,
+        block: &BlockRef,
+        batch_calls: &mut BTreeMap<ReadCallId, ReadCall>,
+        entries: &mut Vec<PendingReadEntry>,
+        resolved_inline: &mut bool,
+    ) {
+        let Some(inst) = self.instances.get_mut(inst_idx) else {
+            return;
+        };
+        let Some(read_spec) = inst.obs_recipe.reads.get(read_idx) else {
+            return;
+        };
+
+        // Bound resource without a binding skips reads referencing `self.id` (design §5.1 step 1).
+        if inst.resource.header.spec.identity == IdentityKind::Bound
+            && inst.bound_id.is_none()
+            && provider_call_uses_id(&read_spec.call)
+        {
+            inst.remaining_reads.retain(|&idx| idx != read_idx);
+            inst.resolved_reads.insert(
+                String::from(read_spec.name.as_str()),
+                ReadEntry::Single(Observed::Unavailable(UnavailableReason::MissingWitness)),
+            );
+            *resolved_inline = true;
+            return;
+        }
+
+        // Propagate any already-unavailable dependency read (preferring CodePin).
+        if let Some(reason) = unavailable_read_dependency(&read_spec.call, &inst.resolved_reads) {
+            inst.remaining_reads.retain(|&idx| idx != read_idx);
+            inst.resolved_reads.insert(
+                String::from(read_spec.name.as_str()),
+                ReadEntry::Single(Observed::Unavailable(reason)),
+            );
+            *resolved_inline = true;
+            return;
+        }
+
+        let read_values = ReadValues::from(copy_read_map(&inst.resolved_reads));
+        let scope = make_observe_scope(inst, block, self.max_slippage_bps, &read_values, None);
+
+        let prepared = prepare_provider_call(
+            &read_spec.call,
+            inst.provider,
+            chain,
+            &scope,
+            &read_values,
+            None,
+        );
+        match prepared {
+            Err(reason) => {
+                inst.remaining_reads.retain(|&idx| idx != read_idx);
+                inst.resolved_reads.insert(
+                    String::from(read_spec.name.as_str()),
+                    ReadEntry::Single(Observed::Unavailable(reason)),
+                );
+                *resolved_inline = true;
+            }
+            Ok(prep) => {
+                inst.remaining_reads.retain(|&idx| idx != read_idx);
+                inst.read_call_ids
+                    .insert(String::from(read_spec.name.as_str()), prep.eth_call.id);
+
+                if !self.answered.contains_key(&prep.eth_call.id) {
+                    batch_calls.entry(prep.eth_call.id).or_insert(prep.eth_call);
+                }
+                let code_call_id = if let Some(code_call) = prep.code_call {
+                    let id = code_call.id;
+                    if !self.answered.contains_key(&id) {
+                        batch_calls.entry(id).or_insert(code_call);
+                    }
+                    Some(id)
+                } else {
+                    None
+                };
+                let impl_check =
+                    if let Some((impl_addr, impl_id, impl_code_call)) = prep.impl_code_call {
+                        let id = impl_code_call.id;
+                        if !self.answered.contains_key(&id) {
+                            batch_calls.entry(id).or_insert(impl_code_call);
+                        }
+                        Some((impl_addr, impl_id, id))
+                    } else {
+                        None
+                    };
+
+                entries.push(PendingReadEntry {
+                    instance_idx: inst_idx,
+                    read_idx,
+                    target: prep.target,
+                    eth_call_id: prep.eth_call_id,
+                    code_call_id,
+                    impl_check,
+                });
+            }
+        }
+    }
+
+    fn apply_read_entries(&mut self, chain: Chain, entries: &[PendingReadEntry]) {
+        let Some(&block) = self.blocks.get(&chain) else {
+            return;
+        };
+        for entry in entries {
+            let Some(inst) = self.instances.get_mut(entry.instance_idx) else {
+                continue;
+            };
+            let Some(read_spec) = inst.obs_recipe.reads.get(entry.read_idx) else {
+                continue;
+            };
+
+            let read_values = ReadValues::from(copy_read_map(&inst.resolved_reads));
+            let scope = make_observe_scope(inst, &block, self.max_slippage_bps, &read_values, None);
+
+            // Step 1: Verify code pin if dynamic target.
+            let pin_ok = verify_call_pin(
+                &read_spec.call,
+                inst.provider,
+                chain,
+                entry.target,
+                entry.code_call_id,
+                entry.impl_check.as_ref(),
+                &self.answered,
+                &scope,
+                &inst.read_call_ids,
+                self.metamorphic,
+                &mut self.code,
+            );
+            if !pin_ok {
+                inst.resolved_reads.insert(
+                    String::from(read_spec.name.as_str()),
+                    ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
+                );
+                continue;
+            }
+
+            // Step 2: Decode eth_call return data strictly via abi_shape::decode_outputs.
+            let decoded =
+                decode_call_outcome(self.answered.get(&entry.eth_call_id), &read_spec.call.call);
+            inst.resolved_reads.insert(
+                String::from(read_spec.name.as_str()),
+                ReadEntry::Single(decoded),
+            );
+        }
+    }
+
+    fn finalize_read_phase(&mut self) {
+        for inst in &self.instances {
+            let Some(&block) = self.blocks.get(&inst.desired.chain) else {
+                continue;
+            };
+            let read_values = ReadValues::from(copy_read_map(&inst.resolved_reads));
+            let (vars, var_failures) = eval_vars_block(
+                &inst.obs_recipe.vars,
+                inst,
+                &block,
+                self.max_slippage_bps,
+                &read_values,
+            );
+            let scope = make_observe_scope(
+                inst,
+                &block,
+                self.max_slippage_bps,
+                &read_values,
+                Some(&vars),
+            );
+
+            // Bound resource without a binding has present = Known(false) (design §5.1 step 1).
+            let present = if inst.resource.header.spec.identity == IdentityKind::Bound
+                && inst.bound_id.is_none()
+            {
+                Observed::Known(false)
+            } else {
+                eval_bool_observed(
+                    &inst.obs_recipe.present,
+                    &scope,
+                    &read_values,
+                    &var_failures,
+                )
+            };
+
+            let mut attrs = BTreeMap::new();
+            for (attr_name_str, expr) in &inst.obs_recipe.state {
+                let Ok(attr_name) = AttrName::new(attr_name_str.as_str()) else {
+                    continue;
+                };
+                let kind = inst
+                    .resource
+                    .header
+                    .spec
+                    .attrs
+                    .get(&attr_name)
+                    .map(|spec| &spec.kind);
+                let obs_attr = eval_state_attr(expr, kind, &scope, &read_values, &var_failures);
+                attrs.insert(attr_name, obs_attr);
+            }
+
+            let absorbs = inst.resource.absorbs.get(&inst.desired.chain).map(|expr| {
+                eval_asset_observed(expr, &scope, &read_values, &var_failures)
+                    .map(AbsorbTarget::Single)
+            });
+
+            let mut valuation = Vec::new();
+            if let Some(val_spec) = inst.resource.valuations.get(&inst.desired.chain) {
+                for flow in &val_spec.holdings {
+                    if let (Ok(RecipeValue::Asset(asset)), Ok(RecipeValue::Uint(amount))) =
+                        (eval(&flow.asset, &scope), eval(&flow.amount, &scope))
+                    {
+                        valuation.push(Holding { asset, amount });
+                    }
+                }
+            }
+
+            let obs = ResourceObservation {
+                present,
+                attrs,
+                absorbs,
+                origin_assets: BTreeMap::new(),
+                discovered: None,
+                valuation,
+                estimates: Vec::new(),
+                reads: read_values,
+            };
+            self.finalized_resources
+                .insert(copy_resource_address(inst.address), obs);
+
+            // Schedule ERC-721 custody probes (DD-45) for bound positions with a known binding id.
+            if let (Some(token_id), Some(ops)) = (inst.bound_id, inst.binding_operators) {
+                let from_block = ops.scanned_to_block.saturating_add(1);
+                let mut prior = Vec::with_capacity(ops.approved.len());
+                prior.extend_from_slice(&ops.approved);
+                self.custody_states.push(CustodyState {
+                    chain: inst.desired.chain,
+                    holder: inst.holder,
+                    collection: ops.collection,
+                    token_id,
+                    from_block,
+                    prior_operators: prior,
+                    get_approved_id: None,
+                    logs_id: None,
+                    approved_outcome: None,
+                    candidate_operators: BTreeSet::new(),
+                    operator_calls: BTreeMap::new(),
+                    logs_failed: None,
+                    scan_done: false,
+                    ops_done: false,
+                });
+            }
+        }
+    }
+
+    fn plan_next_custody_scan_batch(&mut self) -> Option<ReadBatch> {
+        let chains_len = self.ordered_chains.len();
+        for chain_pos in 0..chains_len {
+            let Some(&chain) = self.ordered_chains.get(chain_pos) else {
+                break;
+            };
+            let Some(&block) = self.blocks.get(&chain) else {
+                continue;
+            };
+            let mut batch_calls: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
+            let mut indices = Vec::new();
+
+            for (idx, state) in self.custody_states.iter_mut().enumerate() {
+                if state.chain != chain || state.scan_done {
+                    continue;
+                }
+                let get_approved = ReadCall::new(
+                    chain,
+                    ReadKind::EthCall {
+                        target: state.collection,
+                        calldata: encode_u256_call(ERC721_GET_APPROVED_SELECTOR, state.token_id),
+                    },
+                );
+                let logs = ReadCall::new(
+                    chain,
+                    ReadKind::Logs {
+                        address: state.collection,
+                        topics: [
+                            Some(ERC721_APPROVAL_FOR_ALL_TOPIC0),
+                            Some(pad_address_topic(state.holder)),
+                            None,
+                            None,
+                        ],
+                        from_block: state.from_block,
+                    },
+                );
+                state.get_approved_id = Some(get_approved.id);
+                state.logs_id = Some(logs.id);
+                if !self.answered.contains_key(&get_approved.id) {
+                    batch_calls.entry(get_approved.id).or_insert(get_approved);
+                }
+                if !self.answered.contains_key(&logs.id) {
+                    batch_calls.entry(logs.id).or_insert(logs);
+                }
+                indices.push(idx);
+            }
+
+            if indices.is_empty() {
+                continue;
+            }
+            if batch_calls.is_empty() {
+                self.apply_custody_scan_results(&indices);
+                continue;
+            }
+            let expected: BTreeSet<ReadCallId> = batch_calls.keys().copied().collect();
+            let calls: Vec<ReadCall> = batch_calls.into_values().collect();
+            self.in_flight = Some(InFlightBatch::CustodyScan { expected, indices });
+            return Some(ReadBatch {
+                chain,
+                block,
+                calls,
+            });
+        }
+        None
+    }
+
+    fn apply_custody_scan_results(&mut self, indices: &[usize]) {
+        for &idx in indices {
+            let Some(state) = self.custody_states.get_mut(idx) else {
+                continue;
+            };
+            state.scan_done = true;
+            if let Some(id) = state.get_approved_id {
+                state.approved_outcome = Some(decode_address_outcome(self.answered.get(&id)));
+            }
+            for &op in &state.prior_operators {
+                state.candidate_operators.insert(op);
+            }
+            if let Some(logs_id) = state.logs_id {
+                match self.answered.get(&logs_id) {
+                    Some(ReadOutcome::Returned(bytes)) => {
+                        if bytes.is_empty() {
+                            // No ApprovalForAll logs in range.
+                        } else {
+                            let shape = AbiShape::Tuple(vec![(
+                                None,
+                                AbiShape::Array(Box::new(AbiShape::Scalar(AbiScalar::Address))),
+                            )]);
+                            match decode_outputs(bytes.as_ref(), &shape) {
+                                Ok(AbiValue::Array(items)) => {
+                                    for item in items {
+                                        if let AbiValue::Address(op) = item {
+                                            state.candidate_operators.insert(op);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    state.logs_failed = Some(UnavailableReason::ViewCallReverted);
+                                }
+                            }
+                        }
+                    }
+                    Some(ReadOutcome::Reverted(_)) => {
+                        state.logs_failed = Some(UnavailableReason::ViewCallReverted);
+                    }
+                    Some(ReadOutcome::Unavailable(reason)) => {
+                        state.logs_failed = Some(copy_unavailable_reason(reason));
+                    }
+                    None => {
+                        state.logs_failed = Some(UnavailableReason::MissingWitness);
+                    }
+                }
+            }
+        }
+    }
+
+    fn plan_next_custody_ops_batch(&mut self) -> Option<ReadBatch> {
+        let chains_len = self.ordered_chains.len();
+        for chain_pos in 0..chains_len {
+            let Some(&chain) = self.ordered_chains.get(chain_pos) else {
+                break;
+            };
+            let Some(&block) = self.blocks.get(&chain) else {
+                continue;
+            };
+            let mut batch_calls: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
+            let mut indices = Vec::new();
+
+            for (idx, state) in self.custody_states.iter_mut().enumerate() {
+                if state.chain != chain || state.ops_done {
+                    continue;
+                }
+                if state.logs_failed.is_some() || state.candidate_operators.is_empty() {
+                    state.ops_done = true;
+                    continue;
+                }
+                for &op in &state.candidate_operators {
+                    let call = ReadCall::new(
+                        chain,
+                        ReadKind::EthCall {
+                            target: state.collection,
+                            calldata: encode_two_addr_call(
+                                ERC721_IS_APPROVED_FOR_ALL_SELECTOR,
+                                state.holder,
+                                op,
+                            ),
+                        },
+                    );
+                    state.operator_calls.insert(op, call.id);
+                    if !self.answered.contains_key(&call.id) {
+                        batch_calls.entry(call.id).or_insert(call);
+                    }
+                }
+                indices.push(idx);
+            }
+
+            if indices.is_empty() {
+                continue;
+            }
+            if batch_calls.is_empty() {
+                self.apply_custody_ops_results(&indices);
+                continue;
+            }
+            let expected: BTreeSet<ReadCallId> = batch_calls.keys().copied().collect();
+            let calls: Vec<ReadCall> = batch_calls.into_values().collect();
+            self.in_flight = Some(InFlightBatch::CustodyOperators { expected, indices });
+            return Some(ReadBatch {
+                chain,
+                block,
+                calls,
+            });
+        }
+        None
+    }
+
+    fn apply_custody_ops_results(&mut self, indices: &[usize]) {
+        for &idx in indices {
+            let Some(state) = self.custody_states.get_mut(idx) else {
+                continue;
+            };
+            state.ops_done = true;
+        }
+    }
+
+    fn finalize_custody_phase(&mut self) {
+        for state in &self.custody_states {
+            let Some(block) = self.blocks.get(&state.chain) else {
+                continue;
+            };
+            let approved = match &state.approved_outcome {
+                Some(Observed::Known(addr)) => Observed::Known(*addr),
+                Some(Observed::Unavailable(r)) => Observed::Unavailable(copy_unavailable_reason(r)),
+                None => Observed::Unavailable(UnavailableReason::MissingWitness),
+            };
+            let operators = if let Some(reason) = &state.logs_failed {
+                Observed::Unavailable(copy_unavailable_reason(reason))
+            } else {
+                let mut active = Vec::new();
+                let mut failed: Option<UnavailableReason> = None;
+                for (&op, &call_id) in &state.operator_calls {
+                    match decode_bool_outcome(self.answered.get(&call_id)) {
+                        Observed::Known(true) => active.push(op),
+                        Observed::Known(false) => {}
+                        Observed::Unavailable(reason) => {
+                            failed = Some(reason);
+                            break;
+                        }
+                    }
+                }
+                failed.map_or(Observed::Known(active), Observed::Unavailable)
+            };
+            let approved_for_map = match &approved {
+                Observed::Known(addr) => Observed::Known(*addr),
+                Observed::Unavailable(r) => Observed::Unavailable(copy_unavailable_reason(r)),
+            };
+            self.nft_approvals.insert(
+                (state.chain, state.collection, state.token_id),
+                approved_for_map,
+            );
+            self.nft_custody.insert(
+                (state.chain, state.collection, state.token_id),
+                NftCustody {
+                    approved,
+                    operators,
+                    scanned_to_block: block.number,
+                },
+            );
+        }
+    }
+
+    fn prepare_tail_requests(&mut self) {
+        let mut balance_keys: BTreeSet<(Chain, Address, AssetId)> = BTreeSet::new();
+        let mut allowance_keys: BTreeSet<(Chain, Address, Address, Address)> = BTreeSet::new();
+        let mut nft_keys: BTreeSet<(Chain, Address, U256)> = BTreeSet::new();
+
+        self.collect_account_tail_keys(&mut balance_keys);
+        self.collect_instance_tail_keys(&mut balance_keys, &mut allowance_keys, &mut nft_keys);
+
+        for (chain, holder, asset) in balance_keys {
+            let kind = balance_read_kind(holder, asset);
+            let id = ReadCallId::of(chain, &kind);
+            self.tail_requests
+                .entry(chain)
+                .or_default()
+                .balances
+                .push((holder, asset, id));
+        }
+        for (chain, holder, token, spender) in allowance_keys {
+            let kind = ReadKind::EthCall {
+                target: token,
+                calldata: encode_two_addr_call(ERC20_ALLOWANCE_SELECTOR, holder, spender),
+            };
+            let id = ReadCallId::of(chain, &kind);
+            self.tail_requests
+                .entry(chain)
+                .or_default()
+                .allowances
+                .push((holder, token, spender, id));
+        }
+        for (chain, collection, token_id) in nft_keys {
+            if self
+                .nft_approvals
+                .contains_key(&(chain, collection, token_id))
+            {
+                continue;
+            }
+            let kind = ReadKind::EthCall {
+                target: collection,
+                calldata: encode_u256_call(ERC721_GET_APPROVED_SELECTOR, token_id),
+            };
+            let id = ReadCallId::of(chain, &kind);
+            self.tail_requests
+                .entry(chain)
+                .or_default()
+                .nft_approvals
+                .push((collection, token_id, id));
+        }
+    }
+
+    fn collect_account_tail_keys(&self, balance_keys: &mut BTreeSet<(Chain, Address, AssetId)>) {
+        let mut holders_by_chain: BTreeMap<Chain, BTreeSet<Address>> = BTreeMap::new();
+        for account in self.strategy.desired.accounts.values() {
+            let (addr, chains, reserves) = match account {
+                AccountDecl::Eoa {
+                    address,
+                    chains,
+                    reserves,
+                    ..
+                }
+                | AccountDecl::Safe {
+                    address,
+                    chains,
+                    reserves,
+                    ..
+                } => (*address, chains, reserves),
+            };
+            for &chain in chains {
+                if self.blocks.contains_key(&chain) {
+                    holders_by_chain.entry(chain).or_default().insert(addr);
+                    balance_keys.insert((chain, addr, AssetId::native(chain)));
+                }
+            }
+            for reserve in reserves {
+                if self.blocks.contains_key(&reserve.asset.chain) {
+                    balance_keys.insert((reserve.asset.chain, addr, reserve.asset));
+                }
+            }
+        }
+        for inst in &self.instances {
+            holders_by_chain
+                .entry(inst.desired.chain)
+                .or_default()
+                .insert(inst.holder);
+            balance_keys.insert((
+                inst.desired.chain,
+                inst.holder,
+                AssetId::native(inst.desired.chain),
+            ));
+        }
+        let base_chain = self.strategy.desired.base_currency.chain;
+        if let Some(holders) = holders_by_chain.get(&base_chain) {
+            for &holder in holders {
+                balance_keys.insert((base_chain, holder, self.strategy.desired.base_currency));
+            }
+        }
+        if let Ok(mandate) = self.strategy.mandate() {
+            for cap in mandate.outflow_caps() {
+                let cap_chain = cap.asset.chain;
+                if let Some(holders) = holders_by_chain.get(&cap_chain) {
+                    for &holder in holders {
+                        balance_keys.insert((cap_chain, holder, cap.asset));
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_instance_tail_keys(
+        &self,
+        balance_keys: &mut BTreeSet<(Chain, Address, AssetId)>,
+        allowance_keys: &mut BTreeSet<(Chain, Address, Address, Address)>,
+        nft_keys: &mut BTreeSet<(Chain, Address, U256)>,
+    ) {
+        for inst in &self.instances {
+            let chain = inst.desired.chain;
+            let holder = inst.holder;
+            for attr_val in inst.desired.attrs.values() {
+                if let AttrValue::Asset(asset) = attr_val {
+                    balance_keys.insert((chain, holder, *asset));
+                }
+            }
+            if let Some(initial) = inst.desired.initial {
+                balance_keys.insert((chain, holder, initial.asset));
+            }
+            if let Some(res_obs) = self.finalized_resources.get(inst.address) {
+                for holding in &res_obs.valuation {
+                    balance_keys.insert((chain, holder, holding.asset));
+                }
+                for est in &res_obs.estimates {
+                    balance_keys.insert((chain, holder, est.asset));
+                }
+                if let Some(Observed::Known(absorb)) = &res_obs.absorbs {
+                    match absorb {
+                        AbsorbTarget::Single(asset) => {
+                            balance_keys.insert((chain, holder, *asset));
+                        }
+                        AbsorbTarget::Pair { token0, token1 } => {
+                            balance_keys.insert((chain, holder, *token0));
+                            balance_keys.insert((chain, holder, *token1));
+                        }
+                    }
+                }
+            }
+            let Some(&block) = self.blocks.get(&chain) else {
+                continue;
+            };
+            let read_values = ReadValues::from(copy_read_map(&inst.resolved_reads));
+            let (vars, _) = eval_vars_block(
+                &inst.obs_recipe.vars,
+                inst,
+                &block,
+                self.max_slippage_bps,
+                &read_values,
+            );
+            let scope = make_observe_scope(
+                inst,
+                &block,
+                self.max_slippage_bps,
+                &read_values,
+                Some(&vars),
+            );
+            collect_action_tail_keys(inst, &scope, balance_keys, allowance_keys, nft_keys);
+        }
+    }
+
+    fn plan_next_tail_batch(&mut self) -> Option<ReadBatch> {
+        let chains_len = self.ordered_chains.len();
+        for idx in 0..chains_len {
+            let Some(&chain) = self.ordered_chains.get(idx) else {
+                break;
+            };
+            let Some(&block) = self.blocks.get(&chain) else {
+                continue;
+            };
+            let already_emitted = self
+                .tail_requests
+                .get(&chain)
+                .is_none_or(|reqs| reqs.emitted);
+            if already_emitted {
+                continue;
+            }
+            let mut batch_calls: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
+            if let Some(reqs) = self.tail_requests.get_mut(&chain) {
+                reqs.emitted = true;
+                for &(holder, asset, id) in &reqs.balances {
+                    if !self.answered.contains_key(&id) {
+                        let kind = balance_read_kind(holder, asset);
+                        batch_calls.entry(id).or_insert(ReadCall { id, kind });
+                    }
+                }
+                for &(holder, token, spender, id) in &reqs.allowances {
+                    if !self.answered.contains_key(&id) {
+                        let kind = ReadKind::EthCall {
+                            target: token,
+                            calldata: encode_two_addr_call(
+                                ERC20_ALLOWANCE_SELECTOR,
+                                holder,
+                                spender,
+                            ),
+                        };
+                        batch_calls.entry(id).or_insert(ReadCall { id, kind });
+                    }
+                }
+                for &(collection, token_id, id) in &reqs.nft_approvals {
+                    if !self.answered.contains_key(&id) {
+                        let kind = ReadKind::EthCall {
+                            target: collection,
+                            calldata: encode_u256_call(ERC721_GET_APPROVED_SELECTOR, token_id),
+                        };
+                        batch_calls.entry(id).or_insert(ReadCall { id, kind });
+                    }
+                }
+            }
+            if batch_calls.is_empty() {
+                self.apply_tail_results(chain);
+                continue;
+            }
+            let expected: BTreeSet<ReadCallId> = batch_calls.keys().copied().collect();
+            let calls: Vec<ReadCall> = batch_calls.into_values().collect();
+            self.in_flight = Some(InFlightBatch::Tail { chain, expected });
+            return Some(ReadBatch {
+                chain,
+                block,
+                calls,
+            });
+        }
+        None
+    }
+
+    fn apply_tail_results(&mut self, chain: Chain) {
+        let Some(reqs) = self.tail_requests.get(&chain) else {
+            return;
+        };
+        for &(holder, asset, id) in &reqs.balances {
+            let val = decode_u256_outcome(self.answered.get(&id));
+            self.balances.insert((chain, holder, asset), val);
+        }
+        for &(holder, token, spender, id) in &reqs.allowances {
+            let val = decode_u256_outcome(self.answered.get(&id));
+            self.allowances.insert((chain, holder, token, spender), val);
+        }
+        for &(collection, token_id, id) in &reqs.nft_approvals {
+            let val = decode_address_outcome(self.answered.get(&id));
+            self.nft_approvals
+                .insert((chain, collection, token_id), val);
+        }
+    }
+}
+
+// ============================================================================
+// Shared crate-internal helpers reused by resolve.rs, bind.rs, and import.rs
+// ============================================================================
+
+pub(crate) struct PreparedCall {
+    pub target: Address,
+    pub eth_call_id: ReadCallId,
+    pub eth_call: ReadCall,
+    pub code_call: Option<ReadCall>,
+    pub impl_code_call: Option<(Address, ContractId, ReadCall)>,
+}
+
+fn build_instance_state<'a>(
+    strategy: &'a CompiledStrategy,
+    records: &'a StateSnapshot,
+    addr: &'a ResourceAddress,
+    desired: &'a DesiredResource,
+    code: &mut BTreeMap<(Chain, Address), CodeIdentity>,
+) -> Result<InstanceState<'a>, ObserveError> {
+    let Some(provider) = strategy
+        .providers
+        .provider_for_source(desired.type_ref.module_source.as_str())
+    else {
+        return Err(ObserveError::UnknownResourceType {
+            module_source: String::from(desired.type_ref.module_source.as_str()),
+            resource: String::from(desired.type_ref.resource.as_str()),
+        });
+    };
+    let Some(resource) = strategy.providers.resource(&desired.type_ref) else {
+        return Err(ObserveError::UnknownResourceType {
+            module_source: String::from(desired.type_ref.module_source.as_str()),
+            resource: String::from(desired.type_ref.resource.as_str()),
+        });
+    };
+    let Some(obs_recipe) = resource.observation(desired.chain) else {
+        return Err(ObserveError::UnknownResourceType {
+            module_source: String::from(desired.type_ref.module_source.as_str()),
+            resource: String::from(desired.type_ref.resource.as_str()),
+        });
+    };
+    let Some(holder) = holder_address(&strategy.desired, desired.account.as_str()) else {
+        return Err(ObserveError::MissingAccount {
+            address: copy_resource_address(addr),
+            account: String::from(desired.account.as_str()),
+        });
+    };
+
+    let binding = records
+        .bindings
+        .get(addr)
+        .filter(|b| b.chain == desired.chain && b.holder == holder);
+    let bound_id = binding.and_then(|b| match b.identity {
+        BindingIdentity::Bound { id } => Some(id),
+        BindingIdentity::Derived { .. } => None,
+    });
+    let binding_operators = binding.and_then(|b| b.operators.as_ref());
+
+    let attrs = desired_attrs_to_recipe(&desired.attrs);
+    let (contracts, deployments) = build_contract_maps(provider, desired.chain);
+    record_static_manifest_pins(provider, desired.chain, code);
+    let remaining_reads = (0..obs_recipe.reads.len()).collect();
+
+    Ok(InstanceState {
+        address: addr,
+        desired,
+        provider,
+        resource,
+        obs_recipe,
+        holder,
+        bound_id,
+        binding_operators,
+        attrs,
+        contracts,
+        deployments,
+        resolved_reads: BTreeMap::new(),
+        read_call_ids: BTreeMap::new(),
+        remaining_reads,
+    })
+}
+
+fn collect_action_tail_keys(
+    inst: &InstanceState<'_>,
+    scope: &Scope<'_>,
+    balance_keys: &mut BTreeSet<(Chain, Address, AssetId)>,
+    allowance_keys: &mut BTreeSet<(Chain, Address, Address, Address)>,
+    nft_keys: &mut BTreeSet<(Chain, Address, U256)>,
+) {
+    let chain = inst.desired.chain;
+    let holder = inst.holder;
+    for ((act_chain, _), action) in &inst.resource.actions {
+        if *act_chain != chain {
+            continue;
+        }
+        for flow in &action.consumes {
+            if !expr_uses_plan_or_quote(&flow.asset)
+                && let Ok(RecipeValue::Asset(asset)) = eval(&flow.asset, scope)
+            {
+                balance_keys.insert((chain, holder, asset));
+            }
+        }
+        for approve in &action.approves {
+            if expr_uses_plan_or_quote(&approve.asset) || expr_uses_plan_or_quote(&approve.spender)
+            {
+                continue;
+            }
+            let token_opt = match eval(&approve.asset, scope) {
+                Ok(RecipeValue::Asset(asset)) => {
+                    balance_keys.insert((chain, holder, asset));
+                    asset_address(asset)
+                }
+                Ok(RecipeValue::Address(addr)) => Some(addr),
+                _ => None,
+            };
+            let Ok(RecipeValue::Address(spender)) = eval(&approve.spender, scope) else {
+                continue;
+            };
+            if let Some(token) = token_opt {
+                match approve.standard {
+                    TokenStandard::Erc20 => {
+                        allowance_keys.insert((chain, holder, token, spender));
+                    }
+                    TokenStandard::Erc721 => {
+                        if !expr_uses_plan_or_quote(&approve.amount)
+                            && let Ok(RecipeValue::Uint(token_id)) = eval(&approve.amount, scope)
+                        {
+                            nft_keys.insert((chain, token, token_id));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn balance_read_kind(holder: Address, asset: AssetId) -> ReadKind {
+    asset_address(asset).map_or(ReadKind::NativeBalance { address: holder }, |token| {
+        ReadKind::EthCall {
+            target: token,
+            calldata: encode_addr_call(ERC20_BALANCE_OF_SELECTOR, holder),
+        }
+    })
+}
+
+pub(crate) fn decode_call_outcome(
+    outcome: Option<&ReadOutcome>,
+    call_expr: &TypedExpr,
+) -> Observed<AbiValue> {
+    match outcome {
+        Some(ReadOutcome::Returned(bytes)) => call_output_shape(call_expr).map_or(
+            Observed::Unavailable(UnavailableReason::ViewCallReverted),
+            |shape| {
+                decode_outputs(bytes.as_ref(), shape).map_or(
+                    Observed::Unavailable(UnavailableReason::ViewCallReverted),
+                    Observed::Known,
+                )
+            },
+        ),
+        Some(ReadOutcome::Reverted(_)) => {
+            Observed::Unavailable(UnavailableReason::ViewCallReverted)
+        }
+        Some(ReadOutcome::Unavailable(reason)) => {
+            Observed::Unavailable(copy_unavailable_reason(reason))
+        }
+        None => Observed::Unavailable(UnavailableReason::MissingWitness),
+    }
+}
+
+pub(crate) const fn asset_address(asset: AssetId) -> Option<Address> {
+    match asset.kind {
+        AssetKind::Native => None,
+        AssetKind::Erc20(addr) => Some(addr),
+    }
+}
+
+pub(crate) const fn is_native_asset(asset: AssetId) -> bool {
+    matches!(asset.kind, AssetKind::Native)
+}
+
+pub(crate) fn prepare_provider_call(
+    call: &ProviderCall,
+    provider: &CompiledProvider,
+    chain: Chain,
+    scope: &Scope<'_>,
+    reads: &ReadValues,
+    var_failures: Option<&BTreeMap<String, UnavailableReason>>,
+) -> Result<PreparedCall, UnavailableReason> {
+    let target = if let Some(target_expr) = &call.target {
+        match eval(target_expr, scope) {
+            Ok(RecipeValue::Address(addr)) => addr,
+            Ok(RecipeValue::Asset(asset)) => {
+                asset_address(asset).ok_or(UnavailableReason::ViewCallReverted)?
+            }
+            Ok(_) => return Err(UnavailableReason::ViewCallReverted),
+            Err(err) => return Err(recipe_error_to_unavailable(&err, reads, None, var_failures)),
+        }
+    } else {
+        let resolved = provider
+            .namespaces
+            .resolve(call.namespace.as_str(), chain, call.call.span)
+            .map_err(|_| UnavailableReason::MissingWitness)?;
+        match resolved {
+            CallNamespace::Contract(contract) => contract.address,
+            CallNamespace::Interface { .. } => return Err(UnavailableReason::MissingWitness),
+        }
+    };
+
+    let calldata = match eval(&call.call, scope) {
+        Ok(RecipeValue::Call(bytes)) => bytes,
+        Ok(_) => return Err(UnavailableReason::ViewCallReverted),
+        Err(err) => return Err(recipe_error_to_unavailable(&err, reads, None, var_failures)),
+    };
+
+    let eth_call = ReadCall::new(chain, ReadKind::EthCall { target, calldata });
+    let eth_call_id = eth_call.id;
+
+    let code_call = call
+        .target
+        .is_some()
+        .then(|| ReadCall::new(chain, ReadKind::Code { address: target }));
+
+    let impl_code_call = match &call.pin {
+        ProviderPin::CloneOf(impl_id) => {
+            let impl_contract = provider
+                .namespaces
+                .contract_by_id(impl_id, chain)
+                .ok_or(UnavailableReason::CodePin)?;
+            let call = ReadCall::new(
+                chain,
+                ReadKind::Code {
+                    address: impl_contract.address,
+                },
+            );
+            Some((impl_contract.address, copy_contract_id(impl_id), call))
+        }
+        ProviderPin::CloneOfExpr(expr) => {
+            let Ok(RecipeValue::Address(impl_addr)) = eval(expr, scope) else {
+                return Err(UnavailableReason::CodePin);
+            };
+            let impl_contract = find_contract_by_address(provider, chain, impl_addr)
+                .ok_or(UnavailableReason::CodePin)?;
+            let ContractSource::VerifiedHash { contract_id, .. } = &impl_contract.source else {
+                return Err(UnavailableReason::CodePin);
+            };
+            let call = ReadCall::new(chain, ReadKind::Code { address: impl_addr });
+            Some((impl_addr, copy_contract_id(contract_id), call))
+        }
+        ProviderPin::Manifest(_)
+        | ProviderPin::ManifestExpr(_)
+        | ProviderPin::AttestedBy(_)
+        | ProviderPin::B20
+        | ProviderPin::Observed => None,
+    };
+
+    Ok(PreparedCall {
+        target,
+        eth_call_id,
+        eth_call,
+        code_call,
+        impl_code_call,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies every ProviderPin kind against pinned bytecode without cloning session state"
+)]
+pub(crate) fn verify_call_pin(
+    call: &ProviderCall,
+    provider: &CompiledProvider,
+    chain: Chain,
+    target: Address,
+    code_call_id: Option<ReadCallId>,
+    impl_check: Option<&(Address, ContractId, ReadCallId)>,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    scope: &Scope<'_>,
+    read_call_ids: &BTreeMap<String, ReadCallId>,
+    metamorphic: MetamorphicPolicy,
+    code_out: &mut BTreeMap<(Chain, Address), CodeIdentity>,
+) -> bool {
+    if call.target.is_none() {
+        if let ProviderPin::Manifest(id) = &call.pin
+            && let Some(contract) = provider.namespaces.contract_by_id(id, chain)
+            && let ContractSource::VerifiedHash {
+                contract_id,
+                expected_codehash,
+                ..
+            } = &contract.source
+        {
+            code_out.insert(
+                (chain, contract.address),
+                CodeIdentity::Manifest {
+                    id: String::from(contract_id.as_str()),
+                    codehash: *expected_codehash,
+                },
+            );
+        }
+        return true;
+    }
+
+    let Some(code_id) = code_call_id else {
+        return false;
+    };
+    let Some(ReadOutcome::Returned(target_code)) = answered.get(&code_id) else {
+        return false;
+    };
+
+    verify_dynamic_pin(
+        &call.pin,
+        provider,
+        chain,
+        target,
+        target_code.as_ref(),
+        impl_check,
+        answered,
+        scope,
+        read_call_ids,
+        metamorphic,
+        code_out,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies dynamic target bytecode against ProviderPin grammar"
+)]
+fn verify_dynamic_pin(
+    pin: &ProviderPin,
+    provider: &CompiledProvider,
+    chain: Chain,
+    target: Address,
+    target_code: &[u8],
+    impl_check: Option<&(Address, ContractId, ReadCallId)>,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    scope: &Scope<'_>,
+    read_call_ids: &BTreeMap<String, ReadCallId>,
+    metamorphic: MetamorphicPolicy,
+    code_out: &mut BTreeMap<(Chain, Address), CodeIdentity>,
+) -> bool {
+    match pin {
+        ProviderPin::Manifest(contract_id) => provider
+            .namespaces
+            .contract_by_id(contract_id, chain)
+            .is_some_and(|c| {
+                verify_manifest_bytes(c, target, target_code, metamorphic, chain, code_out)
+            }),
+        ProviderPin::ManifestExpr(expr) => {
+            let Ok(RecipeValue::Address(expected_addr)) = eval(expr, scope) else {
+                return false;
+            };
+            find_contract_by_address(provider, chain, expected_addr).is_some_and(|c| {
+                verify_manifest_bytes(c, target, target_code, metamorphic, chain, code_out)
+            })
+        }
+        ProviderPin::CloneOf(_) | ProviderPin::CloneOfExpr(_) => verify_clone_pin(
+            provider,
+            chain,
+            target,
+            target_code,
+            impl_check,
+            answered,
+            metamorphic,
+            code_out,
+        ),
+        ProviderPin::AttestedBy(expr) => {
+            if !bytecode_is_clean(target_code, metamorphic) {
+                return false;
+            }
+            let Ok(attested_val) = eval(expr, scope) else {
+                return false;
+            };
+            if !value_contains_address(&attested_val, target) {
+                return false;
+            }
+            let Some(&by) = first_read_slot_name(expr).and_then(|n| read_call_ids.get(n)) else {
+                return false;
+            };
+            code_out.insert((chain, target), CodeIdentity::Attested { by });
+            true
+        }
+        ProviderPin::B20 => {
+            if !RegistryPrecompileClass::B20.contains(target)
+                || target_code != NATIVE_PRECOMPILE_CODE
+            {
+                return false;
+            }
+            code_out.insert(
+                (chain, target),
+                CodeIdentity::NativePrecompile {
+                    class: PrecompileClass::B20,
+                    upgrade: String::new(),
+                },
+            );
+            true
+        }
+        ProviderPin::Observed => {
+            if !bytecode_is_clean(target_code, metamorphic) {
+                return false;
+            }
+            code_out.insert(
+                (chain, target),
+                CodeIdentity::Observed(keccak256(target_code)),
+            );
+            true
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies EIP-1167 clone bytecode plus implementation manifest pin (Rev-5.1 P2-2)"
+)]
+fn verify_clone_pin(
+    provider: &CompiledProvider,
+    chain: Chain,
+    target: Address,
+    target_code: &[u8],
+    impl_check: Option<&(Address, ContractId, ReadCallId)>,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    metamorphic: MetamorphicPolicy,
+    code_out: &mut BTreeMap<(Chain, Address), CodeIdentity>,
+) -> bool {
+    let Some((impl_addr, impl_id, impl_code_id)) = impl_check else {
+        return false;
+    };
+    let Some(impl_contract) = provider.namespaces.contract_by_id(impl_id, chain) else {
+        return false;
+    };
+    let Some(ReadOutcome::Returned(impl_code)) = answered.get(impl_code_id) else {
+        return false;
+    };
+    if extract_eip1167_clone_target(target_code) != Some(*impl_addr) {
+        return false;
+    }
+    if !verify_manifest_bytes(
+        impl_contract,
+        *impl_addr,
+        impl_code.as_ref(),
+        metamorphic,
+        chain,
+        code_out,
+    ) {
+        return false;
+    }
+    code_out.insert(
+        (chain, target),
+        CodeIdentity::Clone {
+            implementation: *impl_addr,
+        },
+    );
+    true
+}
+
+fn verify_manifest_bytes(
+    contract: &CompiledContract,
+    target: Address,
+    code: &[u8],
+    metamorphic: MetamorphicPolicy,
+    chain: Chain,
+    code_out: &mut BTreeMap<(Chain, Address), CodeIdentity>,
+) -> bool {
+    if target != contract.address || !bytecode_is_clean(code, metamorphic) {
+        return false;
+    }
+    let ContractSource::VerifiedHash {
+        contract_id,
+        expected_codehash,
+        ..
+    } = &contract.source
+    else {
+        return false;
+    };
+    if keccak256(code) != *expected_codehash {
+        return false;
+    }
+    code_out.insert(
+        (chain, target),
+        CodeIdentity::Manifest {
+            id: String::from(contract_id.as_str()),
+            codehash: *expected_codehash,
+        },
+    );
+    true
+}
+
+fn bytecode_is_clean(code: &[u8], metamorphic: MetamorphicPolicy) -> bool {
+    if code.is_empty() || extract_eip7702_delegate(code).is_some() {
+        return false;
+    }
+    if metamorphic == MetamorphicPolicy::RejectSelfDestruct
+        && scan_evm_bytecode_for_selfdestruct(code)
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn value_contains_address(value: &RecipeValue, target: Address) -> bool {
+    match value {
+        RecipeValue::Address(addr) => *addr == target,
+        RecipeValue::Asset(asset) => asset_address(*asset) == Some(target),
+        RecipeValue::List(items) => items.iter().any(|v| value_contains_address(v, target)),
+        RecipeValue::Map(entries) => entries.values().any(|v| value_contains_address(v, target)),
+        RecipeValue::Tuple(fields) => fields
+            .iter()
+            .any(|(_, v)| value_contains_address(v, target)),
+        RecipeValue::Bool(_)
+        | RecipeValue::Uint(_)
+        | RecipeValue::Int(_)
+        | RecipeValue::Bytes(_)
+        | RecipeValue::FixedBytes(..)
+        | RecipeValue::Text(_)
+        | RecipeValue::Reversibility(_)
+        | RecipeValue::Call(_) => false,
+    }
+}
+
+pub(crate) fn first_read_slot_name(expr: &TypedExpr) -> Option<&str> {
+    match &expr.node {
+        Node::Slot(Slot::Read(name)) => Some(name.as_str()),
+        Node::Field { base, .. } | Node::Index { base, .. } | Node::Coerce { inner: base, .. } => {
+            first_read_slot_name(base)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn call_output_shape(call_expr: &TypedExpr) -> Option<&AbiShape> {
+    match &call_expr.node {
+        Node::Call { function, .. } => Some(&function.outputs),
+        Node::Coerce { inner, .. } => call_output_shape(inner),
+        _ => None,
+    }
+}
+
+pub(crate) fn holder_address(desired: &DesiredState, account_name: &str) -> Option<Address> {
+    desired.accounts.get(account_name).map(|acc| match acc {
+        AccountDecl::Eoa { address, .. } | AccountDecl::Safe { address, .. } => *address,
+    })
+}
+
+pub(crate) fn build_contract_maps(
+    provider: &CompiledProvider,
+    chain: Chain,
+) -> (BTreeMap<String, Address>, BTreeMap<String, Address>) {
+    let contracts = provider
+        .namespaces
+        .contract_addresses_on(chain)
+        .map(|(alias, addr)| (String::from(alias), addr))
+        .collect();
+    let deployments = provider
+        .namespaces
+        .deployment_addresses_on(chain)
+        .map(|(name, addr)| (String::from(name), addr))
+        .collect();
+    (contracts, deployments)
+}
+
+fn find_contract_by_address(
+    provider: &CompiledProvider,
+    chain: Chain,
+    address: Address,
+) -> Option<&CompiledContract> {
+    provider
+        .namespaces
+        .contract_addresses_on(chain)
+        .find(|&(_, addr)| addr == address)
+        .and_then(|(alias, _)| provider.namespaces.contract(alias))
+}
+
+fn record_static_manifest_pins(
+    provider: &CompiledProvider,
+    chain: Chain,
+    code_out: &mut BTreeMap<(Chain, Address), CodeIdentity>,
+) {
+    for (alias, _) in provider.namespaces.contract_addresses_on(chain) {
+        if let Some(contract) = provider.namespaces.contract(alias)
+            && let ContractSource::VerifiedHash {
+                contract_id,
+                expected_codehash,
+                ..
+            } = &contract.source
+        {
+            code_out
+                .entry((chain, contract.address))
+                .or_insert_with(|| CodeIdentity::Manifest {
+                    id: String::from(contract_id.as_str()),
+                    codehash: *expected_codehash,
+                });
+        }
+    }
+}
+
+pub(crate) fn desired_attrs_to_recipe(
+    attrs: &BTreeMap<AttrName, AttrValue>,
+) -> BTreeMap<String, RecipeValue> {
+    attrs
+        .iter()
+        .map(|(name, val)| (String::from(name.as_str()), attr_value_to_recipe(val)))
+        .collect()
+}
+
+pub(crate) fn attr_value_to_recipe(val: &AttrValue) -> RecipeValue {
+    match val {
+        AttrValue::Asset(asset) => RecipeValue::Asset(*asset),
+        AttrValue::Address(addr) => RecipeValue::Address(*addr),
+        AttrValue::Quantity(qty) => RecipeValue::Uint(*qty),
+        AttrValue::Flag(flag) => RecipeValue::Bool(*flag),
+        AttrValue::Enum(text) => RecipeValue::Text(String::from(text.as_str())),
+        AttrValue::TickRange { lower, upper } => RecipeValue::Tuple(vec![
+            (
+                Some(String::from("lower")),
+                RecipeValue::Int(alloy_primitives::I256::try_from(*lower).unwrap_or_default()),
+            ),
+            (
+                Some(String::from("upper")),
+                RecipeValue::Int(alloy_primitives::I256::try_from(*upper).unwrap_or_default()),
+            ),
+        ]),
+        AttrValue::PoolKey {
+            token0,
+            token1,
+            tick_spacing,
+        } => RecipeValue::Tuple(vec![
+            (Some(String::from("token0")), RecipeValue::Address(*token0)),
+            (Some(String::from("token1")), RecipeValue::Address(*token1)),
+            (
+                Some(String::from("tick_spacing")),
+                RecipeValue::Int(
+                    alloy_primitives::I256::try_from(*tick_spacing).unwrap_or_default(),
+                ),
+            ),
+        ]),
+        AttrValue::Term(term) => RecipeValue::Text(format!("{term:?}")),
+        AttrValue::Weights(weights) => RecipeValue::List(
+            weights
+                .entries()
+                .iter()
+                .map(|&(addr, share)| {
+                    RecipeValue::Tuple(vec![
+                        (Some(String::from("key")), RecipeValue::Address(addr)),
+                        (
+                            Some(String::from("share")),
+                            RecipeValue::Uint(U256::from(share.raw())),
+                        ),
+                    ])
+                })
+                .collect(),
+        ),
+        AttrValue::Object(obj) => RecipeValue::Tuple(
+            obj.fields
+                .iter()
+                .map(|(k, v)| (Some(String::from(k.as_str())), object_field_to_recipe(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn object_field_to_recipe(field: &hpm_execution_ir::model::ObjectField) -> RecipeValue {
+    match field {
+        hpm_execution_ir::model::ObjectField::Address(addr) => RecipeValue::Address(*addr),
+        hpm_execution_ir::model::ObjectField::Asset(asset) => RecipeValue::Asset(*asset),
+        hpm_execution_ir::model::ObjectField::Uint(n) => RecipeValue::Uint(*n),
+        hpm_execution_ir::model::ObjectField::Text(s) => {
+            RecipeValue::Text(String::from(s.as_str()))
+        }
+    }
+}
+
+pub(crate) fn validate_and_dedup_results(
+    expected: &BTreeSet<ReadCallId>,
+    results: Vec<ReadResult>,
+) -> Result<BTreeMap<ReadCallId, ReadOutcome>, ObserveError> {
+    let mut map: BTreeMap<ReadCallId, ReadOutcome> = BTreeMap::new();
+    for result in results {
+        if !expected.contains(&result.id) {
+            return Err(ObserveError::UnexpectedReadResult { id: result.id });
+        }
+        if let Some(prev) = map.get(&result.id) {
+            if *prev != result.outcome {
+                return Err(ObserveError::InconsistentReadResult { id: result.id });
+            }
+            continue;
+        }
+        map.insert(result.id, result.outcome);
+    }
+    for &id in expected {
+        if !map.contains_key(&id) {
+            return Err(ObserveError::MissingReadResult { id });
+        }
+    }
+    Ok(map)
+}
+
+fn collect_ready_reads(inst: &InstanceState<'_>) -> Vec<usize> {
+    let mut ready = Vec::new();
+    for &read_idx in &inst.remaining_reads {
+        let Some(read_spec) = inst.obs_recipe.reads.get(read_idx) else {
+            continue;
+        };
+        let mut deps = BTreeSet::new();
+        collect_provider_call_read_deps(&read_spec.call, &mut deps);
+        if deps
+            .iter()
+            .all(|dep| inst.resolved_reads.contains_key(*dep))
+        {
+            ready.push(read_idx);
+        }
+    }
+    ready
+}
+
+fn unavailable_read_dependency(
+    call: &ProviderCall,
+    resolved: &BTreeMap<String, ReadEntry>,
+) -> Option<UnavailableReason> {
+    let mut deps = BTreeSet::new();
+    collect_provider_call_read_deps(call, &mut deps);
+    let mut fallback: Option<UnavailableReason> = None;
+    for dep in deps {
+        if let Some(entry) = resolved.get(dep)
+            && let Some(reason) = read_entry_unavailable_reason(entry)
+        {
+            if reason == UnavailableReason::CodePin {
+                return Some(UnavailableReason::CodePin);
+            }
+            if fallback.is_none() {
+                fallback = Some(reason);
+            }
+        }
+    }
+    fallback
+}
+
+pub(crate) fn read_entry_unavailable_reason(entry: &ReadEntry) -> Option<UnavailableReason> {
+    match entry {
+        ReadEntry::Single(Observed::Known(_)) => None,
+        ReadEntry::Single(Observed::Unavailable(r)) => Some(copy_unavailable_reason(r)),
+        ReadEntry::Keyed(entries) => {
+            let mut fallback = None;
+            for obs in entries.values() {
+                if let Observed::Unavailable(r) = obs {
+                    if *r == UnavailableReason::CodePin {
+                        return Some(UnavailableReason::CodePin);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(copy_unavailable_reason(r));
+                    }
+                }
+            }
+            fallback
+        }
+    }
+}
+
+pub(crate) fn collect_provider_call_read_deps<'a>(
+    call: &'a ProviderCall,
+    out: &mut BTreeSet<&'a str>,
+) {
+    collect_expr_read_deps(&call.call, out);
+    if let Some(target) = &call.target {
+        collect_expr_read_deps(target, out);
+    }
+    match &call.pin {
+        ProviderPin::AttestedBy(expr) => collect_expr_read_deps(expr, out),
+        ProviderPin::ManifestExpr(expr) | ProviderPin::CloneOfExpr(expr) => {
+            collect_expr_read_deps(expr, out);
+        }
+        ProviderPin::Manifest(_)
+        | ProviderPin::CloneOf(_)
+        | ProviderPin::B20
+        | ProviderPin::Observed => {}
+    }
+}
+
+pub(crate) fn collect_expr_read_deps<'a>(expr: &'a TypedExpr, out: &mut BTreeSet<&'a str>) {
+    visit_typed_expr(expr, &mut |node| {
+        if let Node::Slot(Slot::Read(name)) = node {
+            out.insert(name.as_str());
+        }
+    });
+}
+
+pub(crate) fn collect_provider_call_quote_deps<'a>(
+    call: &'a ProviderCall,
+    out: &mut BTreeSet<&'a str>,
+) {
+    collect_expr_quote_deps(&call.call, out);
+    if let Some(target) = &call.target {
+        collect_expr_quote_deps(target, out);
+    }
+    match &call.pin {
+        ProviderPin::AttestedBy(expr) => collect_expr_quote_deps(expr, out),
+        ProviderPin::ManifestExpr(expr) | ProviderPin::CloneOfExpr(expr) => {
+            collect_expr_quote_deps(expr, out);
+        }
+        ProviderPin::Manifest(_)
+        | ProviderPin::CloneOf(_)
+        | ProviderPin::B20
+        | ProviderPin::Observed => {}
+    }
+}
+
+pub(crate) fn collect_expr_quote_deps<'a>(expr: &'a TypedExpr, out: &mut BTreeSet<&'a str>) {
+    visit_typed_expr(expr, &mut |node| {
+        if let Node::Slot(Slot::Quote(name)) = node {
+            out.insert(name.as_str());
+        }
+    });
+}
+
+pub(crate) fn expr_uses_plan_or_quote(expr: &TypedExpr) -> bool {
+    let mut uses = false;
+    visit_typed_expr(expr, &mut |node| {
+        if matches!(
+            node,
+            Node::Slot(Slot::Plan(_) | Slot::Quote(_) | Slot::Var(_))
+        ) {
+            uses = true;
+        }
+    });
+    uses
+}
+
+pub(crate) fn expr_uses_plan_var(expr: &TypedExpr, target: recipe::PlanVar) -> bool {
+    let mut uses = false;
+    visit_typed_expr(expr, &mut |node| {
+        if matches!(node, Node::Slot(Slot::Plan(v)) if *v == target) {
+            uses = true;
+        }
+    });
+    uses
+}
+
+fn provider_call_uses_id(call: &ProviderCall) -> bool {
+    let mut uses = false;
+    let check = |expr: &TypedExpr, flag: &mut bool| {
+        visit_typed_expr(expr, &mut |node| {
+            if matches!(node, Node::Slot(Slot::Id)) {
+                *flag = true;
+            }
+        });
+    };
+    check(&call.call, &mut uses);
+    if let Some(target) = &call.target {
+        check(target, &mut uses);
+    }
+    if let ProviderPin::AttestedBy(expr) = &call.pin {
+        check(expr, &mut uses);
+    }
+    uses
+}
+
+pub(crate) fn visit_typed_expr<'a, F: FnMut(&'a Node)>(expr: &'a TypedExpr, f: &mut F) {
+    let mut stack = vec![expr];
+    while let Some(current) = stack.pop() {
+        f(&current.node);
+        match &current.node {
+            Node::Literal(_) | Node::Slot(_) | Node::Local(_) => {}
+            Node::Field { base, .. } | Node::Not(base) | Node::Coerce { inner: base, .. } => {
+                stack.push(base);
+            }
+            Node::Index { base, key } => {
+                stack.push(base);
+                stack.push(key);
+            }
+            Node::Binary { lhs, rhs, .. } => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            Node::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                stack.push(condition);
+                stack.push(then);
+                stack.push(otherwise);
+            }
+            Node::List(items)
+            | Node::Builtin { args: items, .. }
+            | Node::Call { args: items, .. } => {
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            Node::Tuple(fields) => {
+                for (_, val) in fields {
+                    stack.push(val);
+                }
+            }
+            Node::For(comp) => {
+                stack.push(&comp.collection);
+                if let Some(key) = &comp.key {
+                    stack.push(key);
+                }
+                stack.push(&comp.value);
+                if let Some(filter) = &comp.filter {
+                    stack.push(filter);
+                }
+            }
+        }
+    }
+}
+
+const fn make_observe_scope<'a>(
+    inst: &'a InstanceState<'a>,
+    block: &'a BlockRef,
+    max_slippage_bps: Bps,
+    reads: &'a ReadValues,
+    vars: Option<&'a BTreeMap<String, RecipeValue>>,
+) -> Scope<'a> {
+    let mut scope = Scope::new(inst.holder, block, max_slippage_bps)
+        .with_attrs(&inst.attrs)
+        .with_reads(reads)
+        .with_contracts(&inst.contracts)
+        .with_deployments(&inst.deployments);
+    if let Some(id) = inst.bound_id {
+        scope = scope.with_id(id);
+    }
+    if let Some(initial) = inst.desired.initial {
+        scope = scope.with_initial(initial);
+    }
+    if let Some(v) = vars {
+        scope = scope.with_vars(v);
+    }
+    scope
+}
+
+fn eval_vars_block(
+    var_specs: &[(String, TypedExpr)],
+    inst: &InstanceState<'_>,
+    block: &BlockRef,
+    max_slippage_bps: Bps,
+    reads: &ReadValues,
+) -> (
+    BTreeMap<String, RecipeValue>,
+    BTreeMap<String, UnavailableReason>,
+) {
+    let mut vars = BTreeMap::new();
+    let mut failures = BTreeMap::new();
+    for (name, expr) in var_specs {
+        let scope = make_observe_scope(inst, block, max_slippage_bps, reads, Some(&vars));
+        match eval(expr, &scope) {
+            Ok(val) => {
+                vars.insert(String::from(name.as_str()), val);
+            }
+            Err(err) => {
+                let reason = recipe_error_to_unavailable(&err, reads, None, Some(&failures));
+                failures.insert(String::from(name.as_str()), reason);
+            }
+        }
+    }
+    (vars, failures)
+}
+
+pub(crate) fn recipe_error_to_unavailable(
+    err: &RecipeError,
+    reads: &ReadValues,
+    quotes: Option<&ReadValues>,
+    var_failures: Option<&BTreeMap<String, UnavailableReason>>,
+) -> UnavailableReason {
+    match err {
+        RecipeError::Unavailable { what } => {
+            if let Some(name) = what.strip_prefix("read.")
+                && let Some(entry) = reads.get(name)
+                && let Some(reason) = read_entry_unavailable_reason(entry)
+            {
+                return reason;
+            }
+            if let Some(name) = what.strip_prefix("quote.")
+                && let Some(entry) = quotes.and_then(|q| q.get(name))
+                && let Some(reason) = read_entry_unavailable_reason(entry)
+            {
+                return reason;
+            }
+            UnavailableReason::ViewCallReverted
+        }
+        RecipeError::Unbound { name } => {
+            if let Some(var_name) = name.strip_prefix("vars.")
+                && let Some(reason) = var_failures.and_then(|f| f.get(var_name))
+            {
+                return copy_unavailable_reason(reason);
+            }
+            UnavailableReason::MissingWitness
+        }
+        _ => UnavailableReason::ViewCallReverted,
+    }
+}
+
+fn eval_bool_observed(
+    expr: &TypedExpr,
+    scope: &Scope<'_>,
+    reads: &ReadValues,
+    var_failures: &BTreeMap<String, UnavailableReason>,
+) -> Observed<bool> {
+    match eval(expr, scope) {
+        Ok(RecipeValue::Bool(flag)) => Observed::Known(flag),
+        Ok(_) => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+        Err(err) => Observed::Unavailable(recipe_error_to_unavailable(
+            &err,
+            reads,
+            None,
+            Some(var_failures),
+        )),
+    }
+}
+
+fn eval_asset_observed(
+    expr: &TypedExpr,
+    scope: &Scope<'_>,
+    reads: &ReadValues,
+    var_failures: &BTreeMap<String, UnavailableReason>,
+) -> Observed<AssetId> {
+    match eval(expr, scope) {
+        Ok(RecipeValue::Asset(asset)) => Observed::Known(asset),
+        Ok(_) => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+        Err(err) => Observed::Unavailable(recipe_error_to_unavailable(
+            &err,
+            reads,
+            None,
+            Some(var_failures),
+        )),
+    }
+}
+
+fn eval_state_attr(
+    expr: &TypedExpr,
+    kind: Option<&AttrKind>,
+    scope: &Scope<'_>,
+    reads: &ReadValues,
+    var_failures: &BTreeMap<String, UnavailableReason>,
+) -> Observed<ObservedAttr> {
+    match eval(expr, scope) {
+        Ok(val) => match (kind, val) {
+            (Some(AttrKind::Quantity { .. }), RecipeValue::Uint(qty)) => {
+                Observed::Known(ObservedAttr::Quantity(qty))
+            }
+            (Some(AttrKind::Exact), RecipeValue::Bool(flag)) => {
+                Observed::Known(ObservedAttr::Exact(AttrValue::Flag(flag)))
+            }
+            (Some(AttrKind::Exact), RecipeValue::Text(text)) => {
+                Observed::Known(ObservedAttr::Exact(AttrValue::Enum(text)))
+            }
+            (Some(AttrKind::Exact), RecipeValue::Address(addr)) => {
+                Observed::Known(ObservedAttr::Exact(AttrValue::Address(addr)))
+            }
+            (Some(AttrKind::Exact), RecipeValue::Asset(asset)) => {
+                Observed::Known(ObservedAttr::Exact(AttrValue::Asset(asset)))
+            }
+            (Some(AttrKind::Exact), RecipeValue::Uint(n)) => {
+                Observed::Known(ObservedAttr::Exact(AttrValue::Quantity(n)))
+            }
+            _ => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+        },
+        Err(err) => Observed::Unavailable(recipe_error_to_unavailable(
+            &err,
+            reads,
+            None,
+            Some(var_failures),
+        )),
+    }
+}
+
+// ============================================================================
+// Standard ABI call encoders & decoders (zero-clone)
+// ============================================================================
+
+pub(crate) fn encode_addr_call(selector: [u8; 4], addr: Address) -> Bytes {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&selector);
+    out.extend_from_slice(&[0u8; 12]);
+    out.extend_from_slice(addr.as_slice());
+    Bytes::from(out)
+}
+
+pub(crate) fn encode_two_addr_call(selector: [u8; 4], a: Address, b: Address) -> Bytes {
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(&selector);
+    out.extend_from_slice(&[0u8; 12]);
+    out.extend_from_slice(a.as_slice());
+    out.extend_from_slice(&[0u8; 12]);
+    out.extend_from_slice(b.as_slice());
+    Bytes::from(out)
+}
+
+pub(crate) fn encode_u256_call(selector: [u8; 4], value: U256) -> Bytes {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&selector);
+    out.extend_from_slice(&value.to_be_bytes::<32>());
+    Bytes::from(out)
+}
+
+pub(crate) fn encode_addr_u256_call(selector: [u8; 4], addr: Address, value: U256) -> Bytes {
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(&selector);
+    out.extend_from_slice(&[0u8; 12]);
+    out.extend_from_slice(addr.as_slice());
+    out.extend_from_slice(&value.to_be_bytes::<32>());
+    Bytes::from(out)
+}
+
+fn pad_address_topic(addr: Address) -> B256 {
+    let mut word = [0u8; 32];
+    if let Some(tail) = word.get_mut(12..32) {
+        tail.copy_from_slice(addr.as_slice());
+    }
+    B256::from(word)
+}
+
+fn decode_u256_outcome(outcome: Option<&ReadOutcome>) -> Observed<U256> {
+    match outcome {
+        Some(ReadOutcome::Returned(bytes)) => {
+            let shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Uint(256)))]);
+            match decode_outputs(bytes.as_ref(), &shape) {
+                Ok(AbiValue::Uint(v, _)) => Observed::Known(v),
+                _ => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+            }
+        }
+        Some(ReadOutcome::Reverted(_)) => {
+            Observed::Unavailable(UnavailableReason::ViewCallReverted)
+        }
+        Some(ReadOutcome::Unavailable(r)) => Observed::Unavailable(copy_unavailable_reason(r)),
+        None => Observed::Unavailable(UnavailableReason::MissingWitness),
+    }
+}
+
+fn decode_address_outcome(outcome: Option<&ReadOutcome>) -> Observed<Address> {
+    match outcome {
+        Some(ReadOutcome::Returned(bytes)) => {
+            let shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Address))]);
+            match decode_outputs(bytes.as_ref(), &shape) {
+                Ok(AbiValue::Address(addr)) => Observed::Known(addr),
+                _ => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+            }
+        }
+        Some(ReadOutcome::Reverted(_)) => {
+            Observed::Unavailable(UnavailableReason::ViewCallReverted)
+        }
+        Some(ReadOutcome::Unavailable(r)) => Observed::Unavailable(copy_unavailable_reason(r)),
+        None => Observed::Unavailable(UnavailableReason::MissingWitness),
+    }
+}
+
+fn decode_bool_outcome(outcome: Option<&ReadOutcome>) -> Observed<bool> {
+    match outcome {
+        Some(ReadOutcome::Returned(bytes)) => {
+            let shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Bool))]);
+            match decode_outputs(bytes.as_ref(), &shape) {
+                Ok(AbiValue::Bool(flag)) => Observed::Known(flag),
+                _ => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+            }
+        }
+        Some(ReadOutcome::Reverted(_)) => {
+            Observed::Unavailable(UnavailableReason::ViewCallReverted)
+        }
+        Some(ReadOutcome::Unavailable(r)) => Observed::Unavailable(copy_unavailable_reason(r)),
+        None => Observed::Unavailable(UnavailableReason::MissingWitness),
+    }
+}
+
+// ============================================================================
+// Allocation-disciplined copy helpers (zero `.clone()` calls)
+// ============================================================================
+
+pub(crate) const fn copy_unavailable_reason(reason: &UnavailableReason) -> UnavailableReason {
+    match reason {
+        UnavailableReason::ArchiveUnavailable => UnavailableReason::ArchiveUnavailable,
+        UnavailableReason::ViewCallReverted => UnavailableReason::ViewCallReverted,
+        UnavailableReason::MissingWitness => UnavailableReason::MissingWitness,
+        UnavailableReason::CodePin => UnavailableReason::CodePin,
+        _ => UnavailableReason::RpcTimeout,
+    }
+}
+
+pub(crate) fn copy_code_identity(id: &CodeIdentity) -> CodeIdentity {
+    match id {
+        CodeIdentity::Manifest { id, codehash } => CodeIdentity::Manifest {
+            id: String::from(id.as_str()),
+            codehash: *codehash,
+        },
+        CodeIdentity::Clone { implementation } => CodeIdentity::Clone {
+            implementation: *implementation,
+        },
+        CodeIdentity::Attested { by } => CodeIdentity::Attested { by: *by },
+        CodeIdentity::NativePrecompile { class, upgrade } => CodeIdentity::NativePrecompile {
+            class: *class,
+            upgrade: String::from(upgrade.as_str()),
+        },
+        CodeIdentity::Observed(hash) => CodeIdentity::Observed(*hash),
+    }
+}
+
+pub(crate) fn copy_resource_address(addr: &ResourceAddress) -> ResourceAddress {
+    ResourceAddress::clone(addr)
+}
+
+pub(crate) fn copy_type_ref(type_ref: &ResourceTypeRef) -> ResourceTypeRef {
+    ResourceTypeRef {
+        module_source: String::from(type_ref.module_source.as_str()),
+        module_sha256: type_ref.module_sha256,
+        resource: String::from(type_ref.resource.as_str()),
+    }
+}
+
+pub(crate) fn copy_contract_id(id: &ContractId) -> ContractId {
+    ContractId::clone(id)
+}
+
+pub(crate) fn copy_attr_name(name: &AttrName) -> AttrName {
+    AttrName::clone(name)
+}
+
+pub(crate) fn copy_transition_key(key: &TransitionKey) -> TransitionKey {
+    match key {
+        TransitionKey::Create => TransitionKey::Create,
+        TransitionKey::Increase => TransitionKey::Increase,
+        TransitionKey::Decrease => TransitionKey::Decrease,
+        TransitionKey::Update(attr) => TransitionKey::Update(copy_attr_name(attr)),
+        TransitionKey::Harvest => TransitionKey::Harvest,
+        TransitionKey::Destroy => TransitionKey::Destroy,
+    }
+}
+
+pub(crate) fn copy_abi_value(val: &AbiValue) -> AbiValue {
+    match val {
+        AbiValue::Bool(b) => AbiValue::Bool(*b),
+        AbiValue::Uint(v, bits) => AbiValue::Uint(*v, *bits),
+        AbiValue::Int(v, bits) => AbiValue::Int(*v, *bits),
+        AbiValue::Address(a) => AbiValue::Address(*a),
+        AbiValue::FixedBytes(b, len) => AbiValue::FixedBytes(*b, *len),
+        AbiValue::Bytes(b) => AbiValue::Bytes(Bytes::copy_from_slice(b.as_ref())),
+        AbiValue::Text(t) => AbiValue::Text(String::from(t.as_str())),
+        AbiValue::Array(items) => AbiValue::Array(items.iter().map(copy_abi_value).collect()),
+        AbiValue::Tuple(fields) => AbiValue::Tuple(
+            fields
+                .iter()
+                .map(|(n, v)| (n.as_deref().map(String::from), copy_abi_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+pub(crate) fn copy_observed_abi(obs: &Observed<AbiValue>) -> Observed<AbiValue> {
+    match obs {
+        Observed::Known(v) => Observed::Known(copy_abi_value(v)),
+        Observed::Unavailable(r) => Observed::Unavailable(copy_unavailable_reason(r)),
+    }
+}
+
+pub(crate) fn copy_read_entry(entry: &ReadEntry) -> ReadEntry {
+    match entry {
+        ReadEntry::Single(obs) => ReadEntry::Single(copy_observed_abi(obs)),
+        ReadEntry::Keyed(map) => ReadEntry::Keyed(
+            map.iter()
+                .map(|(k, v)| (String::from(k.as_str()), copy_observed_abi(v)))
+                .collect(),
+        ),
+    }
+}
+
+pub(crate) fn copy_read_map(map: &BTreeMap<String, ReadEntry>) -> BTreeMap<String, ReadEntry> {
+    map.iter()
+        .map(|(k, v)| (String::from(k.as_str()), copy_read_entry(v)))
+        .collect()
+}
+
+pub(crate) fn primary_observed_quantity(
+    resource: &CompiledResource,
+    obs: &ResourceObservation,
+) -> Option<U256> {
+    for (attr_name, spec) in &resource.header.spec.attrs {
+        if matches!(spec.kind, AttrKind::Quantity { .. })
+            && let Some(Observed::Known(ObservedAttr::Quantity(v))) = obs.attrs.get(attr_name)
+        {
+            return Some(*v);
+        }
+    }
+    None
+}
+
+/// Borrowed evaluation context for action/import recipe expressions.
+pub(crate) struct ActionScopeCtx<'a> {
+    pub holder: Address,
+    pub block: &'a BlockRef,
+    pub max_slippage_bps: Bps,
+    pub desired: &'a DesiredResource,
+    pub attrs: &'a BTreeMap<String, RecipeValue>,
+    pub contracts: &'a BTreeMap<String, Address>,
+    pub deployments: &'a BTreeMap<String, Address>,
+    pub reads: &'a ReadValues,
+    pub quotes: Option<&'a ReadValues>,
+    pub vars: Option<&'a BTreeMap<String, RecipeValue>>,
+    pub plan: PlanValues,
+}
+
+impl<'a> ActionScopeCtx<'a> {
+    pub(crate) const fn to_scope(&self) -> Scope<'a> {
+        let mut scope = Scope::new(self.holder, self.block, self.max_slippage_bps)
+            .with_attrs(self.attrs)
+            .with_reads(self.reads)
+            .with_contracts(self.contracts)
+            .with_deployments(self.deployments)
+            .with_plan(self.plan);
+        if let Some(initial) = self.desired.initial {
+            scope = scope.with_initial(initial);
+        }
+        if let Some(q) = self.quotes {
+            scope = scope.with_quotes(q);
+        }
+        if let Some(v) = self.vars {
+            scope = scope.with_vars(v);
+        }
+        scope
+    }
+}

@@ -12,13 +12,17 @@
 
 pub mod abi_shape;
 pub mod ast;
+pub mod bind;
 pub mod compiler;
 pub mod contracts;
 pub mod eval;
+pub mod import;
+pub mod observe;
 pub mod parser;
 pub mod provider;
 pub mod recipe;
 pub mod render;
+pub mod resolve;
 pub mod schema;
 pub mod template;
 pub mod v2;
@@ -31,6 +35,7 @@ pub use ast::{
     ExprKind, ExprNode, LabelKind, LabelNode, ObjectEntry, ObjectKeyKind, RangeSlice,
     TraversalOpKind, TraversalOpNode, UnaryOpKind,
 };
+pub use bind::{BindError, BoundLegCoverage, BoundRound, BoundUnit, CallBinder};
 pub use compiler::{
     CompileMode, CompileOptions, CompileOutcome, CompiledCallArg, CompiledCallArgValue,
     CompiledContractCall, CompiledOutput, CompiledPosition, CompiledProgram, CompiledProtocol,
@@ -49,8 +54,11 @@ pub use eval::{
     optimal_compound_cadence, parse_decimal_to_u256, parse_raw_u256, plan_compound_sweep,
     u256_isqrt,
 };
+pub use import::{ImportVerdict, evaluate_import};
+pub use observe::{ObservationParts, ObservationSession, ObserveError};
 pub use parser::{ParseOutput, parse_source, source_file_from_bytes};
 pub use render::{RenderTheme, diagnostic_to_miette_report, render_diagnostic, render_envelope};
+pub use resolve::{ResolveError, TransitionResolver};
 pub use schema::{BLOCK_SCHEMAS, BlockSchemaSpec};
 pub use schema::{FileKind, check_block_tree};
 pub use template::extract_module_import_sources;
