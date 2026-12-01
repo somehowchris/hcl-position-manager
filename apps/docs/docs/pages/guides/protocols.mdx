@@ -61,6 +61,12 @@ See the [auto-compounding example](https://github.com/somehowchris/hcl-position-
 <StatusPill kind="roadmap" label="Planned" />
 Recurring `policy "auto_compound"` blocks and keeper triggers are not yet implemented. Today, compound by re-running plan, simulate, and execute on your own schedule ([Using the CLI](/guides/cli)).
 
+## Pool discovery and hydration
+
+Pinned factory and vault contracts in `contracts/manifest.toml` drive RPC-only pool discovery across Base, Ethereum Mainnet, Optimism, and Arbitrum with zero third-party indexers. `hpm index` hydrates all 9 `PoolKindTag` families (`UniV2`, `AeroV2`, `UniV3`, `AeroCl`, `UniV4`, `CurveNg`, `Balancer`, `Pendle`, `Erc4626`) under `HydrationStrictness::FailClosed`, probes active CLMM tick windows (`HydrateActiveWindow`), persists resumable `redb` watermarks, and tracks head updates incrementally through `DeltaSyncEngine` with L1/L2 reorg rollback.
+
+Live RPC hydration time scales with upstream RPC latency, factory count, and active CLMM tick-window depth, and is distinct from the in-memory synthetic 10,000-pool router micro-benchmark (`16.12 ms` baseline). See [Pool indexing and routing](/guides/cli#pool-indexing-and-routing).
+
 ## Reference
 
 - [Protocol modules and dependency graph](/reference/protocols)

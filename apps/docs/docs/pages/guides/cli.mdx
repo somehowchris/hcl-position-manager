@@ -138,12 +138,35 @@ hpm execute strategy.hcl --approve-digest 0x... --keystore ~/.ethereum/key.json 
 
 ## Pool indexing and routing
 
+`hpm index` builds and maintains the local pool snapshot used by the offline router, reading strictly over JSON-RPC or eRPC with zero third-party indexers.
+
+### RPC-only discovery, 9-family hydration, and delta sync
+
+- **Factory-driven discovery**: scans pinned factory contracts and verified vault entries from `contracts/manifest.toml` across Base, Ethereum Mainnet, Optimism, and Arbitrum using factory view calls and bounded `eth_getLogs` queries.
+- **9-family fail-closed hydration**: hydrates `UniV2`, `AeroV2`, `UniV3`, `AeroCl`, `UniV4`, `CurveNg`, `Balancer`, `Pendle`, and `Erc4626` under `HydrationStrictness::FailClosed`, verifying bytecode/codehashes, onchain parameters, fee caps, pause/expiry state, and `UniV4` hook policies without silent seed fallbacks.
+- **Active CLMM tick-window probing**: populates initialized tick bitmaps around the active spot tick for `UniV3`, `AeroCl`, and `UniV4` pools in `HydrateActiveWindow` mode via batched `Multicall3` calls.
+- **Resumable watermarks and incremental sync**: stores per-chain/per-factory block watermarks and `rkyv` snapshots in local `redb` storage under `.hpm/indexer/`. Repeat runs invoke `DeltaSyncEngine` to apply new block deltas across all 9 families and unwind L1/L2 chain reorgs cleanly (up to 128 unfinalized blocks).
+
+```bash
+# Discover, hydrate, or incrementally delta-sync pool state into ./.hpm/indexer/
+hpm index --chain base --erpc-url http://127.0.0.1:4000
+
+# Inspect the active local snapshot without issuing RPC calls
+hpm index --chain base --status --json
+```
+
+### Offline router benchmark vs. live RPC hydration
+
+Keep the two latency numbers separate:
+
+- **Synthetic 10,000-pool router micro-benchmark**: the `16.12 ms` baseline (`16.72 ms` in the latest 2-vCPU Criterion suite) runs entirely in memory over a synthetic 10,000-pool CSR/SoA/Roaring graph with zero network I/O. It measures algorithmic `O(1)` CSR/bitmap throughput and 5-stage convex splitting latency.
+- **Live `hpm index` RPC discovery and hydration**: end-to-end wall-clock hydration time depends on upstream JSON-RPC / eRPC latency, the number of pinned factories scanned on the target chain, and the active CLMM tick-window depth (`HydrateActiveWindow`), not on the offline solver micro-benchmark.
+
+### Comparing routes against 1inch
+
 `hpm plan --compare-1inch` ranks hpm's own swap route against a 1inch quote. It is opt-in, needs a pool snapshot from `hpm index`, and needs a deployed guard contract passed as `--guard-address`. If your 1inch endpoint needs an API key, pass it in a file with `--one-inch-api-key-file`.
 
 ```bash
-# Cache pool state read over RPC into ./.hpm/
-hpm index --chain base --erpc-url http://127.0.0.1:4000
-
 # Compare hpm's route with a 1inch quote; the 1inch calldata is simulated locally first
 hpm plan strategy.hcl --compare-1inch \
   --swap-in <TOKEN_IN> --swap-out <TOKEN_OUT> --swap-amount <RAW_AMOUNT> \
