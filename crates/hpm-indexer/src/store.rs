@@ -838,8 +838,25 @@ pub struct PendleAuxDelta {
     pub next_py_index_last_updated: u64,
 }
 
+/// Complete before/after `rkyv`-encoded [`PoolSnapshot`] committed ONLY on blocks where
+/// incremental factory-creation hydration structurally adds newly deployed pool(s) into the
+/// active snapshot.
+///
+/// Stored inside `AUX_DELTAS_TABLE` in the exact same `RedbJournal` ACID write transaction as the
+/// block header so forward crash-recovery replay and multi-block L1/L2 reorg rollback remain
+/// bit-for-bit exact across interleaved pool creations and swaps.
+#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct StructuralSnapshotSwap {
+    /// Exact `rkyv` bytes of the pre-block `PoolSnapshot` (restored on reorg rollback).
+    pub pre_block_snapshot_rkyv: Vec<u8>,
+    /// Exact `rkyv` bytes of the post-block `PoolSnapshot` including newly hydrated pool(s)
+    /// (replayed on forward crash recovery).
+    pub post_block_snapshot_rkyv: Vec<u8>,
+}
+
 /// Complete reversible auxiliary-pool delta for one mined block (`AeroV2`, `Erc4626`, CLMM
-/// `TickPageStore` `liquidity_net`, `CurveNg`, `Balancer`, and `Pendle`).
+/// `TickPageStore` `liquidity_net`, `CurveNg`, `Balancer`, `Pendle`, and optional structural
+/// pool-addition snapshot swap).
 #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct ReversibleAuxiliaryDelta {
     /// Block number.
@@ -858,6 +875,9 @@ pub struct ReversibleAuxiliaryDelta {
     pub balancer_deltas: Vec<BalancerAuxDelta>,
     /// `Pendle` pinned refresh diffs.
     pub pendle_deltas: Vec<PendleAuxDelta>,
+    /// Present ONLY when newly created factory pool(s) were structurally hydrated into the
+    /// snapshot at this block.
+    pub structural_swap: Option<StructuralSnapshotSwap>,
 }
 
 impl ReversibleAuxiliaryDelta {
@@ -1121,6 +1141,92 @@ impl IndexerStore {
         snapshot.write_rkyv_file(&versioned_path)?;
         snapshot.write_rkyv_file(&latest_path)?;
         Ok(versioned_path)
+    }
+
+    /// Atomically resets ALL persisted journal state, discovery seeds/watermarks, factory creation
+    /// records, refresh metadata, history caches, in-memory active snapshot, and
+    /// `latest-chain-{cid}.rkyv` for `chain` prior to a full rehydration or deep-reorg rebuild,
+    /// leaving all other chains untouched.
+    ///
+    /// Guarantees that publishing a fresh baseline snapshot at a new block height/fork after
+    /// `--full-rehydrate` or `DeepReorgBeyondJournal` leaves ZERO stale `RedbJournal` generations
+    /// or cached discovery watermarks that would trigger `JournalIntegrity` on restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError`] on `redb` or filesystem removal failure.
+    pub fn reset_chain_state_for_rehydrate(&self, chain: Chain) -> Result<(), IndexerError> {
+        let cid = chain.chain_id().0;
+
+        // 1. Atomically clear `RedbJournal` (`blocks`, `block_deltas`, `aux_deltas`,
+        //    `ts_to_block`, `generations`) for `chain` in ONE ACID write transaction.
+        self.journal.reset_chain(chain)?;
+
+        // 2. Atomically clear all 9 per-chain discovery/cache/metadata tables in `meta_db`.
+        let write_txn = self
+            .meta_db
+            .begin_write()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin chain reset txn: {e}"))))?;
+        {
+            clear_meta_range_table(
+                &write_txn,
+                BLOCK_HEADER_CACHE_TABLE,
+                (cid, 0u64)..=(cid, u64::MAX),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                TS_RESOLUTION_CACHE_TABLE,
+                (cid, 0u64)..=(cid, u64::MAX),
+            )?;
+            clear_meta_range_u64_table(
+                &write_txn,
+                LOG_WATERMARK_TABLE,
+                (cid, [0u8; 20], [0u8; 32])..=(cid, [0xFFu8; 20], [0xFFu8; 32]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                HISTORICAL_CHECKPOINT_TABLE,
+                (cid, [0u8; 20], 0u64)..=(cid, [0xFFu8; 20], u64::MAX),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                POOL_REFRESH_META_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_u64_table(
+                &write_txn,
+                FACTORY_WATERMARK_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                DISCOVERED_POOL_SEEDS_TABLE,
+                (cid, [0u8; 32])..=(cid, [0xFFu8; 32]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                DISCOVERED_TOKENS_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                FACTORY_CREATION_EVENTS_TABLE,
+                (cid, 0u64, 0u64)..=(cid, u64::MAX, u64::MAX),
+            )?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit chain reset txn: {e}"))))?;
+
+        // 3. Evict active in-memory snapshot & remove stale `latest-chain-{cid}.rkyv` file.
+        let _ = self.active_snapshots.remove_sync(&chain);
+        let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
+        match fs::remove_file(&latest_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(IndexerError::Io(err)),
+        }
+        Ok(())
     }
 
     /// Validates `snapshot`, writes it crash-atomically to disk (`temp file + fsync + rename +
@@ -2405,6 +2511,64 @@ impl IndexerStore {
         }
         Ok(())
     }
+}
+
+fn clear_meta_range_table<K>(
+    write_txn: &redb::WriteTransaction,
+    table_def: TableDefinition<'static, K, &'static [u8]>,
+    range: std::ops::RangeInclusive<K>,
+) -> Result<(), IndexerError>
+where
+    for<'a> K: redb::Key + 'static + std::borrow::Borrow<K::SelfType<'a>>,
+    for<'a> K::SelfType<'a>: Into<K>,
+{
+    let mut table = write_txn
+        .open_table(table_def)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("open reset table: {e}"))))?;
+    let mut keys: Vec<K> = Vec::new();
+    for entry in table
+        .range(range)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("range reset table: {e}"))))?
+    {
+        let (k, _) =
+            entry.map_err(|e| IndexerError::Store(Cow::Owned(format!("iter reset table: {e}"))))?;
+        keys.push(k.value().into());
+    }
+    for k in keys {
+        let _ = table
+            .remove(k)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("remove reset table: {e}"))))?;
+    }
+    Ok(())
+}
+
+fn clear_meta_range_u64_table<K>(
+    write_txn: &redb::WriteTransaction,
+    table_def: TableDefinition<'static, K, u64>,
+    range: std::ops::RangeInclusive<K>,
+) -> Result<(), IndexerError>
+where
+    for<'a> K: redb::Key + 'static + std::borrow::Borrow<K::SelfType<'a>>,
+    for<'a> K::SelfType<'a>: Into<K>,
+{
+    let mut table = write_txn
+        .open_table(table_def)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("open reset u64 table: {e}"))))?;
+    let mut keys: Vec<K> = Vec::new();
+    for entry in table
+        .range(range)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("range reset u64 table: {e}"))))?
+    {
+        let (k, _) = entry
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter reset u64 table: {e}"))))?;
+        keys.push(k.value().into());
+    }
+    for k in keys {
+        let _ = table
+            .remove(k)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("remove reset u64 table: {e}"))))?;
+    }
+    Ok(())
 }
 
 fn decode_cached_header(raw: &[u8]) -> Result<CachedHeaderRecord, IndexerError> {

@@ -145,6 +145,12 @@ pub struct RedbJournal {
     db: Database,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReverseAuxOrder {
+    BatchBeforePrimary,
+    PerBlockReverse,
+}
+
 impl RedbJournal {
     /// Opens or creates a `redb` journal database at `path` and initializes all tables atomically.
     ///
@@ -564,6 +570,7 @@ impl RedbJournal {
             expected_ancestor_hash,
             snapshot_publish_dir,
             AuxDeltaPresencePolicy::Optional,
+            ReverseAuxOrder::BatchBeforePrimary,
             |_staged, _aux| Ok(()),
         )
     }
@@ -591,6 +598,7 @@ impl RedbJournal {
     where
         F: FnOnce(&mut PoolSnapshot, &[(u64, Vec<u8>)]) -> Result<(), PoolStateError>,
     {
+        let mut cb = Some(apply_reverse_aux);
         self.rollback_snapshot_to_block_inner(
             chain,
             snapshot,
@@ -598,8 +606,105 @@ impl RedbJournal {
             expected_ancestor_hash,
             snapshot_publish_dir,
             AuxDeltaPresencePolicy::RequirePresent,
-            apply_reverse_aux,
+            ReverseAuxOrder::BatchBeforePrimary,
+            move |staged, aux| {
+                if let Some(f) = cb.take() {
+                    f(staged, aux)?;
+                }
+                Ok(())
+            },
         )
+    }
+
+    /// Fully staged, crash-atomic reorg rollback applying each unwound block's atomic auxiliary
+    /// delta and primary delta strictly **one block at a time in reverse chronological order**
+    /// (`tip` down to `common_ancestor_block + 1`).
+    ///
+    /// Required when an unwound block structurally added newly created pools to `PoolSnapshot`
+    /// (so later blocks' swaps on those pools unwind BEFORE the earlier block removes them).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError`] on any validation, missing-aux, reverse-application, invariant,
+    /// disk I/O, or journal error — leaving BOTH `snapshot` and `redb` completely unmodified.
+    pub fn rollback_snapshot_to_block_per_block_with_aux<F>(
+        &self,
+        chain: Chain,
+        snapshot: &mut PoolSnapshot,
+        common_ancestor_block: u64,
+        expected_ancestor_hash: B256Bytes,
+        snapshot_publish_dir: &Path,
+        mut apply_reverse_aux_block: F,
+    ) -> Result<(JournalGeneration, Vec<ReversibleBlockDelta>), PoolStateError>
+    where
+        F: FnMut(&mut PoolSnapshot, u64, &[u8]) -> Result<(), PoolStateError>,
+    {
+        self.rollback_snapshot_to_block_inner(
+            chain,
+            snapshot,
+            common_ancestor_block,
+            expected_ancestor_hash,
+            snapshot_publish_dir,
+            AuxDeltaPresencePolicy::RequirePresent,
+            ReverseAuxOrder::PerBlockReverse,
+            move |staged, aux_slice| {
+                if let Some((blk, raw)) = aux_slice.first() {
+                    apply_reverse_aux_block(staged, *blk, raw.as_slice())?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Atomically clears ALL journaled headers, primary deltas, auxiliary deltas, timestamp index
+    /// entries, and committed generation records for `chain` in ONE ACID `redb` write transaction,
+    /// leaving all other chains untouched.
+    ///
+    /// Called before full rehydration or deep-reorg recovery so reopening `IndexerStore` after
+    /// publishing a fresh baseline snapshot never encounters stale `JournalIntegrity` mismatches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::Journal`] on storage failure.
+    pub fn reset_chain(&self, chain: Chain) -> Result<(), PoolStateError> {
+        let cid = chain.chain_id().0;
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        {
+            clear_chain_u64_table(&write_txn, BLOCKS_TABLE, cid)?;
+            clear_chain_u64_table(&write_txn, DELTAS_TABLE, cid)?;
+            clear_chain_u64_table(&write_txn, AUX_DELTAS_TABLE, cid)?;
+
+            let mut ts_table = write_txn
+                .open_table(TS_TO_BLOCK_TABLE)
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            let mut ts_keys: Vec<(u64, u64)> = Vec::new();
+            for entry in ts_table
+                .range((cid, 0u64)..=(cid, u64::MAX))
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?
+            {
+                let (k, _) = entry.map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                ts_keys.push(k.value());
+            }
+            for k in ts_keys {
+                let _ = ts_table
+                    .remove(k)
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            }
+
+            let mut gen_table = write_txn
+                .open_table(GENERATION_TABLE)
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            let _ = gen_table
+                .remove(cid)
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        Ok(())
     }
 
     #[expect(
@@ -618,10 +723,11 @@ impl RedbJournal {
         expected_ancestor_hash: B256Bytes,
         snapshot_publish_dir: &Path,
         aux_policy: AuxDeltaPresencePolicy,
-        apply_reverse_aux: F,
+        aux_order: ReverseAuxOrder,
+        mut apply_reverse_aux: F,
     ) -> Result<(JournalGeneration, Vec<ReversibleBlockDelta>), PoolStateError>
     where
-        F: FnOnce(&mut PoolSnapshot, &[(u64, Vec<u8>)]) -> Result<(), PoolStateError>,
+        F: FnMut(&mut PoolSnapshot, &[(u64, Vec<u8>)]) -> Result<(), PoolStateError>,
     {
         if snapshot_publish_dir.as_os_str().is_empty() || !snapshot_publish_dir.is_dir() {
             return Err(PoolStateError::JournalIntegrity(format!(
@@ -707,8 +813,31 @@ impl RedbJournal {
 
         // Phase 2: stage full rollback (aux + primary) on cloned snapshot (zero mutation on failure!).
         let mut staged_snapshot = snapshot.clone();
-        apply_reverse_aux(&mut staged_snapshot, &reverse_aux_rows)?;
-        apply_reverse_deltas(&mut staged_snapshot, &plan.reverse_deltas)?;
+        match aux_order {
+            ReverseAuxOrder::BatchBeforePrimary => {
+                apply_reverse_aux(&mut staged_snapshot, &reverse_aux_rows)?;
+                apply_reverse_deltas(&mut staged_snapshot, &plan.reverse_deltas)?;
+            }
+            ReverseAuxOrder::PerBlockReverse => {
+                if reverse_aux_rows.len() != plan.reverse_deltas.len() {
+                    return Err(PoolStateError::JournalIntegrity(format!(
+                        "per-block rollback aux count ({}) != primary delta count ({})",
+                        reverse_aux_rows.len(),
+                        plan.reverse_deltas.len()
+                    )));
+                }
+                for (delta, aux_row) in plan.reverse_deltas.iter().zip(reverse_aux_rows.iter()) {
+                    if aux_row.0 != delta.block_number {
+                        return Err(PoolStateError::JournalIntegrity(format!(
+                            "per-block rollback aux block {} != primary delta block {}",
+                            aux_row.0, delta.block_number
+                        )));
+                    }
+                    apply_reverse_aux(&mut staged_snapshot, std::slice::from_ref(aux_row))?;
+                    apply_reverse_deltas(&mut staged_snapshot, std::slice::from_ref(delta))?;
+                }
+            }
+        }
         staged_snapshot.header.block_number = ancestor_hdr.block_number;
         staged_snapshot.header.block_hash = ancestor_hdr.block_hash;
         staged_snapshot.header.parent_hash = ancestor_hdr.parent_hash;
@@ -800,6 +929,30 @@ struct ValidatedUnwindPlan {
     keys_to_remove: Vec<u64>,
     ts_to_remove: Vec<u64>,
     reverse_deltas: Vec<ReversibleBlockDelta>,
+}
+
+fn clear_chain_u64_table(
+    write_txn: &redb::WriteTransaction,
+    table_def: TableDefinition<'static, (u64, u64), &'static [u8]>,
+    cid: u64,
+) -> Result<(), PoolStateError> {
+    let mut table = write_txn
+        .open_table(table_def)
+        .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+    let mut keys: Vec<(u64, u64)> = Vec::new();
+    for entry in table
+        .range((cid, 0u64)..=(cid, u64::MAX))
+        .map_err(|e| PoolStateError::Journal(e.to_string()))?
+    {
+        let (k, _) = entry.map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        keys.push(k.value());
+    }
+    for k in keys {
+        let _ = table
+            .remove(k)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn validate_header_delta_tuple(

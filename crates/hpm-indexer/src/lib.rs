@@ -54,7 +54,7 @@ pub use store::{
     AeroV2AuxDelta, ArchivedPoolSeedPayload, BalancerAuxDelta, CachedHeaderRecord,
     CachedTimestampBracket, ClmmTickNetAuxDelta, CurveNgAuxDelta, Erc4626AuxDelta, IndexerStore,
     PendleAuxDelta, PersistedDiscoveredPool, PersistedDiscoveredToken, PersistedFactoryCreation,
-    ReversibleAuxiliaryDelta,
+    ReversibleAuxiliaryDelta, StructuralSnapshotSwap,
 };
 
 /// Canonical schema version for indexer checkpoints and snapshots.

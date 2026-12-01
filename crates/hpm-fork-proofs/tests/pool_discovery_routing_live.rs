@@ -43,9 +43,7 @@ use hpm_indexer::{
     PoolSeed, TickHydrationMode, compute_univ4_pool_id, discover_chain_pools,
     hydrate_pool_snapshot_with,
 };
-use hpm_pool_state::{
-    AddressBytes, CustodyKind, PoolKindTag, PoolSnapshot, SolidlyCurveKind, TokenId, UniV4PoolKey,
-};
+use hpm_pool_state::{AddressBytes, CustodyKind, PoolKindTag, PoolSnapshot, TokenId, UniV4PoolKey};
 use hpm_protocols::abi::{
     erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_v2 as solidly_v2_abi,
     uniswap_v2 as uni_v2_abi, uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi,
@@ -104,27 +102,60 @@ mod quote_abi {
                 );
         }
 
-        /// Canonical Aerodrome V2 Router read-only `getAmountsOut` quote entrypoint.
-        interface IAerodromeV2RouterQuote {
-            struct Route {
-                address from;
-                address to;
-                bool stable;
-                address factory;
+        /// Canonical Uniswap V4 `V4Quoter` `quoteExactInputSingle` entrypoint.
+        interface IUniswapV4Quoter {
+            struct PoolKey {
+                address currency0;
+                address currency1;
+                uint24 fee;
+                int24 tickSpacing;
+                address hooks;
             }
 
-            function getAmountsOut(uint256 amountIn, Route[] calldata routes) external view returns (uint256[] memory amounts);
+            struct QuoteExactSingleParams {
+                PoolKey poolKey;
+                bool zeroForOne;
+                uint128 exactAmount;
+                bytes hookData;
+            }
+
+            function quoteExactInputSingle(QuoteExactSingleParams memory params)
+                external
+                returns (uint256 amountOut, uint256 gasEstimate);
         }
 
-        /// Minimal pool `factory()` view getter for verifying live pool factory provenance.
-        interface IPoolFactoryGetter {
-            function factory() external view returns (address);
+        /// Canonical Aerodrome Slipstream `Metaquoter` `quoteExactInputSingleV3` entrypoint.
+        interface IAeroMetaquoter {
+            function quoteExactInputSingleV3(
+                address pool,
+                address tokenIn,
+                uint256 amountIn,
+                uint160 sqrtPriceLimitX96
+            )
+                external
+                returns (
+                    uint256 amountOut,
+                    uint160 sqrtPriceX96After,
+                    uint32 initializedTicksCrossed
+                );
+        }
+
+        /// Canonical Curve StableSwap-NG `get_dy` read-only quote entrypoint.
+        interface ICurveNgQuote {
+            function get_dy(int128 i, int128 j, uint256 dx) external view returns (uint256);
+        }
+
+        /// Canonical ERC-4626 `previewDeposit` / `previewRedeem` read-only quote entrypoints.
+        interface IErc4626PreviewQuote {
+            function previewDeposit(uint256 assets) external view returns (uint256);
+            function previewRedeem(uint256 shares) external view returns (uint256);
         }
     }
 }
 
 use quote_abi::{
-    IAerodromeV2RouterQuote, IPoolFactoryGetter, IUniswapV2Router02Quote, IUniswapV3QuoterV2,
+    IAeroMetaquoter, ICurveNgQuote, IErc4626PreviewQuote, IUniswapV2Router02Quote,
+    IUniswapV3QuoterV2, IUniswapV4Quoter,
 };
 
 // ---------------------------------------------------------------------------
@@ -1442,8 +1473,11 @@ async fn offline_mock_rpc_factory_discovery_nine_family_hydration_convex_routing
         .expect("baseline 20 WETH route at block 50000");
     let baseline_out_50000 = bench_50000.best.net_output_after_gas;
 
-    // === Phase 4: DeltaSyncEngine forward sync (Block 50_001 Fork A) + factory creation ===
+    // === Phase 4: DeltaSyncEngine forward sync (Block 50_001 Fork A) + live factory hydration ===
     let v2_r1_boosted = U256::from(3_000_000u128 * 1_000_000); // 2x deeper USDC reserve on UniV2!
+    let created_r0 = U256::from(100u128 * WAD); // 100 WETH
+    let created_r1 = U256::from(300_000u128 * WAD); // 300,000 DAI
+    let discovered_before_sync = store.load_discovered_pools(Chain::Base).unwrap().len();
     {
         let mut guard = shared_rpc.write();
         guard.put_block(MockBlock {
@@ -1457,6 +1491,27 @@ async fn offline_mock_rpc_factory_discovery_nine_family_hydration_convex_routing
             p_v2,
             uni_v2_abi::getReservesCall {}.abi_encode(),
             (v2_r0_base, v2_r1_boosted, U256::from(base_ts + 2)).abi_encode(),
+        );
+        // Seed live on-chain metadata & reserves for `p_v2_created` (WETH/DAI) on Fork A so
+        // `DeltaSyncEngine` probes & fail-closed hydrates it directly into `PoolSnapshot`!
+        guard.set_code(p_v2_created);
+        guard.answer_at(
+            bh_50001_a,
+            p_v2_created,
+            univ2_ext::token0Call {}.abi_encode(),
+            BASE_WETH.abi_encode(),
+        );
+        guard.answer_at(
+            bh_50001_a,
+            p_v2_created,
+            univ2_ext::token1Call {}.abi_encode(),
+            BASE_DAI.abi_encode(),
+        );
+        guard.answer_at(
+            bh_50001_a,
+            p_v2_created,
+            uni_v2_abi::getReservesCall {}.abi_encode(),
+            (created_r0, created_r1, U256::from(base_ts + 2)).abi_encode(),
         );
         // Emit UniV2.Sync boosting p_v2 USDC reserve
         guard.logs.push(MockLog {
@@ -1502,7 +1557,52 @@ async fn offline_mock_rpc_factory_discovery_nine_family_hydration_convex_routing
         sync_a.snapshot.uni_v2.reserve1[0],
         u128::try_from(v2_r1_boosted).unwrap()
     );
+    assert_eq!(
+        sync_a.snapshot.uni_v2.addresses.len(),
+        2,
+        "newly created UniV2 pair p_v2_created must be hydrated live into PoolSnapshot"
+    );
+    assert_eq!(
+        sync_a.snapshot.uni_v2.addresses[1].to_address(),
+        p_v2_created
+    );
+    assert_eq!(
+        store.load_discovered_pools(Chain::Base).unwrap().len(),
+        discovered_before_sync + 1
+    );
     assert_eq!(store.load_factory_creations(Chain::Base).unwrap().len(), 1);
+
+    // Route directly through the newly created & hydrated `p_v2_created` (WETH -> DAI) pool!
+    let dai_asset = AssetId::erc20(Chain::Base, BASE_DAI);
+    let mut created_req = RouteRequest::single_swap(
+        sync_a
+            .snapshot
+            .header
+            .to_block_ref()
+            .expect("Fork A block ref"),
+        TokenDemand::simple(
+            weth_asset,
+            dai_asset,
+            U256::from(WAD),
+            U256::from(2_000u128 * WAD),
+        ),
+        dai_asset,
+        10_000_000,
+    );
+    created_req.budget = SolveBudget::DETERMINISTIC;
+    created_req.exclude_protocols = ProtocolMask::ALL.without(PoolKindTag::UniV2);
+    let created_route = router.route(&sync_a.snapshot, &created_req).expect(
+        "ConvexRouter must immediately route WETH -> DAI across newly hydrated p_v2_created",
+    );
+    assert!(
+        created_route
+            .best
+            .legs
+            .iter()
+            .any(|leg| leg.pool_address == p_v2_created),
+        "expected winning UniV2 route to execute over newly hydrated p_v2_created"
+    );
+    assert_stage4_sequential_replay_parity(&sync_a.snapshot, &created_route.best.legs);
 
     // Re-route at Block 50_001 Fork A: boosted USDC liquidity MUST strictly increase output!
     let mut bench_req_50001_a = bench_req_50000.clone();
@@ -1548,10 +1648,20 @@ async fn offline_mock_rpc_factory_discovery_nine_family_hydration_convex_routing
     assert_eq!(reorg.unwound_blocks, 1);
     assert_eq!(sync_reorg.synced_to_block, 50_001);
     assert_eq!(sync_reorg.snapshot.header.block_hash.to_b256(), bh_50001_b);
-    // Orphaned UniV2 reserve mutation rolled back to exact Block 50_000 state!
+    // Orphaned UniV2 reserve mutation AND newly hydrated pool rolled back to exact Block 50_000 state!
+    assert_eq!(
+        sync_reorg.snapshot.uni_v2.addresses.len(),
+        1,
+        "orphaned Fork A newly hydrated p_v2_created must be rolled back out of PoolSnapshot"
+    );
     assert_eq!(
         sync_reorg.snapshot.uni_v2.reserve1[0],
         u128::try_from(v2_r1_base).unwrap()
+    );
+    assert_eq!(
+        store.load_discovered_pools(Chain::Base).unwrap().len(),
+        discovered_before_sync,
+        "orphaned Fork A discovered pool seed must be purged on reorg rollback"
     );
     // Orphaned factory creation from Fork A MUST be pruned from IndexerStore!
     assert!(
@@ -1785,7 +1895,8 @@ async fn verify_live_chain_discovery_routing_and_revm_parity(
     );
     assert_stage4_sequential_replay_parity(&hyd.snapshot, &result.best.legs);
 
-    // Local REVM 43 (`ErpcForkDb`) execution parity against canonical onchain quoters!
+    // Local REVM 43 (`ErpcForkDb`) execution parity strictly on the actual leg(s) of the winning
+    // route (`result.best.legs`) against canonical onchain quoters & pools (ZERO fallback route!).
     let v2_router = registry
         .iter_contracts()
         .find(|c| c.id.as_str() == v2_router_id)
@@ -1794,19 +1905,24 @@ async fn verify_live_chain_discovery_routing_and_revm_parity(
         .iter_contracts()
         .find(|c| c.id.as_str() == v3_quoter_id)
         .map(|c| c.address);
-    let aero_v2_router = (chain == Chain::Base)
+    let v4_quoter_id = match chain {
+        Chain::Base => "uniswap_v4_quoter_base",
+        Chain::EthereumMainnet => "uniswap_v4_quoter_eth",
+        _ => "",
+    };
+    let v4_quoter = (!v4_quoter_id.is_empty())
         .then(|| {
             registry
                 .iter_contracts()
-                .find(|c| c.id.as_str() == "aerodrome_v2_router_base")
+                .find(|c| c.id.as_str() == v4_quoter_id)
                 .map(|c| c.address)
         })
         .flatten();
-    let aero_v2_classic_factory = (chain == Chain::Base)
+    let aero_metaquoter = (chain == Chain::Base)
         .then(|| {
             registry
                 .iter_contracts()
-                .find(|c| c.id.as_str() == "aerodrome_v2_pool_factory_base")
+                .find(|c| c.id.as_str() == "aero_metaquoter_base")
                 .map(|c| c.address)
         })
         .flatten();
@@ -1841,58 +1957,30 @@ async fn verify_live_chain_discovery_routing_and_revm_parity(
                 );
                 revm_verified_legs = revm_verified_legs.saturating_add(1);
             }
-            PoolKindTag::AeroV2
-                if aero_v2_router.is_some() && aero_v2_classic_factory.is_some() =>
-            {
-                let factory_raw = erpc
-                    .eth_call_pinned(
-                        &header,
-                        leg.pool_address,
-                        IPoolFactoryGetter::factoryCall {}.abi_encode().into(),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|b| IPoolFactoryGetter::factoryCall::abi_decode_returns(&b).ok());
-                if factory_raw == aero_v2_classic_factory {
-                    let row = hyd
-                        .snapshot
-                        .aero_v2
-                        .addresses
-                        .iter()
-                        .position(|a| a.to_address() == leg.pool_address)
-                        .expect("AeroV2 row");
-                    let stable = hyd.snapshot.aero_v2.curve_kind[row] == SolidlyCurveKind::Stable;
-                    let target = aero_v2_router.unwrap();
-                    let calldata = IAerodromeV2RouterQuote::getAmountsOutCall {
-                        amountIn: leg.amount_in,
-                        routes: vec![IAerodromeV2RouterQuote::Route {
-                            from: t_in,
-                            to: t_out,
-                            stable,
-                            factory: aero_v2_classic_factory.unwrap(),
-                        }],
-                    }
-                    .abi_encode();
-                    let sim_erpc = Arc::clone(&erpc);
-                    let ret = tokio::task::spawn_blocking(move || {
-                        execute_revm_read_call(sim_erpc, header, target, calldata)
-                    })
-                    .await
-                    .expect("REVM task joins");
-                    let amounts =
-                        IAerodromeV2RouterQuote::getAmountsOutCall::abi_decode_returns(&ret)
-                            .expect("decode AeroV2 getAmountsOut");
-                    let revm_out = *amounts.last().expect("output amount");
-                    let diff = revm_out.abs_diff(leg.expected_amount_out);
-                    let max_tol = revm_out / U256::from(5_000u64); // <= 2 bps
-                    assert!(
-                        diff <= max_tol,
-                        "live {chain:?} AeroV2 Stage-4 ({}) vs REVM 43 ({}) exceeded 2 bps tolerance",
-                        leg.expected_amount_out,
-                        revm_out
-                    );
-                    revm_verified_legs = revm_verified_legs.saturating_add(1);
+            PoolKindTag::AeroV2 => {
+                let target = leg.pool_address;
+                let calldata = solidly_v2_abi::getAmountOutCall {
+                    amountIn: leg.amount_in,
+                    tokenIn: t_in,
                 }
+                .abi_encode();
+                let sim_erpc = Arc::clone(&erpc);
+                let ret = tokio::task::spawn_blocking(move || {
+                    execute_revm_read_call(sim_erpc, header, target, calldata)
+                })
+                .await
+                .expect("REVM task joins");
+                let revm_out = solidly_v2_abi::getAmountOutCall::abi_decode_returns(&ret)
+                    .expect("decode AeroV2 Pool.getAmountOut");
+                let diff = revm_out.abs_diff(leg.expected_amount_out);
+                let max_tol = revm_out / U256::from(5_000u64); // <= 2 bps
+                assert!(
+                    diff <= max_tol,
+                    "live {chain:?} AeroV2 Stage-4 ({}) vs REVM 43 ({}) exceeded 2 bps tolerance",
+                    leg.expected_amount_out,
+                    revm_out
+                );
+                revm_verified_legs = revm_verified_legs.saturating_add(1);
             }
             PoolKindTag::UniV3 if v3_quoter.is_some() => {
                 let target = v3_quoter.unwrap();
@@ -1933,64 +2021,180 @@ async fn verify_live_chain_discovery_routing_and_revm_parity(
                 );
                 revm_verified_legs = revm_verified_legs.saturating_add(1);
             }
+            PoolKindTag::AeroCl if aero_metaquoter.is_some() => {
+                let target = aero_metaquoter.unwrap();
+                let calldata = IAeroMetaquoter::quoteExactInputSingleV3Call {
+                    pool: leg.pool_address,
+                    tokenIn: t_in,
+                    amountIn: leg.amount_in,
+                    sqrtPriceLimitX96: alloy_primitives::Uint::<160, 3>::ZERO,
+                }
+                .abi_encode();
+                let sim_erpc = Arc::clone(&erpc);
+                let ret = tokio::task::spawn_blocking(move || {
+                    execute_revm_read_call(sim_erpc, header, target, calldata)
+                })
+                .await
+                .expect("REVM task joins");
+                let decoded =
+                    IAeroMetaquoter::quoteExactInputSingleV3Call::abi_decode_returns(&ret)
+                        .expect("decode Aero Metaquoter quoteExactInputSingleV3");
+                let diff = decoded.amountOut.abs_diff(leg.expected_amount_out);
+                let max_tol = decoded.amountOut / U256::from(5_000u64); // <= 2 bps
+                assert!(
+                    diff <= max_tol,
+                    "live {chain:?} AeroCl Stage-4 ({}) vs REVM 43 Metaquoter ({}) exceeded 2 bps tolerance",
+                    leg.expected_amount_out,
+                    decoded.amountOut
+                );
+                revm_verified_legs = revm_verified_legs.saturating_add(1);
+            }
+            PoolKindTag::UniV4 if v4_quoter.is_some() => {
+                let target = v4_quoter.unwrap();
+                let loc = hyd
+                    .snapshot
+                    .csr
+                    .locator(leg.pool_id)
+                    .expect("UniV4 pool locator");
+                let row = usize::try_from(loc.row_index).expect("UniV4 row");
+                let key = hyd.snapshot.uni_v4.pool_keys[row];
+                let zero_for_one = t_in == key.currency0.to_address();
+                let exact_amount = u128::try_from(leg.amount_in).expect("UniV4 amount_in u128");
+                let calldata = IUniswapV4Quoter::quoteExactInputSingleCall {
+                    params: IUniswapV4Quoter::QuoteExactSingleParams {
+                        poolKey: IUniswapV4Quoter::PoolKey {
+                            currency0: key.currency0.to_address(),
+                            currency1: key.currency1.to_address(),
+                            fee: alloy_primitives::Uint::<24, 1>::try_from(key.fee)
+                                .expect("uint24"),
+                            tickSpacing: alloy_primitives::Signed::<24, 1>::try_from(
+                                key.tick_spacing,
+                            )
+                            .expect("int24"),
+                            hooks: key.hooks.to_address(),
+                        },
+                        zeroForOne: zero_for_one,
+                        exactAmount: exact_amount,
+                        hookData: AlloyBytes::new(),
+                    },
+                }
+                .abi_encode();
+                let sim_erpc = Arc::clone(&erpc);
+                let ret = tokio::task::spawn_blocking(move || {
+                    execute_revm_read_call(sim_erpc, header, target, calldata)
+                })
+                .await
+                .expect("REVM task joins");
+                let decoded = IUniswapV4Quoter::quoteExactInputSingleCall::abi_decode_returns(&ret)
+                    .expect("decode UniV4 V4Quoter");
+                let diff = decoded.amountOut.abs_diff(leg.expected_amount_out);
+                let max_tol = decoded.amountOut / U256::from(5_000u64); // <= 2 bps
+                assert!(
+                    diff <= max_tol,
+                    "live {chain:?} UniV4 Stage-4 ({}) vs REVM 43 V4Quoter ({}) exceeded 2 bps tolerance",
+                    leg.expected_amount_out,
+                    decoded.amountOut
+                );
+                revm_verified_legs = revm_verified_legs.saturating_add(1);
+            }
+            PoolKindTag::CurveNg => {
+                let target = leg.pool_address;
+                let pool_tokens = hyd
+                    .snapshot
+                    .csr
+                    .tokens_for_pool(leg.pool_id)
+                    .expect("CurveNg pool tokens");
+                let tin_id = hyd.snapshot.token_id(t_in).expect("CurveNg token_in id");
+                let tout_id = hyd.snapshot.token_id(t_out).expect("CurveNg token_out id");
+                let i_idx = pool_tokens
+                    .iter()
+                    .position(|&t| t == tin_id)
+                    .expect("CurveNg i index");
+                let j_idx = pool_tokens
+                    .iter()
+                    .position(|&t| t == tout_id)
+                    .expect("CurveNg j index");
+                let calldata = ICurveNgQuote::get_dyCall {
+                    i: i128::try_from(i_idx).expect("i128"),
+                    j: i128::try_from(j_idx).expect("i128"),
+                    dx: leg.amount_in,
+                }
+                .abi_encode();
+                let sim_erpc = Arc::clone(&erpc);
+                let ret = tokio::task::spawn_blocking(move || {
+                    execute_revm_read_call(sim_erpc, header, target, calldata)
+                })
+                .await
+                .expect("REVM task joins");
+                let revm_out = ICurveNgQuote::get_dyCall::abi_decode_returns(&ret)
+                    .expect("decode CurveNg get_dy");
+                let diff = revm_out.abs_diff(leg.expected_amount_out);
+                let max_tol = revm_out / U256::from(5_000u64); // <= 2 bps
+                assert!(
+                    diff <= max_tol,
+                    "live {chain:?} CurveNg Stage-4 ({}) vs REVM 43 get_dy ({}) exceeded 2 bps tolerance",
+                    leg.expected_amount_out,
+                    revm_out
+                );
+                revm_verified_legs = revm_verified_legs.saturating_add(1);
+            }
+            PoolKindTag::Erc4626 => {
+                let target = leg.pool_address;
+                let loc = hyd
+                    .snapshot
+                    .csr
+                    .locator(leg.pool_id)
+                    .expect("ERC-4626 pool locator");
+                let row = usize::try_from(loc.row_index).expect("ERC-4626 row");
+                let asset_tid = hyd.snapshot.erc4626.asset_token[row];
+                let is_deposit = hyd.snapshot.token_id(t_in) == Some(asset_tid);
+                let calldata = if is_deposit {
+                    IErc4626PreviewQuote::previewDepositCall {
+                        assets: leg.amount_in,
+                    }
+                    .abi_encode()
+                } else {
+                    IErc4626PreviewQuote::previewRedeemCall {
+                        shares: leg.amount_in,
+                    }
+                    .abi_encode()
+                };
+                let sim_erpc = Arc::clone(&erpc);
+                let ret = tokio::task::spawn_blocking(move || {
+                    execute_revm_read_call(sim_erpc, header, target, calldata)
+                })
+                .await
+                .expect("REVM task joins");
+                let revm_out = if is_deposit {
+                    IErc4626PreviewQuote::previewDepositCall::abi_decode_returns(&ret)
+                        .expect("decode ERC4626 previewDeposit")
+                } else {
+                    IErc4626PreviewQuote::previewRedeemCall::abi_decode_returns(&ret)
+                        .expect("decode ERC4626 previewRedeem")
+                };
+                let diff = revm_out.abs_diff(leg.expected_amount_out);
+                let max_tol = revm_out / U256::from(5_000u64); // <= 2 bps
+                assert!(
+                    diff <= max_tol,
+                    "live {chain:?} ERC-4626 Stage-4 ({}) vs REVM 43 preview ({}) exceeded 2 bps tolerance",
+                    leg.expected_amount_out,
+                    revm_out
+                );
+                revm_verified_legs = revm_verified_legs.saturating_add(1);
+            }
             _ => {}
         }
     }
 
-    // If the winning route exclusively selected a family without a standalone quoter above,
-    // also route a UniV3-only request on the exact same hydrated snapshot and verify local
-    // REVM 43 parity against `uniswap_v3_quoter_v2` so REVM execution parity is always proven.
-    if revm_verified_legs == 0
-        && let Some(target) = v3_quoter
-        && !hyd.snapshot.uni_v3.addresses.is_empty()
-    {
-        let mut v3_only = route_req.clone();
-        v3_only.exclude_protocols = ProtocolMask::ALL.without(PoolKindTag::UniV3);
-        if let Ok(v3_res) = router.route(&hyd.snapshot, &v3_only)
-            && let Some(leg) = v3_res.best.legs.first()
-            && let (AssetKind::Erc20(t_in), AssetKind::Erc20(t_out)) =
-                (leg.token_in.kind, leg.token_out.kind)
-        {
-            let row = hyd
-                .snapshot
-                .uni_v3
-                .addresses
-                .iter()
-                .position(|a| a.to_address() == leg.pool_address)
-                .expect("UniV3 row");
-            let fee_ppm = hyd.snapshot.uni_v3.fee_ppm[row];
-            let calldata = IUniswapV3QuoterV2::quoteExactInputSingleCall {
-                params: IUniswapV3QuoterV2::QuoteExactInputSingleParams {
-                    tokenIn: t_in,
-                    tokenOut: t_out,
-                    amountIn: leg.amount_in,
-                    fee: alloy_primitives::Uint::<24, 1>::try_from(fee_ppm).expect("uint24"),
-                    sqrtPriceLimitX96: alloy_primitives::Uint::<160, 3>::ZERO,
-                },
-            }
-            .abi_encode();
-            let sim_erpc = Arc::clone(&erpc);
-            let ret = tokio::task::spawn_blocking(move || {
-                execute_revm_read_call(sim_erpc, header, target, calldata)
-            })
-            .await
-            .expect("REVM task joins");
-            let decoded = IUniswapV3QuoterV2::quoteExactInputSingleCall::abi_decode_returns(&ret)
-                .expect("decode UniV3 QuoterV2");
-            let diff = decoded.amountOut.abs_diff(leg.expected_amount_out);
-            let max_tol = decoded.amountOut / U256::from(5_000u64);
-            assert!(
-                diff <= max_tol,
-                "live {chain:?} fallback UniV3 Stage-4 ({}) vs REVM 43 ({}) exceeded 2 bps tolerance",
-                leg.expected_amount_out,
-                decoded.amountOut
-            );
-            revm_verified_legs = revm_verified_legs.saturating_add(1);
-        }
-    }
     assert!(
         revm_verified_legs > 0,
-        "live {chain:?} proof must verify at least one leg via local REVM 43"
+        "live {chain:?} proof must verify at least one actual leg of the winning route via local REVM 43 (winning legs: {:?})",
+        result
+            .best
+            .legs
+            .iter()
+            .map(|l| (l.protocol_tag, l.pool_address))
+            .collect::<Vec<_>>()
     );
 
     println!(
