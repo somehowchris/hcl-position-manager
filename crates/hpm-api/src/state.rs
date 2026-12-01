@@ -463,9 +463,9 @@ fn scoped_artifact_key(session_key: &str, artifact_id: &str) -> String {
 
 /// Builds the complete live `ADR-025` [`ProtocolCatalogResponse`].
 ///
-/// Compiles and summarizes all 35 SHA-256 `.hcl` modules, 58+ protocols, 130+ verified contract
-/// bindings, and the acyclic `depends_on` DAG from [`ProtocolModuleRegistry`] and
-/// [`ContractRegistry`].
+/// Compiles and summarizes all SHA-256 `.hcl` modules (v1 protocol modules + schema-v2 providers),
+/// 58+ protocols, 130+ verified contract bindings, and the acyclic `depends_on` DAG from
+/// [`ProtocolModuleRegistry`] and [`ContractRegistry`].
 #[must_use]
 pub fn build_protocol_catalog(
     protocol_modules: &ProtocolModuleRegistry,

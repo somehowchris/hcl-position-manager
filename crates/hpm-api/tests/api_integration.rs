@@ -4218,5 +4218,228 @@ use "wrap_and_forward_weth" {{
     assert_eq!(unknown_erc20_base.status(), StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn simulate_rejects_multi_bundle_wave0_and_multi_wave_plans() {
+    let state = build_test_state(test_api_config());
+    let app = build_router(state);
+    let owner = SYNTH_WALLET.to_checksum(None);
+
+    // Case 1: Two distinct Wave 0 atomic_batch groups on Base produce 2 Wave 0 bundles.
+    // `/v1/simulate` MUST fail closed with 422 HPM-E5002 instead of collapsing both into bundle 0.
+    let multi_batch_hcl = format!(
+        r#"workspace "multi_wave0_test" {{
+  schema_version  = "1.0.0"
+  base_currency   = asset.weth_base
+  default_backend = "multicall3"
+  async_strategy  = "sequential_source_first"
+  owner           = "{owner}"
+}}
+
+asset "weth_base" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}}
+
+contract "weth_base" {{
+  chain         = "base"
+  address       = "0x4200000000000000000000000000000000000006"
+  registry_ref  = "weth_base"
+  verified_hash = "0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c"
+}}
+
+call "wrap_batch_a" {{
+  chain        = "base"
+  call         = weth_base::deposit()
+  value        = 10000000000000000
+  atomic_batch = "batch_a"
+}}
+
+call "wrap_batch_b" {{
+  chain        = "base"
+  call         = weth_base::deposit()
+  value        = 20000000000000000
+  atomic_batch = "batch_b"
+}}
+"#
+    );
+
+    let plan_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/plan",
+            serde_json::json!({
+                "path": "strategies/multi_wave0.hcl",
+                "source": multi_batch_hcl,
+                "sender": owner,
+                "backend": "multicall3"
+            }),
+        ))
+        .await
+        .unwrap();
+    let plan_status = plan_resp.status();
+    let plan_bytes = read_body_bytes(plan_resp).await;
+    assert_eq!(
+        plan_status,
+        StatusCode::OK,
+        "POST /v1/plan failed: {}",
+        String::from_utf8_lossy(&plan_bytes)
+    );
+    let planned: PlanApiResponse = serde_json::from_slice(&plan_bytes).unwrap();
+    assert_eq!(
+        planned.dag.atomic_bundles.len(),
+        2,
+        "expected 2 distinct Wave 0 bundles for distinct atomic_batch labels"
+    );
+
+    let sim_multi_bundle = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "plan_id": planned.plan_id,
+                "chain": "base"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        sim_multi_bundle.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "multi-bundle Wave 0 plan must be rejected fail-closed by /v1/simulate"
+    );
+    let multi_bundle_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(sim_multi_bundle).await).unwrap();
+    assert_eq!(multi_bundle_prob.diag_code, "E5002");
+
+    // Case 2: Multi-wave plan (Wave 0 Base call + Wave 0 mainnet->base bridge + Wave 1 Base call
+    // gated behind the async boundary). `/v1/simulate` MUST fail closed with 422 HPM-E5002 rather
+    // than collapsing Wave 1 calls into Wave 0 bundle 0!
+    let cross_wave_hcl = format!(
+        r#"workspace "multi_wave_test" {{
+  schema_version  = "1.0.0"
+  base_currency   = asset.weth_base
+  default_backend = "multicall3"
+  async_strategy  = "sequential_source_first"
+  owner           = "{owner}"
+}}
+
+asset "weth_mainnet" {{
+  chain    = "mainnet"
+  address  = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+  decimals = 18
+}}
+
+asset "weth_base" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}}
+
+contract "weth_base" {{
+  chain         = "base"
+  address       = "0x4200000000000000000000000000000000000006"
+  registry_ref  = "weth_base"
+  verified_hash = "0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c"
+}}
+
+bridge "bridge_weth_to_base" {{
+  source_chain = "mainnet"
+  dest_chain   = "base"
+  asset_in     = asset.weth_mainnet
+  asset_out    = asset.weth_base
+  amount       = units("0.1", asset.weth_mainnet)
+}}
+
+call "wrap_wave0_base" {{
+  chain        = "base"
+  call         = weth_base::deposit()
+  value        = 10000000000000000
+  atomic_batch = "wave0_base"
+}}
+
+call "wrap_wave1_base" {{
+  chain        = "base"
+  call         = weth_base::transfer(address("0x2222222222222222222222222222222222222222"), bridge.bridge_weth_to_base.outputs.dest_amount)
+  atomic_batch = "wave1_base"
+}}
+"#
+    );
+
+    let wave_plan_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/plan",
+            serde_json::json!({
+                "path": "strategies/multi_wave.hcl",
+                "source": cross_wave_hcl,
+                "sender": owner,
+                "backend": "multicall3"
+            }),
+        ))
+        .await
+        .unwrap();
+    let wave_plan_status = wave_plan_resp.status();
+    let wave_plan_bytes = read_body_bytes(wave_plan_resp).await;
+    assert_eq!(
+        wave_plan_status,
+        StatusCode::OK,
+        "POST /v1/plan for multi-wave strategy failed: {}",
+        String::from_utf8_lossy(&wave_plan_bytes)
+    );
+    let wave_planned: PlanApiResponse = serde_json::from_slice(&wave_plan_bytes).unwrap();
+    assert!(
+        wave_planned.dag.atomic_bundles.iter().any(|b| b.wave > 0),
+        "expected planned DAG to contain at least one Wave 1+ bundle"
+    );
+
+    let sim_multi_wave = app
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "plan_id": wave_planned.plan_id,
+                "chain": "base"
+            }),
+        ))
+        .await
+        .unwrap();
+    let wave_status = sim_multi_wave.status();
+    let wave_bytes = read_body_bytes(sim_multi_wave).await;
+    assert_eq!(
+        wave_status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "multi-wave plan with Wave 0 + Wave 1 calls must be rejected fail-closed by /v1/simulate: {}",
+        String::from_utf8_lossy(&wave_bytes)
+    );
+    let multi_wave_prob: ProblemDetailsDto = serde_json::from_slice(&wave_bytes).unwrap();
+    assert_eq!(multi_wave_prob.diag_code, "E5002");
+}
+
+#[test]
+fn openapi_protocol_module_kind_documents_and_enumerates_provider() {
+    let spec: serde_json::Value =
+        serde_json::from_str(&hpm_api::build_openapi_json()).expect("valid OpenAPI JSON");
+    let kind_prop = &spec["components"]["schemas"]["ProtocolModuleDto"]["properties"]["kind"];
+    let description = kind_prop["description"]
+        .as_str()
+        .expect("ProtocolModuleDto.kind must have a description");
+    assert!(
+        description.contains("provider"),
+        "ProtocolModuleDto.kind description must document `provider`: {description}"
+    );
+    let kind_enum_schema = &spec["components"]["schemas"]["ProtocolModuleKindDto"];
+    let enum_vals: Vec<&str> = kind_enum_schema["enum"]
+        .as_array()
+        .expect("ProtocolModuleKindDto must enumerate closed kinds in OpenAPI")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert_eq!(
+        enum_vals,
+        vec!["archetype", "protocol", "catalog", "provider"],
+        "OpenAPI schema for ProtocolModuleKindDto must enumerate all 4 ADR-025/v2 module kinds"
+    );
+}
+
 // Keep AssetId import used across address checks if needed
 const _: fn(Chain) -> AssetId = AssetId::native;
