@@ -22,6 +22,7 @@ pub mod weiroll;
 
 pub mod enforcement;
 pub mod eoa;
+pub mod swap_batch;
 pub mod v2;
 
 use std::borrow::Cow;
@@ -103,6 +104,17 @@ pub use weiroll::{
 
 pub use enforcement::{Unenforceable, assign_balance_check, assign_enforcement};
 pub use eoa::build_cancel;
+pub use swap_batch::{
+    AEROCL_EXACT_INPUT_SINGLE_SELECTOR, AEROV2_SWAP_EXACT_TOKENS_SELECTOR,
+    BALANCER_V3_SWAP_SINGLE_EXACT_IN_SELECTOR, CURVE_NG_EXCHANGE_5ARG_SELECTOR,
+    DEFAULT_SWAP_BATCH_EXECUTOR, ERC4626_DEPOSIT_SELECTOR, ERC4626_REDEEM_SELECTOR,
+    EncodedSwapBatch, PENDLE_SWAP_EXACT_PT_FOR_SY_SELECTOR,
+    PENDLE_SWAP_EXACT_SY_FOR_PT_SIMPLE_SELECTOR, SwapApprovalPlan, SwapBatchError, SwapBatchLeg,
+    SwapBatchLowering, SwapBatchPlan, SwapOutputFloor, SwapVenueEncoding,
+    UNIV2_SWAP_EXACT_TOKENS_SELECTOR, UNIV3_EXACT_INPUT_SINGLE_SELECTOR,
+    UNIV4_UNIVERSAL_ROUTER_EXECUTE_SELECTOR, encode_lowering_call_calldata,
+    encode_route_plan_calls, encode_swap_leg_call, resolve_manifest_router,
+};
 pub use v2::{
     ChainSubject, Layering, LoweredRound, PolicyRule, RoundLoweringError, RoundLoweringRequest,
     lower_round,
@@ -444,10 +456,8 @@ enum DerivedCallTarget {
 }
 
 const PERMIT2_APPROVE_SELECTOR: [u8; 4] = [0x87, 0x51, 0x7c, 0x45];
-const ERC4626_DEPOSIT_SELECTOR: [u8; 4] = [0x6e, 0x55, 0x3f, 0x65];
 const ERC4626_MINT_SELECTOR: [u8; 4] = [0x94, 0xbf, 0x80, 0x4d];
 const ERC4626_WITHDRAW_SELECTOR: [u8; 4] = [0xb4, 0x60, 0xaf, 0x94];
-const ERC4626_REDEEM_SELECTOR: [u8; 4] = [0xba, 0x08, 0x76, 0x52];
 const AAVE_SUPPLY_SELECTOR: [u8; 4] = [0x61, 0x7b, 0xa0, 0x37];
 const AAVE_WITHDRAW_SELECTOR: [u8; 4] = [0x69, 0x32, 0x8d, 0xec];
 const AAVE_REPAY_SELECTOR: [u8; 4] = [0x57, 0x3a, 0xde, 0x81];
