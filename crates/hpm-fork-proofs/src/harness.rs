@@ -56,9 +56,8 @@ use hpm_runtime::{
     LowerAndSimulateRequest, RuntimeConfig, SimulationContextInput,
 };
 use hpm_sim::{
-    AssetBasePrice, BASE_L1_BLOCK_PREDEPLOY, BaseL1FeeConfig, BaseSimContext,
-    CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, EnvelopeFeeInput, PostConditionEnforcement,
-    RegistryEnforcement, SimulationBlockMode, TrackedBalanceQuery,
+    AssetBasePrice, BASE_L1_BLOCK_PREDEPLOY, BaseL1FeeConfig, BaseSimContext, EnvelopeFeeInput,
+    PostConditionEnforcement, RegistryEnforcement, SimulationBlockMode, TrackedBalanceQuery,
     encode_placeholder_eip1559_envelope,
 };
 use tempfile::TempDir;
@@ -68,9 +67,9 @@ use crate::clock::ChainTime;
 use crate::error::ForkProofError;
 use crate::fixtures::{
     MULTICALL3_CREATION_HEX, WETH9_CREATION_HEX, build_erc4626_vault_initcode, decode_hex_bytecode,
-    load_guard_creation_bytecode,
 };
 use crate::gateway::Gateway;
+use crate::guard::ensure_guard;
 use crate::link::{
     LinkError, NodeLink, NodeMethod, Retirement, decode, listener_inspection_available,
 };
@@ -114,7 +113,8 @@ sol! {
 /// deterministic real-EOA fork proof environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeployedProofSuite {
-    /// Deployed real compiled `HpmPostConditionGuard.sol` address.
+    /// `HpmPostConditionGuard` at its CREATE2 address
+    /// ([`hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_ADDRESS`]).
     pub guard: Address,
     /// Verified runtime codehash of `guard` (`== CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`).
     pub guard_codehash: B256,
@@ -673,38 +673,26 @@ impl EphemeralAnvilHarness {
         Ok((deployed_addr, codehash))
     }
 
-    /// Deploys the complete deterministic proof suite (`HpmPostConditionGuard`, `Multicall3`,
-    /// `WETH9`, and `ERC-4626` vault over `WETH9`) via real signed EIP-1559 deployment
+    /// Deploys the complete deterministic proof suite: `HpmPostConditionGuard` by
+    /// [`ensure_guard`] against the manifest in `workspace_root`'s `contracts/`, then `Multicall3`,
+    /// `WETH9` and the `ERC-4626` fixture vault over `WETH9` via real signed EIP-1559 deployment
     /// transactions from a freshly funded deployer EOA.
     ///
     /// # Errors
     ///
-    /// Returns [`ForkProofError`] if any deployment fails or `HpmPostConditionGuard` runtime
-    /// codehash deviates from [`CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`].
+    /// Returns [`ForkProofError::Registry`] when the manifest does not load, the errors of
+    /// [`ensure_guard`] when the guard is not the pinned artifact, and [`ForkProofError`] if any
+    /// other deployment fails.
     pub async fn deploy_proof_suite(
         &self,
         workspace_root: &Path,
     ) -> Result<DeployedProofSuite, ForkProofError> {
+        let registry = ContractRegistry::load_from_dir(&workspace_root.join("contracts"))?;
+        let guard = ensure_guard(self, &registry).await?;
+
         let deployer = self
             .create_funded_eoa(U256::from(2_000_000_000_000_000_000u128))
             .await?;
-
-        let guard_initcode = load_guard_creation_bytecode(workspace_root)?;
-        let (guard, guard_codehash) = self
-            .deploy_contract_signed(
-                &deployer,
-                "HpmPostConditionGuard",
-                guard_initcode,
-                3_000_000,
-            )
-            .await?;
-        if guard_codehash != CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH {
-            return Err(ForkProofError::AssertionFailed {
-                detail: format!(
-                    "deployed HpmPostConditionGuard codehash {guard_codehash} != canonical {CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH}"
-                ),
-            });
-        }
 
         let mc3_initcode = AlloyBytes::from(decode_hex_bytecode(MULTICALL3_CREATION_HEX)?);
         let (multicall3, multicall3_codehash) = self
@@ -722,8 +710,8 @@ impl EphemeralAnvilHarness {
             .await?;
 
         Ok(DeployedProofSuite {
-            guard,
-            guard_codehash,
+            guard: guard.address,
+            guard_codehash: guard.codehash,
             multicall3,
             multicall3_codehash,
             weth,
@@ -1358,7 +1346,9 @@ pub fn workspace_root_dir() -> PathBuf {
 /// Steps:
 /// 1. Spawns ephemeral `anvil --fork-url <fork_url> --chain-id <chain_id>` (NO impersonation flags).
 /// 2. Funds a freshly generated local EOA via a real signed EIP-1559 ETH transfer from genesis #0.
-/// 3. Deploys real compiled `HpmPostConditionGuard.sol` via a real signed EIP-1559 deployment tx.
+/// 3. Ensures the pinned `HpmPostConditionGuard` at its CREATE2 address ([`ensure_guard`]): the
+///    chain's own deployment when the fork has one, else a signed deployment through the
+///    deterministic deployment proxy from a fresh funded key.
 /// 4. Lowers & simulates a `Multicall3.aggregate3Value` bundle wrapping `wrap_amount_wei` into
 ///    canonical WETH9 + transferring WETH9 to the fresh EOA + asserting terminal
 ///    `HpmPostConditionGuard.assertPostConditions` in local REVM 42 over live `ErpcForkDb`.
@@ -1405,19 +1395,10 @@ pub async fn run_live_rpc_fork_proof(
     let user_signer = harness.create_funded_eoa(funding_wei).await?;
     let user_eoa = user_signer.address();
 
-    // Deploy real compiled HpmPostConditionGuard.sol onto the live fork via real signed CREATE tx.
-    let deployer = harness
-        .create_funded_eoa(U256::from(500_000_000_000_000_000u128))
-        .await?;
-    let guard_initcode = load_guard_creation_bytecode(&ws_root)?;
-    let (guard_address, guard_codehash) = harness
-        .deploy_contract_signed(
-            &deployer,
-            "HpmPostConditionGuard",
-            guard_initcode,
-            3_000_000,
-        )
-        .await?;
+    // The pinned guard at its CREATE2 address: found on the fork once deployed on the chain (owner
+    // action O3), deployed on the fork from a fresh funded key until then.
+    let guard = ensure_guard(&harness, runtime.registry()).await?;
+    let (guard_address, guard_codehash) = (guard.address, guard.codehash);
 
     let pre_header = harness.latest_header().await?;
     let pre_native_balance = harness

@@ -8,6 +8,7 @@
 
 pub mod capabilities;
 pub mod graph;
+pub mod guard_artifact;
 pub mod ir;
 pub mod lowered;
 

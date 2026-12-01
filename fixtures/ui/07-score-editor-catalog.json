@@ -455,6 +455,28 @@
         "version": "stableswap-ng"
       },
       {
+        "abi_path": "abis/standards/DeterministicDeploymentProxy.json",
+        "address": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+        "chain_id": 8453,
+        "codehash": "0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989",
+        "id": "deterministic_deployment_proxy_base",
+        "protocol": "deterministic-deployment-proxy",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1"
+      },
+      {
+        "abi_path": "abis/standards/DeterministicDeploymentProxy.json",
+        "address": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+        "chain_id": 1,
+        "codehash": "0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989",
+        "id": "deterministic_deployment_proxy_eth",
+        "protocol": "deterministic-deployment-proxy",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1"
+      },
+      {
         "abi_path": "abis/bridges/EverclearSpoke.json",
         "address": "0xa05A3380889115bf313f1Db9d5f335157Be4D816",
         "chain_id": 8453,
@@ -475,6 +497,28 @@
         "proxy_kind": "Eip1967",
         "tier": 1,
         "version": "v1"
+      },
+      {
+        "abi_path": "abis/hpm/HpmPostConditionGuard.json",
+        "address": "0x73cE92D1CF18Df85c4CfD3a46Bb6c2a035914B77",
+        "chain_id": 8453,
+        "codehash": "0x000e0da4622187999eb4ed59d5b1fd1df7bf9cbcf194c35103a9d7ca215aefd0",
+        "id": "hpm_post_condition_guard_v1_base",
+        "protocol": "hpm",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1"
+      },
+      {
+        "abi_path": "abis/hpm/HpmPostConditionGuard.json",
+        "address": "0x73cE92D1CF18Df85c4CfD3a46Bb6c2a035914B77",
+        "chain_id": 1,
+        "codehash": "0x000e0da4622187999eb4ed59d5b1fd1df7bf9cbcf194c35103a9d7ca215aefd0",
+        "id": "hpm_post_condition_guard_v1_eth",
+        "protocol": "hpm",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1"
       },
       {
         "abi_path": "abis/bridges/L1StandardBridge.json",
@@ -1488,7 +1532,7 @@
         "to_path": "protocols/archetypes/erc20_wrap.hcl"
       }
     ],
-    "manifest_contracts_count": 118,
+    "manifest_contracts_count": 122,
     "module_count": 35,
     "modules": [
       {

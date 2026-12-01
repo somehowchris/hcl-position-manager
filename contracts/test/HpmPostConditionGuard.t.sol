@@ -1256,3 +1256,1098 @@ contract HpmPostConditionGuardTest {
         guard.assertZeroAllowances(alw);
     }
 }
+
+/// @notice A Safe running one `MultiSendCallOnly`-style batch: each inner call is a plain CALL
+///         from this contract, in order, inside one transaction (DD-19).
+contract MockSafe {
+    struct Call {
+        address target;
+        uint256 value;
+        bytes data;
+    }
+
+    receive() external payable {}
+
+    /// @notice Runs `calls` in order and re-throws the revert data of the first that fails.
+    function exec(Call[] calldata calls) external {
+        uint256 len = calls.length;
+        for (uint256 i = 0; i < len; ++i) {
+            Call calldata c = calls[i];
+            (bool ok, bytes memory ret) = c.target.call{value: c.value}(c.data);
+            if (!ok) {
+                assembly ("memory-safe") {
+                    revert(add(ret, 0x20), mload(ret))
+                }
+            }
+        }
+    }
+
+    /// @notice Runs `calls` like `exec`, then STATICCALLs each probe in the same transaction and
+    ///         reports its outcome instead of reverting.
+    function execAndProbe(Call[] calldata calls, Call[] calldata probes)
+        external
+        returns (bool[] memory oks, bytes[] memory rets)
+    {
+        this.exec(calls);
+        oks = new bool[](probes.length);
+        rets = new bytes[](probes.length);
+        for (uint256 i = 0; i < probes.length; ++i) {
+            (oks[i], rets[i]) = probes[i].target.staticcall(probes[i].data);
+        }
+    }
+}
+
+/// @notice A protocol called inside a Safe batch that pulls the Safe's tokens and then re-takes
+///         the guard snapshot for the Safe, trying to hide the pull (DD-19 overwrite attempt).
+contract MockSnapshotOverwriter {
+    function pullAndResnapshot(
+        HpmPostConditionGuard guard,
+        MockERC20 token,
+        address victim,
+        uint256 amount
+    ) external {
+        token.transferWithTax(victim, address(this), amount, 0);
+        address[] memory tokens = new address[](1);
+        tokens[0] = address(token);
+        guard.snapshotBalances(victim, tokens);
+    }
+
+    /// @notice Checks the snapshot this contract took, keyed by this contract as the caller.
+    function assertOwnSnapshotMaxSpend(
+        HpmPostConditionGuard guard,
+        address token,
+        address account,
+        uint256 maxSpend
+    ) external view {
+        HpmPostConditionGuard.SnapshotMaxSpendCheck[] memory checks =
+            new HpmPostConditionGuard.SnapshotMaxSpendCheck[](1);
+        checks[0] = HpmPostConditionGuard.SnapshotMaxSpendCheck({
+            token: token, account: account, maxSpend: maxSpend
+        });
+        guard.assertSnapshotMaxSpends(checks);
+    }
+}
+
+/// @title HpmPostConditionGuardSnapshotTest
+/// @notice The transient batch-start balance snapshot (DD-19): `snapshotBalances` followed by the
+///         snapshot-relative max-spend and balance-delta checks.
+/// @dev Tests run isolated (`isolate = true`): every top-level call is its own transaction, so a
+///      Safe batch is one `MockSafe.exec` call, exactly as a Safe's `execTransaction` is one
+///      transaction, and a snapshot never survives into the next call.
+contract HpmPostConditionGuardSnapshotTest {
+    IHevm private constant HEVM = IHevm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    address private constant ROUTER = address(0xB0B0);
+    address private constant DONOR = address(0xD0D0);
+    address private constant NATIVE = address(0);
+    bytes4 private constant SWAP_SELECTOR = bytes4(keccak256("swapExactTokenForToken(uint256)"));
+    uint256 private constant MIN_HEALTH_FACTOR = 1.5e18;
+    uint256 private constant MAX_AAVE_DEBT = 25_000e8;
+    uint256 private constant MIN_LIQUIDITY = 10_000e18;
+    uint256 private constant MAX_DEBT = 300e6;
+
+    HpmPostConditionGuard private guard;
+    MockERC20 private token;
+    MockERC20 private otherToken;
+    MockERC20 private debtToken;
+    MockSnapshotOverwriter private overwriter;
+    MockSafe private safe;
+    MockImplementationV1 private implV1;
+    MockImplementationV2 private implV2;
+    MockBeacon private beacon;
+    MockBeaconProxy private beaconProxy;
+    MockDiamond private diamond;
+    MockAavePool private aavePool;
+    MockComptroller private comptroller;
+
+    function setUp() public {
+        HEVM.warp(1_700_000_000);
+        guard = new HpmPostConditionGuard();
+        token = new MockERC20();
+        otherToken = new MockERC20();
+        debtToken = new MockERC20();
+        overwriter = new MockSnapshotOverwriter();
+        safe = new MockSafe();
+        (bool funded,) = address(safe).call{value: 10 ether}("");
+        require(funded, "funding the Safe failed");
+        // The protocol state the bundle's other sections read, every bound holding.
+        implV1 = new MockImplementationV1();
+        implV2 = new MockImplementationV2();
+        beacon = new MockBeacon(address(implV1));
+        beaconProxy = new MockBeaconProxy(address(beacon));
+        diamond = new MockDiamond();
+        diamond.setFacet(SWAP_SELECTOR, address(implV1));
+        aavePool = new MockAavePool();
+        aavePool.setUserAccountData(address(safe), 50_000e8, 20_000e8, 1.85e18);
+        comptroller = new MockComptroller();
+        comptroller.setLiquidity(address(safe), 0, 12_000e18, 0);
+        debtToken.setBalance(address(safe), 250e6);
+    }
+
+    // -------------------------------------------------------------------------
+    // Batch builders
+    // -------------------------------------------------------------------------
+
+    function _tokens(address a) internal pure returns (address[] memory list) {
+        list = new address[](1);
+        list[0] = a;
+    }
+
+    function _call(address target, bytes memory data) internal pure returns (MockSafe.Call memory) {
+        return MockSafe.Call({target: target, value: 0, data: data});
+    }
+
+    function _snapshotOf(address[] memory tokens) internal view returns (MockSafe.Call memory) {
+        return _call(
+            address(guard),
+            abi.encodeCall(HpmPostConditionGuard.snapshotBalances, (address(safe), tokens))
+        );
+    }
+
+    function _snapshot(address t) internal view returns (MockSafe.Call memory) {
+        return _snapshotOf(_tokens(t));
+    }
+
+    function _setBalance(MockERC20 t, address account, uint256 amount)
+        internal
+        pure
+        returns (MockSafe.Call memory)
+    {
+        return _call(address(t), abi.encodeCall(MockERC20.setBalance, (account, amount)));
+    }
+
+    function _move(MockERC20 t, address from, address to, uint256 amount)
+        internal
+        pure
+        returns (MockSafe.Call memory)
+    {
+        return _call(address(t), abi.encodeCall(MockERC20.transferWithTax, (from, to, amount, 0)));
+    }
+
+    function _maxSpends(address t, uint256 maxSpend)
+        internal
+        view
+        returns (HpmPostConditionGuard.SnapshotMaxSpendCheck[] memory checks)
+    {
+        checks = new HpmPostConditionGuard.SnapshotMaxSpendCheck[](1);
+        checks[0] = HpmPostConditionGuard.SnapshotMaxSpendCheck({
+            token: t, account: address(safe), maxSpend: maxSpend
+        });
+    }
+
+    function _deltas(address t, uint256 minIncrease, uint256 maxDecrease)
+        internal
+        view
+        returns (HpmPostConditionGuard.SnapshotBalanceDeltaCheck[] memory checks)
+    {
+        checks = new HpmPostConditionGuard.SnapshotBalanceDeltaCheck[](1);
+        checks[0] = HpmPostConditionGuard.SnapshotBalanceDeltaCheck({
+            token: t, account: address(safe), minIncrease: minIncrease, maxDecrease: maxDecrease
+        });
+    }
+
+    function _assertMaxSpend(address t, uint256 maxSpend)
+        internal
+        view
+        returns (MockSafe.Call memory)
+    {
+        return _call(
+            address(guard),
+            abi.encodeCall(HpmPostConditionGuard.assertSnapshotMaxSpends, (_maxSpends(t, maxSpend)))
+        );
+    }
+
+    function _assertDelta(address t, uint256 minIncrease, uint256 maxDecrease)
+        internal
+        view
+        returns (MockSafe.Call memory)
+    {
+        return _call(
+            address(guard),
+            abi.encodeCall(
+                HpmPostConditionGuard.assertSnapshotBalanceDeltas,
+                (_deltas(t, minIncrease, maxDecrease))
+            )
+        );
+    }
+
+    function _batch(MockSafe.Call memory a, MockSafe.Call memory b)
+        internal
+        pure
+        returns (MockSafe.Call[] memory calls)
+    {
+        calls = new MockSafe.Call[](2);
+        calls[0] = a;
+        calls[1] = b;
+    }
+
+    function _batch(MockSafe.Call memory a, MockSafe.Call memory b, MockSafe.Call memory c)
+        internal
+        pure
+        returns (MockSafe.Call[] memory calls)
+    {
+        calls = new MockSafe.Call[](3);
+        calls[0] = a;
+        calls[1] = b;
+        calls[2] = c;
+    }
+
+    /// @dev Runs `calls` as one batch, then reports whether `probe` held in the same transaction.
+    function _holdsAfter(MockSafe.Call[] memory calls, MockSafe.Call memory probe)
+        internal
+        returns (bool)
+    {
+        MockSafe.Call[] memory probes = new MockSafe.Call[](1);
+        probes[0] = probe;
+        (bool[] memory oks,) = safe.execAndProbe(calls, probes);
+        return oks[0];
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Edges of the snapshot-relative checks
+    // -------------------------------------------------------------------------
+
+    function testSnapshotMaxSpendPassesAtTheCap() public {
+        token.setBalance(address(safe), 1000);
+        safe.exec(
+            _batch(
+                _snapshot(address(token)),
+                _move(token, address(safe), ROUTER, 100),
+                _assertMaxSpend(address(token), 100)
+            )
+        );
+    }
+
+    function testSnapshotMaxSpendRevertsOneAboveTheCap() public {
+        token.setBalance(address(safe), 1000);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.MaxSpendExceeded.selector,
+                address(token),
+                address(safe),
+                99,
+                100
+            )
+        );
+        safe.exec(
+            _batch(
+                _snapshot(address(token)),
+                _move(token, address(safe), ROUTER, 100),
+                _assertMaxSpend(address(token), 99)
+            )
+        );
+    }
+
+    function testSnapshotMaxSpendAllowsAnyGain() public {
+        token.setBalance(address(safe), 10);
+        safe.exec(
+            _batch(
+                _snapshot(address(token)),
+                _setBalance(token, address(safe), 1_000_000),
+                _assertMaxSpend(address(token), 0)
+            )
+        );
+    }
+
+    function testSnapshotBalanceDeltaGainPassesAtTheMinimum() public {
+        token.setBalance(ROUTER, 500);
+        safe.exec(
+            _batch(
+                _snapshot(address(token)),
+                _move(token, ROUTER, address(safe), 500),
+                _assertDelta(address(token), 500, 0)
+            )
+        );
+    }
+
+    function testSnapshotBalanceDeltaGainRevertsOneBelowTheMinimum() public {
+        token.setBalance(ROUTER, 500);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.MinDeltaNotMet.selector,
+                address(token),
+                address(safe),
+                501,
+                500
+            )
+        );
+        safe.exec(
+            _batch(
+                _snapshot(address(token)),
+                _move(token, ROUTER, address(safe), 500),
+                _assertDelta(address(token), 501, 0)
+            )
+        );
+    }
+
+    function testSnapshotBalanceDeltaSpendPassesAtTheCap() public {
+        token.setBalance(address(safe), 1000);
+        safe.exec(
+            _batch(
+                _snapshot(address(token)),
+                _move(token, address(safe), ROUTER, 250),
+                _assertDelta(address(token), 0, 250)
+            )
+        );
+    }
+
+    function testSnapshotBalanceDeltaSpendRevertsOneAboveTheCap() public {
+        token.setBalance(address(safe), 1000);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.MaxSpendExceeded.selector,
+                address(token),
+                address(safe),
+                249,
+                250
+            )
+        );
+        safe.exec(
+            _batch(
+                _snapshot(address(token)),
+                _move(token, address(safe), ROUTER, 250),
+                _assertDelta(address(token), 0, 249)
+            )
+        );
+    }
+
+    function testSnapshotBalanceDeltaRevertsWhenAGainTurnsIntoALoss() public {
+        token.setBalance(address(safe), 1000);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.BalanceDecreasedWhenGainRequired.selector,
+                address(token),
+                address(safe),
+                1000,
+                999,
+                1
+            )
+        );
+        safe.exec(
+            _batch(
+                _snapshot(address(token)),
+                _move(token, address(safe), ROUTER, 1),
+                _assertDelta(address(token), 1, 0)
+            )
+        );
+    }
+
+    function testSnapshotBalanceDeltaRejectsContradictoryBounds() public {
+        token.setBalance(address(safe), 100);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.InvalidDeltaBounds.selector,
+                address(token),
+                address(safe),
+                10,
+                5
+            )
+        );
+        safe.exec(_batch(_snapshot(address(token)), _assertDelta(address(token), 10, 5)));
+    }
+
+    function testSnapshotOfNativeBalanceBoundsTheBatchSpend() public {
+        MockSafe.Call memory pay = MockSafe.Call({target: ROUTER, value: 1 ether, data: ""});
+        safe.exec(_batch(_snapshot(NATIVE), pay, _assertMaxSpend(NATIVE, 1 ether)));
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.MaxSpendExceeded.selector,
+                NATIVE,
+                address(safe),
+                1 ether - 1,
+                1 ether
+            )
+        );
+        safe.exec(_batch(_snapshot(NATIVE), pay, _assertMaxSpend(NATIVE, 1 ether - 1)));
+    }
+
+    function testSnapshotOfAZeroBalanceIsATakenSnapshot() public {
+        safe.exec(
+            _batch(
+                _snapshot(address(token)),
+                _setBalance(token, address(safe), 7),
+                _assertDelta(address(token), 7, 0)
+            )
+        );
+    }
+
+    function testSnapshotCoversEveryListedToken() public {
+        token.setBalance(address(safe), 100);
+        otherToken.setBalance(address(safe), 200);
+        address[] memory all = new address[](3);
+        all[0] = address(token);
+        all[1] = address(otherToken);
+        all[2] = NATIVE;
+        MockSafe.Call[] memory calls = new MockSafe.Call[](6);
+        calls[0] = _snapshotOf(all);
+        calls[1] = _setBalance(token, address(safe), 90);
+        calls[2] = _setBalance(otherToken, address(safe), 230);
+        calls[3] = _assertMaxSpend(address(token), 10);
+        calls[4] = _assertDelta(address(otherToken), 30, 0);
+        calls[5] = _assertMaxSpend(NATIVE, 0);
+        safe.exec(calls);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Equivalence with the calldata pre-balance checks (every existing rule kept)
+    // -------------------------------------------------------------------------
+
+    function _compare(
+        MockSafe.Call[] memory calls,
+        MockSafe.Call memory plain,
+        MockSafe.Call memory snap
+    ) internal returns (bool okSnap) {
+        MockSafe.Call[] memory probes = new MockSafe.Call[](2);
+        probes[0] = plain;
+        probes[1] = snap;
+        (bool[] memory oks, bytes[] memory rets) = safe.execAndProbe(calls, probes);
+        require(oks[0] == oks[1], "snapshot verdict differs from the calldata check");
+        require(keccak256(rets[0]) == keccak256(rets[1]), "snapshot error differs");
+        return oks[1];
+    }
+
+    function testFuzzSnapshotMaxSpendMatchesTheCalldataCheck(
+        uint256 snapBal,
+        uint256 postBal,
+        uint256 maxSpend
+    ) public {
+        HEVM.assume(snapBal != type(uint256).max);
+        token.setBalance(address(safe), snapBal);
+        HpmPostConditionGuard.MaxSpendCheck[] memory plain =
+            new HpmPostConditionGuard.MaxSpendCheck[](1);
+        plain[0] = HpmPostConditionGuard.MaxSpendCheck({
+            token: address(token), account: address(safe), preBalance: snapBal, maxSpend: maxSpend
+        });
+
+        bool held = _compare(
+            _batch(_snapshot(address(token)), _setBalance(token, address(safe), postBal)),
+            _call(address(guard), abi.encodeCall(HpmPostConditionGuard.assertMaxSpends, (plain))),
+            _assertMaxSpend(address(token), maxSpend)
+        );
+        require(held == (postBal >= snapBal || snapBal - postBal <= maxSpend), "wrong verdict");
+    }
+
+    /// @dev `shape` picks a gain bound, a spend bound or (contradictory) both, so each rule of
+    ///      `BalanceDeltaCheck` is reached about a third of the time.
+    function testFuzzSnapshotBalanceDeltaMatchesTheCalldataCheck(
+        uint256 snapBal,
+        uint256 postBal,
+        uint256 minIncrease,
+        uint256 maxDecrease,
+        uint8 shape
+    ) public {
+        HEVM.assume(snapBal != type(uint256).max);
+        if (shape % 3 == 0) {
+            maxDecrease = 0;
+        } else if (shape % 3 == 1) {
+            minIncrease = 0;
+        }
+        token.setBalance(address(safe), snapBal);
+        HpmPostConditionGuard.BalanceDeltaCheck[] memory plain =
+            new HpmPostConditionGuard.BalanceDeltaCheck[](1);
+        plain[0] = HpmPostConditionGuard.BalanceDeltaCheck({
+            token: address(token),
+            account: address(safe),
+            preBalance: snapBal,
+            minIncrease: minIncrease,
+            maxDecrease: maxDecrease
+        });
+
+        _compare(
+            _batch(_snapshot(address(token)), _setBalance(token, address(safe), postBal)),
+            _call(
+                address(guard), abi.encodeCall(HpmPostConditionGuard.assertBalanceDeltas, (plain))
+            ),
+            _assertDelta(address(token), minIncrease, maxDecrease)
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Balance moves between plan and inclusion neither loosen nor tighten a bound
+    // -------------------------------------------------------------------------
+
+    /// @dev The plan observed `planBal`; an inflow (accrual, airdrop, donation) lands before the
+    ///      batch; the batch's own trade then yields `output`. Against the plan-time pre-balance
+    ///      the inflow counts as output; against the batch's snapshot it does not.
+    function testFuzzSnapshotDeltaIgnoresAnInflowBeforeTheBatch(
+        uint64 planBal,
+        uint64 inflow,
+        uint64 output,
+        uint64 minIncrease
+    ) public {
+        token.setBalance(address(safe), planBal);
+        token.setBalance(DONOR, inflow);
+        token.transferWithTax(DONOR, address(safe), inflow, 0);
+        token.setBalance(ROUTER, output);
+
+        HpmPostConditionGuard.BalanceDeltaCheck[] memory planTime =
+            new HpmPostConditionGuard.BalanceDeltaCheck[](1);
+        planTime[0] = HpmPostConditionGuard.BalanceDeltaCheck({
+            token: address(token),
+            account: address(safe),
+            preBalance: planBal,
+            minIncrease: minIncrease,
+            maxDecrease: 0
+        });
+        MockSafe.Call[] memory probes = new MockSafe.Call[](2);
+        probes[0] = _assertDelta(address(token), minIncrease, 0);
+        probes[1] = _call(
+            address(guard), abi.encodeCall(HpmPostConditionGuard.assertBalanceDeltas, (planTime))
+        );
+        (bool[] memory oks,) = safe.execAndProbe(
+            _batch(_snapshot(address(token)), _move(token, ROUTER, address(safe), output)), probes
+        );
+
+        require(oks[0] == (output >= minIncrease), "the inflow moved the snapshot bound");
+        require(
+            oks[1] == (uint256(inflow) + uint256(output) >= minIncrease),
+            "the plan-time bound counts the inflow as output"
+        );
+    }
+
+    /// @dev Inflows and outflows before the batch would loosen or tighten a plan-time max spend;
+    ///      the snapshot-relative one depends only on what the batch itself spends.
+    function testFuzzSnapshotMaxSpendIgnoresBalanceMovesBeforeTheBatch(
+        uint64 planBal,
+        uint64 inflow,
+        uint64 outflow,
+        uint64 spend,
+        uint64 maxSpend
+    ) public {
+        uint256 startBal = uint256(planBal) + uint256(inflow);
+        HEVM.assume(outflow <= startBal);
+        startBal -= outflow;
+        HEVM.assume(spend <= startBal);
+        token.setBalance(address(safe), startBal);
+
+        bool held = _holdsAfter(
+            _batch(_snapshot(address(token)), _move(token, address(safe), ROUTER, spend)),
+            _assertMaxSpend(address(token), maxSpend)
+        );
+        require(held == (spend <= maxSpend), "a balance move before the batch moved the bound");
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Keyed by caller: another contract cannot overwrite the Safe's snapshot
+    // -------------------------------------------------------------------------
+
+    function _pullAndResnapshot(uint256 amount) internal view returns (MockSafe.Call memory) {
+        return _call(
+            address(overwriter),
+            abi.encodeCall(
+                MockSnapshotOverwriter.pullAndResnapshot, (guard, token, address(safe), amount)
+            )
+        );
+    }
+
+    function testAContractCalledInTheBatchCannotOverwriteTheSafeSnapshot() public {
+        token.setBalance(address(safe), 1000);
+        // A protocol called inside the batch pulls 500 and re-snapshots the Safe at 500; the
+        // Safe's own snapshot still reads 1000, so the pull is a 500 spend.
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.MaxSpendExceeded.selector,
+                address(token),
+                address(safe),
+                100,
+                500
+            )
+        );
+        safe.exec(
+            _batch(
+                _snapshot(address(token)),
+                _pullAndResnapshot(500),
+                _assertMaxSpend(address(token), 100)
+            )
+        );
+    }
+
+    function testTheOverwritersSnapshotLivesOnlyUnderItsOwnKey() public {
+        token.setBalance(address(safe), 1000);
+        MockSafe.Call memory overwriterCheck = _call(
+            address(overwriter),
+            abi.encodeCall(
+                MockSnapshotOverwriter.assertOwnSnapshotMaxSpend,
+                (guard, address(token), address(safe), 0)
+            )
+        );
+        MockSafe.Call[] memory calls = new MockSafe.Call[](4);
+        calls[0] = _snapshot(address(token));
+        calls[1] = _pullAndResnapshot(500);
+        calls[2] = overwriterCheck;
+        calls[3] = _assertMaxSpend(address(token), 500);
+        safe.exec(calls);
+    }
+
+    function testAnotherCallersSnapshotDoesNotSatisfyTheSafeCheck() public {
+        token.setBalance(address(safe), 1000);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.SnapshotMissing.selector,
+                address(safe),
+                address(token),
+                address(safe)
+            )
+        );
+        safe.exec(_batch(_pullAndResnapshot(0), _assertMaxSpend(address(token), 0)));
+    }
+
+    function testASnapshotCannotBeTakenUnderStaticcall() public view {
+        (bool ok,) = address(guard)
+            .staticcall(
+                abi.encodeCall(
+                    HpmPostConditionGuard.snapshotBalances, (address(safe), _tokens(address(token)))
+                )
+            );
+        require(!ok, "TSTORE must fail under STATICCALL");
+    }
+
+    function testASecondSnapshotByTheSameCallerReplacesTheFirst() public {
+        token.setBalance(address(safe), 1000);
+        // A second batch of the same Safe in the same transaction opens with its own snapshot.
+        MockSafe.Call[] memory calls = new MockSafe.Call[](4);
+        calls[0] = _snapshot(address(token));
+        calls[1] = _move(token, address(safe), ROUTER, 400);
+        calls[2] = _snapshot(address(token));
+        calls[3] = _assertMaxSpend(address(token), 0);
+        safe.exec(calls);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. A check without a snapshot reverts
+    // -------------------------------------------------------------------------
+
+    function _missing(address t) internal view returns (bytes memory) {
+        return abi.encodeWithSelector(
+            HpmPostConditionGuard.SnapshotMissing.selector, address(safe), t, address(safe)
+        );
+    }
+
+    function testSnapshotMaxSpendWithoutASnapshotReverts() public {
+        token.setBalance(address(safe), 1000);
+        HEVM.expectRevert(_missing(address(token)));
+        safe.exec(
+            _batch(_move(token, address(safe), ROUTER, 1), _assertMaxSpend(address(token), 1000))
+        );
+    }
+
+    function testSnapshotBalanceDeltaWithoutASnapshotReverts() public {
+        HEVM.expectRevert(_missing(NATIVE));
+        safe.exec(_batch(_snapshot(address(token)), _assertDelta(NATIVE, 0, type(uint256).max)));
+    }
+
+    function testASnapshotNeverOutlivesItsTransaction() public {
+        token.setBalance(address(safe), 1000);
+        safe.exec(_batch(_snapshot(address(token)), _assertMaxSpend(address(token), 0)));
+        HEVM.expectRevert(_missing(address(token)));
+        safe.exec(
+            _batch(_move(token, address(safe), ROUTER, 1), _assertMaxSpend(address(token), 1000))
+        );
+    }
+
+    function testASnapshotOfOneTokenDoesNotCoverAnother() public {
+        HEVM.expectRevert(_missing(address(otherToken)));
+        safe.exec(_batch(_snapshot(address(token)), _assertMaxSpend(address(otherToken), 0)));
+    }
+
+    function testASnapshotOfOneAccountDoesNotCoverAnother() public {
+        MockSafe.Call memory snapshotRouter = _call(
+            address(guard),
+            abi.encodeCall(
+                HpmPostConditionGuard.snapshotBalances, (ROUTER, _tokens(address(token)))
+            )
+        );
+        HEVM.expectRevert(_missing(address(token)));
+        safe.exec(_batch(snapshotRouter, _assertMaxSpend(address(token), 0)));
+    }
+
+    function testSnapshotRejectsTheZeroAccount() public {
+        HEVM.expectRevert(HpmPostConditionGuard.ZeroAddressNotAllowed.selector);
+        guard.snapshotBalances(address(0), _tokens(address(token)));
+    }
+
+    function testSnapshotRefusesABalanceItCannotRecord() public {
+        token.setBalance(address(safe), type(uint256).max);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.SnapshotBalanceTooLarge.selector,
+                address(token),
+                address(safe)
+            )
+        );
+        safe.exec(_batch(_snapshot(address(token)), _assertMaxSpend(address(token), 0)));
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Snapshot bundle
+    // -------------------------------------------------------------------------
+
+    function _bundle(uint256 maxSpend, uint256 minIncrease)
+        internal
+        view
+        returns (HpmPostConditionGuard.SnapshotPostConditionBundle memory b)
+    {
+        b.deadline = block.timestamp;
+        b.codeChecks = new HpmPostConditionGuard.CodehashCheck[](1);
+        b.codeChecks[0] = HpmPostConditionGuard.CodehashCheck({
+            target: address(token), expectedHash: address(token).codehash
+        });
+        b.balanceFloors = new HpmPostConditionGuard.BalanceFloorCheck[](1);
+        b.balanceFloors[0] = HpmPostConditionGuard.BalanceFloorCheck({
+            token: address(otherToken), account: address(safe), minPostBal: 1
+        });
+        b.snapshotMaxSpends = _maxSpends(address(token), maxSpend);
+        b.snapshotBalanceDeltas = _deltas(address(otherToken), minIncrease, 0);
+        b.zeroAllowances = new HpmPostConditionGuard.ZeroAllowanceCheck[](1);
+        b.zeroAllowances[0] = HpmPostConditionGuard.ZeroAllowanceCheck({
+            token: address(token), owner: address(safe), spender: ROUTER
+        });
+    }
+
+    function _assertBundle(HpmPostConditionGuard.SnapshotPostConditionBundle memory b)
+        internal
+        view
+        returns (MockSafe.Call memory)
+    {
+        return _call(
+            address(guard), abi.encodeCall(HpmPostConditionGuard.assertSnapshotPostConditions, (b))
+        );
+    }
+
+    /// @dev A swap batch: snapshot both tokens, pay 200 `token`, receive 300 `otherToken`, close
+    ///      with `closing`. The balances it starts from are set first, outside the batch.
+    function _swapBatch(MockSafe.Call memory closing)
+        internal
+        returns (MockSafe.Call[] memory calls)
+    {
+        token.setBalance(address(safe), 1000);
+        otherToken.setBalance(ROUTER, 300);
+        address[] memory both = new address[](2);
+        both[0] = address(token);
+        both[1] = address(otherToken);
+        calls = new MockSafe.Call[](4);
+        calls[0] = _snapshotOf(both);
+        calls[1] = _move(token, address(safe), ROUTER, 200);
+        calls[2] = _move(otherToken, ROUTER, address(safe), 300);
+        calls[3] = closing;
+    }
+
+    function testSnapshotBundlePassesWhenEveryBoundHolds() public {
+        safe.exec(_swapBatch(_assertBundle(_bundle(200, 300))));
+    }
+
+    function _harvestBatch(uint256 received, uint256 receivedLater)
+        internal
+        returns (MockSafe.Call[] memory calls)
+    {
+        token.setBalance(address(safe), 1000);
+        token.setBalance(ROUTER, received + receivedLater);
+
+        HpmPostConditionGuard.SnapshotPostConditionBundle memory closing;
+        closing.deadline = block.timestamp;
+        closing.snapshotMaxSpends = _maxSpends(address(token), 0);
+
+        calls = new MockSafe.Call[](6);
+        calls[0] = _snapshot(address(token));
+        calls[1] = _move(token, ROUTER, address(safe), received);
+        calls[2] = _assertDelta(address(token), 100, 0);
+        calls[3] = _move(token, address(safe), ROUTER, 100);
+        calls[4] = _move(token, ROUTER, address(safe), receivedLater);
+        calls[5] = _assertBundle(closing);
+    }
+
+    function testSnapshotPrefixPreservesOpeningBalanceForTheFinalGuard() public {
+        safe.exec(_harvestBatch(100, 0));
+        require(token.balanceOf(address(safe)) == 1000, "wrong closing balance");
+    }
+
+    function testSnapshotPrefixRejectsAShortfallEvenWhenTheFinalBalancePasses() public {
+        MockSafe.Call[] memory calls = _harvestBatch(99, 1);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.MinDeltaNotMet.selector,
+                address(token),
+                address(safe),
+                100,
+                99
+            )
+        );
+        safe.exec(calls);
+        require(token.balanceOf(address(safe)) == 1000, "shortfall batch was not atomic");
+        require(token.balanceOf(ROUTER) == 100, "producer balance changed after revert");
+
+        calls[2] = _call(address(token), abi.encodeCall(token.balanceOf, (address(safe))));
+        safe.exec(calls);
+        require(token.balanceOf(address(safe)) == 1000, "final check alone should pass");
+    }
+
+    function testSnapshotBundleRevertsOnASnapshotSpendAboveTheCap() public {
+        MockSafe.Call[] memory calls = _swapBatch(_assertBundle(_bundle(199, 300)));
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.MaxSpendExceeded.selector,
+                address(token),
+                address(safe),
+                199,
+                200
+            )
+        );
+        safe.exec(calls);
+    }
+
+    function testSnapshotBundleRevertsOnASnapshotGainBelowTheMinimum() public {
+        MockSafe.Call[] memory calls = _swapBatch(_assertBundle(_bundle(200, 301)));
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.MinDeltaNotMet.selector,
+                address(otherToken),
+                address(safe),
+                301,
+                300
+            )
+        );
+        safe.exec(calls);
+    }
+
+    function testSnapshotBundleRevertsWithoutASnapshot() public {
+        token.setBalance(address(safe), 1000);
+        otherToken.setBalance(address(safe), 1);
+        HEVM.expectRevert(_missing(address(token)));
+        safe.exec(_batch(_move(token, address(safe), ROUTER, 0), _assertBundle(_bundle(200, 300))));
+    }
+
+    function testSnapshotBundleChecksTheDeadlineFirst() public {
+        HpmPostConditionGuard.SnapshotPostConditionBundle memory b = _bundle(0, 0);
+        b.deadline = block.timestamp - 1;
+        MockSafe.Call[] memory calls = _swapBatch(_assertBundle(b));
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.DeadlineExpired.selector, block.timestamp, b.deadline
+            )
+        );
+        safe.exec(calls);
+    }
+
+    function testSnapshotBundleWithoutSnapshotSectionsNeedsNoSnapshot() public view {
+        HpmPostConditionGuard.SnapshotPostConditionBundle memory b;
+        b.deadline = block.timestamp;
+        guard.assertSnapshotPostConditions(b);
+    }
+
+    // -------------------------------------------------------------------------
+    // 6b. Every section of the snapshot bundle is enforced: in each test below one section of
+    //     `_fullBundle` fails and every section before it holds, so the bundle reverts with that
+    //     section's own error.
+    // -------------------------------------------------------------------------
+
+    /// @dev `_bundle(200, 300)` with every other section populated, all of them holding after
+    ///      `_swapBatch` against the state `setUp` leaves.
+    function _fullBundle()
+        internal
+        view
+        returns (HpmPostConditionGuard.SnapshotPostConditionBundle memory b)
+    {
+        b = _bundle(200, 300);
+        b.beaconChecks = new HpmPostConditionGuard.BeaconCodehashCheck[](1);
+        b.beaconChecks[0] = HpmPostConditionGuard.BeaconCodehashCheck({
+            proxy: address(beaconProxy),
+            expectedProxyHash: address(beaconProxy).codehash,
+            beaconLookupSelector: IBeaconProxyView.beacon.selector,
+            expectedBeacon: address(beacon),
+            expectedBeaconHash: address(beacon).codehash,
+            expectedImplHash: address(implV1).codehash
+        });
+        b.diamondChecks = new HpmPostConditionGuard.DiamondFacetCheck[](1);
+        b.diamondChecks[0] = HpmPostConditionGuard.DiamondFacetCheck({
+            diamond: address(diamond),
+            selector: SWAP_SELECTOR,
+            expectedFacetHash: address(implV1).codehash
+        });
+        b.aaveHealthChecks = new HpmPostConditionGuard.AaveHealthCheck[](1);
+        b.aaveHealthChecks[0] = HpmPostConditionGuard.AaveHealthCheck({
+            pool: address(aavePool),
+            account: address(safe),
+            minHealthFactor: MIN_HEALTH_FACTOR,
+            maxTotalDebtBase: MAX_AAVE_DEBT
+        });
+        b.compoundLiquidityChecks = new HpmPostConditionGuard.CompoundLiquidityCheck[](1);
+        b.compoundLiquidityChecks[0] = HpmPostConditionGuard.CompoundLiquidityCheck({
+            comptroller: address(comptroller),
+            account: address(safe),
+            minLiquidity: MIN_LIQUIDITY,
+            maxShortfall: 0
+        });
+        b.debtTokenCaps = new HpmPostConditionGuard.DebtTokenCapCheck[](1);
+        b.debtTokenCaps[0] = HpmPostConditionGuard.DebtTokenCapCheck({
+            debtToken: address(debtToken), account: address(safe), maxDebtBalance: MAX_DEBT
+        });
+    }
+
+    function testSnapshotBundlePassesWithEverySectionPopulated() public {
+        safe.exec(_swapBatch(_assertBundle(_fullBundle())));
+    }
+
+    function testSnapshotBundleRevertsOnCodehashDrift() public {
+        HpmPostConditionGuard.SnapshotPostConditionBundle memory b = _fullBundle();
+        bytes32 pinned = address(implV1).codehash;
+        b.codeChecks[0].expectedHash = pinned;
+        MockSafe.Call[] memory calls = _swapBatch(_assertBundle(b));
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.CodehashMismatch.selector,
+                address(token),
+                pinned,
+                address(token).codehash
+            )
+        );
+        safe.exec(calls);
+    }
+
+    function testSnapshotBundleRevertsOnABeaconUpgrade() public {
+        MockSafe.Call[] memory calls = _swapBatch(_assertBundle(_fullBundle()));
+        beacon.upgradeTo(address(implV2));
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.BeaconImplementationCodehashMismatch.selector,
+                address(beacon),
+                address(implV2),
+                address(implV1).codehash,
+                address(implV2).codehash
+            )
+        );
+        safe.exec(calls);
+    }
+
+    function testSnapshotBundleRevertsOnADiamondFacetSwap() public {
+        MockSafe.Call[] memory calls = _swapBatch(_assertBundle(_fullBundle()));
+        diamond.setFacet(SWAP_SELECTOR, address(implV2));
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.DiamondFacetCodehashMismatch.selector,
+                address(diamond),
+                SWAP_SELECTOR,
+                address(implV2),
+                address(implV1).codehash,
+                address(implV2).codehash
+            )
+        );
+        safe.exec(calls);
+    }
+
+    function testSnapshotBundleRevertsOnABalanceBelowItsFloor() public {
+        HpmPostConditionGuard.SnapshotPostConditionBundle memory b = _fullBundle();
+        b.balanceFloors[0].minPostBal = 301;
+        MockSafe.Call[] memory calls = _swapBatch(_assertBundle(b));
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.MinBalanceNotMet.selector,
+                address(otherToken),
+                address(safe),
+                301,
+                300
+            )
+        );
+        safe.exec(calls);
+    }
+
+    function testSnapshotBundleRevertsOnAResidualAllowance() public {
+        MockSafe.Call[] memory calls = _swapBatch(_assertBundle(_fullBundle()));
+        token.setAllowance(address(safe), ROUTER, 1);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.ResidualAllowanceNonZero.selector,
+                address(token),
+                address(safe),
+                ROUTER,
+                1
+            )
+        );
+        safe.exec(calls);
+    }
+
+    function testSnapshotBundleRevertsOnAaveHealthBelowItsMinimum() public {
+        MockSafe.Call[] memory calls = _swapBatch(_assertBundle(_fullBundle()));
+        aavePool.setUserAccountData(address(safe), 30_000e8, 20_000e8, 1.2e18);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.HealthFactorTooLow.selector,
+                address(aavePool),
+                address(safe),
+                MIN_HEALTH_FACTOR,
+                1.2e18
+            )
+        );
+        safe.exec(calls);
+    }
+
+    function testSnapshotBundleRevertsOnCompoundLiquidityBelowItsMinimum() public {
+        MockSafe.Call[] memory calls = _swapBatch(_assertBundle(_fullBundle()));
+        comptroller.setLiquidity(address(safe), 0, MIN_LIQUIDITY - 1, 0);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.MinLiquidityNotMet.selector,
+                address(comptroller),
+                address(safe),
+                MIN_LIQUIDITY,
+                MIN_LIQUIDITY - 1
+            )
+        );
+        safe.exec(calls);
+    }
+
+    function testSnapshotBundleRevertsOnDebtAboveItsCap() public {
+        MockSafe.Call[] memory calls = _swapBatch(_assertBundle(_fullBundle()));
+        debtToken.setBalance(address(safe), MAX_DEBT + 1);
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.MaxDebtExceeded.selector,
+                address(debtToken),
+                address(safe),
+                MAX_DEBT,
+                MAX_DEBT + 1
+            )
+        );
+        safe.exec(calls);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. The existing ABI is unchanged (schema 1.x bundles keep their selectors)
+    // -------------------------------------------------------------------------
+
+    function testExistingSelectorsAreUnchanged() public view {
+        require(guard.EMPTY_CODEHASH.selector == bytes4(0xadb01de9), "EMPTY_CODEHASH");
+        require(
+            guard.STANDARD_BEACON_SELECTOR.selector == bytes4(0x19e01d43),
+            "STANDARD_BEACON_SELECTOR"
+        );
+        require(HpmPostConditionGuard.readBalance.selector == bytes4(0xb60e950b), "readBalance");
+        require(HpmPostConditionGuard.assertDeadline.selector == bytes4(0xf2a0d427), "deadline");
+        require(HpmPostConditionGuard.assertCodehashes.selector == bytes4(0x047aae35), "codehash");
+        require(HpmPostConditionGuard.assertBalanceFloors.selector == bytes4(0x81047eb4), "floors");
+        require(HpmPostConditionGuard.assertMaxSpends.selector == bytes4(0x37086faf), "spends");
+        require(HpmPostConditionGuard.assertBalanceDeltas.selector == bytes4(0x29364b22), "deltas");
+        require(
+            HpmPostConditionGuard.assertZeroAllowances.selector == bytes4(0x121d8c02), "allowances"
+        );
+        require(
+            HpmPostConditionGuard.assertLendingInvariants.selector == bytes4(0x73fd0fbc), "lending"
+        );
+        require(HpmPostConditionGuard.assertPostConditions.selector == bytes4(0xb6514d56), "bundle");
+    }
+
+    function testSnapshotSelectorsArePinned() public pure {
+        require(HpmPostConditionGuard.snapshotBalances.selector == bytes4(0x0ed2a9bc), "snapshot");
+        require(
+            HpmPostConditionGuard.assertSnapshotMaxSpends.selector == bytes4(0x10d55442),
+            "snapshot spends"
+        );
+        require(
+            HpmPostConditionGuard.assertSnapshotBalanceDeltas.selector == bytes4(0x8c65eb82),
+            "snapshot deltas"
+        );
+        require(
+            HpmPostConditionGuard.assertSnapshotPostConditions.selector == bytes4(0x2c308f15),
+            "snapshot bundle"
+        );
+    }
+}

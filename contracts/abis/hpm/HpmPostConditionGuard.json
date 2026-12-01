@@ -1,0 +1,1472 @@
+[
+  {
+    "inputs": [],
+    "name": "EMPTY_CODEHASH",
+    "outputs": [
+      {
+        "internalType": "bytes32",
+        "name": "",
+        "type": "bytes32"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "STANDARD_BEACON_SELECTOR",
+    "outputs": [
+      {
+        "internalType": "bytes4",
+        "name": "",
+        "type": "bytes4"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "components": [
+          {
+            "internalType": "address",
+            "name": "token",
+            "type": "address"
+          },
+          {
+            "internalType": "address",
+            "name": "account",
+            "type": "address"
+          },
+          {
+            "internalType": "uint256",
+            "name": "preBalance",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "minIncrease",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "maxDecrease",
+            "type": "uint256"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.BalanceDeltaCheck[]",
+        "name": "checks",
+        "type": "tuple[]"
+      }
+    ],
+    "name": "assertBalanceDeltas",
+    "outputs": [],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "components": [
+          {
+            "internalType": "address",
+            "name": "token",
+            "type": "address"
+          },
+          {
+            "internalType": "address",
+            "name": "account",
+            "type": "address"
+          },
+          {
+            "internalType": "uint256",
+            "name": "minPostBal",
+            "type": "uint256"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.BalanceFloorCheck[]",
+        "name": "checks",
+        "type": "tuple[]"
+      }
+    ],
+    "name": "assertBalanceFloors",
+    "outputs": [],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "components": [
+          {
+            "internalType": "address",
+            "name": "target",
+            "type": "address"
+          },
+          {
+            "internalType": "bytes32",
+            "name": "expectedHash",
+            "type": "bytes32"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.CodehashCheck[]",
+        "name": "codeChecks",
+        "type": "tuple[]"
+      },
+      {
+        "components": [
+          {
+            "internalType": "address",
+            "name": "proxy",
+            "type": "address"
+          },
+          {
+            "internalType": "bytes32",
+            "name": "expectedProxyHash",
+            "type": "bytes32"
+          },
+          {
+            "internalType": "bytes4",
+            "name": "beaconLookupSelector",
+            "type": "bytes4"
+          },
+          {
+            "internalType": "address",
+            "name": "expectedBeacon",
+            "type": "address"
+          },
+          {
+            "internalType": "bytes32",
+            "name": "expectedBeaconHash",
+            "type": "bytes32"
+          },
+          {
+            "internalType": "bytes32",
+            "name": "expectedImplHash",
+            "type": "bytes32"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.BeaconCodehashCheck[]",
+        "name": "beaconChecks",
+        "type": "tuple[]"
+      },
+      {
+        "components": [
+          {
+            "internalType": "address",
+            "name": "diamond",
+            "type": "address"
+          },
+          {
+            "internalType": "bytes4",
+            "name": "selector",
+            "type": "bytes4"
+          },
+          {
+            "internalType": "bytes32",
+            "name": "expectedFacetHash",
+            "type": "bytes32"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.DiamondFacetCheck[]",
+        "name": "diamondChecks",
+        "type": "tuple[]"
+      }
+    ],
+    "name": "assertCodehashes",
+    "outputs": [],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "deadline",
+        "type": "uint256"
+      }
+    ],
+    "name": "assertDeadline",
+    "outputs": [],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "components": [
+          {
+            "internalType": "address",
+            "name": "pool",
+            "type": "address"
+          },
+          {
+            "internalType": "address",
+            "name": "account",
+            "type": "address"
+          },
+          {
+            "internalType": "uint256",
+            "name": "minHealthFactor",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "maxTotalDebtBase",
+            "type": "uint256"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.AaveHealthCheck[]",
+        "name": "aaveChecks",
+        "type": "tuple[]"
+      },
+      {
+        "components": [
+          {
+            "internalType": "address",
+            "name": "comptroller",
+            "type": "address"
+          },
+          {
+            "internalType": "address",
+            "name": "account",
+            "type": "address"
+          },
+          {
+            "internalType": "uint256",
+            "name": "minLiquidity",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "maxShortfall",
+            "type": "uint256"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.CompoundLiquidityCheck[]",
+        "name": "compoundChecks",
+        "type": "tuple[]"
+      },
+      {
+        "components": [
+          {
+            "internalType": "address",
+            "name": "debtToken",
+            "type": "address"
+          },
+          {
+            "internalType": "address",
+            "name": "account",
+            "type": "address"
+          },
+          {
+            "internalType": "uint256",
+            "name": "maxDebtBalance",
+            "type": "uint256"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.DebtTokenCapCheck[]",
+        "name": "debtCaps",
+        "type": "tuple[]"
+      }
+    ],
+    "name": "assertLendingInvariants",
+    "outputs": [],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "components": [
+          {
+            "internalType": "address",
+            "name": "token",
+            "type": "address"
+          },
+          {
+            "internalType": "address",
+            "name": "account",
+            "type": "address"
+          },
+          {
+            "internalType": "uint256",
+            "name": "preBalance",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "maxSpend",
+            "type": "uint256"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.MaxSpendCheck[]",
+        "name": "checks",
+        "type": "tuple[]"
+      }
+    ],
+    "name": "assertMaxSpends",
+    "outputs": [],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "components": [
+          {
+            "internalType": "uint256",
+            "name": "deadline",
+            "type": "uint256"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "target",
+                "type": "address"
+              },
+              {
+                "internalType": "bytes32",
+                "name": "expectedHash",
+                "type": "bytes32"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.CodehashCheck[]",
+            "name": "codeChecks",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "proxy",
+                "type": "address"
+              },
+              {
+                "internalType": "bytes32",
+                "name": "expectedProxyHash",
+                "type": "bytes32"
+              },
+              {
+                "internalType": "bytes4",
+                "name": "beaconLookupSelector",
+                "type": "bytes4"
+              },
+              {
+                "internalType": "address",
+                "name": "expectedBeacon",
+                "type": "address"
+              },
+              {
+                "internalType": "bytes32",
+                "name": "expectedBeaconHash",
+                "type": "bytes32"
+              },
+              {
+                "internalType": "bytes32",
+                "name": "expectedImplHash",
+                "type": "bytes32"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.BeaconCodehashCheck[]",
+            "name": "beaconChecks",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "diamond",
+                "type": "address"
+              },
+              {
+                "internalType": "bytes4",
+                "name": "selector",
+                "type": "bytes4"
+              },
+              {
+                "internalType": "bytes32",
+                "name": "expectedFacetHash",
+                "type": "bytes32"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.DiamondFacetCheck[]",
+            "name": "diamondChecks",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "token",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "account",
+                "type": "address"
+              },
+              {
+                "internalType": "uint256",
+                "name": "minPostBal",
+                "type": "uint256"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.BalanceFloorCheck[]",
+            "name": "balanceFloors",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "token",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "account",
+                "type": "address"
+              },
+              {
+                "internalType": "uint256",
+                "name": "preBalance",
+                "type": "uint256"
+              },
+              {
+                "internalType": "uint256",
+                "name": "maxSpend",
+                "type": "uint256"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.MaxSpendCheck[]",
+            "name": "maxSpends",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "token",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "account",
+                "type": "address"
+              },
+              {
+                "internalType": "uint256",
+                "name": "preBalance",
+                "type": "uint256"
+              },
+              {
+                "internalType": "uint256",
+                "name": "minIncrease",
+                "type": "uint256"
+              },
+              {
+                "internalType": "uint256",
+                "name": "maxDecrease",
+                "type": "uint256"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.BalanceDeltaCheck[]",
+            "name": "balanceDeltas",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "token",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "owner",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "spender",
+                "type": "address"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.ZeroAllowanceCheck[]",
+            "name": "zeroAllowances",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "pool",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "account",
+                "type": "address"
+              },
+              {
+                "internalType": "uint256",
+                "name": "minHealthFactor",
+                "type": "uint256"
+              },
+              {
+                "internalType": "uint256",
+                "name": "maxTotalDebtBase",
+                "type": "uint256"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.AaveHealthCheck[]",
+            "name": "aaveHealthChecks",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "comptroller",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "account",
+                "type": "address"
+              },
+              {
+                "internalType": "uint256",
+                "name": "minLiquidity",
+                "type": "uint256"
+              },
+              {
+                "internalType": "uint256",
+                "name": "maxShortfall",
+                "type": "uint256"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.CompoundLiquidityCheck[]",
+            "name": "compoundLiquidityChecks",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "debtToken",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "account",
+                "type": "address"
+              },
+              {
+                "internalType": "uint256",
+                "name": "maxDebtBalance",
+                "type": "uint256"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.DebtTokenCapCheck[]",
+            "name": "debtTokenCaps",
+            "type": "tuple[]"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.PostConditionBundle",
+        "name": "bundle",
+        "type": "tuple"
+      }
+    ],
+    "name": "assertPostConditions",
+    "outputs": [],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "components": [
+          {
+            "internalType": "address",
+            "name": "token",
+            "type": "address"
+          },
+          {
+            "internalType": "address",
+            "name": "account",
+            "type": "address"
+          },
+          {
+            "internalType": "uint256",
+            "name": "minIncrease",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint256",
+            "name": "maxDecrease",
+            "type": "uint256"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.SnapshotBalanceDeltaCheck[]",
+        "name": "checks",
+        "type": "tuple[]"
+      }
+    ],
+    "name": "assertSnapshotBalanceDeltas",
+    "outputs": [],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "components": [
+          {
+            "internalType": "address",
+            "name": "token",
+            "type": "address"
+          },
+          {
+            "internalType": "address",
+            "name": "account",
+            "type": "address"
+          },
+          {
+            "internalType": "uint256",
+            "name": "maxSpend",
+            "type": "uint256"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.SnapshotMaxSpendCheck[]",
+        "name": "checks",
+        "type": "tuple[]"
+      }
+    ],
+    "name": "assertSnapshotMaxSpends",
+    "outputs": [],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "components": [
+          {
+            "internalType": "uint256",
+            "name": "deadline",
+            "type": "uint256"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "target",
+                "type": "address"
+              },
+              {
+                "internalType": "bytes32",
+                "name": "expectedHash",
+                "type": "bytes32"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.CodehashCheck[]",
+            "name": "codeChecks",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "proxy",
+                "type": "address"
+              },
+              {
+                "internalType": "bytes32",
+                "name": "expectedProxyHash",
+                "type": "bytes32"
+              },
+              {
+                "internalType": "bytes4",
+                "name": "beaconLookupSelector",
+                "type": "bytes4"
+              },
+              {
+                "internalType": "address",
+                "name": "expectedBeacon",
+                "type": "address"
+              },
+              {
+                "internalType": "bytes32",
+                "name": "expectedBeaconHash",
+                "type": "bytes32"
+              },
+              {
+                "internalType": "bytes32",
+                "name": "expectedImplHash",
+                "type": "bytes32"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.BeaconCodehashCheck[]",
+            "name": "beaconChecks",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "diamond",
+                "type": "address"
+              },
+              {
+                "internalType": "bytes4",
+                "name": "selector",
+                "type": "bytes4"
+              },
+              {
+                "internalType": "bytes32",
+                "name": "expectedFacetHash",
+                "type": "bytes32"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.DiamondFacetCheck[]",
+            "name": "diamondChecks",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "token",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "account",
+                "type": "address"
+              },
+              {
+                "internalType": "uint256",
+                "name": "minPostBal",
+                "type": "uint256"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.BalanceFloorCheck[]",
+            "name": "balanceFloors",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "token",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "account",
+                "type": "address"
+              },
+              {
+                "internalType": "uint256",
+                "name": "maxSpend",
+                "type": "uint256"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.SnapshotMaxSpendCheck[]",
+            "name": "snapshotMaxSpends",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "token",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "account",
+                "type": "address"
+              },
+              {
+                "internalType": "uint256",
+                "name": "minIncrease",
+                "type": "uint256"
+              },
+              {
+                "internalType": "uint256",
+                "name": "maxDecrease",
+                "type": "uint256"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.SnapshotBalanceDeltaCheck[]",
+            "name": "snapshotBalanceDeltas",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "token",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "owner",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "spender",
+                "type": "address"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.ZeroAllowanceCheck[]",
+            "name": "zeroAllowances",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "pool",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "account",
+                "type": "address"
+              },
+              {
+                "internalType": "uint256",
+                "name": "minHealthFactor",
+                "type": "uint256"
+              },
+              {
+                "internalType": "uint256",
+                "name": "maxTotalDebtBase",
+                "type": "uint256"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.AaveHealthCheck[]",
+            "name": "aaveHealthChecks",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "comptroller",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "account",
+                "type": "address"
+              },
+              {
+                "internalType": "uint256",
+                "name": "minLiquidity",
+                "type": "uint256"
+              },
+              {
+                "internalType": "uint256",
+                "name": "maxShortfall",
+                "type": "uint256"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.CompoundLiquidityCheck[]",
+            "name": "compoundLiquidityChecks",
+            "type": "tuple[]"
+          },
+          {
+            "components": [
+              {
+                "internalType": "address",
+                "name": "debtToken",
+                "type": "address"
+              },
+              {
+                "internalType": "address",
+                "name": "account",
+                "type": "address"
+              },
+              {
+                "internalType": "uint256",
+                "name": "maxDebtBalance",
+                "type": "uint256"
+              }
+            ],
+            "internalType": "struct HpmPostConditionGuard.DebtTokenCapCheck[]",
+            "name": "debtTokenCaps",
+            "type": "tuple[]"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.SnapshotPostConditionBundle",
+        "name": "bundle",
+        "type": "tuple"
+      }
+    ],
+    "name": "assertSnapshotPostConditions",
+    "outputs": [],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "components": [
+          {
+            "internalType": "address",
+            "name": "token",
+            "type": "address"
+          },
+          {
+            "internalType": "address",
+            "name": "owner",
+            "type": "address"
+          },
+          {
+            "internalType": "address",
+            "name": "spender",
+            "type": "address"
+          }
+        ],
+        "internalType": "struct HpmPostConditionGuard.ZeroAllowanceCheck[]",
+        "name": "checks",
+        "type": "tuple[]"
+      }
+    ],
+    "name": "assertZeroAllowances",
+    "outputs": [],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "token",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      }
+    ],
+    "name": "readBalance",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      },
+      {
+        "internalType": "address[]",
+        "name": "tokens",
+        "type": "address[]"
+      }
+    ],
+    "name": "snapshotBalances",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "comptroller",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "maxShortfall",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "actualShortfall",
+        "type": "uint256"
+      }
+    ],
+    "name": "AccountShortfallExceeded",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "token",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "preBalance",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "postBalance",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "minIncrease",
+        "type": "uint256"
+      }
+    ],
+    "name": "BalanceDecreasedWhenGainRequired",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "beacon",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "implementation",
+        "type": "address"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "expected",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "actual",
+        "type": "bytes32"
+      }
+    ],
+    "name": "BeaconImplementationCodehashMismatch",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "proxy",
+        "type": "address"
+      },
+      {
+        "internalType": "bytes4",
+        "name": "selector",
+        "type": "bytes4"
+      }
+    ],
+    "name": "BeaconProxyBindingUnverifiable",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "proxy",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "expectedBeacon",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "actualBeacon",
+        "type": "address"
+      }
+    ],
+    "name": "BeaconProxyMismatch",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "target",
+        "type": "address"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "expected",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "actual",
+        "type": "bytes32"
+      }
+    ],
+    "name": "CodehashMismatch",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "comptroller",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "errorCode",
+        "type": "uint256"
+      }
+    ],
+    "name": "ComptrollerLiquidityError",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "nowTs",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "deadline",
+        "type": "uint256"
+      }
+    ],
+    "name": "DeadlineExpired",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "diamond",
+        "type": "address"
+      },
+      {
+        "internalType": "bytes4",
+        "name": "selector",
+        "type": "bytes4"
+      },
+      {
+        "internalType": "address",
+        "name": "facet",
+        "type": "address"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "expected",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "actual",
+        "type": "bytes32"
+      }
+    ],
+    "name": "DiamondFacetCodehashMismatch",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "target",
+        "type": "address"
+      }
+    ],
+    "name": "EmptyContractCode",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "pool",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "minHealthFactor",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "actualHealthFactor",
+        "type": "uint256"
+      }
+    ],
+    "name": "HealthFactorTooLow",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "token",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "minIncrease",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "maxDecrease",
+        "type": "uint256"
+      }
+    ],
+    "name": "InvalidDeltaBounds",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "target",
+        "type": "address"
+      }
+    ],
+    "name": "InvalidExpectedCodehash",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "market",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "maxDebt",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "actualDebt",
+        "type": "uint256"
+      }
+    ],
+    "name": "MaxDebtExceeded",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "token",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "maxSpend",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "actualSpend",
+        "type": "uint256"
+      }
+    ],
+    "name": "MaxSpendExceeded",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "token",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "minExpected",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "actual",
+        "type": "uint256"
+      }
+    ],
+    "name": "MinBalanceNotMet",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "token",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "minIncrease",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "actualIncrease",
+        "type": "uint256"
+      }
+    ],
+    "name": "MinDeltaNotMet",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "comptroller",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "minLiquidity",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "actualLiquidity",
+        "type": "uint256"
+      }
+    ],
+    "name": "MinLiquidityNotMet",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "token",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "owner",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "spender",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "remaining",
+        "type": "uint256"
+      }
+    ],
+    "name": "ResidualAllowanceNonZero",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "token",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      }
+    ],
+    "name": "SnapshotBalanceTooLarge",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "caller",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "token",
+        "type": "address"
+      },
+      {
+        "internalType": "address",
+        "name": "account",
+        "type": "address"
+      }
+    ],
+    "name": "SnapshotMissing",
+    "type": "error"
+  },
+  {
+    "inputs": [],
+    "name": "ZeroAddressNotAllowed",
+    "type": "error"
+  }
+]

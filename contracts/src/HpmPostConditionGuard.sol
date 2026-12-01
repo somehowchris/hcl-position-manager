@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.24;
+pragma solidity 0.8.39;
 
 /// @notice Minimal read-only ERC-20 view interface used by HpmPostConditionGuard.
 interface IERC20View {
@@ -48,8 +48,21 @@ interface IComptrollerView {
 /// @title HpmPostConditionGuard
 /// @notice Stateless, non-custodial, immutable on-chain inclusion-time invariant guard for
 ///         HCL Position Manager (closes GPT-6.2-sol FC-02 & FC-10).
-/// @dev Holds zero funds, zero storage slots, zero privileged roles, and zero upgradeability.
-///      Safe to invoke via STATICCALL as the final command in Weiroll, Makina, or Multicall3 bundles.
+/// @dev Holds zero funds, zero persistent storage slots, zero privileged roles, zero immutables,
+///      no constructor, and zero upgradeability, so its CREATE2 address is the same on every
+///      chain. Every `assert*` entrypoint is `view` and safe to invoke via STATICCALL as the final
+///      command in Weiroll, Makina, or Multicall3 bundles.
+///
+///      The only state is an EIP-1153 transient balance snapshot (DD-19): a Safe batch opens with
+///      a plain CALL to `snapshotBalances` and closes with the `assertSnapshot*` checks, which
+///      measure balance bounds from that snapshot instead of a calldata pre-balance fixed at plan
+///      time. Snapshots are keyed by `(msg.sender, account, token)` and vanish when the
+///      transaction ends. A contract called inside the batch cannot overwrite the batch's own
+///      snapshot as long as the caller is the account's own executor (a Safe running
+///      `MultiSendCallOnly` by DELEGATECALL, so the guard sees the Safe as `msg.sender`). A shared
+///      public router such as Multicall3 gives every caller the same key: it must never call
+///      `snapshotBalances` or the `assertSnapshot*` checks. A caller that snapshots again in the
+///      same transaction (a second batch) replaces its own earlier value.
 contract HpmPostConditionGuard {
     // -------------------------------------------------------------------------
     // Constants
@@ -105,6 +118,8 @@ contract HpmPostConditionGuard {
     error MinLiquidityNotMet(
         address comptroller, address account, uint256 minLiquidity, uint256 actualLiquidity
     );
+    error SnapshotMissing(address caller, address token, address account);
+    error SnapshotBalanceTooLarge(address token, address account);
 
     // -------------------------------------------------------------------------
     // Check Descriptor Structs
@@ -195,6 +210,25 @@ contract HpmPostConditionGuard {
         uint256 maxDebtBalance;
     }
 
+    /// @notice Maximum spend cap measured from the caller's batch-start snapshot (DD-19).
+    /// @dev Same rule as `MaxSpendCheck` with the snapshot of `(msg.sender, account, token)` in
+    ///      place of a calldata `preBalance`; a missing snapshot reverts with `SnapshotMissing`.
+    struct SnapshotMaxSpendCheck {
+        address token;
+        address account;
+        uint256 maxSpend;
+    }
+
+    /// @notice Balance-delta bound measured from the caller's batch-start snapshot (DD-19).
+    /// @dev Same rules as `BalanceDeltaCheck` with the snapshot of `(msg.sender, account, token)`
+    ///      in place of a calldata `preBalance`; a missing snapshot reverts with `SnapshotMissing`.
+    struct SnapshotBalanceDeltaCheck {
+        address token;
+        address account;
+        uint256 minIncrease;
+        uint256 maxDecrease;
+    }
+
     /// @notice Complete atomic post-condition bundle checked in a single STATICCALL.
     struct PostConditionBundle {
         uint256 deadline;
@@ -208,6 +242,45 @@ contract HpmPostConditionGuard {
         AaveHealthCheck[] aaveHealthChecks;
         CompoundLiquidityCheck[] compoundLiquidityChecks;
         DebtTokenCapCheck[] debtTokenCaps;
+    }
+
+    /// @notice Atomic post-condition bundle of a batch opened by `snapshotBalances` (DD-19).
+    /// @dev The sections of `PostConditionBundle` with the snapshot-relative max-spend and
+    ///      balance-delta sections in place of the calldata pre-balance ones, checked in the
+    ///      same order.
+    struct SnapshotPostConditionBundle {
+        uint256 deadline;
+        CodehashCheck[] codeChecks;
+        BeaconCodehashCheck[] beaconChecks;
+        DiamondFacetCheck[] diamondChecks;
+        BalanceFloorCheck[] balanceFloors;
+        SnapshotMaxSpendCheck[] snapshotMaxSpends;
+        SnapshotBalanceDeltaCheck[] snapshotBalanceDeltas;
+        ZeroAllowanceCheck[] zeroAllowances;
+        AaveHealthCheck[] aaveHealthChecks;
+        CompoundLiquidityCheck[] compoundLiquidityChecks;
+        DebtTokenCapCheck[] debtTokenCaps;
+    }
+
+    // -------------------------------------------------------------------------
+    // Batch-Start Balance Snapshot (EIP-1153 transient storage, DD-19)
+    // -------------------------------------------------------------------------
+
+    /// @notice Records the native ETH (`token == address(0)`) or ERC-20 balances of `account` in
+    ///         transient storage under `(msg.sender, account, token)`.
+    /// @dev Must be a CALL (`TSTORE` reverts under STATICCALL). A balance of `type(uint256).max`
+    ///      cannot be recorded and reverts with `SnapshotBalanceTooLarge`. The key is the caller,
+    ///      so only the account's own executor may call it: through a shared router, anyone else
+    ///      in the transaction could take a snapshot under the same key.
+    function snapshotBalances(address account, address[] calldata tokens) external {
+        uint256 len = tokens.length;
+        for (uint256 i = 0; i < len;) {
+            address token = tokens[i];
+            _storeSnapshot(account, token, _balanceOf(token, account));
+            unchecked {
+                ++i;
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -254,6 +327,19 @@ contract HpmPostConditionGuard {
         _checkBalanceDeltas(checks);
     }
 
+    /// @notice Enforces ETH or ERC-20 spend caps relative to the caller's snapshot (DD-19).
+    function assertSnapshotMaxSpends(SnapshotMaxSpendCheck[] calldata checks) external view {
+        _checkSnapshotMaxSpends(checks);
+    }
+
+    /// @notice Enforces ETH or ERC-20 balance deltas relative to the caller's snapshot (DD-19).
+    function assertSnapshotBalanceDeltas(SnapshotBalanceDeltaCheck[] calldata checks)
+        external
+        view
+    {
+        _checkSnapshotBalanceDeltas(checks);
+    }
+
     /// @notice Enforces zero residual ERC-20 allowances after execution (TM-15).
     function assertZeroAllowances(ZeroAllowanceCheck[] calldata checks) external view {
         _checkZeroAllowances(checks);
@@ -279,6 +365,25 @@ contract HpmPostConditionGuard {
         _checkBalanceFloors(bundle.balanceFloors);
         _checkMaxSpends(bundle.maxSpends);
         _checkBalanceDeltas(bundle.balanceDeltas);
+        _checkZeroAllowances(bundle.zeroAllowances);
+        _checkAaveHealth(bundle.aaveHealthChecks);
+        _checkCompoundLiquidity(bundle.compoundLiquidityChecks);
+        _checkDebtTokenCaps(bundle.debtTokenCaps);
+    }
+
+    /// @notice Atomically enforces every post-condition of a batch opened by `snapshotBalances`,
+    ///         measuring spend and delta bounds from the caller's snapshot (DD-19).
+    function assertSnapshotPostConditions(SnapshotPostConditionBundle calldata bundle)
+        external
+        view
+    {
+        _checkDeadline(bundle.deadline);
+        _checkCodehashes(bundle.codeChecks);
+        _checkBeacons(bundle.beaconChecks);
+        _checkDiamondFacets(bundle.diamondChecks);
+        _checkBalanceFloors(bundle.balanceFloors);
+        _checkSnapshotMaxSpends(bundle.snapshotMaxSpends);
+        _checkSnapshotBalanceDeltas(bundle.snapshotBalanceDeltas);
         _checkZeroAllowances(bundle.zeroAllowances);
         _checkAaveHealth(bundle.aaveHealthChecks);
         _checkCompoundLiquidity(bundle.compoundLiquidityChecks);
@@ -429,15 +534,35 @@ contract HpmPostConditionGuard {
         uint256 len = checks.length;
         for (uint256 i = 0; i < len;) {
             MaxSpendCheck calldata chk = checks[i];
-            uint256 postBal = _balanceOf(chk.token, chk.account);
-            if (postBal < chk.preBalance) {
-                uint256 actualSpend = chk.preBalance - postBal;
-                if (actualSpend > chk.maxSpend) {
-                    revert MaxSpendExceeded(chk.token, chk.account, chk.maxSpend, actualSpend);
-                }
-            }
+            _assertMaxSpend(chk.token, chk.account, chk.preBalance, chk.maxSpend);
             unchecked {
                 ++i;
+            }
+        }
+    }
+
+    function _checkSnapshotMaxSpends(SnapshotMaxSpendCheck[] calldata checks) internal view {
+        uint256 len = checks.length;
+        for (uint256 i = 0; i < len;) {
+            SnapshotMaxSpendCheck calldata chk = checks[i];
+            _assertMaxSpend(
+                chk.token, chk.account, _loadSnapshot(chk.account, chk.token), chk.maxSpend
+            );
+            unchecked {
+                ++i;
+            }
+        }
+    }
+
+    function _assertMaxSpend(address token, address account, uint256 preBalance, uint256 maxSpend)
+        internal
+        view
+    {
+        uint256 postBal = _balanceOf(token, account);
+        if (postBal < preBalance) {
+            uint256 actualSpend = preBalance - postBal;
+            if (actualSpend > maxSpend) {
+                revert MaxSpendExceeded(token, account, maxSpend, actualSpend);
             }
         }
     }
@@ -446,28 +571,60 @@ contract HpmPostConditionGuard {
         uint256 len = checks.length;
         for (uint256 i = 0; i < len;) {
             BalanceDeltaCheck calldata chk = checks[i];
-            if (chk.minIncrease > 0 && chk.maxDecrease > 0) {
-                revert InvalidDeltaBounds(chk.token, chk.account, chk.minIncrease, chk.maxDecrease);
-            }
-            uint256 postBal = _balanceOf(chk.token, chk.account);
-            if (postBal >= chk.preBalance) {
-                uint256 actualIncrease = postBal - chk.preBalance;
-                if (actualIncrease < chk.minIncrease) {
-                    revert MinDeltaNotMet(chk.token, chk.account, chk.minIncrease, actualIncrease);
-                }
-            } else {
-                if (chk.minIncrease > 0) {
-                    revert BalanceDecreasedWhenGainRequired(
-                        chk.token, chk.account, chk.preBalance, postBal, chk.minIncrease
-                    );
-                }
-                uint256 actualSpend = chk.preBalance - postBal;
-                if (actualSpend > chk.maxDecrease) {
-                    revert MaxSpendExceeded(chk.token, chk.account, chk.maxDecrease, actualSpend);
-                }
-            }
+            _assertBalanceDelta(
+                chk.token, chk.account, chk.preBalance, chk.minIncrease, chk.maxDecrease
+            );
             unchecked {
                 ++i;
+            }
+        }
+    }
+
+    function _checkSnapshotBalanceDeltas(SnapshotBalanceDeltaCheck[] calldata checks)
+        internal
+        view
+    {
+        uint256 len = checks.length;
+        for (uint256 i = 0; i < len;) {
+            SnapshotBalanceDeltaCheck calldata chk = checks[i];
+            _assertBalanceDelta(
+                chk.token,
+                chk.account,
+                _loadSnapshot(chk.account, chk.token),
+                chk.minIncrease,
+                chk.maxDecrease
+            );
+            unchecked {
+                ++i;
+            }
+        }
+    }
+
+    function _assertBalanceDelta(
+        address token,
+        address account,
+        uint256 preBalance,
+        uint256 minIncrease,
+        uint256 maxDecrease
+    ) internal view {
+        if (minIncrease > 0 && maxDecrease > 0) {
+            revert InvalidDeltaBounds(token, account, minIncrease, maxDecrease);
+        }
+        uint256 postBal = _balanceOf(token, account);
+        if (postBal >= preBalance) {
+            uint256 actualIncrease = postBal - preBalance;
+            if (actualIncrease < minIncrease) {
+                revert MinDeltaNotMet(token, account, minIncrease, actualIncrease);
+            }
+        } else {
+            if (minIncrease > 0) {
+                revert BalanceDecreasedWhenGainRequired(
+                    token, account, preBalance, postBal, minIncrease
+                );
+            }
+            uint256 actualSpend = preBalance - postBal;
+            if (actualSpend > maxDecrease) {
+                revert MaxSpendExceeded(token, account, maxDecrease, actualSpend);
             }
         }
     }
@@ -559,5 +716,46 @@ contract HpmPostConditionGuard {
             revert ZeroAddressNotAllowed();
         }
         return token == address(0) ? account.balance : IERC20View(token).balanceOf(account);
+    }
+
+    // -------------------------------------------------------------------------
+    // Transient Snapshot Slots (EIP-1153)
+    // -------------------------------------------------------------------------
+
+    /// @dev Transient slot of the snapshot of `(caller, account, token)`.
+    function _snapshotSlot(address caller, address account, address token)
+        internal
+        pure
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(caller, account, token));
+    }
+
+    /// @dev Stores `balance + 1`, so an empty slot (zero) always means "no snapshot"; the one
+    ///      balance that has no successor cannot be recorded.
+    function _storeSnapshot(address account, address token, uint256 balance) internal {
+        if (balance >= type(uint256).max) {
+            revert SnapshotBalanceTooLarge(token, account);
+        }
+        bytes32 slot = _snapshotSlot(msg.sender, account, token);
+        uint256 stored = balance + 1;
+        assembly ("memory-safe") {
+            tstore(slot, stored)
+        }
+    }
+
+    /// @dev Loads the caller's snapshot of `(account, token)`, reverting when none was taken.
+    function _loadSnapshot(address account, address token) internal view returns (uint256) {
+        bytes32 slot = _snapshotSlot(msg.sender, account, token);
+        uint256 stored;
+        assembly ("memory-safe") {
+            stored := tload(slot)
+        }
+        if (stored == 0) {
+            revert SnapshotMissing(msg.sender, token, account);
+        }
+        unchecked {
+            return stored - 1;
+        }
     }
 }

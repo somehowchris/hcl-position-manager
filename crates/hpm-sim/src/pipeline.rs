@@ -5,14 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_eips::eip2930::AccessList;
 use alloy_evm::{EthEvmFactory, Evm, EvmFactory};
-use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Log, TxKind, U256, b256, keccak256};
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Log, TxKind, U256, keccak256};
 use alloy_sol_types::{SolCall, sol};
 use base_common_evm::{BaseEvmFactory, BaseHaltReason};
 use hpm_domain::{
     AnomalyAlert, ApprovalDeltaDto, AssetId, CanonicalWriter, Chain, DiagCode, DualValuation,
     ExecutionId, ExecutionTarget, FrictionBreakdown, GasBreakdown, InefficiencyStatus, PlanId,
-    RiskMandate, SCHEMA_VERSION, SimulationCertificate, SimulationReport, StateDiffSummary,
-    TokenDeltaDto, ValuationCompleteness, ValuationOutcome,
+    ProtocolArchetype, RiskMandate, SCHEMA_VERSION, SimulationCertificate, SimulationReport,
+    StateDiffSummary, TokenDeltaDto, ValuationCompleteness, ValuationOutcome,
 };
 use hpm_execution_ir::{
     LoweredBundle, LoweredPayload, Multicall3Call, PostConditionCommitment, SealedCodePin,
@@ -261,13 +261,15 @@ pub enum ProtocolHealthProbe {
 }
 
 /// Canonical runtime bytecode `keccak256` of the compiled `contracts/src/HpmPostConditionGuard.sol`
-/// contract (`FC-10` / `B3`).
+/// contract (`FC-10` / `B3`): a re-export of
+/// `hpm_execution_ir::guard_artifact::CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`, the one guard
+/// artifact (design §11.5), kept for existing `hpm_sim::` users.
 ///
-/// Used as the default trusted guard bytecode pin whenever `req.registry` does not contain an
-/// explicit verified `HpmPostConditionGuard` manifest entry for `pc.guard_address`, preventing
-/// arbitrary bundle-supplied dummy contracts from spoofing post-condition verification.
-pub const CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH: B256 =
-    b256!("079b99a814f974a7934fa48e21628c9e3cb60534ebe22b2609d9b96530042296");
+/// Used as the default trusted guard bytecode pin whenever `req.registry` pins no non-proxy
+/// `ProtocolArchetype::PostConditionGuard` entry at `(chain, pc.guard_address)` (see
+/// `resolve_trusted_guard_codehash`), preventing arbitrary bundle-supplied dummy contracts from
+/// spoofing post-condition verification.
+pub use hpm_execution_ir::guard_artifact::CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH;
 
 /// Pre-state contract/proxy verification descriptor executed in Step 1 (`FC-02`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2093,26 +2095,26 @@ fn verify_postcondition_terminal_index(
 
 /// Resolves the canonical trusted `HpmPostConditionGuard` runtime codehash (`FC-10` / `B3`).
 ///
-/// Prefers an explicit verified non-proxy `HpmPostConditionGuard` entry in `req.registry` at
-/// `(chain_id, guard_address)`, falling back to [`CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`].
-/// Never trusts an arbitrary bundle-supplied dummy bytecode hash!
+/// Prefers the manifest's non-proxy `ProtocolArchetype::PostConditionGuard` entry at
+/// `(chain_id, guard_address)` (matched by archetype, never by id, design §5.9), falling back to
+/// [`CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`]. Never trusts an arbitrary bundle-supplied
+/// dummy bytecode hash!
 fn resolve_trusted_guard_codehash(
-    req: &SimulationRequest<'_>,
+    registry: Option<&ContractRegistry>,
     chain_id: hpm_domain::ChainId,
     guard_address: Address,
 ) -> B256 {
-    if let Some(registry) = req.registry
-        && let Some(entry) = registry.get_by_address(chain_id, guard_address)
-        && entry.proxy_kind == hpm_registry::ProxyKind::None
-        && !entry.codehash.is_zero()
-        && entry.codehash != revm::primitives::KECCAK_EMPTY
-    {
-        let lower = entry.id.as_str().to_ascii_lowercase();
-        if lower.contains("post_condition_guard") || lower.contains("postconditionguard") {
-            return entry.codehash;
-        }
-    }
-    CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH
+    registry
+        .and_then(|r| r.get_by_address(chain_id, guard_address))
+        .filter(|entry| {
+            entry.archetype == ProtocolArchetype::PostConditionGuard
+                && entry.proxy_kind == hpm_registry::ProxyKind::None
+                && !entry.codehash.is_zero()
+                && entry.codehash != revm::primitives::KECCAK_EMPTY
+        })
+        .map_or(CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, |entry| {
+            entry.codehash
+        })
 }
 
 fn verify_mandatory_postcondition_guard(
@@ -2160,7 +2162,7 @@ fn verify_mandatory_postcondition_guard(
         );
     }
     let trusted_guard_hash =
-        resolve_trusted_guard_codehash(req, bundle.chain.chain_id(), pc.guard_address);
+        resolve_trusted_guard_codehash(req.registry, bundle.chain.chain_id(), pc.guard_address);
     let expected_guard_hash = bundle
         .verified_codehashes
         .get(&pc.guard_address)
@@ -4456,5 +4458,124 @@ mod dual_valuation_honesty_tests {
         assert_eq!(dv.inefficiency_gap_bps, Some(30));
         assert_eq!(dv.status, InefficiencyStatus::Nominal);
         assert_eq!(dv.completeness, ValuationCompleteness::Complete);
+    }
+}
+
+#[cfg(test)]
+mod trusted_guard_tests {
+    use std::path::Path;
+
+    use alloy_primitives::{Address, B256, address, b256};
+    use hpm_domain::{Chain, ChainId};
+    use hpm_registry::{ContractRegistry, ManifestFile};
+
+    use super::{CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, resolve_trusted_guard_codehash};
+
+    const GUARD: Address = address!("1000000000000000000000000000000000000001");
+    const LOOKALIKE: Address = address!("2000000000000000000000000000000000000002");
+    const GUARD_HASH: B256 =
+        b256!("1111111111111111111111111111111111111111111111111111111111111111");
+    const LOOKALIKE_HASH: B256 =
+        b256!("2222222222222222222222222222222222222222222222222222222222222222");
+
+    fn entry(id: &str, archetype: &str, address: Address, codehash: B256) -> String {
+        format!(
+            r#"
+[[contracts]]
+id = "{id}"
+protocol = "test"
+version = "1"
+tier = 1
+archetype = "{archetype}"
+chain_id = 8453
+chain_name = "base"
+address = "{address}"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "fe2b039dbbc74093efa0b46b7d1d9826e4db2ba0a3c9f1645b63db218ae16d4a"
+abi_entries = 11
+abi_source = "test"
+codehash = "{codehash}"
+proxy_kind = "None"
+verified_at_block = 1
+verified_rpc = "test"
+source_repo = "test"
+"#,
+            address = address.to_checksum(None),
+        )
+    }
+
+    /// A guard whose id says nothing about guards, and a batcher whose id looks like one.
+    fn registry() -> ContractRegistry {
+        let toml = format!(
+            "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\n\
+             codehash_algorithm = \"keccak256\"\n\
+             verification_policy = \"rpc-only-codehash-plus-sourcify-abi\"\n\
+             standards = []\nverified_blocks = {{}}\n{}{}",
+            entry(
+                "first_party_assertions_base",
+                "PostConditionGuard",
+                GUARD,
+                GUARD_HASH
+            ),
+            entry(
+                "hpm_post_condition_guard_lookalike_base",
+                "ExecutionBatcher",
+                LOOKALIKE,
+                LOOKALIKE_HASH
+            ),
+        );
+        let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        ContractRegistry::from_manifest(&contracts, &ManifestFile::from_toml_str(&toml).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn trusted_guard_codehash_is_resolved_by_archetype_not_by_id() {
+        let registry = registry();
+        let base = Chain::Base.chain_id();
+        assert_eq!(
+            resolve_trusted_guard_codehash(Some(&registry), base, GUARD),
+            GUARD_HASH,
+            "a PostConditionGuard entry is trusted whatever its id"
+        );
+        assert_eq!(
+            resolve_trusted_guard_codehash(Some(&registry), base, LOOKALIKE),
+            CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+            "an id that names a guard does not make an entry one"
+        );
+    }
+
+    #[test]
+    fn trusted_guard_codehash_falls_back_to_the_artifact() {
+        let registry = registry();
+        assert_eq!(
+            resolve_trusted_guard_codehash(Some(&registry), ChainId(1), GUARD),
+            CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+            "no entry on that chain"
+        );
+        assert_eq!(
+            resolve_trusted_guard_codehash(None, Chain::Base.chain_id(), GUARD),
+            CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+            "no registry"
+        );
+    }
+
+    #[test]
+    fn trusted_guard_codehash_of_the_workspace_manifest_is_the_artifact() {
+        let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let registry = ContractRegistry::load_from_dir(&contracts).unwrap();
+        let guards: Vec<_> = registry
+            .iter_contracts()
+            .filter(|c| c.archetype == hpm_domain::ProtocolArchetype::PostConditionGuard)
+            .collect();
+        assert!(!guards.is_empty(), "the manifest pins the guard");
+        for guard in guards {
+            assert_eq!(
+                resolve_trusted_guard_codehash(Some(&registry), guard.chain_id, guard.address),
+                CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+                "{}",
+                guard.id
+            );
+        }
     }
 }
