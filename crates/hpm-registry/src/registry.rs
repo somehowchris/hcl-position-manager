@@ -370,6 +370,17 @@ impl VerifiedContract {
                 }
                 Ok(ProxyVerificationMode::Eip2535Diamond { selector_facets })
             }
+            ProxyKind::NativePrecompile => ProxyVerificationMode::native_precompile_at(
+                self.address,
+            )
+            .ok_or_else(|| RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: self.address,
+                detail: format!(
+                    "manifest native precompile {} is at an address where the node runs no precompile",
+                    self.id
+                ),
+            }),
         }
     }
 
@@ -459,6 +470,11 @@ impl VerifiedContract {
                         ),
                     });
                 }
+                Ok(())
+            }
+            (ProxyKind::NativePrecompile, ProxyVerificationMode::NativePrecompile { class })
+                if class.contains(self.address) =>
+            {
                 Ok(())
             }
             (manifest_kind, other) => Err(RegistryError::VerificationFailed {

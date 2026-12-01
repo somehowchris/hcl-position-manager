@@ -15,6 +15,7 @@ use hpm_domain::{
     MetamorphicPolicy, SourceSpan,
 };
 use hpm_execution_ir::IrType;
+use hpm_registry::verify::PrecompileClass;
 use hpm_registry::{
     ContractRegistry, DiamondFacetPin, ProxyKind, ProxyVerificationMode, extract_eip7702_delegate,
     is_empty_or_zero_codehash, scan_evm_bytecode_for_selfdestruct,
@@ -858,6 +859,10 @@ const fn proxy_mode_for_kind(kind: ProxyKind, impl_hash: B256) -> ProxyVerificat
         ProxyKind::Eip2535Diamond => ProxyVerificationMode::Eip2535Diamond {
             selector_facets: Vec::new(),
         },
+        // B20 is the only precompile class; `verify_live_contract` checks the address belongs to it.
+        ProxyKind::NativePrecompile => ProxyVerificationMode::NativePrecompile {
+            class: PrecompileClass::B20,
+        },
     }
 }
 
@@ -894,6 +899,7 @@ const fn proxy_mode_kind_and_hash(
         ProxyVerificationMode::Eip7702DelegatedEoa {
             expected_delegate_codehash,
         } => (None, Some(*expected_delegate_codehash)),
+        ProxyVerificationMode::NativePrecompile { .. } => (Some(ProxyKind::NativePrecompile), None),
     }
 }
 
@@ -1778,6 +1784,11 @@ fn write_proxy_canonical(w: &mut CanonicalWriter, mode: &ProxyVerificationMode) 
             expected_delegate_codehash,
         } => {
             w.write_u8(7).write_b256(*expected_delegate_codehash);
+        }
+        ProxyVerificationMode::NativePrecompile { class } => {
+            w.write_u8(8).write_u8(match class {
+                PrecompileClass::B20 => 0,
+            });
         }
     }
 }

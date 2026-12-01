@@ -1415,5 +1415,17 @@ fn build_sealed_proxy_expectation(
             }),
             _ => Ok(None),
         },
+        // A schema-1.x sealed pin has no native-precompile expectation; refuse like a diamond
+        // without facets rather than seal it as plain code.
+        ProxyKind::NativePrecompile if mode == PinDiamondMode::FailClosed => {
+            Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: format!(
+                    "native precompile {} has no schema-1.x sealed code pin (FC-02)",
+                    verified.address
+                ),
+            })
+        }
+        ProxyKind::NativePrecompile => Ok(None),
     }
 }

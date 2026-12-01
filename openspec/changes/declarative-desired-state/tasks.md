@@ -228,10 +228,10 @@ Branch `feat/ds-10-aero-facts` · lane PROOF · requires PR-05 only to develop (
 
 Branch `feat/ds-11-makina-pins` · lane PINS · requires PR-07 · ≈2,000 lines plus one ABI · fork proof: `manifest_live_pins` (rerun) · parallel: 11.1 ∥ 11.2.
 
-- [ ] 11.1 **Makina Base entries.** Owns `contracts/manifest.{toml,json}`, `contracts/abis/makina/SanctionsList.json` (new). In: Appendix A.5; §5.11. Deps: PR-07.
+- [x] 11.1 **Makina Base entries.** Owns `contracts/manifest.{toml,json}`, `contracts/abis/makina/SanctionsList.json` (new). In: Appendix A.5; §5.11. Deps: PR-07.
   Tests: registry load; existing Makina ABIs selector-checked against Base code (87/87, 12/12, 36/36, 52/52). Verify: `cargo run --locked -p xtask -- verify-contracts`; `G-FORK(manifest_live_pins)`; `G-DOCS`.
   Done: seven machines, depositors and redeemers as `Eip1967Beacon` with beacon and implementation codehashes, seven share tokens, the sanctions oracle; tokens are not added (they are pinned by `precompile("b20")`).
-- [ ] 11.2 **`ProxyKind::NativePrecompile`.** Owns `crates/hpm-registry/src/verify.rs`. In: §5.11; Appendix A.2 (code `0xef`). Deps: —.
+- [x] 11.2 **`ProxyKind::NativePrecompile`.** Owns `crates/hpm-registry/src/verify.rs`. In: §5.11; Appendix A.2 (code `0xef`). Deps: —.
   Tests: code exactly `0xef` with the `0xb2…` prefix passes; any other code or prefix fails. Verify: `cargo nextest run -p hpm-registry --locked`.
   Done: closed match, no new `_ =>` arm.
 

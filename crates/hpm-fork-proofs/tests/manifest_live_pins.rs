@@ -357,7 +357,9 @@ async fn observe(
         rpc.eth_call_pinned(header, target, Bytes::copy_from_slice(&selector))
     };
     let (implementation, unitroller_slot2, beacon) = match entry.proxy_kind {
-        ProxyKind::None | ProxyKind::Eip2535Diamond => (None, None, None),
+        ProxyKind::None | ProxyKind::Eip2535Diamond | ProxyKind::NativePrecompile => {
+            (None, None, None)
+        }
         ProxyKind::Eip1967 => (
             Some(word_address(slot(EIP1967_IMPLEMENTATION_SLOT).await?)?),
             None,
