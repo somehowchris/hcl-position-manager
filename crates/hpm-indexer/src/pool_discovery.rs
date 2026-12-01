@@ -11,7 +11,7 @@
 //! - Batched pinned `Multicall3` ERC-20 `decimals()` metadata resolution and chain hub-token
 //!   classification.
 //! - Non-zero CLMM active tick-bitmap windows (`DEFAULT_ACTIVE_TICK_WINDOW_WORDS`) and
-//!   deterministic per-pool fee caps ready for [`HydrationStrictness::FailClosed`].
+//!   deterministic per-pool fee caps ready for [`crate::HydrationStrictness::FailClosed`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
