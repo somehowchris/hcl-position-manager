@@ -179,7 +179,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     await expect(page.locator('[data-testid^="scenario-"]')).toHaveCount(0);
 
     // 2. Navigate to LIVE /score: SSR-first ADR-025 catalog (>=37 modules incl. v2 providers) + honest "Not yet compiled" state + Geist Mono CodeMirror
-    const protocolsResp = await page.request.get(`${baseUrl}/api/hpm/v1/protocols`);
+    const protocolsResp = await page.request.get("/api/hpm/v1/protocols");
     expect(protocolsResp.ok(), "live /api/hpm/v1/protocols must return 200").toBe(true);
     const protocolsBody = (await protocolsResp.json()) as {
       modules?: readonly { id: string; kind: string }[];
