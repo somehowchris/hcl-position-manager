@@ -50,7 +50,7 @@
       "file": "07-score-editor-catalog.json",
       "scenario": "Score Editor ADR-025 35-module protocol catalog, 58+ protocols, compiled 4-layer strategy & diagnostics",
       "bytes": 124773,
-      "sha256": "65d4185755b1da0e5cecc507d63ef438dd9603e8067c83030ff9530592c5d3f3"
+      "sha256": "54e26efafe741ba8c30c68b67879cd1d9cdb912d75525bf317afbc5758591b46"
     },
     {
       "file": "08-empty-onboarding.json",

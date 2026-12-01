@@ -449,7 +449,7 @@
           ],
           "env": null,
           "global": false,
-          "help": "Target chain (`base`, `mainnet`, `optimism`, or `arbitrum`)",
+          "help": "Target chain (`mainnet`, `base`, `optimism`, or `arbitrum`)",
           "id": "chain",
           "long": "--chain",
           "positional": false,
