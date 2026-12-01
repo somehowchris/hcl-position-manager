@@ -86,6 +86,14 @@ pub struct CompiledContract {
     pub abi: Arc<JsonAbi>,
     /// Bound proxy verification policy.
     pub proxy_mode: ProxyVerificationMode,
+    /// Optional manifest-pinned implementation address (Mode C proxies).
+    pub implementation_address: Option<Address>,
+    /// Optional manifest-pinned EIP-1967 beacon address (Mode C `Eip1967Beacon` proxies).
+    pub beacon_address: Option<Address>,
+    /// Optional manifest-pinned EIP-1967 beacon runtime codehash (Mode C `Eip1967Beacon` proxies).
+    pub beacon_codehash: Option<B256>,
+    /// Optional first block of an ERC-721 collection holding bound resources (DD-45).
+    pub first_block: Option<u64>,
     /// Canonical domain-separated commitment digest recorded in `ProgramIr::contract_digests`.
     pub commitment_digest: B256,
     /// Declaration source span.
@@ -195,15 +203,26 @@ pub(crate) fn compile_contract_block(
 
     let (chain, address) = (chain?, address?);
 
-    let (source, abi, proxy_mode) = if has_mode_a {
-        resolve_mode_a(arena, block, alias, chain, address, scope, ctx, diagnostics)?
+    let (source, abi, proxy_mode, manifest_meta) = if has_mode_a {
+        let (s, a, p) =
+            resolve_mode_a(arena, block, alias, chain, address, scope, ctx, diagnostics)?;
+        (s, a, p, ManifestPinMetadata::default())
     } else if has_mode_b {
-        resolve_mode_b(arena, block, alias, chain, address, scope, ctx, diagnostics)?
+        let (s, a, p) =
+            resolve_mode_b(arena, block, alias, chain, address, scope, ctx, diagnostics)?;
+        (s, a, p, ManifestPinMetadata::default())
     } else {
         resolve_mode_c(arena, block, alias, chain, address, scope, ctx, diagnostics)?
     };
 
-    let commitment_digest = compute_contract_commitment(alias, chain, address, &source);
+    let commitment_digest = compute_contract_commitment(
+        alias,
+        chain,
+        address,
+        &source,
+        manifest_meta.beacon_address,
+        manifest_meta.beacon_codehash,
+    );
 
     Some(CompiledContract {
         alias: alias.to_owned(),
@@ -212,9 +231,22 @@ pub(crate) fn compile_contract_block(
         source,
         abi,
         proxy_mode,
+        implementation_address: manifest_meta.implementation_address,
+        beacon_address: manifest_meta.beacon_address,
+        beacon_codehash: manifest_meta.beacon_codehash,
+        first_block: manifest_meta.first_block,
         commitment_digest,
         span: block.span,
     })
+}
+
+/// Optional Mode-C manifest metadata carried onto [`CompiledContract`].
+#[derive(Clone, Copy, Debug, Default)]
+struct ManifestPinMetadata {
+    implementation_address: Option<Address>,
+    beacon_address: Option<Address>,
+    beacon_codehash: Option<B256>,
+    first_block: Option<u64>,
 }
 
 fn reject_mutually_exclusive(
@@ -763,7 +795,12 @@ fn resolve_mode_c(
     scope: EvalScope<'_>,
     ctx: &ContractResolveCtx<'_>,
     diagnostics: &mut DiagnosticEnvelope,
-) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
+) -> Option<(
+    ContractSource,
+    Arc<JsonAbi>,
+    ProxyVerificationMode,
+    ManifestPinMetadata,
+)> {
     let (contract_id, verified, abi_arc) =
         lookup_manifest_contract(arena, block, alias, scope, ctx.registry, diagnostics)?;
     let ref_id_str = contract_id.as_str();
@@ -846,7 +883,13 @@ fn resolve_mode_c(
         expected_codehash,
         proxy_mode: proxy_mode.clone(),
     };
-    Some((source, abi_arc, proxy_mode))
+    let manifest_meta = ManifestPinMetadata {
+        implementation_address: verified.implementation,
+        beacon_address: verified.beacon_address,
+        beacon_codehash: verified.beacon_codehash,
+        first_block: verified.first_block,
+    };
+    Some((source, abi_arc, proxy_mode, manifest_meta))
 }
 
 #[expect(
@@ -1840,6 +1883,8 @@ fn compute_contract_commitment(
     chain: Chain,
     address: Address,
     source: &ContractSource,
+    beacon_address: Option<Address>,
+    beacon_codehash: Option<B256>,
 ) -> B256 {
     let mut w = CanonicalWriter::new("hpm.dev/v1/contract-commitment");
     w.write_str(alias)
@@ -1881,6 +1926,18 @@ fn compute_contract_commitment(
                 .write_str(contract_id.as_str())
                 .write_b256(*expected_codehash);
             write_proxy_canonical(&mut w, proxy_mode);
+            if beacon_address.is_some() || beacon_codehash.is_some() {
+                if let Some(addr) = beacon_address {
+                    w.write_u8(1).write_address(addr);
+                } else {
+                    w.write_u8(0);
+                }
+                if let Some(ch) = beacon_codehash {
+                    w.write_u8(1).write_b256(ch);
+                } else {
+                    w.write_u8(0);
+                }
+            }
         }
     }
     w.finalize()
