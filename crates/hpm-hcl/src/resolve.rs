@@ -1,0 +1,1066 @@
+//! Sans-IO transition resolver for schema-2.0.0 strategies (design §5.1 "Resolution").
+//!
+//! [`TransitionResolver`] takes pre-route [`TransitionRequest`]s from `hpm-flow`, runs any
+//! action `quote` reads whose inputs are already known at the pinned block, and resolves each
+//! transition's `consumes` (preserving bucket references and [`AmountSource`]), `yields`,
+//! `approvals`, early `preconditions`, `gate`, `followed_by`, `completion`, `reversibility`,
+//! and `gas_hint`.
+//!
+//! Zero I/O, zero `tokio`, zero `dyn`, zero `unsafe`.
+
+#![deny(clippy::arithmetic_side_effects)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use alloy_primitives::{Address, U256};
+use hpm_domain::{
+    BlockRef, Bps, Chain, ContractId, DiagCode, MandateV2, MetamorphicPolicy, ResourceAddress,
+    UnavailableReason,
+};
+use hpm_execution_ir::model::{
+    AmountSource, ApprovalSpec, AttrKind, AttrName, BucketId, ChangeReason, CodeIdentity,
+    DesiredResource, Enforced, FlowAmount, FlowSpec, GateOutcome, Observed, ObservedState,
+    PreconditionOutcome, ReadBatch, ReadCall, ReadCallId, ReadEntry, ReadOutcome, ReadResult,
+    ReadValues, ReceiptRules, RecipeHandle, RequestQuantity, ResolvedTransition,
+    ResourceObservation, TransitionKey, TransitionRequest, YieldAsset, YieldSpec,
+};
+
+use crate::observe::{
+    ActionScopeCtx, asset_address, build_contract_maps, collect_provider_call_quote_deps,
+    copy_attr_name, copy_read_map, copy_transition_key, copy_type_ref, decode_call_outcome,
+    desired_attrs_to_recipe, expr_uses_plan_var, holder_address, prepare_provider_call,
+    primary_observed_quantity, read_entry_unavailable_reason, recipe_error_to_unavailable,
+    validate_and_dedup_results, verify_call_pin,
+};
+use crate::provider::{CompiledProvider, CompiledResource, ProviderAction, YieldEnforcementMode};
+use crate::recipe::{
+    Node, PlanValues, PlanVar, RecipeError, RecipeValue, Scope, Slot, TypedExpr, eval,
+};
+use crate::v2::CompiledStrategy;
+
+/// Error returned by [`TransitionResolver`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed transition resolver error taxonomy"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ResolveError {
+    /// Strategy does not declare exactly one risk mandate (`E5050`).
+    #[error("desired-state strategy must declare exactly one risk_mandate")]
+    MissingMandate,
+    /// Transition request targets an undeclared desired resource (`E2100`).
+    #[error("unknown desired resource `{address}`")]
+    UnknownResource {
+        /// Requested resource address.
+        address: ResourceAddress,
+    },
+    /// Resource references a provider type absent from the library (`E2100`).
+    #[error("unknown resource type `{resource}` from `{module_source}`")]
+    UnknownResourceType {
+        /// Module source path.
+        module_source: String,
+        /// Resource name.
+        resource: String,
+    },
+    /// Resource references an undeclared account (`E2102`).
+    #[error("resource `{address}` references unknown account `{account}`")]
+    MissingAccount {
+        /// Resource address.
+        address: ResourceAddress,
+        /// Missing account label.
+        account: String,
+    },
+    /// Provider resource does not declare the requested action (`E2100`).
+    #[error("resource `{address}` declares no `{action:?}` action on {chain}")]
+    UnknownAction {
+        /// Resource address.
+        address: ResourceAddress,
+        /// Chain of the resource.
+        chain: Chain,
+        /// Requested transition key.
+        action: TransitionKey,
+    },
+    /// Observed state lacks either the chain observation or the resource observation (`E6001`).
+    #[error("missing observation for `{address}` on {chain}")]
+    MissingObservation {
+        /// Resource address.
+        address: ResourceAddress,
+        /// Chain of the resource.
+        chain: Chain,
+    },
+    /// [`TransitionResolver::ingest`] called when no batch was in flight (`E6100`).
+    #[error("cannot ingest read results when no quote batch is in flight")]
+    UnexpectedIngest,
+    /// Ingested result carried an unknown [`ReadCallId`] (`E6100`).
+    #[error("read result {id} was not requested in the active quote batch")]
+    UnexpectedReadResult {
+        /// Unexpected read call id.
+        id: ReadCallId,
+    },
+    /// Active quote batch contained a read id omitted from ingested results (`E6100`).
+    #[error("missing read result for {id} in active quote batch")]
+    MissingReadResult {
+        /// Missing read call id.
+        id: ReadCallId,
+    },
+    /// Conflicting duplicate outcomes for the same [`ReadCallId`] (`E6100`).
+    #[error("conflicting duplicate read results for {id}")]
+    InconsistentReadResult {
+        /// Conflicting read call id.
+        id: ReadCallId,
+    },
+    /// [`TransitionResolver::finish`] called while quote batches remain (`E6001`).
+    #[error("transition resolver still has pending quote batches")]
+    Incomplete,
+    /// Recipe evaluation failed while resolving the transition.
+    #[error(transparent)]
+    Recipe(#[from] RecipeError),
+    /// Evaluated recipe value had an unexpected runtime shape (`E3107`).
+    #[error("invalid resolved value for `{field}`")]
+    InvalidOutput {
+        /// Field name whose evaluated value did not match expected type.
+        field: &'static str,
+    },
+}
+
+impl ResolveError {
+    /// Stable diagnostic code for this error.
+    #[must_use]
+    pub const fn diag_code(&self) -> DiagCode {
+        match self {
+            Self::MissingMandate => DiagCode::E5050,
+            Self::UnknownResource { .. }
+            | Self::UnknownResourceType { .. }
+            | Self::UnknownAction { .. } => DiagCode::E2100,
+            Self::MissingAccount { .. } => DiagCode::E2102,
+            Self::MissingObservation { .. } | Self::Incomplete => DiagCode::E6001,
+            Self::UnexpectedIngest
+            | Self::UnexpectedReadResult { .. }
+            | Self::MissingReadResult { .. }
+            | Self::InconsistentReadResult { .. } => DiagCode::E6100,
+            Self::Recipe(err) => err.diag_code(),
+            Self::InvalidOutput { .. } => DiagCode::E3107,
+        }
+    }
+}
+
+/// Sans-IO session resolving [`TransitionRequest`]s against compiled provider actions.
+#[derive(Debug)]
+pub struct TransitionResolver<'a> {
+    obs: &'a ObservedState,
+    max_slippage_bps: Bps,
+    metamorphic: MetamorphicPolicy,
+    mandate_ok: bool,
+    ordered_chains: Vec<Chain>,
+    items: Vec<RequestItem<'a>>,
+    answered: BTreeMap<ReadCallId, ReadOutcome>,
+    verified_code: BTreeMap<(Chain, Address), CodeIdentity>,
+    in_flight: Option<InFlightQuoteBatch>,
+}
+
+#[derive(Debug)]
+struct InFlightQuoteBatch {
+    chain: Chain,
+    expected: BTreeSet<ReadCallId>,
+    entries: Vec<PendingQuoteEntry>,
+}
+
+#[derive(Debug)]
+struct PendingQuoteEntry {
+    item_idx: usize,
+    quote_idx: usize,
+    target: Address,
+    eth_call_id: ReadCallId,
+    code_call_id: Option<ReadCallId>,
+    impl_check: Option<(Address, ContractId, ReadCallId)>,
+}
+
+#[derive(Debug)]
+enum RequestItem<'a> {
+    Failed(ResolveError),
+    Active(Box<ActiveRequest<'a>>),
+}
+
+#[derive(Debug)]
+struct ActiveRequest<'a> {
+    request: TransitionRequest,
+    chain: Chain,
+    block: BlockRef,
+    holder: Address,
+    desired: &'a DesiredResource,
+    provider: &'a CompiledProvider,
+    resource: &'a CompiledResource,
+    action: &'a ProviderAction,
+    res_obs: &'a ResourceObservation,
+    attrs: BTreeMap<String, RecipeValue>,
+    contracts: BTreeMap<String, Address>,
+    deployments: BTreeMap<String, Address>,
+    plan: PlanValues,
+    resolved_quotes: BTreeMap<String, ReadEntry>,
+    remaining_quotes: Vec<usize>,
+    read_call_ids: BTreeMap<String, ReadCallId>,
+}
+
+impl<'a> TransitionResolver<'a> {
+    /// Builds a new sans-IO transition resolver for `reqs` at the observations' pinned blocks.
+    #[must_use]
+    pub fn new(
+        strategy: &'a CompiledStrategy,
+        obs: &'a ObservedState,
+        reqs: Vec<TransitionRequest>,
+        deadline: u64,
+    ) -> Self {
+        let mandate = strategy.mandate().ok();
+        let max_slippage_bps = mandate.map_or(Bps::ZERO, MandateV2::max_slippage_bps);
+        let metamorphic = if mandate.is_some_and(MandateV2::allow_metamorphic) {
+            MetamorphicPolicy::AllowExplicitlyWaived
+        } else {
+            MetamorphicPolicy::RejectSelfDestruct
+        };
+        let mandate_ok = mandate.is_some();
+
+        let mut chain_set = BTreeSet::new();
+        let mut items = Vec::with_capacity(reqs.len());
+
+        for req in reqs {
+            if !mandate_ok {
+                items.push(RequestItem::Failed(ResolveError::MissingMandate));
+                continue;
+            }
+            match build_active_request(strategy, obs, req, deadline) {
+                Ok(active) => {
+                    chain_set.insert(active.chain);
+                    items.push(RequestItem::Active(Box::new(active)));
+                }
+                Err(err) => items.push(RequestItem::Failed(err)),
+            }
+        }
+
+        let mut ordered_chains: Vec<Chain> = chain_set.into_iter().collect();
+        ordered_chains.sort_by_key(|c| c.chain_id().0);
+
+        Self {
+            obs,
+            max_slippage_bps,
+            metamorphic,
+            mandate_ok,
+            ordered_chains,
+            items,
+            answered: BTreeMap::new(),
+            verified_code: BTreeMap::new(),
+            in_flight: None,
+        }
+    }
+
+    /// Returns the next deduplicated [`ReadBatch`] for pre-route action quotes, or `None` when
+    /// no more quotes can be executed pre-route.
+    pub fn next_batch(&mut self) -> Option<ReadBatch> {
+        if self.in_flight.is_some() || !self.mandate_ok {
+            return None;
+        }
+        let chains_len = self.ordered_chains.len();
+        for idx in 0..chains_len {
+            let Some(&chain) = self.ordered_chains.get(idx) else {
+                break;
+            };
+            if let Some(batch) = self.plan_quote_batch_for_chain(chain) {
+                return Some(batch);
+            }
+        }
+        None
+    }
+
+    /// Ingests raw [`ReadResult`]s for the active quote batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResolveError`] on unexpected ingest, unknown/missing read ids, or conflicting
+    /// duplicate outcomes.
+    pub fn ingest(&mut self, results: Vec<ReadResult>) -> Result<(), ResolveError> {
+        let Some(batch) = self.in_flight.take() else {
+            return Err(ResolveError::UnexpectedIngest);
+        };
+        let ingested =
+            validate_and_dedup_results(&batch.expected, results).map_err(|err| match err {
+                crate::observe::ObserveError::UnexpectedReadResult { id } => {
+                    ResolveError::UnexpectedReadResult { id }
+                }
+                crate::observe::ObserveError::MissingReadResult { id } => {
+                    ResolveError::MissingReadResult { id }
+                }
+                crate::observe::ObserveError::InconsistentReadResult { id } => {
+                    ResolveError::InconsistentReadResult { id }
+                }
+                _ => ResolveError::UnexpectedIngest,
+            })?;
+        for (id, outcome) in ingested {
+            self.answered.insert(id, outcome);
+        }
+        self.apply_quote_entries(batch.chain, &batch.entries);
+        Ok(())
+    }
+
+    /// Consumes the resolver and returns one [`Result<ResolvedTransition, ResolveError>`] per
+    /// input request, in input order.
+    #[must_use]
+    pub fn finish(mut self) -> Vec<Result<ResolvedTransition, ResolveError>> {
+        if self.in_flight.is_some() || self.next_batch().is_some() {
+            return (0..self.items.len())
+                .map(|_| Err(ResolveError::Incomplete))
+                .collect();
+        }
+        let max_slippage_bps = self.max_slippage_bps;
+        self.items
+            .into_iter()
+            .map(|item| match item {
+                RequestItem::Failed(err) => Err(err),
+                RequestItem::Active(active) => resolve_active(*active, max_slippage_bps),
+            })
+            .collect()
+    }
+
+    fn plan_quote_batch_for_chain(&mut self, chain: Chain) -> Option<ReadBatch> {
+        let block = self.obs.block(chain).copied()?;
+        loop {
+            let mut batch_calls: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
+            let mut entries: Vec<PendingQuoteEntry> = Vec::new();
+            let mut resolved_inline = false;
+
+            for item_idx in 0..self.items.len() {
+                let Some(RequestItem::Active(active)) = self.items.get(item_idx) else {
+                    continue;
+                };
+                if active.chain != chain || active.remaining_quotes.is_empty() {
+                    continue;
+                }
+                let ready = collect_ready_pre_route_quotes(active);
+                if ready.is_empty() {
+                    continue;
+                }
+                for quote_idx in ready {
+                    self.schedule_quote(
+                        item_idx,
+                        quote_idx,
+                        chain,
+                        &mut batch_calls,
+                        &mut entries,
+                        &mut resolved_inline,
+                    );
+                }
+            }
+
+            if !batch_calls.is_empty() {
+                let expected: BTreeSet<ReadCallId> = batch_calls.keys().copied().collect();
+                let calls: Vec<ReadCall> = batch_calls.into_values().collect();
+                self.in_flight = Some(InFlightQuoteBatch {
+                    chain,
+                    expected,
+                    entries,
+                });
+                return Some(ReadBatch {
+                    chain,
+                    block,
+                    calls,
+                });
+            }
+
+            if !entries.is_empty() {
+                self.apply_quote_entries(chain, &entries);
+                resolved_inline = true;
+            }
+
+            if !resolved_inline {
+                return None;
+            }
+        }
+    }
+
+    fn schedule_quote(
+        &mut self,
+        item_idx: usize,
+        quote_idx: usize,
+        chain: Chain,
+        batch_calls: &mut BTreeMap<ReadCallId, ReadCall>,
+        entries: &mut Vec<PendingQuoteEntry>,
+        resolved_inline: &mut bool,
+    ) {
+        let Some(RequestItem::Active(active)) = self.items.get_mut(item_idx) else {
+            return;
+        };
+        let Some(quote_spec) = active.action.quotes.get(quote_idx) else {
+            return;
+        };
+        active.remaining_quotes.retain(|&idx| idx != quote_idx);
+
+        // If any quote dependency is already unavailable, propagate it immediately.
+        if let Some(reason) =
+            unavailable_quote_dependency(&quote_spec.call, &active.resolved_quotes)
+        {
+            active.resolved_quotes.insert(
+                String::from(quote_spec.name.as_str()),
+                ReadEntry::Single(Observed::Unavailable(reason)),
+            );
+            *resolved_inline = true;
+            return;
+        }
+
+        let quotes_val = ReadValues::from(copy_read_map(&active.resolved_quotes));
+        let ctx = ActionScopeCtx {
+            holder: active.holder,
+            block: &active.block,
+            max_slippage_bps: self.max_slippage_bps,
+            desired: active.desired,
+            attrs: &active.attrs,
+            contracts: &active.contracts,
+            deployments: &active.deployments,
+            reads: &active.res_obs.reads,
+            quotes: Some(&quotes_val),
+            vars: None,
+            plan: active.plan,
+        };
+        let scope = ctx.to_scope();
+        match prepare_provider_call(
+            &quote_spec.call,
+            active.provider,
+            chain,
+            &scope,
+            &active.res_obs.reads,
+            None,
+        ) {
+            Err(reason) => {
+                active.resolved_quotes.insert(
+                    String::from(quote_spec.name.as_str()),
+                    ReadEntry::Single(Observed::Unavailable(reason)),
+                );
+                *resolved_inline = true;
+            }
+            Ok(prep) => {
+                let already_pinned = self
+                    .obs
+                    .chains
+                    .get(&chain)
+                    .is_some_and(|co| co.code.contains_key(&prep.target))
+                    || self.verified_code.contains_key(&(chain, prep.target));
+
+                if !self.answered.contains_key(&prep.eth_call.id) {
+                    batch_calls.entry(prep.eth_call.id).or_insert(prep.eth_call);
+                }
+                let code_call_id = if !already_pinned && let Some(code_call) = prep.code_call {
+                    let id = code_call.id;
+                    if !self.answered.contains_key(&id) {
+                        batch_calls.entry(id).or_insert(code_call);
+                    }
+                    Some(id)
+                } else {
+                    None
+                };
+                let impl_check = if !already_pinned
+                    && let Some((impl_addr, impl_id, impl_code_call)) = prep.impl_code_call
+                {
+                    let id = impl_code_call.id;
+                    if !self.answered.contains_key(&id) {
+                        batch_calls.entry(id).or_insert(impl_code_call);
+                    }
+                    Some((impl_addr, impl_id, id))
+                } else {
+                    None
+                };
+
+                entries.push(PendingQuoteEntry {
+                    item_idx,
+                    quote_idx,
+                    target: prep.target,
+                    eth_call_id: prep.eth_call_id,
+                    code_call_id,
+                    impl_check,
+                });
+            }
+        }
+    }
+
+    fn apply_quote_entries(&mut self, chain: Chain, entries: &[PendingQuoteEntry]) {
+        for entry in entries {
+            let Some(RequestItem::Active(active)) = self.items.get_mut(entry.item_idx) else {
+                continue;
+            };
+            let Some(quote_spec) = active.action.quotes.get(entry.quote_idx) else {
+                continue;
+            };
+
+            let already_pinned = self
+                .obs
+                .chains
+                .get(&chain)
+                .is_some_and(|co| co.code.contains_key(&entry.target))
+                || self.verified_code.contains_key(&(chain, entry.target));
+
+            if !already_pinned {
+                let quotes_val = ReadValues::from(copy_read_map(&active.resolved_quotes));
+                let ctx = ActionScopeCtx {
+                    holder: active.holder,
+                    block: &active.block,
+                    max_slippage_bps: self.max_slippage_bps,
+                    desired: active.desired,
+                    attrs: &active.attrs,
+                    contracts: &active.contracts,
+                    deployments: &active.deployments,
+                    reads: &active.res_obs.reads,
+                    quotes: Some(&quotes_val),
+                    vars: None,
+                    plan: active.plan,
+                };
+                let scope = ctx.to_scope();
+                let ok = verify_call_pin(
+                    &quote_spec.call,
+                    active.provider,
+                    chain,
+                    entry.target,
+                    entry.code_call_id,
+                    entry.impl_check.as_ref(),
+                    &self.answered,
+                    &scope,
+                    &active.read_call_ids,
+                    self.metamorphic,
+                    &mut self.verified_code,
+                );
+                if !ok {
+                    active.resolved_quotes.insert(
+                        String::from(quote_spec.name.as_str()),
+                        ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
+                    );
+                    continue;
+                }
+            }
+
+            let decoded =
+                decode_call_outcome(self.answered.get(&entry.eth_call_id), &quote_spec.call.call);
+            active.resolved_quotes.insert(
+                String::from(quote_spec.name.as_str()),
+                ReadEntry::Single(decoded),
+            );
+        }
+    }
+}
+
+fn build_active_request<'a>(
+    strategy: &'a CompiledStrategy,
+    obs: &'a ObservedState,
+    request: TransitionRequest,
+    deadline: u64,
+) -> Result<ActiveRequest<'a>, ResolveError> {
+    let Some(desired) = strategy.desired.resources.get(&request.resource) else {
+        return Err(ResolveError::UnknownResource {
+            address: request.resource,
+        });
+    };
+    let Some(provider) = strategy
+        .providers
+        .provider_for_source(desired.type_ref.module_source.as_str())
+    else {
+        return Err(ResolveError::UnknownResourceType {
+            module_source: String::from(desired.type_ref.module_source.as_str()),
+            resource: String::from(desired.type_ref.resource.as_str()),
+        });
+    };
+    let Some(resource) = strategy.providers.resource(&desired.type_ref) else {
+        return Err(ResolveError::UnknownResourceType {
+            module_source: String::from(desired.type_ref.module_source.as_str()),
+            resource: String::from(desired.type_ref.resource.as_str()),
+        });
+    };
+    let Some(holder) = holder_address(&strategy.desired, desired.account.as_str()) else {
+        return Err(ResolveError::MissingAccount {
+            address: request.resource,
+            account: String::from(desired.account.as_str()),
+        });
+    };
+    let Some(action) = resource.action(desired.chain, &request.transition) else {
+        return Err(ResolveError::UnknownAction {
+            address: request.resource,
+            chain: desired.chain,
+            action: request.transition,
+        });
+    };
+    let Some(chain_obs) = obs.chains.get(&desired.chain) else {
+        return Err(ResolveError::MissingObservation {
+            address: request.resource,
+            chain: desired.chain,
+        });
+    };
+    let Some(res_obs) = chain_obs.resources.get(&request.resource) else {
+        return Err(ResolveError::MissingObservation {
+            address: request.resource,
+            chain: desired.chain,
+        });
+    };
+
+    let attrs = desired_attrs_to_recipe(&desired.attrs);
+    let (contracts, deployments) = build_contract_maps(provider, desired.chain);
+    let observed = primary_observed_quantity(resource, res_obs);
+    let plan = plan_values_from_request(&request.quantity, observed, deadline);
+
+    // Pre-compute ReadCallIds for observed reads (used for AmountSource::Read & attested_by).
+    let read_call_ids = recompute_read_call_ids(
+        resource,
+        provider,
+        desired,
+        holder,
+        &chain_obs.block,
+        strategy
+            .mandate()
+            .map_or(Bps::ZERO, MandateV2::max_slippage_bps),
+        &attrs,
+        &contracts,
+        &deployments,
+        &res_obs.reads,
+    );
+
+    let remaining_quotes = (0..action.quotes.len()).collect();
+
+    Ok(ActiveRequest {
+        request,
+        chain: desired.chain,
+        block: chain_obs.block,
+        holder,
+        desired,
+        provider,
+        resource,
+        action,
+        res_obs,
+        attrs,
+        contracts,
+        deployments,
+        plan,
+        resolved_quotes: BTreeMap::new(),
+        remaining_quotes,
+        read_call_ids,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recomputes canonical ReadCallIds from observed reads without mutating ObservedState"
+)]
+pub(crate) fn recompute_read_call_ids(
+    resource: &CompiledResource,
+    provider: &CompiledProvider,
+    desired: &DesiredResource,
+    holder: Address,
+    block: &BlockRef,
+    max_slippage_bps: Bps,
+    attrs: &BTreeMap<String, RecipeValue>,
+    contracts: &BTreeMap<String, Address>,
+    deployments: &BTreeMap<String, Address>,
+    reads: &ReadValues,
+) -> BTreeMap<String, ReadCallId> {
+    let mut out = BTreeMap::new();
+    let Some(obs_recipe) = resource.observation(desired.chain) else {
+        return out;
+    };
+    let ctx = ActionScopeCtx {
+        holder,
+        block,
+        max_slippage_bps,
+        desired,
+        attrs,
+        contracts,
+        deployments,
+        reads,
+        quotes: None,
+        vars: None,
+        plan: PlanValues::default(),
+    };
+    let scope = ctx.to_scope();
+    for read_spec in &obs_recipe.reads {
+        if let Ok(prep) = prepare_provider_call(
+            &read_spec.call,
+            provider,
+            desired.chain,
+            &scope,
+            reads,
+            None,
+        ) {
+            out.insert(String::from(read_spec.name.as_str()), prep.eth_call_id);
+        }
+    }
+    out
+}
+
+const fn plan_values_from_request(
+    quantity: &RequestQuantity,
+    observed: Option<U256>,
+    deadline: u64,
+) -> PlanValues {
+    let mut plan = PlanValues {
+        amount: None,
+        amount0: None,
+        amount1: None,
+        coupled_increase: None,
+        observed,
+        deadline: Some(deadline),
+    };
+    match quantity {
+        RequestQuantity::None | RequestQuantity::Bucket(_) => {}
+        RequestQuantity::Delta(v) | RequestQuantity::Whole(v) | RequestQuantity::Initial(v) => {
+            plan.amount = Some(*v);
+        }
+        RequestQuantity::Pair { amount0, amount1 }
+        | RequestQuantity::PairBucket {
+            amount0, amount1, ..
+        } => {
+            plan.amount0 = Some(*amount0);
+            plan.amount1 = Some(*amount1);
+        }
+    }
+    plan
+}
+
+fn collect_ready_pre_route_quotes(active: &ActiveRequest<'_>) -> Vec<usize> {
+    let mut ready = Vec::new();
+    for &quote_idx in &active.remaining_quotes {
+        let Some(quote_spec) = active.action.quotes.get(quote_idx) else {
+            continue;
+        };
+        // Skip quotes whose plan variable is unavailable pre-route (e.g. bucket-funded increase).
+        if active.plan.amount.is_none()
+            && (expr_uses_plan_var(&quote_spec.call.call, PlanVar::Amount)
+                || quote_spec
+                    .call
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| expr_uses_plan_var(t, PlanVar::Amount)))
+        {
+            continue;
+        }
+        let mut deps = BTreeSet::new();
+        collect_provider_call_quote_deps(&quote_spec.call, &mut deps);
+        if deps
+            .iter()
+            .all(|dep| active.resolved_quotes.contains_key(*dep))
+        {
+            ready.push(quote_idx);
+        }
+    }
+    ready
+}
+
+fn unavailable_quote_dependency(
+    call: &crate::provider::ProviderCall,
+    resolved: &BTreeMap<String, ReadEntry>,
+) -> Option<UnavailableReason> {
+    let mut deps = BTreeSet::new();
+    collect_provider_call_quote_deps(call, &mut deps);
+    let mut fallback = None;
+    for dep in deps {
+        if let Some(entry) = resolved.get(dep)
+            && let Some(reason) = read_entry_unavailable_reason(entry)
+        {
+            if reason == UnavailableReason::CodePin {
+                return Some(UnavailableReason::CodePin);
+            }
+            if fallback.is_none() {
+                fallback = Some(reason);
+            }
+        }
+    }
+    fallback
+}
+
+fn resolve_active(
+    mut active: ActiveRequest<'_>,
+    max_slippage_bps: Bps,
+) -> Result<ResolvedTransition, ResolveError> {
+    let quotes = ReadValues::from(std::mem::take(&mut active.resolved_quotes));
+    let ctx = ActionScopeCtx {
+        holder: active.holder,
+        block: &active.block,
+        max_slippage_bps,
+        desired: active.desired,
+        attrs: &active.attrs,
+        contracts: &active.contracts,
+        deployments: &active.deployments,
+        reads: &active.res_obs.reads,
+        quotes: Some(&quotes),
+        vars: None,
+        plan: active.plan,
+    };
+    let scope = ctx.to_scope();
+    let bucket_id = match active.request.quantity {
+        RequestQuantity::Bucket(id) | RequestQuantity::PairBucket { bucket: id, .. } => Some(id),
+        RequestQuantity::None
+        | RequestQuantity::Delta(_)
+        | RequestQuantity::Whole(_)
+        | RequestQuantity::Initial(_)
+        | RequestQuantity::Pair { .. } => None,
+    };
+
+    let consumes = resolve_consumes(&active, &scope, bucket_id)?;
+    let yields = resolve_yields(active.action, &scope, bucket_id)?;
+    let approvals = resolve_approvals(active.action, &scope, bucket_id)?;
+    let preconditions =
+        resolve_early_preconditions(active.action, &scope, &active.res_obs.reads, &quotes);
+
+    let RecipeValue::Reversibility(reversibility) = eval(&active.action.reversibility, &scope)?
+    else {
+        return Err(ResolveError::InvalidOutput {
+            field: "reversibility",
+        });
+    };
+
+    let followed_by = active
+        .action
+        .followed_by
+        .iter()
+        .map(copy_attr_name)
+        .collect();
+
+    let recipe = RecipeHandle {
+        resource: copy_type_ref(&active.desired.type_ref),
+        action: copy_transition_key(&active.request.transition),
+    };
+
+    Ok(ResolvedTransition {
+        request: active.request,
+        chain: active.chain,
+        holder: active.holder,
+        consumes,
+        yields,
+        approvals,
+        preconditions,
+        gate: GateOutcome::Open,
+        followed_by,
+        completion: active.action.completion,
+        reversibility,
+        receipt_rules: ReceiptRules::default(),
+        gas_hint: active.action.gas_hint,
+        recipe,
+    })
+}
+
+fn resolve_consumes(
+    active: &ActiveRequest<'_>,
+    scope: &Scope<'_>,
+    bucket_id: Option<BucketId>,
+) -> Result<Vec<FlowSpec>, ResolveError> {
+    let mut consumes = Vec::with_capacity(active.action.consumes.len());
+    for flow in &active.action.consumes {
+        let RecipeValue::Asset(asset) = eval(&flow.asset, scope)? else {
+            return Err(ResolveError::InvalidOutput {
+                field: "consumes.asset",
+            });
+        };
+        let (amount, source) = match eval(&flow.amount, scope) {
+            Ok(RecipeValue::Uint(v)) => {
+                let src = classify_amount_source(
+                    &flow.amount,
+                    &active.request,
+                    active.desired,
+                    active.resource,
+                    &active.read_call_ids,
+                );
+                (FlowAmount::Exact(v), src)
+            }
+            Ok(_) => {
+                return Err(ResolveError::InvalidOutput {
+                    field: "consumes.amount",
+                });
+            }
+            Err(RecipeError::Unbound { .. }) if bucket_id.is_some() => {
+                let Some(bid) = bucket_id else {
+                    return Err(ResolveError::InvalidOutput {
+                        field: "consumes.amount",
+                    });
+                };
+                (FlowAmount::Bucket(bid), AmountSource::Earmark)
+            }
+            Err(err) => return Err(ResolveError::Recipe(err)),
+        };
+        consumes.push(FlowSpec {
+            asset,
+            amount,
+            source,
+        });
+    }
+    Ok(consumes)
+}
+
+fn resolve_yields(
+    action: &ProviderAction,
+    scope: &Scope<'_>,
+    bucket_id: Option<BucketId>,
+) -> Result<Vec<YieldSpec>, ResolveError> {
+    let mut yields = Vec::with_capacity(action.yields.len());
+    for y in &action.yields {
+        let RecipeValue::Asset(a) = eval(&y.asset, scope)? else {
+            return Err(ResolveError::InvalidOutput {
+                field: "yields.asset",
+            });
+        };
+        let enforced = match y.enforced {
+            YieldEnforcementMode::None => Enforced::None,
+            YieldEnforcementMode::MinOut | YieldEnforcementMode::ExactOut => {
+                match eval(&y.amount, scope) {
+                    Ok(RecipeValue::Uint(v)) => match y.enforced {
+                        YieldEnforcementMode::MinOut => Enforced::MinOut(v),
+                        YieldEnforcementMode::ExactOut => Enforced::ExactOut(v),
+                        YieldEnforcementMode::None => Enforced::None,
+                    },
+                    Ok(_) => {
+                        return Err(ResolveError::InvalidOutput {
+                            field: "yields.amount",
+                        });
+                    }
+                    Err(RecipeError::Unbound { .. }) if bucket_id.is_some() => Enforced::None,
+                    Err(err) => return Err(ResolveError::Recipe(err)),
+                }
+            }
+        };
+        yields.push(YieldSpec {
+            asset: YieldAsset::Known(a),
+            class: y.class,
+            enforced,
+            rate: y.rate,
+        });
+    }
+    Ok(yields)
+}
+
+fn resolve_approvals(
+    action: &ProviderAction,
+    scope: &Scope<'_>,
+    bucket_id: Option<BucketId>,
+) -> Result<Vec<ApprovalSpec>, ResolveError> {
+    let mut approvals = Vec::with_capacity(action.approves.len());
+    for app in &action.approves {
+        let token = match eval(&app.asset, scope)? {
+            RecipeValue::Asset(a) => {
+                asset_address(a).ok_or(ResolveError::Recipe(RecipeError::NativeAsset))?
+            }
+            RecipeValue::Address(addr) => addr,
+            _ => {
+                return Err(ResolveError::InvalidOutput {
+                    field: "approve.asset",
+                });
+            }
+        };
+        let RecipeValue::Address(spender) = eval(&app.spender, scope)? else {
+            return Err(ResolveError::InvalidOutput {
+                field: "approve.spender",
+            });
+        };
+        match eval(&app.amount, scope) {
+            Ok(RecipeValue::Uint(amount)) => {
+                approvals.push(ApprovalSpec {
+                    token,
+                    spender,
+                    standard: app.standard,
+                    amount,
+                });
+            }
+            Ok(_) => {
+                return Err(ResolveError::InvalidOutput {
+                    field: "approve.amount",
+                });
+            }
+            Err(RecipeError::Unbound { .. }) if bucket_id.is_some() => {}
+            Err(err) => return Err(ResolveError::Recipe(err)),
+        }
+    }
+    Ok(approvals)
+}
+
+fn resolve_early_preconditions(
+    action: &ProviderAction,
+    scope: &Scope<'_>,
+    reads: &ReadValues,
+    quotes: &ReadValues,
+) -> Vec<PreconditionOutcome> {
+    let mut preconditions = Vec::new();
+    for pre in &action.preconditions {
+        if pre.uses_bind_stage {
+            continue;
+        }
+        let holds = match eval(&pre.holds, scope) {
+            Ok(RecipeValue::Bool(flag)) => Observed::Known(flag),
+            Ok(_) => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+            Err(err) => {
+                Observed::Unavailable(recipe_error_to_unavailable(&err, reads, Some(quotes), None))
+            }
+        };
+        let reason = match eval(&pre.reason, scope) {
+            Ok(RecipeValue::Text(text)) => text,
+            _ => String::from(pre.name.as_str()),
+        };
+        preconditions.push(PreconditionOutcome {
+            name: String::from(pre.name.as_str()),
+            key: None,
+            holds,
+            reason,
+        });
+    }
+    preconditions
+}
+
+fn classify_amount_source(
+    expr: &TypedExpr,
+    request: &TransitionRequest,
+    desired: &DesiredResource,
+    resource: &CompiledResource,
+    read_call_ids: &BTreeMap<String, ReadCallId>,
+) -> AmountSource {
+    let mut current = expr;
+    while let Node::Coerce { inner, .. } = &current.node {
+        current = inner;
+    }
+    match &current.node {
+        Node::Slot(Slot::Initial) => AmountSource::Initial,
+        Node::Field { base, .. } if matches!(base.node, Node::Slot(Slot::Initial)) => {
+            AmountSource::Initial
+        }
+        Node::Slot(Slot::Attr(attr)) => AttrName::new(attr.as_str())
+            .map_or(AmountSource::Derived, |name| AmountSource::Attribute {
+                attr: name,
+            }),
+        Node::Slot(Slot::Read(name)) => match read_call_ids.get(name.as_str()) {
+            Some(&id) => AmountSource::Read { id },
+            None => AmountSource::Derived,
+        },
+        Node::Slot(Slot::Quote(name)) => AmountSource::Quote {
+            name: String::from(name.as_str()),
+        },
+        Node::Slot(Slot::Plan(PlanVar::Amount)) => match (&request.quantity, &request.reason) {
+            (RequestQuantity::Initial(_), _) => AmountSource::Initial,
+            (RequestQuantity::Bucket(_) | RequestQuantity::PairBucket { .. }, _)
+            | (_, ChangeReason::Policy { .. }) => AmountSource::Earmark,
+            (_, ChangeReason::Drift { attr } | ChangeReason::Replace { attr }) => {
+                AmountSource::Attribute {
+                    attr: copy_attr_name(attr),
+                }
+            }
+            (_, ChangeReason::Create) => {
+                if desired.initial.is_some() {
+                    AmountSource::Initial
+                } else if let Some(attr) = single_quantity_attr(resource) {
+                    AmountSource::Attribute { attr }
+                } else {
+                    AmountSource::Derived
+                }
+            }
+            _ => AmountSource::Derived,
+        },
+        _ => AmountSource::Derived,
+    }
+}
+
+fn single_quantity_attr(resource: &CompiledResource) -> Option<AttrName> {
+    let mut found: Option<&AttrName> = None;
+    for (name, spec) in &resource.header.spec.attrs {
+        if matches!(spec.kind, AttrKind::Quantity { .. }) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(name);
+        }
+    }
+    found.map(copy_attr_name)
+}
