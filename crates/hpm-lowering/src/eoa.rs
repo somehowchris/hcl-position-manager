@@ -65,7 +65,15 @@ pub(crate) fn lower_eoa_round(
     let assigned = req
         .calls
         .iter()
-        .map(|call| assign_eoa(holder, call, req.classes, req.deadline))
+        .map(|call| {
+            assign_eoa(
+                holder,
+                call,
+                req.call_shapes.get(&call.index),
+                req.classes,
+                req.deadline,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     verify_allowance_caps(req.calls, &assigned)?;
     verify_exact_approvals(req.calls)?;
