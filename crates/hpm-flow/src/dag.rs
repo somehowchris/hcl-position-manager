@@ -429,7 +429,9 @@ pub enum CheckpointSensitivity {
     clippy::exhaustive_enums,
     reason = "closed round-trip yield requirement switch"
 )]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum IntermediateYieldRequirement {
     /// Pure fungible transport without intermediate yield dependency.
@@ -1885,6 +1887,37 @@ fn resolve_ir_input_asset(graph: &ActionGraph, ir: &IrNode) -> Option<AssetId> {
     })
 }
 
+/// Deterministically encodes an `OffchainRead`'s input arguments / SSA `ValueId`s so Pass 1
+/// `pool_offchain_reads` only coalesces reads with identical arguments (never aliasing distinct
+/// calls such as `balanceOf(A)` vs `balanceOf(B)`).
+fn encode_offchain_read_args(graph: &ActionGraph, ir: &IrNode) -> Bytes {
+    if ir.inputs.is_empty() {
+        return Bytes::new();
+    }
+    let mut buf = Vec::with_capacity(ir.inputs.len().saturating_mul(16));
+    let count = u32::try_from(ir.inputs.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&count.to_le_bytes());
+    for &val_id in &ir.inputs {
+        let const_bytes = graph
+            .get_value(val_id)
+            .and_then(|v| graph.get_node(v.producer))
+            .and_then(|node| match &node.op {
+                IrOp::ConstLiteral { canonical_bytes } => Some(canonical_bytes.as_slice()),
+                _ => None,
+            });
+        if let Some(bytes) = const_bytes {
+            buf.push(0x01);
+            let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(bytes);
+        } else {
+            buf.push(0x02);
+            buf.extend_from_slice(&val_id.0.to_le_bytes());
+        }
+    }
+    Bytes::from(buf)
+}
+
 /// Maps an `IrOp` into its corresponding `(FlowNodeKind, FlowNodePayload)`.
 fn map_ir_op(
     graph: &ActionGraph,
@@ -1922,20 +1955,28 @@ fn map_ir_op(
                     snapshot_id,
                     target: *target,
                     selector: *selector,
-                    encoded_args: Bytes::new(),
+                    encoded_args: encode_offchain_read_args(graph, ir),
                 },
             )
         }
         IrOp::Deposit { protocol, .. } => (
             FlowNodeKind::Deposit,
-            lending_payload(*protocol, native, resolved_amt.unwrap_or(0)),
+            lending_payload(
+                *protocol,
+                resolve_ir_input_asset(graph, ir).unwrap_or(native),
+                resolved_amt.unwrap_or(0),
+            ),
         ),
         IrOp::Update { .. } | IrOp::ContractCall { .. } => {
             (FlowNodeKind::Update, FlowNodePayload::Generic)
         }
         IrOp::Withdraw { protocol, .. } => (
             FlowNodeKind::Withdraw,
-            lending_payload(*protocol, native, resolved_amt.unwrap_or(0)),
+            lending_payload(
+                *protocol,
+                resolve_ir_input_asset(graph, ir).unwrap_or(native),
+                resolved_amt.unwrap_or(0),
+            ),
         ),
         IrOp::Swap {
             asset_in,
