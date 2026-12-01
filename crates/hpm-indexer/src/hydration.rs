@@ -19,8 +19,11 @@ use alloy_primitives::{Address, B256, FixedBytes, Signed, U256, Uint, keccak256}
 use alloy_sol_types::{SolCall, SolValue};
 use bytes::Bytes;
 use hashbrown::HashMap;
-use hpm_domain::{Chain, DiagCode};
-use hpm_pool_state::soa::{FeeCapViolation, FeeCaps, PPM_DENOMINATOR};
+use hpm_domain::{CanonicalWriter, Chain, DiagCode};
+use hpm_pool_state::soa::{
+    CURVE_FEE_DENOMINATOR, FeeCapViolation, FeeCaps, PPM_DENOMINATOR, WAD_FEE_DENOMINATOR,
+    bps_to_ppm, curve_fee_to_ppm_ceil, wad_fee_to_ppm_ceil,
+};
 use hpm_pool_state::{
     AddressBytes, AeroV2SoA, BalancerSoA, ClmmSoA, CurveNgSoA, CustodyKind, Erc4626EdgeSoA,
     HookPolicy, PendleLogitSoA, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
@@ -38,9 +41,71 @@ use hpm_registry::{
 use hpm_rpc::{ErpcClient, MulticallFailurePolicy, MulticallRequest, SnapshotHeader};
 
 use crate::abi_ext::{
-    balancer_ext, curve_ng_ext, pendle_ext, slipstream_ext, solidly_v2_ext, univ3_ext,
+    balancer_ext, curve_ng_ext, pendle_ext, slipstream_ext, solidly_v2_ext, univ2_ext, univ3_ext,
 };
 use crate::error::IndexerError;
+
+/// Uniswap v4 `PoolKey.fee` dynamic-fee flag bit (`0x800000`).
+pub const UNIV4_DYNAMIC_FEE_FLAG: u32 = 0x80_0000;
+
+/// Default half-width in `tickBitmap` words hydrated around the active tick for CLMM pools
+/// (`±4` words = `2,304` tick-spacing slots around spot).
+pub const DEFAULT_ACTIVE_TICK_WINDOW_WORDS: u16 = 4;
+
+/// Typed per-pool fee-cap lookup key spanning all 9 `PoolKindTag` families.
+///
+/// Single-contract pools are keyed by their contract address, while singleton Uniswap v4 pools
+/// (which share one `PoolManager` / `StateView`) are keyed by their 32-byte `PoolId`.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 2-variant fee-cap key separating single-contract pools from singleton UniV4 PoolIds"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PoolFeeCapKey {
+    /// Single-contract pool (`UniV2`, `AeroV2`, `UniV3`, `AeroCl`, `CurveNg`, `Balancer`,
+    /// `Pendle`, `Erc4626`).
+    Contract(Address),
+    /// Singleton Uniswap v4 pool identified by `keccak256(abi.encode(PoolKey))`.
+    UniV4PoolId(B256),
+}
+
+impl PoolFeeCapKey {
+    /// Maps this typed key to the canonical [`Address`] slot used in [`HydrationRequest::fee_caps`].
+    ///
+    /// For [`Self::Contract`], returns the contract address unchanged. For [`Self::UniV4PoolId`],
+    /// derives a domain-separated 20-byte key from `pool_id` so distinct pools on the same
+    /// singleton `PoolManager` never collide.
+    #[must_use]
+    pub fn to_fee_cap_address(self) -> Address {
+        match self {
+            Self::Contract(addr) => addr,
+            Self::UniV4PoolId(pool_id) => univ4_pool_id_fee_cap_address(pool_id),
+        }
+    }
+}
+
+/// Derives the deterministic domain-separated [`Address`] fee-cap key for a Uniswap v4 `pool_id`.
+#[must_use]
+pub fn univ4_pool_id_fee_cap_address(pool_id: B256) -> Address {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/univ4-fee-cap-key");
+    w.write_b256(pool_id);
+    let digest = w.finalize();
+    let mut bytes = [0u8; 20];
+    if let Some(tail) = digest.as_slice().get(12..32) {
+        bytes.copy_from_slice(tail);
+    }
+    Address::new(bytes)
+}
+
+/// Derives the canonical [`HydrationRequest::fee_caps`] lookup key for a Uniswap v4 [`UniV4PoolKey`].
+///
+/// # Errors
+///
+/// Returns [`IndexerError::Overflow`] if `pool_key` fields exceed `uint24`/`int24` bounds.
+pub fn univ4_fee_cap_address(pool_key: &UniV4PoolKey) -> Result<Address, IndexerError> {
+    let pool_id = compute_univ4_pool_id(pool_key)?;
+    Ok(univ4_pool_id_fee_cap_address(pool_id))
+}
 
 /// Hub-token classification for `PoolBitmaps::touching_hubs` (zero bool fields).
 #[expect(
@@ -384,23 +449,39 @@ impl PoolSeed {
         }
     }
 
-    /// The key of this pool's fee cap in [`HydrationRequest::fee_caps`]: the pool's own address
-    /// for the kinds whose snapshot table records a fee cap per pool (Solidly v2 and the
-    /// single-contract CLMM pools). `None` for every other kind, including v4 pools, which share
-    /// their singleton's address; [`HydrationStrictness::FailClosed`] leaves those out.
-    #[must_use]
-    pub const fn fee_cap_address(&self) -> Option<Address> {
+    /// Returns the typed [`PoolFeeCapKey`] uniquely identifying this pool across all 9 families.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Overflow`] only if a `UniV4` seed's `fee` or `tick_spacing`
+    /// exceeds Solidity `uint24`/`int24` bounds.
+    pub fn fee_cap_key(&self) -> Result<PoolFeeCapKey, IndexerError> {
         match self {
-            Self::AeroV2 { address, .. }
+            Self::UniV2 { address, .. }
+            | Self::AeroV2 { address, .. }
             | Self::UniV3 { address, .. }
-            | Self::AeroCl { address, .. } => Some(*address),
-            Self::UniV2 { .. }
-            | Self::UniV4 { .. }
-            | Self::CurveNg { .. }
-            | Self::Balancer { .. }
-            | Self::Pendle { .. }
-            | Self::Erc4626 { .. } => None,
+            | Self::AeroCl { address, .. }
+            | Self::CurveNg { address, .. }
+            | Self::Balancer { address, .. } => Ok(PoolFeeCapKey::Contract(*address)),
+            Self::UniV4 { pool_key, .. } => {
+                Ok(PoolFeeCapKey::UniV4PoolId(compute_univ4_pool_id(pool_key)?))
+            }
+            Self::Pendle { market, .. } => Ok(PoolFeeCapKey::Contract(*market)),
+            Self::Erc4626 { vault, .. } => Ok(PoolFeeCapKey::Contract(*vault)),
         }
+    }
+
+    /// Returns the [`HydrationRequest::fee_caps`] lookup address for ALL 9 `PoolKindTag` families.
+    ///
+    /// Single-contract pools use their own contract address (`address` / `market` / `vault`);
+    /// singleton Uniswap v4 pools use the deterministic domain-separated address derived from
+    /// their 32-byte `PoolId` via [`univ4_fee_cap_address`] (`None` only if `pool_key` overflows
+    /// `uint24`/`int24`).
+    #[must_use]
+    pub fn fee_cap_address(&self) -> Option<Address> {
+        self.fee_cap_key()
+            .ok()
+            .map(PoolFeeCapKey::to_fee_cap_address)
     }
 
     /// Returns any caller-pinned runtime bytecode hash.
@@ -537,6 +618,49 @@ pub async fn hydrate_pool_snapshot(
     hydrate_pool_snapshot_with(client, header, &request).await
 }
 
+/// Converts a typed [`PoolFeeCapKey`] map into the canonical [`HydrationRequest::fee_caps`] map.
+#[must_use]
+pub fn fee_caps_from_keys(
+    fee_caps_by_key: &BTreeMap<PoolFeeCapKey, u32>,
+) -> BTreeMap<Address, u32> {
+    fee_caps_by_key
+        .iter()
+        .map(|(&key, &cap)| (key.to_fee_cap_address(), cap))
+        .collect()
+}
+
+/// Convenience wrapper around [`hydrate_pool_snapshot_with`] accepting typed [`PoolFeeCapKey`]
+/// entries (covering both single-contract pool addresses and 32-byte Uniswap v4 `PoolId`s).
+///
+/// # Errors
+///
+/// Returns [`IndexerError`] on invalid inputs, transport failures, or snapshot invariant errors.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors hydrate_pool_snapshot flat signature with explicit strictness and typed fee-cap map"
+)]
+pub async fn hydrate_pool_snapshot_with_fee_cap_keys(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    config: HydrationConfig,
+    strictness: HydrationStrictness,
+    tokens: &[TokenSeed],
+    pools: &[PoolSeed],
+    fee_caps_by_key: &BTreeMap<PoolFeeCapKey, u32>,
+    registry: Option<&ContractRegistry>,
+) -> Result<HydrationReport, IndexerError> {
+    let fee_caps = fee_caps_from_keys(fee_caps_by_key);
+    let request = HydrationRequest {
+        config,
+        strictness,
+        tokens,
+        pools,
+        fee_caps: &fee_caps,
+        registry,
+    };
+    hydrate_pool_snapshot_with(client, header, &request).await
+}
+
 /// Hydrates `request.pools` at a pinned [`SnapshotHeader`] under `request.strictness`, storing
 /// each pool's fee cap from `request.fee_caps` in the snapshot.
 ///
@@ -590,6 +714,7 @@ pub async fn hydrate_pool_snapshot_with(
         client,
         header,
         config.bytecode_policy,
+        request.strictness,
         &admitted_seeds,
         request.registry,
         &mut rejected_pools,
@@ -602,7 +727,7 @@ pub async fn hydrate_pool_snapshot_with(
     let mut spans = Vec::with_capacity(admitted.len());
     for (seed, admission) in admitted {
         let address = seed.verification_address();
-        if !verified_codes.contains_key(&address) {
+        if !all_seed_bytecode_targets_verified(seed, request.strictness, &verified_codes) {
             continue;
         }
         if !seed_tokens_present(seed, &token_map) {
@@ -615,7 +740,7 @@ pub async fn hydrate_pool_snapshot_with(
             continue;
         }
         let start = requests.len();
-        append_pass1_calls(seed, &mut requests)?;
+        append_pass1_calls(seed, request.strictness, &mut requests)?;
         spans.push(PassOneSpan {
             seed,
             admission,
@@ -638,7 +763,9 @@ pub async fn hydrate_pool_snapshot_with(
             .ok_or(PassOneFailure::Failed(Cow::Borrowed(
                 "Multicall3 response slice truncated",
             )))
-            .and_then(|results| decode_pass1_pool(span.seed, results, tables, span.admission));
+            .and_then(|results| {
+                decode_pass1_pool(span.seed, results, tables, span.admission, header.timestamp)
+            });
         match decoded {
             Ok(record) => hydrated.push(record),
             Err(failure) => rejected_pools.push(failure.record(span.seed)),
@@ -707,19 +834,87 @@ struct PoolAdmission {
 }
 
 impl PoolAdmission {
-    /// Looks up `seed`'s fee cap and admits the pool for its pinned reads. Under `FailClosed` a
-    /// pool whose kind has no fee-cap key, or that has no supplied cap, is refused before any read.
+    /// Looks up `seed`'s fee cap and admits the pool for its pinned reads across ALL 9 families.
+    ///
+    /// Under [`HydrationStrictness::FailClosed`], rejects before issuing any RPC read if:
+    /// - `seed.fee_cap_address()` cannot be derived (`InvalidFeeCapKey`),
+    /// - no fee cap was supplied (`MissingFeeCap`),
+    /// - the supplied fee cap is `>= PPM_DENOMINATOR`,
+    /// - a `UniV4` seed carries a disallowed or inconsistent `HookPolicy` or unpermitted dynamic
+    ///   fee flag,
+    /// - a `UniV2` or `Erc4626` seed's static fee exceeds the cap or an `Erc4626` vault is
+    ///   `FullyPaused`.
     fn admit(seed: &PoolSeed, request: &HydrationRequest<'_>) -> Result<Self, PoolRejection> {
         let key = seed.fee_cap_address();
         let fee_cap_ppm = key.and_then(|address| request.fee_caps.get(&address).copied());
-        match (request.strictness, key, fee_cap_ppm) {
-            (HydrationStrictness::FailClosed, None, _) => Err(PoolRejection::KindWithoutFeeCap),
-            (HydrationStrictness::FailClosed, Some(_), None) => Err(PoolRejection::MissingFeeCap),
-            (strictness, _, fee_cap_ppm) => Ok(Self {
+        let admission = match (request.strictness, key, fee_cap_ppm) {
+            (HydrationStrictness::FailClosed, None, _) => {
+                return Err(PoolRejection::InvalidFeeCapKey);
+            }
+            (HydrationStrictness::FailClosed, Some(_), None) => {
+                return Err(PoolRejection::MissingFeeCap);
+            }
+            (HydrationStrictness::FailClosed, Some(_), Some(cap)) if cap >= PPM_DENOMINATOR => {
+                return Err(PoolRejection::FeeCapOutOfRange { fee_cap_ppm: cap });
+            }
+            (strictness, _, fee_cap_ppm) => Self {
                 strictness,
                 fee_cap_ppm,
-            }),
+            },
+        };
+        if admission.strictness == HydrationStrictness::FailClosed {
+            match seed {
+                PoolSeed::UniV2 { fee_bps, .. } => {
+                    let _ = admission.checked_fee_cap_ppm(bps_to_ppm(*fee_bps))?;
+                }
+                PoolSeed::UniV4 {
+                    pool_key,
+                    hook_policy,
+                    ..
+                } => {
+                    if pool_key.tick_spacing <= 0 {
+                        return Err(PoolRejection::NonPositiveTickSpacing(pool_key.tick_spacing));
+                    }
+                    let hooks_addr = pool_key.hooks.to_address();
+                    match hook_policy {
+                        HookPolicy::Denied | HookPolicy::SimulationBounded => {
+                            return Err(PoolRejection::UniV4HookRejected(*hook_policy));
+                        }
+                        HookPolicy::Hookless if !hooks_addr.is_zero() => {
+                            return Err(PoolRejection::UniV4HookPolicyMismatch);
+                        }
+                        HookPolicy::AllowlistedDeterministic(_) if hooks_addr.is_zero() => {
+                            return Err(PoolRejection::UniV4HookPolicyMismatch);
+                        }
+                        HookPolicy::Hookless | HookPolicy::AllowlistedDeterministic(_) => {}
+                    }
+                    if (pool_key.fee & UNIV4_DYNAMIC_FEE_FLAG) != 0
+                        && !matches!(hook_policy, HookPolicy::AllowlistedDeterministic(_))
+                    {
+                        return Err(PoolRejection::UniV4DynamicFeeUnpermitted);
+                    }
+                }
+                PoolSeed::Erc4626 {
+                    entry_fee_bps,
+                    exit_fee_bps,
+                    pause_state,
+                    ..
+                } => {
+                    if *pause_state == VaultPauseState::FullyPaused {
+                        return Err(PoolRejection::Erc4626Paused(*pause_state));
+                    }
+                    let _ = admission
+                        .checked_fee_cap_ppm(bps_to_ppm((*entry_fee_bps).max(*exit_fee_bps)))?;
+                }
+                PoolSeed::AeroV2 { .. }
+                | PoolSeed::UniV3 { .. }
+                | PoolSeed::AeroCl { .. }
+                | PoolSeed::CurveNg { .. }
+                | PoolSeed::Balancer { .. }
+                | PoolSeed::Pendle { .. } => {}
+            }
         }
+        Ok(admission)
     }
 
     /// A value a pinned read returned, else the seed's value under `SeedFallback`.
@@ -832,8 +1027,8 @@ enum PoolRejection {
     ReadUnavailable(PoolParameter),
     /// `FailClosed`: `tickSpacing()` read a spacing that is not positive.
     NonPositiveTickSpacing(i32),
-    /// `FailClosed`: the pool's kind has no fee-cap key ([`PoolSeed::fee_cap_address`]).
-    KindWithoutFeeCap,
+    /// `FailClosed`: the pool's fee-cap key could not be derived (e.g. out-of-range `UniV4PoolKey`).
+    InvalidFeeCapKey,
     /// `FailClosed`: no fee cap was supplied for the pool.
     MissingFeeCap,
     /// The supplied fee cap is 100 % or more.
@@ -861,6 +1056,25 @@ enum PoolRejection {
     },
     /// `POOL_TYPE()` and `stable()` disagree on the curve kind.
     CurveKindDisagrees,
+    /// `FailClosed`: `UniV4` hook policy is denied or unverified (`Denied` / `SimulationBounded`).
+    UniV4HookRejected(HookPolicy),
+    /// `FailClosed`: `UniV4` `HookPolicy` contradicts `pool_key.hooks` (`Hookless` with non-zero
+    /// hook or `AllowlistedDeterministic` with zero hook).
+    UniV4HookPolicyMismatch,
+    /// `FailClosed`: `UniV4` dynamic-fee flag requires an explicitly allowlisted deterministic hook.
+    UniV4DynamicFeeUnpermitted,
+    /// `FailClosed`: `Pendle` market has already reached or passed maturity (`expiry <= block_timestamp`).
+    PendleExpired {
+        /// Onchain market expiry timestamp.
+        expiry: u64,
+        /// Pinned block timestamp.
+        block_timestamp: u64,
+    },
+    /// `FailClosed`: `ERC-4626` vault is paused.
+    Erc4626Paused(VaultPauseState),
+    /// `FailClosed`: an onchain invariant failed validation (e.g. `UniV2` token mismatch, zero Curve
+    /// `A`/rate, bad Balancer weights, insolvent ERC-4626, or uninitialized `UniV4` `sqrtPriceX96`).
+    InvalidOnchainParameter(&'static str),
 }
 
 impl PoolRejection {
@@ -869,13 +1083,19 @@ impl PoolRejection {
         match self {
             Self::ReadUnavailable(_)
             | Self::NonPositiveTickSpacing(_)
-            | Self::KindWithoutFeeCap
+            | Self::InvalidFeeCapKey
             | Self::MissingFeeCap
             | Self::FeeCapOutOfRange { .. }
             | Self::FeeOutOfRange { .. }
             | Self::FeeCapBelowFee { .. }
             | Self::NotSolidlyPool { .. }
-            | Self::CurveKindDisagrees => DiagCode::E6001,
+            | Self::CurveKindDisagrees
+            | Self::UniV4HookRejected(_)
+            | Self::UniV4HookPolicyMismatch
+            | Self::UniV4DynamicFeeUnpermitted
+            | Self::PendleExpired { .. }
+            | Self::Erc4626Paused(_)
+            | Self::InvalidOnchainParameter(_) => DiagCode::E6001,
         }
     }
 }
@@ -892,9 +1112,9 @@ impl fmt::Display for PoolRejection {
                 f,
                 "{code} tickSpacing() read {tick_spacing}, which is not a positive tick spacing"
             ),
-            Self::KindWithoutFeeCap => write!(
+            Self::InvalidFeeCapKey => write!(
                 f,
-                "{code} fail-closed hydration needs a fee cap per pool and this pool kind has no fee-cap key"
+                "{code} fail-closed hydration could not derive a valid per-pool fee-cap key"
             ),
             Self::MissingFeeCap => write!(
                 f,
@@ -924,6 +1144,30 @@ impl fmt::Display for PoolRejection {
                 f,
                 "{code} POOL_TYPE() and stable() disagree on the curve kind"
             ),
+            Self::UniV4HookRejected(policy) => write!(
+                f,
+                "{code} UniV4 hook policy {policy:?} is refused under fail-closed hydration"
+            ),
+            Self::UniV4HookPolicyMismatch => write!(
+                f,
+                "{code} UniV4 hook_policy disagrees with pool_key.hooks address"
+            ),
+            Self::UniV4DynamicFeeUnpermitted => write!(
+                f,
+                "{code} UniV4 dynamic-fee pool requires an allowlisted deterministic hook and explicit fee cap under fail-closed hydration"
+            ),
+            Self::PendleExpired {
+                expiry,
+                block_timestamp,
+            } => write!(
+                f,
+                "{code} Pendle market expired at {expiry} <= pinned block timestamp {block_timestamp}"
+            ),
+            Self::Erc4626Paused(state) => write!(
+                f,
+                "{code} ERC-4626 vault is paused ({state:?}) under fail-closed hydration"
+            ),
+            Self::InvalidOnchainParameter(detail) => write!(f, "{code} {detail}"),
         }
     }
 }
@@ -1103,10 +1347,41 @@ fn build_token_table(seeds: &[TokenSeed]) -> Result<TokenTableBundle, IndexerErr
     Ok(TokenTableBundle { metas, map, hubs })
 }
 
+fn all_seed_bytecode_targets_verified(
+    seed: &PoolSeed,
+    strictness: HydrationStrictness,
+    verified_codes: &HashMap<Address, B256>,
+) -> bool {
+    if !verified_codes.contains_key(&seed.verification_address()) {
+        return false;
+    }
+    if strictness == HydrationStrictness::FailClosed
+        && let PoolSeed::UniV4 {
+            pool_manager,
+            pool_key,
+            ..
+        } = seed
+    {
+        if !verified_codes.contains_key(pool_manager) {
+            return false;
+        }
+        let hooks = pool_key.hooks.to_address();
+        if !hooks.is_zero() && !verified_codes.contains_key(&hooks) {
+            return false;
+        }
+    }
+    true
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies pinned eth_getCode, SELFDESTRUCT, EIP-7702, and registry/seed codehash parity across all primary and UniV4 auxiliary targets"
+)]
 async fn verify_pool_bytecodes(
     client: &ErpcClient,
     header: &SnapshotHeader,
     policy: BytecodeCheckPolicy,
+    strictness: HydrationStrictness,
     pools: &[&PoolSeed],
     registry: Option<&ContractRegistry>,
     rejected: &mut Vec<RejectedPoolRecord>,
@@ -1120,6 +1395,23 @@ async fn verify_pool_bytecodes(
             .or_insert_with(|| (seed.kind_tag(), seed.expected_codehash()));
         if entry.1.is_none() && seed.expected_codehash().is_some() {
             entry.1 = seed.expected_codehash();
+        }
+        if strictness == HydrationStrictness::FailClosed
+            && let PoolSeed::UniV4 {
+                pool_manager,
+                pool_key,
+                ..
+            } = seed
+        {
+            unique_targets
+                .entry(*pool_manager)
+                .or_insert((PoolKindTag::UniV4, None));
+            let hooks = pool_key.hooks.to_address();
+            if !hooks.is_zero() {
+                unique_targets
+                    .entry(hooks)
+                    .or_insert((PoolKindTag::UniV4, None));
+            }
         }
     }
 
@@ -1258,6 +1550,7 @@ fn mc_allow(target: Address, data: Vec<u8>) -> MulticallRequest {
 )]
 fn append_pass1_calls(
     seed: &PoolSeed,
+    strictness: HydrationStrictness,
     out: &mut Vec<MulticallRequest>,
 ) -> Result<(), IndexerError> {
     match seed {
@@ -1266,6 +1559,10 @@ fn append_pass1_calls(
                 *address,
                 uni_v2_abi::getReservesCall {}.abi_encode(),
             ));
+            if strictness == HydrationStrictness::FailClosed {
+                out.push(mc_allow(*address, univ2_ext::token0Call {}.abi_encode()));
+                out.push(mc_allow(*address, univ2_ext::token1Call {}.abi_encode()));
+            }
         }
         PoolSeed::AeroV2 { address, .. } => {
             out.push(mc_allow(
@@ -1672,6 +1969,7 @@ fn decode_pass1_pool(
     results: &[hpm_rpc::MulticallResult],
     tables: TokenTables<'_>,
     admission: PoolAdmission,
+    block_timestamp: u64,
 ) -> Result<HydratedPoolData, PassOneFailure> {
     let TokenTables {
         map: token_map,
@@ -1695,6 +1993,21 @@ fn decode_pass1_pool(
             let raw = require_ok_bytes(results, 0, "UniV2.getReserves")?;
             let dec = uni_v2_abi::getReservesCall::abi_decode_returns(raw)
                 .map_err(|e| Cow::Owned(format!("UniV2.getReserves decode: {e}")))?;
+            if admission.strictness == HydrationStrictness::FailClosed {
+                let raw_t0 = require_ok_bytes(results, 1, "UniV2.token0")?;
+                let onchain_t0 = univ2_ext::token0Call::abi_decode_returns(raw_t0)
+                    .map_err(|e| Cow::Owned(format!("UniV2.token0 decode: {e}")))?;
+                let raw_t1 = require_ok_bytes(results, 2, "UniV2.token1")?;
+                let onchain_t1 = univ2_ext::token1Call::abi_decode_returns(raw_t1)
+                    .map_err(|e| Cow::Owned(format!("UniV2.token1 decode: {e}")))?;
+                if onchain_t0 != *token0 || onchain_t1 != *token1 {
+                    return Err(PoolRejection::InvalidOnchainParameter(
+                        "UniV2 onchain token0/token1 disagrees with PoolSeed",
+                    )
+                    .into());
+                }
+                let _ = admission.checked_fee_cap_ppm(bps_to_ppm(*fee_bps))?;
+            }
             let r0 = dec.reserve0.to::<u128>();
             let r1 = dec.reserve1.to::<u128>();
             let tvl = approx_token_value_e18(U256::from(r0), token_meta_for(token_metas, t0))
@@ -1896,10 +2209,8 @@ fn decode_pass1_pool(
             tick_window_words,
             ..
         } => {
-            const UNIV4_DYNAMIC_FEE_FLAG: u32 = 0x80_0000;
-            if pool_key.tick_spacing <= 0 {
-                return Err(Cow::Borrowed("UniV4 tick_spacing must be > 0").into());
-            }
+            let live_ts = admission
+                .positive_tick_spacing(pool_key.tick_spacing, "UniV4 tick_spacing must be > 0")?;
             let t0 = *token_map
                 .get(&pool_key.currency0.to_address())
                 .ok_or(Cow::Borrowed("missing currency0"))?;
@@ -1914,10 +2225,26 @@ fn decode_pass1_pool(
             let raw_liq = require_ok_bytes(results, 1, "UniV4.StateView.getLiquidity")?;
             let liq = uni_v4_abi::getLiquidityCall::abi_decode_returns(raw_liq)
                 .map_err(|e| Cow::Owned(format!("UniV4.getLiquidity decode: {e}")))?;
+            let sqrt_price_x96 = U256::from(s0.sqrtPriceX96);
+            if admission.strictness == HydrationStrictness::FailClosed && sqrt_price_x96.is_zero() {
+                return Err(PoolRejection::InvalidOnchainParameter(
+                    "UniV4 pool is uninitialized (sqrtPriceX96 == 0)",
+                )
+                .into());
+            }
             let fee_ppm = s0.lpFee.to::<u32>();
+            let is_dynamic = (pool_key.fee & UNIV4_DYNAMIC_FEE_FLAG) != 0;
             // Dynamic-fee UniV4 pools carry `0x800000` in `pool_key.fee`: ALWAYS use live
             // `s0.lpFee` (even when `0`), NEVER fall back to the `0x800000` flag bit!
-            let effective_fee = if (pool_key.fee & UNIV4_DYNAMIC_FEE_FLAG) != 0 {
+            let effective_fee = if is_dynamic {
+                fee_ppm
+            } else if admission.strictness == HydrationStrictness::FailClosed {
+                if fee_ppm != pool_key.fee {
+                    return Err(PoolRejection::InvalidOnchainParameter(
+                        "UniV4 static-fee slot0.lpFee disagrees with pool_key.fee",
+                    )
+                    .into());
+                }
                 fee_ppm
             } else if fee_ppm == 0 {
                 pool_key.fee
@@ -1925,7 +2252,6 @@ fn decode_pass1_pool(
                 fee_ppm
             };
             let fee_cap_ppm = admission.checked_fee_cap_ppm(effective_fee)?;
-            let sqrt_price_x96 = U256::from(s0.sqrtPriceX96);
             let tvl_e18 = approx_clmm_in_range_tvl_e18(
                 liq,
                 sqrt_price_x96,
@@ -1944,33 +2270,30 @@ fn decode_pass1_pool(
                 liquidity: liq,
                 fee_ppm: effective_fee,
                 fee_cap_ppm,
-                tick_spacing: pool_key.tick_spacing,
+                tick_spacing: live_ts,
                 tick_window_words: *tick_window_words,
                 hydrated_word_bounds: TickWordCoverage::None,
                 ticks: Vec::new(),
                 tvl_e18,
             })
         }
-        PoolSeed::CurveNg { address, coins, .. } => Ok(decode_pass1_curve_ng(
-            *address,
-            coins,
-            results,
-            token_map,
-            token_metas,
-        )?),
+        PoolSeed::CurveNg { address, coins, .. } => {
+            decode_pass1_curve_ng(*address, coins, results, token_map, token_metas, admission)
+        }
         PoolSeed::Balancer {
             address,
             vault_binding,
             tokens,
             ..
-        } => Ok(decode_pass1_balancer(
+        } => decode_pass1_balancer(
             *address,
             *vault_binding,
             tokens,
             results,
             token_map,
             token_metas,
-        )?),
+            admission,
+        ),
         PoolSeed::Pendle {
             market,
             sy,
@@ -2005,6 +2328,33 @@ fn decode_pass1_pool(
             }
             let last_ln_implied_rate = u64::try_from(st.lastLnImpliedRate)
                 .map_err(|_| Cow::Borrowed("Pendle lastLnImpliedRate overflow"))?;
+            if admission.strictness == HydrationStrictness::FailClosed {
+                if expiry <= block_timestamp {
+                    return Err(PoolRejection::PendleExpired {
+                        expiry,
+                        block_timestamp,
+                    }
+                    .into());
+                }
+                if total_pt <= 0 || total_sy <= 0 || total_lp <= 0 {
+                    return Err(PoolRejection::InvalidOnchainParameter(
+                        "Pendle market has non-positive reserves or LP supply",
+                    )
+                    .into());
+                }
+                if scalar_root <= 0 || *initial_anchor <= 0 || py_index.is_zero() {
+                    return Err(PoolRejection::InvalidOnchainParameter(
+                        "Pendle market has non-positive scalarRoot, initialAnchor, or SY exchangeRate",
+                    )
+                    .into());
+                }
+                let fee_ppm = wad_fee_to_ppm_ceil(ln_fee_rate_root).ok_or(
+                    PoolRejection::InvalidOnchainParameter(
+                        "Pendle lnFeeRateRoot >= 1e18 WAD denominator",
+                    ),
+                )?;
+                let _ = admission.checked_fee_cap_ppm(fee_ppm)?;
+            }
             let sy_u128 = u128::try_from(total_sy).unwrap_or(0);
             let pt_u128 = u128::try_from(total_pt).unwrap_or(0);
             let tvl =
@@ -2057,11 +2407,31 @@ fn decode_pass1_pool(
                 "ERC4626.totalSupply",
             )?)
             .map_err(|e| Cow::Owned(format!("ERC4626.totalSupply decode: {e}")))?;
+            if admission.strictness == HydrationStrictness::FailClosed {
+                if *pause_state == VaultPauseState::FullyPaused {
+                    return Err(PoolRejection::Erc4626Paused(*pause_state).into());
+                }
+                if total_assets.is_zero() != total_supply.is_zero() {
+                    return Err(PoolRejection::InvalidOnchainParameter(
+                        "ERC-4626 vault has degenerate zero/non-zero assets-to-supply ratio",
+                    )
+                    .into());
+                }
+                let _ = admission
+                    .checked_fee_cap_ppm(bps_to_ppm((*entry_fee_bps).max(*exit_fee_bps)))?;
+            }
             let max_deposit = if matches!(
                 pause_state,
                 VaultPauseState::DepositsPaused | VaultPauseState::FullyPaused
             ) {
                 U256::ZERO
+            } else if admission.strictness == HydrationStrictness::FailClosed {
+                erc4626_abi::maxDepositCall::abi_decode_returns(require_ok_bytes(
+                    results,
+                    2,
+                    "ERC4626.maxDeposit",
+                )?)
+                .map_err(|e| Cow::Owned(format!("ERC4626.maxDeposit decode: {e}")))?
             } else {
                 // Fail closed to `U256::ZERO` on revert/decode error so paused/capped vaults are
                 // NEVER advertised with unlimited `U256::MAX` deposit capacity!
@@ -2073,9 +2443,20 @@ fn decode_pass1_pool(
                     })
                     .unwrap_or(U256::ZERO)
             };
-            let vault_underlying_bal = results.get(3).filter(|r| r.succeeded).and_then(|r| {
-                erc20_abi::balanceOfCall::abi_decode_returns(r.return_data.as_ref()).ok()
-            });
+            let vault_underlying_bal = if admission.strictness == HydrationStrictness::FailClosed {
+                Some(
+                    erc20_abi::balanceOfCall::abi_decode_returns(require_ok_bytes(
+                        results,
+                        3,
+                        "ERC4626.asset.balanceOf",
+                    )?)
+                    .map_err(|e| Cow::Owned(format!("ERC4626.asset.balanceOf decode: {e}")))?,
+                )
+            } else {
+                results.get(3).filter(|r| r.succeeded).and_then(|r| {
+                    erc20_abi::balanceOfCall::abi_decode_returns(r.return_data.as_ref()).ok()
+                })
+            };
             let max_redeem = compute_erc4626_max_redeem(
                 total_assets,
                 total_supply,
@@ -2106,7 +2487,8 @@ fn decode_pass1_curve_ng(
     results: &[hpm_rpc::MulticallResult],
     token_map: &HashMap<Address, TokenId>,
     token_metas: &[TokenMeta],
-) -> Result<HydratedPoolData, Cow<'static, str>> {
+    admission: PoolAdmission,
+) -> Result<HydratedPoolData, PassOneFailure> {
     let n = coins.len();
     let mut token_ids = Vec::with_capacity(n);
     let mut balances = Vec::with_capacity(n);
@@ -2131,7 +2513,7 @@ fn decode_pass1_curve_ng(
     let stored_rates = curve_ng_ext::stored_ratesCall::abi_decode_returns(raw_rates)
         .map_err(|e| Cow::Owned(format!("CurveNg.stored_rates decode: {e}")))?;
     if stored_rates.len() != n {
-        return Err(Cow::Borrowed("CurveNg.stored_rates length mismatch"));
+        return Err(Cow::Borrowed("CurveNg.stored_rates length mismatch").into());
     }
 
     let decode_u64_slot = |offset: usize, name: &'static str| -> Result<u64, Cow<'static, str>> {
@@ -2149,6 +2531,33 @@ fn decode_pass1_curve_ng(
     let fee = decode_u64_slot(5, "CurveNg.fee")?;
     let offpeg_fee_multiplier = decode_u64_slot(6, "CurveNg.offpeg_fee_multiplier")?;
     let admin_fee = decode_u64_slot(7, "CurveNg.admin_fee")?;
+
+    if admission.strictness == HydrationStrictness::FailClosed {
+        if initial_a == 0 || future_a == 0 {
+            return Err(PoolRejection::InvalidOnchainParameter(
+                "CurveNg initial_A and future_A must be > 0",
+            )
+            .into());
+        }
+        if stored_rates.iter().any(U256::is_zero) {
+            return Err(PoolRejection::InvalidOnchainParameter(
+                "CurveNg stored_rates contains zero multiplier",
+            )
+            .into());
+        }
+        if admin_fee > CURVE_FEE_DENOMINATOR {
+            return Err(PoolRejection::InvalidOnchainParameter(
+                "CurveNg admin_fee exceeds 1e10 denominator",
+            )
+            .into());
+        }
+        let effective_fee_ppm = curve_fee_to_ppm_ceil(fee, offpeg_fee_multiplier).ok_or(
+            PoolRejection::InvalidOnchainParameter(
+                "CurveNg fee / offpeg_fee_multiplier out of valid range",
+            ),
+        )?;
+        let _ = admission.checked_fee_cap_ppm(effective_fee_ppm)?;
+    }
 
     Ok(HydratedPoolData::CurveNg {
         address,
@@ -2299,6 +2708,10 @@ fn decode_balancer_balances_and_scaling(
     Ok((balances, scaling_factors, swap_fee_wad))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "decodes Balancer V2/V3 pool weights, amplification, scaling factors, and fail-closed fee-cap invariants"
+)]
 fn decode_pass1_balancer(
     address: Address,
     vault_binding: BalancerVaultBinding,
@@ -2306,7 +2719,8 @@ fn decode_pass1_balancer(
     results: &[hpm_rpc::MulticallResult],
     token_map: &HashMap<Address, TokenId>,
     token_metas: &[TokenMeta],
-) -> Result<HydratedPoolData, Cow<'static, str>> {
+    admission: PoolAdmission,
+) -> Result<HydratedPoolData, PassOneFailure> {
     let n = tokens.len();
     let mut token_ids = Vec::with_capacity(n);
     for addr in tokens {
@@ -2328,9 +2742,7 @@ fn decode_pass1_balancer(
                         Cow::Owned(format!("Balancer.getNormalizedWeights decode: {e}"))
                     })?;
             if w.len() != n {
-                return Err(Cow::Borrowed(
-                    "Balancer.getNormalizedWeights length mismatch",
-                ));
+                return Err(Cow::Borrowed("Balancer.getNormalizedWeights length mismatch").into());
             }
             weights_ok = true;
             w
@@ -2350,7 +2762,7 @@ fn decode_pass1_balancer(
             )
             .map_err(|e| Cow::Owned(format!("Balancer.getAmplificationParameter decode: {e}")))?;
             if amp.precision.is_zero() {
-                return Err(Cow::Borrowed("Balancer amplification precision is zero"));
+                return Err(Cow::Borrowed("Balancer amplification precision is zero").into());
             }
             let normalized = amp
                 .value
@@ -2369,7 +2781,39 @@ fn decode_pass1_balancer(
     if !weights_ok && !amp_ok {
         return Err(Cow::Borrowed(
             "Balancer pool failed both getNormalizedWeights and getAmplificationParameter",
-        ));
+        )
+        .into());
+    }
+
+    if admission.strictness == HydrationStrictness::FailClosed {
+        if weights_ok {
+            let mut weight_sum = U256::ZERO;
+            for w in &weights_wad {
+                if w.is_zero() {
+                    return Err(PoolRejection::InvalidOnchainParameter(
+                        "Balancer normalized weight must be > 0",
+                    )
+                    .into());
+                }
+                weight_sum =
+                    weight_sum
+                        .checked_add(*w)
+                        .ok_or(PoolRejection::InvalidOnchainParameter(
+                            "Balancer weight sum overflow",
+                        ))?;
+            }
+            if weight_sum != U256::from(WAD_FEE_DENOMINATOR) {
+                return Err(PoolRejection::InvalidOnchainParameter(
+                    "Balancer normalized weights do not sum to 1e18",
+                )
+                .into());
+            }
+        }
+        let fee_ppm =
+            wad_fee_to_ppm_ceil(swap_fee_wad).ok_or(PoolRejection::InvalidOnchainParameter(
+                "Balancer swapFeePercentage >= 1e18 WAD denominator",
+            ))?;
+        let _ = admission.checked_fee_cap_ppm(fee_ppm)?;
     }
 
     let mut tvl: u128 = 0;
@@ -3125,7 +3569,8 @@ mod tests {
     use hashbrown::HashMap;
     use hpm_domain::{Chain, DiagCode};
     use hpm_pool_state::{
-        AddressBytes, CustodyKind, PoolKindTag, SolidlyCurveKind, TokenFlags, TokenId, TokenMeta,
+        AddressBytes, CustodyKind, HookPolicy, PoolKindTag, SolidlyCurveKind, TokenFlags, TokenId,
+        TokenMeta, UniV4PoolKey, VaultPauseState,
     };
     use hpm_rpc::multicall::{Result3, aggregate3Call};
     use hpm_rpc::{
@@ -3138,18 +3583,23 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::{
-        HubTokenClass, HydratedPoolData, HydrationConfig, HydrationRequest, HydrationStrictness,
-        PassOneFailure, PoolAdmission, PoolParameter, PoolRejection, PoolSeed, PoolTypeRead,
-        TickHydrationMode, TokenSeed, TokenTables, V2_STABLE_POOL_TYPE, V2_VOLATILE_POOL_TYPE,
-        decode_pass1_pool, hydrate_pool_snapshot, hydrate_pool_snapshot_with, pool_type_label,
-        solidly_curve_kind,
+        BalancerVaultBinding, HubTokenClass, HydratedPoolData, HydrationConfig, HydrationRequest,
+        HydrationStrictness, PassOneFailure, PoolAdmission, PoolFeeCapKey, PoolParameter,
+        PoolRejection, PoolSeed, PoolTypeRead, TickHydrationMode, TokenSeed, TokenTables,
+        UNIV4_DYNAMIC_FEE_FLAG, V2_STABLE_POOL_TYPE, V2_VOLATILE_POOL_TYPE, compute_univ4_pool_id,
+        decode_pass1_pool, hydrate_pool_snapshot, hydrate_pool_snapshot_with,
+        hydrate_pool_snapshot_with_fee_cap_keys, pool_type_label, solidly_curve_kind,
+        univ4_fee_cap_address,
     };
-    use crate::abi_ext::{solidly_v2_ext, univ3_ext};
+    use crate::abi_ext::{
+        balancer_ext, curve_ng_ext, pendle_ext, slipstream_ext, solidly_v2_ext, univ2_ext,
+        univ3_ext,
+    };
     use hpm_protocols::abi::{
+        erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi,
         solidly_v2 as solidly_v2_abi, uniswap_v2 as uni_v2_abi, uniswap_v3 as uni_v3_abi,
+        uniswap_v4 as uni_v4_abi,
     };
-
-    use crate::abi_ext::slipstream_ext;
 
     const FAIL_CLOSED: HydrationStrictness = HydrationStrictness::FailClosed;
     const SEED_FALLBACK: HydrationStrictness = HydrationStrictness::SeedFallback;
@@ -3301,16 +3751,27 @@ mod tests {
         ]
     }
 
+    const TEST_BLOCK_TIMESTAMP: u64 = 1_795_000_000;
+
     /// Decodes `seed`'s pass-1 `results`; a failure is its record's reason, after checking that
     /// the record carries `E6001`.
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "test helper: every pass-1 failure must carry E6001"
-    )]
     fn decode(
         seed: &PoolSeed,
         results: &[MulticallResult],
         admission: PoolAdmission,
+    ) -> Result<HydratedPoolData, Cow<'static, str>> {
+        decode_at(seed, results, admission, TEST_BLOCK_TIMESTAMP)
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test helper: every pass-1 failure must carry E6001"
+    )]
+    fn decode_at(
+        seed: &PoolSeed,
+        results: &[MulticallResult],
+        admission: PoolAdmission,
+        block_timestamp: u64,
     ) -> Result<HydratedPoolData, Cow<'static, str>> {
         let map: HashMap<Address, TokenId> =
             [(T0, TokenId(0)), (T1, TokenId(1))].into_iter().collect();
@@ -3328,7 +3789,7 @@ mod tests {
             map: &map,
             metas: &metas,
         };
-        decode_pass1_pool(seed, results, tables, admission).map_err(|failure| {
+        decode_pass1_pool(seed, results, tables, admission, block_timestamp).map_err(|failure| {
             let record = failure.record(seed);
             assert_eq!(record.code, Some(DiagCode::E6001), "{}", record.reason);
             record.reason
@@ -3539,16 +4000,91 @@ mod tests {
         );
     }
 
+    fn v4_seed(fee: u32, hooks: Address, hook_policy: HookPolicy) -> PoolSeed {
+        PoolSeed::UniV4 {
+            pool_manager: Address::repeat_byte(0x40),
+            state_view: Address::repeat_byte(0x41),
+            pool_key: UniV4PoolKey {
+                currency0: AddressBytes::from(T0),
+                currency1: AddressBytes::from(T1),
+                fee,
+                tick_spacing: 60,
+                hooks: AddressBytes::from(hooks),
+            },
+            hook_policy,
+            tick_window_words: 0,
+            expected_codehash: None,
+        }
+    }
+
+    fn curve_seed(address: Address) -> PoolSeed {
+        PoolSeed::CurveNg {
+            address,
+            coins: vec![T0, T1],
+            expected_codehash: None,
+        }
+    }
+
+    fn balancer_seed(address: Address) -> PoolSeed {
+        PoolSeed::Balancer {
+            address,
+            vault_binding: BalancerVaultBinding::V3 {
+                vault: Address::repeat_byte(0xB0),
+            },
+            tokens: vec![T0, T1],
+            expected_codehash: None,
+        }
+    }
+
+    fn pendle_seed(market: Address) -> PoolSeed {
+        PoolSeed::Pendle {
+            market,
+            sy: T0,
+            pt: T1,
+            router: Address::repeat_byte(0xD0),
+            initial_anchor: 1_000_000_000_000_000_000,
+            expected_codehash: None,
+        }
+    }
+
+    fn erc4626_seed(vault: Address) -> PoolSeed {
+        PoolSeed::Erc4626 {
+            vault,
+            asset: T0,
+            share: T1,
+            entry_fee_bps: 10,
+            exit_fee_bps: 15,
+            pause_state: VaultPauseState::Active,
+            expected_codehash: None,
+        }
+    }
+
     #[test]
-    fn fee_cap_keys_are_the_capped_pools_own_addresses() {
+    fn fee_cap_keys_cover_all_nine_pool_families() {
         let at = Address::repeat_byte(0xA1);
-        assert_eq!(cl_seed(at).fee_cap_address(), Some(at));
-        assert_eq!(v3_seed(at).fee_cap_address(), Some(at));
+        assert_eq!(v2_seed(at).fee_cap_address(), Some(at));
         assert_eq!(
             solidly_seed(at, SolidlyCurveKind::Stable).fee_cap_address(),
             Some(at)
         );
-        assert_eq!(v2_seed(at).fee_cap_address(), None);
+        assert_eq!(v3_seed(at).fee_cap_address(), Some(at));
+        assert_eq!(cl_seed(at).fee_cap_address(), Some(at));
+        assert_eq!(curve_seed(at).fee_cap_address(), Some(at));
+        assert_eq!(balancer_seed(at).fee_cap_address(), Some(at));
+        assert_eq!(pendle_seed(at).fee_cap_address(), Some(at));
+        assert_eq!(erc4626_seed(at).fee_cap_address(), Some(at));
+
+        let v4_a = v4_seed(3_000, Address::ZERO, HookPolicy::Hookless);
+        let v4_b = v4_seed(500, Address::ZERO, HookPolicy::Hookless);
+        let key_a = v4_a.fee_cap_address().unwrap();
+        let key_b = v4_b.fee_cap_address().unwrap();
+        assert_ne!(
+            key_a, key_b,
+            "distinct UniV4 pool keys derive distinct fee-cap addresses"
+        );
+        if let PoolSeed::UniV4 { pool_key, .. } = &v4_a {
+            assert_eq!(key_a, univ4_fee_cap_address(pool_key).unwrap());
+        }
     }
 
     #[test]
@@ -3578,8 +4114,18 @@ mod tests {
         );
         assert_eq!(
             PoolAdmission::admit(&v2_seed(capped), &fail_closed),
-            Err(PoolRejection::KindWithoutFeeCap),
-            "a kind without a cap key is refused even when its address has a cap"
+            Ok(policy(FAIL_CLOSED, Some(3_000))),
+            "UniV2 with supplied cap >= static fee is admitted under FailClosed"
+        );
+        assert_eq!(
+            PoolAdmission::admit(&v2_seed(uncapped), &fail_closed),
+            Err(PoolRejection::MissingFeeCap)
+        );
+        let overflowing_v4 = v4_seed(0x0100_0000, Address::ZERO, HookPolicy::Hookless);
+        assert_eq!(
+            PoolAdmission::admit(&overflowing_v4, &fail_closed),
+            Err(PoolRejection::InvalidFeeCapKey),
+            "invalid UniV4 PoolKey whose fee overflows uint24 cannot derive a fee-cap key"
         );
         assert_eq!(
             PoolAdmission::admit(&cl_seed(uncapped), &seed_fallback),
@@ -3587,7 +4133,7 @@ mod tests {
         );
         assert_eq!(
             PoolAdmission::admit(&v2_seed(capped), &seed_fallback),
-            Ok(policy(SEED_FALLBACK, None))
+            Ok(policy(SEED_FALLBACK, Some(3_000)))
         );
     }
 
@@ -3913,6 +4459,7 @@ mod tests {
         let mut calls = Vec::new();
         super::append_pass1_calls(
             &solidly_seed(Address::repeat_byte(0xA1), SolidlyCurveKind::Stable),
+            FAIL_CLOSED,
             &mut calls,
         )
         .unwrap();
@@ -4013,6 +4560,16 @@ mod tests {
                     U256::from(1u64),
                 )
                     .abi_encode(),
+            );
+            self.answer(
+                address,
+                univ2_ext::token0Call {}.abi_encode(),
+                T0.abi_encode(),
+            );
+            self.answer(
+                address,
+                univ2_ext::token1Call {}.abi_encode(),
+                T1.abi_encode(),
             );
         }
 
@@ -4224,7 +4781,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(report.hydrated_pools, 2, "{:?}", report.rejected_pools);
+        assert_eq!(report.hydrated_pools, 3, "{:?}", report.rejected_pools);
         let snap = &report.snapshot;
         assert_eq!(snap.aero_cl.addresses.len(), 1);
         assert_eq!(snap.aero_cl.fee_ppm, vec![500]);
@@ -4234,7 +4791,8 @@ mod tests {
         assert_eq!(snap.aero_v2.curve_kind, vec![SolidlyCurveKind::Stable]);
         assert_eq!(snap.aero_v2.fee_ppm, vec![5_000]);
         assert_eq!(snap.aero_v2.fee_cap_ppm, vec![5_000]);
-        assert!(snap.uni_v3.pool_ids.is_empty() && snap.uni_v2.pool_ids.is_empty());
+        assert_eq!(snap.uni_v2.pool_ids.len(), 1);
+        assert_eq!(snap.uni_v3.pool_ids.len(), 0);
 
         assert!(
             rejection(&report, FEELESS_V3).is_some_and(|r| r.starts_with("E6001 fee()")),
@@ -4243,11 +4801,6 @@ mod tests {
         );
         assert!(
             rejection(&report, UNCAPPED_CL).is_some_and(|r| r.contains("no fee cap supplied")),
-            "{:?}",
-            report.rejected_pools
-        );
-        assert!(
-            rejection(&report, PAIR).is_some_and(|r| r.contains("no fee-cap key")),
             "{:?}",
             report.rejected_pools
         );
@@ -4264,12 +4817,7 @@ mod tests {
         tags.sort_unstable();
         assert_eq!(
             tags,
-            [
-                PoolKindTag::UniV2,
-                PoolKindTag::UniV3,
-                PoolKindTag::AeroCl,
-                PoolKindTag::AeroCl
-            ],
+            [PoolKindTag::UniV3, PoolKindTag::AeroCl, PoolKindTag::AeroCl],
             "every refused pool is recorded once"
         );
         assert!(
@@ -4282,10 +4830,11 @@ mod tests {
         );
         let code_reads = chain.code_reads.lock();
         assert!(
-            !code_reads.contains(&UNCAPPED_CL) && !code_reads.contains(&PAIR),
+            !code_reads.contains(&UNCAPPED_CL),
             "a pool refused for its fee cap costs no read: {code_reads:?}"
         );
         assert!(code_reads.contains(&CAPPED_CL), "{code_reads:?}");
+        assert!(code_reads.contains(&PAIR), "{code_reads:?}");
     }
 
     #[tokio::test]
@@ -4346,5 +4895,703 @@ mod tests {
         assert_eq!(snap.uni_v3.fee_cap_ppm, snap.uni_v3.fee_ppm);
         assert_eq!(snap.aero_v2.fee_cap_ppm, snap.aero_v2.fee_ppm);
         snap.aero_cl.fee_caps().check(PoolKindTag::AeroCl).unwrap();
+    }
+
+    // --- 9-Family FailClosed coverage ----------------------------------------------------
+
+    fn v2_results(token0: Option<Address>, token1: Option<Address>) -> Vec<MulticallResult> {
+        vec![
+            ok((
+                U256::from(10_000_000u64),
+                U256::from(20_000_000u64),
+                U256::from(1u64),
+            )
+                .abi_encode()),
+            token0.map_or_else(reverted, |addr| ok(addr.abi_encode())),
+            token1.map_or_else(reverted, |addr| ok(addr.abi_encode())),
+        ]
+    }
+
+    fn v4_results(sqrt_price_x96: U256, lp_fee: u32, liquidity: u128) -> Vec<MulticallResult> {
+        vec![
+            ok((
+                sqrt_price_x96,
+                alloy_primitives::I256::ZERO,
+                U256::ZERO,
+                U256::from(lp_fee),
+            )
+                .abi_encode()),
+            ok(liquidity.abi_encode()),
+        ]
+    }
+
+    fn curve_results(
+        initial_a: u64,
+        rate1: U256,
+        fee: u64,
+        offpeg_mult: u64,
+        admin_fee: u64,
+    ) -> Vec<MulticallResult> {
+        let wad = U256::from(1_000_000_000_000_000_000u128);
+        vec![
+            ok(U256::from(5_000_000u64).abi_encode()),
+            ok(U256::from(5_000_000u64).abi_encode()),
+            ok(vec![wad, rate1].abi_encode()),
+            ok(U256::from(initial_a).abi_encode()),
+            ok(U256::from(initial_a).abi_encode()),
+            ok(U256::from(1_700_000_000u64).abi_encode()),
+            ok(U256::from(1_700_000_000u64).abi_encode()),
+            ok(U256::from(fee).abi_encode()),
+            ok(U256::from(offpeg_mult).abi_encode()),
+            ok(U256::from(admin_fee).abi_encode()),
+        ]
+    }
+
+    fn balancer_v3_weighted_results(weights: &[U256], swap_fee_wad: u64) -> Vec<MulticallResult> {
+        let wad = U256::from(1_000_000_000_000_000_000u128);
+        let token_infos = vec![
+            balancer_ext::TokenInfo {
+                tokenType: 0,
+                rateProvider: Address::ZERO,
+                paysYieldFees: false,
+            },
+            balancer_ext::TokenInfo {
+                tokenType: 0,
+                rateProvider: Address::ZERO,
+                paysYieldFees: false,
+            },
+        ];
+        vec![
+            ok(balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
+                &balancer_ext::getPoolTokenInfoReturn {
+                    tokens: vec![T0, T1],
+                    tokenInfo: token_infos,
+                    balancesRaw: vec![U256::from(1_000_000u64), U256::from(1_000_000u64)],
+                    lastBalancesLiveScaled18: vec![wad, wad],
+                },
+            )),
+            ok(weights.to_vec().abi_encode()),
+            ok(balancer_ext::getPoolTokenRatesCall::abi_encode_returns(
+                &balancer_ext::getPoolTokenRatesReturn {
+                    decimalScalingFactors: vec![U256::from(1u64), U256::from(1_000_000_000_000u64)],
+                    tokenRates: vec![wad, wad],
+                },
+            )),
+            ok(U256::from(swap_fee_wad).abi_encode()),
+            reverted(),
+        ]
+    }
+
+    fn pendle_results(expiry: u64, total_pt: i128, ln_fee_rate_root: u64) -> Vec<MulticallResult> {
+        let state = pendle_ext::MarketState {
+            totalPt: alloy_primitives::I256::try_from(total_pt).unwrap(),
+            totalSy: alloy_primitives::I256::try_from(1_000_000_000_000_000_000_i128).unwrap(),
+            totalLp: alloy_primitives::I256::try_from(1_000_000_000_000_000_000_i128).unwrap(),
+            treasury: Address::repeat_byte(0xFE),
+            scalarRoot: alloy_primitives::I256::try_from(50_000_000_000_000_000_000_i128).unwrap(),
+            expiry: U256::from(expiry),
+            lnFeeRateRoot: U256::from(ln_fee_rate_root),
+            reserveFeePercent: U256::from(80u64),
+            lastLnImpliedRate: U256::from(50_000_000_000_000_000u64),
+        };
+        vec![
+            ok(pendle_ext::readStateCall::abi_encode_returns(&state)),
+            ok(U256::from(1_000_000_000_000_000_000u128).abi_encode()),
+        ]
+    }
+
+    fn erc4626_results(
+        total_assets: U256,
+        total_supply: U256,
+        max_deposit: Option<U256>,
+        underlying_balance: Option<U256>,
+    ) -> Vec<MulticallResult> {
+        vec![
+            ok(total_assets.abi_encode()),
+            ok(total_supply.abi_encode()),
+            max_deposit.map_or_else(reverted, |v| ok(v.abi_encode())),
+            underlying_balance.map_or_else(reverted, |v| ok(v.abi_encode())),
+        ]
+    }
+
+    #[test]
+    fn fail_closed_uni_v2_verifies_tokens_and_fee_cap() {
+        let seed = v2_seed(Address::repeat_byte(0xE1));
+        assert!(
+            decode(
+                &seed,
+                &v2_results(Some(T0), Some(T1)),
+                policy(FAIL_CLOSED, Some(3_000))
+            )
+            .is_ok()
+        );
+
+        let err = decode(
+            &seed,
+            &v2_results(Some(T1), Some(T1)),
+            policy(FAIL_CLOSED, Some(3_000)),
+        )
+        .unwrap_err();
+        assert!(err.contains("token0/token1"), "{err}");
+
+        let err = decode(
+            &seed,
+            &v2_results(None, Some(T1)),
+            policy(FAIL_CLOSED, Some(3_000)),
+        )
+        .unwrap_err();
+        assert!(err.contains("token0"), "{err}");
+
+        let fee_caps = BTreeMap::from([(Address::repeat_byte(0xE1), 2_999)]);
+        let tokens = token_seeds();
+        let req = HydrationRequest {
+            config: HydrationConfig::new(Chain::Base),
+            strictness: FAIL_CLOSED,
+            tokens: &tokens,
+            pools: &[],
+            fee_caps: &fee_caps,
+            registry: None,
+        };
+        assert_eq!(
+            PoolAdmission::admit(&seed, &req),
+            Err(PoolRejection::FeeCapBelowFee {
+                fee_cap_ppm: 2_999,
+                fee_ppm: 3_000
+            })
+        );
+    }
+
+    #[test]
+    fn fail_closed_uni_v4_enforces_hook_policy_dynamic_fee_and_slot0() {
+        let hookless = v4_seed(3_000, Address::ZERO, HookPolicy::Hookless);
+        let sqrt1 = U256::from(1u128 << 96);
+        assert!(
+            decode(
+                &hookless,
+                &v4_results(sqrt1, 3_000, 1_000_000),
+                policy(FAIL_CLOSED, Some(3_000))
+            )
+            .is_ok()
+        );
+
+        let err = decode(
+            &hookless,
+            &v4_results(sqrt1, 500, 1_000_000),
+            policy(FAIL_CLOSED, Some(3_000)),
+        )
+        .unwrap_err();
+        assert!(err.contains("lpFee"), "{err}");
+
+        let err = decode(
+            &hookless,
+            &v4_results(U256::ZERO, 3_000, 1_000_000),
+            policy(FAIL_CLOSED, Some(3_000)),
+        )
+        .unwrap_err();
+        assert!(err.contains("sqrtPriceX96"), "{err}");
+
+        let hook_addr = Address::repeat_byte(0x77);
+        let dyn_allowed = v4_seed(
+            UNIV4_DYNAMIC_FEE_FLAG,
+            hook_addr,
+            HookPolicy::AllowlistedDeterministic(1),
+        );
+        assert!(
+            decode(
+                &dyn_allowed,
+                &v4_results(sqrt1, 2_500, 1_000_000),
+                policy(FAIL_CLOSED, Some(3_000))
+            )
+            .is_ok()
+        );
+        let err = decode(
+            &dyn_allowed,
+            &v4_results(sqrt1, 3_500, 1_000_000),
+            policy(FAIL_CLOSED, Some(3_000)),
+        )
+        .unwrap_err();
+        assert!(err.contains("below the fee 3500"), "{err}");
+
+        let tokens = token_seeds();
+        for (bad_seed, expected) in [
+            (
+                v4_seed(3_000, hook_addr, HookPolicy::Denied),
+                PoolRejection::UniV4HookRejected(HookPolicy::Denied),
+            ),
+            (
+                v4_seed(3_000, hook_addr, HookPolicy::SimulationBounded),
+                PoolRejection::UniV4HookRejected(HookPolicy::SimulationBounded),
+            ),
+            (
+                v4_seed(3_000, hook_addr, HookPolicy::Hookless),
+                PoolRejection::UniV4HookPolicyMismatch,
+            ),
+            (
+                v4_seed(
+                    3_000,
+                    Address::ZERO,
+                    HookPolicy::AllowlistedDeterministic(1),
+                ),
+                PoolRejection::UniV4HookPolicyMismatch,
+            ),
+            (
+                v4_seed(UNIV4_DYNAMIC_FEE_FLAG, Address::ZERO, HookPolicy::Hookless),
+                PoolRejection::UniV4DynamicFeeUnpermitted,
+            ),
+        ] {
+            let caps = BTreeMap::from([(bad_seed.fee_cap_address().unwrap(), 10_000)]);
+            let req = HydrationRequest {
+                config: HydrationConfig::new(Chain::Base),
+                strictness: FAIL_CLOSED,
+                tokens: &tokens,
+                pools: &[],
+                fee_caps: &caps,
+                registry: None,
+            };
+            assert_eq!(PoolAdmission::admit(&bad_seed, &req), Err(expected));
+        }
+    }
+
+    #[test]
+    fn fail_closed_curve_ng_validates_amp_rates_and_effective_fee_cap() {
+        let seed = curve_seed(Address::repeat_byte(0xE2));
+        let wad = U256::from(1_000_000_000_000_000_000u128);
+        // fee = 4_000_000 (4 bps = 400 ppm), offpeg_mult = 2e10 -> effective = 800 ppm
+        assert!(
+            decode(
+                &seed,
+                &curve_results(200, wad, 4_000_000, 20_000_000_000, 5_000_000_000),
+                policy(FAIL_CLOSED, Some(800)),
+            )
+            .is_ok()
+        );
+        // Effective fee 800 ppm exceeds 799 cap
+        let err = decode(
+            &seed,
+            &curve_results(200, wad, 4_000_000, 20_000_000_000, 5_000_000_000),
+            policy(FAIL_CLOSED, Some(799)),
+        )
+        .unwrap_err();
+        assert!(err.contains("below the fee 800"), "{err}");
+        // Zero amplification
+        let err = decode(
+            &seed,
+            &curve_results(0, wad, 4_000_000, 10_000_000_000, 0),
+            policy(FAIL_CLOSED, Some(5_000)),
+        )
+        .unwrap_err();
+        assert!(err.contains("initial_A"), "{err}");
+        // Zero stored rate
+        let err = decode(
+            &seed,
+            &curve_results(200, U256::ZERO, 4_000_000, 10_000_000_000, 0),
+            policy(FAIL_CLOSED, Some(5_000)),
+        )
+        .unwrap_err();
+        assert!(err.contains("stored_rates"), "{err}");
+    }
+
+    #[test]
+    fn fail_closed_balancer_validates_weight_sum_and_fee_cap() {
+        let seed = balancer_seed(Address::repeat_byte(0xE3));
+        let half = U256::from(500_000_000_000_000_000u128);
+        let fee_30bps_wad = 3_000_000_000_000_000u64; // 3_000 ppm
+        assert!(
+            decode(
+                &seed,
+                &balancer_v3_weighted_results(&[half, half], fee_30bps_wad),
+                policy(FAIL_CLOSED, Some(3_000)),
+            )
+            .is_ok()
+        );
+        let err = decode(
+            &seed,
+            &balancer_v3_weighted_results(&[half, half], fee_30bps_wad),
+            policy(FAIL_CLOSED, Some(2_999)),
+        )
+        .unwrap_err();
+        assert!(err.contains("below the fee 3000"), "{err}");
+        let err = decode(
+            &seed,
+            &balancer_v3_weighted_results(
+                &[half, U256::from(400_000_000_000_000_000u128)],
+                fee_30bps_wad,
+            ),
+            policy(FAIL_CLOSED, Some(5_000)),
+        )
+        .unwrap_err();
+        assert!(err.contains("sum to 1e18"), "{err}");
+    }
+
+    #[test]
+    fn fail_closed_pendle_rejects_expired_zero_reserves_and_high_fee() {
+        let seed = pendle_seed(Address::repeat_byte(0xE4));
+        let future_expiry = TEST_BLOCK_TIMESTAMP + 86_400;
+        let ln_fee = 1_000_000_000_000_000u64; // 1_000 ppm
+        assert!(
+            decode(
+                &seed,
+                &pendle_results(future_expiry, 1_000_000_000_000_000_000, ln_fee),
+                policy(FAIL_CLOSED, Some(1_000)),
+            )
+            .is_ok()
+        );
+        // Expired market at pinned timestamp
+        let err = decode(
+            &seed,
+            &pendle_results(TEST_BLOCK_TIMESTAMP, 1_000_000_000_000_000_000, ln_fee),
+            policy(FAIL_CLOSED, Some(5_000)),
+        )
+        .unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+        // Zero PT reserves
+        let err = decode(
+            &seed,
+            &pendle_results(future_expiry, 0, ln_fee),
+            policy(FAIL_CLOSED, Some(5_000)),
+        )
+        .unwrap_err();
+        assert!(err.contains("non-positive reserves"), "{err}");
+        // Fee cap exceeded
+        let err = decode(
+            &seed,
+            &pendle_results(future_expiry, 1_000_000_000_000_000_000, ln_fee),
+            policy(FAIL_CLOSED, Some(999)),
+        )
+        .unwrap_err();
+        assert!(err.contains("below the fee 1000"), "{err}");
+    }
+
+    #[test]
+    fn fail_closed_erc4626_rejects_paused_reverting_limits_degenerate_ratio_and_high_fee() {
+        let seed = erc4626_seed(Address::repeat_byte(0xE5));
+        let one_e18 = U256::from(1_000_000_000_000_000_000u128);
+        assert!(
+            decode(
+                &seed,
+                &erc4626_results(one_e18, one_e18, Some(one_e18), Some(one_e18)),
+                policy(FAIL_CLOSED, Some(1_500)),
+            )
+            .is_ok()
+        );
+        // Reverting maxDeposit fails closed
+        let err = decode(
+            &seed,
+            &erc4626_results(one_e18, one_e18, None, Some(one_e18)),
+            policy(FAIL_CLOSED, Some(1_500)),
+        )
+        .unwrap_err();
+        assert!(err.contains("maxDeposit"), "{err}");
+        // Reverting asset.balanceOf(vault) fails closed
+        let err = decode(
+            &seed,
+            &erc4626_results(one_e18, one_e18, Some(one_e18), None),
+            policy(FAIL_CLOSED, Some(1_500)),
+        )
+        .unwrap_err();
+        assert!(err.contains("balanceOf"), "{err}");
+        // Degenerate zero supply with non-zero assets fails closed
+        let err = decode(
+            &seed,
+            &erc4626_results(one_e18, U256::ZERO, Some(one_e18), Some(one_e18)),
+            policy(FAIL_CLOSED, Some(1_500)),
+        )
+        .unwrap_err();
+        assert!(err.contains("degenerate"), "{err}");
+        // FullyPaused rejected at admission
+        let paused = PoolSeed::Erc4626 {
+            vault: Address::repeat_byte(0xE6),
+            asset: T0,
+            share: T1,
+            entry_fee_bps: 0,
+            exit_fee_bps: 0,
+            pause_state: VaultPauseState::FullyPaused,
+            expected_codehash: None,
+        };
+        let caps = BTreeMap::from([(Address::repeat_byte(0xE6), 1_000)]);
+        let tokens = token_seeds();
+        let req = HydrationRequest {
+            config: HydrationConfig::new(Chain::Base),
+            strictness: FAIL_CLOSED,
+            tokens: &tokens,
+            pools: &[],
+            fee_caps: &caps,
+            registry: None,
+        };
+        assert_eq!(
+            PoolAdmission::admit(&paused, &req),
+            Err(PoolRejection::Erc4626Paused(VaultPauseState::FullyPaused))
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end 9-family FailClosed hydration fixture wiring all 9 protocol families"
+    )]
+    #[tokio::test]
+    async fn all_nine_families_hydrate_under_fail_closed_with_typed_fee_cap_keys() {
+        let mut chain = MockChain::default();
+        let p_v2 = Address::repeat_byte(0x91);
+        let p_aero_v2 = Address::repeat_byte(0x92);
+        let p_v3 = Address::repeat_byte(0x93);
+        let p_aero_cl = Address::repeat_byte(0x94);
+        let p_v4_mgr = Address::repeat_byte(0x95);
+        let p_v4_view = Address::repeat_byte(0x96);
+        let p_v4_hook = Address::repeat_byte(0x97);
+        let p_curve = Address::repeat_byte(0x98);
+        let p_bal = Address::repeat_byte(0x99);
+        let p_bal_vault = Address::repeat_byte(0x9A);
+        let p_pendle = Address::repeat_byte(0x9B);
+        let p_pendle_router = Address::repeat_byte(0x9C);
+        let p_vault = Address::repeat_byte(0x9D);
+
+        chain.pair(p_v2);
+        chain.solidly(p_aero_v2, b"V2_STABLE");
+        chain.clmm(
+            p_v3,
+            (uni_v3_abi::slot0Call {}.abi_encode(), v3_slot0()),
+            Some(500),
+            10,
+        );
+        chain.clmm(
+            p_aero_cl,
+            (slipstream_ext::slot0Call {}.abi_encode(), cl_slot0()),
+            Some(400),
+            50,
+        );
+
+        // UniV4 (verified StateView, PoolManager, and AllowlistedDeterministic Hook bytecode)
+        chain.pool(p_v4_view);
+        chain.pool(p_v4_mgr);
+        chain.pool(p_v4_hook);
+        let v4_key = UniV4PoolKey {
+            currency0: AddressBytes::from(T0),
+            currency1: AddressBytes::from(T1),
+            fee: UNIV4_DYNAMIC_FEE_FLAG,
+            tick_spacing: 60,
+            hooks: AddressBytes::from(p_v4_hook),
+        };
+        let v4_id = compute_univ4_pool_id(&v4_key).unwrap();
+        chain.answer(
+            p_v4_view,
+            uni_v4_abi::getSlot0Call { poolId: v4_id }.abi_encode(),
+            (
+                U256::from(1u128 << 96),
+                alloy_primitives::I256::ZERO,
+                U256::ZERO,
+                U256::from(2_000u32),
+            )
+                .abi_encode(),
+        );
+        chain.answer(
+            p_v4_view,
+            uni_v4_abi::getLiquidityCall { poolId: v4_id }.abi_encode(),
+            1_000_000u128.abi_encode(),
+        );
+
+        // CurveNg
+        chain.pool(p_curve);
+        let wad = U256::from(1_000_000_000_000_000_000u128);
+        chain.answer(
+            p_curve,
+            curve_ng_ext::balancesCall { i: U256::ZERO }.abi_encode(),
+            U256::from(5_000_000u64).abi_encode(),
+        );
+        chain.answer(
+            p_curve,
+            curve_ng_ext::balancesCall {
+                i: U256::from(1u64),
+            }
+            .abi_encode(),
+            U256::from(5_000_000u64).abi_encode(),
+        );
+        chain.answer(
+            p_curve,
+            curve_ng_ext::stored_ratesCall {}.abi_encode(),
+            vec![wad, wad].abi_encode(),
+        );
+        chain.answer(
+            p_curve,
+            curve_ng_ext::initial_ACall {}.abi_encode(),
+            U256::from(200u64).abi_encode(),
+        );
+        chain.answer(
+            p_curve,
+            curve_ng_ext::future_ACall {}.abi_encode(),
+            U256::from(200u64).abi_encode(),
+        );
+        chain.answer(
+            p_curve,
+            curve_ng_ext::initial_A_timeCall {}.abi_encode(),
+            U256::from(1_700_000_000u64).abi_encode(),
+        );
+        chain.answer(
+            p_curve,
+            curve_ng_ext::future_A_timeCall {}.abi_encode(),
+            U256::from(1_700_000_000u64).abi_encode(),
+        );
+        chain.answer(
+            p_curve,
+            curve_ng_ext::feeCall {}.abi_encode(),
+            U256::from(4_000_000u64).abi_encode(),
+        );
+        chain.answer(
+            p_curve,
+            curve_ng_ext::offpeg_fee_multiplierCall {}.abi_encode(),
+            U256::from(20_000_000_000u64).abi_encode(),
+        );
+        chain.answer(
+            p_curve,
+            curve_ng_ext::admin_feeCall {}.abi_encode(),
+            U256::from(5_000_000_000u64).abi_encode(),
+        );
+
+        // Balancer V3
+        chain.pool(p_bal);
+        let half = U256::from(500_000_000_000_000_000u128);
+        let bal_answers = balancer_v3_weighted_results(&[half, half], 3_000_000_000_000_000);
+        chain.answer(
+            p_bal_vault,
+            balancer_ext::getPoolTokenInfoCall { pool: p_bal }.abi_encode(),
+            bal_answers.first().unwrap().return_data.to_vec(),
+        );
+        chain.answer(
+            p_bal,
+            balancer_ext::getNormalizedWeightsCall {}.abi_encode(),
+            bal_answers.get(1).unwrap().return_data.to_vec(),
+        );
+        chain.answer(
+            p_bal_vault,
+            balancer_ext::getPoolTokenRatesCall { pool: p_bal }.abi_encode(),
+            bal_answers.get(2).unwrap().return_data.to_vec(),
+        );
+        chain.answer(
+            p_bal_vault,
+            balancer_ext::getStaticSwapFeePercentageCall { pool: p_bal }.abi_encode(),
+            bal_answers.get(3).unwrap().return_data.to_vec(),
+        );
+
+        // Pendle
+        chain.pool(p_pendle);
+        let p_answers = pendle_results(
+            TEST_BLOCK_TIMESTAMP + 86_400,
+            1_000_000_000_000_000_000,
+            1_000_000_000_000_000,
+        );
+        chain.answer(
+            p_pendle,
+            pendle_ext::readStateCall {
+                router: p_pendle_router,
+            }
+            .abi_encode(),
+            p_answers.first().unwrap().return_data.to_vec(),
+        );
+        chain.answer(
+            T0,
+            pendle_abi::exchangeRateCall {}.abi_encode(),
+            p_answers.get(1).unwrap().return_data.to_vec(),
+        );
+
+        // ERC-4626
+        chain.pool(p_vault);
+        chain.answer(
+            p_vault,
+            erc4626_abi::totalAssetsCall {}.abi_encode(),
+            wad.abi_encode(),
+        );
+        chain.answer(
+            p_vault,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            wad.abi_encode(),
+        );
+        chain.answer(
+            p_vault,
+            erc4626_abi::maxDepositCall {
+                receiver: Address::ZERO,
+            }
+            .abi_encode(),
+            wad.abi_encode(),
+        );
+        chain.answer(
+            T0,
+            erc20_abi::balanceOfCall { account: p_vault }.abi_encode(),
+            wad.abi_encode(),
+        );
+
+        let seeds = vec![
+            v2_seed(p_v2),
+            solidly_seed(p_aero_v2, SolidlyCurveKind::Volatile),
+            v3_seed(p_v3),
+            cl_seed(p_aero_cl),
+            PoolSeed::UniV4 {
+                state_view: p_v4_view,
+                pool_manager: p_v4_mgr,
+                pool_key: v4_key,
+                hook_policy: HookPolicy::AllowlistedDeterministic(1),
+                tick_window_words: 0,
+                expected_codehash: None,
+            },
+            curve_seed(p_curve),
+            PoolSeed::Balancer {
+                address: p_bal,
+                vault_binding: BalancerVaultBinding::V3 { vault: p_bal_vault },
+                tokens: vec![T0, T1],
+                expected_codehash: None,
+            },
+            PoolSeed::Pendle {
+                market: p_pendle,
+                sy: T0,
+                pt: T1,
+                router: p_pendle_router,
+                initial_anchor: 1_000_000_000_000_000_000,
+                expected_codehash: None,
+            },
+            erc4626_seed(p_vault),
+        ];
+
+        let fee_caps_by_key = BTreeMap::from([
+            (PoolFeeCapKey::Contract(p_v2), 3_000),
+            (PoolFeeCapKey::Contract(p_aero_v2), 5_000),
+            (PoolFeeCapKey::Contract(p_v3), 500),
+            (PoolFeeCapKey::Contract(p_aero_cl), 400),
+            (PoolFeeCapKey::UniV4PoolId(v4_id), 2_500),
+            (PoolFeeCapKey::Contract(p_curve), 1_000),
+            (PoolFeeCapKey::Contract(p_bal), 3_000),
+            (PoolFeeCapKey::Contract(p_pendle), 1_000),
+            (PoolFeeCapKey::Contract(p_vault), 1_500),
+        ]);
+
+        let client = serve(Arc::new(chain)).await;
+        let tokens = token_seeds();
+        let report = hydrate_pool_snapshot_with_fee_cap_keys(
+            &client,
+            &header(),
+            config(),
+            FAIL_CLOSED,
+            &tokens,
+            &seeds,
+            &fee_caps_by_key,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            report.hydrated_pools, 9,
+            "all 9 PoolKindTag families must hydrate under FailClosed: {:?}",
+            report.rejected_pools
+        );
+        assert_eq!(report.rejected_pools.len(), 0);
+        let snap = &report.snapshot;
+        assert_eq!(snap.uni_v2.pool_ids.len(), 1);
+        assert_eq!(snap.aero_v2.pool_ids.len(), 1);
+        assert_eq!(snap.uni_v3.pool_ids.len(), 1);
+        assert_eq!(snap.aero_cl.pool_ids.len(), 1);
+        assert_eq!(snap.uni_v4.clmm.pool_ids.len(), 1);
+        assert_eq!(snap.curve_ng.pool_ids.len(), 1);
+        assert_eq!(snap.balancer.pool_ids.len(), 1);
+        assert_eq!(snap.pendle.pool_ids.len(), 1);
+        assert_eq!(snap.erc4626.pool_ids.len(), 1);
+        assert_eq!(snap.uni_v4.clmm.fee_cap_ppm, vec![2_500]);
     }
 }

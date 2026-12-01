@@ -983,12 +983,36 @@ pub fn hash_cctp_v2_immutable_burn_body(body: &[u8]) -> Option<B256> {
     Some(w.finalize())
 }
 
+/// Computes the legacy pre-upgrade Keccak-256 digest of a Circle CCTP v2 `BurnMessageV2` body.
+///
+/// Zeroes the attestation-mutable `feeExecuted` (`[164..196]`) and `expirationBlock` (`[196..228]`)
+/// fields so the digest matches `keccak256(source_message_body)` byte-for-byte even after Circle
+/// Iris populates those fields on destination `MessageReceived`.
+#[must_use]
+pub fn hash_cctp_v2_legacy_source_burn_body(body: &[u8]) -> Option<B256> {
+    let prefix = body.get(..CCTP_V2_BURN_IMMUTABLE_PREFIX_END)?;
+    let hook_data = body.get(CCTP_V2_BURN_MESSAGE_MIN_LEN..)?;
+    let mut hasher = alloy_primitives::Keccak256::new();
+    hasher.update(prefix);
+    hasher.update([0u8; 64]);
+    hasher.update(hook_data);
+    Some(hasher.finalize())
+}
+
 fn decode_cctp_v2_burn_mint_recipient(body: &[u8]) -> Option<Address> {
     if body.len() < CCTP_V2_BURN_MESSAGE_MIN_LEN {
         return None;
     }
     let word = B256::from_slice(body.get(36..68)?);
     b256_to_address_strict(word)
+}
+
+fn decode_cctp_v2_burn_amount(body: &[u8]) -> Option<U256> {
+    if body.len() < CCTP_V2_BURN_MESSAGE_MIN_LEN {
+        return None;
+    }
+    let bytes: [u8; 32] = body.get(68..100)?.try_into().ok()?;
+    Some(U256::from_be_bytes(bytes))
 }
 
 /// Decoded CCTP v2 `MessageReceived` event fields.
@@ -1002,6 +1026,9 @@ pub struct DecodedCctpMessageReceived {
     pub finality_threshold_executed: u32,
     /// Raw Keccak-256 digest of `ev.messageBody`.
     pub message_body_hash: B256,
+    /// Legacy pre-upgrade Keccak-256 digest of `ev.messageBody` with Iris-populated `feeExecuted`
+    /// and `expirationBlock` zeroed (matching pre-upgrade `keccak256(src_body)` in-flight sagas).
+    pub legacy_source_burn_body_hash: Option<B256>,
     /// Immutable `BurnMessageV2` body digest excluding Iris-populated `feeExecuted` and
     /// `expirationBlock`, or `None` if `ev.messageBody` is shorter than 228 bytes.
     pub immutable_burn_body_hash: Option<B256>,
@@ -1049,6 +1076,7 @@ pub fn decode_cctp_message_received(
         nonce: ev.nonce,
         finality_threshold_executed: ev.finalityThresholdExecuted,
         message_body_hash: alloy_primitives::keccak256(body),
+        legacy_source_burn_body_hash: hash_cctp_v2_legacy_source_burn_body(body),
         immutable_burn_body_hash: hash_cctp_v2_immutable_burn_body(body),
         burn_mint_recipient: decode_cctp_v2_burn_mint_recipient(body),
     })
@@ -1782,8 +1810,13 @@ pub struct DecodedCctpSourceMessage {
     /// Canonical digest over the immutable `BurnMessageV2` fields (`bytes[148..]`, excluding
     /// Iris-mutable `feeExecuted` and `expirationBlock`) for valid `BurnMessageV2` bodies (`>= 228` B).
     pub message_body_hash: Option<B256>,
+    /// Legacy pre-upgrade raw Keccak-256 digest over the full `messageBody` (`bytes[148..]`),
+    /// retained for in-flight CCTP v2 upgrade reconciliation compatibility.
+    pub legacy_full_body_hash: Option<B256>,
     /// Strict 20-byte `mintRecipient` decoded from `BurnMessageV2[36..68]`, if present.
     pub burn_mint_recipient: Option<Address>,
+    /// Decoded `amount` (`uint256`) from `BurnMessageV2[68..100]`, if present.
+    pub burn_amount: Option<U256>,
 }
 
 /// Decodes Circle CCTP v2 `MessageSent(bytes message)` header (`R2-B3`).
@@ -1804,13 +1837,19 @@ pub fn decode_cctp_source_message_sent(
     let nonce = B256::from_slice(msg.get(12..44)?);
     let body = msg.get(148..);
     let message_body_hash = body.and_then(hash_cctp_v2_immutable_burn_body);
+    let legacy_full_body_hash = body
+        .filter(|slice| !slice.is_empty())
+        .map(alloy_primitives::keccak256);
     let burn_mint_recipient = body.and_then(decode_cctp_v2_burn_mint_recipient);
+    let burn_amount = body.and_then(decode_cctp_v2_burn_amount);
     Some(DecodedCctpSourceMessage {
         source_domain: u32::from_be_bytes(src_bytes),
         destination_domain: u32::from_be_bytes(dst_bytes),
         nonce,
         message_body_hash,
+        legacy_full_body_hash,
         burn_mint_recipient,
+        burn_amount,
     })
 }
 

@@ -19,11 +19,12 @@ pub mod error;
 pub mod history;
 pub mod hydration;
 pub mod merkl;
+pub mod pool_discovery;
 pub mod store;
 
 pub use delta_sync::{
     DEFAULT_MAX_REORG_DEPTH, DeltaSyncConfig, DeltaSyncEngine, DeltaSyncReport,
-    ReorgRecoveryReport, delta_sync_topic0s,
+    ReorgRecoveryReport, WatchedFactory, delta_sync_topic0s, factory_creation_topic0s,
 };
 pub use discovery::{
     ClmmPositionObservation, DiscoveredInteraction, DiscoveredPosition, DiscoveredPositionKind,
@@ -38,13 +39,21 @@ pub use history::{
     reconstruct_wallet_history, resolve_block_by_timestamp_cached, resolve_checkpoint_schedule,
 };
 pub use hydration::{
-    BalancerVaultBinding, BytecodeCheckPolicy, HubTokenClass, HydrationConfig, HydrationReport,
-    PoolSeed, RejectedPoolRecord, TickHydrationMode, TokenSeed, compute_univ4_pool_id,
-    hydrate_latest_pool_snapshot, hydrate_pool_snapshot,
+    BalancerVaultBinding, BytecodeCheckPolicy, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, HubTokenClass,
+    HydrationConfig, HydrationReport, HydrationRequest, HydrationStrictness, PoolFeeCapKey,
+    PoolSeed, RejectedPoolRecord, TickHydrationMode, TokenSeed, UNIV4_DYNAMIC_FEE_FLAG,
+    compute_univ4_pool_id, fee_caps_from_keys, hydrate_latest_pool_snapshot, hydrate_pool_snapshot,
+    hydrate_pool_snapshot_with, hydrate_pool_snapshot_with_fee_cap_keys, univ4_fee_cap_address,
+    univ4_pool_id_fee_cap_address,
+};
+pub use pool_discovery::{
+    DEFAULT_DISCOVERY_LOG_LOOKBACK_BLOCKS, DEFAULT_MAX_POOLS_PER_FACTORY, PoolDiscoveryConfig,
+    PoolDiscoveryReport, discover_chain_pools,
 };
 pub use store::{
-    AeroV2AuxDelta, BalancerAuxDelta, CachedHeaderRecord, CachedTimestampBracket,
-    ClmmTickNetAuxDelta, CurveNgAuxDelta, Erc4626AuxDelta, IndexerStore, PendleAuxDelta,
+    AeroV2AuxDelta, ArchivedPoolSeedPayload, BalancerAuxDelta, CachedHeaderRecord,
+    CachedTimestampBracket, ClmmTickNetAuxDelta, CurveNgAuxDelta, Erc4626AuxDelta, IndexerStore,
+    PendleAuxDelta, PersistedDiscoveredPool, PersistedDiscoveredToken, PersistedFactoryCreation,
     ReversibleAuxiliaryDelta,
 };
 

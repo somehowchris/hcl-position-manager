@@ -23,7 +23,7 @@ use hpm_execution_ir::model::FeeCeiling;
 use hpm_execution_ir::{LoweredBundle, SealedTxEnvelope};
 use hpm_rpc::{CanonicalReceipt, ErpcClient, RpcError, build_strict_erpc_http_client};
 
-use crate::error::{ExecError, ExpiryWitness, GateFailureReason};
+use crate::error::{CeilingBreach, ExecError, ExpiryWitness, GateFailureReason};
 use crate::gate::{
     AuthorisedAttempt, BroadcastAuthorization, ClaimBindingCheck, ExecutableAuthorization,
     MAX_GATE_AGE_SECS, ReplacementAuthorization, VerifiedExecutionTicket,
@@ -35,7 +35,7 @@ use crate::journal::{
     TxJournalState, executable_row,
 };
 use crate::signer::{
-    Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, SignedEip1559Tx, SignedEnvelope,
+    Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, SignedEip1559Tx, SignedEnvelope, TxFees,
     UnsignedEip1559Envelope, build_unsigned_eip1559_envelope, sign_sealed_tx_to_raw_rlp,
     verify_signed_tx_matches_sealed,
 };
@@ -331,8 +331,36 @@ impl Broadcaster {
         auth: &BroadcastAuthorization<'_>,
         signer: &ExecutionSigner,
     ) -> Result<BroadcastReceipt, ExecError> {
+        let ceiling = FeeCeiling {
+            max_fee_per_gas: auth.bundle.max_fee_per_gas,
+            max_priority_fee_per_gas: auth.bundle.max_priority_fee_per_gas,
+        };
+        self.broadcast_bundle_with_fee_ceiling(auth, signer, &ceiling)
+            .await
+    }
+
+    /// Executes the full fail-closed broadcast pipeline for `auth.bundle`, persisting an explicit
+    /// operator-approved EIP-1559 `approved_fee_ceiling` into `ExecutionJournal` (`R2-P0-#4`) so
+    /// subsequent [`Self::replace_unconfirmed_entry`] calls are bounded by
+    /// `min(approved_fee_ceiling, caller_fee_ceiling)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] on any safety gate, fee-ceiling, custody, byte-identity, nonce-lease,
+    /// journal, expiry, or RPC failure.
+    pub async fn broadcast_bundle_with_fee_ceiling(
+        &self,
+        auth: &BroadcastAuthorization<'_>,
+        signer: &ExecutionSigner,
+        approved_fee_ceiling: &FeeCeiling,
+    ) -> Result<BroadcastReceipt, ExecError> {
         let initial_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
         let ticket = verify_broadcast_authorization_at(auth, initial_now)?;
+        validate_approved_bundle_fee_ceiling(
+            ticket.execution_id(),
+            auth.bundle,
+            approved_fee_ceiling,
+        )?;
         if signer.address() != ticket.sender() {
             return Err(ExecError::SenderMismatch {
                 expected: ticket.sender(),
@@ -363,7 +391,7 @@ impl Broadcaster {
             .map(|item| item.raw_eip2718)
             .collect();
 
-        self.verify_journal_and_submit_raw(auth, &ticket, &raw_envelopes)
+        self.verify_journal_and_submit_raw(auth, &ticket, &raw_envelopes, *approved_fee_ceiling)
             .await
     }
 
@@ -384,9 +412,35 @@ impl Broadcaster {
         auth: &BroadcastAuthorization<'_>,
         raw_eip2718_txs: &[Bytes],
     ) -> Result<BroadcastReceipt, ExecError> {
+        let ceiling = FeeCeiling {
+            max_fee_per_gas: auth.bundle.max_fee_per_gas,
+            max_priority_fee_per_gas: auth.bundle.max_priority_fee_per_gas,
+        };
+        self.broadcast_externally_signed_bundle_with_fee_ceiling(auth, raw_eip2718_txs, &ceiling)
+            .await
+    }
+
+    /// Broadcasts externally signed EIP-2718 raw RLP transactions while persisting an explicit
+    /// operator-approved EIP-1559 `approved_fee_ceiling` into `ExecutionJournal` (`R2-P0-#4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] on any pre-broadcast safety gate, fee-ceiling, wire-byte parity,
+    /// nonce-lease, expiry, or RPC failure.
+    pub async fn broadcast_externally_signed_bundle_with_fee_ceiling(
+        &self,
+        auth: &BroadcastAuthorization<'_>,
+        raw_eip2718_txs: &[Bytes],
+        approved_fee_ceiling: &FeeCeiling,
+    ) -> Result<BroadcastReceipt, ExecError> {
         let initial_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
         let ticket = verify_broadcast_authorization_at(auth, initial_now)?;
-        self.verify_journal_and_submit_raw(auth, &ticket, raw_eip2718_txs)
+        validate_approved_bundle_fee_ceiling(
+            ticket.execution_id(),
+            auth.bundle,
+            approved_fee_ceiling,
+        )?;
+        self.verify_journal_and_submit_raw(auth, &ticket, raw_eip2718_txs, *approved_fee_ceiling)
             .await
     }
 
@@ -599,23 +653,30 @@ impl Broadcaster {
     ///   gas_limit)` matching both the journaled approved bytes AND `entry.tx_envelope_hash`
     ///   (changed payloads/cancels are forbidden here and MUST use the separately authorized
     ///   cancel path!).
-    /// - Replacement fees fit within `fee_ceiling` and bump BOTH `maxFeePerGas` and
-    ///   `maxPriorityFeePerGas` by `>= 12.5%` (non-self-replacement).
+    /// - Replacement fees fit within `min(entry.approved_fee_ceiling, fee_ceiling)` (failing closed
+    ///   if `entry.approved_fee_ceiling` is absent on a legacy row) and bump BOTH `maxFeePerGas`
+    ///   and `maxPriorityFeePerGas` by `>= 12.5%` (non-self-replacement).
     /// - Live [`BroadcastClock`] is strictly `< bundle_expires_at_unix_secs` and
-    ///   `< approval_expires_at_unix_secs`, and Wave 1+ persisted saga claims are verified live
-    ///   and bound to the replacement hash.
+    ///   `< approval_expires_at_unix_secs`, and Wave 1+ persisted saga claims are verified live,
+    ///   authenticated against `bundle` (`Some` mandatory for Wave 1+!), and atomically extended
+    ///   with the replacement tx hash alongside the original bound hash.
     /// - Neither the current attempt nor any prior superseded attempt has a canonical receipt,
     ///   and `onchain_nonce <= entry.nonce`.
     /// - Stages BOTH the superseded attempt and the signed replacement in a recoverable
-    ///   `ReservedPendingBroadcast` state BEFORE calling `eth_sendRawTransaction` (retaining the
-    ///   `Active` nonce lease until canonical reconciliation/inclusion!), then marks `Broadcasted`
-    ///   only after RPC acceptance.
+    ///   `ReservedPendingBroadcast` state BEFORE binding Wave 1+ claims and calling
+    ///   `eth_sendRawTransaction` (retaining the `Active` nonce lease until canonical
+    ///   reconciliation/inclusion!), then marks `Broadcasted` only after RPC acceptance.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecError`] if the entry cannot be repriced, the replacement alters any approved
-    /// payload field, exceeds `fee_ceiling`, fails fee-bump/expiry/Wave 1+ checks, any prior
-    /// attempt already landed onchain, or RPC broadcast fails.
+    /// Returns [`ExecError`] if the entry cannot be repriced, lacks a persisted
+    /// `approved_fee_ceiling`, the replacement alters any approved payload field, exceeds the
+    /// effective fee ceiling, fails fee-bump/expiry/Wave 1+ checks, any prior attempt already
+    /// landed onchain, or RPC broadcast fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit typed replacement parameters including Wave 1+ saga store and sealed bundle"
+    )]
     pub async fn replace_unconfirmed_entry(
         &self,
         execution_id: ExecutionId,
@@ -623,6 +684,7 @@ impl Broadcaster {
         replacement_raw_eip2718: Bytes,
         fee_ceiling: &FeeCeiling,
         saga_store: Option<&CrossChainSagaStore>,
+        bundle: Option<&LoweredBundle>,
         caller_now_unix_secs: u64,
     ) -> Result<BroadcastedTx, ExecError> {
         let Some(entry) = self.journal.load_entry(execution_id, tx_index)? else {
@@ -634,6 +696,10 @@ impl Broadcaster {
         };
         let replacement =
             verify_bundle_reprice_envelope(&entry, replacement_raw_eip2718, fee_ceiling)?;
+        let is_post_async = entry.wave > 0 || !entry.required_boundaries.is_empty();
+        if is_post_async {
+            validate_wave1_replacement_bundle(&entry, bundle)?;
+        }
 
         let pre_now = self.effective_now_unix_secs(caller_now_unix_secs)?;
         verify_entry_deadlines(&entry, pre_now)?;
@@ -646,7 +712,7 @@ impl Broadcaster {
             pre_now,
             ClaimBindingCheck::RequireBoundTx {
                 tx_index,
-                expected_tx_hash: replacement.tx_hash(),
+                expected_tx_hash: entry.raw_tx_digest,
             },
         )?;
 
@@ -665,7 +731,7 @@ impl Broadcaster {
             send_now,
             ClaimBindingCheck::RequireBoundTx {
                 tx_index,
-                expected_tx_hash: replacement.tx_hash(),
+                expected_tx_hash: entry.raw_tx_digest,
             },
         )?;
 
@@ -674,6 +740,28 @@ impl Broadcaster {
             tx_index,
             &replacement,
             send_now,
+        )?;
+        if is_post_async {
+            bind_fee_bump_replacement_on_claims(
+                &entry,
+                saga_store,
+                bundle,
+                tx_index,
+                replacement.raw_eip2718().as_ref(),
+                send_now,
+            )?;
+        }
+        verify_persisted_claims_live(
+            execution_id,
+            entry.wave,
+            &entry.required_boundaries,
+            &entry.boundary_claim_refs,
+            saga_store,
+            send_now,
+            ClaimBindingCheck::RequireBoundTx {
+                tx_index,
+                expected_tx_hash: replacement.tx_hash(),
+            },
         )?;
         let rpc_tx_hash = send_raw_tx_and_verify_hash(
             rpc_client,
@@ -846,7 +934,7 @@ impl Broadcaster {
                     tx_hash,
                     evm_succeeded: true,
                     ..
-                } if tx_hash == entry.raw_tx_digest => {}
+                } if entry.attempt_of(tx_hash).is_some() => {}
                 ReconciliationOutcome::Confirmed {
                     evm_succeeded: false,
                     ..
@@ -882,6 +970,7 @@ impl Broadcaster {
         auth: &BroadcastAuthorization<'_>,
         ticket: &VerifiedExecutionTicket,
         raw_eip2718_txs: &[Bytes],
+        approved_fee_ceiling: FeeCeiling,
     ) -> Result<BroadcastReceipt, ExecError> {
         let fees = Eip1559FeeParams {
             max_fee_per_gas: auth.bundle.max_fee_per_gas,
@@ -926,6 +1015,7 @@ impl Broadcaster {
                 raw_tx_digest: expected_tx_hash,
                 raw_eip2718: raw_bytes.to_vec(),
                 fees,
+                approved_fee_ceiling,
                 now_unix_secs: pre_journal_now,
             });
             raw_vecs.push(raw_bytes.to_vec());
@@ -1497,14 +1587,138 @@ fn verify_bundle_reprice_envelope(
             field: "tx_envelope_hash",
         });
     }
+    let Some(journal_ceiling) = entry.approved_fee_ceiling else {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: entry.execution_id,
+            tx_index: entry.tx_index,
+            detail: Cow::Borrowed(
+                "legacy journal entry lacks persisted approved_fee_ceiling; refusing uncapped fee replacement",
+            ),
+        });
+    };
+    let effective_ceiling = FeeCeiling {
+        max_fee_per_gas: journal_ceiling
+            .max_fee_per_gas
+            .min(fee_ceiling.max_fee_per_gas),
+        max_priority_fee_per_gas: journal_ceiling
+            .max_priority_fee_per_gas
+            .min(fee_ceiling.max_priority_fee_per_gas),
+    };
     replacement
         .fees()
-        .within(fee_ceiling)
+        .within(&effective_ceiling)
         .map_err(|breach| ExecError::AboveCeiling {
             executable: ExecutableId(entry.execution_id.0),
             breach,
         })?;
     Ok(replacement)
+}
+
+fn validate_approved_bundle_fee_ceiling(
+    execution_id: ExecutionId,
+    bundle: &LoweredBundle,
+    approved_fee_ceiling: &FeeCeiling,
+) -> Result<(), ExecError> {
+    if approved_fee_ceiling.max_priority_fee_per_gas > approved_fee_ceiling.max_fee_per_gas {
+        return Err(ExecError::AboveCeiling {
+            executable: ExecutableId(execution_id.0),
+            breach: CeilingBreach::PriorityFee {
+                offered: approved_fee_ceiling.max_priority_fee_per_gas,
+                ceiling: approved_fee_ceiling.max_fee_per_gas,
+            },
+        });
+    }
+    let initial_fees = TxFees {
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+    };
+    initial_fees
+        .within(approved_fee_ceiling)
+        .map_err(|breach| ExecError::AboveCeiling {
+            executable: ExecutableId(execution_id.0),
+            breach,
+        })
+}
+
+fn validate_wave1_replacement_bundle(
+    entry: &JournalEntry,
+    bundle: Option<&LoweredBundle>,
+) -> Result<(), ExecError> {
+    let first_b = entry
+        .required_boundaries
+        .first()
+        .copied()
+        .unwrap_or(BoundaryId(0));
+    let Some(bundle) = bundle else {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id: first_b,
+            detail: Cow::Borrowed(
+                "Wave 1+ fee-bump replacement requires the sealed LoweredBundle to authenticate claim binding",
+            ),
+        });
+    };
+    bundle.validate_sealed_invariants()?;
+    if bundle.compute_execution_id() != entry.execution_id
+        || bundle.chain != entry.chain
+        || bundle.sender != entry.sender
+    {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id: first_b,
+            detail: Cow::Borrowed(
+                "Wave 1+ fee-bump replacement bundle disagrees with persisted execution_id, chain, or sender",
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn bind_fee_bump_replacement_on_claims(
+    entry: &JournalEntry,
+    saga_store: Option<&CrossChainSagaStore>,
+    bundle: Option<&LoweredBundle>,
+    tx_index: u32,
+    replacement_raw_eip2718: &[u8],
+    now_unix_secs: u64,
+) -> Result<(), ExecError> {
+    let first_b = entry
+        .required_boundaries
+        .first()
+        .copied()
+        .unwrap_or(BoundaryId(0));
+    let Some(store) = saga_store else {
+        return Err(ExecError::MissingBoundaryReservation {
+            boundary_id: first_b,
+        });
+    };
+    let Some(bundle) = bundle else {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id: first_b,
+            detail: Cow::Borrowed(
+                "Wave 1+ fee-bump replacement requires the sealed LoweredBundle to bind replacement tx hash",
+            ),
+        });
+    };
+    let claim_refs: Vec<(B256, B256)> = entry
+        .boundary_claim_refs
+        .iter()
+        .map(|claim_ref| (claim_ref.saga_id, claim_ref.claim_id))
+        .collect();
+    store
+        .bind_fee_bump_replacement_atomic(
+            &claim_refs,
+            bundle,
+            tx_index,
+            entry.tx_envelope_hash,
+            replacement_raw_eip2718,
+            now_unix_secs,
+        )
+        .map_err(|_| ExecError::InvalidBoundaryReservation {
+            boundary_id: first_b,
+            detail: Cow::Borrowed(
+                "Wave 1+ submission claim rejected fee-bump replacement envelope binding",
+            ),
+        })?;
+    Ok(())
 }
 
 /// The logs of a canonical receipt of `entry`'s transaction in block `block_hash`, refusing a
