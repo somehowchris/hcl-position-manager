@@ -24,9 +24,16 @@ use crate::chain_rules::{ChainSimulator, SimulationBlockMode};
 use crate::db::SimBackendDb;
 use crate::error::SimError;
 
+pub(super) struct PreStateVerification {
+    pub(super) receipts: Vec<LiveVerificationReceipt>,
+    pub(super) verified_beacons: Vec<(Address, B256)>,
+    pub(super) verified_eip7702_delegates: BTreeMap<Address, B256>,
+}
+
 pub(super) fn merge_verified_codehashes(
     bundle: &LoweredBundle,
     verification_receipts: &[LiveVerificationReceipt],
+    verified_beacons: &[(Address, B256)],
 ) -> Result<BTreeMap<Address, B256>, SimError> {
     let mut verified = bundle.verified_codehashes.clone();
     for (&addr, &hash) in &bundle.verified_impl_codehashes {
@@ -40,6 +47,21 @@ pub(super) fn merge_verified_codehashes(
             });
         }
         verified.insert(addr, hash);
+    }
+    for &(beacon_addr, beacon_hash) in verified_beacons {
+        if let Some(&pinned_beacon) = verified.get(&beacon_addr) {
+            if pinned_beacon != beacon_hash {
+                return Err(SimError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: beacon_addr,
+                    detail: format!(
+                        "observed EIP-1967 Beacon codehash {beacon_hash} contradicts sealed pin {pinned_beacon}"
+                    ),
+                });
+            }
+        } else {
+            verified.insert(beacon_addr, beacon_hash);
+        }
     }
     for receipt in verification_receipts {
         // FC-02: NEVER let a request-level receipt silently overwrite an already-sealed bundle pin!
@@ -346,7 +368,7 @@ fn verify_eip1967_beacon_contract(
     expected_beacon_address: Option<Address>,
     expected_beacon_codehash: Option<B256>,
     req: &SimulationRequest<'_>,
-) -> Result<(), SimError> {
+) -> Result<(Address, B256), SimError> {
     let manifest_contract = req
         .registry
         .and_then(|r| r.get_by_address(chain_id, proxy_address))
@@ -379,7 +401,7 @@ fn verify_eip1967_beacon_contract(
     let beacon_val = overlay.storage_ref(proxy_address, beacon_slot)?;
     let actual_beacon = Address::from_word(B256::from(beacon_val.to_be_bytes::<32>()));
     let beacon_runtime = read_account_bytecode(overlay, actual_beacon)?;
-    let _ = hpm_registry::verify_beacon_runtime_bytecode(
+    let actual_beacon_hash = hpm_registry::verify_beacon_runtime_bytecode(
         proxy_address,
         actual_beacon,
         exp_beacon,
@@ -392,7 +414,7 @@ fn verify_eip1967_beacon_contract(
         address: proxy_address,
         detail: e.to_string(),
     })?;
-    Ok(())
+    Ok((actual_beacon, actual_beacon_hash))
 }
 
 fn verify_sealed_code_pin(
@@ -401,7 +423,7 @@ fn verify_sealed_code_pin(
     chain_id: hpm_domain::ChainId,
     pin: &SealedCodePin,
     req: &SimulationRequest<'_>,
-) -> Result<LiveVerificationReceipt, SimError> {
+) -> Result<(LiveVerificationReceipt, Option<(Address, B256)>), SimError> {
     let mode = sealed_proxy_to_verification_mode(overlay, pin)?;
     if let Some(registry) = req.registry {
         registry
@@ -413,14 +435,14 @@ fn verify_sealed_code_pin(
             })?;
     }
 
-    let (expected_beacon_address, expected_beacon_codehash) =
+    let (expected_beacon_address, expected_beacon_codehash, verified_beacon) =
         if let SealedProxyExpectation::Eip1967Beacon {
             expected_beacon_address,
             expected_beacon_codehash,
             ..
         } = &pin.proxy
         {
-            verify_eip1967_beacon_contract(
+            let beacon_pin = verify_eip1967_beacon_contract(
                 overlay,
                 chain_id,
                 pin.address,
@@ -428,9 +450,13 @@ fn verify_sealed_code_pin(
                 *expected_beacon_codehash,
                 req,
             )?;
-            (*expected_beacon_address, *expected_beacon_codehash)
+            (
+                *expected_beacon_address,
+                *expected_beacon_codehash,
+                Some(beacon_pin),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
 
     let spec = ContractVerificationSpec {
@@ -456,7 +482,7 @@ fn verify_sealed_code_pin(
         });
     }
 
-    Ok(receipt)
+    Ok((receipt, verified_beacon))
 }
 
 fn check_unexpected_eip7702_delegations(
@@ -533,7 +559,7 @@ pub(super) fn verify_pre_state_contracts(
     overlay: &CacheDB<SimBackendDb>,
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
-) -> Result<Vec<LiveVerificationReceipt>, SimError> {
+) -> Result<PreStateVerification, SimError> {
     if req.registry_enforcement == RegistryEnforcement::RequireManifestForCertification
         && req.registry.is_none()
     {
@@ -547,78 +573,44 @@ pub(super) fn verify_pre_state_contracts(
     let bundle_pins = collect_bundle_code_pins(bundle)?;
 
     let mut receipts = Vec::new();
+    let mut verified_beacons = Vec::new();
+    let mut verified_eip7702_delegates = BTreeMap::new();
     let mut sealed_pin_addrs = BTreeSet::new();
 
     // 1. Verify EVERY sealed `SealedCodePin` first with strict policy (cannot be suppressed,
     //    and cannot downgrade manifest proxy constraints!).
     for pin in &bundle.sealed_code_pins {
         sealed_pin_addrs.insert(pin.address);
-        let receipt =
+        let (receipt, beacon_pin) =
             verify_sealed_code_pin(chain_sim, overlay, bundle.chain.chain_id(), pin, req)?;
+        if let Some(beacon) = beacon_pin {
+            verified_beacons.push(beacon);
+        }
+        if matches!(
+            pin.proxy,
+            SealedProxyExpectation::Eip7702DelegatedEoa { .. }
+        ) && let Some(delegate_hash) = receipt.verified_impl_codehash
+        {
+            verified_eip7702_delegates.insert(receipt.address, delegate_hash);
+        }
         receipts.push(receipt);
     }
 
     // 2. Run every request-level verification spec, rejecting ANY contradiction against sealed
     //    bundle pins or manifest proxy constraints (`FC-02`).
     for spec in &req.contract_checks {
-        if let Some(&pinned_hash) = bundle_pins.get(&spec.address)
-            && spec.expected_codehash != pinned_hash
-        {
-            return Err(SimError::VerificationFailed {
-                code: DiagCode::E3031,
-                address: spec.address,
-                detail: format!(
-                    "request contract_check expected_codehash {} contradicts sealed bundle pin {pinned_hash}",
-                    spec.expected_codehash
-                ),
-            });
-        }
-        if sealed_pin_addrs.contains(&spec.address)
-            && spec.proxy_policy != MutableProxyPolicy::PinImplementationStrict
-        {
-            return Err(SimError::VerificationFailed {
-                code: DiagCode::E3032,
-                address: spec.address,
-                detail:
-                    "request contract_check cannot weaken MutableProxyPolicy on a sealed_code_pin"
-                        .to_owned(),
-            });
-        }
-        if let Some(registry) = req.registry {
-            registry
-                .validate_proxy_mode_for_address(bundle.chain.chain_id(), spec.address, &spec.mode)
-                .map_err(|e| SimError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: spec.address,
-                    detail: e.to_string(),
-                })?;
-        }
-        if matches!(spec.mode, ProxyVerificationMode::Eip1967Beacon { .. }) {
-            verify_eip1967_beacon_contract(
-                overlay,
-                bundle.chain.chain_id(),
-                spec.address,
-                spec.expected_beacon_address,
-                spec.expected_beacon_codehash,
-                req,
-            )?;
-        }
-        let receipt = run_single_contract_verification(chain_sim, overlay, spec, req)?;
-        if let (Some(impl_addr), Some(impl_hash)) = (
-            receipt.verified_implementation,
-            receipt.verified_impl_codehash,
-        ) && let Some(&pinned_impl) = bundle_pins.get(&impl_addr)
-            && impl_hash != pinned_impl
-        {
-            return Err(SimError::VerificationFailed {
-                code: DiagCode::E3032,
-                address: impl_addr,
-                detail: format!(
-                    "resolved proxy implementation {impl_addr} codehash {impl_hash} contradicts sealed bundle pin {pinned_impl}"
-                ),
-            });
-        }
-        receipts.push(receipt);
+        verify_request_contract_spec(
+            chain_sim,
+            overlay,
+            bundle.chain.chain_id(),
+            &bundle_pins,
+            &sealed_pin_addrs,
+            spec,
+            req,
+            &mut receipts,
+            &mut verified_beacons,
+            &mut verified_eip7702_delegates,
+        )?;
     }
 
     // 3. INDEPENDENTLY verify remaining sealed bundle pins in `verified_codehashes` /
@@ -633,7 +625,93 @@ pub(super) fn verify_pre_state_contracts(
         &mut receipts,
     )?;
 
-    Ok(receipts)
+    Ok(PreStateVerification {
+        receipts,
+        verified_beacons,
+        verified_eip7702_delegates,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper verifying one request-level ContractVerificationSpec against bundle pins and manifest rules"
+)]
+fn verify_request_contract_spec(
+    chain_sim: &ChainSimulator,
+    overlay: &CacheDB<SimBackendDb>,
+    chain_id: hpm_domain::ChainId,
+    bundle_pins: &BTreeMap<Address, B256>,
+    sealed_pin_addrs: &BTreeSet<Address>,
+    spec: &ContractVerificationSpec,
+    req: &SimulationRequest<'_>,
+    receipts: &mut Vec<LiveVerificationReceipt>,
+    verified_beacons: &mut Vec<(Address, B256)>,
+    verified_eip7702_delegates: &mut BTreeMap<Address, B256>,
+) -> Result<(), SimError> {
+    if let Some(&pinned_hash) = bundle_pins.get(&spec.address)
+        && spec.expected_codehash != pinned_hash
+    {
+        return Err(SimError::VerificationFailed {
+            code: DiagCode::E3031,
+            address: spec.address,
+            detail: format!(
+                "request contract_check expected_codehash {} contradicts sealed bundle pin {pinned_hash}",
+                spec.expected_codehash
+            ),
+        });
+    }
+    if sealed_pin_addrs.contains(&spec.address)
+        && spec.proxy_policy != MutableProxyPolicy::PinImplementationStrict
+    {
+        return Err(SimError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: spec.address,
+            detail: "request contract_check cannot weaken MutableProxyPolicy on a sealed_code_pin"
+                .to_owned(),
+        });
+    }
+    if let Some(registry) = req.registry {
+        registry
+            .validate_proxy_mode_for_address(chain_id, spec.address, &spec.mode)
+            .map_err(|e| SimError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: spec.address,
+                detail: e.to_string(),
+            })?;
+    }
+    if matches!(spec.mode, ProxyVerificationMode::Eip1967Beacon { .. }) {
+        let beacon_pin = verify_eip1967_beacon_contract(
+            overlay,
+            chain_id,
+            spec.address,
+            spec.expected_beacon_address,
+            spec.expected_beacon_codehash,
+            req,
+        )?;
+        verified_beacons.push(beacon_pin);
+    }
+    let receipt = run_single_contract_verification(chain_sim, overlay, spec, req)?;
+    if let (Some(impl_addr), Some(impl_hash)) = (
+        receipt.verified_implementation,
+        receipt.verified_impl_codehash,
+    ) && let Some(&pinned_impl) = bundle_pins.get(&impl_addr)
+        && impl_hash != pinned_impl
+    {
+        return Err(SimError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: impl_addr,
+            detail: format!(
+                "resolved proxy implementation {impl_addr} codehash {impl_hash} contradicts sealed bundle pin {pinned_impl}"
+            ),
+        });
+    }
+    if matches!(spec.mode, ProxyVerificationMode::Eip7702DelegatedEoa { .. })
+        && let Some(delegate_hash) = receipt.verified_impl_codehash
+    {
+        verified_eip7702_delegates.insert(receipt.address, delegate_hash);
+    }
+    receipts.push(receipt);
+    Ok(())
 }
 
 fn verify_remaining_bundle_pins(

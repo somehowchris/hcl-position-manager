@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_eips::eip2930::AccessList;
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::SolCall;
 use hpm_domain::{
     AnomalyAlert, ApprovalDeltaDto, AssetId, Chain, DualValuation, FrictionBreakdown, GasBreakdown,
@@ -25,9 +25,10 @@ use super::fc10_guard::verify_mandatory_postcondition_guard;
 use super::observe::{
     ObservedStates, collect_managed_custody_accounts, run_protocol_health_probes, static_view_u256,
 };
-use super::prestate::merge_verified_codehashes;
+use super::prestate::{PreStateVerification, merge_verified_codehashes};
 use super::request::{
-    AssetBasePrice, SimulationRequest, TrackedAllowanceQuery, TrackedBalanceQuery,
+    AssetBasePrice, RegistryEnforcement, SimulationRequest, TrackedAllowanceQuery,
+    TrackedBalanceQuery,
 };
 use crate::chain_rules::ChainSimulator;
 use crate::db::SimBackendDb;
@@ -128,7 +129,10 @@ pub(super) struct EconomicsInput<'a> {
     multicall3_failures: &'a [Multicall3SubcallFailure],
     gas_breakdown: &'a GasBreakdown,
     approval_deltas: &'a [ApprovalDeltaDto],
+    allowance_failures: &'a [(Address, Address, Address, String)],
     verification_receipts: &'a [LiveVerificationReceipt],
+    verified_beacons: &'a [(Address, B256)],
+    verified_eip7702_delegates: &'a BTreeMap<Address, B256>,
     balance_of_failures: &'a [(Address, Address, String)],
     witness_pinning: WitnessPinningStatus,
 }
@@ -214,8 +218,11 @@ fn evaluate_economics_and_guards(
         effective_outcome,
         input.req.mandate.max_drain_bps.raw(),
     )?;
-    let effective_verified_codehashes =
-        merge_verified_codehashes(input.bundle, input.verification_receipts)?;
+    let effective_verified_codehashes = merge_verified_codehashes(
+        input.bundle,
+        input.verification_receipts,
+        input.verified_beacons,
+    )?;
     let reapproval_required_addresses: Vec<Address> = input
         .verification_receipts
         .iter()
@@ -246,6 +253,9 @@ fn evaluate_economics_and_guards(
         allowed_spenders: &input.req.allowed_spenders,
         allowed_recipients: &input.req.allowed_recipients,
         verified_codehashes: &effective_verified_codehashes,
+        verified_eip7702_delegates: input.verified_eip7702_delegates,
+        require_all_contract_frames_verified: input.req.registry_enforcement
+            == RegistryEnforcement::RequireManifestForCertification,
         call_frames: &input.executed.call_frames,
         safe_module_failures: input.safe_failures,
         multicall3_failures: input.multicall3_failures,
@@ -263,6 +273,7 @@ fn evaluate_economics_and_guards(
         protocol_probe_failures: &protocol_probe_failures,
         postcondition_failures: &postcondition_failures,
         balance_of_failures: input.balance_of_failures,
+        allowance_failures: input.allowance_failures,
         witness_pinning: input.witness_pinning,
     };
     let risk_alerts = evaluate_all_guards(&guard_ctx)?;
@@ -276,7 +287,7 @@ fn evaluate_economics_and_guards(
 pub(super) fn assemble_simulation_output(
     ctx: AssembleContext<'_>,
     executed: ExecutedBundle,
-    verification_receipts: Vec<LiveVerificationReceipt>,
+    prestate: PreStateVerification,
 ) -> Result<SimulationOutput, SimError> {
     let mut verified_safes = collect_managed_custody_accounts(ctx.bundle, ctx.req);
     verified_safes.insert(ctx.bundle.target_address);
@@ -307,13 +318,15 @@ pub(super) fn assemble_simulation_output(
         &ctx.observed.post.erc20,
     );
     let erc20_approvals = extract_erc20_approvals(&executed.committed_logs);
-    let approval_deltas = reconcile_approval_deltas(
+    let reconciled_approvals = reconcile_approval_deltas(
         ctx.bundle.chain,
         ctx.chain_sim,
         ctx.pre_overlay,
         ctx.post_overlay,
         ctx.observed,
+        &managed_custody,
         &erc20_approvals,
+        &executed.call_frames,
     );
     let gas_breakdown = build_gas_breakdown(ctx.chain_sim, ctx.bundle, &executed, ctx.req)?;
     let econ = evaluate_economics_and_guards(&EconomicsInput {
@@ -327,8 +340,11 @@ pub(super) fn assemble_simulation_output(
         safe_failures: &safe_failures,
         multicall3_failures: &multicall3_failures,
         gas_breakdown: &gas_breakdown,
-        approval_deltas: &approval_deltas,
-        verification_receipts: &verification_receipts,
+        approval_deltas: &reconciled_approvals.deltas,
+        allowance_failures: &reconciled_approvals.failures,
+        verification_receipts: &prestate.receipts,
+        verified_beacons: &prestate.verified_beacons,
+        verified_eip7702_delegates: &prestate.verified_eip7702_delegates,
         balance_of_failures: ctx.balance_of_failures,
         witness_pinning: ctx.witness_pinning,
     })?;
@@ -344,12 +360,12 @@ pub(super) fn assemble_simulation_output(
     let (report, outcome_evidence) = finalize_simulation_report(
         ctx,
         &executed,
-        &verification_receipts,
+        &prestate.receipts,
         ReportPayloadParts {
             econ,
             revert_reason,
             token_deltas,
-            approval_deltas,
+            approval_deltas: reconciled_approvals.deltas,
             gas_breakdown,
         },
     );
@@ -359,7 +375,7 @@ pub(super) fn assemble_simulation_output(
         outcome_evidence,
         call_frames: executed.call_frames,
         access_list: executed.access_list,
-        verification_receipts,
+        verification_receipts: prestate.receipts,
     })
 }
 
@@ -409,15 +425,91 @@ fn build_token_deltas(
     deltas
 }
 
+type AllowanceFailure = (Address, Address, Address, String);
+
+struct ReconciledApprovals {
+    deltas: Vec<ApprovalDeltaDto>,
+    failures: Vec<AllowanceFailure>,
+}
+
+fn extract_abi_address_arg(input: &[u8], word_index: usize) -> Option<Address> {
+    let start = word_index.checked_mul(32)?.checked_add(4)?;
+    let end = start.checked_add(32)?;
+    let word = input.get(start..end)?;
+    Some(Address::from_slice(word.get(12..32)?))
+}
+
+fn collect_custody_approval_frame_queries(
+    call_frames: &[CallFrame],
+    custody_accounts: &BTreeSet<Address>,
+    reconciled: &BTreeMap<TrackedAllowanceQuery, (U256, U256)>,
+    untracked_custody: &mut BTreeMap<TrackedAllowanceQuery, Option<U256>>,
+) {
+    const ERC20_APPROVE_SEL: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
+    const ERC20_INCREASE_ALLOWANCE_SEL: [u8; 4] = [0x39, 0x50, 0x93, 0x51];
+    const EIP2612_PERMIT_SEL: [u8; 4] = [0xd5, 0x05, 0xac, 0xcf];
+    const DAI_PERMIT_SEL: [u8; 4] = [0x8f, 0xcb, 0xaf, 0x0c];
+
+    for frame in call_frames {
+        if !frame.committed || frame.kind.is_read_only() {
+            continue;
+        }
+        let Some(sel) = frame.input.get(0..4) else {
+            continue;
+        };
+        let maybe_triple = if sel == ERC20_APPROVE_SEL || sel == ERC20_INCREASE_ALLOWANCE_SEL {
+            if custody_accounts.contains(&frame.caller) {
+                extract_abi_address_arg(frame.input.as_ref(), 0).map(|spender| {
+                    TrackedAllowanceQuery {
+                        owner: frame.caller,
+                        token: frame.target,
+                        spender,
+                    }
+                })
+            } else {
+                None
+            }
+        } else if sel == EIP2612_PERMIT_SEL || sel == DAI_PERMIT_SEL {
+            match (
+                extract_abi_address_arg(frame.input.as_ref(), 0),
+                extract_abi_address_arg(frame.input.as_ref(), 1),
+            ) {
+                (Some(owner), Some(spender)) if custody_accounts.contains(&owner) => {
+                    Some(TrackedAllowanceQuery {
+                        owner,
+                        token: frame.target,
+                        spender,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(q) = maybe_triple
+            && !reconciled.contains_key(&q)
+        {
+            untracked_custody.entry(q).or_insert(None);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pipeline helper reconciling tracked allowances, committed logs, and custody call frames"
+)]
 fn reconcile_approval_deltas(
     chain: Chain,
     chain_sim: &ChainSimulator,
     pre_overlay: &CacheDB<SimBackendDb>,
     post_overlay: &CacheDB<SimBackendDb>,
     observed: &ObservedStates,
+    custody_accounts: &BTreeSet<Address>,
     committed_approvals: &[crate::decode::DecodedErc20Approval],
-) -> Vec<ApprovalDeltaDto> {
+    call_frames: &[CallFrame],
+) -> ReconciledApprovals {
     let mut reconciled: BTreeMap<TrackedAllowanceQuery, (U256, U256)> = BTreeMap::new();
+    let mut failures: Vec<AllowanceFailure> = Vec::new();
     for (&q, &before) in &observed.pre.allowances {
         let after = observed
             .post
@@ -428,21 +520,66 @@ fn reconcile_approval_deltas(
         reconciled.insert(q, (before, after));
     }
 
-    // Reconcile every committed ERC-20 `Approval(owner, spender, amount)` log even when the
-    // `(owner, token, spender)` triple was NOT pre-declared in `req.tracked_allowances`!
-    let mut untracked_last_logged: BTreeMap<TrackedAllowanceQuery, U256> = BTreeMap::new();
+    let mut untracked_custody: BTreeMap<TrackedAllowanceQuery, Option<U256>> = BTreeMap::new();
+    let mut untracked_third_party: BTreeMap<TrackedAllowanceQuery, U256> = BTreeMap::new();
     for ev in committed_approvals {
         let q = TrackedAllowanceQuery {
             owner: ev.owner,
             token: ev.token,
             spender: ev.spender,
         };
-        if !reconciled.contains_key(&q) {
-            untracked_last_logged.insert(q, ev.amount);
+        if reconciled.contains_key(&q) {
+            continue;
+        }
+        if custody_accounts.contains(&q.owner) {
+            untracked_custody.insert(q, Some(ev.amount));
+        } else {
+            untracked_third_party.insert(q, ev.amount);
+        }
+    }
+    collect_custody_approval_frame_queries(
+        call_frames,
+        custody_accounts,
+        &reconciled,
+        &mut untracked_custody,
+    );
+
+    // Fail closed for every custody `(owner, token, spender)` triple: NEVER trust a reverting or
+    // malformed `allowance()` call (always record a blocking `allowance_failure`, while also
+    // preserving any logged Approval amount for observability in `approval_deltas`).
+    for (q, last_logged) in untracked_custody {
+        let calldata = allowanceCall {
+            owner: q.owner,
+            spender: q.spender,
+        }
+        .abi_encode();
+        let pre_q = static_view_u256(chain_sim, pre_overlay, q.token, &calldata);
+        let post_q = static_view_u256(chain_sim, post_overlay, q.token, &calldata);
+        match (pre_q, post_q) {
+            (Ok(before), Ok(after)) => {
+                reconciled.insert(q, (before, after));
+            }
+            (Err(pre_err), _) => {
+                failures.push((q.owner, q.token, q.spender, format!("pre-state: {pre_err}")));
+                if let Some(logged_amount) = last_logged {
+                    reconciled.insert(q, (U256::ZERO, logged_amount));
+                }
+            }
+            (Ok(before), Err(post_err)) => {
+                failures.push((
+                    q.owner,
+                    q.token,
+                    q.spender,
+                    format!("post-state: {post_err}"),
+                ));
+                if let Some(logged_amount) = last_logged {
+                    reconciled.insert(q, (before, logged_amount));
+                }
+            }
         }
     }
 
-    for (q, last_logged) in untracked_last_logged {
+    for (q, last_logged) in untracked_third_party {
         let calldata = allowanceCall {
             owner: q.owner,
             spender: q.spender,
@@ -455,10 +592,10 @@ fn reconcile_approval_deltas(
         reconciled.insert(q, (before, after));
     }
 
-    let mut out = Vec::new();
+    let mut deltas = Vec::new();
     for (q, (before, after)) in reconciled {
         if before != after || !after.is_zero() {
-            out.push(ApprovalDeltaDto {
+            deltas.push(ApprovalDeltaDto {
                 token: AssetId::erc20(chain, q.token),
                 owner: q.owner,
                 spender: q.spender,
@@ -467,7 +604,7 @@ fn reconcile_approval_deltas(
             });
         }
     }
-    out
+    ReconciledApprovals { deltas, failures }
 }
 
 fn build_reconciliations(

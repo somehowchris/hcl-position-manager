@@ -7,7 +7,8 @@ use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Log, U256, keccak256}
 use revm::Inspector;
 use revm::context_interface::ContextTr;
 use revm::interpreter::{
-    CallInputs, CallOutcome, CallScheme, CreateInputs, CreateOutcome, CreateScheme,
+    CallInputs, CallOutcome, CallScheme, CreateInputs, CreateOutcome, CreateScheme, Gas,
+    InstructionResult, InterpreterResult,
 };
 
 /// Canonical event topic0 for Gnosis Safe `ExecutionFromModuleFailure(address)`.
@@ -138,6 +139,9 @@ pub struct HpmInspector {
     selfdestructs: Vec<SelfDestructRecord>,
     /// Set if the frame budget was exceeded.
     budget_exceeded: bool,
+    /// Number of currently open call/create frames rejected due to `max_frames` exhaustion so
+    /// their corresponding `call_end` / `create_end` callbacks do not pop parent checkpoints.
+    untracked_depth: usize,
     /// Precomputed topic0 for `ExecutionFromModuleFailure(address)`.
     safe_failure_topic: B256,
 }
@@ -161,6 +165,7 @@ impl HpmInspector {
             safe_module_failures: Vec::new(),
             selfdestructs: Vec::new(),
             budget_exceeded: false,
+            untracked_depth: 0,
             safe_failure_topic: safe_module_failure_topic(),
         }
     }
@@ -332,7 +337,15 @@ impl<CTX: ContextTr> Inspector<CTX> for HpmInspector {
     fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
         if self.frames.len() >= self.max_frames {
             self.budget_exceeded = true;
-            return None;
+            self.untracked_depth = self.untracked_depth.saturating_add(1);
+            return Some(CallOutcome::new(
+                InterpreterResult::new(
+                    InstructionResult::OutOfGas,
+                    AlloyBytes::new(),
+                    Gas::new(inputs.gas_limit),
+                ),
+                inputs.return_memory_offset.start..inputs.return_memory_offset.end,
+            ));
         }
         let kind = match inputs.scheme {
             CallScheme::Call => CallFrameKind::Call,
@@ -369,6 +382,10 @@ impl<CTX: ContextTr> Inspector<CTX> for HpmInspector {
     }
 
     fn call_end(&mut self, _context: &mut CTX, _inputs: &CallInputs, outcome: &mut CallOutcome) {
+        if self.untracked_depth > 0 {
+            self.untracked_depth = self.untracked_depth.saturating_sub(1);
+            return;
+        }
         let succeeded = outcome.result.result.is_ok();
         if let Some((log_mark, safe_mark, sd_mark)) = self.frame_checkpoints.pop()
             && !succeeded
@@ -395,7 +412,15 @@ impl<CTX: ContextTr> Inspector<CTX> for HpmInspector {
     fn create(&mut self, _context: &mut CTX, inputs: &mut CreateInputs) -> Option<CreateOutcome> {
         if self.frames.len() >= self.max_frames {
             self.budget_exceeded = true;
-            return None;
+            self.untracked_depth = self.untracked_depth.saturating_add(1);
+            return Some(CreateOutcome::new(
+                InterpreterResult::new(
+                    InstructionResult::OutOfGas,
+                    AlloyBytes::new(),
+                    Gas::new(inputs.gas_limit()),
+                ),
+                None,
+            ));
         }
         let kind = match inputs.scheme() {
             CreateScheme::Create => CallFrameKind::Create,
@@ -433,6 +458,10 @@ impl<CTX: ContextTr> Inspector<CTX> for HpmInspector {
         _inputs: &CreateInputs,
         outcome: &mut CreateOutcome,
     ) {
+        if self.untracked_depth > 0 {
+            self.untracked_depth = self.untracked_depth.saturating_sub(1);
+            return;
+        }
         let succeeded = outcome.result.result.is_ok();
         if let Some((log_mark, safe_mark, sd_mark)) = self.frame_checkpoints.pop()
             && !succeeded
@@ -466,5 +495,74 @@ impl<CTX: ContextTr> Inspector<CTX> for HpmInspector {
             beneficiary: target,
             value,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_evm::{EthEvmFactory, Evm, EvmEnv, EvmFactory};
+    use revm::context::TxEnv;
+    use revm::database::InMemoryDB;
+    use revm::primitives::{TxKind, address};
+    use revm::state::{AccountInfo, Bytecode};
+
+    #[test]
+    fn max_frames_budget_halts_subcalls_without_corrupting_parent_stack() {
+        let sender = address!("0x1000000000000000000000000000000000000001");
+        let outer = address!("0x5000000000000000000000000000000000000005");
+        let recursive = address!("0x4000000000000000000000000000000000000004");
+
+        // Recursive contract unconditionally calls itself and catches failure.
+        let recursive_code: Vec<u8> = vec![
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x30, 0x5A, 0xF1, 0x50,
+            0x00,
+        ];
+        // Outer contract calls `recursive`, pops success flag, and finishes with STOP.
+        let mut outer_code: Vec<u8> = vec![
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73,
+        ];
+        outer_code.extend_from_slice(recursive.as_slice());
+        outer_code.extend_from_slice(&[0x5A, 0xF1, 0x50, 0x00]);
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            sender,
+            AccountInfo::from_balance(U256::from(10_000_000_000_000_000_000u128)),
+        );
+        db.insert_account_info(
+            outer,
+            AccountInfo::default().with_code(Bytecode::new_raw(AlloyBytes::from(outer_code))),
+        );
+        db.insert_account_info(
+            recursive,
+            AccountInfo::default().with_code(Bytecode::new_raw(AlloyBytes::from(recursive_code))),
+        );
+
+        let inspector = HpmInspector::new(3);
+        let mut evm =
+            EthEvmFactory::default().create_evm_with_inspector(db, EvmEnv::default(), inspector);
+        let tx = TxEnv::builder()
+            .caller(sender)
+            .kind(TxKind::Call(outer))
+            .gas_limit(500_000)
+            .build()
+            .expect("valid tx");
+        let out = evm.transact(tx).expect("evm execution");
+        assert!(out.result.is_success());
+
+        let insp = evm.inspector();
+        assert!(insp.budget_exceeded());
+        assert_eq!(insp.frames().len(), 3);
+        assert_eq!(insp.untracked_depth, 0);
+        assert_eq!(insp.active_stack.len(), 0);
+        assert_eq!(insp.frame_checkpoints.len(), 0);
+        assert!(
+            insp.frames()
+                .first()
+                .is_some_and(|f| f.depth == 0 && f.target == outer && f.succeeded && f.committed),
+            "depth-0 parent frame must remain succeeded & committed: {:?}",
+            insp.frames()
+        );
     }
 }
