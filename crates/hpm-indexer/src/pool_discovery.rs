@@ -44,6 +44,7 @@ use crate::hydration::{
 };
 use crate::store::{
     ArchivedPoolSeedPayload, IndexerStore, PersistedDiscoveredPool, PersistedDiscoveredToken,
+    PersistedFactoryCreation,
 };
 
 /// Default maximum pools enumerated per factory when not overridden by caller or CLI flags.
@@ -70,7 +71,7 @@ const DEFAULT_PENDLE_FEE_CAP_PPM: u32 = 50_000;
 const DEFAULT_UNIV2_GAS_OVERHEAD: u32 = 90_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TokenCachePolicy {
+pub(crate) enum TokenCachePolicy {
     ReuseCached,
     FullRescan,
 }
@@ -151,6 +152,12 @@ const ONE_E18: u128 = 1_000_000_000_000_000_000;
 const ETH_PRICE_HINT: u128 = 3_000 * ONE_E18;
 const WSTETH_PRICE_HINT: u128 = 3_500 * ONE_E18;
 const BTC_PRICE_HINT: u128 = 90_000 * ONE_E18;
+
+pub(crate) fn is_canonical_hub_token(chain: Chain, addr: Address) -> bool {
+    canonical_hubs_for_chain(chain)
+        .iter()
+        .any(|h| h.address == addr)
+}
 
 #[expect(
     clippy::too_many_lines,
@@ -1570,7 +1577,7 @@ async fn probe_pendle_markets(
     Ok(out)
 }
 
-async fn resolve_discovered_tokens(
+pub(crate) async fn resolve_discovered_tokens(
     client: &ErpcClient,
     header: &SnapshotHeader,
     chain: Chain,
@@ -1658,7 +1665,7 @@ async fn resolve_discovered_tokens(
     Ok(out)
 }
 
-fn collect_seed_tokens(seed: &PoolSeed, out: &mut BTreeSet<Address>) {
+pub(crate) fn collect_seed_tokens(seed: &PoolSeed, out: &mut BTreeSet<Address>) {
     match seed {
         PoolSeed::UniV2 { token0, token1, .. }
         | PoolSeed::AeroV2 { token0, token1, .. }
@@ -1709,7 +1716,7 @@ const fn ensure_clmm_tick_window(seed: &mut ArchivedPoolSeedPayload, tick_window
     clippy::too_many_lines,
     reason = "closed 9-family borrowed PoolSeed reconstruction without cloning"
 )]
-fn reconstruct_seed_ref(payload: &ArchivedPoolSeedPayload) -> PoolSeed {
+pub(crate) fn reconstruct_seed_ref(payload: &ArchivedPoolSeedPayload) -> PoolSeed {
     match payload {
         ArchivedPoolSeedPayload::UniV2 {
             address,
@@ -1862,7 +1869,195 @@ fn reconstruct_seed_ref(payload: &ArchivedPoolSeedPayload) -> PoolSeed {
     }
 }
 
-fn resolve_chain_univ4_state_view(registry: &ContractRegistry, chain: Chain) -> Option<Address> {
+/// Probes live factory pool-creation events observed during incremental `DeltaSyncEngine` sync
+/// into hydrated-ready [`PersistedDiscoveredPool`] seeds pinned strictly to `header.block_hash`.
+///
+/// Reuses the exact pinned `Multicall3` metadata probes as [`discover_chain_pools`] so newly
+/// deployed pools across all factory-created families can be hydrated immediately into the active
+/// `PoolSnapshot` without advancing discovery watermarks past unhydrated creations.
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches pinned Multicall3 probing across all factory-deployed PoolKindTag families"
+)]
+pub(crate) async fn probe_factory_creations_to_seeds(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    creations: &[PersistedFactoryCreation],
+    state_view_addr: Option<Address>,
+    pendle_router_addr: Address,
+    tick_window: u16,
+) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
+    let mut univ2_by_factory: BTreeMap<Address, Vec<Address>> = BTreeMap::new();
+    let mut aerov2_by_factory: BTreeMap<Address, Vec<Address>> = BTreeMap::new();
+    let mut univ3_by_factory: BTreeMap<Address, Vec<Address>> = BTreeMap::new();
+    let mut aerocl_by_factory: BTreeMap<Address, Vec<Address>> = BTreeMap::new();
+    let mut bal_v3_by_vault: BTreeMap<Address, Vec<Address>> = BTreeMap::new();
+    let mut pendle_by_factory: BTreeMap<Address, Vec<(Address, i128, u64)>> = BTreeMap::new();
+    let mut curve_factories: BTreeSet<Address> = BTreeSet::new();
+    let mut out: Vec<PersistedDiscoveredPool> = Vec::new();
+    let effective_window = tick_window.max(1);
+
+    for ev in creations {
+        let factory = ev.factory.to_address();
+        let pool_addr = ev.pool_address.to_address();
+        match ev.pool_kind {
+            PoolKindTag::UniV2 if !pool_addr.is_zero() => {
+                univ2_by_factory.entry(factory).or_default().push(pool_addr);
+            }
+            PoolKindTag::AeroV2 if !pool_addr.is_zero() => {
+                aerov2_by_factory
+                    .entry(factory)
+                    .or_default()
+                    .push(pool_addr);
+            }
+            PoolKindTag::UniV3 if !pool_addr.is_zero() => {
+                univ3_by_factory.entry(factory).or_default().push(pool_addr);
+            }
+            PoolKindTag::AeroCl if !pool_addr.is_zero() => {
+                aerocl_by_factory
+                    .entry(factory)
+                    .or_default()
+                    .push(pool_addr);
+            }
+            PoolKindTag::UniV4 => {
+                if let (Some(sv), Some(&c0), Some(&c1), Some(fee), Some(ts), Some(hooks)) = (
+                    state_view_addr,
+                    ev.tokens.first(),
+                    ev.tokens.get(1),
+                    ev.fee_param,
+                    ev.tick_spacing,
+                    ev.hooks,
+                ) && hooks.to_address().is_zero()
+                    && (fee & UNIV4_DYNAMIC_FEE_FLAG) == 0
+                    && fee < PPM_DENOMINATOR
+                    && ts > 0
+                {
+                    out.push(PersistedDiscoveredPool {
+                        discovered_block: header.block_number,
+                        factory_address: ev.factory,
+                        fee_cap_ppm: fee,
+                        seed: ArchivedPoolSeedPayload::UniV4 {
+                            pool_manager: ev.factory,
+                            state_view: AddressBytes::from(sv),
+                            pool_key: UniV4PoolKey {
+                                currency0: c0,
+                                currency1: c1,
+                                fee,
+                                tick_spacing: ts,
+                                hooks,
+                            },
+                            hook_policy: HookPolicy::Hookless,
+                            tick_window_words: effective_window,
+                            expected_codehash: None,
+                        },
+                    });
+                }
+            }
+            PoolKindTag::CurveNg if !factory.is_zero() => {
+                curve_factories.insert(factory);
+            }
+            PoolKindTag::Balancer if !pool_addr.is_zero() && ev.pool_id.is_none() => {
+                bal_v3_by_vault.entry(factory).or_default().push(pool_addr);
+            }
+            PoolKindTag::Pendle if !pool_addr.is_zero() && !pendle_router_addr.is_zero() => {
+                pendle_by_factory.entry(factory).or_default().push((
+                    pool_addr,
+                    1_000_000_000_000_000_000_i128,
+                    header.block_number,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    for (factory, pairs) in univ2_by_factory {
+        out.extend(probe_univ2_pairs(client, header, factory, &pairs).await?);
+    }
+    for (factory, pools) in aerov2_by_factory {
+        out.extend(probe_solidly_v2_pools(client, header, factory, &pools).await?);
+    }
+    for (factory, pools) in univ3_by_factory {
+        out.extend(
+            probe_clmm_pools(
+                client,
+                header,
+                factory,
+                PoolKindTag::UniV3,
+                &pools,
+                effective_window,
+            )
+            .await?,
+        );
+    }
+    for (factory, pools) in aerocl_by_factory {
+        out.extend(
+            probe_clmm_pools(
+                client,
+                header,
+                factory,
+                PoolKindTag::AeroCl,
+                &pools,
+                effective_window,
+            )
+            .await?,
+        );
+    }
+    for factory in curve_factories {
+        // CurveNG deploy events omit the new pool address; read the latest deployed pool(s) from
+        // `pool_count()` / `pool_list(i)` pinned at `header.block_hash`.
+        let count_res = client
+            .multicall3_pinned(
+                header,
+                &[mc_allow(
+                    factory,
+                    curve_ng_ext::pool_countCall {}.abi_encode(),
+                )],
+            )
+            .await?;
+        let total = count_res
+            .first()
+            .filter(|r| r.succeeded)
+            .and_then(|r| curve_ng_ext::pool_countCall::abi_decode_returns(&r.return_data).ok())
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        if total > 0 {
+            let start = total.saturating_sub(4);
+            let reqs: Vec<MulticallRequest> = (start..total)
+                .map(|idx| {
+                    mc_allow(
+                        factory,
+                        curve_ng_ext::pool_listCall {
+                            index: U256::from(idx),
+                        }
+                        .abi_encode(),
+                    )
+                })
+                .collect();
+            let list_res = client.multicall3_pinned(header, &reqs).await?;
+            let curve_pools: Vec<Address> = list_res
+                .iter()
+                .filter_map(|r| decode_addr_result(Some(r)))
+                .filter(|a| !a.is_zero())
+                .collect();
+            out.extend(probe_curve_ng_pools(client, header, factory, &curve_pools).await?);
+        }
+    }
+    for (vault, pools) in bal_v3_by_vault {
+        out.extend(probe_balancer_v3_pools(client, header, vault, &pools).await?);
+    }
+    for (factory, markets) in pendle_by_factory {
+        out.extend(
+            probe_pendle_markets(client, header, factory, pendle_router_addr, &markets).await?,
+        );
+    }
+
+    Ok(out)
+}
+
+pub(crate) fn resolve_chain_univ4_state_view(
+    registry: &ContractRegistry,
+    chain: Chain,
+) -> Option<Address> {
     let cid = chain.chain_id();
     registry.iter_contracts().find_map(|c| {
         (c.chain_id == cid
@@ -1872,7 +2067,10 @@ fn resolve_chain_univ4_state_view(registry: &ContractRegistry, chain: Chain) -> 
     })
 }
 
-fn resolve_chain_pendle_router(registry: &ContractRegistry, chain: Chain) -> Option<Address> {
+pub(crate) fn resolve_chain_pendle_router(
+    registry: &ContractRegistry,
+    chain: Chain,
+) -> Option<Address> {
     let cid = chain.chain_id();
     registry.iter_contracts().find_map(|c| {
         (c.chain_id == cid

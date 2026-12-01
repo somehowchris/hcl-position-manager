@@ -755,6 +755,34 @@ async fn nine_family_delta_sync_with_factory_creations_and_reorg_rollback() {
     let new_v2_pair = address!("AAAA000000000000000000000000000000000001");
     let new_v3_pool = address!("BBBB000000000000000000000000000000000002");
     let new_pendle_mkt = address!("CCCC000000000000000000000000000000000003");
+    // Seed live on-chain metadata + reserves for `new_v2_pair` at Fork A (block 1001) so
+    // `DeltaSyncEngine` probes & fail-closed hydrates it directly into `PoolSnapshot` +
+    // `DISCOVERED_POOL_SEEDS_TABLE`, while leaving `new_v3_pool` and `new_pendle_mkt` unseeded
+    // to prove their factories NEVER advance `FACTORY_WATERMARK_TABLE` past unhydrated creations!
+    rpc.set_code(new_v2_pair);
+    rpc.answer(
+        h1001_a,
+        new_v2_pair,
+        univ2_ext::token0Call {}.abi_encode(),
+        T0.abi_encode(),
+    );
+    rpc.answer(
+        h1001_a,
+        new_v2_pair,
+        univ2_ext::token1Call {}.abi_encode(),
+        T1.abi_encode(),
+    );
+    rpc.answer(
+        h1001_a,
+        new_v2_pair,
+        uni_v2_abi::getReservesCall {}.abi_encode(),
+        (
+            U256::from(25_000_000u64),
+            U256::from(30_000_000u64),
+            U256::from(base_ts + 2),
+        )
+            .abi_encode(),
+    );
     rpc.logs.extend([
         // UniV2 Sync
         MockLog {
@@ -1095,11 +1123,34 @@ async fn nine_family_delta_sync_with_factory_creations_and_reorg_rollback() {
     assert_eq!(rep_a.auxiliary_pool_updates, 5); // AeroV2 + CurveNg + Balancer + Pendle + ERC4626
     assert_eq!(rep_a.factory_pool_creations.len(), 3);
     assert_eq!(store.load_factory_creations(Chain::Base).unwrap().len(), 3);
+    // `new_v2_pair` hydrated cleanly -> merged into `PoolSnapshot` + `DISCOVERED_POOL_SEEDS_TABLE`
+    // and advanced `FACTORY_V2` watermark to 1001!
+    assert_eq!(rep_a.snapshot.uni_v2.addresses.len(), 2);
+    assert_eq!(rep_a.snapshot.uni_v2.addresses[1].to_address(), new_v2_pair);
+    assert_eq!(rep_a.snapshot.uni_v2.reserve0[1], 25_000_000);
+    assert_eq!(rep_a.snapshot.uni_v2.reserve1[1], 30_000_000);
+    assert_eq!(store.load_discovered_pools(Chain::Base).unwrap().len(), 1);
     assert_eq!(
         store
             .get_factory_watermark(Chain::Base, FACTORY_V2)
             .unwrap(),
         Some(1001)
+    );
+    // `new_v3_pool` and `new_pendle_mkt` were NOT hydrated -> their factory watermarks MUST NOT
+    // advance past block 1001!
+    assert_eq!(
+        store
+            .get_factory_watermark(Chain::Base, FACTORY_V3)
+            .unwrap(),
+        None,
+        "unhydrated UniV3 factory creation must NOT advance FACTORY_WATERMARK_TABLE"
+    );
+    assert_eq!(
+        store
+            .get_factory_watermark(Chain::Base, FACTORY_PENDLE)
+            .unwrap(),
+        None,
+        "unhydrated Pendle factory creation must NOT advance FACTORY_WATERMARK_TABLE"
     );
 
     let s_a = &rep_a.snapshot;
@@ -1170,8 +1221,336 @@ async fn nine_family_delta_sync_with_factory_creations_and_reorg_rollback() {
     );
     assert_eq!(rep_b.factory_pool_creations.len(), 0);
     assert_eq!(
+        s_b.uni_v2.addresses.len(),
+        1,
+        "orphaned Fork A newly hydrated UniV2 pool must be rolled back out of PoolSnapshot"
+    );
+    assert_eq!(s_b.uni_v2.addresses[0].to_address(), P_V2);
+    assert_eq!(
+        store.load_discovered_pools(Chain::Base).unwrap().len(),
+        0,
+        "orphaned Fork A discovered pool seed must be purged during reorg rollback"
+    );
+    assert_eq!(
         store.load_factory_creations(Chain::Base).unwrap().len(),
         0,
         "orphaned Fork A factory creations must be purged during reorg rollback"
+    );
+}
+
+#[tokio::test]
+async fn w7_incremental_factory_hydration_tracks_subsequent_swaps_pins_unhydrated_watermark_and_rolls_back_inductively()
+ {
+    let base_ts = 1_795_000_000u64;
+    let one_e18 = 1_000_000_000_000_000_000u128;
+    let h1000 = B256::repeat_byte(0x40);
+    let h1001_a = B256::repeat_byte(0x41);
+    let h1002_a = B256::repeat_byte(0x42);
+    let h1001_b = B256::repeat_byte(0x51);
+    let h1002_b = B256::repeat_byte(0x52);
+    let new_v2_pair = address!("AAAA0000000000000000000000000000000000A1");
+    let unfunded_v3_pool = address!("BBBB0000000000000000000000000000000000B2");
+
+    let mut rpc = MockRpc::default();
+    rpc.set_code(P_V2);
+    rpc.set_code(new_v2_pair);
+    rpc.put_block(MockBlock {
+        number: 1000,
+        hash: h1000,
+        parent_hash: B256::repeat_byte(0x3F),
+        timestamp: base_ts,
+    });
+    rpc.put_block(MockBlock {
+        number: 1001,
+        hash: h1001_a,
+        parent_hash: h1000,
+        timestamp: base_ts + 2,
+    });
+    rpc.put_block(MockBlock {
+        number: 1002,
+        hash: h1002_a,
+        parent_hash: h1001_a,
+        timestamp: base_ts + 4,
+    });
+
+    // Block 1000 baseline `P_V2` state
+    rpc.answer(
+        h1000,
+        P_V2,
+        univ2_ext::token0Call {}.abi_encode(),
+        T0.abi_encode(),
+    );
+    rpc.answer(
+        h1000,
+        P_V2,
+        univ2_ext::token1Call {}.abi_encode(),
+        T1.abi_encode(),
+    );
+    rpc.answer(
+        h1000,
+        P_V2,
+        uni_v2_abi::getReservesCall {}.abi_encode(),
+        (
+            U256::from(10_000_000u64),
+            U256::from(10_000_000u64),
+            U256::from(base_ts),
+        )
+            .abi_encode(),
+    );
+    // Block 1001 Fork A: `new_v2_pair` deployed + funded, `unfunded_v3_pool` deployed with NO code
+    rpc.answer(
+        h1001_a,
+        new_v2_pair,
+        univ2_ext::token0Call {}.abi_encode(),
+        T0.abi_encode(),
+    );
+    rpc.answer(
+        h1001_a,
+        new_v2_pair,
+        univ2_ext::token1Call {}.abi_encode(),
+        T1.abi_encode(),
+    );
+    rpc.answer(
+        h1001_a,
+        new_v2_pair,
+        uni_v2_abi::getReservesCall {}.abi_encode(),
+        (
+            U256::from(50_000_000u64),
+            U256::from(60_000_000u64),
+            U256::from(base_ts + 2),
+        )
+            .abi_encode(),
+    );
+    rpc.logs.extend([
+        // Block 1001: funded UniV2 PairCreated + unhydrated UniV3 PoolCreated
+        MockLog {
+            block_number: 1001,
+            block_hash: h1001_a,
+            tx_index: 0,
+            log_index: 0,
+            address: FACTORY_V2,
+            topics: vec![
+                uni_v2_abi::PairCreated::SIGNATURE_HASH,
+                B256::left_padding_from(T0.as_slice()),
+                B256::left_padding_from(T1.as_slice()),
+            ],
+            data: (new_v2_pair, U256::from(1u64)).abi_encode(),
+        },
+        MockLog {
+            block_number: 1001,
+            block_hash: h1001_a,
+            tx_index: 0,
+            log_index: 1,
+            address: FACTORY_V3,
+            topics: vec![
+                uni_v3_abi::PoolCreated::SIGNATURE_HASH,
+                B256::left_padding_from(T0.as_slice()),
+                B256::left_padding_from(T1.as_slice()),
+                B256::from(U256::from(500u32)),
+            ],
+            data: (I256::try_from(10i32).unwrap(), unfunded_v3_pool).abi_encode(),
+        },
+        // Block 1002: Swap/Sync directly on the newly hydrated `new_v2_pair`!
+        MockLog {
+            block_number: 1002,
+            block_hash: h1002_a,
+            tx_index: 0,
+            log_index: 0,
+            address: new_v2_pair,
+            topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+            data: (U256::from(77_000_000u64), U256::from(42_000_000u64)).abi_encode(),
+        },
+    ]);
+
+    let shared = Arc::new(RwLock::new(rpc));
+    let client = serve_mock(Arc::clone(&shared)).await;
+
+    let tokens = vec![
+        TokenSeed {
+            address: T0,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: one_e18,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: T1,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: one_e18,
+            hub_class: HubTokenClass::Hub,
+        },
+    ];
+    let seeds = vec![PoolSeed::UniV2 {
+        address: P_V2,
+        token0: T0,
+        token1: T1,
+        fee_bps: 30,
+        gas_overhead: 90_000,
+        expected_codehash: None,
+    }];
+    let fee_caps = BTreeMap::from([(PoolFeeCapKey::Contract(P_V2), 3_000)]);
+    let hdr1000 = SnapshotHeader {
+        chain: Chain::Base,
+        block_number: 1000,
+        block_hash: h1000,
+        parent_hash: B256::repeat_byte(0x3F),
+        state_root: B256::repeat_byte(0x22),
+        timestamp: base_ts,
+        base_fee_per_gas: 1_000_000_000,
+        excess_blob_gas: None,
+        prevrandao: None,
+    };
+    let report0 = hydrate_pool_snapshot_with_fee_cap_keys(
+        &client,
+        &hdr1000,
+        HydrationConfig {
+            tick_mode: TickHydrationMode::HeaderOnly,
+            ..HydrationConfig::new(Chain::Base)
+        },
+        HydrationStrictness::FailClosed,
+        &tokens,
+        &seeds,
+        &fee_caps,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report0.hydrated_pools, 1);
+
+    let tmp = TempDir::new().unwrap();
+    let baseline_snap = Arc::unwrap_or_clone(report0.snapshot);
+    let store = IndexerStore::open(tmp.path()).unwrap();
+    let _ = store
+        .publish_snapshot(Chain::Base, baseline_snap.clone())
+        .unwrap();
+    store
+        .set_factory_watermark(Chain::Base, FACTORY_V2, 1000)
+        .unwrap();
+    store
+        .set_factory_watermark(Chain::Base, FACTORY_V3, 1000)
+        .unwrap();
+
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_watched_factories(vec![
+            WatchedFactory {
+                address: FACTORY_V2,
+                pool_kind: PoolKindTag::UniV2,
+            },
+            WatchedFactory {
+                address: FACTORY_V3,
+                pool_kind: PoolKindTag::UniV3,
+            },
+        ]);
+
+    // Single multi-block sync `1000 -> 1002`:
+    // - Block 1001 hydrates `new_v2_pair` (50M / 60M) and fails closed on `unfunded_v3_pool`
+    // - Block 1002 dynamically fetches & applies `Sync(77M, 42M)` on `new_v2_pair`
+    let rep_a = engine.sync_to_block(Chain::Base, 1002).await.unwrap();
+    assert_eq!(rep_a.blocks_applied, 2);
+    assert_eq!(rep_a.snapshot.uni_v2.addresses.len(), 2);
+    assert_eq!(rep_a.snapshot.uni_v2.addresses[1].to_address(), new_v2_pair);
+    assert_eq!(rep_a.snapshot.uni_v2.reserve0[1], 77_000_000);
+    assert_eq!(rep_a.snapshot.uni_v2.reserve1[1], 42_000_000);
+    assert_eq!(store.load_discovered_pools(Chain::Base).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .get_factory_watermark(Chain::Base, FACTORY_V2)
+            .unwrap(),
+        Some(1002),
+        "hydrated UniV2 factory watermark advances cleanly through block 1002"
+    );
+    assert_eq!(
+        store
+            .get_factory_watermark(Chain::Base, FACTORY_V3)
+            .unwrap(),
+        Some(1000),
+        "FACTORY_V3 watermark MUST stay pinned at 1000 even after block 1002 had no creations!"
+    );
+
+    // Crash-recovery forward replay check: overwrite `latest-chain-8453.rkyv` with block 1000's
+    // baseline snapshot while the journal is at 1002 (1001 = StructuralSnapshotSwap, 1002 = Sync
+    // on row 1), drop the open store, and verify a fresh `IndexerStore::open` replays BOTH blocks
+    // cleanly to 1002!
+    let latest_path = store
+        .snapshot_dir()
+        .join(format!("latest-chain-{}.rkyv", Chain::Base.chain_id().0));
+    drop(engine);
+    drop(store);
+    baseline_snap.write_rkyv_file(&latest_path).unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+    let replayed = store
+        .reconcile_snapshot_with_journal(Chain::Base)
+        .unwrap()
+        .expect("reconcile_snapshot_with_journal must replay StructuralSnapshotSwap + Sync");
+    assert_eq!(replayed.header.block_number, 1002);
+    assert_eq!(replayed.uni_v2.addresses.len(), 2);
+    assert_eq!(replayed.uni_v2.addresses[1].to_address(), new_v2_pair);
+    assert_eq!(replayed.uni_v2.reserve0[1], 77_000_000);
+    assert_eq!(replayed.uni_v2.reserve1[1], 42_000_000);
+
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_watched_factories(vec![
+            WatchedFactory {
+                address: FACTORY_V2,
+                pool_kind: PoolKindTag::UniV2,
+            },
+            WatchedFactory {
+                address: FACTORY_V3,
+                pool_kind: PoolKindTag::UniV3,
+            },
+        ]);
+
+    // Trigger 2-block reorg replacing Fork A (1001, 1002) with Fork B (parent = h1000, NO creations)
+    {
+        let mut guard = shared.write();
+        guard.put_block(MockBlock {
+            number: 1001,
+            hash: h1001_b,
+            parent_hash: h1000,
+            timestamp: base_ts + 2,
+        });
+        guard.put_block(MockBlock {
+            number: 1002,
+            hash: h1002_b,
+            parent_hash: h1001_b,
+            timestamp: base_ts + 4,
+        });
+        guard.logs.push(MockLog {
+            block_number: 1002,
+            block_hash: h1002_b,
+            tx_index: 0,
+            log_index: 0,
+            address: P_V2,
+            topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+            data: (U256::from(11_111_000u64), U256::from(9_999_000u64)).abi_encode(),
+        });
+    }
+
+    let rep_b = engine.sync_to_block(Chain::Base, 1002).await.unwrap();
+    let reorg = rep_b
+        .reorg_recovery
+        .expect("must detect and inductively unwind 2-block Fork A reorg");
+    assert_eq!(reorg.common_ancestor_block, 1000);
+    assert_eq!(reorg.unwound_blocks, 2);
+    assert_eq!(rep_b.snapshot.header.block_hash.to_b256(), h1002_b);
+    assert_eq!(
+        rep_b.snapshot.uni_v2.addresses.len(),
+        1,
+        "inductive per-block rollback must unwind block 1002 Sync then block 1001 StructuralSnapshotSwap"
+    );
+    assert_eq!(rep_b.snapshot.uni_v2.addresses[0].to_address(), P_V2);
+    assert_eq!(rep_b.snapshot.uni_v2.reserve0[0], 11_111_000);
+    assert_eq!(rep_b.snapshot.uni_v2.reserve1[0], 9_999_000);
+    assert_eq!(store.load_discovered_pools(Chain::Base).unwrap().len(), 0);
+    assert_eq!(store.load_factory_creations(Chain::Base).unwrap().len(), 0);
+    assert_eq!(
+        store
+            .get_factory_watermark(Chain::Base, FACTORY_V3)
+            .unwrap(),
+        Some(1002),
+        "after unhydrated Fork A creation reorged out, Fork B advances FACTORY_V3 cleanly to 1002"
     );
 }
