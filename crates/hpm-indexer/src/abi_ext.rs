@@ -3,7 +3,19 @@
 //!
 //! Zero BUSL-1.1 source code is vendored (`ADR-017`).
 
-/// Additional Uniswap v2 pair view/event interfaces.
+/// Additional ERC-20 metadata views for RPC-only token discovery.
+pub mod erc20_ext {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `IERC20Metadata.decimals()`.
+        function decimals() external view returns (uint8);
+        /// `IERC20Metadata.symbol()`.
+        function symbol() external view returns (string memory);
+    }
+}
+
+/// Additional Uniswap v2 pair & factory view/event interfaces.
 pub mod univ2_ext {
     use alloy_sol_types::sol;
 
@@ -12,6 +24,10 @@ pub mod univ2_ext {
         function token0() external view returns (address);
         /// Canonical AMM pool `token1()` getter (`UniV2`, `SolidlyV2`, `UniV3`, `AeroCL`).
         function token1() external view returns (address);
+        /// `UniswapV2Factory.allPairsLength()`.
+        function allPairsLength() external view returns (uint256);
+        /// `UniswapV2Factory.allPairs(uint256)`.
+        function allPairs(uint256 index) external view returns (address);
         /// `UniswapV2Pair.Mint`.
         event Mint(address indexed sender, uint256 amount0, uint256 amount1);
         /// `UniswapV2Pair.Burn`.
@@ -19,7 +35,7 @@ pub mod univ2_ext {
     }
 }
 
-/// Additional Solidly / Aerodrome v2 pool view interfaces.
+/// Additional Solidly / Aerodrome v2 pool & factory view interfaces.
 pub mod solidly_v2_ext {
     use alloy_sol_types::sol;
 
@@ -29,6 +45,10 @@ pub mod solidly_v2_ext {
         /// `POOL_TYPE()`: a pool's kind as a left-aligned ASCII `bytes32` label, `V2_STABLE` or
         /// `V2_VOLATILE` for a Solidly v2 pool (concentrated-liquidity pools report `CL`).
         function POOL_TYPE() external view returns (bytes32);
+        /// `PoolFactory.allPools(uint256)`.
+        function allPools(uint256 index) external view returns (address);
+        /// `PoolFactory.getFee(address,bool)` (fee in 1e4 bps scale on Aerodrome/Velodrome v2).
+        function getFee(address pool, bool stable) external view returns (uint256);
     }
 }
 
@@ -115,14 +135,29 @@ pub mod slipstream_ext {
                 uint32 secondsOutside,
                 bool initialized
             );
+        /// `CLFactory.allPoolsLength()`.
+        function allPoolsLength() external view returns (uint256);
+        /// `CLFactory.allPools(uint256)`.
+        function allPools(uint256 index) external view returns (address);
     }
 }
 
-/// Curve StableSwap-NG view interfaces for exact `CurveNgSoA` hydration.
+/// Curve StableSwap-NG pool & factory view/event interfaces for exact `CurveNgSoA` hydration,
+/// factory discovery, and delta sync.
 pub mod curve_ng_ext {
     use alloy_sol_types::sol;
 
     sol! {
+        /// `CurveStableSwapNGFactory.pool_count()`.
+        function pool_count() external view returns (uint256);
+        /// `CurveStableSwapNGFactory.pool_list(uint256)`.
+        function pool_list(uint256 index) external view returns (address);
+        /// `CurveStableSwapNGFactory.get_n_coins(address)`.
+        function get_n_coins(address pool) external view returns (uint256);
+        /// `CurveStableSwapNGFactory.get_coins(address)`.
+        function get_coins(address pool) external view returns (address[] memory);
+        /// `CurveStableSwapNGFactory.is_meta(address)`.
+        function is_meta(address pool) external view returns (bool);
         /// `StableSwapNG.coins(uint256)`.
         function coins(uint256 i) external view returns (address);
         /// Curve meta/lending pool `underlying_coins(uint256)`.
@@ -153,11 +188,48 @@ pub mod curve_ng_ext {
             int128 bought_id,
             uint256 tokens_bought
         );
+        /// Curve `StableSwapNG.AddLiquidity`.
+        event AddLiquidity(
+            address indexed provider,
+            uint256[] token_amounts,
+            uint256[] fees,
+            uint256 invariant,
+            uint256 token_supply
+        );
+        /// Curve `StableSwapNG.RemoveLiquidity`.
+        event RemoveLiquidity(
+            address indexed provider,
+            uint256[] token_amounts,
+            uint256[] fees,
+            uint256 token_supply
+        );
+        /// Curve `StableSwapNG.RemoveLiquidityOne`.
+        event RemoveLiquidityOne(
+            address indexed provider,
+            int128 token_id,
+            uint256 token_amount,
+            uint256 coin_amount,
+            uint256 token_supply
+        );
+        /// Curve `StableSwapNG.RemoveLiquidityImbalance`.
+        event RemoveLiquidityImbalance(
+            address indexed provider,
+            uint256[] token_amounts,
+            uint256[] fees,
+            uint256 invariant,
+            uint256 token_supply
+        );
+        /// Curve `StableSwapNG.RampA`.
+        event RampA(uint256 old_A, uint256 new_A, uint256 initial_time, uint256 future_time);
+        /// Curve `StableSwapNG.ApplyNewFee`.
+        event ApplyNewFee(uint256 fee, uint256 offpeg_fee_multiplier);
+        /// Curve StableSwap-NG Factory `MetaPoolDeployed`.
+        event MetaPoolDeployed(address coin, address base_pool, uint256 A, uint256 fee, address deployer);
     }
 }
 
-/// Balancer v2 (`IVault`) & v3 (`IVaultExtension`) view interfaces for exact `BalancerSoA`
-/// hydration (`M16`).
+/// Balancer v2 (`IVault`) & v3 (`IVaultExtension`) view & event interfaces for exact `BalancerSoA`
+/// hydration (`M16`), discovery, and delta sync.
 pub mod balancer_ext {
     use alloy_sol_types::sol;
 
@@ -218,10 +290,45 @@ pub mod balancer_ext {
             uint256 amountIn,
             uint256 amountOut
         );
+        /// Balancer V2 `IVault.PoolBalanceChanged`.
+        event PoolBalanceChanged(
+            bytes32 indexed poolId,
+            address indexed liquidityProvider,
+            address[] tokens,
+            int256[] deltas,
+            uint256[] protocolFeeAmounts
+        );
+        /// Balancer V2 `IVault.PoolRegistered`.
+        event PoolRegistered(bytes32 indexed poolId, address indexed poolAddress, uint8 specialization);
+        /// Balancer V3 `IVault.PoolInitialized(address)`.
+        event PoolInitialized(address indexed pool);
+        /// Balancer V3 `IVault.LiquidityAdded`.
+        event LiquidityAdded(
+            address indexed pool,
+            address indexed liquidityProvider,
+            uint8 indexed kind,
+            uint256 totalSupply,
+            uint256[] amountsAddedRaw,
+            uint256[] swapFeeAmountsRaw
+        );
+        /// Balancer V3 `IVault.LiquidityRemoved`.
+        event LiquidityRemoved(
+            address indexed pool,
+            address indexed liquidityProvider,
+            uint8 indexed kind,
+            uint256 totalSupply,
+            uint256[] amountsRemovedRaw,
+            uint256[] swapFeeAmountsRaw
+        );
+        /// Balancer V3 `IVault.AggregateSwapFeePercentageChanged`.
+        event AggregateSwapFeePercentageChanged(
+            address indexed pool,
+            uint256 aggregateSwapFeePercentage
+        );
     }
 }
 
-/// Pendle v3/v4 Market structured `readState(address)` view interface matching `MarketState`.
+/// Pendle v3/v4 Market structured `readState(address)` view & event interfaces matching `MarketState`.
 pub mod pendle_ext {
     use alloy_sol_types::sol;
 
@@ -242,6 +349,16 @@ pub mod pendle_ext {
 
         /// `PendleMarketV3.readState(address)` with structured `MarketState` return tuple.
         function readState(address router) external view returns (MarketState memory state);
+        /// `PendleMarketV3.Mint`.
+        event Mint(address indexed receiver, uint256 netLpMinted, uint256 netSyUsed, uint256 netPtUsed);
+        /// `PendleMarketV3.Burn`.
+        event Burn(
+            address indexed receiverSy,
+            address indexed receiverPt,
+            uint256 netLpBurned,
+            uint256 netSyOut,
+            uint256 netPtOut
+        );
     }
 }
 
