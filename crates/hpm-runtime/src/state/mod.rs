@@ -457,7 +457,7 @@ reasons! {
         /// A policy released as removed is still desired.
         StillDesired => "a removed policy is not in the desired state",
         /// A source released as removed is still attached to the desired policy.
-        SourceStillAttached => "a removed source is no longer attached to the policy",
+        SourceStillAttached => "the source is still attached to the policy",
     }
 }
 
@@ -523,3 +523,16 @@ storage_errors!(
     redb::CommitError,
     redb::SetDurabilityError,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::PolicyRefusal;
+
+    #[test]
+    fn source_still_attached_refusal_message_is_accurate() {
+        assert_eq!(
+            PolicyRefusal::SourceStillAttached.to_string(),
+            "the source is still attached to the policy"
+        );
+    }
+}
