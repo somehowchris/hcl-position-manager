@@ -222,12 +222,21 @@ fn run_into(workspace_root: &Path, out_dir: &Path) -> Result<String, String> {
         &mut manifest_entries,
     )?;
 
-    // 7. Score Editor ADR-025 35-module protocol catalog + real hpm-hcl compile & diagnostics
+    // 7. Score Editor ADR-025 protocol catalog + real hpm-hcl compile & diagnostics
     let f07 = build_fixture_07_score_editor_catalog(&protocol_registry, &contract_registry)?;
+    let module_count = protocol_registry.len();
+    let protocol_count = f07
+        .get("catalog")
+        .and_then(|c| c.get("protocol_count"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let f07_desc = format!(
+        "Score Editor ADR-025 {module_count}-module protocol catalog, {protocol_count} protocols, compiled 4-layer strategy & diagnostics"
+    );
     write_fixture_json(
         out_dir,
         "07-score-editor-catalog.json",
-        "Score Editor ADR-025 35-module protocol catalog, 58+ protocols, compiled 4-layer strategy & diagnostics",
+        &f07_desc,
         &f07,
         &mut manifest_entries,
     )?;
