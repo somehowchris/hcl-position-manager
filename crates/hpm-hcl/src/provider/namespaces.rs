@@ -85,11 +85,18 @@ impl ProviderNamespaces {
     /// Looks up a compiled contract on `chain` by its manifest [`ContractId`].
     #[must_use]
     pub fn contract_by_id(&self, id: &ContractId, chain: Chain) -> Option<&CompiledContract> {
+        self.contract_by_id_str(id.as_str(), chain)
+    }
+
+    /// Looks up a compiled contract on `chain` by its manifest contract id string.
+    #[must_use]
+    pub(crate) fn contract_by_id_str(&self, id: &str, chain: Chain) -> Option<&CompiledContract> {
         self.contracts.values().find(|c| {
             c.chain == chain
                 && matches!(
                     &c.source,
-                    ContractSource::VerifiedHash { contract_id, .. } if contract_id == id
+                    ContractSource::VerifiedHash { contract_id, .. }
+                        if contract_id.as_str() == id
                 )
         })
     }

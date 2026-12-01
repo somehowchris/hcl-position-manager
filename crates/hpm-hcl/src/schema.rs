@@ -418,43 +418,43 @@ pub const BLOCK_SCHEMAS: &[BlockSchemaSpec] = &[
     BlockSchemaSpec {
         kind: "account",
         category: "desired_state",
-        summary: "Schema 2.0.0 holder account: an EOA that holds, operates and submits, or a Safe sent by an EOA `submitter`.",
+        summary: "Schema 2.0.0 holder account: EOA (`kind = \"eoa\"`) is supported; Safe accounts (`kind = \"safe\"`, `submitter`) and other non-EOA kinds are Reserved / Planned (rejected by current compiler with `E1208`).",
         allowed_attrs: ACCOUNT_ATTRS,
     },
     BlockSchemaSpec {
         kind: "recipient",
         category: "desired_state",
-        summary: "Schema 2.0.0 external address a compound policy may pay, if the policy's mandate lists it with an outflow cap.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Schema 2.0.0 external address a compound policy may pay when the mandate lists it with an outflow cap.",
         allowed_attrs: RECIPIENT_ATTRS,
     },
     BlockSchemaSpec {
         kind: "policy",
         category: "desired_state",
-        summary: "Schema 2.0.0 policy, written `policy \"compound\" \"name\"`: a compound policy that positions attach with a `compound` block.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Schema 2.0.0 policy, written `policy \"compound\" \"name\"`, that positions attach with a `compound` block.",
         allowed_attrs: POLICY_ATTRS,
     },
     BlockSchemaSpec {
         kind: "compound",
         category: "desired_state",
-        summary: "Nested in a schema 2.0.0 `position`: attaches a compound policy by reference or declares one inline.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Nested in a schema 2.0.0 `position`: attaches a compound policy by reference or declares one inline.",
         allowed_attrs: COMPOUND_ATTRS,
     },
     BlockSchemaSpec {
         kind: "trigger",
         category: "desired_state",
-        summary: "When a `policy` or `compound` block is due (`mode = \"threshold_optimal\"`).",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `policy` or `compound`). When a compound policy is due (`mode = \"threshold_optimal\"`).",
         allowed_attrs: TRIGGER_ATTRS,
     },
     BlockSchemaSpec {
         kind: "distribute",
         category: "desired_state",
-        summary: "One leg of a `policy` or `compound` block: a share of the proceeds and its destination.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `policy` or `compound`). One leg of a compound policy: a share of proceeds and its destination.",
         allowed_attrs: DISTRIBUTE_ATTRS,
     },
     BlockSchemaSpec {
         kind: "outflow_cap",
         category: "desired_state",
-        summary: "Caps what a `risk_mandate` lets a policy pay one recipient in one asset per period.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Caps what a `risk_mandate` lets a policy pay one recipient in one asset per period.",
         allowed_attrs: OUTFLOW_CAP_ATTRS,
     },
     BlockSchemaSpec {
@@ -472,7 +472,7 @@ pub const BLOCK_SCHEMAS: &[BlockSchemaSpec] = &[
     BlockSchemaSpec {
         kind: "object",
         category: "provider",
-        summary: "Provider object, written `object \"kind\" \"name\"`: named constants and contract references, exported as `module.kind.name`.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Provider object, written `object \"kind\" \"name\"`: named constants and contract references, exported as `module.kind.name`.",
         allowed_attrs: &[],
     },
     BlockSchemaSpec {
@@ -556,7 +556,7 @@ pub const BLOCK_SCHEMAS: &[BlockSchemaSpec] = &[
     BlockSchemaSpec {
         kind: "gate",
         category: "provider",
-        summary: "Earliest time a provider action or settle step may run, with its reason.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Earliest time a provider action or settle step may run, with its reason.",
         allowed_attrs: GATE_ATTRS,
     },
     BlockSchemaSpec {
@@ -574,13 +574,13 @@ pub const BLOCK_SCHEMAS: &[BlockSchemaSpec] = &[
     BlockSchemaSpec {
         kind: "yields_discovered",
         category: "provider",
-        summary: "Yields a provider action discovers from receipt events.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Yields a provider action discovers from receipt events.",
         allowed_attrs: YIELDS_DISCOVERED_ATTRS,
     },
     BlockSchemaSpec {
         kind: "binds",
         category: "provider",
-        summary: "The id a provider action binds from its receipt (`erc721_minted(...)`).",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). The id a provider action binds from its receipt (`erc721_minted(...)`).",
         allowed_attrs: BINDS_ATTRS,
     },
     BlockSchemaSpec {
@@ -592,13 +592,13 @@ pub const BLOCK_SCHEMAS: &[BlockSchemaSpec] = &[
     BlockSchemaSpec {
         kind: "settle",
         category: "provider",
-        summary: "Second step of a deferred provider action: one `gate` block and one `call` block.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Second step of a deferred provider action: one `gate` block and one `call` block.",
         allowed_attrs: &[],
     },
     BlockSchemaSpec {
         kind: "estimate",
         category: "provider",
-        summary: "Expected yields of a provider `harvest` action.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Expected yields of a provider `harvest` action.",
         allowed_attrs: ESTIMATE_ATTRS,
     },
     BlockSchemaSpec {
@@ -610,37 +610,37 @@ pub const BLOCK_SCHEMAS: &[BlockSchemaSpec] = &[
     BlockSchemaSpec {
         kind: "venue",
         category: "provider",
-        summary: "Provider swap venue: chains, pool kinds, eligibility, TWAP and fee-cap reads, and a batch or per-leg executor.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212`). Provider swap venue: chains, pool kinds, eligibility, TWAP and fee-cap reads, and a batch or per-leg executor.",
         allowed_attrs: VENUE_ATTRS,
     },
     BlockSchemaSpec {
         kind: "eligibility",
         category: "provider",
-        summary: "The view call that says whether a pool may be routed through a `venue`.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). The view call that says whether a pool may be routed through a `venue`.",
         allowed_attrs: ELIGIBILITY_ATTRS,
     },
     BlockSchemaSpec {
         kind: "twap",
         category: "provider",
-        summary: "The tick-cumulative read a `venue` uses for its time-weighted reference price.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). The tick-cumulative read a `venue` uses for its time-weighted reference price.",
         allowed_attrs: TWAP_ATTRS,
     },
     BlockSchemaSpec {
         kind: "batch",
         category: "provider",
-        summary: "Batch executor of a `venue`: target, entry point, forbidden command flags and commands.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). Batch executor of a `venue`: target, entry point, forbidden command flags and commands.",
         allowed_attrs: BATCH_ATTRS,
     },
     BlockSchemaSpec {
         kind: "per_leg",
         category: "provider",
-        summary: "Per-leg executor of a `venue`: one call per swap leg with its bounds.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). Per-leg executor of a `venue`: one call per swap leg with its bounds.",
         allowed_attrs: PER_LEG_ATTRS,
     },
     BlockSchemaSpec {
         kind: "command",
         category: "provider",
-        summary: "One command of a venue `batch`: its id, role, pool kind and input tuple.",
+        summary: "Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). One command of a venue `batch`: its id, role, pool kind and input tuple.",
         allowed_attrs: COMMAND_ATTRS,
     },
 ];

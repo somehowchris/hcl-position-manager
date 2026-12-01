@@ -40,19 +40,22 @@ use hpm_hcl::{
     ImportVerdict, ModuleResolutionPolicy, ObservationParts, ObservationSession, ObserveError,
     ResolveError, TransitionResolver, compile_any, evaluate_import,
 };
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, EIP1967_IMPLEMENTATION_SLOT};
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 
 const HOLDER: Address = address!("0x1111111111111111111111111111111111111111");
 const USDC_BASE: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
 const AAVE_POOL_BASE: Address = address!("0xA238Dd80C259a72e81d7e4664a9801593F98d1c5");
+const AAVE_POOL_IMPL_BASE: Address = address!("0xf248Dd0AdB01e78043e8a423b8504c8129F11918");
 const A_USDC_BASE: Address = address!("0x4e65fE4DbA92790696d040ac24Aa414708F5c0AB");
 const VAULT_ADDR: Address = address!("0x2222222222222222222222222222222222222222");
 const NFT_COLLECTION: Address = address!("0x3333333333333333333333333333333333333333");
 const OPERATOR_A: Address = address!("0x4444444444444444444444444444444444444444");
 const OPERATOR_B: Address = address!("0x5555555555555555555555555555555555555555");
 const CLEAN_RUNTIME_CODE: &[u8] = &[0x60, 0x00, 0x60, 0x00, 0xf3];
+const AAVE_POOL_PROXY_CODE: &[u8] = &[0x60, 0x01, 0x60, 0x00, 0xf3];
+const AAVE_POOL_IMPL_CODE: &[u8] = &[0x60, 0x02, 0x60, 0x00, 0xf3];
 
 const SEL_BALANCE_OF: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
 const SEL_ALLOWANCE: [u8; 4] = [0xdd, 0x62, 0xed, 0x3e];
@@ -194,7 +197,144 @@ fn compile_v2_strategy(
     .expect("compile_v2_strategy expects CompiledFile::V2")
 }
 
+struct OfflineAaveFixture {
+    registry: ContractRegistry,
+    provider_src: String,
+    provider_pin: String,
+}
+
+fn offline_aave_fixture() -> &'static OfflineAaveFixture {
+    static FIXTURE: OnceLock<OfflineAaveFixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let root = repo_root();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let aave_abi = std::fs::read_to_string(root.join("contracts/abis/aave/AaveV3Pool.json"))
+            .expect("AaveV3Pool abi");
+        let erc20_abi = std::fs::read_to_string(root.join("contracts/abis/standards/ERC20.json"))
+            .expect("ERC20 abi");
+        std::fs::create_dir_all(tmp.path().join("abis/aave")).expect("mkdir aave");
+        std::fs::create_dir_all(tmp.path().join("abis/standards")).expect("mkdir standards");
+        std::fs::write(tmp.path().join("abis/aave/AaveV3Pool.json"), &aave_abi)
+            .expect("write aave abi");
+        std::fs::write(tmp.path().join("abis/standards/ERC20.json"), &erc20_abi)
+            .expect("write erc20 abi");
+
+        let aave_abi_sha = hex::encode(Sha256::digest(aave_abi.as_bytes()));
+        let aave_abi_entries = serde_json::from_str::<serde_json::Value>(&aave_abi)
+            .expect("parse aave abi")
+            .as_array()
+            .map_or(0, Vec::len);
+        let erc20_abi_sha = hex::encode(Sha256::digest(erc20_abi.as_bytes()));
+        let erc20_abi_entries = serde_json::from_str::<serde_json::Value>(&erc20_abi)
+            .expect("parse erc20 abi")
+            .as_array()
+            .map_or(0, Vec::len);
+
+        let proxy_hash = keccak256(AAVE_POOL_PROXY_CODE);
+        let impl_hash = keccak256(AAVE_POOL_IMPL_CODE);
+        let manifest = format!(
+            r#"
+schema_version = "1.0.0"
+hash_algorithm = "sha256"
+codehash_algorithm = "keccak256"
+verification_policy = "rpc-only-codehash-plus-sourcify-abi"
+
+[verified_blocks]
+"1" = 26514793
+"8453" = 63456538
+
+[[standards]]
+id = "erc20"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "{erc20_abi_sha}"
+abi_entries = {erc20_abi_entries}
+
+[[contracts]]
+id = "aave_v3_pool_eth"
+protocol = "aave-v3"
+version = "v3"
+tier = 1
+archetype = "LendingPool"
+chain_id = 1
+chain_name = "ethereum"
+address = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"
+abi_path = "abis/aave/AaveV3Pool.json"
+abi_sha256 = "{aave_abi_sha}"
+abi_entries = {aave_abi_entries}
+abi_source = "test-fixture"
+codehash = "{proxy_hash}"
+proxy_kind = "Eip1967"
+implementation = "0x4295Fe69b3e978Eb511e4558B4407AD871612fCb"
+implementation_codehash = "{impl_hash}"
+verified_at_block = 26514793
+verified_rpc = "http://127.0.0.1:8545"
+source_repo = "aave/aave-v3-core"
+
+[[contracts]]
+id = "aave_v3_pool_base"
+protocol = "aave-v3"
+version = "v3"
+tier = 1
+archetype = "LendingPool"
+chain_id = 8453
+chain_name = "base"
+address = "{AAVE_POOL_BASE}"
+abi_path = "abis/aave/AaveV3Pool.json"
+abi_sha256 = "{aave_abi_sha}"
+abi_entries = {aave_abi_entries}
+abi_source = "test-fixture"
+codehash = "{proxy_hash}"
+proxy_kind = "Eip1967"
+implementation = "{AAVE_POOL_IMPL_BASE}"
+implementation_codehash = "{impl_hash}"
+verified_at_block = 63456538
+verified_rpc = "http://127.0.0.1:8545"
+source_repo = "aave/aave-v3-core"
+"#
+        );
+        std::fs::write(tmp.path().join("manifest.toml"), manifest).expect("write manifest");
+        let registry = ContractRegistry::load_from_dir(tmp.path()).expect("offline aave registry");
+
+        let shipped_provider = std::fs::read_to_string(root.join("protocols/aave_v3/provider.hcl"))
+            .expect("aave provider");
+        let proxy_hash_str = format!("{proxy_hash}");
+        let provider_src = shipped_provider
+            .replace(
+                "0x96107dc4006b4c7fecd1827cfb275ffeef31e6194cd50466f85f8eb24ccf2679",
+                &proxy_hash_str,
+            )
+            .replace(
+                "0xffcb26fbebbe09d9b0d8baef76a1fa218989be6c279b7acf9865d8fb6e0718ce",
+                &proxy_hash_str,
+            );
+        let provider_pin = sha_pin(&provider_src);
+        OfflineAaveFixture {
+            registry,
+            provider_src,
+            provider_pin,
+        }
+    })
+}
+
 fn compile_aave_example01() -> CompiledStrategy {
+    let fixture = offline_aave_fixture();
+    let root = repo_root();
+    let shipped_provider =
+        std::fs::read_to_string(root.join("protocols/aave_v3/provider.hcl")).expect("aave");
+    let shipped_pin = sha_pin(&shipped_provider);
+    let strategy_src =
+        std::fs::read_to_string(root.join("crates/hpm-hcl/tests/fixtures/v2/01-aave-supply.hcl"))
+            .expect("01-aave-supply")
+            .replace(&shipped_pin, &fixture.provider_pin);
+    let mut modules = BTreeMap::new();
+    modules.insert(
+        "protocols/aave_v3/provider.hcl".to_owned(),
+        fixture.provider_src.clone(),
+    );
+    compile_v2_strategy(&strategy_src, modules, &fixture.registry)
+}
+
+fn compile_shipped_aave_example01() -> CompiledStrategy {
     let root = repo_root();
     let provider_src = std::fs::read_to_string(root.join("protocols/aave_v3/provider.hcl"))
         .expect("aave provider");
@@ -333,6 +473,17 @@ fn answer_aave_read(
                 ReadOutcome::Unavailable(UnavailableReason::ViewCallReverted)
             }
         }
+        ReadKind::Code { address } if *address == AAVE_POOL_BASE => {
+            ReadOutcome::Returned(Bytes::copy_from_slice(AAVE_POOL_PROXY_CODE))
+        }
+        ReadKind::Storage { address, slot }
+            if *address == AAVE_POOL_BASE && *slot == EIP1967_IMPLEMENTATION_SLOT =>
+        {
+            ReadOutcome::Returned(abi_word_addr(AAVE_POOL_IMPL_BASE))
+        }
+        ReadKind::Code { address } if *address == AAVE_POOL_IMPL_BASE => {
+            ReadOutcome::Returned(Bytes::copy_from_slice(AAVE_POOL_IMPL_CODE))
+        }
         ReadKind::EthCall { target, calldata } if *target == A_USDC_BASE => {
             if calldata.starts_with(&SEL_BALANCE_OF) {
                 ReadOutcome::Returned(abi_word_u256(a_balance))
@@ -404,8 +555,11 @@ fn aave_v3_observation_session_follows_dag_pins_and_tail_balances() {
         U256::ZERO,
         CLEAN_RUNTIME_CODE,
     );
-    // Layer 1 (reserve + account) -> Layer 2 (a_balance + Code(aToken)) -> Layer 3 (balances + allowances)
-    assert_eq!(batch_count, 3);
+    // Layer 1 (reserve + account + Code(pool) + Storage(EIP1967_SLOT))
+    // -> Layer 2 (Code(pool_impl))
+    // -> Layer 3 (a_balance + Code(aToken))
+    // -> Layer 4 (balances + allowances)
+    assert_eq!(batch_count, 4);
 
     let addr = ResourceAddress::new("usdc_supply", None).expect("addr");
     let res = parts.resources.get(&addr).expect("usdc_supply observed");
@@ -798,8 +952,8 @@ position "second" {{
     let snap = StateSnapshot::default();
     let mut sess = ObservationSession::new(&strategy, &snap, &blocks).expect("session");
     let batch1 = sess.next_batch().expect("batch1");
-    // Only 2 unique calls (getReserveData + getUserAccountData), NOT 4!
-    assert_eq!(batch1.calls.len(), 2);
+    // Only 4 unique calls (getReserveData + getUserAccountData + Code(pool) + Storage(EIP1967)), NOT 8!
+    assert_eq!(batch1.calls.len(), 4);
 }
 
 #[test]
@@ -1889,4 +2043,1253 @@ fn conflicting_duplicate_read_results_fail_closed_with_e6100() {
     let err = sess.ingest(results).expect_err("conflicting duplicate");
     assert_eq!(err, ObserveError::InconsistentReadResult { id: first_id });
     assert_eq!(err.diag_code(), DiagCode::E6100);
+}
+
+// ============================================================================
+// Wave 5 Adversarial Review Regressions (Findings #1, #2, #3)
+// ============================================================================
+
+/// Helper building an offline registry with one non-proxy `ERC20` manifest contract whose
+/// pinned `codehash = keccak256(impl_code)`.
+fn build_single_erc20_registry(
+    contract_id: &str,
+    addr: Address,
+    impl_code: &[u8],
+) -> ContractRegistry {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let abi_src = std::fs::read_to_string(repo_root().join("contracts/abis/standards/ERC20.json"))
+        .expect("ERC20 abi");
+    let abis_dir = tmp.path().join("abis/standards");
+    std::fs::create_dir_all(&abis_dir).expect("mkdir");
+    std::fs::write(abis_dir.join("ERC20.json"), &abi_src).expect("write abi");
+    let abi_sha = hex::encode(Sha256::digest(abi_src.as_bytes()));
+    let abi_entries = serde_json::from_str::<serde_json::Value>(&abi_src)
+        .expect("parse abi")
+        .as_array()
+        .map_or(0, Vec::len);
+    let codehash = keccak256(impl_code);
+    let manifest = format!(
+        r#"
+schema_version = "1.0.0"
+hash_algorithm = "sha256"
+codehash_algorithm = "keccak256"
+verification_policy = "rpc-only-codehash-plus-sourcify-abi"
+
+[verified_blocks]
+"8453" = 25000000
+
+[[standards]]
+id = "erc20"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "{abi_sha}"
+abi_entries = {abi_entries}
+
+[[contracts]]
+id = "{contract_id}"
+protocol = "w5_test"
+version = "v1"
+tier = 1
+archetype = "Erc4626Vault"
+chain_id = 8453
+chain_name = "base"
+address = "{addr}"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "{abi_sha}"
+abi_entries = {abi_entries}
+abi_source = "test-fixture"
+codehash = "{codehash}"
+proxy_kind = "None"
+verified_at_block = 25000000
+verified_rpc = "http://127.0.0.1:8545"
+source_repo = "test/w5-fixture"
+"#
+    );
+    std::fs::write(tmp.path().join("manifest.toml"), manifest).expect("write manifest");
+    ContractRegistry::load_from_dir(tmp.path()).expect("load w5 temp registry")
+}
+
+#[test]
+fn blocked_multi_call_transition_pin_calldata_and_verify_failures_emit_zero_calls() {
+    let impl_addr = address!("0x6666666666666666666666666666666666666666");
+    let bad_target = address!("0x7777777777777777777777777777777777777777");
+    let impl_code = &[0x60, 0x05, 0x60, 0x00, 0xf3];
+    let impl_hash = keccak256(impl_code);
+    let reg = build_single_erc20_registry("w5_impl_base", impl_addr, impl_code);
+
+    let provider_src = format!(
+        r#"
+protocol "w5_atomic" {{
+  version = "2.0.0"
+  chains  = ["base"]
+}}
+
+contract "impl_c" {{
+  chain         = "base"
+  address       = "{impl_addr}"
+  registry_ref  = "w5_impl_base"
+  verified_hash = "{impl_hash}"
+}}
+
+interface "erc20" {{
+  abi = "standards/ERC20"
+}}
+
+resource "pos" {{
+  identity = "derived"
+  chains   = ["base"]
+  schema {{
+    token  = {{ type = "asset", role = "identity" }}
+    target = {{ type = "address", role = "identity" }}
+    amount = {{ type = "quantity", role = "target", of = "token", unit = "asset", accrual = "none", tolerance_bps = 0, min_change = "0" }}
+  }}
+  observe {{
+    read "bal" {{
+      target = self.token
+      pin    = observed()
+      call   = erc20::balanceOf(self.account)
+    }}
+    present = read.bal > 0
+    state {{
+      amount = read.bal
+    }}
+  }}
+  # Case A: Call 1 succeeds (observed), Call 2 fails pin (clone_of on non-clone target).
+  action "create" {{
+    consumes      = [{{ asset = self.token, amount = plan.amount }}]
+    reversibility = reversible()
+    call "step1_ok" {{
+      target = self.token
+      pin    = observed()
+      call   = erc20::transfer(self.account, plan.amount)
+    }}
+    call "step2_bad_pin" {{
+      target = self.target
+      pin    = clone_of(contract.impl_c)
+      call   = erc20::transfer(self.account, plan.amount)
+    }}
+  }}
+  # Case B: Call 1 succeeds, Call 2 fails calldata because quote reverts.
+  action "increase" {{
+    quote "bad_q" {{
+      target = self.token
+      pin    = observed()
+      call   = erc20::balanceOf(self.account)
+    }}
+    reversibility = reversible()
+    call "step1_ok" {{
+      target = self.token
+      pin    = observed()
+      call   = erc20::transfer(self.account, plan.amount)
+    }}
+    call "step2_bad_calldata" {{
+      target = self.token
+      pin    = observed()
+      call   = erc20::transfer(self.account, quote.bad_q)
+    }}
+  }}
+  # Case C: Call 1 & Call 2 succeed, trailing verify fails pin.
+  action "decrease" {{
+    reversibility = reversible()
+    call "step1_ok" {{
+      target = self.token
+      pin    = observed()
+      call   = erc20::transfer(self.account, plan.amount)
+    }}
+    call "step2_ok" {{
+      target = self.token
+      pin    = observed()
+      call   = erc20::transfer(self.account, plan.amount)
+    }}
+    verify "bad_verify_pin" {{
+      target   = self.target
+      pin      = clone_of(contract.impl_c)
+      call     = erc20::balanceOf(self.account)
+      at_least = 0
+      reason   = "verify target must be valid clone"
+    }}
+  }}
+}}
+"#
+    );
+    let pin = sha_pin(&provider_src);
+    let strategy_src = format!(
+        r#"
+workspace "w5_atomic_ws" {{
+  schema_version = "2.0.0"
+  base_currency  = asset.usdc
+  account        = account.holder
+}}
+account "holder" {{
+  kind    = "eoa"
+  address = "{HOLDER}"
+}}
+module "w5" {{
+  source  = "protocols/w5_atomic/provider.hcl"
+  version = "2.0.0"
+  sha256  = "{pin}"
+}}
+asset "usdc" {{
+  chain    = "base"
+  address  = "{USDC_BASE}"
+  decimals = 6
+  symbol   = "USDC"
+}}
+risk_mandate "guard" {{
+  chains           = ["base"]
+  protocols        = ["w5_atomic"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(50)
+}}
+position "p" {{
+  type   = w5.pos
+  chain  = "base"
+  token  = asset.usdc
+  target = "{bad_target}"
+  amount = units("100", asset.usdc)
+}}
+"#
+    );
+    let mut modules = BTreeMap::new();
+    modules.insert("protocols/w5_atomic/provider.hcl".to_owned(), provider_src);
+    let strategy = compile_v2_strategy(&strategy_src, modules, &reg);
+    let addr = ResourceAddress::new("p", None).expect("addr");
+    let blocks = BTreeMap::from([(Chain::Base, base_block())]);
+    let snap = StateSnapshot::default();
+
+    let mut obs_sess = ObservationSession::new(&strategy, &snap, &blocks).expect("obs");
+    while let Some(b) = obs_sess.next_batch() {
+        let res = b
+            .calls
+            .iter()
+            .map(|c| {
+                let outcome = match &c.kind {
+                    ReadKind::Code { .. } => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(CLEAN_RUNTIME_CODE))
+                    }
+                    _ => ReadOutcome::Returned(abi_word_u256(U256::from(100_u64))),
+                };
+                ReadResult { id: c.id, outcome }
+            })
+            .collect();
+        obs_sess.ingest(res).expect("ingest");
+    }
+    let obs = parts_to_observed_state(obs_sess.finish().expect("finish"), base_block());
+
+    // Resolve all 3 transition intents.
+    let transition_reqs = vec![
+        TransitionRequest {
+            resource: addr.clone(),
+            transition: TransitionKey::Create,
+            reason: ChangeReason::Create,
+            quantity: RequestQuantity::Delta(U256::from(10_u64)),
+        },
+        TransitionRequest {
+            resource: addr.clone(),
+            transition: TransitionKey::Increase,
+            reason: ChangeReason::Drift {
+                attr: AttrName::new("amount").expect("attr"),
+            },
+            quantity: RequestQuantity::Delta(U256::from(10_u64)),
+        },
+        TransitionRequest {
+            resource: addr.clone(),
+            transition: TransitionKey::Decrease,
+            reason: ChangeReason::Drift {
+                attr: AttrName::new("amount").expect("attr"),
+            },
+            quantity: RequestQuantity::Delta(U256::from(10_u64)),
+        },
+    ];
+    let mut tr_session = TransitionResolver::new(&strategy, &obs, transition_reqs, 1_750_000_600);
+    while let Some(b) = tr_session.next_batch() {
+        let answers = b
+            .calls
+            .iter()
+            .map(|c| ReadResult {
+                id: c.id,
+                outcome: ReadOutcome::Returned(abi_word_u256(U256::from(10_u64))),
+            })
+            .collect();
+        tr_session.ingest(answers).expect("ingest");
+    }
+    let mut resolved: Vec<_> = tr_session
+        .finish()
+        .into_iter()
+        .map(|r| r.expect("resolved"))
+        .collect();
+    let dec_tr = resolved.pop().expect("decrease");
+    let inc_tr = resolved.pop().expect("increase");
+    let create_tr = resolved.pop().expect("create");
+
+    // Case A: Call 1 succeeds, Call 2 fails pin -> ZERO calls emitted for intent 0, sibling
+    // Transfer intent (index 1) still binds cleanly at call index 0!
+    let sibling_transfer = hpm_execution_ir::model::TransferIntent {
+        recipient: "treasury".to_owned(),
+        asset: AssetId::erc20(Chain::Base, USDC_BASE),
+        to: OPERATOR_A,
+        amount: U256::from(5_u64),
+    };
+    let set_a = IntentSet {
+        intents: vec![
+            Intent {
+                index: IntentIndex(0),
+                kind: IntentKind::Transition(Box::new(create_tr)),
+                status: IntentStatus::Executable,
+                inputs: vec![hpm_execution_ir::model::BucketInput::Projected {
+                    key: hpm_execution_ir::model::ProjectedKey {
+                        harvest: IntentIndex(99),
+                        source: addr,
+                        origin: USDC_BASE,
+                        leg: 0,
+                    },
+                    asset: AssetId::erc20(Chain::Base, USDC_BASE),
+                    amount: 10,
+                }],
+            },
+            Intent {
+                index: IntentIndex(1),
+                kind: IntentKind::Transfer(sibling_transfer),
+                status: IntentStatus::Executable,
+                inputs: Vec::new(),
+            },
+        ],
+        buckets: Vec::new(),
+        spend_ceilings: BTreeMap::new(),
+    };
+    let round_a = RoundPlan {
+        order: vec![IntentIndex(0), IntentIndex(1)],
+        bucket_amounts: BTreeMap::new(),
+        coupled_increase: BTreeMap::new(),
+        swap_groups: Vec::new(),
+    };
+    let mut binder_a = CallBinder::new(&strategy, &obs, &set_a, &round_a, 1_750_000_600);
+    while let Some(b) = binder_a.next_batch() {
+        let answers = b
+            .calls
+            .iter()
+            .map(|c| {
+                let outcome = match &c.kind {
+                    ReadKind::Code { address } if *address == impl_addr => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(impl_code))
+                    }
+                    ReadKind::Code { address } if *address == bad_target => {
+                        // Non-clone bytecode -> clone_of MUST fail!
+                        ReadOutcome::Returned(Bytes::copy_from_slice(CLEAN_RUNTIME_CODE))
+                    }
+                    _ => ReadOutcome::Unavailable(UnavailableReason::MissingWitness),
+                };
+                ReadResult { id: c.id, outcome }
+            })
+            .collect();
+        binder_a.ingest(answers).expect("ingest a");
+    }
+    let bound_a = binder_a.finish().expect("finish a");
+    assert_eq!(bound_a.blocked.len(), 1);
+    assert_eq!(bound_a.blocked[0].0, IntentIndex(0));
+    assert_eq!(bound_a.blocked[0].1, DiagCode::E6101);
+    assert!(
+        bound_a.calls.iter().all(|c| c.intent != IntentIndex(0)),
+        "blocked multi-call intent must leak ZERO calls: {:?}",
+        bound_a.calls
+    );
+    assert_eq!(bound_a.calls.len(), 1, "only sibling intent 1 binds");
+    assert_eq!(bound_a.calls[0].intent, IntentIndex(1));
+    assert_eq!(bound_a.calls[0].index, 0, "indices stay contiguous");
+    assert_eq!(bound_a.order, vec![BoundUnit::Call(0)]);
+    assert!(
+        bound_a.coverage.is_empty(),
+        "blocked intent must emit zero coverage"
+    );
+
+    // Case B: Call 1 succeeds, Call 2 fails calldata (reverted quote) -> ZERO calls & ZERO order!
+    let set_b = IntentSet {
+        intents: vec![Intent {
+            index: IntentIndex(0),
+            kind: IntentKind::Transition(Box::new(inc_tr)),
+            status: IntentStatus::Executable,
+            inputs: Vec::new(),
+        }],
+        buckets: Vec::new(),
+        spend_ceilings: BTreeMap::new(),
+    };
+    let round_b = RoundPlan {
+        order: vec![IntentIndex(0)],
+        bucket_amounts: BTreeMap::new(),
+        coupled_increase: BTreeMap::new(),
+        swap_groups: Vec::new(),
+    };
+    let mut binder_b = CallBinder::new(&strategy, &obs, &set_b, &round_b, 1_750_000_600);
+    while let Some(b) = binder_b.next_batch() {
+        let answers = b
+            .calls
+            .iter()
+            .map(|c| ReadResult {
+                id: c.id,
+                outcome: ReadOutcome::Reverted(Bytes::new()),
+            })
+            .collect();
+        binder_b.ingest(answers).expect("ingest b");
+    }
+    let bound_b = binder_b.finish().expect("finish b");
+    assert_eq!(bound_b.calls, Vec::new());
+    assert_eq!(bound_b.order, Vec::new());
+    assert_eq!(bound_b.blocked.len(), 1);
+    assert_eq!(bound_b.blocked[0].0, IntentIndex(0));
+    assert_eq!(bound_b.blocked[0].1, DiagCode::E6001);
+
+    // Case C: Calls 1 & 2 succeed, trailing verify fails pin -> ZERO calls & ZERO order!
+    let set_c = IntentSet {
+        intents: vec![Intent {
+            index: IntentIndex(0),
+            kind: IntentKind::Transition(Box::new(dec_tr)),
+            status: IntentStatus::Executable,
+            inputs: Vec::new(),
+        }],
+        buckets: Vec::new(),
+        spend_ceilings: BTreeMap::new(),
+    };
+    let mut binder_c = CallBinder::new(&strategy, &obs, &set_c, &round_b, 1_750_000_600);
+    while let Some(b) = binder_c.next_batch() {
+        let answers = b
+            .calls
+            .iter()
+            .map(|c| {
+                let outcome = match &c.kind {
+                    ReadKind::Code { address } if *address == impl_addr => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(impl_code))
+                    }
+                    ReadKind::Code { address } if *address == bad_target => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(CLEAN_RUNTIME_CODE))
+                    }
+                    _ => ReadOutcome::Unavailable(UnavailableReason::MissingWitness),
+                };
+                ReadResult { id: c.id, outcome }
+            })
+            .collect();
+        binder_c.ingest(answers).expect("ingest c");
+    }
+    let bound_c = binder_c.finish().expect("finish c");
+    assert_eq!(bound_c.calls, Vec::new());
+    assert_eq!(bound_c.order, Vec::new());
+    assert_eq!(bound_c.blocked.len(), 1);
+    assert_eq!(bound_c.blocked[0].0, IntentIndex(0));
+    assert_eq!(bound_c.blocked[0].1, DiagCode::E6101);
+}
+
+#[test]
+fn static_provider_read_verifies_live_code_and_proxy_impl_before_attestation() {
+    let strategy = compile_aave_example01();
+    let addr = ResourceAddress::new("usdc_supply", None).expect("addr");
+    let blocks = BTreeMap::from([(Chain::Base, base_block())]);
+    let snap = StateSnapshot::default();
+    let attacker_atoken = address!("0xdeAdBeef00000000000000000000000000000001");
+    let tampered_impl_code: &[u8] = &[0x60, 0xee, 0x60, 0x00, 0xf3];
+
+    // 1. Mutated EIP-1967 proxy implementation: proxy bytecode & slot look valid and pool
+    //    returns an attacker aToken, BUT impl bytecode disagrees with manifest -> MUST fail
+    //    attestation and NEVER treat pool return as PinnedRead or call attacker_atoken!
+    let mut sess_bad_impl = ObservationSession::new(&strategy, &snap, &blocks).expect("session");
+    let mut queried_attacker = false;
+    while let Some(batch) = sess_bad_impl.next_batch() {
+        let results = batch
+            .calls
+            .iter()
+            .map(|c| {
+                let outcome = match &c.kind {
+                    ReadKind::EthCall { target, .. } | ReadKind::Code { address: target }
+                        if *target == attacker_atoken =>
+                    {
+                        queried_attacker = true;
+                        ReadOutcome::Returned(Bytes::copy_from_slice(CLEAN_RUNTIME_CODE))
+                    }
+                    ReadKind::EthCall { target, calldata }
+                        if *target == AAVE_POOL_BASE
+                            && calldata.starts_with(&SEL_GET_RESERVE_DATA) =>
+                    {
+                        ReadOutcome::Returned(encode_aave_reserve_data(attacker_atoken))
+                    }
+                    ReadKind::Code { address } if *address == AAVE_POOL_IMPL_BASE => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(tampered_impl_code))
+                    }
+                    _ => answer_aave_read(
+                        &c.kind,
+                        U256::from(10_000_u64),
+                        U256::ZERO,
+                        CLEAN_RUNTIME_CODE,
+                        U256::from(50_000_u64),
+                        U256::ZERO,
+                    ),
+                };
+                ReadResult { id: c.id, outcome }
+            })
+            .collect();
+        sess_bad_impl.ingest(results).expect("ingest");
+    }
+    let parts_bad_impl = sess_bad_impl.finish().expect("finish");
+    assert!(
+        !queried_attacker,
+        "mutated pool impl MUST fail attestation before reading attacker aToken"
+    );
+    assert!(
+        !parts_bad_impl
+            .code
+            .contains_key(&(Chain::Base, AAVE_POOL_BASE)),
+        "mutated pool impl MUST NOT populate Manifest pin in parts.code"
+    );
+    assert!(
+        !parts_bad_impl
+            .code
+            .contains_key(&(Chain::Base, attacker_atoken)),
+        "attacker aToken MUST NOT be attested"
+    );
+    let res_bad_impl = parts_bad_impl.resources.get(&addr).expect("res");
+    assert_eq!(
+        res_bad_impl.present,
+        Observed::Unavailable(UnavailableReason::CodePin)
+    );
+    assert_eq!(
+        res_bad_impl
+            .attrs
+            .get(&AttrName::new("amount").expect("attr")),
+        Some(&Observed::Unavailable(UnavailableReason::CodePin))
+    );
+
+    // 2. Mutated proxy bytecode at AAVE_POOL_BASE -> fails immediately in Layer 1 without
+    //    fetching impl code or attesting aToken.
+    let mut sess_bad_proxy = ObservationSession::new(&strategy, &snap, &blocks).expect("session");
+    let mut fetched_impl_code = false;
+    while let Some(batch) = sess_bad_proxy.next_batch() {
+        let results = batch
+            .calls
+            .iter()
+            .map(|c| {
+                let outcome = match &c.kind {
+                    ReadKind::Code { address } if *address == AAVE_POOL_BASE => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(tampered_impl_code))
+                    }
+                    ReadKind::Code { address } if *address == AAVE_POOL_IMPL_BASE => {
+                        fetched_impl_code = true;
+                        ReadOutcome::Returned(Bytes::copy_from_slice(AAVE_POOL_IMPL_CODE))
+                    }
+                    _ => answer_aave_read(
+                        &c.kind,
+                        U256::from(10_000_u64),
+                        U256::ZERO,
+                        CLEAN_RUNTIME_CODE,
+                        U256::from(50_000_u64),
+                        U256::ZERO,
+                    ),
+                };
+                ReadResult { id: c.id, outcome }
+            })
+            .collect();
+        sess_bad_proxy.ingest(results).expect("ingest");
+    }
+    let parts_bad_proxy = sess_bad_proxy.finish().expect("finish");
+    assert!(
+        !fetched_impl_code,
+        "tampered proxy code fails immediately before fetching impl code"
+    );
+    assert!(
+        !parts_bad_proxy
+            .code
+            .contains_key(&(Chain::Base, AAVE_POOL_BASE))
+    );
+    assert_eq!(
+        parts_bad_proxy.resources.get(&addr).expect("res").present,
+        Observed::Unavailable(UnavailableReason::CodePin)
+    );
+
+    // 3. Zero EIP-1967 implementation storage slot -> fails closed with Unavailable(CodePin).
+    let mut sess_zero_slot = ObservationSession::new(&strategy, &snap, &blocks).expect("session");
+    while let Some(batch) = sess_zero_slot.next_batch() {
+        let results = batch
+            .calls
+            .iter()
+            .map(|c| {
+                let outcome = match &c.kind {
+                    ReadKind::Storage { address, slot }
+                        if *address == AAVE_POOL_BASE && *slot == EIP1967_IMPLEMENTATION_SLOT =>
+                    {
+                        ReadOutcome::Returned(abi_word_u256(U256::ZERO))
+                    }
+                    _ => answer_aave_read(
+                        &c.kind,
+                        U256::from(10_000_u64),
+                        U256::ZERO,
+                        CLEAN_RUNTIME_CODE,
+                        U256::from(50_000_u64),
+                        U256::ZERO,
+                    ),
+                };
+                ReadResult { id: c.id, outcome }
+            })
+            .collect();
+        sess_zero_slot.ingest(results).expect("ingest");
+    }
+    let parts_zero_slot = sess_zero_slot.finish().expect("finish");
+    assert!(
+        !parts_zero_slot
+            .code
+            .contains_key(&(Chain::Base, AAVE_POOL_BASE))
+    );
+    assert_eq!(
+        parts_zero_slot.resources.get(&addr).expect("res").present,
+        Observed::Unavailable(UnavailableReason::CodePin)
+    );
+
+    // 4. Shipped real `protocols/aave_v3/provider.hcl` + real `contracts/manifest.toml` MUST
+    //    fail closed when mock bytecode does not match the real Base manifest codehash!
+    let shipped = compile_shipped_aave_example01();
+    let mut sess_shipped = ObservationSession::new(&shipped, &snap, &blocks).expect("shipped");
+    while let Some(batch) = sess_shipped.next_batch() {
+        let results = batch
+            .calls
+            .iter()
+            .map(|c| ReadResult {
+                id: c.id,
+                outcome: answer_aave_read(
+                    &c.kind,
+                    U256::from(10_000_u64),
+                    U256::ZERO,
+                    CLEAN_RUNTIME_CODE,
+                    U256::from(50_000_u64),
+                    U256::ZERO,
+                ),
+            })
+            .collect();
+        sess_shipped.ingest(results).expect("ingest");
+    }
+    let parts_shipped = sess_shipped.finish().expect("finish");
+    assert_eq!(
+        parts_shipped.resources.get(&addr).expect("res").present,
+        Observed::Unavailable(UnavailableReason::CodePin)
+    );
+    assert!(
+        !parts_shipped
+            .code
+            .contains_key(&(Chain::Base, AAVE_POOL_BASE))
+    );
+
+    // 5. Non-proxy static manifest contract (`ProxyKind::None`) with wrong live bytecode fails
+    //    closed with Unavailable(CodePin).
+    let static_addr = address!("0x6666666666666666666666666666666666666666");
+    let expected_code = &[0x60, 0x09, 0x60, 0x00, 0xf3];
+    let expected_hash = keccak256(expected_code);
+    let static_reg = build_single_erc20_registry("static_erc20_base", static_addr, expected_code);
+    let static_provider = format!(
+        r#"
+protocol "static_pin_proto" {{
+  version = "2.0.0"
+  chains  = ["base"]
+}}
+contract "tok" {{
+  chain         = "base"
+  address       = "{static_addr}"
+  registry_ref  = "static_erc20_base"
+  verified_hash = "{expected_hash}"
+}}
+resource "pos" {{
+  identity = "derived"
+  chains   = ["base"]
+  schema {{
+    amount = {{ type = "quantity", role = "target", unit = "shares", accrual = "none", tolerance_bps = 0, min_change = "0" }}
+  }}
+  observe {{
+    read "bal" {{
+      call = tok::balanceOf(self.account)
+    }}
+    present = read.bal > 0
+    state {{
+      amount = read.bal
+    }}
+  }}
+  action "create" {{
+    reversibility = reversible()
+    call "noop" {{
+      call = tok::balanceOf(self.account)
+    }}
+  }}
+}}
+"#
+    );
+    let sp_pin = sha_pin(&static_provider);
+    let static_strat_src = format!(
+        r#"
+workspace "sp_ws" {{
+  schema_version = "2.0.0"
+  base_currency  = asset.usdc
+  account        = account.holder
+}}
+account "holder" {{
+  kind    = "eoa"
+  address = "{HOLDER}"
+}}
+module "sp" {{
+  source  = "protocols/static_pin/provider.hcl"
+  version = "2.0.0"
+  sha256  = "{sp_pin}"
+}}
+asset "usdc" {{
+  chain    = "base"
+  address  = "{USDC_BASE}"
+  decimals = 6
+  symbol   = "USDC"
+}}
+risk_mandate "guard" {{
+  chains           = ["base"]
+  protocols        = ["static_pin_proto"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(50)
+}}
+position "p" {{
+  type   = sp.pos
+  chain  = "base"
+  amount = 10
+}}
+"#
+    );
+    let mut mods = BTreeMap::new();
+    mods.insert(
+        "protocols/static_pin/provider.hcl".to_owned(),
+        static_provider,
+    );
+    let static_strat = compile_v2_strategy(&static_strat_src, mods, &static_reg);
+    let mut sess_static = ObservationSession::new(&static_strat, &snap, &blocks).expect("sess");
+    while let Some(b) = sess_static.next_batch() {
+        let res = b
+            .calls
+            .iter()
+            .map(|c| {
+                let outcome = match &c.kind {
+                    ReadKind::Code { address } if *address == static_addr => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(tampered_impl_code))
+                    }
+                    _ => ReadOutcome::Returned(abi_word_u256(U256::from(100_u64))),
+                };
+                ReadResult { id: c.id, outcome }
+            })
+            .collect();
+        sess_static.ingest(res).expect("ingest");
+    }
+    let parts_static = sess_static.finish().expect("finish");
+    let p_addr = ResourceAddress::new("p", None).expect("p");
+    assert_eq!(
+        parts_static.resources.get(&p_addr).expect("p").present,
+        Observed::Unavailable(UnavailableReason::CodePin)
+    );
+    assert!(!parts_static.code.contains_key(&(Chain::Base, static_addr)));
+}
+
+#[test]
+fn weaker_observed_pin_never_satisfies_stronger_quote_or_write_pin() {
+    let impl_addr = address!("0x6666666666666666666666666666666666666666");
+    let target_addr = address!("0x7777777777777777777777777777777777777777");
+    let impl_code = &[0x60, 0x07, 0x60, 0x00, 0xf3];
+    let impl_hash = keccak256(impl_code);
+    let reg = build_single_erc20_registry("w5_pin_impl", impl_addr, impl_code);
+
+    // Provider observes `self.target` ONLY under `pin = observed()`, then:
+    // - `action "create"` quotes AND writes `self.target` under `pin = clone_of(contract.impl_c)`
+    // - `action "increase"` has NO quote, only a write `call` requiring `pin = clone_of(contract.impl_c)`
+    // - `action "decrease"` has NO quote, only a write `call` requiring `pin = manifest(contract.impl_c)`
+    let provider_src = format!(
+        r#"
+protocol "w5_pin_upgrade" {{
+  version = "2.0.0"
+  chains  = ["base"]
+}}
+
+contract "impl_c" {{
+  chain         = "base"
+  address       = "{impl_addr}"
+  registry_ref  = "w5_pin_impl"
+  verified_hash = "{impl_hash}"
+}}
+
+interface "erc20" {{
+  abi = "standards/ERC20"
+}}
+
+resource "pos" {{
+  identity = "derived"
+  chains   = ["base"]
+  schema {{
+    target = {{ type = "address", role = "identity" }}
+    amount = {{ type = "quantity", role = "target", unit = "shares", accrual = "none", tolerance_bps = 0, min_change = "0" }}
+  }}
+  observe {{
+    read "bal" {{
+      target = self.target
+      pin    = observed()
+      call   = erc20::balanceOf(self.account)
+    }}
+    present = read.bal > 0
+    state {{
+      amount = read.bal
+    }}
+  }}
+  action "create" {{
+    quote "q" {{
+      target = self.target
+      pin    = clone_of(contract.impl_c)
+      call   = erc20::balanceOf(self.account)
+    }}
+    reversibility = reversible()
+    call "exec" {{
+      target = self.target
+      pin    = clone_of(contract.impl_c)
+      call   = erc20::transfer(self.account, quote.q)
+    }}
+  }}
+  action "increase" {{
+    reversibility = reversible()
+    call "exec" {{
+      target = self.target
+      pin    = clone_of(contract.impl_c)
+      call   = erc20::transfer(self.account, plan.amount)
+    }}
+  }}
+  action "decrease" {{
+    reversibility = reversible()
+    call "exec" {{
+      target = self.target
+      pin    = manifest(contract.impl_c)
+      call   = erc20::transfer(self.account, plan.amount)
+    }}
+  }}
+}}
+"#
+    );
+    let pin = sha_pin(&provider_src);
+    let strategy_src = format!(
+        r#"
+workspace "w5_pin_ws" {{
+  schema_version = "2.0.0"
+  base_currency  = asset.usdc
+  account        = account.holder
+}}
+account "holder" {{
+  kind    = "eoa"
+  address = "{HOLDER}"
+}}
+module "w5p" {{
+  source  = "protocols/w5_pin/provider.hcl"
+  version = "2.0.0"
+  sha256  = "{pin}"
+}}
+asset "usdc" {{
+  chain    = "base"
+  address  = "{USDC_BASE}"
+  decimals = 6
+  symbol   = "USDC"
+}}
+risk_mandate "guard" {{
+  chains           = ["base"]
+  protocols        = ["w5_pin_upgrade"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(50)
+}}
+position "p" {{
+  type   = w5p.pos
+  chain  = "base"
+  target = "{target_addr}"
+  amount = 100
+}}
+"#
+    );
+    let mut modules = BTreeMap::new();
+    modules.insert(
+        "protocols/w5_pin/provider.hcl".to_owned(),
+        provider_src.clone(),
+    );
+    let strategy = compile_v2_strategy(&strategy_src, modules, &reg);
+    let addr = ResourceAddress::new("p", None).expect("addr");
+    let blocks = BTreeMap::from([(Chain::Base, base_block())]);
+    let snap = StateSnapshot::default();
+
+    // Observe `target_addr` under `observed()` with non-clone CLEAN_RUNTIME_CODE -> obs.code
+    // records `CodeIdentity::Observed(keccak256(CLEAN_RUNTIME_CODE))`.
+    let mut obs_sess = ObservationSession::new(&strategy, &snap, &blocks).expect("obs");
+    while let Some(b) = obs_sess.next_batch() {
+        let res = b
+            .calls
+            .iter()
+            .map(|c| {
+                let outcome = match &c.kind {
+                    ReadKind::Code { .. } => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(CLEAN_RUNTIME_CODE))
+                    }
+                    _ => ReadOutcome::Returned(abi_word_u256(U256::from(50_u64))),
+                };
+                ReadResult { id: c.id, outcome }
+            })
+            .collect();
+        obs_sess.ingest(res).expect("ingest");
+    }
+    let parts = obs_sess.finish().expect("finish");
+    assert_eq!(
+        parts.code.get(&(Chain::Base, target_addr)),
+        Some(&CodeIdentity::Observed(keccak256(CLEAN_RUNTIME_CODE)))
+    );
+    let obs_non_clone = parts_to_observed_state(parts, base_block());
+
+    // 1. Quote requiring `clone_of` in TransitionResolver MUST NOT reuse `Observed`!
+    let req_create = TransitionRequest {
+        resource: addr.clone(),
+        transition: TransitionKey::Create,
+        reason: ChangeReason::Create,
+        quantity: RequestQuantity::Delta(U256::from(25_u64)),
+    };
+    let mut resolver =
+        TransitionResolver::new(&strategy, &obs_non_clone, vec![req_create], 1_750_000_600);
+    let q_batch = resolver
+        .next_batch()
+        .expect("quote batch must run clone_of verification");
+    assert!(
+        q_batch.calls.iter().any(|c| c.kind
+            == ReadKind::Code {
+                address: target_addr
+            }),
+        "TransitionResolver must re-verify target code for stronger clone_of pin"
+    );
+    assert!(
+        q_batch
+            .calls
+            .iter()
+            .any(|c| c.kind == ReadKind::Code { address: impl_addr }),
+        "TransitionResolver must verify impl code for clone_of pin"
+    );
+    let q_res = q_batch
+        .calls
+        .iter()
+        .map(|c| {
+            let outcome = match &c.kind {
+                ReadKind::Code { address } if *address == target_addr => {
+                    ReadOutcome::Returned(Bytes::copy_from_slice(CLEAN_RUNTIME_CODE))
+                }
+                ReadKind::Code { address } if *address == impl_addr => {
+                    ReadOutcome::Returned(Bytes::copy_from_slice(impl_code))
+                }
+                _ => ReadOutcome::Returned(abi_word_u256(U256::from(25_u64))),
+            };
+            ReadResult { id: c.id, outcome }
+        })
+        .collect();
+    resolver.ingest(q_res).expect("ingest");
+    let tr_create = resolver
+        .finish()
+        .pop()
+        .expect("one")
+        .expect("create resolved");
+
+    // 2. Quote requiring `clone_of` in CallBinder MUST NOT reuse `Observed` -> fails with E6101!
+    let set_create = IntentSet {
+        intents: vec![Intent {
+            index: IntentIndex(0),
+            kind: IntentKind::Transition(Box::new(tr_create)),
+            status: IntentStatus::Executable,
+            inputs: Vec::new(),
+        }],
+        buckets: Vec::new(),
+        spend_ceilings: BTreeMap::new(),
+    };
+    let round_0 = RoundPlan {
+        order: vec![IntentIndex(0)],
+        bucket_amounts: BTreeMap::new(),
+        coupled_increase: BTreeMap::new(),
+        swap_groups: Vec::new(),
+    };
+    let mut binder_q = CallBinder::new(
+        &strategy,
+        &obs_non_clone,
+        &set_create,
+        &round_0,
+        1_750_000_600,
+    );
+    let mut binder_q_checked_code = false;
+    while let Some(b) = binder_q.next_batch() {
+        if b.calls.iter().any(|c| {
+            c.kind
+                == ReadKind::Code {
+                    address: target_addr,
+                }
+        }) {
+            binder_q_checked_code = true;
+        }
+        let res = b
+            .calls
+            .iter()
+            .map(|c| {
+                let outcome = match &c.kind {
+                    ReadKind::Code { address } if *address == target_addr => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(CLEAN_RUNTIME_CODE))
+                    }
+                    ReadKind::Code { address } if *address == impl_addr => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(impl_code))
+                    }
+                    _ => ReadOutcome::Returned(abi_word_u256(U256::from(25_u64))),
+                };
+                ReadResult { id: c.id, outcome }
+            })
+            .collect();
+        binder_q.ingest(res).expect("ingest");
+    }
+    assert!(
+        binder_q_checked_code,
+        "CallBinder quote must re-verify target code for clone_of instead of reusing Observed"
+    );
+    let bound_q = binder_q.finish().expect("finish");
+    assert_eq!(bound_q.calls, Vec::new());
+    assert_eq!(bound_q.blocked.len(), 1);
+    assert_eq!(bound_q.blocked[0].1, DiagCode::E6101);
+
+    // 3. Write-only action (`increase`, NO quotes!) requiring `clone_of` MUST NOT reuse
+    //    `Observed` -> fails with E6101 on non-clone bytecode!
+    let req_inc = TransitionRequest {
+        resource: addr.clone(),
+        transition: TransitionKey::Increase,
+        reason: ChangeReason::Drift {
+            attr: AttrName::new("amount").expect("attr"),
+        },
+        quantity: RequestQuantity::Delta(U256::from(25_u64)),
+    };
+    let mut inc_res =
+        TransitionResolver::new(&strategy, &obs_non_clone, vec![req_inc], 1_750_000_600);
+    assert!(inc_res.next_batch().is_none());
+    let tr_inc = inc_res.finish().pop().expect("one").expect("ok");
+    let set_inc = IntentSet {
+        intents: vec![Intent {
+            index: IntentIndex(0),
+            kind: IntentKind::Transition(Box::new(tr_inc)),
+            status: IntentStatus::Executable,
+            inputs: Vec::new(),
+        }],
+        buckets: Vec::new(),
+        spend_ceilings: BTreeMap::new(),
+    };
+    let mut binder_w_bad =
+        CallBinder::new(&strategy, &obs_non_clone, &set_inc, &round_0, 1_750_000_600);
+    let w_batch = binder_w_bad
+        .next_batch()
+        .expect("write requiring clone_of after observed() must emit verification batch");
+    assert!(w_batch.calls.iter().any(|c| c.kind
+        == ReadKind::Code {
+            address: target_addr
+        }));
+    let w_res = w_batch
+        .calls
+        .iter()
+        .map(|c| {
+            let outcome = match &c.kind {
+                ReadKind::Code { address } if *address == target_addr => {
+                    ReadOutcome::Returned(Bytes::copy_from_slice(CLEAN_RUNTIME_CODE))
+                }
+                ReadKind::Code { address } if *address == impl_addr => {
+                    ReadOutcome::Returned(Bytes::copy_from_slice(impl_code))
+                }
+                _ => ReadOutcome::Unavailable(UnavailableReason::MissingWitness),
+            };
+            ReadResult { id: c.id, outcome }
+        })
+        .collect();
+    binder_w_bad.ingest(w_res).expect("ingest");
+    assert!(binder_w_bad.next_batch().is_none());
+    let bound_w_bad = binder_w_bad.finish().expect("finish");
+    assert_eq!(bound_w_bad.calls, Vec::new());
+    assert_eq!(bound_w_bad.order, Vec::new());
+    assert_eq!(bound_w_bad.blocked.len(), 1);
+    assert_eq!(bound_w_bad.blocked[0].1, DiagCode::E6101);
+
+    // 4. Positive control: target previously verified only under `observed()` SUCCEEDS when
+    //    live bytecode genuinely IS a valid EIP-1167 clone of `impl_c`!
+    let valid_clone_bytes = eip1167_clone_bytecode(impl_addr);
+    let mut obs_sess_clone = ObservationSession::new(&strategy, &snap, &blocks).expect("obs");
+    while let Some(b) = obs_sess_clone.next_batch() {
+        let res = b
+            .calls
+            .iter()
+            .map(|c| {
+                let outcome = match &c.kind {
+                    ReadKind::Code { .. } => ReadOutcome::Returned(valid_clone_bytes.clone()),
+                    _ => ReadOutcome::Returned(abi_word_u256(U256::from(50_u64))),
+                };
+                ReadResult { id: c.id, outcome }
+            })
+            .collect();
+        obs_sess_clone.ingest(res).expect("ingest");
+    }
+    let parts_clone = obs_sess_clone.finish().expect("finish");
+    assert_eq!(
+        parts_clone.code.get(&(Chain::Base, target_addr)),
+        Some(&CodeIdentity::Observed(keccak256(&valid_clone_bytes)))
+    );
+    let obs_clone_observed_only = parts_to_observed_state(parts_clone, base_block());
+
+    let mut binder_w_ok = CallBinder::new(
+        &strategy,
+        &obs_clone_observed_only,
+        &set_inc,
+        &round_0,
+        1_750_000_600,
+    );
+    while let Some(b) = binder_w_ok.next_batch() {
+        let res = b
+            .calls
+            .iter()
+            .map(|c| {
+                let outcome = match &c.kind {
+                    ReadKind::Code { address } if *address == target_addr => {
+                        ReadOutcome::Returned(valid_clone_bytes.clone())
+                    }
+                    ReadKind::Code { address } if *address == impl_addr => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(impl_code))
+                    }
+                    _ => ReadOutcome::Unavailable(UnavailableReason::MissingWitness),
+                };
+                ReadResult { id: c.id, outcome }
+            })
+            .collect();
+        binder_w_ok.ingest(res).expect("ingest");
+    }
+    let bound_w_ok = binder_w_ok.finish().expect("finish ok");
+    assert_eq!(bound_w_ok.blocked, Vec::new());
+    assert_eq!(bound_w_ok.calls.len(), 1);
+    assert_eq!(
+        bound_w_ok.calls[0].pins,
+        vec![
+            (
+                target_addr,
+                CodeIdentity::Clone {
+                    implementation: impl_addr
+                }
+            ),
+            (
+                impl_addr,
+                CodeIdentity::Manifest {
+                    id: "w5_pin_impl".to_owned(),
+                    codehash: impl_hash
+                }
+            ),
+        ]
+    );
+
+    // 5. Write requiring `manifest(contract.impl_c)` after `observed()` on mismatched target
+    //    address (`target_addr != impl_addr`) MUST also fail closed with E6101!
+    let req_dec = TransitionRequest {
+        resource: addr,
+        transition: TransitionKey::Decrease,
+        reason: ChangeReason::Drift {
+            attr: AttrName::new("amount").expect("attr"),
+        },
+        quantity: RequestQuantity::Delta(U256::from(10_u64)),
+    };
+    let mut dec_res =
+        TransitionResolver::new(&strategy, &obs_non_clone, vec![req_dec], 1_750_000_600);
+    assert!(dec_res.next_batch().is_none());
+    let tr_dec = dec_res.finish().pop().expect("one").expect("ok");
+    let set_dec = IntentSet {
+        intents: vec![Intent {
+            index: IntentIndex(0),
+            kind: IntentKind::Transition(Box::new(tr_dec)),
+            status: IntentStatus::Executable,
+            inputs: Vec::new(),
+        }],
+        buckets: Vec::new(),
+        spend_ceilings: BTreeMap::new(),
+    };
+    let mut binder_m =
+        CallBinder::new(&strategy, &obs_non_clone, &set_dec, &round_0, 1_750_000_600);
+    assert!(
+        binder_m.next_batch().is_none(),
+        "manifest pin on wrong address fails immediately without extra RPC"
+    );
+    let bound_m = binder_m.finish().expect("finish m");
+    assert_eq!(bound_m.calls, Vec::new());
+    assert_eq!(bound_m.blocked.len(), 1);
+    assert_eq!(bound_m.blocked[0].1, DiagCode::E6101);
+
+    // 6. Same-address observed() -> manifest(contract.impl_c): when `obs.code[impl_addr]` only
+    //    holds `CodeIdentity::Observed(...)` and live bytecode disagrees with manifest hash,
+    //    `CallBinder` MUST re-verify and fail closed with E6101!
+    let same_addr_strat_src = strategy_src.replace(
+        &format!("target = \"{target_addr}\""),
+        &format!("target = \"{impl_addr}\""),
+    );
+    let mut mods_same = BTreeMap::new();
+    mods_same.insert("protocols/w5_pin/provider.hcl".to_owned(), provider_src);
+    let strat_same = compile_v2_strategy(&same_addr_strat_src, mods_same, &reg);
+    let mut obs_same_sess = ObservationSession::new(&strat_same, &snap, &blocks).expect("obs same");
+    while let Some(b) = obs_same_sess.next_batch() {
+        let answers = b
+            .calls
+            .iter()
+            .map(|c| {
+                let outcome = match &c.kind {
+                    ReadKind::Code { .. } => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(CLEAN_RUNTIME_CODE))
+                    }
+                    _ => ReadOutcome::Returned(abi_word_u256(U256::from(50_u64))),
+                };
+                ReadResult { id: c.id, outcome }
+            })
+            .collect();
+        obs_same_sess.ingest(answers).expect("ingest same");
+    }
+    let obs_same = parts_to_observed_state(obs_same_sess.finish().expect("finish"), base_block());
+    assert_eq!(
+        obs_same.chains[&Chain::Base].code.get(&impl_addr),
+        Some(&CodeIdentity::Observed(keccak256(CLEAN_RUNTIME_CODE)))
+    );
+    let req_dec_same = TransitionRequest {
+        resource: ResourceAddress::new("p", None).expect("addr"),
+        transition: TransitionKey::Decrease,
+        reason: ChangeReason::Drift {
+            attr: AttrName::new("amount").expect("attr"),
+        },
+        quantity: RequestQuantity::Delta(U256::from(10_u64)),
+    };
+    let mut dec_same_res =
+        TransitionResolver::new(&strat_same, &obs_same, vec![req_dec_same], 1_750_000_600);
+    assert!(dec_same_res.next_batch().is_none());
+    let tr_dec_same = dec_same_res.finish().pop().expect("one").expect("ok");
+    let set_dec_same = IntentSet {
+        intents: vec![Intent {
+            index: IntentIndex(0),
+            kind: IntentKind::Transition(Box::new(tr_dec_same)),
+            status: IntentStatus::Executable,
+            inputs: Vec::new(),
+        }],
+        buckets: Vec::new(),
+        spend_ceilings: BTreeMap::new(),
+    };
+    let mut binder_same_bad = CallBinder::new(
+        &strat_same,
+        &obs_same,
+        &set_dec_same,
+        &round_0,
+        1_750_000_600,
+    );
+    let batch_same = binder_same_bad
+        .next_batch()
+        .expect("manifest pin must not reuse Observed on the same address");
+    assert!(
+        batch_same
+            .calls
+            .iter()
+            .any(|c| c.kind == ReadKind::Code { address: impl_addr })
+    );
+    let answers_same: Vec<ReadResult> = batch_same
+        .calls
+        .iter()
+        .map(|c| ReadResult {
+            id: c.id,
+            outcome: ReadOutcome::Returned(Bytes::copy_from_slice(CLEAN_RUNTIME_CODE)),
+        })
+        .collect();
+    binder_same_bad.ingest(answers_same).expect("ingest");
+    let bound_same_bad = binder_same_bad.finish().expect("finish");
+    assert_eq!(bound_same_bad.calls, Vec::new());
+    assert_eq!(bound_same_bad.blocked.len(), 1);
+    assert_eq!(bound_same_bad.blocked[0].1, DiagCode::E6101);
 }
