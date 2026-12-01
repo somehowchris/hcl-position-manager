@@ -386,7 +386,9 @@ pub fn compile_source(
     let parsed = parse_source(source);
     match SchemaGeneration::of(&parsed.arena) {
         SchemaGeneration::V1 => compile_parsed(parsed, registry, options),
-        SchemaGeneration::V2 { version_span } => compile_v2(parsed, version_span).into_v1_outcome(),
+        SchemaGeneration::V2 { version_span } => {
+            compile_v2(parsed, version_span, registry, options).into_v1_outcome()
+        }
     }
 }
 

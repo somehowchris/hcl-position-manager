@@ -1288,7 +1288,6 @@ impl core::fmt::Display for ConfinedReadError {
 
 /// Top-level `module "<alias>" { source = "...", version = "...", sha256 = "..." }` declaration
 /// exported for schema 2.0.0 provider loading (`design §3.2`, PR-16/PR-17).
-#[expect(dead_code, reason = "consumed by PR-17 strategy v2 module loader")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ModuleAliasDecl {
     /// Alias label declared on the `module` block.
@@ -1330,7 +1329,6 @@ fn extract_optional_module_str(
 
 /// Extracts the top-level module alias map (`alias -> ModuleAliasDecl`) from a parsed strategy AST,
 /// rejecting duplicate aliases with `E2001` and missing/non-literal attributes with `E1003`/`E3004`.
-#[expect(dead_code, reason = "consumed by PR-17 strategy v2 module loader")]
 pub(crate) fn extract_module_alias_map(
     arena: &AstArena,
     diagnostics: &mut DiagnosticEnvelope,

@@ -1236,18 +1236,14 @@ policy "compound" "main" {
     let outcome = compile(&text);
     assert!(
         outcome.file.is_none(),
-        "no strategy until the strategy passes land"
+        "reserved policy/recipient/compound/outflow_cap blocks refuse compilation"
     );
+    let reserved_spans = spanned(&text, &outcome.diagnostics, DiagCode::E1212);
     assert_eq!(
-        codes(&outcome.diagnostics),
-        [DiagCode::E1212],
-        "only the reserved-feature refusal: {:?}",
+        reserved_spans,
+        ["recipient", "outflow_cap", "compound", "policy"],
+        "every reserved v2 block emits E1212: {:?}",
         outcome.diagnostics.diagnostics
-    );
-    assert_eq!(
-        spanned(&text, &outcome.diagnostics, DiagCode::E1212),
-        ["\"2.0.0\""],
-        "E1212 points at the schema version"
     );
 
     let via_v1_entry = compile_str("test.hcl", text, None, &CompileOptions::default());
@@ -1425,9 +1421,9 @@ fn the_first_workspace_declares_the_schema() {
     let alias = "portfolio \"p\" {\n  schema_version = \"2.0.0\"\n}\n";
     let diagnostics = compile(alias).diagnostics;
     assert_eq!(
-        spanned(alias, &diagnostics, DiagCode::E1212),
-        ["\"2.0.0\""],
-        "the alias selects the desired-state pass list"
+        count(&diagnostics, DiagCode::E5050),
+        1,
+        "the alias selects the desired-state pass list (missing risk_mandate -> E5050)"
     );
     assert_eq!(
         spanned(alias, &diagnostics, DiagCode::E1201),
@@ -1437,7 +1433,7 @@ fn the_first_workspace_declares_the_schema() {
 
     let second = "workspace \"a\" {\n  schema_version = \"1.0.0\"\n}\n\nworkspace \"b\" {\n  schema_version = \"2.0.0\"\n}\n";
     assert_eq!(
-        count(&compile(second).diagnostics, DiagCode::E1212),
+        count(&compile(second).diagnostics, DiagCode::E5050),
         0,
         "a later workspace does not switch the compiler"
     );
@@ -1529,9 +1525,11 @@ resource "r" {
     assert_eq!(
         seen,
         [
-            (DiagCode::E1212, 2, 20),
+            (DiagCode::E1003, 1, 1),
+            (DiagCode::E5050, 1, 1),
             (DiagCode::E1209, 5, 1),
             (DiagCode::E1203, 9, 1),
+            (DiagCode::E2100, 14, 10),
             (DiagCode::E1001, 15, 3),
             (DiagCode::E1200, 19, 1),
             (DiagCode::E1211, 22, 1),
@@ -1742,10 +1740,16 @@ fn the_design_fences_have_clean_block_trees() {
         );
         if is_full_strategy {
             strategies = strategies.saturating_add(1);
-            assert_eq!(
-                codes(&compile(&body).diagnostics),
-                [DiagCode::E1212],
-                "design.md:{line}: only the reserved-feature refusal"
+            // The markdown fence uses a placeholder `sha256:…` ellipsis and has no mounted
+            // provider registry, so full compilation reports only module-resolution diagnostics
+            // rather than any syntax, block-tree, account, or mandate error.
+            let found = codes(&compile(&body).diagnostics);
+            assert!(
+                !found.is_empty()
+                    && found
+                        .iter()
+                        .all(|c| matches!(c, DiagCode::E8001 | DiagCode::E3004 | DiagCode::E2100)),
+                "design.md:{line}: unexpected diagnostics: {found:?}"
             );
         }
     }
