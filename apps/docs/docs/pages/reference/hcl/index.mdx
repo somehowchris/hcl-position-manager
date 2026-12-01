@@ -170,49 +170,51 @@ Typed ABI contract call such as `contract::fn(...)`, or a policy-gated raw calld
 
 Attributes: `contract`, `chain`, `call`, `raw_data`, `data`, `value`, `call_type`.
 
-## Other blocks
+## Schema 2.0.0 strategy blocks
 
 ### account
 
-Schema 2.0.0 holder account: an EOA that holds, operates and submits, or a Safe sent by an EOA `submitter`.
+Schema 2.0.0 holder account. EOA accounts (`kind = "eoa"`) are supported; Safe accounts (`kind = "safe"`, `submitter`) and other non-EOA kinds are **Reserved / Planned** (rejected by current compiler with `E1208`).
 
 Attributes: `kind`, `address`, `submitter`, `chains`, `gas_reserve`, `reserves`.
 
 ### recipient
 
-Schema 2.0.0 external address a compound policy may pay, if the policy's mandate lists it with an outflow cap.
+**Reserved / Planned** (rejected by current compiler with `E1212`). Schema 2.0.0 external address a compound policy may pay when listed with an outflow cap.
 
 Attributes: `chain`, `address`.
 
 ### policy
 
-Schema 2.0.0 policy, written `policy "compound" "name"`: a compound policy that positions attach with a `compound` block.
+**Reserved / Planned** (rejected by current compiler with `E1212`). Schema 2.0.0 top-level compound policy (`policy "compound" "name"`) attached to positions via `compound`.
 
 Attributes: `version`, `risk_mandate`.
 
 ### compound
 
-Nested in a schema 2.0.0 `position`: attaches a compound policy by reference or declares one inline.
+**Reserved / Planned** (rejected by current compiler with `E1212`). Nested inside a schema 2.0.0 `position` to attach a compound policy by reference or declare one inline.
 
 Attributes: `policy`, `version`, `risk_mandate`.
 
 ### trigger
 
-When a `policy` or `compound` block is due (`mode = "threshold_optimal"`).
+**Reserved / Planned** (rejected by current compiler with `E1212` as part of `policy` or `compound`). Defines when a compound policy is due (`mode = "threshold_optimal"`).
 
 Attributes: `mode`, `max_fee_drag_bps`, `min_interval_secs`.
 
 ### distribute
 
-One leg of a `policy` or `compound` block: a share of the proceeds and its destination.
+**Reserved / Planned** (rejected by current compiler with `E1212` as part of `policy` or `compound`). One leg of a compound policy: a share of proceeds and its destination.
 
 Attributes: `share`, `to`, `as`, `weights`, `unmatched`, `basis`, `min`.
 
 ### outflow_cap
 
-Caps what a `risk_mandate` lets a policy pay one recipient in one asset per period.
+**Reserved / Planned** (rejected by current compiler with `E1212`). Caps what a `risk_mandate` lets a policy pay one recipient in one asset per period.
 
 Attributes: `recipient`, `asset`, `amount`, `period_secs`.
+
+## Provider module blocks
 
 ### interface
 
@@ -228,7 +230,7 @@ Attributes: `mainnet`, `base`, `optimism`, `arbitrum`.
 
 ### object
 
-Provider object, written `object "kind" "name"`: named constants and contract references, exported as `module.kind.name`.
+Reserved / Planned (rejected by current compiler with `E1212`). Provider object, written `object "kind" "name"`: named constants and contract references, exported as `module.kind.name`.
 
 Attributes: any name.
 
@@ -312,7 +314,7 @@ Attributes: `for_each`, `holds`, `reason`.
 
 ### gate
 
-Earliest time a provider action or settle step may run, with its reason.
+Reserved / Planned (rejected by current compiler with `E1212`). Earliest time a provider action or settle step may run, with its reason.
 
 Attributes: `not_before`, `reason`.
 
@@ -330,13 +332,13 @@ Attributes: `call`, `target`, `pin`, `static`.
 
 ### yields_discovered
 
-Yields a provider action discovers from receipt events.
+Reserved / Planned (rejected by current compiler with `E1212`). Yields a provider action discovers from receipt events.
 
 Attributes: `event`, `emitters`, `filter`, `asset`, `amount`, `origin_assets`.
 
 ### binds
 
-The id a provider action binds from its receipt (`erc721_minted(...)`).
+Reserved / Planned (rejected by current compiler with `E1212`). The id a provider action binds from its receipt (`erc721_minted(...)`).
 
 Attributes: `id`.
 
@@ -348,13 +350,13 @@ Attributes: `for_each`, `call`, `target`, `pin`, `field`, `equals`, `at_least`, 
 
 ### settle
 
-Second step of a deferred provider action: one `gate` block and one `call` block.
+Reserved / Planned (rejected by current compiler with `E1212`). Second step of a deferred provider action: one `gate` block and one `call` block.
 
 Attributes: any name.
 
 ### estimate
 
-Expected yields of a provider `harvest` action.
+Reserved / Planned (rejected by current compiler with `E1212`). Expected yields of a provider `harvest` action.
 
 Attributes: `yields`.
 
@@ -366,37 +368,37 @@ Attributes: `holdings`.
 
 ### venue
 
-Provider swap venue: chains, pool kinds, eligibility, TWAP and fee-cap reads, and a batch or per-leg executor.
+Reserved / Planned (rejected by current compiler with `E1212`). Provider swap venue: chains, pool kinds, eligibility, TWAP and fee-cap reads, and a batch or per-leg executor.
 
 Attributes: `chains`, `pool_kinds`, `fee_cap_ppm`.
 
 ### eligibility
 
-The view call that says whether a pool may be routed through a `venue`.
+Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). The view call that says whether a pool may be routed through a `venue`.
 
 Attributes: `pool_registered`.
 
 ### twap
 
-The tick-cumulative read a `venue` uses for its time-weighted reference price.
+Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). The tick-cumulative read a `venue` uses for its time-weighted reference price.
 
 Attributes: `call`, `pin`.
 
 ### batch
 
-Batch executor of a `venue`: target, entry point, forbidden command flags and commands.
+Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). Batch executor of a `venue`: target, entry point, forbidden command flags and commands.
 
 Attributes: `target`, `selector`, `forbidden_flags`, `payer`.
 
 ### per_leg
 
-Per-leg executor of a `venue`: one call per swap leg with its bounds.
+Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). Per-leg executor of a `venue`: one call per swap leg with its bounds.
 
 Attributes: `target`, `call`.
 
 ### command
 
-One command of a venue `batch`: its id, role, pool kind and input tuple.
+Reserved / Planned (rejected by current compiler with `E1212` as part of `venue`). One command of a venue `batch`: its id, role, pool kind and input tuple.
 
 Attributes: `id`, `role`, `pool_kind`, `input`, `fields`.
 

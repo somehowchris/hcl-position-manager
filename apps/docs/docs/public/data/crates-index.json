@@ -62,6 +62,7 @@
       "key_enums": [
         "ApiError",
         "ApiInitError",
+        "ProtocolModuleKindDto",
         "ReplayResult",
         "RpcOverridePolicy",
         "SessionAuthMode",
@@ -100,7 +101,7 @@
       "name": "hpm-api",
       "public_api_counts": {
         "consts": 15,
-        "enums": 8,
+        "enums": 9,
         "functions": 68,
         "structs": 83,
         "traits": 0,
@@ -170,9 +171,9 @@
       ],
       "name": "hpm-bridge",
       "public_api_counts": {
-        "consts": 22,
+        "consts": 23,
         "enums": 17,
-        "functions": 88,
+        "functions": 89,
         "structs": 44,
         "traits": 0,
         "type_aliases": 0
@@ -1026,7 +1027,7 @@
       ],
       "name": "hpm-rpc",
       "public_api_counts": {
-        "consts": 8,
+        "consts": 9,
         "enums": 5,
         "functions": 8,
         "structs": 8,
