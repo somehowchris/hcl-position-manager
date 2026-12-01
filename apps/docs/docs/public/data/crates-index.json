@@ -599,7 +599,7 @@
         "consts": 13,
         "enums": 62,
         "functions": 40,
-        "structs": 80,
+        "structs": 81,
         "traits": 0,
         "type_aliases": 0
       },
@@ -659,7 +659,7 @@
         "consts": 10,
         "enums": 19,
         "functions": 22,
-        "structs": 45,
+        "structs": 46,
         "traits": 0,
         "type_aliases": 0
       },
@@ -764,10 +764,10 @@
       ],
       "name": "hpm-lowering",
       "public_api_counts": {
-        "consts": 33,
+        "consts": 35,
         "enums": 32,
         "functions": 60,
-        "structs": 22,
+        "structs": 23,
         "traits": 0,
         "type_aliases": 0
       },
