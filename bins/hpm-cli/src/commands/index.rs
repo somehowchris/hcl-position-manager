@@ -1,17 +1,17 @@
-//! `hpm index` — Strictly RPC-only pool state hydration & snapshot status (`SPEC-09 §3.2 #3`).
+//! `hpm index` — Strictly RPC-only multi-protocol factory pool discovery, fail-closed hydration,
+//! incremental `DeltaSyncEngine` sync, and local `IndexerStore` status (`SPEC-09 §3.2 #3`).
 
 use std::path::Path;
 use std::time::Instant;
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::address;
 use clap::Args;
-use hpm_domain::{Chain, ContractId};
 use hpm_indexer::{
-    BytecodeCheckPolicy, HubTokenClass, HydrationConfig, IndexerStore, PoolSeed, TickHydrationMode,
-    TokenSeed, hydrate_pool_snapshot,
+    BytecodeCheckPolicy, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, DEFAULT_MAX_POOLS_PER_FACTORY,
+    DeltaSyncConfig, DeltaSyncEngine, HydrationConfig, HydrationRequest, HydrationStrictness,
+    IndexerError, IndexerStore, PoolDiscoveryConfig, TickHydrationMode, discover_chain_pools,
+    hydrate_pool_snapshot_with,
 };
-use hpm_pool_state::{CustodyKind, TokenFlags};
 use serde::Serialize;
 
 use crate::error::CliError;
@@ -20,15 +20,16 @@ use crate::output::{
     write_stdout_line,
 };
 use crate::rpc_bridge::connect_chain_rpc;
-use crate::workspace::{
-    BASE_USDC, BASE_WETH, MAINNET_USDC, MAINNET_WETH, WorkspaceRegistries, chain_slug,
-    parse_chain_arg,
-};
+use crate::workspace::{WorkspaceRegistries, chain_slug, parse_chain_arg};
 
 /// Arguments for `hpm index`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap boolean CLI flags (--status, --json, --full-rehydrate)"
+)]
 #[derive(Args, Debug)]
 pub struct IndexArgs {
-    /// Target chain (`mainnet` or `base`).
+    /// Target chain (`base`, `mainnet`, `optimism`, or `arbitrum`).
     #[arg(long, default_value = "base")]
     pub chain: String,
     /// Optional explicit RPC URL (strictly RPC-only; third-party data APIs are rejected).
@@ -40,6 +41,15 @@ pub struct IndexArgs {
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
+    /// Force full factory pool discovery and fail-closed rehydration instead of incremental delta sync.
+    #[arg(long)]
+    pub full_rehydrate: bool,
+    /// Maximum number of child pools enumerated per verified factory contract.
+    #[arg(long, default_value_t = DEFAULT_MAX_POOLS_PER_FACTORY)]
+    pub max_pools_per_factory: usize,
+    /// Optional explicit starting block height for factory pool-creation log scans.
+    #[arg(long)]
+    pub from_block: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,16 +65,30 @@ struct IndexReport {
     hydrated_pools: usize,
     rejected_pools: usize,
     tokens_indexed: usize,
+    factories_scanned: usize,
+    blocks_synced: usize,
+    factory_creations_observed: usize,
+    reorg_unwound_blocks: usize,
     elapsed_ms: u64,
     data_dir: String,
 }
 
 /// Executes `hpm index`.
 ///
+/// When an active local snapshot already exists for `--chain` (and neither `--full-rehydrate` nor
+/// `--from-block` was supplied), advances it incrementally via [`DeltaSyncEngine`] with L1/L2
+/// parent-hash reorg recovery. Otherwise performs full strictly RPC-only factory-driven pool
+/// discovery across `contracts/manifest.toml` followed by 9-family
+/// [`HydrationStrictness::FailClosed`] hydration with [`TickHydrationMode::HydrateActiveWindow`].
+///
 /// # Errors
 ///
 /// Returns [`CliError::RpcOrIndex`] on disallowed endpoint, RPC failure, or `IndexerStore` I/O
 /// failure.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles local status, incremental delta sync with deep-reorg fallback, and full factory discovery + fail-closed hydration"
+)]
 pub async fn run(
     args: &IndexArgs,
     workspace_root: Option<&Path>,
@@ -108,6 +132,10 @@ pub async fn run(
             hydrated_pools,
             rejected_pools: 0,
             tokens_indexed,
+            factories_scanned: 0,
+            blocks_synced: 0,
+            factory_creations_observed: 0,
+            reorg_unwound_blocks: 0,
             elapsed_ms: 0,
             data_dir: format!("{}", indexer_dir.display()),
         };
@@ -121,23 +149,85 @@ pub async fn run(
         .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
         .await?;
 
-    let (tokens, pools) = build_default_chain_seeds(chain, regs.contracts.as_ref());
-    let mut cfg = HydrationConfig::new(chain);
-    cfg.bytecode_policy = BytecodeCheckPolicy::VerifyNonEmptyAndPinned;
-    cfg.tick_mode = TickHydrationMode::HeaderOnly;
+    // Prefer incremental DeltaSyncEngine whenever an active snapshot exists and no full rehydrate
+    // or explicit log-scan start block was requested; fall back to full discovery on deep reorg.
+    if !args.full_rehydrate && args.from_block.is_none() && store.active_snapshot(chain).is_some() {
+        let engine = DeltaSyncEngine::new(erpc.as_ref(), &store, DeltaSyncConfig::default())
+            .with_registry_factories(regs.contracts.as_ref(), chain);
+        match engine.sync_to_block(chain, header.block_number).await {
+            Ok(sync_rep) => {
+                let hydrated_pools = usize::try_from(sync_rep.snapshot.csr.num_pools).unwrap_or(0);
+                let tokens_indexed = sync_rep.snapshot.tokens.len();
+                let reorg_unwound_blocks = sync_rep
+                    .reorg_recovery
+                    .as_ref()
+                    .map_or(0, |r| r.unwound_blocks);
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let report = IndexReport {
+                    schema_version: hpm_domain::SCHEMA_VERSION,
+                    mode: "delta_sync",
+                    chain: chain_slug(chain),
+                    endpoint: String::from(managed.redacted_endpoint()),
+                    block_number: Some(sync_rep.snapshot.header.block_number),
+                    block_hash: Some(format!(
+                        "{:#x}",
+                        sync_rep.snapshot.header.block_hash.to_b256()
+                    )),
+                    timestamp_unix_secs: Some(sync_rep.snapshot.header.timestamp),
+                    base_fee_per_gas_wei: Some(format!("{}", header.base_fee_per_gas)),
+                    hydrated_pools,
+                    rejected_pools: 0,
+                    tokens_indexed,
+                    factories_scanned: 0,
+                    blocks_synced: sync_rep.blocks_applied,
+                    factory_creations_observed: sync_rep.factory_pool_creations.len(),
+                    reorg_unwound_blocks,
+                    elapsed_ms,
+                    data_dir: format!("{}", indexer_dir.display()),
+                };
+                return emit_report(&report, fmt, style);
+            }
+            Err(IndexerError::DeepReorgBeyondJournal { .. }) => {
+                // Deep reorg beyond retained journal window: rebuild cleanly from pinned head.
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
 
-    let hydration = hydrate_pool_snapshot(
+    let disc_cfg = PoolDiscoveryConfig {
+        chain,
+        from_block: args.from_block,
+        max_pools_per_factory: args.max_pools_per_factory.max(1),
+        clmm_tick_window_words: DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
+        full_rescan: args.full_rehydrate,
+        ..PoolDiscoveryConfig::new(chain)
+    };
+    let discovery = discover_chain_pools(
         erpc.as_ref(),
         &header,
-        &cfg,
-        &tokens,
-        &pools,
-        Some(regs.contracts.as_ref()),
+        regs.contracts.as_ref(),
+        Some(&store),
+        &disc_cfg,
     )
     .await?;
+
+    let mut cfg = HydrationConfig::new(chain);
+    cfg.bytecode_policy = BytecodeCheckPolicy::VerifyNonEmptyAndPinned;
+    cfg.tick_mode = TickHydrationMode::HydrateActiveWindow;
+
+    let request = HydrationRequest {
+        config: cfg,
+        strictness: HydrationStrictness::FailClosed,
+        tokens: &discovery.tokens,
+        pools: &discovery.pools,
+        fee_caps: &discovery.fee_caps,
+        registry: Some(regs.contracts.as_ref()),
+    };
+    let hydration = hydrate_pool_snapshot_with(erpc.as_ref(), &header, &request).await?;
     let hydrated_pools = usize::try_from(hydration.snapshot.csr.num_pools).unwrap_or(0);
     let tokens_indexed = hydration.snapshot.tokens.len();
     let rejected_pools = hydration.rejected_pools.len();
+    store.register_refresh_metadata_from_seeds(chain, &discovery.pools)?;
     let owned_snapshot = std::sync::Arc::try_unwrap(hydration.snapshot).map_err(|_| {
         CliError::rpc_or_index("unexpected shared PoolSnapshot reference during index publish")
     })?;
@@ -156,6 +246,10 @@ pub async fn run(
         hydrated_pools,
         rejected_pools,
         tokens_indexed,
+        factories_scanned: discovery.factories_scanned,
+        blocks_synced: 0,
+        factory_creations_observed: discovery.newly_discovered_pools,
+        reorg_unwound_blocks: 0,
         elapsed_ms,
         data_dir: format!("{}", indexer_dir.display()),
     };
@@ -187,83 +281,83 @@ fn emit_report(
         write_stdout_line("  head block : (no active snapshot cached yet — run without --status)")?;
     }
     write_stdout_line(&format!(
-        "  pools      : {} hydrated · {} rejected · {} tokens · {} ms · store={}",
+        "  pools      : {} hydrated · {} rejected · {} tokens · {} factories · {} blocks synced · {} ms · store={}",
         report.hydrated_pools,
         report.rejected_pools,
         report.tokens_indexed,
+        report.factories_scanned,
+        report.blocks_synced,
         report.elapsed_ms,
         report.data_dir,
     ))
 }
 
-fn build_default_chain_seeds(
-    chain: Chain,
-    registry: &hpm_registry::ContractRegistry,
-) -> (Vec<TokenSeed>, Vec<PoolSeed>) {
-    match chain {
-        Chain::Base => {
-            let tokens = vec![
-                TokenSeed {
-                    address: BASE_WETH,
-                    decimals: 18,
-                    flags: TokenFlags::new(0),
-                    custody_kind: CustodyKind::FungibleErc20,
-                    base_price_hint_e18: 3_000_000_000_000_000_000_000,
-                    hub_class: HubTokenClass::Hub,
-                },
-                TokenSeed {
-                    address: BASE_USDC,
-                    decimals: 6,
-                    flags: TokenFlags::new(0),
-                    custody_kind: CustodyKind::FungibleErc20,
-                    base_price_hint_e18: 1_000_000_000_000_000_000,
-                    hub_class: HubTokenClass::Hub,
-                },
-            ];
-            let mut pools = Vec::new();
-            if let Ok(cid) = ContractId::new("aerodrome_cl_pool_sample_base")
-                && let Some(vc) = registry.get_by_id(&cid)
-            {
-                pools.push(PoolSeed::AeroCl {
-                    address: vc.address,
-                    token0: BASE_WETH,
-                    token1: BASE_USDC,
-                    fee_ppm: 500,
-                    tick_spacing: 100,
-                    tick_window_words: 0,
-                    expected_codehash: Some(vc.codehash),
-                });
-            }
-            (tokens, pools)
-        }
-        Chain::EthereumMainnet | Chain::Optimism | Chain::ArbitrumOne => {
-            let tokens = vec![
-                TokenSeed {
-                    address: MAINNET_WETH,
-                    decimals: 18,
-                    flags: TokenFlags::new(0),
-                    custody_kind: CustodyKind::FungibleErc20,
-                    base_price_hint_e18: 3_000_000_000_000_000_000_000,
-                    hub_class: HubTokenClass::Hub,
-                },
-                TokenSeed {
-                    address: MAINNET_USDC,
-                    decimals: 6,
-                    flags: TokenFlags::new(0),
-                    custody_kind: CustodyKind::FungibleErc20,
-                    base_price_hint_e18: 1_000_000_000_000_000_000,
-                    hub_class: HubTokenClass::Hub,
-                },
-                TokenSeed {
-                    address: address!("0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0"),
-                    decimals: 18,
-                    flags: TokenFlags::new(0),
-                    custody_kind: CustodyKind::FungibleErc20,
-                    base_price_hint_e18: 3_500_000_000_000_000_000_000,
-                    hub_class: HubTokenClass::Hub,
-                },
-            ];
-            (tokens, Vec::new())
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use hpm_domain::Chain;
+
+    use super::IndexArgs;
+    use crate::workspace::parse_chain_arg;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: IndexArgs,
+    }
+
+    #[test]
+    fn index_args_preserve_legacy_flags_and_parse_new_discovery_flags() {
+        let legacy = TestCli::try_parse_from([
+            "index",
+            "--chain",
+            "mainnet",
+            "--rpc-url",
+            "http://127.0.0.1:8545",
+            "--status",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(legacy.args.chain, "mainnet");
+        assert_eq!(
+            legacy.args.rpc_url.as_deref(),
+            Some("http://127.0.0.1:8545")
+        );
+        assert!(legacy.args.status);
+        assert!(legacy.args.json);
+        assert!(!legacy.args.full_rehydrate);
+        assert_eq!(
+            legacy.args.max_pools_per_factory,
+            hpm_indexer::DEFAULT_MAX_POOLS_PER_FACTORY
+        );
+        assert_eq!(legacy.args.from_block, None);
+
+        let full = TestCli::try_parse_from([
+            "index",
+            "--chain",
+            "arbitrum",
+            "--full-rehydrate",
+            "--max-pools-per-factory",
+            "16",
+            "--from-block",
+            "250000000",
+        ])
+        .unwrap();
+        assert_eq!(
+            parse_chain_arg(&full.args.chain).unwrap(),
+            Chain::ArbitrumOne
+        );
+        assert!(full.args.full_rehydrate);
+        assert_eq!(full.args.max_pools_per_factory, 16);
+        assert_eq!(full.args.from_block, Some(250_000_000));
+
+        for (slug, expected) in [
+            ("base", Chain::Base),
+            ("mainnet", Chain::EthereumMainnet),
+            ("optimism", Chain::Optimism),
+            ("arbitrum", Chain::ArbitrumOne),
+        ] {
+            assert_eq!(parse_chain_arg(slug).unwrap(), expected);
         }
     }
 }

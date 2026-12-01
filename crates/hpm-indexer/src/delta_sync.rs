@@ -22,14 +22,17 @@ use bytes::Bytes;
 use hashbrown::HashMap;
 use hpm_domain::Chain;
 use hpm_pool_state::{
-    AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, ClmmDelta, ClmmSoA, JournalGeneration,
-    PoolKindTag, PoolSnapshot, ReversibleBlockDelta, TickWordCoverage, U256Bytes, UniV2Delta,
-    VaultPauseState, apply_forward_delta,
+    AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, ClmmDelta, ClmmSoA,
+    JournalGeneration, PoolKindTag, PoolSnapshot, ReversibleBlockDelta, TickWordCoverage,
+    U256Bytes, UniV2Delta, VaultPauseState, apply_forward_delta,
 };
 use hpm_protocols::abi::{
-    erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_v2 as solidly_v2_abi,
-    uniswap_v2 as uni_v2_abi, uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi,
+    erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_cl as solidly_cl_abi,
+    solidly_v2 as solidly_v2_abi, tier2 as tier2_abi, uniswap_v2 as uni_v2_abi,
+    uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi,
 };
+use hpm_protocols::discovery::factories_for_chain;
+use hpm_registry::ContractRegistry;
 use hpm_rpc::{
     DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, LogScanRequest, MulticallFailurePolicy,
     MulticallRequest, MulticallResult, SnapshotHeader,
@@ -42,7 +45,7 @@ use crate::hydration::{
 };
 use crate::store::{
     AeroV2AuxDelta, BalancerAuxDelta, ClmmTickNetAuxDelta, CurveNgAuxDelta, Erc4626AuxDelta,
-    IndexerStore, PendleAuxDelta, ReversibleAuxiliaryDelta,
+    IndexerStore, PendleAuxDelta, PersistedFactoryCreation, ReversibleAuxiliaryDelta,
 };
 
 /// Default maximum reorg rollback search depth (`SPEC-06 §3.5`: 128 unfinalized blocks).
@@ -81,6 +84,16 @@ pub struct ReorgRecoveryReport {
     pub generation: JournalGeneration,
 }
 
+/// Verified factory / singleton contract watched by [`DeltaSyncEngine`] for live pool-creation
+/// events during incremental block sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WatchedFactory {
+    /// Checksummed factory / singleton address.
+    pub address: Address,
+    /// Target `hpm-pool-state` family emitted by this factory.
+    pub pool_kind: PoolKindTag,
+}
+
 /// Result of one incremental [`DeltaSyncEngine::sync_to_block`] or [`DeltaSyncEngine::sync_to_head`]
 /// pass.
 #[derive(Clone, Debug)]
@@ -99,8 +112,12 @@ pub struct DeltaSyncReport {
     pub uni_v2_updates: usize,
     /// Number of CLMM (`UniV3`/`AeroCL`/`UniV4`) reversible updates recorded.
     pub clmm_updates: usize,
-    /// Number of non-journaled pool updates applied (`AeroV2`, `ERC4626`).
+    /// Number of reversible auxiliary pool updates applied (`AeroV2`, `CurveNg`, `Balancer`,
+    /// `Pendle`, `Erc4626`, CLMM tick-net diffs).
     pub auxiliary_pool_updates: usize,
+    /// Factory pool-creation events observed across synced blocks (also persisted in `IndexerStore`
+    /// and automatically pruned on reorg rollback).
+    pub factory_pool_creations: Vec<PersistedFactoryCreation>,
     /// Details of any L1/L2 reorg rollback performed during sync.
     pub reorg_recovery: Option<ReorgRecoveryReport>,
     /// Newly published crash-atomic `.rkyv` snapshot file path (if forward blocks advanced).
@@ -109,23 +126,72 @@ pub struct DeltaSyncReport {
     pub snapshot: Arc<PoolSnapshot>,
 }
 
-/// Canonical delta-sync `topic0` event set covering `Swap`, `Sync`, `Mint`, `Burn`,
-/// `ModifyLiquidity`, `Deposit`, and `Withdraw`.
+/// Canonical factory pool-creation `topic0` event set spanning all factory-deployed AMM/market
+/// families (`UniV2`, `AeroV2`, `UniV3`, `AeroCl`, `UniV4`, `CurveNg`, `Balancer`, `Pendle`).
+#[must_use]
+pub fn factory_creation_topic0s() -> Vec<B256> {
+    vec![
+        uni_v2_abi::PairCreated::SIGNATURE_HASH,
+        solidly_v2_abi::PoolCreated::SIGNATURE_HASH,
+        uni_v3_abi::PoolCreated::SIGNATURE_HASH,
+        solidly_cl_abi::PoolCreated::SIGNATURE_HASH,
+        uni_v4_abi::Initialize::SIGNATURE_HASH,
+        tier2_abi::PlainPoolDeployed::SIGNATURE_HASH,
+        curve_ng_ext::MetaPoolDeployed::SIGNATURE_HASH,
+        balancer_ext::PoolRegistered::SIGNATURE_HASH,
+        balancer_ext::PoolInitialized::SIGNATURE_HASH,
+        pendle_abi::CreateNewMarket::SIGNATURE_HASH,
+    ]
+}
+
+/// Canonical delta-sync `topic0` event set covering all 9 `PoolKindTag` families.
+///
+/// Includes swap, sync, liquidity, deposit, withdraw, and factory pool-creation events across
+/// `UniV2`, `AeroV2`, `UniV3`, `AeroCl`, `UniV4`, `CurveNg`, `Balancer`, `Pendle`, and `Erc4626`.
 #[must_use]
 pub fn delta_sync_topic0s() -> Vec<B256> {
-    vec![
+    let mut topics = vec![
+        // UniV2
         uni_v2_abi::Sync::SIGNATURE_HASH,
         uni_v2_abi::Swap::SIGNATURE_HASH,
+        // AeroV2 / SolidlyV2
         solidly_v2_abi::Sync::SIGNATURE_HASH,
         solidly_v2_abi::Swap::SIGNATURE_HASH,
+        // UniV3 / AeroCl
         uni_v3_abi::Swap::SIGNATURE_HASH,
         univ3_ext::Mint::SIGNATURE_HASH,
         univ3_ext::Burn::SIGNATURE_HASH,
+        // UniV4
         uni_v4_abi::Swap::SIGNATURE_HASH,
         uni_v4_abi::ModifyLiquidity::SIGNATURE_HASH,
+        // CurveNg
+        tier2_abi::TokenExchange::SIGNATURE_HASH,
+        curve_ng_ext::TokenExchangeUnderlying::SIGNATURE_HASH,
+        curve_ng_ext::AddLiquidity::SIGNATURE_HASH,
+        curve_ng_ext::RemoveLiquidity::SIGNATURE_HASH,
+        curve_ng_ext::RemoveLiquidityOne::SIGNATURE_HASH,
+        curve_ng_ext::RemoveLiquidityImbalance::SIGNATURE_HASH,
+        curve_ng_ext::RampA::SIGNATURE_HASH,
+        curve_ng_ext::ApplyNewFee::SIGNATURE_HASH,
+        // Balancer V2 & V3
+        balancer_ext::Swap::SIGNATURE_HASH,
+        balancer_ext::PoolBalanceChanged::SIGNATURE_HASH,
+        tier2_abi::Swap::SIGNATURE_HASH,
+        balancer_ext::LiquidityAdded::SIGNATURE_HASH,
+        balancer_ext::LiquidityRemoved::SIGNATURE_HASH,
+        balancer_ext::AggregateSwapFeePercentageChanged::SIGNATURE_HASH,
+        // Pendle
+        pendle_abi::Swap::SIGNATURE_HASH,
+        pendle_ext::Mint::SIGNATURE_HASH,
+        pendle_ext::Burn::SIGNATURE_HASH,
+        // ERC-4626
         erc4626_abi::Deposit::SIGNATURE_HASH,
         erc4626_abi::Withdraw::SIGNATURE_HASH,
-    ]
+    ];
+    topics.extend(factory_creation_topic0s());
+    topics.sort_unstable();
+    topics.dedup();
+    topics
 }
 
 /// Incremental log delta-sync & reorg-recovery coordinator over [`ErpcClient`] + [`IndexerStore`].
@@ -134,6 +200,7 @@ pub struct DeltaSyncEngine<'a> {
     client: &'a ErpcClient,
     store: &'a IndexerStore,
     config: DeltaSyncConfig,
+    watched_factories: Vec<WatchedFactory>,
 }
 
 impl<'a> DeltaSyncEngine<'a> {
@@ -148,7 +215,34 @@ impl<'a> DeltaSyncEngine<'a> {
             client,
             store,
             config,
+            watched_factories: Vec::new(),
         }
+    }
+
+    /// Configures verified factory/singleton addresses whose pool-creation logs are decoded,
+    /// reported in [`DeltaSyncReport::factory_pool_creations`], persisted in [`IndexerStore`],
+    /// and rolled back cleanly on L1/L2 reorgs.
+    #[must_use]
+    pub fn with_watched_factories(mut self, factories: Vec<WatchedFactory>) -> Self {
+        self.watched_factories = factories;
+        self
+    }
+
+    /// Populates watched factories automatically from `contracts/manifest.toml` via
+    /// [`factories_for_chain`].
+    #[must_use]
+    pub fn with_registry_factories(mut self, registry: &ContractRegistry, chain: Chain) -> Self {
+        let factories = factories_for_chain(registry, chain)
+            .into_iter()
+            .filter_map(|f| {
+                f.pool_kind.map(|pool_kind| WatchedFactory {
+                    address: f.address,
+                    pool_kind,
+                })
+            })
+            .collect();
+        self.watched_factories = factories;
+        self
     }
 
     /// Synchronizes the active snapshot for `chain` up to the latest canonical block head,
@@ -208,14 +302,16 @@ impl<'a> DeltaSyncEngine<'a> {
                 uni_v2_updates: 0,
                 clmm_updates: 0,
                 auxiliary_pool_updates: 0,
+                factory_pool_creations: Vec::new(),
                 reorg_recovery,
                 published_snapshot_path: None,
                 snapshot: published,
             });
         }
 
-        // Build lookup indices over currently indexed pools for O(1) log dispatch.
-        let lookup = PoolAddressLookup::from_snapshot(&working)?;
+        // Build lookup indices over all 9 indexed pool families + watched factories for O(1) log dispatch.
+        let lookup =
+            PoolAddressLookup::from_snapshot(&working, self.store, chain, &self.watched_factories)?;
 
         // Pin canonical contiguous headers FIRST, fetch logs AFTER, and verify canonicality
         // + exact log blockHash parity before applying a single block (`M9`).
@@ -235,13 +331,14 @@ impl<'a> DeltaSyncEngine<'a> {
         let mut uni_v2_updates: usize = 0;
         let mut clmm_updates: usize = 0;
         let mut auxiliary_pool_updates: usize = 0;
+        let mut factory_pool_creations: Vec<PersistedFactoryCreation> = Vec::new();
         let mut last_snapshot_path: Option<PathBuf> = None;
 
         for hdr in &headers {
             let block_logs = logs_by_block
                 .get(&hdr.block_number)
                 .map_or(&[][..], Vec::as_slice);
-            let (counts, snap_path) = self
+            let (counts, block_creations, snap_path) = self
                 .apply_and_journal_single_block(chain, &mut working, &lookup, hdr, block_logs)
                 .await?;
             blocks_applied = blocks_applied.saturating_add(1);
@@ -249,6 +346,7 @@ impl<'a> DeltaSyncEngine<'a> {
             uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
             clmm_updates = clmm_updates.saturating_add(counts.clmm);
             auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
+            factory_pool_creations.extend(block_creations);
             last_snapshot_path = Some(snap_path);
         }
 
@@ -262,6 +360,7 @@ impl<'a> DeltaSyncEngine<'a> {
             uni_v2_updates,
             clmm_updates,
             auxiliary_pool_updates,
+            factory_pool_creations,
             reorg_recovery,
             published_snapshot_path: last_snapshot_path,
             snapshot: published_arc,
@@ -563,7 +662,7 @@ impl<'a> DeltaSyncEngine<'a> {
         lookup: &PoolAddressLookup,
         header: &SnapshotHeader,
         logs: &[Log],
-    ) -> Result<(BlockApplyCounts, PathBuf), IndexerError> {
+    ) -> Result<(BlockApplyCounts, Vec<PersistedFactoryCreation>, PathBuf), IndexerError> {
         // Guard against torn or unpinned eth_getLogs reads across an in-flight reorg (`M9`).
         for log in logs {
             if log.block_hash != Some(header.block_hash) {
@@ -575,7 +674,8 @@ impl<'a> DeltaSyncEngine<'a> {
             }
         }
 
-        let (delta, mut aux_delta) = build_block_delta(working, lookup, header, logs)?;
+        let (delta, mut aux_delta, factory_creations) =
+            build_block_delta(working, lookup, header, logs)?;
         // Refresh CurveNg, Balancer, Pendle, and ERC-4626 state pinned to `header.block_hash`
         // so `snapshot.header` NEVER advances with stale non-log reserves or share prices (`M10`).
         self.refresh_non_log_pools_pinned(chain, working, header, &mut aux_delta)
@@ -613,10 +713,18 @@ impl<'a> DeltaSyncEngine<'a> {
         //    and retry reconcile ahead-of-snapshot journal deltas seamlessly!).
         self.store
             .append_block_delta_atomic(chain, hdr_record, &delta, &aux_delta)?;
+        if !factory_creations.is_empty() {
+            self.store
+                .record_factory_creations(chain, &factory_creations)?;
+        }
+        for wf in &self.watched_factories {
+            self.store
+                .set_factory_watermark(chain, wf.address, header.block_number)?;
+        }
         let snap_path = self.store.write_snapshot_files(chain, working)?;
         let _ = self.store.cache_block_header(header);
 
-        Ok((counts, snap_path))
+        Ok((counts, factory_creations, snap_path))
     }
 
     async fn resolve_balancer_refresh_bindings(
@@ -1670,10 +1778,21 @@ struct PoolAddressLookup {
     aero_cl: HashMap<Address, u32>,
     uni_v4_by_id: HashMap<B256, u32>,
     uni_v4_managers: Vec<Address>,
+    curve_ng: HashMap<Address, u32>,
+    balancer: HashMap<Address, u32>,
+    balancer_vaults: Vec<Address>,
+    pendle: HashMap<Address, u32>,
+    erc4626: HashMap<Address, u32>,
+    watched_factories: HashMap<Address, PoolKindTag>,
 }
 
 impl PoolAddressLookup {
-    fn from_snapshot(snap: &PoolSnapshot) -> Result<Self, IndexerError> {
+    fn from_snapshot(
+        snap: &PoolSnapshot,
+        store: &IndexerStore,
+        chain: Chain,
+        factories: &[WatchedFactory],
+    ) -> Result<Self, IndexerError> {
         let mut uni_v2 = HashMap::with_capacity(snap.uni_v2.addresses.len());
         for (idx, addr) in snap.uni_v2.addresses.iter().enumerate() {
             if let Ok(r) = u32::try_from(idx) {
@@ -1712,6 +1831,46 @@ impl PoolAddressLookup {
                 }
             }
         }
+        let mut curve_ng = HashMap::with_capacity(snap.curve_ng.addresses.len());
+        for (idx, addr) in snap.curve_ng.addresses.iter().enumerate() {
+            if let Ok(r) = u32::try_from(idx) {
+                curve_ng.insert(addr.to_address(), r);
+            }
+        }
+        let mut balancer = HashMap::with_capacity(snap.balancer.addresses.len());
+        let mut balancer_vaults = Vec::new();
+        for (idx, addr) in snap.balancer.addresses.iter().enumerate() {
+            let pool_addr = addr.to_address();
+            if let Ok(r) = u32::try_from(idx) {
+                balancer.insert(pool_addr, r);
+            }
+            if let Some(binding) = store.get_balancer_vault_binding(chain, pool_addr)? {
+                let vault = match binding {
+                    BalancerVaultBinding::V2 { vault, .. } | BalancerVaultBinding::V3 { vault } => {
+                        vault
+                    }
+                };
+                if !balancer_vaults.contains(&vault) {
+                    balancer_vaults.push(vault);
+                }
+            }
+        }
+        let mut pendle = HashMap::with_capacity(snap.pendle.addresses.len());
+        for (idx, addr) in snap.pendle.addresses.iter().enumerate() {
+            if let Ok(r) = u32::try_from(idx) {
+                pendle.insert(addr.to_address(), r);
+            }
+        }
+        let mut erc4626 = HashMap::with_capacity(snap.erc4626.vault_addresses.len());
+        for (idx, addr) in snap.erc4626.vault_addresses.iter().enumerate() {
+            if let Ok(r) = u32::try_from(idx) {
+                erc4626.insert(addr.to_address(), r);
+            }
+        }
+        let mut watched_factories = HashMap::with_capacity(factories.len());
+        for wf in factories {
+            watched_factories.insert(wf.address, wf.pool_kind);
+        }
         Ok(Self {
             uni_v2,
             aero_v2,
@@ -1719,6 +1878,12 @@ impl PoolAddressLookup {
             aero_cl,
             uni_v4_by_id,
             uni_v4_managers,
+            curve_ng,
+            balancer,
+            balancer_vaults,
+            pendle,
+            erc4626,
+            watched_factories,
         })
     }
 
@@ -1729,13 +1894,25 @@ impl PoolAddressLookup {
                 .saturating_add(self.aero_v2.len())
                 .saturating_add(self.uni_v3.len())
                 .saturating_add(self.aero_cl.len())
-                .saturating_add(self.uni_v4_managers.len()),
+                .saturating_add(self.uni_v4_managers.len())
+                .saturating_add(self.curve_ng.len())
+                .saturating_add(self.balancer.len())
+                .saturating_add(self.balancer_vaults.len())
+                .saturating_add(self.pendle.len())
+                .saturating_add(self.erc4626.len())
+                .saturating_add(self.watched_factories.len()),
         );
         set.extend(self.uni_v2.keys().copied());
         set.extend(self.aero_v2.keys().copied());
         set.extend(self.uni_v3.keys().copied());
         set.extend(self.aero_cl.keys().copied());
         set.extend(self.uni_v4_managers.iter().copied());
+        set.extend(self.curve_ng.keys().copied());
+        set.extend(self.balancer.keys().copied());
+        set.extend(self.balancer_vaults.iter().copied());
+        set.extend(self.pendle.keys().copied());
+        set.extend(self.erc4626.keys().copied());
+        set.extend(self.watched_factories.keys().copied());
         set.sort_unstable();
         set.dedup();
         set
@@ -1787,14 +1964,21 @@ struct StagedTickNet {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "decodes all canonical AMM/CLMM log delta events cleanly into reversible per-block diffs"
+    reason = "decodes all canonical AMM/CLMM log delta events and factory pool-creation events cleanly into reversible per-block diffs"
 )]
 fn build_block_delta(
     working: &PoolSnapshot,
     lookup: &PoolAddressLookup,
     header: &SnapshotHeader,
     logs: &[Log],
-) -> Result<(ReversibleBlockDelta, ReversibleAuxiliaryDelta), IndexerError> {
+) -> Result<
+    (
+        ReversibleBlockDelta,
+        ReversibleAuxiliaryDelta,
+        Vec<PersistedFactoryCreation>,
+    ),
+    IndexerError,
+> {
     // Coalesce multiple events touching the same pool within one block into (block_start, block_end).
     let mut v2_staged: BTreeMap<u32, V2ReserveSpan> = BTreeMap::new();
     let mut clmm_staged: BTreeMap<(PoolKindTag, u32), (ClmmStatePoint, ClmmStatePoint)> =
@@ -1802,12 +1986,18 @@ fn build_block_delta(
     let mut clmm_tick_net_staged: BTreeMap<(PoolKindTag, u32, i32), StagedTickNet> =
         BTreeMap::new();
     let mut aero_v2_staged: BTreeMap<u32, U256PairSpan> = BTreeMap::new();
+    let mut factory_creations: Vec<PersistedFactoryCreation> = Vec::new();
 
     for log in logs {
         let Some(&topic0) = log.topics().first() else {
             continue;
         };
         let emitter = log.address();
+
+        if let Some(creation) = decode_factory_creation_log(lookup, header, log, topic0, emitter)? {
+            factory_creations.push(creation);
+            continue;
+        }
 
         if topic0 == uni_v2_abi::Sync::SIGNATURE_HASH
             && let Some(&row_u32) = lookup.uni_v2.get(&emitter)
@@ -2101,7 +2291,288 @@ fn build_block_delta(
         pendle_deltas: Vec::new(),
     };
 
-    Ok((delta, aux_delta))
+    Ok((delta, aux_delta, factory_creations))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "closed exhaustive factory pool-creation log decoder spanning all factory-deployed PoolKindTag families"
+)]
+fn decode_factory_creation_log(
+    lookup: &PoolAddressLookup,
+    header: &SnapshotHeader,
+    log: &Log,
+    topic0: B256,
+    emitter: Address,
+) -> Result<Option<PersistedFactoryCreation>, IndexerError> {
+    let watched_kind = lookup.watched_factories.get(&emitter).copied().or_else(|| {
+        if topic0 == uni_v4_abi::Initialize::SIGNATURE_HASH
+            && lookup.uni_v4_managers.contains(&emitter)
+        {
+            Some(PoolKindTag::UniV4)
+        } else {
+            None
+        }
+    });
+    let Some(expected_kind) = watched_kind else {
+        return Ok(None);
+    };
+    let log_index = log.log_index.unwrap_or(0);
+    let block_hash = B256Bytes::from(header.block_hash);
+    let factory = AddressBytes::from(emitter);
+
+    if topic0 == uni_v2_abi::PairCreated::SIGNATURE_HASH && expected_kind == PoolKindTag::UniV2 {
+        let ev =
+            uni_v2_abi::PairCreated::decode_raw_log(log.topics().iter().copied(), &log.data().data)
+                .map_err(|e| IndexerError::AbiDecode {
+                    context: "UniV2.PairCreated",
+                    detail: Cow::Owned(e.to_string()),
+                })?;
+        return Ok(Some(PersistedFactoryCreation {
+            block_number: header.block_number,
+            block_hash,
+            log_index,
+            factory,
+            pool_kind: PoolKindTag::UniV2,
+            pool_address: AddressBytes::from(ev.pair),
+            pool_id: None,
+            tokens: vec![AddressBytes::from(ev.token0), AddressBytes::from(ev.token1)],
+            fee_param: Some(3_000),
+            tick_spacing: None,
+            hooks: None,
+        }));
+    }
+
+    if topic0 == solidly_v2_abi::PoolCreated::SIGNATURE_HASH && expected_kind == PoolKindTag::AeroV2
+    {
+        let ev = solidly_v2_abi::PoolCreated::decode_raw_log(
+            log.topics().iter().copied(),
+            &log.data().data,
+        )
+        .map_err(|e| IndexerError::AbiDecode {
+            context: "SolidlyV2.PoolCreated",
+            detail: Cow::Owned(e.to_string()),
+        })?;
+        return Ok(Some(PersistedFactoryCreation {
+            block_number: header.block_number,
+            block_hash,
+            log_index,
+            factory,
+            pool_kind: PoolKindTag::AeroV2,
+            pool_address: AddressBytes::from(ev.pool),
+            pool_id: None,
+            tokens: vec![AddressBytes::from(ev.token0), AddressBytes::from(ev.token1)],
+            fee_param: Some(if ev.stable { 500 } else { 3_000 }),
+            tick_spacing: None,
+            hooks: None,
+        }));
+    }
+
+    if topic0 == uni_v3_abi::PoolCreated::SIGNATURE_HASH && expected_kind == PoolKindTag::UniV3 {
+        let ev =
+            uni_v3_abi::PoolCreated::decode_raw_log(log.topics().iter().copied(), &log.data().data)
+                .map_err(|e| IndexerError::AbiDecode {
+                    context: "UniV3.PoolCreated",
+                    detail: Cow::Owned(e.to_string()),
+                })?;
+        return Ok(Some(PersistedFactoryCreation {
+            block_number: header.block_number,
+            block_hash,
+            log_index,
+            factory,
+            pool_kind: PoolKindTag::UniV3,
+            pool_address: AddressBytes::from(ev.pool),
+            pool_id: None,
+            tokens: vec![AddressBytes::from(ev.token0), AddressBytes::from(ev.token1)],
+            fee_param: Some(ev.fee.to::<u32>()),
+            tick_spacing: Some(ev.tickSpacing.as_i32()),
+            hooks: None,
+        }));
+    }
+
+    if topic0 == solidly_cl_abi::PoolCreated::SIGNATURE_HASH && expected_kind == PoolKindTag::AeroCl
+    {
+        let ev = solidly_cl_abi::PoolCreated::decode_raw_log(
+            log.topics().iter().copied(),
+            &log.data().data,
+        )
+        .map_err(|e| IndexerError::AbiDecode {
+            context: "Slipstream.PoolCreated",
+            detail: Cow::Owned(e.to_string()),
+        })?;
+        return Ok(Some(PersistedFactoryCreation {
+            block_number: header.block_number,
+            block_hash,
+            log_index,
+            factory,
+            pool_kind: PoolKindTag::AeroCl,
+            pool_address: AddressBytes::from(ev.pool),
+            pool_id: None,
+            tokens: vec![AddressBytes::from(ev.token0), AddressBytes::from(ev.token1)],
+            fee_param: None,
+            tick_spacing: Some(ev.tickSpacing.as_i32()),
+            hooks: None,
+        }));
+    }
+
+    if topic0 == uni_v4_abi::Initialize::SIGNATURE_HASH && expected_kind == PoolKindTag::UniV4 {
+        let ev =
+            uni_v4_abi::Initialize::decode_raw_log(log.topics().iter().copied(), &log.data().data)
+                .map_err(|e| IndexerError::AbiDecode {
+                    context: "UniV4.Initialize",
+                    detail: Cow::Owned(e.to_string()),
+                })?;
+        return Ok(Some(PersistedFactoryCreation {
+            block_number: header.block_number,
+            block_hash,
+            log_index,
+            factory,
+            pool_kind: PoolKindTag::UniV4,
+            pool_address: factory,
+            pool_id: Some(B256Bytes::from(ev.id)),
+            tokens: vec![
+                AddressBytes::from(ev.currency0),
+                AddressBytes::from(ev.currency1),
+            ],
+            fee_param: Some(ev.fee.to::<u32>()),
+            tick_spacing: Some(ev.tickSpacing.as_i32()),
+            hooks: Some(AddressBytes::from(ev.hooks)),
+        }));
+    }
+
+    if topic0 == tier2_abi::PlainPoolDeployed::SIGNATURE_HASH
+        && expected_kind == PoolKindTag::CurveNg
+    {
+        let ev = tier2_abi::PlainPoolDeployed::decode_raw_log(
+            log.topics().iter().copied(),
+            &log.data().data,
+        )
+        .map_err(|e| IndexerError::AbiDecode {
+            context: "CurveNg.PlainPoolDeployed",
+            detail: Cow::Owned(e.to_string()),
+        })?;
+        return Ok(Some(PersistedFactoryCreation {
+            block_number: header.block_number,
+            block_hash,
+            log_index,
+            factory,
+            pool_kind: PoolKindTag::CurveNg,
+            pool_address: factory,
+            pool_id: None,
+            tokens: ev.coins.into_iter().map(AddressBytes::from).collect(),
+            fee_param: u32::try_from(ev.fee).ok(),
+            tick_spacing: None,
+            hooks: None,
+        }));
+    }
+
+    if topic0 == curve_ng_ext::MetaPoolDeployed::SIGNATURE_HASH
+        && expected_kind == PoolKindTag::CurveNg
+    {
+        let ev = curve_ng_ext::MetaPoolDeployed::decode_raw_log(
+            log.topics().iter().copied(),
+            &log.data().data,
+        )
+        .map_err(|e| IndexerError::AbiDecode {
+            context: "CurveNg.MetaPoolDeployed",
+            detail: Cow::Owned(e.to_string()),
+        })?;
+        return Ok(Some(PersistedFactoryCreation {
+            block_number: header.block_number,
+            block_hash,
+            log_index,
+            factory,
+            pool_kind: PoolKindTag::CurveNg,
+            pool_address: factory,
+            pool_id: None,
+            tokens: vec![
+                AddressBytes::from(ev.coin),
+                AddressBytes::from(ev.base_pool),
+            ],
+            fee_param: u32::try_from(ev.fee).ok(),
+            tick_spacing: None,
+            hooks: None,
+        }));
+    }
+
+    if topic0 == balancer_ext::PoolRegistered::SIGNATURE_HASH
+        && expected_kind == PoolKindTag::Balancer
+    {
+        let ev = balancer_ext::PoolRegistered::decode_raw_log(
+            log.topics().iter().copied(),
+            &log.data().data,
+        )
+        .map_err(|e| IndexerError::AbiDecode {
+            context: "BalancerV2.PoolRegistered",
+            detail: Cow::Owned(e.to_string()),
+        })?;
+        return Ok(Some(PersistedFactoryCreation {
+            block_number: header.block_number,
+            block_hash,
+            log_index,
+            factory,
+            pool_kind: PoolKindTag::Balancer,
+            pool_address: AddressBytes::from(ev.poolAddress),
+            pool_id: Some(B256Bytes::from(ev.poolId)),
+            tokens: Vec::new(),
+            fee_param: None,
+            tick_spacing: None,
+            hooks: None,
+        }));
+    }
+
+    if topic0 == balancer_ext::PoolInitialized::SIGNATURE_HASH
+        && expected_kind == PoolKindTag::Balancer
+    {
+        let ev = balancer_ext::PoolInitialized::decode_raw_log(
+            log.topics().iter().copied(),
+            &log.data().data,
+        )
+        .map_err(|e| IndexerError::AbiDecode {
+            context: "BalancerV3.PoolInitialized",
+            detail: Cow::Owned(e.to_string()),
+        })?;
+        return Ok(Some(PersistedFactoryCreation {
+            block_number: header.block_number,
+            block_hash,
+            log_index,
+            factory,
+            pool_kind: PoolKindTag::Balancer,
+            pool_address: AddressBytes::from(ev.pool),
+            pool_id: None,
+            tokens: Vec::new(),
+            fee_param: None,
+            tick_spacing: None,
+            hooks: None,
+        }));
+    }
+
+    if topic0 == pendle_abi::CreateNewMarket::SIGNATURE_HASH && expected_kind == PoolKindTag::Pendle
+    {
+        let ev = pendle_abi::CreateNewMarket::decode_raw_log(
+            log.topics().iter().copied(),
+            &log.data().data,
+        )
+        .map_err(|e| IndexerError::AbiDecode {
+            context: "Pendle.CreateNewMarket",
+            detail: Cow::Owned(e.to_string()),
+        })?;
+        return Ok(Some(PersistedFactoryCreation {
+            block_number: header.block_number,
+            block_hash,
+            log_index,
+            factory,
+            pool_kind: PoolKindTag::Pendle,
+            pool_address: AddressBytes::from(ev.market),
+            pool_id: None,
+            tokens: vec![AddressBytes::from(ev.pt)],
+            fee_param: None,
+            tick_spacing: None,
+            hooks: None,
+        }));
+    }
+
+    Ok(None)
 }
 
 fn lookup_clmm_v3_or_aero(
