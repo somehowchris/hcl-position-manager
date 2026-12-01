@@ -72,6 +72,13 @@ Structured resumption snapshots so any agent or fresh conversation can pick up c
 
 ### Phase 6 — Active Checkpoints (`declarative-desired-state`, from `main` `6002a32`)
 
+#### Safe projected debit coverage
+
+- [Revision 5.5](openspec/changes/declarative-desired-state/design.md) specifies coverage from projected inputs through the exact Safe calls and packed swap commands. Draft PR #17 passed 23 checks on `266c88f`. The coverage revision is local on `feat/ds-spec-policy-ref`.
+- The guard regressions are on `feat/ds-06-guard` at `baddc4d`. They exercise the snapshot assertion after a producer, a one-unit shortfall that a later credit would hide, and the final guard’s reuse of the opening snapshot. All 98 Foundry cases and all 12 targeted guard harness tests passed. A funded EOA signed the local Anvil test batch that checks delivery and later reuses the opening snapshot.
+- [Task 19.1](openspec/changes/declarative-desired-state/tasks.md#19-pr-19--ds-1--pinned-rpc-checks-and-the-observation-executor) is implemented locally on `feat/ds-19-observe` at `ffe1033`. The shared client checks block context on every checked aggregate, revalidates receipts and log scans, scans bounded nonce ranges, and returns the latest block on an equal-timestamp plateau. The bridge and broadcaster use the canonical receipt API. Workspace Clippy, 1,112 nextest cases, doctests, generated docs, OpenGrep and the allocation budget passed.
+- Continue the versioned observation and planning dependencies (PR-13, PR-18, tasks 19.2–19.4, PR-22 and PR-27 to PR-31), then the Safe and policy implementation in PR-32 to PR-34 and PR-44 to PR-47. Tasks 49.1 and 57.3 still need the real-EOA fork proofs for the pinned producers and the Safe runtime. The guard regression establishes the snapshot mechanism on a fixture batch.
+
 #### `CP-6-00` — DS-0 Specification, ADRs & Ledger (PR-01, `feat/ds-0-spec`)
 - **Status:** **IN REVIEW** (tasks 1.1–1.8 done; design revision 4 folds the Wave 0 errata; owner action O1 confirmed and O2 declined on 2026-11-30).
 - **Completed:**

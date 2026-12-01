@@ -62,11 +62,11 @@ position "usdc_usdt_cl" {
   range   = { lower = tick(-10), upper = tick(10) }
   staked  = true
   initial = { asset = asset.usdc, amount = "250000" }   # funds creation only
-}
 
-policy "compound" "rewards" {         # SPEC-12 §2 grammar
-  scope   { positions = [position.usdc_usdt_cl] }
-  trigger { mode = "threshold_optimal" }
+  compound {                          # SPEC-12 §2 grammar; inline, for this position only
+    risk_mandate = risk_mandate.guard
+    trigger { mode = "threshold_optimal" }
+  }
 }
 ```
 
@@ -174,8 +174,8 @@ Standalone Weiroll and Multicall3 stop being execution targets, because under bo
    - **Atomic batches end with the guard,** exactly as `FC-10` requires today. This covers a Safe, and a Caliber whose leaf set includes the guard call.
    - **A plain EOA cannot batch,** so the guard cannot protect it. Its steps need a protocol-native argument or check, and a step without one is refused.
    - **A Caliber without a guard leaf** relies on its own accounting checks.
-2. **Only enforced credits are spendable.** Within one approved plan a step may spend inventory reserved at the pinned block plus credits enforced on-chain: by an earlier step's own bound, or by the guard's balance and spend checks at the end of an atomic batch. An unenforced yield, such as a reward claim on an EOA, is recorded from its receipt as proceeds earmarked for its position, and the next plan spends it. Fee-on-transfer and rebasing assets are never chained.
-   - On a Safe, compounding is one batch: harvest, swap and add, closed by the guard.
+2. **Only enforced credits are spendable.** Within one approved plan a step may spend inventory reserved at the pinned block plus credits enforced on-chain: by an earlier producer's own bound, an attributed guard assertion between a producer and its dependent debits, or the applicable batch-final checks for ordinary reserved inventory. A projected harvest debit needs an inclusion-time bound matching the source, origin, asset and leg. An unenforced yield, such as a reward claim on an EOA, is recorded from its receipt as proceeds earmarked for its position, and the next plan spends it. Fee-on-transfer and rebasing assets are never chained.
+   - On a Safe, compounding is one guarded batch when the pinned producer proves inclusion coverage for every projected debit. Uncovered proceeds settle for a later approved round.
    - On Makina it is one instruction set, through `harvest` with swap orders.
    - On a plain EOA it is two rounds: harvest, then swap and add.
 3. **EOA: one transaction at a time.** The raw encoder is reused (`crates/hpm-lowering/src/raw.rs`), but each transaction is submitted alone and the next one waits for a canonical receipt, a re-observation and a fresh simulation. Today the broadcaster signs and submits the whole bundle up front (`crates/hpm-exec/src/broadcaster.rs:325`). A sequence that breaks the mandate at any prefix, such as a leveraged loop, is refused for non-atomic holders. Allowances are observed state, so a leftover one is drift and is revoked.
@@ -265,7 +265,7 @@ DS-2 and DS-3 start after DS-1 and run in parallel. Sizes are relative.
 - Delete the three compound builtins from `eval.rs`.
 - `distribute` legs on realised proceeds, `recipient` blocks and the mandate's recipient list (§11.1).
 - Guard checks from `SPEC-12 §4` are added only where the enforcement table needs them. Each change is a new guard deployment and codehash.
-- **Exit (north star):** example 02 on a Base fork under an EOA and a Safe. Rewards below the threshold give "no changes". Above it the engine generates harvest, swap and add liquidity: one guarded batch on the Safe, two rounds on the EOA. A crash between the EOA's rounds loses nothing, and the final re-plan is empty.
+- **Exit (north star):** example 02 on a Base fork under an EOA and a Safe. Rewards below the threshold give "no changes". Above it the engine generates harvest, swap and add liquidity: one guarded batch on the Safe after PR-49 proves the pinned CL gauge’s inclusion-time lower bound, receipt attribution and enforcing check, and two rounds on the EOA. A crash between the EOA's rounds loses nothing, and the final re-plan is empty.
 - **Accrual without cheating:** trading fees reach the threshold through mined blocks and real swaps from a second funded key. Staked-CL gauge emissions accrue per second, so a proof may cross the policy threshold with one forward clock advance tied to plan evidence (no harvest due before, a due harvest after), as `ADR-003` Amendment 1 (C5, C7) rules.
 
 ### DS-4b — Staked AERO and Makina vaults (M to L, gated by the B20 spike)
@@ -329,7 +329,7 @@ DS-2 and DS-3 start after DS-1 and run in parallel. Sizes are relative.
 | `INV-DS-04` | Plan after apply is empty within the declared tolerances. |
 | `INV-DS-05` | A step spends only reserved inventory and on-chain-enforced credits. |
 | `INV-DS-06` | Every mandatory bound has a recorded inclusion-time enforcement mode, or the step is refused. Every atomic batch ends with the guard. |
-| `INV-DS-07` | A non-atomic sequence satisfies the mandate at every prefix and advances one receipt at a time. |
+| `INV-DS-07` | A non-atomic sequence satisfies the mandate at every prefix of `hpm`'s own steps, against the history observed at each gate, and advances one receipt at a time. |
 | `INV-DS-08` | Destroy touches only managed resources; a fungible resource is managed as a whole balance. |
 | `INV-DS-09` | No create is broadcast before its pending record is durable. |
 | `INV-DS-10` | Diff is pure: equal desired, observed and state give an equal intent id. |
@@ -345,7 +345,7 @@ DS-2 and DS-3 start after DS-1 and run in parallel. Sizes are relative.
 | Makina: no Base fixture is verified, leaves must come from governance, and the source is BUSL-1.1 (`ADR-017`). | The Caliber spike moves to DS-2b, on an Ethereum or Base fork using deployed bytecode and pinned ABIs only; Makina as a holder is off the critical path of both north stars (Makina vaults as a provider, DS-4b, need no Caliber). |
 | The staked Aero CL increase path and a funded reward window are unproven. | The DS-0 exit fact proofs (tasks.md PR-10, `ds3_aero_cl_facts`) pin an active, in-range gauge with funded emissions and prove unstake, increase and restake before DS-3 and DS-4 commit to them. |
 | A signed Safe transaction is valid until its deadline or nonce passes. | Guard deadline in every batch; outstanding transactions tracked in state; nonce-burn rejection. |
-| Two-round compounding costs an extra approval on a plain EOA. | Accepted for soundness; one batch on a Safe, one instruction set on Makina. |
+| Two-round compounding costs an extra approval on a plain EOA. | Accepted for soundness. A Safe completes in one batch when every projected debit has inclusion coverage. Makina uses one instruction set. |
 | Breadth: 31 modules need recipes. | DS-6 orders them by archetype; the `executable` column keeps status honest. |
 | Tokenized stocks are precompile tokens, and `hpm-sim`'s pinned Base commit predates the Denim schedule. Fork proofs run them on the pinned `base-anvil` build. | D4 (decided): bump `hpm-sim` to revm `43.0.3` and Base commit `990694f`, the commit `base-anvil` v1.5.1 is built from, so B20 steps are certified in-process under Denim rules. A step is refused (`E7103`) only when the block's Base upgrade is above the supported ceiling or the approval window crosses a scheduled upgrade. A weekly job watches upstream; re-pin `base-anvil` and the Base commit together whenever Base schedules a new upgrade. |
 | The repo pins pre-merger Aerodrome contracts. | Re-pin to aero.xyz in DS-0 (D5); example 02 moves to a post-merger pool and gauge. Aero's sources are partly GPL-3, so only ABIs are used, never vendored code (`ADR-017`). |
@@ -393,28 +393,36 @@ risk_mandate "guard" {
 }
 
 policy "compound" "rewards" {
-  scope { positions = [position.usdc_usdt_cl] }
+  version      = "1.0.0"
+  risk_mandate = risk_mandate.guard
+  trigger { mode = "threshold_optimal" }
 
   distribute {
     share = bps(1000)                   # 10 % to savings
     to    = recipient.savings
-    as    = asset.usdc                  # convert first; omit to send tokens as earned
+    as    = asset.usdc                  # required: proceeds are converted to a capped asset first
   }
   distribute {
     share = bps(9000)                   # the rest compounds
     to    = "source"
   }
 }
+
+position "usdc_usdt_cl" {
+  # … as in §3.1, with this reference in place of the inline block
+  compound { policy = policy.rewards }  # this position is the policy's source; others may reference it too
+}
 ```
 
+- **Attachment:** a policy lists no sources. A position attaches one with a nested `compound` block, by reference (`compound { policy = policy.<label> }`, shared by any number of positions) or inline (§3.1); design revision 5.
 - **Destinations:** `"source"` (the position that earned it), another position or a set of positions, a declared `recipient`, or `"hold"` in a named asset.
 - **Weights across a set** are written in the file, `"equal"`, or `"by_origin"`. By origin, revenue from a pool goes to the destination whose deposit asset is one of that pool's tokens: if 3 of 8 USDC come from the USDC / NVDAc pool, 20 % of those 3 goes to the NVDAc vault. This is exact because revenue is claimed per pool, so every earmarked amount keeps its origin. `unmatched` says where revenue from other pools goes: spread in the same proportions (the default), back to the source, or held.
 - **Basis.** "What we earn" means realised proceeds by default: tokens that arrive from a harvest, measured from the receipt. Yield that accrues inside a position (lending interest, vault share price) is opt-in with `basis = "accrued"`: the engine keeps a high-water mark per position in native units and realises only the outgoing share. Price movement is never earnings.
 - **Split point.** Each received token is split at the receipt, in integer units, with the remainder going to the last leg. The split needs no price, so it is exact and replayable. Each leg then routes its own bucket, and the netting pass merges identical swaps and attributes their output pro rata.
 - **Dust.** A bucket below its leg's minimum carries over in the earmark table until it is worth moving.
 - **External recipients are the riskiest primitive.**
-  - A `recipient` is a named block. It must be listed in the mandate, which also caps the outflow per period.
-  - A leg moves only earmarked proceeds, never principal. The earmark table guarantees it by construction; at inclusion it is an exact transfer amount on an EOA and the guard's spend check on a Safe.
+  - A `recipient` is a named block. It must be listed in the mandate, which also caps the outflow per period, and every leg to it names `as`, an ERC-20 asset that cap covers (design §3.2, revision 5.1).
+  - A leg moves only earmarked proceeds. The sealed ERC-20 transfer calldata fixes its amount for either holder. The Safe guard also checks the per-asset batch net decrease.
   - Changing a recipient address changes the intent, so it needs a fresh approval, and the plan prints the address in full.
   - A Caliber can pay an external recipient only if its leaf set contains that transfer.
 - **Accounting** records the outflow as a distribution, not a loss.

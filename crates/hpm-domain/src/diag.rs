@@ -236,7 +236,7 @@ pub enum DiagCode {
     E3105,
     /// Interface ABI not listed in the contracts manifest.
     E3106,
-    /// Recipe type error.
+    /// Type error in a recipe expression or attribute value.
     E3107,
     /// Address argument whose origin is not the holder, a pinned contract, a pinned read or a declared recipient.
     E3108,
@@ -252,25 +252,25 @@ pub enum DiagCode {
     E4103,
 
     // --- E50xx: Compound policy & recipients ---
-    /// Scoped position's chain or protocol is outside the risk mandate's chains or protocols.
+    /// Policy source's chain or protocol is outside the policy mandate's chains or protocols.
     E5023,
     /// Distribute shares must be positive and sum to 10000.
     E5030,
     /// Recipient is not listed in the risk mandate.
     E5031,
-    /// Scoped position cannot be harvested.
+    /// Policy source cannot be harvested.
     E5032,
     /// Destination cannot absorb proceeds.
     E5033,
-    /// `by_origin` needs a position set whose resources declare `absorbs`.
+    /// `by_origin` needs a position set whose resources each absorb one asset.
     E5034,
     /// Recipient has no outflow cap.
     E5035,
-    /// Invalid `as` asset or `hold` without `as`.
+    /// Invalid `as` asset, or a `hold` or recipient leg without `as`.
     E5036,
     /// Duplicate distribute destination.
     E5037,
-    /// Invalid policy version or position in two policies.
+    /// Invalid policy version or compound attachment.
     E5038,
     /// Weights must sum to 10000.
     E5040,
@@ -284,8 +284,12 @@ pub enum DiagCode {
     E5044,
     /// A share rounds to a zero amount.
     E5047,
+    /// Compound policy has no sources; it harvests nothing.
+    W5048,
     /// An outflow cap's period must be at least one second.
     E5049,
+    /// A desired-state strategy must declare exactly one risk mandate.
+    E5050,
 
     // --- E61xx / W61xx: Observation, inventory & planning ---
     /// Observation is not consistent with the pinned block (INV-DS-03).
@@ -316,7 +320,7 @@ pub enum DiagCode {
     E6112,
     /// An approved address or operator can move or claim this NFT.
     E6113,
-    /// Earmarks released to free inventory (policy or source removed).
+    /// Earmarks released to free inventory (policy removed, or a source removed or detached).
     W6114,
 
     // --- E71xx: Enforcement & simulation ---
@@ -476,7 +480,9 @@ impl DiagCode {
         Self::E5043,
         Self::E5044,
         Self::E5047,
+        Self::W5048,
         Self::E5049,
+        Self::E5050,
         Self::E6100,
         Self::E6101,
         Self::E6102,
@@ -632,7 +638,9 @@ impl DiagCode {
             Self::E5043 => "E5043",
             Self::E5044 => "E5044",
             Self::E5047 => "E5047",
+            Self::W5048 => "W5048",
             Self::E5049 => "E5049",
+            Self::E5050 => "E5050",
             Self::E6100 => "E6100",
             Self::E6101 => "E6101",
             Self::E6102 => "E6102",
@@ -673,9 +681,13 @@ impl DiagCode {
     #[must_use]
     pub const fn default_severity(self) -> Severity {
         match self {
-            Self::W2005 | Self::W3014 | Self::W6109 | Self::W6110 | Self::W6111 | Self::W6114 => {
-                Severity::Warning
-            }
+            Self::W2005
+            | Self::W3014
+            | Self::W5048
+            | Self::W6109
+            | Self::W6110
+            | Self::W6111
+            | Self::W6114 => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -802,7 +814,7 @@ impl DiagCode {
             Self::E3104 => "Non-view function used as a read without `static = true`.",
             Self::E3105 => "Bound refers to an unknown argument.",
             Self::E3106 => "Interface ABI not listed in the contracts manifest.",
-            Self::E3107 => "Recipe type error.",
+            Self::E3107 => "Type error in a recipe expression or attribute value.",
             Self::E3108 => {
                 "Address argument whose origin is not the holder, a pinned contract, a pinned read or a declared recipient."
             }
@@ -811,24 +823,28 @@ impl DiagCode {
             Self::E4102 => "`log` or receipt expression outside its block.",
             Self::E4103 => "Read dependency cycle.",
             Self::E5023 => {
-                "Scoped position's chain or protocol is outside the risk mandate's chains or protocols."
+                "Policy source's chain or protocol is outside the policy mandate's chains or protocols."
             }
             Self::E5030 => "Distribute shares must be positive and sum to 10000.",
             Self::E5031 => "Recipient is not listed in the risk mandate.",
-            Self::E5032 => "Scoped position cannot be harvested.",
+            Self::E5032 => "Policy source cannot be harvested.",
             Self::E5033 => "Destination cannot absorb proceeds.",
-            Self::E5034 => "`by_origin` needs a position set whose resources declare `absorbs`.",
+            Self::E5034 => {
+                "`by_origin` needs a position set whose resources each absorb one asset."
+            }
             Self::E5035 => "Recipient has no outflow cap.",
-            Self::E5036 => "Invalid `as` asset or `hold` without `as`.",
+            Self::E5036 => "Invalid `as` asset, or a `hold` or recipient leg without `as`.",
             Self::E5037 => "Duplicate distribute destination.",
-            Self::E5038 => "Invalid policy version or position in two policies.",
+            Self::E5038 => "Invalid policy version or compound attachment.",
             Self::E5040 => "Weights must sum to 10000.",
             Self::E5041 => "Too many weight entries.",
             Self::E5042 => "Duplicate weight key.",
             Self::E5043 => "Zero share in weights.",
             Self::E5044 => "Explicit weight names a position outside the set.",
             Self::E5047 => "A share rounds to a zero amount.",
+            Self::W5048 => "Compound policy has no sources; it harvests nothing.",
             Self::E5049 => "An outflow cap's period must be at least one second.",
+            Self::E5050 => "A desired-state strategy must declare exactly one risk mandate.",
             Self::E6100 => "Observation is not consistent with the pinned block (INV-DS-03).",
             Self::E6101 => "Code pin failed for a dynamic target.",
             Self::E6102 => "Bound resource is absent or no longer owned.",
@@ -843,7 +859,9 @@ impl DiagCode {
             Self::W6111 => "Bucket below its economic minimum carries over.",
             Self::E6112 => "Amount exceeds the 128-bit planning range.",
             Self::E6113 => "An approved address or operator can move or claim this NFT.",
-            Self::W6114 => "Earmarks released to free inventory (policy or source removed).",
+            Self::W6114 => {
+                "Earmarks released to free inventory (policy removed, or a source removed or detached)."
+            }
             Self::E7100 => "Mandatory bound has no inclusion-time enforcement; step refused.",
             Self::E7101 => "Unenforced credit spent in the same round.",
             Self::E7102 => "Mandate broken at a prefix of a non-atomic sequence.",
@@ -971,7 +989,9 @@ impl DiagCode {
             | Self::E5043
             | Self::E5044
             | Self::E5047
-            | Self::E5049 => "Risk Mandate & Policy",
+            | Self::W5048
+            | Self::E5049
+            | Self::E5050 => "Risk Mandate & Policy",
             Self::E6001
             | Self::E6002
             | Self::E6005
@@ -1143,7 +1163,9 @@ impl DiagCode {
             | Self::E5043
             | Self::E5044
             | Self::E5047
+            | Self::W5048
             | Self::E5049
+            | Self::E5050
             | Self::E6100
             | Self::E6101
             | Self::E6102
@@ -1563,7 +1585,7 @@ mod tests {
         );
         assert_eq!(
             DiagCode::E5023.summary(),
-            "Scoped position's chain or protocol is outside the risk mandate's chains or protocols.",
+            "Policy source's chain or protocol is outside the policy mandate's chains or protocols.",
             "SPEC-12 meaning"
         );
     }
@@ -1577,7 +1599,7 @@ mod tests {
             })
             .map(|c| c.as_str())
             .collect();
-        assert_eq!(warnings, ["W6109", "W6110", "W6111", "W6114"]);
+        assert_eq!(warnings, ["W5048", "W6109", "W6110", "W6111", "W6114"]);
     }
 
     #[test]

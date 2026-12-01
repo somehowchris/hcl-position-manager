@@ -20,7 +20,7 @@ The outcome: a strategy states only what should exist. `hpm plan` observes the c
 
 **Language and providers**
 - **BREAKING** A schema `2.0.0` strategy declares end state only. Action verbs, `call`, `use`, `template`, `input`, `var`, `output`, `contract`, `read`, `discovery`, `portfolio` and `protocol` blocks are compile errors; so are `workspace.owner`, `workspace.default_backend`, `async_strategy` and `allow_raw_calldata`. Schema `1.x` files keep compiling and planning on the old path until DS-6.
-- New strategy blocks: `account` (EOA or Safe), `recipient`, `policy "compound"` with `scope`, `trigger` and `distribute` legs; `position` gains `type`, resource attributes, `initial` and `for_each`; `risk_mandate` gains `recipients`, `outflow_cap`, `max_price_deviation_bps` and `twap_window_secs`.
+- New strategy blocks: `account` (EOA or Safe), `recipient`, `policy "compound"` with `trigger` and `distribute` legs; `position` gains `type`, resource attributes, `initial`, `for_each` and a nested `compound` block that attaches a shared policy by reference or declares one inline (design revision 5); `risk_mandate` (exactly one per strategy, design revision 5.1) gains `recipients`, `outflow_cap` (one per recipient and ERC-20 asset; native payouts reserved), `max_price_deviation_bps` and `twap_window_secs`.
 - Providers are new `provider.hcl` files next to the v1 `protocol.hcl` modules, which stay byte-identical so no schema 1.x pin changes. They hold `interface`, `deployment`, `object`, `resource` and `venue` blocks. A resource declares its schema, how to observe it at one pinned block, how to discover and import existing instances, and a closed set of typed transitions (`create`, `increase`, `decrease`, `update "<attr>"`, `harvest`, `destroy`) with flows, bounds, preconditions, time gates, a committed reversibility, receipt rules and read-backs. Venues declare their pool kinds, TWAP reads and fee caps, so core Rust names no protocol.
 - **BREAKING** (DS-4) The HCL builtins `compound_apy_bps`, `optimal_compound_cadence` and `plan_compound_sweep` are deleted; example 03 stops using them and stays on schema `1.x` until DS-6.
 
@@ -34,8 +34,8 @@ The outcome: a strategy states only what should exist. `hpm plan` observes the c
 - `hpm-sim` moves to revm `43.0.3` with Base commit `990694f` and simulates Denim-era blocks, including B20 precompile tokens, in-process.
 
 **Providers, contracts and pins**
-- New `protocols/aero/provider.hcl` (aero.xyz, post-merger) with the `cl_position` and `stake` resources and the `metarouter` venue. New provider files for `aave_v3` (`supply`), `erc4626` (`vault_position`), `makina` (`machine_position` over seven Base Machines), `uniswap_v3` and `weth` venues; the v1 modules of the same protocols are unchanged.
-- `contracts/manifest.toml` gains the aero.xyz contracts, Safe v1.4.1 and the deterministic deployment proxy, all read at Base block 64,184,800, plus a predicted CREATE2 entry for the guard on Base and Ethereum. New ABIs are interface ABIs only.
+- New `protocols/aero/provider.hcl` (aero.xyz, post-merger) with the `cl_position` and `stake` resources, the `metarouter` venue and named pool objects (`aero.pool.<name>`) for stake allocations; a pool it does not publish can still be given by address. New provider files for `aave_v3` (`supply`), `erc4626` (`vault_position`), `makina` (`machine_position` over seven Base Machines), `uniswap_v3` and `weth` venues; the v1 modules of the same protocols are unchanged.
+- `contracts/manifest.toml` gains the aero.xyz contracts, Safe v1.4.1 and the deterministic deployment proxy, all read at Base block 64,184,800, the named Aero pools as EIP-1167 clones of the CL pool implementation (DS-4b), plus a predicted CREATE2 entry for the guard on Base and Ethereum. New ABIs are interface ABIs only.
 - The guard is rebuilt reproducibly (solc 0.8.39, no metadata) with one addition, a transient-storage balance snapshot that makes a Safe batch's balance bounds relative to its own start; its codehash changes once and the workspace keeps one copy of its bytecode. No new check kind and no other contract is added (D1).
 
 **Surfaces**
@@ -79,7 +79,7 @@ Not touched: `cross-chain-bridging` (SPEC-07; bridge recipes are DS-6), `ui-ux-d
 | INV-DS-04 | Plan after apply is empty within the declared tolerances. | `flow-graph-execution` |
 | INV-DS-05 | A step spends only reserved inventory and on-chain-enforced credits. | `flow-graph-execution` |
 | INV-DS-06 | Every mandatory bound has a recorded inclusion-time enforcement mode, or the step is refused. Every atomic batch ends with the guard. | `flow-graph-execution` |
-| INV-DS-07 | A non-atomic sequence satisfies the mandate at every prefix and advances one receipt at a time. | `flow-graph-execution`, `revm-fork-verification` |
+| INV-DS-07 | A non-atomic sequence satisfies the mandate at every prefix of `hpm`'s own steps, against the history observed at each gate, and advances one receipt at a time. | `flow-graph-execution`, `revm-fork-verification` |
 | INV-DS-08 | Destroy touches only managed resources; a fungible resource is managed as a whole balance. | `flow-graph-execution` |
 | INV-DS-09 | No create is broadcast before its pending record is durable. | `flow-graph-execution` |
 | INV-DS-10 | Diff is pure: equal plan inputs (desired, provider and mandate digests, observed state, pool snapshot, records, cost model, projected proceeds, and the pinned block's timestamp as the only clock) give an equal intent id. | `flow-graph-execution` |

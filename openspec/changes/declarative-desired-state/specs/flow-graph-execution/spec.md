@@ -150,7 +150,7 @@ A step SHALL spend only inventory reserved at the pinned block and credits enfor
 
 #### Scenario: Claim output on a Safe
 - **WHEN** a harvest is due on a Safe holder
-- **THEN** the claim, the swap and the add-liquidity calls form one batch that spends the simulated claim amounts and ends with the guard
+- **THEN** when the claim has enforceable projected credits, the claim, swap and add-liquidity calls form one batch that spends up to those credits and ends with the guard
 
 ### Requirement: Time gates defer steps
 A transition whose time gate is closed at the pinned block SHALL be shown as deferred with its earliest time (`W6109`) and MUST NOT produce an executable. All members of its `followed_by` group, and the bucket that feeds a deferred increase, SHALL defer with it.
@@ -275,7 +275,7 @@ Every Safe batch SHALL open with the guard's balance snapshot (transient storage
 - **THEN** the snapshot-relative balance-delta check still reverts the batch
 
 ### Requirement: INV-DS-07 Sequential holders advance one receipt at a time
-On a sequential holder, each executable SHALL be one transaction, signed and broadcast only after the previous one's canonical receipt, a re-observation and a fresh simulation. The mandate MUST hold at every prefix of the sequence; a sequence that breaks it at any prefix MUST be refused with `E7102`.
+On a sequential holder, each executable SHALL be one transaction, signed and broadcast only after the previous one's canonical receipt, a re-observation and a fresh simulation. The mandate MUST hold at every prefix of `hpm`'s own steps, against the history observed at each gate; a sequence that breaks it at any prefix MUST be refused with `E7102`.
 
 #### Scenario: Approve then supply
 - **WHEN** an EOA run contains `approve` then `supply`
@@ -412,28 +412,94 @@ After settlement, every `verify` read-back of the applied transitions SHALL be e
 - **THEN** the read-back reports `E7104` for that gauge
 
 ### Requirement: INV-DS-04 Plan after apply is empty
-After a successful apply and settlement with unchanged desired state, the next plan SHALL contain no executable and no blocked intent within the declared tolerances. Intents deferred by a time gate or waiting for a policy threshold, and residual earmarks or dust carried to the next policy round, MAY be listed, without executables.
+After successful apply and settlement with unchanged desired and observed state, the next plan SHALL contain no executable or blocked intent for the converged changes. A due harvest or a remaining Spendable harvest share MAY open a policy round. Time-gated intents, residual earmarks and dust MAY carry.
 
 #### Scenario: Re-plan after a supply
 - **WHEN** example 01 is applied on a fork and `hpm plan` runs again
 - **THEN** the plan reports no changes
 
 ### Requirement: Policies are evaluated on observed state
-A compound policy SHALL be evaluated at the pinned block from observed values only: accrued value from the provider's harvest estimates, principal from its valuation holdings, both priced at reference prices in the base currency, and cost from the gas price, gas hints or simulated gas, and the L1 fee, counting both rounds on a sequential holder. No rate or other live input SHALL come from the user.
+A compound policy SHALL be evaluated at the pinned block from observed values only: accrued value from the provider's harvest estimates, principal from its valuation holdings, both priced at reference prices in the base currency, and cost from the gas price, gas hints or simulated gas, and the L1 fee, counting both rounds on a sequential holder. No rate or other live input SHALL come from the user. Each source of a policy SHALL be decided on its own.
 
 #### Scenario: Below the threshold
-- **WHEN** the observed rewards of a scoped position are worth less than the threshold for its principal and cost
+- **WHEN** the observed rewards of a policy's source are worth less than the threshold for its principal and cost
 - **THEN** the plan reports no changes for the policy
 
+#### Scenario: Shared policy decides per source
+- **WHEN** three stakes share one compound policy and two of them are above their thresholds
+- **THEN** the plan harvests exactly those two, in the same round, and the third waits
+
+### Requirement: Due sources share the swap batch
+The swap batch's gas SHALL be charged as `⌈swap_batch_gas / n_due⌉` to each due source on its chain. The due set SHALL be the largest set of candidates (sources of every policy on that chain with something accrued and the minimum interval passed) in which every member passes its own threshold at that share, found by dropping failing candidates until none fails.
+
+#### Scenario: Batch share after a candidate drops out
+- **WHEN** three stakes are candidates, one fails its threshold even with a third of the swap batch's gas, and the other two pass with half of it
+- **THEN** those two are due, each charged half of the batch, and the plan is the same whatever order the stakes are listed in
+
+### Requirement: Only harvests that can run share the batch
+A source's harvest SHALL run only when the diff has no blocked entry for that source other than `E6103`, and only such a source SHALL be a candidate for the swap-batch share; the plan SHALL pass the blocked sources, with their codes, to the policy step. A due harvest that an atomic holder's preview, resolution, binding or simulation removes SHALL be added to them, and the decision SHALL re-run without it; each decision SHALL spend a projected proceed only for a source due in it.
+
+#### Scenario: Blocked harvest is not a candidate
+- **WHEN** two stakes each have a principal of 0, rewards worth 40 and a harvest cost of 1, the swap batch costs 2, the fee-drag limit is 5 %, and one stake's harvest is blocked because an operator is approved on it (`E6113`)
+- **THEN** the other stake is tested alone, at a cost of 3, and is not due, because 3 exceeds 5 % of 40; had the blocked stake been counted, the cost would have been 2, exactly 5 %, and the harvest would have been due
+
+#### Scenario: Safe preview blocks a due harvest
+- **WHEN** two stakes on a Safe each have a principal of 0, rewards worth 40 and a harvest cost of 1, the swap batch costs 2, the fee-drag limit is 5 %, both are due at a cost of 2, and the preview cannot simulate one stake's claim
+- **THEN** that harvest is blocked with the preview's code and its projected proceeds are discarded, the other stake is re-tested alone at a cost of 3 and is not due, the plan holds no harvest, and no bucket spends either stake's projected proceeds
+
 ### Requirement: Policy rounds open only on harvests
-A policy round SHALL be opened only by a due harvest or by unspent harvest earmarks; residual earmarks (swap surplus, the excess over projected proceeds) and dust SHALL be spent only in an opened round and otherwise carry without an executable.
+A policy round SHALL be opened per policy and chain, only by a due harvest of a source on that chain or by Spendable harvest earmarks of the policy on that chain; residual earmarks (swap surplus, the excess over projected proceeds) and dust SHALL be spent only in an opened round and otherwise carry without an executable.
 
 #### Scenario: Only swap surplus is left
 - **WHEN** the last compounding round left 3 AERO of swap surplus and no harvest is due
 - **THEN** the plan lists the carried surplus and contains no executable
 
+#### Scenario: Harvest on another chain
+- **WHEN** a policy whose only leg is `"source"` has a stake on Base with a due harvest and a position on Ethereum with residual earmarks
+- **THEN** the plan opens a round on Base only, and the Ethereum residuals carry without an executable
+
+#### Scenario: Harvest earmarks not yet settled
+- **WHEN** no harvest is due and a policy's only harvest earmarks are still unsettled, because their receipt is not yet at the settlement depth
+- **THEN** the plan opens no round for the policy and contains no executable for it, and the first plan after the earmarks become Spendable opens the round
+
+### Requirement: Follow-up updates are dependencies
+When the update an action's `followed_by` appends is blocked by its own inputs, an attribute it names observed unavailable or one of its preconditions failing, the action MUST be blocked with the same code, and a policy bucket that would fund a blocked increase SHALL carry with that code. A blocked action SHALL NOT block an update of the attribute itself.
+
+#### Scenario: Named pool fails its pin before a compounding increase
+- **WHEN** a stake's policy bucket would increase it and one of its named pools no longer matches its code pin at the plan block
+- **THEN** the increase, the allocation and any term extension of that stake are blocked with `E6101`, the bucket carries with `E6101`, and the stake's harvest is blocked too, so its revenue stays unclaimed until the pin matches again
+
+#### Scenario: Gauge stops being live
+- **WHEN** a stake's policy bucket would increase it and the gauge of one of its pools, given by address, is no longer activated
+- **THEN** the allocation update fails its precondition with `E6103`, the increase and any term extension are blocked with `E6103`, the bucket carries with `E6103`, and the stake's harvest still runs
+
+### Requirement: No create while a code pin fails
+A create MUST be blocked while a desired attribute fails its code pin, with the pin's code.
+
+#### Scenario: Create while a named pool fails its pin
+- **WHEN** a stake that does not exist yet declares `initial` and an allocation to a named pool whose code no longer matches its pin
+- **THEN** the create is blocked with `E6101` and no AERO is locked
+
+### Requirement: Follow-up groups are re-checked at the gate
+Apply SHALL re-check the attributes and the preconditions of a `followed_by` group at the gate of every executable of the group, before it is signed.
+
+#### Scenario: Gauge dies between plan and gate
+- **WHEN** an EOA plan increases a stake and re-allocates it, and before the increase's gate the gauge of one of its pools stops being live
+- **THEN** the increase's gate fails with `E8102` and the increase is never signed
+
+### Requirement: Code pins are re-checked at the gate of a create and an update
+Apply SHALL re-read, at the gate block of an executable that creates a resource or writes an attribute, the code pins of the attributes it creates or writes, a named pool's and its implementation's included, and SHALL refuse to sign it when one fails (`E8102`), as it does for a `followed_by` group.
+
+#### Scenario: Pool pin fails before a stake is created
+- **WHEN** an EOA plan creates a stake allocated to a named pool, and the pool's code stops matching its pin between the plan and the create's gate
+- **THEN** the create's gate fails with `E8102`, nothing is signed and no AERO is locked
+
+#### Scenario: Pool pin fails before a re-weight
+- **WHEN** a plan re-allocates a stake with no increase or term extension, and one of its named pools stops matching its pin between the plan and the allocation's gate
+- **THEN** the allocation's gate fails with `E8102` and the allocation is never signed
+
 ### Requirement: Threshold harvest rule
-A harvest SHALL be due iff `accrued > 0`, `accrued² ≥ cost · (2 · principal + cost)`, `cost · 10⁴ ≤ accrued · max_fee_drag_bps`, and at least `min_interval_secs` have passed since the position's newest harvest earmark. Unpriced estimate tokens SHALL count as zero value. Formal targets: Kernel D `compound_threshold_met` and `fee_drag_within_bps`, which are the exact inequalities and therefore hold at zero cost with nothing accrued; the `accrued > 0` clause keeps such a plan empty.
+A harvest SHALL be due iff `accrued > 0`, `accrued² ≥ cost · (2 · principal + cost)`, `cost · 10⁴ ≤ accrued · max_fee_drag_bps`, and at least `min_interval_secs` have passed since the source's newest harvest earmark, of any policy. Unpriced estimate tokens SHALL count as zero value. Formal targets: Kernel D `compound_threshold_met` and `fee_drag_within_bps`, which are the exact inequalities and therefore hold at zero cost with nothing accrued; the `accrued > 0` clause keeps such a plan empty.
 
 #### Scenario: Threshold boundary
 - **WHEN** a position has a principal of 100,000 USDC, a harvest cost of 2 USDC and the default fee-drag limit, so that `cost · (2 · principal + cost) = 400,004`
@@ -444,15 +510,26 @@ A harvest SHALL be due iff `accrued > 0`, `accrued² ≥ cost · (2 · principal
 - **THEN** its accrued value counts as zero and no harvest is due
 
 #### Scenario: Nothing accrued at zero cost
-- **WHEN** a local node charges no gas and a scoped position has accrued nothing
+- **WHEN** a local node charges no gas and a policy's source has accrued nothing
 - **THEN** no harvest is due and the plan contains no executable
 
 ### Requirement: Earmarks follow policy edits
-Earmarks SHALL belong to a policy by name and record the policy version that split them. When a policy's legs change, its unspent earmarks SHALL be re-split by the new legs; when the policy or the earmark's source position is removed, they SHALL be released to free inventory with `W6114`. Each change SHALL be a state-only operation committed in the intent id and recorded as a spend, so conservation holds.
+Earmarks SHALL belong to a policy by name and record the policy version that split them. When a policy's legs change, its unspent earmarks SHALL be re-split by the new legs; when the policy or the earmark's source position is removed, or the source no longer attaches the policy, they SHALL be released to free inventory with `W6114`. Each change SHALL be a state-only operation committed in the intent id and recorded as a spend, so conservation holds.
 
 #### Scenario: Leg shares edited
 - **WHEN** a policy's legs change from 80/20 to 70/30 while 10 AERO of its earmarks are unspent
 - **THEN** the next plan re-splits those earmarks 7/3 as a state-only change and builds buckets from the new split
+
+#### Scenario: Source attaches another policy
+- **WHEN** a stake that referenced `policy.revenue` now references `policy.other` while 4 AERO of its `revenue` earmarks are unspent
+- **THEN** the next plan releases those 4 AERO to free inventory with `W6114` as a state-only change
+
+### Requirement: Releases name their source
+A release SHALL be one operation per removed policy, and one per (policy, source) that names the source when a source is removed or detached, so a detached source releases only its own earmarks. A release SHALL take precedence over a re-split of the same earmark.
+
+#### Scenario: One source leaves a shared policy
+- **WHEN** three stakes share `policy.revenue`, each with unspent earmarks, and one of them drops its `compound` line
+- **THEN** the next plan releases only that stake's earmarks, naming the stake in the operation, and the other two stakes' earmarks stay spendable
 
 ### Requirement: Receipt proceeds split across legs
 Each proceed (source, origin, asset, amount) SHALL be split at settlement across the policy's legs in declaration order by integer floor shares, with the remainder to the last leg, giving one earmark per leg. The split SHALL need no price. Formal target: Kernel D `split_exact_u128`.
@@ -473,7 +550,7 @@ Per leg, spendable earmarks SHALL form buckets: one per earning position for `so
 - **THEN** one bucket targets AERO for that stake, the AERO is used as is, the other tokens are swapped to AERO, and the stake is increased by the result
 
 ### Requirement: By-origin weights
-With `weights = "by_origin"`, an earmark whose origin pool's tokens include a member's `absorbs` asset SHALL be split equally over the matching members in ascending order. Revenue from pools with no matching member SHALL follow `unmatched`: `pro_rata` spreads it over fed members by the base-currency value of their matched revenue at the pinned block; `source` moves it to the source leg; `hold` releases it.
+With `weights = "by_origin"`, an earmark whose origin pool's tokens include a member's `absorbs` asset SHALL be split equally over the matching members in ascending order. Revenue from pools with no matching member SHALL follow `unmatched`: `pro_rata` spreads it over fed members by the base-currency value of their matched revenue at the pinned block; `source` moves it to a bucket of the source that earned it; `hold` releases it.
 
 #### Scenario: Revenue from a matching pool
 - **WHEN** 3 of 8 USDC of a stake's revenue come from the USDC / NVDAc pool and the 20 % leg goes by origin to `position.mag7`
@@ -482,6 +559,13 @@ With `weights = "by_origin"`, an earmark whose origin pool's tokens include a me
 #### Scenario: Revenue from a pool with no matching vault
 - **WHEN** revenue arrives from a cbBTC / USDC pool, which matches no vault, and the NVDAc, GOOGLc and METAc vaults received matched revenue worth 6, 3 and 1 USDC
 - **THEN** that unmatched revenue is split 60 / 30 / 10 across those three vaults
+
+### Requirement: Shared policies pool their legs
+In a policy with several sources, the earmarks of every source in the round SHALL form the leg buckets together, and the by-origin `pro_rata` weights SHALL count the matched revenue of every source; only the `source` buckets SHALL be per source.
+
+#### Scenario: Unmatched revenue of one source in a shared policy
+- **WHEN** a stake whose pools match no vault shares a by-origin policy with stakes whose revenue matched the NVDAc and GOOGLc vaults in the round
+- **THEN** its unmatched revenue is spread over those two vaults by the other stakes' matched value; the same stake with an inline copy of the policy would carry it (`W6111`)
 
 ### Requirement: Pro-rata spread needs prices
 If any price needed for the pro-rata weights is unavailable, or every weight is zero, the unmatched revenue of that round SHALL carry over (`E6107` or `W6111`) instead of being spread. Set members that receive nothing in a round SHALL be listed as unfed (`W6110`).
@@ -505,7 +589,7 @@ Every bucket round SHALL satisfy `received = Σ moved + carried` in integer unit
 - **THEN** the state write fails and nothing is recorded
 
 ### Requirement: Recipient legs move only earmarked proceeds
-A recipient leg SHALL move only earmarked proceeds, never principal, as an exact transfer to the mandate-listed address after the outflow-cap check over the rolling period (per recipient and asset, in native units, counted from on-chain transfer logs, not local records). A leg over its cap, or for an asset without a cap, MUST carry with a reason. The plan SHALL print the recipient address in full.
+A recipient leg SHALL move only earmarked proceeds, never principal, as an exact transfer to the mandate-listed address within the outflow cap over the rolling period (per recipient and asset, in native units, counted from on-chain transfer logs, not local records). A leg over its cap MUST carry with a reason, and the gate SHALL check the cap again, against the logs at its own block, before each transfer is signed. The plan SHALL print the recipient address in full.
 
 #### Scenario: 10 % recipient leg
 - **WHEN** a policy has a third leg `{ share = bps(1000), to = recipient.savings, as = asset.usdc }` and 50 USDC of proceeds settle
@@ -519,6 +603,53 @@ A recipient leg SHALL move only earmarked proceeds, never principal, as an exact
 - **WHEN** the user plans from a fresh `--data-dir` after a cap was used up from another one
 - **THEN** the cap still counts the earlier transfers, because they are read from chain logs
 
+### Requirement: The cap bounds hpm's own payouts
+The outflow cap SHALL bound `hpm`’s own payouts against transfers observed up to the gate block. The sealed ERC-20 transfer calldata SHALL specify the exact amount for either holder. A Safe’s `SnapshotMaxSpend` check SHALL bound the batch’s net decrease per asset. An inflow within the batch can offset an outflow in that check. The next plan SHALL count transfers another process makes after the gate block.
+
+#### Scenario: Transfer by another process after the gate
+- **WHEN** a plan transfers 600 USDC under a 1,000 USDC cap whose window holds 300 USDC at the gate block, and another process sends the recipient 200 USDC after the gate block and before the transfer is included
+- **THEN** the transfer is included as approved, the window then holds 1,100 USDC, and the next plan counts all of it and admits no payout to that recipient while the window holds more than 1,000 USDC
+
+### Requirement: Recipient buckets are in one capped asset
+Every recipient bucket SHALL have the leg's `as` as its target, an ERC-20 asset the plan mandate caps for that recipient, so proceeds in any other asset, native ones included, SHALL be converted before they are paid. A recipient bucket whose observed total could not be read, or whose recipient and asset a hand-built mandate does not cap, MUST carry (`E6001`).
+
+#### Scenario: Native fees on a recipient leg
+- **WHEN** a recipient leg with `as = asset.usdc` receives WETH fees that arrive as native ETH
+- **THEN** the ETH is wrapped and swapped to USDC with the rest of the leg's bucket, and the transfer is checked against the USDC cap
+
+#### Scenario: Log read fails
+- **WHEN** the window's `Transfer` logs for a capped recipient cannot be read at the pinned block
+- **THEN** the recipient bucket carries with `E6001` and nothing is transferred
+
+### Requirement: Outflow caps count the whole plan
+The outflow-cap check SHALL test, against the plan mandate's one cap for the recipient's address and the bucket's ERC-20 asset, the sum of that token's `Transfer` logs from the holder to that address in the cap's window `(t − period_secs, t]` up to the pinned block, plus every payout to the same address and asset on that chain that the plan already admitted, from any policy, in canonical order (policy name, leg, bucket id), plus this payout.
+
+#### Scenario: Two policies paying one recipient
+- **WHEN** two inline policies each have a 300 USDC bucket for `recipient.savings`, whose cap is 1,000 USDC per period and whose logs already show 600 USDC
+- **THEN** the first bucket in canonical order is transferred and the second carries with a reason naming the cap
+
+#### Scenario: Transfer just outside the window
+- **WHEN** a recipient's cap is 1,000 USDC per 86,400 s and the holder sent it 900 USDC in a block 86,401 s before the pinned block
+- **THEN** that transfer is not counted and a 600 USDC bucket is transferred
+
+#### Scenario: Transfer lands between plan and gate
+- **WHEN** a plan admits a 600 USDC transfer under a 1,000 USDC cap whose window held 300 USDC, and another process sends the recipient 200 USDC before the transfer's gate
+- **THEN** the gate reads 500 USDC in the window, refuses the transfer with `E8102`, and the run stops before signing it
+
+### Requirement: Payouts are admitted after routing
+A payout SHALL be admitted against its cap after routing, at its exact amount: the bucket's inputs already in the leg's `as` plus the enforced minimums of its conversion swaps. A rejected payout SHALL carry its whole bucket, and the plan SHALL contain none of its conversion swaps, so its inputs stay spendable earmarks; no payout SHALL be split.
+
+#### Scenario: Converted payout over its cap
+- **WHEN** a recipient leg's bucket holds 30 USDC and AERO that routing converts to USDC with an enforced minimum of 80 USDC, the cap is 100 USDC per period, and the window holds nothing
+- **THEN** the exact payout is 110 USDC, over the cap, so the transfer is blocked with `E6103`, the plan holds no swap of that AERO, and the bucket's USDC and AERO earmarks stay spendable
+
+### Requirement: Admission finalizes payout intents before binding
+The planner SHALL route payout candidates even when they hold zero units of the target asset. Admission SHALL emit the final typed intent set and execution order. Binding and identity calculation SHALL use those outputs.
+
+#### Scenario: Payout funded entirely by conversion
+- **WHEN** a recipient bucket holds only AERO and routing converts it to USDC with an enforced minimum of 80 USDC under an unused cap of 100 USDC
+- **THEN** the final intent set includes one executable transfer of 80 USDC, ordered after its approval and swap, and the approved calldata and identities use that final transfer
+
 ### Requirement: Swap surplus stays with its destination
 Swap output above the enforced minimum SHALL be earmarked from the receipt as a residual earmark locked to the destination of the bucket that paid for the swap, and spent with that destination's next opened policy round.
 
@@ -526,16 +657,79 @@ Swap output above the enforced minimum SHALL be earmarked from the receipt as a 
 - **WHEN** a bucket's swap to AERO returns 3 AERO more than its enforced minimum
 - **THEN** the 3 AERO become a residual earmark locked to the same stake, and the next plan has no executable for it until the stake's next harvest round
 
+### Requirement: Swap surplus is measured per receipt and token
+Swap surplus SHALL be measured per receipt and output token, from the token's transfers to the holder whose sender is a swap's venue or one of its pools and that no harvest rule books, less the enforced minimums of every bucket that swapped into that token. When a step of the same executable that is neither a bucket's swap nor a harvest yields the output token, no surplus of that token SHALL be booked (requirement "Surplus is booked only from attributed swaps").
+
+#### Scenario: Two buckets share one output token
+- **WHEN** a Safe batch claims 5 AERO from a reward manager and swaps two stakes' buckets, with enforced minimums of 60 and 40 AERO, in one router call that delivers 110 AERO
+- **THEN** the claim's 5 AERO is not counted, the 10 AERO of surplus is split 6 and 4, and each part is a residual earmark of its stake with its own key
+
+### Requirement: Surplus is booked only from attributed swaps
+Surplus of a token SHALL be booked from a receipt only when every step of its executable that can deliver that token to the holder is a bucket's swap or a harvest. When a funding swap, or any other step that is neither a bucket's swap nor a harvest, delivers it, no surplus of that token SHALL be booked from that receipt.
+
+#### Scenario: Funding swap beside a bucket swap
+- **WHEN** one router call swaps a bucket into AERO with an enforced minimum of 100 AERO and, for a stake the plan creates, swaps USDC into 50 AERO outside any bucket, and the call delivers 150 AERO
+- **THEN** no AERO surplus is booked from that receipt, so none of the funding swap's 50 AERO is earmarked
+
+### Requirement: Pooled swap surplus is split by input
+The surplus of an output token SHALL be split over the buckets that swapped into it by their enforced minimums, then inside each bucket over its input assets by the swaps' enforced minimums (a native input counting as the wrapped token it is wrapped into), then over sources by input amount, each step with the remainder to the last entry in ascending order. Each part SHALL be a residual earmark of its own source, locked to its bucket's destination, under a key no other part of the receipt shares.
+
+#### Scenario: Three sources over two input assets
+- **WHEN** one bucket swaps two assets into AERO with enforced minimums of 70 and 30, the first asset's inputs being 3 units from the first source and 5 from the second, the second asset's 1 unit from the second source and 2 from the third, and 17 AERO of surplus settles
+- **THEN** the assets get 11 and 6, and the sources get 4 and 7 of the first part and 2 and 4 of the second, four residual earmarks
+
+#### Scenario: A source leaves after a pooled swap
+- **WHEN** two stakes share a policy, one position-leg bucket swaps 6 USDC of the first stake's earmarks and 4 USDC of the second's, the swap settles 10 units of surplus, and then the second stake drops its `compound` line
+- **THEN** settlement records residual earmarks of 6 and 4 units for the two stakes, both locked to the destination, and the next plan releases exactly the second stake's 4 units with `W6114`
+
 ### Requirement: Atomic holders spend simulated proceeds in the same batch
-On an atomic holder, a due harvest SHALL be simulated first as a preview at the pinned block (at most once per plan), and its proceeds, less a haircut equal to the mandate's slippage limit, MAY be spent in the same batch as projected bucket inputs, protected by revert on insufficient balance and the guard's floors. A shortfall found by the gate simulation SHALL abort the run before broadcast.
+On an atomic holder, a due harvest SHALL be simulated first as a preview at the pinned block (at most once per plan), and its proceeds, less a haircut equal to the mandate’s slippage limit, MAY be spent in that batch up to an inclusion-enforced lower bound per source, origin, asset and leg. Uncovered proceeds SHALL be available to consume through receipt-backed earmarks. A shortfall found by the gate simulation SHALL abort the run before broadcast.
 
 #### Scenario: Safe compounding batch
-- **WHEN** a harvest is due on a Safe
+- **WHEN** a harvest is due on a Safe and the producer enforces the projected input shares at inclusion
 - **THEN** one batch claims, swaps, increases and allocates, opened by the snapshot and closed by the guard
 
+### Requirement: Safe policy passes use frozen preview eligibility
+Each Safe policy pass after preview SHALL filter candidate sources to the successful preview set before computing their swap-batch share. An empty preview set SHALL keep the due set empty for that plan.
+
+#### Scenario: Repricing would add an unpreviewed harvest
+- **WHEN** two Safe sources have zero principal, rewards worth 100 and 40, harvest costs of 2 each and a fee-drag limit of 10%, the swap batch estimate of 6 makes only the first source due, and simulation reprices the swap batch to 2
+- **THEN** the first source is tested with the full batch cost of 2 and remains due. The second source stays unclaimed and contributes no projected bucket inputs
+
 ### Requirement: Projected proceeds settle into earmarks
-At settlement each receipt proceed SHALL be matched to its projected spend by source, origin and asset; every leg's earmark receives its projected part, recorded as spent, plus its share of the excess as a residual earmark, so every unit stays in the policy's earmarks.
+Settlement SHALL split each actual receipt proceed across the declared legs before applying executed projected debits. Debits SHALL match shares by source, origin, asset and leg in receipt log order. A share on a leg without a matching executed debit SHALL remain `Harvest`. A leg with executed projected debits SHALL record its own spent amount and retain each positive remainder as `Residual`.
 
 #### Scenario: Claim larger than projected
-- **WHEN** a Safe batch spent 99.5 AERO of projected emissions and the receipt shows 100.2 AERO
-- **THEN** the 0.7 AERO excess is split by the legs into residual earmarks and the projected 99.5 is recorded as spent
+- **WHEN** a Safe batch spent 99.5 AERO of projected emissions across all legs and their actual shares cover those debits out of the receipt’s 100.2 AERO
+- **THEN** spends sum to 99.5 AERO and the legs’ residuals sum to 0.7 AERO
+
+#### Scenario: One Safe payout is capped
+- **WHEN** a Safe harvest returns 100 units for an equal source and recipient split, the source spends its projected 50 units, and the recipient fails its payout cap
+- **THEN** settlement records 50 spent by the source and 50 unspent `Harvest` for the recipient
+
+### Requirement: Projected debits require per-leg coverage
+The plan SHALL spend projected credits only under enforced per-leg bounds. The gate SHALL refuse a batch whose simulated shares fall below its debits. If an included receipt still fails coverage, settlement SHALL atomically pause the run with the canonical receipt and its holds preserved.
+
+#### Scenario: Multiple planned debits share a packed router call
+- **WHEN** separate swaps spend projected inputs through commands in the same router call
+- **THEN** each debit has its own final intent, inner call and command reference, with each enforcing check before the packed call and the summed debits within each leg’s bound
+
+#### Scenario: A batch uses an attributed prefix check
+- **WHEN** a pinned producer’s attributed delivery is covered by an assertion against the opening snapshot
+- **THEN** the assertion executes after that producer and before every dependent debit, the snapshot remains available, and the final guard closes the batch
+
+#### Scenario: An artefact changes coverage without changing calldata
+- **WHEN** an approved Safe batch’s coverage evidence refers to a different command or producer, or omits a projected debit, with its transaction bytes unchanged
+- **THEN** apply rejects the altered coverage with `E8100` before signing
+
+#### Scenario: The producer can change the log partition
+- **WHEN** a producer guarantees two units in total but may emit two one-unit proceeds logs for an equal split
+- **THEN** the first leg has no enforceable one-unit credit. It waits for receipt-backed input, even if simulation produced one two-unit log
+
+#### Scenario: Canonical reconciliation remains unresolved
+- **WHEN** an included receipt fails per-leg reconciliation
+- **THEN** the durable reconciliation-required state retains its canonical receipt and reservations. Automatic recovery pauses with no rebroadcast, further writes on that holder and chain, or fabricated earmarks
+
+#### Scenario: A receipt has sufficient total proceeds but a leg falls short
+- **WHEN** a policy splits each of two one-unit receipt logs equally with remainder to the last leg, and the first leg has an executed projected debit of one unit
+- **THEN** settlement refuses the debit with `E7105` and leaves the records untouched

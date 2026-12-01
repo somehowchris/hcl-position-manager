@@ -1,6 +1,6 @@
 # 12 — Versioned Off-Chain Policy, Auto-Compounding & Yield-Directed Rebalancing Protocol
 
-> **Status:** Normative Architecture & Phased Implementation Specification (`ADR-027`, amended by `ADR-028` on 2026-11-30). §2 (compound grammar), §2.3 (distribution legs) and §2.4 (threshold trigger) are normative for DS-4 and DS-4b; sections marked **Deferred** or **Superseded** are not scheduled.
+> **Status:** Normative Architecture & Phased Implementation Specification (`ADR-027`, amended by `ADR-028` on 2026-11-30). §2 (compound grammar; since design revision 5 a position attaches its policy with a `compound` block), §2.3 (distribution legs) and §2.4 (threshold trigger) are normative for DS-4 and DS-4b; sections marked **Deferred** or **Superseded** are not scheduled.
 >
 > **Research Foundation:** [SOTA DeFi Auto-Compounding & Rebalancing Research](../research/sota-defi-autocompounding-and-rebalancing.md)
 >
@@ -57,12 +57,17 @@ workspace/
 Extends `SPEC-01 §2.1a` using `hcl-edit`'s native two-label syntax (`policy "<kind>" "<name>"`). **Schema 2.0.0 grammar (ADR-028, normative for DS-4 and DS-4b):**
 
 ```ebnf
-Policy       ::= "policy" "\"compound\"" Label "{"
-                   "version"      "=" SemVerString
-                   "risk_mandate" "=" MandateRef
-                   Scope  Trigger  { Distribute }
+Position     ::= "position" Label "{" … [ Compound ] "}"             (* SPEC-01 §2.1a; at most one compound block, E5038 *)
+Compound     ::= "compound" "{"
+                   ( "policy" "=" PolicyRef                         (* reference form: a policy shared by any number of positions *)
+                   | [ "version" "=" SemVerString ] PolicyBody )    (* inline form: this block's own policy; version default "1.0.0" *)
+                 "}"                                                (* reference form iff "policy" is set; both or neither is E5038 *)
+Policy       ::= "policy" "\"compound\"" Label "{"                 (* Label is an identifier, E2002; unique across policy kinds, E2001 *)
+                   "version" "=" SemVerString
+                   PolicyBody                                       (* lists no sources: positions attach it *)
                  "}"
-Scope        ::= "scope" "{" "positions" "=" "[" PositionOrSetRef { "," PositionOrSetRef } "]" "}"
+PolicyBody   ::= "risk_mandate" "=" MandateRef  Trigger  { Distribute }
+PolicyRef    ::= "policy" "." Ident                                 (* policy.revenue *)
 Trigger      ::= "trigger" "{" "mode" "=" "\"threshold_optimal\""
                                [ "max_fee_drag_bps"  "=" BpsExpr ]     (* default bps(500) *)
                                [ "min_interval_secs" "=" Int ]         (* default 0 *)
@@ -78,7 +83,7 @@ Distribute   ::= "distribute" "{"
                  "}"
 ```
 
-Only `policy "compound"` with `trigger { mode = "threshold_optimal" }` is accepted; other kinds and modes, and `basis = "accrued"`, are reserved (`E1212`). A position may be in the scope of at most one compound policy (`E5038`). The full strategy grammar and its semantics are [SPEC-01](01-hcl-language.md) §2.1a.
+Only `policy "compound"` with `trigger { mode = "threshold_optimal" }` is accepted; other kinds and modes, and `basis = "accrued"`, are reserved (`E1212`). A policy lists no sources: a position attaches one with a nested `compound` block (design revision 5, DD-48), either by reference, `compound { policy = policy.<label> }`, so one policy serves any number of positions and `for_each` instances, or inline, `compound { risk_mandate = …, trigger { … }, distribute { … } }`, for a one-off position. That position is the policy's **source**; an inline policy is named `position.<name>.compound`. A position has at most one `compound` block, and a block is in the reference form exactly when it sets `policy` (`policy` beside a body part, or an empty block, is `E5038`). A policy no position attaches compiles with the warning `W5048`. A strategy declares exactly one `risk_mandate`, which every policy names (`E5050`, design revision 5.1, DD-50), so one plan has one mandate. The full strategy grammar and its semantics are [SPEC-01](01-hcl-language.md) §2.1a.
 
 **Original `ADR-027` grammar (Deferred beyond the compound kind):**
 
@@ -90,16 +95,12 @@ PolicyBlock   ::= "policy" ("compound" | "rebalance" | "clmm_range" | "health_gu
 
 ### 2.1 Reference Composition (staked AERO, 80 / 20 by origin)
 
-The policy block of the desired-state example 04 (`examples/desired-state/04-saero-revenue-split.hcl`): three staked-AERO positions whose revenue goes 80 % back into the stake that earned it and 20 % across a set of seven tokenized-stock vault positions, chosen by the pool each unit of revenue came from.
+The policy block of the desired-state example 04 (`examples/desired-state/04-saero-revenue-split.hcl`): three staked-AERO positions whose revenue goes 80 % back into the stake that earned it and 20 % across a set of seven tokenized-stock vault positions, chosen by the pool each unit of revenue came from. Each stake attaches the policy with `compound { policy = policy.revenue }`, so the three stakes are its sources.
 
 ```hcl
 policy "compound" "revenue" {
   version      = "1.0.0"
   risk_mandate = risk_mandate.guard
-
-  scope {
-    positions = [position.stake_nvda, position.stake_stocks, position.stake_majors]
-  }
 
   trigger {
     mode = "threshold_optimal"          # act only when the revenue outweighs gas and swap costs
@@ -121,18 +122,27 @@ policy "compound" "revenue" {
     unmatched = "pro_rata"              # or "source" to compound it instead
   }
 }
+
+position "stake_nvda" {
+  type       = aero.stake
+  chain      = "base"
+  term       = "max"
+  allocation = [{ pool = aero.pool.usdc_nvdac, share = bps(10000) }]
+
+  compound { policy = policy.revenue }  # stake_stocks and stake_majors attach it the same way
+}
 ```
 
 ### 2.2 Stage-1 Static Diagnostics (`E5020`–`W5027`)
 
-> Only `E5023` is implemented by `ADR-028`; `E5020`–`E5022`, `E5024`–`E5026` and `W5027` stay reserved. Desired-state policy codes `E5030`–`E5047` are listed in [SPEC-01](01-hcl-language.md) §8.3.1.
+> Only `E5023` is implemented by `ADR-028`; `E5020`–`E5022`, `E5024`–`E5026` and `W5027` stay reserved. Desired-state policy codes `E5030`–`E5050` are listed in [SPEC-01](01-hcl-language.md) §8.3.1.
 
 | Code | Condition Enforced at Stage 1 (`hpm check`) |
 |---|---|
 | **`E5020`** | `sum(target_weights) != bps(10000)` |
 | **`E5021`** | `policy.routing.max_slippage_bps > risk_mandate.max_slippage_bps` |
 | **`E5022`** | `policy.guards.min_health_factor_bps < risk_mandate.health.intermediate_floor_bps()` |
-| **`E5023`** | Scoped position's chain or protocol is outside `risk_mandate.{chains,protocols}` |
+| **`E5023`** | A policy source's chain or protocol is outside `risk_mandate.{chains,protocols}` |
 | **`E5024`** | `forbid_principal_sell = true` combined with sell-requiring `threshold_swap` mode |
 | **`E5025`** | Any `target_weights[p] > max_concentration_bps[p]` or `sum(max_concentration_bps) < bps(10000)` |
 | **`E5026`** | `policies/manifest.toml` or `hpm.lock.toml` SHA-256 mismatch |
@@ -142,14 +152,14 @@ policy "compound" "revenue" {
 
 ### 2.3 Distribution Legs
 
-Legs' shares are positive and sum to 10 000 (`E5030`); destinations are distinct (`E5037`). Destinations: `"source"` (the scoped position that earned the proceed; it must declare `increase` and `absorbs`, `E5033`), a position, a position set (weights `"equal"`, explicit (sum 10 000, `E5040`; members only, `E5044`) or `"by_origin"` (`E5034`)), a `recipient` (listed in the mandate, `E5031`, with an outflow cap, `E5035`), or `"hold"` with `as` (`E5036`). No `distribute` block means one leg `{ share = bps(10000), to = "source" }` (the old `reinvest_target` is the one-leg case).
+Legs' shares are positive and sum to 10 000 (`E5030`); destinations are distinct (`E5037`). Destinations: `"source"` (the source that earned the proceed; every source must declare `increase` and `absorbs`, `E5033`, as for `unmatched = "source"`), a position, a position set (weights `"equal"`, explicit (sum 10 000, `E5040`; members only, `E5044`) or `"by_origin"` (`E5034`; every member absorbs one asset, so a pair-absorbing member is refused)), a `recipient` (listed in the mandate, `E5031`, through a leg whose `as`, required, `E5036`, is an ERC-20 asset the mandate caps for it, `E5035`), or `"hold"` with `as` (`E5036`). No `distribute` block means one leg `{ share = bps(10000), to = "source" }` (the old `reinvest_target` is the one-leg case). Every destination other than `"source"`, and `as`, must lie on each source's chain (`E5033`, `E5036`, at that source's `compound` block), so a policy with such a leg is shared only by sources on one chain. Sharing a policy shares its legs, mandate and trigger; the harvest decision, the last-harvest time and the `"source"` buckets are per source, while the other leg buckets and the by-origin `pro_rata` weights pool the earmarks of every source in the round.
 
-- **By origin.** A proceed with origin pool `o` is split equally over the destinations whose absorbed asset is one of `o`'s tokens. Unmatched revenue follows `unmatched`: `"pro_rata"` (default) spreads it by the base-currency value, at the pinned block, of the matched revenue each fed destination receives in the round, and carries it if a needed price is unavailable or every weight is zero (*owner-confirmed 2026-11-30*: design DD-09, the D3 assumption); `"source"` returns it to the source leg; `"hold"` releases it to free inventory.
-- **Split point.** At settlement each proceed is split across legs by `split_exact_u128` in declaration order, remainder to the last leg; per leg, buckets follow the canonical order of design §5.4.2 (DD-10). The split needs no price, so it is exact and replayable.
+- **By origin.** A proceed with origin pool `o` is split equally over the destinations whose absorbed asset is one of `o`'s tokens. Unmatched revenue follows `unmatched`: `"pro_rata"` (default) spreads it by the base-currency value, at the pinned block, of the matched revenue each fed destination receives in the round, and carries it if a needed price is unavailable or every weight is zero (*owner-confirmed 2026-11-30*: design DD-09, the D3 assumption); `"source"` returns it to the source that earned it (a per-source bucket even without a `"source"` leg); `"hold"` releases it to free inventory. In a shared policy the matched revenue of every source counts, so a source whose pools match no destination is spread by the other sources' matched value.
+- **Split point.** At settlement each proceed is split across legs by `split_exact_u128` in declaration order, remainder to the last leg; per leg, buckets follow the canonical order of design §5.4.2 (DD-10). The split needs no price, so it is exact and replayable. For a Safe, debit each executed projected spend from its own leg’s actual shares in log order. A leg with no executed debit keeps its share as `Harvest`. A spent leg’s excess becomes `Residual`.
 - **Dust.** A bucket below `min` or below the economic minimum carries (`W6111`).
-- **Recipients.** Addresses are EIP-55 checksummed; caps are per (recipient, asset) in native units over a rolling period (DD-27), counted from on-chain transfer logs; a leg moves only earmarked proceeds; the plan prints the full address; the first transfer to an address needs explicit acceptance; changing it changes the intent id.
-- **Rounds.** A policy round opens only on a due harvest or unspent harvest earmarks; residual earmarks (swap surplus, a Safe's excess over its projection) ride only in an opened round, so the plan after apply is empty (`INV-DS-04`).
-- **Policy edits.** Changed legs re-split unspent earmarks; a removed policy or source releases them (`W6114`).
+- **Recipients.** Addresses are EIP-55 checksummed; caps are per (recipient, asset) in native units over a rolling period (DD-27): at most one per recipient and asset (`E2001`), a period of at least one second (`E5049`), one recipient name per (chain, address) (`E2001`), ERC-20 assets only (a native cap or a native `as` on a recipient leg is `E1212`, reserved). Every recipient leg declares `as`, so every recipient bucket is one capped ERC-20 asset and native proceeds are converted first. The check runs after routing, at each payout's exact amount (its inputs already in `as` plus its conversion swaps' enforced minimums; a rejected payout carries its whole bucket, and its conversion is dropped), and counts the token's `Transfer(holder → recipient)` logs in the window `(t − period_secs, t]` plus every payout to the same (chain, recipient, asset) that the plan already admitted from any policy, against the plan mandate's cap; the gate checks it again before each transfer is signed, so the cap bounds `hpm`'s own payouts against the transfers observed up to the gate block (one another process makes after it is counted by the next plan); a bucket without a readable total carries; a leg moves only earmarked proceeds; the plan prints the full address; the first transfer to an address needs explicit acceptance; changing it changes the intent id. Admission produces the final transfer used for binding and hashing, including a payout entirely funded by conversion. The sealed ERC-20 transfer calldata fixes the amount. The Safe guard separately bounds the per-asset net balance decrease of the batch.
+- **Rounds.** A policy round opens per (policy, chain), only on a due harvest or Spendable harvest earmarks on that chain; residual earmarks (swap surplus, the excess on a Safe leg with executed projected spend) ride only in an opened round on their chain. A carried Harvest share can open a later round once it reaches Spendable. Subsequent Safe policy passes use only sources that finished the first pinned preview, including after gas repricing. Swap surplus is measured per receipt and output token (one router call can serve several buckets), booked only when every step of the receipt's executable that can deliver the token is a bucket's swap or a harvest (whose yield rules book its own transfers), and split over the buckets by their enforced minimums, then over each bucket's inputs (by the swaps' minimums across input assets, then by input amount across sources), so each residual earmark has one source.
+- **Policy edits.** Changed legs re-split unspent earmarks; a removed policy, or a source that is removed or no longer attaches the policy, releases them (`W6114`; a detached source releases only its own, and a release wins over a re-split). Moving a source between the inline and the reference form changes its policy's name, so its unspent earmarks are released too; compounding resumes at the next harvest.
 - **Basis.** `"realised"` only; `"accrued"` is reserved (`E1212`).
 
 #### Requirement: `POL-001` Exact Receipt Split Across Legs
@@ -162,10 +172,10 @@ Each realised proceed SHALL be split across the policy's legs at settlement in i
 
 ### 2.4 Threshold Trigger
 
-Per scoped position: `accrued` = Σ value of the provider's harvest estimates, `principal` = Σ value of its valuation holdings, `cost` = gas price × (harvest gas + gas of the source leg's actions + share of the swap batch) + L1 fee, counting both rounds on an EOA. Harvest is due iff `accrued > 0` **and** `accrued² ≥ cost · (2 · principal + cost)` **and** `cost · 10⁴ ≤ accrued · max_fee_drag_bps` **and** `now − last_harvest ≥ min_interval_secs`, where `now` is the pinned block's timestamp. Unpriced estimate tokens count as zero. Gas comes from provider `gas_hint`s, then from simulation, at most two passes (DD-28). The rule is the optimum $\sqrt{2GP + G^2}$ of the fixed-cost compounding problem and needs no APR; it replaces the discrete APR optimiser (*owner-confirmed 2026-11-30*: design DD-08).
+Per source: `accrued` = Σ value of the provider's harvest estimates, `principal` = Σ value of its valuation holdings, `cost` = gas price × (harvest gas + gas of the source leg's actions + `⌈swap batch gas / n_due⌉`) + L1 fee on the source's chain, counting both rounds on an EOA. Harvest is due iff `accrued > 0` **and** `accrued² ≥ cost · (2 · principal + cost)` **and** `cost · 10⁴ ≤ accrued · max_fee_drag_bps` **and** `now − last_harvest ≥ min_interval_secs`, where `now` is the pinned block's timestamp and `last_harvest` is the source's newest harvest earmark of any policy. Unpriced estimate tokens count as zero. Gas comes from provider `gas_hint`s, then from simulation, at most two passes (DD-28). The rule is the optimum $\sqrt{2GP + G^2}$ of the fixed-cost compounding problem and needs no APR; it replaces the discrete APR optimiser (*owner-confirmed 2026-11-30*: design DD-08). The sources of a shared policy are decided one by one. `n_due` is computed per chain from the candidates (sources of every policy whose harvest can run in this plan, that is, whose position the diff blocks for nothing but `E6103`, with `accrued > 0` and the interval passed; a harvest a later stage removes, the Safe preview included, re-runs the decision without it, and only a source due in that decision spends its preview's projected proceeds): every candidate is tested at `n_due` = the number of candidates, failing ones are dropped, and the test repeats until none fails, so every due source pays for its share of the batch. The due harvests of every source of every policy on a chain are planned in the same rounds.
 
 #### Requirement: `POL-002` Threshold Harvest Rule
-A `threshold_optimal` compound policy SHALL mark a scoped position's harvest due only when `accrued > 0`, `accrued² ≥ cost · (2 · principal + cost)`, the fee drag is within `max_fee_drag_bps` and `min_interval_secs` has passed, all evaluated on values observed at the pinned block.
+A `threshold_optimal` compound policy SHALL mark a source's harvest due only when `accrued > 0`, `accrued² ≥ cost · (2 · principal + cost)`, the fee drag is within `max_fee_drag_bps` and `min_interval_secs` has passed, all evaluated on values observed at the pinned block.
 
 ##### Scenario: Below the threshold
 - **GIVEN** a staked position whose accrued rewards are worth 3 USDC, principal 10 000 USDC and harvest cost 0.10 USDC
@@ -176,7 +186,7 @@ A `threshold_optimal` compound policy SHALL mark a scoped position's harvest due
 
 ## 3. Pass 0.5 Piggyback Admission & 500-Position Chunking (`hpm-flow` + `hpm-sim`)
 
-> **Superseded by ADR-028 and ADR-029.** Standalone Weiroll and Multicall3 are no longer execution targets. Compounding is one guarded batch on a Safe (claim proceeds simulated once at the pinned block, less a slippage haircut, are spent as `GuardBatch` credits, and the receipt's excess is earmarked at settlement) and two rounds on an EOA (claim, then swap and add from earmarks). Pass 0.5 admission and fleet chunking are not scheduled.
+> **Superseded by ADR-028 and ADR-029.** The EOA settles harvests before spending their proceeds in a later round. A Safe can fund the same guarded batch with projected harvest shares that have inclusion-enforced per-leg coverage and a slippage haircut. Uncovered proceeds wait for receipt-backed earmarks.
 
 1. **Wave-0 Piggyback Admission (Pass 0.5, before Passes 1–5):**
    - Evaluates eligible pending claims against the post-base-trade `PoolStateOverlay` via `ConvexRouter::estimate_marginal_route_cost` (eliminating shared-pool double-quoting `FC-05`) and Lambert $W_0$ piggyback threshold $R^*_{\text{piggyback}}$.
@@ -253,7 +263,7 @@ Preserve stateless zero-storage `STATICCALL` architecture while adding four targ
 
 ## Appendix A. Original Reference Composition (Deferred to DS-6, allocation policy)
 
-The `ADR-027` composition below (`10%` Aero CL / `50%` Morpho / `40%` Moonwell + Aave, hybrid trigger, waterfill reinvestment) is kept for reference. Its trigger modes, `economics`, `routing`, `guards` and `fallback` blocks are not part of the schema-2.0.0 grammar and arrive, if at all, with the allocation policy in DS-6.
+The `ADR-027` composition below (`10%` Aero CL / `50%` Morpho / `40%` Moonwell + Aave, hybrid trigger, waterfill reinvestment) is kept for reference. Its trigger modes, `scope`, `economics`, `routing`, `guards` and `fallback` blocks are not part of the schema-2.0.0 grammar and arrive, if at all, with the allocation policy in DS-6.
 
 ```hcl
 policy "compound" "base_stable_autocompound" {

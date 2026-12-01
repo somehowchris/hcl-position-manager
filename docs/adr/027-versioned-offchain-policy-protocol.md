@@ -36,4 +36,4 @@ Extend `ADR-025`'s SHA-256 content-addressed `.hcl` module architecture into a *
 5. **Layer 4 custody tiers.** Tier 0 stays: `hpm apply --unsigned-out` exports the next envelope with its gate certificate. Tier 1 (Makina leaves) moves to ADR-029 (DS-2b). Tier 2 (`hpm export-policy`, `hpm watch`, `hpm daemon`) is deferred.
 6. **Guard v2 checks** are added only where ADR-029's enforcement table needs them; none is needed through DS-4b. Each addition is a new CREATE2 deployment and codehash pin.
 7. **Identities.** `policies/manifest.toml`, `hpm.lock.toml` and `PolicyEvalId` are deferred. `PolicyId = H("hpm.dev/v2/policy", name, version, legs)` enters the intent id, and the plan artefact's pinned blocks make an evaluation replayable.
-8. **Diagnostics.** Of `E5020`–`W5027` only `E5023` is implemented; the rest stay reserved. New policy and distribution codes are `E5030`–`E5047`.
+8. **Diagnostics.** Of `E5020`–`W5027` only `E5023` is implemented; the rest stay reserved. New policy and distribution codes are `E5030`–`E5050`.
