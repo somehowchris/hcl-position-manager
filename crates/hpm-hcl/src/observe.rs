@@ -21,19 +21,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, B256, Bytes, U256, b256, keccak256};
 use hpm_domain::{
-    AssetId, AssetKind, BlockRef, Bps, Chain, ContractId, DiagCode, MetamorphicPolicy,
-    ResourceAddress, ResourceTypeRef, UnavailableReason,
+    AssetId, AssetKind, BlockRef, Bps, Chain, DiagCode, MetamorphicPolicy, ResourceAddress,
+    ResourceTypeRef, UnavailableReason,
 };
 use hpm_execution_ir::model::{
     AbiScalar, AbiShape, AbiValue, AbsorbTarget, AccountDecl, AttrKind, AttrName, AttrValue,
     BindingIdentity, CodeIdentity, DesiredResource, DesiredState, Holding, IdentityKind,
-    NftCustody, Observed, ObservedAttr, OperatorScan, PrecompileClass, ReadBatch, ReadCall,
-    ReadCallId, ReadEntry, ReadKind, ReadOutcome, ReadResult, ReadValues, ResourceObservation,
-    StateSnapshot, TokenStandard, TransitionKey,
+    NftCustody, Observed, ObservedAttr, ObservedState, OperatorScan, PrecompileClass, ReadBatch,
+    ReadCall, ReadCallId, ReadEntry, ReadKind, ReadOutcome, ReadResult, ReadValues,
+    ResourceObservation, StateSnapshot, TokenStandard, TransitionKey,
 };
 use hpm_registry::{
+    COMPOUND_UNITROLLER_IMPL_SLOT, COMPTROLLER_IMPL_SELECTOR, EIP1967_BEACON_SLOT,
+    EIP1967_IMPLEMENTATION_SLOT, FACET_ADDRESS_SELECTOR, IMPLEMENTATION_SELECTOR,
+    LiveContractObservation, MutableProxyPolicy, ObservedDiamondFacet, ProxyVerificationMode,
     extract_eip1167_clone_target, extract_eip7702_delegate, scan_evm_bytecode_for_selfdestruct,
     verify::{NATIVE_PRECOMPILE_CODE, PrecompileClass as RegistryPrecompileClass},
+    verify_live_contract,
 };
 
 use crate::abi_shape::decode_outputs;
@@ -182,6 +186,7 @@ pub struct ObservationSession<'a> {
     allowances: BTreeMap<(Chain, Address, Address, Address), Observed<U256>>,
     nft_approvals: BTreeMap<(Chain, Address, U256), Observed<Address>>,
     code: BTreeMap<(Chain, Address), CodeIdentity>,
+    verified_pins: BTreeMap<VerifiedPinKey, CodeIdentity>,
     nft_custody: BTreeMap<(Chain, Address, U256), NftCustody>,
     custody_states: Vec<CustodyState>,
     tail_requests: BTreeMap<Chain, TailChainRequests>,
@@ -222,9 +227,8 @@ struct PendingReadEntry {
     instance_idx: usize,
     read_idx: usize,
     target: Address,
+    requirement: PinRequirement,
     eth_call_id: ReadCallId,
-    code_call_id: Option<ReadCallId>,
-    impl_check: Option<(Address, ContractId, ReadCallId)>,
 }
 
 #[derive(Debug)]
@@ -309,7 +313,6 @@ impl<'a> ObservationSession<'a> {
 
         let mut chain_set: BTreeSet<Chain> = owned_blocks.keys().copied().collect();
         let mut instances = Vec::with_capacity(strategy.desired.resources.len());
-        let mut code = BTreeMap::new();
 
         for (addr, desired) in &strategy.desired.resources {
             if !owned_blocks.contains_key(&desired.chain) {
@@ -318,9 +321,7 @@ impl<'a> ObservationSession<'a> {
                 });
             }
             chain_set.insert(desired.chain);
-            instances.push(build_instance_state(
-                strategy, records, addr, desired, &mut code,
-            )?);
+            instances.push(build_instance_state(strategy, records, addr, desired)?);
         }
 
         let mut ordered_chains: Vec<Chain> = chain_set.into_iter().collect();
@@ -340,7 +341,8 @@ impl<'a> ObservationSession<'a> {
             balances: BTreeMap::new(),
             allowances: BTreeMap::new(),
             nft_approvals: BTreeMap::new(),
-            code,
+            code: BTreeMap::new(),
+            verified_pins: BTreeMap::new(),
             nft_custody: BTreeMap::new(),
             custody_states: Vec::new(),
             tail_requests: BTreeMap::new(),
@@ -576,15 +578,15 @@ impl<'a> ObservationSession<'a> {
         let read_values = ReadValues::from(copy_read_map(&inst.resolved_reads));
         let scope = make_observe_scope(inst, block, self.max_slippage_bps, &read_values, None);
 
-        let prepared = prepare_provider_call(
+        let (target, eth_call) = match prepare_provider_eth_call(
             &read_spec.call,
             inst.provider,
             chain,
             &scope,
             &read_values,
             None,
-        );
-        match prepared {
+        ) {
+            Ok(pair) => pair,
             Err(reason) => {
                 inst.remaining_reads.retain(|&idx| idx != read_idx);
                 inst.resolved_reads.insert(
@@ -592,45 +594,65 @@ impl<'a> ObservationSession<'a> {
                     ReadEntry::Single(Observed::Unavailable(reason)),
                 );
                 *resolved_inline = true;
+                return;
             }
-            Ok(prep) => {
+        };
+
+        let requirement = match resolve_pin_requirement(
+            &read_spec.call,
+            inst.provider,
+            chain,
+            target,
+            &scope,
+            &inst.read_call_ids,
+        ) {
+            Ok(req) => req,
+            Err(reason) => {
                 inst.remaining_reads.retain(|&idx| idx != read_idx);
-                inst.read_call_ids
-                    .insert(String::from(read_spec.name.as_str()), prep.eth_call.id);
-
-                if !self.answered.contains_key(&prep.eth_call.id) {
-                    batch_calls.entry(prep.eth_call.id).or_insert(prep.eth_call);
-                }
-                let code_call_id = if let Some(code_call) = prep.code_call {
-                    let id = code_call.id;
-                    if !self.answered.contains_key(&id) {
-                        batch_calls.entry(id).or_insert(code_call);
-                    }
-                    Some(id)
-                } else {
-                    None
-                };
-                let impl_check =
-                    if let Some((impl_addr, impl_id, impl_code_call)) = prep.impl_code_call {
-                        let id = impl_code_call.id;
-                        if !self.answered.contains_key(&id) {
-                            batch_calls.entry(id).or_insert(impl_code_call);
-                        }
-                        Some((impl_addr, impl_id, id))
-                    } else {
-                        None
-                    };
-
-                entries.push(PendingReadEntry {
-                    instance_idx: inst_idx,
-                    read_idx,
-                    target: prep.target,
-                    eth_call_id: prep.eth_call_id,
-                    code_call_id,
-                    impl_check,
-                });
+                inst.resolved_reads.insert(
+                    String::from(read_spec.name.as_str()),
+                    ReadEntry::Single(Observed::Unavailable(reason)),
+                );
+                *resolved_inline = true;
+                return;
             }
+        };
+
+        let pin_key = VerifiedPinKey::new(block, target, copy_pin_requirement(&requirement));
+        if !self.verified_pins.contains_key(&pin_key)
+            && !enqueue_pin_reads_or_record(
+                block,
+                target,
+                &requirement,
+                inst.provider,
+                &self.answered,
+                self.metamorphic,
+                &mut self.verified_pins,
+                Some(&mut self.code),
+                batch_calls,
+            )
+        {
+            inst.remaining_reads.retain(|&idx| idx != read_idx);
+            inst.resolved_reads.insert(
+                String::from(read_spec.name.as_str()),
+                ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
+            );
+            *resolved_inline = true;
+            return;
         }
+
+        let eth_call_id = eth_call.id;
+        if !self.answered.contains_key(&eth_call_id) {
+            batch_calls.entry(eth_call_id).or_insert(eth_call);
+        }
+
+        entries.push(PendingReadEntry {
+            instance_idx: inst_idx,
+            read_idx,
+            target,
+            requirement,
+            eth_call_id,
+        });
     }
 
     fn apply_read_entries(&mut self, chain: Chain, entries: &[PendingReadEntry]) {
@@ -645,32 +667,49 @@ impl<'a> ObservationSession<'a> {
                 continue;
             };
 
-            let read_values = ReadValues::from(copy_read_map(&inst.resolved_reads));
-            let scope = make_observe_scope(inst, &block, self.max_slippage_bps, &read_values, None);
-
-            // Step 1: Verify code pin if dynamic target.
-            let pin_ok = verify_call_pin(
-                &read_spec.call,
-                inst.provider,
-                chain,
+            let pin_key = VerifiedPinKey::new(
+                &block,
                 entry.target,
-                entry.code_call_id,
-                entry.impl_check.as_ref(),
-                &self.answered,
-                &scope,
-                &inst.read_call_ids,
-                self.metamorphic,
-                &mut self.code,
+                copy_pin_requirement(&entry.requirement),
             );
-            if !pin_ok {
-                inst.resolved_reads.insert(
-                    String::from(read_spec.name.as_str()),
-                    ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
-                );
-                continue;
+            if !self.verified_pins.contains_key(&pin_key) {
+                match evaluate_pin_step(
+                    &entry.requirement,
+                    inst.provider,
+                    chain,
+                    entry.target,
+                    &self.answered,
+                    self.metamorphic,
+                ) {
+                    PinStepOutcome::NeedReads(_) => {
+                        // Awaiting follow-up proxy implementation/beacon/facet code batch.
+                        continue;
+                    }
+                    PinStepOutcome::Failed => {
+                        inst.remaining_reads.retain(|&idx| idx != entry.read_idx);
+                        inst.resolved_reads.insert(
+                            String::from(read_spec.name.as_str()),
+                            ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
+                        );
+                        continue;
+                    }
+                    PinStepOutcome::Verified(verified) => {
+                        record_verified_pin(
+                            &block,
+                            entry.target,
+                            &entry.requirement,
+                            *verified,
+                            &mut self.verified_pins,
+                            Some(&mut self.code),
+                        );
+                    }
+                }
             }
 
-            // Step 2: Decode eth_call return data strictly via abi_shape::decode_outputs.
+            // Pin verified at this block: accept and decode the eth_call return data.
+            inst.remaining_reads.retain(|&idx| idx != entry.read_idx);
+            inst.read_call_ids
+                .insert(String::from(read_spec.name.as_str()), entry.eth_call_id);
             let decoded =
                 decode_call_outcome(self.answered.get(&entry.eth_call_id), &read_spec.call.call);
             inst.resolved_reads.insert(
@@ -1268,12 +1307,83 @@ impl<'a> ObservationSession<'a> {
 // Shared crate-internal helpers reused by resolve.rs, bind.rs, and import.rs
 // ============================================================================
 
-pub(crate) struct PreparedCall {
-    pub target: Address,
-    pub eth_call_id: ReadCallId,
-    pub eth_call: ReadCall,
-    pub code_call: Option<ReadCall>,
-    pub impl_code_call: Option<(Address, ContractId, ReadCall)>,
+/// Concrete, evaluated code-pin requirement for a single call target at a pinned block.
+///
+/// Keying verified evidence by `(block, address, PinRequirement)` ensures a weaker observation
+/// (e.g., `observed()`) can never satisfy a stronger call-site pin (e.g., `clone_of(...)`,
+/// `manifest(...)`, `attested_by(...)`, or `precompile("b20")`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PinRequirement {
+    /// Target must match manifest contract id (including its live proxy/impl rules).
+    Manifest(String),
+    /// Target must be a 45-byte EIP-1167 minimal proxy of manifest contract `impl_id`,
+    /// and `impl_id` must pass live manifest + proxy verification.
+    CloneOf {
+        impl_address: Address,
+        impl_id: String,
+    },
+    /// Target must hold clean live bytecode and be attested by manifest-verified read `by`.
+    AttestedBy { by: ReadCallId },
+    /// Target must be a Base B20 native precompile holding exact `0xef` code.
+    B20,
+    /// Target must hold clean live bytecode (commits `CodeIdentity::Observed(keccak256(code))`).
+    Observed,
+}
+
+/// Verified code-pin cache key scoped to `(block, address, PinRequirement)`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct VerifiedPinKey {
+    pub chain: Chain,
+    pub number: u64,
+    pub hash: B256,
+    pub address: Address,
+    pub requirement: PinRequirement,
+}
+
+impl VerifiedPinKey {
+    pub(crate) const fn new(
+        block: &BlockRef,
+        address: Address,
+        requirement: PinRequirement,
+    ) -> Self {
+        Self {
+            chain: block.chain,
+            number: block.number,
+            hash: block.hash,
+            address,
+            requirement,
+        }
+    }
+
+    pub(crate) fn matches_block_and_address(&self, block: &BlockRef, address: Address) -> bool {
+        self.chain == block.chain
+            && self.number == block.number
+            && self.hash == block.hash
+            && self.address == address
+    }
+}
+
+/// Verified code identity produced by [`evaluate_pin_step`].
+#[derive(Debug)]
+pub(crate) enum VerifiedPinOutcome {
+    Single(CodeIdentity),
+    Clone {
+        clone: CodeIdentity,
+        impl_address: Address,
+        impl_id: String,
+        impl_identity: CodeIdentity,
+    },
+}
+
+/// Result of advancing live code-pin verification by one sans-IO step.
+#[derive(Debug)]
+pub(crate) enum PinStepOutcome {
+    /// Additional pinned RPC reads required before verification can complete.
+    NeedReads(Vec<ReadCall>),
+    /// Code pin (including live proxy/implementation checks) verified cleanly.
+    Verified(Box<VerifiedPinOutcome>),
+    /// Code pin failed (mismatch, tampered proxy/impl, missing/reverted read, or unsafe code).
+    Failed,
 }
 
 fn build_instance_state<'a>(
@@ -1281,7 +1391,6 @@ fn build_instance_state<'a>(
     records: &'a StateSnapshot,
     addr: &'a ResourceAddress,
     desired: &'a DesiredResource,
-    code: &mut BTreeMap<(Chain, Address), CodeIdentity>,
 ) -> Result<InstanceState<'a>, ObserveError> {
     let Some(provider) = strategy
         .providers
@@ -1323,7 +1432,6 @@ fn build_instance_state<'a>(
 
     let attrs = desired_attrs_to_recipe(&desired.attrs);
     let (contracts, deployments) = build_contract_maps(provider, desired.chain);
-    record_static_manifest_pins(provider, desired.chain, code);
     let remaining_reads = (0..obs_recipe.reads.len()).collect();
 
     Ok(InstanceState {
@@ -1442,22 +1550,22 @@ pub(crate) const fn is_native_asset(asset: AssetId) -> bool {
     matches!(asset.kind, AssetKind::Native)
 }
 
-pub(crate) fn prepare_provider_call(
+pub(crate) fn resolve_call_target_address(
     call: &ProviderCall,
     provider: &CompiledProvider,
     chain: Chain,
     scope: &Scope<'_>,
     reads: &ReadValues,
     var_failures: Option<&BTreeMap<String, UnavailableReason>>,
-) -> Result<PreparedCall, UnavailableReason> {
-    let target = if let Some(target_expr) = &call.target {
+) -> Result<Address, UnavailableReason> {
+    if let Some(target_expr) = &call.target {
         match eval(target_expr, scope) {
-            Ok(RecipeValue::Address(addr)) => addr,
+            Ok(RecipeValue::Address(addr)) => Ok(addr),
             Ok(RecipeValue::Asset(asset)) => {
-                asset_address(asset).ok_or(UnavailableReason::ViewCallReverted)?
+                asset_address(asset).ok_or(UnavailableReason::ViewCallReverted)
             }
-            Ok(_) => return Err(UnavailableReason::ViewCallReverted),
-            Err(err) => return Err(recipe_error_to_unavailable(&err, reads, None, var_failures)),
+            Ok(_) => Err(UnavailableReason::ViewCallReverted),
+            Err(err) => Err(recipe_error_to_unavailable(&err, reads, None, var_failures)),
         }
     } else {
         let resolved = provider
@@ -1465,38 +1573,87 @@ pub(crate) fn prepare_provider_call(
             .resolve(call.namespace.as_str(), chain, call.call.span)
             .map_err(|_| UnavailableReason::MissingWitness)?;
         match resolved {
-            CallNamespace::Contract(contract) => contract.address,
-            CallNamespace::Interface { .. } => return Err(UnavailableReason::MissingWitness),
+            CallNamespace::Contract(contract) => Ok(contract.address),
+            CallNamespace::Interface { .. } => Err(UnavailableReason::MissingWitness),
         }
-    };
+    }
+}
 
+pub(crate) fn prepare_provider_eth_call(
+    call: &ProviderCall,
+    provider: &CompiledProvider,
+    chain: Chain,
+    scope: &Scope<'_>,
+    reads: &ReadValues,
+    var_failures: Option<&BTreeMap<String, UnavailableReason>>,
+) -> Result<(Address, ReadCall), UnavailableReason> {
+    let target = resolve_call_target_address(call, provider, chain, scope, reads, var_failures)?;
     let calldata = match eval(&call.call, scope) {
         Ok(RecipeValue::Call(bytes)) => bytes,
         Ok(_) => return Err(UnavailableReason::ViewCallReverted),
         Err(err) => return Err(recipe_error_to_unavailable(&err, reads, None, var_failures)),
     };
-
     let eth_call = ReadCall::new(chain, ReadKind::EthCall { target, calldata });
-    let eth_call_id = eth_call.id;
+    Ok((target, eth_call))
+}
 
-    let code_call = call
-        .target
-        .is_some()
-        .then(|| ReadCall::new(chain, ReadKind::Code { address: target }));
+pub(crate) fn prepare_call_and_pin(
+    call: &ProviderCall,
+    provider: &CompiledProvider,
+    chain: Chain,
+    scope: &Scope<'_>,
+    reads: &ReadValues,
+    read_call_ids: &BTreeMap<String, ReadCallId>,
+) -> Result<(Address, ReadCall, PinRequirement), UnavailableReason> {
+    let (target, eth_call) = prepare_provider_eth_call(call, provider, chain, scope, reads, None)?;
+    let requirement = resolve_pin_requirement(call, provider, chain, target, scope, read_call_ids)?;
+    Ok((target, eth_call, requirement))
+}
 
-    let impl_code_call = match &call.pin {
+pub(crate) fn resolve_pin_requirement(
+    call: &ProviderCall,
+    provider: &CompiledProvider,
+    chain: Chain,
+    target: Address,
+    scope: &Scope<'_>,
+    read_call_ids: &BTreeMap<String, ReadCallId>,
+) -> Result<PinRequirement, UnavailableReason> {
+    if call.target.is_none() {
+        let resolved = provider
+            .namespaces
+            .resolve(call.namespace.as_str(), chain, call.call.span)
+            .map_err(|_| UnavailableReason::CodePin)?;
+        let CallNamespace::Contract(contract) = resolved else {
+            return Err(UnavailableReason::CodePin);
+        };
+        let ContractSource::VerifiedHash { contract_id, .. } = &contract.source else {
+            return Err(UnavailableReason::CodePin);
+        };
+        return Ok(PinRequirement::Manifest(String::from(contract_id.as_str())));
+    }
+
+    match &call.pin {
+        ProviderPin::Manifest(id) => Ok(PinRequirement::Manifest(String::from(id.as_str()))),
+        ProviderPin::ManifestExpr(expr) => {
+            let Ok(RecipeValue::Address(expected_addr)) = eval(expr, scope) else {
+                return Err(UnavailableReason::CodePin);
+            };
+            let contract = find_contract_by_address(provider, chain, expected_addr)
+                .ok_or(UnavailableReason::CodePin)?;
+            let ContractSource::VerifiedHash { contract_id, .. } = &contract.source else {
+                return Err(UnavailableReason::CodePin);
+            };
+            Ok(PinRequirement::Manifest(String::from(contract_id.as_str())))
+        }
         ProviderPin::CloneOf(impl_id) => {
             let impl_contract = provider
                 .namespaces
                 .contract_by_id(impl_id, chain)
                 .ok_or(UnavailableReason::CodePin)?;
-            let call = ReadCall::new(
-                chain,
-                ReadKind::Code {
-                    address: impl_contract.address,
-                },
-            );
-            Some((impl_contract.address, copy_contract_id(impl_id), call))
+            Ok(PinRequirement::CloneOf {
+                impl_address: impl_contract.address,
+                impl_id: String::from(impl_id.as_str()),
+            })
         }
         ProviderPin::CloneOfExpr(expr) => {
             let Ok(RecipeValue::Address(impl_addr)) = eval(expr, scope) else {
@@ -1507,245 +1664,909 @@ pub(crate) fn prepare_provider_call(
             let ContractSource::VerifiedHash { contract_id, .. } = &impl_contract.source else {
                 return Err(UnavailableReason::CodePin);
             };
-            let call = ReadCall::new(chain, ReadKind::Code { address: impl_addr });
-            Some((impl_addr, copy_contract_id(contract_id), call))
+            Ok(PinRequirement::CloneOf {
+                impl_address: impl_addr,
+                impl_id: String::from(contract_id.as_str()),
+            })
         }
-        ProviderPin::Manifest(_)
-        | ProviderPin::ManifestExpr(_)
-        | ProviderPin::AttestedBy(_)
-        | ProviderPin::B20
-        | ProviderPin::Observed => None,
-    };
+        ProviderPin::AttestedBy(expr) => {
+            let Ok(attested_val) = eval(expr, scope) else {
+                return Err(UnavailableReason::CodePin);
+            };
+            if !value_contains_address(&attested_val, target) {
+                return Err(UnavailableReason::CodePin);
+            }
+            let Some(&by) = first_read_slot_name(expr).and_then(|n| read_call_ids.get(n)) else {
+                return Err(UnavailableReason::CodePin);
+            };
+            Ok(PinRequirement::AttestedBy { by })
+        }
+        ProviderPin::B20 => Ok(PinRequirement::B20),
+        ProviderPin::Observed => Ok(PinRequirement::Observed),
+    }
+}
 
-    Ok(PreparedCall {
-        target,
-        eth_call_id,
-        eth_call,
-        code_call,
-        impl_code_call,
-    })
+pub(crate) fn copy_pin_requirement(req: &PinRequirement) -> PinRequirement {
+    match req {
+        PinRequirement::Manifest(id) => PinRequirement::Manifest(String::from(id.as_str())),
+        PinRequirement::CloneOf {
+            impl_address,
+            impl_id,
+        } => PinRequirement::CloneOf {
+            impl_address: *impl_address,
+            impl_id: String::from(impl_id.as_str()),
+        },
+        PinRequirement::AttestedBy { by } => PinRequirement::AttestedBy { by: *by },
+        PinRequirement::B20 => PinRequirement::B20,
+        PinRequirement::Observed => PinRequirement::Observed,
+    }
+}
+
+pub(crate) fn copy_verified_pin_key(key: &VerifiedPinKey) -> VerifiedPinKey {
+    VerifiedPinKey {
+        chain: key.chain,
+        number: key.number,
+        hash: key.hash,
+        address: key.address,
+        requirement: copy_pin_requirement(&key.requirement),
+    }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "verifies every ProviderPin kind against pinned bytecode without cloning session state"
+    reason = "advances one pin step and enqueues any required reads without cloning session state"
 )]
-pub(crate) fn verify_call_pin(
-    call: &ProviderCall,
+pub(crate) fn enqueue_pin_reads_or_record(
+    block: &BlockRef,
+    target: Address,
+    requirement: &PinRequirement,
+    provider: &CompiledProvider,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    metamorphic: MetamorphicPolicy,
+    verified_pins: &mut BTreeMap<VerifiedPinKey, CodeIdentity>,
+    code_out: Option<&mut BTreeMap<(Chain, Address), CodeIdentity>>,
+    batch_calls: &mut BTreeMap<ReadCallId, ReadCall>,
+) -> bool {
+    match evaluate_pin_step(
+        requirement,
+        provider,
+        block.chain,
+        target,
+        answered,
+        metamorphic,
+    ) {
+        PinStepOutcome::Failed => false,
+        PinStepOutcome::Verified(verified) => {
+            record_verified_pin(
+                block,
+                target,
+                requirement,
+                *verified,
+                verified_pins,
+                code_out,
+            );
+            true
+        }
+        PinStepOutcome::NeedReads(pin_reads) => {
+            for rc in pin_reads {
+                if !answered.contains_key(&rc.id) {
+                    batch_calls.entry(rc.id).or_insert(rc);
+                }
+            }
+            true
+        }
+    }
+}
+
+pub(crate) fn evaluate_pin_step(
+    req: &PinRequirement,
     provider: &CompiledProvider,
     chain: Chain,
     target: Address,
-    code_call_id: Option<ReadCallId>,
-    impl_check: Option<&(Address, ContractId, ReadCallId)>,
     answered: &BTreeMap<ReadCallId, ReadOutcome>,
-    scope: &Scope<'_>,
-    read_call_ids: &BTreeMap<String, ReadCallId>,
     metamorphic: MetamorphicPolicy,
-    code_out: &mut BTreeMap<(Chain, Address), CodeIdentity>,
-) -> bool {
-    if call.target.is_none() {
-        if let ProviderPin::Manifest(id) = &call.pin
-            && let Some(contract) = provider.namespaces.contract_by_id(id, chain)
-            && let ContractSource::VerifiedHash {
-                contract_id,
-                expected_codehash,
-                ..
-            } = &contract.source
-        {
-            code_out.insert(
-                (chain, contract.address),
-                CodeIdentity::Manifest {
-                    id: String::from(contract_id.as_str()),
-                    codehash: *expected_codehash,
-                },
-            );
+) -> PinStepOutcome {
+    match req {
+        PinRequirement::Manifest(id) => provider
+            .namespaces
+            .contract_by_id_str(id.as_str(), chain)
+            .map_or(PinStepOutcome::Failed, |contract| {
+                verify_manifest_contract_step(contract, target, chain, answered, metamorphic)
+            }),
+        PinRequirement::CloneOf {
+            impl_address,
+            impl_id,
+        } => verify_clone_pin_step(
+            provider,
+            chain,
+            target,
+            *impl_address,
+            impl_id.as_str(),
+            answered,
+            metamorphic,
+        ),
+        PinRequirement::AttestedBy { by } => {
+            verify_simple_code_pin(chain, target, answered, metamorphic, |_| {
+                Some(CodeIdentity::Attested { by: *by })
+            })
         }
-        return true;
+        PinRequirement::B20 => {
+            if !RegistryPrecompileClass::B20.contains(target) {
+                return PinStepOutcome::Failed;
+            }
+            let code_call = ReadCall::new(chain, ReadKind::Code { address: target });
+            let Some(outcome) = answered.get(&code_call.id) else {
+                return PinStepOutcome::NeedReads(vec![code_call]);
+            };
+            match outcome {
+                ReadOutcome::Returned(code) if code.as_ref() == NATIVE_PRECOMPILE_CODE => {
+                    PinStepOutcome::Verified(Box::new(VerifiedPinOutcome::Single(
+                        CodeIdentity::NativePrecompile {
+                            class: PrecompileClass::B20,
+                            upgrade: String::new(),
+                        },
+                    )))
+                }
+                _ => PinStepOutcome::Failed,
+            }
+        }
+        PinRequirement::Observed => {
+            verify_simple_code_pin(chain, target, answered, metamorphic, |code| {
+                Some(CodeIdentity::Observed(keccak256(code)))
+            })
+        }
+    }
+}
+
+fn verify_simple_code_pin(
+    chain: Chain,
+    target: Address,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    metamorphic: MetamorphicPolicy,
+    build: impl FnOnce(&[u8]) -> Option<CodeIdentity>,
+) -> PinStepOutcome {
+    let code_call = ReadCall::new(chain, ReadKind::Code { address: target });
+    let Some(outcome) = answered.get(&code_call.id) else {
+        return PinStepOutcome::NeedReads(vec![code_call]);
+    };
+    let ReadOutcome::Returned(code) = outcome else {
+        return PinStepOutcome::Failed;
+    };
+    if !bytecode_is_clean(code.as_ref(), metamorphic) {
+        return PinStepOutcome::Failed;
+    }
+    build(code.as_ref()).map_or(PinStepOutcome::Failed, |id| {
+        PinStepOutcome::Verified(Box::new(VerifiedPinOutcome::Single(id)))
+    })
+}
+
+fn verify_clone_pin_step(
+    provider: &CompiledProvider,
+    chain: Chain,
+    target: Address,
+    impl_address: Address,
+    impl_id: &str,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    metamorphic: MetamorphicPolicy,
+) -> PinStepOutcome {
+    let Some(impl_contract) = provider.namespaces.contract_by_id_str(impl_id, chain) else {
+        return PinStepOutcome::Failed;
+    };
+    let target_code_call = ReadCall::new(chain, ReadKind::Code { address: target });
+    let target_outcome = answered.get(&target_code_call.id);
+    let impl_step =
+        verify_manifest_contract_step(impl_contract, impl_address, chain, answered, metamorphic);
+
+    let mut missing = Vec::new();
+    if target_outcome.is_none() {
+        missing.push(target_code_call);
+    }
+    let impl_identity = match impl_step {
+        PinStepOutcome::Failed => return PinStepOutcome::Failed,
+        PinStepOutcome::NeedReads(reads) => {
+            missing.extend(reads);
+            None
+        }
+        PinStepOutcome::Verified(outcome) => match *outcome {
+            VerifiedPinOutcome::Single(id) => Some(id),
+            VerifiedPinOutcome::Clone { .. } => return PinStepOutcome::Failed,
+        },
+    };
+    if !missing.is_empty() {
+        return PinStepOutcome::NeedReads(missing);
+    }
+    let Some(ReadOutcome::Returned(target_code)) = target_outcome else {
+        return PinStepOutcome::Failed;
+    };
+    let Some(impl_identity) = impl_identity else {
+        return PinStepOutcome::Failed;
+    };
+    if extract_eip1167_clone_target(target_code.as_ref()) != Some(impl_address) {
+        return PinStepOutcome::Failed;
+    }
+    PinStepOutcome::Verified(Box::new(VerifiedPinOutcome::Clone {
+        clone: CodeIdentity::Clone {
+            implementation: impl_address,
+        },
+        impl_address,
+        impl_id: String::from(impl_id),
+        impl_identity,
+    }))
+}
+
+fn verify_manifest_contract_step(
+    contract: &CompiledContract,
+    target: Address,
+    chain: Chain,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    metamorphic: MetamorphicPolicy,
+) -> PinStepOutcome {
+    if target != contract.address {
+        return PinStepOutcome::Failed;
+    }
+    let ContractSource::VerifiedHash {
+        contract_id,
+        expected_codehash,
+        proxy_mode,
+    } = &contract.source
+    else {
+        return PinStepOutcome::Failed;
+    };
+    let round1 = manifest_round1_reads(contract.address, chain, proxy_mode);
+    let missing: Vec<ReadCall> = round1
+        .into_iter()
+        .filter(|rc| !answered.contains_key(&rc.id))
+        .collect();
+    if !missing.is_empty() {
+        return PinStepOutcome::NeedReads(missing);
     }
 
-    let Some(code_id) = code_call_id else {
-        return false;
+    let code_id = ReadCallId::of(
+        chain,
+        &ReadKind::Code {
+            address: contract.address,
+        },
+    );
+    let Some(ReadOutcome::Returned(proxy_code)) = answered.get(&code_id) else {
+        return PinStepOutcome::Failed;
     };
-    let Some(ReadOutcome::Returned(target_code)) = answered.get(&code_id) else {
-        return false;
+    let proxy_bytes = proxy_code.as_ref();
+
+    match proxy_mode {
+        ProxyVerificationMode::None | ProxyVerificationMode::NativePrecompile { .. } => {
+            finalize_manifest_live(
+                contract_id.as_str(),
+                *expected_codehash,
+                proxy_mode,
+                &LiveContractObservation {
+                    address: contract.address,
+                    expected_codehash: *expected_codehash,
+                    runtime_bytecode: proxy_bytes,
+                    observed_implementation: None,
+                    implementation_runtime_bytecode: None,
+                    unitroller_slot2_address: None,
+                    diamond_facets: &[],
+                },
+                metamorphic,
+            )
+        }
+        ProxyVerificationMode::Eip1967 { .. }
+        | ProxyVerificationMode::Eip1167Clone { .. }
+        | ProxyVerificationMode::CompoundMTokenDelegator { .. }
+        | ProxyVerificationMode::CompoundUnitroller { .. }
+        | ProxyVerificationMode::Eip7702DelegatedEoa { .. } => verify_single_impl_proxy_step(
+            contract,
+            contract_id.as_str(),
+            *expected_codehash,
+            proxy_mode,
+            proxy_bytes,
+            chain,
+            answered,
+            metamorphic,
+        ),
+        ProxyVerificationMode::Eip1967Beacon { .. } => verify_beacon_proxy_step(
+            contract,
+            contract_id.as_str(),
+            *expected_codehash,
+            proxy_mode,
+            proxy_bytes,
+            chain,
+            answered,
+            metamorphic,
+        ),
+        ProxyVerificationMode::Eip2535Diamond { selector_facets } => verify_diamond_proxy_step(
+            contract,
+            contract_id.as_str(),
+            *expected_codehash,
+            proxy_mode,
+            selector_facets,
+            proxy_bytes,
+            chain,
+            answered,
+            metamorphic,
+        ),
+    }
+}
+
+fn manifest_round1_reads(
+    address: Address,
+    chain: Chain,
+    proxy_mode: &ProxyVerificationMode,
+) -> Vec<ReadCall> {
+    let mut reads = vec![ReadCall::new(chain, ReadKind::Code { address })];
+    match proxy_mode {
+        ProxyVerificationMode::None
+        | ProxyVerificationMode::NativePrecompile { .. }
+        | ProxyVerificationMode::Eip1167Clone { .. }
+        | ProxyVerificationMode::Eip7702DelegatedEoa { .. } => {}
+        ProxyVerificationMode::Eip1967 { .. } => {
+            reads.push(ReadCall::new(
+                chain,
+                ReadKind::Storage {
+                    address,
+                    slot: EIP1967_IMPLEMENTATION_SLOT,
+                },
+            ));
+        }
+        ProxyVerificationMode::Eip1967Beacon { .. } => {
+            reads.push(ReadCall::new(
+                chain,
+                ReadKind::Storage {
+                    address,
+                    slot: EIP1967_BEACON_SLOT,
+                },
+            ));
+        }
+        ProxyVerificationMode::CompoundMTokenDelegator { .. } => {
+            reads.push(ReadCall::new(
+                chain,
+                ReadKind::EthCall {
+                    target: address,
+                    calldata: Bytes::copy_from_slice(&IMPLEMENTATION_SELECTOR),
+                },
+            ));
+        }
+        ProxyVerificationMode::CompoundUnitroller { .. } => {
+            reads.push(ReadCall::new(
+                chain,
+                ReadKind::Storage {
+                    address,
+                    slot: COMPOUND_UNITROLLER_IMPL_SLOT,
+                },
+            ));
+            reads.push(ReadCall::new(
+                chain,
+                ReadKind::EthCall {
+                    target: address,
+                    calldata: Bytes::copy_from_slice(&COMPTROLLER_IMPL_SELECTOR),
+                },
+            ));
+        }
+        ProxyVerificationMode::Eip2535Diamond { selector_facets } => {
+            for pin in selector_facets {
+                reads.push(ReadCall::new(
+                    chain,
+                    ReadKind::EthCall {
+                        target: address,
+                        calldata: encode_facet_address_call(pin.selector),
+                    },
+                ));
+            }
+        }
+    }
+    reads
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies single-implementation proxy step without allocating intermediate state"
+)]
+fn verify_single_impl_proxy_step(
+    contract: &CompiledContract,
+    contract_id: &str,
+    expected_codehash: B256,
+    proxy_mode: &ProxyVerificationMode,
+    proxy_bytes: &[u8],
+    chain: Chain,
+    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    metamorphic: MetamorphicPolicy,
+) -> PinStepOutcome {
+    let addr = contract.address;
+    if !matches!(
+        proxy_mode,
+        ProxyVerificationMode::Eip7702DelegatedEoa { .. }
+    ) && (!bytecode_is_clean(proxy_bytes, metamorphic)
+        || keccak256(proxy_bytes) != expected_codehash)
+    {
+        return PinStepOutcome::Failed;
+    }
+
+    let (impl_addr, unitroller_slot2) = match proxy_mode {
+        ProxyVerificationMode::Eip1967 { .. } => {
+            let slot_id = ReadCallId::of(
+                chain,
+                &ReadKind::Storage {
+                    address: addr,
+                    slot: EIP1967_IMPLEMENTATION_SLOT,
+                },
+            );
+            let Some(impl_addr) = decode_word_address(answered.get(&slot_id)) else {
+                return PinStepOutcome::Failed;
+            };
+            (impl_addr, None)
+        }
+        ProxyVerificationMode::Eip1167Clone { .. } => {
+            let Some(impl_addr) = extract_eip1167_clone_target(proxy_bytes) else {
+                return PinStepOutcome::Failed;
+            };
+            (impl_addr, None)
+        }
+        ProxyVerificationMode::Eip7702DelegatedEoa { .. } => {
+            let Some(delegate) = extract_eip7702_delegate(proxy_bytes) else {
+                return PinStepOutcome::Failed;
+            };
+            (delegate, None)
+        }
+        ProxyVerificationMode::CompoundMTokenDelegator { .. } => {
+            let call_id = ReadCallId::of(
+                chain,
+                &ReadKind::EthCall {
+                    target: addr,
+                    calldata: Bytes::copy_from_slice(&IMPLEMENTATION_SELECTOR),
+                },
+            );
+            let Some(impl_addr) = decode_word_address(answered.get(&call_id)) else {
+                return PinStepOutcome::Failed;
+            };
+            (impl_addr, None)
+        }
+        ProxyVerificationMode::CompoundUnitroller { .. } => {
+            let slot_id = ReadCallId::of(
+                chain,
+                &ReadKind::Storage {
+                    address: addr,
+                    slot: COMPOUND_UNITROLLER_IMPL_SLOT,
+                },
+            );
+            let call_id = ReadCallId::of(
+                chain,
+                &ReadKind::EthCall {
+                    target: addr,
+                    calldata: Bytes::copy_from_slice(&COMPTROLLER_IMPL_SELECTOR),
+                },
+            );
+            let Some(slot2_addr) = decode_word_address(answered.get(&slot_id)) else {
+                return PinStepOutcome::Failed;
+            };
+            let Some(call_addr) = decode_word_address(answered.get(&call_id)) else {
+                return PinStepOutcome::Failed;
+            };
+            (call_addr, Some(slot2_addr))
+        }
+        _ => return PinStepOutcome::Failed,
     };
 
-    verify_dynamic_pin(
-        &call.pin,
-        provider,
-        chain,
-        target,
-        target_code.as_ref(),
-        impl_check,
-        answered,
-        scope,
-        read_call_ids,
+    let impl_code_call = ReadCall::new(chain, ReadKind::Code { address: impl_addr });
+    let Some(impl_outcome) = answered.get(&impl_code_call.id) else {
+        return PinStepOutcome::NeedReads(vec![impl_code_call]);
+    };
+    let ReadOutcome::Returned(impl_code) = impl_outcome else {
+        return PinStepOutcome::Failed;
+    };
+
+    finalize_manifest_live(
+        contract_id,
+        expected_codehash,
+        proxy_mode,
+        &LiveContractObservation {
+            address: addr,
+            expected_codehash,
+            runtime_bytecode: proxy_bytes,
+            observed_implementation: Some(impl_addr),
+            implementation_runtime_bytecode: Some(impl_code.as_ref()),
+            unitroller_slot2_address: unitroller_slot2,
+            diamond_facets: &[],
+        },
         metamorphic,
-        code_out,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "verifies dynamic target bytecode against ProviderPin grammar"
+    reason = "verifies EIP-1967 beacon -> implementation -> impl bytecode in deterministic sans-IO layers"
 )]
-fn verify_dynamic_pin(
-    pin: &ProviderPin,
-    provider: &CompiledProvider,
+fn verify_beacon_proxy_step(
+    contract: &CompiledContract,
+    contract_id: &str,
+    expected_codehash: B256,
+    proxy_mode: &ProxyVerificationMode,
+    proxy_bytes: &[u8],
     chain: Chain,
-    target: Address,
-    target_code: &[u8],
-    impl_check: Option<&(Address, ContractId, ReadCallId)>,
     answered: &BTreeMap<ReadCallId, ReadOutcome>,
-    scope: &Scope<'_>,
-    read_call_ids: &BTreeMap<String, ReadCallId>,
     metamorphic: MetamorphicPolicy,
-    code_out: &mut BTreeMap<(Chain, Address), CodeIdentity>,
-) -> bool {
-    match pin {
-        ProviderPin::Manifest(contract_id) => provider
-            .namespaces
-            .contract_by_id(contract_id, chain)
-            .is_some_and(|c| {
-                verify_manifest_bytes(c, target, target_code, metamorphic, chain, code_out)
-            }),
-        ProviderPin::ManifestExpr(expr) => {
-            let Ok(RecipeValue::Address(expected_addr)) = eval(expr, scope) else {
-                return false;
-            };
-            find_contract_by_address(provider, chain, expected_addr).is_some_and(|c| {
-                verify_manifest_bytes(c, target, target_code, metamorphic, chain, code_out)
-            })
-        }
-        ProviderPin::CloneOf(_) | ProviderPin::CloneOfExpr(_) => verify_clone_pin(
-            provider,
-            chain,
-            target,
-            target_code,
-            impl_check,
-            answered,
-            metamorphic,
-            code_out,
-        ),
-        ProviderPin::AttestedBy(expr) => {
-            if !bytecode_is_clean(target_code, metamorphic) {
-                return false;
-            }
-            let Ok(attested_val) = eval(expr, scope) else {
-                return false;
-            };
-            if !value_contains_address(&attested_val, target) {
-                return false;
-            }
-            let Some(&by) = first_read_slot_name(expr).and_then(|n| read_call_ids.get(n)) else {
-                return false;
-            };
-            code_out.insert((chain, target), CodeIdentity::Attested { by });
-            true
-        }
-        ProviderPin::B20 => {
-            if !RegistryPrecompileClass::B20.contains(target)
-                || target_code != NATIVE_PRECOMPILE_CODE
-            {
-                return false;
-            }
-            code_out.insert(
-                (chain, target),
-                CodeIdentity::NativePrecompile {
-                    class: PrecompileClass::B20,
-                    upgrade: String::new(),
-                },
-            );
-            true
-        }
-        ProviderPin::Observed => {
-            if !bytecode_is_clean(target_code, metamorphic) {
-                return false;
-            }
-            code_out.insert(
-                (chain, target),
-                CodeIdentity::Observed(keccak256(target_code)),
-            );
-            true
-        }
+) -> PinStepOutcome {
+    if !bytecode_is_clean(proxy_bytes, metamorphic) || keccak256(proxy_bytes) != expected_codehash {
+        return PinStepOutcome::Failed;
     }
+    let beacon_slot_id = ReadCallId::of(
+        chain,
+        &ReadKind::Storage {
+            address: contract.address,
+            slot: EIP1967_BEACON_SLOT,
+        },
+    );
+    let Some(beacon_addr) = decode_word_address(answered.get(&beacon_slot_id)) else {
+        return PinStepOutcome::Failed;
+    };
+    let beacon_code_call = ReadCall::new(
+        chain,
+        ReadKind::Code {
+            address: beacon_addr,
+        },
+    );
+    let beacon_impl_call = ReadCall::new(
+        chain,
+        ReadKind::EthCall {
+            target: beacon_addr,
+            calldata: Bytes::copy_from_slice(&IMPLEMENTATION_SELECTOR),
+        },
+    );
+    let mut missing = Vec::new();
+    if !answered.contains_key(&beacon_code_call.id) {
+        missing.push(beacon_code_call);
+    }
+    if !answered.contains_key(&beacon_impl_call.id) {
+        missing.push(beacon_impl_call);
+    }
+    if !missing.is_empty() {
+        return PinStepOutcome::NeedReads(missing);
+    }
+    let beacon_code_id = ReadCallId::of(
+        chain,
+        &ReadKind::Code {
+            address: beacon_addr,
+        },
+    );
+    let Some(ReadOutcome::Returned(beacon_code)) = answered.get(&beacon_code_id) else {
+        return PinStepOutcome::Failed;
+    };
+    if !bytecode_is_clean(beacon_code.as_ref(), metamorphic) {
+        return PinStepOutcome::Failed;
+    }
+    let beacon_impl_id = ReadCallId::of(
+        chain,
+        &ReadKind::EthCall {
+            target: beacon_addr,
+            calldata: Bytes::copy_from_slice(&IMPLEMENTATION_SELECTOR),
+        },
+    );
+    let Some(impl_addr) = decode_word_address(answered.get(&beacon_impl_id)) else {
+        return PinStepOutcome::Failed;
+    };
+    let impl_code_call = ReadCall::new(chain, ReadKind::Code { address: impl_addr });
+    let Some(impl_outcome) = answered.get(&impl_code_call.id) else {
+        return PinStepOutcome::NeedReads(vec![impl_code_call]);
+    };
+    let ReadOutcome::Returned(impl_code) = impl_outcome else {
+        return PinStepOutcome::Failed;
+    };
+    finalize_manifest_live(
+        contract_id,
+        expected_codehash,
+        proxy_mode,
+        &LiveContractObservation {
+            address: contract.address,
+            expected_codehash,
+            runtime_bytecode: proxy_bytes,
+            observed_implementation: Some(impl_addr),
+            implementation_runtime_bytecode: Some(impl_code.as_ref()),
+            unitroller_slot2_address: None,
+            diamond_facets: &[],
+        },
+        metamorphic,
+    )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "verifies EIP-1167 clone bytecode plus implementation manifest pin (Rev-5.1 P2-2)"
+    reason = "verifies EIP-2535 Diamond facets in deterministic sans-IO layers"
 )]
-fn verify_clone_pin(
-    provider: &CompiledProvider,
+fn verify_diamond_proxy_step(
+    contract: &CompiledContract,
+    contract_id: &str,
+    expected_codehash: B256,
+    proxy_mode: &ProxyVerificationMode,
+    selector_facets: &[hpm_registry::DiamondFacetPin],
+    proxy_bytes: &[u8],
     chain: Chain,
-    target: Address,
-    target_code: &[u8],
-    impl_check: Option<&(Address, ContractId, ReadCallId)>,
     answered: &BTreeMap<ReadCallId, ReadOutcome>,
     metamorphic: MetamorphicPolicy,
-    code_out: &mut BTreeMap<(Chain, Address), CodeIdentity>,
-) -> bool {
-    let Some((impl_addr, impl_id, impl_code_id)) = impl_check else {
-        return false;
-    };
-    let Some(impl_contract) = provider.namespaces.contract_by_id(impl_id, chain) else {
-        return false;
-    };
-    let Some(ReadOutcome::Returned(impl_code)) = answered.get(impl_code_id) else {
-        return false;
-    };
-    if extract_eip1167_clone_target(target_code) != Some(*impl_addr) {
-        return false;
+) -> PinStepOutcome {
+    if selector_facets.is_empty()
+        || !bytecode_is_clean(proxy_bytes, metamorphic)
+        || keccak256(proxy_bytes) != expected_codehash
+    {
+        return PinStepOutcome::Failed;
     }
-    if !verify_manifest_bytes(
-        impl_contract,
-        *impl_addr,
-        impl_code.as_ref(),
-        metamorphic,
-        chain,
-        code_out,
-    ) {
-        return false;
+    let mut facet_addrs = Vec::with_capacity(selector_facets.len());
+    let mut missing = Vec::new();
+    let mut seen_code_ids = BTreeSet::new();
+    for pin in selector_facets {
+        let call_id = ReadCallId::of(
+            chain,
+            &ReadKind::EthCall {
+                target: contract.address,
+                calldata: encode_facet_address_call(pin.selector),
+            },
+        );
+        let Some(facet_addr) = decode_word_address(answered.get(&call_id)) else {
+            return PinStepOutcome::Failed;
+        };
+        facet_addrs.push((pin.selector, facet_addr));
+        let code_call = ReadCall::new(
+            chain,
+            ReadKind::Code {
+                address: facet_addr,
+            },
+        );
+        if !answered.contains_key(&code_call.id) && seen_code_ids.insert(code_call.id) {
+            missing.push(code_call);
+        }
     }
-    code_out.insert(
-        (chain, target),
-        CodeIdentity::Clone {
-            implementation: *impl_addr,
-        },
-    );
-    true
-}
-
-fn verify_manifest_bytes(
-    contract: &CompiledContract,
-    target: Address,
-    code: &[u8],
-    metamorphic: MetamorphicPolicy,
-    chain: Chain,
-    code_out: &mut BTreeMap<(Chain, Address), CodeIdentity>,
-) -> bool {
-    if target != contract.address || !bytecode_is_clean(code, metamorphic) {
-        return false;
+    if !missing.is_empty() {
+        return PinStepOutcome::NeedReads(missing);
     }
-    let ContractSource::VerifiedHash {
+    let mut observed_facets = Vec::with_capacity(facet_addrs.len());
+    for (selector, facet_addr) in facet_addrs {
+        let code_id = ReadCallId::of(
+            chain,
+            &ReadKind::Code {
+                address: facet_addr,
+            },
+        );
+        let Some(ReadOutcome::Returned(code)) = answered.get(&code_id) else {
+            return PinStepOutcome::Failed;
+        };
+        observed_facets.push(ObservedDiamondFacet {
+            selector,
+            facet_address: facet_addr,
+            facet_runtime_bytecode: code.as_ref().to_vec(),
+        });
+    }
+    finalize_manifest_live(
         contract_id,
         expected_codehash,
-        ..
-    } = &contract.source
-    else {
-        return false;
-    };
-    if keccak256(code) != *expected_codehash {
-        return false;
-    }
-    code_out.insert(
-        (chain, target),
-        CodeIdentity::Manifest {
-            id: String::from(contract_id.as_str()),
-            codehash: *expected_codehash,
+        proxy_mode,
+        &LiveContractObservation {
+            address: contract.address,
+            expected_codehash,
+            runtime_bytecode: proxy_bytes,
+            observed_implementation: None,
+            implementation_runtime_bytecode: None,
+            unitroller_slot2_address: None,
+            diamond_facets: &observed_facets,
         },
-    );
-    true
+        metamorphic,
+    )
+}
+
+fn finalize_manifest_live(
+    contract_id: &str,
+    expected_codehash: B256,
+    proxy_mode: &ProxyVerificationMode,
+    obs: &LiveContractObservation<'_>,
+    metamorphic: MetamorphicPolicy,
+) -> PinStepOutcome {
+    match verify_live_contract(
+        proxy_mode,
+        obs,
+        metamorphic,
+        MutableProxyPolicy::PinImplementationStrict,
+    ) {
+        Ok(_) => PinStepOutcome::Verified(Box::new(VerifiedPinOutcome::Single(
+            CodeIdentity::Manifest {
+                id: String::from(contract_id),
+                codehash: expected_codehash,
+            },
+        ))),
+        Err(_) => PinStepOutcome::Failed,
+    }
+}
+
+fn encode_facet_address_call(selector: [u8; 4]) -> Bytes {
+    let mut out = [0u8; 36];
+    out[0..4].copy_from_slice(&FACET_ADDRESS_SELECTOR);
+    out[4..8].copy_from_slice(&selector);
+    Bytes::copy_from_slice(&out)
+}
+
+fn decode_word_address(outcome: Option<&ReadOutcome>) -> Option<Address> {
+    let ReadOutcome::Returned(bytes) = outcome? else {
+        return None;
+    };
+    let slice = bytes.as_ref();
+    if slice.len() != 32 {
+        return None;
+    }
+    if !slice.get(0..12)?.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let addr = Address::from_slice(slice.get(12..32)?);
+    if addr.is_zero() {
+        return None;
+    }
+    Some(addr)
+}
+
+pub(crate) fn record_verified_pin(
+    block: &BlockRef,
+    target: Address,
+    req: &PinRequirement,
+    outcome: VerifiedPinOutcome,
+    verified_pins: &mut BTreeMap<VerifiedPinKey, CodeIdentity>,
+    code_out: Option<&mut BTreeMap<(Chain, Address), CodeIdentity>>,
+) {
+    match outcome {
+        VerifiedPinOutcome::Single(id) => {
+            if let Some(code_map) = code_out {
+                upgrade_code_identity(code_map, block.chain, target, &id);
+            }
+            verified_pins.insert(
+                VerifiedPinKey::new(block, target, copy_pin_requirement(req)),
+                id,
+            );
+        }
+        VerifiedPinOutcome::Clone {
+            clone,
+            impl_address,
+            impl_id,
+            impl_identity,
+        } => {
+            if let Some(code_map) = code_out {
+                upgrade_code_identity(code_map, block.chain, target, &clone);
+                upgrade_code_identity(code_map, block.chain, impl_address, &impl_identity);
+            }
+            verified_pins.insert(
+                VerifiedPinKey::new(block, impl_address, PinRequirement::Manifest(impl_id)),
+                impl_identity,
+            );
+            verified_pins.insert(
+                VerifiedPinKey::new(block, target, copy_pin_requirement(req)),
+                clone,
+            );
+        }
+    }
+}
+
+const fn code_identity_rank(id: &CodeIdentity) -> u8 {
+    match id {
+        CodeIdentity::Observed(_) => 0,
+        CodeIdentity::Attested { .. } => 1,
+        CodeIdentity::Clone { .. } => 2,
+        CodeIdentity::NativePrecompile { .. } => 3,
+        CodeIdentity::Manifest { .. } => 4,
+    }
+}
+
+pub(crate) fn upgrade_code_identity(
+    code_out: &mut BTreeMap<(Chain, Address), CodeIdentity>,
+    chain: Chain,
+    address: Address,
+    candidate: &CodeIdentity,
+) {
+    let should_replace = code_out
+        .get(&(chain, address))
+        .is_none_or(|existing| code_identity_rank(candidate) > code_identity_rank(existing));
+    if should_replace {
+        code_out.insert((chain, address), copy_code_identity(candidate));
+    }
+}
+
+pub(crate) fn obs_code_satisfies_requirement(
+    obs: &ObservedState,
+    block: &BlockRef,
+    target: Address,
+    req: &PinRequirement,
+    provider: &CompiledProvider,
+) -> Option<CodeIdentity> {
+    let chain_obs = obs.chains.get(&block.chain)?;
+    if chain_obs.block != *block {
+        return None;
+    }
+    let stored = chain_obs.code.get(&target)?;
+    match (req, stored) {
+        (
+            PinRequirement::Manifest(expected_id),
+            CodeIdentity::Manifest {
+                id: stored_id,
+                codehash: stored_hash,
+            },
+        ) => {
+            let contract = provider
+                .namespaces
+                .contract_by_id_str(expected_id.as_str(), block.chain)?;
+            let ContractSource::VerifiedHash {
+                contract_id,
+                expected_codehash,
+                ..
+            } = &contract.source
+            else {
+                return None;
+            };
+            if contract.address == target
+                && stored_id.as_str() == contract_id.as_str()
+                && *stored_hash == *expected_codehash
+            {
+                Some(copy_code_identity(stored))
+            } else {
+                None
+            }
+        }
+        (
+            PinRequirement::CloneOf {
+                impl_address,
+                impl_id,
+            },
+            CodeIdentity::Clone { implementation },
+        ) => {
+            if *implementation != *impl_address {
+                return None;
+            }
+            let impl_req = PinRequirement::Manifest(String::from(impl_id.as_str()));
+            obs_code_satisfies_requirement(obs, block, *impl_address, &impl_req, provider)?;
+            Some(copy_code_identity(stored))
+        }
+        (PinRequirement::AttestedBy { by }, CodeIdentity::Attested { by: stored_by }) => {
+            (*stored_by == *by).then(|| copy_code_identity(stored))
+        }
+        (
+            PinRequirement::B20,
+            CodeIdentity::NativePrecompile {
+                class: PrecompileClass::B20,
+                ..
+            },
+        ) => RegistryPrecompileClass::B20
+            .contains(target)
+            .then(|| copy_code_identity(stored)),
+        (PinRequirement::Observed, CodeIdentity::Observed(_)) => Some(copy_code_identity(stored)),
+        _ => None,
+    }
+}
+
+pub(crate) fn lookup_verified_pin(
+    obs: &ObservedState,
+    verified_pins: &BTreeMap<VerifiedPinKey, CodeIdentity>,
+    block: &BlockRef,
+    target: Address,
+    req: &PinRequirement,
+    provider: &CompiledProvider,
+) -> Option<CodeIdentity> {
+    let key = VerifiedPinKey::new(block, target, copy_pin_requirement(req));
+    if let Some(id) = verified_pins.get(&key) {
+        return Some(copy_code_identity(id));
+    }
+    obs_code_satisfies_requirement(obs, block, target, req, provider)
+}
+
+pub(crate) fn strongest_verified_code(
+    obs: &ObservedState,
+    verified_pins: &BTreeMap<VerifiedPinKey, CodeIdentity>,
+    block: &BlockRef,
+    address: Address,
+) -> Option<CodeIdentity> {
+    let mut best: Option<&CodeIdentity> = obs
+        .chains
+        .get(&block.chain)
+        .filter(|co| co.block == *block)
+        .and_then(|co| co.code.get(&address));
+    for (key, id) in verified_pins {
+        if key.matches_block_and_address(block, address)
+            && best.is_none_or(|cur| code_identity_rank(id) > code_identity_rank(cur))
+        {
+            best = Some(id);
+        }
+    }
+    best.map(copy_code_identity)
 }
 
 fn bytecode_is_clean(code: &[u8], metamorphic: MetamorphicPolicy) -> bool {
@@ -1831,29 +2652,6 @@ fn find_contract_by_address(
         .contract_addresses_on(chain)
         .find(|&(_, addr)| addr == address)
         .and_then(|(alias, _)| provider.namespaces.contract(alias))
-}
-
-fn record_static_manifest_pins(
-    provider: &CompiledProvider,
-    chain: Chain,
-    code_out: &mut BTreeMap<(Chain, Address), CodeIdentity>,
-) {
-    for (alias, _) in provider.namespaces.contract_addresses_on(chain) {
-        if let Some(contract) = provider.namespaces.contract(alias)
-            && let ContractSource::VerifiedHash {
-                contract_id,
-                expected_codehash,
-                ..
-            } = &contract.source
-        {
-            code_out
-                .entry((chain, contract.address))
-                .or_insert_with(|| CodeIdentity::Manifest {
-                    id: String::from(contract_id.as_str()),
-                    codehash: *expected_codehash,
-                });
-        }
-    }
 }
 
 pub(crate) fn desired_attrs_to_recipe(
@@ -2466,10 +3264,6 @@ pub(crate) fn copy_type_ref(type_ref: &ResourceTypeRef) -> ResourceTypeRef {
         module_sha256: type_ref.module_sha256,
         resource: String::from(type_ref.resource.as_str()),
     }
-}
-
-pub(crate) fn copy_contract_id(id: &ContractId) -> ContractId {
-    ContractId::clone(id)
 }
 
 pub(crate) fn copy_attr_name(name: &AttrName) -> AttrName {
