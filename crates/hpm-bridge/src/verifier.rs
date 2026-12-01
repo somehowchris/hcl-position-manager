@@ -2798,6 +2798,12 @@ fn extract_cctp_source_id(
             matching_burns = matching_burns.saturating_add(1);
         }
     }
+    // Fail closed on BOTH nonzero-nonce and empty-nonce CCTP v2 source receipts unless a unique
+    // canonical Circle `TokenMessengerV2::DepositForBurn` event proves `(destinationDomain,
+    // mintRecipient, amount > 0)`!
+    if matching_burns != 1 || canonical_burn_amount.is_none() {
+        return None;
+    }
     let mut matched: Option<(SourceBridgeCorrelationId, Option<SourceBridgeCorrelationId>)> = None;
     for log in logs {
         if log.removed || log.address() != emitter {
@@ -2807,20 +2813,16 @@ fn extract_cctp_source_id(
             && msg.source_domain == want_src_dom
             && msg.destination_domain == want_dst_dom
         {
-            let candidate = if !msg.nonce.is_zero() {
-                // If canonical DepositForBurn & BurnMessageV2 amount are present, enforce parity!
-                if let (Some(dep_amt), Some(msg_amt)) = (canonical_burn_amount, msg.burn_amount)
-                    && dep_amt != msg_amt
-                {
-                    return None;
-                }
-                (SourceBridgeCorrelationId::CctpMessageNonce(msg.nonce), None)
-            } else if matching_burns == 1
-                && canonical_burn_amount.is_some()
-                && msg.burn_mint_recipient == Some(expected_recipient)
-                && msg.burn_amount == canonical_burn_amount
-                && let Some(body_hash) = msg.message_body_hash
+            // Enforce exact `BurnMessageV2` recipient and burn-amount parity against the canonical
+            // `TokenMessengerV2::DepositForBurn` event on BOTH nonzero-nonce and empty-nonce paths.
+            if msg.burn_mint_recipient != Some(expected_recipient)
+                || msg.burn_amount != canonical_burn_amount
             {
+                return None;
+            }
+            let candidate = if !msg.nonce.is_zero() {
+                (SourceBridgeCorrelationId::CctpMessageNonce(msg.nonce), None)
+            } else if let Some(body_hash) = msg.message_body_hash {
                 // Live Circle CCTP v2 `MessageTransmitterV2.sendMessage()` emits `EMPTY_NONCE =
                 // bytes32(0)` on the source chain: bind strictly to `(source_domain,
                 // destination_domain, immutable_burn_body_hash)`, require a unique canonical
