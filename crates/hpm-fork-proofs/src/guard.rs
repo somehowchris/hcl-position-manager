@@ -16,8 +16,9 @@ use hpm_execution_ir::guard_artifact::{
     HPM_POST_CONDITION_GUARD_CREATION_CODE, HPM_POST_CONDITION_GUARD_INITCODE_KECCAK,
     HPM_POST_CONDITION_GUARD_SALT,
 };
+use hpm_registry::manifest::DeploymentStatus;
 use hpm_registry::registry::Create2Deployment;
-use hpm_registry::{ContractRegistry, VerifiedContract};
+use hpm_registry::{ContractRegistry, ProxyKind, VerifiedContract};
 
 use crate::accounts::{ProofRole, admit_account};
 use crate::error::ForkProofError;
@@ -87,9 +88,31 @@ pub enum GuardPinRefusal {
         /// The entry's codehash.
         manifest: B256,
     },
+    /// The guard entry is declared as a proxy rather than a direct (`ProxyKind::None`) contract.
+    #[error("the guard entry declares proxy_kind {proxy_kind:?}, expected ProxyKind::None")]
+    GuardProxyKind {
+        /// The entry's proxy kind.
+        proxy_kind: ProxyKind,
+    },
     /// The manifest pins no `DeterministicDeployer` at the proxy's address on the chain.
     #[error("the manifest pins no DeterministicDeployer at {proxy}", proxy = DETERMINISTIC_DEPLOYMENT_PROXY)]
     NoFactory,
+    /// The factory entry is declared as a proxy rather than a direct (`ProxyKind::None`) contract.
+    #[error(
+        "the DeterministicDeployer entry declares proxy_kind {proxy_kind:?}, expected ProxyKind::None"
+    )]
+    FactoryProxyKind {
+        /// The entry's proxy kind.
+        proxy_kind: ProxyKind,
+    },
+    /// The factory entry is not marked as deployed on chain (`DeploymentStatus::Deployed`).
+    #[error(
+        "the DeterministicDeployer entry status is {status:?}, expected DeploymentStatus::Deployed"
+    )]
+    FactoryNotDeployed {
+        /// The entry's deployment status.
+        status: DeploymentStatus,
+    },
 }
 
 /// The manifest's pins of the guard and of its factory on one chain, checked against the artifact.
@@ -133,10 +156,25 @@ pub fn guard_pin(
             manifest: guard.codehash,
         });
     }
+    if guard.proxy_kind != ProxyKind::None {
+        return Err(GuardPinRefusal::GuardProxyKind {
+            proxy_kind: guard.proxy_kind,
+        });
+    }
     let factory = registry
         .get_by_address(chain, DETERMINISTIC_DEPLOYMENT_PROXY)
         .filter(|c| c.archetype == ProtocolArchetype::DeterministicDeployer)
         .ok_or(GuardPinRefusal::NoFactory)?;
+    if factory.proxy_kind != ProxyKind::None {
+        return Err(GuardPinRefusal::FactoryProxyKind {
+            proxy_kind: factory.proxy_kind,
+        });
+    }
+    if factory.status != DeploymentStatus::Deployed {
+        return Err(GuardPinRefusal::FactoryNotDeployed {
+            status: factory.status,
+        });
+    }
     Ok(GuardPin { guard, factory })
 }
 
@@ -493,6 +531,53 @@ mod tests {
             guard_pin(&registry, Chain::EthereumMainnet.chain_id()).is_ok(),
             "the other chain keeps its one pin"
         );
+    }
+
+    #[test]
+    fn w3_guard_pin_refuses_proxied_guard_and_proxied_factory() {
+        let impl_addr = Address::repeat_byte(0x11).to_checksum(None);
+        let impl_hash = B256::repeat_byte(0x22).to_string();
+
+        // Deployed guard declared as a proxy MUST be refused by `guard_pin`!
+        let proxied_guard = registry_with_guard_edit(|g| {
+            g.status = DeploymentStatus::Deployed;
+            g.verified_at_block = 1;
+            g.proxy_kind = ProxyKind::Eip1967;
+            g.implementation = Some(impl_addr.clone());
+            g.implementation_codehash = Some(impl_hash.clone());
+        });
+        assert_eq!(
+            guard_pin(&proxied_guard, Chain::Base.chain_id()).unwrap_err(),
+            GuardPinRefusal::GuardProxyKind {
+                proxy_kind: ProxyKind::Eip1967,
+            }
+        );
+
+        // Factory declared as a proxy MUST be refused by `guard_pin`!
+        let proxied_factory = edited_registry(|contracts| {
+            let f = contracts
+                .iter_mut()
+                .find(|c| c.chain_id == BASE && c.archetype == "DeterministicDeployer")
+                .unwrap();
+            f.proxy_kind = ProxyKind::Eip1967;
+            f.implementation = Some(impl_addr);
+            f.implementation_codehash = Some(impl_hash);
+        });
+        assert_eq!(
+            guard_pin(&proxied_factory, Chain::Base.chain_id()).unwrap_err(),
+            GuardPinRefusal::FactoryProxyKind {
+                proxy_kind: ProxyKind::Eip1967,
+            }
+        );
+
+        // Workspace pins satisfy direct ProxyKind::None on both guard & factory, and Deployed on factory.
+        let ws = workspace_registry();
+        for chain in [Chain::Base, Chain::EthereumMainnet] {
+            let pin = guard_pin(&ws, chain.chain_id()).unwrap();
+            assert_eq!(pin.guard.proxy_kind, ProxyKind::None);
+            assert_eq!(pin.factory.proxy_kind, ProxyKind::None);
+            assert_eq!(pin.factory.status, DeploymentStatus::Deployed);
+        }
     }
 
     #[test]

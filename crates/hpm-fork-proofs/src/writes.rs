@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use alloy_primitives::B256;
 use serde_json::Value;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, Notify};
 use tokio::task::JoinHandle;
 
 use crate::clock::ClockRefusal;
@@ -128,6 +128,7 @@ pub enum WriteRefusal {
 pub(crate) struct ChainWrites {
     turn: Mutex<()>,
     state: parking_lot::Mutex<GateState>,
+    settled_notify: Notify,
 }
 
 /// Sends the signed transaction `tx_hash` (`eth_sendRawTransaction` with `id` and `params`) on a
@@ -262,30 +263,65 @@ impl ChainWrites {
     /// `tx_hash` settled: its receipt was seen, or the node refused it.
     pub(crate) fn settled(&self, tx_hash: B256) {
         self.state.lock().unsettled.retain(|hash| *hash != tx_hash);
+        self.settled_notify.notify_waiters();
+    }
+
+    fn is_unsettled(&self, tx_hash: B256) -> bool {
+        self.state.lock().unsettled.contains(&tx_hash)
     }
 
     fn next_unsettled(&self) -> Option<B256> {
         self.state.lock().unsettled.first().copied()
     }
 
-    /// Waits until every unsettled transaction shows its receipt. One that does not within the
-    /// settle timeout ([`SETTLE_TIMEOUT`]) retires the link.
+    /// Waits until every unsettled transaction shows its receipt or is settled concurrently (e.g.
+    /// when detached [`send_recorded`] observes a JSON-RPC refusal from the node). One that does
+    /// not settle within the settle timeout ([`SETTLE_TIMEOUT`]) retires the link.
     pub(crate) async fn settle(&self, link: &NodeLink) -> Result<(), ForkProofError> {
         let settle_timeout = self.state.lock().settle_timeout;
         while let Some(tx_hash) = self.next_unsettled() {
             let receipt = tokio::time::timeout(settle_timeout, async {
                 loop {
-                    let receipt: Option<Value> = link
-                        .request(NodeMethod::GetTransactionReceipt, (tx_hash,))
-                        .await?;
-                    if receipt.is_some() {
+                    // Register the Notify waiter BEFORE checking `is_unsettled` so a concurrent
+                    // `settled(tx_hash)` from `send_recorded` cannot race between check and await!
+                    let notified = self.settled_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !self.is_unsettled(tx_hash) {
                         return Ok::<(), LinkError>(());
                     }
-                    tokio::time::sleep(SETTLE_POLL).await;
+                    let receipt: Option<Value> = tokio::select! {
+                        biased;
+                        () = notified.as_mut() => {
+                            if !self.is_unsettled(tx_hash) {
+                                return Ok::<(), LinkError>(());
+                            }
+                            continue;
+                        }
+                        res = link.request(NodeMethod::GetTransactionReceipt, (tx_hash,)) => res?,
+                    };
+                    if receipt.is_some() || !self.is_unsettled(tx_hash) {
+                        return Ok::<(), LinkError>(());
+                    }
+                    let sleep_notified = self.settled_notify.notified();
+                    tokio::pin!(sleep_notified);
+                    sleep_notified.as_mut().enable();
+                    if !self.is_unsettled(tx_hash) {
+                        return Ok::<(), LinkError>(());
+                    }
+                    tokio::select! {
+                        biased;
+                        () = sleep_notified => {}
+                        () = tokio::time::sleep(SETTLE_POLL) => {}
+                    }
                 }
             })
             .await;
             let Ok(receipt) = receipt else {
+                // Re-check once after timeout in case concurrent settlement beat retirement.
+                if !self.is_unsettled(tx_hash) {
+                    continue;
+                }
                 link.retire(Retirement::Unsettled { tx_hash });
                 return Err(WriteRefusal::Unsettled { tx_hash }.into());
             };
@@ -471,5 +507,48 @@ mod tests {
             );
         }
         assert_eq!(writes.unsettled(), [first], "nothing refused was recorded");
+    }
+
+    /// Wave-3 P0: when a detached `send_recorded` receives an RPC error from Anvil and calls
+    /// `writes.settled(tx_hash)` concurrently while `settle()` is polling for a receipt that will
+    /// never arrive, `settle()` MUST exit immediately via Notify/recheck instead of timing out
+    /// and retiring/SIGSTOP-freezing the healthy Anvil node!
+    #[tokio::test]
+    async fn w3_settle_exits_immediately_on_concurrent_error_settlement_without_freezing_node() {
+        use std::time::Instant;
+
+        use crate::harness::EphemeralAnvilHarness;
+        use crate::node::AnvilLaunchConfig;
+
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_base())
+            .await
+            .expect("spawn local anvil");
+        let writes = harness.chain_writes();
+        writes.settle_within(Duration::from_secs(5));
+
+        let never_mined = B256::repeat_byte(0xEE);
+        writes.record_submitted(never_mined);
+
+        let started = Instant::now();
+        let (settle_res, ()) = tokio::join!(harness.settle_writes(), async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            writes.settled(never_mined);
+        });
+        settle_res.expect("concurrent error-settlement must unblock settle() cleanly");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "settle() must exit promptly after concurrent settled(), took {elapsed:?}"
+        );
+        assert!(
+            writes.unsettled().is_empty(),
+            "settled tx cleared from unsettled queue"
+        );
+        // Node link MUST still be alive and unretired (NOT SIGSTOP-frozen!).
+        assert!(
+            harness.latest_header().await.is_ok(),
+            "healthy Anvil node must remain usable after concurrent error settlement"
+        );
     }
 }
