@@ -995,6 +995,15 @@ Branch `feat/ds-57-ds4b-exit` · lane PROOF · requires PR-56, PR-49 · ≈2,000
 
 ---
 
+## Strategy return allocation and Merkl
+
+- [x] **RET-1. RPC entitlement.** Pin Distributor proxy and implementation on Ethereum and Base. Verify imported proofs against each canonical effective root and claimed counter. Cover stale and empty effective roots, overclaimed counters, proxy changes and reorgs. This read path can precede the desired-state runtime.
+- [ ] **RET-2. Typed policy.** Extend the v2 compiler and policy runner after PR-44 through PR-47 and the DS-5 debt model. Type sources, destinations, funding and triggers against the observed strategy legs. Use fresh shared-account budgets. Exercise threshold due and stale, cost rejection, and collateral-only admission through the normal compiler and planner.
+- [ ] **RET-3. Settlement and financing.** Integrate funded alternatives with existing routing, reservations and signed-byte simulation. Carry consumed-proceeds checkpoints and inclusion coverage through finalization and settlement. Prove conservation, retry, reorg and shared-capacity admission. Extend the DS-4 and DS-4b fork scenarios with local funded signers.
+- [x] **RET-4a. Merkl campaign configuration.** Pin DistributionCreator deployments and read the latest configuration of a known on-chain campaign at a canonical block. Validate the returned ID and the configured Distributor. Preserve the payload for reviewed campaign decoders.
+- [ ] **RET-4b. Merkl discovery and reporting.** Index campaign events from the pinned deployments. Keep support for external public catalogue and wallet enrichment contingent on the narrow ADR-001 exception in the [Merkl plan](../../../plan/MERKL_INCENTIVES.md). Test exact markets/actions, nested aliases, completeness and aggregate reconciliation. Exercise the portfolio read model with incomplete, pending, verified and claimed states.
+- [ ] **RET-5. Merkl claim and allocator integration.** After RET-1, RET-3 and RET-4b, lower through the existing claim path and reconcile actual delivery. Prove stale roots, concurrent claims, wrappers and custom recipients using local signed Ethereum and Base forks with exact REVM bytes and canonical settlement. Run the workspace and docs gates before release.
+
 ## Integration order
 
 Merge order (each PR green on its gate at its turn; arrows inside a wave are requirements, otherwise PRs of a wave develop in parallel):

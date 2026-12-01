@@ -4,6 +4,26 @@ Defines how `hpm` accounts for positions and the money that moves between them: 
 
 ## ADDED Requirements
 
+### Requirement: Returns retain their economic source
+
+Strategy accounting SHALL distinguish the reporting denomination, earning leg, earning asset, and allocation destination. Each settled return SHALL have one receipt-backed source and an action-specific classification. Earnings, financing principal, financing interest, external flows, and investment costs SHALL remain distinguishable when flows merge.
+
+#### Scenario: Debt funds a carry investment
+- **WHEN** a strategy borrows to fund a new earning position
+- **THEN** the funding increases assets and debt principal without immediate income, and the downstream yield and debt interest accrue to their respective legs
+
+### Requirement: Return credits survive retry and track canonicality
+
+The ledger SHALL consume each settled lot at most once across batches. Retry SHALL reuse the canonical credit identity. A reorg SHALL invalidate affected credits and dependent reservations before a new round can spend them.
+
+#### Scenario: Attribution arrives after an aggregate reward
+- **WHEN** an aggregate Merkl claim settles and an independently matched source breakdown is later reconciled
+- **THEN** attribution refines the same credit, preserves its consumed-proceeds checkpoint, and leaves aggregate income and spendable inventory unchanged
+
+#### Scenario: A settled return disappears in a reorg
+- **WHEN** recovery observes that a receipt supporting a reserved return credit is no longer canonical
+- **THEN** it invalidates the credit and reservation before planning against fresh receipts
+
 ### Requirement: Claimed income is part of profit and loss conservation
 The lot ledger SHALL accumulate the base-currency value of every reward or incentive claim as ordinary income, and the profit and loss conservation check SHALL include it: `NAV_end − NAV_start − external flows = ordinary income claimed + realised capital PnL + unrealised capital PnL`.
 

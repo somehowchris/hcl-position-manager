@@ -1,0 +1,31 @@
+[
+  {
+    "type": "function",
+    "name": "distributor",
+    "inputs": [],
+    "outputs": [{ "name": "", "type": "address" }],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "getLatestCampaignParams",
+    "inputs": [{ "name": "_campaignId", "type": "bytes32" }],
+    "outputs": [
+      {
+        "name": "",
+        "type": "tuple",
+        "components": [
+          { "name": "campaignId", "type": "bytes32" },
+          { "name": "creator", "type": "address" },
+          { "name": "rewardToken", "type": "address" },
+          { "name": "amount", "type": "uint256" },
+          { "name": "campaignType", "type": "uint32" },
+          { "name": "startTimestamp", "type": "uint32" },
+          { "name": "duration", "type": "uint32" },
+          { "name": "campaignData", "type": "bytes" }
+        ]
+      }
+    ],
+    "stateMutability": "view"
+  }
+]

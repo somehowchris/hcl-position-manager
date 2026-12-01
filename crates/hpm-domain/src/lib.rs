@@ -23,6 +23,7 @@ pub mod diag;
 pub mod dto;
 pub mod error;
 pub mod ids;
+pub mod merkle;
 pub mod policy;
 pub mod source;
 pub mod stage;

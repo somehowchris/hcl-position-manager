@@ -17,6 +17,8 @@ HCL Position Manager is a declarative, formally grounded DeFi portfolio and posi
 | [PLAN.md](PLAN.md) | Master indexed control plane, phases, work states, blockers, TODOs, quality gates | Active (Live) |
 | [STATE.md](STATE.md) | Live agent ownership, mid-flight execution checkpoints, ADRs (`ADR-001`–`ADR-029`), handoff queue | Active (Live) |
 | [Safe projected debit coverage](STATE.md#safe-projected-debit-coverage) | Revision 5.5 implementation, local verification and dependencies for the Safe fork exits | In progress |
+| [Strategy return allocation](plan/STRATEGY_RETURN_ALLOCATION.md) · [Experiment](examples/strategy-returns/README.md) | Typed triggers, funded alternatives, shared risk and receipt-backed accounting | [Phase 6 follow-on](STATE.md#strategy-returns-and-merkl) |
+| [Merkl incentives](plan/MERKL_INCENTIVES.md) | Position and layer attribution, RPC proof verification and receipt-backed claims | [Phase 6 follow-on](STATE.md#strategy-returns-and-merkl) |
 | [PRODUCT.md](PRODUCT.md) | Product charter, user personas, safety promises & core operator journeys (`impeccable` v1) | Live |
 | [DESIGN.md](DESIGN.md) | Executable Glacier Ledger **"Firn & Ice"** (`ADR-026`) design system charter & token specs | Live (`95/100`) |
 | [.impeccable/config.json](.impeccable/config.json), [.impeccable/design.json](.impeccable/design.json), [.impeccable/surfaces/apps-web.md](.impeccable/surfaces/apps-web.md) | Machine-readable `impeccable` design config, tokens, surface brief & critique logs (`.impeccable/critique/`) | Live |

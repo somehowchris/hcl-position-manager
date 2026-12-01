@@ -15,6 +15,9 @@
 use alloy_primitives::{Address, B256, I256, U256, keccak256};
 use alloy_sol_types::{SolCall, SolValue, sol};
 use bytes::Bytes;
+pub use hpm_domain::merkle::{
+    compute_merkle_root_from_proof, hash_sorted_pair, verify_merkle_proof,
+};
 use hpm_domain::{DiagCode, MakinaDialect};
 use hpm_execution_ir::{BackendCapFlags, LoweredPayload, backend_capabilities};
 
@@ -544,41 +547,6 @@ pub fn compute_makina_leaf(
             )
         }
     }
-}
-
-// ============================================================================
-// Clean-Room Commutative Sorted-Pair Merkle Tree & Proof Verifier (OZ Compatible)
-// ============================================================================
-
-/// `OpenZeppelin` `MerkleProof._hashPair(a, b)` commutative pair hash:
-/// `keccak256(min(a, b) || max(a, b))`.
-#[must_use]
-pub fn hash_sorted_pair(a: B256, b: B256) -> B256 {
-    let mut combined = [0u8; 64];
-    if a <= b {
-        combined[0..32].copy_from_slice(a.as_slice());
-        combined[32..64].copy_from_slice(b.as_slice());
-    } else {
-        combined[0..32].copy_from_slice(b.as_slice());
-        combined[32..64].copy_from_slice(a.as_slice());
-    }
-    keccak256(combined)
-}
-
-/// Computes the Merkle root reconstructed from `leaf` and `proof` using sorted-pair hashing.
-#[must_use]
-pub fn compute_merkle_root_from_proof(leaf: B256, proof: &[B256]) -> B256 {
-    let mut computed = leaf;
-    for &sibling in proof {
-        computed = hash_sorted_pair(computed, sibling);
-    }
-    computed
-}
-
-/// Verifies `leaf` + `proof` against `expected_root` (`OpenZeppelin` `MerkleProof.verify`).
-#[must_use]
-pub fn verify_merkle_proof(leaf: B256, proof: &[B256], expected_root: B256) -> bool {
-    compute_merkle_root_from_proof(leaf, proof) == expected_root
 }
 
 /// Clean-room binary Merkle tree builder producing OpenZeppelin-compatible proofs.
