@@ -147,6 +147,22 @@ test("Review flow keeps amounts readable and keyboard focus highlights its conne
   await expect(valuation).toHaveCSS("text-decoration-line", "underline");
 });
 
+test("certificate branches open the selected evidence with keyboard focus", async ({ page }) => {
+  await page.clock.setFixedTime(new Date(FROZEN_ISO));
+  await installFixtureRoutes(page);
+  await page.goto("/");
+  await page.getByRole("link", { name: "View certificate" }).press("Enter");
+  await expect(page.getByRole("heading", { name: "Unsigned export" })).toBeFocused();
+  const navigation = page.getByRole("navigation", { name: "Review evidence" });
+  await navigation.getByRole("link", { name: "Flow", exact: true }).press("Enter");
+  await expect(page.getByRole("heading", { name: "Dual Valuation & Exit Friction" })).toBeFocused();
+  await expect(page.getByRole("tabpanel", { name: "Flow", exact: true })).toBeVisible();
+  await navigation.getByRole("link", { name: "Valuation", exact: true }).press("Enter");
+  await expect(page.getByRole("tabpanel", { name: "Valuation", exact: true })).toBeVisible();
+  await navigation.getByRole("link", { name: "Safety & Invariant Guard", exact: true }).press("Enter");
+  await expect(page.getByRole("heading", { name: "Safety & Invariant Guard" })).toBeFocused();
+});
+
 test("leaving Review while an export is pending closes its gate", async ({ page }) => {
   await page.clock.install({ time: new Date(FROZEN_ISO) });
   await installFixtureRoutes(page);

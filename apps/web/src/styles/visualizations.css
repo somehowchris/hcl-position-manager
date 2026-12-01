@@ -385,50 +385,273 @@
   }
 }
 
-/* Review opens on a full-width terrain field, then moves to the certificate surface. */
+/* The verdict, landscape, and certificate read as three distinct parts of one scene. */
+.viz-workbench {
+  --review-field: #421c38;
+  --review-light: #fff4e9;
+}
+
+@media (forced-colors: none) {
+  .workbench-header:has(+ main .review-opening) {
+    --ink: var(--review-light);
+    --ink-2: var(--review-light);
+    --ink-3: var(--review-light);
+    --glacier: var(--signal-core);
+    --sheet: var(--review-field);
+    --well: color-mix(in srgb, var(--review-field), var(--review-light) 14%);
+    --rule: color-mix(in srgb, var(--review-field), var(--review-light) 42%);
+    --viz-selection: var(--well);
+    color: var(--review-light);
+    background: var(--review-field);
+    border-block-end-color: transparent;
+  }
+}
+
 .viz-verdict[data-layout="panorama"] {
   position: relative;
-  min-block-size: clamp(21rem, 33vw, 32rem);
-  display: grid;
-  align-items: center;
   isolation: isolate;
+  display: block;
+  min-block-size: 0;
   border: 0;
-  background-color: #391a30;
-  background-image:
-    linear-gradient(90deg, #32152de8 0%, #32152dbc 30%, #32152d21 66%, transparent 88%),
-    url("/art/terrain-at-dusk.webp");
-  background-position: center, center 58%;
+  color: var(--review-light);
+  background: radial-gradient(ellipse at 50% 95%, #6c2a43, var(--review-field) 67%);
 }
 
 .viz-verdict-content {
-  padding-block: clamp(2rem, 5.5vw, 5rem) clamp(4rem, 7vw, 6rem);
+  position: relative;
+  z-index: 1;
+  display: grid;
+  justify-items: center;
+  padding-block: clamp(2.9rem, 6vw, 5.3rem) 2.2rem;
+  text-align: center;
 }
 
 .viz-verdict-content > * + * {
-  margin-block-start: clamp(.65rem, 1.25vw, 1rem);
+  margin-block-start: clamp(.7rem, 1.35vw, 1.25rem);
 }
 
 .viz-verdict[data-layout="panorama"] .type-verdict {
-  max-inline-size: 14ch;
-  font-size: clamp(3.25rem, 7vw, 6rem);
-  line-height: .94;
+  max-inline-size: 18ch;
+  font-family: var(--font-sans);
+  font-size: clamp(2.9rem, 5.9vw, 5.1rem);
+  font-weight: 420;
+  letter-spacing: -.04em;
+  line-height: 1.01;
   text-wrap: balance;
 }
 
 .viz-verdict-content > p {
-  max-inline-size: 42ch;
+  max-inline-size: 46ch;
   text-wrap: pretty;
+}
+
+.viz-verdict-actions {
+  display: grid;
+  justify-items: center;
+  gap: clamp(.85rem, 1.8vw, 1.65rem);
+}
+
+.viz-verdict-actions .review-verdict-meta {
+  justify-content: center;
+}
+
+.review-verdict-expiry[data-warning="true"] {
+  color: #ffdc91;
+}
+
+.review-horizon-actions {
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: .55rem;
+}
+
+.review-horizon-actions .review-horizon-action,
+.review-horizon-link {
+  border-radius: .25rem;
+}
+
+.review-horizon-link {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 2.75rem;
+  padding: .6rem 1.15rem;
+  color: var(--review-field);
+  background: var(--review-light);
+  border: 1px solid transparent;
+  transition: background-color 140ms var(--ease-enter);
+}
+
+.review-horizon-link:hover {
+  background: #f2dbc9;
+}
+
+.viz-verdict-horizon {
+  position: relative;
+  isolation: isolate;
+  block-size: clamp(13rem, 27vw, 24rem);
+  margin-block-start: -1.45rem;
+  clip-path: ellipse(120% 100% at 50% 100%);
+  background: var(--paper);
+}
+
+.viz-verdict-horizon::before {
+  position: absolute;
+  inset: 0;
+  content: "";
+  background: url("/art/review-contour-field.webp") center 85% / 100% 150% no-repeat;
+  mask-image: linear-gradient(black 73%, transparent 100%);
 }
 
 .review-workspace {
   position: relative;
-  z-index: 1;
   display: grid;
   gap: clamp(1.5rem, 3vw, 3rem);
 }
 
-.review-workspace[data-overlap="true"] {
-  margin-block-start: clamp(-4.5rem, -4.2vw, -1.6rem);
+.review-workspace[data-panorama="true"] {
+  padding-block-start: clamp(1.1rem, 3vw, 3.4rem);
+}
+
+.review-anchor {
+  scroll-margin-block: 7rem;
+}
+
+.review-certificate-scene {
+  display: grid;
+  column-gap: 0;
+  --certificate-width: 25rem;
+}
+
+.review-certificate-scene > aside {
+  min-inline-size: 0;
+  position: relative;
+  z-index: 1;
+}
+
+.review-workspace[data-panorama="true"] .review-decision.firn-rail-card {
+  padding: 0;
+  max-inline-size: var(--certificate-width);
+  margin-inline: auto;
+  border-color: color-mix(in srgb, var(--viz-rule), var(--viz-plum) 29%);
+  border-radius: .5rem;
+  box-shadow: 0 .75rem 2rem -1.4rem var(--viz-plum);
+}
+
+.review-workspace[data-panorama="true"] .review-decision-heading {
+  --ink: var(--review-light);
+  color: var(--review-light);
+  background: var(--review-field);
+  border-radius: .44rem .44rem 0 0;
+  padding: .9rem 1.2rem;
+}
+
+.review-workspace[data-panorama="true"] .review-decision-body {
+  grid-template-columns: minmax(0, 1fr);
+  gap: .9rem;
+  padding: 1rem 1.2rem .5rem;
+}
+
+.review-workspace[data-panorama="true"] .review-decision-certificate {
+  border-inline-start-width: 0;
+  border-block-start-width: 1px;
+  border-block-start-style: solid;
+  padding: .8rem 0 0;
+}
+
+.review-workspace[data-panorama="true"] .review-decision-proof,
+.review-workspace[data-panorama="true"] #sealed-confirmation {
+  margin-inline: 1.2rem;
+  margin-block-end: 1.15rem;
+}
+
+.review-evidence-branches {
+  margin-block-start: 1.25rem;
+}
+
+.review-evidence-branches ul {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .55rem;
+  list-style: none;
+}
+
+.review-evidence-branches a {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 100%;
+  min-block-size: 2.75rem;
+  padding: .45rem .7rem;
+  border: 1px solid color-mix(in srgb, var(--viz-rule), var(--viz-plum) 25%);
+  border-radius: .3rem;
+  background: var(--sheet);
+  color: var(--viz-plum);
+  font-size: .875rem;
+  font-weight: 550;
+  line-height: 1.3;
+  text-align: center;
+  text-wrap: balance;
+  transition: background-color 140ms var(--ease-enter);
+}
+
+.review-evidence-branches a:hover {
+  background: var(--viz-selection);
+}
+
+@media (min-width: 63.99rem) {
+  .review-certificate-scene,
+  .review-evidence-branches ul {
+    grid-template-columns: minmax(0, 1fr) var(--certificate-width) minmax(0, 1fr);
+  }
+
+  .review-certificate-scene > aside {
+    grid-area: 1 / 2;
+  }
+
+  .review-evidence-branches {
+    grid-area: 1 / 1 / 2 / -1;
+    align-self: start;
+    margin-block-start: 3.8rem;
+    pointer-events: none;
+  }
+
+  .review-evidence-branches ul {
+    column-gap: 0;
+    row-gap: 4.1rem;
+  }
+
+  .review-evidence-branches li {
+    position: relative;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+  }
+
+  .review-evidence-branches li:nth-child(1) { grid-area: 1 / 1; --branch-angle: 10deg; }
+  .review-evidence-branches li:nth-child(2) { grid-area: 1 / 3; --branch-angle: -10deg; }
+  .review-evidence-branches li:nth-child(3) { grid-area: 2 / 1; --branch-angle: -10deg; }
+  .review-evidence-branches li:nth-child(4) { grid-area: 2 / 3; --branch-angle: 10deg; }
+
+  .review-evidence-branches li::before {
+    position: absolute;
+    inset-inline: 0;
+    inset-block-start: 50%;
+    content: "";
+    block-size: 1px;
+    background: linear-gradient(90deg, transparent, var(--branch-ink) 24% 76%, transparent);
+    --branch-ink: color-mix(in srgb, var(--viz-plum), var(--paper) 40%);
+    rotate: var(--branch-angle);
+  }
+
+  .review-evidence-branches a {
+    inline-size: fit-content;
+    max-inline-size: 82%;
+    border-radius: 9999px;
+    pointer-events: auto;
+  }
 }
 
 .review-decision.firn-rail-card {
@@ -527,23 +750,19 @@
 }
 
 @media (max-width: 63.99rem) {
-  .review-decision-actions .review-desktop-export {
+  .review-desktop-export {
     display: none;
   }
 }
 
 @media (max-width: 40rem) {
-  .viz-verdict[data-layout="panorama"] {
-    align-items: start;
-    min-block-size: 21rem;
-    background-image:
-      linear-gradient(180deg, #32152de8 0%, #32152dba 39%, #32152d34 75%, transparent 100%),
-      url("/art/terrain-at-dusk.webp");
-    background-position: center, 68% center;
+  .viz-verdict-content {
+    padding-block: 2.8rem 2.2rem;
   }
 
-  .viz-verdict[data-layout="panorama"] .type-verdict {
-    font-size: clamp(2.85rem, 12.7vw, 4.4rem);
+  .viz-verdict-horizon::before {
+    background-size: auto 157%;
+    background-position: 50% 86%;
   }
 
   .review-lifecycle > nav {
@@ -556,7 +775,7 @@
 }
 
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-  .review-workspace[data-overlap="true"] .review-decision {
+  .review-workspace[data-panorama="true"] .review-decision {
     animation: review-surface-arrive .28s var(--ease-enter) both;
   }
 }
@@ -569,6 +788,7 @@
 @media (forced-colors: active) {
   .viz-verdict[data-layout="panorama"] {
     min-block-size: auto;
+    color: CanvasText;
     background: Canvas;
     border-block-end: 1px solid ButtonBorder;
   }
@@ -577,7 +797,23 @@
     padding-block: 2rem 1.5rem;
   }
 
-  .review-workspace[data-overlap="true"] {
-    margin-block-start: 1rem;
+  .viz-verdict-horizon {
+    display: none;
+  }
+
+  .review-workspace[data-panorama="true"] .review-decision-heading {
+    --ink: CanvasText;
+    color: CanvasText;
+    background: Canvas;
+  }
+
+  .review-verdict-expiry[data-warning="true"] {
+    color: CanvasText;
+  }
+
+  .review-horizon-link {
+    color: CanvasText;
+    background: Canvas;
+    border-color: ButtonBorder;
   }
 }

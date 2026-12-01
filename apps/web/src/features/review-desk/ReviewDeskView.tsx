@@ -1127,6 +1127,21 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     : "/score";
 
   const hasPanorama = (verdict.code === "ready_to_sign" || Boolean(sealed)) && !isPreviewOnly;
+  const exportAction = (
+    <button
+      type="button"
+      data-testid="sign-execute-btn"
+      data-variant="primary"
+      data-glow={isSignGlowing ? "true" : undefined}
+      data-agent-confirm={consequenceSentence}
+      disabled={!exportUnlocked || isVerifying}
+      aria-describedby={lockDescribedBy}
+      onClick={handleCopyUnsigned}
+      className={`review-desktop-export firn-pill-cta min-h-11 px-5 py-3 type-body-medium ${hasPanorama ? "review-horizon-action" : "w-full"}`}
+    >
+      {isVerifying ? t("review.export.verifying") : t("review.signAction")}
+    </button>
+  );
 
   return (
     <div
@@ -1248,7 +1263,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
               ) : undefined
             }
             metaSlot={
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 type-caption">
+              <div className="review-verdict-meta flex flex-wrap items-center gap-x-3 gap-y-1.5 type-caption">
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 ${
                     (verdict.code === "ready_to_sign" || Boolean(sealed)) && !isPreviewOnly
@@ -1259,6 +1274,11 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   <span>{t("review.planLabel")}</span>
                   <span className="type-hash">{truncateAddress(review.planId, 6, 4)}</span>
                 </span>
+                {hasPanorama && ttlVisible && remainingSecs !== null && (
+                  <span className="review-verdict-expiry tabular-nums" data-warning={isExpiringSoon}>
+                    {countdownText}
+                  </span>
+                )}
                 <span
                   data-testid="hero-block-anchor"
                   data-ui-number="true"
@@ -1278,7 +1298,14 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
               </div>
             }
             actionSlot={
-              isExpired ? (
+              hasPanorama ? (
+                <div className="review-horizon-actions">
+                  {exportAction}
+                  <a href="#review-export-title" className="review-horizon-link type-body-medium">
+                    {t("review.goToCertificate")}
+                  </a>
+                </div>
+              ) : isExpired ? (
                 <Link
                   href="/score"
                   data-testid="resimulate-primary-btn"
@@ -1305,11 +1332,12 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         )}
       </div>
 
-      <div className="workbench-content review-workspace" data-overlap={hasPanorama}>
+      <div className="workbench-content review-workspace" data-panorama={hasPanorama}>
+        <div className={hasPanorama ? "review-certificate-scene" : undefined} data-testid={hasPanorama ? "review-certificate-scene" : undefined}>
         <aside aria-labelledby="review-export-title">
           <EditorialSheet elevated className="review-decision" data-testid="review-decision">
             <header className="review-decision-heading">
-              <h2 id="review-export-title" className="type-title">{t("review.signRailTitle")}</h2>
+              <h2 id="review-export-title" className="type-title review-anchor" tabIndex={-1}>{t("review.signRailTitle")}</h2>
               <span data-testid="sign-rail-status" className="inline-flex items-center gap-1.5 type-caption font-medium text-ink">
                 <StatusGlyph state={railStatus.state} size={14} decorative />
                 {t(railStatus.key)}
@@ -1452,19 +1480,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                       </Link>
                     )}
 
-                    <button
-                      type="button"
-                      data-testid="sign-execute-btn"
-                      data-variant="primary"
-                      data-glow={isSignGlowing ? "true" : undefined}
-                      data-agent-confirm={consequenceSentence}
-                      disabled={!exportUnlocked || isVerifying}
-                      aria-describedby={lockDescribedBy}
-                      onClick={handleCopyUnsigned}
-                      className="review-desktop-export firn-pill-cta w-full px-5 py-3 type-body-medium min-h-11"
-                    >
-                      {isVerifying ? t("review.export.verifying") : t("review.signAction")}
-                    </button>
+                    {!hasPanorama && exportAction}
 
                     {lockReasonKey && (
                       <p
@@ -1857,6 +1873,17 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
             )}
           </EditorialSheet>
         </aside>
+        {hasPanorama && (
+          <nav aria-label={t("review.evidenceNavigation")} className="review-evidence-branches">
+            <ul>
+              <li><a href="#review-zone2" onClick={() => setComparatorTab("bridge")}>{t("review.tab.comparator")}</a></li>
+              <li><a href="#review-zone2" onClick={() => setComparatorTab("sankey")}>{t("review.tab.sankey")}</a></li>
+              <li><a href="#review-zone1">{t("review.zone1")}</a></li>
+              <li><a href="#review-zone3">{t("review.zone3")}</a></li>
+            </ul>
+          </nav>
+        )}
+        </div>
 
         <div className="review-lifecycle">
           <StepStrip steps={stepItems} ariaLabel={t("step.lifecycleLabel")} />
@@ -1868,7 +1895,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
           <figure className="m-0">
             <EditorialSheet as="section" aria-labelledby="review-zone2" className="space-y-6">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-                <h2 id="review-zone2" className="type-title text-ink">
+                <h2 id="review-zone2" className="type-title text-ink review-anchor" tabIndex={-1}>
                   {t("review.zone2")}
                 </h2>
                 <div className="flex flex-wrap items-center gap-4">
@@ -2236,7 +2263,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
 
           {/* Net asset flows */}
           <EditorialSheet as="section" aria-labelledby="review-zone1" className="space-y-3">
-            <h2 id="review-zone1" className="type-title text-ink">
+            <h2 id="review-zone1" className="type-title text-ink review-anchor" tabIndex={-1}>
               {t("review.zone1")}
             </h2>
             <div tabIndex={0} role="region" aria-label={t("review.zone1")} className="overflow-x-auto">
@@ -2295,7 +2322,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
           <div className="grid grid-cols-1 gap-x-10 gap-y-10 md:grid-cols-12">
             <EditorialSheet as="section" aria-labelledby="review-zone3" className="space-y-2 md:col-span-7">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <h2 id="review-zone3" className="type-title text-ink">
+                <h2 id="review-zone3" className="type-title text-ink review-anchor" tabIndex={-1}>
                   {t("review.zone3")}
                 </h2>
                 <span className="type-caption text-ink-2" data-ui-number="true" data-testid="guards-summary">

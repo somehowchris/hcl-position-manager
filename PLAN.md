@@ -16,7 +16,7 @@ HCL Position Manager is a declarative, formally grounded DeFi portfolio and posi
 | :--- | :--- | :--- |
 | [PLAN.md](PLAN.md) | Master indexed control plane, phases, work states, blockers, TODOs, quality gates | Active (Live) |
 | [STATE.md](STATE.md) | Live agent ownership, mid-flight execution checkpoints, ADRs (`ADR-001`–`ADR-029`), handoff queue | Active (Live) |
-| [Workbench UX plan](plan/WEB_WORKBENCH.md) | Six-route redesign, before-and-after evidence, Storybook and production journeys. [Implementation state](STATE.md#workbench-visualization-redesign) | Implemented and verified locally |
+| [Workbench UX plan](plan/WEB_WORKBENCH.md) | Six-route redesign and Review composition revision, with Storybook, production journeys and rendered comparisons. [Implementation state](STATE.md#workbench-visualization-redesign) | Implemented and verified locally |
 | [Affect UI inventory](plan/AFFECT_UI.md) | Full catalog, workbench fit, licensed candidates and pinned MIT integrations | Documented and verified |
 | [PRODUCT.md](PRODUCT.md) | Product charter, user personas, safety promises & core operator journeys (`impeccable` v1) | Live |
 | [DESIGN.md](DESIGN.md) | Executable Glacier Ledger **"Firn & Ice"** (`ADR-026`) design system charter & token specs | Live (`95/100`) |

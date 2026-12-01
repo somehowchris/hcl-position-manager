@@ -138,23 +138,37 @@ for (const profile of profiles) {
 
         if (name === "review") {
           const decision = page.getByTestId("review-decision");
+          const horizon = page.getByTestId("review-horizon");
           await expect(decision.getByTestId("certificate-expiry-box")).toBeVisible();
           await expect(decision.getByTestId("rail-exit-figure")).toBeVisible();
-
-          if (width <= 390) {
-            const verdict = page.locator('[data-testid="verdict-mount"][data-layout="panorama"]');
-            const action = page.getByTestId("mobile-export-btn");
-            await expect(verdict).toBeInViewport({ ratio: 0.75 });
-            await expect(verdict).toHaveCSS("background-image", /url\(/);
-            const artLoaded = await verdict.evaluate(async (element) => {
-              const source = /url\("([^"]+)"\)/.exec(getComputedStyle(element).backgroundImage)?.[1];
+          await expect(page.getByRole("navigation", { name: "Review evidence" }).getByRole("link")).toHaveCount(4);
+          const decisionBounds = await decision.boundingBox();
+          if (!decisionBounds) throw new Error("Certificate needs a visible layout box");
+          expect(Math.abs(decisionBounds.x + decisionBounds.width / 2 - width / 2)).toBeLessThan(3);
+          if (forcedColors === "none") {
+            await expect(horizon).toBeInViewport({ ratio: 0.4 });
+            const titleBounds = await title.boundingBox();
+            const horizonBounds = await horizon.boundingBox();
+            if (!titleBounds || !horizonBounds) throw new Error("Review verdict and horizon need visible layout boxes");
+            expect(Math.abs(titleBounds.x + titleBounds.width / 2 - width / 2)).toBeLessThan(3);
+            expect(horizonBounds.width).toBeGreaterThanOrEqual(width - 1);
+            expect(horizonBounds.y).toBeGreaterThan(titleBounds.y + titleBounds.height);
+            expect(decisionBounds.y).toBeGreaterThanOrEqual(horizonBounds.y + horizonBounds.height);
+            const artLoaded = await horizon.evaluate(async (element) => {
+              const source = /url\("([^"]+)"\)/.exec(getComputedStyle(element, "::before").backgroundImage)?.[1];
               if (!source) return false;
               const image = new Image();
               image.src = source;
               await image.decode();
               return image.naturalWidth > 0 && image.naturalHeight > 0;
             });
-            expect(artLoaded, "panoramic art is decoded for the first-fold capture").toBe(true);
+            expect(artLoaded).toBe(true);
+          } else {
+            await expect(horizon).toBeHidden();
+          }
+
+          if (width <= 390) {
+            const action = page.getByTestId("mobile-export-btn");
             await expect(action).toBeEnabled();
             await expect.poll(() => action.evaluate((element) => {
               const { top, bottom } = element.getBoundingClientRect();
@@ -180,6 +194,14 @@ for (const profile of profiles) {
         await capture(page, info, profile, name);
 
         if (name === "review") {
+          if (width === 1440 && scheme === "light" && forcedColors === "none") {
+            await page.setViewportSize({ width, height: 1460 });
+            await capture(page, info, profile, "review-composition");
+            await page.setViewportSize({ width, height });
+          }
+          await page.getByRole("link", { name: "View certificate", exact: true }).click();
+          await expect(page.getByRole("heading", { name: "Unsigned export" })).toBeFocused();
+          await capture(page, info, profile, "review-certificate");
           const valuation = page.getByRole("tab", { name: "Valuation", exact: true });
           const flowTab = page.getByRole("tab", { name: "Flow", exact: true });
           await valuation.press("ArrowRight");
