@@ -166,7 +166,10 @@ struct ApiStateInner {
     unverified_executions: Mutex<BoundedMap<String>>,
     /// Session-scoped latest review snapshots keyed by non-reversible BLAKE3 session slot key.
     latest_reviews: Mutex<BoundedMap<LatestReviewRecord>>,
-    portfolio: Mutex<Arc<PortfolioSnapshotDto>>,
+    portfolio: Mutex<(
+        Arc<PortfolioSnapshotDto>,
+        Option<Arc<hpm_accounting::ClaimGraph>>,
+    )>,
 }
 
 /// Statically typed, zero-`dyn` Axum application state (`SPEC-09 §4.1`).
@@ -231,7 +234,7 @@ impl ApiState {
                 executions: Mutex::new(BoundedMap::new(cache_cap)),
                 unverified_executions: Mutex::new(BoundedMap::new(cache_cap)),
                 latest_reviews: Mutex::new(BoundedMap::new(cache_cap)),
-                portfolio: Mutex::new(default_portfolio),
+                portfolio: Mutex::new((default_portfolio, None)),
             }),
         }
     }
@@ -253,10 +256,23 @@ impl ApiState {
         Ok(Self::new(config, runtime, protocol_modules))
     }
 
-    /// Replaces the active in-memory [`PortfolioSnapshotDto`] served by `GET /v1/positions`.
+    /// Replaces the active in-memory [`PortfolioSnapshotDto`] served by `GET /v1/positions`,
+    /// clearing any previously attached accounting [`hpm_accounting::ClaimGraph`].
     pub fn set_portfolio(&self, snapshot: PortfolioSnapshotDto) {
         let mut guard = self.inner.portfolio.lock();
-        *guard = Arc::new(snapshot);
+        *guard = (Arc::new(snapshot), None);
+    }
+
+    /// Atomically replaces the active in-memory [`PortfolioSnapshotDto`] together with its
+    /// backing accounting [`hpm_accounting::ClaimGraph`] so filtered `GET /v1/positions` queries
+    /// recompute scoped liabilities and net NAV directly from accounting claims.
+    pub fn set_portfolio_with_claim_graph(
+        &self,
+        snapshot: PortfolioSnapshotDto,
+        claim_graph: hpm_accounting::ClaimGraph,
+    ) {
+        let mut guard = self.inner.portfolio.lock();
+        *guard = (Arc::new(snapshot), Some(Arc::new(claim_graph)));
     }
 
     /// Atomically updates the latest simulated review snapshot for `session_key` served by
@@ -305,7 +321,20 @@ impl ApiState {
     #[must_use]
     pub fn portfolio(&self) -> Arc<PortfolioSnapshotDto> {
         let guard = self.inner.portfolio.lock();
-        Arc::clone(&guard)
+        Arc::clone(&guard.0)
+    }
+
+    /// Returns a zero-copy `Arc` handle to the active [`PortfolioSnapshotDto`] and its optional
+    /// backing accounting [`hpm_accounting::ClaimGraph`].
+    #[must_use]
+    pub fn portfolio_with_claim_graph(
+        &self,
+    ) -> (
+        Arc<PortfolioSnapshotDto>,
+        Option<Arc<hpm_accounting::ClaimGraph>>,
+    ) {
+        let guard = self.inner.portfolio.lock();
+        (Arc::clone(&guard.0), guard.1.as_ref().map(Arc::clone))
     }
 
     /// Borrows the server [`ApiConfig`].
