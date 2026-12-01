@@ -14,6 +14,7 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore};
 use hpm_domain::{BoundaryId, Chain, ExecutableId, ExecutionId, IntentId, SimulationCertificate};
 use hpm_execution_ir::LoweredBundle;
+use hpm_execution_ir::model::FeeCeiling;
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
@@ -354,6 +355,12 @@ pub struct JournalEntry {
     pub max_fee_per_gas: u128,
     /// EIP-1559 `maxPriorityFeePerGas` in wei.
     pub max_priority_fee_per_gas: u128,
+    /// Approved EIP-1559 fee ceiling persisted at initial reservation (`R2-P0-#4`).
+    ///
+    /// Legacy rows serialized before this field existed deserialize as `None` and fail closed on
+    /// replacement (`replace_unconfirmed_entry`) so a caller can never supply an uncapped ceiling.
+    #[serde(default)]
+    pub approved_fee_ceiling: Option<FeeCeiling>,
     /// Creation Unix timestamp in seconds.
     pub created_at_unix_secs: u64,
     /// Last state update Unix timestamp in seconds.
@@ -453,6 +460,7 @@ pub(crate) struct SealedTxReservation {
     pub raw_tx_digest: B256,
     pub raw_eip2718: Vec<u8>,
     pub fees: Eip1559FeeParams,
+    pub approved_fee_ceiling: FeeCeiling,
     pub now_unix_secs: u64,
 }
 
@@ -475,6 +483,7 @@ struct ReserveTxRequest {
     boundary_claim_refs: Vec<PersistedBoundaryClaimRef>,
     max_fee_per_gas: u128,
     max_priority_fee_per_gas: u128,
+    approved_fee_ceiling: Option<FeeCeiling>,
     now_unix_secs: u64,
     executable: Option<ExecutableRecord>,
 }
@@ -625,6 +634,15 @@ impl ExecutionJournal {
             ) {
                 return Err(fail("only an unconfirmed attempt can be replaced"));
             }
+            if attempt.kind() == AttemptKind::Reprice
+                && let Some(persisted_ceiling) = entry.approved_fee_ceiling
+            {
+                fees.within(&persisted_ceiling)
+                    .map_err(|breach| ExecError::AboveCeiling {
+                        executable: attempt.executable(),
+                        breach,
+                    })?;
+            }
             check_fee_bump(
                 TxFees {
                     max_fee_per_gas: entry.max_fee_per_gas,
@@ -706,6 +724,16 @@ impl ExecutionJournal {
                     "replacement_tx_hash cannot self-replace an existing attempt hash",
                 ));
             }
+            let Some(persisted_ceiling) = entry.approved_fee_ceiling else {
+                return Err(fail(
+                    "legacy journal entry lacks persisted approved_fee_ceiling; refusing uncapped fee replacement",
+                ));
+            };
+            fees.within(&persisted_ceiling)
+                .map_err(|breach| ExecError::AboveCeiling {
+                    executable: ExecutableId(entry.execution_id.0),
+                    breach,
+                })?;
             check_fee_bump(
                 TxFees {
                     max_fee_per_gas: entry.max_fee_per_gas,
@@ -1218,6 +1246,12 @@ impl ExecutionJournal {
             entry.wave = ticket.wave();
             entry.required_boundaries = req_boundaries;
             entry.boundary_claim_refs = claim_refs;
+            if entry.approved_fee_ceiling.is_none() {
+                entry.approved_fee_ceiling = Some(FeeCeiling {
+                    max_fee_per_gas: req.bundle.max_fee_per_gas,
+                    max_priority_fee_per_gas: req.bundle.max_priority_fee_per_gas,
+                });
+            }
             entry.updated_at_unix_secs = req.now_unix_secs;
             Ok(())
         })
@@ -1313,6 +1347,12 @@ impl ExecutionJournal {
             entry.wave = req.bundle.wave;
             entry.required_boundaries = req_boundaries;
             entry.boundary_claim_refs = claim_refs;
+            if entry.approved_fee_ceiling.is_none() {
+                entry.approved_fee_ceiling = Some(FeeCeiling {
+                    max_fee_per_gas: req.bundle.max_fee_per_gas,
+                    max_priority_fee_per_gas: req.bundle.max_priority_fee_per_gas,
+                });
+            }
             entry.updated_at_unix_secs = req.now_unix_secs;
 
             let new_entry_bytes = serde_json::to_vec(&entry).map_err(|e| {
@@ -1542,6 +1582,7 @@ fn serialize_initial_reserve_records(
         boundary_claim_refs: req.boundary_claim_refs,
         max_fee_per_gas: req.max_fee_per_gas,
         max_priority_fee_per_gas: req.max_priority_fee_per_gas,
+        approved_fee_ceiling: req.approved_fee_ceiling,
         created_at_unix_secs: req.now_unix_secs,
         updated_at_unix_secs: req.now_unix_secs,
         state: TxJournalState::ReservedPendingBroadcast,
@@ -1579,6 +1620,7 @@ fn executable_reserve_request(
         boundary_claim_refs: Vec::new(),
         max_fee_per_gas: fees.max_fee_per_gas,
         max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+        approved_fee_ceiling: Some(attempt.approved_fee_ceiling()),
         now_unix_secs: res.now_unix_secs,
         executable: Some(ExecutableRecord {
             intent_id: attempt.intent(),
@@ -1725,6 +1767,7 @@ fn check_same_execution_resume(
         && existing_entry.bundle_expires_at_unix_secs == req.bundle_expires_at_unix_secs
         && existing_entry.approval_expires_at_unix_secs == req.approval_expires_at_unix_secs
         && existing_entry.boundary_claim_refs == req.boundary_claim_refs
+        && existing_entry.approved_fee_ceiling == req.approved_fee_ceiling
         && existing_entry.executable == req.executable;
     if identical_pending {
         return Ok(ReserveDecision::ResumeExistingPending);
@@ -1894,6 +1937,7 @@ fn build_bundle_reserve_requests(
             boundary_claim_refs: Vec::from(ticket.boundary_claim_refs()),
             max_fee_per_gas: tx.fees.max_fee_per_gas,
             max_priority_fee_per_gas: tx.fees.max_priority_fee_per_gas,
+            approved_fee_ceiling: Some(tx.approved_fee_ceiling),
             now_unix_secs: tx.now_unix_secs,
             executable: None,
         };
@@ -2150,6 +2194,7 @@ pub(crate) mod tests {
             boundary_claim_refs: Vec::new(),
             max_fee_per_gas: 3_000_000_000,
             max_priority_fee_per_gas: 2_000_000,
+            approved_fee_ceiling: None,
             created_at_unix_secs: 1_794_000_000,
             updated_at_unix_secs: 1_794_000_100,
             state: TxJournalState::Broadcasted { tx_hash: REPRICED },

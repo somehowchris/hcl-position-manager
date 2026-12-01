@@ -5478,8 +5478,12 @@ mod desired_state {
             boundary_claims: &[],
             mode: ExecutionMode::LiveBroadcast,
         };
+        let approved_ceiling = FeeCeiling {
+            max_fee_per_gas: 120_000_000_000,
+            max_priority_fee_per_gas: 5_000_000_000,
+        };
         let sent = broadcaster
-            .broadcast_bundle(&auth, &signer)
+            .broadcast_bundle_with_fee_ceiling(&auth, &signer, &approved_ceiling)
             .await
             .expect("initial broadcast");
         let orig_hash = sent.transactions.first().expect("tx0").tx_hash;
@@ -5518,10 +5522,6 @@ mod desired_state {
         let mut repl_bundle = bundle.clone();
         repl_bundle.max_fee_per_gas = 90_000_000_000;
         repl_bundle.max_priority_fee_per_gas = 2_250_000_000;
-        let ceiling = FeeCeiling {
-            max_fee_per_gas: 120_000_000_000,
-            max_priority_fee_per_gas: 5_000_000_000,
-        };
         let repl_tx = sign_sealed_tx_to_raw_rlp(
             &signer,
             Chain::Base,
@@ -5538,7 +5538,8 @@ mod desired_state {
                 exec_id,
                 0,
                 repl_tx.raw_eip2718.clone(),
-                &ceiling,
+                &approved_ceiling,
+                None,
                 None,
                 now + 5,
             )
@@ -5609,17 +5610,17 @@ mod desired_state {
             boundary_claims: &[],
             mode: ExecutionMode::LiveBroadcast,
         };
+        let ceiling = FeeCeiling {
+            max_fee_per_gas: 60_000_000_000,
+            max_priority_fee_per_gas: 4_000_000_000,
+        };
         let sent = broadcaster
-            .broadcast_bundle(&auth, &signer)
+            .broadcast_bundle_with_fee_ceiling(&auth, &signer, &ceiling)
             .await
             .expect("initial broadcast");
         let orig_hash = sent.transactions.first().expect("tx0").tx_hash;
         assert_eq!(state.send_calls.load(Ordering::SeqCst), 1);
 
-        let ceiling = FeeCeiling {
-            max_fee_per_gas: 60_000_000_000,
-            max_priority_fee_per_gas: 4_000_000_000,
-        };
         let bumped_fees = Eip1559FeeParams {
             max_fee_per_gas: 50_000_000_000,
             max_priority_fee_per_gas: 2_500_000_000,
@@ -5633,7 +5634,15 @@ mod desired_state {
         let signed_bad_to =
             sign_sealed_tx_to_raw_rlp(&signer, Chain::Base, &bad_to, bumped_fees).expect("sign");
         let err_to = broadcaster
-            .replace_unconfirmed_entry(exec_id, 0, signed_bad_to.raw_eip2718, &ceiling, None, now)
+            .replace_unconfirmed_entry(
+                exec_id,
+                0,
+                signed_bad_to.raw_eip2718,
+                &ceiling,
+                None,
+                None,
+                now,
+            )
             .await
             .expect_err("different `to` must be rejected");
         assert!(matches!(
@@ -5647,7 +5656,15 @@ mod desired_state {
         let signed_bad_val =
             sign_sealed_tx_to_raw_rlp(&signer, Chain::Base, &bad_val, bumped_fees).expect("sign");
         let err_val = broadcaster
-            .replace_unconfirmed_entry(exec_id, 0, signed_bad_val.raw_eip2718, &ceiling, None, now)
+            .replace_unconfirmed_entry(
+                exec_id,
+                0,
+                signed_bad_val.raw_eip2718,
+                &ceiling,
+                None,
+                None,
+                now,
+            )
             .await
             .expect_err("different `value` must be rejected");
         assert!(matches!(
@@ -5666,6 +5683,7 @@ mod desired_state {
                 0,
                 signed_bad_input.raw_eip2718,
                 &ceiling,
+                None,
                 None,
                 now,
             )
@@ -5688,7 +5706,15 @@ mod desired_state {
         )
         .expect("sign");
         let err_gas = broadcaster
-            .replace_unconfirmed_entry(exec_id, 0, signed_bad_gas.raw_eip2718, &ceiling, None, now)
+            .replace_unconfirmed_entry(
+                exec_id,
+                0,
+                signed_bad_gas.raw_eip2718,
+                &ceiling,
+                None,
+                None,
+                now,
+            )
             .await
             .expect_err("different `gas_limit` must be rejected");
         assert!(matches!(
@@ -5718,6 +5744,7 @@ mod desired_state {
                 signed_over_ceiling.raw_eip2718,
                 &ceiling,
                 None,
+                None,
                 now,
             )
             .await
@@ -5729,7 +5756,15 @@ mod desired_state {
         let valid_repl = sign_sealed_tx_to_raw_rlp(&signer, Chain::Base, orig_sealed, bumped_fees)
             .expect("sign");
         let err_exp = broadcaster
-            .replace_unconfirmed_entry(exec_id, 0, valid_repl.raw_eip2718, &ceiling, None, now)
+            .replace_unconfirmed_entry(
+                exec_id,
+                0,
+                valid_repl.raw_eip2718,
+                &ceiling,
+                None,
+                None,
+                now,
+            )
             .await
             .expect_err("expired approval must be rejected");
         assert!(matches!(err_exp, ExecError::CertificateExpired { .. }));
@@ -5785,16 +5820,16 @@ mod desired_state {
             boundary_claims: &[],
             mode: ExecutionMode::LiveBroadcast,
         };
-        let sent = broadcaster
-            .broadcast_bundle(&auth, &signer)
-            .await
-            .expect("initial broadcast");
-        let orig_hash = sent.transactions.first().expect("tx0").tx_hash;
-
         let ceiling = FeeCeiling {
             max_fee_per_gas: 100_000_000_000,
             max_priority_fee_per_gas: 5_000_000_000,
         };
+        let sent = broadcaster
+            .broadcast_bundle_with_fee_ceiling(&auth, &signer, &ceiling)
+            .await
+            .expect("initial broadcast");
+        let orig_hash = sent.transactions.first().expect("tx0").tx_hash;
+
         let repl_tx = sign_sealed_tx_to_raw_rlp(
             &signer,
             Chain::Base,
@@ -5815,6 +5850,7 @@ mod desired_state {
                 0,
                 repl_tx.raw_eip2718.clone(),
                 &ceiling,
+                None,
                 None,
                 now + 2,
             )
@@ -5867,6 +5903,7 @@ mod desired_state {
                 0,
                 repl_tx.raw_eip2718.clone(),
                 &ceiling,
+                None,
                 None,
                 now + 4,
             )
@@ -5925,5 +5962,421 @@ mod desired_state {
             .expect("load final lease")
             .expect("final lease");
         assert_eq!(final_lease.status, LeaseStatus::ReleasedConfirmed);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wave-6 P0 #4 regression test covering persisted approved_fee_ceiling, min(journal, caller) enforcement, and legacy fail-closed"
+    )]
+    #[tokio::test]
+    async fn w6_persisted_fee_ceiling_bounds_replacement_and_fails_closed_on_legacy_rows() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = Arc::new(MockRpcState::default());
+        let url = spawn_mock_rpc_server(Arc::clone(&state))
+            .await
+            .expect("spawn RPC");
+        let signer = deterministic_signer(45).expect("signer");
+        let now = 1_764_370_800;
+        let db_path = dir.path().join("w6-ceiling.redb");
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(&db_path).expect("open journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+
+        // 1. Default `broadcast_bundle` persists ONLY the bundle's sealed fees as `approved_fee_ceiling`,
+        //    so passing a higher caller `FeeCeiling` to `replace_unconfirmed_entry` MUST fail closed!
+        let mut bundle_a =
+            sample_raw_bundle(Chain::Base, signer.address(), 101, 0, Vec::new(), now + 120);
+        bundle_a.max_fee_per_gas = 40_000_000_000;
+        bundle_a.max_priority_fee_per_gas = 2_000_000_000;
+        let cert_a = issue_valid_certificate(&bundle_a);
+        let exec_a = bundle_a.compute_execution_id();
+        let auth_a = BroadcastAuthorization {
+            bundle: &bundle_a,
+            certificate: Some(&cert_a),
+            expected_approval_digest: cert_a.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let _ = broadcaster
+            .broadcast_bundle(&auth_a, &signer)
+            .await
+            .expect("broadcast A");
+        let repl_a = sign_sealed_tx_to_raw_rlp(
+            &signer,
+            Chain::Base,
+            bundle_a.transactions.first().expect("tx0"),
+            Eip1559FeeParams {
+                max_fee_per_gas: 50_000_000_000,
+                max_priority_fee_per_gas: 2_500_000_000,
+                gas_limit: bundle_a.gas_limit,
+            },
+        )
+        .expect("sign repl A");
+        let caller_huge_ceiling = FeeCeiling {
+            max_fee_per_gas: 500_000_000_000,
+            max_priority_fee_per_gas: 50_000_000_000,
+        };
+        let err_a = broadcaster
+            .replace_unconfirmed_entry(
+                exec_a,
+                0,
+                repl_a.raw_eip2718,
+                &caller_huge_ceiling,
+                None,
+                None,
+                now + 2,
+            )
+            .await
+            .expect_err("caller ceiling MUST NOT override tighter persisted ceiling");
+        assert!(matches!(err_a, ExecError::AboveCeiling { .. }));
+
+        // 2. `broadcast_bundle_with_fee_ceiling` persists `approved_ceiling`; `replace_unconfirmed_entry`
+        //    enforces `<= min(journal_ceiling, caller_ceiling)`!
+        let mut bundle_b =
+            sample_raw_bundle(Chain::Base, signer.address(), 102, 0, Vec::new(), now + 120);
+        bundle_b.max_fee_per_gas = 40_000_000_000;
+        bundle_b.max_priority_fee_per_gas = 2_000_000_000;
+        let cert_b = issue_valid_certificate(&bundle_b);
+        let exec_b = bundle_b.compute_execution_id();
+        let auth_b = BroadcastAuthorization {
+            bundle: &bundle_b,
+            certificate: Some(&cert_b),
+            expected_approval_digest: cert_b.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let approved_b = FeeCeiling {
+            max_fee_per_gas: 70_000_000_000,
+            max_priority_fee_per_gas: 4_000_000_000,
+        };
+        let _ = broadcaster
+            .broadcast_bundle_with_fee_ceiling(&auth_b, &signer, &approved_b)
+            .await
+            .expect("broadcast B");
+
+        // 2a. Replacement between `approved_b` (70 gwei) and `caller_huge_ceiling` (500 gwei) fails!
+        let over_journal = sign_sealed_tx_to_raw_rlp(
+            &signer,
+            Chain::Base,
+            bundle_b.transactions.first().expect("tx0"),
+            Eip1559FeeParams {
+                max_fee_per_gas: 80_000_000_000,
+                max_priority_fee_per_gas: 3_000_000_000,
+                gas_limit: bundle_b.gas_limit,
+            },
+        )
+        .expect("sign over_journal");
+        let err_over_journal = broadcaster
+            .replace_unconfirmed_entry(
+                exec_b,
+                0,
+                over_journal.raw_eip2718,
+                &caller_huge_ceiling,
+                None,
+                None,
+                now + 3,
+            )
+            .await
+            .expect_err("replacement above persisted journal ceiling must fail closed");
+        assert!(matches!(err_over_journal, ExecError::AboveCeiling { .. }));
+
+        // 2b. Tighter caller ceiling (55 gwei < 70 gwei) rejects 60 gwei replacement!
+        let mid_repl = sign_sealed_tx_to_raw_rlp(
+            &signer,
+            Chain::Base,
+            bundle_b.transactions.first().expect("tx0"),
+            Eip1559FeeParams {
+                max_fee_per_gas: 60_000_000_000,
+                max_priority_fee_per_gas: 3_000_000_000,
+                gas_limit: bundle_b.gas_limit,
+            },
+        )
+        .expect("sign mid_repl");
+        let tighter_caller = FeeCeiling {
+            max_fee_per_gas: 55_000_000_000,
+            max_priority_fee_per_gas: 3_500_000_000,
+        };
+        let err_over_caller = broadcaster
+            .replace_unconfirmed_entry(
+                exec_b,
+                0,
+                mid_repl.raw_eip2718.clone(),
+                &tighter_caller,
+                None,
+                None,
+                now + 4,
+            )
+            .await
+            .expect_err("replacement above tighter caller ceiling must fail closed");
+        assert!(matches!(err_over_caller, ExecError::AboveCeiling { .. }));
+
+        // 2c. Within `min(approved_b, caller_huge_ceiling)` succeeds!
+        let ok_repl = broadcaster
+            .replace_unconfirmed_entry(
+                exec_b,
+                0,
+                mid_repl.raw_eip2718,
+                &caller_huge_ceiling,
+                None,
+                None,
+                now + 5,
+            )
+            .await
+            .expect("replacement within min(journal, caller) succeeds");
+        assert_eq!(ok_repl.tx_hash, mid_repl.tx_hash);
+
+        // 3. Legacy journal row missing `approved_fee_ceiling` (None) MUST fail closed!
+        let mut legacy_entry = broadcaster
+            .journal()
+            .load_entry(exec_b, 0)
+            .expect("load")
+            .expect("entry");
+        legacy_entry.approved_fee_ceiling = None;
+        let legacy_bytes = serde_json::to_vec(&legacy_entry).expect("serialize");
+        let mut legacy_key = [0u8; 36];
+        legacy_key[..32].copy_from_slice(exec_b.0.as_slice());
+        drop(broadcaster);
+        {
+            const TABLE: TableDefinition<'_, &[u8; 36], &[u8]> =
+                TableDefinition::new("execution_journal");
+            let db = redb::Database::open(&db_path).expect("reopen redb");
+            let wtx = db.begin_write().expect("begin write");
+            {
+                let mut tbl = wtx.open_table(TABLE).expect("open table");
+                let _ = tbl
+                    .insert(&legacy_key, legacy_bytes.as_slice())
+                    .expect("overwrite legacy");
+            }
+            wtx.commit().expect("commit");
+        }
+        let reopened = Broadcaster::with_clock(
+            build_test_erpc(
+                Chain::Base,
+                spawn_mock_rpc_server(Arc::clone(&state))
+                    .await
+                    .expect("rpc"),
+            )
+            .expect("erpc"),
+            ExecutionJournal::open(&db_path).expect("reopen journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now + 6))),
+        )
+        .expect("broadcaster");
+        let next_repl = sign_sealed_tx_to_raw_rlp(
+            &signer,
+            Chain::Base,
+            bundle_b.transactions.first().expect("tx0"),
+            Eip1559FeeParams {
+                max_fee_per_gas: 68_000_000_000,
+                max_priority_fee_per_gas: 3_500_000_000,
+                gas_limit: bundle_b.gas_limit,
+            },
+        )
+        .expect("sign next_repl");
+        let err_legacy = reopened
+            .replace_unconfirmed_entry(
+                exec_b,
+                0,
+                next_repl.raw_eip2718,
+                &caller_huge_ceiling,
+                None,
+                None,
+                now + 6,
+            )
+            .await
+            .expect_err("legacy row without persisted approved_fee_ceiling must fail closed");
+        assert!(matches!(
+            err_legacy,
+            ExecError::JournalTransitionError { .. }
+        ));
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wave-6 P1 regression test covering Wave 1+ fee-bump claim binding, tamper rejection, and settlement"
+    )]
+    #[tokio::test]
+    async fn w6_wave1_fee_bump_replacement_binds_claim_and_settles_while_rejecting_tampered_payload()
+     {
+        let dir = TempDir::new().expect("tempdir");
+        let state = Arc::new(MockRpcState::default());
+        let url = spawn_mock_rpc_server(Arc::clone(&state))
+            .await
+            .expect("spawn RPC");
+        let signer = deterministic_signer(46).expect("signer");
+        let now = 1_764_370_900;
+        let total_debit: u64 = 1_000_000_000_000_000;
+        let mut bundle = sample_two_tx_bundle(Chain::Base, signer.address(), 120, now + 180);
+        bundle.wave = 1;
+        bundle.required_boundaries = vec![BoundaryId(42)];
+        bundle.max_fee_per_gas = 40_000_000_000;
+        bundle.max_priority_fee_per_gas = 2_000_000_000;
+        let (cert, att) =
+            simulate_and_certify_wave_bundle(&bundle, AssetId::native(Chain::Base)).expect("sim");
+        let exec_id = bundle.compute_execution_id();
+        let fx = setup_live_wave1_claim(
+            &dir.path().join("w6_wave1_saga.redb"),
+            url.clone(),
+            &state,
+            signer.address(),
+            &att,
+            AssetId::native(Chain::Base),
+            total_debit * 2,
+            total_debit,
+            now,
+            now + 120,
+        )
+        .await
+        .expect("wave1 fixture");
+        let blk = *state.canonical_block_hash.lock().await;
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("w6_wave1_journal.redb")).expect("journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+
+        let ceiling = FeeCeiling {
+            max_fee_per_gas: 100_000_000_000,
+            max_priority_fee_per_gas: 5_000_000_000,
+        };
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: Some(&fx.store),
+            boundary_claims: std::slice::from_ref(&fx.claim),
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let receipt = broadcaster
+            .broadcast_bundle_with_fee_ceiling(&auth, &signer, &ceiling)
+            .await
+            .expect("broadcast 2-tx wave-1 bundle");
+        let tx0_hash = receipt.transactions.first().expect("tx0").tx_hash;
+        let tx1_orig_hash = receipt.transactions.get(1).expect("tx1").tx_hash;
+
+        let tx1_sealed = bundle.transactions.get(1).expect("tx1 sealed");
+        let repl_tx1 = sign_sealed_tx_to_raw_rlp(
+            &signer,
+            Chain::Base,
+            tx1_sealed,
+            Eip1559FeeParams {
+                max_fee_per_gas: 50_000_000_000,
+                max_priority_fee_per_gas: 2_500_000_000,
+                gas_limit: bundle.gas_limit,
+            },
+        )
+        .expect("sign bumped tx1");
+
+        // 1. Omitting `bundle` on Wave 1+ replacement MUST fail closed before RPC/mutation!
+        let err_missing_bundle = broadcaster
+            .replace_unconfirmed_entry(
+                exec_id,
+                1,
+                repl_tx1.raw_eip2718.clone(),
+                &ceiling,
+                Some(&fx.store),
+                None,
+                now + 2,
+            )
+            .await
+            .expect_err("Wave 1+ replacement without sealed bundle must fail closed");
+        assert!(matches!(
+            err_missing_bundle,
+            ExecError::InvalidBoundaryReservation { .. }
+        ));
+
+        // 2. Different sealed bundle (different execution_id / payload) MUST fail closed!
+        let mut tampered_bundle =
+            sample_two_tx_bundle(Chain::Base, signer.address(), 120, now + 181);
+        tampered_bundle.wave = 1;
+        tampered_bundle.required_boundaries = vec![BoundaryId(42)];
+        let err_wrong_bundle = broadcaster
+            .replace_unconfirmed_entry(
+                exec_id,
+                1,
+                repl_tx1.raw_eip2718.clone(),
+                &ceiling,
+                Some(&fx.store),
+                Some(&tampered_bundle),
+                now + 2,
+            )
+            .await
+            .expect_err("tampered bundle must fail closed");
+        assert!(matches!(
+            err_wrong_bundle,
+            ExecError::InvalidBoundaryReservation { .. }
+        ));
+
+        // 3. Valid Wave 1+ fee-bump replacement succeeds and binds alongside original tx hash!
+        let replaced = broadcaster
+            .replace_unconfirmed_entry(
+                exec_id,
+                1,
+                repl_tx1.raw_eip2718.clone(),
+                &ceiling,
+                Some(&fx.store),
+                Some(&bundle),
+                now + 3,
+            )
+            .await
+            .expect("Wave 1+ fee-bump replacement succeeds");
+        assert_eq!(replaced.tx_hash, repl_tx1.tx_hash);
+
+        let live_claim = fx
+            .store
+            .verify_active_submission_claim(
+                fx.claim.claim_id(),
+                fx.saga_id,
+                BoundaryId(42),
+                exec_id,
+                now + 4,
+            )
+            .expect("live claim active");
+        assert!(
+            live_claim.is_tx_hash_bound_at(1, tx1_orig_hash),
+            "original tx1 hash remains bound"
+        );
+        assert!(
+            live_claim.is_tx_hash_bound_at(1, repl_tx1.tx_hash),
+            "replacement tx1 hash is bound alongside original"
+        );
+
+        // 4. Both tx #0 (original) and tx #1 (fee-bumped replacement!) confirm canonically ->
+        //    `verify_and_settle_post_async_saga` settles the saga cleanly!
+        {
+            let mut receipts = state.receipts_by_tx.lock().await;
+            receipts.insert(
+                tx0_hash,
+                mock_custom_receipt_value(
+                    tx0_hash,
+                    blk,
+                    signer.address(),
+                    MockTxReceiptOutcome::Succeeded,
+                ),
+            );
+            receipts.insert(
+                repl_tx1.tx_hash,
+                mock_custom_receipt_value(
+                    repl_tx1.tx_hash,
+                    blk,
+                    signer.address(),
+                    MockTxReceiptOutcome::Succeeded,
+                ),
+            );
+        }
+        let settled = broadcaster
+            .verify_and_settle_post_async_saga(&fx.store, fx.saga_id, exec_id, now + 10)
+            .await
+            .expect("Wave 1+ saga settles cleanly via fee-bumped replacement tx");
+        assert_eq!(settled.state, SagaState::Settled);
+        fx.store.verify_store_invariants().expect("invariants pass");
     }
 }
