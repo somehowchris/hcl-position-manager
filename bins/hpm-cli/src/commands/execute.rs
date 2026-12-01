@@ -9,7 +9,7 @@
 //! - Interactive encrypted keystore passphrases are read strictly via non-echoing
 //!   `rustix::termios` into `Zeroizing<String>` (or mounted `0400` `--passphrase-file`).
 //! - NEVER self-approves: requires explicit `--approve-digest <0x64-hex>` (or interactive 6-hex
-//!   digest confirmation on a real TTY) matching the fresh local REVM 42 `SimulationCertificate`.
+//!   digest confirmation on a real TTY) matching the fresh local REVM 43 `SimulationCertificate`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -69,7 +69,7 @@ pub struct ExecuteArgs {
     /// wallet / `WalletConnect` / EIP-1193 signing (zero private keys touched!).
     #[arg(long, conflicts_with = "keystore")]
     pub unsigned_out: Option<PathBuf>,
-    /// Explicit 32-byte `0x...` `approval_digest` matching the fresh local REVM 42
+    /// Explicit 32-byte `0x...` `approval_digest` matching the fresh local REVM 43
     /// `SimulationReport.approval_digest` (`INV-CLI-07`: never self-approves!).
     #[arg(long)]
     pub approve_digest: Option<String>,
@@ -186,7 +186,7 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
         None => None,
     };
 
-    // 1. Fresh lowering + local REVM 42 simulation (`INV-CLI-07`: NEVER self-approves!).
+    // 1. Fresh lowering + local REVM 43 simulation (`INV-CLI-07`: NEVER self-approves!).
     let simulated = plan_lower_and_simulate(SimulateStrategyParams {
         workspace_root: &regs.root,
         contracts: Arc::clone(&regs.contracts),
@@ -244,7 +244,7 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
     // 3. Fail closed if simulation reverted, certificate is absent, or any blocking alert fired.
     if !report.success {
         return Err(CliError::sim_revert(
-            "local REVM 42 execution reverted — execution gate locked",
+            "local REVM 43 execution reverted — execution gate locked",
         ));
     }
     if report.risk_alerts.iter().any(|a| a.blocks_approval) {
@@ -254,7 +254,7 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
     }
     let Some(cert) = report.certificate.as_ref() else {
         return Err(CliError::policy_blocked(
-            "local REVM 42 did not issue a valid SimulationCertificate — execution blocked",
+            "local REVM 43 did not issue a valid SimulationCertificate — execution blocked",
         ));
     };
 

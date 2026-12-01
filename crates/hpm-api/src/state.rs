@@ -8,9 +8,9 @@ use std::time::Instant;
 
 use alloy_primitives::Address;
 use hpm_domain::{
-    AssetId, Chain, DualValuation, FrictionBreakdown, InefficiencyStatus, PortfolioSnapshot,
-    SCHEMA_VERSION, SignedBaseAmountDto, SimulationCertificate, ValuationCompleteness,
-    ValuationOutcome,
+    AssetId, AsyncExecutionStrategy, Chain, DualValuation, ExecutionTarget, FrictionBreakdown,
+    InefficiencyStatus, PortfolioSnapshot, SCHEMA_VERSION, SignedBaseAmountDto,
+    SimulationCertificate, ValuationCompleteness, ValuationOutcome,
 };
 use hpm_protocols::{ProtocolError, ProtocolModuleKind, ProtocolModuleRegistry};
 use hpm_registry::{ContractRegistry, RegistryError};
@@ -50,6 +50,16 @@ pub struct CachedPlan {
     pub source: String,
     /// HCL `input` variable bindings supplied when compiling this plan.
     pub input_bindings: BTreeMap<String, String>,
+    /// Sender EOA used when building this plan.
+    pub sender: Address,
+    /// Onchain executor address used when building this plan.
+    pub executor: Address,
+    /// Execution backend target used when building this plan.
+    pub backend: ExecutionTarget,
+    /// Cross-chain async orchestration strategy used when building this plan.
+    pub async_strategy: AsyncExecutionStrategy,
+    /// Base denominator currency used when building this plan.
+    pub base_currency: AssetId,
     /// Planned response payload (shared zero-copy via `Arc`).
     pub response: Arc<PlanApiResponse>,
 }
@@ -72,7 +82,7 @@ pub struct CachedExecution {
     pub guard_verified_onchain: bool,
     /// Non-reversible BLAKE3 session key owning this cached execution.
     pub session_key: String,
-    /// Authenticated `SimulationCertificate` minted by local REVM 42.
+    /// Authenticated `SimulationCertificate` minted by local REVM 43.
     pub certificate: SimulationCertificate,
     /// Defense-in-depth flag confirming the simulation passed without blocking alerts (`FC-01`).
     pub can_approve: bool,

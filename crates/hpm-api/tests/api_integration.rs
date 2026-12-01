@@ -2980,6 +2980,11 @@ async fn per_caller_scoped_session_isolates_plans_executions_reviews_and_sse_eve
                                 if tok.eq_ignore_ascii_case(&weth_addr_lower) {
                                     return (true, U256::from(320_000_000_000u64).to_be_bytes());
                                 }
+                                if tok.eq_ignore_ascii_case(
+                                    "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                                ) {
+                                    return (true, U256::from(100_000_000u64).to_be_bytes());
+                                }
                             }
                             (false, [0u8; 32])
                         });
@@ -3797,9 +3802,10 @@ asset "weth_base" {{
 }}
 
 use "wrap_80bps" {{
-  template = "weth.wrap_base"
+  template = "weth.wrap_and_transfer_base"
   params = {{
-    amount = 800000000000000000
+    amount    = 800000000000000000
+    recipient = address("0x9999999999999999999999999999999999999999")
   }}
 }}
 "#
@@ -3943,6 +3949,256 @@ risk_mandate "disjoint_proto" {{
         serde_json::from_slice(&read_body_bytes(custom_loosen).await).unwrap();
     assert_eq!(custom_prob.code, "HPM-E5001");
     assert_eq!(custom_prob.diag_code, "E5001");
+}
+
+#[tokio::test]
+async fn event_bus_concurrent_publish_maintains_strict_monotonic_ring_and_broadcast_order() {
+    use hpm_api::events::{EventBus, ReplayResult};
+    use std::sync::Arc;
+
+    let bus = Arc::new(EventBus::new(1024));
+    let mut rx = bus.subscribe();
+
+    let mut handles = Vec::new();
+    for worker in 0..8usize {
+        let bus_clone = Arc::clone(&bus);
+        handles.push(tokio::spawn(async move {
+            for iter in 0..50usize {
+                let _ = bus_clone.publish_scoped(
+                    "plan.created",
+                    1_700_000_000_000,
+                    None,
+                    None,
+                    Some(String::from("caller-a")),
+                    serde_json::json!({ "worker": worker, "iter": iter }),
+                );
+            }
+        }));
+    }
+    for h in handles {
+        h.await.expect("worker task");
+    }
+
+    let snap = match bus.replay_since_for_session(0, "caller-a") {
+        ReplayResult::Events(events) => events,
+        ReplayResult::ResyncRequired { .. } => Vec::new(),
+    };
+    assert_eq!(snap.len(), 400);
+    for (idx, ev) in snap.iter().enumerate() {
+        assert_eq!(
+            ev.seq,
+            u64::try_from(idx).unwrap() + 1,
+            "ring buffer sequence numbers must be strictly monotonic without gaps or inversions"
+        );
+    }
+
+    let mut received = Vec::with_capacity(400);
+    while let Ok(ev) = rx.try_recv() {
+        received.push(ev.seq);
+    }
+    assert_eq!(received.len(), 400);
+    for (idx, seq) in received.iter().enumerate() {
+        assert_eq!(
+            *seq,
+            u64::try_from(idx).unwrap() + 1,
+            "broadcast channel sequence numbers must arrive in strictly monotonic ring order"
+        );
+    }
+}
+
+#[tokio::test]
+async fn post_diff_derives_real_hcl_targets_instead_of_hardcoded_1e18() {
+    let state = build_test_state(test_api_config());
+    let weth_sha = state
+        .protocol_modules()
+        .module_sha256("protocols/weth/protocol.hcl")
+        .expect("weth sha");
+    let owner = SYNTH_WALLET.to_checksum(None);
+    let hcl = format!(
+        r#"workspace "real_target_diff" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.weth_base
+  owner           = "{owner}"
+}}
+
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "1.0.0"
+  sha256  = "sha256:{weth_sha}"
+}}
+
+asset "weth_base" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}}
+
+position "base_weth" {{
+  chain            = "base"
+  protocol         = "weth"
+  receipt_standard = "erc20"
+  receipt_asset    = asset.weth_base
+  base_currency    = asset.weth_base
+  layer_kind       = "funding_root"
+}}
+
+use "wrap_half" {{
+  template = "weth.wrap_base"
+  params = {{
+    amount = 500000000
+  }}
+}}
+"#
+    );
+
+    let app = build_router(state);
+    let resp = app
+        .oneshot(authed_post(
+            "/v1/diff",
+            serde_json::json!({
+                "path": "strategies/diff_target.hcl",
+                "source": hcl
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let diff: DiffResponse = serde_json::from_slice(&read_body_bytes(resp).await).unwrap();
+    assert_eq!(diff.entries.len(), 1);
+    assert_eq!(
+        diff.entries[0].desired_raw, "500000000",
+        "POST /v1/diff must derive real HCL amounts rather than hardcoded 1e18"
+    );
+}
+
+#[tokio::test]
+async fn post_simulate_wrap_and_transfer_multi_call_succeeds_and_honors_cached_plan_and_analyze_base_validation()
+ {
+    let state = build_test_state(test_api_config());
+    let weth_sha = state
+        .protocol_modules()
+        .module_sha256("protocols/weth/protocol.hcl")
+        .expect("weth sha");
+    let owner = SYNTH_WALLET.to_checksum(None);
+    let hcl = format!(
+        r#"workspace "wrap_and_forward" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.weth_base
+  owner           = "{owner}"
+}}
+
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "1.0.0"
+  sha256  = "sha256:{weth_sha}"
+}}
+
+asset "weth_base" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}}
+
+use "wrap_and_forward_weth" {{
+  template = "weth.wrap_and_transfer_base"
+  params = {{
+    amount    = 100000000000000000
+    recipient = address("0x9999999999999999999999999999999999999999")
+  }}
+}}
+"#
+    );
+
+    let app = build_router(state);
+
+    // 1. Multi-call wrap-and-transfer to a non-sender recipient must NOT revert on a bogus
+    //    auto-injected `WETH >= total_native_value` BalanceFloorCheck!
+    let plan_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/plan",
+            serde_json::json!({
+                "path": "strategies/wrap_forward.hcl",
+                "source": hcl,
+                "sender": owner,
+                "backend": "multicall3"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(plan_resp.status(), StatusCode::OK);
+    let planned: PlanApiResponse =
+        serde_json::from_slice(&read_body_bytes(plan_resp).await).unwrap();
+
+    // Conflicting sender override against cached plan_id must fail closed with 400.
+    let conflict_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "plan_id": planned.plan_id,
+                "chain": "base",
+                "sender": "0x2222222222222222222222222222222222222222"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Simulating by `plan_id` succeeds without reverting on a bogus WETH floor check.
+    let sim_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({
+                "plan_id": planned.plan_id,
+                "chain": "base"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sim_resp.status(), StatusCode::OK);
+    let sim_dto: SimulateResponse =
+        serde_json::from_slice(&read_body_bytes(sim_resp).await).unwrap();
+    assert!(
+        sim_dto.report.success,
+        "wrap_and_transfer_base 2-call bundle must execute without bogus WETH BalanceFloorCheck revert: {:?}",
+        sim_dto.report.revert_reason
+    );
+
+    // 2. POST /v1/analyze rejects mismatched base_currency chain and unknown arbitrary ERC-20s.
+    let bad_chain_base = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": owner,
+                "chain": "base",
+                "base_currency": "eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+                "from_unix_secs": 1_700_000_000,
+                "to_unix_secs": 1_700_086_400
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_chain_base.status(), StatusCode::BAD_REQUEST);
+
+    let unknown_erc20_base = app
+        .oneshot(authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": owner,
+                "chain": "base",
+                "base_currency": "eip155:8453/erc20:0x1111111111111111111111111111111111111111",
+                "from_unix_secs": 1_700_000_000,
+                "to_unix_secs": 1_700_086_400
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unknown_erc20_base.status(), StatusCode::BAD_REQUEST);
 }
 
 // Keep AssetId import used across address checks if needed
