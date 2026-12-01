@@ -41,6 +41,7 @@ pub mod observed;
 pub mod plan;
 pub mod read;
 pub mod receipt;
+pub mod receipt_decode;
 pub mod resource;
 pub mod serde_pairs;
 pub mod state;
@@ -84,6 +85,7 @@ pub use plan::{
 };
 pub use read::{AbiValue, ReadBatch, ReadCall, ReadCallId, ReadKind, ReadOutcome, ReadResult};
 pub use receipt::{IdBindingRule, OutputRule, Proceed, ReceiptRules, YieldRule};
+pub use receipt_decode::{DecodableLog, DecodeError, DecodedLogs, SwapSurplus, decode_logs};
 pub use resource::{
     AbsorbsDecl, Accrual, AttrKind, AttrRole, AttrSpec, DestroyMode, Discovery, FundingMode,
     Fungibility, IdentityKind, InitialPolicy, MinChange, ResourceSpec, ResourceSpecs,
