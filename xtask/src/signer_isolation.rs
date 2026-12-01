@@ -27,23 +27,30 @@ const PERMANENTLY_BANNED: [&str; 12] = [
 /// Private-key custody crates allowed ONLY in `hpm-exec` (normal) and `hpm-fork-proofs` (dev).
 const SIGNER_CUSTODY_CRATES: [&str; 2] = ["alloy-signer-local", "eth-keystore"];
 
-/// Passive crates that MUST NEVER reach any signer custody crate even transitively.
-const PASSIVE_CRATES: [&str; 15] = [
+/// Closed allowlist of workspace members allowed to reach `hpm-exec` / `SIGNER_CUSTODY_CRATES`
+/// in the unified workspace dependency graph. Every other workspace member (including any newly
+/// added crate) MUST have ZERO reachability across normal, build, and dev dependencies!
+///
+/// `hpm-api` is verified separately via single-package `cargo tree -p hpm-api --all-features`
+/// because workspace-wide `cargo metadata` unifies `hpm-runtime/execution` from `hpm-cli`.
+const WORKSPACE_SIGNER_REACHABLE_ALLOWLIST: [&str; 7] = [
+    "hpm-exec",
+    "hpm-runtime",
+    "hpm-cli",
+    "hpm-fork-proofs",
+    "hpm-examples",
+    "xtask",
+    "hpm-api",
+];
+
+/// Anchor crates that MUST exist in `workspace_members` (fail closed if missing or renamed).
+const REQUIRED_ANCHOR_CRATES: [&str; 6] = [
     "hpm-kernel",
-    "hpm-domain",
-    "hpm-registry",
-    "hpm-execution-ir",
+    "hpm-exec",
+    "hpm-runtime",
+    "hpm-api",
     "hpm-pool-state",
-    "hpm-rpc",
-    "hpm-hcl",
-    "hpm-flow",
-    "hpm-protocols",
-    "hpm-indexer",
     "hpm-routing",
-    "hpm-lowering",
-    "hpm-sim",
-    "hpm-accounting",
-    "hpm-bridge",
 ];
 
 #[expect(
@@ -56,8 +63,28 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
         .get("packages")
         .and_then(Value::as_array)
         .ok_or_else(|| "cargo metadata missing `packages` array".to_owned())?;
+    let workspace_member_ids: BTreeSet<String> = meta
+        .get("workspace_members")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "cargo metadata missing `workspace_members` array".to_owned())?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(ToOwned::to_owned)
+        .collect();
+    if workspace_member_ids.is_empty() {
+        return Err("cargo metadata reported zero workspace_members".to_owned());
+    }
 
-    let (id_to_name, name_to_id, mut violations) = inspect_packages(packages);
+    let (id_to_name, member_name_to_id, mut violations) =
+        inspect_packages(packages, &workspace_member_ids);
+
+    for anchor in REQUIRED_ANCHOR_CRATES {
+        if !member_name_to_id.contains_key(anchor) {
+            violations.push(format!(
+                "required anchor workspace member `{anchor}` is missing from cargo metadata"
+            ));
+        }
+    }
 
     let nodes = meta
         .get("resolve")
@@ -65,13 +92,12 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
         .and_then(Value::as_array)
         .ok_or_else(|| "cargo metadata missing `resolve.nodes`".to_owned())?;
 
-    let (normal_adj, _metadata_names) = build_resolve_graph(nodes, &id_to_name);
-    let active_resolved_names = load_active_tree_packages(workspace_root)?;
+    let (normal_adj, all_adj) = build_resolve_graphs(nodes);
+    let active_resolved_names = load_active_tree_packages(workspace_root, None)?;
 
     // 1. Verify zero permanently banned crates anywhere in the activated dependency graph
-    //    (using `cargo tree --target all -e all` so unactivated weak `dep?/feat` entries in
-    //    `Cargo.lock` — e.g. `revm-precompile`'s unused `secp256k1?/std` — do not false-positive,
-    //    while ANY activated dependency on ANY target fails immediately).
+    //    (using `cargo tree --workspace --all-features --target all -e all --locked` so
+    //    non-default workspace features cannot hide banned crates!).
     for banned in PERMANENTLY_BANNED {
         if active_resolved_names.contains(banned) {
             violations.push(format!(
@@ -80,23 +106,36 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
         }
     }
 
-    // 2. Verify passive crates CANNOT reach any signer custody crate transitively.
-    for passive in PASSIVE_CRATES {
-        if let Some(root_id) = name_to_id.get(passive) {
-            let reachable = reachable_package_names(root_id, &normal_adj, &id_to_name);
-            for signer in SIGNER_CUSTODY_CRATES {
-                if reachable.contains(signer) {
-                    violations.push(format!(
-                        "passive crate `{passive}` transitively reaches signer crate `{signer}`"
-                    ));
-                }
+    // 2. Closed-allowlist custody isolation across ALL workspace members (normal + build + dev).
+    for (member_name, root_id) in &member_name_to_id {
+        if WORKSPACE_SIGNER_REACHABLE_ALLOWLIST.contains(&member_name.as_str()) {
+            continue;
+        }
+        let reachable = reachable_package_names(root_id, &all_adj, &id_to_name);
+        for forbidden in ["hpm-exec", "alloy-signer-local", "eth-keystore"] {
+            if reachable.contains(forbidden) {
+                violations.push(format!(
+                    "passive workspace member `{member_name}` transitively reaches custody crate `{forbidden}`"
+                ));
             }
         }
     }
 
-    // 3. Verify RPC-free DAG invariant on `hpm-pool-state` and `hpm-routing`.
+    // 3. Dedicated single-package zero-custody check on `hpm-api` (INV-CLI-06):
+    //    must NEVER transitively link `hpm-exec`, `alloy-signer-local`, or `eth-keystore`
+    //    across all targets and all dependency kinds!
+    let api_tree_names = load_active_tree_packages(workspace_root, Some("hpm-api"))?;
+    for forbidden in ["hpm-exec", "alloy-signer-local", "eth-keystore"] {
+        if api_tree_names.contains(forbidden) {
+            violations.push(format!(
+                "INV-CLI-06: zero-custody crate `hpm-api` transitively links `{forbidden}` under `cargo tree -p hpm-api --all-features --target all -e all --locked`"
+            ));
+        }
+    }
+
+    // 4. Verify RPC-free DAG invariant on `hpm-pool-state` and `hpm-routing` (normal + build).
     for rpc_free in ["hpm-pool-state", "hpm-routing"] {
-        if let Some(root_id) = name_to_id.get(rpc_free) {
+        if let Some(root_id) = member_name_to_id.get(rpc_free) {
             let reachable = reachable_package_names(root_id, &normal_adj, &id_to_name);
             if reachable.contains("hpm-rpc") {
                 violations.push(format!(
@@ -115,32 +154,44 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "check-signer-isolation PASS: verified {} active packages (all targets, all dep kinds) — signer deps isolated strictly to hpm-exec, 0 secp256k1, 0 hardware-wallet SDKs, hpm-kernel zero-dep, hpm-routing/hpm-pool-state RPC-free",
-        active_resolved_names.len()
+        "check-signer-isolation PASS: verified {} active workspace packages + {} isolated hpm-api packages (all features/targets/dep kinds, --locked) — signer deps isolated strictly to hpm-exec, hpm-api 0 custody deps, 0 secp256k1, 0 hardware-wallet SDKs, hpm-kernel zero-dep, hpm-routing/hpm-pool-state RPC-free",
+        active_resolved_names.len(),
+        api_tree_names.len()
     ))
 }
 
-fn load_active_tree_packages(workspace_root: &Path) -> Result<BTreeSet<String>, String> {
+fn load_active_tree_packages(
+    workspace_root: &Path,
+    package_filter: Option<&str>,
+) -> Result<BTreeSet<String>, String> {
+    let mut args = vec!["tree"];
+    if let Some(pkg) = package_filter {
+        args.push("-p");
+        args.push(pkg);
+    } else {
+        args.push("--workspace");
+    }
+    args.extend([
+        "--all-features",
+        "--target",
+        "all",
+        "-e",
+        "all",
+        "--locked",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}",
+    ]);
     let output = Command::new("cargo")
-        .args([
-            "tree",
-            "--workspace",
-            "--target",
-            "all",
-            "-e",
-            "all",
-            "--prefix",
-            "none",
-            "--format",
-            "{p}",
-        ])
+        .args(&args)
         .current_dir(workspace_root)
         .output()
         .map_err(|e| format!("failed executing `cargo tree`: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("`cargo tree` failed:\n{stderr}"));
+        return Err(format!("`cargo {}` failed:\n{stderr}", args.join(" ")));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -157,14 +208,14 @@ fn load_active_tree_packages(workspace_root: &Path) -> Result<BTreeSet<String>, 
 
 fn load_cargo_metadata(workspace_root: &Path) -> Result<Value, String> {
     let output = Command::new("cargo")
-        .args(["metadata", "--format-version", "1"])
+        .args(["metadata", "--format-version", "1", "--locked"])
         .current_dir(workspace_root)
         .output()
         .map_err(|e| format!("failed executing `cargo metadata`: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("`cargo metadata` failed:\n{stderr}"));
+        return Err(format!("`cargo metadata --locked` failed:\n{stderr}"));
     }
 
     serde_json::from_slice(&output.stdout)
@@ -173,13 +224,14 @@ fn load_cargo_metadata(workspace_root: &Path) -> Result<Value, String> {
 
 fn inspect_packages(
     packages: &[Value],
+    workspace_member_ids: &BTreeSet<String>,
 ) -> (
     BTreeMap<String, String>,
     BTreeMap<String, String>,
     Vec<String>,
 ) {
     let mut id_to_name: BTreeMap<String, String> = BTreeMap::new();
-    let mut name_to_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut member_name_to_id: BTreeMap<String, String> = BTreeMap::new();
     let mut violations = Vec::new();
 
     for pkg in packages {
@@ -190,19 +242,19 @@ fn inspect_packages(
             continue;
         };
         id_to_name.insert(id.to_owned(), name.to_owned());
-        if name.starts_with("hpm-") || name == "xtask" {
-            name_to_id.insert(name.to_owned(), id.to_owned());
-        }
 
-        if name.starts_with("hpm-")
-            && let Some(deps) = pkg.get("dependencies").and_then(Value::as_array)
-        {
+        if !workspace_member_ids.contains(id) {
+            continue;
+        }
+        member_name_to_id.insert(name.to_owned(), id.to_owned());
+
+        if let Some(deps) = pkg.get("dependencies").and_then(Value::as_array) {
             for dep in deps {
                 let dep_name = dep.get("name").and_then(Value::as_str).unwrap_or("");
                 let dep_kind = dep.get("kind").and_then(Value::as_str);
-                if name == "hpm-kernel" && dep_kind.is_none() {
+                if name == "hpm-kernel" && (dep_kind.is_none() || dep_kind == Some("build")) {
                     violations.push(format!(
-                        "hpm-kernel MUST have zero normal dependencies, found `{dep_name}`"
+                        "hpm-kernel MUST have zero normal or build dependencies, found `{dep_name}` (kind={dep_kind:?})"
                     ));
                 }
                 if SIGNER_CUSTODY_CRATES.contains(&dep_name) {
@@ -210,7 +262,27 @@ fn inspect_packages(
                         || (name == "hpm-fork-proofs" && dep_kind == Some("dev"));
                     if !permitted {
                         violations.push(format!(
-                            "crate `{name}` directly depends on signer crate `{dep_name}` (kind={dep_kind:?}); ONLY `hpm-exec` (normal) and `hpm-fork-proofs` (dev) permitted"
+                            "workspace member `{name}` directly depends on signer crate `{dep_name}` (kind={dep_kind:?}); ONLY `hpm-exec` (normal) and `hpm-fork-proofs` (dev) permitted"
+                        ));
+                    }
+                }
+                if name == "hpm-api" && dep_name == "hpm-exec" {
+                    violations.push(String::from(
+                        "INV-CLI-06: `hpm-api` MUST NOT directly depend on `hpm-exec`",
+                    ));
+                }
+                if name == "hpm-api" && dep_name == "hpm-runtime" {
+                    let uses_default = dep
+                        .get("uses_default_features")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let enables_exec = dep
+                        .get("features")
+                        .and_then(Value::as_array)
+                        .is_some_and(|fs| fs.iter().any(|f| f.as_str() == Some("execution")));
+                    if uses_default || enables_exec {
+                        violations.push(String::from(
+                            "INV-CLI-06: `hpm-api` must depend on `hpm-runtime` with `default-features = false` and without the `execution` feature",
                         ));
                     }
                 }
@@ -218,30 +290,28 @@ fn inspect_packages(
         }
     }
 
-    (id_to_name, name_to_id, violations)
+    (id_to_name, member_name_to_id, violations)
 }
 
-fn build_resolve_graph(
+fn build_resolve_graphs(
     nodes: &[Value],
-    id_to_name: &BTreeMap<String, String>,
-) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
+) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) {
     let mut normal_adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut all_resolved_names: BTreeSet<String> = BTreeSet::new();
+    let mut all_adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for node in nodes {
         let Some(id) = node.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if let Some(name) = id_to_name.get(id) {
-            all_resolved_names.insert(name.clone());
-        }
 
         let mut normal_deps = Vec::new();
+        let mut all_deps = Vec::new();
         if let Some(deps) = node.get("deps").and_then(Value::as_array) {
             for dep in deps {
                 let Some(pkg_id) = dep.get("pkg").and_then(Value::as_str) else {
                     continue;
                 };
+                all_deps.push(pkg_id.to_owned());
                 let is_dev_only =
                     dep.get("dep_kinds")
                         .and_then(Value::as_array)
@@ -257,9 +327,10 @@ fn build_resolve_graph(
             }
         }
         normal_adj.insert(id.to_owned(), normal_deps);
+        all_adj.insert(id.to_owned(), all_deps);
     }
 
-    (normal_adj, all_resolved_names)
+    (normal_adj, all_adj)
 }
 
 fn reachable_package_names(

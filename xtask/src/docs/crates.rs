@@ -117,8 +117,52 @@ impl PublicApi {
     }
 }
 
+fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let mut is_test = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("test") {
+                is_test = true;
+                return Ok(());
+            }
+            if meta.path.is_ident("all") {
+                let _ = meta.parse_nested_meta(|inner| {
+                    if inner.path.is_ident("test") {
+                        is_test = true;
+                        return Ok(());
+                    }
+                    if inner.input.peek(syn::Token![=]) {
+                        let _ = inner.value()?.parse::<syn::Expr>()?;
+                    } else if inner.input.peek(syn::token::Paren) {
+                        let content;
+                        let _ = syn::parenthesized!(content in inner.input);
+                        let _ = content.parse::<proc_macro2::TokenStream>()?;
+                    }
+                    Ok(())
+                });
+                return Ok(());
+            }
+            if meta.input.peek(syn::Token![=]) {
+                let _ = meta.value()?.parse::<syn::Expr>()?;
+            } else if meta.input.peek(syn::token::Paren) {
+                let content;
+                let _ = syn::parenthesized!(content in meta.input);
+                let _ = content.parse::<proc_macro2::TokenStream>()?;
+            }
+            Ok(())
+        });
+        is_test
+    })
+}
+
 impl<'ast> Visit<'ast> for PublicApi {
     fn visit_item_struct(&mut self, node: &'ast ItemStruct) {
+        if has_cfg_test_attr(&node.attrs) {
+            return;
+        }
         if matches!(node.vis, Visibility::Public(_)) {
             let name = node.ident.to_string();
             self.record("struct", &name);
@@ -128,6 +172,9 @@ impl<'ast> Visit<'ast> for PublicApi {
     }
 
     fn visit_item_enum(&mut self, node: &'ast ItemEnum) {
+        if has_cfg_test_attr(&node.attrs) {
+            return;
+        }
         if matches!(node.vis, Visibility::Public(_)) {
             let name = node.ident.to_string();
             self.record("enum", &name);
@@ -137,6 +184,9 @@ impl<'ast> Visit<'ast> for PublicApi {
     }
 
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if has_cfg_test_attr(&node.attrs) {
+            return;
+        }
         if matches!(node.vis, Visibility::Public(_)) {
             let name = node.sig.ident.to_string();
             self.record("fn", &name);
@@ -148,6 +198,9 @@ impl<'ast> Visit<'ast> for PublicApi {
     }
 
     fn visit_item_const(&mut self, node: &'ast ItemConst) {
+        if has_cfg_test_attr(&node.attrs) {
+            return;
+        }
         if matches!(node.vis, Visibility::Public(_)) {
             let name = node.ident.to_string();
             self.record("constant", &name);
@@ -157,6 +210,9 @@ impl<'ast> Visit<'ast> for PublicApi {
     }
 
     fn visit_item_type(&mut self, node: &'ast ItemType) {
+        if has_cfg_test_attr(&node.attrs) {
+            return;
+        }
         if matches!(node.vis, Visibility::Public(_)) {
             let name = node.ident.to_string();
             self.record("type", &name);
@@ -166,6 +222,9 @@ impl<'ast> Visit<'ast> for PublicApi {
     }
 
     fn visit_item_trait(&mut self, node: &'ast ItemTrait) {
+        if has_cfg_test_attr(&node.attrs) {
+            return;
+        }
         if matches!(node.vis, Visibility::Public(_)) {
             let name = node.ident.to_string();
             self.record("trait", &name);
@@ -175,6 +234,9 @@ impl<'ast> Visit<'ast> for PublicApi {
     }
 
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if has_cfg_test_attr(&node.attrs) {
+            return;
+        }
         let mut path = self.current_module.clone();
         path.push(node.ident.to_string());
         self.module_is_pub
@@ -185,6 +247,9 @@ impl<'ast> Visit<'ast> for PublicApi {
     }
 
     fn visit_item_use(&mut self, node: &'ast ItemUse) {
+        if has_cfg_test_attr(&node.attrs) {
+            return;
+        }
         if self.current_module.is_empty()
             && self.fn_depth == 0
             && matches!(node.vis, Visibility::Public(_))
@@ -658,14 +723,33 @@ fn scan_crate_public_api(src_dir: &Path) -> Result<PublicApi, String> {
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    if !dir.is_dir() {
+    let dir_meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("metadata {}: {e}", dir.display())),
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink forbidden in source tree: {}",
+            dir.display()
+        ));
+    }
+    if !dir_meta.is_dir() {
         return Ok(());
     }
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let path = entry.path();
-        if path.is_dir() {
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink forbidden in source tree: {}",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
             collect_rs_files(&path, out)?;
         } else if path.extension().is_some_and(|e| e == "rs") {
             out.push(path);

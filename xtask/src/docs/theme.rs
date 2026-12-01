@@ -153,19 +153,48 @@ fn parse_palette(source: &str) -> Result<Palette, String> {
     Ok(palette)
 }
 
-/// Removes every `/* … */` comment. Fails on an unterminated comment.
+/// Removes every `/* … */` comment outside quoted CSS strings (`"..."` / `'...'`, respecting
+/// backslash escapes). Emits a single space for each removed comment so adjacent tokens never
+/// merge, and fails closed on an unterminated comment (`#582` #10).
 pub(super) fn strip_comments(source: &str) -> Result<String, String> {
     let mut out = String::with_capacity(source.len());
-    let mut rest = source;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(rest.get(..start).unwrap_or(""));
-        let after = rest.get(start.saturating_add(2)..).unwrap_or("");
-        let Some(end) = after.find("*/") else {
-            return Err(String::from("unterminated `/*` comment"));
-        };
-        rest = after.get(end.saturating_add(2)..).unwrap_or("");
+    let mut chars = source.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if let Some(open) = quote {
+            out.push(ch);
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+            out.push(ch);
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'*') {
+            let _ = chars.next();
+            let mut closed = false;
+            while let Some(next) = chars.next() {
+                if next == '*' && chars.peek() == Some(&'/') {
+                    let _ = chars.next();
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return Err(String::from("unterminated `/*` comment"));
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(ch);
     }
-    out.push_str(rest);
     Ok(out)
 }
 
