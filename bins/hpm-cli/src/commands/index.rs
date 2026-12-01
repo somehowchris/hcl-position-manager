@@ -29,7 +29,7 @@ use crate::workspace::{WorkspaceRegistries, chain_slug, parse_chain_arg};
 )]
 #[derive(Args, Debug)]
 pub struct IndexArgs {
-    /// Target chain (`base`, `mainnet`, `optimism`, or `arbitrum`).
+    /// Target chain (`mainnet`, `base`, `optimism`, or `arbitrum`).
     #[arg(long, default_value = "base")]
     pub chain: String,
     /// Optional explicit RPC URL (strictly RPC-only; third-party data APIs are rejected).
@@ -151,6 +151,7 @@ pub async fn run(
 
     // Prefer incremental DeltaSyncEngine whenever an active snapshot exists and no full rehydrate
     // or explicit log-scan start block was requested; fall back to full discovery on deep reorg.
+    let mut needs_chain_reset = args.full_rehydrate;
     if !args.full_rehydrate && args.from_block.is_none() && store.active_snapshot(chain).is_some() {
         let engine = DeltaSyncEngine::new(erpc.as_ref(), &store, DeltaSyncConfig::default())
             .with_registry_factories(regs.contracts.as_ref(), chain);
@@ -188,10 +189,16 @@ pub async fn run(
                 return emit_report(&report, fmt, style);
             }
             Err(IndexerError::DeepReorgBeyondJournal { .. }) => {
-                // Deep reorg beyond retained journal window: rebuild cleanly from pinned head.
+                // Deep reorg beyond retained journal window: atomically reset journal & stale
+                // discovery state for `chain` before fresh discovery & rehydration.
+                needs_chain_reset = true;
             }
             Err(err) => return Err(err.into()),
         }
+    }
+
+    if needs_chain_reset {
+        store.reset_chain_state_for_rehydrate(chain)?;
     }
 
     let disc_cfg = PoolDiscoveryConfig {
@@ -199,7 +206,7 @@ pub async fn run(
         from_block: args.from_block,
         max_pools_per_factory: args.max_pools_per_factory.max(1),
         clmm_tick_window_words: DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
-        full_rescan: args.full_rehydrate,
+        full_rescan: needs_chain_reset,
         ..PoolDiscoveryConfig::new(chain)
     };
     let discovery = discover_chain_pools(
@@ -228,6 +235,20 @@ pub async fn run(
     let tokens_indexed = hydration.snapshot.tokens.len();
     let rejected_pools = hydration.rejected_pools.len();
     store.register_refresh_metadata_from_seeds(chain, &discovery.pools)?;
+    if !needs_chain_reset
+        && store
+            .journal()
+            .latest_block(chain)
+            .map_err(IndexerError::PoolState)?
+            .is_some()
+    {
+        // Explicit `--from-block` hydration jumps directly to `header`: clear the prior journal
+        // tip so reopening or subsequent incremental delta sync starts cleanly from `header`.
+        store
+            .journal()
+            .reset_chain(chain)
+            .map_err(IndexerError::PoolState)?;
+    }
     let owned_snapshot = std::sync::Arc::try_unwrap(hydration.snapshot).map_err(|_| {
         CliError::rpc_or_index("unexpected shared PoolSnapshot reference during index publish")
     })?;
@@ -359,5 +380,370 @@ mod tests {
         ] {
             assert_eq!(parse_chain_arg(slug).unwrap(), expected);
         }
+    }
+
+    fn encode_all_failed_aggregate3_return(calldata_hex: &str) -> String {
+        let raw = hex::decode(calldata_hex.trim_start_matches("0x")).unwrap_or_default();
+        let n = raw
+            .get(60..68)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .and_then(|b| usize::try_from(u64::from_be_bytes(b)).ok())
+            .unwrap_or(0);
+        let mut out = Vec::with_capacity(64usize.saturating_add(128usize.saturating_mul(n)));
+        let push_u64 = |buf: &mut Vec<u8>, v: u64| {
+            let mut w = [0u8; 32];
+            w[24..32].copy_from_slice(&v.to_be_bytes());
+            buf.extend_from_slice(&w);
+        };
+        push_u64(&mut out, 32);
+        push_u64(&mut out, u64::try_from(n).unwrap());
+        for i in 0..n {
+            let rel_off = u64::try_from(
+                32usize
+                    .saturating_mul(n)
+                    .saturating_add(96usize.saturating_mul(i)),
+            )
+            .unwrap();
+            push_u64(&mut out, rel_off);
+        }
+        for _ in 0..n {
+            push_u64(&mut out, 0); // success = false
+            push_u64(&mut out, 64); // returnData offset
+            push_u64(&mut out, 0); // returnData len = 0
+        }
+        format!("0x{}", hex::encode(out))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "in-process loopback JSON-RPC test server for --full-rehydrate and deep-reorg fallback"
+    )]
+    async fn spawn_minimal_chain_rpc(
+        chain_id: u64,
+        head_block: u64,
+        head_hash: alloy_primitives::B256,
+        parent_hash: alloy_primitives::B256,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let make_block = |num: u64, h: alloy_primitives::B256, p: alloy_primitives::B256| {
+                let ts = 1_795_000_000u64.saturating_add(num.saturating_mul(2));
+                serde_json::json!({
+                    "number": format!("{num:#x}"),
+                    "hash": format!("{h:#x}"),
+                    "parentHash": format!("{p:#x}"),
+                    "stateRoot": format!("{:#x}", alloy_primitives::B256::repeat_byte(0x22)),
+                    "timestamp": format!("{ts:#x}"),
+                    "baseFeePerGas": "0x3b9aca00",
+                    "nonce": "0x0000000000000000",
+                    "sha3Uncles": format!("{:#x}", alloy_primitives::B256::ZERO),
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "transactionsRoot": format!("{:#x}", alloy_primitives::B256::ZERO),
+                    "receiptsRoot": format!("{:#x}", alloy_primitives::B256::ZERO),
+                    "miner": format!("{:#x}", alloy_primitives::Address::ZERO),
+                    "mixHash": format!("{:#x}", alloy_primitives::B256::ZERO),
+                    "difficulty": "0x0",
+                    "extraData": "0x",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0x0",
+                    "transactions": []
+                })
+            };
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body = loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        if let Some(chunk) = buf.get(..n) {
+                            req.extend_from_slice(chunk);
+                        }
+                        let txt = String::from_utf8_lossy(&req).into_owned();
+                        if let Some((head, b)) = txt.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if let Some(slice) = b.get(..len) {
+                                break slice.to_owned();
+                            }
+                        }
+                    };
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                    let handle = |item: &serde_json::Value| -> serde_json::Value {
+                        let id = item
+                            .get("id")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!(1));
+                        let method = item
+                            .get("method")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let params = item
+                            .get("params")
+                            .and_then(serde_json::Value::as_array)
+                            .map_or(&[][..], Vec::as_slice);
+                        let res = match method {
+                            "eth_chainId" => serde_json::json!(format!("{chain_id:#x}")),
+                            "eth_getBlockByNumber" => {
+                                let tag = params
+                                    .first()
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("latest");
+                                if tag == "latest" {
+                                    make_block(head_block, head_hash, parent_hash)
+                                } else {
+                                    let num = u64::from_str_radix(tag.trim_start_matches("0x"), 16)
+                                        .unwrap_or(head_block);
+                                    if num == head_block {
+                                        make_block(head_block, head_hash, parent_hash)
+                                    } else {
+                                        // Distinct canonical hash per height so stale forked
+                                        // journal blocks never match (forces deep reorg).
+                                        let h = alloy_primitives::keccak256(num.to_be_bytes());
+                                        let p = alloy_primitives::keccak256(
+                                            num.saturating_sub(1).to_be_bytes(),
+                                        );
+                                        make_block(num, h, p)
+                                    }
+                                }
+                            }
+                            "eth_getBlockByHash" => make_block(head_block, head_hash, parent_hash),
+                            "eth_getLogs" => serde_json::json!([]),
+                            "eth_getCode" => serde_json::json!("0x"),
+                            "eth_call" => {
+                                let data = params
+                                    .first()
+                                    .and_then(|o| o.get("data").or_else(|| o.get("input")))
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("0x");
+                                serde_json::json!(encode_all_failed_aggregate3_return(data))
+                            }
+                            _ => serde_json::Value::Null,
+                        };
+                        serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": res })
+                    };
+                    let resp_val = parsed.as_array().map_or_else(
+                        || handle(&parsed),
+                        |arr| serde_json::Value::Array(arr.iter().map(handle).collect()),
+                    );
+                    let resp_body = serde_json::to_string(&resp_val).unwrap();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn seed_stale_chain_state(data_dir: &std::path::Path, chain: Chain, stale_block: u64) {
+        use alloy_primitives::{Address, B256};
+        use hpm_domain::BlockRef;
+        use hpm_indexer::{
+            ArchivedPoolSeedPayload, IndexerStore, PersistedDiscoveredPool,
+            ReversibleAuxiliaryDelta,
+        };
+        use hpm_pool_state::{
+            AddressBytes, B256Bytes, BlockHeaderRecord, PoolBitmaps, PoolGraphCsr, PoolSnapshot,
+            PoolSnapshotHeader, ReversibleBlockDelta,
+        };
+
+        let store = IndexerStore::open(&data_dir.join("indexer")).unwrap();
+        let stale_hash = B256::repeat_byte(0xAA);
+        let stale_parent = B256::repeat_byte(0xA9);
+        let blk = BlockRef {
+            chain,
+            number: stale_block,
+            hash: stale_hash,
+            parent_hash: stale_parent,
+            state_root: B256::repeat_byte(0x01),
+            timestamp: 1_795_000_000,
+        };
+        let csr = PoolGraphCsr::build(0, &[], Vec::new()).unwrap();
+        let snap = PoolSnapshot::new(
+            PoolSnapshotHeader::from_block_ref(blk),
+            Vec::new(),
+            csr,
+            PoolBitmaps::default(),
+        );
+        let _ = store.publish_snapshot(chain, snap).unwrap();
+        let hdr = BlockHeaderRecord {
+            block_number: stale_block,
+            block_hash: B256Bytes::from(stale_hash),
+            parent_hash: B256Bytes::from(stale_parent),
+            state_root: B256Bytes::from(B256::repeat_byte(0x01)),
+            timestamp: 1_795_000_000,
+            base_fee_per_gas: 1,
+        };
+        let delta = ReversibleBlockDelta {
+            block_number: stale_block,
+            block_hash: B256Bytes::from(stale_hash),
+            parent_hash: B256Bytes::from(stale_parent),
+            uni_v2_deltas: Vec::new(),
+            clmm_deltas: Vec::new(),
+        };
+        let aux = ReversibleAuxiliaryDelta {
+            block_number: stale_block,
+            block_hash: B256Bytes::from(stale_hash),
+            aero_v2_deltas: Vec::new(),
+            erc4626_deltas: Vec::new(),
+            clmm_tick_net_deltas: Vec::new(),
+            curve_ng_deltas: Vec::new(),
+            balancer_deltas: Vec::new(),
+            pendle_deltas: Vec::new(),
+            structural_swap: None,
+        };
+        store
+            .append_block_delta_atomic(chain, hdr, &delta, &aux)
+            .unwrap();
+        let stale_factory = Address::repeat_byte(0xF1);
+        store
+            .set_factory_watermark(chain, stale_factory, stale_block)
+            .unwrap();
+        store
+            .upsert_discovered_pools(
+                chain,
+                &[PersistedDiscoveredPool {
+                    discovered_block: stale_block,
+                    factory_address: AddressBytes::from(stale_factory),
+                    fee_cap_ppm: 3_000,
+                    seed: ArchivedPoolSeedPayload::UniV2 {
+                        address: AddressBytes::from(Address::repeat_byte(0x33)),
+                        token0: AddressBytes::from(Address::repeat_byte(0x11)),
+                        token1: AddressBytes::from(Address::repeat_byte(0x22)),
+                        fee_bps: 30,
+                        gas_overhead: 90_000,
+                        expected_codehash: None,
+                    },
+                }],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn w7_full_rehydrate_and_deep_reorg_reset_journal_and_stale_discovery() {
+        use alloy_primitives::{Address, B256};
+        use hpm_indexer::IndexerStore;
+
+        let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let head_hash = B256::repeat_byte(0x77);
+        let head_parent = B256::repeat_byte(0x76);
+        let rpc_url = spawn_minimal_chain_rpc(8453, 2_000, head_hash, head_parent).await;
+
+        // Case 1: `--full-rehydrate` resets stale journal (block 1000) + stale discovery seeds,
+        // publishes block 2000, and reconciles cleanly across a fresh store reopen!
+        let tmp_full = tempfile::TempDir::new().unwrap();
+        seed_stale_chain_state(tmp_full.path(), Chain::Base, 1_000);
+        let args_full = IndexArgs {
+            chain: String::from("base"),
+            rpc_url: Some(rpc_url.clone()),
+            status: false,
+            json: true,
+            full_rehydrate: true,
+            max_pools_per_factory: 4,
+            from_block: Some(2_000),
+        };
+        super::run(
+            &args_full,
+            Some(&workspace_root),
+            tmp_full.path(),
+            "http://127.0.0.1:4000",
+            crate::output::OutputFormat::Json,
+            crate::output::TerminalStyle::resolve(
+                crate::output::ColorMode::Never,
+                crate::output::CliTheme::GlacierDark,
+            ),
+        )
+        .await
+        .unwrap();
+
+        let reopened_full = IndexerStore::open(&tmp_full.path().join("indexer")).unwrap();
+        let snap_full = reopened_full
+            .reconcile_snapshot_with_journal(Chain::Base)
+            .unwrap()
+            .expect("rehydrated Base snapshot must reconcile cleanly after reopen");
+        assert_eq!(snap_full.header.block_number, 2_000);
+        assert_eq!(snap_full.header.block_hash.to_b256(), head_hash);
+        assert_eq!(
+            reopened_full
+                .load_discovered_pools(Chain::Base)
+                .unwrap()
+                .len(),
+            0,
+            "--full-rehydrate must purge stale cached pool seeds"
+        );
+        assert!(
+            reopened_full
+                .get_factory_watermark(Chain::Base, Address::repeat_byte(0xF1))
+                .unwrap()
+                .is_none(),
+            "--full-rehydrate must purge stale factory watermarks"
+        );
+
+        // Case 2: Incremental run hits `DeepReorgBeyondJournal` (local journal at stale forked
+        // block 1000 does not match canonical chain!) -> resets journal + stale discovery seeds,
+        // rebuilds cleanly at block 2000, and reconciles cleanly across reopen!
+        let tmp_reorg = tempfile::TempDir::new().unwrap();
+        seed_stale_chain_state(tmp_reorg.path(), Chain::Base, 1_000);
+        let args_reorg = IndexArgs {
+            chain: String::from("base"),
+            rpc_url: Some(rpc_url),
+            status: false,
+            json: true,
+            full_rehydrate: false,
+            max_pools_per_factory: 4,
+            from_block: None,
+        };
+        super::run(
+            &args_reorg,
+            Some(&workspace_root),
+            tmp_reorg.path(),
+            "http://127.0.0.1:4000",
+            crate::output::OutputFormat::Json,
+            crate::output::TerminalStyle::resolve(
+                crate::output::ColorMode::Never,
+                crate::output::CliTheme::GlacierDark,
+            ),
+        )
+        .await
+        .unwrap();
+
+        let reopened_reorg = IndexerStore::open(&tmp_reorg.path().join("indexer")).unwrap();
+        let snap_reorg = reopened_reorg
+            .reconcile_snapshot_with_journal(Chain::Base)
+            .unwrap()
+            .expect("deep-reorg fallback snapshot must reconcile cleanly after reopen");
+        assert_eq!(snap_reorg.header.block_number, 2_000);
+        assert_eq!(snap_reorg.header.block_hash.to_b256(), head_hash);
+        assert_eq!(
+            reopened_reorg
+                .load_discovered_pools(Chain::Base)
+                .unwrap()
+                .len(),
+            0,
+            "deep-reorg fallback must purge stale cached pool seeds"
+        );
     }
 }

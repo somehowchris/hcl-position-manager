@@ -5325,6 +5325,7 @@ async fn m8_interrupted_sync_and_crash_ahead_of_snapshot_reconciles_without_pare
         curve_ng_deltas: Vec::new(),
         balancer_deltas: Vec::new(),
         pendle_deltas: Vec::new(),
+        structural_swap: None,
     };
     let delta_1003 = ReversibleBlockDelta {
         block_number: 1_003,
@@ -10763,4 +10764,252 @@ async fn w3_history_checkpoint_fingerprint_includes_scan_from_for_wider_lookback
             .any(|b| b.contract == early_token && b.quantity == Known::Known(U256::from(7_777u64))),
         "wider lookback must NOT serve incomplete narrow-scan checkpoint cache!"
     );
+}
+
+#[test]
+fn w7_reset_chain_state_for_rehydrate_clears_journal_and_discovery_cleanly_across_reopen() {
+    use hpm_domain::BlockRef;
+    use hpm_pool_state::{
+        PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolLocator, PoolSnapshotHeader, TokenId,
+        TokenMeta,
+    };
+
+    let dir = TempDir::new().unwrap();
+
+    let base_b1000 = BlockRef {
+        chain: Chain::Base,
+        number: 1_000,
+        hash: B256::repeat_byte(0x10),
+        parent_hash: B256::repeat_byte(0x09),
+        state_root: B256::repeat_byte(0x01),
+        timestamp: 1_795_000_000,
+    };
+    let base_b1001 = BlockRef {
+        chain: Chain::Base,
+        number: 1_001,
+        hash: B256::repeat_byte(0x11),
+        parent_hash: base_b1000.hash,
+        state_root: B256::repeat_byte(0x02),
+        timestamp: 1_795_000_002,
+    };
+    let arb_b2000 = BlockRef {
+        chain: Chain::ArbitrumOne,
+        number: 2_000,
+        hash: B256::repeat_byte(0x20),
+        parent_hash: B256::repeat_byte(0x1F),
+        state_root: B256::repeat_byte(0x03),
+        timestamp: 1_795_000_000,
+    };
+    // Brand-new forked/rehydrated Base snapshot at a higher block with unrelated parent hash
+    // (previously caused `JournalIntegrity` mismatch on reopen when old journal remained!).
+    let base_rehydrated_b1050 = BlockRef {
+        chain: Chain::Base,
+        number: 1_050,
+        hash: B256::repeat_byte(0x99),
+        parent_hash: B256::repeat_byte(0x98),
+        state_root: B256::repeat_byte(0x04),
+        timestamp: 1_795_000_100,
+    };
+
+    let make_snap = |block: BlockRef, r0: u128| {
+        let token_a = address!("1111111111111111111111111111111111111111");
+        let token_b = address!("2222222222222222222222222222222222222222");
+        let pool_addr = address!("3333333333333333333333333333333333333333");
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(token_a),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(token_b),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let loc = PoolLocator {
+            protocol_tag: PoolKindTag::UniV2,
+            flags: PoolFlags::new(
+                PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+            ),
+            row_index: 0,
+        };
+        let csr = PoolGraphCsr::build(2, &[&[TokenId(0), TokenId(1)]], vec![loc]).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader::from_block_ref(block),
+            tokens,
+            csr,
+            bitmaps,
+        );
+        snap.uni_v2.pool_ids.push(PoolId(0));
+        snap.uni_v2.addresses.push(AddressBytes::from(pool_addr));
+        snap.uni_v2.reserve0.push(r0);
+        snap.uni_v2.reserve1.push(r0);
+        snap.uni_v2.fee_bps.push(30);
+        snap.uni_v2.gas_overhead.push(90_000);
+        snap.validate_invariants().unwrap();
+        snap
+    };
+
+    let factory = address!("F100000000000000000000000000000000000001");
+    let pool_seed = hpm_indexer::PersistedDiscoveredPool {
+        discovered_block: 1_000,
+        factory_address: AddressBytes::from(factory),
+        fee_cap_ppm: 3_000,
+        seed: hpm_indexer::ArchivedPoolSeedPayload::UniV2 {
+            address: AddressBytes::from(address!("3333333333333333333333333333333333333333")),
+            token0: AddressBytes::from(address!("1111111111111111111111111111111111111111")),
+            token1: AddressBytes::from(address!("2222222222222222222222222222222222222222")),
+            fee_bps: 30,
+            gas_overhead: 90_000,
+            expected_codehash: None,
+        },
+    };
+
+    {
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let _ = store
+            .publish_snapshot(Chain::Base, make_snap(base_b1000, 1_000))
+            .unwrap();
+        let _ = store
+            .publish_snapshot(Chain::ArbitrumOne, make_snap(arb_b2000, 2_000))
+            .unwrap();
+
+        // Populate Base & Arbitrum journals + discovery metadata
+        for (chain, blk) in [
+            (Chain::Base, base_b1000),
+            (Chain::Base, base_b1001),
+            (Chain::ArbitrumOne, arb_b2000),
+        ] {
+            let hdr = BlockHeaderRecord {
+                block_number: blk.number,
+                block_hash: B256Bytes::from(blk.hash),
+                parent_hash: B256Bytes::from(blk.parent_hash),
+                state_root: B256Bytes::from(blk.state_root),
+                timestamp: blk.timestamp,
+                base_fee_per_gas: 1,
+            };
+            let delta = ReversibleBlockDelta {
+                block_number: blk.number,
+                block_hash: B256Bytes::from(blk.hash),
+                parent_hash: B256Bytes::from(blk.parent_hash),
+                uni_v2_deltas: Vec::new(),
+                clmm_deltas: Vec::new(),
+            };
+            let aux = ReversibleAuxiliaryDelta {
+                block_number: blk.number,
+                block_hash: B256Bytes::from(blk.hash),
+                aero_v2_deltas: Vec::new(),
+                erc4626_deltas: Vec::new(),
+                clmm_tick_net_deltas: Vec::new(),
+                curve_ng_deltas: Vec::new(),
+                balancer_deltas: Vec::new(),
+                pendle_deltas: Vec::new(),
+                structural_swap: None,
+            };
+            store
+                .append_block_delta_atomic(chain, hdr, &delta, &aux)
+                .unwrap();
+        }
+        store
+            .upsert_discovered_pools(Chain::Base, std::slice::from_ref(&pool_seed))
+            .unwrap();
+        store
+            .upsert_discovered_pools(Chain::ArbitrumOne, std::slice::from_ref(&pool_seed))
+            .unwrap();
+        store
+            .set_factory_watermark(Chain::Base, factory, 1_001)
+            .unwrap();
+        store
+            .set_factory_watermark(Chain::ArbitrumOne, factory, 2_000)
+            .unwrap();
+
+        // Reset ONLY Chain::Base for full rehydrate / deep-reorg recovery!
+        store.reset_chain_state_for_rehydrate(Chain::Base).unwrap();
+
+        // Base state is completely wiped:
+        assert!(store.active_snapshot(Chain::Base).is_none());
+        assert!(store.journal().latest_block(Chain::Base).unwrap().is_none());
+        assert!(
+            store
+                .journal()
+                .current_generation(Chain::Base)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.load_discovered_pools(Chain::Base).unwrap().len(), 0);
+        assert!(
+            store
+                .get_factory_watermark(Chain::Base, factory)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .snapshot_dir()
+                .join(format!("latest-chain-{}.rkyv", Chain::Base.chain_id().0))
+                .exists()
+        );
+
+        // Arbitrum state is 100% untouched!
+        assert_eq!(
+            store
+                .active_snapshot(Chain::ArbitrumOne)
+                .unwrap()
+                .header
+                .block_number,
+            2_000
+        );
+        assert_eq!(
+            store
+                .journal()
+                .latest_block(Chain::ArbitrumOne)
+                .unwrap()
+                .unwrap()
+                .block_number,
+            2_000
+        );
+        assert_eq!(
+            store
+                .load_discovered_pools(Chain::ArbitrumOne)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .get_factory_watermark(Chain::ArbitrumOne, factory)
+                .unwrap(),
+            Some(2_000)
+        );
+
+        // Publish brand-new forked/rehydrated Base snapshot at block 1050!
+        let _ = store
+            .publish_snapshot(Chain::Base, make_snap(base_rehydrated_b1050, 5_000))
+            .unwrap();
+    }
+
+    // Reopen fresh IndexerStore from disk: MUST reconcile cleanly with ZERO JournalIntegrity error!
+    let reopened = IndexerStore::open(dir.path()).unwrap();
+    let base_snap = reopened
+        .reconcile_snapshot_with_journal(Chain::Base)
+        .unwrap()
+        .expect("rehydrated Base snapshot must survive reopen");
+    assert_eq!(base_snap.header.block_number, 1_050);
+    assert_eq!(
+        base_snap.header.block_hash.to_b256(),
+        base_rehydrated_b1050.hash
+    );
+    assert_eq!(base_snap.uni_v2.reserve0.first().copied(), Some(5_000));
+
+    let arb_snap = reopened
+        .reconcile_snapshot_with_journal(Chain::ArbitrumOne)
+        .unwrap()
+        .expect("untouched Arbitrum snapshot must survive reopen");
+    assert_eq!(arb_snap.header.block_number, 2_000);
 }
