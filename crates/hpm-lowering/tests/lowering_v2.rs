@@ -115,6 +115,7 @@ fn manifest(id: &str) -> CodeIdentity {
     CodeIdentity::Manifest {
         id: id.to_owned(),
         codehash: B256::repeat_byte(0x4d),
+        proxy: None,
     }
 }
 
