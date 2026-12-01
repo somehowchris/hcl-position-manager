@@ -1,0 +1,514 @@
+/* Historical Wallet Analytics stylesheet — 100% canonical OKLCH tokens, Dune pill CTA, Three Voices dates. */
+.history-workbench {
+  --history-heading: var(--ink);
+  --history-field: var(--sheet);
+  container: history / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: clamp(1.25rem, 2.6vw, 2.5rem);
+  min-inline-size: 0;
+  max-inline-size: 90rem;
+}
+
+.history-header {
+  display: grid;
+  gap: .55rem;
+  justify-items: start;
+}
+
+.history-setup {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: clamp(.85rem, 1.5vw, 1.35rem);
+}
+
+.history-header h1 {
+  color: var(--history-heading);
+  font-size: clamp(2.4rem, 4.1vw, 3.75rem);
+  line-height: .98;
+}
+
+.history-header p {
+  max-inline-size: 68ch;
+}
+
+.history-query-editor {
+  padding-block: .95rem;
+  border-block: 1px solid var(--rule);
+}
+
+.history-query-form {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: .85rem .75rem;
+}
+
+.history-query-address,
+.history-query-footer {
+  grid-column: 1 / -1;
+}
+
+.history-query-field {
+  display: grid;
+  min-inline-size: 0;
+  gap: .3rem;
+}
+
+.history-field {
+  appearance: auto;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 2.75rem;
+  border: 1px solid var(--line-control);
+  border-radius: .5rem;
+  color: var(--ink);
+  background: var(--history-field);
+  padding: .45rem .65rem;
+  font-size: .875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.history-field[type="date"] {
+  font-family: var(--font-sans);
+  padding-inline-end: .35rem;
+}
+
+.history-field[aria-invalid="true"] {
+  border-color: var(--garnet-ink);
+}
+
+.history-field:disabled {
+  color: var(--ink-3);
+}
+
+.history-query-footer,
+.history-query-actions,
+.history-exports {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .25rem .75rem;
+}
+
+.history-query-footer {
+  gap: .5rem 1rem;
+  justify-content: space-between;
+}
+
+.history-quiet-action,
+.history-submit {
+  min-block-size: 2.75rem;
+  font-size: .8125rem;
+  line-height: 1.25;
+}
+
+.history-quiet-action {
+  color: var(--ink);
+  padding-inline: .35rem;
+  text-underline-offset: .25em;
+}
+
+.history-quiet-action:enabled:hover {
+  text-decoration: underline;
+}
+
+.history-quiet-action:disabled {
+  cursor: not-allowed;
+  color: var(--ink-3);
+}
+
+.history-edit-action {
+  color: var(--glacier);
+  font-weight: 600;
+}
+
+/* Dune pill geometry for primary submit CTA (consistent across all 6 routes). */
+.history-submit {
+  padding-inline: 1.25rem;
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  background: var(--cta-bg);
+  color: var(--cta-fg);
+  font-weight: 500;
+  transition: opacity 120ms var(--ease-enter);
+}
+
+.history-submit:enabled:hover {
+  opacity: .92;
+}
+
+.history-submit:disabled {
+  background: var(--well);
+  color: var(--ink-3);
+  cursor: not-allowed;
+}
+
+.history-query-scope {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0 1rem;
+  padding-block: .4rem;
+  border-block: 1px solid var(--rule);
+}
+
+.history-loaded-scope {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: .25rem .7rem;
+  padding-block: .45rem;
+  min-inline-size: 0;
+}
+
+.history-loaded-scope > :not(:first-child)::before {
+  content: "·";
+  color: var(--ink-3);
+  margin-inline-end: .5rem;
+}
+
+.history-window-dates {
+  font-variant-numeric: tabular-nums;
+}
+
+.history-ready {
+  max-inline-size: 66ch;
+}
+
+.history-query-failure {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem 1rem;
+  padding: .85rem 1rem;
+  border: 1px solid var(--rule);
+  border-radius: .75rem;
+  background: var(--sheet);
+}
+
+.history-query-failure h2 {
+  margin-block-end: .25rem;
+}
+
+.history-timeline,
+.history-timeline-figure {
+  position: relative;
+  display: grid;
+  min-inline-size: 0;
+  margin: 0;
+}
+
+.history-section-title {
+  font-family: var(--font-sans);
+  font-size: 1.0625rem;
+  font-weight: 500;
+  letter-spacing: -.01em;
+  line-height: 1.4;
+  color: var(--history-heading);
+}
+
+.history-timeline-heading,
+.history-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: .65rem 1.5rem;
+}
+
+.history-timeline-heading {
+  margin-block-end: .8rem;
+}
+
+.history-timeline-heading p {
+  margin-block-start: .25rem;
+}
+
+.history-chart-legend {
+  justify-content: flex-start;
+  align-items: center;
+  gap: .25rem 1rem;
+  margin-block-end: .5rem;
+}
+
+.history-equity-plot {
+  min-inline-size: 0;
+  border: 1px solid var(--rule);
+  border-block-end: 0;
+  border-radius: .75rem .75rem 0 0;
+  background: linear-gradient(0deg, var(--sheet), color-mix(in oklch, var(--sheet) 92%, var(--well)));
+  -webkit-tap-highlight-color: transparent;
+}
+
+.history-gap-plot {
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-block-start: 1px solid var(--rule);
+  border-radius: 0 0 .75rem .75rem;
+}
+
+.history-gap-plot > p {
+  padding-inline: .75rem;
+  padding-block-start: .45rem;
+}
+
+.history-checkpoint-control {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .25rem .75rem;
+  padding-block: .5rem;
+  border-block-end: 1px solid var(--rule);
+}
+
+.history-scrubber {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 .6rem;
+  padding: .45rem .2rem;
+  min-block-size: 2.75rem;
+  align-content: center;
+  color: var(--ink);
+  font-size: .875rem;
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+}
+
+.history-cursor-date {
+  font-weight: 600;
+}
+
+.history-cursor-index,
+.history-cursor-preview {
+  color: var(--ink-2);
+}
+
+.history-cursor-preview {
+  font-size: .75rem;
+}
+
+.history-checkpoint-arrows {
+  display: flex;
+  align-items: center;
+  gap: .3rem;
+}
+
+.history-pin-details {
+  justify-self: start;
+  color: var(--glacier);
+}
+
+.history-arrow {
+  display: grid;
+  place-items: center;
+  min-inline-size: 2.75rem;
+  min-block-size: 2.75rem;
+  border: 1px solid var(--line-control);
+  border-radius: 9999px;
+  color: var(--glacier);
+  transition: background-color 120ms var(--ease-enter);
+}
+
+.history-arrow:enabled:hover {
+  background: var(--well);
+}
+
+.history-arrow:disabled {
+  color: var(--ink-3);
+  border-color: var(--rule);
+}
+
+.history-pinned-record {
+  position: relative;
+  display: grid;
+  gap: 1rem 2rem;
+  min-inline-size: 0;
+  padding-block: 1.15rem;
+  border-block-end: 1px solid var(--rule);
+  scroll-margin-block-start: 4rem;
+}
+
+.history-pin-identity {
+  min-inline-size: 0;
+}
+
+.history-pin-identity h3,
+.history-pin-block {
+  color: var(--ink-2);
+}
+
+/* Three Voices Rule: Geist tabular lining numerals for every date & figure (never Instrument Serif). */
+.history-pin-date {
+  margin-block: .25rem .35rem;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: clamp(1.55rem, 2.3vw, 2rem);
+  font-weight: 500;
+  letter-spacing: -.025em;
+  line-height: 1.1;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
+.history-pin-block {
+  margin-block-end: .7rem;
+}
+
+.history-pin-values,
+.history-window-values {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-content: start;
+  gap: .8rem 1.15rem;
+  margin: 0;
+  min-inline-size: 0;
+}
+
+.history-pin-values > div,
+.history-window-values > div {
+  min-inline-size: 0;
+}
+
+.history-pin-values dt,
+.history-window-values dt,
+.history-window-values .history-window-note {
+  color: var(--ink-2);
+  font-size: .8125rem;
+  font-weight: 400;
+  line-height: 1.35;
+}
+
+.history-pin-values dd,
+.history-window-values dd {
+  color: var(--ink);
+  font-size: 1.075rem;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  margin: .2rem 0 0;
+}
+
+.history-pin-values .history-pin-exit {
+  grid-column: 1 / -1;
+}
+
+.history-pin-exit dd {
+  font-size: clamp(1.45rem, 2.4vw, 1.9rem);
+  font-weight: 550;
+}
+
+.history-window-values {
+  margin-block-start: .75rem;
+}
+
+.history-attribution .viz-waterfall {
+  background: transparent;
+  padding-inline: 0;
+}
+
+.history-period-plot {
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: .75rem;
+}
+
+/* Mobile responsive Lot Ledger record stacking (zero silent clipping on 320px/390px phones). */
+.history-lot-label {
+  display: none;
+}
+
+@container history (max-width: 42rem) {
+  .history-lots-table {
+    min-inline-size: 0 !important;
+  }
+
+  .history-lots-table thead {
+    position: absolute;
+    overflow: hidden;
+    clip-path: inset(50%);
+    inline-size: 1px;
+    block-size: 1px;
+  }
+
+  .history-lots-table,
+  .history-lots-table tbody {
+    display: block;
+    inline-size: 100%;
+  }
+
+  .history-lots-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: .35rem .85rem;
+    padding-block: .75rem;
+  }
+
+  .history-lots-table tbody td {
+    padding: 0;
+    text-align: start;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .history-lots-table tbody td:nth-child(2) {
+    grid-column: 1 / -1;
+  }
+
+  .history-lot-label {
+    display: block;
+    font-size: .75rem;
+    line-height: 1.3;
+    color: var(--ink-2);
+  }
+}
+
+@container history (min-width: 36rem) {
+  .history-pinned-record {
+    grid-template-columns: minmax(12rem, .65fr) minmax(0, 1.35fr);
+  }
+
+  .history-window-values {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .history-pin-details {
+    display: none;
+  }
+}
+
+@container history (min-width: 53rem) {
+  .history-query-form {
+    grid-template-columns: minmax(12rem, 1.7fr) minmax(7rem, 1fr) minmax(9rem, 1fr) repeat(2, minmax(8rem, 1fr));
+  }
+
+  .history-query-form > .history-query-field {
+    grid-column: auto;
+    grid-row: auto;
+  }
+
+  .history-pin-values {
+    grid-template-columns: minmax(9rem, 1.3fr) repeat(3, minmax(0, 1fr));
+    align-items: start;
+  }
+
+  .history-pin-values .history-pin-exit {
+    grid-column: auto;
+  }
+}
+
+@media (forced-colors: active) {
+  .history-workbench {
+    --history-heading: CanvasText;
+  }
+
+  .history-arrow,
+  .history-submit {
+    color: ButtonText;
+    border-color: ButtonBorder;
+  }
+}

@@ -3,9 +3,8 @@
 /**
  * `useRailViewport()` Seam Hook (SPEC-10 §2.1.1, GD-01).
  *
- * Wraps `createViewport` cleanly behind a single React hook providing pointer drag + inertia,
- * wheel zoom, multi-touch pinch zoom, keyboard `+/-`/`0`/Arrow navigation, `fitBounds`,
- * semantic zoom tier classification, and CSS transform string.
+ * The map owns mouse dragging and horizontal touch dragging. Page scrolling and
+ * browser pinch zoom retain their native behavior.
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -37,14 +36,24 @@ export interface UseRailViewportResult {
   readonly reset: () => void;
   readonly panBy: (dx: number, dy: number) => void;
   readonly fitBounds: (bounds: ViewportBounds, padding?: number) => void;
+  readonly revealBounds: (bounds: ViewportBounds, padding?: number) => void;
+  readonly cancelGesture: () => void;
   readonly bindContainer: {
     readonly onPointerDown: (ev: React.PointerEvent<HTMLDivElement>) => void;
     readonly onPointerMove: (ev: React.PointerEvent<HTMLDivElement>) => void;
     readonly onPointerUp: (ev: React.PointerEvent<HTMLDivElement>) => void;
     readonly onPointerCancel: (ev: React.PointerEvent<HTMLDivElement>) => void;
-    readonly onWheel: (ev: React.WheelEvent<HTMLDivElement>) => void;
+    readonly onLostPointerCapture: (ev: React.PointerEvent<HTMLDivElement>) => void;
+    readonly onBlur: (ev: React.FocusEvent<HTMLDivElement>) => void;
     readonly onKeyDown: (ev: React.KeyboardEvent<HTMLDivElement>) => void;
   };
+}
+
+function revealOffset(start: number, end: number, size: number, padding: number): number {
+  if (end - start > size - 2 * padding) return (size - start - end) / 2;
+  if (start < padding) return padding - start;
+  if (end > size - padding) return size - padding - end;
+  return 0;
 }
 
 export function useRailViewport(options: ViewportOptions = {}): UseRailViewportResult {
@@ -60,9 +69,7 @@ export function useRailViewport(options: ViewportOptions = {}): UseRailViewportR
   );
   const [isDragging, setIsDragging] = useState(false);
 
-  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
-  const dragVelocityRef = useRef<{ vx: number; vy: number }>({ vx: 0, vy: 0 });
-  const lastPinchDistRef = useRef<number | null>(null);
+  const pointer = useRef<{ id: number; x: number; y: number; dragging: boolean } | null>(null);
 
   useEffect(() => {
     const ctrl = controllerRef.current;
@@ -101,91 +108,88 @@ export function useRailViewport(options: ViewportOptions = {}): UseRailViewportR
 
   const fitBounds = useCallback((bounds: ViewportBounds, padding = 36) => {
     const el = containerRef.current;
-    const width = el ? Math.max(320, el.clientWidth) : 960;
-    const height = el ? Math.max(320, el.clientHeight) : 520;
+    const width = el ? el.clientWidth : 960;
+    const height = el ? el.clientHeight : 520;
     controllerRef.current?.fitBounds(bounds, { width, height }, padding, "programmatic");
   }, []);
 
-  const onPointerDown = useCallback((ev: React.PointerEvent<HTMLDivElement>) => {
-    // Allow interactive buttons inside nodes to receive normal clicks without hijacking drag
-    if ((ev.target as HTMLElement).closest("button, a, input, select")) {
-      return;
+  const revealBounds = useCallback((bounds: ViewportBounds, padding = 12) => {
+    const container = containerRef.current;
+    const controller = controllerRef.current;
+    if (!container || !controller) return;
+
+    const { x, y, zoom } = controller.getState();
+    const dx = revealOffset(x + bounds.minX * zoom, x + bounds.maxX * zoom, container.clientWidth, padding);
+    const dy = revealOffset(y + bounds.minY * zoom, y + bounds.maxY * zoom, container.clientHeight, padding);
+
+    controller.stopMomentum();
+    controller.setState({ x: x + dx, y: y + dy }, "reveal", "programmatic");
+  }, []);
+
+  const cancelGesture = useCallback(() => {
+    const active = pointer.current;
+    pointer.current = null;
+    setIsDragging(false);
+    const container = containerRef.current;
+    if (active && container?.hasPointerCapture(active.id)) {
+      container.releasePointerCapture(active.id);
     }
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener("blur", cancelGesture);
+    return () => window.removeEventListener("blur", cancelGesture);
+  }, [cancelGesture]);
+
+  const onPointerDown = useCallback((ev: React.PointerEvent<HTMLDivElement>) => {
+    if (
+      pointer.current ||
+      !ev.isPrimary ||
+      ev.button !== 0 ||
+      (ev.target instanceof Element && ev.target.closest("button, a, input, select"))
+    ) return;
+
     controllerRef.current?.stopMomentum();
     ev.currentTarget.setPointerCapture(ev.pointerId);
-    pointersRef.current.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-    dragVelocityRef.current = { vx: 0, vy: 0 };
-    if (pointersRef.current.size === 1) {
-      setIsDragging(true);
-    } else if (pointersRef.current.size === 2) {
-      const pts = Array.from(pointersRef.current.values());
-      const p0 = pts[0];
-      const p1 = pts[1];
-      if (p0 && p1) {
-        lastPinchDistRef.current = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-      }
-    }
+    pointer.current = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, dragging: false };
   }, []);
 
   const onPointerMove = useCallback((ev: React.PointerEvent<HTMLDivElement>) => {
-    const prev = pointersRef.current.get(ev.pointerId);
-    if (!prev) return;
-    const next = { x: ev.clientX, y: ev.clientY };
-    pointersRef.current.set(ev.pointerId, next);
+    const active = pointer.current;
+    if (!active || active.id !== ev.pointerId) return;
 
-    if (pointersRef.current.size === 1) {
-      const dx = next.x - prev.x;
-      const dy = next.y - prev.y;
-      dragVelocityRef.current = { vx: dx, vy: dy };
-      controllerRef.current?.panBy(dx, dy, ev.pointerType === "touch" ? "touch" : "mouse");
-    } else if (pointersRef.current.size === 2) {
-      const pts = Array.from(pointersRef.current.values());
-      const p0 = pts[0];
-      const p1 = pts[1];
-      const rect = containerRef.current?.getBoundingClientRect();
-      if (p0 && p1 && rect) {
-        const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-        if (lastPinchDistRef.current && lastPinchDistRef.current > 0) {
-          const factor = dist / lastPinchDistRef.current;
-          const midX = (p0.x + p1.x) / 2 - rect.left;
-          const midY = (p0.y + p1.y) / 2 - rect.top;
-          const curZoom = controllerRef.current?.getState().zoom ?? 1;
-          controllerRef.current?.zoomAt(curZoom * factor, midX, midY, "touch");
-        }
-        lastPinchDistRef.current = dist;
-      }
+    const dx = ev.clientX - active.x;
+    const isTouch = ev.pointerType === "touch";
+    const dy = ev.clientY - active.y;
+    if (!active.dragging) {
+      const distance = isTouch ? Math.abs(dx) : Math.hypot(dx, dy);
+      if (distance < 6 || (isTouch && Math.abs(dy) >= Math.abs(dx))) return;
+      active.dragging = true;
+      setIsDragging(true);
     }
+
+    controllerRef.current?.panBy(dx, isTouch ? 0 : dy, isTouch ? "touch" : "mouse");
+    active.x = ev.clientX;
+    active.y = ev.clientY;
   }, []);
 
   const endPointer = useCallback((ev: React.PointerEvent<HTMLDivElement>) => {
-    if (!pointersRef.current.has(ev.pointerId)) return;
-    pointersRef.current.delete(ev.pointerId);
-    if (pointersRef.current.size < 2) {
-      lastPinchDistRef.current = null;
-    }
-    if (pointersRef.current.size === 0) {
-      setIsDragging(false);
-      const { vx, vy } = dragVelocityRef.current;
-      controllerRef.current?.startMomentum(vx, vy);
-    }
-  }, []);
+    if (pointer.current?.id === ev.pointerId) cancelGesture();
+  }, [cancelGesture]);
 
-  const onWheel = useCallback((ev: React.WheelEvent<HTMLDivElement>) => {
-    if (!ev.ctrlKey && !ev.metaKey && Math.abs(ev.deltaY) < 4 && Math.abs(ev.deltaX) < 4) {
-      return;
+  const onBlur = useCallback((ev: React.FocusEvent<HTMLDivElement>) => {
+    if (pointer.current && !ev.currentTarget.contains(ev.relatedTarget)) {
+      cancelGesture();
     }
-    ev.preventDefault();
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const focalX = ev.clientX - rect.left;
-    const focalY = ev.clientY - rect.top;
-    const curZoom = controllerRef.current?.getState().zoom ?? 1;
-    const scale = ev.deltaY < 0 ? 1.1 : 1 / 1.1;
-    controllerRef.current?.zoomAt(curZoom * scale, focalX, focalY, "wheel");
-  }, []);
+  }, [cancelGesture]);
 
   const onKeyDown = useCallback(
     (ev: React.KeyboardEvent<HTMLDivElement>) => {
+      if (ev.key === "Escape" && pointer.current) {
+        cancelGesture();
+        return;
+      }
+      if (ev.target !== ev.currentTarget) return;
       const step = 48;
       if (ev.key === "+" || ev.key === "=") {
         ev.preventDefault();
@@ -210,7 +214,7 @@ export function useRailViewport(options: ViewportOptions = {}): UseRailViewportR
         panBy(0, -step);
       }
     },
-    [zoomIn, zoomOut, reset, panBy],
+    [cancelGesture, zoomIn, zoomOut, reset, panBy],
   );
 
   const transform = useMemo(() => {
@@ -230,12 +234,15 @@ export function useRailViewport(options: ViewportOptions = {}): UseRailViewportR
     reset,
     panBy,
     fitBounds,
+    revealBounds,
+    cancelGesture,
     bindContainer: {
       onPointerDown,
       onPointerMove,
       onPointerUp: endPointer,
       onPointerCancel: endPointer,
-      onWheel,
+      onLostPointerCapture: endPointer,
+      onBlur,
       onKeyDown,
     },
   };

@@ -21,8 +21,8 @@
  */
 
 import React from "react";
+import { Separator } from "@/components/affectui/separator-clean";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
-import { AlpineHorizonVignette } from "@/components/glacier/BrandArt";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { formatInteger } from "@/lib/format/amount";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
@@ -62,6 +62,7 @@ export function EditorialSheet({
 
 export interface VerdictHeroBandProps {
   readonly tone: "glacier" | "caution" | "paper";
+  readonly layout?: "band" | "panorama";
   readonly sealed?: boolean;
   readonly sealKey?: string;
   readonly headline: string;
@@ -76,6 +77,7 @@ export interface VerdictHeroBandProps {
 
 export function VerdictHeroBand({
   tone,
+  layout = "band",
   sealed = false,
   sealKey,
   headline,
@@ -93,8 +95,9 @@ export function VerdictHeroBand({
     <section
       data-slot="verdict-hero"
       data-tone={tone}
+      data-layout={layout}
       data-testid={testId ?? "verdict-mount"}
-      className={`relative overflow-hidden rounded-2xl p-6 sm:p-8 ${
+      className={`viz-verdict relative overflow-hidden ${layout === "band" ? "rounded-xl p-6 sm:p-8" : ""} ${
         isGlacier
           ? "bg-glacier-field text-on-glacier"
           : isCaution
@@ -103,7 +106,7 @@ export function VerdictHeroBand({
       }`}
     >
       {/* Seal: drawn ON the band edge (no inset second bezel), then settles away. */}
-      {sealed && (
+      {sealed && layout === "band" && (
         <svg
           key={sealKey ?? "sealed"}
           aria-hidden="true"
@@ -112,8 +115,8 @@ export function VerdictHeroBand({
           <rect
             x="0.75"
             y="0.75"
-            rx="15.25"
-            ry="15.25"
+            rx="11.25"
+            ry="11.25"
             pathLength={1}
             fill="none"
             stroke={isGlacier ? "var(--on-glacier)" : "var(--glacier)"}
@@ -125,17 +128,7 @@ export function VerdictHeroBand({
         </svg>
       )}
 
-      {/* Right-edge alpine vignette strictly outside the left editorial text column */}
-      {isGlacier && (
-        <div
-          aria-hidden="true"
-          className="hidden md:block pointer-events-none absolute end-5 bottom-0 w-64 opacity-90"
-        >
-          <AlpineHorizonVignette variant="on-glacier" className="w-full h-auto" />
-        </div>
-      )}
-
-      <div className="relative z-10 max-w-2xl space-y-3">
+      <div className={layout === "panorama" ? "viz-verdict-content workbench-content" : "relative z-10 max-w-xl space-y-3"}>
         <h1 className={`type-verdict ${isGlacier ? "text-on-glacier" : "text-ink"}`}>
           {!isGlacier && (
             <StatusGlyph state={glyph} size={20} decorative className="me-3 -mt-1.5" />
@@ -149,12 +142,13 @@ export function VerdictHeroBand({
         {reasonsSlot}
 
         {(metaSlot || actionSlot) && (
-          <div className="flex flex-wrap items-center gap-3 pt-1">
+          <div className={layout === "panorama" ? "viz-verdict-actions" : "flex flex-wrap items-center gap-3 pt-1"}>
             {metaSlot}
             {actionSlot}
           </div>
         )}
       </div>
+      {layout === "panorama" && <div className="viz-verdict-horizon" data-testid="review-horizon" aria-hidden="true" />}
     </section>
   );
 }
@@ -214,13 +208,13 @@ export function PageHeader({
   return (
     <header
       data-slot="page-header"
-      className={`flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between ${className}`.trim()}
+      className={`viz-page-header flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between ${className}`.trim()}
     >
       <div className="space-y-1.5 min-w-0">
         <h1 className="type-page-title text-ink">{title}</h1>
         <p className="type-body text-ink-2 max-w-2xl">{subtitle}</p>
       </div>
-      {rightSlot && <div className="shrink-0">{rightSlot}</div>}
+      {rightSlot && <div className="viz-page-actions shrink-0">{rightSlot}</div>}
     </header>
   );
 }
@@ -551,11 +545,19 @@ export function HairlineWaterfall({
   const points = [0, ...spans.map((s) => s.to)];
   const lo = Math.min(...points);
   const hi = Math.max(...points);
-  const range = hi - lo > 0 ? hi - lo : 1;
-  const pct = (v: number) => ((v - lo) / range) * 100;
+  // Deduction-only bridges (e.g. Review Proceeds Bridge where all running totals <= 0) flow
+  // naturally left-to-right from an explicit 0 baseline instead of floating right-to-left.
+  const isDeductionCascade = hi <= 0 && lo < 0;
+  const norm = (v: number) => (isDeductionCascade ? -v : v);
+  const normPoints = points.map(norm);
+  const normLo = Math.min(...normPoints);
+  const normHi = Math.max(...normPoints);
+  const range = normHi - normLo > 0 ? normHi - normLo : 1;
+  const pct = (v: number) => ((norm(v) - normLo) / range) * 100;
+  const zeroPct = pct(0);
 
   return (
-    <div data-slot="hairline-waterfall" data-testid={testId} aria-label={ariaLabel} role={ariaLabel ? "group" : undefined}>
+    <div className="viz-waterfall" data-slot="hairline-waterfall" data-testid={testId} aria-label={ariaLabel} role={ariaLabel ? "group" : undefined}>
       <div className="flex items-baseline justify-between gap-3 border-b border-rule pb-2">
         <span className="type-body-sm text-ink-2">{openLabel}</span>
         <span>{openValue}</span>
@@ -563,8 +565,10 @@ export function HairlineWaterfall({
       <ul className="divide-y divide-rule">
         {steps.map((step, idx) => {
           const span = spans[idx] ?? { from: 0, to: 0 };
-          const start = pct(Math.min(span.from, span.to));
-          const width = Math.abs(pct(span.to) - pct(span.from));
+          const pFrom = pct(span.from);
+          const pTo = pct(span.to);
+          const start = Math.min(pFrom, pTo);
+          const width = Math.abs(pTo - pFrom);
           const tone = step.tone ?? (step.delta < 0 ? "cost" : "gain");
           return (
             <li
@@ -577,8 +581,12 @@ export function HairlineWaterfall({
                 {step.note && <div className="type-caption text-ink-3">{step.note}</div>}
               </div>
               <div className="col-span-8 sm:col-span-5" aria-hidden="true">
-                <div className="relative h-3.5">
+                <div className="viz-waterfall-track relative h-3.5">
                   <span className="absolute inset-x-0 top-1/2 h-px bg-rule" />
+                  <span
+                    className="absolute inset-y-0 w-0.5 bg-line-control"
+                    style={{ insetInlineStart: `${zeroPct}%` }}
+                  />
                   {step.delta !== 0 && Number.isFinite(step.delta) && (
                     <span
                       className={`absolute inset-y-0 rounded-sm border ${WATERFALL_TONES[tone]}`}
@@ -646,7 +654,7 @@ export function QuietToggleGroup<T extends string>({
 }
 
 export function ToggleDivider({ className = "" }: { readonly className?: string }) {
-  return <span aria-hidden="true" className={`h-4 w-px shrink-0 bg-rule ${className}`.trim()} />;
+  return <Separator orientation="vertical" className={className} />;
 }
 
 export interface HairlineRow {
@@ -674,7 +682,10 @@ export function HairlineRows({
   readonly ariaLabel?: string;
 }) {
   return (
-    <dl aria-label={ariaLabel} className={`divide-y divide-rule ${className}`.trim()}>
+    <dl
+      aria-label={ariaLabel}
+      className={`${layout === "stack" ? "firn-rows-container " : ""}divide-y divide-rule ${className}`.trim()}
+    >
       {rows.map((row) => {
         const toneClass =
           row.tone === "garnet"
@@ -691,9 +702,9 @@ export function HairlineRows({
             <dd className={`${valueClass} text-end`}>{row.detail}</dd>
           </div>
         ) : (
-          <div key={row.id} className="grid grid-cols-1 gap-1 py-2.5 sm:grid-cols-12 sm:gap-4">
-            <dt className="type-caption text-ink-2 sm:col-span-4 sm:pt-0.5">{row.term}</dt>
-            <dd className={`${valueClass} sm:col-span-8`}>{row.detail}</dd>
+          <div key={row.id} className="firn-row-stack">
+            <dt className="type-caption text-ink-2 min-w-0 break-words">{row.term}</dt>
+            <dd className={valueClass}>{row.detail}</dd>
           </div>
         );
       })}

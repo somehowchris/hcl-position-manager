@@ -15,6 +15,7 @@ import {
   FROZEN_ISO,
   FROZEN_UNIX_SECS,
   HISTORY_FIXTURE_ADDRESS,
+  fillHistoryFixtureDates,
   installFixtureRoutes,
 } from "./fixtures/scenarios";
 
@@ -226,14 +227,17 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     await planPromise;
 
     const simPromise = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/hpm/v1/simulate") && res.status() === 200,
+      (res) => res.url().endsWith("/api/hpm/v1/simulate"),
     );
     await page.getByTestId("score-simulate-btn").click();
-    await simPromise;
+    const simResponse = await simPromise;
+    expect(simResponse.status(), "the live simulation endpoint should return a result").toBe(200);
 
     await expect(page.getByTestId("revm-trace-waterfall")).toBeVisible();
     await expect(page.getByTestId("score-open-review-link")).toBeVisible();
+
+    const completedReviewHref = await page.getByTestId("score-open-review-link").getAttribute("href");
+    expect(completedReviewHref).toMatch(/^\/\?plan=.+&execution=.+$/);
 
     // Also verify ADR-025 catalog search + 1-click snippet insertion immediately marks prior results stale
     // AND Astra hold #6: in-flight simulate response for older HCL MUST NOT overwrite "Modified — recompile to verify"!
@@ -257,6 +261,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       });
     });
     await page.getByTestId("score-simulate-btn").click();
+    await page.getByTestId("adr025-catalog-drawer").locator("summary").click();
     await page.getByTestId("catalog-search-input").fill("morpho");
     const insertBtn = page.locator('[data-testid^="insert-module-"]').first();
     await expect(insertBtn).toBeVisible();
@@ -271,16 +276,17 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       /Modified — recompile to verify/i,
     );
     await expect(page.getByTestId("score-status-banner")).not.toContainText(
-      /Local REVM certification passed/i,
+      /Local REVM simulation passed/i,
     );
+    await expect(page.getByTestId("score-open-review-link")).toHaveCount(0);
     await page.unroute("**/api/hpm/v1/simulate");
 
-    // 3. Follow live handoff to `/` Review Desk and confirm live GET /v1/review/latest rendered the live simulated plan!
+    // 3. Open the earlier exact handoff and confirm that the session still holds that result.
     const latestPromise = page.waitForResponse(
       (res) =>
         res.url().includes("/api/hpm/v1/review/latest") && res.status() === 200,
     );
-    await page.getByTestId("score-open-review-link").click();
+    await page.goto(completedReviewHref!);
     const latestResp = await latestPromise;
     const latestBody = (await latestResp.json()) as {
       status?: string;
@@ -292,6 +298,8 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     expect(latestBody.simulation).not.toBeNull();
     await page.locator('[data-app-ready="true"]').waitFor();
     await waitForStableRender(page);
+    await expect(page.getByRole("heading", { name: "This simulation is unavailable" })).toHaveCount(0);
+    await expect(page.getByRole("complementary", { name: "Unsigned export" })).toBeVisible();
     // Astra P1-3 & GPT-6.2-sol Blocker 1: non-signable/offline_witness MUST keep export disabled & never say Ready!
     if (latestBody.signable === false) {
       await expect(page.getByRole("heading", { level: 1 })).not.toContainText(/Ready to/i);
@@ -717,18 +725,18 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     expect(jointNet).not.toBe(soloNet);
     await expect(page.getByTestId("bridge-close-amount")).toContainText("42,692.15");
     await expect(page.getByTestId("bridge-joint-netting-row")).toContainText("+61.65");
-    await expect(page.getByTestId("rail-gap-figure")).toContainText("111.86");
-    // Upward ceiling bps rounding matching hpm-kernel/src/risk_guards.rs:105: ceil(11186*10000/4280401) = 27 bps
-    await expect(page.getByTestId("rail-gap-figure")).toContainText("27 bps");
+    await expect(page.getByTestId("rail-exit-figure")).toContainText("42,630.50");
+    await expect(page.getByTestId("rail-gap-figure")).toContainText("173.51");
+    await expect(page.getByTestId("rail-gap-figure")).toContainText("41 bps");
     await expect(page.getByTestId("certified-basis-note")).toBeVisible();
     await page.getByTestId("unwind-solo-btn").click();
     await expect(page.getByTestId("rail-gap-figure")).toContainText("173.51");
     await expect(page.getByTestId("rail-gap-figure")).toContainText("41 bps");
 
     // Exercise Proceeds Bridge vs Flow Sankey toggle
-    await page.getByTestId("tab-sankey").click();
+    await page.getByRole("tab", { name: "Flow", exact: true }).click();
     await expect(page.getByTestId("dual-band-sankey")).toBeVisible();
-    await page.getByTestId("tab-comparator").click();
+    await page.getByRole("tab", { name: "Valuation", exact: true }).click();
     await expect(page.getByTestId("ghost-solid-comparator")).toBeVisible();
 
     // Astra hold #4: Clipboard failure MUST NOT report "Exported. Sign on your device."; Download JSON seals cleanly!
@@ -763,9 +771,12 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     await waitForStableRender(page);
 
     // P0-1 & P0-2: Verified unsigned EIP-1559 export -> post-export hero verdict, decoded tx summary + real EIP-1559 signing hash at TOP of Sign Rail (01c)
+    await page.getByTestId("unwind-joint-btn").click();
+    await expect(page.getByTestId("net-exit-figure")).toContainText("42,692.15");
     const signBtn = page.getByTestId("sign-execute-btn");
     const confirmAttr = await signBtn.getAttribute("data-agent-confirm");
-    expect(confirmAttr && confirmAttr.length > 20).toBe(true);
+    expect(confirmAttr).toMatch(/\(42630\.50? USDC realizable\)/);
+    expect(confirmAttr).not.toContain("42692.15");
     await signBtn.click();
     await expect(page.getByRole("heading", { level: 1 })).toContainText(
       /Exported\. Sign on your device\./i,
@@ -907,7 +918,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
         `M6 fault '${fault}' must NOT render sealed-confirmation`,
       ).toHaveCount(0);
       await expect(
-        page.getByRole("complementary", { name: "Sign Rail" }),
+        page.getByRole("complementary", { name: "Unsigned export" }),
         `M6 fault '${fault}' must surface explicit export rejection`,
       ).toContainText(/Nothing was exported|did not contain a verified/i);
     }
@@ -1138,9 +1149,9 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
 
     // Astra hold #5: Mobile Joint unwind MUST disclose that export uses certified Solo!
     await page.getByTestId("unwind-joint-btn").click();
-    await expect(page.getByTestId("mobile-joint-basis-cue")).toContainText(
-      /Joint est\. · exports Solo \(42,630\.50\)/i,
-    );
+    await expect(mobileBar).toContainText("42,630.50");
+    await expect(mobileBar).not.toContainText("42,692.15");
+    await expect(page.getByTestId("mobile-joint-basis-cue")).toContainText(/Solo unwind/i);
     await page.getByTestId("unwind-solo-btn").click();
     await expect(page.getByTestId("mobile-joint-basis-cue")).toHaveCount(0);
 
@@ -1395,6 +1406,14 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       fullPage: false,
     });
 
+    const outlier = page.getByRole("button", { name: /locate position in the ledger/i }).first();
+    const outlierLabel = (await outlier.getAttribute("aria-label"))?.replace(/ · Locate position in the ledger$/, "");
+    expect(outlierLabel).toBeTruthy();
+    await outlier.focus();
+    await outlier.press("Enter");
+    await expect(page.getByTestId("fleet-virtual-list").locator('[role="row"][aria-selected="true"]'))
+      .toContainText(outlierLabel!);
+
     const rowCountText =
       (await page.getByTestId("fleet-row-count").textContent()) ?? "";
     expect(rowCountText).toMatch(/520/);
@@ -1462,6 +1481,7 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
 
     // Run analyze query matching fixture 05 address & fifo so 07/07b/07c capture clean matched provenance
     await addressInput.fill(HISTORY_FIXTURE_ADDRESS);
+    await fillHistoryFixtureDates(page);
     await costBasisSelect.selectOption("fifo");
     const analyzePromise = page.waitForResponse(
       (res) =>
@@ -1493,6 +1513,15 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
     expect(gapSvgBox).not.toBeNull();
     expect(Math.abs((navSvgBox?.x ?? 0) - (gapSvgBox?.x ?? 0))).toBeLessThanOrEqual(0.5);
     expect(Math.abs((navSvgBox?.width ?? 0) - (gapSvgBox?.width ?? 0))).toBeLessThanOrEqual(0.5);
+    const realizedAreas = page.getByTestId("history-nav-svg").locator(".viz-timeline-area");
+    expect(await realizedAreas.count()).toBeGreaterThan(1);
+    const checkpointTargets = page.getByTestId("history-nav-svg").locator(".viz-timeline-hit > rect");
+    const firstTarget = checkpointTargets.first();
+    const beforePointerPin = await page.getByTestId("history-pinned-card").innerText();
+    await firstTarget.click();
+    await expect(page.getByTestId("history-pinned-card")).not.toHaveText(beforePointerPin);
+    await checkpointTargets.last().click();
+
     // Keyboard checkpoint selector updates Pinned Checkpoint on ArrowLeft + Enter
     const pinnedBefore = await page.getByTestId("history-pinned-card").innerText();
     const selector = page.getByTestId("history-checkpoint-selector");

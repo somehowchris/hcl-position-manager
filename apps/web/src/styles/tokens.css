@@ -85,6 +85,15 @@
     --rule:          var(--line-hair);
     --cta-bg:        var(--glacier);
     --cta-fg:        var(--on-glacier);
+    --selection-bg:  var(--signal-wash);
+
+    /* Dark Cobalt-Glacier field ramp (Review panorama header & hero: >= 5.2:1 Light / >= 6.7:1 Dark) */
+    --field-ink:     var(--on-glacier);
+    --field-ink-2:   color-mix(in oklch, var(--on-glacier) 82%, var(--glacier-field));
+    --field-ink-3:   color-mix(in oklch, var(--on-glacier) 72%, var(--glacier-field));
+    --field-rule:    color-mix(in oklch, var(--on-glacier) 28%, var(--glacier-field));
+    --field-wash:    color-mix(in oklch, var(--on-glacier) 14%, var(--glacier-field));
+    --field-warn:    color-mix(in oklch, var(--saffron-mark) 82%, var(--on-glacier));
 
     /* Per-scheme Cherenkov glow primitives (rationed to <= 1 live/armed element) */
     --glow-stroke:   0 0 0 1.5px var(--glacier);
@@ -148,6 +157,13 @@
       --well: Canvas;
       --paper: Canvas;
       --sheet: Canvas;
+      --selection-bg: Highlight;
+      --field-ink: CanvasText;
+      --field-ink-2: CanvasText;
+      --field-ink-3: CanvasText;
+      --field-rule: ButtonBorder;
+      --field-wash: Canvas;
+      --field-warn: CanvasText;
       --ink: CanvasText;
       --ink-2: CanvasText;
       --ink-3: CanvasText;
@@ -411,14 +427,16 @@
     border: 1px solid var(--line-control);
     border-radius: 0.75rem;
     box-shadow: var(--shadow-e3);
+    max-inline-size: calc(100vw - 2rem);
   }
 
-  /* Dune Solid Cobalt Pill Primary CTA */
+  /* Dune Solid Cobalt Pill Primary CTA (WCAG 2.2 >= 44px height floor) */
   .firn-pill-cta {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 0.5rem;
+    min-block-size: 2.75rem;
     border-radius: 9999px;
     background-color: var(--cta-bg);
     color: var(--cta-fg);
@@ -437,12 +455,14 @@
     box-shadow: none;
   }
 
-  /* Quiet Borderless Secondary Action (zero Silverlight 1.5px dialog buttons) */
+  /* Quiet Borderless Secondary Action (zero Silverlight 1.5px dialog buttons; WCAG 2.5.8 target floor) */
   .firn-ghost-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 0.375rem;
+    min-block-size: 2rem;
+    min-inline-size: 2rem;
     border-radius: 9999px;
     padding-inline: 0.75rem;
     padding-block: 0.375rem;
@@ -467,7 +487,12 @@
   /* Underline Tabs (replacing pressed grey-well segmented pills) */
   .firn-tab {
     position: relative;
-    padding-inline: 0.25rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: 2.25rem;
+    min-inline-size: 2.25rem;
+    padding-inline: 0.375rem;
     padding-block: 0.5rem;
     border-bottom: 2px solid transparent;
     color: var(--ink-2);
@@ -491,11 +516,14 @@
     display: inline-flex;
     flex-direction: column;
     align-items: center;
-    padding-inline: 0.125rem;
-    padding-block: 0.5rem;
+    justify-content: center;
+    min-block-size: 2rem;
+    min-inline-size: 2rem;
+    padding-inline: 0.375rem;
+    padding-block: 0.375rem;
     color: var(--ink-3);
     font-weight: 400;
-    transition-property: color;
+    transition-property: color, border-color;
     transition-duration: 120ms;
     transition-timing-function: var(--ease-enter);
   }
@@ -514,6 +542,77 @@
   .firn-toggle[aria-pressed="true"] {
     color: var(--ink);
     font-weight: 500;
+  }
+
+  @media (pointer: coarse), (max-width: 63.99rem) {
+    .firn-ghost-btn,
+    .firn-tab,
+    .firn-toggle {
+      min-block-size: 2.75rem;
+      min-inline-size: 2.75rem;
+    }
+  }
+
+  /* Subtle pure-CSS scroll shadow cue for vertically scrollable ledger/tree containers */
+  .firn-scroll-y-cue {
+    background:
+      linear-gradient(var(--paper) 30%, transparent),
+      linear-gradient(transparent, var(--paper) 70%) 0 100%,
+      radial-gradient(farthest-side at 50% 0, color-mix(in oklch, var(--ink) 14%, transparent), transparent),
+      radial-gradient(farthest-side at 50% 100%, color-mix(in oklch, var(--ink) 14%, transparent), transparent) 0 100%;
+    background-repeat: no-repeat;
+    background-size: 100% 36px, 100% 36px, 100% 10px, 100% 10px;
+    background-attachment: local, local, scroll, scroll;
+  }
+
+  /* Subtle pure-CSS horizontal scroll shadow cue for wide tables */
+  .firn-scroll-x-cue {
+    background:
+      linear-gradient(90deg, var(--paper) 30%, transparent),
+      linear-gradient(90deg, transparent, var(--paper) 70%) 100% 0,
+      radial-gradient(farthest-side at 0 50%, color-mix(in oklch, var(--ink) 14%, transparent), transparent),
+      radial-gradient(farthest-side at 100% 50%, color-mix(in oklch, var(--ink) 14%, transparent), transparent) 100% 0;
+    background-repeat: no-repeat;
+    background-size: 32px 100%, 32px 100%, 10px 100%, 10px 100%;
+    background-attachment: local, local, scroll, scroll;
+  }
+
+  /* Inline keyboard shortcut badge (Affect UI Kbd aesthetic in pure Glacier tokens) */
+  .firn-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.125rem;
+    min-inline-size: 1.25rem;
+    block-size: 1.25rem;
+    padding-inline: 0.3125rem;
+    border-radius: 0.3125rem;
+    border: 1px solid var(--rule);
+    background-color: var(--well);
+    box-shadow: inset 0 -1px 0 var(--line-control);
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    line-height: 1;
+    color: var(--ink-2);
+    vertical-align: middle;
+  }
+
+  /* Container-query responsive HairlineRows stack layout (prevents label/value collision in narrow sidebars) */
+  .firn-rows-container {
+    container-type: inline-size;
+  }
+  .firn-row-stack {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.25rem;
+    padding-block: 0.625rem;
+  }
+  @container (min-width: 24rem) {
+    .firn-row-stack {
+      grid-template-columns: minmax(8rem, 4fr) minmax(0, 8fr);
+      gap: 0.25rem 1rem;
+      align-items: baseline;
+    }
   }
 
   /* Editorial nav row: ink text + 1px Cobalt hairline under the active label (no pill, no wash). */

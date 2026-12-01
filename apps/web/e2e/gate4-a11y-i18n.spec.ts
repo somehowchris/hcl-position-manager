@@ -9,7 +9,7 @@ import {
   waitForStableRender,
   type AxeAuditResult,
 } from "./helpers/audit";
-import { FROZEN_ISO, installFixtureRoutes } from "./fixtures/scenarios";
+import { FROZEN_ISO, installCatalogFixture, installFixtureRoutes } from "./fixtures/scenarios";
 
 interface Gate4Record {
   route: string;
@@ -148,6 +148,9 @@ test.describe("Gate 4 — WCAG 2.2 AA/AAA (axe-core), CVD+, Keyboard, Overflow &
           reviewKind: "clean",
           ...fixtureKindForRoute(route.path),
         });
+        if (route.path === "/score") {
+          await installCatalogFixture(page);
+        }
         const diag = attachRuntimeObservers(page);
 
         await page.goto(route.path, { waitUntil: "domcontentloaded" });
@@ -238,6 +241,9 @@ test.describe("Gate 4 — WCAG 2.2 AA/AAA (axe-core), CVD+, Keyboard, Overflow &
           reviewKind: "clean",
           ...fixtureKindForRoute(route.path),
         });
+        if (route.path === "/score") {
+          await installCatalogFixture(page);
+        }
         const diag = attachRuntimeObservers(page);
 
         await page.goto(route.path, { waitUntil: "domcontentloaded" });
@@ -306,6 +312,9 @@ test.describe("Gate 4 — WCAG 2.2 AA/AAA (axe-core), CVD+, Keyboard, Overflow &
         reviewKind: "clean",
         ...fixtureKindForRoute(route.path),
       });
+      if (route.path === "/score") {
+        await installCatalogFixture(page);
+      }
       const diag = attachRuntimeObservers(page);
 
       await page.goto(route.path, { waitUntil: "domcontentloaded" });

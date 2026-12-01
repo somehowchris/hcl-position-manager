@@ -14,7 +14,7 @@ import {
   type ValuationOutcomeKind,
 } from "@/lib/format/amount";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
-import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
+import { computeCeilBpsFromDecimals, RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
 import type {
   CostBasisLotRow,
   CostBasisMethod,
@@ -25,6 +25,7 @@ import type {
   NetAssetFlowRow,
   PinnedBlockInfo,
   PortfolioData,
+  PortfolioValuation,
   ProceedsBridgeStep,
   ProtocolModuleEntry,
   RailAsyncBoundaryData,
@@ -1178,9 +1179,14 @@ function normalizePositionNode(raw: unknown, defaultBlock: string): StrataNodeDa
   const chain = normalizeChainDisplay(n.chain);
   const protocol = strVal(n.protocol, "protocol");
   const baseCurrency = normalizeBaseSymbol(n.base_currency ?? dv.base_currency);
-  const markBase = normalizeBaseCurrencyDecimal(dv.onchain_mark_base);
-  const exitBase = normalizeBaseCurrencyDecimal(dv.swap_realizable_base);
-  const gapBps = nullableNum(dv.inefficiency_gap_bps);
+  const markBase = normalizePortfolioAmount(dv.onchain_mark_base);
+  const exitBase = normalizePortfolioAmount(dv.swap_realizable_base);
+  const markOutcome = normalizeOutcome(dv.mark_outcome);
+  const unwindOutcome = normalizeOutcome(dv.unwind_outcome);
+  const gapBps = markOutcome === "valued" && unwindOutcome === "valued" &&
+    markBase !== null && exitBase !== null
+    ? nullableNum(dv.inefficiency_gap_bps)
+    : null;
   const receiptAsset = assetLabelFromId(strVal(n.receipt_asset));
   const receiptQty = formatTokenQtyFromRaw(strVal(n.receipt_quantity_raw, "0"), receiptAsset.decimals);
   const riskFlags = asArr(n.risk_flags).map((f) => strVal(f)).filter(Boolean);
@@ -1212,8 +1218,8 @@ function normalizePositionNode(raw: unknown, defaultBlock: string): StrataNodeDa
     baseCurrency,
     markBase,
     exitBase,
-    markOutcome: normalizeOutcome(dv.mark_outcome),
-    unwindOutcome: normalizeOutcome(dv.unwind_outcome),
+    markOutcome,
+    unwindOutcome,
     gapBps,
     principalBase: signedWireToDecimal(n.principal_base),
     yieldBase: signedWireToDecimal(n.accrued_yield_base),
@@ -1240,28 +1246,34 @@ function flattenStrataToFleet(nodes: readonly StrataNodeData[]): FleetPositionRo
   const out: FleetPositionRow[] = [];
   const walk = (list: readonly StrataNodeData[]) => {
     for (const node of list) {
-      if (!node.isLookThroughOnly || node.children.length === 0) {
-        const mark = Number(node.markBase ?? "0");
-        const exit = Number(node.exitBase ?? "0");
-        const gap = node.gapBps ?? (mark > 0 ? Math.round(((mark - exit) / mark) * 10000) : 0);
+      if (!node.isLookThroughOnly) {
+        const mark = node.markOutcome === "valued" ? nullableNum(node.markBase) : null;
+        const exit = node.unwindOutcome === "valued" ? nullableNum(node.exitBase) : null;
+        const gap = mark !== null && exit !== null
+          ? node.gapBps ?? computeCeilBpsFromDecimals(node.markBase, node.exitBase)
+          : null;
         const hf = node.healthFactorBps;
         const hasRisk = node.riskFlags.length > 0;
         const riskBand: FleetPositionRow["riskBand"] =
-          gap >= RISK_THRESHOLDS.spreadCapBps ||
+          (gap !== null && gap >= RISK_THRESHOLDS.spreadCapBps) ||
           (hf !== null && hf < RISK_THRESHOLDS.healthCriticalBps)
             ? "critical"
-            : gap >= RISK_THRESHOLDS.spreadElevatedBps ||
+            : (gap !== null && gap >= RISK_THRESHOLDS.spreadElevatedBps) ||
                 (hf !== null && hf < RISK_THRESHOLDS.healthCautionBps)
               ? "elevated"
-              : gap >= RISK_THRESHOLDS.spreadCautionBps || hasRisk
+              : (gap !== null && gap >= RISK_THRESHOLDS.spreadCautionBps) || hasRisk
                 ? "caution"
-                : "nominal";
+                : gap === null
+                  ? "unassessed"
+                  : "nominal";
         const status: StatusGlyphState =
           riskBand === "critical"
             ? "critical"
             : riskBand === "elevated" || riskBand === "caution"
               ? "caution"
-              : "succeeded";
+              : riskBand === "unassessed"
+                ? "incomplete"
+                : "succeeded";
 
         const principal = Number(node.principalBase);
         const yieldVal = Number(node.yieldBase);
@@ -1284,9 +1296,9 @@ function flattenStrataToFleet(nodes: readonly StrataNodeData[]): FleetPositionRo
             reasonCodes.push(flag);
           }
         }
-        if (gap >= RISK_THRESHOLDS.spreadCapBps && !hasFrictionCode(reasonCodes)) {
+        if (gap !== null && gap >= RISK_THRESHOLDS.spreadCapBps && !hasFrictionCode(reasonCodes)) {
           reasonCodes.push("high_exit_friction");
-        } else if (gap >= RISK_THRESHOLDS.spreadElevatedBps && !hasFrictionCode(reasonCodes)) {
+        } else if (gap !== null && gap >= RISK_THRESHOLDS.spreadElevatedBps && !hasFrictionCode(reasonCodes)) {
           reasonCodes.push("exit_friction_band");
         }
         if (hf !== null && hf < RISK_THRESHOLDS.healthCautionBps && !hasHealthCode(reasonCodes)) {
@@ -1305,6 +1317,8 @@ function flattenStrataToFleet(nodes: readonly StrataNodeData[]): FleetPositionRo
           status,
           markBase: mark,
           exitBase: exit,
+          markOutcome: node.markOutcome,
+          unwindOutcome: node.unwindOutcome,
           gapBps: gap,
           principalBase: principal,
           yieldBase: yieldVal,
@@ -1322,6 +1336,40 @@ function flattenStrataToFleet(nodes: readonly StrataNodeData[]): FleetPositionRo
   };
   walk(nodes);
   return out;
+}
+
+function normalizePortfolioAmount(raw: unknown): string | null {
+  const amount = normalizeBaseCurrencyDecimal(raw);
+  return amount !== null && /^-?\d+(?:\.\d+)?$/.test(amount) && Number.isFinite(Number(amount))
+    ? amount
+    : null;
+}
+
+function normalizePortfolioValuation(
+  raw: unknown,
+  rows: readonly FleetPositionRow[],
+): PortfolioValuation {
+  const reported = asRec(raw);
+  const total = (field: "markBase" | "exitBase", wireKey: string, outcomeKey: string) => {
+    if (rows.length === 0 || rows.some((row) => row[field] == null)) return null;
+    if (reported) {
+      return normalizeOutcome(reported[outcomeKey]) === "valued"
+        ? normalizePortfolioAmount(reported[wireKey])
+        : null;
+    }
+    return rows.reduce((sum, row) => sum + (row[field] ?? 0), 0).toFixed(2);
+  };
+  const markBase = total("markBase", "onchain_mark_base", "mark_outcome");
+  const exitBase = total("exitBase", "swap_realizable_base", "unwind_outcome");
+  const mark = Number(markBase);
+  return {
+    markBase,
+    exitBase,
+    gapBps: markBase !== null && exitBase !== null && mark > 0
+      ? Math.max(0, ((mark - Number(exitBase)) / mark) * 10_000)
+      : null,
+    unvaluedCount: rows.filter((row) => row.markBase == null || row.exitBase == null).length,
+  };
 }
 
 export function normalizePortfolioResponse(raw: unknown): PortfolioData {
@@ -1348,7 +1396,7 @@ export function normalizePortfolioResponse(raw: unknown): PortfolioData {
   const strataTree = rawPositions.map((p) => normalizePositionNode(p, defaultBlock));
 
   // If pre-normalized `fleetRows` provided, use directly; else flatten from `positions`
-  const fleetRows = Array.isArray(rec.fleetRows)
+  const fleetRows = rawPositions.length === 0 && Array.isArray(rec.fleetRows)
     ? (rec.fleetRows as FleetPositionRow[])
     : flattenStrataToFleet(strataTree);
 
@@ -1357,6 +1405,7 @@ export function normalizePortfolioResponse(raw: unknown): PortfolioData {
     baseCurrency: normalizeBaseSymbol(rec.base_currency),
     completeness: strVal(rec.completeness, "complete"),
     blockRefs,
+    valuation: normalizePortfolioValuation(rec.total_dual_valuation, fleetRows),
     strataTree,
     fleetRows,
   };
@@ -1379,26 +1428,48 @@ function normalizeCostBasisMethod(raw: unknown): CostBasisMethod {
   return "fifo";
 }
 
-export function normalizeAnalyzeResponse(raw: unknown): HistoricalAnalyticsPayload | null {
+export interface HistoryResponse {
+  readonly payload: HistoricalAnalyticsPayload;
+  readonly scope: {
+    readonly walletAddress: string;
+    readonly exportAddress: string;
+    readonly chain: string;
+    readonly costBasisMethod: string;
+    readonly fromUnixSecs: number | null;
+    readonly toUnixSecs: number | null;
+  };
+}
+
+function historyTimestamp(raw: unknown): number | null {
+  return typeof raw === "number" &&
+    Number.isSafeInteger(raw) &&
+    raw >= 0 &&
+    raw <= 253402300799
+    ? raw
+    : null;
+}
+
+export function normalizeAnalyzeResponse(raw: unknown): HistoryResponse | null {
   const rec = asRec(raw);
   if (!rec) return null;
 
-  // Support pre-normalized payload directly (e.g. from E2E mock route)
-  const prePayload = asRec(rec.payload);
-  if (prePayload && Array.isArray(prePayload.checkpoints)) {
-    return prePayload as unknown as HistoricalAnalyticsPayload;
-  }
-  if (Array.isArray(rec.checkpoints) && asRec(rec.summary)) {
-    return rec as unknown as HistoricalAnalyticsPayload;
-  }
-
   // Canonical Rust `AnalyzeResponse` (`export: HistoricalAnalyticsExportDto`, `lots: TaxLotDto[]`)
-  const exp = asRec(rec.export) ?? asRec(asRec(rec.analyze)?.export);
-  if (!exp) return null;
+  const exp = asRec(rec.export);
+  if (!exp || !Array.isArray(exp.series) || !asRec(exp.summary)) return null;
+
+  // Capture the response identity independently of formatting defaults.
+  const scope: HistoryResponse["scope"] = {
+    walletAddress: strVal(rec.address),
+    exportAddress: strVal(exp.address),
+    chain: typeof rec.chain === "string" ? normalizeChainDisplay(rec.chain) : "",
+    costBasisMethod: strVal(exp.cost_basis_method),
+    fromUnixSecs: historyTimestamp(exp.from_unix_secs),
+    toUnixSecs: historyTimestamp(exp.to_unix_secs),
+  };
 
   const summaryRec = asRec(exp.summary) ?? {};
-  const rawSeries = asArr(exp.series);
-  const rawLots = asArr(rec.lots ?? asRec(rec.analyze)?.lots);
+  const rawSeries = exp.series;
+  const rawLots = asArr(rec.lots);
   const baseCurrency = normalizeBaseSymbol(exp.base_currency);
 
   // NOTE: attribution fields in `series` (yield, fees, incentives, gas, PnL) are CUMULATIVE
@@ -1497,8 +1568,6 @@ export function normalizeAnalyzeResponse(raw: unknown): HistoricalAnalyticsPaylo
 
   const costBasisMethod = normalizeCostBasisMethod(exp.cost_basis_method);
 
-  const fromTs = numVal(exp.from_unix_secs, 0);
-  const toTs = numVal(exp.to_unix_secs, 0);
   const pricedCount = checkpoints.filter((c) => c.completeness !== "unpriced").length;
   const expectedCheckpoints = nullableNum(
     exp.expected_checkpoints ??
@@ -1507,13 +1576,13 @@ export function normalizeAnalyzeResponse(raw: unknown): HistoricalAnalyticsPaylo
       rec.expected_checkpoints,
   );
 
-  return {
-    address: strVal(exp.address ?? rec.address),
-    chain: normalizeChainDisplay(rec.chain),
+  const payload: HistoricalAnalyticsPayload = {
+    address: scope.exportAddress,
+    chain: scope.chain || "—",
     baseCurrency,
     costBasisMethod,
-    fromDate: fromTs > 0 ? formatUtcIsoDate(fromTs) : "—",
-    toDate: toTs > 0 ? formatUtcIsoDate(toTs) : "—",
+    fromDate: scope.fromUnixSecs !== null ? formatUtcIsoDate(scope.fromUnixSecs) : "—",
+    toDate: scope.toUnixSecs !== null ? formatUtcIsoDate(scope.toUnixSecs) : "—",
     // Honest backfill: priced checkpoints over the expected count, so one unpriced checkpoint
     // reads "30 / 31" (never "31 / 31").
     backfillCompleted: pricedCount,
@@ -1535,4 +1604,5 @@ export function normalizeAnalyzeResponse(raw: unknown): HistoricalAnalyticsPaylo
     reconciliationCsv: strVal(rec.reconciliation_csv) || undefined,
     reconciliationJson: strVal(rec.reconciliation_json) || undefined,
   };
+  return { payload, scope };
 }

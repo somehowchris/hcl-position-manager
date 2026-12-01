@@ -21,6 +21,11 @@ const RAW_03_STRATA = readRustFixture("03-strata-4layer-nested.json");
 const RAW_04_FLEET = readRustFixture("04-ledger-wall-fleet-500.json");
 const RAW_05_HISTORY = readRustFixture("05-historical-analytics-reconcile.json");
 const RAW_06_HAZARD = readRustFixture("06-hazard-slab-guard-anomaly.json");
+const RAW_07_SCORE = readRustFixture("07-score-editor-catalog.json");
+
+export async function installCatalogFixture(page: Page): Promise<void> {
+  await page.route("**/api/hpm/v1/protocols", (route) => route.fulfill({ json: RAW_07_SCORE.catalog }));
+}
 
 // Derived directly from canonical Rust fixture epoch (single source of truth).
 export const FROZEN_UNIX_SECS = Number(RAW_01_REVIEW.frozen_unix_secs ?? 1795876200);
@@ -30,6 +35,15 @@ export const HISTORY_FIXTURE_ADDRESS = String(
   (RAW_05_HISTORY.analysis as JsonRecord | undefined)?.address ??
     "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
 );
+
+export async function fillHistoryFixtureDates(page: Page): Promise<void> {
+  const analysis = RAW_05_HISTORY.analysis as JsonRecord;
+  const historyExport = analysis.export as JsonRecord;
+  const fromDate = new Date(Number(historyExport.from_unix_secs) * 1000).toISOString().slice(0, 10);
+  const toDate = new Date(Number(historyExport.to_unix_secs) * 1000).toISOString().slice(0, 10);
+  await page.locator("#history-from").fill(fromDate);
+  await page.locator("#history-to").fill(toDate);
+}
 
 export type ReviewFixtureKind =
   | "clean"
@@ -164,9 +178,27 @@ export function buildFleetPositionsFixture(): JsonRecord {
   return cloneJson(RAW_04_FLEET);
 }
 
-export function buildHistoricalAnalyzeFixture(): JsonRecord {
+export function buildHistoricalAnalyzeFixture(request?: JsonRecord): JsonRecord {
   // Rust fixture 05 spans 2026-09-01..2026-11-28 with Base Nov-2026 anchors & single partial/unpriced checkpoint at 2026-10-19.
-  return cloneJson(RAW_05_HISTORY.analysis as JsonRecord);
+  const response = cloneJson(RAW_05_HISTORY.analysis as JsonRecord);
+  const fromUnix = request?.from_unix_secs;
+  const toUnix = request?.to_unix_secs;
+  const historyExport = response.export as JsonRecord;
+  if (
+    typeof fromUnix === "number" &&
+    typeof toUnix === "number" &&
+    fromUnix <= Number(historyExport.from_unix_secs) &&
+    toUnix >= Number(historyExport.to_unix_secs)
+  ) {
+    // The API echoes a requested window encompassing the checkpoint evidence.
+    historyExport.from_unix_secs = fromUnix;
+    historyExport.to_unix_secs = toUnix;
+    const json = JSON.parse(String(response.reconciliation_json)) as JsonRecord;
+    json.from_unix_secs = fromUnix;
+    json.to_unix_secs = toUnix;
+    response.reconciliation_json = JSON.stringify(json, null, 2);
+  }
+  return response;
 }
 
 export type ExecuteFaultKind =
@@ -408,7 +440,7 @@ export async function installFixtureRoutes(
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify(buildHistoricalAnalyzeFixture()),
+        body: JSON.stringify(buildHistoricalAnalyzeFixture(route.request().postDataJSON() as JsonRecord)),
       });
       return;
     }
