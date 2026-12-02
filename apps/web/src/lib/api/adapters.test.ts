@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatExactDecimalWithGrouping, normalizeRailDag } from "./adapters";
+import { assetLabelFromId, formatExactDecimalWithGrouping, normalizeRailDag } from "./adapters";
 
 test("normalizeRailDag preserves exact lossless Ex 14 swap min_amount_out without rounding or fabricating tokenOut", () => {
   const dag = normalizeRailDag({
@@ -358,4 +358,20 @@ test("normalizeRailDag preserves distinct tokenOut and minAmountOut, tiny, displ
   );
   assert.equal(dag.nodes[3]?.minAmountOutRaw, twoTo128);
   assert.equal(dag.nodes[3]?.minAmountOutAsset, "1:native");
+});
+
+test("assetLabelFromId resolves canonical Ethereum Mainnet stETH with 18 decimals while staying chain-isolated", () => {
+  assert.deepEqual(assetLabelFromId("1:0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84"), {
+    symbol: "stETH",
+    decimals: 18,
+  });
+  assert.deepEqual(assetLabelFromId("mainnet:0xae7ab96520de3a18e5e111b5eaab095312d7fe84"), {
+    symbol: "stETH",
+    decimals: 18,
+  });
+  // Wrong chain must still fail closed (`decimals: null`)
+  assert.equal(
+    assetLabelFromId("8453:0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84").decimals,
+    null,
+  );
 });
