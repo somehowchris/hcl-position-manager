@@ -2301,17 +2301,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           }
         } else if (arg.key === null) {
           const trimmedVal = arg.value.trim();
-          const eqIdx = trimmedVal.search(/[=:]/);
-          const lhsFirstSegment =
-            eqIdx > 0
-              ? trimmedVal
-                  .slice(0, eqIdx)
-                  .trim()
-                  .toLowerCase()
-                  .split(/[.\u2026]/)[0]
-                  ?.trim()
-                  .replace(/_/g, "")
-              : "";
+          const lhsFirstSegment = trimmedVal
+            .split(/[.=:\u2026\s[({]/, 1)[0]
+            ?.trim()
+            .toLowerCase()
+            .replace(/_/g, "");
           if (argIdx === 0 || lhsFirstSegment === "permit") {
             permit2OpaqueToken = true;
           }

@@ -9543,3 +9543,107 @@ test("RailMapView SSR parses abiCall before tidyEllipsis, flags unnamed permit.*
     "raw_call…0x7a93…2A38",
   );
 });
+
+test("RailMapView SSR flags unnamed Permit2 permit arguments without '=' or ':' at any position while leaving non-permit trailing args unaffected (R23 P2)", () => {
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+
+  const failClosedCases = [
+    {
+      id: "unicode-ellipsis-no-colon",
+      abiCall:
+        "Permit2.permitTransferFrom(permit.permitted.token: USDC_BASE, permit.permitted…token WETH_BASE, permit.permitted.amount: 2000000, transferDetails.requestedAmount: 2000000)",
+    },
+    {
+      id: "ascii-triple-dot-no-colon",
+      abiCall:
+        "Permit2.permitTransferFrom(permit.permitted.token: USDC_BASE, permit.permitted...token WETH_BASE, permit.permitted.amount: 2000000, transferDetails.requestedAmount: 2000000)",
+    },
+    {
+      id: "space-separated-permit",
+      abiCall:
+        "Permit2.permitTransferFrom(permit.permitted.token: USDC_BASE, permit WETH_BASE, permit.permitted.amount: 2000000, transferDetails.requestedAmount: 2000000)",
+    },
+    {
+      id: "bracketed-permit",
+      abiCall:
+        "Permit2.permitTransferFrom(permit.permitted.token: USDC_BASE, permit[0] WETH_BASE, permit.permitted.amount: 2000000, transferDetails.requestedAmount: 2000000)",
+    },
+    {
+      id: "braced-permit",
+      abiCall:
+        "Permit2.permitTransferFrom(permit.permitted.token: USDC_BASE, permit{token: WETH_BASE}, permit.permitted.amount: 2000000, transferDetails.requestedAmount: 2000000)",
+    },
+  ] as const;
+
+  for (const c of failClosedCases) {
+    const dag = normalizeRailDag({
+      plan_id: `0xrail-r23-p2-${c.id}`,
+      base_currency: "USDC",
+      async_strategy: "parallel_pre_async",
+      dag: {
+        nodes: [
+          {
+            idx: 0,
+            label: `Permit2 unnamed permit arg without separator (${c.id})`,
+            kind: "approve",
+            chain: "base",
+            wave: 0,
+            stage: "Transaction",
+            state: "ready",
+            token_in: [{ asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+            token_out: [],
+            abi_call: c.abiCall,
+          },
+        ],
+        edges: [],
+        atomic_bundles: [],
+        async_boundaries: [],
+      },
+    });
+    assert.ok(dag);
+    const html = renderRailMapHtml(dag);
+    assert.equal(
+      stripTags(extractDefinitionHtml(html, "permit.<wbr/>permitted.<wbr/>amount")),
+      "2000000",
+      `expected raw permit.permitted.amount for ${c.id}`,
+    );
+    assert.equal(
+      stripTags(extractDefinitionHtml(html, "transfer<wbr/>Details.<wbr/>requested<wbr/>Amount")),
+      "2000000",
+      `expected raw transferDetails.requestedAmount for ${c.id}`,
+    );
+  }
+
+  // Control: trailing unnamed non-permit signature arg without any permit arg still formats transferDetails.requestedAmount
+  const controlDag = normalizeRailDag({
+    plan_id: "0xrail-r23-p2-control-trailing-sig",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Permit2 transferDetails with trailing unnamed signature",
+          kind: "approve",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+          token_out: [],
+          abi_call: "Permit2.permitTransferFrom(transferDetails: {requestedAmount: 2000000}, 0xdeadbeef)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(controlDag);
+  assert.equal(
+    stripTags(
+      extractDefinitionHtml(renderRailMapHtml(controlDag), "transfer<wbr/>Details.<wbr/>requested<wbr/>Amount"),
+    ),
+    "2.00 USDC 2000000 base units",
+  );
+});
