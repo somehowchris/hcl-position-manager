@@ -115,6 +115,7 @@ impl FlowPlanner {
         let program_id = arena
             .program_id()
             .unwrap_or_else(|| compute_arena_program_id(&arena));
+        arena.set_program_id(program_id);
         let _ = arena.topo_order_verified()?;
         let _blocked = arena.propagate_branch_failures();
 
@@ -319,6 +320,7 @@ fn verify_single_bundle_attestation(
     now_secs: u64,
 ) -> bool {
     let pre_lowering_digest = compute_pre_lowering_bundle_digest(
+        expected_program_id,
         bundle.bundle_id,
         bundle.wave,
         bundle.chain,
@@ -553,6 +555,23 @@ fn compute_arena_program_id(arena: &FlowDagArena) -> ProgramId {
             .write_u64(v.chain.chain_id().0)
             .write_bytes(v.sender.as_slice())
             .write_bytes(v.executor.as_slice());
+        match &v.payload {
+            FlowNodePayload::LendingAction { market, .. } => {
+                w.write_u8(1).write_b256(*market);
+            }
+            FlowNodePayload::SwapLeg {
+                min_amount_out,
+                max_slippage_bps,
+                ..
+            } => {
+                w.write_u8(2)
+                    .write_u32(*max_slippage_bps)
+                    .write_bytes(&min_amount_out.to_be_bytes());
+            }
+            _ => {
+                w.write_u8(0);
+            }
+        }
     }
     w.write_u32(u32::try_from(arena.edge_count()).unwrap_or(u32::MAX));
     for e in arena.edges() {
@@ -588,6 +607,11 @@ pub fn compute_plan_id(
             .write_u64(node.chain.chain_id().0)
             .write_u16(node.wave)
             .write_u32(node.bundle_id.unwrap_or(u32::MAX));
+        w.write_u32(u32::try_from(node.token_out.len()).unwrap_or(u32::MAX));
+        for tok in &node.token_out {
+            w.write_str(&format!("{}", tok.asset))
+                .write_str(&tok.amount_raw);
+        }
     }
 
     w.write_u32(u32::try_from(dag.edges.len()).unwrap_or(u32::MAX));
