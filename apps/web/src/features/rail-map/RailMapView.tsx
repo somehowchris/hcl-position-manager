@@ -370,7 +370,12 @@ const LOCAL_ONLY_OUTPUT_CONTRACTS = new Set([
   ...UNISWAP_V3_ROUTER_CONTRACT_NAMES,
   ...UNISWAP_V3_NFPM_CONTRACT_NAMES,
   "uniswapv2router02",
+  "aerodromerouter",
+  "velodromerouter",
+  "aerodromeclswaprouter",
+  "balancerv3router",
   "balancerv3vault",
+  "convexroutemerger",
   "curvestableswapngpool",
   "spectraprincipaltoken",
   "spectrarouter",
@@ -379,6 +384,16 @@ const LOCAL_ONLY_OUTPUT_CONTRACTS = new Set([
   "beefyvaultconcliq",
   "beefyvaultv7",
 ]);
+
+function normalizeDottedKey(key: string): string {
+  return key
+    .trim()
+    .toLowerCase()
+    .split(".")
+    .map((seg) => seg.trim().replace(/_/g, ""))
+    .filter(Boolean)
+    .join(".");
+}
 
 function parseTupleFields(
   rawValue: string,
@@ -1036,11 +1051,17 @@ function resolveAliasTokenHint(
   expectedChain: string,
 ): TokenArgHint {
   let resolved: TokenArgHint | null = null;
+  let hasBlank = false;
+  let hasNonBlank = false;
   for (const key of keys) {
     const rawValues = argLookup.get(key);
     if (!rawValues || rawValues.length === 0) continue;
     for (const rawVal of rawValues) {
-      if (!rawVal || !rawVal.trim()) continue;
+      if (!rawVal.trim()) {
+        hasBlank = true;
+        continue;
+      }
+      hasNonBlank = true;
       const next = resolveTokenHintFromArg(rawVal, expectedChain);
       if (next.explicitUnknown) {
         return UNKNOWN_TOKEN_HINT;
@@ -1070,6 +1091,9 @@ function resolveAliasTokenHint(
       }
     }
   }
+  if (hasBlank && hasNonBlank) {
+    return UNKNOWN_TOKEN_HINT;
+  }
   return resolved ?? EMPTY_TOKEN_HINT;
 }
 
@@ -1084,12 +1108,18 @@ function resolveDestinationChain(
 ): ResolvedDestinationChain {
   let chain: string | null = null;
   let chainKey: string | null = null;
+  let hasBlank = false;
+  let hasNonBlank = false;
   for (const key of DEST_CHAIN_KEYS) {
     const rawValues = argLookup.get(key);
     if (!rawValues || rawValues.length === 0) continue;
     for (const rawVal of rawValues) {
       const trimmed = rawVal.trim();
-      if (!trimmed) continue;
+      if (!trimmed) {
+        hasBlank = true;
+        continue;
+      }
+      hasNonBlank = true;
       const normalized = normalizeAssetChainKey(trimmed);
       if (!normalized || !/^(?:[1-9]\d*|[a-z][a-z0-9 _-]*)$/i.test(normalized)) {
         return { chain: null, chainKey: null, conflict: true };
@@ -1101,6 +1131,9 @@ function resolveDestinationChain(
         return { chain: null, chainKey: null, conflict: true };
       }
     }
+  }
+  if (hasBlank && hasNonBlank) {
+    return { chain: null, chainKey: null, conflict: true };
   }
   return { chain, chainKey, conflict: false };
 }
@@ -1374,6 +1407,46 @@ function resolvePairSlotOutputTokenMeta(
         resolveConsistentTokenMeta(slotHint, minOut, sourceChainKey, false) !== null,
     );
     if (!floorMatchesAnyAbiSlot) {
+      return null;
+    }
+  }
+  if (explicitOuts.length === 0) {
+    if (minOut) {
+      return resolveConsistentTokenMeta(hint, minOut, sourceChainKey, false);
+    }
+    return hint.known;
+  }
+  if (minOut && !explicitOuts.some((asset) => assetsMatch(minOut, asset))) {
+    return null;
+  }
+  for (const asset of explicitOuts) {
+    const matched = resolveConsistentTokenMeta(hint, asset, sourceChainKey, false);
+    if (matched) {
+      return matched;
+    }
+  }
+  return null;
+}
+
+function resolveLocalIndexedOutputTokenMeta(
+  hint: TokenArgHint,
+  minAmountOutAsset: string | null | undefined,
+  explicitTokenOutAssets: readonly string[] | undefined,
+  sourceChainKey: string | null,
+): TokenMeta | null {
+  if (!hint.known || hint.explicitUnknown) {
+    return null;
+  }
+  const explicitOuts = explicitTokenOutAssets ?? [];
+  const minOut = minAmountOutAsset?.trim() || null;
+  if (minOut && sourceChainKey) {
+    const minOutCanonical = normalizeCanonicalAssetId(minOut);
+    if (!minOutCanonical) {
+      return null;
+    }
+    const colonIdx = minOutCanonical.indexOf(":");
+    const minOutChainKey = colonIdx >= 0 ? minOutCanonical.slice(0, colonIdx) : "";
+    if (minOutChainKey !== sourceChainKey) {
       return null;
     }
   }
@@ -2057,7 +2130,6 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       readonly displayKey: string | null;
       readonly semanticKey: string | null;
       readonly value: string;
-      readonly fromExpandedTuple?: boolean;
       readonly rawOnly?: boolean;
     }
 
@@ -2067,60 +2139,79 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
     let permit2OpaqueToken = false;
     const expandedArgs: ExpandedCallArg[] = [];
-    for (const arg of parts.args) {
+    const expandPermit2Permitted = (
+      prefix: string,
+      rawValue: string,
+    ): { readonly expanded: boolean; readonly extractedToken: boolean } => {
+      const permittedFields = parseTupleFields(rawValue);
+      if (!permittedFields || permittedFields.length === 0) {
+        permit2OpaqueToken = true;
+        return { expanded: false, extractedToken: false };
+      }
+      let fieldExtractedToken = false;
+      permittedFields.forEach((nested, nIdx) => {
+        const lowerNestedKey = (nested.key ?? "")
+          .trim()
+          .toLowerCase()
+          .replace(/^_+/, "");
+        const allowed = Boolean(nested.key) && PERMIT2_PERMITTED_FIELDS.has(lowerNestedKey);
+        if (allowed && lowerNestedKey === "token" && nested.value.trim()) {
+          fieldExtractedToken = true;
+        }
+        expandedArgs.push({
+          displayKey: nested.key ? `${prefix}.${nested.key}` : `${prefix}[${nIdx}]`,
+          semanticKey: allowed ? lowerNestedKey : null,
+          value: nested.value,
+          rawOnly: !allowed,
+        });
+      });
+      if (!fieldExtractedToken) {
+        permit2OpaqueToken = true;
+      }
+      return { expanded: true, extractedToken: fieldExtractedToken };
+    };
+
+    for (let argIdx = 0; argIdx < parts.args.length; argIdx += 1) {
+      const arg = parts.args[argIdx];
+      if (!arg) continue;
       const tupleParam = (arg.key ?? "").trim().toLowerCase().replace(/^_+/, "").replace(/_/g, "");
-      if (arg.key && isPermit2TransferMethod && tupleParam === "permit") {
-        let extractedPermitToken = false;
-        const permitFields = parseTupleFields(arg.value);
-        if (permitFields && permitFields.length > 0) {
-          permitFields.forEach((field, fIdx) => {
-            const compactFieldKey = (field.key ?? "").trim().toLowerCase().replace(/_/g, "");
-            if (field.key && compactFieldKey === "permitted") {
-              let fieldExtractedToken = false;
-              const permittedFields = parseTupleFields(field.value);
-              if (permittedFields && permittedFields.length > 0) {
-                permittedFields.forEach((nested, nIdx) => {
-                  const lowerNestedKey = (nested.key ?? "")
-                    .trim()
-                    .toLowerCase()
-                    .replace(/^_+/, "");
-                  const allowed =
-                    Boolean(nested.key) && PERMIT2_PERMITTED_FIELDS.has(lowerNestedKey);
-                  if (allowed && lowerNestedKey === "token" && nested.value.trim()) {
-                    fieldExtractedToken = true;
-                    extractedPermitToken = true;
-                  }
-                  expandedArgs.push({
-                    displayKey: nested.key
-                      ? `${arg.key}.${field.key}.${nested.key}`
-                      : `${arg.key}.${field.key}[${nIdx}]`,
-                    semanticKey: allowed ? lowerNestedKey : null,
-                    value: nested.value,
-                    fromExpandedTuple: true,
-                    rawOnly: !allowed,
-                  });
-                });
-                if (!fieldExtractedToken) {
-                  permit2OpaqueToken = true;
+      if (isPermit2TransferMethod) {
+        if (arg.key && tupleParam === "permit") {
+          let extractedPermitToken = false;
+          const permitFields = parseTupleFields(arg.value);
+          if (permitFields && permitFields.length > 0) {
+            permitFields.forEach((field, fIdx) => {
+              const compactFieldKey = (field.key ?? "").trim().toLowerCase().replace(/_/g, "");
+              if (field.key && compactFieldKey === "permitted") {
+                const res = expandPermit2Permitted(`${arg.key}.${field.key}`, field.value);
+                if (res.extractedToken) {
+                  extractedPermitToken = true;
                 }
-                return;
+                if (res.expanded) {
+                  return;
+                }
               }
+              expandedArgs.push({
+                displayKey: field.key ? `${arg.key}.${field.key}` : `${arg.key}[${fIdx}]`,
+                semanticKey: null,
+                value: field.value,
+                rawOnly: true,
+              });
+            });
+            if (!extractedPermitToken) {
               permit2OpaqueToken = true;
             }
-            expandedArgs.push({
-              displayKey: field.key ? `${arg.key}.${field.key}` : `${arg.key}[${fIdx}]`,
-              semanticKey: null,
-              value: field.value,
-              fromExpandedTuple: true,
-              rawOnly: true,
-            });
-          });
-          if (!extractedPermitToken) {
-            permit2OpaqueToken = true;
+            continue;
           }
-          continue;
+          permit2OpaqueToken = true;
+        } else if (arg.key && normalizeDottedKey(arg.key) === "permit.permitted") {
+          const res = expandPermit2Permitted(arg.key, arg.value);
+          if (res.expanded) {
+            continue;
+          }
+        } else if (argIdx === 0 && arg.key === null) {
+          permit2OpaqueToken = true;
         }
-        permit2OpaqueToken = true;
       }
 
       const allowedFields = arg.key
@@ -2135,7 +2226,6 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             displayKey: field.key ? `${arg.key}.${field.key}` : `${arg.key}[${fIdx}]`,
             semanticKey: allowed ? field.key : null,
             value: field.value,
-            fromExpandedTuple: true,
             rawOnly: !allowed,
           });
         });
@@ -2144,7 +2234,6 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           displayKey: arg.key,
           semanticKey: arg.key,
           value: arg.value,
-          fromExpandedTuple: false,
           rawOnly: false,
         });
       }
@@ -2154,7 +2243,6 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     const recordArgLookup = (lookupKey: string, value: string): void => {
       if (!lookupKey) return;
       const trimmed = value.trim();
-      if (!trimmed) return;
       const list = argLookup.get(lookupKey);
       if (list) {
         list.push(trimmed);
@@ -2164,11 +2252,17 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     };
     for (const a of expandedArgs) {
       if (a.semanticKey) {
-        const lower = a.semanticKey.toLowerCase();
+        const lower = a.semanticKey.trim().toLowerCase();
         recordArgLookup(lower, a.value);
         const stripped = lower.replace(/^_+/, "");
         if (stripped && stripped !== lower) {
           recordArgLookup(stripped, a.value);
+        }
+        if (lower.includes(".")) {
+          const dotted = normalizeDottedKey(lower);
+          if (dotted && dotted !== lower && dotted !== stripped) {
+            recordArgLookup(dotted, a.value);
+          }
         }
       }
     }
@@ -2256,7 +2350,12 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     const isUniswapV3SingleSwapCall =
       UNISWAP_V3_ROUTER_CONTRACT_NAMES.has(fnContract) &&
       (fnMethod === "exactinputsingle" || fnMethod === "exactoutputsingle");
-    const isLocalOnlyContract = LOCAL_ONLY_OUTPUT_CONTRACTS.has(fnContract);
+    const isLocalOnlyUniversalRouterSwap =
+      fnContract === "universalrouter" &&
+      fnMethod === "execute" &&
+      /^(?:convex_swap|swap)$/i.test((selectedNode.kind ?? "").trim());
+    const isLocalOnlyContract =
+      LOCAL_ONLY_OUTPUT_CONTRACTS.has(fnContract) || isLocalOnlyUniversalRouterSwap;
 
     const getIndexedSlotKeys = (slot: string): readonly string[] => [
       `token${slot}`,
@@ -2271,7 +2370,6 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     const formatArgDetail = (
       key: string | null,
       rawValue: string,
-      fromExpandedTuple = false,
       rawOnly = false,
     ): { detail: React.ReactNode; mono: boolean } => {
       const trimmed = rawValue.trim();
@@ -2302,10 +2400,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           // Rule A: Anchored indexed slot keys (`amount0`, `minAmount0`, `amount0Min`,
           // `amount0Desired`, `amountOut0`, `amountIn1`, `minOut0`, `token0Amount`, `token0Out`, ...).
           // Resolve strictly from matching `token{slot}` / `asset{slot}` / `currency{slot}` arg;
-          // expanded Uniswap V3 liquidity tuple slots also cross-check against structured assets.
+          // Uniswap V3 liquidity slots (flat or tuple-expanded) and local-only indexed slots
+          // cross-check against structured node assets on `sourceChainKey`.
           const { slot, direction } = classified;
           const slotKeys = getIndexedSlotKeys(slot);
-          if (fromExpandedTuple && isUniswapV3LiqContract && (fnMethod === "mint" || fnMethod === "increaseliquidity")) {
+          if (isUniswapV3LiqContract && (fnMethod === "mint" || fnMethod === "increaseliquidity")) {
             const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, selectedNode.chain);
             inferred = resolvePairSlotTokenMeta(
               indexedTokenHint,
@@ -2313,7 +2412,6 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               sourceChainKey,
             );
           } else if (
-            fromExpandedTuple &&
             isUniswapV3LiqContract &&
             (fnMethod === "decreaseliquidity" || fnMethod === "collect")
           ) {
@@ -2340,9 +2438,23 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               inferred = null;
             } else {
               const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, selectedNode.chain);
-              if (!indexedTokenHint.explicitUnknown) {
-                inferred = indexedTokenHint.known;
-              }
+              inferred = resolveLocalIndexedOutputTokenMeta(
+                indexedTokenHint,
+                selectedNode.minAmountOutAsset,
+                selectedNode.explicitTokenOutAssets,
+                sourceChainKey,
+              );
+            }
+          } else if (direction === "in" && isLocalOnlyContract) {
+            if (!sourceChainKey) {
+              inferred = null;
+            } else {
+              const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, selectedNode.chain);
+              inferred = resolvePairSlotTokenMeta(
+                indexedTokenHint,
+                selectedNode.explicitTokenInAssets,
+                sourceChainKey,
+              );
             }
           } else if (direction === "out" && destChain.conflict) {
             inferred = null;
@@ -2630,7 +2742,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     return [
       { id: "fn", term: t("review.hazard.function"), detail: softBreakLabel(parts.fn), mono: true },
       ...expandedArgs.map((arg, idx) => {
-        const formatted = formatArgDetail(arg.semanticKey, arg.value, arg.fromExpandedTuple, arg.rawOnly);
+        const formatted = formatArgDetail(arg.semanticKey, arg.value, arg.rawOnly);
         return {
           id: `arg-${idx}`,
           term: arg.displayKey ? softBreakLabel(arg.displayKey) : `${t("review.hazard.argument")} ${idx + 1}`,
