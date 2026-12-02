@@ -185,7 +185,7 @@ The `examples/` directory ships 14 schema `1.0.0` strategies (`01` through `14`)
 | 10 Beefy CLM nested wrapper | Intermediate | Base | Beefy CLM, Aero CL, Beefy V7 | Plan |
 | 11 CCTP v2 DAO treasury | Intermediate | Mainnet, Base, Arbitrum | CCTP v2, Morpho, Aave v3, Uni v3 | Plan |
 | 12 Multi-DEX + Spectra yield | Advanced | Arbitrum | Curve NG, Balancer v2, Spectra, Uni v3 | Plan |
-| 13 4-chain treasury ladder | Advanced | Mainnet, Arbitrum, Base, Optimism | Morpho, Aave, Aero, Uni v4, Velo, Lido | Plan |
+| 13 4-chain treasury ladder | Advanced | Mainnet, Arbitrum, Base, Optimism | Morpho, Aave, Aero, Uni v4, Velo, Lido, CCTP v2, Across v3 | Plan |
 | 14 BTC+ETH Uni v4 desk | Advanced | Mainnet | Uniswap v4, Aave v3, Lido, Morpho | Plan |
 | v2-01 WETH + Aave supply | Declarative v2 | Base | `weth`, `aave_v3` | `compile_any` |
 | v2-02 Aave + ERC-4626 treasury | Declarative v2 | Base | `aave_v3`, `erc4626` | `compile_any` |
@@ -200,7 +200,7 @@ hpm simulate examples/06-base-weth-concrete-revm-call.hcl
 hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var weth_borrow_apr_bps=350
 hpm plan examples/11-multichain-cctp-treasury-bridge.hcl
 
-# Advanced: 4-chain institutional ladder and Mainnet BTC+ETH deleverage guard
+# Advanced: 4-chain institutional ladder (6 AsyncBoundary checkpoints in the default configuration; 5 under compound_mode=highest_apy) and Mainnet BTC+ETH deleverage guard
 hpm plan examples/13-multichain-4chain-institutional-treasury.hcl
 hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl --var observed_health_bps=15000
 
