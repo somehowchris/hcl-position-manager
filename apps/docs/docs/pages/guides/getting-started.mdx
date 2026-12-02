@@ -73,17 +73,18 @@ For live fork rehearsal and unsigned EIP-1559 export (for signing on a hardware 
 target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl
 
 # 2. Optional read-only live fork rehearsal against an RPC endpoint + deployed guard
+#    Export GUARD_ADDRESS="0x..." before running commands 2 and 3.
 target/debug/hpm simulate strategy.hcl \
   --backend multicall3 \
   --rpc-url http://127.0.0.1:8545 \
-  --guard-address 0x<GUARD_ADDRESS>
+  --guard-address "${GUARD_ADDRESS:?set deployed HpmPostConditionGuard address}"
 
 # 3. Interactive live fork simulation + unsigned EIP-1559 export in one invocation
 #    (re-simulates live on REVM and prompts for that invocation's 6-hex approval digest suffix)
 target/debug/hpm execute strategy.hcl \
   --backend multicall3 \
   --rpc-url http://127.0.0.1:8545 \
-  --guard-address 0x<GUARD_ADDRESS> \
+  --guard-address "${GUARD_ADDRESS:?set deployed HpmPostConditionGuard address}" \
   --unsigned-out ./unsigned-bundle.json
 ```
 

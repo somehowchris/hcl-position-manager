@@ -46,7 +46,7 @@ Organized by sophistication tier across all 4 supported chains:
 | --- | --- | --- | --- | --- |
 | [`12-arbitrum-curve-balancer-spectra-yield.hcl`](12-arbitrum-curve-balancer-spectra-yield.hcl) | Advanced / Institutional | Arbitrum One | Curve StableSwap-NG + Balancer v2 + Spectra v2 + Uniswap v3 | 4-venue stablecoin desk across live Arbitrum Curve StableSwap-NG (`USDCUSDT0`), Balancer v2 (`4POOL-BPT`), Spectra v2 (`PT-oLP(USDC)-2026/07/30`, `spectra_implied_fixed_apr_bps` + maturity/quote gate), and Uni v3 (`optimal_compound_cadence`) with `--var regime=conservative\|balanced\|yield_max` profiles and 4-sleeve 1:1 wired USDC `plan_compound_sweep` actions. |
 | [`13-multichain-4chain-institutional-treasury.hcl`](13-multichain-4chain-institutional-treasury.hcl) | Advanced / Institutional | Mainnet + Arbitrum + Base + Optimism | Morpho Blue + Aave v3 + Aerodrome CL + Uniswap v4 + Velodrome CL + Lido (+ CCTP v2 & Across v3) | Flagship 4-chain, 6-protocol 3-tier liquidity ladder (`10%` instant cash / `50%` core lending / `40%` active CLMM & LST carry, incl. Base Uniswap v4 PositionManager ERC-721 `UNI-V4-POSM` + live `PoolKey`), 6 `AsyncBoundary` checkpoints under both default (`underweight_rebalance`) and `compound_mode=highest_apy` (5 initial L2 bridges + 1 L2 sweep bridge; 7 under `per_position`, 5 when `reward_pool_usdc=0`), 3× independent CLMM cadences, and 6 active sweep-eligible yield sleeves wired 1:1 to funding actions. |
-| [`14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl`](14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl) | Advanced / Institutional | Ethereum Mainnet | Uniswap v4 + Aave v3 + Lido + Morpho Blue | Non-stablecoin BTC+ETH desk (`wstETH` + `WBTC` Aave v3 collateral + Mainnet MetaMorpho `gtWBTCc` ERC-4626 vault, total-debt incremental WETH borrow capped at `40 WETH` with mandate-clamped 2.00x target / 1.65x floor HF, Uniswap v4 PositionManager ERC-721 `UNI-V4-POSM` `WBTC/WETH` `tick(262260)..tick(265260)` with tick-derived LP ratio), `isqrt` upside/downside/worst-case IL shocks, and conditional `when` atomic `withdraw → slippage-bounded WBTC→WETH swap → repay` deleverage guard below `1.65x` HF. |
+| [`14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl`](14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl) | Advanced / Institutional | Ethereum Mainnet | Uniswap v4 + Aave v3 + Lido + Morpho Blue | Non-stablecoin BTC+ETH desk (`wstETH` + `WBTC` Aave v3 collateral + Mainnet MetaMorpho `gtWBTCc` ERC-4626 vault, total-debt incremental WETH borrow capped at `40 WETH` with mandate-clamped 2.00x target / 1.65x floor HF, Uniswap v4 PositionManager ERC-721 `UNI-V4-POSM` `WBTC/WETH` `tick(262260)..tick(265260)` with tick-derived LP ratio), `isqrt` upside/downside/worst-case IL shocks, and conditional `when` single-batch `withdraw` (unencumbered MetaMorpho `gtWBTCc` WBTC) → slippage-bounded `WBTC→WETH swap` → Aave v3 WETH `repay` deleverage funding chain below `1.65x` HF. |
 
 ---
 
@@ -102,10 +102,10 @@ target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl \
 target/debug/hpm plan examples/06-base-weth-concrete-revm-call.hcl \
   --var total_eth=0.005
 
-# Live EIP-1898 fork simulation (needs an RPC endpoint and deployed HpmPostConditionGuard)
+# Live EIP-1898 fork simulation (set GUARD_ADDRESS to a deployed HpmPostConditionGuard)
 target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl \
-  --rpc-url https://base-rpc.publicnode.com \
-  --guard-address <DEPLOYED_HPM_POST_CONDITION_GUARD>
+  --rpc-url "${BASE_RPC_URL:-https://base-rpc.publicnode.com}" \
+  --guard-address "${GUARD_ADDRESS:?set deployed HpmPostConditionGuard address}"
 ```
 
 ### 3. Planning & `--var` Sensitivity Scenarios
@@ -170,7 +170,7 @@ target/debug/hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
 target/debug/hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
   --var compound_mode=highest_apy
 
-# 14: Mainnet WBTC+WETH delta-hedged Uniswap v4 desk — observed HF < 1.65x triggers atomic withdraw -> WBTC->WETH swap -> repay
+# 14: Mainnet WBTC+WETH delta-hedged Uniswap v4 desk — observed HF < 1.65x triggers single-batch MetaMorpho WBTC withdraw -> slippage-bounded WBTC->WETH swap -> Aave v3 WETH repay
 target/debug/hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
   --var observed_health_bps=15000
 ```
