@@ -532,8 +532,44 @@ function getAllowedTupleFields(
   return null;
 }
 
-function isUnsignedDecimalAmount(rawValue: string): boolean {
-  return /^\d+$/.test(rawValue.trim());
+function normalizeUnsignedDecimal(rawValue: string): string | null {
+  const trimmed = rawValue.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  return trimmed.replace(/^0+(?=\d)/, "");
+}
+
+function admitCorroboratedSlots<T extends string>(
+  fieldGroups: ReadonlyMap<string, { readonly slot: T; readonly values: readonly string[] }>,
+): Set<T> {
+  const slotValidity = new Map<T, boolean>();
+  for (const { slot, values } of fieldGroups.values()) {
+    let groupValid = values.length > 0;
+    let firstNormalized: string | null = null;
+    for (const rawValue of values) {
+      const normalized = normalizeUnsignedDecimal(rawValue);
+      if (normalized === null) {
+        groupValid = false;
+        break;
+      }
+      if (firstNormalized === null) {
+        firstNormalized = normalized;
+      } else if (normalized !== firstNormalized) {
+        groupValid = false;
+        break;
+      }
+    }
+    const prev = slotValidity.get(slot);
+    slotValidity.set(slot, prev === undefined ? groupValid : prev && groupValid);
+  }
+  const admitted = new Set<T>();
+  for (const [slot, isValid] of slotValidity) {
+    if (isValid) {
+      admitted.add(slot);
+    }
+  }
+  return admitted;
 }
 
 function extractAllowlistedDottedLeaf(
@@ -2134,6 +2170,8 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       (fnMethod === "permittransferfrom" || fnMethod === "permitwitnesstransferfrom");
 
     let permit2OpaqueToken = false;
+    let permit2HasFlattenedPermitArg = false;
+    let permit2HasNonBlankCanonicalToken = false;
     const expandedArgs: ExpandedCallArg[] = [];
     const expandPermit2Permitted = (
       prefix: string,
@@ -2183,10 +2221,14 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               }
               const compactFieldKey = (field.key ?? "").trim().toLowerCase().replace(/_/g, "");
               const normalizedFieldDotted = field.key ? normalizeDottedKey(field.key) : "";
+              if (field.key && field.key.includes(".") && !normalizedFieldDotted) {
+                permit2OpaqueToken = true;
+              }
               if (field.key && compactFieldKey === "permitted") {
                 const res = expandPermit2Permitted(`${arg.key}.${field.key}`, field.value);
                 if (res.extractedToken) {
                   extractedPermitToken = true;
+                  permit2HasNonBlankCanonicalToken = true;
                 }
                 if (res.expanded) {
                   return;
@@ -2195,6 +2237,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               if (field.key && normalizedFieldDotted === "permitted.token") {
                 if (field.value.trim()) {
                   extractedPermitToken = true;
+                  permit2HasNonBlankCanonicalToken = true;
                 }
                 expandedArgs.push({
                   displayKey: `${arg.key}.${field.key}`,
@@ -2226,10 +2269,29 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             continue;
           }
           permit2OpaqueToken = true;
-        } else if (arg.key && normalizeDottedKey(arg.key) === "permit.permitted") {
-          const res = expandPermit2Permitted(arg.key, arg.value);
-          if (res.expanded) {
-            continue;
+        } else if (arg.key && arg.key.includes(".")) {
+          const firstDotSegment = arg.key
+            .trim()
+            .toLowerCase()
+            .split(".")[0]
+            ?.trim()
+            .replace(/_/g, "");
+          if (firstDotSegment === "permit") {
+            permit2HasFlattenedPermitArg = true;
+            const normalizedDotted = normalizeDottedKey(arg.key);
+            if (!normalizedDotted) {
+              permit2OpaqueToken = true;
+            } else if (normalizedDotted === "permit.permitted") {
+              const res = expandPermit2Permitted(arg.key, arg.value);
+              if (res.extractedToken) {
+                permit2HasNonBlankCanonicalToken = true;
+              }
+              if (res.expanded) {
+                continue;
+              }
+            } else if (normalizedDotted === "permit.permitted.token" && arg.value.trim()) {
+              permit2HasNonBlankCanonicalToken = true;
+            }
           }
         } else if (argIdx === 0 && arg.key === null) {
           permit2OpaqueToken = true;
@@ -2259,6 +2321,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           rawOnly: false,
         });
       }
+    }
+
+    if (isPermit2TransferMethod && permit2HasFlattenedPermitArg && !permit2HasNonBlankCanonicalToken) {
+      permit2OpaqueToken = true;
     }
 
     const argLookup = new Map<string, string[]>();
@@ -2344,42 +2410,56 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
     const distinctOutputRoles = new Set<string>();
     const distinctInputRoles = new Set<string>();
-    const presentIndexedOutputSlots = new Set<string>();
-    const presentPairOutputSlots = new Set<"a" | "b">();
-    const presentEthPairOutputSlots = new Set<"token" | "eth">();
+    const indexedOutFieldValues = new Map<
+      string,
+      { readonly slot: string; readonly values: string[] }
+    >();
+    const pairOutFieldValues = new Map<
+      string,
+      { readonly slot: "a" | "b"; readonly values: string[] }
+    >();
+    const ethPairOutFieldValues = new Map<
+      string,
+      { readonly slot: "token" | "eth"; readonly values: string[] }
+    >();
+    const recordOutFieldValue = <T extends string>(
+      map: Map<string, { readonly slot: T; readonly values: string[] }>,
+      slot: T,
+      compactKey: string,
+      rawValue: string,
+    ): void => {
+      const groupKey = `${slot}\0${compactKey}`;
+      const existing = map.get(groupKey);
+      if (existing) {
+        existing.values.push(rawValue);
+      } else {
+        map.set(groupKey, { slot, values: [rawValue] });
+      }
+    };
     for (const arg of expandedArgs) {
       if (arg.rawOnly) continue;
       const compactKey = resolveClassifiedKey(arg.semanticKey);
       if (!compactKey) continue;
       const classified = classifyAmountKey(compactKey, fnContract, fnMethod, selectedNode.protocol);
       if (!classified) continue;
-      const hasValidAmount = isUnsignedDecimalAmount(arg.value);
       switch (classified.kind) {
         case "indexed":
           if (classified.direction === "out") {
             distinctOutputRoles.add(`slot:${classified.slot}`);
-            if (hasValidAmount) {
-              presentIndexedOutputSlots.add(classified.slot);
-            }
+            recordOutFieldValue(indexedOutFieldValues, classified.slot, compactKey, arg.value);
           } else if (classified.direction === "in") {
             distinctInputRoles.add(`slot:${classified.slot}`);
           } else if (isBeefyClmWithdraw) {
             distinctOutputRoles.add(`slot:${classified.slot}`);
-            if (hasValidAmount) {
-              presentIndexedOutputSlots.add(classified.slot);
-            }
+            recordOutFieldValue(indexedOutFieldValues, classified.slot, compactKey, arg.value);
           } else if (isUniswapV3LiqOutputMethod) {
-            if (hasValidAmount) {
-              presentIndexedOutputSlots.add(classified.slot);
-            }
+            recordOutFieldValue(indexedOutFieldValues, classified.slot, compactKey, arg.value);
           }
           break;
         case "pair_letter":
           if (classified.direction === "out") {
             distinctOutputRoles.add(`slot:${classified.slot}`);
-            if (hasValidAmount) {
-              presentPairOutputSlots.add(classified.slot);
-            }
+            recordOutFieldValue(pairOutFieldValues, classified.slot, compactKey, arg.value);
           } else {
             distinctInputRoles.add(`slot:${classified.slot}`);
           }
@@ -2387,9 +2467,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         case "pair_token":
           if (classified.direction === "out") {
             distinctOutputRoles.add("slot:token");
-            if (hasValidAmount) {
-              presentEthPairOutputSlots.add("token");
-            }
+            recordOutFieldValue(ethPairOutFieldValues, "token", compactKey, arg.value);
           } else {
             distinctInputRoles.add("slot:token");
           }
@@ -2397,9 +2475,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         case "pair_eth":
           if (classified.direction === "out") {
             distinctOutputRoles.add("slot:eth");
-            if (hasValidAmount) {
-              presentEthPairOutputSlots.add("eth");
-            }
+            recordOutFieldValue(ethPairOutFieldValues, "eth", compactKey, arg.value);
           } else {
             distinctInputRoles.add("slot:eth");
           }
@@ -2415,6 +2491,9 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           break;
       }
     }
+    const presentIndexedOutputSlots = admitCorroboratedSlots(indexedOutFieldValues);
+    const presentPairOutputSlots = admitCorroboratedSlots(pairOutFieldValues);
+    const presentEthPairOutputSlots = admitCorroboratedSlots(ethPairOutFieldValues);
 
     const isMultiOutputMethod =
       (/(?:dual|multi)/i.test(fnMethod) && !/^(?:add|deposit|enter|supply|provide)/i.test(fnMethod)) ||
