@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import railMapFixture from "../../../../../fixtures/ui/02-rail-map-multiwave-fc07.json";
 import { GlowProvider } from "@/components/glacier/GlowProvider";
 import { PreferencesProvider } from "@/components/providers/PreferencesProvider";
 import { normalizeRailDag } from "@/lib/api/adapters";
@@ -263,3 +264,226 @@ test("RailMapView SSR renders raw minOut when abi_call omits tokenOut or node la
   assert.equal(stripTags(extractDefinitionHtml(html2, "minOut")), "2900000000000000000");
 });
 
+test("RailMapView SSR resolves unqualified Across bridge outputToken against destinationChainId", () => {
+  const mainnetWeth = "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
+
+  // 1. Real Base WETH address on Mainnet -> Base bridge resolves via destinationChainId 8453 even with empty token_out
+  const baseWethBridge = normalizeRailDag({
+    plan_id: "0xrail-across-base-weth",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Across v3 depositV3 (Mainnet -> Base)",
+          kind: "bridge",
+          chain: "mainnet",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: mainnetWeth, amount_raw: "12500000000000000000", display: "12.500000 WETH" }],
+          token_out: [],
+          abi_call:
+            "AcrossV3SpokePool.depositV3(depositor: 0x7a93...2A38, recipient: 0x7a93...2A38, inputToken: 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2, outputToken: 0x4200000000000000000000000000000000000006, inputAmount: 12500000000000000000, outputAmount: 12498100000000000000, destinationChainId: 8453)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(baseWethBridge);
+  const htmlBaseWeth = renderRailMapHtml(baseWethBridge);
+  assert.equal(
+    stripTags(extractDefinitionHtml(htmlBaseWeth, "output<wbr/>Amount")),
+    "12.4981 WETH 12498100000000000000 wei",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(htmlBaseWeth, "input<wbr/>Amount")),
+    "12.50 WETH 12500000000000000000 wei",
+  );
+
+  // 2. Mainnet USDC address placed on destinationChainId 8453 (Base) MUST fail closed to raw
+  const wrongChainUsdcBridge = normalizeRailDag({
+    plan_id: "0xrail-across-wrong-chain-usdc",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Across v3 depositV3 (Mainnet -> Base unknown output)",
+          kind: "bridge",
+          chain: "mainnet",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: mainnetWeth, amount_raw: "12500000000000000000", display: "12.500000 WETH" }],
+          token_out: [
+            {
+              asset: "8453:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+              amount_raw: "2900000000",
+              display: "2900000000",
+            },
+          ],
+          abi_call:
+            "AcrossV3SpokePool.depositV3(depositor: 0x7a93...2A38, recipient: 0x7a93...2A38, inputToken: 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2, outputToken: 0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48, inputAmount: 12500000000000000000, outputAmount: 2900000000, destinationChainId: 8453)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(wrongChainUsdcBridge);
+  const htmlWrongChain = renderRailMapHtml(wrongChainUsdcBridge);
+  const wrongOutArg = stripTags(extractDefinitionHtml(htmlWrongChain, "output<wbr/>Amount"));
+  assert.equal(wrongOutArg, "2900000000");
+  assert.ok(!wrongOutArg.includes("USDC"));
+  assert.ok(!wrongOutArg.includes("2,900.00"));
+
+  // 3. Checked-in symbolic outputToken: WETH_BASE continues rendering 12.4981 WETH + raw wei
+  const fixtureDag = normalizeRailDag(railMapFixture.parallel_pre_async);
+  assert.ok(fixtureDag);
+  const htmlFixtureBridge = renderRailMapHtml(fixtureDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(htmlFixtureBridge, "output<wbr/>Amount")),
+    "12.4981 WETH 12498100000000000000 wei",
+  );
+});
+
+test("RailMapView SSR formats checked-in Beefy minShares and Pendle minPyOut with verified receipt tokens", () => {
+  const fixtureDag = normalizeRailDag(railMapFixture.parallel_pre_async);
+  assert.ok(fixtureDag);
+
+  // Select nodes[4] (BeefyClmVault.deposit) via live-node initial selection
+  const beefySelected: RailDagData = {
+    ...fixtureDag,
+    nodes: fixtureDag.nodes.map((n, idx) => ({ ...n, status: idx === 4 ? "live" : "simulated" })),
+  };
+  const beefyHtml = renderRailMapHtml(beefySelected);
+  const minSharesArg = stripTags(extractDefinitionHtml(beefyHtml, "minShares"));
+  assert.equal(minSharesArg, "11.4281 mooAeroCLM 11428100000000000000 wei");
+  assert.ok(!minSharesArg.includes("WETH"));
+  // Dual-token pair args without explicit token0/token1 stay raw rather than mislabeling amount1 as WETH
+  assert.equal(stripTags(extractDefinitionHtml(beefyHtml, "amount0")), "6249050000000000000");
+  assert.equal(stripTags(extractDefinitionHtml(beefyHtml, "amount1")), "5179050000000000000");
+
+  // Select nodes[5] (PendleRouterV4.mintPyFromToken) via live-node initial selection
+  const pendleSelected: RailDagData = {
+    ...fixtureDag,
+    nodes: fixtureDag.nodes.map((n, idx) => ({ ...n, status: idx === 5 ? "live" : "simulated" })),
+  };
+  const pendleHtml = renderRailMapHtml(pendleSelected);
+  const minPyOutArg = stripTags(extractDefinitionHtml(pendleHtml, "minPyOut"));
+  assert.equal(minPyOutArg, "11.4281 PT-mooAeroCLM 11428100000000000000 wei");
+});
+
+test("RailMapView SSR renders raw minShares for vault deposits with unknown receipt token and WETH input", () => {
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+  const unknownVaultReceipt = "8453:0x1111111111111111111111111111111111111111";
+
+  const unknownReceiptDag = normalizeRailDag({
+    plan_id: "0xrail-vault-unknown-receipt",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Enter unknown CLM vault",
+          kind: "deposit",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseWeth, amount_raw: "12498100000000000000", display: "12.498100 WETH" }],
+          token_out: [{ asset: unknownVaultReceipt, amount_raw: "11428100000000000000", display: "11428100000000000000" }],
+          abi_call:
+            "BeefyClmVault.deposit(amount0: 6249050000000000000, amount1: 5179050000000000000, minShares: 11428100000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(unknownReceiptDag);
+  const html1 = renderRailMapHtml(unknownReceiptDag);
+  const minShares1 = stripTags(extractDefinitionHtml(html1, "minShares"));
+  assert.equal(minShares1, "11428100000000000000");
+  assert.ok(!minShares1.includes("WETH"));
+  assert.ok(!minShares1.includes("wei"));
+
+  const nullReceiptDag = normalizeRailDag({
+    plan_id: "0xrail-vault-null-receipt",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Enter vault without receipt output metadata",
+          kind: "deposit",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseWeth, amount_raw: "12498100000000000000", display: "12.498100 WETH" }],
+          token_out: [],
+          abi_call:
+            "BeefyClmVault.deposit(amount0: 6249050000000000000, amount1: 5179050000000000000, minShares: 11428100000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(nullReceiptDag);
+  const html2 = renderRailMapHtml(nullReceiptDag);
+  const minShares2 = stripTags(extractDefinitionHtml(html2, "minShares"));
+  assert.equal(minShares2, "11428100000000000000");
+  assert.ok(!minShares2.includes("WETH"));
+  assert.ok(!minShares2.includes("wei"));
+});
+
+test("RailMapView SSR formats indexed pair amounts strictly from matching token0/token1 args", () => {
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+  const dag = normalizeRailDag({
+    plan_id: "0xrail-indexed-pair",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Mint CLMM position",
+          kind: "deposit",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseWeth, amount_raw: "1000000000000000000", display: "1.000000 WETH" }],
+          token_out: [],
+          abi_call:
+            "PositionManager.mint(token0: 0x4200000000000000000000000000000000000006, token1: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, amount0Desired: 1000000000000000000, amount1Desired: 3000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(dag);
+  const html = renderRailMapHtml(dag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(html, "amount0<wbr/>Desired")),
+    "1.00 WETH 1000000000000000000 wei",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(html, "amount1<wbr/>Desired")),
+    "3,000.00 USDC 3000000000 base units",
+  );
+});

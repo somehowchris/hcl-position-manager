@@ -175,13 +175,15 @@ const KNOWN_TOKEN_DECIMALS: Readonly<Record<string, number>> = {
   AERO: 18,
   SAERO: 18,
   VELO: 18,
+  MOOAEROCLM: 18,
+  "PT-MOOAEROCLM": 18,
 };
 
 const ZERO_EVM_ADDRESS = "0x0000000000000000000000000000000000000000";
 
 function extractKnownToken(raw: string | null | undefined): { symbol: string; decimals: number } | null {
   if (!raw) return null;
-  const tokens = raw.match(/[A-Za-z][A-Za-z0-9-]{1,12}/g);
+  const tokens = raw.match(/[A-Za-z][A-Za-z0-9-]{1,18}/g);
   if (!tokens) return null;
   for (const tok of tokens) {
     const decimals = KNOWN_TOKEN_DECIMALS[tok.toUpperCase()];
@@ -783,16 +785,28 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
       const lowerKey = (key ?? "").toLowerCase();
       const isAmountKey =
-        /(amount|qty|value|minout|min_out|shares|deposit|assets|principal)/.test(lowerKey) &&
-        !/(chain|deadline|timestamp|nonce|fee|bps|index|id)/.test(lowerKey);
+        /(amount|qty|value|minout|min_out|minpyout|min_py_out|minreceived|min_received|shares|deposit|assets|principal)/.test(
+          lowerKey,
+        ) && !/(chain|deadline|timestamp|nonce|fee|bps|index|id)/.test(lowerKey);
 
       if (isAmountKey && /^\d{5,}$/.test(trimmed)) {
+        const indexedAmountMatch = /^amount_?(\d+)/.exec(lowerKey);
         const isOutKey =
           lowerKey.includes("output") ||
           lowerKey.includes("minout") ||
           lowerKey.includes("min_out") ||
+          lowerKey.includes("minpyout") ||
+          lowerKey.includes("min_py_out") ||
           lowerKey.includes("amountout") ||
-          lowerKey.includes("amount_out");
+          lowerKey.includes("amount_out") ||
+          lowerKey.includes("minshares") ||
+          lowerKey.includes("min_shares") ||
+          lowerKey.includes("sharesout") ||
+          lowerKey.includes("shares_out") ||
+          lowerKey.includes("minreceived") ||
+          lowerKey.includes("min_received") ||
+          lowerKey.includes("minassets") ||
+          lowerKey.includes("min_assets");
         const isInKey =
           lowerKey.includes("input") ||
           lowerKey.includes("amountin") ||
@@ -802,7 +816,21 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
         let inferred: { symbol: string; decimals: number } | null = null;
 
-        if (isOutKey) {
+        if (indexedAmountMatch) {
+          // Indexed pool leg (`amount0`, `amount1`, `amount0Desired`, ...): resolve strictly from
+          // the matching `token{slot}` / `asset{slot}` arg; never apply a single flow token to both legs.
+          const slot = indexedAmountMatch[1];
+          const indexedTokenHint = resolveTokenHintFromArg(
+            argLookup.get(`token${slot}`) ??
+              argLookup.get(`token_${slot}`) ??
+              argLookup.get(`asset${slot}`) ??
+              argLookup.get(`asset_${slot}`),
+            selectedNode.chain,
+          );
+          if (!indexedTokenHint.explicitUnknown) {
+            inferred = indexedTokenHint.known;
+          }
+        } else if (isOutKey) {
           // Resolve verified output-asset metadata strictly from output-side sources.
           // Never fall back to `tokenIn` or guess 18 decimals when output metadata is unknown.
           if (selectedNode.minAmountOutAsset) {
@@ -811,18 +839,31 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               inferred = { symbol: outMeta.symbol, decimals: outMeta.decimals };
             }
           } else {
+            const destChainArg =
+              argLookup.get("destinationchainid") ??
+              argLookup.get("destination_chain_id") ??
+              argLookup.get("destchainid") ??
+              argLookup.get("dest_chain_id") ??
+              argLookup.get("dstchainid") ??
+              argLookup.get("dst_chain_id");
+            const outChain = destChainArg?.trim() || selectedNode.chain;
             const outArgHint = resolveTokenHintFromArg(
               argLookup.get("outputtoken") ??
                 argLookup.get("tokenout") ??
                 argLookup.get("output_token") ??
                 argLookup.get("token_out"),
-              selectedNode.chain,
+              outChain,
             );
+            const hasUnknownOutFlow =
+              Boolean(selectedNode.tokenOut?.includes(" raw ")) ||
+              Boolean(selectedNode.minAmountOut?.includes(" raw "));
             if (!outArgHint.explicitUnknown) {
               inferred =
                 outArgHint.known ??
-                extractKnownToken(selectedNode.tokenOut) ??
-                extractKnownToken(selectedNode.minAmountOut);
+                (hasUnknownOutFlow
+                  ? null
+                  : (extractKnownToken(selectedNode.tokenOut) ??
+                    extractKnownToken(selectedNode.minAmountOut)));
             }
           }
         } else if (isInKey) {
@@ -836,7 +877,9 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             selectedNode.chain,
           );
           if (!inArgHint.explicitUnknown) {
-            inferred = inArgHint.known ?? extractKnownToken(selectedNode.tokenIn);
+            const hasUnknownInFlow = Boolean(selectedNode.tokenIn?.includes(" raw "));
+            inferred =
+              inArgHint.known ?? (hasUnknownInFlow ? null : extractKnownToken(selectedNode.tokenIn));
           }
         } else {
           const inArgHint = resolveTokenHintFromArg(
@@ -846,17 +889,19 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               argLookup.get("token_in"),
             selectedNode.chain,
           );
-          const tokenHint = inArgHint.explicitUnknown
-            ? null
-            : (inArgHint.known ??
-              extractKnownToken(selectedNode.tokenIn) ??
-              extractKnownToken(selectedNode.tokenOut) ??
-              extractKnownToken(selectedNode.minAmountOut));
           const hasUnknownFlowAsset =
             inArgHint.explicitUnknown ||
             Boolean(selectedNode.tokenIn?.includes(" raw ")) ||
             Boolean(selectedNode.tokenOut?.includes(" raw ")) ||
             Boolean(selectedNode.minAmountOut?.includes(" raw "));
+          const tokenHint = inArgHint.explicitUnknown
+            ? null
+            : (inArgHint.known ??
+              (hasUnknownFlowAsset
+                ? null
+                : (extractKnownToken(selectedNode.tokenIn) ??
+                  extractKnownToken(selectedNode.tokenOut) ??
+                  extractKnownToken(selectedNode.minAmountOut))));
           inferred =
             tokenHint ??
             (!hasUnknownFlowAsset && trimmed.length >= 16 ? { symbol: "", decimals: 18 } : null);
