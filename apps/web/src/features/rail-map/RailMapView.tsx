@@ -435,15 +435,13 @@ function parseTupleFields(
     if (ch === "(" || ch === "[" || ch === "{") depth += 1;
     else if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
     if (ch === "," && depth === 0) {
-      if (buf.trim()) parts.push(buf.trim());
+      parts.push(buf.trim());
       buf = "";
     } else {
       buf += ch;
     }
   }
-  if (buf.trim()) {
-    parts.push(buf.trim());
-  }
+  parts.push(buf.trim());
   if (parts.length === 0) {
     return null;
   }
@@ -531,6 +529,43 @@ function getAllowedTupleFields(
     return PERMIT2_TRANSFER_DETAILS_FIELDS;
   }
 
+  return null;
+}
+
+function isUnsignedDecimalAmount(rawValue: string): boolean {
+  return /^\d+$/.test(rawValue.trim());
+}
+
+function extractAllowlistedDottedLeaf(
+  semanticKey: string,
+  fnContract: string,
+  fnMethod: string,
+  protocol: string | null | undefined,
+): string | null {
+  const normalized = normalizeDottedKey(semanticKey);
+  if (!normalized || !normalized.includes(".")) {
+    return null;
+  }
+  const segments = normalized.split(".");
+  if (segments.length === 2) {
+    const [tupleName, fieldKey] = segments;
+    if (!tupleName || !fieldKey) return null;
+    const allowedFields = getAllowedTupleFields(fnContract, fnMethod, tupleName, protocol);
+    if (allowedFields && allowedFields.has(fieldKey)) {
+      return fieldKey;
+    }
+  }
+  if (
+    segments.length === 3 &&
+    fnContract === "permit2" &&
+    (fnMethod === "permittransferfrom" || fnMethod === "permitwitnesstransferfrom") &&
+    segments[0] === "permit" &&
+    segments[1] === "permitted" &&
+    segments[2] &&
+    PERMIT2_PERMITTED_FIELDS.has(segments[2])
+  ) {
+    return segments[2];
+  }
   return null;
 }
 
@@ -2147,6 +2182,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 permit2OpaqueToken = true;
               }
               const compactFieldKey = (field.key ?? "").trim().toLowerCase().replace(/_/g, "");
+              const normalizedFieldDotted = field.key ? normalizeDottedKey(field.key) : "";
               if (field.key && compactFieldKey === "permitted") {
                 const res = expandPermit2Permitted(`${arg.key}.${field.key}`, field.value);
                 if (res.extractedToken) {
@@ -2155,6 +2191,27 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 if (res.expanded) {
                   return;
                 }
+              }
+              if (field.key && normalizedFieldDotted === "permitted.token") {
+                if (field.value.trim()) {
+                  extractedPermitToken = true;
+                }
+                expandedArgs.push({
+                  displayKey: `${arg.key}.${field.key}`,
+                  semanticKey: "permit.permitted.token",
+                  value: field.value,
+                  rawOnly: false,
+                });
+                return;
+              }
+              if (field.key && normalizedFieldDotted === "permitted.amount") {
+                expandedArgs.push({
+                  displayKey: `${arg.key}.${field.key}`,
+                  semanticKey: "amount",
+                  value: field.value,
+                  rawOnly: false,
+                });
+                return;
               }
               expandedArgs.push({
                 displayKey: field.key ? `${arg.key}.${field.key}` : `${arg.key}[${fIdx}]`,
@@ -2228,6 +2285,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           if (dotted && dotted !== lower && dotted !== stripped) {
             recordArgLookup(dotted, a.value);
           }
+        } else {
+          const compact = lower.replace(/_/g, "");
+          if (compact && compact !== lower && compact !== stripped) {
+            recordArgLookup(compact, a.value);
+          }
         }
       }
     }
@@ -2265,31 +2327,59 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     const isLocalOnlyContract =
       LOCAL_ONLY_OUTPUT_CONTRACTS.has(fnContract) || isLocalOnlyUniversalRouterSwap;
 
+    const resolveClassifiedKey = (semanticKey: string | null): string => {
+      if (!semanticKey) return "";
+      if (semanticKey.includes(".")) {
+        return (
+          extractAllowlistedDottedLeaf(
+            semanticKey,
+            fnContract,
+            fnMethod,
+            selectedNode.protocol,
+          ) ?? ""
+        );
+      }
+      return semanticKey.trim().toLowerCase().replace(/_/g, "");
+    };
+
     const distinctOutputRoles = new Set<string>();
     const distinctInputRoles = new Set<string>();
     const presentIndexedOutputSlots = new Set<string>();
+    const presentPairOutputSlots = new Set<"a" | "b">();
+    const presentEthPairOutputSlots = new Set<"token" | "eth">();
     for (const arg of expandedArgs) {
-      const compactKey = (arg.semanticKey ?? "").trim().toLowerCase().replace(/_/g, "");
+      if (arg.rawOnly) continue;
+      const compactKey = resolveClassifiedKey(arg.semanticKey);
       if (!compactKey) continue;
       const classified = classifyAmountKey(compactKey, fnContract, fnMethod, selectedNode.protocol);
       if (!classified) continue;
+      const hasValidAmount = isUnsignedDecimalAmount(arg.value);
       switch (classified.kind) {
         case "indexed":
           if (classified.direction === "out") {
             distinctOutputRoles.add(`slot:${classified.slot}`);
-            presentIndexedOutputSlots.add(classified.slot);
+            if (hasValidAmount) {
+              presentIndexedOutputSlots.add(classified.slot);
+            }
           } else if (classified.direction === "in") {
             distinctInputRoles.add(`slot:${classified.slot}`);
           } else if (isBeefyClmWithdraw) {
             distinctOutputRoles.add(`slot:${classified.slot}`);
-            presentIndexedOutputSlots.add(classified.slot);
+            if (hasValidAmount) {
+              presentIndexedOutputSlots.add(classified.slot);
+            }
           } else if (isUniswapV3LiqOutputMethod) {
-            presentIndexedOutputSlots.add(classified.slot);
+            if (hasValidAmount) {
+              presentIndexedOutputSlots.add(classified.slot);
+            }
           }
           break;
         case "pair_letter":
           if (classified.direction === "out") {
             distinctOutputRoles.add(`slot:${classified.slot}`);
+            if (hasValidAmount) {
+              presentPairOutputSlots.add(classified.slot);
+            }
           } else {
             distinctInputRoles.add(`slot:${classified.slot}`);
           }
@@ -2297,6 +2387,9 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         case "pair_token":
           if (classified.direction === "out") {
             distinctOutputRoles.add("slot:token");
+            if (hasValidAmount) {
+              presentEthPairOutputSlots.add("token");
+            }
           } else {
             distinctInputRoles.add("slot:token");
           }
@@ -2304,6 +2397,9 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         case "pair_eth":
           if (classified.direction === "out") {
             distinctOutputRoles.add("slot:eth");
+            if (hasValidAmount) {
+              presentEthPairOutputSlots.add("eth");
+            }
           } else {
             distinctInputRoles.add("slot:eth");
           }
@@ -2369,8 +2465,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         return { detail: <AddressChip address={toChecksumAddress(trimmed)} />, mono: false };
       }
 
-      const lowerKey = (key ?? "").trim().toLowerCase();
-      const compactKey = lowerKey.replace(/_/g, "");
+      const compactKey = resolveClassifiedKey(key);
 
       if (compactKey && /^\d{5,}$/.test(trimmed)) {
         const classified = classifyAmountKey(
@@ -2447,11 +2542,14 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             selectedNode.chain,
           );
           const pairHint = classified.slot === "a" ? tokenAHint : tokenBHint;
+          const presentPairSlotHints: TokenArgHint[] = [];
+          if (presentPairOutputSlots.has("a")) presentPairSlotHints.push(tokenAHint);
+          if (presentPairOutputSlots.has("b")) presentPairSlotHints.push(tokenBHint);
           inferred =
             classified.direction === "out"
               ? resolvePairSlotOutputTokenMeta(
                   pairHint,
-                  [tokenAHint, tokenBHint],
+                  presentPairSlotHints,
                   selectedNode.minAmountOutAsset,
                   selectedNode.explicitTokenOutAssets,
                   sourceChainKey,
@@ -2474,11 +2572,14 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                   explicitUnknown: false,
                 }
               : EMPTY_TOKEN_HINT;
+          const presentEthPairSlotHints: TokenArgHint[] = [];
+          if (presentEthPairOutputSlots.has("token")) presentEthPairSlotHints.push(tokenHint);
+          if (presentEthPairOutputSlots.has("eth")) presentEthPairSlotHints.push(nativeEthHint);
           inferred =
             classified.direction === "out"
               ? resolvePairSlotOutputTokenMeta(
                   tokenHint,
-                  [tokenHint, nativeEthHint],
+                  presentEthPairSlotHints,
                   selectedNode.minAmountOutAsset,
                   selectedNode.explicitTokenOutAssets,
                   sourceChainKey,
@@ -2498,11 +2599,14 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               explicitChainKey: sourceChainKey,
               explicitUnknown: false,
             };
+            const presentEthPairSlotHints: TokenArgHint[] = [];
+            if (presentEthPairOutputSlots.has("token")) presentEthPairSlotHints.push(tokenHint);
+            if (presentEthPairOutputSlots.has("eth")) presentEthPairSlotHints.push(nativeEthHint);
             inferred =
               classified.direction === "out"
                 ? resolvePairSlotOutputTokenMeta(
                     nativeEthHint,
-                    [tokenHint, nativeEthHint],
+                    presentEthPairSlotHints,
                     selectedNode.minAmountOutAsset,
                     selectedNode.explicitTokenOutAssets,
                     sourceChainKey,
