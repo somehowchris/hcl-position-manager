@@ -273,6 +273,13 @@ const STARGATE_V2_CONTRACT_NAMES = new Set([
 const STARGATE_V2_SEND_METHODS = new Set(["send", "sendtoken", "redeemsend"]);
 const STARGATE_SEND_PARAM_FIELDS: ReadonlySet<string> = new Set(["amountld", "minamountld"]);
 
+function isStargateV2Call(fnContract: string, protocol: string | null | undefined): boolean {
+  if (STARGATE_V2_CONTRACT_NAMES.has(fnContract)) {
+    return true;
+  }
+  return !fnContract && /^stargate(?:_?v2)?$/i.test((protocol ?? "").trim());
+}
+
 const PENDLE_ROUTER_CONTRACT_NAMES = new Set(["pendlerouterv4", "ipallactionv3", "pendlerouter"]);
 const PENDLE_OUTPUT_TUPLE_METHODS = new Set([
   "swapexactptfortoken",
@@ -350,9 +357,10 @@ const UNISWAP_V3_NFPM_INCREASE_FIELDS: ReadonlySet<string> = new Set([
 const UNISWAP_V3_NFPM_DECREASE_FIELDS: ReadonlySet<string> = new Set(["amount0min", "amount1min"]);
 const UNISWAP_V3_NFPM_COLLECT_FIELDS: ReadonlySet<string> = new Set(["amount0max", "amount1max"]);
 
-const BALANCER_V3_ADD_LIQ_FIELDS: ReadonlySet<string> = new Set(["minbptamountout"]);
-const BALANCER_V3_REMOVE_LIQ_FIELDS: ReadonlySet<string> = new Set(["maxbptamountin"]);
+const BALANCER_V3_ADD_LIQ_FIELDS: ReadonlySet<string> = new Set(["pool", "minbptamountout"]);
+const BALANCER_V3_REMOVE_LIQ_FIELDS: ReadonlySet<string> = new Set(["pool", "maxbptamountin"]);
 const PERMIT2_TRANSFER_DETAILS_FIELDS: ReadonlySet<string> = new Set(["requestedamount"]);
+const PERMIT2_PERMITTED_FIELDS: ReadonlySet<string> = new Set(["token", "amount"]);
 
 function parseTupleFields(
   rawValue: string,
@@ -657,6 +665,13 @@ const EXPLICIT_IN_KEYS = new Set([
 const OUTPUT_SHARES_ROLE_KEYS = new Set(["minshares", "minsharesout", "sharesout"]);
 const OUTPUT_ASSETS_ROLE_KEYS = new Set(["minassets", "assetsout", "minassetsout"]);
 const INPUT_SHARES_ROLE_KEYS = new Set(["maxshares", "amountsharestoredeem", "redeemtokens"]);
+const LOCAL_ONLY_GENERIC_OUT_KEYS = new Set([
+  "minibt",
+  "minibts",
+  "minbptamountout",
+  "borrowamount",
+  "withdrawamount",
+]);
 
 const V2_PAIR_LIQUIDITY_METHODS = new Set([
   "addliquidity",
@@ -671,7 +686,7 @@ type ClassifiedAmountKey =
   | { readonly kind: "pair_letter"; readonly slot: "a" | "b"; readonly direction: "in" | "out" }
   | { readonly kind: "pair_token"; readonly direction: "in" | "out" }
   | { readonly kind: "pair_eth"; readonly direction: "in" | "out" }
-  | { readonly kind: "generic_out"; readonly roleBucket: string }
+  | { readonly kind: "generic_out"; readonly roleBucket: string; readonly localOutputOnly?: boolean }
   | { readonly kind: "role_out"; readonly role: PendleTokenRole; readonly roleBucket: string }
   | { readonly kind: "role_in"; readonly role: PendleTokenRole; readonly roleBucket: string }
   | { readonly kind: "token_specific_in"; readonly expectedSymbol: string; readonly roleBucket: string }
@@ -689,12 +704,12 @@ function classifyAmountKey(
   }
 
   // Direction-sensitive ERC-4626 / Spectra / Morpho / Beefy keys:
-  // - `assets` is OUTPUT on `withdraw*`/`borrow*`, otherwise INPUT (`deposit`/`supply`/`repay`/`lock`)
+  // - `assets` is local same-chain OUTPUT on `withdraw*`/`borrow*`, otherwise INPUT (`deposit`/`supply`/`repay`/`lock`)
   // - `shares` is excluded on Morpho Blue virtual share methods (`supply`/`repay`/`borrow`/`withdraw`),
-  //   OUTPUT on `mint` (`ERC4626.mint(shares)`), otherwise INPUT (`redeem`/`withdraw`)
+  //   local same-chain OUTPUT on `mint` (`ERC4626.mint(shares)`), otherwise INPUT (`redeem`/`withdraw`)
   if (compactKey === "assets") {
     return /^(?:withdraw|borrow)/i.test(fnMethod)
-      ? { kind: "generic_out", roleBucket: "assets" }
+      ? { kind: "generic_out", roleBucket: "assets", localOutputOnly: true }
       : { kind: "generic_in", roleBucket: "assets" };
   }
   if (compactKey === "shares") {
@@ -702,21 +717,22 @@ function classifyAmountKey(
       return null;
     }
     return /^mint(?:$|\b)/i.test(fnMethod)
-      ? { kind: "generic_out", roleBucket: "shares" }
+      ? { kind: "generic_out", roleBucket: "shares", localOutputOnly: true }
       : { kind: "generic_in", roleBucket: "shares" };
   }
 
   // Stargate V2 Local Decimals (`amountLD` / `minAmountLD`):
-  // - `amountLD` is local destination OUTPUT on `retryReceiveToken`, else source-pool INPUT
-  // - `minAmountLD` is source-pool INPUT on `send`/`sendToken`/`redeemSend` (sharing "generic"
-  //   bucket with `amountLD`), else OUTPUT
+  // Direction overrides are gated strictly on Stargate V2 contract identity:
+  // - `amountLD` is local destination OUTPUT on Stargate V2 `retryReceiveToken`, else INPUT
+  // - `minAmountLD` is source-pool INPUT on Stargate V2 `send`/`sendToken`/`redeemSend` (sharing
+  //   "generic" bucket with `amountLD`), else OUTPUT
   if (compactKey === "amountld") {
-    return fnMethod === "retryreceivetoken"
-      ? { kind: "generic_out", roleBucket: "generic" }
+    return isStargateV2Call(fnContract, protocol) && fnMethod === "retryreceivetoken"
+      ? { kind: "generic_out", roleBucket: "generic", localOutputOnly: true }
       : { kind: "generic_in", roleBucket: "generic" };
   }
   if (compactKey === "minamountld") {
-    return /^(?:send|sendtoken|redeemsend)$/i.test(fnMethod)
+    return isStargateV2Call(fnContract, protocol) && STARGATE_V2_SEND_METHODS.has(fnMethod)
       ? { kind: "generic_in", roleBucket: "generic" }
       : { kind: "generic_out", roleBucket: "generic" };
   }
@@ -727,7 +743,7 @@ function classifyAmountKey(
       return { kind: "generic_in", roleBucket: "ibt" };
     }
     if (fnMethod === "withdrawibt") {
-      return { kind: "generic_out", roleBucket: "ibt" };
+      return { kind: "generic_out", roleBucket: "ibt", localOutputOnly: true };
     }
     return null;
   }
@@ -735,7 +751,7 @@ function classifyAmountKey(
   // Compound / Moonwell `redeemAmount` (strictly scoped to `redeemUnderlying`)
   if (compactKey === "redeemamount") {
     return fnMethod === "redeemunderlying"
-      ? { kind: "generic_out", roleBucket: "generic" }
+      ? { kind: "generic_out", roleBucket: "generic", localOutputOnly: true }
       : null;
   }
 
@@ -769,7 +785,9 @@ function classifyAmountKey(
           : compactKey === "minibt" || compactKey === "minibts"
             ? "ibt"
             : "generic";
-    return { kind: "generic_out", roleBucket };
+    return LOCAL_ONLY_GENERIC_OUT_KEYS.has(compactKey)
+      ? { kind: "generic_out", roleBucket, localOutputOnly: true }
+      : { kind: "generic_out", roleBucket };
   }
 
   const roleOut = ROLE_SPECIFIC_OUT_ROLE.get(compactKey);
@@ -805,26 +823,64 @@ function classifyAmountKey(
   return null;
 }
 
-function lookupRoleTokenArg(
-  argLookup: ReadonlyMap<string, string>,
-  role: PendleTokenRole,
-): string | undefined {
+const GENERIC_OUT_TOKEN_KEYS: readonly string[] = [
+  "outputtoken",
+  "tokenout",
+  "output_token",
+  "token_out",
+  "outputasset",
+  "assetout",
+  "output_asset",
+  "asset_out",
+  "currencyout",
+  "currency_out",
+];
+
+const GENERIC_IN_TOKEN_KEYS: readonly string[] = [
+  "inputtoken",
+  "tokenin",
+  "input_token",
+  "token_in",
+  "inputasset",
+  "assetin",
+  "input_asset",
+  "asset_in",
+  "currencyin",
+  "currency_in",
+  "burntoken",
+  "burn_token",
+  "asset",
+  "token",
+  "permit.permitted.token",
+];
+
+const DEST_CHAIN_KEYS: readonly string[] = [
+  "destinationchainid",
+  "destination_chain_id",
+  "destchainid",
+  "dest_chain_id",
+  "dstchainid",
+  "dst_chain_id",
+  "destinationchain",
+  "destination_chain",
+  "destchain",
+  "dest_chain",
+  "dstchain",
+  "dst_chain",
+];
+
+function getRoleTokenKeys(role: PendleTokenRole): readonly string[] {
   switch (role) {
     case "pt":
-      return argLookup.get("pt") ?? argLookup.get("pttoken") ?? argLookup.get("pt_token");
+      return ["pt", "pttoken", "pt_token"];
     case "sy":
-      return argLookup.get("sy") ?? argLookup.get("sytoken") ?? argLookup.get("sy_token");
+      return ["sy", "sytoken", "sy_token"];
     case "yt":
-      return argLookup.get("yt") ?? argLookup.get("yttoken") ?? argLookup.get("yt_token");
+      return ["yt", "yttoken", "yt_token"];
     case "py":
-      return argLookup.get("py") ?? argLookup.get("pytoken") ?? argLookup.get("py_token");
+      return ["py", "pytoken", "py_token"];
     case "lp":
-      return (
-        argLookup.get("lp") ??
-        argLookup.get("lptoken") ??
-        argLookup.get("lp_token") ??
-        argLookup.get("market")
-      );
+      return ["lp", "lptoken", "lp_token", "market"];
   }
 }
 
@@ -923,6 +979,101 @@ function assetsMatch(assetA: string, assetB: string): boolean {
 }
 
 const ARG_LOOKUP_CONFLICT = "__conflict__";
+
+const EMPTY_TOKEN_HINT: TokenArgHint = {
+  known: null,
+  canonicalAssetId: null,
+  explicitChainKey: null,
+  explicitUnknown: false,
+};
+
+const UNKNOWN_TOKEN_HINT: TokenArgHint = {
+  known: null,
+  canonicalAssetId: null,
+  explicitChainKey: null,
+  explicitUnknown: true,
+};
+
+function tokenHintsAgree(a: TokenArgHint, b: TokenArgHint): boolean {
+  if (!a.known || !b.known) {
+    return false;
+  }
+  if (a.explicitChainKey && b.explicitChainKey && a.explicitChainKey !== b.explicitChainKey) {
+    return false;
+  }
+  if (
+    a.canonicalAssetId &&
+    b.canonicalAssetId &&
+    !assetsMatch(a.canonicalAssetId, b.canonicalAssetId)
+  ) {
+    return false;
+  }
+  return (
+    a.known.symbol.toUpperCase() === b.known.symbol.toUpperCase() &&
+    a.known.decimals === b.known.decimals
+  );
+}
+
+function resolveAliasTokenHint(
+  argLookup: ReadonlyMap<string, string>,
+  keys: readonly string[],
+  expectedChain: string,
+): TokenArgHint {
+  let resolved: TokenArgHint | null = null;
+  for (const key of keys) {
+    const rawVal = argLookup.get(key);
+    if (!rawVal || !rawVal.trim()) continue;
+    const next = resolveTokenHintFromArg(rawVal, expectedChain);
+    if (next.explicitUnknown) {
+      return UNKNOWN_TOKEN_HINT;
+    }
+    if (!next.known) continue;
+    if (!resolved) {
+      resolved = next;
+    } else if (!tokenHintsAgree(resolved, next)) {
+      return UNKNOWN_TOKEN_HINT;
+    } else if (
+      (!resolved.canonicalAssetId && next.canonicalAssetId) ||
+      (!resolved.explicitChainKey && next.explicitChainKey)
+    ) {
+      resolved = next;
+    }
+  }
+  return resolved ?? EMPTY_TOKEN_HINT;
+}
+
+interface ResolvedDestinationChain {
+  readonly chain: string | null;
+  readonly chainKey: string | null;
+  readonly conflict: boolean;
+}
+
+function resolveDestinationChain(
+  argLookup: ReadonlyMap<string, string>,
+): ResolvedDestinationChain {
+  let chain: string | null = null;
+  let chainKey: string | null = null;
+  for (const key of DEST_CHAIN_KEYS) {
+    const rawVal = argLookup.get(key);
+    if (!rawVal) continue;
+    const trimmed = rawVal.trim();
+    if (!trimmed) continue;
+    if (trimmed === ARG_LOOKUP_CONFLICT) {
+      return { chain: null, chainKey: null, conflict: true };
+    }
+    const normalized = normalizeAssetChainKey(trimmed);
+    if (!normalized || !/^(?:[1-9]\d*|[a-z][a-z0-9 _-]*)$/i.test(normalized)) {
+      return { chain: null, chainKey: null, conflict: true };
+    }
+    if (chainKey === null) {
+      chain = trimmed;
+      chainKey = normalized;
+    } else if (chainKey !== normalized) {
+      return { chain: null, chainKey: null, conflict: true };
+    }
+  }
+  return { chain, chainKey, conflict: false };
+}
 
 function resolveTokenHintFromArg(argVal: string | undefined, expectedChain: string): TokenArgHint {
   if (!argVal) {
@@ -1168,6 +1319,35 @@ function resolvePairSlotTokenMeta(
     return hint.known;
   }
   for (const asset of assets) {
+    const matched = resolveConsistentTokenMeta(hint, asset, sourceChainKey, false);
+    if (matched) {
+      return matched;
+    }
+  }
+  return null;
+}
+
+function resolvePairSlotOutputTokenMeta(
+  hint: TokenArgHint,
+  minAmountOutAsset: string | null | undefined,
+  explicitTokenOutAssets: readonly string[] | undefined,
+  sourceChainKey: string | null,
+): TokenMeta | null {
+  if (!hint.known || hint.explicitUnknown) {
+    return null;
+  }
+  const explicitOuts = explicitTokenOutAssets ?? [];
+  const minOut = minAmountOutAsset?.trim() || null;
+  if (explicitOuts.length === 0) {
+    if (minOut) {
+      return resolveConsistentTokenMeta(hint, minOut, sourceChainKey, false);
+    }
+    return hint.known;
+  }
+  if (minOut && !explicitOuts.some((asset) => assetsMatch(minOut, asset))) {
+    return null;
+  }
+  for (const asset of explicitOuts) {
     const matched = resolveConsistentTokenMeta(hint, asset, sourceChainKey, false);
     if (matched) {
       return matched;
@@ -1838,10 +2018,57 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       readonly displayKey: string | null;
       readonly semanticKey: string | null;
       readonly value: string;
+      readonly fromExpandedTuple?: boolean;
+      readonly rawOnly?: boolean;
     }
+
+    const isPermit2TransferMethod =
+      fnContract === "permit2" &&
+      (fnMethod === "permittransferfrom" || fnMethod === "permitwitnesstransferfrom");
 
     const expandedArgs: ExpandedCallArg[] = [];
     for (const arg of parts.args) {
+      const tupleParam = (arg.key ?? "").trim().toLowerCase().replace(/^_+/, "").replace(/_/g, "");
+      if (arg.key && isPermit2TransferMethod && tupleParam === "permit") {
+        const permitFields = parseTupleFields(arg.value);
+        if (permitFields && permitFields.length > 0) {
+          permitFields.forEach((field, fIdx) => {
+            const compactFieldKey = (field.key ?? "").trim().toLowerCase().replace(/_/g, "");
+            if (field.key && compactFieldKey === "permitted") {
+              const permittedFields = parseTupleFields(field.value);
+              if (permittedFields && permittedFields.length > 0) {
+                permittedFields.forEach((nested, nIdx) => {
+                  const lowerNestedKey = (nested.key ?? "")
+                    .trim()
+                    .toLowerCase()
+                    .replace(/^_+/, "");
+                  const allowed =
+                    Boolean(nested.key) && PERMIT2_PERMITTED_FIELDS.has(lowerNestedKey);
+                  expandedArgs.push({
+                    displayKey: nested.key
+                      ? `${arg.key}.${field.key}.${nested.key}`
+                      : `${arg.key}.${field.key}[${nIdx}]`,
+                    semanticKey: allowed ? lowerNestedKey : null,
+                    value: nested.value,
+                    fromExpandedTuple: true,
+                    rawOnly: !allowed,
+                  });
+                });
+                return;
+              }
+            }
+            expandedArgs.push({
+              displayKey: field.key ? `${arg.key}.${field.key}` : `${arg.key}[${fIdx}]`,
+              semanticKey: null,
+              value: field.value,
+              fromExpandedTuple: true,
+              rawOnly: true,
+            });
+          });
+          continue;
+        }
+      }
+
       const allowedFields = arg.key
         ? getAllowedTupleFields(fnContract, fnMethod, arg.key)
         : null;
@@ -1849,10 +2076,13 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       if (arg.key && allowedFields && tupleFields && tupleFields.length > 0) {
         tupleFields.forEach((field, fIdx) => {
           const compactFieldKey = (field.key ?? "").trim().toLowerCase().replace(/_/g, "");
+          const allowed = Boolean(field.key) && allowedFields.has(compactFieldKey);
           expandedArgs.push({
             displayKey: field.key ? `${arg.key}.${field.key}` : `${arg.key}[${fIdx}]`,
-            semanticKey: field.key && allowedFields.has(compactFieldKey) ? field.key : null,
+            semanticKey: allowed ? field.key : null,
             value: field.value,
+            fromExpandedTuple: true,
+            rawOnly: !allowed,
           });
         });
       } else {
@@ -1860,6 +2090,8 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           displayKey: arg.key,
           semanticKey: arg.key,
           value: arg.value,
+          fromExpandedTuple: false,
+          rawOnly: false,
         });
       }
     }
@@ -1954,24 +2186,24 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       distinctInputRoles.size > 1 ||
       isMultiInputMethod;
 
-    const lookupGenericInTokenArg = (): string | undefined =>
-      argLookup.get("inputtoken") ??
-      argLookup.get("tokenin") ??
-      argLookup.get("input_token") ??
-      argLookup.get("token_in") ??
-      argLookup.get("inputasset") ??
-      argLookup.get("assetin") ??
-      argLookup.get("input_asset") ??
-      argLookup.get("asset_in") ??
-      argLookup.get("currencyin") ??
-      argLookup.get("currency_in") ??
-      argLookup.get("burntoken") ??
-      argLookup.get("burn_token") ??
-      argLookup.get("asset") ??
-      argLookup.get("token");
+    const destChain = resolveDestinationChain(argLookup);
+    const isUniswapV3LiqContract =
+      UNISWAP_V3_NFPM_CONTRACT_NAMES.has(fnContract) ||
+      UNISWAP_V3_ROUTER_CONTRACT_NAMES.has(fnContract);
 
-    const formatArgDetail = (key: string | null, rawValue: string): { detail: React.ReactNode; mono: boolean } => {
+    const formatArgDetail = (
+      key: string | null,
+      rawValue: string,
+      fromExpandedTuple = false,
+      rawOnly = false,
+    ): { detail: React.ReactNode; mono: boolean } => {
       const trimmed = rawValue.trim();
+      if (rawOnly) {
+        return {
+          detail: isFullEvmAddress(trimmed) ? trimmed : softBreakLabel(trimmed),
+          mono: true,
+        };
+      }
       if (isFullEvmAddress(trimmed)) {
         return { detail: <AddressChip address={toChecksumAddress(trimmed)} />, mono: false };
       }
@@ -1980,27 +2212,6 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       const compactKey = lowerKey.replace(/_/g, "");
 
       if (compactKey && /^\d{5,}$/.test(trimmed)) {
-        const destChainArg =
-          argLookup.get("destinationchainid") ??
-          argLookup.get("destination_chain_id") ??
-          argLookup.get("destchainid") ??
-          argLookup.get("dest_chain_id") ??
-          argLookup.get("dstchainid") ??
-          argLookup.get("dst_chain_id") ??
-          argLookup.get("destinationchain") ??
-          argLookup.get("destination_chain") ??
-          argLookup.get("destchain") ??
-          argLookup.get("dest_chain") ??
-          argLookup.get("dstchain") ??
-          argLookup.get("dst_chain");
-        const explicitDestChain = destChainArg?.trim() || null;
-        const explicitDestChainKey = explicitDestChain ? normalizeAssetChainKey(explicitDestChain) : null;
-        const effectiveDestChainKey =
-          fnMethod === "retryreceivetoken"
-            ? (explicitDestChainKey ?? sourceChainKey)
-            : explicitDestChainKey;
-        const outChain = explicitDestChain ?? selectedNode.chain;
-
         const classified = classifyAmountKey(
           compactKey,
           fnContract,
@@ -2014,47 +2225,84 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           // Rule A: Anchored indexed slot keys (`amount0`, `minAmount0`, `amount0Min`,
           // `amount0Desired`, `amountOut0`, `amountIn1`, `minOut0`, `token0Amount`, `token0Out`, ...).
           // Resolve strictly from matching `token{slot}` / `asset{slot}` / `currency{slot}` arg;
-          // any other digit-bearing key fails closed to raw integer.
+          // expanded Uniswap V3 liquidity tuple slots also cross-check against structured assets.
           const { slot, direction } = classified;
-          const slotChain = direction === "out" ? outChain : selectedNode.chain;
-          const indexedTokenHint = resolveTokenHintFromArg(
-            argLookup.get(`token${slot}`) ??
-              argLookup.get(`token_${slot}`) ??
-              argLookup.get(`asset${slot}`) ??
-              argLookup.get(`asset_${slot}`) ??
-              argLookup.get(`currency${slot}`) ??
-              argLookup.get(`currency_${slot}`),
-            slotChain,
-          );
-          if (!indexedTokenHint.explicitUnknown) {
-            inferred = indexedTokenHint.known;
+          const slotKeys = [
+            `token${slot}`,
+            `token_${slot}`,
+            `asset${slot}`,
+            `asset_${slot}`,
+            `currency${slot}`,
+            `currency_${slot}`,
+          ];
+          if (fromExpandedTuple && isUniswapV3LiqContract && (fnMethod === "mint" || fnMethod === "increaseliquidity")) {
+            const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, selectedNode.chain);
+            inferred = resolvePairSlotTokenMeta(
+              indexedTokenHint,
+              selectedNode.explicitTokenInAssets,
+              sourceChainKey,
+            );
+          } else if (
+            fromExpandedTuple &&
+            isUniswapV3LiqContract &&
+            (fnMethod === "decreaseliquidity" || fnMethod === "collect")
+          ) {
+            const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, selectedNode.chain);
+            inferred = resolvePairSlotOutputTokenMeta(
+              indexedTokenHint,
+              selectedNode.minAmountOutAsset,
+              selectedNode.explicitTokenOutAssets,
+              sourceChainKey,
+            );
+          } else if (direction === "out" && destChain.conflict) {
+            inferred = null;
+          } else {
+            const slotChain =
+              direction === "out" ? (destChain.chain ?? selectedNode.chain) : selectedNode.chain;
+            const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, slotChain);
+            if (!indexedTokenHint.explicitUnknown) {
+              inferred = indexedTokenHint.known;
+            }
           }
         } else if (classified?.kind === "pair_letter") {
           // Rule A2: Uniswap V2 / Aerodrome / Velodrome liquidity pair slots (`amountAMin`,
           // `amountADesired`, `amountBMin`, `amountBDesired`). Bind strictly to `tokenA`/`tokenB`
-          // on `selectedNode.chain`, verified against structured assets when non-empty.
-          const pairHint = resolveTokenHintFromArg(
-            argLookup.get(`token${classified.slot}`) ?? argLookup.get(`token_${classified.slot}`),
+          // on `selectedNode.chain`, verified against structured assets (and scalar floor for outputs).
+          const pairHint = resolveAliasTokenHint(
+            argLookup,
+            [`token${classified.slot}`, `token_${classified.slot}`],
             selectedNode.chain,
           );
-          inferred = resolvePairSlotTokenMeta(
-            pairHint,
+          inferred =
             classified.direction === "out"
-              ? selectedNode.explicitTokenOutAssets
-              : selectedNode.explicitTokenInAssets,
-            sourceChainKey,
-          );
+              ? resolvePairSlotOutputTokenMeta(
+                  pairHint,
+                  selectedNode.minAmountOutAsset,
+                  selectedNode.explicitTokenOutAssets,
+                  sourceChainKey,
+                )
+              : resolvePairSlotTokenMeta(
+                  pairHint,
+                  selectedNode.explicitTokenInAssets,
+                  sourceChainKey,
+                );
         } else if (classified?.kind === "pair_token") {
           // Rule A3a: Uniswap V2 / Aero / Velo `addLiquidityETH` / `removeLiquidityETH*` token slot
           // (`amountTokenDesired` / `amountTokenMin`). Bind strictly to `token` arg on `selectedNode.chain`.
-          const tokenHint = resolveTokenHintFromArg(argLookup.get("token"), selectedNode.chain);
-          inferred = resolvePairSlotTokenMeta(
-            tokenHint,
+          const tokenHint = resolveAliasTokenHint(argLookup, ["token"], selectedNode.chain);
+          inferred =
             classified.direction === "out"
-              ? selectedNode.explicitTokenOutAssets
-              : selectedNode.explicitTokenInAssets,
-            sourceChainKey,
-          );
+              ? resolvePairSlotOutputTokenMeta(
+                  tokenHint,
+                  selectedNode.minAmountOutAsset,
+                  selectedNode.explicitTokenOutAssets,
+                  sourceChainKey,
+                )
+              : resolvePairSlotTokenMeta(
+                  tokenHint,
+                  selectedNode.explicitTokenInAssets,
+                  sourceChainKey,
+                );
         } else if (classified?.kind === "pair_eth") {
           // Rule A3b: Uniswap V2 / Aero / Velo `amountETHMin` on supported EVM ETH chains.
           if (sourceChainKey && SUPPORTED_SYMBOLIC_CHAINS.has(sourceChainKey)) {
@@ -2064,89 +2312,105 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               explicitChainKey: sourceChainKey,
               explicitUnknown: false,
             };
-            inferred = resolvePairSlotTokenMeta(
-              nativeEthHint,
+            inferred =
               classified.direction === "out"
-                ? selectedNode.explicitTokenOutAssets
-                : selectedNode.explicitTokenInAssets,
-              sourceChainKey,
-            );
+                ? resolvePairSlotOutputTokenMeta(
+                    nativeEthHint,
+                    selectedNode.minAmountOutAsset,
+                    selectedNode.explicitTokenOutAssets,
+                    sourceChainKey,
+                  )
+                : resolvePairSlotTokenMeta(
+                    nativeEthHint,
+                    selectedNode.explicitTokenInAssets,
+                    sourceChainKey,
+                  );
           }
         } else if (classified?.kind === "generic_out") {
-          // Rule B1: Exact generic/swap/bridge/vault output keys (including direction-sensitive
-          // `assets` on `withdraw`/`borrow`, `shares` on `mint`, `amountLD` on `retryReceiveToken`,
-          // `ibts` on `withdrawIBT`, and `redeemAmount` on `redeemUnderlying`). On multi-output
+          // Rule B1: Exact generic/swap/bridge/vault output keys (including local-only same-chain
+          // outputs `assets` on `withdraw`/`borrow`, `shares` on `mint`, `amountLD` on Stargate V2
+          // `retryReceiveToken`, `ibts` on `withdrawIBT`, `redeemAmount` on `redeemUnderlying`,
+          // `minIBT`/`minIBTs`, `minBptAmountOut`, `borrowAmount`, `withdrawAmount`). On multi-output
           // calls (`isMultiOutputCall`), REQUIRE an explicit matching output token arg and suppress
           // scalar `minAmountOutAsset` ONLY when multiple structured outputs corroborate another leg.
-          const outArgHint = resolveTokenHintFromArg(
-            argLookup.get("outputtoken") ??
-              argLookup.get("tokenout") ??
-              argLookup.get("output_token") ??
-              argLookup.get("token_out") ??
-              argLookup.get("outputasset") ??
-              argLookup.get("assetout") ??
-              argLookup.get("output_asset") ??
-              argLookup.get("asset_out") ??
-              argLookup.get("currencyout") ??
-              argLookup.get("currency_out"),
-            outChain,
-          );
-          const effectiveMinOutAsset = shouldSuppressScalarFloorOnMultiOutput(
-            outArgHint,
-            selectedNode.minAmountOutAsset,
-            selectedNode.explicitTokenOutAssets,
-            effectiveDestChainKey,
-            isAcrossV3Call,
-          )
-            ? null
-            : selectedNode.minAmountOutAsset;
-          inferred =
-            isMultiOutputCall && !outArgHint.known
+          const localOnly = classified.localOutputOnly === true;
+          if (localOnly ? !sourceChainKey : destChain.conflict) {
+            inferred = null;
+          } else {
+            const effectiveOutChain = localOnly
+              ? selectedNode.chain
+              : (destChain.chain ?? selectedNode.chain);
+            const effectiveDestChainKey = localOnly ? sourceChainKey : destChain.chainKey;
+            const outTokenKeys =
+              classified.roleBucket === "bpt"
+                ? ["pool", "params.pool", ...GENERIC_OUT_TOKEN_KEYS]
+                : GENERIC_OUT_TOKEN_KEYS;
+            const outArgHint = resolveAliasTokenHint(argLookup, outTokenKeys, effectiveOutChain);
+            const effectiveMinOutAsset = shouldSuppressScalarFloorOnMultiOutput(
+              outArgHint,
+              selectedNode.minAmountOutAsset,
+              selectedNode.explicitTokenOutAssets,
+              effectiveDestChainKey,
+              isAcrossV3Call,
+            )
               ? null
-              : resolveConsistentOutputMeta(
-                  outArgHint,
-                  effectiveMinOutAsset,
-                  selectedNode.explicitTokenOutAssets,
-                  effectiveDestChainKey,
-                  isAcrossV3Call,
-                );
+              : selectedNode.minAmountOutAsset;
+            inferred =
+              isMultiOutputCall && !outArgHint.known
+                ? null
+                : resolveConsistentOutputMeta(
+                    outArgHint,
+                    effectiveMinOutAsset,
+                    selectedNode.explicitTokenOutAssets,
+                    effectiveDestChainKey,
+                    isAcrossV3Call,
+                  );
+          }
         } else if (classified?.kind === "role_out") {
           // Rule B2: Exact role-specific Pendle/LP output keys (`minPtOut`, `minPyOut`, `minSyOut`,
           // `minYtOut`, `minLpOut`, `exactPtOut`, ...). Look ONLY for a matching role-specific token
           // arg — NEVER borrow generic `tokenOut`/`outputToken` — and on multi-output calls
           // (`isMultiOutputCall`) REQUIRE that role-specific arg rather than falling back to
           // `explicitTokenOutAssets[0]` or a scalar `minAmountOutAsset`.
-          const roleOutArgHint = resolveTokenHintFromArg(
-            lookupRoleTokenArg(argLookup, classified.role),
-            outChain,
-          );
-          const effectiveMinOutAsset = shouldSuppressScalarFloorOnMultiOutput(
-            roleOutArgHint,
-            selectedNode.minAmountOutAsset,
-            selectedNode.explicitTokenOutAssets,
-            effectiveDestChainKey,
-            isAcrossV3Call,
-          )
-            ? null
-            : selectedNode.minAmountOutAsset;
-          inferred =
-            isMultiOutputCall && !roleOutArgHint.known
+          if (destChain.conflict) {
+            inferred = null;
+          } else {
+            const effectiveOutChain = destChain.chain ?? selectedNode.chain;
+            const effectiveDestChainKey = destChain.chainKey;
+            const roleOutArgHint = resolveAliasTokenHint(
+              argLookup,
+              getRoleTokenKeys(classified.role),
+              effectiveOutChain,
+            );
+            const effectiveMinOutAsset = shouldSuppressScalarFloorOnMultiOutput(
+              roleOutArgHint,
+              selectedNode.minAmountOutAsset,
+              selectedNode.explicitTokenOutAssets,
+              effectiveDestChainKey,
+              isAcrossV3Call,
+            )
               ? null
-              : resolveConsistentOutputMeta(
-                  roleOutArgHint,
-                  effectiveMinOutAsset,
-                  selectedNode.explicitTokenOutAssets,
-                  effectiveDestChainKey,
-                  isAcrossV3Call,
-                );
+              : selectedNode.minAmountOutAsset;
+            inferred =
+              isMultiOutputCall && !roleOutArgHint.known
+                ? null
+                : resolveConsistentOutputMeta(
+                    roleOutArgHint,
+                    effectiveMinOutAsset,
+                    selectedNode.explicitTokenOutAssets,
+                    effectiveDestChainKey,
+                    isAcrossV3Call,
+                  );
+          }
         } else if (classified?.kind === "role_in") {
           // Rule C1: Exact role-specific Pendle/LP input keys (`exactPtIn`, `netPtIn`, `netSyIn`,
           // `netYtIn`, `netPyIn`, `netLpIn`, `netLpToRemove`, ...). Look ONLY for a matching
           // role-specific token arg — NEVER borrow generic `tokenIn`/`inputToken` — and on
           // multi-input calls (`isMultiInputCall`) REQUIRE that role-specific arg rather than
           // falling back to `explicitTokenInAssets[0]`.
-          const roleInArgHint = resolveTokenHintFromArg(
-            lookupRoleTokenArg(argLookup, classified.role),
+          const roleInArgHint = resolveAliasTokenHint(
+            argLookup,
+            getRoleTokenKeys(classified.role),
             selectedNode.chain,
           );
           inferred =
@@ -2161,7 +2425,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         } else if (classified?.kind === "token_specific_in") {
           // Rule C2a: Token-named input keys (`_stETHAmount` -> STETH, `_wstETHAmount` -> WSTETH).
           // Fail closed to raw whenever the resolved input token symbol does not match exactly.
-          const inArgHint = resolveTokenHintFromArg(lookupGenericInTokenArg(), selectedNode.chain);
+          const inArgHint = resolveAliasTokenHint(argLookup, GENERIC_IN_TOKEN_KEYS, selectedNode.chain);
           const candidate =
             isMultiInputCall && !inArgHint.known
               ? null
@@ -2177,11 +2441,15 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               : null;
         } else if (classified?.kind === "generic_in") {
           // Rule C2b: Exact input / generic single-asset keys ONLY (`inputAmount`, `amountIn`,
-          // `amountLD`/`minAmountLD` on Stargate sends, `netTokenIn`, `amount`, `value`, `wad`,
-          // `dx`, `maxShares`, `ibts` on `depositIBT`, plus direction-sensitive `assets`/`shares`
-          // on input methods). On multi-input calls (`isMultiInputCall`), REQUIRE an explicit
-          // matching input token arg.
-          const inArgHint = resolveTokenHintFromArg(lookupGenericInTokenArg(), selectedNode.chain);
+          // `amountLD`/`minAmountLD` on Stargate V2 sends, `netTokenIn`, `amount`, `value`, `wad`,
+          // `dx`, `maxShares`, `maxBptAmountIn`, `ibts` on `depositIBT`, plus direction-sensitive
+          // `assets`/`shares` on input methods). On multi-input calls (`isMultiInputCall`), REQUIRE
+          // an explicit matching input token arg.
+          const inTokenKeys =
+            classified.roleBucket === "bpt"
+              ? ["pool", "params.pool", ...GENERIC_IN_TOKEN_KEYS]
+              : GENERIC_IN_TOKEN_KEYS;
+          const inArgHint = resolveAliasTokenHint(argLookup, inTokenKeys, selectedNode.chain);
           inferred =
             isMultiInputCall && !inArgHint.known
               ? null
@@ -2233,7 +2501,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     return [
       { id: "fn", term: t("review.hazard.function"), detail: softBreakLabel(parts.fn), mono: true },
       ...expandedArgs.map((arg, idx) => {
-        const formatted = formatArgDetail(arg.semanticKey, arg.value);
+        const formatted = formatArgDetail(arg.semanticKey, arg.value, arg.fromExpandedTuple, arg.rawOnly);
         return {
           id: `arg-${idx}`,
           term: arg.displayKey ? softBreakLabel(arg.displayKey) : `${t("review.hazard.argument")} ${idx + 1}`,
