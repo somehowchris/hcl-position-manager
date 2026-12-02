@@ -239,28 +239,42 @@ const CANONICAL_ASSET_META: Readonly<Record<string, CanonicalAssetMeta>> = {
   "42161:0x0b2b2b2076d95dda7817e785989fe353fe955ef9": { symbol: "sUSDai", decimals: 18 },
 };
 
-function normalizeAssetChainKey(prefix: string): string {
-  switch (prefix) {
+export function normalizeAssetChainKey(prefix: string): string {
+  const normalized = prefix.trim().toLowerCase();
+  switch (normalized) {
     case "1":
+    case "eth":
     case "mainnet":
     case "ethereum":
+    case "ethereum-mainnet":
+    case "ethereum_mainnet":
     case "ethereum mainnet":
       return "1";
     case "10":
     case "op":
     case "optimism":
+    case "op-mainnet":
+    case "op_mainnet":
+    case "op mainnet":
+    case "optimism-mainnet":
+    case "optimism_mainnet":
+    case "optimism mainnet":
       return "10";
     case "8453":
     case "base":
+    case "base-mainnet":
+    case "base_mainnet":
+    case "base mainnet":
       return "8453";
     case "42161":
     case "arb":
     case "arbitrum":
     case "arbitrum-one":
+    case "arbitrum_one":
     case "arbitrum one":
       return "42161";
     default:
-      return prefix;
+      return normalized;
   }
 }
 

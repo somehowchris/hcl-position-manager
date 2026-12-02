@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import railMapFixture from "../../../../../fixtures/ui/02-rail-map-multiwave-fc07.json";
 import { GlowProvider } from "@/components/glacier/GlowProvider";
 import { PreferencesProvider } from "@/components/providers/PreferencesProvider";
-import { normalizeRailDag } from "@/lib/api/adapters";
+import { normalizeAssetChainKey, normalizeRailDag } from "@/lib/api/adapters";
 import type { RailDagData } from "@/lib/api/types";
 import { RailMapView } from "./RailMapView";
 
@@ -47,7 +47,11 @@ function extractDefinitionHtml(html: string, term: string): string {
 }
 
 function stripTags(fragment: string): string {
-  return fragment.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  return fragment
+    .replace(/<wbr\s*\/?>/g, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 test("RailMapView SSR never mislabels unknown output minOut as input token USDC or guesses 18 decimals", () => {
@@ -769,4 +773,358 @@ test("RailMapView SSR never borrows upstream edge asset for input args when node
   const html = renderRailMapHtml(dag);
   assert.equal(stripTags(extractDefinitionHtml(html, "shares")), "11428100000000000000");
   assert.equal(stripTags(extractDefinitionHtml(html, "amountIn")), "11428100000000000000");
+});
+
+test("RailMapView SSR routes minAmountOut/min_amount_out/minamountout to output token while keeping input keys on input token", () => {
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+
+  const balancerDag = normalizeRailDag({
+    plan_id: "0xrail-balancer-word-boundary",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Balancer v3 USDC -> WETH swap",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseUsdc, amount_raw: "10000000000", display: "10,000.00 USDC" }],
+          token_out: [],
+          min_amount_out: {
+            asset: baseWeth,
+            amount_raw: "2900000000000000000",
+            display: "min_out 2900000000000000000",
+          },
+          abi_call:
+            "BalancerV3Router.swapSingleTokenExactIn(tokenIn: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, tokenOut: 0x4200000000000000000000000000000000000006, exactAmountIn: 10000000000, inputAmount: 10000000000, amountIn: 10000000000, amount_in: 10000000000, inAmount: 10000000000, in_amount: 10000000000, maxAmountIn: 10000000000, minAmountOut: 2900000000000000000, min_amount_out: 2900000000000000000, minamountout: 2900000000000000000, amountInOut: 2900000000000000000, inOutAmount: 2900000000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(balancerDag);
+  const html = renderRailMapHtml(balancerDag);
+
+  assert.equal(
+    stripTags(extractDefinitionHtml(html, "min<wbr/>Amount<wbr/>Out")),
+    "2.90 WETH 2900000000000000000 wei",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(html, "min_<wbr/>amount_<wbr/>out")),
+    "2.90 WETH 2900000000000000000 wei",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(html, "minamountout")),
+    "2.90 WETH 2900000000000000000 wei",
+  );
+
+  for (const inTerm of [
+    "exact<wbr/>Amount<wbr/>In",
+    "input<wbr/>Amount",
+    "amountIn",
+    "amount_<wbr/>in",
+    "inAmount",
+    "in_<wbr/>amount",
+    "max<wbr/>Amount<wbr/>In",
+  ]) {
+    assert.equal(
+      stripTags(extractDefinitionHtml(html, inTerm)),
+      "10,000.00 USDC 10000000000 base units",
+      `expected input arg ${inTerm} to format as USDC`,
+    );
+  }
+
+  // Ambiguous combined in+out direction keys fail closed to raw
+  assert.equal(stripTags(extractDefinitionHtml(html, "amount<wbr/>In<wbr/>Out")), "2900000000000000000");
+  assert.equal(stripTags(extractDefinitionHtml(html, "in<wbr/>Out<wbr/>Amount")), "2900000000000000000");
+});
+
+test("RailMapView SSR validates chain-qualified token hints (USDC_MAINNET, 1:0x...) against target chain", () => {
+  assert.equal(normalizeAssetChainKey("mainnet"), "1");
+  assert.equal(normalizeAssetChainKey("ethereum"), "1");
+  assert.equal(normalizeAssetChainKey("Ethereum Mainnet"), "1");
+  assert.equal(normalizeAssetChainKey("ETH"), "1");
+  assert.equal(normalizeAssetChainKey("1"), "1");
+  assert.equal(normalizeAssetChainKey("Base"), "8453");
+  assert.equal(normalizeAssetChainKey("8453"), "8453");
+  assert.equal(normalizeAssetChainKey("Optimism"), "10");
+  assert.equal(normalizeAssetChainKey("op"), "10");
+  assert.equal(normalizeAssetChainKey("10"), "10");
+  assert.equal(normalizeAssetChainKey("Arbitrum One"), "42161");
+  assert.equal(normalizeAssetChainKey("arb"), "42161");
+  assert.equal(normalizeAssetChainKey("42161"), "42161");
+  assert.equal(normalizeAssetChainKey(" Polygon "), "polygon");
+
+  const mainnetWeth = "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
+  const makeBridgeDag = (outputTokenArg: string, outputAmountRaw: string) =>
+    normalizeRailDag({
+      plan_id: `0xrail-bridge-chain-${outputTokenArg}`,
+      base_currency: "USDC",
+      async_strategy: "parallel_pre_async",
+      dag: {
+        nodes: [
+          {
+            idx: 0,
+            label: "Across v3 depositV3 (Mainnet -> Base)",
+            kind: "bridge",
+            chain: "mainnet",
+            wave: 0,
+            stage: "Transaction",
+            state: "ready",
+            token_in: [{ asset: mainnetWeth, amount_raw: "12500000000000000000", display: "12.50 WETH" }],
+            token_out: [],
+            abi_call: `AcrossV3SpokePool.depositV3(inputToken: 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2, outputToken: ${outputTokenArg}, inputAmount: 12500000000000000000, outputAmount: ${outputAmountRaw}, destinationChainId: 8453)`,
+          },
+        ],
+        edges: [],
+        atomic_bundles: [],
+        async_boundaries: [],
+      },
+    });
+
+  // Wrong-chain symbolic and explicit CAIP-like tokens on Base destination MUST fail closed to raw
+  for (const wrongOutputToken of [
+    "USDC_MAINNET",
+    "1:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+    "mainnet:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+  ]) {
+    const dag = makeBridgeDag(wrongOutputToken, "2900000000");
+    assert.ok(dag);
+    const html = renderRailMapHtml(dag);
+    const renderedOut = stripTags(extractDefinitionHtml(html, "output<wbr/>Amount"));
+    assert.equal(renderedOut, "2900000000");
+    assert.ok(!renderedOut.includes("USDC"));
+    assert.ok(!renderedOut.includes("2,900.00"));
+  }
+
+  // Matching-chain symbolic, chain-qualified, and bare Base WETH all render accurately
+  for (const validOutputToken of [
+    "WETH_BASE",
+    "8453:0x4200000000000000000000000000000000000006",
+    "0x4200000000000000000000000000000000000006",
+  ]) {
+    const dag = makeBridgeDag(validOutputToken, "12498100000000000000");
+    assert.ok(dag);
+    const html = renderRailMapHtml(dag);
+    assert.equal(
+      stripTags(extractDefinitionHtml(html, "output<wbr/>Amount")),
+      "12.4981 WETH 12498100000000000000 wei",
+    );
+  }
+
+  // Same-chain Base swap with wrong-chain tokenIn hints (USDC_MAINNET / 1:0x...) fails closed to raw
+  for (const wrongInputToken of [
+    "USDC_MAINNET",
+    "1:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+  ]) {
+    const baseSwapDag = normalizeRailDag({
+      plan_id: `0xrail-base-wrong-in-${wrongInputToken}`,
+      base_currency: "USDC",
+      async_strategy: "parallel_pre_async",
+      dag: {
+        nodes: [
+          {
+            idx: 0,
+            label: "Base swap with wrong-chain input token hint",
+            kind: "convex_swap",
+            chain: "base",
+            wave: 0,
+            stage: "Transaction",
+            state: "ready",
+            token_in: [],
+            token_out: [],
+            abi_call: `Router.swap(tokenIn: ${wrongInputToken}, amountIn: 2900000000)`,
+          },
+        ],
+        edges: [],
+        atomic_bundles: [],
+        async_boundaries: [],
+      },
+    });
+    assert.ok(baseSwapDag);
+    const html = renderRailMapHtml(baseSwapDag);
+    assert.equal(stripTags(extractDefinitionHtml(html, "amountIn")), "2900000000");
+  }
+});
+
+test("RailMapView SSR fails closed to raw when ABI token args contradict structured node assets (Rule B & Rule C)", () => {
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+
+  // 1. Rule B: tokenOut: <Base USDC> contradicts min_amount_out (Base WETH)
+  const outContradictionDag = normalizeRailDag({
+    plan_id: "0xrail-contradiction-out",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Swap with contradictory tokenOut",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseUsdc, amount_raw: "10000000000", display: "10,000.00 USDC" }],
+          token_out: [],
+          min_amount_out: {
+            asset: baseWeth,
+            amount_raw: "2900000000000000000",
+            display: "min_out 2900000000000000000",
+          },
+          abi_call:
+            "Router.swap(tokenOut: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, minOut: 2900000000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(outContradictionDag);
+  const outHtml = renderRailMapHtml(outContradictionDag);
+  assert.equal(stripTags(extractDefinitionHtml(outHtml, "Minimum output")), "min 2.9 WETH");
+  const minOutRendered = stripTags(extractDefinitionHtml(outHtml, "minOut"));
+  assert.equal(minOutRendered, "2900000000000000000");
+  assert.ok(!minOutRendered.includes("USDC"));
+  assert.ok(!minOutRendered.includes("WETH"));
+
+  // 2. Rule B: structured min_amount_out (Base WETH) contradicts structured token_out (Base USDC)
+  const structOutConflictDag = normalizeRailDag({
+    plan_id: "0xrail-struct-out-conflict",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Swap with conflicting structured output metadata",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [{ asset: baseUsdc, amount_raw: "2900000000", display: "2,900.00 USDC" }],
+          min_amount_out: {
+            asset: baseWeth,
+            amount_raw: "2900000000000000000",
+            display: "min_out 2900000000000000000",
+          },
+          abi_call: "Router.swap(minOut: 2900000000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(structOutConflictDag);
+  const structConflictHtml = renderRailMapHtml(structOutConflictDag);
+  assert.equal(stripTags(extractDefinitionHtml(structConflictHtml, "minOut")), "2900000000000000000");
+
+  // 3. Rule C: tokenIn: <Base USDC> contradicts structured token_in (Base WETH)
+  const inContradictionDag = normalizeRailDag({
+    plan_id: "0xrail-contradiction-in",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Swap with contradictory tokenIn",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseWeth, amount_raw: "1000000000000000000", display: "1.00 WETH" }],
+          token_out: [{ asset: baseUsdc, amount_raw: "2900000000", display: "2,900.00 USDC" }],
+          abi_call:
+            "Router.swap(tokenIn: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, amountIn: 1000000000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(inContradictionDag);
+  const inHtml = renderRailMapHtml(inContradictionDag);
+  const amountInRendered = stripTags(extractDefinitionHtml(inHtml, "amountIn"));
+  assert.equal(amountInRendered, "1000000000000000000");
+  assert.ok(!amountInRendered.includes("USDC"));
+  assert.ok(!amountInRendered.includes("WETH"));
+});
+
+test("RailMapView SSR audits all 7x2 nodes of 02-rail-map-multiwave-fc07.json with zero mislabeled args", () => {
+  for (const strategy of ["parallel_pre_async", "sequential_source_first"] as const) {
+    const dag = normalizeRailDag(railMapFixture[strategy]);
+    assert.ok(dag);
+    assert.equal(dag.nodes.length, 7);
+
+    const renderNode = (nodeIdx: number) =>
+      renderRailMapHtml({
+        ...dag,
+        nodes: dag.nodes.map((n, idx) => ({ ...n, status: idx === nodeIdx ? "live" : "simulated" })),
+      });
+
+    // node[0]: WETH9.deposit{value: 12500000000000000000}()
+    const html0 = renderNode(0);
+    assert.equal(stripTags(extractDefinitionHtml(html0, "Input")), "12.50 ETH");
+    assert.equal(stripTags(extractDefinitionHtml(html0, "Output")), "12.50 WETH");
+
+    // node[1]: ConvexRouteMerger.executeBatch
+    const html1 = renderNode(1);
+    assert.equal(stripTags(extractDefinitionHtml(html1, "legs")), "3");
+    assert.equal(stripTags(extractDefinitionHtml(html1, "minOut")), "12.50 WETH 12500000000000000000 wei");
+
+    // node[2]: AcrossV3SpokePool.depositV3
+    const html2 = renderNode(2);
+    assert.equal(
+      stripTags(extractDefinitionHtml(html2, "input<wbr/>Amount")),
+      "12.50 WETH 12500000000000000000 wei",
+    );
+    assert.equal(
+      stripTags(extractDefinitionHtml(html2, "output<wbr/>Amount")),
+      "12.4981 WETH 12498100000000000000 wei",
+    );
+    assert.equal(stripTags(extractDefinitionHtml(html2, "destination<wbr/>Chain<wbr/>Id")), "8453");
+
+    // node[3]: AerodromeCLGauge.getReward
+    const html3 = renderNode(3);
+    assert.equal(stripTags(extractDefinitionHtml(html3, "Output")), "148.20 AERO");
+    assert.equal(stripTags(extractDefinitionHtml(html3, "account")), "0x7a93…2A38");
+
+    // node[4]: BeefyClmVault.deposit
+    const html4 = renderNode(4);
+    assert.equal(stripTags(extractDefinitionHtml(html4, "amount0")), "6249050000000000000");
+    assert.equal(stripTags(extractDefinitionHtml(html4, "amount1")), "5179050000000000000");
+    assert.equal(
+      stripTags(extractDefinitionHtml(html4, "minShares")),
+      "11.4281 mooAeroCLM 11428100000000000000 wei",
+    );
+
+    // node[5]: PendleRouterV4.mintPyFromToken
+    const html5 = renderNode(5);
+    assert.equal(
+      stripTags(extractDefinitionHtml(html5, "minPyOut")),
+      "11.4281 PT-mooAeroCLM 11428100000000000000 wei",
+    );
+
+    // node[6]: HpmPostConditionGuard.verifyAll
+    const html6 = renderNode(6);
+    assert.equal(stripTags(extractDefinitionHtml(html6, "deadline")), "1795876320");
+    assert.equal(stripTags(extractDefinitionHtml(html6, "code<wbr/>Checks")), "7");
+    assert.equal(stripTags(extractDefinitionHtml(html6, "balance<wbr/>Floors")), "2");
+    assert.equal(stripTags(extractDefinitionHtml(html6, "health<wbr/>Checks")), "1");
+  }
 });
