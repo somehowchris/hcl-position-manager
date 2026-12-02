@@ -535,8 +535,17 @@ export function normalizeRailDag(
     const incomingEdge = asRec(rawEdges.find((e) => numVal(asRec(e)?.to, -1) === idx));
     const outgoingEdge = asRec(rawEdges.find((e) => numVal(asRec(e)?.from, -1) === idx));
 
+    const rawTokenIn = asArr(rec.token_in);
+    const rawTokenOut = asArr(rec.token_out);
+    const explicitTokenInAssets = rawTokenIn
+      .map((item) => strVal(asRec(item)?.asset).trim())
+      .filter((asset) => asset !== "");
+    const explicitTokenOutAssets = rawTokenOut
+      .map((item) => strVal(asRec(item)?.asset).trim())
+      .filter((asset) => asset !== "");
+
     const tokenIn =
-      formatFlowList(asArr(rec.token_in)) ??
+      formatFlowList(rawTokenIn) ??
       (incomingEdge?.asset ? formatFlowList([incomingEdge]) : null);
     const minOutRec = asRec(rec.min_amount_out);
     const minAmountOut = formatMinFlowItem(rec.min_amount_out);
@@ -547,7 +556,7 @@ export function normalizeRailDag(
     // Nodes carrying an explicit swap `min_amount_out` take `tokenOut` STRICTLY from explicit
     // `rec.token_out` — NEVER fall back to `outgoingEdge` (which may represent one downstream
     // split allocation smaller than the swap floor).
-    const explicitTokenOut = formatFlowList(asArr(rec.token_out));
+    const explicitTokenOut = formatFlowList(rawTokenOut);
     const tokenOut =
       explicitTokenOut ??
       (minAmountOut === null && outgoingEdge?.asset ? formatFlowList([outgoingEdge]) : null);
@@ -568,6 +577,8 @@ export function normalizeRailDag(
       status,
       tokenIn,
       tokenOut,
+      explicitTokenInAssets,
+      explicitTokenOutAssets,
       minAmountOut,
       minAmountOutRaw,
       minAmountOutAsset,

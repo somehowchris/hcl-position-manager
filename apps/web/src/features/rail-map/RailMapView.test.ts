@@ -487,3 +487,286 @@ test("RailMapView SSR formats indexed pair amounts strictly from matching token0
     "3,000.00 USDC 3000000000 base units",
   );
 });
+
+test("RailMapView SSR never borrows downstream edge asset for minShares when node token_out is empty", () => {
+  for (const strategy of ["parallel_pre_async", "sequential_source_first"] as const) {
+    const cloned = structuredClone(railMapFixture[strategy]);
+    const beefyNode = cloned.dag.nodes[4];
+    assert.ok(beefyNode);
+    beefyNode.token_out = [];
+
+    const dag = normalizeRailDag(cloned);
+    assert.ok(dag);
+    assert.deepEqual(dag.nodes[4]?.explicitTokenOutAssets, []);
+
+    const beefySelected: RailDagData = {
+      ...dag,
+      nodes: dag.nodes.map((n, idx) => ({ ...n, status: idx === 4 ? "live" : "simulated" })),
+    };
+    const html = renderRailMapHtml(beefySelected);
+    const minSharesArg = stripTags(extractDefinitionHtml(html, "minShares"));
+    assert.equal(minSharesArg, "11428100000000000000");
+    assert.ok(!minSharesArg.includes("wstETH"));
+    assert.ok(!minSharesArg.includes("WETH"));
+    assert.ok(!minSharesArg.includes("wei"));
+    assert.equal(stripTags(extractDefinitionHtml(html, "amount0")), "6249050000000000000");
+    assert.equal(stripTags(extractDefinitionHtml(html, "amount1")), "5179050000000000000");
+  }
+});
+
+test("RailMapView SSR keeps BeefyClmVault.withdraw minAmount0/minAmount1 raw while formatting shares as mooAeroCLM", () => {
+  const mooAeroClm = "8453:0x1C7877051af66a0BC519f1245Eb1FaCFdB2F2A41";
+  const dag = normalizeRailDag({
+    plan_id: "0xrail-beefy-withdraw",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Exit Beefy CLM Vault",
+          kind: "withdraw",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [
+            {
+              asset: mooAeroClm,
+              amount_raw: "11428100000000000000",
+              display: "11.428100 mooAeroCLM",
+            },
+          ],
+          token_out: [],
+          abi_call:
+            "BeefyClmVault.withdraw(shares: 11428100000000000000, minAmount0: 6249050000000000000, minAmount1: 5179050000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(dag);
+
+  const html = renderRailMapHtml(dag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(html, "shares")),
+    "11.4281 mooAeroCLM 11428100000000000000 wei",
+  );
+
+  const minAmount0Arg = stripTags(extractDefinitionHtml(html, "min<wbr/>Amount0"));
+  assert.equal(minAmount0Arg, "6249050000000000000");
+  assert.ok(!minAmount0Arg.includes("mooAeroCLM"));
+  assert.ok(!minAmount0Arg.includes("wei"));
+
+  const minAmount1Arg = stripTags(extractDefinitionHtml(html, "min<wbr/>Amount1"));
+  assert.equal(minAmount1Arg, "5179050000000000000");
+  assert.ok(!minAmount1Arg.includes("mooAeroCLM"));
+  assert.ok(!minAmount1Arg.includes("wei"));
+});
+
+test("RailMapView SSR resolves amount0Min/amount1Min and minAmount0 strictly from explicit slot token/currency args", () => {
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+
+  // 1. amount0Min / amount1Min without token0/token1/currency0/currency1 fail closed to raw
+  const noSlotTokensDag = normalizeRailDag({
+    plan_id: "0xrail-amount-min-raw",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Decrease CLMM liquidity",
+          kind: "withdraw",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseWeth, amount_raw: "1000000000000000000", display: "1.00 WETH" }],
+          token_out: [{ asset: baseUsdc, amount_raw: "3000000000", display: "3000 USDC" }],
+          abi_call:
+            "PositionManager.decreaseLiquidity(amount0Min: 6249050000000000000, amount1Min: 3000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(noSlotTokensDag);
+  const htmlRaw = renderRailMapHtml(noSlotTokensDag);
+  assert.equal(stripTags(extractDefinitionHtml(htmlRaw, "amount0<wbr/>Min")), "6249050000000000000");
+  assert.equal(stripTags(extractDefinitionHtml(htmlRaw, "amount1<wbr/>Min")), "3000000000");
+
+  // 2. minAmount0 / minAmount1 WITH explicit token0 / token1 resolve each slot independently
+  const withTokenSlotsDag = normalizeRailDag({
+    plan_id: "0xrail-min-amount-with-token0",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Remove liquidity with explicit pair tokens",
+          kind: "withdraw",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          abi_call:
+            "Router.removeLiquidity(token0: 0x4200000000000000000000000000000000000006, token1: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, minAmount0: 1000000000000000000, minAmount1: 3000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(withTokenSlotsDag);
+  const htmlSlots = renderRailMapHtml(withTokenSlotsDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(htmlSlots, "min<wbr/>Amount0")),
+    "1.00 WETH 1000000000000000000 wei",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(htmlSlots, "min<wbr/>Amount1")),
+    "3,000.00 USDC 3000000000 base units",
+  );
+
+  // 3. amount0Min / amount1Min with explicit currency0 / currency1 (Uniswap v4)
+  const withCurrencySlotsDag = normalizeRailDag({
+    plan_id: "0xrail-currency-slots",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Uniswap v4 modify liquidity",
+          kind: "withdraw",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          abi_call:
+            "PoolModify.remove(currency0: 0x4200000000000000000000000000000000000006, currency1: 0x1111111111111111111111111111111111111111, amount0Min: 2500000000000000000, amount1Min: 4000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(withCurrencySlotsDag);
+  const htmlCurrency = renderRailMapHtml(withCurrencySlotsDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(htmlCurrency, "amount0<wbr/>Min")),
+    "2.50 WETH 2500000000000000000 wei",
+  );
+  assert.equal(stripTags(extractDefinitionHtml(htmlCurrency, "amount1<wbr/>Min")), "4000000000");
+});
+
+test("RailMapView SSR fails closed to raw when explicitTokenOutAssets or explicitTokenInAssets has multiple assets", () => {
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+
+  const multiAssetDag = normalizeRailDag({
+    plan_id: "0xrail-multi-asset-fail-closed",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Multi-asset vault rebalance",
+          kind: "deposit",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [
+            { asset: baseWeth, amount_raw: "1000000000000000000", display: "1.00 WETH" },
+            { asset: baseUsdc, amount_raw: "3000000000", display: "3,000.00 USDC" },
+          ],
+          token_out: [
+            { asset: baseWeth, amount_raw: "500000000000000000", display: "0.50 WETH" },
+            { asset: baseUsdc, amount_raw: "1500000000", display: "1,500.00 USDC" },
+          ],
+          abi_call:
+            "MultiVault.rebalance(amount: 1000000000000000000, minOut: 1500000000, minShares: 11428100000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(multiAssetDag);
+  assert.equal(multiAssetDag.nodes[0]?.explicitTokenInAssets?.length, 2);
+  assert.equal(multiAssetDag.nodes[0]?.explicitTokenOutAssets?.length, 2);
+
+  const html = renderRailMapHtml(multiAssetDag);
+  assert.equal(stripTags(extractDefinitionHtml(html, "amount")), "1000000000000000000");
+  assert.equal(stripTags(extractDefinitionHtml(html, "minOut")), "1500000000");
+  assert.equal(stripTags(extractDefinitionHtml(html, "minShares")), "11428100000000000000");
+});
+
+test("RailMapView SSR never borrows upstream edge asset for input args when node token_in is empty", () => {
+  const baseWstEth = "8453:0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452";
+  const dag = normalizeRailDag({
+    plan_id: "0xrail-edge-in-isolated",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Upstream step",
+          kind: "deposit",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [{ asset: baseWstEth, amount_raw: "11428100000000000000", display: "11.4281 wstETH" }],
+        },
+        {
+          idx: 1,
+          label: "Downstream vault with empty token_in",
+          kind: "withdraw",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "live",
+          token_in: [],
+          token_out: [],
+          abi_call: "Vault.redeem(shares: 11428100000000000000, amountIn: 11428100000000000000)",
+        },
+      ],
+      edges: [
+        {
+          from: 0,
+          to: 1,
+          kind: "runtime_binding",
+          asset: baseWstEth,
+          amount_raw: "11428100000000000000",
+        },
+      ],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(dag);
+  assert.deepEqual(dag.nodes[1]?.explicitTokenInAssets, []);
+
+  const html = renderRailMapHtml(dag);
+  assert.equal(stripTags(extractDefinitionHtml(html, "shares")), "11428100000000000000");
+  assert.equal(stripTags(extractDefinitionHtml(html, "amountIn")), "11428100000000000000");
+});

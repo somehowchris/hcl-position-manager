@@ -261,6 +261,11 @@ test("normalizeRailDag keeps outgoingEdge fallback for nodes without min_amount_
   assert.equal(dag.nodes[0]?.minAmountOutRaw, null);
   assert.equal(dag.nodes[0]?.minAmountOutAsset, null);
   assert.equal(dag.nodes[0]?.tokenOut, "2,900.00 USDC");
+  assert.deepEqual(dag.nodes[0]?.explicitTokenInAssets, []);
+  assert.deepEqual(dag.nodes[0]?.explicitTokenOutAssets, []);
+  assert.equal(dag.nodes[1]?.tokenIn, "2,900.00 USDC");
+  assert.deepEqual(dag.nodes[1]?.explicitTokenInAssets, []);
+  assert.deepEqual(dag.nodes[1]?.explicitTokenOutAssets, []);
 });
 
 test("normalizeRailDag preserves distinct tokenOut and minAmountOut, tiny, display-only, and full-width 2^128 floors", () => {

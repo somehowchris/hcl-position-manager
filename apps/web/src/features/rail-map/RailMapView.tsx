@@ -153,6 +153,7 @@ function softBreakLabel(label: string): React.ReactNode {
 
 const KNOWN_TOKEN_DECIMALS: Readonly<Record<string, number>> = {
   USDC: 6,
+  "USDC.E": 6,
   USDBC: 6,
   USDT: 6,
   EURC: 6,
@@ -183,15 +184,33 @@ const ZERO_EVM_ADDRESS = "0x0000000000000000000000000000000000000000";
 
 function extractKnownToken(raw: string | null | undefined): { symbol: string; decimals: number } | null {
   if (!raw) return null;
-  const tokens = raw.match(/[A-Za-z][A-Za-z0-9-]{1,18}/g);
-  if (!tokens) return null;
-  for (const tok of tokens) {
-    const decimals = KNOWN_TOKEN_DECIMALS[tok.toUpperCase()];
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const direct = KNOWN_TOKEN_DECIMALS[trimmed.toUpperCase()];
+  if (direct !== undefined) {
+    return { symbol: trimmed, decimals: direct };
+  }
+  const chainTagged =
+    /^([A-Za-z][A-Za-z0-9.-]{1,18})_(?:MAINNET|ETHEREUM|ETH|BASE|OPTIMISM|OP|ARBITRUM|ARB)$/i.exec(
+      trimmed,
+    );
+  if (chainTagged && chainTagged[1]) {
+    const decimals = KNOWN_TOKEN_DECIMALS[chainTagged[1].toUpperCase()];
     if (decimals !== undefined) {
-      return { symbol: tok, decimals };
+      return { symbol: chainTagged[1], decimals };
     }
   }
   return null;
+}
+
+function resolveUniqueExplicitAsset(
+  assets: readonly string[] | undefined,
+): { symbol: string; decimals: number } | null {
+  if (!assets || assets.length !== 1) return null;
+  const onlyAsset = assets[0];
+  if (!onlyAsset) return null;
+  const meta = assetLabelFromId(onlyAsset);
+  return meta.decimals !== null ? { symbol: meta.symbol, decimals: meta.decimals } : null;
 }
 
 function resolveTokenHintFromArg(
@@ -216,7 +235,8 @@ function resolveTokenHintFromArg(
       ? { known: { symbol: meta.symbol, decimals: meta.decimals }, explicitUnknown: false }
       : { known: null, explicitUnknown: true };
   }
-  return { known: extractKnownToken(trimmed), explicitUnknown: false };
+  const known = extractKnownToken(trimmed);
+  return known ? { known, explicitUnknown: false } : { known: null, explicitUnknown: true };
 }
 
 function isFullEvmAddress(raw: string): boolean {
@@ -785,126 +805,127 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
       const lowerKey = (key ?? "").toLowerCase();
       const isAmountKey =
-        /(amount|qty|value|minout|min_out|minpyout|min_py_out|minreceived|min_received|shares|deposit|assets|principal)/.test(
+        /(amount|qty|value|min_?out|min_?[a-z]*_?out|min_?received|min_?return|shares|deposit|assets|principal)/.test(
           lowerKey,
-        ) && !/(chain|deadline|timestamp|nonce|fee|bps|index|id)/.test(lowerKey);
+        ) &&
+        !/(chain|deadline|timestamp|nonce|fee|bps|index|id|tick|price|rate|ratio|sqrt|delay|duration|gas|block|liquidity|slippage)/.test(
+          lowerKey,
+        );
 
       if (isAmountKey && /^\d{5,}$/.test(trimmed)) {
-        const indexedAmountMatch = /^amount_?(\d+)/.exec(lowerKey);
-        const isOutKey =
-          lowerKey.includes("output") ||
-          lowerKey.includes("minout") ||
-          lowerKey.includes("min_out") ||
-          lowerKey.includes("minpyout") ||
-          lowerKey.includes("min_py_out") ||
-          lowerKey.includes("amountout") ||
-          lowerKey.includes("amount_out") ||
-          lowerKey.includes("minshares") ||
-          lowerKey.includes("min_shares") ||
-          lowerKey.includes("sharesout") ||
-          lowerKey.includes("shares_out") ||
-          lowerKey.includes("minreceived") ||
-          lowerKey.includes("min_received") ||
-          lowerKey.includes("minassets") ||
-          lowerKey.includes("min_assets");
+        const destChainArg =
+          argLookup.get("destinationchainid") ??
+          argLookup.get("destination_chain_id") ??
+          argLookup.get("destchainid") ??
+          argLookup.get("dest_chain_id") ??
+          argLookup.get("dstchainid") ??
+          argLookup.get("dst_chain_id");
+        const outChain = destChainArg?.trim() || selectedNode.chain;
+
+        // Rule A: Indexed multi-asset keys (`amount0`, `minAmount0`, `amount0Min`, `amount0Desired`,
+        // `min_amount_0`, `assets0`, `shares0`, `minOut0`, `token0Amount`, ...). Checked BEFORE
+        // output/input rules. Resolve strictly from matching `token{slot}` / `asset{slot}` /
+        // `currency{slot}` arg; any other numbered amount key also fails closed to raw integer.
+        const indexedAmountMatch =
+          /^(?:(?:min|max)_?)?(?:(?:input|output|in|out)_?)?(?:amount|asset|share|output|input|out|in)s?(?:_?(?:in|out))?_?(\d+)(?:_?(?:in|out|min|max|desired|delta|received))?(?:_?(?:min|max))?$/.exec(
+            lowerKey,
+          ) ??
+          /^(?:min_?|max_?)?(?:token|asset|currency)_?(\d+)_?(?:min_?|max_?)?(?:amount|out|in|min|max|desired|delta|qty)(?:_?(?:in|out|min|max))?$/.exec(
+            lowerKey,
+          );
+
         const isInKey =
           lowerKey.includes("input") ||
           lowerKey.includes("amountin") ||
           lowerKey.includes("amount_in") ||
           lowerKey.includes("inamount") ||
-          lowerKey.includes("in_amount");
+          lowerKey.includes("in_amount") ||
+          /(?:^|_)in$/.test(lowerKey);
+
+        const isOutKey =
+          !isInKey &&
+          (lowerKey.includes("output") ||
+            lowerKey.includes("minout") ||
+            lowerKey.includes("min_out") ||
+            lowerKey.includes("amountout") ||
+            lowerKey.includes("amount_out") ||
+            lowerKey.includes("outamount") ||
+            lowerKey.includes("out_amount") ||
+            lowerKey.includes("minshares") ||
+            lowerKey.includes("min_shares") ||
+            lowerKey.includes("sharesout") ||
+            lowerKey.includes("shares_out") ||
+            lowerKey.includes("minreceived") ||
+            lowerKey.includes("min_received") ||
+            lowerKey.includes("minpyout") ||
+            lowerKey.includes("min_py_out") ||
+            lowerKey.includes("minassets") ||
+            lowerKey.includes("min_assets") ||
+            lowerKey.endsWith("out") ||
+            lowerKey.startsWith("min"));
 
         let inferred: { symbol: string; decimals: number } | null = null;
 
         if (indexedAmountMatch) {
-          // Indexed pool leg (`amount0`, `amount1`, `amount0Desired`, ...): resolve strictly from
-          // the matching `token{slot}` / `asset{slot}` arg; never apply a single flow token to both legs.
           const slot = indexedAmountMatch[1];
+          const slotChain = lowerKey.includes("out") ? outChain : selectedNode.chain;
           const indexedTokenHint = resolveTokenHintFromArg(
             argLookup.get(`token${slot}`) ??
               argLookup.get(`token_${slot}`) ??
               argLookup.get(`asset${slot}`) ??
-              argLookup.get(`asset_${slot}`),
-            selectedNode.chain,
+              argLookup.get(`asset_${slot}`) ??
+              argLookup.get(`currency${slot}`) ??
+              argLookup.get(`currency_${slot}`),
+            slotChain,
           );
           if (!indexedTokenHint.explicitUnknown) {
             inferred = indexedTokenHint.known;
           }
+        } else if (/\d/.test(lowerKey)) {
+          // Any other numbered amount key (e.g. `leg0Amount`, `hop1MinOut`) fails closed to raw.
+          inferred = null;
         } else if (isOutKey) {
-          // Resolve verified output-asset metadata strictly from output-side sources.
-          // Never fall back to `tokenIn` or guess 18 decimals when output metadata is unknown.
-          if (selectedNode.minAmountOutAsset) {
-            const outMeta = assetLabelFromId(selectedNode.minAmountOutAsset);
-            if (outMeta.decimals !== null) {
-              inferred = { symbol: outMeta.symbol, decimals: outMeta.decimals };
-            }
-          } else {
-            const destChainArg =
-              argLookup.get("destinationchainid") ??
-              argLookup.get("destination_chain_id") ??
-              argLookup.get("destchainid") ??
-              argLookup.get("dest_chain_id") ??
-              argLookup.get("dstchainid") ??
-              argLookup.get("dst_chain_id");
-            const outChain = destChainArg?.trim() || selectedNode.chain;
-            const outArgHint = resolveTokenHintFromArg(
-              argLookup.get("outputtoken") ??
-                argLookup.get("tokenout") ??
-                argLookup.get("output_token") ??
-                argLookup.get("token_out"),
-              outChain,
-            );
-            const hasUnknownOutFlow =
-              Boolean(selectedNode.tokenOut?.includes(" raw ")) ||
-              Boolean(selectedNode.minAmountOut?.includes(" raw "));
-            if (!outArgHint.explicitUnknown) {
-              inferred =
-                outArgHint.known ??
-                (hasUnknownOutFlow
-                  ? null
-                  : (extractKnownToken(selectedNode.tokenOut) ??
-                    extractKnownToken(selectedNode.minAmountOut)));
-            }
-          }
-        } else if (isInKey) {
-          // Explicitly input-side key: resolve strictly from input-side sources,
-          // never borrowing `tokenOut` / `minAmountOut` or guessing 18 decimals.
-          const inArgHint = resolveTokenHintFromArg(
-            argLookup.get("inputtoken") ??
-              argLookup.get("tokenin") ??
-              argLookup.get("input_token") ??
-              argLookup.get("token_in"),
-            selectedNode.chain,
+          // Rule B: Explicitly output-side and non-indexed `min*` floor keys.
+          // Resolve strictly from explicit output token arg, `minAmountOutAsset`, or a unique
+          // explicit `rec.token_out` asset — NEVER from downstream edges, `tokenIn`, or guesses.
+          const outArgHint = resolveTokenHintFromArg(
+            argLookup.get("outputtoken") ??
+              argLookup.get("tokenout") ??
+              argLookup.get("output_token") ??
+              argLookup.get("token_out"),
+            outChain,
           );
-          if (!inArgHint.explicitUnknown) {
-            const hasUnknownInFlow = Boolean(selectedNode.tokenIn?.includes(" raw "));
-            inferred =
-              inArgHint.known ?? (hasUnknownInFlow ? null : extractKnownToken(selectedNode.tokenIn));
+          if (outArgHint.known) {
+            inferred = outArgHint.known;
+          } else if (!outArgHint.explicitUnknown) {
+            if (selectedNode.minAmountOutAsset) {
+              const outMeta = assetLabelFromId(selectedNode.minAmountOutAsset);
+              if (outMeta.decimals !== null) {
+                inferred = { symbol: outMeta.symbol, decimals: outMeta.decimals };
+              }
+            } else {
+              inferred = resolveUniqueExplicitAsset(selectedNode.explicitTokenOutAssets);
+            }
           }
         } else {
+          // Rule C: Explicitly input-side and non-indexed generic amount keys (`shares`, `deposit`,
+          // `assets`, `principal`, `amount`, `value`, `inputAmount`, `amountIn`, ...).
+          // Resolve strictly from explicit input token arg or a unique explicit `rec.token_in`
+          // asset — NEVER from `tokenOut`, edges, or 18-decimal heuristics.
           const inArgHint = resolveTokenHintFromArg(
             argLookup.get("inputtoken") ??
               argLookup.get("tokenin") ??
               argLookup.get("input_token") ??
-              argLookup.get("token_in"),
+              argLookup.get("token_in") ??
+              argLookup.get("asset") ??
+              argLookup.get("token"),
             selectedNode.chain,
           );
-          const hasUnknownFlowAsset =
-            inArgHint.explicitUnknown ||
-            Boolean(selectedNode.tokenIn?.includes(" raw ")) ||
-            Boolean(selectedNode.tokenOut?.includes(" raw ")) ||
-            Boolean(selectedNode.minAmountOut?.includes(" raw "));
-          const tokenHint = inArgHint.explicitUnknown
-            ? null
-            : (inArgHint.known ??
-              (hasUnknownFlowAsset
-                ? null
-                : (extractKnownToken(selectedNode.tokenIn) ??
-                  extractKnownToken(selectedNode.tokenOut) ??
-                  extractKnownToken(selectedNode.minAmountOut))));
-          inferred =
-            tokenHint ??
-            (!hasUnknownFlowAsset && trimmed.length >= 16 ? { symbol: "", decimals: 18 } : null);
+          if (inArgHint.known) {
+            inferred = inArgHint.known;
+          } else if (!inArgHint.explicitUnknown) {
+            inferred = resolveUniqueExplicitAsset(selectedNode.explicitTokenInAssets);
+          }
         }
 
         if (
