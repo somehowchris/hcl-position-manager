@@ -198,6 +198,7 @@ const CANONICAL_WRAPPED_NATIVE_BY_CHAIN: Readonly<Record<string, string>> = {
 
 const ACROSS_V3_CONTRACT_NAMES = new Set([
   "acrossv3spokepool",
+  "acrossv3 spokepool",
   "acrossspokepool",
   "spokepool",
   "spokepoolv3",
@@ -217,7 +218,10 @@ function isAcrossV3SpokePoolDeposit(
   if (normalizedProtocol && !ACROSS_V3_PROTOCOLS.has(normalizedProtocol)) {
     return false;
   }
-  const cleanedFn = fn.trim().replace(/\{value:\s*\d+\}\s*$/i, "").trim();
+  const cleanedFn = fn
+    .trim()
+    .replace(/\s*\{value:\s*[0-9]+(?:\.[0-9]+)?(?:\s+[A-Za-z0-9]+)?\s*\}\s*$/i, "")
+    .trim();
   const dotParts = cleanedFn.split(".");
   if (dotParts.length !== 2) {
     return false;
@@ -227,54 +231,195 @@ function isAcrossV3SpokePoolDeposit(
   return ACROSS_V3_CONTRACT_NAMES.has(fnContract) && ACROSS_V3_METHODS.has(fnMethod);
 }
 
-// Linear-time compact direction matchers (no nested quantifiers) covering pinned ABI
-// lowercase/compound forms (Pendle `mintokenout`/`amounttokenout`/`minsyout`/`minptout`/
-// `minytout`/`minpyout`/`minlpout`/`nettokenout`/`netsyout`/`nettokenin`, Uniswap/Balancer
-// `amountoutminimum`/`minamountout`/`maxamountin`/`bptamountout`, etc.) while excluding bare
-// address keys (`tokenout`/`tokenin`) and unrecognized compounds (`exoticamountout`/`minfoobar`).
-const COMPACT_OUT_ARG_RE =
-  /^(?:(?:exact|min|minimum|max|maximum|net|desired|expected|total|actual|required|updated)(?:(?:out|output)(?:amount|assets?|shares?|qty)?|(?:amount|assets?|shares?|qty|bpt|tokens?|sy|pt|yt|py|lp|underlying|coins?)?(?:amount|tokens?|sy|pt|yt|py|lp|assets?|shares?)?(?:out|output))|(?:out|output)(?:amount|assets?|shares?|qty)|(?:amount|assets?|shares?|qty|(?:bpt|tokens?|sy|pt|yt|py|lp|underlying|coins?)amount)(?:amount|tokens?|sy|pt|yt|py|lp|assets?|shares?)?(?:out|output))(?:(?:min|minimum|max|maximum|desired|received|delta|raw)?\d*|\d+(?:min|minimum|max|maximum|desired|received|delta|raw)?)$/;
+type PendleTokenRole = "sy" | "pt" | "yt" | "py" | "lp";
 
-const COMPACT_IN_ARG_RE =
-  /^(?:(?:exact|min|minimum|max|maximum|net|desired|expected|total|actual|required)(?:(?:in|input)(?:amount|assets?|shares?|qty)?|(?:amount|assets?|shares?|qty|bpt|tokens?|sy|pt|yt|py|lp|underlying|coins?)(?:amount|tokens?|sy|pt|yt|py|lp|assets?|shares?)?(?:in|input))|(?:in|input)(?:amount|assets?|shares?|qty)|(?:amount|assets?|shares?|qty|(?:bpt|tokens?|sy|pt|yt|py|lp|underlying|coins?)amount)(?:amount|tokens?|sy|pt|yt|py|lp|assets?|shares?)?(?:in|input))(?:(?:min|minimum|max|maximum|desired|requested|delta|raw)?\d*|\d+(?:min|minimum|max|maximum|desired|requested|delta|raw)?)$/;
+/**
+ * Exact closed set of generic swap/bridge/vault output amount keys (normalized by lowercasing
+ * and stripping `_`). Any key outside these closed sets and anchored indexed-slot matchers
+ * fails closed to raw integer display.
+ */
+const EXPLICIT_GENERIC_OUT_KEYS = new Set([
+  "outputamount",
+  "amountout",
+  "outamount",
+  "minout",
+  "minoutput",
+  "minamountout",
+  "amountoutmin",
+  "amountoutminimum",
+  "minimumamountout",
+  "minoutputamount",
+  "outputamountmin",
+  "minreceived",
+  "minreturn",
+  "minreturnamount",
+  "minshares",
+  "minsharesout",
+  "sharesout",
+  "minassets",
+  "assetsout",
+  "minassetsout",
+  "exactamountout",
+  "expectedamountout",
+  "netamountout",
+  "tokenoutamount",
+  "amounttokenout",
+  "mintokenout",
+  "nettokenout",
+]);
 
-const COMPACT_AMBIGUOUS_DIR_RE =
-  /^(?:exact|min|minimum|max|maximum|net|desired|expected|total|actual|required)?(?:amount|assets?|shares?|qty|bpt|tokens?|sy|pt|yt|py|lp|underlying|coins?)?(?:(?:in|input)(?:out|output)|(?:out|output)(?:in|input))(?:amount|assets?|shares?|qty|min|minimum|max|maximum)?\d*$/;
+/**
+ * Exact closed map of role-specific Pendle/LP output amount keys (normalized `compactKey` ->
+ * Pendle role). These keys resolve ONLY against a matching role-specific token arg
+ * (`pt`/`sy`/`yt`/`py`/`lp`/`market`) and NEVER borrow generic `tokenOut`/`outputToken`.
+ */
+const ROLE_SPECIFIC_OUT_ROLE: ReadonlyMap<string, PendleTokenRole> = new Map([
+  ["minsyout", "sy"],
+  ["netsyout", "sy"],
+  ["amountsyout", "sy"],
+  ["minptout", "pt"],
+  ["netptout", "pt"],
+  ["amountptout", "pt"],
+  ["minytout", "yt"],
+  ["netytout", "yt"],
+  ["amountytout", "yt"],
+  ["minpyout", "py"],
+  ["netpyout", "py"],
+  ["amountpyout", "py"],
+  ["minlpout", "lp"],
+  ["netlpout", "lp"],
+  ["amountlpout", "lp"],
+]);
 
-const EXPLICIT_MIN_FLOOR_OUT_RE =
-  /^(?:(?:min|minimum)_?(?:shares|issued_?shares|assets?|received|return|amount|amount_?ld|mint_?amount|redeem_?amount|qty|quantity|py)|amount_?minimum)$/;
+/**
+ * Exact closed map of role-specific Pendle/LP input amount keys. Mirrors `ROLE_SPECIFIC_OUT_ROLE`
+ * so multi-input Pendle calls never borrow generic `tokenIn`/`inputToken` for `netPtIn`/`netLpIn`.
+ */
+const ROLE_SPECIFIC_IN_ROLE: ReadonlyMap<string, PendleTokenRole> = new Map([
+  ["netsyin", "sy"],
+  ["netptin", "pt"],
+  ["netytin", "yt"],
+  ["netpyin", "py"],
+  ["netlpin", "lp"],
+]);
 
-const DIRECTIONAL_IN_FOLLOW_RE =
-  /^(?:amount|assets?|shares?|qty|min|minimum|max|maximum|desired|requested|received|delta|raw|out|output|\d+)$/;
-
-const EXPLICIT_GENERIC_INPUT_KEYS = new Set([
+/**
+ * Exact closed set of input / generic single-asset amount keys (normalized `compactKey`).
+ */
+const EXPLICIT_IN_KEYS = new Set([
+  "inputamount",
+  "amountin",
+  "inamount",
+  "exactamountin",
+  "maxamountin",
+  "amountinmax",
+  "amountinmaximum",
+  "maximumamountin",
+  "netamountin",
+  "nettokenin",
+  "tokeninamount",
+  "amounttokenin",
   "amount",
   "value",
   "shares",
   "assets",
-  "asset_amount",
   "assetamount",
   "deposit",
-  "deposit_amount",
   "depositamount",
   "principal",
   "qty",
   "quantity",
   "netamount",
-  "net_amount",
   "repayamount",
-  "repay_amount",
   "borrowamount",
-  "borrow_amount",
   "withdrawamount",
-  "withdraw_amount",
   "stakeamount",
-  "stake_amount",
-  "amounttokentodeposit",
-  "amount_token_to_deposit",
-  "amountsharestoredeem",
-  "amount_shares_to_redeem",
 ]);
+
+function lookupRoleTokenArg(
+  argLookup: ReadonlyMap<string, string>,
+  role: PendleTokenRole,
+): string | undefined {
+  switch (role) {
+    case "pt":
+      return argLookup.get("pt") ?? argLookup.get("pttoken") ?? argLookup.get("pt_token");
+    case "sy":
+      return argLookup.get("sy") ?? argLookup.get("sytoken") ?? argLookup.get("sy_token");
+    case "yt":
+      return argLookup.get("yt") ?? argLookup.get("yttoken") ?? argLookup.get("yt_token");
+    case "py":
+      return argLookup.get("py") ?? argLookup.get("pytoken") ?? argLookup.get("py_token");
+    case "lp":
+      return (
+        argLookup.get("lp") ??
+        argLookup.get("lptoken") ??
+        argLookup.get("lp_token") ??
+        argLookup.get("market")
+      );
+  }
+}
+
+/**
+ * Anchored full-key matcher for indexed slot amount keys (`amount0`, `minAmount0`, `amount0Min`,
+ * `amount0Desired`, `amountOut0`, `amountIn1`, `minOut0`, `token0Amount`, `token0Out`, ...).
+ * Returns `{ slot, isOut }` or `null`; any ambiguous/unrecognized numbered key returns `null`.
+ */
+function matchIndexedAmountKey(
+  compactKey: string,
+): { readonly slot: string; readonly isOut: boolean } | null {
+  if (!/\d/.test(compactKey)) {
+    return null;
+  }
+
+  // Explicitly output-indexed slot keys (`amountout0`, `minout0`, `minamountout0`, `amountoutmin0`,
+  // `amount0out`, `token0out`, `token0amountout`). Never matches combined `in`+`out` keys.
+  const outPrefixMatch =
+    /^(?:(?:min|minimum|exact|expected|net|desired)?(?:amounts?|assets|shares)(?:out|output)(?:min|minimum)?|(?:min|minimum|exact|expected|net|desired)(?:out|output)(?:amounts?|assets|shares)?(?:min|minimum)?|(?:out|output)(?:amounts?|assets|shares)(?:min|minimum)?)(\d+)(?:min|minimum)?$/.exec(
+      compactKey,
+    );
+  if (outPrefixMatch?.[1]) {
+    return { slot: outPrefixMatch[1], isOut: true };
+  }
+  const outSuffixMatch =
+    /^(?:(?:min|minimum|exact|expected|net|desired)?(?:amounts?|assets|shares)|(?:token|asset|currency))(\d+)(?:min|minimum)?(?:amounts?|qty)?(?:out|output)(?:min|minimum)?$/.exec(
+      compactKey,
+    );
+  if (outSuffixMatch?.[1]) {
+    return { slot: outSuffixMatch[1], isOut: true };
+  }
+
+  // Explicitly input-indexed slot keys (`amountin0`, `maxamountin0`, `amountinmax0`, `inamount0`,
+  // `inputamount0`, `amount0in`, `token0in`, `token0amountin`).
+  const inPrefixMatch =
+    /^(?:(?:max|maximum|exact|net|desired)?(?:amounts?|assets|shares)(?:in|input)(?:max|maximum)?|(?:max|maximum|exact|net|desired)(?:in|input)(?:amounts?|assets|shares)?(?:max|maximum)?|(?:in|input)(?:amounts?|assets|shares)(?:max|maximum)?)(\d+)(?:max|maximum)?$/.exec(
+      compactKey,
+    );
+  if (inPrefixMatch?.[1]) {
+    return { slot: inPrefixMatch[1], isOut: false };
+  }
+  const inSuffixMatch =
+    /^(?:(?:max|maximum|exact|net|desired)?(?:amounts?|assets|shares)|(?:token|asset|currency))(\d+)(?:max|maximum)?(?:amounts?|qty)?(?:in|input)(?:max|maximum)?$/.exec(
+      compactKey,
+    );
+  if (inSuffixMatch?.[1]) {
+    return { slot: inSuffixMatch[1], isOut: false };
+  }
+
+  // Direction-neutral indexed pair/slot keys (`amount0`, `minamount0`, `amount0min`,
+  // `amount0desired`, `assets0`, `shares0`, `token0amount`, `token0minamount`).
+  const neutralMatch =
+    /^(?:(?:min|minimum|max|maximum)?(?:amounts?|assets|shares))(\d+)(?:min|minimum|max|maximum|desired|delta|received)?$/.exec(
+      compactKey,
+    ) ??
+    /^(?:token|asset|currency)(\d+)(?:min|minimum|max|maximum)?(?:amounts?|qty|desired)(?:min|minimum|max|maximum)?$/.exec(
+      compactKey,
+    );
+  if (neutralMatch?.[1]) {
+    return { slot: neutralMatch[1], isOut: false };
+  }
+
+  return null;
+}
 
 interface TokenMeta {
   readonly symbol: string;
@@ -306,17 +451,6 @@ function assetsMatch(assetA: string, assetB: string): boolean {
     return normA === normB;
   }
   return assetA.trim().toLowerCase() === assetB.trim().toLowerCase();
-}
-
-function tokenizeArgName(key: string): readonly string[] {
-  return key
-    .replace(/([a-z])([A-Z])/g, "$1_$2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
-    .replace(/([a-zA-Z])(\d)/g, "$1_$2")
-    .replace(/(\d)([a-zA-Z])/g, "$1_$2")
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
 }
 
 function resolveTokenHintFromArg(argVal: string | undefined, expectedChain: string): TokenArgHint {
@@ -1176,7 +1310,14 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
     const argLookup = new Map<string, string>();
     for (const a of parts.args) {
-      if (a.key) argLookup.set(a.key.toLowerCase(), a.value);
+      if (a.key) {
+        const lower = a.key.toLowerCase();
+        argLookup.set(lower, a.value);
+        const stripped = lower.replace(/^_+/, "");
+        if (stripped && !argLookup.has(stripped)) {
+          argLookup.set(stripped, a.value);
+        }
+      }
     }
 
     const isAcrossV3Call = isAcrossV3SpokePoolDeposit(
@@ -1192,22 +1333,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         return { detail: <AddressChip address={toChecksumAddress(trimmed)} />, mono: false };
       }
 
-      const lowerKey = (key ?? "").toLowerCase();
-      const cleanLowerKey = lowerKey.replace(/^_+/, "");
-      const isAmountKey =
-        (/(amount|qty|quantity|value|min_?out|min_?[a-z_]*_?out|(?:min|minimum)_?(?:received|return|shares|assets)|shares|deposit|assets|principal)/.test(
-          cleanLowerKey,
-        ) ||
-          COMPACT_OUT_ARG_RE.test(cleanLowerKey) ||
-          COMPACT_IN_ARG_RE.test(cleanLowerKey) ||
-          /^(?:exact|min|minimum|max|maximum|net|desired|expected|total|actual|required)(?:_?(?:tokens?|sy|pt|yt|py|lp|bpt|underlying|coins?))?_?(?:out|output|in|input)$/.test(
-            cleanLowerKey,
-          )) &&
-        !/(chain|deadline|timestamp|nonce|fee|bps|index|id|tick|price|rate|ratio|sqrt|delay|duration|gas|block|liquidity|slippage)/.test(
-          cleanLowerKey,
-        );
+      const lowerKey = (key ?? "").trim().toLowerCase();
+      const compactKey = lowerKey.replace(/_/g, "");
 
-      if (isAmountKey && /^\d{5,}$/.test(trimmed)) {
+      if (compactKey && /^\d{5,}$/.test(trimmed)) {
         const destChainArg =
           argLookup.get("destinationchainid") ??
           argLookup.get("destination_chain_id") ??
@@ -1225,65 +1354,19 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         const explicitDestChainKey = explicitDestChain ? normalizeAssetChainKey(explicitDestChain) : null;
         const outChain = explicitDestChain ?? selectedNode.chain;
 
-        // Rule A: Indexed multi-asset keys (`amount0`, `minAmount0`, `amount0Min`, `amount0Desired`,
-        // `min_amount_0`, `assets0`, `shares0`, `minOut0`, `amountout0`, `token0Amount`, ...).
-        // Checked BEFORE output/input rules. Resolve strictly from matching `token{slot}` /
-        // `asset{slot}` / `currency{slot}` arg; any other numbered amount key also fails closed to raw integer.
-        const indexedAmountMatch =
-          /^(?:(?:minimum|min|maximum|max)_?)?(?:(?:input|output|in|out)_?)?(?:amount|asset|share|output|input|out|in)s?(?:_?(?:input|output|in|out))?_?(\d+)(?:_?(?:input|output|in|out|minimum|min|maximum|max|desired|delta|received))?(?:_?(?:minimum|min|maximum|max))?$/.exec(
-            cleanLowerKey,
-          ) ??
-          /^(?:(?:minimum|min|maximum|max)_?)?(?:token|asset|currency)_?(\d+)_?(?:(?:minimum|min|maximum|max)_?)?(?:amount|output|input|out|in|minimum|min|maximum|max|desired|delta|qty)(?:_?(?:input|output|in|out|minimum|min|maximum|max))?$/.exec(
-            cleanLowerKey,
-          );
-
-        // Classify direction strictly on camelCase/snake_case word tokens plus bounded compact
-        // compound forms — NEVER substring `.includes("inamount")` / `.includes("in_amount")`
-        // which falsely match inside `minAmountOut` / `min_amount_out`.
-        const tokens = tokenizeArgName(key ?? "");
-        const snakeKey = tokens.join("_");
-        const hasPairLetterSlot =
-          tokens.length >= 2 &&
-          (tokens[tokens.length - 1] === "a" || tokens[tokens.length - 1] === "b");
-        const hasTokenIn = tokens.some(
-          (tok, idx) =>
-            tok === "input" ||
-            (tok === "in" &&
-              (idx === 0 ||
-                idx === tokens.length - 1 ||
-                DIRECTIONAL_IN_FOLLOW_RE.test(tokens[idx + 1] ?? ""))),
-        );
-        const hasIn =
-          hasTokenIn ||
-          COMPACT_IN_ARG_RE.test(cleanLowerKey) ||
-          tokens.some((tok) => COMPACT_IN_ARG_RE.test(tok));
-        const hasOut =
-          tokens.includes("out") ||
-          tokens.includes("output") ||
-          /(?:^|_)(?:out|output)$/.test(cleanLowerKey) ||
-          COMPACT_OUT_ARG_RE.test(cleanLowerKey) ||
-          tokens.some((tok) => COMPACT_OUT_ARG_RE.test(tok));
-        const isAmbiguousDirection =
-          (hasIn && hasOut) ||
-          COMPACT_AMBIGUOUS_DIR_RE.test(cleanLowerKey) ||
-          tokens.some((tok) => COMPACT_AMBIGUOUS_DIR_RE.test(tok));
-        const isOutKey =
-          !hasIn &&
-          (hasOut ||
-            EXPLICIT_MIN_FLOOR_OUT_RE.test(cleanLowerKey) ||
-            EXPLICIT_MIN_FLOOR_OUT_RE.test(snakeKey));
-        const isInKey = !hasOut && hasIn;
-        const isGenericInputKey =
-          EXPLICIT_GENERIC_INPUT_KEYS.has(cleanLowerKey) ||
-          EXPLICIT_GENERIC_INPUT_KEYS.has(snakeKey);
+        const indexedMatch = matchIndexedAmountKey(compactKey);
+        const roleSpecificOutRole = ROLE_SPECIFIC_OUT_ROLE.get(compactKey);
+        const roleSpecificInRole = ROLE_SPECIFIC_IN_ROLE.get(compactKey);
 
         let inferred: TokenMeta | null = null;
 
-        if (isAmbiguousDirection) {
-          inferred = null;
-        } else if (indexedAmountMatch) {
-          const slot = indexedAmountMatch[1];
-          const slotChain = hasOut ? outChain : selectedNode.chain;
+        if (indexedMatch) {
+          // Rule A: Anchored indexed slot keys (`amount0`, `minAmount0`, `amount0Min`,
+          // `amount0Desired`, `amountOut0`, `amountIn1`, `minOut0`, `token0Amount`, `token0Out`, ...).
+          // Resolve strictly from matching `token{slot}` / `asset{slot}` / `currency{slot}` arg;
+          // any other digit-bearing key fails closed to raw integer.
+          const { slot, isOut } = indexedMatch;
+          const slotChain = isOut ? outChain : selectedNode.chain;
           const indexedTokenHint = resolveTokenHintFromArg(
             argLookup.get(`token${slot}`) ??
               argLookup.get(`token_${slot}`) ??
@@ -1296,15 +1379,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           if (!indexedTokenHint.explicitUnknown) {
             inferred = indexedTokenHint.known;
           }
-        } else if (/\d/.test(cleanLowerKey) || hasPairLetterSlot) {
-          // Any other numbered or A/B pair-slot amount key (e.g. `leg0Amount`, `hop1MinOut`,
-          // `amountInA`, `amountOutMinB`) fails closed to raw.
-          inferred = null;
-        } else if (isOutKey) {
-          // Rule B: Explicitly output-side and explicit non-indexed `min*` floor keys.
+        } else if (EXPLICIT_GENERIC_OUT_KEYS.has(compactKey)) {
+          // Rule B1: Exact generic/swap/bridge/vault output keys.
           // Resolve strictly from explicit output token arg agreeing with structured output metadata
-          // (`minAmountOutAsset` / unique `rec.token_out`) — fail closed on chain mismatch, unknown
-          // asset, or any contradiction between ABI token args and structured metadata.
+          // (`minAmountOutAsset` / `explicitTokenOutAssets`). Multi-output calls without
+          // `minAmountOutAsset` require an explicit `outArgHint` matching one of `explicitTokenOutAssets`.
           const outArgHint = resolveTokenHintFromArg(
             argLookup.get("outputtoken") ??
               argLookup.get("tokenout") ??
@@ -1325,12 +1404,42 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             explicitDestChainKey,
             isAcrossV3Call,
           );
-        } else if (isInKey || isGenericInputKey) {
-          // Rule C: Explicitly input-side or explicit single-asset generic input keys ONLY
-          // (`amount`, `value`, `shares`, `assets`, `deposit`, `principal`, `inputAmount`,
-          // `amountIn`, `netTokenIn`, ...). Resolve strictly from explicit input token arg
-          // agreeing with unique `rec.token_in` asset — fail closed on chain mismatch, unknown
-          // asset, or any contradiction.
+        } else if (roleSpecificOutRole !== undefined) {
+          // Rule B2: Exact role-specific Pendle/LP output keys (`minPtOut`, `minPyOut`, `minSyOut`,
+          // `minYtOut`, `minLpOut`, ...). Look ONLY for a matching role-specific token arg —
+          // NEVER borrow generic `tokenOut` / `outputToken` — and on multi-output calls require
+          // that role-specific arg to match one of `explicitTokenOutAssets` rather than falling
+          // back to a scalar `minAmountOutAsset`.
+          const roleOutArgHint = resolveTokenHintFromArg(
+            lookupRoleTokenArg(argLookup, roleSpecificOutRole),
+            outChain,
+          );
+          const hasMultiExplicitOuts = (selectedNode.explicitTokenOutAssets?.length ?? 0) > 1;
+          inferred = resolveConsistentOutputMeta(
+            roleOutArgHint,
+            hasMultiExplicitOuts ? null : selectedNode.minAmountOutAsset,
+            selectedNode.explicitTokenOutAssets,
+            explicitDestChainKey,
+            isAcrossV3Call,
+          );
+        } else if (roleSpecificInRole !== undefined) {
+          // Rule C1: Exact role-specific Pendle/LP input keys (`netPtIn`, `netSyIn`, `netYtIn`,
+          // `netPyIn`, `netLpIn`). Look ONLY for a matching role-specific token arg — NEVER borrow
+          // generic `tokenIn` / `inputToken`.
+          const roleInArgHint = resolveTokenHintFromArg(
+            lookupRoleTokenArg(argLookup, roleSpecificInRole),
+            selectedNode.chain,
+          );
+          inferred = resolveConsistentInputMeta(
+            roleInArgHint,
+            selectedNode.explicitTokenInAssets,
+            sourceChainKey,
+            isAcrossV3Call,
+          );
+        } else if (EXPLICIT_IN_KEYS.has(compactKey)) {
+          // Rule C2: Exact input / generic single-asset keys ONLY (`inputAmount`, `amountIn`,
+          // `netTokenIn`, `amount`, `value`, `shares`, `assets`, `deposit`, `principal`, ...).
+          // Resolve strictly from explicit input token arg agreeing with `explicitTokenInAssets`.
           const inArgHint = resolveTokenHintFromArg(
             argLookup.get("inputtoken") ??
               argLookup.get("tokenin") ??
@@ -1353,8 +1462,9 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             isAcrossV3Call,
           );
         } else {
-          // Structural fail-closed guard: unrecognized compound/unknown amount keys stay raw
-          // rather than silently falling through to Rule C and borrowing the input token.
+          // Closed-set fail-closed guard: EVERY unrecognized key (`inputAmountUSD`, `exoticAmountOut`,
+          // `minFoobar`, `amountInA`, `amountInUSD`, `inputOutputAmount`, `amount_in_out`, ...)
+          // stays strictly raw integer.
           inferred = null;
         }
 
