@@ -206,7 +206,7 @@ hpm check --strict examples/02-aerodrome-cl-autocompound.hcl \
   --var gas_cost_usdc=0.45 --var swap_fee_bps=25
 hpm plan examples/11-multichain-cctp-treasury-bridge.hcl
 
-# Advanced: 4-chain institutional ladder and Mainnet WBTC+ETH Uniswap v4 desk
+# Advanced: 4-chain institutional ladder (6 AsyncBoundary checkpoints) and Mainnet WBTC+ETH Uniswap v4 deleverage guard
 hpm plan examples/13-multichain-4chain-institutional-treasury.hcl
 hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
   --var observed_health_bps=15000

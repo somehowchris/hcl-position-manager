@@ -168,7 +168,7 @@ E3023
 The `examples/` directory ships 14 schema `1.0.0` strategies (`01` through `14`) and 3 compiling schema `2.0.0` desired-state targets (`desired-state/01` through `03`) across Base, Ethereum Mainnet, Arbitrum One, and Optimism. Every strategy pins its protocol modules by exact SHA-256 digest from `protocols/manifest.toml`.
 
 - **Plan-only (`1.0.0`)**: `01`–`05` and `07`–`14` pass `hpm check --strict` and `hpm plan` with live `--var` overrides; their high-level action verbs do not lower to calldata yet.
-- **REVM-simulatable (`1.0.0`)**: example `06` binds concrete ABI `call` blocks and passes offline `hpm simulate` on local REVM with zero RPC.
+- **REVM-simulatable (`1.0.0`)**: example `06` binds concrete ABI `call` blocks (with strict owner-only delivery and a strictly positive pre-fee gas reserve) and passes offline `hpm simulate` on local REVM with zero RPC.
 - **Desired-state (`2.0.0`)**: `desired-state/01`–`03` compile via `hpm_hcl::compile_any` (`desired_v2_examples`), while CLI `hpm check` still targets `1.x` and exits with `E1203`.
 
 | Example | Tier | Chains | Protocols | Mode |
@@ -177,7 +177,7 @@ The `examples/` directory ships 14 schema `1.0.0` strategies (`01` through `14`)
 | 01 Aave v3 USDC lending | Foundations | Base | Aave v3 | Plan |
 | 05 Lido ETH staking | Foundations | Mainnet | Lido, WETH9 | Plan |
 | 06 WETH concrete REVM call | Foundations | Base | WETH9 (`Multicall3`) | REVM simulate |
-| 07 Velodrome v2 stable LP | Foundations | Optimism | Velodrome v2 | Plan |
+| 07 Velodrome v2 LP + gauge | Foundations | Optimism | Velodrome v2 | Plan |
 | 02 Aerodrome CL autocompound | Intermediate | Base | Aerodrome CL | Plan |
 | 03 Stablecoin portfolio | Intermediate | Base | Aero CL, Morpho, Moonwell, Aave v3 | Plan |
 | 08 wstETH Aave borrow carry | Intermediate | Mainnet | Lido, Aave v3 | Plan |
@@ -196,12 +196,14 @@ The `examples/` directory ships 14 schema `1.0.0` strategies (`01` through `14`)
 hpm check --strict examples/04-weth-wrap-minimal.hcl
 hpm simulate examples/06-base-weth-concrete-revm-call.hcl
 
-# Intermediate: negative-carry shutoff (Mainnet) and 3-chain CCTP v2 routing
+# Intermediate: negative-carry shutoff / eMode opt-in (Mainnet) and 3-chain CCTP v2 routing
 hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var weth_borrow_apr_bps=350
+hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var eth_emode_verified=true
 hpm plan examples/11-multichain-cctp-treasury-bridge.hcl
 
-# Advanced: 4-chain institutional ladder (6 AsyncBoundary checkpoints in the default configuration; 5 under compound_mode=highest_apy) and Mainnet BTC+ETH deleverage guard
+# Advanced: 4-chain institutional ladder (6 AsyncBoundary checkpoints under default underweight_rebalance and compound_mode=highest_apy) and Mainnet BTC+ETH deleverage guard
 hpm plan examples/13-multichain-4chain-institutional-treasury.hcl
+hpm plan examples/13-multichain-4chain-institutional-treasury.hcl --var compound_mode=highest_apy
 hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl --var observed_health_bps=15000
 
 # Declarative schema 2.0.0 targets (examples/desired-state/01..03)
