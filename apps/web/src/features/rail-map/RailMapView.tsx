@@ -2143,10 +2143,16 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   // and human-formatted token amounts paired with exact raw wei.
   const loweredCallRows: HairlineRow[] = (() => {
     if (!selectedNode.abiCall) return [];
-    const call = tidyEllipsis(selectedNode.abiCall);
-    const parts = splitDecodedCall(call);
+    const parts = splitDecodedCall(selectedNode.abiCall);
     if (!parts) {
-      return [{ id: "call", term: t("review.hazard.function"), detail: softBreakLabel(call), mono: true }];
+      return [
+        {
+          id: "call",
+          term: t("review.hazard.function"),
+          detail: softBreakLabel(tidyEllipsis(selectedNode.abiCall)),
+          mono: true,
+        },
+      ];
     }
 
     const isAcrossV3Call = isAcrossV3SpokePoolDeposit(
@@ -2183,10 +2189,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         return { expanded: false, extractedToken: false };
       }
       let fieldExtractedToken = false;
-      let hasUnnamedField = false;
+      let hasInvalidField = false;
       permittedFields.forEach((nested, nIdx) => {
-        if (!nested.key) {
-          hasUnnamedField = true;
+        if (!nested.key || (nested.key.includes(".") && !normalizeDottedKey(nested.key))) {
+          hasInvalidField = true;
         }
         const compactNestedKey = (nested.key ?? "").trim().toLowerCase().replace(/_/g, "");
         const allowed = Boolean(nested.key) && PERMIT2_PERMITTED_FIELDS.has(compactNestedKey);
@@ -2200,7 +2206,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           rawOnly: !allowed,
         });
       });
-      if (!fieldExtractedToken || hasUnnamedField) {
+      if (!fieldExtractedToken || hasInvalidField) {
         permit2OpaqueToken = true;
       }
       return { expanded: true, extractedToken: fieldExtractedToken };
@@ -2293,8 +2299,22 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               permit2HasNonBlankCanonicalToken = true;
             }
           }
-        } else if (argIdx === 0 && arg.key === null) {
-          permit2OpaqueToken = true;
+        } else if (arg.key === null) {
+          const trimmedVal = arg.value.trim();
+          const eqIdx = trimmedVal.search(/[=:]/);
+          const lhsFirstSegment =
+            eqIdx > 0
+              ? trimmedVal
+                  .slice(0, eqIdx)
+                  .trim()
+                  .toLowerCase()
+                  .split(/[.\u2026]/)[0]
+                  ?.trim()
+                  .replace(/_/g, "")
+              : "";
+          if (argIdx === 0 || lhsFirstSegment === "permit") {
+            permit2OpaqueToken = true;
+          }
         }
       }
 
@@ -2536,7 +2556,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       const trimmed = rawValue.trim();
       if (rawOnly) {
         return {
-          detail: isFullEvmAddress(trimmed) ? trimmed : softBreakLabel(trimmed),
+          detail: isFullEvmAddress(trimmed) ? trimmed : softBreakLabel(tidyEllipsis(trimmed)),
           mono: true,
         };
       }
@@ -2885,16 +2905,23 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         }
       }
 
-      return { detail: softBreakLabel(trimmed), mono: true };
+      return { detail: softBreakLabel(tidyEllipsis(trimmed)), mono: true };
     };
 
     return [
-      { id: "fn", term: t("review.hazard.function"), detail: softBreakLabel(parts.fn), mono: true },
+      {
+        id: "fn",
+        term: t("review.hazard.function"),
+        detail: softBreakLabel(tidyEllipsis(parts.fn)),
+        mono: true,
+      },
       ...expandedArgs.map((arg, idx) => {
         const formatted = formatArgDetail(arg.semanticKey, arg.value, arg.rawOnly);
         return {
           id: `arg-${idx}`,
-          term: arg.displayKey ? softBreakLabel(arg.displayKey) : `${t("review.hazard.argument")} ${idx + 1}`,
+          term: arg.displayKey
+            ? softBreakLabel(tidyEllipsis(arg.displayKey))
+            : `${t("review.hazard.argument")} ${idx + 1}`,
           detail: formatted.detail,
           mono: formatted.mono,
         };

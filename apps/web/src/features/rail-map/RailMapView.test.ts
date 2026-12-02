@@ -9327,3 +9327,219 @@ test("RailMapView SSR groups output amount aliases per normalized field and requ
     );
   }
 });
+
+test("RailMapView SSR marks malformed dotted keys inside expandPermit2Permitted opaque so Permit2 amounts stay raw (R22 P2 #1)", () => {
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+
+  const failClosedCases = [
+    {
+      id: "flat-permitted-trailing-dot",
+      abiCall:
+        "Permit2.permitTransferFrom(permit.permitted: {token: USDC_BASE, token.: WETH_BASE, amount: 2000000}, transferDetails.requestedAmount: 2000000)",
+    },
+    {
+      id: "nested-permit-permitted-trailing-dot",
+      abiCall:
+        "Permit2.permitTransferFrom(permit: {permitted: {token: USDC_BASE, token.: WETH_BASE, amount: 2000000}}, transferDetails.requestedAmount: 2000000)",
+    },
+    {
+      id: "witness-permitted-double-dot",
+      abiCall:
+        "Permit2.permitWitnessTransferFrom(permit.permitted: {token: USDC_BASE, token..alt: WETH_BASE, amount: 2000000}, transferDetails.requestedAmount: 2000000)",
+    },
+    {
+      id: "nested-permit-permitted-ellipsis-dots",
+      abiCall:
+        "Permit2.permitTransferFrom(permit: {permitted: {token: USDC_BASE, token...: WETH_BASE, amount: 2000000}}, transferDetails.requestedAmount: 2000000)",
+    },
+  ] as const;
+
+  for (const c of failClosedCases) {
+    const dag = normalizeRailDag({
+      plan_id: `0xrail-r22-p2-1-${c.id}`,
+      base_currency: "USDC",
+      async_strategy: "parallel_pre_async",
+      dag: {
+        nodes: [
+          {
+            idx: 0,
+            label: `Permit2 malformed dotted key in permitted (${c.id})`,
+            kind: "approve",
+            chain: "base",
+            wave: 0,
+            stage: "Transaction",
+            state: "ready",
+            token_in: [{ asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+            token_out: [],
+            abi_call: c.abiCall,
+          },
+        ],
+        edges: [],
+        atomic_bundles: [],
+        async_boundaries: [],
+      },
+    });
+    assert.ok(dag);
+    const html = renderRailMapHtml(dag);
+    assert.equal(
+      stripTags(extractDefinitionHtml(html, "permit.<wbr/>permitted.<wbr/>amount")),
+      "2000000",
+      `expected raw permit.permitted.amount for ${c.id}`,
+    );
+    assert.equal(
+      stripTags(extractDefinitionHtml(html, "transfer<wbr/>Details.<wbr/>requested<wbr/>Amount")),
+      "2000000",
+      `expected raw transferDetails.requestedAmount for ${c.id}`,
+    );
+  }
+});
+
+test("RailMapView SSR parses abiCall before tidyEllipsis, flags unnamed permit.* args at any position, and preserves ellipsis typography (R22 P2 #2)", () => {
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+
+  // 1-4. ASCII triple-dot and literal Unicode ellipsis permit.* siblings at argIdx > 0 fail closed to raw
+  const failClosedCases = [
+    {
+      id: "ascii-ellipsis-key-arg1",
+      abiCall:
+        "Permit2.permitTransferFrom(permit.permitted.token: USDC_BASE, permit.permitted...token: WETH_BASE, permit.permitted.amount: 2000000, transferDetails.requestedAmount: 2000000)",
+    },
+    {
+      id: "unicode-ellipsis-key-arg1",
+      abiCall:
+        "Permit2.permitTransferFrom(permit.permitted.token: USDC_BASE, permit.permitted…token: WETH_BASE, permit.permitted.amount: 2000000, transferDetails.requestedAmount: 2000000)",
+    },
+    {
+      id: "unicode-ellipsis-after-permit-arg1",
+      abiCall:
+        "Permit2.permitTransferFrom(permit.permitted.token: USDC_BASE, permit…token: WETH_BASE, permit.permitted.amount: 2000000, transferDetails.requestedAmount: 2000000)",
+    },
+    {
+      id: "witness-unicode-ellipsis-key-arg1",
+      abiCall:
+        "Permit2.permitWitnessTransferFrom(permit.permitted.token: USDC_BASE, _permit.permitted…token: WETH_BASE, permit.permitted.amount: 2000000, transferDetails.requestedAmount: 2000000)",
+    },
+  ] as const;
+
+  for (const c of failClosedCases) {
+    const dag = normalizeRailDag({
+      plan_id: `0xrail-r22-p2-2-${c.id}`,
+      base_currency: "USDC",
+      async_strategy: "parallel_pre_async",
+      dag: {
+        nodes: [
+          {
+            idx: 0,
+            label: `Permit2 ellipsis permit key (${c.id})`,
+            kind: "approve",
+            chain: "base",
+            wave: 0,
+            stage: "Transaction",
+            state: "ready",
+            token_in: [{ asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+            token_out: [],
+            abi_call: c.abiCall,
+          },
+        ],
+        edges: [],
+        atomic_bundles: [],
+        async_boundaries: [],
+      },
+    });
+    assert.ok(dag);
+    const html = renderRailMapHtml(dag);
+    assert.equal(
+      stripTags(extractDefinitionHtml(html, "permit.<wbr/>permitted.<wbr/>amount")),
+      "2000000",
+      `expected raw permit.permitted.amount for ${c.id}`,
+    );
+    assert.equal(
+      stripTags(extractDefinitionHtml(html, "transfer<wbr/>Details.<wbr/>requested<wbr/>Amount")),
+      "2000000",
+      `expected raw transferDetails.requestedAmount for ${c.id}`,
+    );
+    if (c.id === "ascii-ellipsis-key-arg1") {
+      // Term key still renders with true Unicode ellipsis typography
+      assert.equal(
+        stripTags(extractDefinitionHtml(html, "permit.<wbr/>permitted…token")),
+        "WETH_BASE",
+      );
+    }
+  }
+
+  // 5. Render-time tidyEllipsis preserves typography across rawOnly fields, plain args, fn name, and unparseable fallback
+  const typographyDag = normalizeRailDag({
+    plan_id: "0xrail-r22-p2-2-typography",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Permit2 elided address typography",
+          kind: "approve",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+          token_out: [],
+          abi_call:
+            "Permit2.permitTransferFrom(permit: {permitted: {token: USDC_BASE, amount: 2000000}, owner: 0x7a93...2A38}, 0xabcd...ef01, transferDetails.requestedAmount: 2000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(typographyDag);
+  const typographyHtml = renderRailMapHtml(typographyDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(typographyHtml, "permit.<wbr/>owner")),
+    "0x7a93…2A38",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(typographyHtml, "Argument 4")),
+    "0xabcd…ef01",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(typographyHtml, "permit.<wbr/>permitted.<wbr/>amount")),
+    "2.00 USDC 2000000 base units",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(typographyHtml, "transfer<wbr/>Details.<wbr/>requested<wbr/>Amount")),
+    "2.00 USDC 2000000 base units",
+  );
+
+  // 6. Unparseable call fallback and elided fn head preserve tidyEllipsis typography
+  const unparseableDag = normalizeRailDag({
+    plan_id: "0xrail-r22-p2-2-unparseable-ellipsis",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Unparseable abiCall ellipsis",
+          kind: "approve",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          abi_call: "raw_call...0x7a93...2A38",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(unparseableDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(renderRailMapHtml(unparseableDag), "Function")),
+    "raw_call…0x7a93…2A38",
+  );
+});
