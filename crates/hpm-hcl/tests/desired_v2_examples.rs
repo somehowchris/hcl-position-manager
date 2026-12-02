@@ -40,9 +40,10 @@ fn load_contract_registry() -> Result<ContractRegistry, String> {
         .map_err(|err| format!("failed to load canonical contracts registry: {err}"))
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct ManifestModulePin {
     path: String,
+    version: String,
     sha256: B256,
 }
 
@@ -50,6 +51,81 @@ struct ManifestModulePin {
 struct VerifiedProtocolModules {
     sources: BTreeMap<String, String>,
     hashes: BTreeMap<String, B256>,
+}
+
+fn required_manifest_string<'a>(
+    table: &'a toml::Table,
+    key: &str,
+    entry_idx: usize,
+) -> Result<&'a str, String> {
+    let Some(value) = table.get(key) else {
+        return Err(format!(
+            "protocols/manifest.toml [[modules]] entry #{entry_idx} missing required `{key}`"
+        ));
+    };
+    let Some(text) = value.as_str() else {
+        return Err(format!(
+            "protocols/manifest.toml [[modules]] entry #{entry_idx} `{key}` must be a string"
+        ));
+    };
+    if text.trim().is_empty() {
+        return Err(format!(
+            "protocols/manifest.toml [[modules]] entry #{entry_idx} `{key}` must be non-empty"
+        ));
+    }
+    Ok(text)
+}
+
+/// Parses `[[modules]]` records from raw TOML text using `toml::from_str::<toml::Value>`,
+/// validating non-empty string `path`, `version`, and 32-byte hex `sha256` fields on every entry
+/// and explicitly rejecting duplicate `path` entries.
+fn parse_manifest_module_pins(manifest_raw: &str) -> Result<Vec<ManifestModulePin>, String> {
+    let doc: toml::Value = toml::from_str(manifest_raw)
+        .map_err(|err| format!("failed to parse protocols/manifest.toml as TOML: {err}"))?;
+    let Some(modules) = doc.get("modules").and_then(toml::Value::as_array) else {
+        return Err(String::from(
+            "protocols/manifest.toml missing `[[modules]]` array",
+        ));
+    };
+    if modules.is_empty() {
+        return Err(String::from(
+            "no [[modules]] entries found in protocols/manifest.toml",
+        ));
+    }
+
+    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+    let mut pins: Vec<ManifestModulePin> = Vec::with_capacity(modules.len());
+
+    for (entry_idx, entry) in modules.iter().enumerate() {
+        let Some(table) = entry.as_table() else {
+            return Err(format!(
+                "protocols/manifest.toml [[modules]] entry #{entry_idx} is not a TOML table"
+            ));
+        };
+        let path = required_manifest_string(table, "path", entry_idx)?;
+        let version = required_manifest_string(table, "version", entry_idx)?;
+        let sha_hex = required_manifest_string(table, "sha256", entry_idx)?;
+
+        if !seen_paths.insert(String::from(path)) {
+            return Err(format!(
+                "duplicate [[modules]] path `{path}` in protocols/manifest.toml (entry #{entry_idx})"
+            ));
+        }
+
+        let decoded = hex::decode(sha_hex)
+            .map_err(|err| format!("invalid sha256 hex for `{path}`: {err}"))?;
+        let bytes: [u8; 32] = decoded
+            .try_into()
+            .map_err(|_| format!("sha256 digest for `{path}` is not 32 bytes"))?;
+
+        pins.push(ManifestModulePin {
+            path: String::from(path),
+            version: String::from(version),
+            sha256: B256::from(bytes),
+        });
+    }
+
+    Ok(pins)
 }
 
 /// Parses `[[modules]]` entries from `protocols/manifest.toml` and verifies every pinned module
@@ -61,50 +137,15 @@ fn load_verified_protocol_modules() -> Result<VerifiedProtocolModules, String> {
     let manifest_raw = std::fs::read_to_string(&manifest_path)
         .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
 
-    let mut pins: Vec<ManifestModulePin> = Vec::new();
-    let mut cur_path: Option<String> = None;
-    let mut cur_sha: Option<String> = None;
-
-    let flush = |pins: &mut Vec<ManifestModulePin>,
-                 path_slot: &mut Option<String>,
-                 sha_slot: &mut Option<String>|
-     -> Result<(), String> {
-        if let (Some(path), Some(sha_hex)) = (path_slot.take(), sha_slot.take()) {
-            let decoded = hex::decode(&sha_hex)
-                .map_err(|err| format!("invalid sha256 hex for `{path}`: {err}"))?;
-            let bytes: [u8; 32] = decoded
-                .try_into()
-                .map_err(|_| format!("sha256 digest for `{path}` is not 32 bytes"))?;
-            pins.push(ManifestModulePin {
-                path,
-                sha256: B256::from(bytes),
-            });
-        }
-        Ok(())
-    };
-
-    for raw_line in manifest_raw.lines() {
-        let line = raw_line.trim();
-        if line == "[[modules]]" {
-            flush(&mut pins, &mut cur_path, &mut cur_sha)?;
-        } else if let Some(val) = parse_toml_string_field(line, "path") {
-            cur_path = Some(val);
-        } else if let Some(val) = parse_toml_string_field(line, "sha256") {
-            cur_sha = Some(val);
-        }
-    }
-    flush(&mut pins, &mut cur_path, &mut cur_sha)?;
-
-    if pins.is_empty() {
-        return Err(String::from(
-            "no [[modules]] entries found in protocols/manifest.toml",
-        ));
-    }
+    let pins = parse_manifest_module_pins(&manifest_raw)?;
 
     let mut sources: BTreeMap<String, String> = BTreeMap::new();
     let mut hashes: BTreeMap<String, B256> = BTreeMap::new();
 
     for pin in pins {
+        if pin.version.trim().is_empty() {
+            return Err(format!("empty version for `{}`", pin.path));
+        }
         let disk_path = root.join(&pin.path);
         let text = std::fs::read_to_string(&disk_path)
             .map_err(|err| format!("failed to read module {}: {err}", disk_path.display()))?;
@@ -115,18 +156,18 @@ fn load_verified_protocol_modules() -> Result<VerifiedProtocolModules, String> {
                 pin.path, pin.sha256
             ));
         }
-        hashes.insert(String::from(pin.path.as_str()), pin.sha256);
-        sources.insert(pin.path, text);
+        if hashes
+            .insert(String::from(pin.path.as_str()), pin.sha256)
+            .is_some()
+            || sources.insert(pin.path, text).is_some()
+        {
+            return Err(String::from(
+                "duplicate module path encountered while indexing verified modules",
+            ));
+        }
     }
 
     Ok(VerifiedProtocolModules { sources, hashes })
-}
-
-fn parse_toml_string_field(line: &str, key: &str) -> Option<String> {
-    let rest = line.strip_prefix(key)?.trim_start();
-    let rest = rest.strip_prefix('=')?.trim();
-    let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
-    Some(String::from(inner))
 }
 
 fn v2_compile_options(modules: BTreeMap<String, String>) -> CompileOptions {
@@ -725,6 +766,104 @@ fn v2_examples_var_bindings_input_refusal_and_compile_source_boundary() -> Resul
             "expected compile_source to refuse schema 2.0.0 with E1203, got {:?}",
             v1_outcome.diagnostics.diagnostics
         ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn manifest_parser_handles_inline_comments_and_rejects_duplicate_paths() -> Result<(), String> {
+    let digest_a = "1111111111111111111111111111111111111111111111111111111111111111";
+    let digest_b = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    let with_comments = format!(
+        r#"
+schema_version = "1.0.0" # top-level comment
+
+[[modules]] # inline comment on table header
+id = "provider_weth"
+path = "protocols/weth/provider.hcl" # inline comment with "quotes"
+version = "2.0.0" # semver pin
+sha256 = "{digest_a}" # verified digest
+
+[[modules]]
+id = "provider_aave_v3"
+path = "protocols/aave_v3/provider.hcl"   # trailing comment
+version = "2.0.0"
+sha256 = "{digest_b}"   # trailing comment
+"#
+    );
+
+    let pins = parse_manifest_module_pins(&with_comments)?;
+    let expected = vec![
+        ManifestModulePin {
+            path: String::from("protocols/weth/provider.hcl"),
+            version: String::from("2.0.0"),
+            sha256: B256::repeat_byte(0x11),
+        },
+        ManifestModulePin {
+            path: String::from("protocols/aave_v3/provider.hcl"),
+            version: String::from("2.0.0"),
+            sha256: B256::repeat_byte(0x22),
+        },
+    ];
+    if pins != expected {
+        return Err(format!(
+            "inline-comment manifest parse mismatch: expected {expected:?}, got {pins:?}"
+        ));
+    }
+
+    let duplicate_paths = format!(
+        r#"
+[[modules]]
+path = "protocols/weth/provider.hcl"
+version = "2.0.0"
+sha256 = "{digest_a}"
+
+[[modules]]
+path = "protocols/weth/provider.hcl" # duplicate path must not silently overwrite
+version = "2.0.0"
+sha256 = "{digest_b}"
+"#
+    );
+    match parse_manifest_module_pins(&duplicate_paths) {
+        Err(err) if err.contains("duplicate") && err.contains("protocols/weth/provider.hcl") => {}
+        other => {
+            return Err(format!(
+                "expected duplicate path rejection error, got {other:?}"
+            ));
+        }
+    }
+
+    for (label, invalid_toml) in [
+        (
+            "missing version",
+            format!(
+                "[[modules]]\npath = \"protocols/weth/provider.hcl\"\nsha256 = \"{digest_a}\"\n"
+            ),
+        ),
+        (
+            "empty path",
+            format!("[[modules]]\npath = \"   \"\nversion = \"2.0.0\"\nsha256 = \"{digest_a}\"\n"),
+        ),
+        (
+            "non-string version",
+            format!(
+                "[[modules]]\npath = \"protocols/weth/provider.hcl\"\nversion = 2\nsha256 = \"{digest_a}\"\n"
+            ),
+        ),
+        (
+            "short sha256",
+            String::from(
+                "[[modules]]\npath = \"protocols/weth/provider.hcl\"\nversion = \"2.0.0\"\nsha256 = \"abcd\"\n",
+            ),
+        ),
+    ] {
+        if let Ok(parsed) = parse_manifest_module_pins(&invalid_toml) {
+            return Err(format!(
+                "expected manifest validation error for `{label}`, got {parsed:?}"
+            ));
+        }
     }
 
     Ok(())
