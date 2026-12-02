@@ -19,14 +19,16 @@
 # Demonstrates:
 #   - Pinning `protocols/lido/protocol.hcl` + `protocols/aave_v3/protocol.hcl` by exact SHA-256
 #   - Standard-mode-first Aave v3 risk parameterization with explicit eMode opt-in verification
-#   - Non-overridable mandate floor clamping (`effective_health_floor_bps = max(input.health_floor_bps, 15000)`)
+#   - Non-overridable mandate floor & verified LT ceiling clamping (`effective_health_floor_bps >= 15000`,
+#     `effective_standard_lt_bps <= 8200`, `effective_emode_lt_bps <= 9500`, fail-closed if `LT == 0`)
 #   - Zero-float `hpm-kernel` math with conservative rounding (`apply_bps_down` on yield & collateral,
-#     `apply_bps_up` on borrow interest cost) and underflow-safe carry inversion handling
+#     `apply_bps_up` on borrow interest cost), exact uniform ROE division, and underflow-safe carry inversion
 #   - CLI walkthrough:
 #       hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl
 #       hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var eth_emode_verified=true
 #       hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var weth_borrow_apr_bps=350
-#       hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var health_floor_bps=0 --var target_health_bps=0
+#       hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var standard_lt_bps=10000 --var health_floor_bps=0 --var target_health_bps=0
+#       hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var wsteth_staking_apr_bps=10000 --var weth_borrow_apr_bps=0
 
 workspace "example_08_mainnet_wsteth_aave_borrow_carry" {
   schema_version  = "1.0.0"
@@ -125,13 +127,13 @@ input "eth_emode_verified" {
 input "standard_lt_bps" {
   type        = "bps"
   default     = bps(8200)
-  description = "Verified Mainnet Aave v3 wstETH standard-mode liquidation threshold (8200 bps at Mainnet block 26538940)"
+  description = "Mainnet Aave v3 wstETH standard-mode liquidation threshold (hard-capped <= verified 8200 bps at block 26538940; 0 fails closed)"
 }
 
 input "emode_lt_bps" {
   type        = "bps"
   default     = bps(9500)
-  description = "Verified Mainnet Aave v3 ETH-correlated eMode (category 1) wstETH liquidation threshold (9500 bps at Mainnet block 26538940)"
+  description = "Mainnet Aave v3 ETH-correlated eMode (category 1) wstETH liquidation threshold (hard-capped <= verified 9500 bps at block 26538940; 0 fails closed)"
 }
 
 input "collateral_entry_slippage_bps" {
@@ -158,19 +160,34 @@ locals {
   mandate_borrow_cap_weth  = units("100", asset.weth_mainnet)
   swap_slippage_floor_raw  = 20
 
-  # Verified Mainnet Aave v3 max LTV ceilings (block 26538940):
+  # Verified live Mainnet Aave v3 collateral parameter ceilings (block 26538940):
   #   - Standard mode: LTV = 7900 bps, LT = 8200 bps
   #   - ETH-correlated eMode (category 1): LTV = 9300 bps, LT = 9500 bps
-  standard_max_ltv_raw = 7900
-  emode_max_ltv_raw    = 9300
+  # Operator `--var standard_lt_bps` / `--var emode_lt_bps` may ONLY tighten (lower) LT below the
+  # verified on-chain ceilings — inflating LT above 8200/9500 bps is hard-capped so real on-chain
+  # health factor can NEVER breach the 15000 bps (1.50x) mandate floor.
+  verified_standard_lt_raw = 8200
+  verified_emode_lt_raw    = 9500
+  standard_max_ltv_raw     = 7900
+  emode_max_ltv_raw        = 9300
 
   # Convert typed `bps` inputs to exact integer U256 rates (0..=10000) for checked arithmetic.
   staking_apr_raw = apply_bps_down(10000, input.wsteth_staking_apr_bps)
   borrow_apr_raw  = apply_bps_down(10000, input.weth_borrow_apr_bps)
 
-  # Default strictly to Mainnet standard mode (`8200 bps` LT) unless `eth_emode_verified = true`.
-  effective_lt_bps      = input.eth_emode_verified ? input.emode_lt_bps : input.standard_lt_bps
-  effective_lt_raw      = apply_bps_down(10000, local.effective_lt_bps)
+  # Hard-cap effective LTs at verified live Mainnet Aave v3 ceilings and require LT > 0 (fail-closed).
+  requested_standard_lt_raw = apply_bps_down(10000, input.standard_lt_bps)
+  requested_emode_lt_raw    = apply_bps_down(10000, input.emode_lt_bps)
+  effective_standard_lt_raw = min(local.requested_standard_lt_raw, local.verified_standard_lt_raw)
+  effective_emode_lt_raw    = min(local.requested_emode_lt_raw, local.verified_emode_lt_raw)
+  effective_standard_lt_bps = bps(local.effective_standard_lt_raw)
+  effective_emode_lt_bps    = bps(local.effective_emode_lt_raw)
+
+  # Default strictly to Mainnet standard mode (<= 8200 bps LT) unless `eth_emode_verified = true`.
+  effective_lt_raw      = input.eth_emode_verified ? local.effective_emode_lt_raw : local.effective_standard_lt_raw
+  effective_lt_bps      = bps(local.effective_lt_raw)
+  effective_lt_valid    = local.effective_lt_bps > bps(0)
+  lt_ceiling_clamped    = input.eth_emode_verified ? local.requested_emode_lt_raw > local.verified_emode_lt_raw : local.requested_standard_lt_raw > local.verified_standard_lt_raw
   effective_max_ltv_raw = min(input.eth_emode_verified ? local.emode_max_ltv_raw : local.standard_max_ltv_raw, local.effective_lt_raw)
 
   # Staking yield vs WETH borrow APR carry spread (underflow-safe when borrow APR >= staking APR).
@@ -215,9 +232,9 @@ locals {
   borrow_cap_satisfied        = local.planned_borrow_weth <= local.mandate_borrow_cap_weth
   health_floor_satisfied      = local.planned_borrow_weth <= local.max_borrow_at_health_floor_weth && local.worst_case_health_bound_bps >= local.effective_health_floor_bps
 
-  # Conditional borrow gate: require > +50 bps net carry, non-zero post-slippage collateral & debt,
-  # debt <= mandate borrow_cap, and worst-case projected HF >= effective_health_floor_bps (>= 1.50x).
-  borrow_carry_active = local.has_collateral && local.net_carry_bps > bps(50) && local.planned_borrow_weth > units("0", asset.weth_mainnet) && local.borrow_cap_satisfied && local.health_floor_satisfied
+  # Conditional borrow gate: require verified LT > 0, > +50 bps net carry, non-zero post-slippage
+  # collateral & debt, debt <= mandate borrow_cap, and worst-case projected HF >= effective_health_floor_bps (>= 1.50x).
+  borrow_carry_active = local.has_collateral && local.effective_lt_valid && local.net_carry_bps > bps(50) && local.planned_borrow_weth > units("0", asset.weth_mainnet) && local.borrow_cap_satisfied && local.health_floor_satisfied
 
   effective_ltv_raw           = local.borrow_carry_active ? local.realized_ltv_ceil_raw : 0
   effective_ltv_bps           = bps(min(local.effective_ltv_raw, 10000))
@@ -240,16 +257,26 @@ locals {
   unlevered_annual_yield_weth = apply_bps_down(local.min_collateral_after_entry_weth, input.wsteth_staking_apr_bps)
   gross_staking_yield_weth    = apply_bps_down(local.total_eth_exposure_weth, input.wsteth_staking_apr_bps)
   annual_borrow_interest_weth = apply_bps_up(local.effective_borrow_weth, input.weth_borrow_apr_bps)
-  net_annual_yield_weth       = local.gross_staking_yield_weth >= local.annual_borrow_interest_weth ? sub(local.gross_staking_yield_weth, local.annual_borrow_interest_weth) : units("0", asset.weth_mainnet)
+  net_yield_is_loss           = local.annual_borrow_interest_weth > local.gross_staking_yield_weth
+  net_annual_yield_weth       = !local.net_yield_is_loss ? sub(local.gross_staking_yield_weth, local.annual_borrow_interest_weth) : units("0", asset.weth_mainnet)
+  net_annual_loss_weth        = local.net_yield_is_loss ? sub(local.annual_borrow_interest_weth, local.gross_staking_yield_weth) : units("0", asset.weth_mainnet)
 
-  # Exact realized net ROE on initial WETH equity (`floor(net_annual_yield_weth * 10000 / principal_weth)`),
-  # accurately reflecting post-slippage exposure and `borrow_cap` clamping.
-  unlevered_roe_bps = local.has_collateral && local.unlevered_annual_yield_weth <= input.principal_weth ? compound_apy_bps(input.principal_weth, 10000, bps(0), sub(input.principal_weth, local.unlevered_annual_yield_weth), 1) : 0
-  net_equity_roe_bps = local.has_collateral ? (
-    local.net_annual_yield_weth <= input.principal_weth
-    ? compound_apy_bps(input.principal_weth, 10000, bps(0), sub(input.principal_weth, local.net_annual_yield_weth), 1)
-    : add(local.staking_apr_raw, mul_div_down(local.effective_ltv_raw, local.net_carry_raw, 10000))
+  # Exact realized net ROE on initial WETH equity computed uniformly across the ENTIRE valid range
+  # (`floor(net_annual_yield_weth * 10000 / principal_weth)` with ZERO high-return approximation!):
+  # Since staking APR <= 100% and post-slippage exposure <= 1.64x equity under the 1.50x health floor,
+  # `0 <= net_annual_yield_weth <= 2 * principal_weth` holds unconditionally, and the exact integer U512
+  # identity `compound_apy_bps(P, 20000, bps(0), 2*P - Y, 1) == floor(Y * 10000 / P)` holds for all
+  # `0 <= Y <= 2*P` (e.g., 35.98572432 WETH / 25 WETH -> exact 14394 bps).
+  two_principal_weth = add(input.principal_weth, input.principal_weth)
+  unlevered_roe_bps  = local.has_collateral && local.unlevered_annual_yield_weth <= input.principal_weth ? compound_apy_bps(input.principal_weth, 10000, bps(0), sub(input.principal_weth, local.unlevered_annual_yield_weth), 1) : 0
+  net_equity_roe_bps = local.has_collateral && !local.net_yield_is_loss && local.net_annual_yield_weth <= local.two_principal_weth ? compound_apy_bps(
+    input.principal_weth,
+    20000,
+    bps(0),
+    sub(local.two_principal_weth, local.net_annual_yield_weth),
+    1
   ) : 0
+  net_equity_roe_loss_bps  = local.has_collateral && local.net_yield_is_loss && local.net_annual_loss_weth <= input.principal_weth ? sub(10000, compound_apy_bps(input.principal_weth, 10000, bps(0), local.net_annual_loss_weth, 1)) : 0
   levered_carry_uplift_bps = local.borrow_carry_active && local.net_equity_roe_bps > local.unlevered_roe_bps ? sub(local.net_equity_roe_bps, local.unlevered_roe_bps) : 0
 }
 
@@ -363,7 +390,17 @@ output "eth_emode_verified" {
 
 output "effective_lt_bps" {
   value       = local.effective_lt_bps
-  description = "Active Aave v3 Mainnet wstETH liquidation threshold (8200 bps standard default; 9500 bps only when eth_emode_verified = true)"
+  description = "Active Aave v3 Mainnet wstETH liquidation threshold (hard-capped <= 8200 bps standard default; <= 9500 bps only when eth_emode_verified = true)"
+}
+
+output "effective_lt_valid" {
+  value       = local.effective_lt_valid
+  description = "Whether the effective capped liquidation threshold is strictly positive (`> 0 bps`; 0 fails closed)"
+}
+
+output "lt_ceiling_clamped" {
+  value       = local.lt_ceiling_clamped
+  description = "Whether operator-supplied LT exceeded the verified live Mainnet Aave v3 ceiling and was hard-clamped"
 }
 
 output "effective_health_floor_bps" {
@@ -473,5 +510,10 @@ output "levered_carry_uplift_bps" {
 
 output "net_equity_roe_bps" {
   value       = local.net_equity_roe_bps
-  description = "Total projected net annualized ROE on initial WETH equity (bps)"
+  description = "Exact floor-rounded net annualized ROE on initial WETH equity (`floor(net_annual_yield_weth * 10000 / principal_weth)` in bps)"
+}
+
+output "net_equity_roe_loss_bps" {
+  value       = local.net_equity_roe_loss_bps
+  description = "Ceiling-rounded net annualized equity loss magnitude in bps when borrow interest exceeds gross staking yield (0 otherwise)"
 }

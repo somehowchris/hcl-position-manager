@@ -21,10 +21,15 @@
 # Both managed (Beefy CLM -> V7) and self-managed (Aerodrome Slipstream NFT) paths operate on the
 # EXACT SAME WETH/USDC tokens, decimals, tick spacing (`50`), and Slipstream pool!
 #
-# Strict Mode & Principal Validation:
+# Strict Mode, Principal & CL50 Tick-Spacing Validation:
 #   - `execution_mode` MUST be one of `"auto"`, `"beefy_managed"`, or `"self_managed"`; any
 #     unrecognized value emits `selected_venue = "invalid_mode"`, `use_beefy_managed = false`,
 #     `use_self_managed = false`, and ZERO actions (no silent fallback!).
+#   - Self-managed Slipstream CL50 binds explicitly to pool `0x4A7af46bC8aBc00048c6c7920a1488DAF568366c`
+#     (`IrOp::Deposit.target == IrOp::Update.target == 0x4A7af4...366c`) and strictly requires
+#     `-887250 <= tick_lower < tick_upper <= 887250` with BOTH ticks exact multiples of `50`
+#     (`tickSpacing = 50`); misaligned or out-of-range ticks emit `ticks_valid = false`,
+#     `selected_venue = "invalid_ticks"`, and ZERO actions!
 #   - Zero `$1` principal substitution: economics are evaluated strictly on actual `principal_usdc`,
 #     and `principal_usdc == 0` emits `selected_venue = "none"`, 0 APY/yield, and ZERO actions.
 #
@@ -32,6 +37,7 @@
 #   hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl
 #   hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl --var principal_usdc=200 --var self_gas_cost_usdc=5.00 --var beefy_amortized_gas_usdc=0
 #   hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl --var execution_mode=beefy_managed
+#   hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl --var execution_mode=self_managed --var tick_lower=-203351
 #   hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl --var execution_mode=typo
 #   hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl --var principal_usdc=0
 
@@ -174,26 +180,39 @@ input "execution_mode" {
 }
 
 input "tick_lower" {
-  type        = "tick"
-  default     = tick(-203350)
-  description = "Lower Slipstream CL50 WETH-USDC tick bound (exact multiple of tickSpacing = 50; matches CLM positionMain)"
+  type        = "int256"
+  default     = -203350
+  description = "Lower Slipstream CL50 WETH-USDC tick bound (must be within [-887250, 887250], < tick_upper, and exact multiple of tickSpacing = 50)"
 }
 
 input "tick_upper" {
-  type        = "tick"
-  default     = tick(-200350)
-  description = "Upper Slipstream CL50 WETH-USDC tick bound (exact multiple of tickSpacing = 50; brackets live tick -202186)"
+  type        = "int256"
+  default     = -200350
+  description = "Upper Slipstream CL50 WETH-USDC tick bound (must be within [-887250, 887250], > tick_lower, and exact multiple of tickSpacing = 50; brackets live tick -202186)"
 }
 
 locals {
   zero_usdc = units("0", asset.usdc_base)
 
-  # Strict principal and execution_mode validation (ZERO $1 substitution, ZERO silent fallback!).
+  # Strict principal, execution_mode, and CL50 tick-spacing validation (ZERO $1 substitution, ZERO silent fallback!).
   principal_valid      = input.principal_usdc > local.zero_usdc
   mode_is_auto         = input.execution_mode == "auto"
   mode_is_beefy        = input.execution_mode == "beefy_managed"
   mode_is_self         = input.execution_mode == "self_managed"
   execution_mode_valid = local.mode_is_auto || local.mode_is_beefy || local.mode_is_self
+
+  # Strict Aerodrome Slipstream CL50 tick validation (`tickSpacing = 50`, usable domain `[-887250, 887250]`):
+  tick_zero            = -0
+  cl50_tick_spacing    = -(-50)
+  cl50_min_tick        = -887250
+  cl50_max_tick        = -(-887250)
+  tick_lower_in_bounds = input.tick_lower >= local.cl50_min_tick && input.tick_lower <= local.cl50_max_tick
+  tick_upper_in_bounds = input.tick_upper >= local.cl50_min_tick && input.tick_upper <= local.cl50_max_tick
+  ticks_in_bounds      = local.tick_lower_in_bounds && local.tick_upper_in_bounds
+  ticks_ordered        = input.tick_lower < input.tick_upper
+  tick_lower_aligned   = (input.tick_lower % local.cl50_tick_spacing) == local.tick_zero
+  tick_upper_aligned   = (input.tick_upper % local.cl50_tick_spacing) == local.tick_zero
+  ticks_valid          = local.ticks_in_bounds && local.ticks_ordered && local.tick_lower_aligned && local.tick_upper_aligned
 
   # Exact dust-free 50/50 split of USDC principal into USDC + WETH-leg USDC (`sum == principal_usdc`).
   # Require BOTH legs > 0 before deploying dual-sided LP (avoids 0-USDC single-sided deposit at 1 micro-USDC).
@@ -233,11 +252,12 @@ locals {
   self_vs_beefy_advantage_bps = local.self_beats_beefy ? sub(local.self_managed_net_apy_bps, local.beefy_managed_net_apy_bps) : 0
   beefy_vs_self_advantage_bps = local.principal_valid && local.beefy_managed_net_apy_bps > local.self_managed_net_apy_bps ? sub(local.beefy_managed_net_apy_bps, local.self_managed_net_apy_bps) : 0
 
-  recommended_venue = local.principal_valid ? (local.self_beats_beefy ? "self_managed" : "beefy_managed") : "none"
-  selected_venue    = !local.execution_mode_valid ? "invalid_mode" : (!local.principal_valid ? "none" : (local.mode_is_auto ? local.recommended_venue : input.execution_mode))
+  recommended_venue  = local.principal_valid ? (local.self_beats_beefy ? "self_managed" : "beefy_managed") : "none"
+  raw_selected_venue = !local.execution_mode_valid ? "invalid_mode" : (!local.principal_valid ? "none" : (local.mode_is_auto ? local.recommended_venue : input.execution_mode))
+  selected_venue     = local.raw_selected_venue == "self_managed" && !local.ticks_valid ? "invalid_ticks" : local.raw_selected_venue
 
   use_beefy_managed = local.should_deploy_lp && local.execution_mode_valid && local.selected_venue == "beefy_managed"
-  use_self_managed  = local.should_deploy_lp && local.execution_mode_valid && local.selected_venue == "self_managed"
+  use_self_managed  = local.should_deploy_lp && local.execution_mode_valid && local.ticks_valid && local.selected_venue == "self_managed"
   should_execute    = local.use_beefy_managed || local.use_self_managed
 
   # Projected 1-year net USDC earnings under both regimes (exact floor-rounded integer units; 0 when inactive).
@@ -295,17 +315,21 @@ use "beefy_v7_reward_vault" {
   }
 }
 
-# Direct self-managed Aerodrome Slipstream CL50 ERC-721 NFT sleeve on the exact same WETH-USDC pool.
-use "self_managed_aero_cl" {
-  template = "aerodrome_cl.position"
-  params = {
-    parent        = position.base_usdc_funding_root
-    nft_asset     = asset.aero_cl_nft
-    base_currency = asset.usdc_base
-  }
+# Direct self-managed Aerodrome Slipstream CL50 ERC-721 NFT sleeve bound explicitly to the
+# EXACT matched WETH-USDC CL50 pool (`0x4A7af46bC8aBc00048c6c7920a1488DAF568366c`, tickSpacing = 50),
+# ensuring both `IrOp::Deposit.target` and `IrOp::Update.target` pin this exact pool.
+position "self_managed_aero_cl" {
+  parent           = position.base_usdc_funding_root
+  chain            = "base"
+  protocol         = "aerodrome_slipstream"
+  receipt_standard = "erc721"
+  receipt_asset    = asset.aero_cl_nft
+  pool_address     = "0x4A7af46bC8aBc00048c6c7920a1488DAF568366c"
+  base_currency    = asset.usdc_base
+  layer_kind       = "clmm_lp_nft"
 }
 
-# === Execution Actions (Strictly Gated on Valid Principal & Valid Mode — Zero Actions on Invalid!) ===
+# === Execution Actions (Strictly Gated on Valid Principal, Valid Mode & CL50 Tick Alignment) ===
 
 swap "acquire_weth_cl_leg" {
   when             = local.should_execute
@@ -342,7 +366,7 @@ deposit "stake_clm_in_beefy_v7" {
 # Path B: Direct Self-Managed Aerodrome Slipstream CL50 + Optimal Off-Chain Compounding.
 deposit "mint_self_managed_aero_cl" {
   when     = local.use_self_managed
-  position = position.self_managed_aero_cl.nft.clmm
+  position = position.self_managed_aero_cl
   chain    = "base"
   protocol = "aerodrome_slipstream"
   assets = {
@@ -353,10 +377,10 @@ deposit "mint_self_managed_aero_cl" {
 
 update "configure_self_managed_cl_range" {
   when             = local.use_self_managed
-  position         = position.self_managed_aero_cl.nft.clmm
+  position         = position.self_managed_aero_cl
   chain            = "base"
-  tick_lower       = input.tick_lower
-  tick_upper       = input.tick_upper
+  tick_lower       = tick(local.ticks_valid ? input.tick_lower : -203350)
+  tick_upper       = tick(local.ticks_valid ? input.tick_upper : -200350)
   max_slippage_bps = bps(35)
   collect_fees     = true
   compound         = true
@@ -377,6 +401,31 @@ output "principal_valid" {
 output "execution_mode_valid" {
   value       = local.execution_mode_valid
   description = "Whether execution_mode is a valid enum value (`auto` | `beefy_managed` | `self_managed`)"
+}
+
+output "ticks_in_bounds" {
+  value       = local.ticks_in_bounds
+  description = "Whether both `tick_lower` and `tick_upper` lie within the CL50 usable domain `[-887250, 887250]`"
+}
+
+output "ticks_ordered" {
+  value       = local.ticks_ordered
+  description = "Whether `tick_lower < tick_upper`"
+}
+
+output "tick_lower_aligned" {
+  value       = local.tick_lower_aligned
+  description = "Whether `tick_lower` is an exact multiple of Slipstream CL50 `tickSpacing = 50`"
+}
+
+output "tick_upper_aligned" {
+  value       = local.tick_upper_aligned
+  description = "Whether `tick_upper` is an exact multiple of Slipstream CL50 `tickSpacing = 50`"
+}
+
+output "ticks_valid" {
+  value       = local.ticks_valid
+  description = "Hard CL50 tick-range gate: both bounds in `[-887250, 887250]`, `tick_lower < tick_upper`, and exact multiples of 50"
 }
 
 output "usdc_lp_half_usdc" {
@@ -451,7 +500,7 @@ output "recommended_venue" {
 
 output "selected_venue" {
   value       = local.selected_venue
-  description = "Active execution venue (`self_managed` | `beefy_managed` | `none` | `invalid_mode`)"
+  description = "Active execution venue (`self_managed` | `beefy_managed` | `none` | `invalid_mode` | `invalid_ticks`)"
 }
 
 output "use_beefy_managed" {
