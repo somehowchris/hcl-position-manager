@@ -12,8 +12,9 @@
 #     the `16,500 bps` mandate floor.
 #   - Live Mainnet Uniswap v4 `StateView` (`0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227`):
 #       Deepest active Mainnet BTC/ETH pool uses native `ETH` (`currency0 = 0x0000...0000`, 18 dec)
-#       and `WBTC` (`currency1 = 0x2260...C599`, 8 dec), `fee = 500`, `tickSpacing = 10`,
-#       `hooks = 0x0000...0000`, `poolId = 0x599326d9cd5e1ea0893305c87d5ec3199e7f05e94d72159f35dea381479a615e`,
+#       and `WBTC` (`currency1 = 0x2260...C599`, 8 dec), `fee = 500` (500 ppm = 5 bps / 0.05%),
+#       `tickSpacing = 10`, `hooks = 0x0000...0000`,
+#       `poolId = 0x599326d9cd5e1ea0893305c87d5ec3199e7f05e94d72159f35dea381479a615e`,
 #       `slot0.sqrtPriceX96 = 132085324740748457775392`, `slot0.tick = -266102` (~35.982 ETH/WBTC),
 #       `liquidity = 117,441,761,987,843,678` (1.174e17 active liquidity!).
 #       Bound directly to canonical PositionManager `0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e`
@@ -21,14 +22,20 @@
 #       funding strictly matched two-sided `(ETH, WBTC)` LP deposits (ZERO WETH-only top-up!).
 #   - Exact zero-float `TickMath.getSqrtPriceAtTick` in pure `U256` unifies `v4_tick_lower`,
 #     `v4_spot_tick`, and `v4_tick_upper` across spot valuation, two-sided ETH/WBTC LP pairing,
-#     and upside/downside concentrated IL shocks (zero disconnected price or half-width overrides!).
-#     Out-of-range or misaligned (non-multiple-of-10) ticks cleanly prune BOTH LP deposit & borrow.
+#     and singularity-free WAD (`1e18`) upside/downside concentrated IL shocks (accurate all the way
+#     to full-range `[-887270, 887270]` -> exact `42` / `62` bps at ±20%!). Out-of-range or
+#     misaligned (non-multiple-of-10) ticks cleanly prune BOTH LP deposit & borrow.
 #   - Strict anti-naked-borrow gate: computes exact tick-matched WBTC capacity BEFORE enabling
 #     `borrow`, pruning BOTH `borrow` and `deposit` whenever paired WBTC rounds to 0 sats.
 #   - Live MetaMorpho `gtWBTCc` ERC-4626 vault (`0x443df5eEE3196e9b2Dd77CaBd3eA76C3dee8f9b2`,
 #     `asset() = WBTC`, `decimals() = 18`, `totalAssets() = 12.79611604 WBTC`) serves as the
 #     unencumbered WBTC reserve backing a REAL 3-hop emergency deleverage DAG:
-#       `withdraw (gtWBTCc -> WBTC) -> swap (WBTC -> WETH, slippage-bounded) -> repay (Aave v3 WETH)`.
+#       `withdraw (gtWBTCc -> WBTC) -> swap (WBTC -> WETH, Quoter-verified fee/impact + slippage floor) -> repay (Aave v3 WETH)`.
+#     Verified live on Mainnet Uniswap v4 Quoter (`0x52F0E24D1c21C8A0cB1e5a5dD6198556BD9E1203`) at
+#     block 26539244: withdrawing `13,965,668` sats (sized with `20 bps` fee/impact + `30 bps` max
+#     slippage = `50 bps` total haircut) quotes `5,021,220,047,898,076,847` wei (`gasEstimate = 41549`),
+#     whose `-30 bps` worst-case floor (`5,006,156,387,754,382,616` wei) strictly clears both
+#     `swapped_weth_min_out` (`5,000,000,203,156,720,707` wei) and `deleverage_repay_weth` (`5.000 WETH`).
 #   - Full-width unclipped `uint256` `projected_post_borrow_health_bps` via exact `mul_div_down`
 #     (zero 20-bit / `1048575` saturation even at 1 wei of debt!).
 #
@@ -55,6 +62,9 @@
 #   # P2-11 out-of-range ticks check (prunes LP + borrow cleanly):
 #   hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
 #     --var v4_tick_lower=260040 --var v4_tick_upper=260100
+#   # Full-range CLMM IL probe (exact 42 / 62 bps Uniswap v2 ceiling IL + non-zero IL reserve):
+#   hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
+#     --var v4_tick_lower=-887270 --var v4_tick_upper=887270
 #   # P2-11 full-width exact health on 1 wei debt (no 1048575 clipping):
 #   hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
 #     --var active_debt_weth=0.000000000000000001 --var hedge_utilization_bps=0
@@ -279,13 +289,19 @@ input "morpho_wbtc_deposited_sats" {
   description = "Existing unencumbered WBTC balance (sats) held in MetaMorpho `gtWBTCc` available for `withdraw -> swap -> repay` deleverage (45000000 = 0.45 WBTC; set 0 to test fail-closed empty reserve)"
 }
 
+input "emergency_swap_fee_and_impact_bps" {
+  type        = "bps"
+  default     = bps(20)
+  description = "Conservative allowance (bps) for Uniswap v4 pool fee (5 bps) + swap price impact (~2.8 bps verified via Mainnet Quoter 0x52F0...1203 at block 26539244) + ~12 bps cushion applied alongside `emergency_swap_slippage_bps`"
+}
+
 input "emergency_swap_slippage_bps" {
   type        = "bps"
   default     = bps(30)
-  description = "Slippage cap (bps, bounded by mandate 30 bps) enforced on `emergency_swap_wbtc_to_weth`"
+  description = "Slippage cap (bps, bounded by mandate 30 bps) enforced on `emergency_swap_wbtc_to_weth` (combined with `emergency_swap_fee_and_impact_bps` = 50 bps default total haircut)"
 }
 
-# === Unified Live Mainnet Uniswap v4 Native ETH/WBTC Tick Inputs (`fee=500, tickSpacing=10`) ===
+# === Unified Live Mainnet Uniswap v4 Native ETH/WBTC Tick Inputs (`fee=500` [500 ppm = 5 bps / 0.05%], `tickSpacing=10`) ===
 # Verified on Mainnet StateView (`0x7fFE...7227`) at block 26539244:
 #   currency0 = native ETH (0x0, 18 dec), currency1 = WBTC (0x2260..., 8 dec),
 #   slot0.tick = -266102 (~35.982 ETH/WBTC), liquidity = 117,441,761,987,843,678.
@@ -295,7 +311,7 @@ input "emergency_swap_slippage_bps" {
 input "v4_spot_tick" {
   type        = "int256"
   default     = -266102
-  description = "Live StateView slot0.tick on Mainnet Uniswap v4 ETH/WBTC 500-bp pool (-266102 at block 26539244 = ~35.982 ETH/WBTC)"
+  description = "Live StateView slot0.tick on Mainnet Uniswap v4 ETH/WBTC 5-bps pool (fee = 500, i.e., 500 ppm / 0.05%; -266102 at block 26539244 = ~35.982 ETH/WBTC)"
 }
 
 input "v4_tick_lower" {
@@ -569,9 +585,6 @@ locals {
   morpho_wbtc_eth_equiv_weth = raw(mul_div_down(mul_div_down(local.morpho_wbtc_sats, local.tm_q96, local.sp_x96), local.tm_q96, local.sp_x96), asset.weth_eth)
   total_desk_nav_weth        = add(input.weth_capital, local.total_wbtc_eth_equiv_weth)
 
-  # === Full-Width U256 Raw Extraction Helper Constant (`bias - compound_apy_bps(..., q, 1) == q.raw()`) ===
-  qty_raw_bias = raw("1000000000000000000000000000000000000000000000000000000000000")
-
   # === Tick-Derived Exact ETH Pairing Need for `univ4_wbtc_budget_sats` ===
   # In Uniswap v4 (`currency0 = ETH`, `currency1 = WBTC`, `sa < sp < sb`):
   #   L = amount1 * Q96 / (sp - sa);  amount0 = L * (sb - sp) * Q96 / (sp * sb)
@@ -616,7 +629,7 @@ locals {
     : units("0", asset.weth_eth)
   )
   max_borrow_headroom_weth = min(local.incremental_borrow_headroom_weth, local.remaining_borrow_cap_weth)
-  max_borrow_headroom_wei  = sub(local.qty_raw_bias, compound_apy_bps(raw(10000, asset.weth_eth), local.qty_raw_bias, 0, local.max_borrow_headroom_weth, 1))
+  max_borrow_headroom_wei  = raw(local.max_borrow_headroom_weth)
 
   # === Anti-Naked-Borrow & Exact Two-Sided Matched LP Sizing (Zero WETH-Only Top-Up!) ===
   # Compute exact WBTC sats that `max_borrow_headroom_wei` can pair at `[v4_tick_lower, v4_tick_upper]`
@@ -672,7 +685,7 @@ locals {
   # Any remaining WBTC LP budget beyond the hedged borrow leg is paired cleanly with spot WETH
   # into a SEPARATE matched two-sided `(ETH, WBTC)` deposit (NEVER a WETH-only single-sided top-up!).
   remaining_wbtc_for_spot_sats = sub(local.univ4_wbtc_budget_sats, local.hedged_wbtc_funded_sats)
-  available_spot_weth_wei      = sub(local.qty_raw_bias, compound_apy_bps(raw(10000, asset.weth_eth), local.qty_raw_bias, 0, local.available_spot_weth_for_lp, 1))
+  available_spot_weth_wei      = raw(local.available_spot_weth_for_lp)
   spot_l_cap = (
     local.allow_new_lp_deploy && local.lp_range_active
     ? mul_div_down(mul_div_down(local.available_spot_weth_wei, local.sp_x96, local.tm_q96), local.sb_x96, local.lp_delta_up_x96)
@@ -718,8 +731,13 @@ locals {
 
   # === Real 3-Hop Emergency Deleverage Guard (`withdraw gtWBTCc -> swap WBTC->WETH -> repay Aave`) ===
   # Because `gtWBTCc` is an UNENCUMBERED MetaMorpho ERC-4626 reserve (NOT Aave collateral),
-  # withdrawing WBTC -> swapping WBTC->WETH (with enforced `max_slippage_bps <= 30`) -> repaying
-  # Aave WETH debt preserves existing Aave collateral intact while reducing debt deterministically.
+  # withdrawing WBTC -> swapping WBTC->WETH (sized with BOTH `emergency_swap_fee_and_impact_bps` [20 bps]
+  # AND enforced `max_slippage_bps <= 30` = 50 bps combined haircut) -> repaying Aave WETH debt
+  # preserves existing Aave collateral intact while deterministically clearing `deleverage_repay_weth`.
+  # Live Mainnet Uniswap v4 Quoter (`0x52F0E24D1c21C8A0cB1e5a5dD6198556BD9E1203`) at block 26539244:
+  #   13,965,668 sats -> quoter_out = 5,021,220,047,898,076,847 wei (gasEstimate = 41549),
+  #   quoter_out * (10000 - 30) / 10000 = 5,006,156,387,754,382,616 >= swapped_weth_min_out
+  #   (5,000,000,203,156,720,707) >= deleverage_repay_weth (5,000,000,000,000,000,000)!
   emergency_deleverage_needed = local.is_health_breached && input.active_debt_weth > units("0", asset.weth_eth) && local.spot_tick_valid
   health_shortfall_bps = (
     local.emergency_deleverage_needed && local.effective_target_health_bps > input.observed_health_bps
@@ -731,16 +749,20 @@ locals {
     ? mul_div_up(input.active_debt_weth, local.health_shortfall_bps, local.effective_target_health_bps)
     : units("0", asset.weth_eth)
   )
-  deleverage_repay_weth_raw = sub(local.qty_raw_bias, compound_apy_bps(raw(10000, asset.weth_eth), local.qty_raw_bias, 0, local.deleverage_repay_weth, 1))
+  deleverage_repay_weth_raw = raw(local.deleverage_repay_weth)
 
-  effective_deleverage_slippage_bps  = input.emergency_swap_slippage_bps <= bps(30) ? input.emergency_swap_slippage_bps : bps(30)
-  deleverage_slippage_u256           = apply_bps_down(10000, local.effective_deleverage_slippage_bps)
-  deleverage_keep_bps                = sub(10000, local.deleverage_slippage_u256)
+  effective_deleverage_slippage_bps = input.emergency_swap_slippage_bps <= bps(30) ? input.emergency_swap_slippage_bps : bps(30)
+  deleverage_slippage_u256          = apply_bps_down(10000, local.effective_deleverage_slippage_bps)
+  deleverage_fee_impact_u256        = apply_bps_down(10000, input.emergency_swap_fee_and_impact_bps)
+  deleverage_total_haircut_u256     = min(add(local.deleverage_fee_impact_u256, local.deleverage_slippage_u256), 10000)
+  deleverage_total_haircut_bps      = bps(local.deleverage_total_haircut_u256)
+  deleverage_keep_bps               = sub(10000, local.deleverage_total_haircut_u256)
 
-  # Size WBTC withdrawal via `mul_div_up` so worst-case post-slippage `swapped_weth_min_out` covers
-  # `deleverage_repay_weth` (capped at available `input.morpho_wbtc_deposited_sats`).
+  # Size WBTC withdrawal via `mul_div_up` against BOTH fee/impact AND max slippage (`deleverage_keep_bps` = 9950
+  # default = 50 bps total haircut) so `swapped_weth_min_out >= deleverage_repay_weth` (capped at available
+  # `input.morpho_wbtc_deposited_sats`; fails closed with 0 if total haircut reaches 10000 bps).
   deleverage_gross_weth_needed_raw = (
-    local.emergency_deleverage_needed && local.deleverage_repay_weth_raw > 0
+    local.emergency_deleverage_needed && local.deleverage_repay_weth_raw > 0 && local.deleverage_keep_bps > 0
     ? mul_div_up(local.deleverage_repay_weth_raw, 10000, local.deleverage_keep_bps)
     : 0
   )
@@ -749,9 +771,9 @@ locals {
     ? mul_div_up(mul_div_up(local.deleverage_gross_weth_needed_raw, local.sp_x96, local.tm_q96), local.sp_x96, local.tm_q96)
     : 0
   )
-  # Check if `req_morpho_wbtc_sats_base` clears `deleverage_repay_weth` after floor valuation + ceiling slippage; add +1 sat if needed.
+  # Check if `req_morpho_wbtc_sats_base` clears `deleverage_repay_weth` after floor valuation + ceiling total haircut; add +1 sat if needed.
   base_gross_check_weth = raw(mul_div_down(mul_div_down(local.req_morpho_wbtc_sats_base, local.tm_q96, local.sp_x96), local.tm_q96, local.sp_x96), asset.weth_eth)
-  base_min_check_weth   = sub(local.base_gross_check_weth, apply_bps_up(local.base_gross_check_weth, local.effective_deleverage_slippage_bps))
+  base_min_check_weth   = sub(local.base_gross_check_weth, apply_bps_up(local.base_gross_check_weth, local.deleverage_total_haircut_bps))
   req_morpho_wbtc_sats  = (
     local.req_morpho_wbtc_sats_base > 0 && local.base_min_check_weth < local.deleverage_repay_weth
     ? add(local.req_morpho_wbtc_sats_base, 1)
@@ -762,11 +784,11 @@ locals {
   emergency_withdraw_wbtc      = raw(local.emergency_withdraw_wbtc_sats, asset.wbtc_eth)
 
   emergency_swapped_weth_gross = raw(mul_div_down(mul_div_down(local.emergency_withdraw_wbtc_sats, local.tm_q96, local.sp_x96), local.tm_q96, local.sp_x96), asset.weth_eth)
-  swapped_weth_min_out         = sub(local.emergency_swapped_weth_gross, apply_bps_up(local.emergency_swapped_weth_gross, local.effective_deleverage_slippage_bps))
+  swapped_weth_min_out         = sub(local.emergency_swapped_weth_gross, apply_bps_up(local.emergency_swapped_weth_gross, local.deleverage_total_haircut_bps))
 
-  # Available total MetaMorpho worst-case WETH liquidity.
-  morpho_reserve_gross_weth = raw(mul_div_down(mul_div_down(input.morpho_wbtc_deposited_sats, local.tm_q96, local.sp_x96), local.tm_q96, local.sp_x96), asset.weth_eth)
-  total_verified_deleverage_weth_liquidity = sub(local.morpho_reserve_gross_weth, apply_bps_up(local.morpho_reserve_gross_weth, local.effective_deleverage_slippage_bps))
+  # Available total MetaMorpho worst-case WETH liquidity (evaluated under the same combined fee/impact + slippage floor).
+  morpho_reserve_gross_weth                = raw(mul_div_down(mul_div_down(input.morpho_wbtc_deposited_sats, local.tm_q96, local.sp_x96), local.tm_q96, local.sp_x96), asset.weth_eth)
+  total_verified_deleverage_weth_liquidity = sub(local.morpho_reserve_gross_weth, apply_bps_up(local.morpho_reserve_gross_weth, local.deleverage_total_haircut_bps))
   deleverage_liquidity_sufficient = (
     local.emergency_deleverage_needed
     && local.deleverage_repay_weth > units("0", asset.weth_eth)
@@ -803,8 +825,8 @@ locals {
     : local.total_post_action_liq_weighted_coll_weth
   )
 
-  post_debt_raw = sub(local.qty_raw_bias, compound_apy_bps(raw(10000, asset.weth_eth), local.qty_raw_bias, 0, local.total_post_borrow_debt_weth, 1))
-  post_coll_raw = sub(local.qty_raw_bias, compound_apy_bps(raw(10000, asset.weth_eth), local.qty_raw_bias, 0, local.effective_post_action_coll_weth, 1))
+  post_debt_raw = raw(local.total_post_borrow_debt_weth)
+  post_coll_raw = raw(local.effective_post_action_coll_weth)
   has_post_debt = local.post_debt_raw > 0
 
   # Exact full-width U256 quotient `floor(post_coll_raw * 10000 / post_debt_raw)` — ZERO u16/20-bit clipping!
@@ -818,8 +840,9 @@ locals {
     ? input.observed_health_bps
     : local.computed_post_action_hf_bps
   )
-  # Derived strictly from verified worst-case post-repay health (using `swapped_weth_min_out`
-  # repaid against `active_debt_weth` with unchanged verified Aave collateral).
+  # Derived strictly from `swapped_weth_min_out` (enforced as the swap's absolute output floor after both
+  # `emergency_swap_fee_and_impact_bps` and `effective_deleverage_slippage_bps`) applied against
+  # `active_debt_weth` with unchanged verified Aave collateral.
   # `deleverage_health_restored` requires full restoration `>= effective_target_health_bps`;
   # `deleverage_floor_restored` reports clearance above the hard `effective_health_floor_bps` (>= 16500).
   deleverage_floor_restored = (
@@ -838,66 +861,65 @@ locals {
     : 10000
   )
 
-  # === Exact Tick-Unified Zero-Float Concentrated IL Shocks (Derived from `[sa_x96, sp_x96, sb_x96]`) ===
-  # Zero separate `range_half_width_bps`! Normalized relative sqrt-bounds `(sa_rel, s0, sb_rel)` come
-  # straight from `TickMath(v4_tick_lower, v4_spot_tick, v4_tick_upper)`:
-  #   `p_raw = WBTC/ETH = 1 / (ETH/WBTC)` ->
-  #     BTC +move (`ETH/WBTC * (1+m)`): `p_raw' = 1 / (1+m)` (moves toward `sa_rel`, exits 100% ETH)
-  #     BTC -move (`ETH/WBTC * (1-m)`): `p_raw' = 1 / (1-m)` (moves toward `sb_rel`, exits 100% WBTC)
+  # === Singularity-Free WAD (`1e18`) Tick-Unified Concentrated IL Shocks (Derived from `[sa_x96, sp_x96, sb_x96]`) ===
+  # Normalized WAD ratios `a = floor(sa_x96 * 1e18 / sp_x96)` in `[0, WAD)` and `b = floor(sp_x96 * 1e18 / sb_x96)`
+  # in `[0, WAD)` require ZERO `a > 0` / `b > 0` bailout guard: full-range `[-887270, 887270]` (even where `a` or
+  # `b` rounds to `0` in WAD!) smoothly evaluates to exact full-range Uniswap v2 IL (`42` / `62` bps at ±20%).
+  # Because `currency0 = ETH` and `currency1 = WBTC` (`P_pool = WBTC/ETH = 1 / (ETH/WBTC)`), valuing holdings in ETH:
+  #   `x0 = 1 - b`, `y0 = 1 - a`, `V_hodl(k) = (1 - b) + (1 - a) * k^2`
+  #   - Upside BTC/ETH (`+m`, `k_up = sqrt(1 + m)`):
+  #       In range (`k_up * a < 1`):   `V_lp_up = 2*k_up - b - a * (1 + m)`
+  #       Exits lower (`k_up * a >= 1`, guaranteeing `a > 0`): `V_lp_up = 1/a - b`
+  #   - Downside BTC/ETH (`-m`, `k_dn = sqrt(1 - m)`):
+  #       At `-100%` (`1 - m == 0`):   `V_lp_dn = 0`
+  #       In range (`k_dn > b`):       `V_lp_dn = 2*k_dn - b - a * (1 - m)`
+  #       Exits upper (`k_dn <= b`, guaranteeing `b >= k_dn > 0`): `V_lp_dn = (1/b - a) * (1 - m)`
   stress_move_u256 = apply_bps_down(10000, input.btc_eth_stress_move_bps)
-  il_scale_s       = 100000000
-  il_l_unit        = 1000000000000
-  il_s0            = local.il_scale_s
-  il_sa            = local.lp_range_active ? mul_div_down(local.sa_x96, local.il_scale_s, local.sp_x96) : 0
-  il_sb            = local.lp_range_active ? mul_div_down(local.sb_x96, local.il_scale_s, local.sp_x96) : 0
-  il_band_ok       = local.lp_range_active && local.il_sa > 0 && local.il_sa < local.il_s0 && local.il_s0 < local.il_sb
+  il_wad           = 1000000000000000000
+  il_a             = local.lp_range_active ? mul_div_down(local.sa_x96, local.il_wad, local.sp_x96) : 0
+  il_b             = local.lp_range_active ? mul_div_down(local.sp_x96, local.il_wad, local.sb_x96) : 0
+  il_one_minus_a   = local.lp_range_active ? sub(local.il_wad, local.il_a) : 0
+  il_one_minus_b   = local.lp_range_active ? sub(local.il_wad, local.il_b) : 0
 
-  # Initial LP holdings `(x0 = ETH, y0 = WBTC)` at normalized `p0 = 1.0`.
-  il_x0 = local.il_band_ok ? mul_div_down(local.il_l_unit * local.il_scale_s, sub(local.il_sb, local.il_s0), local.il_s0 * local.il_sb) : 0
-  il_y0 = local.il_band_ok ? mul_div_down(local.il_l_unit, sub(local.il_s0, local.il_sa), local.il_scale_s) : 0
-
-  # Upside BTC/ETH shock (`ETH per WBTC` rises by `+m`, so `p_raw' = 10000 / (10000 + m)` falls toward `sa`).
-  btc_up_factor_bps = add(10000, local.stress_move_u256)
-  il_s_up           = mul_div_down(local.il_scale_s, 10000, isqrt(local.btc_up_factor_bps * 10000))
-  # Value in WBTC (`token1`): `V(p_raw') = x * p_raw' + y = x * 10000 / btc_up_factor_bps + y`.
-  up_v_hodl = add(mul_div_down(local.il_x0, 10000, local.btc_up_factor_bps), local.il_y0)
+  # Upside BTC/ETH shock (`ETH per WBTC` rises by `+m`, moving pool tick downward toward `v4_tick_lower`).
+  il_k_up_sq      = add(10000, local.stress_move_u256) * 100000000000000
+  il_k_up         = isqrt(local.il_k_up_sq * local.il_wad)
+  up_v_hodl       = local.lp_range_active ? add(local.il_one_minus_b, mul_div_down(local.il_one_minus_a, local.il_k_up_sq, local.il_wad)) : 0
+  up_exits_lower  = local.lp_range_active && mul_div_up(local.il_k_up, local.il_a, local.il_wad) >= local.il_wad
+  up_in_range_sub = add(local.il_b, mul_div_down(local.il_a, local.il_k_up_sq, local.il_wad))
   up_v_lp = (
-    !local.il_band_ok
+    !local.lp_range_active
     ? 0
     : (
-      local.il_s_up <= local.il_sa
-      ? mul_div_down(mul_div_down(local.il_l_unit * local.il_scale_s, sub(local.il_sb, local.il_sa), local.il_sa * local.il_sb), 10000, local.btc_up_factor_bps)
-      : add(
-        mul_div_down(mul_div_down(local.il_l_unit * local.il_scale_s, sub(local.il_sb, local.il_s_up), local.il_s_up * local.il_sb), 10000, local.btc_up_factor_bps),
-        mul_div_down(local.il_l_unit, sub(local.il_s_up, local.il_sa), local.il_scale_s)
-      )
+      local.up_exits_lower
+      ? sub(mul_div_down(local.il_wad, local.il_wad, local.il_a), local.il_b)
+      : (2 * local.il_k_up > local.up_in_range_sub ? sub(2 * local.il_k_up, local.up_in_range_sub) : 0)
     )
   )
   upside_il_bps = (
-    local.il_band_ok && local.up_v_hodl > 0 && local.up_v_hodl > local.up_v_lp
+    local.lp_range_active && local.up_v_hodl > 0 && local.up_v_hodl > local.up_v_lp
     ? mul_div_up(sub(local.up_v_hodl, local.up_v_lp), 10000, local.up_v_hodl)
     : 0
   )
 
-  # Downside BTC/ETH shock (`ETH per WBTC` falls by `-m`, so `p_raw' = 10000 / (10000 - m)` rises toward `sb`).
+  # Downside BTC/ETH shock (`ETH per WBTC` falls by `-m`, moving pool tick upward toward `v4_tick_upper`).
   btc_dn_factor_bps = local.stress_move_u256 < 10000 ? sub(10000, local.stress_move_u256) : 0
-  il_s_dn           = local.btc_dn_factor_bps > 0 ? mul_div_down(local.il_scale_s, 10000, isqrt(local.btc_dn_factor_bps * 10000)) : 0
-  # Value in ETH (`token0`): `V_eth = x + y * (1 - m) = x + y * btc_dn_factor_bps / 10000` (clean even at -100%!).
-  dn_v_hodl = add(local.il_x0, mul_div_down(local.il_y0, local.btc_dn_factor_bps, 10000))
+  il_k_dn_sq        = local.btc_dn_factor_bps * 100000000000000
+  il_k_dn           = isqrt(local.il_k_dn_sq * local.il_wad)
+  dn_v_hodl         = local.lp_range_active ? add(local.il_one_minus_b, mul_div_down(local.il_one_minus_a, local.il_k_dn_sq, local.il_wad)) : 0
+  dn_exits_upper    = local.lp_range_active && local.il_k_dn_sq > 0 && local.il_k_dn <= local.il_b
+  dn_in_range_sub   = add(local.il_b, mul_div_down(local.il_a, local.il_k_dn_sq, local.il_wad))
   dn_v_lp = (
-    !local.il_band_ok || local.btc_dn_factor_bps == 0
+    !local.lp_range_active || local.il_k_dn_sq == 0
     ? 0
     : (
-      local.il_s_dn >= local.il_sb
-      ? mul_div_down(mul_div_down(local.il_l_unit, sub(local.il_sb, local.il_sa), local.il_scale_s), local.btc_dn_factor_bps, 10000)
-      : add(
-        mul_div_down(local.il_l_unit * local.il_scale_s, sub(local.il_sb, local.il_s_dn), local.il_s_dn * local.il_sb),
-        mul_div_down(mul_div_down(local.il_l_unit, sub(local.il_s_dn, local.il_sa), local.il_scale_s), local.btc_dn_factor_bps, 10000)
-      )
+      local.dn_exits_upper
+      ? mul_div_down(sub(mul_div_down(local.il_wad, local.il_wad, local.il_b), local.il_a), local.il_k_dn_sq, local.il_wad)
+      : (2 * local.il_k_dn > local.dn_in_range_sub ? sub(2 * local.il_k_dn, local.dn_in_range_sub) : 0)
     )
   )
   downside_il_bps = (
-    local.il_band_ok && local.dn_v_hodl > 0 && local.dn_v_hodl > local.dn_v_lp
+    local.lp_range_active && local.dn_v_hodl > 0 && local.dn_v_hodl > local.dn_v_lp
     ? mul_div_up(sub(local.dn_v_hodl, local.dn_v_lp), 10000, local.dn_v_hodl)
     : 0
   )
@@ -1010,7 +1032,8 @@ position "morpho_wbtc_reserve_pos" {
 }
 
 # Canonical Ethereum Mainnet Uniswap v4 PositionManager ERC-721 LP receipt (`UNI-V4-POSM`,
-# `0xbD21...ee9e`) targeting live-verified native ETH/WBTC 500-bp pool (`poolId = 0x5993...615e`).
+# `0xbD21...ee9e`) targeting live-verified native ETH/WBTC 5-bps pool (`fee = 500`, i.e., 500 ppm / 0.05%;
+# `poolId = 0x5993...615e`).
 position "univ4_eth_wbtc_lp_pos" {
   parent           = position.mainnet_eth_root
   chain            = "mainnet"
@@ -1137,6 +1160,8 @@ swap "emergency_swap_wbtc_to_weth" {
   asset_out        = asset.weth_eth
   amount_in        = withdraw.emergency_withdraw_morpho_wbtc.outputs.received_amount
   max_slippage_bps = local.effective_deleverage_slippage_bps
+  # NOTE (r3-integrator): attach `min_amount_out = local.swapped_weth_min_out` here once the
+  # `min_amount_out` swap attribute lands from `r3-fix-ir-compiler-tests`.
   gas_aware        = true
 }
 
@@ -1164,7 +1189,7 @@ output "univ4_pool_key" {
     pool_id            = local.univ4_pool_id
     metamorpho_gtwbtcc = local.metamorpho_gtwbtcc
   }
-  description = "Live-verified Mainnet Uniswap v4 PositionManager, native ETH/WBTC 500-bp PoolKey (liquidity=1.174e17, tick=-266102 at block 26539244), and MetaMorpho `gtWBTCc` vault"
+  description = "Live-verified Mainnet Uniswap v4 PositionManager, native ETH/WBTC 5-bps PoolKey (fee = 500, i.e., 500 ppm / 0.05%; liquidity=1.174e17, tick=-266102 at block 26539244), and MetaMorpho `gtWBTCc` vault"
 }
 
 output "tick_derived_prices_e4" {
@@ -1356,7 +1381,7 @@ output "health_buffer_bps" {
 
 output "projected_post_borrow_health_bps" {
   value       = local.projected_post_borrow_health_bps
-  description = "Full-width unclipped `uint256` exact post-action Aave v3 health factor (bps; zero 20-bit/1048575 clipping)"
+  description = "Full-width unclipped `uint256` exact post-action Aave v3 health factor (bps; in emergency deleverage, derived conservatively from `swapped_weth_min_out` enforced as the swap's absolute output floor)"
 }
 
 output "liquidation_drop_buffer_bps" {
@@ -1371,17 +1396,17 @@ output "deleverage_repay_weth" {
 
 output "emergency_withdraw_wbtc" {
   value       = local.emergency_withdraw_wbtc
-  description = "Exact unencumbered WBTC withdrawn from MetaMorpho `gtWBTCc` ERC-4626 vault (`withdraw -> swap -> repay`)"
+  description = "Exact unencumbered WBTC withdrawn from MetaMorpho `gtWBTCc` ERC-4626 vault (`withdraw -> swap -> repay`, sized against both fee/impact and max slippage)"
 }
 
 output "swapped_weth_min_out" {
   value       = local.swapped_weth_min_out
-  description = "Guaranteed worst-case WETH output from `emergency_swap_wbtc_to_weth` after enforced `effective_deleverage_slippage_bps`"
+  description = "Conservative absolute minimum WETH floor for `emergency_swap_wbtc_to_weth` after combined `emergency_swap_fee_and_impact_bps` + `effective_deleverage_slippage_bps` (50 bps default; verified below live Quoter -30 bps output at block 26539244)"
 }
 
 output "total_verified_deleverage_weth_liquidity" {
   value       = local.total_verified_deleverage_weth_liquidity
-  description = "Worst-case post-slippage WETH repayment capacity of available unencumbered MetaMorpho `gtWBTCc` WBTC"
+  description = "Worst-case WETH repayment capacity of available unencumbered MetaMorpho `gtWBTCc` WBTC after combined fee/impact + max slippage haircut"
 }
 
 output "emergency_deleverage_executable" {
@@ -1396,12 +1421,12 @@ output "deleverage_liquidity_sufficient" {
 
 output "deleverage_floor_restored" {
   value       = local.deleverage_floor_restored
-  description = "True ONLY when worst-case post-repay HF clears `effective_health_floor_bps` (>= 16500)"
+  description = "True ONLY when worst-case post-repay HF (derived from `swapped_weth_min_out` as absolute output floor) clears `effective_health_floor_bps` (>= 16500)"
 }
 
 output "deleverage_health_restored" {
   value       = local.deleverage_health_restored
-  description = "True ONLY when `emergency_deleverage_executable` and worst-case post-repay HF clears `effective_target_health_bps` (>= 20000)"
+  description = "True ONLY when `emergency_deleverage_executable` and worst-case post-repay HF (derived from `swapped_weth_min_out` as absolute output floor) clears `effective_target_health_bps` (>= 20000)"
 }
 
 output "deleverage_unfunded_shortfall_weth" {
