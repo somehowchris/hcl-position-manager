@@ -1446,3 +1446,228 @@ test("RailMapView SSR recognizes Across V3 canonical wrapped-native encoding on 
   assert.equal(stripTags(extractDefinitionHtml(nonAcrossHtml, "amountIn")), "1000000000000000000");
   assert.equal(stripTags(extractDefinitionHtml(nonAcrossHtml, "minOut")), "2900000000000000000");
 });
+
+test("RailMapView SSR classifies Pendle/ABI compact tokenout/sy/pt/yt/py/lp/net keys accurately across USDC (6) vs WETH (18)", () => {
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+
+  const pendleCompactDag = normalizeRailDag({
+    plan_id: "0xrail-pendle-compact-out-in",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Pendle SY redeem / swap compact ABI keys (USDC -> WETH)",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseUsdc, amount_raw: "10000000000", display: "10,000.00 USDC" }],
+          token_out: [],
+          min_amount_out: {
+            asset: baseWeth,
+            amount_raw: "2900000000000000000",
+            display: "min_out 2900000000000000000",
+          },
+          abi_call:
+            "PendleStandardizedYield.redeem(tokenIn: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, tokenOut: 0x4200000000000000000000000000000000000006, nettokenin: 10000000000, mintokenout: 2900000000000000000, amounttokenout: 2900000000000000000, minsyout: 2900000000000000000, minptout: 2900000000000000000, minytout: 2900000000000000000, minpyout: 2900000000000000000, minlpout: 2900000000000000000, nettokenout: 2900000000000000000, netsyout: 2900000000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(pendleCompactDag);
+  const html = renderRailMapHtml(pendleCompactDag);
+
+  assert.equal(
+    stripTags(extractDefinitionHtml(html, "nettokenin")),
+    "10,000.00 USDC 10000000000 base units",
+  );
+  for (const outKey of [
+    "mintokenout",
+    "amounttokenout",
+    "minsyout",
+    "minptout",
+    "minytout",
+    "minpyout",
+    "minlpout",
+    "nettokenout",
+    "netsyout",
+  ]) {
+    const rendered = stripTags(extractDefinitionHtml(html, outKey));
+    assert.equal(
+      rendered,
+      "2.90 WETH 2900000000000000000 wei",
+      `expected compact output arg ${outKey} to render WETH`,
+    );
+    assert.ok(!rendered.includes("USDC"), `${outKey} must never borrow input USDC`);
+  }
+});
+
+test("RailMapView SSR structural fail-closed guard keeps unrecognized amount/min/out keys raw instead of borrowing input USDC", () => {
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+
+  const unknownKeysDag = normalizeRailDag({
+    plan_id: "0xrail-unrecognized-keys-fail-closed",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Swap with unrecognized compound keys",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseUsdc, amount_raw: "10000000000", display: "10,000.00 USDC" }],
+          token_out: [],
+          min_amount_out: {
+            asset: baseWeth,
+            amount_raw: "2900000000000000000",
+            display: "min_out 2900000000000000000",
+          },
+          abi_call:
+            "Router.swap(tokenIn: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, tokenOut: 0x4200000000000000000000000000000000000006, minfoobar: 2900000000000000000, minfoobaramount: 2900000000000000000, minFoobarAmount: 2900000000000000000, exoticamountout: 2900000000000000000, minfooout: 2900000000000000000, amountInA: 10000000000, amountInUSD: 10000000000, amount: 10000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(unknownKeysDag);
+  const html = renderRailMapHtml(unknownKeysDag);
+
+  for (const [term, expected] of [
+    ["minfoobar", "2900000000000000000"],
+    ["minfoobaramount", "2900000000000000000"],
+    ["min<wbr/>Foobar<wbr/>Amount", "2900000000000000000"],
+    ["exoticamountout", "2900000000000000000"],
+    ["minfooout", "2900000000000000000"],
+    ["amountInA", "10000000000"],
+    ["amount<wbr/>In<wbr/>USD", "10000000000"],
+  ] as const) {
+    const rendered = stripTags(extractDefinitionHtml(html, term));
+    assert.equal(rendered, expected, `expected unrecognized key ${term} to fail closed to raw`);
+    assert.ok(!rendered.includes("USDC"));
+    assert.ok(!rendered.includes("WETH"));
+  }
+
+  // Explicit single-asset generic input key (`amount`) continues formatting on input USDC
+  assert.equal(
+    stripTags(extractDefinitionHtml(html, "amount")),
+    "10,000.00 USDC 10000000000 base units",
+  );
+});
+
+test("RailMapView SSR restricts Across V3 wrapped-native exception strictly to SpokePool contract, non-conflicting protocol, and bridge kind", () => {
+  const makeNativeBridgeDag = (opts: {
+    planId: string;
+    kind: string;
+    protocol?: string | null;
+    fn: string;
+  }) =>
+    normalizeRailDag({
+      plan_id: opts.planId,
+      base_currency: "USDC",
+      async_strategy: "parallel_pre_async",
+      dag: {
+        nodes: [
+          {
+            idx: 0,
+            label: `${opts.fn} (${opts.protocol ?? "null"} / ${opts.kind})`,
+            kind: opts.kind,
+            ...(opts.protocol !== undefined ? { protocol: opts.protocol } : {}),
+            chain: "mainnet",
+            wave: 0,
+            stage: "Transaction",
+            state: "ready",
+            token_in: [{ asset: "1:native", amount_raw: "12500000000000000000", display: "12.500000 ETH" }],
+            token_out: [{ asset: "8453:native", amount_raw: "12498100000000000000", display: "12.498100 ETH" }],
+            abi_call: `${opts.fn}(depositor: 0x7a93...2A38, recipient: 0x7a93...2A38, inputToken: 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2, outputToken: 0x4200000000000000000000000000000000000006, inputAmount: 12500000000000000000, outputAmount: 12498100000000000000, destinationChainId: 8453)`,
+          },
+        ],
+        edges: [],
+        atomic_bundles: [],
+        async_boundaries: [],
+      },
+    });
+
+  // 1. Third-party wrapper (`RelayAcrossV3Adapter.depositV3` with `protocol: "relay"` or null) fails closed to raw
+  for (const protocol of ["relay", null] as const) {
+    const dag = makeNativeBridgeDag({
+      planId: `0xrail-relay-adapter-${protocol ?? "null"}`,
+      kind: "bridge",
+      protocol,
+      fn: "RelayAcrossV3Adapter.depositV3",
+    });
+    assert.ok(dag);
+    const html = renderRailMapHtml(dag);
+    assert.equal(stripTags(extractDefinitionHtml(html, "input<wbr/>Amount")), "12500000000000000000");
+    assert.equal(stripTags(extractDefinitionHtml(html, "output<wbr/>Amount")), "12498100000000000000");
+  }
+
+  // 2. Conflicting protocol (`protocol: "relay"`) suppresses exception even for literal `AcrossV3SpokePool.depositV3`
+  const relayProtocolDag = makeNativeBridgeDag({
+    planId: "0xrail-relay-protocol-suppresses",
+    kind: "bridge",
+    protocol: "relay",
+    fn: "AcrossV3SpokePool.depositV3",
+  });
+  assert.ok(relayProtocolDag);
+  const relayProtocolHtml = renderRailMapHtml(relayProtocolDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(relayProtocolHtml, "input<wbr/>Amount")),
+    "12500000000000000000",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(relayProtocolHtml, "output<wbr/>Amount")),
+    "12498100000000000000",
+  );
+
+  // 3. Non-bridge `kind` suppresses exception even for `AcrossV3SpokePool.depositV3` with `protocol: "across_v3"`
+  const nonBridgeKindDag = makeNativeBridgeDag({
+    planId: "0xrail-across-non-bridge-kind",
+    kind: "convex_swap",
+    protocol: "across_v3",
+    fn: "AcrossV3SpokePool.depositV3",
+  });
+  assert.ok(nonBridgeKindDag);
+  const nonBridgeHtml = renderRailMapHtml(nonBridgeKindDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(nonBridgeHtml, "input<wbr/>Amount")),
+    "12500000000000000000",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(nonBridgeHtml, "output<wbr/>Amount")),
+    "12498100000000000000",
+  );
+
+  // 4. Genuine `AcrossV3SpokePool.depositV3` (`kind: "bridge"`, `protocol: null` or `"across_v3"`) formats WETH + wei
+  for (const protocol of [null, "across_v3"] as const) {
+    const genuineDag = makeNativeBridgeDag({
+      planId: `0xrail-across-genuine-${protocol ?? "null"}`,
+      kind: "bridge",
+      protocol,
+      fn: "AcrossV3SpokePool.depositV3",
+    });
+    assert.ok(genuineDag);
+    const genuineHtml = renderRailMapHtml(genuineDag);
+    assert.equal(
+      stripTags(extractDefinitionHtml(genuineHtml, "input<wbr/>Amount")),
+      "12.50 WETH 12500000000000000000 wei",
+    );
+    assert.equal(
+      stripTags(extractDefinitionHtml(genuineHtml, "output<wbr/>Amount")),
+      "12.4981 WETH 12498100000000000000 wei",
+    );
+  }
+});

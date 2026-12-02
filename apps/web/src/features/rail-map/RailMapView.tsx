@@ -196,12 +196,85 @@ const CANONICAL_WRAPPED_NATIVE_BY_CHAIN: Readonly<Record<string, string>> = {
   "42161": "42161:0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
 };
 
-const COMPACT_IN_ARG_RE =
-  /^(?:exact|min|minimum|max|maximum)?(?:(?:in|input)(?:amount|assets?|shares?|qty)|(?:amount|assets?|shares?|qty)(?:in|input))(?:min|minimum|max|maximum|desired|delta|\d)*$/;
+const ACROSS_V3_CONTRACT_NAMES = new Set([
+  "acrossv3spokepool",
+  "acrossspokepool",
+  "spokepool",
+  "spokepoolv3",
+]);
+const ACROSS_V3_METHODS = new Set(["depositv3", "depositv3now"]);
+const ACROSS_V3_PROTOCOLS = new Set(["across_v3", "acrossv3", "across"]);
+
+function isAcrossV3SpokePoolDeposit(
+  fn: string,
+  protocol: string | null | undefined,
+  kind: string | null | undefined,
+): boolean {
+  if ((kind ?? "").trim().toLowerCase() !== "bridge") {
+    return false;
+  }
+  const normalizedProtocol = (protocol ?? "").trim().toLowerCase();
+  if (normalizedProtocol && !ACROSS_V3_PROTOCOLS.has(normalizedProtocol)) {
+    return false;
+  }
+  const cleanedFn = fn.trim().replace(/\{value:\s*\d+\}\s*$/i, "").trim();
+  const dotParts = cleanedFn.split(".");
+  if (dotParts.length !== 2) {
+    return false;
+  }
+  const fnContract = (dotParts[0] ?? "").trim().toLowerCase();
+  const fnMethod = (dotParts[1] ?? "").trim().toLowerCase();
+  return ACROSS_V3_CONTRACT_NAMES.has(fnContract) && ACROSS_V3_METHODS.has(fnMethod);
+}
+
+// Linear-time compact direction matchers (no nested quantifiers) covering pinned ABI
+// lowercase/compound forms (Pendle `mintokenout`/`amounttokenout`/`minsyout`/`minptout`/
+// `minytout`/`minpyout`/`minlpout`/`nettokenout`/`netsyout`/`nettokenin`, Uniswap/Balancer
+// `amountoutminimum`/`minamountout`/`maxamountin`/`bptamountout`, etc.) while excluding bare
+// address keys (`tokenout`/`tokenin`) and unrecognized compounds (`exoticamountout`/`minfoobar`).
 const COMPACT_OUT_ARG_RE =
-  /^(?:exact|min|minimum|max|maximum)?(?:(?:out|output)(?:amount|assets?|shares?|qty|py)|(?:amount|assets?|shares?|qty|py)?(?:out|output))(?:min|minimum|max|maximum|desired|received|delta|\d)*$/;
+  /^(?:(?:exact|min|minimum|max|maximum|net|desired|expected|total|actual|required|updated)(?:(?:out|output)(?:amount|assets?|shares?|qty)?|(?:amount|assets?|shares?|qty|bpt|tokens?|sy|pt|yt|py|lp|underlying|coins?)?(?:amount|tokens?|sy|pt|yt|py|lp|assets?|shares?)?(?:out|output))|(?:out|output)(?:amount|assets?|shares?|qty)|(?:amount|assets?|shares?|qty|(?:bpt|tokens?|sy|pt|yt|py|lp|underlying|coins?)amount)(?:amount|tokens?|sy|pt|yt|py|lp|assets?|shares?)?(?:out|output))(?:(?:min|minimum|max|maximum|desired|received|delta|raw)?\d*|\d+(?:min|minimum|max|maximum|desired|received|delta|raw)?)$/;
+
+const COMPACT_IN_ARG_RE =
+  /^(?:(?:exact|min|minimum|max|maximum|net|desired|expected|total|actual|required)(?:(?:in|input)(?:amount|assets?|shares?|qty)?|(?:amount|assets?|shares?|qty|bpt|tokens?|sy|pt|yt|py|lp|underlying|coins?)(?:amount|tokens?|sy|pt|yt|py|lp|assets?|shares?)?(?:in|input))|(?:in|input)(?:amount|assets?|shares?|qty)|(?:amount|assets?|shares?|qty|(?:bpt|tokens?|sy|pt|yt|py|lp|underlying|coins?)amount)(?:amount|tokens?|sy|pt|yt|py|lp|assets?|shares?)?(?:in|input))(?:(?:min|minimum|max|maximum|desired|requested|delta|raw)?\d*|\d+(?:min|minimum|max|maximum|desired|requested|delta|raw)?)$/;
+
 const COMPACT_AMBIGUOUS_DIR_RE =
-  /^(?:exact|min|minimum|max|maximum)?(?:amount|assets?|shares?|qty)?(?:(?:in|input)(?:out|output)|(?:out|output)(?:in|input))(?:amount|assets?|shares?|qty|min|minimum|max|maximum|\d)*$/;
+  /^(?:exact|min|minimum|max|maximum|net|desired|expected|total|actual|required)?(?:amount|assets?|shares?|qty|bpt|tokens?|sy|pt|yt|py|lp|underlying|coins?)?(?:(?:in|input)(?:out|output)|(?:out|output)(?:in|input))(?:amount|assets?|shares?|qty|min|minimum|max|maximum)?\d*$/;
+
+const EXPLICIT_MIN_FLOOR_OUT_RE =
+  /^(?:(?:min|minimum)_?(?:shares|issued_?shares|assets?|received|return|amount|amount_?ld|mint_?amount|redeem_?amount|qty|quantity|py)|amount_?minimum)$/;
+
+const DIRECTIONAL_IN_FOLLOW_RE =
+  /^(?:amount|assets?|shares?|qty|min|minimum|max|maximum|desired|requested|received|delta|raw|out|output|\d+)$/;
+
+const EXPLICIT_GENERIC_INPUT_KEYS = new Set([
+  "amount",
+  "value",
+  "shares",
+  "assets",
+  "asset_amount",
+  "assetamount",
+  "deposit",
+  "deposit_amount",
+  "depositamount",
+  "principal",
+  "qty",
+  "quantity",
+  "netamount",
+  "net_amount",
+  "repayamount",
+  "repay_amount",
+  "borrowamount",
+  "borrow_amount",
+  "withdrawamount",
+  "withdraw_amount",
+  "stakeamount",
+  "stake_amount",
+  "amounttokentodeposit",
+  "amount_token_to_deposit",
+  "amountsharestoredeem",
+  "amount_shares_to_redeem",
+]);
 
 interface TokenMeta {
   readonly symbol: string;
@@ -1106,9 +1179,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       if (a.key) argLookup.set(a.key.toLowerCase(), a.value);
     }
 
-    const isAcrossV3Call =
-      (/acrossv3/i.test(parts.fn) || /across/i.test(selectedNode.protocol ?? "")) &&
-      /depositv3/i.test(parts.fn);
+    const isAcrossV3Call = isAcrossV3SpokePoolDeposit(
+      parts.fn,
+      selectedNode.protocol,
+      selectedNode.kind,
+    );
     const sourceChainKey = normalizeAssetChainKey(selectedNode.chain) || null;
 
     const formatArgDetail = (key: string | null, rawValue: string): { detail: React.ReactNode; mono: boolean } => {
@@ -1118,12 +1193,18 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       }
 
       const lowerKey = (key ?? "").toLowerCase();
+      const cleanLowerKey = lowerKey.replace(/^_+/, "");
       const isAmountKey =
-        /(amount|qty|value|min_?out|min_?[a-z]*_?out|(?:min|minimum)_?received|(?:min|minimum)_?return|shares|deposit|assets|principal)/.test(
-          lowerKey,
-        ) &&
+        (/(amount|qty|quantity|value|min_?out|min_?[a-z_]*_?out|(?:min|minimum)_?(?:received|return|shares|assets)|shares|deposit|assets|principal)/.test(
+          cleanLowerKey,
+        ) ||
+          COMPACT_OUT_ARG_RE.test(cleanLowerKey) ||
+          COMPACT_IN_ARG_RE.test(cleanLowerKey) ||
+          /^(?:exact|min|minimum|max|maximum|net|desired|expected|total|actual|required)(?:_?(?:tokens?|sy|pt|yt|py|lp|bpt|underlying|coins?))?_?(?:out|output|in|input)$/.test(
+            cleanLowerKey,
+          )) &&
         !/(chain|deadline|timestamp|nonce|fee|bps|index|id|tick|price|rate|ratio|sqrt|delay|duration|gas|block|liquidity|slippage)/.test(
-          lowerKey,
+          cleanLowerKey,
         );
 
       if (isAmountKey && /^\d{5,}$/.test(trimmed)) {
@@ -1150,37 +1231,51 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         // `asset{slot}` / `currency{slot}` arg; any other numbered amount key also fails closed to raw integer.
         const indexedAmountMatch =
           /^(?:(?:minimum|min|maximum|max)_?)?(?:(?:input|output|in|out)_?)?(?:amount|asset|share|output|input|out|in)s?(?:_?(?:input|output|in|out))?_?(\d+)(?:_?(?:input|output|in|out|minimum|min|maximum|max|desired|delta|received))?(?:_?(?:minimum|min|maximum|max))?$/.exec(
-            lowerKey,
+            cleanLowerKey,
           ) ??
           /^(?:(?:minimum|min|maximum|max)_?)?(?:token|asset|currency)_?(\d+)_?(?:(?:minimum|min|maximum|max)_?)?(?:amount|output|input|out|in|minimum|min|maximum|max|desired|delta|qty)(?:_?(?:input|output|in|out|minimum|min|maximum|max))?$/.exec(
-            lowerKey,
+            cleanLowerKey,
           );
 
         // Classify direction strictly on camelCase/snake_case word tokens plus bounded compact
         // compound forms — NEVER substring `.includes("inamount")` / `.includes("in_amount")`
         // which falsely match inside `minAmountOut` / `min_amount_out`.
         const tokens = tokenizeArgName(key ?? "");
+        const snakeKey = tokens.join("_");
+        const hasPairLetterSlot =
+          tokens.length >= 2 &&
+          (tokens[tokens.length - 1] === "a" || tokens[tokens.length - 1] === "b");
+        const hasTokenIn = tokens.some(
+          (tok, idx) =>
+            tok === "input" ||
+            (tok === "in" &&
+              (idx === 0 ||
+                idx === tokens.length - 1 ||
+                DIRECTIONAL_IN_FOLLOW_RE.test(tokens[idx + 1] ?? ""))),
+        );
         const hasIn =
-          tokens.includes("in") ||
-          tokens.includes("input") ||
-          COMPACT_IN_ARG_RE.test(lowerKey) ||
+          hasTokenIn ||
+          COMPACT_IN_ARG_RE.test(cleanLowerKey) ||
           tokens.some((tok) => COMPACT_IN_ARG_RE.test(tok));
         const hasOut =
           tokens.includes("out") ||
           tokens.includes("output") ||
-          /(?:^|_)(?:out|output)$/.test(lowerKey) ||
-          COMPACT_OUT_ARG_RE.test(lowerKey) ||
+          /(?:^|_)(?:out|output)$/.test(cleanLowerKey) ||
+          COMPACT_OUT_ARG_RE.test(cleanLowerKey) ||
           tokens.some((tok) => COMPACT_OUT_ARG_RE.test(tok));
         const isAmbiguousDirection =
           (hasIn && hasOut) ||
-          COMPACT_AMBIGUOUS_DIR_RE.test(lowerKey) ||
+          COMPACT_AMBIGUOUS_DIR_RE.test(cleanLowerKey) ||
           tokens.some((tok) => COMPACT_AMBIGUOUS_DIR_RE.test(tok));
         const isOutKey =
           !hasIn &&
           (hasOut ||
-            tokens[0] === "min" ||
-            tokens[0] === "minimum" ||
-            /^(?:min|minimum)(?:shares|received|return|assets|amount|qty|py)/.test(lowerKey));
+            EXPLICIT_MIN_FLOOR_OUT_RE.test(cleanLowerKey) ||
+            EXPLICIT_MIN_FLOOR_OUT_RE.test(snakeKey));
+        const isInKey = !hasOut && hasIn;
+        const isGenericInputKey =
+          EXPLICIT_GENERIC_INPUT_KEYS.has(cleanLowerKey) ||
+          EXPLICIT_GENERIC_INPUT_KEYS.has(snakeKey);
 
         let inferred: TokenMeta | null = null;
 
@@ -1201,11 +1296,12 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           if (!indexedTokenHint.explicitUnknown) {
             inferred = indexedTokenHint.known;
           }
-        } else if (/\d/.test(lowerKey)) {
-          // Any other numbered amount key (e.g. `leg0Amount`, `hop1MinOut`) fails closed to raw.
+        } else if (/\d/.test(cleanLowerKey) || hasPairLetterSlot) {
+          // Any other numbered or A/B pair-slot amount key (e.g. `leg0Amount`, `hop1MinOut`,
+          // `amountInA`, `amountOutMinB`) fails closed to raw.
           inferred = null;
         } else if (isOutKey) {
-          // Rule B: Explicitly output-side and non-indexed `min*` floor keys.
+          // Rule B: Explicitly output-side and explicit non-indexed `min*` floor keys.
           // Resolve strictly from explicit output token arg agreeing with structured output metadata
           // (`minAmountOutAsset` / unique `rec.token_out`) — fail closed on chain mismatch, unknown
           // asset, or any contradiction between ABI token args and structured metadata.
@@ -1229,11 +1325,12 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             explicitDestChainKey,
             isAcrossV3Call,
           );
-        } else {
-          // Rule C: Explicitly input-side and non-indexed generic amount keys (`shares`, `deposit`,
-          // `assets`, `principal`, `amount`, `value`, `inputAmount`, `amountIn`, ...).
-          // Resolve strictly from explicit input token arg agreeing with unique `rec.token_in`
-          // asset — fail closed on chain mismatch, unknown asset, or any contradiction.
+        } else if (isInKey || isGenericInputKey) {
+          // Rule C: Explicitly input-side or explicit single-asset generic input keys ONLY
+          // (`amount`, `value`, `shares`, `assets`, `deposit`, `principal`, `inputAmount`,
+          // `amountIn`, `netTokenIn`, ...). Resolve strictly from explicit input token arg
+          // agreeing with unique `rec.token_in` asset — fail closed on chain mismatch, unknown
+          // asset, or any contradiction.
           const inArgHint = resolveTokenHintFromArg(
             argLookup.get("inputtoken") ??
               argLookup.get("tokenin") ??
@@ -1255,6 +1352,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             sourceChainKey,
             isAcrossV3Call,
           );
+        } else {
+          // Structural fail-closed guard: unrecognized compound/unknown amount keys stay raw
+          // rather than silently falling through to Rule C and borrowing the input token.
+          inferred = null;
         }
 
         if (
