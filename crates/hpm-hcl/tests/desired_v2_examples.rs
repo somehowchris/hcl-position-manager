@@ -3,7 +3,7 @@
 //! (excluding the target-grammar north star `04-saero-revenue-split.hcl`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use alloy_primitives::{Address, B256, U256, address};
 use hpm_domain::{
@@ -76,9 +76,145 @@ fn required_manifest_string<'a>(
     Ok(text)
 }
 
+/// Mirrors `crates/hpm-protocols/src/hcl_modules.rs::validate_canonical_rel_module_path`
+/// verbatim (plus cross-platform Windows drive-prefix rejection) so manifest module paths are
+/// strictly confined to canonical forward-slash workspace-relative paths before any filesystem I/O.
+fn validate_canonical_rel_module_path(rel: &str) -> Result<Vec<&str>, String> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+    {
+        return Err(format!("non-canonical relative module path '{rel}'"));
+    }
+    let bytes = rel.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':') {
+        return Err(format!(
+            "Windows drive prefix rejected in module path '{rel}'"
+        ));
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(format!("absolute module path '{rel}' rejected"));
+    }
+    for comp in rel_path.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(format!(
+                "non-canonical component rejected in module path '{rel}'"
+            ));
+        }
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "non-canonical segment '{seg}' rejected in module path '{rel}'"
+            ));
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return Err(format!("empty relative module path '{rel}'"));
+    }
+    Ok(segments)
+}
+
+fn validate_rel_module_path(rel: &str) -> Result<(), String> {
+    let _ = validate_canonical_rel_module_path(rel)?;
+    Ok(())
+}
+
+/// Reads a workspace-relative UTF-8 regular file without following symlinks (`O_NOFOLLOW` on
+/// Unix), mirroring `crates/hpm-protocols/src/hcl_modules.rs::read_confined_regular_file_utf8`.
+fn read_confined_regular_file_utf8(workspace_root: &Path, rel: &str) -> Result<String, String> {
+    let segments = validate_canonical_rel_module_path(rel)?;
+    read_confined_segments_utf8(workspace_root, rel, &segments)
+}
+
+#[cfg(unix)]
+fn read_confined_segments_utf8(
+    workspace_root: &Path,
+    rel: &str,
+    segments: &[&str],
+) -> Result<String, String> {
+    use std::fs::File;
+    use std::io::Read as _;
+
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir_fd = openat(CWD, workspace_root, dir_flags, Mode::empty()).map_err(|err| {
+        format!(
+            "failed to open workspace root '{}' without following symlinks: {err}",
+            workspace_root.display()
+        )
+    })?;
+
+    let Some((leaf, parents)) = segments.split_last() else {
+        return Err(format!("empty relative module path '{rel}'"));
+    };
+    for seg in parents {
+        dir_fd = openat(&dir_fd, *seg, dir_flags, Mode::empty()).map_err(|err| {
+            format!(
+                "confined directory open rejected component '{seg}' while resolving '{rel}': {err}"
+            )
+        })?;
+    }
+
+    let leaf_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file_fd = openat(&dir_fd, *leaf, leaf_flags, Mode::empty())
+        .map_err(|err| format!("confined file open rejected '{rel}': {err}"))?;
+    let stat = fstat(&file_fd).map_err(|err| format!("failed to fstat '{rel}': {err}"))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(format!(
+            "protocol module path '{rel}' is not a regular file"
+        ));
+    }
+
+    let mut file = File::from(file_fd);
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|err| format!("failed to read '{rel}': {err}"))?;
+    Ok(text)
+}
+
+#[cfg(not(unix))]
+fn read_confined_segments_utf8(
+    workspace_root: &Path,
+    rel: &str,
+    segments: &[&str],
+) -> Result<String, String> {
+    let Some((leaf, parents)) = segments.split_last() else {
+        return Err(format!("empty relative module path '{rel}'"));
+    };
+    let mut current = PathBuf::from(workspace_root);
+    for seg in parents {
+        current.push(seg);
+        let meta = std::fs::symlink_metadata(&current).map_err(|err| {
+            format!("confined directory check failed for '{seg}' while resolving '{rel}': {err}")
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "confined directory check rejected symlink or non-directory '{seg}' in '{rel}'"
+            ));
+        }
+    }
+    current.push(leaf);
+    let meta = std::fs::symlink_metadata(&current)
+        .map_err(|err| format!("confined file check failed for '{rel}': {err}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "confined file check rejected symlink or non-regular file '{rel}'"
+        ));
+    }
+    std::fs::read_to_string(&current)
+        .map_err(|err| format!("failed to read module {}: {err}", current.display()))
+}
+
 /// Parses `[[modules]]` records from raw TOML text using `toml::from_str::<toml::Value>`,
-/// validating non-empty string `path`, `version`, and 32-byte hex `sha256` fields on every entry
-/// and explicitly rejecting duplicate `path` entries.
+/// enforcing workspace-confined canonical relative paths, non-empty string `version`, and 32-byte
+/// hex `sha256` fields on every entry while rejecting duplicate `path` entries before any I/O.
 fn parse_manifest_module_pins(manifest_raw: &str) -> Result<Vec<ManifestModulePin>, String> {
     let doc: toml::Value = toml::from_str(manifest_raw)
         .map_err(|err| format!("failed to parse protocols/manifest.toml as TOML: {err}"))?;
@@ -103,6 +239,30 @@ fn parse_manifest_module_pins(manifest_raw: &str) -> Result<Vec<ManifestModulePi
             ));
         };
         let path = required_manifest_string(table, "path", entry_idx)?;
+        validate_rel_module_path(path).map_err(|detail| {
+            format!(
+                "protocols/manifest.toml [[modules]] entry #{entry_idx} invalid `path`: {detail}"
+            )
+        })?;
+        if let Some(deps_val) = table.get("depends_on") {
+            let Some(deps) = deps_val.as_array() else {
+                return Err(format!(
+                    "protocols/manifest.toml [[modules]] entry #{entry_idx} `depends_on` must be an array"
+                ));
+            };
+            for (dep_idx, dep_val) in deps.iter().enumerate() {
+                let Some(dep_path) = dep_val.as_str() else {
+                    return Err(format!(
+                        "protocols/manifest.toml [[modules]] entry #{entry_idx} `depends_on[{dep_idx}]` must be a string"
+                    ));
+                };
+                validate_rel_module_path(dep_path).map_err(|detail| {
+                    format!(
+                        "protocols/manifest.toml [[modules]] entry #{entry_idx} invalid `depends_on[{dep_idx}]`: {detail}"
+                    )
+                })?;
+            }
+        }
         let version = required_manifest_string(table, "version", entry_idx)?;
         let sha_hex = required_manifest_string(table, "sha256", entry_idx)?;
 
@@ -128,15 +288,13 @@ fn parse_manifest_module_pins(manifest_raw: &str) -> Result<Vec<ManifestModulePi
     Ok(pins)
 }
 
-/// Parses `[[modules]]` entries from `protocols/manifest.toml` and verifies every pinned module
-/// file on disk matches its declared SHA-256 digest verbatim (mirroring `ProtocolModuleRegistry`
-/// without introducing a workspace crate cycle).
-fn load_verified_protocol_modules() -> Result<VerifiedProtocolModules, String> {
-    let root = repo_root();
-    let manifest_path = root.join("protocols/manifest.toml");
-    let manifest_raw = std::fs::read_to_string(&manifest_path)
-        .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
-
+/// Parses `[[modules]]` entries from `<root>/protocols/manifest.toml` and verifies every pinned
+/// module file on disk matches its declared SHA-256 digest verbatim using workspace-confined
+/// `O_NOFOLLOW` reads (mirroring `ProtocolModuleRegistry` without introducing a crate cycle).
+fn load_verified_protocol_modules_from_root(
+    root: &Path,
+) -> Result<VerifiedProtocolModules, String> {
+    let manifest_raw = read_confined_regular_file_utf8(root, "protocols/manifest.toml")?;
     let pins = parse_manifest_module_pins(&manifest_raw)?;
 
     let mut sources: BTreeMap<String, String> = BTreeMap::new();
@@ -146,9 +304,7 @@ fn load_verified_protocol_modules() -> Result<VerifiedProtocolModules, String> {
         if pin.version.trim().is_empty() {
             return Err(format!("empty version for `{}`", pin.path));
         }
-        let disk_path = root.join(&pin.path);
-        let text = std::fs::read_to_string(&disk_path)
-            .map_err(|err| format!("failed to read module {}: {err}", disk_path.display()))?;
+        let text = read_confined_regular_file_utf8(root, pin.path.as_str())?;
         let computed = B256::from(<[u8; 32]>::from(Sha256::digest(text.as_bytes())));
         if computed != pin.sha256 {
             return Err(format!(
@@ -168,6 +324,10 @@ fn load_verified_protocol_modules() -> Result<VerifiedProtocolModules, String> {
     }
 
     Ok(VerifiedProtocolModules { sources, hashes })
+}
+
+fn load_verified_protocol_modules() -> Result<VerifiedProtocolModules, String> {
+    load_verified_protocol_modules_from_root(&repo_root())
 }
 
 fn v2_compile_options(modules: BTreeMap<String, String>) -> CompileOptions {
@@ -864,6 +1024,156 @@ sha256 = "{digest_b}"
                 "expected manifest validation error for `{label}`, got {parsed:?}"
             ));
         }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn manifest_parser_rejects_unconfined_and_non_canonical_module_paths() -> Result<(), String> {
+    let valid_digest = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    for (label, bad_path) in [
+        ("unix absolute path", "/etc/passwd"),
+        ("unix root dir", "/"),
+        ("leading parent traversal", "../Cargo.toml"),
+        ("nested parent traversal", "protocols/../../Cargo.toml"),
+        ("bare parent dir", ".."),
+        ("leading curdir", "./protocols/weth/provider.hcl"),
+        ("interior curdir", "protocols/./weth/provider.hcl"),
+        ("bare curdir", "."),
+        ("backslash separator", r"protocols\weth\provider.hcl"),
+        ("backslash parent traversal", r"..\Cargo.toml"),
+        ("windows drive backslash", r"C:\Windows\win.ini"),
+        ("windows drive slash", "C:/Windows/win.ini"),
+        ("windows drive relative", "C:protocols/weth/provider.hcl"),
+        ("double slash empty segment", "protocols//weth/provider.hcl"),
+        ("trailing slash", "protocols/weth/"),
+        ("nul byte", "protocols/weth/provider.hcl\0"),
+    ] {
+        let encoded_path = toml::Value::String(String::from(bad_path));
+        let manifest_raw = format!(
+            "[[modules]]\npath = {encoded_path}\nversion = \"2.0.0\"\nsha256 = \"{valid_digest}\"\n"
+        );
+        if let Ok(parsed) = parse_manifest_module_pins(&manifest_raw) {
+            return Err(format!(
+                "expected parse_manifest_module_pins to reject `{label}` (`{bad_path:?}`), got {parsed:?}"
+            ));
+        }
+        if validate_rel_module_path(bad_path).is_ok() {
+            return Err(format!(
+                "expected validate_rel_module_path to reject `{label}` (`{bad_path:?}`)"
+            ));
+        }
+    }
+
+    // `depends_on` paths must also obey canonical workspace confinement.
+    let bad_dep_manifest = format!(
+        r#"
+[[modules]]
+path = "protocols/weth/provider.hcl"
+version = "2.0.0"
+sha256 = "{valid_digest}"
+depends_on = ["../Cargo.toml"]
+"#
+    );
+    if let Ok(parsed) = parse_manifest_module_pins(&bad_dep_manifest) {
+        return Err(format!(
+            "expected parse_manifest_module_pins to reject unconfined depends_on traversal, got {parsed:?}"
+        ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn confined_loader_rejects_outside_workspace_paths_and_symlinks_with_valid_digest()
+-> Result<(), String> {
+    let temp = tempfile::tempdir().map_err(|err| format!("tempdir failed: {err}"))?;
+    let base = temp
+        .path()
+        .canonicalize()
+        .map_err(|err| format!("canonicalize tempdir failed: {err}"))?;
+
+    let outside_body = "# outside workspace secret\n";
+    let outside_path = base.join("outside.hcl");
+    std::fs::write(&outside_path, outside_body)
+        .map_err(|err| format!("write outside file failed: {err}"))?;
+    let outside_sha = hex::encode(Sha256::digest(outside_body.as_bytes()));
+
+    let workspace = base.join("workspace");
+    let protocols_dir = workspace.join("protocols");
+    let ok_dir = protocols_dir.join("ok");
+    std::fs::create_dir_all(&ok_dir)
+        .map_err(|err| format!("create temp workspace dirs failed: {err}"))?;
+
+    let confined_body = "# confined provider module\n";
+    std::fs::write(ok_dir.join("provider.hcl"), confined_body)
+        .map_err(|err| format!("write confined module failed: {err}"))?;
+    let confined_sha = hex::encode(Sha256::digest(confined_body.as_bytes()));
+
+    let manifest_file = protocols_dir.join("manifest.toml");
+
+    // 1. Parent traversal, nested parent traversal, and absolute paths with valid matching SHA-256
+    //    must all fail closed before reading outside `workspace`.
+    let outside_abs = outside_path.to_string_lossy().into_owned();
+    for (label, escape_path) in [
+        ("parent traversal with matching sha256", "../outside.hcl"),
+        (
+            "nested parent traversal with matching sha256",
+            "protocols/../../outside.hcl",
+        ),
+        ("absolute path with matching sha256", outside_abs.as_str()),
+    ] {
+        let encoded_path = toml::Value::String(String::from(escape_path));
+        let manifest_raw = format!(
+            "[[modules]]\npath = {encoded_path}\nversion = \"2.0.0\"\nsha256 = \"{outside_sha}\"\n"
+        );
+        std::fs::write(&manifest_file, manifest_raw)
+            .map_err(|err| format!("write manifest for `{label}` failed: {err}"))?;
+        if load_verified_protocol_modules_from_root(&workspace).is_ok() {
+            return Err(format!(
+                "expected confined loader to reject `{label}` (`{escape_path}`)"
+            ));
+        }
+    }
+
+    // 2. A symlink inside `protocols/` pointing outside `workspace` with a matching SHA-256 must
+    //    be rejected by `O_NOFOLLOW`.
+    #[cfg(unix)]
+    {
+        let link_path = protocols_dir.join("escape_link.hcl");
+        std::os::unix::fs::symlink(&outside_path, &link_path)
+            .map_err(|err| format!("create test symlink failed: {err}"))?;
+        let manifest_raw = format!(
+            "[[modules]]\npath = \"protocols/escape_link.hcl\"\nversion = \"2.0.0\"\nsha256 = \"{outside_sha}\"\n"
+        );
+        std::fs::write(&manifest_file, manifest_raw)
+            .map_err(|err| format!("write symlink manifest failed: {err}"))?;
+        if load_verified_protocol_modules_from_root(&workspace).is_ok() {
+            return Err(String::from(
+                "expected confined loader to reject symlink escape with matching sha256",
+            ));
+        }
+    }
+
+    // 3. Control check: a legitimate canonical regular file inside `workspace` loads cleanly.
+    let valid_manifest = format!(
+        "[[modules]]\npath = \"protocols/ok/provider.hcl\"\nversion = \"2.0.0\"\nsha256 = \"{confined_sha}\"\n"
+    );
+    std::fs::write(&manifest_file, valid_manifest)
+        .map_err(|err| format!("write valid manifest failed: {err}"))?;
+    let loaded = load_verified_protocol_modules_from_root(&workspace)?;
+    if loaded
+        .sources
+        .get("protocols/ok/provider.hcl")
+        .map(String::as_str)
+        != Some(confined_body)
+    {
+        return Err(format!(
+            "expected confined regular module to load verbatim, got {:?}",
+            loaded.sources
+        ));
     }
 
     Ok(())
