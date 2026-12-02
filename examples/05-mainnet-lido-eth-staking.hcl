@@ -123,23 +123,24 @@ locals {
   # Exact Lido StETH.sol / WstETH.sol integer share conversion (0-wei parity at Mainnet block 26538946):
   #   steth_per_wsteth_wad   = floor(1e18 * totalPooledEther / totalShares) == wstETH.stEthPerToken()
   #   wsteth_per_one_eth     = floor(1e18 * totalShares / totalPooledEther) == wstETH.tokensPerStEth()
-  #   expected_wsteth_shares = floor(candidate_stake_eth * totalShares / totalPooledEther)
-  #                            == wstETH.getWstETHByStETH(candidate_stake_eth) to 0 wei
-  #                            (Stage-0 mul_div_down retains arg 0's 18-dec asset tag; raw U256 is exact wstETH share wei)
-  steth_per_wsteth_wad   = local.rate_valid ? mul_div_down(1000000000000000000, input.lido_total_pooled_ether, input.lido_total_shares) : 0
-  wsteth_per_one_eth     = local.rate_valid ? mul_div_down(units("1", asset.wsteth_mainnet), input.lido_total_shares, input.lido_total_pooled_ether) : units("0", asset.wsteth_mainnet)
-  expected_wsteth_shares = local.rate_valid ? mul_div_down(local.candidate_stake_eth, input.lido_total_shares, input.lido_total_pooled_ether) : units("0", asset.eth_mainnet)
+  #   expected_wsteth_shares = floor(candidate_stake_wei * totalShares / totalPooledEther) tagged with
+  #                            `asset.wsteth_mainnet` == wstETH.getWstETHByStETH(candidate_stake_eth) to 0 wei.
+  candidate_stake_wei        = raw(local.candidate_stake_eth)
+  steth_per_wsteth_wad       = local.rate_valid ? mul_div_down(1000000000000000000, input.lido_total_pooled_ether, input.lido_total_shares) : 0
+  wsteth_per_one_eth         = local.rate_valid ? mul_div_down(units("1", asset.wsteth_mainnet), input.lido_total_shares, input.lido_total_pooled_ether) : units("0", asset.wsteth_mainnet)
+  expected_wsteth_shares_raw = local.rate_valid ? mul_div_down(local.candidate_stake_wei, input.lido_total_shares, input.lido_total_pooled_ether) : 0
+  expected_wsteth_shares     = raw(local.expected_wsteth_shares_raw, asset.wsteth_mainnet)
 
   # Gate staking on valid Lido totals AND strictly positive minted wstETH shares (> 0 share wei)
   # so a 1-wei dust stake yielding 0 wstETH shares NEVER emits a deposit action.
   should_wrap_weth = local.weth_liquidity_eth > units("0", asset.eth_mainnet)
-  should_stake     = local.rate_valid && local.candidate_stake_eth > units("0", asset.eth_mainnet) && local.expected_wsteth_shares > units("0", asset.eth_mainnet)
+  should_stake     = local.rate_valid && local.candidate_stake_eth > units("0", asset.eth_mainnet) && local.expected_wsteth_shares > units("0", asset.wsteth_mainnet)
 
   # Exact post-gate 4-way wei conservation: retained_gas + weth_liquidity + net_stake + unallocated_dust == total_eth.
   net_stake_eth           = local.should_stake ? local.candidate_stake_eth : units("0", asset.eth_mainnet)
   unallocated_dust_eth    = sub(local.candidate_stake_eth, local.net_stake_eth)
   total_accounted_eth     = add(local.retained_gas_eth, add(local.weth_liquidity_eth, add(local.net_stake_eth, local.unallocated_dust_eth)))
-  implied_steth_backing   = local.should_stake ? mul_div_down(local.expected_wsteth_shares, input.lido_total_pooled_ether, input.lido_total_shares) : units("0", asset.eth_mainnet)
+  implied_steth_backing   = local.should_stake ? raw(mul_div_down(local.expected_wsteth_shares_raw, input.lido_total_pooled_ether, input.lido_total_shares), asset.eth_mainnet) : units("0", asset.eth_mainnet)
   share_rounding_dust_eth = local.should_stake ? sub(local.net_stake_eth, local.implied_steth_backing) : units("0", asset.eth_mainnet)
 
   # Projected passive ETH staking yield (non-rebasing wstETH accrues value via stEthPerToken growth).
@@ -253,7 +254,7 @@ output "wsteth_per_one_eth" {
 
 output "expected_wsteth_shares" {
   value       = local.expected_wsteth_shares
-  description = "Exact Lido `getWstETHByStETH` share count (`floor(stake_eth * totalShares / totalPooledEther)`; raw U256 matches on-chain to 0 wei)"
+  description = "Exact Lido `getWstETHByStETH` share quantity tagged with `asset.wsteth_mainnet` (`floor(stake_eth * totalShares / totalPooledEther)`; matches on-chain to 0 wei)"
 }
 
 output "implied_steth_backing" {

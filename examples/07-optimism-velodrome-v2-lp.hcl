@@ -1,22 +1,34 @@
-# Example 07 — Optimism Velodrome v2 Stablecoin LP (sAMMV2-USDC/USDT) + Gauge Stake & Gas-Gated VELO Claim
+# Example 07 — Optimism Velodrome v2 Stablecoin LP (sAMMV2-USDC/DOLA) + Liveness-Gated Gauge Stake & Residual VELO Claim
 #
 # Demonstrates:
 #   - Pinning `protocols/velodrome_v2/protocol.hcl` to its exact ADR-025 SHA-256 digest
-#   - Canonical Optimism Mainnet (chain_id = 10) token, `sAMMV2-USDC/USDT` LP, and Gauge addresses:
-#       * LP pool: `0x1f80b1E3C538Aa5E83BBD60E04386d4e2B4Fa8FC` (`PoolFactory 0xF104...FF5a`)
-#       * Gauge:   `0xC444f847518f1E7DacE405416c73128cCE561d30` (`Voter 0x41C9...Bf3C -> gauges(pool)`,
-#         verified at OP block `160286904`; operators should check `Voter.isAlive(gauge)` live before production staking)
+#   - Live-verified Optimism Mainnet (chain_id = 10) token, `sAMMV2-USDC/DOLA` LP, and Gauge addresses
+#     (verified via `cast` at Optimism block `160288786`):
+#       * LP pool: `0xA56a25Dee5B3199A9198Bbd48715EE3D0ed98378` (`PoolFactory 0xF104...FF5a -> getPool(USDC, DOLA, true)`,
+#         `stable() == true`, `decimals() == 18`, `PoolFactory.isPaused() == false`, balanced live reserves
+#         `10,544.27 USDC` / `14,777.69 DOLA`, `getAmountOut(1000 USDC) = 1001.56 DOLA`)
+#       * Gauge:   `0x853CAcEc83e4183eF78d6b64ccca3de365861CaF` (`Voter 0x41C9...Bf3C -> gauges(pool)`,
+#         `stakingToken() == pool`, `rewardToken() == VELO`, `Voter.isAlive(gauge) == false` — all 846/846 legacy
+#         Velodrome v2 gauges were sunset during the Oct 21-22, 2026 Velodrome/Aerodrome->Aero migration with
+#         final `periodFinish = 1792627200` and `gauge.left() == 0`; `deposit()` reverts `NotAlive` while
+#         `getReward(owner)` remains non-reverting for harvesting residual accrued VELO)
+#   - Explicit liveness gate (`input "gauge_is_alive"`, default `false` matching live `Voter.isAlive(gauge)`):
+#       * Under live default (`gauge_is_alive = false`), `gauge_stake_eligible = false` prunes `stake_lp_in_gauge`
+#         (zero reverting `NotAlive` deposits!) and zeroes prospective emissions APR (`effective_velo_apr_bps = 0 bps`),
+#         while AMM LP minting (`swap` + `add_velodrome_stable_lp`) and residual `claim_velo_emissions` remain operational.
+#       * Passing `--var gauge_is_alive=true` enables gauge staking and prospective VELO APR for an alive gauge or
+#         pre-migration historical fork replay.
 #   - Exact dust-free 50/50 stablecoin split with an executable per-leg minimum (`min_leg_usdc`, default 1 USDC)
-#     so micro-dust inputs (e.g. `0.000002 USDC`) cleanly gate `should_deploy_lp = false` with 0 actions
-#   - Complete 3-level custody tree (`usdc_op_wallet` -> `velodrome_lp_pos` -> `velodrome_gauge_stake`)
-#     and explicit gauge-staking step (`stake_lp_in_gauge`) chaining newly minted LP shares into the gauge
-#   - Conditional VELO gauge emission harvest wired strictly to `position.velodrome_gauge_stake` (never raw
-#     unstaked LP!) and gated by ALL THREE checks:
+#     so micro-dust inputs (e.g. `--var total_capital_usdc=0.000002`) cleanly gate `should_deploy_lp = false` with
+#     0 LP deployment actions (add `--var existing_staked_lp_usdc=0` to also disable residual reward harvesting for 0 total actions)
+#   - Honest 3-level custody tree (`usdc_op_wallet` -> `velodrome_lp_pos` -> `velodrome_gauge_stake`) without a fake
+#     ERC-20 gauge token: Velodrome v2 `Gauge` contracts are NOT ERC-20 tokens (`symbol()`/`decimals()` revert) and
+#     account for staked LP via an internal `balanceOf(address)` mapping over `asset.velo_samm_usdc_dola_lp`
+#   - Conditional VELO gauge emission harvest explicitly binding `gauge = address("0x853CAcEc83e4183eF78d6b64ccca3de365861CaF")`
+#     (non-zero `IrOp::Claim.gauge`) and gated by ALL THREE checks:
 #       1) Existing staked gauge principal: `existing_staked_lp_usdc > 0` (`has_staked_gauge_position`)
 #       2) Operator minimum floor: `accrued_velo_usdc >= min_claim_usdc`
 #       3) Optimism L2 + L1 DA gas drag check: `(op_l2_gas + op_l1_da_gas) <= accrued * max_gas_drag_bps`
-#   - Chained conditional Flow DAG (`claim_velo_emissions` -> `swap_velo_to_usdc`) emitting ZERO
-#     harvest transactions when no LP is staked in the gauge, rewards are sub-threshold, or L1 DA gas spikes
 
 workspace "example_07_optimism_velodrome_v2_lp" {
   schema_version  = "1.0.0"
@@ -39,11 +51,11 @@ asset "usdc_op" {
   symbol   = "USDC"
 }
 
-asset "usdt_op" {
+asset "dola_op" {
   chain    = "optimism"
-  address  = "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58"
-  decimals = 6
-  symbol   = "USDT"
+  address  = "0x8aE125E8653821E851F12A49F7765db9a9ce7384"
+  decimals = 18
+  symbol   = "DOLA"
 }
 
 asset "velo_op" {
@@ -53,19 +65,11 @@ asset "velo_op" {
   symbol   = "VELO"
 }
 
-asset "velo_samm_usdc_usdt_lp" {
+asset "velo_samm_usdc_dola_lp" {
   chain            = "optimism"
-  address          = "0x1f80b1E3C538Aa5E83BBD60E04386d4e2B4Fa8FC"
+  address          = "0xA56a25Dee5B3199A9198Bbd48715EE3D0ed98378"
   decimals         = 18
-  symbol           = "sAMMV2-USDC/USDT"
-  receipt_standard = "erc20"
-}
-
-asset "velo_samm_usdc_usdt_gauge" {
-  chain            = "optimism"
-  address          = "0xC444f847518f1E7DacE405416c73128cCE561d30"
-  decimals         = 18
-  symbol           = "g-sAMMV2-USDC/USDT"
+  symbol           = "sAMMV2-USDC/DOLA"
   receipt_standard = "erc20"
 }
 
@@ -88,8 +92,8 @@ risk_mandate "op_velodrome_stable_lp_guard" {
 
 input "total_capital_usdc" {
   type        = "quantity<asset.usdc_op>"
-  default     = units("15000", asset.usdc_op)
-  description = "Total Optimism native USDC deployed 50/50 into Velodrome v2 sAMMV2-USDC/USDT LP and staked in gauge"
+  default     = units("1000", asset.usdc_op)
+  description = "Total Optimism native USDC deployed 50/50 into Velodrome v2 sAMMV2-USDC/DOLA LP (~4% of ~$25.3k live pool TVL at OP block 160288786)"
 }
 
 input "min_leg_usdc" {
@@ -98,22 +102,28 @@ input "min_leg_usdc" {
   description = "Minimum executable USDC-equivalent size required on BOTH 50/50 LP legs (guards against uneconomic micro-dust deposits)"
 }
 
-input "existing_staked_lp_usdc" {
-  type        = "quantity<asset.usdc_op>"
-  default     = units("15000", asset.usdc_op)
-  description = "Existing sAMMV2-USDC/USDT LP principal already staked in gauge 0xC444...1d30 accruing VELO rewards (must be > 0 to claim)"
+input "gauge_is_alive" {
+  type        = "bool"
+  default     = false
+  description = "Live `Voter.isAlive(gauge)` liveness flag (verified `false` at OP block 160288786 after the Oct 21-22, 2026 Velodrome/Aerodrome->Aero migration ended emissions at `periodFinish = 1792627200` with `gauge.left() = 0`; set `true` only for an alive gauge or pre-migration fork)"
 }
 
-input "expected_velo_apr_bps" {
+input "existing_staked_lp_usdc" {
+  type        = "quantity<asset.usdc_op>"
+  default     = units("1000", asset.usdc_op)
+  description = "Existing sAMMV2-USDC/DOLA LP principal already staked in gauge 0x853C...1CaF with residual claimable VELO rewards (must be > 0 to claim; `getReward(owner)` remains non-reverting post-sunset)"
+}
+
+input "velo_emissions_apr_bps" {
   type        = "bps"
   default     = bps(950)
-  description = "Observed Velodrome v2 USDC/USDT gauge VELO emission APR (950 = 9.50%)"
+  description = "Reference VELO emission APR when `gauge_is_alive = true` (950 = 9.50%; automatically zeroed to `0 bps` when `gauge_is_alive = false`)"
 }
 
 input "accrued_velo_usdc" {
   type        = "quantity<asset.usdc_op>"
   default     = units("45", asset.usdc_op)
-  description = "Current pending claimable VELO gauge rewards valued in Optimism USDC"
+  description = "Current pending claimable residual VELO gauge rewards valued in Optimism USDC"
 }
 
 input "min_claim_usdc" {
@@ -148,14 +158,15 @@ input "velo_swap_fee_bps" {
 
 locals {
   # Dust-free 50/50 integer split with executable per-leg minimum (`min_leg_usdc > 0` and BOTH legs >= min_leg_usdc):
-  # prevents micro-dust capital (e.g. `0.000002 USDC`) from emitting a swap + LP deposit + gauge stake.
+  # prevents micro-dust capital (e.g. `0.000002 USDC`) from emitting LP deployment actions.
   min_leg_valid         = input.min_leg_usdc > units("0", asset.usdc_op)
   usdc_leg_raw          = mul_div_down(input.total_capital_usdc, 1, 2)
-  usdt_swap_in_raw      = sub(input.total_capital_usdc, local.usdc_leg_raw)
-  should_deploy_lp      = local.min_leg_valid && local.usdc_leg_raw >= input.min_leg_usdc && local.usdt_swap_in_raw >= input.min_leg_usdc
+  dola_swap_in_raw      = sub(input.total_capital_usdc, local.usdc_leg_raw)
+  should_deploy_lp      = local.min_leg_valid && local.usdc_leg_raw >= input.min_leg_usdc && local.dola_swap_in_raw >= input.min_leg_usdc
+  gauge_stake_eligible  = local.should_deploy_lp && input.gauge_is_alive
   usdc_leg_amount       = local.should_deploy_lp ? local.usdc_leg_raw : units("0", asset.usdc_op)
-  usdt_swap_in_usdc     = local.should_deploy_lp ? local.usdt_swap_in_raw : units("0", asset.usdc_op)
-  deployed_capital_usdc = add(local.usdc_leg_amount, local.usdt_swap_in_usdc)
+  dola_swap_in_usdc     = local.should_deploy_lp ? local.dola_swap_in_raw : units("0", asset.usdc_op)
+  deployed_capital_usdc = add(local.usdc_leg_amount, local.dola_swap_in_usdc)
   unallocated_usdc      = sub(input.total_capital_usdc, local.deployed_capital_usdc)
   split_sum_usdc        = add(local.deployed_capital_usdc, local.unallocated_usdc)
 
@@ -166,8 +177,8 @@ locals {
   total_claim_friction_usdc = add(local.total_claim_gas_usdc, local.velo_swap_fee_usdc)
   net_claim_proceeds_usdc   = input.accrued_velo_usdc > local.total_claim_friction_usdc ? sub(input.accrued_velo_usdc, local.total_claim_friction_usdc) : units("0", asset.usdc_op)
 
-  # Triple harvest gate:
-  #   1) An existing staked gauge position (`existing_staked_lp_usdc > 0`) has accrued VELO emissions
+  # Triple residual harvest gate:
+  #   1) An existing staked gauge position (`existing_staked_lp_usdc > 0`) holds accrued VELO rewards
   #   2) Accrued reward value clears `min_claim_usdc`
   #   3) Optimism L2 + L1 DA gas stays within `max_gas_drag_bps` and leaves strictly positive net proceeds
   has_staked_gauge_position = input.existing_staked_lp_usdc > units("0", asset.usdc_op)
@@ -175,12 +186,13 @@ locals {
   gas_threshold_ok          = local.total_claim_gas_usdc <= local.max_allowed_gas_usdc && local.net_claim_proceeds_usdc > units("0", asset.usdc_op)
   should_claim_velo         = local.has_staked_gauge_position && local.min_claim_ok && local.gas_threshold_ok
 
-  # Projected annual & monthly VELO emission yield on deployed LP principal (floor-rounded micro-USDC).
-  projected_annual_velo_usdc  = apply_bps_down(local.deployed_capital_usdc, input.expected_velo_apr_bps)
+  # Prospective VELO emission yield strictly gated on `gauge_is_alive` (0 bps / 0 USDC on sunset gauges!).
+  effective_velo_apr_bps      = input.gauge_is_alive ? input.velo_emissions_apr_bps : bps(0)
+  projected_annual_velo_usdc  = apply_bps_down(local.deployed_capital_usdc, local.effective_velo_apr_bps)
   projected_monthly_velo_usdc = mul_div_down(local.projected_annual_velo_usdc, 1, 12)
 }
 
-# === Hierarchical Optimism Custody Tree (Wallet -> Unstaked LP -> Staked Gauge) ===
+# === Hierarchical Optimism Custody Tree (Wallet -> Unstaked LP -> Gauge Accounting Position) ===
 
 position "usdc_op_wallet" {
   chain            = "optimism"
@@ -194,32 +206,34 @@ use "velodrome_lp_pos" {
   template = "velodrome_v2.position"
   params = {
     parent        = position.usdc_op_wallet
-    lp_asset      = asset.velo_samm_usdc_usdt_lp
+    lp_asset      = asset.velo_samm_usdc_dola_lp
     base_currency = asset.usdc_op
   }
 }
 
-# Staked Velodrome v2 gauge child position (`Voter.gauges(pool) = 0xC444...1d30`).
-# Only gauge-staked LP accrues VELO emissions; raw unstaked LP earns swap fees only.
+# Velodrome v2 gauge accounting position (`Voter.gauges(pool) = 0x853CAcEc83e4183eF78d6b64ccca3de365861CaF`).
+# Velodrome v2 `Gauge` contracts are NOT ERC-20 tokens (`symbol()`/`decimals()` revert); they track
+# staked `sAMMV2-USDC/DOLA` LP principal via an internal `balanceOf(address)` mapping while custoding
+# the real ERC-20 LP receipt token (`asset.velo_samm_usdc_dola_lp`).
 position "velodrome_gauge_stake" {
   parent           = position.velodrome_lp_pos.lp.lp
   chain            = "optimism"
   protocol         = "velodrome_v2"
   receipt_standard = "erc20"
-  receipt_asset    = asset.velo_samm_usdc_usdt_gauge
-  pool_address     = "0xC444f847518f1E7DacE405416c73128cCE561d30"
+  receipt_asset    = asset.velo_samm_usdc_dola_lp
+  pool_address     = "0x853CAcEc83e4183eF78d6b64ccca3de365861CaF"
   base_currency    = asset.usdc_op
   layer_kind       = "solidly_gauge_stake"
 }
 
-# === Stablecoin 50/50 Deployment & Gauge Staking Actions ===
+# === Stablecoin 50/50 Deployment & Liveness-Gated Gauge Staking Actions ===
 
-swap "swap_usdc_to_usdt" {
+swap "swap_usdc_to_dola" {
   when             = local.should_deploy_lp
   chain            = "optimism"
   asset_in         = asset.usdc_op
-  asset_out        = asset.usdt_op
-  amount_in        = local.usdt_swap_in_usdc
+  asset_out        = asset.dola_op
+  amount_in        = local.dola_swap_in_usdc
   max_slippage_bps = bps(15)
   gas_aware        = true
 }
@@ -231,29 +245,31 @@ deposit "add_velodrome_stable_lp" {
   protocol = "velodrome_v2"
   assets = {
     (asset.usdc_op) = local.usdc_leg_amount
-    (asset.usdt_op) = swap.swap_usdc_to_usdt.outputs.amount_out
+    (asset.dola_op) = swap.swap_usdc_to_dola.outputs.amount_out
   }
 }
 
-# Explicitly stake newly minted `sAMMV2-USDC/USDT` LP shares into the Velodrome v2 gauge
-# so the position accrues VELO emissions on subsequent blocks.
+# Stake newly minted `sAMMV2-USDC/DOLA` LP shares into the Velodrome v2 gauge ONLY when
+# `gauge_is_alive == true` (fail-closed by default because `Voter.isAlive(0x853C...1CaF) == false`
+# at OP block 160288786 and `deposit()` reverts `NotAlive`).
 deposit "stake_lp_in_gauge" {
-  when     = local.should_deploy_lp
+  when     = local.gauge_stake_eligible
   position = position.velodrome_gauge_stake
   chain    = "optimism"
   protocol = "velodrome_v2"
   assets = {
-    (asset.velo_samm_usdc_usdt_lp) = deposit.add_velodrome_stable_lp.outputs.receipt_shares
+    (asset.velo_samm_usdc_dola_lp) = deposit.add_velodrome_stable_lp.outputs.receipt_shares
   }
 }
 
-# === Conditional VELO Gauge Claim & Liquidation (Targets Staked Gauge Position Strictly) ===
+# === Conditional Residual VELO Gauge Claim & Liquidation (Explicit Non-Zero Gauge Address) ===
 
 claim "claim_velo_emissions" {
   when         = local.should_claim_velo
   position     = position.velodrome_gauge_stake
   chain        = "optimism"
   protocol     = "velodrome_v2"
+  gauge        = address("0x853CAcEc83e4183eF78d6b64ccca3de365861CaF")
   reward_asset = asset.velo_op
 }
 
@@ -271,12 +287,12 @@ swap "swap_velo_to_usdc" {
 
 output "usdc_leg_amount" {
   value       = local.usdc_leg_amount
-  description = "Exact floor-half Optimism USDC retained for the USDC side of sAMMV2-USDC/USDT"
+  description = "Exact floor-half Optimism USDC retained for the USDC side of sAMMV2-USDC/DOLA"
 }
 
-output "usdt_swap_in_usdc" {
-  value       = local.usdt_swap_in_usdc
-  description = "Exact Optimism USDC swapped into USDT (absorbs 0..1 micro-USDC remainder)"
+output "dola_swap_in_usdc" {
+  value       = local.dola_swap_in_usdc
+  description = "Exact Optimism USDC swapped into DOLA (absorbs 0..1 micro-USDC remainder)"
 }
 
 output "unallocated_usdc" {
@@ -286,12 +302,22 @@ output "unallocated_usdc" {
 
 output "split_sum_usdc" {
   value       = local.split_sum_usdc
-  description = "Verified dust-free integer sum `usdc_leg_amount + usdt_swap_in_usdc + unallocated_usdc == total_capital_usdc`"
+  description = "Verified dust-free integer sum `usdc_leg_amount + dola_swap_in_usdc + unallocated_usdc == total_capital_usdc`"
 }
 
 output "should_deploy_lp" {
   value       = local.should_deploy_lp
-  description = "Whether `min_leg_usdc > 0` and BOTH 50/50 stablecoin legs clear `min_leg_usdc`, authorizing swap + LP mint + gauge stake"
+  description = "Whether `min_leg_usdc > 0` and BOTH 50/50 stablecoin legs clear `min_leg_usdc`, authorizing swap + LP mint"
+}
+
+output "gauge_is_alive" {
+  value       = input.gauge_is_alive
+  description = "Verified `Voter.isAlive(0x853C...1CaF)` flag (`false` at OP block 160288786 post-Aero migration; `true` enables staking)"
+}
+
+output "gauge_stake_eligible" {
+  value       = local.gauge_stake_eligible
+  description = "Whether BOTH `should_deploy_lp` and `gauge_is_alive` hold, authorizing `stake_lp_in_gauge` without `NotAlive` revert"
 }
 
 output "total_claim_gas_usdc" {
@@ -316,7 +342,7 @@ output "net_claim_proceeds_usdc" {
 
 output "has_staked_gauge_position" {
   value       = local.has_staked_gauge_position
-  description = "Whether `existing_staked_lp_usdc > 0` (only gauge-staked LP accrues claimable VELO emissions)"
+  description = "Whether `existing_staked_lp_usdc > 0` (residual claim requires previously staked LP in gauge 0x853C...1CaF)"
 }
 
 output "min_claim_ok" {
@@ -331,15 +357,20 @@ output "gas_threshold_ok" {
 
 output "should_claim_velo" {
   value       = local.should_claim_velo
-  description = "Final VELO gauge harvest gate (`has_staked_gauge_position && min_claim_ok && gas_threshold_ok`)"
+  description = "Final residual VELO gauge harvest gate (`has_staked_gauge_position && min_claim_ok && gas_threshold_ok`)"
+}
+
+output "effective_velo_apr_bps" {
+  value       = local.effective_velo_apr_bps
+  description = "Effective prospective VELO emission APR (`0 bps` when `gauge_is_alive = false`; `velo_emissions_apr_bps` when alive)"
 }
 
 output "projected_annual_velo_usdc" {
   value       = local.projected_annual_velo_usdc
-  description = "Projected 1-year gross VELO emissions valued in Optimism USDC"
+  description = "Projected 1-year gross VELO emissions valued in Optimism USDC (`0` on sunset gauges where `gauge_is_alive = false`)"
 }
 
 output "projected_monthly_velo_usdc" {
   value       = local.projected_monthly_velo_usdc
-  description = "Projected average monthly gross VELO emissions valued in Optimism USDC"
+  description = "Projected average monthly gross VELO emissions valued in Optimism USDC (`0` on sunset gauges)"
 }

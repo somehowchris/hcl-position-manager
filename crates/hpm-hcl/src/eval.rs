@@ -573,6 +573,7 @@ pub(crate) struct EvalScope<'a> {
     base_overlay: Option<&'a BTreeMap<String, TypedValue>>,
     active_prefix: Option<&'a str>,
     active_module_ns: Option<&'a str>,
+    workspace_owner: Option<Address>,
     overlay: ScopeOverlay<'a>,
     budget: Option<&'a core::cell::Cell<usize>>,
 }
@@ -587,6 +588,7 @@ impl<'a> EvalScope<'a> {
             base_overlay: None,
             active_prefix: None,
             active_module_ns: None,
+            workspace_owner: None,
             overlay: ScopeOverlay::None,
             budget: None,
         }
@@ -608,9 +610,17 @@ impl<'a> EvalScope<'a> {
             base_overlay,
             active_prefix,
             active_module_ns,
+            workspace_owner: None,
             overlay: ScopeOverlay::None,
             budget: None,
         }
+    }
+
+    /// Attaches the compiled `workspace.owner` address (when declared) for Stage-0 evaluation.
+    #[must_use]
+    pub(crate) const fn with_workspace_owner(mut self, owner: Option<Address>) -> Self {
+        self.workspace_owner = owner;
+        self
     }
 
     /// Attaches a shared step budget cell to bound nested `for` / expression evaluation (`E2013`).
@@ -622,6 +632,7 @@ impl<'a> EvalScope<'a> {
             base_overlay: self.base_overlay,
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
+            workspace_owner: self.workspace_owner,
             overlay: self.overlay,
             budget: Some(budget),
         }
@@ -642,6 +653,7 @@ impl<'a> EvalScope<'a> {
             base_overlay: self.base_overlay,
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
+            workspace_owner: self.workspace_owner,
             overlay: ScopeOverlay::Map {
                 bindings,
                 parent: &self.overlay,
@@ -665,6 +677,7 @@ impl<'a> EvalScope<'a> {
             base_overlay: self.base_overlay,
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
+            workspace_owner: self.workspace_owner,
             overlay: ScopeOverlay::Loop {
                 val_var,
                 val,
@@ -1624,6 +1637,49 @@ fn resolve_position_projection(
     ))
 }
 
+fn resolve_workspace_owner(
+    span: SourceSpan,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    let Some(addr) = scope.workspace_owner else {
+        diagnostics.push(unresolved_diag(
+            "workspace attribute",
+            "workspace.owner",
+            span,
+        ));
+        return None;
+    };
+    Some(TypedValue::constant(
+        ConstValue::Address(addr),
+        IrType::Address,
+        span,
+    ))
+}
+
+fn resolve_asset_ref(
+    name: &str,
+    span: SourceSpan,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    let Some((_, def)) = scope.lookup_scoped(&scope.env.assets, name) else {
+        diagnostics.push(unresolved_diag("asset", name, span));
+        return None;
+    };
+    Some(TypedValue::constant(
+        ConstValue::AssetRef {
+            asset_id: def.asset_id,
+            decimals: def.decimals,
+            standard: def.receipt_standard,
+        },
+        IrType::Quantity {
+            asset: def.asset_id,
+        },
+        span,
+    ))
+}
+
 fn resolve_dotted_reference(
     root: &str,
     parts: &[&str],
@@ -1633,23 +1689,8 @@ fn resolve_dotted_reference(
 ) -> Option<TypedValue> {
     let env = scope.env;
     match (root, parts) {
-        ("asset", [name]) => {
-            let Some((_, def)) = scope.lookup_scoped(&env.assets, name) else {
-                diagnostics.push(unresolved_diag("asset", name, span));
-                return None;
-            };
-            Some(TypedValue::constant(
-                ConstValue::AssetRef {
-                    asset_id: def.asset_id,
-                    decimals: def.decimals,
-                    standard: def.receipt_standard,
-                },
-                IrType::Quantity {
-                    asset: def.asset_id,
-                },
-                span,
-            ))
-        }
+        ("workspace", ["owner"]) => resolve_workspace_owner(span, scope, diagnostics),
+        ("asset", [name]) => resolve_asset_ref(name, span, scope, diagnostics),
         ("input" | "var" | "param", [name, rest @ ..]) => {
             if let Some(bound) = scope.lookup_binding(name) {
                 if !rest.is_empty() {
@@ -1991,6 +2032,45 @@ fn eval_builtin_units(
     }
 }
 
+fn eval_symbolic_raw(
+    a0: TypedValue,
+    target_asset: Option<AssetId>,
+    span: SourceSpan,
+    sink: Option<&mut SsaEvalSink<'_>>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    let valid_sym = match a0.ty {
+        IrType::Uint256 => true,
+        IrType::Quantity { .. } => target_asset.is_none(),
+        _ => false,
+    };
+    if !valid_sym {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "first argument to `raw(...)` must be `Uint256` or literal (or 1-arg `Quantity<Asset>`), got `{:?}`",
+                    a0.ty
+                ),
+            )
+            .with_span(a0.span),
+        );
+        return None;
+    }
+    match target_asset {
+        Some(asset) => emit_checked_math_ssa(
+            "raw",
+            &[&a0],
+            IrType::Quantity { asset },
+            span,
+            sink,
+            diagnostics,
+        ),
+        None if a0.ty == IrType::Uint256 => Some(a0),
+        None => emit_checked_math_ssa("raw", &[&a0], IrType::Uint256, span, sink, diagnostics),
+    }
+}
+
 fn eval_builtin_raw(
     arena: &AstArena,
     arg_ids: &[ExprId],
@@ -2037,30 +2117,7 @@ fn eval_builtin_raw(
     };
 
     if a0.as_const().is_none() {
-        if a0.ty != IrType::Uint256 {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3004,
-                    format!(
-                        "first argument to `raw(...)` must be `Uint256` or literal, got `{:?}`",
-                        a0.ty
-                    ),
-                )
-                .with_span(a0.span),
-            );
-            return None;
-        }
-        return match target_asset {
-            Some(asset) => emit_checked_math_ssa(
-                "raw",
-                &[&a0],
-                IrType::Quantity { asset },
-                span,
-                sink,
-                diagnostics,
-            ),
-            None => Some(a0),
-        };
+        return eval_symbolic_raw(a0, target_asset, span, sink, diagnostics);
     }
 
     let raw_u256 = match a0.as_const() {
@@ -2078,11 +2135,12 @@ fn eval_builtin_raw(
             }
         },
         Some(ConstValue::Uint256(v)) => *v,
+        Some(ConstValue::Quantity(q)) if target_asset.is_none() => q.raw(),
         _ => {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E0103,
-                    "first argument to `raw(...)` must be a quoted integer/hex string or u64 integer",
+                    "first argument to `raw(...)` must be a quoted integer/hex string, u64/uint256 integer, or 1-arg `Quantity<Asset>`",
                 )
                 .with_span(a0.span),
             );

@@ -88,8 +88,8 @@ input "gas_reserve_eth" {
 
 input "recipient" {
   type        = "address"
-  default     = address("0x1111111111111111111111111111111111111111")
-  description = "EIP-55 destination address receiving wrapped WETH9 atomically from Multicall3 (must match workspace.owner and never be zero/burn/Multicall3/WETH9)"
+  default     = workspace.owner
+  description = "EIP-55 destination address receiving wrapped WETH9 atomically from Multicall3 (defaults to workspace.owner; must match workspace.owner and never be zero/burn/Multicall3/WETH9)"
 }
 
 locals {
@@ -98,13 +98,11 @@ locals {
   dead_address       = address("0x000000000000000000000000000000000000dEaD")
   multicall3_address = address("0xcA11bde05977b3631167028862bE2a173976CA11")
   weth9_base_address = address("0x4200000000000000000000000000000000000006")
-  # Must match `workspace.owner` above so WETH9 is delivered strictly to the owner wallet.
-  workspace_owner    = address("0x1111111111111111111111111111111111111111")
 
-  # Fail-closed recipient validation: reject zero/burn/Multicall3/WETH9 and bind strictly to owner.
+  # Fail-closed recipient validation: reject zero/burn/Multicall3/WETH9 and bind strictly to `workspace.owner`.
   # Non-EIP-55 lowercase/uppercase `--var recipient=...` inputs fail earlier at parse time (E3013).
   recipient_non_sink = input.recipient != local.zero_address && input.recipient != local.dead_address && input.recipient != local.multicall3_address && input.recipient != local.weth9_base_address
-  recipient_valid    = local.recipient_non_sink && input.recipient == local.workspace_owner
+  recipient_valid    = local.recipient_non_sink && input.recipient == workspace.owner
 
   # Fail-closed gas reserve check: `gas_reserve_eth` is a strictly positive pre-fee native ETH budget.
   reserve_valid = input.gas_reserve_eth > units("0", asset.eth_base)
@@ -170,9 +168,14 @@ output "reserve_valid" {
   description = "Whether `gas_reserve_eth` is strictly positive (> 0 ETH); zero reserve fail-closes both calls"
 }
 
+output "recipient_non_sink" {
+  value       = local.recipient_non_sink
+  description = "Whether `recipient` is not a forbidden sink address (zero, burn 0x...dEaD, canonical Multicall3, or WETH9)"
+}
+
 output "recipient_valid" {
   value       = local.recipient_valid
-  description = "Whether `recipient` is a validated non-sink owner address (rejects zero, dead, Multicall3, WETH9, and non-owner addresses)"
+  description = "Whether `recipient` is a validated non-sink `workspace.owner` address (rejects zero, dead, Multicall3, WETH9, and non-owner addresses)"
 }
 
 output "should_wrap" {

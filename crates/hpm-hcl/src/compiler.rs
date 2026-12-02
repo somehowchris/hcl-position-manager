@@ -626,6 +626,7 @@ impl<'a> CompilerState<'a> {
             self.active_prefix.as_deref(),
             self.active_module_ns.as_deref(),
         )
+        .with_workspace_owner(self.workspace.default_owner)
     }
 
     fn eval_ssa(
@@ -641,7 +642,8 @@ impl<'a> CompilerState<'a> {
             self.active_overlay.as_deref(),
             self.active_prefix.as_deref(),
             self.active_module_ns.as_deref(),
-        );
+        )
+        .with_workspace_owner(self.workspace.default_owner);
         let mut sink = SsaEvalSink {
             graph: &mut self.graph,
             default_chain,
