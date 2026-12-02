@@ -184,6 +184,25 @@ const KNOWN_TOKEN_DECIMALS: Readonly<Record<string, number>> = {
 const ZERO_EVM_ADDRESS = "0x0000000000000000000000000000000000000000";
 const SUPPORTED_SYMBOLIC_CHAINS = new Set(["1", "10", "8453", "42161"]);
 
+/**
+ * Canonical wrapped-native (WETH) asset IDs for the 4 supported chains.
+ * Across V3 SpokePool (`depositV3`) encodes native ETH inputs/outputs using each chain's
+ * canonical WETH address (`crates/hpm-bridge/src/adapters.rs`).
+ */
+const CANONICAL_WRAPPED_NATIVE_BY_CHAIN: Readonly<Record<string, string>> = {
+  "1": "1:0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  "8453": "8453:0x4200000000000000000000000000000000000006",
+  "10": "10:0x4200000000000000000000000000000000000006",
+  "42161": "42161:0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+};
+
+const COMPACT_IN_ARG_RE =
+  /^(?:exact|min|minimum|max|maximum)?(?:(?:in|input)(?:amount|assets?|shares?|qty)|(?:amount|assets?|shares?|qty)(?:in|input))(?:min|minimum|max|maximum|desired|delta|\d)*$/;
+const COMPACT_OUT_ARG_RE =
+  /^(?:exact|min|minimum|max|maximum)?(?:(?:out|output)(?:amount|assets?|shares?|qty|py)|(?:amount|assets?|shares?|qty|py)?(?:out|output))(?:min|minimum|max|maximum|desired|received|delta|\d)*$/;
+const COMPACT_AMBIGUOUS_DIR_RE =
+  /^(?:exact|min|minimum|max|maximum)?(?:amount|assets?|shares?|qty)?(?:(?:in|input)(?:out|output)|(?:out|output)(?:in|input))(?:amount|assets?|shares?|qty|min|minimum|max|maximum|\d)*$/;
+
 interface TokenMeta {
   readonly symbol: string;
   readonly decimals: number;
@@ -192,6 +211,7 @@ interface TokenMeta {
 interface TokenArgHint {
   readonly known: TokenMeta | null;
   readonly canonicalAssetId: string | null;
+  readonly explicitChainKey: string | null;
   readonly explicitUnknown: boolean;
 }
 
@@ -227,19 +247,25 @@ function tokenizeArgName(key: string): readonly string[] {
 }
 
 function resolveTokenHintFromArg(argVal: string | undefined, expectedChain: string): TokenArgHint {
-  if (!argVal) return { known: null, canonicalAssetId: null, explicitUnknown: false };
+  if (!argVal) {
+    return { known: null, canonicalAssetId: null, explicitChainKey: null, explicitUnknown: false };
+  }
   const trimmed = argVal.trim();
-  if (!trimmed) return { known: null, canonicalAssetId: null, explicitUnknown: false };
+  if (!trimmed) {
+    return { known: null, canonicalAssetId: null, explicitChainKey: null, explicitUnknown: false };
+  }
 
   const expectedChainKey = normalizeAssetChainKey(expectedChain);
 
   // 1. Unqualified 20-byte EVM address (`0x...`) resolved strictly on `expectedChainKey`.
+  // Zero address (`0x000...000`) is unresolved evidence and always fails closed to raw rather
+  // than silently inheriting an ERC-20 structured floor.
   if (isFullEvmAddress(trimmed)) {
     if (trimmed.toLowerCase() === ZERO_EVM_ADDRESS) {
-      return { known: null, canonicalAssetId: null, explicitUnknown: false };
+      return { known: null, canonicalAssetId: null, explicitChainKey: null, explicitUnknown: true };
     }
     if (!expectedChainKey) {
-      return { known: null, canonicalAssetId: null, explicitUnknown: true };
+      return { known: null, canonicalAssetId: null, explicitChainKey: null, explicitUnknown: true };
     }
     const canonicalAssetId = `${expectedChainKey}:${trimmed.toLowerCase()}`;
     const meta = assetLabelFromId(canonicalAssetId);
@@ -247,9 +273,15 @@ function resolveTokenHintFromArg(argVal: string | undefined, expectedChain: stri
       ? {
           known: { symbol: meta.symbol, decimals: meta.decimals },
           canonicalAssetId,
+          explicitChainKey: expectedChainKey,
           explicitUnknown: false,
         }
-      : { known: null, canonicalAssetId, explicitUnknown: true };
+      : {
+          known: null,
+          canonicalAssetId,
+          explicitChainKey: expectedChainKey,
+          explicitUnknown: true,
+        };
   }
 
   // 2. Explicit chain-qualified `<chain>:<addr|native>` (`1:0xa0b8...`, `mainnet:0x...`, `8453:native`).
@@ -257,21 +289,37 @@ function resolveTokenHintFromArg(argVal: string | undefined, expectedChain: stri
   if (qualifiedMatch && qualifiedMatch[1] && qualifiedMatch[2]) {
     const argChainKey = normalizeAssetChainKey(qualifiedMatch[1]);
     if (!expectedChainKey || argChainKey !== expectedChainKey) {
-      return { known: null, canonicalAssetId: null, explicitUnknown: true };
+      return {
+        known: null,
+        canonicalAssetId: null,
+        explicitChainKey: argChainKey || null,
+        explicitUnknown: true,
+      };
     }
     const suffixLower = qualifiedMatch[2].toLowerCase();
     const canonicalAssetId = `${argChainKey}:${suffixLower}`;
     if (suffixLower === "native" && !SUPPORTED_SYMBOLIC_CHAINS.has(argChainKey)) {
-      return { known: null, canonicalAssetId, explicitUnknown: true };
+      return {
+        known: null,
+        canonicalAssetId,
+        explicitChainKey: argChainKey,
+        explicitUnknown: true,
+      };
     }
     const meta = assetLabelFromId(canonicalAssetId);
     return meta.decimals !== null
       ? {
           known: { symbol: meta.symbol, decimals: meta.decimals },
           canonicalAssetId,
+          explicitChainKey: argChainKey,
           explicitUnknown: false,
         }
-      : { known: null, canonicalAssetId, explicitUnknown: true };
+      : {
+          known: null,
+          canonicalAssetId,
+          explicitChainKey: argChainKey,
+          explicitUnknown: true,
+        };
   }
 
   // 3. Bare known symbol (`WETH`, `USDC`, `mooAeroCLM`, `PT-mooAeroCLM`, ...), strictly on supported chains.
@@ -281,50 +329,89 @@ function resolveTokenHintFromArg(argVal: string | undefined, expectedChain: stri
       return {
         known: { symbol: trimmed, decimals: directDecimals },
         canonicalAssetId: null,
+        explicitChainKey: null,
         explicitUnknown: false,
       };
     }
 
-    // 4. Symbolic `<SYMBOL>_<CHAIN>` (`WETH_BASE`, `USDC_MAINNET`, ...): chain suffix MUST match `expectedChainKey`.
+    // 4. Symbolic `<SYMBOL>_<CHAIN>` (`WETH_BASE`, `USDC_MAINNET`, ...): chain suffix MUST match `expectedChainKey`
+    // and is preserved on `explicitChainKey` for cross-checking against structured asset IDs.
     const chainTagged = /^([A-Za-z][A-Za-z0-9.-]{1,18})_([A-Za-z0-9_-]+)$/.exec(trimmed);
     if (chainTagged && chainTagged[1] && chainTagged[2]) {
       const argChainKey = normalizeAssetChainKey(chainTagged[2].replace(/_/g, " "));
       if (argChainKey !== expectedChainKey) {
-        return { known: null, canonicalAssetId: null, explicitUnknown: true };
+        return {
+          known: null,
+          canonicalAssetId: null,
+          explicitChainKey: argChainKey || null,
+          explicitUnknown: true,
+        };
       }
       const decimals = KNOWN_TOKEN_DECIMALS[chainTagged[1].toUpperCase()];
       if (decimals !== undefined) {
         return {
           known: { symbol: chainTagged[1], decimals },
           canonicalAssetId: null,
+          explicitChainKey: argChainKey,
           explicitUnknown: false,
         };
       }
     }
   }
 
-  return { known: null, canonicalAssetId: null, explicitUnknown: true };
+  return { known: null, canonicalAssetId: null, explicitChainKey: null, explicitUnknown: true };
+}
+
+function isAcrossCanonicalWrappedNativeMatch(
+  argHint: TokenArgHint,
+  structuredAssetId: string,
+): boolean {
+  if (!argHint.known) return false;
+  const structCanonical = normalizeCanonicalAssetId(structuredAssetId);
+  if (!structCanonical || !structCanonical.endsWith(":native")) return false;
+  const chainKey = structCanonical.slice(0, -":native".length);
+  const canonicalWrapped = CANONICAL_WRAPPED_NATIVE_BY_CHAIN[chainKey];
+  if (!canonicalWrapped) return false;
+  if (argHint.canonicalAssetId) {
+    return assetsMatch(argHint.canonicalAssetId, canonicalWrapped);
+  }
+  return (
+    argHint.known.symbol.toUpperCase() === "WETH" &&
+    argHint.known.decimals === 18 &&
+    (argHint.explicitChainKey === null || argHint.explicitChainKey === chainKey)
+  );
 }
 
 function resolveConsistentTokenMeta(
   argHint: TokenArgHint,
   structuredAssetId: string | null,
   explicitExpectedChainKey?: string | null,
+  allowAcrossWrappedNative = false,
 ): TokenMeta | null {
   if (argHint.explicitUnknown) {
     return null;
   }
 
+  if (
+    explicitExpectedChainKey &&
+    argHint.explicitChainKey &&
+    explicitExpectedChainKey !== argHint.explicitChainKey
+  ) {
+    return null;
+  }
+  const requiredChainKey = explicitExpectedChainKey ?? argHint.explicitChainKey;
+
   let structMeta: TokenMeta | null = null;
   if (structuredAssetId) {
-    if (explicitExpectedChainKey) {
+    if (requiredChainKey) {
       const structCanonical = normalizeCanonicalAssetId(structuredAssetId);
-      if (structCanonical) {
-        const colonIdx = structCanonical.indexOf(":");
-        const structChainKey = colonIdx >= 0 ? structCanonical.slice(0, colonIdx) : "";
-        if (structChainKey !== explicitExpectedChainKey) {
-          return null;
-        }
+      if (!structCanonical) {
+        return null;
+      }
+      const colonIdx = structCanonical.indexOf(":");
+      const structChainKey = colonIdx >= 0 ? structCanonical.slice(0, colonIdx) : "";
+      if (structChainKey !== requiredChainKey) {
+        return null;
       }
     }
     const rawMeta = assetLabelFromId(structuredAssetId);
@@ -335,6 +422,13 @@ function resolveConsistentTokenMeta(
   }
 
   if (argHint.known && structMeta) {
+    if (
+      allowAcrossWrappedNative &&
+      structuredAssetId &&
+      isAcrossCanonicalWrappedNativeMatch(argHint, structuredAssetId)
+    ) {
+      return argHint.known;
+    }
     if (argHint.canonicalAssetId && structuredAssetId) {
       if (!assetsMatch(argHint.canonicalAssetId, structuredAssetId)) {
         return null;
@@ -363,6 +457,7 @@ function resolveConsistentOutputMeta(
   minAmountOutAsset: string | null | undefined,
   explicitTokenOutAssets: readonly string[] | undefined,
   explicitDestChainKey: string | null,
+  allowAcrossWrappedNative = false,
 ): TokenMeta | null {
   if (outArgHint.explicitUnknown) return null;
   const explicitOuts = explicitTokenOutAssets ?? [];
@@ -379,41 +474,78 @@ function resolveConsistentOutputMeta(
         return null;
       }
     }
-    return resolveConsistentTokenMeta(outArgHint, minOutAsset, explicitDestChainKey);
+    return resolveConsistentTokenMeta(
+      outArgHint,
+      minOutAsset,
+      explicitDestChainKey,
+      allowAcrossWrappedNative,
+    );
   }
 
   if (explicitOuts.length === 1) {
-    return resolveConsistentTokenMeta(outArgHint, explicitOuts[0] ?? null, explicitDestChainKey);
+    return resolveConsistentTokenMeta(
+      outArgHint,
+      explicitOuts[0] ?? null,
+      explicitDestChainKey,
+      allowAcrossWrappedNative,
+    );
   }
   if (explicitOuts.length > 1) {
     if (!outArgHint.known) return null;
     for (const asset of explicitOuts) {
-      const matched = resolveConsistentTokenMeta(outArgHint, asset, explicitDestChainKey);
+      const matched = resolveConsistentTokenMeta(
+        outArgHint,
+        asset,
+        explicitDestChainKey,
+        allowAcrossWrappedNative,
+      );
       if (matched) return matched;
     }
     return null;
   }
-  return resolveConsistentTokenMeta(outArgHint, null, explicitDestChainKey);
+  return resolveConsistentTokenMeta(
+    outArgHint,
+    null,
+    explicitDestChainKey,
+    allowAcrossWrappedNative,
+  );
 }
 
 function resolveConsistentInputMeta(
   inArgHint: TokenArgHint,
   explicitTokenInAssets: readonly string[] | undefined,
+  sourceChainKey: string | null,
+  allowAcrossWrappedNative = false,
 ): TokenMeta | null {
   if (inArgHint.explicitUnknown) return null;
   const explicitIns = explicitTokenInAssets ?? [];
   if (explicitIns.length === 1) {
-    return resolveConsistentTokenMeta(inArgHint, explicitIns[0] ?? null);
+    return resolveConsistentTokenMeta(
+      inArgHint,
+      explicitIns[0] ?? null,
+      sourceChainKey,
+      allowAcrossWrappedNative,
+    );
   }
   if (explicitIns.length > 1) {
     if (!inArgHint.known) return null;
     for (const asset of explicitIns) {
-      const matched = resolveConsistentTokenMeta(inArgHint, asset);
+      const matched = resolveConsistentTokenMeta(
+        inArgHint,
+        asset,
+        sourceChainKey,
+        allowAcrossWrappedNative,
+      );
       if (matched) return matched;
     }
     return null;
   }
-  return resolveConsistentTokenMeta(inArgHint, null);
+  return resolveConsistentTokenMeta(
+    inArgHint,
+    null,
+    sourceChainKey,
+    allowAcrossWrappedNative,
+  );
 }
 
 function isFullEvmAddress(raw: string): boolean {
@@ -974,6 +1106,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       if (a.key) argLookup.set(a.key.toLowerCase(), a.value);
     }
 
+    const isAcrossV3Call =
+      (/acrossv3/i.test(parts.fn) || /across/i.test(selectedNode.protocol ?? "")) &&
+      /depositv3/i.test(parts.fn);
+    const sourceChainKey = normalizeAssetChainKey(selectedNode.chain) || null;
+
     const formatArgDetail = (key: string | null, rawValue: string): { detail: React.ReactNode; mono: boolean } => {
       const trimmed = rawValue.trim();
       if (isFullEvmAddress(trimmed)) {
@@ -982,7 +1119,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
       const lowerKey = (key ?? "").toLowerCase();
       const isAmountKey =
-        /(amount|qty|value|min_?out|min_?[a-z]*_?out|min_?received|min_?return|shares|deposit|assets|principal)/.test(
+        /(amount|qty|value|min_?out|min_?[a-z]*_?out|(?:min|minimum)_?received|(?:min|minimum)_?return|shares|deposit|assets|principal)/.test(
           lowerKey,
         ) &&
         !/(chain|deadline|timestamp|nonce|fee|bps|index|id|tick|price|rate|ratio|sqrt|delay|duration|gas|block|liquidity|slippage)/.test(
@@ -1008,39 +1145,42 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         const outChain = explicitDestChain ?? selectedNode.chain;
 
         // Rule A: Indexed multi-asset keys (`amount0`, `minAmount0`, `amount0Min`, `amount0Desired`,
-        // `min_amount_0`, `assets0`, `shares0`, `minOut0`, `token0Amount`, ...). Checked BEFORE
-        // output/input rules. Resolve strictly from matching `token{slot}` / `asset{slot}` /
-        // `currency{slot}` arg; any other numbered amount key also fails closed to raw integer.
+        // `min_amount_0`, `assets0`, `shares0`, `minOut0`, `amountout0`, `token0Amount`, ...).
+        // Checked BEFORE output/input rules. Resolve strictly from matching `token{slot}` /
+        // `asset{slot}` / `currency{slot}` arg; any other numbered amount key also fails closed to raw integer.
         const indexedAmountMatch =
-          /^(?:(?:min|max)_?)?(?:(?:input|output|in|out)_?)?(?:amount|asset|share|output|input|out|in)s?(?:_?(?:in|out))?_?(\d+)(?:_?(?:in|out|min|max|desired|delta|received))?(?:_?(?:min|max))?$/.exec(
+          /^(?:(?:minimum|min|maximum|max)_?)?(?:(?:input|output|in|out)_?)?(?:amount|asset|share|output|input|out|in)s?(?:_?(?:input|output|in|out))?_?(\d+)(?:_?(?:input|output|in|out|minimum|min|maximum|max|desired|delta|received))?(?:_?(?:minimum|min|maximum|max))?$/.exec(
             lowerKey,
           ) ??
-          /^(?:min_?|max_?)?(?:token|asset|currency)_?(\d+)_?(?:min_?|max_?)?(?:amount|out|in|min|max|desired|delta|qty)(?:_?(?:in|out|min|max))?$/.exec(
+          /^(?:(?:minimum|min|maximum|max)_?)?(?:token|asset|currency)_?(\d+)_?(?:(?:minimum|min|maximum|max)_?)?(?:amount|output|input|out|in|minimum|min|maximum|max|desired|delta|qty)(?:_?(?:input|output|in|out|minimum|min|maximum|max))?$/.exec(
             lowerKey,
           );
 
-        // Classify direction strictly on camelCase/snake_case word tokens — NEVER substring
-        // `.includes("inamount")` / `.includes("in_amount")` which falsely match inside
-        // `minAmountOut` / `min_amount_out`.
+        // Classify direction strictly on camelCase/snake_case word tokens plus bounded compact
+        // compound forms — NEVER substring `.includes("inamount")` / `.includes("in_amount")`
+        // which falsely match inside `minAmountOut` / `min_amount_out`.
         const tokens = tokenizeArgName(key ?? "");
         const hasIn =
           tokens.includes("in") ||
           tokens.includes("input") ||
-          /^(?:exact|max|min)?(?:in|input)(?:amount|qty|shares|assets)$/.test(lowerKey) ||
-          /^(?:exact|max|min)?amountin$/.test(lowerKey) ||
-          /(?:^|_)amountin$/.test(lowerKey);
+          COMPACT_IN_ARG_RE.test(lowerKey) ||
+          tokens.some((tok) => COMPACT_IN_ARG_RE.test(tok));
         const hasOut =
           tokens.includes("out") ||
           tokens.includes("output") ||
-          /(?:out|output)$/.test(lowerKey) ||
-          /^(?:exact|min|max)?(?:out|output)(?:amount|qty|shares|assets)$/.test(lowerKey);
-        const isAmbiguousDirection = hasIn && hasOut;
+          /(?:^|_)(?:out|output)$/.test(lowerKey) ||
+          COMPACT_OUT_ARG_RE.test(lowerKey) ||
+          tokens.some((tok) => COMPACT_OUT_ARG_RE.test(tok));
+        const isAmbiguousDirection =
+          (hasIn && hasOut) ||
+          COMPACT_AMBIGUOUS_DIR_RE.test(lowerKey) ||
+          tokens.some((tok) => COMPACT_AMBIGUOUS_DIR_RE.test(tok));
         const isOutKey =
           !hasIn &&
           (hasOut ||
             tokens[0] === "min" ||
             tokens[0] === "minimum" ||
-            /^min(?:shares|received|return|assets|amount|qty)$/.test(lowerKey));
+            /^(?:min|minimum)(?:shares|received|return|assets|amount|qty|py)/.test(lowerKey));
 
         let inferred: TokenMeta | null = null;
 
@@ -1087,6 +1227,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             selectedNode.minAmountOutAsset,
             selectedNode.explicitTokenOutAssets,
             explicitDestChainKey,
+            isAcrossV3Call,
           );
         } else {
           // Rule C: Explicitly input-side and non-indexed generic amount keys (`shares`, `deposit`,
@@ -1108,7 +1249,12 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               argLookup.get("token"),
             selectedNode.chain,
           );
-          inferred = resolveConsistentInputMeta(inArgHint, selectedNode.explicitTokenInAssets);
+          inferred = resolveConsistentInputMeta(
+            inArgHint,
+            selectedNode.explicitTokenInAssets,
+            sourceChainKey,
+            isAcrossV3Call,
+          );
         }
 
         if (

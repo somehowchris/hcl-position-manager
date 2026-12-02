@@ -1128,3 +1128,321 @@ test("RailMapView SSR audits all 7x2 nodes of 02-rail-map-multiwave-fc07.json wi
     assert.equal(stripTags(extractDefinitionHtml(html6, "health<wbr/>Checks")), "1");
   }
 });
+
+test("RailMapView SSR classifies compact output/input forms before minimum and slot suffixes (amountoutminimum, amountout0)", () => {
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+
+  // 1. Compact output/input forms on USDC -> WETH swap
+  const swapDag = normalizeRailDag({
+    plan_id: "0xrail-compact-min-suffixes",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "SwapRouter USDC -> WETH compact keys",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseUsdc, amount_raw: "10000000000", display: "10,000.00 USDC" }],
+          token_out: [],
+          min_amount_out: {
+            asset: baseWeth,
+            amount_raw: "2900000000000000000",
+            display: "min_out 2900000000000000000",
+          },
+          abi_call:
+            "SwapRouter.exactInputSingle(tokenIn: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, tokenOut: 0x4200000000000000000000000000000000000006, amountoutminimum: 2900000000000000000, outputamount: 2900000000000000000, amountinmaximum: 10000000000, inputOutputAmount: 2900000000000000000, amount_in_out: 2900000000000000000, amountinout: 2900000000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(swapDag);
+  const swapHtml = renderRailMapHtml(swapDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(swapHtml, "amountoutminimum")),
+    "2.90 WETH 2900000000000000000 wei",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(swapHtml, "outputamount")),
+    "2.90 WETH 2900000000000000000 wei",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(swapHtml, "amountinmaximum")),
+    "10,000.00 USDC 10000000000 base units",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(swapHtml, "input<wbr/>Output<wbr/>Amount")),
+    "2900000000000000000",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(swapHtml, "amount_<wbr/>in_<wbr/>out")),
+    "2900000000000000000",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(swapHtml, "amountinout")),
+    "2900000000000000000",
+  );
+
+  // 2. amountout0 on Across bridge nodes[2] uses destinationChainId (8453) so Mainnet USDC fails closed to raw
+  const clonedWrong = structuredClone(railMapFixture.parallel_pre_async);
+  assert.ok(clonedWrong.dag.nodes[2]);
+  clonedWrong.dag.nodes[2].abi_call =
+    "AcrossV3SpokePool.depositV3(token0: 0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48, amountout0: 2900000000, destinationChainId: 8453)";
+  const dagWrongSlot = normalizeRailDag(clonedWrong);
+  assert.ok(dagWrongSlot);
+  const htmlWrongSlot = renderRailMapHtml(dagWrongSlot);
+  assert.equal(stripTags(extractDefinitionHtml(htmlWrongSlot, "amountout0")), "2900000000");
+
+  // 3. amountout0 with Base USDC resolves on Base, while amountin0 with Mainnet USDC resolves on source chain Mainnet
+  const clonedMatch = structuredClone(railMapFixture.parallel_pre_async);
+  assert.ok(clonedMatch.dag.nodes[2]);
+  clonedMatch.dag.nodes[2].abi_call =
+    "AcrossV3SpokePool.depositV3(token0: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, token1: 0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48, amountout0: 2900000000, amountin1: 2900000000, destinationChainId: 8453)";
+  const dagMatchSlot = normalizeRailDag(clonedMatch);
+  assert.ok(dagMatchSlot);
+  const htmlMatchSlot = renderRailMapHtml(dagMatchSlot);
+  assert.equal(
+    stripTags(extractDefinitionHtml(htmlMatchSlot, "amountout0")),
+    "2,900.00 USDC 2900000000 base units",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(htmlMatchSlot, "amountin1")),
+    "2,900.00 USDC 2900000000 base units",
+  );
+});
+
+test("RailMapView SSR enforces symbolic hint chain (WETH_BASE vs Optimism floor) and fails closed on zero address", () => {
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  const opWeth = "10:0x4200000000000000000000000000000000000006";
+
+  // 1. tokenOut: WETH_BASE (chain 8453) contradicts Optimism floor 10:0x4200...0006 -> fails closed to raw
+  const symbolicChainConflictDag = normalizeRailDag({
+    plan_id: "0xrail-weth-base-vs-op",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Swap with WETH_BASE vs Optimism floor",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          min_amount_out: {
+            asset: opWeth,
+            amount_raw: "2900000000000000000",
+            display: "min_out 2900000000000000000",
+          },
+          abi_call: "Router.swap(tokenOut: WETH_BASE, minOut: 2900000000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(symbolicChainConflictDag);
+  const symbolicHtml = renderRailMapHtml(symbolicChainConflictDag);
+  assert.equal(stripTags(extractDefinitionHtml(symbolicHtml, "minOut")), "2900000000000000000");
+
+  // 2. currencyOut: 0x000...000 fails closed to raw instead of inheriting Base WETH floor
+  const zeroAddrOutDag = normalizeRailDag({
+    plan_id: "0xrail-zero-addr-out",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Swap with zero currencyOut",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseUsdc, amount_raw: "10000000000", display: "10,000.00 USDC" }],
+          token_out: [],
+          min_amount_out: {
+            asset: baseWeth,
+            amount_raw: "2900000000000000000",
+            display: "min_out 2900000000000000000",
+          },
+          abi_call:
+            "Router.swap(tokenIn: 0x0000000000000000000000000000000000000000, currencyOut: 0x0000000000000000000000000000000000000000, amountIn: 10000000000, minOut: 2900000000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(zeroAddrOutDag);
+  const zeroHtml = renderRailMapHtml(zeroAddrOutDag);
+  assert.equal(stripTags(extractDefinitionHtml(zeroHtml, "minOut")), "2900000000000000000");
+  assert.equal(stripTags(extractDefinitionHtml(zeroHtml, "amountIn")), "10000000000");
+});
+
+test("RailMapView SSR recognizes Across V3 canonical wrapped-native encoding on matching chains and fails closed otherwise", () => {
+  // 1. Across V3 Mainnet native ETH -> Base native ETH using canonical WETH addresses
+  const acrossNativeEthDag = normalizeRailDag({
+    plan_id: "0xrail-across-native-eth",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Across v3 depositV3 (Mainnet ETH -> Base ETH)",
+          kind: "bridge",
+          protocol: "across_v3",
+          chain: "mainnet",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: "1:native", amount_raw: "12500000000000000000", display: "12.500000 ETH" }],
+          token_out: [{ asset: "8453:native", amount_raw: "12498100000000000000", display: "12.498100 ETH" }],
+          abi_call:
+            "AcrossV3SpokePool.depositV3(depositor: 0x7a93...2A38, recipient: 0x7a93...2A38, inputToken: 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2, outputToken: 0x4200000000000000000000000000000000000006, inputAmount: 12500000000000000000, outputAmount: 12498100000000000000, destinationChainId: 8453)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(acrossNativeEthDag);
+  const acrossNativeHtml = renderRailMapHtml(acrossNativeEthDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(acrossNativeHtml, "input<wbr/>Amount")),
+    "12.50 WETH 12500000000000000000 wei",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(acrossNativeHtml, "output<wbr/>Amount")),
+    "12.4981 WETH 12498100000000000000 wei",
+  );
+
+  // 2. Across V3 Optimism native ETH -> Arbitrum native ETH using canonical OP/Arb WETH addresses
+  const acrossOpArbDag = normalizeRailDag({
+    plan_id: "0xrail-across-op-arb-native",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Across v3 depositV3 (Optimism ETH -> Arbitrum ETH)",
+          kind: "bridge",
+          protocol: "across_v3",
+          chain: "optimism",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: "10:native", amount_raw: "4000000000000000000", display: "4.000000 ETH" }],
+          token_out: [{ asset: "42161:native", amount_raw: "3998000000000000000", display: "3.998000 ETH" }],
+          abi_call:
+            "SpokePool.depositV3(inputToken: 0x4200000000000000000000000000000000000006, outputToken: 0x82aF49447D8a07e3bd95BD0d56f35241523fBab1, inputAmount: 4000000000000000000, outputAmount: 3998000000000000000, destinationChainId: 42161)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(acrossOpArbDag);
+  const acrossOpArbHtml = renderRailMapHtml(acrossOpArbDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(acrossOpArbHtml, "input<wbr/>Amount")),
+    "4.00 WETH 4000000000000000000 wei",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(acrossOpArbHtml, "output<wbr/>Amount")),
+    "3.998 WETH 3998000000000000000 wei",
+  );
+
+  // 3. Across V3 with WRONG-CHAIN WETH (Mainnet WETH on destinationChainId: 8453 with 8453:native) MUST fail closed
+  const acrossWrongChainWethDag = normalizeRailDag({
+    plan_id: "0xrail-across-wrong-chain-weth",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Across v3 depositV3 with wrong-chain WETH",
+          kind: "bridge",
+          protocol: "across_v3",
+          chain: "mainnet",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: "1:native", amount_raw: "12500000000000000000", display: "12.500000 ETH" }],
+          token_out: [{ asset: "8453:native", amount_raw: "12498100000000000000", display: "12.498100 ETH" }],
+          abi_call:
+            "AcrossV3SpokePool.depositV3(inputToken: 0x4200000000000000000000000000000000000006, outputToken: 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2, inputAmount: 12500000000000000000, outputAmount: 12498100000000000000, destinationChainId: 8453)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(acrossWrongChainWethDag);
+  const acrossWrongHtml = renderRailMapHtml(acrossWrongChainWethDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(acrossWrongHtml, "input<wbr/>Amount")),
+    "12500000000000000000",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(acrossWrongHtml, "output<wbr/>Amount")),
+    "12498100000000000000",
+  );
+
+  // 4. Non-Across swap with 1:native and Mainnet WETH tokenOut/tokenIn MUST STILL fail closed to raw
+  const nonAcrossNativeVsWethDag = normalizeRailDag({
+    plan_id: "0xrail-non-across-native-vs-weth",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "SwapRouter with native vs WETH contradiction",
+          kind: "convex_swap",
+          chain: "mainnet",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: "1:native", amount_raw: "1000000000000000000", display: "1.00 ETH" }],
+          token_out: [],
+          min_amount_out: {
+            asset: "1:native",
+            amount_raw: "2900000000000000000",
+            display: "min_out 2900000000000000000",
+          },
+          abi_call:
+            "SwapRouter.exactInput(tokenIn: 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2, tokenOut: 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2, amountIn: 1000000000000000000, minOut: 2900000000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(nonAcrossNativeVsWethDag);
+  const nonAcrossHtml = renderRailMapHtml(nonAcrossNativeVsWethDag);
+  assert.equal(stripTags(extractDefinitionHtml(nonAcrossHtml, "amountIn")), "1000000000000000000");
+  assert.equal(stripTags(extractDefinitionHtml(nonAcrossHtml, "minOut")), "2900000000000000000");
+});
