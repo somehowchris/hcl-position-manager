@@ -261,6 +261,9 @@ pub enum IrOp {
         protocol: ProtocolId,
         /// Target market/vault address.
         target: Address,
+        /// Optional bytes32 pool/market identifier (e.g., Uniswap v4 `PoolId`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool_id: Option<B256>,
     },
     /// Update an existing position in place (e.g., CLMM tick range rebalance).
     Update {
@@ -268,6 +271,9 @@ pub enum IrOp {
         protocol: ProtocolId,
         /// Target contract address.
         target: Address,
+        /// Optional bytes32 pool/market identifier (e.g., Uniswap v4 `PoolId`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool_id: Option<B256>,
     },
     /// Partial or full exit from a protocol position.
     Withdraw {
@@ -284,6 +290,9 @@ pub enum IrOp {
         asset_out: AssetId,
         /// Maximum slippage in bps.
         max_slippage_bps: u32,
+        /// Optional absolute minimum output amount in smallest units of `asset_out`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_amount_out: Option<U256>,
     },
     /// Harvest yield or protocol incentive emissions.
     Claim {

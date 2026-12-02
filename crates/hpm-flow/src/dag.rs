@@ -816,6 +816,11 @@ impl FlowDagArena {
         self
     }
 
+    /// Sets the authoritative source [`ProgramId`] on this arena in place.
+    pub(crate) const fn set_program_id(&mut self, program_id: ProgramId) {
+        self.program_id = Some(program_id);
+    }
+
     /// Number of vertices in the arena.
     #[must_use]
     pub const fn node_count(&self) -> usize {
@@ -1963,13 +1968,16 @@ fn map_ir_op(
                 },
             )
         }
-        IrOp::Deposit { protocol, .. } => (
+        IrOp::Deposit {
+            protocol, pool_id, ..
+        } => (
             FlowNodeKind::Deposit,
-            lending_payload(
-                *protocol,
-                resolve_ir_input_asset(graph, ir).unwrap_or(native),
-                resolved_amt.unwrap_or(0),
-            ),
+            FlowNodePayload::LendingAction {
+                protocol: *protocol,
+                market: pool_id.unwrap_or(B256::ZERO),
+                asset: resolve_ir_input_asset(graph, ir).unwrap_or(native),
+                amount: resolved_amt.unwrap_or(0),
+            },
         ),
         IrOp::Update { .. } | IrOp::ContractCall { .. } => {
             (FlowNodeKind::Update, FlowNodePayload::Generic)
@@ -1986,6 +1994,7 @@ fn map_ir_op(
             asset_in,
             asset_out,
             max_slippage_bps,
+            min_amount_out,
         } => (
             FlowNodeKind::ConvexSwap,
             FlowNodePayload::SwapLeg {
@@ -1993,7 +2002,8 @@ fn map_ir_op(
                 asset_out: *asset_out,
                 amount_in: resolved_amt.unwrap_or(0),
                 expected_out: 0,
-                min_amount_out: 0,
+                min_amount_out: min_amount_out
+                    .map_or(0, |v| u128::try_from(v).unwrap_or(u128::MAX)),
                 max_slippage_bps: *max_slippage_bps,
                 isolated_gas_units: 140_000,
             },
@@ -2114,6 +2124,20 @@ fn lift_ir_node(
         }
     });
 
+    let mut token_out = SmallVec::new();
+    if let IrOp::Swap {
+        asset_out,
+        min_amount_out: Some(min_out),
+        ..
+    } = &ir.op
+    {
+        token_out.push(TokenAmountDto {
+            asset: *asset_out,
+            amount_raw: format!("{min_out}"),
+            display: format!("min_out {min_out}"),
+        });
+    }
+
     FlowVertex {
         idx: GraphIdx(ir.id.0),
         label: ir.label.clone(),
@@ -2135,7 +2159,7 @@ fn lift_ir_node(
         resources: ir.resources.clone(),
         entitlements: ir.entitlements.clone(),
         token_in: SmallVec::new(),
-        token_out: SmallVec::new(),
+        token_out,
         makina_lock,
         pre_async_safety: PreAsyncSafetyFlags::default(),
         payload,

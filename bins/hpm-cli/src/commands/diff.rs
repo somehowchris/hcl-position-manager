@@ -405,9 +405,9 @@ pub(crate) fn derive_desired_position_targets(program: &CompiledProgram) -> BTre
                 .iter()
                 .find_map(|vid| const_u256.get(vid).copied());
             match &ir_node.op {
-                IrOp::Deposit { protocol, target }
-                    if matches_addr(*target) || pos.protocol == Some(*protocol) =>
-                {
+                IrOp::Deposit {
+                    protocol, target, ..
+                } if matches_addr(*target) || pos.protocol == Some(*protocol) => {
                     if let Some(amt) = ir_amount {
                         net_target = net_target.saturating_add(amt);
                     }

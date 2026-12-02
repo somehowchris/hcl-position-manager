@@ -25,7 +25,7 @@ use hpm_domain::{
     AssetId, AsyncBoundary, AsyncBoundaryStatus, AsyncExecutionStrategy, AtomicBundle,
     Availability, BatchId, BoundaryId, CanonicalWriter, Chain, DependencyKind, DiagCode,
     Diagnostic, ExecutionTarget, FlowNodeKind, GraphIdx, NettedFlowRecord, NodeStateDto,
-    PositionId, ProtocolId,
+    PositionId, ProgramId, ProtocolId,
 };
 use hpm_execution_ir::{AccessMode, ResourceKey};
 use hpm_kernel::{
@@ -1150,7 +1150,9 @@ fn build_bundle_outputs(
         let (required_boundaries, bundle_guards) =
             collect_member_boundaries_and_guards(arena, bundle_id, &members);
         required_bundle_guards.extend(bundle_guards.iter().copied());
+        let program_id = arena.program_id().unwrap_or(ProgramId(B256::ZERO));
         let plan_bundle_digest = compute_pre_lowering_bundle_digest(
+            program_id,
             bundle_id,
             wave,
             chain,
@@ -1636,6 +1638,7 @@ fn index_edges_by_from(arena: &FlowDagArena) -> Vec<Vec<(usize, DependencyKind)>
     reason = "internal helper hashing bundle identity fields cleanly"
 )]
 pub(crate) fn compute_pre_lowering_bundle_digest(
+    program_id: ProgramId,
     bundle_id: u32,
     wave: u16,
     chain: Chain,
@@ -1646,7 +1649,8 @@ pub(crate) fn compute_pre_lowering_bundle_digest(
     required_boundaries: &[BoundaryId],
 ) -> B256 {
     let mut w = CanonicalWriter::new("hpm.dev/v1/planned-atomic-bundle");
-    w.write_u32(bundle_id)
+    w.write_b256(program_id.0)
+        .write_u32(bundle_id)
         .write_u16(wave)
         .write_u64(chain.chain_id().0)
         .write_address(sender)

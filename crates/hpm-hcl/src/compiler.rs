@@ -171,6 +171,8 @@ pub struct CompiledPosition {
     pub receipt_asset: AssetId,
     /// Optional pool/vault contract address.
     pub pool_address: Option<Address>,
+    /// Optional bytes32 pool/market identifier (e.g., Uniswap v4 `PoolId`).
+    pub pool_id: Option<B256>,
     /// Deterministic unique custody root hash for claim-graph anti-double-counting (`FC-09`).
     pub custody_root: B256,
     /// Source declaration span.
@@ -551,6 +553,7 @@ struct PositionView {
     receipt_standard: ReceiptStandard,
     receipt_asset: AssetId,
     pool_address: Option<Address>,
+    pool_id: Option<B256>,
     custody_root: B256,
 }
 
@@ -565,6 +568,7 @@ impl CompiledPosition {
             receipt_standard: self.receipt_standard,
             receipt_asset: self.receipt_asset,
             pool_address: self.pool_address,
+            pool_id: self.pool_id,
             custody_root: self.custody_root,
         }
     }
@@ -1889,6 +1893,7 @@ impl<'a> CompilerState<'a> {
         );
         let pool_address =
             parse_optional_address_attr(arena, block, "pool_address", scope, diagnostics);
+        let pool_id = parse_optional_bytes32_attr(arena, block, "pool_id", scope, diagnostics);
         let parent_name = arena.find_attr(block, "parent").and_then(|a| {
             let (raw_parent, sp) = extract_position_ref_name(arena, a.value, scope, diagnostics)?;
             Some((
@@ -1918,6 +1923,7 @@ impl<'a> CompilerState<'a> {
             receipt_standard,
             receipt_asset,
             pool_address,
+            pool_id,
             span: block.span,
         })
     }
@@ -2018,6 +2024,7 @@ impl<'a> CompilerState<'a> {
                 receipt_standard: pos.receipt_standard,
                 receipt_asset: pos.receipt_asset,
                 pool_address: pos.pool_address,
+                pool_id: pos.pool_id,
                 custody_root,
                 span: pos.span,
             };
@@ -2443,6 +2450,18 @@ impl<'a> CompilerState<'a> {
         let explicit_slip =
             attr_bps_with_span(arena, block, "max_slippage_bps", scope, diagnostics)
                 .or_else(|| attr_bps_with_span(arena, block, "slippage_bps", scope, diagnostics));
+        let min_amount_out = match parse_optional_swap_min_amount_out(
+            arena,
+            block,
+            ctx.name,
+            asset_out,
+            scope,
+            diagnostics,
+        ) {
+            ParsedSwapMinOut::Absent => None,
+            ParsedSwapMinOut::Bound(raw) => Some(raw),
+            ParsedSwapMinOut::Invalid => return,
+        };
         let MandateCheckOutcome::Allowed {
             max_slippage_bps: mandate_cap,
         } = self.enforce_action_mandate(
@@ -2468,22 +2487,7 @@ impl<'a> CompilerState<'a> {
         }
 
         let owner = self.workspace.default_owner.unwrap_or(Address::ZERO);
-        let mut resources = SmallVec::new();
-        resources.push(ResourceAccess {
-            key: ResourceKey::WalletBalance {
-                chain,
-                owner,
-                asset: asset_in,
-            },
-            mode: AccessMode::Write,
-        });
-        resources.push(ResourceAccess {
-            key: ResourceKey::NonceDomain {
-                chain,
-                sender: owner,
-            },
-            mode: AccessMode::Write,
-        });
+        let resources = build_swap_resources(chain, owner, asset_in);
 
         let Some(nid) = self.emit_action_node(
             EmitActionNodeArgs {
@@ -2496,6 +2500,7 @@ impl<'a> CompilerState<'a> {
                     asset_in,
                     asset_out,
                     max_slippage_bps,
+                    min_amount_out,
                 },
                 inputs,
                 effects,
@@ -2848,6 +2853,7 @@ impl<'a> CompilerState<'a> {
             op: IrOp::Deposit {
                 protocol,
                 target: target_addr,
+                pool_id: pos_opt.and_then(|p| p.pool_id),
             },
             inputs,
             effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
@@ -3242,7 +3248,11 @@ impl<'a> CompilerState<'a> {
                 backend: ctx.backend,
                 batch_id,
                 produced_boundary: None,
-                op: IrOp::Update { protocol, target },
+                op: IrOp::Update {
+                    protocol,
+                    target,
+                    pool_id: pos.pool_id,
+                },
                 inputs: SmallVec::new(),
                 effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
                 custody: Some(CustodyDomain {
@@ -5511,6 +5521,7 @@ struct RawPosition {
     receipt_standard: ReceiptStandard,
     receipt_asset: AssetId,
     pool_address: Option<Address>,
+    pool_id: Option<B256>,
     span: SourceSpan,
 }
 
@@ -5705,6 +5716,117 @@ fn parse_optional_address_attr(
                 .with_span(val.span),
             );
             None
+        }
+    }
+}
+
+fn parse_optional_bytes32_attr(
+    arena: &AstArena,
+    block: &BlockNode,
+    key: &str,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<B256> {
+    let attr = arena.find_attr(block, key)?;
+    let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
+    match val.as_const() {
+        Some(ConstValue::Bytes32(word)) => Some(*word),
+        None if val.ty == IrType::Bytes32 && val.stage == Stage::Const => None,
+        _ => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("attribute `{key}` must evaluate to a `bytes32(...)` value"),
+                )
+                .with_span(val.span),
+            );
+            None
+        }
+    }
+}
+
+fn build_swap_resources(
+    chain: Chain,
+    owner: Address,
+    asset_in: AssetId,
+) -> SmallVec<[ResourceAccess; 4]> {
+    let mut resources = SmallVec::new();
+    resources.push(ResourceAccess {
+        key: ResourceKey::WalletBalance {
+            chain,
+            owner,
+            asset: asset_in,
+        },
+        mode: AccessMode::Write,
+    });
+    resources.push(ResourceAccess {
+        key: ResourceKey::NonceDomain {
+            chain,
+            sender: owner,
+        },
+        mode: AccessMode::Write,
+    });
+    resources
+}
+
+enum ParsedSwapMinOut {
+    Absent,
+    Bound(U256),
+    Invalid,
+}
+
+/// Evaluates an optional Stage-0 constant `min_amount_out` attribute on a `swap` block.
+fn parse_optional_swap_min_amount_out(
+    arena: &AstArena,
+    block: &BlockNode,
+    swap_name: &str,
+    asset_out: AssetId,
+    scope: EvalScope<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> ParsedSwapMinOut {
+    let Some(attr) = arena.find_attr(block, "min_amount_out") else {
+        return ParsedSwapMinOut::Absent;
+    };
+    let Some(val) = eval_expr_in_scope(arena, attr.value, scope, diagnostics) else {
+        return ParsedSwapMinOut::Invalid;
+    };
+    match val.as_const() {
+        Some(ConstValue::Quantity(qty)) => {
+            if qty.asset() != asset_out {
+                diagnostics.push(asset_mismatch_diag(
+                    asset_out,
+                    qty.asset(),
+                    block.ident_span,
+                    val.span,
+                ));
+                return ParsedSwapMinOut::Invalid;
+            }
+            ParsedSwapMinOut::Bound(qty.raw())
+        }
+        Some(_) => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "swap \"{swap_name}\" `min_amount_out` must evaluate to `Quantity<{asset_out}>`, got `{:?}`",
+                        val.ty
+                    ),
+                )
+                .with_span(val.span),
+            );
+            ParsedSwapMinOut::Invalid
+        }
+        None => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E4002,
+                    format!(
+                        "swap \"{swap_name}\" `min_amount_out` must be a Stage-0 constant `Quantity<{asset_out}>`"
+                    ),
+                )
+                .with_span(val.span),
+            );
+            ParsedSwapMinOut::Invalid
         }
     }
 }

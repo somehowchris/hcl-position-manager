@@ -85,6 +85,7 @@ fn action_graph_topo_order_and_cycle_rejection() {
                 asset_in: weth,
                 asset_out: wsteth,
                 max_slippage_bps: 15,
+                min_amount_out: None,
             },
             inputs: smallvec![],
             outputs: smallvec![],
@@ -134,6 +135,7 @@ fn action_graph_topo_order_and_cycle_rejection() {
             op: IrOp::Deposit {
                 protocol: ProtocolId::BeefyClm,
                 target: address!("2222222222222222222222222222222222222222"),
+                pool_id: None,
             },
             inputs: smallvec![v0],
             outputs: smallvec![],
@@ -172,6 +174,7 @@ fn action_graph_topo_order_breaks_ties_by_smallest_node_id() {
         op: IrOp::Deposit {
             protocol: ProtocolId::Weth,
             target: address!("4200000000000000000000000000000000000006"),
+            pool_id: None,
         },
         inputs: smallvec![],
         outputs: smallvec![],
@@ -274,6 +277,7 @@ fn program_id_ignores_spans_and_execution_id_catches_single_byte_tampering() {
         op: IrOp::Deposit {
             protocol: ProtocolId::Weth,
             target: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+            pool_id: None,
         },
         inputs: smallvec![],
         outputs: smallvec![],
@@ -398,6 +402,7 @@ fn program_id_commits_execution_target_batch_id_and_order_independent_provenance
                     op: IrOp::Deposit {
                         protocol: ProtocolId::Weth,
                         target: address!("4200000000000000000000000000000000000006"),
+                        pool_id: None,
                     },
                     inputs: smallvec![],
                     outputs: smallvec![],
@@ -738,4 +743,182 @@ fn sorted_fast_path_matches_unsorted_canonical_execution_id() {
         sorted.compute_execution_id(),
         unsorted.compute_execution_id()
     );
+}
+
+fn single_op_program(op: IrOp) -> Result<ProgramIr, String> {
+    let mut g = ActionGraph::new();
+    g.push_node(IrNode {
+        id: NodeId(0),
+        label: "op".to_owned(),
+        chain: Chain::EthereumMainnet,
+        op,
+        inputs: smallvec![],
+        outputs: smallvec![],
+        stage: Stage::Transaction,
+        availability: Availability::InTx(BatchId(0)),
+        provenance: AvailabilityProvenance::in_tx(BatchId(0)),
+        execution_target: Some(ExecutionTarget::Weiroll),
+        batch_id: Some(BatchId(0)),
+        produced_boundary: None,
+        effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+        custody: None,
+        resources: smallvec![],
+        entitlements: smallvec![],
+        source_span: None,
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(ProgramIr::new(g, B256::repeat_byte(0xAA)))
+}
+
+#[test]
+fn pool_id_commits_into_program_id_and_serde() -> Result<(), String> {
+    let target = address!("bD216513d74C8cf14cf4747E6AaA6420FF64ee9e");
+    let pid_a = B256::repeat_byte(0x59);
+    let pid_zero = B256::ZERO;
+
+    let dep_none = single_op_program(IrOp::Deposit {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: None,
+    })?;
+    let dep_a = single_op_program(IrOp::Deposit {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(pid_a),
+    })?;
+    let dep_zero = single_op_program(IrOp::Deposit {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(pid_zero),
+    })?;
+    if dep_none.compute_program_id() == dep_a.compute_program_id()
+        || dep_none.compute_program_id() == dep_zero.compute_program_id()
+        || dep_a.compute_program_id() == dep_zero.compute_program_id()
+    {
+        return Err(String::from(
+            "Deposit pool_id variants must produce distinct ProgramIds",
+        ));
+    }
+
+    let upd_none = single_op_program(IrOp::Update {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: None,
+    })?;
+    let upd_a = single_op_program(IrOp::Update {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(pid_a),
+    })?;
+    let upd_zero = single_op_program(IrOp::Update {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(pid_zero),
+    })?;
+    if upd_none.compute_program_id() == upd_a.compute_program_id()
+        || upd_none.compute_program_id() == upd_zero.compute_program_id()
+        || upd_a.compute_program_id() == upd_zero.compute_program_id()
+    {
+        return Err(String::from(
+            "Update pool_id variants must produce distinct ProgramIds",
+        ));
+    }
+
+    let dep_none_op = &dep_none
+        .graph
+        .get_node(NodeId(0))
+        .ok_or_else(|| String::from("missing deposit node"))?
+        .op;
+    let dep_none_json = serde_json::to_string(dep_none_op).map_err(|err| err.to_string())?;
+    if dep_none_json.contains("pool_id") {
+        return Err(format!(
+            "expected None pool_id omitted, got {dep_none_json}"
+        ));
+    }
+    let dep_a_op = &dep_a
+        .graph
+        .get_node(NodeId(0))
+        .ok_or_else(|| String::from("missing deposit node"))?
+        .op;
+    let dep_a_json = serde_json::to_string(dep_a_op).map_err(|err| err.to_string())?;
+    if !dep_a_json.contains("pool_id") {
+        return Err(format!(
+            "expected Some pool_id serialized, got {dep_a_json}"
+        ));
+    }
+    let dep_a_rt: IrOp = serde_json::from_str(&dep_a_json).map_err(|err| err.to_string())?;
+    if &dep_a_rt != dep_a_op {
+        return Err(format!("pool_id serde roundtrip mismatch: {dep_a_rt:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn swap_min_amount_out_commits_into_program_id_and_serde() -> Result<(), String> {
+    let wbtc = AssetId::erc20(
+        Chain::EthereumMainnet,
+        address!("2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"),
+    );
+    let weth = AssetId::erc20(
+        Chain::EthereumMainnet,
+        address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+    );
+
+    let swap_none = single_op_program(IrOp::Swap {
+        asset_in: wbtc,
+        asset_out: weth,
+        max_slippage_bps: 30,
+        min_amount_out: None,
+    })?;
+    let swap_zero = single_op_program(IrOp::Swap {
+        asset_in: wbtc,
+        asset_out: weth,
+        max_slippage_bps: 30,
+        min_amount_out: Some(U256::ZERO),
+    })?;
+    let swap_five = single_op_program(IrOp::Swap {
+        asset_in: wbtc,
+        asset_out: weth,
+        max_slippage_bps: 30,
+        min_amount_out: Some(U256::from(5_000_000_000_000_000_000u128)),
+    })?;
+    if swap_none.compute_program_id() == swap_zero.compute_program_id()
+        || swap_none.compute_program_id() == swap_five.compute_program_id()
+        || swap_zero.compute_program_id() == swap_five.compute_program_id()
+    {
+        return Err(String::from(
+            "Swap min_amount_out variants must produce distinct ProgramIds",
+        ));
+    }
+
+    let swap_none_op = &swap_none
+        .graph
+        .get_node(NodeId(0))
+        .ok_or_else(|| String::from("missing swap node"))?
+        .op;
+    let swap_none_json = serde_json::to_string(swap_none_op).map_err(|err| err.to_string())?;
+    if swap_none_json.contains("min_amount_out") {
+        return Err(format!(
+            "expected None min_amount_out omitted, got {swap_none_json}"
+        ));
+    }
+    let swap_five_op = &swap_five
+        .graph
+        .get_node(NodeId(0))
+        .ok_or_else(|| String::from("missing swap node"))?
+        .op;
+    let swap_five_json = serde_json::to_string(swap_five_op).map_err(|err| err.to_string())?;
+    if !swap_five_json.contains("min_amount_out") {
+        return Err(format!(
+            "expected Some min_amount_out serialized, got {swap_five_json}"
+        ));
+    }
+    let swap_five_rt: IrOp =
+        serde_json::from_str(&swap_five_json).map_err(|err| err.to_string())?;
+    if &swap_five_rt != swap_five_op {
+        return Err(format!(
+            "min_amount_out serde roundtrip mismatch: {swap_five_rt:?}"
+        ));
+    }
+    Ok(())
 }

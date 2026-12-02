@@ -2553,6 +2553,7 @@ fn blocker2_from_action_graph_resolves_bridge_ssa_preserves_target_and_emits_bou
                 asset_in: weth_base,
                 asset_out: usdc_base,
                 max_slippage_bps: 50,
+                min_amount_out: None,
             },
             SmallVec::new(),
             Stage::Transaction,
@@ -2654,6 +2655,7 @@ fn blocker2_unresolved_param_hole_bridge_still_emits_boundary_and_blocks_approva
                 asset_in: weth_base,
                 asset_out: usdc_base,
                 max_slippage_bps: 50,
+                min_amount_out: None,
             },
             SmallVec::new(),
             Stage::Transaction,
@@ -4051,6 +4053,7 @@ fn from_action_graph_encodes_offchain_read_args_and_resolves_erc20_deposit_withd
             IrOp::Deposit {
                 protocol: ProtocolId::AaveV3,
                 target,
+                pool_id: None,
             },
             smallvec![amt_val],
             Stage::Transaction,
@@ -4484,4 +4487,90 @@ fn netting_prices_heterogeneous_assets_into_base_currency_or_reports_zero_when_u
             .estimated_slippage_saved_base_raw,
         "9000000"
     );
+}
+
+#[test]
+fn mutating_pool_id_or_swap_min_amount_out_changes_plan_dag_json_and_plan_id() {
+    let weth = mainnet_weth();
+    let usdc = base_usdc();
+    let target = address!("bD216513d74C8cf14cf4747E6AaA6420FF64ee9e");
+
+    let plan_op = |op: IrOp| {
+        let mut graph = ActionGraph::new();
+        let _ = graph
+            .push_node(make_ir_node(
+                "op_node",
+                Chain::EthereumMainnet,
+                op,
+                SmallVec::new(),
+                Stage::Transaction,
+                AvailabilityProvenance::in_tx(BatchId(0)),
+                Some(ExecutionTarget::Weiroll),
+                Some(BatchId(0)),
+            ))
+            .unwrap();
+        let ir = hpm_execution_ir::ProgramIr::new(graph, B256::repeat_byte(0xAA));
+        let arena =
+            FlowDagArena::from_program_ir(&ir, ExecutionTarget::Weiroll, OWNER, EXECUTOR).unwrap();
+        FlowPlanner::new(FlowPlannerConfig::new(weth))
+            .plan(arena, Vec::new())
+            .unwrap()
+    };
+
+    // 1. Mutating Deposit pool_id changes program_id, plan.dag JSON, and plan.plan_id.
+    let dep_a = plan_op(IrOp::Deposit {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(B256::repeat_byte(0x59)),
+    });
+    let dep_zero = plan_op(IrOp::Deposit {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(B256::ZERO),
+    });
+    assert_ne!(dep_a.program_id, dep_zero.program_id);
+    assert_ne!(dep_a.response.plan_id, dep_zero.response.plan_id);
+    assert_ne!(
+        serde_json::to_string(&dep_a.response.dag).unwrap(),
+        serde_json::to_string(&dep_zero.response.dag).unwrap(),
+    );
+
+    // 2. Mutating Update pool_id changes program_id, plan.dag JSON, and plan.plan_id.
+    let upd_a = plan_op(IrOp::Update {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(B256::repeat_byte(0x59)),
+    });
+    let upd_zero = plan_op(IrOp::Update {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(B256::ZERO),
+    });
+    assert_ne!(upd_a.program_id, upd_zero.program_id);
+    assert_ne!(upd_a.response.plan_id, upd_zero.response.plan_id);
+    assert_ne!(
+        serde_json::to_string(&upd_a.response.dag).unwrap(),
+        serde_json::to_string(&upd_zero.response.dag).unwrap(),
+    );
+
+    // 3. Mutating Swap min_amount_out changes program_id, plan.dag JSON (including token_out), and plan.plan_id.
+    let swap_5 = plan_op(IrOp::Swap {
+        asset_in: usdc,
+        asset_out: weth,
+        max_slippage_bps: 30,
+        min_amount_out: Some(U256::from(5_000_000_000_000_000_000u128)),
+    });
+    let swap_6 = plan_op(IrOp::Swap {
+        asset_in: usdc,
+        asset_out: weth,
+        max_slippage_bps: 30,
+        min_amount_out: Some(U256::from(6_000_000_000_000_000_000u128)),
+    });
+    assert_ne!(swap_5.program_id, swap_6.program_id);
+    assert_ne!(swap_5.response.plan_id, swap_6.response.plan_id);
+    let dag_5 = serde_json::to_string(&swap_5.response.dag).unwrap();
+    let dag_6 = serde_json::to_string(&swap_6.response.dag).unwrap();
+    assert_ne!(dag_5, dag_6);
+    assert!(dag_5.contains("5000000000000000000"));
+    assert!(dag_6.contains("6000000000000000000"));
 }

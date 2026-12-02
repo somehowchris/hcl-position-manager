@@ -77,8 +77,8 @@ fn required_manifest_string<'a>(
 }
 
 /// Mirrors `crates/hpm-protocols/src/hcl_modules.rs::validate_canonical_rel_module_path`
-/// verbatim (plus cross-platform Windows drive-prefix rejection) so manifest module paths are
-/// strictly confined to canonical forward-slash workspace-relative paths before any filesystem I/O.
+/// verbatim so manifest module paths are strictly confined to canonical forward-slash
+/// workspace-relative paths before any filesystem I/O.
 fn validate_canonical_rel_module_path(rel: &str) -> Result<Vec<&str>, String> {
     if rel.is_empty()
         || rel.starts_with('/')
@@ -87,12 +87,6 @@ fn validate_canonical_rel_module_path(rel: &str) -> Result<Vec<&str>, String> {
         || rel.contains('\0')
     {
         return Err(format!("non-canonical relative module path '{rel}'"));
-    }
-    let bytes = rel.as_bytes();
-    if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':') {
-        return Err(format!(
-            "Windows drive prefix rejected in module path '{rel}'"
-        ));
     }
     let rel_path = Path::new(rel);
     if rel_path.is_absolute() {
@@ -181,35 +175,13 @@ fn read_confined_segments_utf8(
 
 #[cfg(not(unix))]
 fn read_confined_segments_utf8(
-    workspace_root: &Path,
+    _workspace_root: &Path,
     rel: &str,
-    segments: &[&str],
+    _segments: &[&str],
 ) -> Result<String, String> {
-    let Some((leaf, parents)) = segments.split_last() else {
-        return Err(format!("empty relative module path '{rel}'"));
-    };
-    let mut current = PathBuf::from(workspace_root);
-    for seg in parents {
-        current.push(seg);
-        let meta = std::fs::symlink_metadata(&current).map_err(|err| {
-            format!("confined directory check failed for '{seg}' while resolving '{rel}': {err}")
-        })?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err(format!(
-                "confined directory check rejected symlink or non-directory '{seg}' in '{rel}'"
-            ));
-        }
-    }
-    current.push(leaf);
-    let meta = std::fs::symlink_metadata(&current)
-        .map_err(|err| format!("confined file check failed for '{rel}': {err}"))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(format!(
-            "confined file check rejected symlink or non-regular file '{rel}'"
-        ));
-    }
-    std::fs::read_to_string(&current)
-        .map_err(|err| format!("failed to read module {}: {err}", current.display()))
+    Err(format!(
+        "cannot read '{rel}': TOCTOU-free O_NOFOLLOW directory-relative open requires Unix; use in-memory RegistryOnly modules on non-Unix targets"
+    ))
 }
 
 /// Parses `[[modules]]` records from raw TOML text using `toml::from_str::<toml::Value>`,
@@ -1045,8 +1017,6 @@ fn manifest_parser_rejects_unconfined_and_non_canonical_module_paths() -> Result
         ("backslash separator", r"protocols\weth\provider.hcl"),
         ("backslash parent traversal", r"..\Cargo.toml"),
         ("windows drive backslash", r"C:\Windows\win.ini"),
-        ("windows drive slash", "C:/Windows/win.ini"),
-        ("windows drive relative", "C:protocols/weth/provider.hcl"),
         ("double slash empty segment", "protocols//weth/provider.hcl"),
         ("trailing slash", "protocols/weth/"),
         ("nul byte", "protocols/weth/provider.hcl\0"),

@@ -772,6 +772,10 @@ fn write_ir_type(w: &mut CanonicalWriter, ty: IrType) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive single-dispatch canonical encoding across all IrOp variants"
+)]
 fn write_op(w: &mut CanonicalWriter, op: &IrOp) {
     match op {
         IrOp::ConstLiteral { canonical_bytes } => {
@@ -793,15 +797,29 @@ fn write_op(w: &mut CanonicalWriter, op: &IrOp) {
                 .write_bytes(selector)
                 .write_u64(*max_staleness_blocks);
         }
-        IrOp::Deposit { protocol, target } => {
+        IrOp::Deposit {
+            protocol,
+            target,
+            pool_id,
+        } => {
             w.write_u8(4)
                 .write_str(protocol.tag())
                 .write_address(*target);
+            if let Some(pid) = pool_id {
+                w.write_str("pool_id").write_bytes(pid.as_slice());
+            }
         }
-        IrOp::Update { protocol, target } => {
+        IrOp::Update {
+            protocol,
+            target,
+            pool_id,
+        } => {
             w.write_u8(5)
                 .write_str(protocol.tag())
                 .write_address(*target);
+            if let Some(pid) = pool_id {
+                w.write_str("pool_id").write_bytes(pid.as_slice());
+            }
         }
         IrOp::Withdraw { protocol, target } => {
             w.write_u8(6)
@@ -812,11 +830,15 @@ fn write_op(w: &mut CanonicalWriter, op: &IrOp) {
             asset_in,
             asset_out,
             max_slippage_bps,
+            min_amount_out,
         } => {
             w.write_u8(7)
                 .write_str(&asset_in.to_string())
                 .write_str(&asset_out.to_string())
                 .write_u32(*max_slippage_bps);
+            if let Some(min_out) = min_amount_out {
+                w.write_str("min_amount_out").write_u256(*min_out);
+            }
         }
         IrOp::Claim { protocol, gauge } => {
             w.write_u8(8)

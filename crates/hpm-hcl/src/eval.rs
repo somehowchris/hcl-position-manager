@@ -64,10 +64,10 @@ pub const BUILTIN_SPECS: &[BuiltinSpec] = &[
     },
     BuiltinSpec {
         name: "raw",
-        signature: "raw(value: string | uint, asset?: AssetRef)",
+        signature: "raw(value: string | uint | Quantity, asset?: AssetRef)",
         return_type: "Uint256 | Quantity<AssetId>",
         stage: "Stage 0 (Const)",
-        summary: "Parses an exact decimal or 0x-hex integer into a U256 (or asset-tagged Quantity when asset is provided).",
+        summary: "Parses an exact decimal or 0x-hex integer into a U256 (or asset-tagged Quantity when asset is provided), or extracts the raw smallest-unit U256 from a 1-arg Quantity<AssetId>.",
     },
     BuiltinSpec {
         name: "bps",
