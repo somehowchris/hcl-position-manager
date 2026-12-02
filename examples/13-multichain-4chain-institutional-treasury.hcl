@@ -6,31 +6,40 @@
 # and `across_v3`) under `async_strategy = "parallel_pre_async"`.
 #
 # 3-Tier Liquidity Ladder (exact dust-free U256 integer conservation: 10% + 50% + 40% = 100%):
-#   - Tier-0 (10% = 1000 bps) — Instant Cash Reserve:
+#   - Tier-0 (10% = 1000 bps) — Instant Cash Reserve (wallet-idle, excluded from yield sweep):
 #       10% Mainnet USDC liquidity buffer (absorbs 0..6 wei rounding remainder identically)
 #   - Tier-1 (50% = 5000 bps) — Blue-Chip Core Lending (Mainnet & Arbitrum):
-#       25% Ethereum Mainnet Morpho Blue / Steakhouse USDC Vault (`steakUSDC`)
+#       25% Ethereum Mainnet Morpho Blue / Steakhouse USDC ERC-4626 Vault (`steakUSDC`)
 #       25% Arbitrum One Aave v3 Native USDC (`aArbUSDCn`, funded via Circle CCTP v2)
 #   - Tier-2 (40% = 4000 bps) — Active CLMM & LST Carry (Base & Optimism):
-#       12% Base Aerodrome Slipstream CL USDC-USDT (dynamic `optimal_compound_cadence`)
-#       10% Base Uniswap v4 Singleton PoolManager USDC-USDT (ERC-6909, dynamic cadence)
-#       10% Optimism Velodrome Slipstream CL USDC-USDT (dynamic `optimal_compound_cadence`)
+#       12% Base Aerodrome Slipstream CL USDC-USDT (`AERO-CL-POS` ERC-721, dynamic cadence)
+#       10% Base Uniswap v4 PositionManager (`UNI-V4-POSM` ERC-721 `0x7C5f...9bDc`, explicit
+#           live-verified USDC/USDT PoolKey `fee=500, tick_spacing=10, hooks=0x0`)
+#       10% Optimism Velodrome Slipstream CL USDC-USDT (`VELO-CL-POS` ERC-721, dynamic cadence)
 #        8% Optimism Lido `wstETH` liquid-staking carry sleeve (native ETH staking yield)
 #
 # Demonstrates:
-#   - 4-chain `AsyncBoundary` Flow DAG: Mainnet Tier-1 deposit + 5 outbound bridge legs
-#     launch in parallel pre-async before destination L2 deposits settle after attestation
+#   - 4-chain `AsyncBoundary` Flow DAG: Mainnet Tier-1 deposit + outbound bridge legs launch
+#     in parallel pre-async before destination L2 deposits settle after attestation (6 AsyncBoundary
+#     checkpoints in default configuration: 5 initial L2 bridges + 1 Arbitrum sweep bridge)
 #   - Independent `optimal_compound_cadence(...)` evaluation on all 3 active CLMM sleeves
-#     under distinct Base and Optimism L2 + L1 DA gas schedules
-#   - Portfolio-wide `plan_compound_sweep(..., "underweight_rebalance", ...)` across all 7
-#     treasury buckets with drift-before/after outputs and sub-dust gas-drag gating
+#     sized from conservative post-bridge funded amounts under Base & Optimism gas schedules
+#   - Blended whole-treasury & deployed net APY computed strictly from actual post-bridge,
+#     post-swap funded deployed amounts (returning `0 bps` when `total_treasury_usdc == 0`)
+#   - Portfolio-wide `plan_compound_sweep(...)` routing pre-settled Mainnet `reward_pool_usdc`
+#     EXCLUSIVELY across the 6 deployed yield sleeves with strict 1:1 wired funding actions
+#     (bridge + deposit / swap+deposit consuming exact `sweep_plan.allocations.<id>` amounts)
 #   - Strict multi-chain zero-borrow `risk_mandate` covering all 4 chains & 8 protocols
 #
 # Try live CLI overrides:
 #   hpm check --strict examples/13-multichain-4chain-institutional-treasury.hcl \
 #     --var total_treasury_usdc=33333.33 --var reward_pool_usdc=450
 #   hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
-#     --var compound_mode=highest_apy --var reward_pool_usdc=25
+#     --var compound_mode=highest_apy
+#   hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
+#     --var tier0_cash_current_usdc=0
+#   hpm check --strict examples/13-multichain-4chain-institutional-treasury.hcl \
+#     --var total_treasury_usdc=0 --var reward_pool_usdc=0
 
 workspace "example_13_multichain_4chain_institutional_treasury" {
   schema_version  = "1.0.0"
@@ -78,7 +87,7 @@ module "uniswap_v4" {
   sha256  = "sha256:574dd5d3a7d8c8b143172314bce86aff0046171cd1a5213c65ac6fb06fd36dbe"
 }
 
-# === Canonical Multi-Chain Assets (Ethereum Mainnet, Arbitrum One, Base, Optimism) ===
+# === Canonical Multi-Chain Assets (Live-Verified across Mainnet, Arbitrum, Base, Optimism) ===
 
 # --- Ethereum Mainnet ---
 asset "usdc_eth" {
@@ -88,12 +97,13 @@ asset "usdc_eth" {
   symbol   = "USDC"
 }
 
+# Live-verified Steakhouse USDC MetaMorpho ERC-4626 Vault (`asset() = Mainnet USDC`, 18 dec).
 asset "steakhouse_usdc_eth" {
   chain            = "mainnet"
   address          = "0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB"
   decimals         = 18
   symbol           = "steakUSDC"
-  receipt_standard = "erc20"
+  receipt_standard = "erc4626"
 }
 
 # --- Arbitrum One ---
@@ -120,27 +130,24 @@ asset "usdc_base" {
   symbol   = "USDC"
 }
 
-asset "aero_base" {
-  chain    = "base"
-  address  = "0x940181a94A35A4569E4529A3CDfB74e38FD98631"
-  decimals = 18
-  symbol   = "AERO"
-}
-
 asset "aero_cl_nft_base" {
   chain            = "base"
   address          = "0x827922686190790b37229fd06084350E74485b72"
   decimals         = 0
-  symbol           = "AERO-CL-NFT"
+  symbol           = "AERO-CL-POS"
   receipt_standard = "erc721"
 }
 
-asset "univ4_claims_base" {
+# Canonical Base Uniswap v4 PositionManager ERC-721 LP receipt (from `contracts/manifest.toml`
+# and `protocols/uniswap_v4/protocol.hcl`, live-verified at Base block 64910359:
+# `name() = "Uniswap v4 Positions NFT"`, `symbol() = "UNI-V4-POSM"`,
+# `poolManager() = 0x498581fF718922c3f8e6A244956aF099B2652b2b`).
+asset "univ4_posm_base" {
   chain            = "base"
-  address          = "0x498581fF718922c3f8e6A244956aF099B2652b2b"
-  decimals         = 18
-  symbol           = "UNI-V4-6909"
-  receipt_standard = "erc6909"
+  address          = "0x7C5f5A4bBd8fD63184577525326123B519429bDc"
+  decimals         = 0
+  symbol           = "UNI-V4-POSM"
+  receipt_standard = "erc721"
 }
 
 # --- Optimism ---
@@ -149,13 +156,6 @@ asset "usdc_op" {
   address  = "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85"
   decimals = 6
   symbol   = "USDC"
-}
-
-asset "velo_op" {
-  chain    = "optimism"
-  address  = "0x9560e827aF36c94D2Ac33a39bCE1Fe78631088Db"
-  decimals = 18
-  symbol   = "VELO"
 }
 
 asset "wsteth_op" {
@@ -170,7 +170,7 @@ asset "velo_cl_nft_op" {
   chain            = "optimism"
   address          = "0x416b433906b1B72FA758e166e239c43d68dC6F29"
   decimals         = 0
-  symbol           = "VELO-CL-NFT"
+  symbol           = "VELO-CL-POS"
   receipt_standard = "erc721"
 }
 
@@ -233,7 +233,7 @@ input "aero_base_gross_apr_bps" {
 input "univ4_base_gross_apr_bps" {
   type        = "bps"
   default     = bps(1420)
-  description = "Gross swap fee + dynamic hook APR on Base Uniswap v4 USDC-USDT"
+  description = "Gross swap fee APR on Base Uniswap v4 USDC-USDT (fee=500, tick_spacing=10, hooks=0x0)"
 }
 
 input "velo_op_gross_apr_bps" {
@@ -267,6 +267,9 @@ input "optimism_harvest_gas_usdc" {
 }
 
 # === Portfolio-Wide Cross-Chain Auto-Compound Sweep Inputs ===
+# `reward_pool_usdc` represents pre-settled Mainnet USDC ready to redeploy exclusively across the
+# 6 active yield sleeves (wallet-idle Tier-0 cash is excluded from sweep recipients so every
+# allocated dollar maps 1:1 to a concrete on-chain funding action).
 
 input "compound_mode" {
   type        = "string"
@@ -277,7 +280,7 @@ input "compound_mode" {
 input "reward_pool_usdc" {
   type        = "quantity<asset.usdc_eth>"
   default     = units("7200", asset.usdc_eth)
-  description = "Consolidated monthly harvested rewards (AERO + VELO + CLMM fees, USDC equiv) ready to redeploy"
+  description = "Pre-settled Mainnet USDC reward pool ready to fund selected active yield sleeves"
 }
 
 input "marginal_sweep_gas_usdc" {
@@ -299,50 +302,64 @@ input "max_compound_legs" {
 }
 
 # Current mark-to-market sleeve valuations (denominated in portfolio base currency `asset.usdc_eth`).
-# Defaults model post-rally CLMM overweight on Base/Optimism and Tier-1 lending underweight on Mainnet/Arbitrum.
+# Tier-0 cash is tracked for MTM telemetry only (excluded from `plan_compound_sweep` recipients).
+# Active deployed sleeve defaults total 900,000 USDC, modeling post-rally L2 CLMM overweight vs
+# Tier-1 Arbitrum Aave & Mainnet Morpho underweight.
 input "tier0_cash_current_usdc" {
   type        = "quantity<asset.usdc_eth>"
   default     = units("100000", asset.usdc_eth)
-  description = "Current live valuation of Tier-0 instant cash reserve (target 10%)"
+  description = "Current wallet-idle Tier-0 Mainnet USDC reserve (tracked for MTM only; excluded from sweep recipients)"
 }
 
 input "morpho_mainnet_current_usdc" {
   type        = "quantity<asset.usdc_eth>"
-  default     = units("246000", asset.usdc_eth)
-  description = "Current live valuation of Mainnet Morpho Blue USDC sleeve (target 25%)"
+  default     = units("247000", asset.usdc_eth)
+  description = "Current live valuation of Mainnet Morpho Blue `steakUSDC` sleeve (27.78% of deployed)"
 }
 
 input "aave_arb_current_usdc" {
   type        = "quantity<asset.usdc_eth>"
   default     = units("246500", asset.usdc_eth)
-  description = "Current live valuation of Arbitrum Aave v3 USDC sleeve (target 25%)"
+  description = "Current live valuation of Arbitrum Aave v3 `aArbUSDCn` sleeve (27.78% of deployed)"
 }
 
 input "aero_base_current_usdc" {
   type        = "quantity<asset.usdc_eth>"
   default     = units("125500", asset.usdc_eth)
-  description = "Current live valuation of Base Aerodrome CL sleeve (target 12%)"
+  description = "Current live valuation of Base Aerodrome CL sleeve (13.33% of deployed)"
 }
 
 input "univ4_base_current_usdc" {
   type        = "quantity<asset.usdc_eth>"
   default     = units("103000", asset.usdc_eth)
-  description = "Current live valuation of Base Uniswap v4 sleeve (target 10%)"
+  description = "Current live valuation of Base Uniswap v4 PositionManager sleeve (11.11% of deployed)"
 }
 
 input "velo_op_current_usdc" {
   type        = "quantity<asset.usdc_eth>"
-  default     = units("103000", asset.usdc_eth)
-  description = "Current live valuation of Optimism Velodrome CL sleeve (target 10%)"
+  default     = units("102000", asset.usdc_eth)
+  description = "Current live valuation of Optimism Velodrome CL sleeve (11.11% of deployed)"
 }
 
 input "lido_op_current_usdc" {
   type        = "quantity<asset.usdc_eth>"
   default     = units("76000", asset.usdc_eth)
-  description = "Current live valuation of Optimism Lido wstETH carry sleeve (target 8%)"
+  description = "Current live valuation of Optimism Lido wstETH carry sleeve (8.89% of deployed)"
 }
 
 locals {
+  # === Explicit Base Uniswap v4 PoolKey (Live-Verified on StateView at Base Block 64910359) ===
+  # Canonical Base Uniswap v4 USDC/USDT pool (`slot0.tick = 21`, active liquidity `411,770,333,115`):
+  #   currency0 = Base native USDC (`0x8335...2913`) < currency1 = Base USDT (`0xfde4...9bb2`)
+  univ4_base_pool_manager     = address("0x498581fF718922c3f8e6A244956aF099B2652b2b")
+  univ4_base_position_manager = address("0x7C5f5A4bBd8fD63184577525326123B519429bDc")
+  univ4_base_currency0        = address("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")
+  univ4_base_currency1        = address("0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2")
+  univ4_base_pool_fee         = 500
+  univ4_base_tick_spacing     = 10
+  univ4_base_hooks            = address("0x0000000000000000000000000000000000000000")
+  univ4_base_pool_id          = bytes32("0xf2ea2ff082a026f1a939674d78057b52f6d7d5927dea069ae3093dfc7b15c30b")
+
   # === Exact Dust-Free 3-Tier Liquidity Ladder Allocation ===
   # Floor-round the 6 deployed yield sleeves and absorb the exact 0..6 wei rounding remainder
   # into Tier-0 Mainnet instant cash reserve so `sum(all 7 buckets) == total_treasury_usdc`
@@ -363,62 +380,156 @@ locals {
   tier0_cash_reserve_usdc = sub(input.total_treasury_usdc, local.deployed_total_usdc)
   allocation_sum_usdc     = add(local.tier0_cash_reserve_usdc, local.deployed_total_usdc)
 
-  # Outbound cross-chain bridge totals per L2 destination.
-  total_bridged_to_arbitrum_usdc = local.aave_arb_alloc_usdc
-  total_bridged_to_base_usdc     = add(local.aero_base_alloc_usdc, local.univ4_base_alloc_usdc)
-  total_bridged_to_optimism_usdc = add(local.velo_op_alloc_usdc, local.lido_op_alloc_usdc)
-  total_crosschain_bridged_usdc  = add(
+  # === Conservative Post-Bridge & Post-Swap Funded Deployed Amounts ===
+  # Matches worst-case bridge `max_fee_bps` (`10 bps` CCTP v2, `15 bps` Across v3) and Optimism
+  # Lido swap `max_slippage_bps` (`35 bps`), gating every leg on strictly positive funded capital.
+  cctp_max_fee_bps           = bps(10)
+  across_max_fee_bps         = bps(15)
+  lido_swap_max_slippage_bps = bps(35)
+
+  morpho_mainnet_funded_usdc = local.morpho_mainnet_alloc_usdc
+  aave_arb_funded_usdc       = sub(local.aave_arb_alloc_usdc, apply_bps_up(local.aave_arb_alloc_usdc, local.cctp_max_fee_bps))
+  aero_base_funded_usdc      = sub(local.aero_base_alloc_usdc, apply_bps_up(local.aero_base_alloc_usdc, local.cctp_max_fee_bps))
+  univ4_base_funded_usdc     = sub(local.univ4_base_alloc_usdc, apply_bps_up(local.univ4_base_alloc_usdc, local.across_max_fee_bps))
+  velo_op_funded_usdc        = sub(local.velo_op_alloc_usdc, apply_bps_up(local.velo_op_alloc_usdc, local.cctp_max_fee_bps))
+  lido_op_post_bridge_usdc   = sub(local.lido_op_alloc_usdc, apply_bps_up(local.lido_op_alloc_usdc, local.across_max_fee_bps))
+  lido_op_funded_usdc        = sub(local.lido_op_post_bridge_usdc, apply_bps_up(local.lido_op_post_bridge_usdc, local.lido_swap_max_slippage_bps))
+
+  should_deploy_morpho = local.morpho_mainnet_funded_usdc > units("0", asset.usdc_eth)
+  should_deploy_aave   = local.aave_arb_funded_usdc > units("0", asset.usdc_eth)
+  should_deploy_aero   = local.aero_base_funded_usdc > units("0", asset.usdc_eth)
+  should_deploy_univ4  = local.univ4_base_funded_usdc > units("0", asset.usdc_eth)
+  should_deploy_velo   = local.velo_op_funded_usdc > units("0", asset.usdc_eth)
+  should_deploy_lido   = local.lido_op_funded_usdc > units("0", asset.usdc_eth)
+
+  funded_deployed_total_usdc = add(
+    add(local.morpho_mainnet_funded_usdc, local.aave_arb_funded_usdc),
+    add(
+      add(local.aero_base_funded_usdc, local.univ4_base_funded_usdc),
+      add(local.velo_op_funded_usdc, local.lido_op_funded_usdc)
+    )
+  )
+
+  # Outbound cross-chain bridge totals per L2 destination (only active legs).
+  total_bridged_to_arbitrum_usdc = local.should_deploy_aave ? local.aave_arb_alloc_usdc : units("0", asset.usdc_eth)
+  total_bridged_to_base_usdc     = add(
+    local.should_deploy_aero ? local.aero_base_alloc_usdc : units("0", asset.usdc_eth),
+    local.should_deploy_univ4 ? local.univ4_base_alloc_usdc : units("0", asset.usdc_eth)
+  )
+  total_bridged_to_optimism_usdc = add(
+    local.should_deploy_velo ? local.velo_op_alloc_usdc : units("0", asset.usdc_eth),
+    local.should_deploy_lido ? local.lido_op_alloc_usdc : units("0", asset.usdc_eth)
+  )
+  total_crosschain_bridged_usdc = add(
     local.total_bridged_to_arbitrum_usdc,
     add(local.total_bridged_to_base_usdc, local.total_bridged_to_optimism_usdc)
   )
 
   # === Dynamic Zero-Float Optimal Compounding Cadence on All 3 Active CLMM Sleeves ===
+  # Evaluated on actual post-bridge funded amounts (0 bps when sleeve is unfunded).
   aero_opt = optimal_compound_cadence(
-    local.aero_base_alloc_usdc,
+    local.aero_base_funded_usdc,
     input.aero_base_gross_apr_bps,
     input.clmm_swap_fee_bps,
     input.base_harvest_gas_usdc
   )
   univ4_opt = optimal_compound_cadence(
-    local.univ4_base_alloc_usdc,
+    local.univ4_base_funded_usdc,
     input.univ4_base_gross_apr_bps,
     input.clmm_swap_fee_bps,
     input.base_harvest_gas_usdc
   )
   velo_opt = optimal_compound_cadence(
-    local.velo_op_alloc_usdc,
+    local.velo_op_funded_usdc,
     input.velo_op_gross_apr_bps,
     input.clmm_swap_fee_bps,
     input.optimism_harvest_gas_usdc
   )
 
-  aero_net_apy_bps  = local.aero_opt.optimal_net_apy_bps
-  univ4_net_apy_bps = local.univ4_opt.optimal_net_apy_bps
-  velo_net_apy_bps  = local.velo_opt.optimal_net_apy_bps
+  aero_net_apy_bps  = local.should_deploy_aero ? local.aero_opt.optimal_net_apy_bps : 0
+  univ4_net_apy_bps = local.should_deploy_univ4 ? local.univ4_opt.optimal_net_apy_bps : 0
+  velo_net_apy_bps  = local.should_deploy_velo ? local.velo_opt.optimal_net_apy_bps : 0
 
-  # === Exact Weighted Blended Treasury Net APY (Zero Floats, Zero Intermediate Rounding Loss) ===
-  # Tier-0 instant cash contributes 0 bps; sum weighted contributions in bps * 10,000 then floor / 10,000.
-  morpho_contrib_x10k = apply_bps_down(25000000, input.morpho_mainnet_net_apy_bps)
-  aave_contrib_x10k   = apply_bps_down(25000000, input.aave_arb_net_apy_bps)
-  aero_contrib_x10k   = local.aero_net_apy_bps * 1200
-  univ4_contrib_x10k  = local.univ4_net_apy_bps * 1000
-  velo_contrib_x10k   = local.velo_net_apy_bps * 1000
-  lido_contrib_x10k   = apply_bps_down(8000000, input.lido_op_net_apy_bps)
+  # === Exact Weighted Blended Treasury Net APY from Actual Post-Bridge, Post-Swap Funded Amounts ===
+  # Returns `0 bps` whenever `total_treasury_usdc == 0` or `funded_deployed_total_usdc == 0`.
+  morpho_apy_u256 = apply_bps_down(10000, input.morpho_mainnet_net_apy_bps)
+  aave_apy_u256   = apply_bps_down(10000, input.aave_arb_net_apy_bps)
+  lido_apy_u256   = apply_bps_down(10000, input.lido_op_net_apy_bps)
 
-  total_weighted_contrib_x10k = (
-    local.morpho_contrib_x10k +
-    local.aave_contrib_x10k +
-    local.aero_contrib_x10k +
-    local.univ4_contrib_x10k +
-    local.velo_contrib_x10k +
-    local.lido_contrib_x10k
+  weighted_funded_yield_x10k_usdc = add(
+    add(
+      mul_div_down(local.morpho_mainnet_funded_usdc, local.morpho_apy_u256, 1),
+      mul_div_down(local.aave_arb_funded_usdc, local.aave_apy_u256, 1)
+    ),
+    add(
+      add(
+        mul_div_down(local.aero_base_funded_usdc, local.aero_net_apy_bps, 1),
+        mul_div_down(local.univ4_base_funded_usdc, local.univ4_net_apy_bps, 1)
+      ),
+      add(
+        mul_div_down(local.velo_op_funded_usdc, local.velo_net_apy_bps, 1),
+        mul_div_down(local.lido_op_funded_usdc, local.lido_apy_u256, 1)
+      )
+    )
   )
-  blended_treasury_net_apy_bps = mul_div_down(local.total_weighted_contrib_x10k, 1, 10000)
-  blended_deployed_net_apy_bps = mul_div_down(local.total_weighted_contrib_x10k, 1, 9000)
-  projected_annual_yield_usdc  = mul_div_down(input.total_treasury_usdc, local.blended_treasury_net_apy_bps, 10000)
 
-  # === Portfolio-Wide Generalized Auto-Compound Sweep (`underweight_rebalance`) ===
-  # Routes harvested rewards organically into underweight sleeves without forced sells.
+  # Exact 16-bit integer floor division for `blended_treasury_net_apy_bps` (whole-treasury denominator).
+  has_treasury = input.total_treasury_usdc > units("0", asset.usdc_eth) && local.funded_deployed_total_usdc > units("0", asset.usdc_eth)
+  bt_15        = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, 32768, 1) ? 32768 : 0
+  bt_14        = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_15 + 16384, 1) ? local.bt_15 + 16384 : local.bt_15
+  bt_13        = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_14 + 8192, 1) ? local.bt_14 + 8192 : local.bt_14
+  bt_12        = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_13 + 4096, 1) ? local.bt_13 + 4096 : local.bt_13
+  bt_11        = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_12 + 2048, 1) ? local.bt_12 + 2048 : local.bt_12
+  bt_10        = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_11 + 1024, 1) ? local.bt_11 + 1024 : local.bt_11
+  bt_9         = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_10 + 512, 1) ? local.bt_10 + 512 : local.bt_10
+  bt_8         = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_9 + 256, 1) ? local.bt_9 + 256 : local.bt_9
+  bt_7         = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_8 + 128, 1) ? local.bt_8 + 128 : local.bt_8
+  bt_6         = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_7 + 64, 1) ? local.bt_7 + 64 : local.bt_7
+  bt_5         = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_6 + 32, 1) ? local.bt_6 + 32 : local.bt_6
+  bt_4         = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_5 + 16, 1) ? local.bt_5 + 16 : local.bt_5
+  bt_3         = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_4 + 8, 1) ? local.bt_4 + 8 : local.bt_4
+  bt_2         = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_3 + 4, 1) ? local.bt_3 + 4 : local.bt_3
+  bt_1         = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_2 + 2, 1) ? local.bt_2 + 2 : local.bt_2
+  blended_treasury_net_apy_bps = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(input.total_treasury_usdc, local.bt_1 + 1, 1) ? local.bt_1 + 1 : local.bt_1
+
+  # Exact 16-bit integer floor division for `blended_deployed_net_apy_bps` (funded deployed denominator).
+  bd_15 = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, 32768, 1) ? 32768 : 0
+  bd_14 = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_15 + 16384, 1) ? local.bd_15 + 16384 : local.bd_15
+  bd_13 = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_14 + 8192, 1) ? local.bd_14 + 8192 : local.bd_14
+  bd_12 = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_13 + 4096, 1) ? local.bd_13 + 4096 : local.bd_13
+  bd_11 = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_12 + 2048, 1) ? local.bd_12 + 2048 : local.bd_12
+  bd_10 = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_11 + 1024, 1) ? local.bd_11 + 1024 : local.bd_11
+  bd_9  = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_10 + 512, 1) ? local.bd_10 + 512 : local.bd_10
+  bd_8  = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_9 + 256, 1) ? local.bd_9 + 256 : local.bd_9
+  bd_7  = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_8 + 128, 1) ? local.bd_8 + 128 : local.bd_8
+  bd_6  = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_7 + 64, 1) ? local.bd_7 + 64 : local.bd_7
+  bd_5  = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_6 + 32, 1) ? local.bd_6 + 32 : local.bd_6
+  bd_4  = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_5 + 16, 1) ? local.bd_5 + 16 : local.bd_5
+  bd_3  = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_4 + 8, 1) ? local.bd_4 + 8 : local.bd_4
+  bd_2  = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_3 + 4, 1) ? local.bd_3 + 4 : local.bd_3
+  bd_1  = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_2 + 2, 1) ? local.bd_2 + 2 : local.bd_2
+  blended_deployed_net_apy_bps = local.has_treasury && local.weighted_funded_yield_x10k_usdc >= mul_div_down(local.funded_deployed_total_usdc, local.bd_1 + 1, 1) ? local.bd_1 + 1 : local.bd_1
+
+  projected_annual_yield_usdc = mul_div_down(local.weighted_funded_yield_x10k_usdc, 1, 10000)
+
+  # Current whole-treasury mark-to-market summary (Tier-0 cash tracked strictly outside sweep).
+  current_deployed_mtm_usdc = add(
+    add(input.morpho_mainnet_current_usdc, input.aave_arb_current_usdc),
+    add(
+      add(input.aero_base_current_usdc, input.univ4_base_current_usdc),
+      add(input.velo_op_current_usdc, input.lido_op_current_usdc)
+    )
+  )
+  current_total_treasury_mtm_usdc = add(input.tier0_cash_current_usdc, local.current_deployed_mtm_usdc)
+
+  # === Active-Sleeve Generalized Auto-Compound Sweep (6 Deployed Sleeves Only, Sum == 10,000 bps) ===
+  # Wallet-idle Tier-0 cash is excluded from sweep recipients so EVERY allocated dollar maps 1:1
+  # to a concrete Mainnet deposit or cross-chain bridge + destination deposit action.
+  # Deployed-tier normalized target weights: 2778 + 2778 + 1333 + 1111 + 1111 + 889 == 10000 bps.
+  sweep_aero_apy_u256  = local.should_deploy_aero ? local.aero_net_apy_bps : apply_bps_down(10000, input.aero_base_gross_apr_bps)
+  sweep_univ4_apy_u256 = local.should_deploy_univ4 ? local.univ4_net_apy_bps : apply_bps_down(10000, input.univ4_base_gross_apr_bps)
+  sweep_velo_apy_u256  = local.should_deploy_velo ? local.velo_net_apy_bps : apply_bps_down(10000, input.velo_op_gross_apr_bps)
+
   sweep_plan = plan_compound_sweep(
     input.reward_pool_usdc,
     input.marginal_sweep_gas_usdc,
@@ -427,57 +538,65 @@ locals {
     input.compound_mode,
     [
       {
-        id                = "tier0_cash_reserve"
-        current_value     = input.tier0_cash_current_usdc
-        target_weight_bps = bps(1000)
-        max_weight_bps    = bps(1200)
-        net_apy_bps       = bps(0)
-      },
-      {
         id                = "morpho_mainnet"
         current_value     = input.morpho_mainnet_current_usdc
-        target_weight_bps = bps(2500)
-        max_weight_bps    = bps(3000)
+        target_weight_bps = bps(2778)
+        max_weight_bps    = bps(3400)
         net_apy_bps       = input.morpho_mainnet_net_apy_bps
       },
       {
         id                = "aave_arbitrum"
         current_value     = input.aave_arb_current_usdc
-        target_weight_bps = bps(2500)
-        max_weight_bps    = bps(3000)
+        target_weight_bps = bps(2778)
+        max_weight_bps    = bps(3400)
         net_apy_bps       = input.aave_arb_net_apy_bps
       },
       {
         id                = "aerodrome_base"
         current_value     = input.aero_base_current_usdc
-        target_weight_bps = bps(1200)
-        max_weight_bps    = bps(1600)
-        net_apy_bps       = local.aero_net_apy_bps
+        target_weight_bps = bps(1333)
+        max_weight_bps    = bps(1800)
+        net_apy_bps       = local.sweep_aero_apy_u256
       },
       {
         id                = "uniswap_v4_base"
         current_value     = input.univ4_base_current_usdc
-        target_weight_bps = bps(1000)
-        max_weight_bps    = bps(1400)
-        net_apy_bps       = local.univ4_net_apy_bps
+        target_weight_bps = bps(1111)
+        max_weight_bps    = bps(1600)
+        net_apy_bps       = local.sweep_univ4_apy_u256
       },
       {
         id                = "velodrome_optimism"
         current_value     = input.velo_op_current_usdc
-        target_weight_bps = bps(1000)
-        max_weight_bps    = bps(1400)
-        net_apy_bps       = local.velo_net_apy_bps
+        target_weight_bps = bps(1111)
+        max_weight_bps    = bps(1600)
+        net_apy_bps       = local.sweep_velo_apy_u256
       },
       {
         id                = "lido_optimism"
         current_value     = input.lido_op_current_usdc
-        target_weight_bps = bps(800)
-        max_weight_bps    = bps(1200)
+        target_weight_bps = bps(889)
+        max_weight_bps    = bps(1300)
         net_apy_bps       = input.lido_op_net_apy_bps
       },
     ]
   )
 
+  # Exact 1:1 wired sweep funding amounts per active yield sleeve.
+  sweep_morpho_usdc = local.sweep_plan.execute ? local.sweep_plan.allocations.morpho_mainnet : units("0", asset.usdc_eth)
+  sweep_aave_usdc   = local.sweep_plan.execute ? local.sweep_plan.allocations.aave_arbitrum : units("0", asset.usdc_eth)
+  sweep_aero_usdc   = local.sweep_plan.execute ? local.sweep_plan.allocations.aerodrome_base : units("0", asset.usdc_eth)
+  sweep_univ4_usdc  = local.sweep_plan.execute ? local.sweep_plan.allocations.uniswap_v4_base : units("0", asset.usdc_eth)
+  sweep_velo_usdc   = local.sweep_plan.execute ? local.sweep_plan.allocations.velodrome_optimism : units("0", asset.usdc_eth)
+  sweep_lido_usdc   = local.sweep_plan.execute ? local.sweep_plan.allocations.lido_optimism : units("0", asset.usdc_eth)
+
+  sweep_funded_total_usdc = add(
+    add(local.sweep_morpho_usdc, local.sweep_aave_usdc),
+    add(
+      add(local.sweep_aero_usdc, local.sweep_univ4_usdc),
+      add(local.sweep_velo_usdc, local.sweep_lido_usdc)
+    )
+  )
   sweep_conservation_sum_usdc = add(local.sweep_plan.total_allocated, local.sweep_plan.unallocated_dust)
 }
 
@@ -515,15 +634,16 @@ position "optimism_treasury_root" {
   layer_kind       = "funding_root"
 }
 
-# Tier-1 Positions (Mainnet Morpho Blue + Arbitrum Aave v3)
-use "morpho_mainnet_pos" {
-  template = "morpho_blue.position"
-  params = {
-    parent        = position.mainnet_treasury_root
-    chain         = "mainnet"
-    receipt_asset = asset.steakhouse_usdc_eth
-    base_currency = asset.usdc_eth
-  }
+# Tier-1 Positions (Mainnet Morpho Blue Steakhouse ERC-4626 Vault + Arbitrum Aave v3)
+position "morpho_mainnet_pos" {
+  parent           = position.mainnet_treasury_root
+  chain            = "mainnet"
+  protocol         = "morpho_blue"
+  receipt_standard = "erc4626"
+  receipt_asset    = asset.steakhouse_usdc_eth
+  pool_address     = address("0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB")
+  base_currency    = asset.usdc_eth
+  layer_kind       = "metamorpho_erc4626_vault"
 }
 
 use "aave_arb_pos" {
@@ -536,7 +656,7 @@ use "aave_arb_pos" {
   }
 }
 
-# Tier-2 Positions (Base Aerodrome CL + Base Uniswap v4 + Optimism Velodrome CL + Optimism Lido wstETH)
+# Tier-2 Positions (Base Aerodrome CL + Base Uniswap v4 PositionManager ERC-721 + Optimism Velodrome CL + Optimism Lido wstETH)
 use "aero_base_pos" {
   template = "aerodrome_cl.position"
   params = {
@@ -546,14 +666,17 @@ use "aero_base_pos" {
   }
 }
 
-use "univ4_base_pos" {
-  template = "uniswap_v4.position"
-  params = {
-    parent        = position.base_treasury_root
-    chain         = "base"
-    receipt_asset = asset.univ4_claims_base
-    base_currency = asset.usdc_base
-  }
+# Canonical Base Uniswap v4 PositionManager ERC-721 LP custody bound to PoolManager `0x4985...2b2b`
+# and live-verified Base USDC/USDT PoolKey (`fee = 500`, `tick_spacing = 10`, `hooks = 0x0`).
+position "univ4_base_pos" {
+  parent           = position.base_treasury_root
+  chain            = "base"
+  protocol         = "uniswap_v4"
+  receipt_standard = "erc721"
+  receipt_asset    = asset.univ4_posm_base
+  pool_address     = local.univ4_base_pool_manager
+  base_currency    = asset.usdc_base
+  layer_kind       = "clmm_lp_nft"
 }
 
 use "velo_op_pos" {
@@ -580,8 +703,8 @@ use "lido_op_pos" {
 # intents execute in parallel without blocking on destination attestations.
 
 deposit "deploy_tier1_mainnet_morpho" {
-  when     = local.morpho_mainnet_alloc_usdc > units("0", asset.usdc_eth)
-  position = position.morpho_mainnet_pos.pos.collateral
+  when     = local.should_deploy_morpho
+  position = position.morpho_mainnet_pos
   chain    = "mainnet"
   protocol = "morpho_blue"
   asset    = asset.usdc_eth
@@ -589,7 +712,7 @@ deposit "deploy_tier1_mainnet_morpho" {
 }
 
 bridge "bridge_mainnet_to_arbitrum_aave" {
-  when           = local.aave_arb_alloc_usdc > units("0", asset.usdc_eth)
+  when           = local.should_deploy_aave
   source_chain   = "mainnet"
   dest_chain     = "arbitrum"
   asset_in       = asset.usdc_eth
@@ -597,12 +720,12 @@ bridge "bridge_mainnet_to_arbitrum_aave" {
   amount         = local.aave_arb_alloc_usdc
   protocol       = "cctp_v2"
   async_strategy = "parallel_pre_async"
-  max_fee_bps    = bps(10)
+  max_fee_bps    = local.cctp_max_fee_bps
   timeout_secs   = 1800
 }
 
 bridge "bridge_mainnet_to_base_aero" {
-  when           = local.aero_base_alloc_usdc > units("0", asset.usdc_eth)
+  when           = local.should_deploy_aero
   source_chain   = "mainnet"
   dest_chain     = "base"
   asset_in       = asset.usdc_eth
@@ -610,12 +733,12 @@ bridge "bridge_mainnet_to_base_aero" {
   amount         = local.aero_base_alloc_usdc
   protocol       = "cctp_v2"
   async_strategy = "parallel_pre_async"
-  max_fee_bps    = bps(10)
+  max_fee_bps    = local.cctp_max_fee_bps
   timeout_secs   = 1800
 }
 
 bridge "bridge_mainnet_to_base_univ4" {
-  when           = local.univ4_base_alloc_usdc > units("0", asset.usdc_eth)
+  when           = local.should_deploy_univ4
   source_chain   = "mainnet"
   dest_chain     = "base"
   asset_in       = asset.usdc_eth
@@ -623,12 +746,12 @@ bridge "bridge_mainnet_to_base_univ4" {
   amount         = local.univ4_base_alloc_usdc
   protocol       = "across_v3"
   async_strategy = "parallel_pre_async"
-  max_fee_bps    = bps(15)
+  max_fee_bps    = local.across_max_fee_bps
   timeout_secs   = 900
 }
 
 bridge "bridge_mainnet_to_optimism_velo" {
-  when           = local.velo_op_alloc_usdc > units("0", asset.usdc_eth)
+  when           = local.should_deploy_velo
   source_chain   = "mainnet"
   dest_chain     = "optimism"
   asset_in       = asset.usdc_eth
@@ -636,12 +759,12 @@ bridge "bridge_mainnet_to_optimism_velo" {
   amount         = local.velo_op_alloc_usdc
   protocol       = "cctp_v2"
   async_strategy = "parallel_pre_async"
-  max_fee_bps    = bps(10)
+  max_fee_bps    = local.cctp_max_fee_bps
   timeout_secs   = 1800
 }
 
 bridge "bridge_mainnet_to_optimism_lido" {
-  when           = local.lido_op_alloc_usdc > units("0", asset.usdc_eth)
+  when           = local.should_deploy_lido
   source_chain   = "mainnet"
   dest_chain     = "optimism"
   asset_in       = asset.usdc_eth
@@ -649,14 +772,14 @@ bridge "bridge_mainnet_to_optimism_lido" {
   amount         = local.lido_op_alloc_usdc
   protocol       = "across_v3"
   async_strategy = "parallel_pre_async"
-  max_fee_bps    = bps(15)
+  max_fee_bps    = local.across_max_fee_bps
   timeout_secs   = 900
 }
 
 # === Stage 2 (Post-Async Settlement on Arbitrum, Base, Optimism) ===
 
 deposit "deploy_tier1_arbitrum_aave" {
-  when     = local.aave_arb_alloc_usdc > units("0", asset.usdc_eth)
+  when     = local.should_deploy_aave
   position = position.aave_arb_pos.pos.collateral
   chain    = "arbitrum"
   protocol = "aave_v3"
@@ -665,7 +788,7 @@ deposit "deploy_tier1_arbitrum_aave" {
 }
 
 deposit "deploy_tier2_base_aerodrome_cl" {
-  when     = local.aero_base_alloc_usdc > units("0", asset.usdc_eth)
+  when     = local.should_deploy_aero
   position = position.aero_base_pos.nft.clmm
   chain    = "base"
   protocol = "aerodrome_slipstream"
@@ -674,8 +797,8 @@ deposit "deploy_tier2_base_aerodrome_cl" {
 }
 
 deposit "deploy_tier2_base_uniswap_v4" {
-  when     = local.univ4_base_alloc_usdc > units("0", asset.usdc_eth)
-  position = position.univ4_base_pos.pos.v4
+  when     = local.should_deploy_univ4
+  position = position.univ4_base_pos
   chain    = "base"
   protocol = "uniswap_v4"
   asset    = asset.usdc_base
@@ -683,7 +806,7 @@ deposit "deploy_tier2_base_uniswap_v4" {
 }
 
 deposit "deploy_tier2_optimism_velodrome_cl" {
-  when     = local.velo_op_alloc_usdc > units("0", asset.usdc_eth)
+  when     = local.should_deploy_velo
   position = position.velo_op_pos.nft.clmm
   chain    = "optimism"
   protocol = "velodrome_slipstream"
@@ -692,17 +815,17 @@ deposit "deploy_tier2_optimism_velodrome_cl" {
 }
 
 swap "optimism_usdc_to_wsteth" {
-  when             = local.lido_op_alloc_usdc > units("0", asset.usdc_eth)
+  when             = local.should_deploy_lido
   chain            = "optimism"
   asset_in         = asset.usdc_op
   asset_out        = asset.wsteth_op
   amount_in        = bridge.bridge_mainnet_to_optimism_lido.outputs.dest_amount
-  max_slippage_bps = bps(35)
+  max_slippage_bps = local.lido_swap_max_slippage_bps
   gas_aware        = true
 }
 
 deposit "deploy_tier2_optimism_lido_carry" {
-  when     = local.lido_op_alloc_usdc > units("0", asset.usdc_eth)
+  when     = local.should_deploy_lido
   position = position.lido_op_pos.pos.lst
   chain    = "optimism"
   protocol = "lido"
@@ -710,49 +833,35 @@ deposit "deploy_tier2_optimism_lido_carry" {
   amount   = swap.optimism_usdc_to_wsteth.outputs.amount_out
 }
 
-# === Stage 3 (Conditional Reward Harvest & Underweight-Rebalance Compound Sweep) ===
-# Zero transactions are emitted for overweight sleeves or sub-dust reward pools.
-
-claim "harvest_base_aero_emissions" {
-  when         = local.sweep_plan.execute
-  position     = position.aero_base_pos.nft.clmm
-  chain        = "base"
-  protocol     = "aerodrome_slipstream"
-  reward_asset = asset.aero_base
-}
-
-claim "harvest_optimism_velo_emissions" {
-  when         = local.sweep_plan.execute
-  position     = position.velo_op_pos.nft.clmm
-  chain        = "optimism"
-  protocol     = "velodrome_slipstream"
-  reward_asset = asset.velo_op
-}
+# === Stage 3 (Pre-Settled USDC Auto-Compound Sweep — Strict 1:1 Funded Across All 6 Yield Sleeves) ===
+# Every dollar in `sweep_plan.total_allocated` maps 1:1 to a concrete Mainnet deposit or
+# cross-chain bridge + destination deposit consuming exact `sweep_plan.allocations.<id>` amounts.
+# Raw AERO/VELO emission claims are excluded so no unwired reward tokens appear alongside pre-settled USDC.
 
 deposit "sweep_into_mainnet_morpho" {
-  when     = local.sweep_plan.execute && local.sweep_plan.allocations.morpho_mainnet > units("0", asset.usdc_eth)
-  position = position.morpho_mainnet_pos.pos.collateral
+  when     = local.sweep_morpho_usdc > units("0", asset.usdc_eth)
+  position = position.morpho_mainnet_pos
   chain    = "mainnet"
   protocol = "morpho_blue"
   asset    = asset.usdc_eth
-  amount   = local.sweep_plan.allocations.morpho_mainnet
+  amount   = local.sweep_morpho_usdc
 }
 
 bridge "sweep_bridge_to_arbitrum_aave" {
-  when           = local.sweep_plan.execute && local.sweep_plan.allocations.aave_arbitrum > units("0", asset.usdc_eth)
+  when           = local.sweep_aave_usdc > units("0", asset.usdc_eth)
   source_chain   = "mainnet"
   dest_chain     = "arbitrum"
   asset_in       = asset.usdc_eth
   asset_out      = asset.usdc_arb
-  amount         = local.sweep_plan.allocations.aave_arbitrum
+  amount         = local.sweep_aave_usdc
   protocol       = "cctp_v2"
   async_strategy = "parallel_pre_async"
-  max_fee_bps    = bps(10)
+  max_fee_bps    = local.cctp_max_fee_bps
   timeout_secs   = 1800
 }
 
 deposit "sweep_into_arbitrum_aave" {
-  when     = local.sweep_plan.execute && local.sweep_plan.allocations.aave_arbitrum > units("0", asset.usdc_eth)
+  when     = local.sweep_aave_usdc > units("0", asset.usdc_eth)
   position = position.aave_arb_pos.pos.collateral
   chain    = "arbitrum"
   protocol = "aave_v3"
@@ -760,64 +869,97 @@ deposit "sweep_into_arbitrum_aave" {
   amount   = bridge.sweep_bridge_to_arbitrum_aave.outputs.dest_amount
 }
 
-update "compound_base_aerodrome_cl" {
-  when             = local.sweep_plan.execute && local.sweep_plan.allocations.aerodrome_base > units("0", asset.usdc_eth)
-  position         = position.aero_base_pos.nft.clmm
-  chain            = "base"
-  tick_lower       = tick(-10)
-  tick_upper       = tick(10)
-  max_slippage_bps = bps(25)
-  collect_fees     = true
-  compound         = true
+bridge "sweep_bridge_to_base_aero" {
+  when           = local.sweep_aero_usdc > units("0", asset.usdc_eth)
+  source_chain   = "mainnet"
+  dest_chain     = "base"
+  asset_in       = asset.usdc_eth
+  asset_out      = asset.usdc_base
+  amount         = local.sweep_aero_usdc
+  protocol       = "cctp_v2"
+  async_strategy = "parallel_pre_async"
+  max_fee_bps    = local.cctp_max_fee_bps
+  timeout_secs   = 1800
 }
 
-update "compound_base_uniswap_v4" {
-  when             = local.sweep_plan.execute && local.sweep_plan.allocations.uniswap_v4_base > units("0", asset.usdc_eth)
-  position         = position.univ4_base_pos.pos.v4
-  chain            = "base"
-  tick_lower       = tick(-10)
-  tick_upper       = tick(10)
-  max_slippage_bps = bps(25)
-  collect_fees     = true
-  compound         = true
+deposit "sweep_into_base_aerodrome_cl" {
+  when     = local.sweep_aero_usdc > units("0", asset.usdc_eth)
+  position = position.aero_base_pos.nft.clmm
+  chain    = "base"
+  protocol = "aerodrome_slipstream"
+  asset    = asset.usdc_base
+  amount   = bridge.sweep_bridge_to_base_aero.outputs.dest_amount
 }
 
-update "compound_optimism_velodrome_cl" {
-  when             = local.sweep_plan.execute && local.sweep_plan.allocations.velodrome_optimism > units("0", asset.usdc_eth)
-  position         = position.velo_op_pos.nft.clmm
-  chain            = "optimism"
-  tick_lower       = tick(-10)
-  tick_upper       = tick(10)
-  max_slippage_bps = bps(25)
-  collect_fees     = true
-  compound         = true
+bridge "sweep_bridge_to_base_univ4" {
+  when           = local.sweep_univ4_usdc > units("0", asset.usdc_eth)
+  source_chain   = "mainnet"
+  dest_chain     = "base"
+  asset_in       = asset.usdc_eth
+  asset_out      = asset.usdc_base
+  amount         = local.sweep_univ4_usdc
+  protocol       = "across_v3"
+  async_strategy = "parallel_pre_async"
+  max_fee_bps    = local.across_max_fee_bps
+  timeout_secs   = 900
 }
 
-bridge "sweep_bridge_to_optimism_lido" {
-  when           = local.sweep_plan.execute && local.sweep_plan.allocations.lido_optimism > units("0", asset.usdc_eth)
+deposit "sweep_into_base_uniswap_v4" {
+  when     = local.sweep_univ4_usdc > units("0", asset.usdc_eth)
+  position = position.univ4_base_pos
+  chain    = "base"
+  protocol = "uniswap_v4"
+  asset    = asset.usdc_base
+  amount   = bridge.sweep_bridge_to_base_univ4.outputs.dest_amount
+}
+
+bridge "sweep_bridge_to_optimism_velo" {
+  when           = local.sweep_velo_usdc > units("0", asset.usdc_eth)
   source_chain   = "mainnet"
   dest_chain     = "optimism"
   asset_in       = asset.usdc_eth
   asset_out      = asset.usdc_op
-  amount         = local.sweep_plan.allocations.lido_optimism
+  amount         = local.sweep_velo_usdc
+  protocol       = "cctp_v2"
+  async_strategy = "parallel_pre_async"
+  max_fee_bps    = local.cctp_max_fee_bps
+  timeout_secs   = 1800
+}
+
+deposit "sweep_into_optimism_velodrome_cl" {
+  when     = local.sweep_velo_usdc > units("0", asset.usdc_eth)
+  position = position.velo_op_pos.nft.clmm
+  chain    = "optimism"
+  protocol = "velodrome_slipstream"
+  asset    = asset.usdc_op
+  amount   = bridge.sweep_bridge_to_optimism_velo.outputs.dest_amount
+}
+
+bridge "sweep_bridge_to_optimism_lido" {
+  when           = local.sweep_lido_usdc > units("0", asset.usdc_eth)
+  source_chain   = "mainnet"
+  dest_chain     = "optimism"
+  asset_in       = asset.usdc_eth
+  asset_out      = asset.usdc_op
+  amount         = local.sweep_lido_usdc
   protocol       = "across_v3"
   async_strategy = "parallel_pre_async"
-  max_fee_bps    = bps(15)
+  max_fee_bps    = local.across_max_fee_bps
   timeout_secs   = 900
 }
 
 swap "sweep_optimism_usdc_to_wsteth" {
-  when             = local.sweep_plan.execute && local.sweep_plan.allocations.lido_optimism > units("0", asset.usdc_eth)
+  when             = local.sweep_lido_usdc > units("0", asset.usdc_eth)
   chain            = "optimism"
   asset_in         = asset.usdc_op
   asset_out        = asset.wsteth_op
   amount_in        = bridge.sweep_bridge_to_optimism_lido.outputs.dest_amount
-  max_slippage_bps = bps(35)
+  max_slippage_bps = local.lido_swap_max_slippage_bps
   gas_aware        = true
 }
 
 deposit "sweep_into_optimism_lido" {
-  when     = local.sweep_plan.execute && local.sweep_plan.allocations.lido_optimism > units("0", asset.usdc_eth)
+  when     = local.sweep_lido_usdc > units("0", asset.usdc_eth)
   position = position.lido_op_pos.pos.lst
   chain    = "optimism"
   protocol = "lido"
@@ -825,7 +967,21 @@ deposit "sweep_into_optimism_lido" {
   amount   = swap.sweep_optimism_usdc_to_wsteth.outputs.amount_out
 }
 
-# === Evaluated Institutional Treasury & Multi-Chain Sweep Outputs ===
+# === Evaluated Institutional Treasury, PoolKey & Multi-Chain Sweep Outputs ===
+
+output "univ4_base_pool_key" {
+  value = {
+    pool_manager     = local.univ4_base_pool_manager
+    position_manager = local.univ4_base_position_manager
+    currency0        = local.univ4_base_currency0
+    currency1        = local.univ4_base_currency1
+    fee              = local.univ4_base_pool_fee
+    tick_spacing     = local.univ4_base_tick_spacing
+    hooks            = local.univ4_base_hooks
+    pool_id          = local.univ4_base_pool_id
+  }
+  description = "Live-verified Base Uniswap v4 PositionManager (ERC-721) and USDC/USDT PoolKey metadata (Base block 64910359)"
+}
 
 output "total_treasury_usdc" {
   value       = input.total_treasury_usdc
@@ -849,7 +1005,7 @@ output "tier2_active_total_usdc" {
 
 output "morpho_mainnet_alloc_usdc" {
   value       = local.morpho_mainnet_alloc_usdc
-  description = "25% Tier-1 sleeve allocated to Mainnet Morpho Blue Steakhouse USDC"
+  description = "25% Tier-1 sleeve allocated to Mainnet Morpho Blue `steakUSDC` ERC-4626 Vault"
 }
 
 output "aave_arb_alloc_usdc" {
@@ -859,22 +1015,22 @@ output "aave_arb_alloc_usdc" {
 
 output "aero_base_alloc_usdc" {
   value       = local.aero_base_alloc_usdc
-  description = "12% Tier-2 sleeve bridged to Base Aerodrome Slipstream CL USDC-USDT"
+  description = "12% Tier-2 sleeve bridged via CCTP v2 to Base Aerodrome Slipstream CL"
 }
 
 output "univ4_base_alloc_usdc" {
   value       = local.univ4_base_alloc_usdc
-  description = "10% Tier-2 sleeve bridged to Base Uniswap v4 Singleton PoolManager"
+  description = "10% Tier-2 sleeve bridged via Across v3 to Base Uniswap v4 PositionManager ERC-721"
 }
 
 output "velo_op_alloc_usdc" {
   value       = local.velo_op_alloc_usdc
-  description = "10% Tier-2 sleeve bridged to Optimism Velodrome Slipstream CL USDC-USDT"
+  description = "10% Tier-2 sleeve bridged via CCTP v2 to Optimism Velodrome Slipstream CL"
 }
 
 output "lido_op_alloc_usdc" {
   value       = local.lido_op_alloc_usdc
-  description = "8% Tier-2 sleeve bridged to Optimism Lido wstETH LST carry"
+  description = "8% Tier-2 sleeve bridged via Across v3 to Optimism Lido wstETH LST carry"
 }
 
 output "allocation_sum_usdc" {
@@ -882,59 +1038,69 @@ output "allocation_sum_usdc" {
   description = "Exact U256 integer conservation sum across all 7 buckets (`== total_treasury_usdc`)"
 }
 
+output "funded_deployed_total_usdc" {
+  value       = local.funded_deployed_total_usdc
+  description = "Conservative post-bridge, post-swap funded deployed capital across the 6 active yield sleeves"
+}
+
 output "total_crosschain_bridged_usdc" {
   value       = local.total_crosschain_bridged_usdc
   description = "Total capital bridged from Mainnet across Arbitrum, Base, and Optimism (65%)"
 }
 
+output "current_total_treasury_mtm_usdc" {
+  value       = local.current_total_treasury_mtm_usdc
+  description = "Current total mark-to-market treasury value including wallet-idle Tier-0 cash (excluded from sweep)"
+}
+
 output "aero_base_optimal_cadence_per_year" {
-  value       = local.aero_opt.optimal_compounds_per_year
+  value       = local.should_deploy_aero ? local.aero_opt.optimal_compounds_per_year : 0
   description = "Optimal annual harvest/compound cadence for Base Aerodrome Slipstream CL"
 }
 
 output "aero_base_net_apy_bps" {
   value       = local.aero_net_apy_bps
-  description = "Optimal net APY (bps) of Base Aerodrome CL after swap fees and Base gas"
+  description = "Optimal net APY (bps) of Base Aerodrome CL on post-bridge funded capital"
 }
 
 output "univ4_base_optimal_cadence_per_year" {
-  value       = local.univ4_opt.optimal_compounds_per_year
+  value       = local.should_deploy_univ4 ? local.univ4_opt.optimal_compounds_per_year : 0
   description = "Optimal annual harvest/compound cadence for Base Uniswap v4 CLMM"
 }
 
 output "univ4_base_net_apy_bps" {
   value       = local.univ4_net_apy_bps
-  description = "Optimal net APY (bps) of Base Uniswap v4 after swap fees and Base gas"
+  description = "Optimal net APY (bps) of Base Uniswap v4 on post-bridge funded capital"
 }
 
 output "velo_op_optimal_cadence_per_year" {
-  value       = local.velo_opt.optimal_compounds_per_year
+  value       = local.should_deploy_velo ? local.velo_opt.optimal_compounds_per_year : 0
   description = "Optimal annual harvest/compound cadence for Optimism Velodrome Slipstream CL"
 }
 
 output "velo_op_net_apy_bps" {
   value       = local.velo_net_apy_bps
-  description = "Optimal net APY (bps) of Optimism Velodrome CL after swap fees and Optimism gas"
+  description = "Optimal net APY (bps) of Optimism Velodrome CL on post-bridge funded capital"
 }
 
 output "blended_treasury_net_apy_bps" {
   value       = local.blended_treasury_net_apy_bps
-  description = "Whole-treasury weighted net APY (bps) including 10% zero-yield Tier-0 cash reserve"
+  description = "Whole-treasury weighted net APY (bps) strictly from post-bridge, post-swap funded deployed capital (0 when total_treasury_usdc == 0)"
 }
 
 output "blended_deployed_net_apy_bps" {
   value       = local.blended_deployed_net_apy_bps
-  description = "Deployed-capital weighted net APY (bps) across the 90% earning Tier-1 + Tier-2 sleeves"
+  description = "Deployed-capital weighted net APY (bps) strictly across post-bridge, post-swap funded yield sleeves (0 when 0 deployed)"
 }
 
 output "projected_annual_yield_usdc" {
   value       = local.projected_annual_yield_usdc
-  description = "Projected 1-year net treasury income in Mainnet USDC (floor-rounded integer units)"
+  description = "Projected 1-year net treasury income in Mainnet USDC from post-bridge, post-swap funded capital"
 }
 
 output "sweep_execute" {
   value       = local.sweep_plan.execute
-  description = "Whether consolidated rewards clear `min_economic_leg` for multi-chain sweep execution"
+  description = "Whether pre-settled rewards clear `min_economic_leg` for multi-chain sweep execution"
 }
 
 output "sweep_min_economic_leg" {
@@ -944,17 +1110,22 @@ output "sweep_min_economic_leg" {
 
 output "sweep_selected_count" {
   value       = local.sweep_plan.selected_count
-  description = "Number of underweight sleeves funded in this sweep (bounded by `max_compound_legs`)"
+  description = "Number of active yield sleeves funded in this sweep (bounded by `max_compound_legs`)"
 }
 
 output "sweep_skipped_dust_count" {
   value       = local.sweep_plan.skipped_dust_count
-  description = "Number of overweight or sub-dust sleeves skipped to eliminate gas/bridge drag"
+  description = "Number of overweight or sub-dust active sleeves skipped to eliminate gas/bridge drag"
 }
 
 output "sweep_total_allocated" {
   value       = local.sweep_plan.total_allocated
-  description = "Total harvested rewards deployed across selected underweight sleeves"
+  description = "Total pre-settled rewards allocated across selected active yield sleeves"
+}
+
+output "sweep_funded_total_usdc" {
+  value       = local.sweep_funded_total_usdc
+  description = "Exact sum of concrete sweep deposit/bridge funding actions (`== sweep_total_allocated`)"
 }
 
 output "sweep_unallocated_dust" {
@@ -969,15 +1140,15 @@ output "sweep_conservation_sum_usdc" {
 
 output "sweep_drift_before_bps" {
   value       = local.sweep_plan.max_drift_before_bps
-  description = "Maximum absolute whole-portfolio weight drift before harvest sweep (bps)"
+  description = "Maximum absolute active-sleeve weight drift before harvest sweep (bps)"
 }
 
 output "sweep_drift_after_bps" {
   value       = local.sweep_plan.max_drift_after_bps
-  description = "Maximum absolute whole-portfolio weight drift after harvest sweep (bps)"
+  description = "Maximum absolute active-sleeve weight drift after harvest sweep (bps)"
 }
 
 output "sweep_allocations" {
   value       = local.sweep_plan.allocations
-  description = "Per-sleeve exact integer reward routing map across all 7 treasury buckets"
+  description = "Per-sleeve exact integer reward routing map across all 6 active yield sleeves (Tier-0 cash excluded)"
 }
