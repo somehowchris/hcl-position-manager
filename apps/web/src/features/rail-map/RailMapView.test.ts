@@ -5698,3 +5698,758 @@ test("RailMapView SSR validates V2 pair output minimums against scalar min_amoun
     "1.50 ETH 1500000000000000000 wei",
   );
 });
+
+test("RailMapView SSR unifies Stargate V2 identity check across direction classification and tuple expansion with versioned bare protocol only (R17 P2 #1)", () => {
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+
+  // 1. Bare sendToken with unversioned protocol "stargate" MUST NOT get Stargate V2 direction override
+  const unversionedBareDag = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-1-unversioned-stargate-bare",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Bare sendToken with unversioned stargate protocol",
+          kind: "bridge",
+          protocol: "stargate",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+          token_out: [{ asset: baseWeth, amount_raw: "1990000000000000000", display: "1.99 WETH" }],
+          abi_call: "sendToken(amountLD: 2000000, minAmountLD: 1990000000000000000)",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(unversionedBareDag);
+  const unversionedHtml = renderRailMapHtml(unversionedBareDag);
+  assert.equal(stripTags(extractDefinitionHtml(unversionedHtml, "amountLD")), "2.00 USDC 2000000 base units");
+  assert.equal(
+    stripTags(extractDefinitionHtml(unversionedHtml, "min<wbr/>Amount<wbr/>LD")),
+    "1.99 WETH 1990000000000000000 wei",
+  );
+
+  // 2. Bare sendToken tuple with unversioned protocol "stargate" MUST NOT expand _sendParam
+  const unversionedTupleDag = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-1-unversioned-stargate-tuple",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Bare sendToken tuple with unversioned stargate protocol",
+          kind: "bridge",
+          protocol: "stargate",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+          token_out: [],
+          abi_call: "sendToken(_sendParam: {amountLD: 2000000, minAmountLD: 1990000})",
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(unversionedTupleDag);
+  const unversionedTupleHtml = renderRailMapHtml(unversionedTupleDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(unversionedTupleHtml, "_<wbr/>send<wbr/>Param")),
+    "{amountLD: 2000000, minAmountLD: 1990000}",
+  );
+
+  // 3. Bare sendToken tuple with versioned protocol "stargate_v2" / "stargatev2" expands & formats source pool USDC
+  for (const protocol of ["stargate_v2", "stargatev2"] as const) {
+    const versionedTupleDag = normalizeRailDag({
+      plan_id: `0xrail-r17-p2-1-bare-stargate-v2-tuple-${protocol}`,
+      base_currency: "USDC",
+      async_strategy: "parallel_pre_async",
+      dag: {
+        nodes: [
+          {
+            idx: 0,
+            label: `Bare sendToken tuple with ${protocol}`,
+            kind: "bridge",
+            protocol,
+            chain: "base",
+            wave: 0,
+            stage: "Transaction",
+            state: "ready",
+            token_in: [{ asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+            token_out: [],
+            abi_call: "sendToken(_sendParam: {amountLD: 2000000, minAmountLD: 1990000})",
+          },
+        ],
+        edges: [],
+        atomic_bundles: [],
+        async_boundaries: [],
+      },
+    });
+    assert.ok(versionedTupleDag);
+    const versionedHtml = renderRailMapHtml(versionedTupleDag);
+    assert.equal(
+      stripTags(extractDefinitionHtml(versionedHtml, "_<wbr/>send<wbr/>Param.<wbr/>amount<wbr/>LD")),
+      "2.00 USDC 2000000 base units",
+    );
+    assert.equal(
+      stripTags(extractDefinitionHtml(versionedHtml, "_<wbr/>send<wbr/>Param.<wbr/>min<wbr/>Amount<wbr/>LD")),
+      "1.99 USDC 1990000 base units",
+    );
+  }
+});
+
+test("RailMapView SSR stores repeated alias values for post-resolution comparison and checks scoped dotted paths (R17 P2 #2)", () => {
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+
+  // 1. Pendle dotted output.tokenOut vs outputToken conflict (empty flows) -> raw
+  const pendleDottedOutConflict = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-2-pendle-dotted-out-conflict",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Pendle dotted output.tokenOut conflict",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          abi_call: `PendleRouterV4.swapExactPtForToken(output.tokenOut: ${baseWeth.slice(5)}, outputToken: ${baseUsdc.slice(5)}, output: {minTokenOut: 2000000})`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(pendleDottedOutConflict);
+  assert.equal(
+    stripTags(extractDefinitionHtml(renderRailMapHtml(pendleDottedOutConflict), "output.<wbr/>min<wbr/>Token<wbr/>Out")),
+    "2000000",
+  );
+
+  // 2. Symmetric Pendle dotted input.tokenIn vs inputToken conflict (empty flows) -> raw
+  const pendleDottedInConflict = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-2-pendle-dotted-in-conflict",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Pendle dotted input.tokenIn conflict",
+          kind: "deposit",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          abi_call: `PendleRouterV4.addLiquiditySingleToken(input.tokenIn: ${baseWeth.slice(5)}, inputToken: ${baseUsdc.slice(5)}, input: {netTokenIn: 2000000})`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(pendleDottedInConflict);
+  assert.equal(
+    stripTags(extractDefinitionHtml(renderRailMapHtml(pendleDottedInConflict), "input.<wbr/>net<wbr/>Token<wbr/>In")),
+    "2000000",
+  );
+
+  // 3. Equivalent repeated alias (tokenOut: USDC + output.tokenOut: <Base USDC>, empty flows) -> formats USDC
+  const equivalentRepeatedAlias = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-2-equivalent-repeated-alias",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Pendle equivalent repeated tokenOut alias",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          abi_call: `PendleRouterV4.swapExactPtForToken(tokenOut: USDC, output: {tokenOut: ${baseUsdc.slice(5)}, minTokenOut: 2000000})`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(equivalentRepeatedAlias);
+  assert.equal(
+    stripTags(extractDefinitionHtml(renderRailMapHtml(equivalentRepeatedAlias), "output.<wbr/>min<wbr/>Token<wbr/>Out")),
+    "2.00 USDC 2000000 base units",
+  );
+
+  // 4. Uniswap V3 single swap params.tokenIn / params.tokenOut & NFPM params.token0 conflict checks
+  const v3SingleConflict = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-2-v3-single-dotted-conflict",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "UniswapV3 exactInputSingle dotted conflict",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          abi_call: `UniswapV3SwapRouter02.exactInputSingle(params.tokenIn: ${baseWeth.slice(5)}, params.tokenOut: ${baseUsdc.slice(5)}, params: {tokenIn: ${baseUsdc.slice(5)}, tokenOut: ${baseWeth.slice(5)}, amountIn: 2000000, amountOutMinimum: 2000000})`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(v3SingleConflict);
+  const v3SingleHtml = renderRailMapHtml(v3SingleConflict);
+  assert.equal(stripTags(extractDefinitionHtml(v3SingleHtml, "params.<wbr/>amount<wbr/>In")), "2000000");
+  assert.equal(
+    stripTags(extractDefinitionHtml(v3SingleHtml, "params.<wbr/>amount<wbr/>Out<wbr/>Minimum")),
+    "2000000",
+  );
+
+  const nfpmDottedConflict = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-2-nfpm-dotted-token0-conflict",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "UniswapV3NFPM dotted params.token0 conflict",
+          kind: "deposit",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          abi_call: `UniswapV3NFPM.mint(params.token0: ${baseWeth.slice(5)}, params: {token0: ${baseUsdc.slice(5)}, amount0Desired: 2000000})`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(nfpmDottedConflict);
+  assert.equal(
+    stripTags(extractDefinitionHtml(renderRailMapHtml(nfpmDottedConflict), "params.<wbr/>amount0<wbr/>Desired")),
+    "2000000",
+  );
+
+  // 5. Equivalent repeated destinationChainId (8453 + base) agrees while conflicting (8453 + 10) fails closed
+  const mainnetWeth = "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
+  const destRepeatAgree = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-2-dest-repeat-agree",
+    base_currency: "WETH",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Across repeated equivalent destinationChainId",
+          kind: "bridge",
+          protocol: "across_v3",
+          chain: "mainnet",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: mainnetWeth, amount_raw: "12500000000000000000", display: "12.50 WETH" }],
+          token_out: [{ asset: baseWeth, amount_raw: "12498100000000000000", display: "12.4981 WETH" }],
+          abi_call: `AcrossV3SpokePool.depositV3(inputToken: ${mainnetWeth.slice(2)}, outputToken: ${baseWeth.slice(5)}, inputAmount: 12500000000000000000, outputAmount: 12498100000000000000, destinationChainId: 8453, destinationChainId: base)`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(destRepeatAgree);
+  assert.equal(
+    stripTags(extractDefinitionHtml(renderRailMapHtml(destRepeatAgree), "output<wbr/>Amount")),
+    "12.4981 WETH 12498100000000000000 wei",
+  );
+});
+
+test("RailMapView SSR binds allowlisted local DeFi contract outputs strictly to selectedNode.chain even with spoofed destinationChainId (R17 P2 #3)", () => {
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  const mainnetUsdc = "1:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+
+  // 1. Base PendleRouterV4.swapExactPtForToken with destinationChainId: 1 + Mainnet USDC -> raw
+  const pendleSpoofedWrong = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-3-pendle-spoofed-mainnet",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Pendle spoofed destinationChainId=1 + Mainnet USDC",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [{ asset: mainnetUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+          abi_call: `PendleRouterV4.swapExactPtForToken(destinationChainId: 1, output: {tokenOut: ${mainnetUsdc.slice(2)}, minTokenOut: 2000000})`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(pendleSpoofedWrong);
+  assert.equal(
+    stripTags(extractDefinitionHtml(renderRailMapHtml(pendleSpoofedWrong), "output.<wbr/>min<wbr/>Token<wbr/>Out")),
+    "2000000",
+  );
+
+  // 2. Base PendleRouterV4.swapExactPtForToken with destinationChainId: 1 + Base USDC -> formats cleanly
+  const pendleSpoofedBaseOk = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-3-pendle-spoofed-base-ok",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Pendle spoofed destinationChainId=1 + Base USDC",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [{ asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+          abi_call: `PendleRouterV4.swapExactPtForToken(destinationChainId: 1, output: {tokenOut: ${baseUsdc.slice(5)}, minTokenOut: 2000000})`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(pendleSpoofedBaseOk);
+  assert.equal(
+    stripTags(extractDefinitionHtml(renderRailMapHtml(pendleSpoofedBaseOk), "output.<wbr/>min<wbr/>Token<wbr/>Out")),
+    "2.00 USDC 2000000 base units",
+  );
+
+  // 3. Base UniswapV3SwapRouter02.exactInputSingle with destinationChainId: 1 + Mainnet USDC -> raw
+  const uniV3SpoofedWrong = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-3-univ3-spoofed-mainnet",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "UniswapV3 spoofed destinationChainId=1 + Mainnet USDC",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [{ asset: mainnetUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+          abi_call: `UniswapV3SwapRouter02.exactInputSingle(destinationChainId: 1, params: {tokenOut: ${mainnetUsdc.slice(2)}, amountOutMinimum: 2000000})`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(uniV3SpoofedWrong);
+  assert.equal(
+    stripTags(extractDefinitionHtml(renderRailMapHtml(uniV3SpoofedWrong), "params.<wbr/>amount<wbr/>Out<wbr/>Minimum")),
+    "2000000",
+  );
+
+  // 4. Rule B2 (role_out) on Base PendleRouterV4 with destinationChainId: 1 + Mainnet USDC -> raw
+  const pendleRoleOutSpoofed = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-3-pendle-role-out-spoofed",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Pendle role_out spoofed destinationChainId=1 + Mainnet USDC",
+          kind: "convex_swap",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [{ asset: mainnetUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+          abi_call: `PendleRouterV4.swapExactTokenForPt(destinationChainId: 1, pt: ${mainnetUsdc.slice(2)}, minPtOut: 2000000)`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(pendleRoleOutSpoofed);
+  assert.equal(
+    stripTags(extractDefinitionHtml(renderRailMapHtml(pendleRoleOutSpoofed), "minPtOut")),
+    "2000000",
+  );
+});
+
+test("RailMapView SSR scopes Permit2 and Balancer V3 token hints strictly to their matching contracts and methods (R17 P2 #4)", () => {
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+
+  const scopedCases: readonly {
+    readonly id: string;
+    readonly abiCall: string;
+    readonly term: string;
+    readonly raw: string;
+  }[] = [
+    {
+      id: "custom-vault-permit2-hint",
+      abiCall: `CustomVault.deposit(permit.permitted.token: ${baseWeth.slice(5)}, amount: 1500000000000000000)`,
+      term: "amount",
+      raw: "1500000000000000000",
+    },
+    {
+      id: "custom-vault-bpt-add-pool-hint",
+      abiCall: `CustomVault.addLiquidity(params.pool: ${baseWeth.slice(5)}, minBptAmountOut: 1500000000000000000)`,
+      term: "min<wbr/>Bpt<wbr/>Amount<wbr/>Out",
+      raw: "1500000000000000000",
+    },
+    {
+      id: "custom-vault-bpt-remove-pool-hint",
+      abiCall: `CustomVault.removeLiquidity(params.pool: ${baseWeth.slice(5)}, maxBptAmountIn: 1500000000000000000)`,
+      term: "max<wbr/>Bpt<wbr/>Amount<wbr/>In",
+      raw: "1500000000000000000",
+    },
+  ];
+
+  for (const tc of scopedCases) {
+    const dag = normalizeRailDag({
+      plan_id: `0xrail-r17-p2-4-${tc.id}`,
+      base_currency: "USDC",
+      async_strategy: "parallel_pre_async",
+      dag: {
+        nodes: [
+          {
+            idx: 0,
+            label: tc.id,
+            kind: "deposit",
+            chain: "base",
+            wave: 0,
+            stage: "Transaction",
+            state: "ready",
+            token_in: [],
+            token_out: [],
+            abi_call: tc.abiCall,
+          },
+        ],
+        edges: [],
+        atomic_bundles: [],
+        async_boundaries: [],
+      },
+    });
+    assert.ok(dag);
+    assert.equal(stripTags(extractDefinitionHtml(renderRailMapHtml(dag), tc.term)), tc.raw);
+  }
+});
+
+test("RailMapView SSR treats present opaque Permit2 permit tuples as unknown token hints (R17 P2 #5)", () => {
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+
+  // 1. Positional permitted tuple -> transferDetails.requestedAmount stays raw despite Base USDC token_in
+  const opaqueCases: readonly { readonly id: string; readonly abiCall: string }[] = [
+    {
+      id: "positional-permitted",
+      abiCall: `Permit2.permitTransferFrom(permit: {permitted: {${baseWeth.slice(5)}, 2000000}}, transferDetails: {requestedAmount: 2000000})`,
+    },
+    {
+      id: "batch-array-permitted",
+      abiCall: `Permit2.permitTransferFrom(permit: {permitted: [{token: ${baseUsdc.slice(5)}, amount: 2000000}]}, transferDetails: {requestedAmount: 2000000})`,
+    },
+    {
+      id: "unparseable-permit",
+      abiCall: `Permit2.permitWitnessTransferFrom(permit: 0xdeadbeef, transferDetails: {requestedAmount: 2000000})`,
+    },
+    {
+      id: "missing-permitted-token",
+      abiCall: `Permit2.permitTransferFrom(permit: {permitted: {amount: 2000000}}, transferDetails: {requestedAmount: 2000000})`,
+    },
+  ];
+
+  for (const tc of opaqueCases) {
+    const dag = normalizeRailDag({
+      plan_id: `0xrail-r17-p2-5-${tc.id}`,
+      base_currency: "USDC",
+      async_strategy: "parallel_pre_async",
+      dag: {
+        nodes: [
+          {
+            idx: 0,
+            label: `Permit2 opaque ${tc.id}`,
+            kind: "deposit",
+            chain: "base",
+            wave: 0,
+            stage: "Transaction",
+            state: "ready",
+            token_in: [{ asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+            token_out: [],
+            abi_call: tc.abiCall,
+          },
+        ],
+        edges: [],
+        atomic_bundles: [],
+        async_boundaries: [],
+      },
+    });
+    assert.ok(dag);
+    const html = renderRailMapHtml(dag);
+    assert.equal(
+      stripTags(extractDefinitionHtml(html, "transfer<wbr/>Details.<wbr/>requested<wbr/>Amount")),
+      "2000000",
+      `failed Permit2 opaque case ${tc.id}`,
+    );
+    if (tc.id === "missing-permitted-token") {
+      assert.equal(stripTags(extractDefinitionHtml(html, "permit.<wbr/>permitted.<wbr/>amount")), "2000000");
+    }
+  }
+
+  // 2. Valid single-struct permit with Base USDC still formats both permit.permitted.amount & transferDetails.requestedAmount
+  const validPermitDag = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-5-valid-single-struct",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "Permit2 valid single-struct",
+          kind: "deposit",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [{ asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" }],
+          token_out: [],
+          abi_call: `Permit2.permitTransferFrom(permit: {permitted: {token: ${baseUsdc.slice(5)}, amount: 2000000}}, transferDetails: {requestedAmount: 2000000})`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(validPermitDag);
+  const validHtml = renderRailMapHtml(validPermitDag);
+  assert.equal(
+    stripTags(extractDefinitionHtml(validHtml, "permit.<wbr/>permitted.<wbr/>amount")),
+    "2.00 USDC 2000000 base units",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(validHtml, "transfer<wbr/>Details.<wbr/>requested<wbr/>Amount")),
+    "2.00 USDC 2000000 base units",
+  );
+});
+
+test("RailMapView SSR requires scalar min_amount_out floor to match at least one ABI output slot on pair/V3 outputs (R17 P2 #6)", () => {
+  const baseUsdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  const baseWeth = "8453:0x4200000000000000000000000000000000000006";
+  const basePt = "8453:0xE00bd3Df25fb187d6ABBB620b3dfd19839947b81";
+
+  // 1. V2 removeLiquidity with token_out: [WETH, PT, USDC] and min_amount_out: USDC -> BOTH raw
+  const v2NonSlotFloor = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-6-v2-nonslot-floor",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "V2 removeLiquidity non-slot USDC floor",
+          kind: "withdraw",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [
+            { asset: baseWeth, amount_raw: "2900000000000000000", display: "2.90 WETH" },
+            { asset: basePt, amount_raw: "2900000000000000000", display: "2.90 PT-mooAeroCLM" },
+            { asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" },
+          ],
+          min_amount_out: { asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" },
+          abi_call: `UniswapV2Router02.removeLiquidity(tokenA: ${baseWeth.slice(5)}, tokenB: ${basePt.slice(5)}, liquidity: 1000000000000000000, amountAMin: 2900000000000000000, amountBMin: 2900000000000000000)`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(v2NonSlotFloor);
+  const v2NonSlotHtml = renderRailMapHtml(v2NonSlotFloor);
+  assert.equal(stripTags(extractDefinitionHtml(v2NonSlotHtml, "amount<wbr/>AMin")), "2900000000000000000");
+  assert.equal(stripTags(extractDefinitionHtml(v2NonSlotHtml, "amount<wbr/>BMin")), "2900000000000000000");
+
+  // 2. Same call with min_amount_out: WETH (matches tokenA slot) -> BOTH format cleanly
+  const v2SlotMatchFloor = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-6-v2-slot-match-floor",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "V2 removeLiquidity matching WETH slot floor",
+          kind: "withdraw",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [
+            { asset: baseWeth, amount_raw: "2900000000000000000", display: "2.90 WETH" },
+            { asset: basePt, amount_raw: "2900000000000000000", display: "2.90 PT-mooAeroCLM" },
+            { asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" },
+          ],
+          min_amount_out: { asset: baseWeth, amount_raw: "2900000000000000000", display: "2.90 WETH" },
+          abi_call: `UniswapV2Router02.removeLiquidity(tokenA: ${baseWeth.slice(5)}, tokenB: ${basePt.slice(5)}, liquidity: 1000000000000000000, amountAMin: 2900000000000000000, amountBMin: 2900000000000000000)`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(v2SlotMatchFloor);
+  const v2SlotMatchHtml = renderRailMapHtml(v2SlotMatchFloor);
+  assert.equal(
+    stripTags(extractDefinitionHtml(v2SlotMatchHtml, "amount<wbr/>AMin")),
+    "2.90 WETH 2900000000000000000 wei",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(v2SlotMatchHtml, "amount<wbr/>BMin")),
+    "2.90 PT-mooAeroCLM 2900000000000000000 wei",
+  );
+
+  // 3. Symmetric removeLiquidityETH with token_out: [WETH, 8453:native, USDC] and min_amount_out: USDC -> BOTH raw
+  const ethNonSlotFloor = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-6-eth-nonslot-floor",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "V2 removeLiquidityETH non-slot USDC floor",
+          kind: "withdraw",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [
+            { asset: baseWeth, amount_raw: "2900000000000000000", display: "2.90 WETH" },
+            { asset: "8453:native", amount_raw: "1500000000000000000", display: "1.50 ETH" },
+            { asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" },
+          ],
+          min_amount_out: { asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" },
+          abi_call: `UniswapV2Router02.removeLiquidityETH(token: ${baseWeth.slice(5)}, liquidity: 1000000000000000000, amountTokenMin: 2900000000000000000, amountETHMin: 1500000000000000000)`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(ethNonSlotFloor);
+  const ethNonSlotHtml = renderRailMapHtml(ethNonSlotFloor);
+  assert.equal(
+    stripTags(extractDefinitionHtml(ethNonSlotHtml, "amount<wbr/>Token<wbr/>Min")),
+    "2900000000000000000",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(ethNonSlotHtml, "amount<wbr/>ETHMin")),
+    "1500000000000000000",
+  );
+
+  // 4. Symmetric UniswapV3NFPM.decreaseLiquidity with token_out: [WETH, PT, USDC] and min_amount_out: USDC -> BOTH raw
+  const v3NonSlotFloor = normalizeRailDag({
+    plan_id: "0xrail-r17-p2-6-v3-nonslot-floor",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "UniswapV3NFPM decreaseLiquidity non-slot USDC floor",
+          kind: "withdraw",
+          chain: "base",
+          wave: 0,
+          stage: "Transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [
+            { asset: baseWeth, amount_raw: "2900000000000000000", display: "2.90 WETH" },
+            { asset: basePt, amount_raw: "2900000000000000000", display: "2.90 PT-mooAeroCLM" },
+            { asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" },
+          ],
+          min_amount_out: { asset: baseUsdc, amount_raw: "2000000", display: "2.00 USDC" },
+          abi_call: `UniswapV3NFPM.decreaseLiquidity(token0: ${baseWeth.slice(5)}, token1: ${basePt.slice(5)}, params: {amount0Min: 2900000000000000000, amount1Min: 2900000000000000000})`,
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+  assert.ok(v3NonSlotFloor);
+  const v3NonSlotHtml = renderRailMapHtml(v3NonSlotFloor);
+  assert.equal(
+    stripTags(extractDefinitionHtml(v3NonSlotHtml, "params.<wbr/>amount0<wbr/>Min")),
+    "2900000000000000000",
+  );
+  assert.equal(
+    stripTags(extractDefinitionHtml(v3NonSlotHtml, "params.<wbr/>amount1<wbr/>Min")),
+    "2900000000000000000",
+  );
+});

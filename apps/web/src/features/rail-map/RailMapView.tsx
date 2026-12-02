@@ -270,6 +270,7 @@ const STARGATE_V2_CONTRACT_NAMES = new Set([
   "stargatepoolnative",
   "stargatepoolusdc",
 ]);
+const STARGATE_V2_PROTOCOLS = new Set(["stargate_v2", "stargatev2"]);
 const STARGATE_V2_SEND_METHODS = new Set(["send", "sendtoken", "redeemsend"]);
 const STARGATE_SEND_PARAM_FIELDS: ReadonlySet<string> = new Set(["amountld", "minamountld"]);
 
@@ -277,7 +278,7 @@ function isStargateV2Call(fnContract: string, protocol: string | null | undefine
   if (STARGATE_V2_CONTRACT_NAMES.has(fnContract)) {
     return true;
   }
-  return !fnContract && /^stargate(?:_?v2)?$/i.test((protocol ?? "").trim());
+  return !fnContract && STARGATE_V2_PROTOCOLS.has((protocol ?? "").trim().toLowerCase());
 }
 
 const PENDLE_ROUTER_CONTRACT_NAMES = new Set(["pendlerouterv4", "ipallactionv3", "pendlerouter"]);
@@ -362,6 +363,23 @@ const BALANCER_V3_REMOVE_LIQ_FIELDS: ReadonlySet<string> = new Set(["pool", "max
 const PERMIT2_TRANSFER_DETAILS_FIELDS: ReadonlySet<string> = new Set(["requestedamount"]);
 const PERMIT2_PERMITTED_FIELDS: ReadonlySet<string> = new Set(["token", "amount"]);
 
+const LOCAL_ONLY_OUTPUT_CONTRACTS = new Set([
+  ...PENDLE_ROUTER_CONTRACT_NAMES,
+  "pendlestandardizedyield",
+  "pendlemarketv3",
+  ...UNISWAP_V3_ROUTER_CONTRACT_NAMES,
+  ...UNISWAP_V3_NFPM_CONTRACT_NAMES,
+  "uniswapv2router02",
+  "balancerv3vault",
+  "curvestableswapngpool",
+  "spectraprincipaltoken",
+  "spectrarouter",
+  "merc20delegator",
+  "beefyclmvault",
+  "beefyvaultconcliq",
+  "beefyvaultv7",
+]);
+
 function parseTupleFields(
   rawValue: string,
 ): readonly { readonly key: string | null; readonly value: string }[] | null {
@@ -427,6 +445,7 @@ function getAllowedTupleFields(
   fnContract: string,
   fnMethod: string,
   tupleArgKey: string,
+  protocol: string | null | undefined,
 ): ReadonlySet<string> | null {
   const tupleParam = tupleArgKey.trim().toLowerCase().replace(/^_+/, "").replace(/_/g, "");
   if (!tupleParam) {
@@ -434,7 +453,7 @@ function getAllowedTupleFields(
   }
 
   if (
-    STARGATE_V2_CONTRACT_NAMES.has(fnContract) &&
+    isStargateV2Call(fnContract, protocol) &&
     STARGATE_V2_SEND_METHODS.has(fnMethod) &&
     tupleParam === "sendparam"
   ) {
@@ -851,7 +870,6 @@ const GENERIC_IN_TOKEN_KEYS: readonly string[] = [
   "burn_token",
   "asset",
   "token",
-  "permit.permitted.token",
 ];
 
 const DEST_CHAIN_KEYS: readonly string[] = [
@@ -978,8 +996,6 @@ function assetsMatch(assetA: string, assetB: string): boolean {
   return assetA.trim().toLowerCase() === assetB.trim().toLowerCase();
 }
 
-const ARG_LOOKUP_CONFLICT = "__conflict__";
-
 const EMPTY_TOKEN_HINT: TokenArgHint = {
   known: null,
   canonicalAssetId: null,
@@ -1015,28 +1031,43 @@ function tokenHintsAgree(a: TokenArgHint, b: TokenArgHint): boolean {
 }
 
 function resolveAliasTokenHint(
-  argLookup: ReadonlyMap<string, string>,
+  argLookup: ReadonlyMap<string, readonly string[]>,
   keys: readonly string[],
   expectedChain: string,
 ): TokenArgHint {
   let resolved: TokenArgHint | null = null;
   for (const key of keys) {
-    const rawVal = argLookup.get(key);
-    if (!rawVal || !rawVal.trim()) continue;
-    const next = resolveTokenHintFromArg(rawVal, expectedChain);
-    if (next.explicitUnknown) {
-      return UNKNOWN_TOKEN_HINT;
-    }
-    if (!next.known) continue;
-    if (!resolved) {
-      resolved = next;
-    } else if (!tokenHintsAgree(resolved, next)) {
-      return UNKNOWN_TOKEN_HINT;
-    } else if (
-      (!resolved.canonicalAssetId && next.canonicalAssetId) ||
-      (!resolved.explicitChainKey && next.explicitChainKey)
-    ) {
-      resolved = next;
+    const rawValues = argLookup.get(key);
+    if (!rawValues || rawValues.length === 0) continue;
+    for (const rawVal of rawValues) {
+      if (!rawVal || !rawVal.trim()) continue;
+      const next = resolveTokenHintFromArg(rawVal, expectedChain);
+      if (next.explicitUnknown) {
+        return UNKNOWN_TOKEN_HINT;
+      }
+      if (!next.known) continue;
+      if (!resolved) {
+        resolved = next;
+      } else if (!tokenHintsAgree(resolved, next)) {
+        return UNKNOWN_TOKEN_HINT;
+      } else {
+        const prev: TokenArgHint = resolved;
+        const useNextKnown = !prev.canonicalAssetId && Boolean(next.canonicalAssetId);
+        const canonicalAssetId = prev.canonicalAssetId ?? next.canonicalAssetId;
+        const explicitChainKey = prev.explicitChainKey ?? next.explicitChainKey;
+        if (
+          useNextKnown ||
+          canonicalAssetId !== prev.canonicalAssetId ||
+          explicitChainKey !== prev.explicitChainKey
+        ) {
+          resolved = {
+            known: useNextKnown ? next.known : prev.known,
+            canonicalAssetId,
+            explicitChainKey,
+            explicitUnknown: false,
+          };
+        }
+      }
     }
   }
   return resolved ?? EMPTY_TOKEN_HINT;
@@ -1049,27 +1080,26 @@ interface ResolvedDestinationChain {
 }
 
 function resolveDestinationChain(
-  argLookup: ReadonlyMap<string, string>,
+  argLookup: ReadonlyMap<string, readonly string[]>,
 ): ResolvedDestinationChain {
   let chain: string | null = null;
   let chainKey: string | null = null;
   for (const key of DEST_CHAIN_KEYS) {
-    const rawVal = argLookup.get(key);
-    if (!rawVal) continue;
-    const trimmed = rawVal.trim();
-    if (!trimmed) continue;
-    if (trimmed === ARG_LOOKUP_CONFLICT) {
-      return { chain: null, chainKey: null, conflict: true };
-    }
-    const normalized = normalizeAssetChainKey(trimmed);
-    if (!normalized || !/^(?:[1-9]\d*|[a-z][a-z0-9 _-]*)$/i.test(normalized)) {
-      return { chain: null, chainKey: null, conflict: true };
-    }
-    if (chainKey === null) {
-      chain = trimmed;
-      chainKey = normalized;
-    } else if (chainKey !== normalized) {
-      return { chain: null, chainKey: null, conflict: true };
+    const rawValues = argLookup.get(key);
+    if (!rawValues || rawValues.length === 0) continue;
+    for (const rawVal of rawValues) {
+      const trimmed = rawVal.trim();
+      if (!trimmed) continue;
+      const normalized = normalizeAssetChainKey(trimmed);
+      if (!normalized || !/^(?:[1-9]\d*|[a-z][a-z0-9 _-]*)$/i.test(normalized)) {
+        return { chain: null, chainKey: null, conflict: true };
+      }
+      if (chainKey === null) {
+        chain = trimmed;
+        chainKey = normalized;
+      } else if (chainKey !== normalized) {
+        return { chain: null, chainKey: null, conflict: true };
+      }
     }
   }
   return { chain, chainKey, conflict: false };
@@ -1082,9 +1112,6 @@ function resolveTokenHintFromArg(argVal: string | undefined, expectedChain: stri
   const trimmed = argVal.trim();
   if (!trimmed) {
     return { known: null, canonicalAssetId: null, explicitChainKey: null, explicitUnknown: false };
-  }
-  if (trimmed === ARG_LOOKUP_CONFLICT) {
-    return { known: null, canonicalAssetId: null, explicitChainKey: null, explicitUnknown: true };
   }
 
   const expectedChainKey = normalizeAssetChainKey(expectedChain);
@@ -1329,6 +1356,7 @@ function resolvePairSlotTokenMeta(
 
 function resolvePairSlotOutputTokenMeta(
   hint: TokenArgHint,
+  abiOutputSlotHints: readonly TokenArgHint[],
   minAmountOutAsset: string | null | undefined,
   explicitTokenOutAssets: readonly string[] | undefined,
   sourceChainKey: string | null,
@@ -1338,6 +1366,17 @@ function resolvePairSlotOutputTokenMeta(
   }
   const explicitOuts = explicitTokenOutAssets ?? [];
   const minOut = minAmountOutAsset?.trim() || null;
+  if (minOut) {
+    const floorMatchesAnyAbiSlot = abiOutputSlotHints.some(
+      (slotHint) =>
+        slotHint.known !== null &&
+        !slotHint.explicitUnknown &&
+        resolveConsistentTokenMeta(slotHint, minOut, sourceChainKey, false) !== null,
+    );
+    if (!floorMatchesAnyAbiSlot) {
+      return null;
+    }
+  }
   if (explicitOuts.length === 0) {
     if (minOut) {
       return resolveConsistentTokenMeta(hint, minOut, sourceChainKey, false);
@@ -2026,15 +2065,18 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       fnContract === "permit2" &&
       (fnMethod === "permittransferfrom" || fnMethod === "permitwitnesstransferfrom");
 
+    let permit2OpaqueToken = false;
     const expandedArgs: ExpandedCallArg[] = [];
     for (const arg of parts.args) {
       const tupleParam = (arg.key ?? "").trim().toLowerCase().replace(/^_+/, "").replace(/_/g, "");
       if (arg.key && isPermit2TransferMethod && tupleParam === "permit") {
+        let extractedPermitToken = false;
         const permitFields = parseTupleFields(arg.value);
         if (permitFields && permitFields.length > 0) {
           permitFields.forEach((field, fIdx) => {
             const compactFieldKey = (field.key ?? "").trim().toLowerCase().replace(/_/g, "");
             if (field.key && compactFieldKey === "permitted") {
+              let fieldExtractedToken = false;
               const permittedFields = parseTupleFields(field.value);
               if (permittedFields && permittedFields.length > 0) {
                 permittedFields.forEach((nested, nIdx) => {
@@ -2044,6 +2086,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                     .replace(/^_+/, "");
                   const allowed =
                     Boolean(nested.key) && PERMIT2_PERMITTED_FIELDS.has(lowerNestedKey);
+                  if (allowed && lowerNestedKey === "token" && nested.value.trim()) {
+                    fieldExtractedToken = true;
+                    extractedPermitToken = true;
+                  }
                   expandedArgs.push({
                     displayKey: nested.key
                       ? `${arg.key}.${field.key}.${nested.key}`
@@ -2054,8 +2100,12 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                     rawOnly: !allowed,
                   });
                 });
+                if (!fieldExtractedToken) {
+                  permit2OpaqueToken = true;
+                }
                 return;
               }
+              permit2OpaqueToken = true;
             }
             expandedArgs.push({
               displayKey: field.key ? `${arg.key}.${field.key}` : `${arg.key}[${fIdx}]`,
@@ -2065,12 +2115,16 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               rawOnly: true,
             });
           });
+          if (!extractedPermitToken) {
+            permit2OpaqueToken = true;
+          }
           continue;
         }
+        permit2OpaqueToken = true;
       }
 
       const allowedFields = arg.key
-        ? getAllowedTupleFields(fnContract, fnMethod, arg.key)
+        ? getAllowedTupleFields(fnContract, fnMethod, arg.key, selectedNode.protocol)
         : null;
       const tupleFields = allowedFields ? parseTupleFields(arg.value) : null;
       if (arg.key && allowedFields && tupleFields && tupleFields.length > 0) {
@@ -2096,19 +2150,16 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       }
     }
 
-    const argLookup = new Map<string, string>();
+    const argLookup = new Map<string, string[]>();
     const recordArgLookup = (lookupKey: string, value: string): void => {
       if (!lookupKey) return;
-      const existing = argLookup.get(lookupKey);
-      if (existing === undefined) {
-        argLookup.set(lookupKey, value);
-        return;
-      }
-      if (existing === ARG_LOOKUP_CONFLICT) {
-        return;
-      }
-      if (existing.trim().toLowerCase() !== value.trim().toLowerCase()) {
-        argLookup.set(lookupKey, ARG_LOOKUP_CONFLICT);
+      const trimmed = value.trim();
+      if (!trimmed) return;
+      const list = argLookup.get(lookupKey);
+      if (list) {
+        list.push(trimmed);
+      } else {
+        argLookup.set(lookupKey, [trimmed]);
       }
     };
     for (const a of expandedArgs) {
@@ -2190,6 +2241,32 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     const isUniswapV3LiqContract =
       UNISWAP_V3_NFPM_CONTRACT_NAMES.has(fnContract) ||
       UNISWAP_V3_ROUTER_CONTRACT_NAMES.has(fnContract);
+    const isUniswapV3LiqMethod =
+      (UNISWAP_V3_ROUTER_CONTRACT_NAMES.has(fnContract) &&
+        (fnMethod === "mint" || fnMethod === "increaseliquidity")) ||
+      (UNISWAP_V3_NFPM_CONTRACT_NAMES.has(fnContract) &&
+        (fnMethod === "mint" ||
+          fnMethod === "increaseliquidity" ||
+          fnMethod === "decreaseliquidity" ||
+          fnMethod === "collect"));
+    const isPendleOutputTupleCall =
+      PENDLE_ROUTER_CONTRACT_NAMES.has(fnContract) && PENDLE_OUTPUT_TUPLE_METHODS.has(fnMethod);
+    const isPendleInputTupleCall =
+      PENDLE_ROUTER_CONTRACT_NAMES.has(fnContract) && PENDLE_INPUT_TUPLE_METHODS.has(fnMethod);
+    const isUniswapV3SingleSwapCall =
+      UNISWAP_V3_ROUTER_CONTRACT_NAMES.has(fnContract) &&
+      (fnMethod === "exactinputsingle" || fnMethod === "exactoutputsingle");
+    const isLocalOnlyContract = LOCAL_ONLY_OUTPUT_CONTRACTS.has(fnContract);
+
+    const getIndexedSlotKeys = (slot: string): readonly string[] => [
+      `token${slot}`,
+      `token_${slot}`,
+      `asset${slot}`,
+      `asset_${slot}`,
+      `currency${slot}`,
+      `currency_${slot}`,
+      ...(isUniswapV3LiqMethod ? [`params.token${slot}`] : []),
+    ];
 
     const formatArgDetail = (
       key: string | null,
@@ -2227,14 +2304,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           // Resolve strictly from matching `token{slot}` / `asset{slot}` / `currency{slot}` arg;
           // expanded Uniswap V3 liquidity tuple slots also cross-check against structured assets.
           const { slot, direction } = classified;
-          const slotKeys = [
-            `token${slot}`,
-            `token_${slot}`,
-            `asset${slot}`,
-            `asset_${slot}`,
-            `currency${slot}`,
-            `currency_${slot}`,
-          ];
+          const slotKeys = getIndexedSlotKeys(slot);
           if (fromExpandedTuple && isUniswapV3LiqContract && (fnMethod === "mint" || fnMethod === "increaseliquidity")) {
             const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, selectedNode.chain);
             inferred = resolvePairSlotTokenMeta(
@@ -2248,12 +2318,32 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             (fnMethod === "decreaseliquidity" || fnMethod === "collect")
           ) {
             const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, selectedNode.chain);
+            const token0Hint = resolveAliasTokenHint(
+              argLookup,
+              getIndexedSlotKeys("0"),
+              selectedNode.chain,
+            );
+            const token1Hint = resolveAliasTokenHint(
+              argLookup,
+              getIndexedSlotKeys("1"),
+              selectedNode.chain,
+            );
             inferred = resolvePairSlotOutputTokenMeta(
               indexedTokenHint,
+              [token0Hint, token1Hint],
               selectedNode.minAmountOutAsset,
               selectedNode.explicitTokenOutAssets,
               sourceChainKey,
             );
+          } else if (direction === "out" && isLocalOnlyContract) {
+            if (!sourceChainKey) {
+              inferred = null;
+            } else {
+              const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, selectedNode.chain);
+              if (!indexedTokenHint.explicitUnknown) {
+                inferred = indexedTokenHint.known;
+              }
+            }
           } else if (direction === "out" && destChain.conflict) {
             inferred = null;
           } else {
@@ -2268,15 +2358,22 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           // Rule A2: Uniswap V2 / Aerodrome / Velodrome liquidity pair slots (`amountAMin`,
           // `amountADesired`, `amountBMin`, `amountBDesired`). Bind strictly to `tokenA`/`tokenB`
           // on `selectedNode.chain`, verified against structured assets (and scalar floor for outputs).
-          const pairHint = resolveAliasTokenHint(
+          const tokenAHint = resolveAliasTokenHint(
             argLookup,
-            [`token${classified.slot}`, `token_${classified.slot}`],
+            ["tokena", "token_a"],
             selectedNode.chain,
           );
+          const tokenBHint = resolveAliasTokenHint(
+            argLookup,
+            ["tokenb", "token_b"],
+            selectedNode.chain,
+          );
+          const pairHint = classified.slot === "a" ? tokenAHint : tokenBHint;
           inferred =
             classified.direction === "out"
               ? resolvePairSlotOutputTokenMeta(
                   pairHint,
+                  [tokenAHint, tokenBHint],
                   selectedNode.minAmountOutAsset,
                   selectedNode.explicitTokenOutAssets,
                   sourceChainKey,
@@ -2290,10 +2387,20 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           // Rule A3a: Uniswap V2 / Aero / Velo `addLiquidityETH` / `removeLiquidityETH*` token slot
           // (`amountTokenDesired` / `amountTokenMin`). Bind strictly to `token` arg on `selectedNode.chain`.
           const tokenHint = resolveAliasTokenHint(argLookup, ["token"], selectedNode.chain);
+          const nativeEthHint: TokenArgHint =
+            sourceChainKey && SUPPORTED_SYMBOLIC_CHAINS.has(sourceChainKey)
+              ? {
+                  known: { symbol: "ETH", decimals: 18 },
+                  canonicalAssetId: `${sourceChainKey}:native`,
+                  explicitChainKey: sourceChainKey,
+                  explicitUnknown: false,
+                }
+              : EMPTY_TOKEN_HINT;
           inferred =
             classified.direction === "out"
               ? resolvePairSlotOutputTokenMeta(
                   tokenHint,
+                  [tokenHint, nativeEthHint],
                   selectedNode.minAmountOutAsset,
                   selectedNode.explicitTokenOutAssets,
                   sourceChainKey,
@@ -2306,6 +2413,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         } else if (classified?.kind === "pair_eth") {
           // Rule A3b: Uniswap V2 / Aero / Velo `amountETHMin` on supported EVM ETH chains.
           if (sourceChainKey && SUPPORTED_SYMBOLIC_CHAINS.has(sourceChainKey)) {
+            const tokenHint = resolveAliasTokenHint(argLookup, ["token"], selectedNode.chain);
             const nativeEthHint: TokenArgHint = {
               known: { symbol: "ETH", decimals: 18 },
               canonicalAssetId: `${sourceChainKey}:native`,
@@ -2316,6 +2424,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               classified.direction === "out"
                 ? resolvePairSlotOutputTokenMeta(
                     nativeEthHint,
+                    [tokenHint, nativeEthHint],
                     selectedNode.minAmountOutAsset,
                     selectedNode.explicitTokenOutAssets,
                     sourceChainKey,
@@ -2330,10 +2439,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           // Rule B1: Exact generic/swap/bridge/vault output keys (including local-only same-chain
           // outputs `assets` on `withdraw`/`borrow`, `shares` on `mint`, `amountLD` on Stargate V2
           // `retryReceiveToken`, `ibts` on `withdrawIBT`, `redeemAmount` on `redeemUnderlying`,
-          // `minIBT`/`minIBTs`, `minBptAmountOut`, `borrowAmount`, `withdrawAmount`). On multi-output
-          // calls (`isMultiOutputCall`), REQUIRE an explicit matching output token arg and suppress
-          // scalar `minAmountOutAsset` ONLY when multiple structured outputs corroborate another leg.
-          const localOnly = classified.localOutputOnly === true;
+          // `minIBT`/`minIBTs`, `minBptAmountOut`, `borrowAmount`, `withdrawAmount`, and outputs on
+          // allowlisted local-only DeFi contracts). On multi-output calls (`isMultiOutputCall`),
+          // REQUIRE an explicit matching output token arg and suppress scalar `minAmountOutAsset`
+          // ONLY when multiple structured outputs corroborate another leg.
+          const localOnly = classified.localOutputOnly === true || isLocalOnlyContract;
           if (localOnly ? !sourceChainKey : destChain.conflict) {
             inferred = null;
           } else {
@@ -2341,10 +2451,16 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               ? selectedNode.chain
               : (destChain.chain ?? selectedNode.chain);
             const effectiveDestChainKey = localOnly ? sourceChainKey : destChain.chainKey;
-            const outTokenKeys =
-              classified.roleBucket === "bpt"
-                ? ["pool", "params.pool", ...GENERIC_OUT_TOKEN_KEYS]
-                : GENERIC_OUT_TOKEN_KEYS;
+            const outTokenKeys = [
+              ...GENERIC_OUT_TOKEN_KEYS,
+              ...(isPendleOutputTupleCall ? ["output.tokenout"] : []),
+              ...(isUniswapV3SingleSwapCall ? ["params.tokenout"] : []),
+              ...(classified.roleBucket === "bpt" &&
+              fnContract === "balancerv3vault" &&
+              fnMethod === "addliquidity"
+                ? ["pool", "params.pool"]
+                : []),
+            ];
             const outArgHint = resolveAliasTokenHint(argLookup, outTokenKeys, effectiveOutChain);
             const effectiveMinOutAsset = shouldSuppressScalarFloorOnMultiOutput(
               outArgHint,
@@ -2372,11 +2488,14 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           // arg — NEVER borrow generic `tokenOut`/`outputToken` — and on multi-output calls
           // (`isMultiOutputCall`) REQUIRE that role-specific arg rather than falling back to
           // `explicitTokenOutAssets[0]` or a scalar `minAmountOutAsset`.
-          if (destChain.conflict) {
+          const localOnly = isLocalOnlyContract;
+          if (localOnly ? !sourceChainKey : destChain.conflict) {
             inferred = null;
           } else {
-            const effectiveOutChain = destChain.chain ?? selectedNode.chain;
-            const effectiveDestChainKey = destChain.chainKey;
+            const effectiveOutChain = localOnly
+              ? selectedNode.chain
+              : (destChain.chain ?? selectedNode.chain);
+            const effectiveDestChainKey = localOnly ? sourceChainKey : destChain.chainKey;
             const roleOutArgHint = resolveAliasTokenHint(
               argLookup,
               getRoleTokenKeys(classified.role),
@@ -2445,11 +2564,21 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           // `dx`, `maxShares`, `maxBptAmountIn`, `ibts` on `depositIBT`, plus direction-sensitive
           // `assets`/`shares` on input methods). On multi-input calls (`isMultiInputCall`), REQUIRE
           // an explicit matching input token arg.
-          const inTokenKeys =
-            classified.roleBucket === "bpt"
-              ? ["pool", "params.pool", ...GENERIC_IN_TOKEN_KEYS]
-              : GENERIC_IN_TOKEN_KEYS;
-          const inArgHint = resolveAliasTokenHint(argLookup, inTokenKeys, selectedNode.chain);
+          const inTokenKeys = [
+            ...GENERIC_IN_TOKEN_KEYS,
+            ...(isPendleInputTupleCall ? ["input.tokenin"] : []),
+            ...(isUniswapV3SingleSwapCall ? ["params.tokenin"] : []),
+            ...(isPermit2TransferMethod ? ["permit.permitted.token"] : []),
+            ...(classified.roleBucket === "bpt" &&
+            fnContract === "balancerv3vault" &&
+            fnMethod === "removeliquidity"
+              ? ["pool", "params.pool"]
+              : []),
+          ];
+          const inArgHint =
+            isPermit2TransferMethod && permit2OpaqueToken
+              ? UNKNOWN_TOKEN_HINT
+              : resolveAliasTokenHint(argLookup, inTokenKeys, selectedNode.chain);
           inferred =
             isMultiInputCall && !inArgHint.known
               ? null
