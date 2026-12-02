@@ -31,8 +31,8 @@
     {
       "file": "04-ledger-wall-fleet-500.json",
       "scenario": "Ledger Wall 520-position multi-chain fleet",
-      "bytes": 1414389,
-      "sha256": "5f99db96fe5c539c0fdf2f4394c9aff8d8e778696464839db0eaf93cb6b5c336"
+      "bytes": 1413126,
+      "sha256": "c1bafc3dcaf3b66b76e120cd8668f42a3fcca6d6fbef0420fdd29dc92881db74"
     },
     {
       "file": "05-historical-analytics-reconcile.json",

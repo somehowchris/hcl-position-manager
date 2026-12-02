@@ -23,6 +23,7 @@ import {
 import { AddressChip } from "@/components/glacier/FinancialPrimitives";
 import { fetchLatestReview } from "@/lib/api/client";
 import {
+  assetLabelFromId,
   RAIL_LANE_HEIGHT,
   RAIL_NODE_GAP_X,
   RAIL_NODE_H,
@@ -152,6 +153,7 @@ function softBreakLabel(label: string): React.ReactNode {
 
 const KNOWN_TOKEN_DECIMALS: Readonly<Record<string, number>> = {
   USDC: 6,
+  USDBC: 6,
   USDT: 6,
   EURC: 6,
   WBTC: 8,
@@ -162,13 +164,20 @@ const KNOWN_TOKEN_DECIMALS: Readonly<Record<string, number>> = {
   STETH: 18,
   CBETH: 18,
   RETH: 18,
+  WEETH: 18,
   DAI: 18,
+  DOLA: 18,
   USDS: 18,
   USDE: 18,
   SUSDE: 18,
+  USDAI: 18,
+  SUSDAI: 18,
   AERO: 18,
   SAERO: 18,
+  VELO: 18,
 };
+
+const ZERO_EVM_ADDRESS = "0x0000000000000000000000000000000000000000";
 
 function extractKnownToken(raw: string | null | undefined): { symbol: string; decimals: number } | null {
   if (!raw) return null;
@@ -181,6 +190,31 @@ function extractKnownToken(raw: string | null | undefined): { symbol: string; de
     }
   }
   return null;
+}
+
+function resolveTokenHintFromArg(
+  argVal: string | undefined,
+  chain: string,
+): { known: { symbol: string; decimals: number } | null; explicitUnknown: boolean } {
+  if (!argVal) return { known: null, explicitUnknown: false };
+  const trimmed = argVal.trim();
+  if (!trimmed) return { known: null, explicitUnknown: false };
+  if (isFullEvmAddress(trimmed)) {
+    if (trimmed.toLowerCase() === ZERO_EVM_ADDRESS) {
+      return { known: null, explicitUnknown: false };
+    }
+    const meta = assetLabelFromId(`${chain}:${trimmed}`);
+    return meta.decimals !== null
+      ? { known: { symbol: meta.symbol, decimals: meta.decimals }, explicitUnknown: false }
+      : { known: null, explicitUnknown: true };
+  }
+  if (/^(?:[0-9]+|[a-z-]+):(?:native|0x[0-9a-fA-F]{40})$/i.test(trimmed)) {
+    const meta = assetLabelFromId(trimmed);
+    return meta.decimals !== null
+      ? { known: { symbol: meta.symbol, decimals: meta.decimals }, explicitUnknown: false }
+      : { known: null, explicitUnknown: true };
+  }
+  return { known: extractKnownToken(trimmed), explicitUnknown: false };
 }
 
 function isFullEvmAddress(raw: string): boolean {
@@ -749,22 +783,84 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
       const lowerKey = (key ?? "").toLowerCase();
       const isAmountKey =
-        /(amount|qty|value|minout|shares|deposit|assets|principal)/.test(lowerKey) &&
+        /(amount|qty|value|minout|min_out|shares|deposit|assets|principal)/.test(lowerKey) &&
         !/(chain|deadline|timestamp|nonce|fee|bps|index|id)/.test(lowerKey);
 
       if (isAmountKey && /^\d{5,}$/.test(trimmed)) {
-        const tokenHint = lowerKey.includes("output") || lowerKey.includes("minout")
-          ? extractKnownToken(argLookup.get("outputtoken")) ??
-            extractKnownToken(selectedNode.tokenOut) ??
-            extractKnownToken(selectedNode.minAmountOut) ??
-            extractKnownToken(selectedNode.tokenIn)
-          : extractKnownToken(argLookup.get("inputtoken")) ??
-            extractKnownToken(selectedNode.tokenIn) ??
-            extractKnownToken(selectedNode.tokenOut) ??
-            extractKnownToken(selectedNode.minAmountOut);
+        const isOutKey =
+          lowerKey.includes("output") ||
+          lowerKey.includes("minout") ||
+          lowerKey.includes("min_out") ||
+          lowerKey.includes("amountout") ||
+          lowerKey.includes("amount_out");
+        const isInKey =
+          lowerKey.includes("input") ||
+          lowerKey.includes("amountin") ||
+          lowerKey.includes("amount_in") ||
+          lowerKey.includes("inamount") ||
+          lowerKey.includes("in_amount");
 
-        const inferred =
-          tokenHint ?? (trimmed.length >= 16 ? { symbol: "", decimals: 18 } : null);
+        let inferred: { symbol: string; decimals: number } | null = null;
+
+        if (isOutKey) {
+          // Resolve verified output-asset metadata strictly from output-side sources.
+          // Never fall back to `tokenIn` or guess 18 decimals when output metadata is unknown.
+          if (selectedNode.minAmountOutAsset) {
+            const outMeta = assetLabelFromId(selectedNode.minAmountOutAsset);
+            if (outMeta.decimals !== null) {
+              inferred = { symbol: outMeta.symbol, decimals: outMeta.decimals };
+            }
+          } else {
+            const outArgHint = resolveTokenHintFromArg(
+              argLookup.get("outputtoken") ??
+                argLookup.get("tokenout") ??
+                argLookup.get("output_token") ??
+                argLookup.get("token_out"),
+              selectedNode.chain,
+            );
+            if (!outArgHint.explicitUnknown) {
+              inferred =
+                outArgHint.known ??
+                extractKnownToken(selectedNode.tokenOut) ??
+                extractKnownToken(selectedNode.minAmountOut);
+            }
+          }
+        } else if (isInKey) {
+          // Explicitly input-side key: resolve strictly from input-side sources,
+          // never borrowing `tokenOut` / `minAmountOut` or guessing 18 decimals.
+          const inArgHint = resolveTokenHintFromArg(
+            argLookup.get("inputtoken") ??
+              argLookup.get("tokenin") ??
+              argLookup.get("input_token") ??
+              argLookup.get("token_in"),
+            selectedNode.chain,
+          );
+          if (!inArgHint.explicitUnknown) {
+            inferred = inArgHint.known ?? extractKnownToken(selectedNode.tokenIn);
+          }
+        } else {
+          const inArgHint = resolveTokenHintFromArg(
+            argLookup.get("inputtoken") ??
+              argLookup.get("tokenin") ??
+              argLookup.get("input_token") ??
+              argLookup.get("token_in"),
+            selectedNode.chain,
+          );
+          const tokenHint = inArgHint.explicitUnknown
+            ? null
+            : (inArgHint.known ??
+              extractKnownToken(selectedNode.tokenIn) ??
+              extractKnownToken(selectedNode.tokenOut) ??
+              extractKnownToken(selectedNode.minAmountOut));
+          const hasUnknownFlowAsset =
+            inArgHint.explicitUnknown ||
+            Boolean(selectedNode.tokenIn?.includes(" raw ")) ||
+            Boolean(selectedNode.tokenOut?.includes(" raw ")) ||
+            Boolean(selectedNode.minAmountOut?.includes(" raw "));
+          inferred =
+            tokenHint ??
+            (!hasUnknownFlowAsset && trimmed.length >= 16 ? { symbol: "", decimals: 18 } : null);
+        }
 
         if (
           inferred &&

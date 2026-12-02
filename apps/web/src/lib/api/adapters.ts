@@ -244,6 +244,7 @@ function normalizeAssetChainKey(prefix: string): string {
     case "1":
     case "mainnet":
     case "ethereum":
+    case "ethereum mainnet":
       return "1";
     case "10":
     case "op":
@@ -256,13 +257,14 @@ function normalizeAssetChainKey(prefix: string): string {
     case "arb":
     case "arbitrum":
     case "arbitrum-one":
+    case "arbitrum one":
       return "42161";
     default:
       return prefix;
   }
 }
 
-function assetLabelFromId(assetId: string): { symbol: string; decimals: number | null } {
+export function assetLabelFromId(assetId: string): { symbol: string; decimals: number | null } {
   const trimmed = assetId.trim();
   const lower = trimmed.toLowerCase();
   if (lower === "native" || lower.endsWith(":native")) {
