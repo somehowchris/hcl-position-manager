@@ -222,9 +222,8 @@ locals {
   max_borrow_at_health_floor_weth = mul_div_down(local.min_collateral_after_entry_weth, local.effective_lt_raw, local.effective_health_floor_bps)
 
   # Exact realized LTV (ceiling-rounded in bps via exact U512 ratio `ceil(borrow * 10000 / min_collateral)`
-  # so HF is a strict conservative lower bound even when `borrow_cap` binds!).
-  # Identity: `10000 - floor((P - B) * 10000 / P) == ceil(B * 10000 / P)` for `0 <= B <= P`.
-  realized_ltv_ceil_raw = local.has_collateral && local.planned_borrow_weth > units("0", asset.weth_mainnet) && local.planned_borrow_weth <= local.min_collateral_after_entry_weth ? sub(10000, compound_apy_bps(local.min_collateral_after_entry_weth, 10000, bps(0), local.planned_borrow_weth, 1)) : 0
+  # using 1-arg `raw(Quantity)` so HF is a strict conservative lower bound even when `borrow_cap` binds!).
+  realized_ltv_ceil_raw = local.has_collateral && local.planned_borrow_weth > units("0", asset.weth_mainnet) ? mul_div_up(raw(local.planned_borrow_weth), 10000, raw(local.min_collateral_after_entry_weth)) : 0
 
   # Conservative lower-bound projected Health Factor (bps) using worst-case post-slippage collateral
   # and exact realized debt (accurately reflects higher HF when `borrow_cap` binds!).
@@ -261,22 +260,14 @@ locals {
   net_annual_yield_weth       = !local.net_yield_is_loss ? sub(local.gross_staking_yield_weth, local.annual_borrow_interest_weth) : units("0", asset.weth_mainnet)
   net_annual_loss_weth        = local.net_yield_is_loss ? sub(local.annual_borrow_interest_weth, local.gross_staking_yield_weth) : units("0", asset.weth_mainnet)
 
-  # Exact realized net ROE on initial WETH equity computed uniformly across the ENTIRE valid range
-  # (`floor(net_annual_yield_weth * 10000 / principal_weth)` with ZERO high-return approximation!):
-  # Since staking APR <= 100% and post-slippage exposure <= 1.64x equity under the 1.50x health floor,
-  # `0 <= net_annual_yield_weth <= 2 * principal_weth` holds unconditionally, and the exact integer U512
-  # identity `compound_apy_bps(P, 20000, bps(0), 2*P - Y, 1) == floor(Y * 10000 / P)` holds for all
-  # `0 <= Y <= 2*P` (e.g., 35.98572432 WETH / 25 WETH -> exact 14394 bps).
-  two_principal_weth = add(input.principal_weth, input.principal_weth)
-  unlevered_roe_bps  = local.has_collateral && local.unlevered_annual_yield_weth <= input.principal_weth ? compound_apy_bps(input.principal_weth, 10000, bps(0), sub(input.principal_weth, local.unlevered_annual_yield_weth), 1) : 0
-  net_equity_roe_bps = local.has_collateral && !local.net_yield_is_loss && local.net_annual_yield_weth <= local.two_principal_weth ? compound_apy_bps(
-    input.principal_weth,
-    20000,
-    bps(0),
-    sub(local.two_principal_weth, local.net_annual_yield_weth),
-    1
-  ) : 0
-  net_equity_roe_loss_bps  = local.has_collateral && local.net_yield_is_loss && local.net_annual_loss_weth <= input.principal_weth ? sub(10000, compound_apy_bps(input.principal_weth, 10000, bps(0), local.net_annual_loss_weth, 1)) : 0
+  # Exact realized net ROE on initial WETH equity computed directly via 1-arg `raw(Quantity<Asset>) -> Uint256`
+  # and full-U512 `mul_div_down` / `mul_div_up` (overflow-free across the entire valid `uint256` domain of
+  # `principal_weth` without doubling `principal_weth`!):
+  #   - Default 25 WETH at 100% staking / 0% borrow: `floor(35.98572432 * 10000 / 25) = 14394` bps.
+  #   - Huge `principal_weth` above `2^255` wei (where `borrow_cap = 100 WETH` binds): exits 0 with exact floor `9980` bps.
+  unlevered_roe_bps        = input.principal_weth > units("0", asset.weth_mainnet) ? mul_div_down(raw(local.unlevered_annual_yield_weth), 10000, raw(input.principal_weth)) : 0
+  net_equity_roe_bps       = input.principal_weth > units("0", asset.weth_mainnet) ? mul_div_down(raw(local.net_annual_yield_weth), 10000, raw(input.principal_weth)) : 0
+  net_equity_roe_loss_bps  = input.principal_weth > units("0", asset.weth_mainnet) ? mul_div_up(raw(local.net_annual_loss_weth), 10000, raw(input.principal_weth)) : 0
   levered_carry_uplift_bps = local.borrow_carry_active && local.net_equity_roe_bps > local.unlevered_roe_bps ? sub(local.net_equity_roe_bps, local.unlevered_roe_bps) : 0
 }
 

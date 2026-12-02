@@ -2,11 +2,15 @@
 #
 # Real-world Arbitrum One fixed-yield barbell combining Aave v3 liquid lending with a live,
 # unexpired Pendle v4/v6 Principal Token (PT) fixed-rate leg + optional Yield Token (YT) sleeve:
-#   1. Live Arbitrum Pendle market verified on-chain at blocks `529306097` & `529317166` (2026-12-02 UTC):
+#   1. Live Arbitrum Pendle market verified on-chain at blocks `529306097`, `529317166` & `529333595` (2026-12-02 UTC):
 #        - Market: `0xf86119a39f8654f38aCBbD5488Bd83F3f51983c8` (`isExpired() == false`)
-#        - SY:     `0x30Ccf4Bbee313fCD19F3e295b3ba2920A24e2f62` (`SY-sUSDai`, 18 dec,
-#                  `yieldToken() == 0x0B2b2B2076d95dda7817e785989fE353fe955ef9` [`sUSDai`],
-#                  `assetInfo() == (TOKEN, 0x0A1a1A107E45b7Ced86833863f482BC5f4ed82EF, 18)` [`USDai`])
+#        - SY:     `0x30Ccf4Bbee313fCD19F3e295b3ba2920A24e2f62` (`SY-sUSDai`, 18 dec):
+#                    `getTokensOut() == [0x0B2b2B2076d95dda7817e785989fE353fe955ef9]` (`sUSDai`, 18 dec,
+#                      `isValidTokenOut(sUSDai) == true`, `previewRedeem(sUSDai, 1e18) == 1e18`);
+#                    `assetInfo() == (TOKEN, 0x0A1a1A107E45b7Ced86833863f482BC5f4ed82EF, 18)` (`USDai`,
+#                      accounting denomination ONLY — `isValidTokenOut(USDai) == false` and
+#                      `previewRedeem(USDai, ...)` reverts `SYInvalidTokenOut`!);
+#                    `exchangeRate() == 1129772828793188550` (`~1.129772828793188550` USDai/sUSDai at block `529333595`)
 #        - PT:     `0xE9d07C2A3588b9a25Edd55664BE44eCfe5F92fce` (`PT-sUSDai-25FEB2027`, 18 decimals)
 #        - YT:     `0x9Adc5Ff64705cCEDF6ba61cDaC124a720C0FF902` (`YT-sUSDai-25FEB2027`, 18 decimals)
 #        - Immutable Expiry: `1803513600` (2027-02-25 00:00:00 UTC) -> `84` full days remaining from
@@ -15,8 +19,10 @@
 #          `getPtToAssetRate = 0.978410` -> `pt_price_bps = bps(9784)` (`yt_price_bps = bps(216)`)
 #      Note: Pendle Router V4 enters `SY-sUSDai` / `PT-sUSDai` / `YT-sUSDai` directly from Arbitrum
 #      Native USDC via its built-in aggregator swap (`swapTokenToPt` / `swapTokenToYt`). At maturity,
-#      `PT-sUSDai-25FEB2027` redeems 1:1 into `SY`/`USDai` (`0x0A1a...82EF`), NOT directly into USDC;
-#      USDC maturity value is projected explicitly via `input.usdai_to_usdc_bps`.
+#      1 PT entitles the holder via Pendle's `PYIndex` to `1 USDai` accounting value of `SY`, while
+#      `SY.redeem` outputs ONLY `sUSDai` (`0x0B2b...5ef9`). Returning to USDC therefore traverses:
+#        `PT -> SY -> sUSDai` (`SY.redeem(sUSDai)`) -> `USDai` (`input.susdai_to_usdai_exit_bps`)
+#        -> `USDC` (`input.usdai_to_usdc_bps`).
 #   2. Splits Arbitrum Native USDC capital into Aave v3 liquid reserve (`aArbUSDCn`, default 40%),
 #      Pendle fixed-yield PT (`PT-sUSDai-25FEB2027`, default 55%, absorbing 0..1 micro-USDC
 #      remainder), and optional YT floating-yield sleeve (`YT-sUSDai-25FEB2027`, default 5%)
@@ -27,11 +33,13 @@
 #      `yt_price_bps > 0` before emitting any Pendle leg (zero clamped-1bp fabrication, zero
 #      0-price YT purchases, zero expired-series entries). When deferred, 100% parks in Aave v3.
 #   4. Reports full-precision `fixed_implied_apr_bps` (`floor(discount * 365 * 10000 / (pt_price * days))`
-#      with zero premature integer rounding -> exact `959 bps` at default), uncapped exact discrete
+#      -> exact `959 bps` at default), an 18-decimal WAD (`1e18`) fixed-point floor-approximated
 #      `pt_compounded_roll_apy_bps` over `floor(365 / remaining_days)` complete rolls with explicit
-#      `pt_roll_apy_overflow` / `pt_roll_apy_representable` flags (zero silent nominal cap!), and
-#      honest simple-APR-basis `blended_portfolio_apr_bps` / `blended_portfolio_loss_apr_bps` weighted
-#      strictly by **actual deployed amounts** (never mixing APR/APY or silently clipping losses).
+#      `pt_roll_apy_wad_overflow` / `pt_roll_apy_wad_representable` flags (not arbitrary-precision
+#      rational arithmetic; representable whenever `(10000 / pt_price_bps)^n * 1e18 <= 2^256 - 1`,
+#      i.e., `<= ~1.1579e63` bps), and peg-adjusted USDC cash-flow `blended_fixed_floor_apr_bps` /
+#      `blended_fixed_floor_loss_apr_bps` & `blended_portfolio_apr_bps` / `blended_portfolio_loss_apr_bps`
+#      (plus par-USDai reference `blended_par_usdai_apr_bps`).
 #
 # CLI walkthrough:
 #   hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl
@@ -39,6 +47,8 @@
 #   hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl --var observed_unix_secs=1803513600
 #   hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl --var pt_price_bps=5000 --var observed_unix_secs=1800921600
 #   hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl --var usdai_to_usdc_bps=9900
+#   hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl --var usdai_to_usdc_bps=0
+#   hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl --var susdai_to_usdai_exit_bps=9800
 #   hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl --var pt_price_bps=0
 #   hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl --var pt_price_bps=10000
 #   hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl --var expected_underlying_apy_bps=0
@@ -81,15 +91,25 @@ asset "aarb_usdc" {
   receipt_standard = "rebasing"
 }
 
-# Live, unexpired Arbitrum One Pendle SY underlying (`SY.assetInfo()`) & PT/YT tokens verified on-chain:
-#   Market: 0xf86119a39f8654f38aCBbD5488Bd83F3f51983c8 (isExpired() == false, expiry() == 1803513600)
-#   SY:     0x30Ccf4Bbee313fCD19F3e295b3ba2920A24e2f62 (SY-sUSDai, 18 decimals)
-#   SY.assetInfo(): (TOKEN, 0x0A1a1A107E45b7Ced86833863f482BC5f4ed82EF, 18) -> USDai (verified block 529317166)
+# Live, unexpired Arbitrum One Pendle SY accounting/redemption & PT/YT tokens verified on-chain:
+#   Market:          0xf86119a39f8654f38aCBbD5488Bd83F3f51983c8 (isExpired() == false, expiry() == 1803513600)
+#   SY:              0x30Ccf4Bbee313fCD19F3e295b3ba2920A24e2f62 (SY-sUSDai, 18 decimals)
+#   SY.assetInfo():  (TOKEN, 0x0A1a1A107E45b7Ced86833863f482BC5f4ed82EF, 18) -> USDai (accounting denomination ONLY;
+#                    isValidTokenOut(USDai) == false, previewRedeem(USDai, ...) reverts SYInvalidTokenOut!)
+#   SY.getTokensOut(): [0x0B2b2B2076d95dda7817e785989fE353fe955ef9] -> sUSDai (sole direct SY.redeem output token!)
+#   SY.exchangeRate(): 1129772828793188550 (~1.129772828793188550 USDai/sUSDai at Arbitrum block 529333595)
 asset "usdai_arb" {
   chain    = "arbitrum"
   address  = "0x0A1a1A107E45b7Ced86833863f482BC5f4ed82EF"
   decimals = 18
   symbol   = "USDai"
+}
+
+asset "susdai_arb" {
+  chain    = "arbitrum"
+  address  = "0x0B2b2B2076d95dda7817e785989fE353fe955ef9"
+  decimals = 18
+  symbol   = "sUSDai"
 }
 
 asset "pendle_pt_susdai" {
@@ -153,10 +173,16 @@ input "pt_price_bps" {
   description = "Observed Pendle PT price per 1.0000 USDai maturity face value in bps (live PY oracle 9784 = 0.9784 USDai; strictly requires 0 < pt_price_bps < 10000)"
 }
 
+input "susdai_to_usdai_exit_bps" {
+  type        = "bps"
+  default     = bps(10000)
+  description = "Exit retention rate (bps) when converting `SY.redeem(sUSDai)` proceeds from sUSDai into USDai via unstaking or secondary swap (10000 = 100% par; < 10000 models unstaking/market exit discount)"
+}
+
 input "usdai_to_usdc_bps" {
   type        = "bps"
   default     = bps(10000)
-  description = "Explicit USDai-to-USDC redemption/peg conversion rate in bps at maturity (10000 = 1.0000 USDC per USDai; PT redeems 1:1 into SY/USDai, not directly into USDC)"
+  description = "Explicit USDai-to-USDC conversion/peg rate in bps at exit (10000 = 1.0000 USDC per USDai; full redemption path is PT -> SY -> sUSDai [SY.getTokensOut] -> USDai -> USDC)"
 }
 
 input "observed_unix_secs" {
@@ -184,8 +210,13 @@ input "expected_underlying_apy_bps" {
 }
 
 locals {
-  zero_usdc  = units("0", asset.usdc_arb)
-  zero_usdai = units("0", asset.usdai_arb)
+  zero_usdc   = units("0", asset.usdc_arb)
+  zero_usdai  = units("0", asset.usdai_arb)
+  zero_susdai = units("0", asset.susdai_arb)
+
+  # Live Arbitrum block 529333595 snapshot of `SY-sUSDai.exchangeRate()` (`1.129772828793188550` USDai/sUSDai),
+  # used to illustrate the approximate `sUSDai` token quantity output by `SY.redeem(sUSDai)`.
+  sy_exchange_rate_snapshot_wad = 1129772828793188550
 
   # Immutable on-chain verified PT-sUSDai-25FEB2027 expiry() timestamp (2027-02-25 00:00:00 UTC).
   # Pinned in `locals` (NOT an overridable input!) so no operator `--var` can forge a future expiry
@@ -236,21 +267,25 @@ locals {
   safe_yt_price_den = local.yt_quote_valid ? local.yt_price_raw : 1
   safe_days_den     = local.maturity_valid ? local.remaining_days : 1
 
-  # === Exact Zero-Float Pendle PT Fixed-Yield Mathematics (Zero Premature Rounding, Zero Silent Cap!) ===
+  # === Zero-Float Pendle PT Fixed-Yield Mathematics (Exact Simple APR + 18-Dec WAD Roll APY Approximation) ===
   #   pt_implied_yield_to_maturity_bps = floor(pt_discount_bps * 10_000 / pt_price_bps)
   #   fixed_implied_apr_bps            = floor(pt_discount_bps * 365 * 10_000 / (pt_price_bps * remaining_days))
-  #   pt_compounded_roll_apy_bps       = exact WAD `(10_000 / pt_price_bps)^n - 1` over `n = floor(365 / remaining_days)`
+  #   pt_compounded_roll_apy_bps       = 18-decimal WAD (`1e18`) fixed-point floor approximation of
+  #                                      `(10_000 / pt_price_bps)^n - 1` over `n = floor(365 / remaining_days)`
   #                                      via overflow-checked 9-bit binary exponentiation (covers n <= 365).
   pt_implied_yield_to_maturity_bps = local.pt_quote_valid ? mul_div_down(local.pt_discount_bps, 10000, local.safe_pt_price_den) : 0
   fixed_implied_apr_bps            = local.pt_quote_valid && local.maturity_valid ? mul_div_down(local.pt_discount_bps * 365, 10000, local.safe_pt_price_den * local.safe_days_den) : 0
   roll_periods_per_year            = local.maturity_valid ? mul_div_down(365, 1, local.safe_days_den) : 0
 
-  # Exact 9-bit binary WAD exponentiation (`WAD = 1e18`, `max_acc_wad = 1e76 < U256::MAX`) for
-  # `(10000 / pt_price_bps)^roll_periods_per_year` with explicit `pt_roll_apy_overflow` detection
-  # instead of any silent nominal cap (`pt_price_bps = 5000`, `30` days -> 12 rolls -> exact `40950000` bps).
+  # 18-decimal WAD (`1e18`) fixed-point floor approximation of `(10000 / pt_price_bps)^roll_periods_per_year`
+  # via 9-bit binary exponentiation (`max_acc_wad = 2^256 - 1`). Intermediate powers round DOWN at 18 decimal
+  # digits (NOT arbitrary-precision rational arithmetic): exact for integer factors like `pt_price_bps = 5000`
+  # at 12 rolls -> `40950000` bps, accurate to ~18 significant digits for realistic yields, and representable
+  # whenever `(10000 / pt_price_bps)^n * 1e18 <= 2^256 - 1` (i.e., `<= ~1.1579e63` bps). Sets
+  # `pt_roll_apy_wad_overflow = true` beyond the WAD ceiling even if an unscaled `uint256` bps value would fit.
   wad         = 1000000000000000000
   bps_to_wad  = 100000000000000
-  max_acc_wad = raw("10000000000000000000000000000000000000000000000000000000000000000000000000000")
+  max_acc_wad = raw("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
   roll_n      = local.pt_quote_valid && local.maturity_valid ? local.roll_periods_per_year : 0
   roll_active = local.roll_n > 0
 
@@ -317,59 +352,91 @@ locals {
   m8_ok  = local.ok8 && (!local.b8 || local.acc8 <= mul_div_down(local.max_acc_wad, local.wad, max(local.p8, 1)))
   acc9   = local.m8_ok ? (local.b8 ? mul_div_down(local.acc8, local.p8, local.wad) : local.acc8) : local.wad
 
-  pt_roll_apy_overflow       = local.roll_active && !local.m8_ok
-  pt_roll_apy_representable  = local.roll_active && local.m8_ok
-  pt_compounded_roll_apy_bps = local.pt_roll_apy_representable && local.acc9 >= local.wad ? mul_div_down(sub(local.acc9, local.wad), 1, local.bps_to_wad) : 0
+  pt_roll_apy_wad_overflow      = local.roll_active && !local.m8_ok
+  pt_roll_apy_wad_representable = local.roll_active && local.m8_ok
+  pt_compounded_roll_apy_bps    = local.pt_roll_apy_wad_representable && local.acc9 >= local.wad ? mul_div_down(sub(local.acc9, local.wad), 1, local.bps_to_wad) : 0
 
-  # === Exact PT Maturity Redemption in SY.assetInfo() (`USDai`) + Explicit `usdai_to_usdc_bps` Valuation ===
-  # Verified live on Arbitrum: `SY-sUSDai.assetInfo()` resolves to `USDai` (`0x0A1a...82EF`, 18 dec),
-  # NOT `USDC`. PT redeems 1:1 into `SY`/`USDai` face value; USDC proceeds depend on `usdai_to_usdc_bps`.
-  usdc_raw_pivot                   = raw("1000000000000000000000000000000")
-  max_extract_usdc                 = units("1000000000000000000000000", asset.usdc_arb)
-  effective_pt_usdc_raw            = local.pt_leg_active && local.effective_pt_usdc <= local.max_extract_usdc ? sub(local.usdc_raw_pivot, compound_apy_bps(raw(10000, asset.usdc_arb), local.usdc_raw_pivot, bps(0), local.effective_pt_usdc, 1)) : 0
+  # === PT Maturity Redemption Path (`PT -> SY -> sUSDai [SY.getTokensOut] -> USDai -> USDC`) ===
+  # Verified live on Arbitrum block 529333595:
+  #   - `SY.assetInfo()` = `(TOKEN, USDai [0x0A1a...82EF], 18)` (accounting denomination: 1 PT entitles
+  #     the holder at maturity to `1 USDai` worth of `SY` via Pendle's `PYIndex`).
+  #   - `SY.getTokensOut()` = `[sUSDai (0x0B2b...5ef9)]` (`previewRedeem(USDai, ...)` reverts `SYInvalidTokenOut`!).
+  #   - Exiting back to USDC therefore traverses: `PT -> SY -> sUSDai` (`SY.redeem(sUSDai)`), then
+  #     `sUSDai -> USDai` (`input.susdai_to_usdai_exit_bps`), then `USDai -> USDC` (`input.usdai_to_usdc_bps`).
+  effective_pt_usdc_raw            = local.pt_leg_active ? raw(local.effective_pt_usdc) : 0
   pt_maturity_face_value_usdai_raw = local.pt_leg_active ? mul_div_down(local.effective_pt_usdc_raw, 10000000000000000, local.safe_pt_price_den) : 0
   pt_maturity_face_value_usdai     = local.pt_leg_active ? raw(local.pt_maturity_face_value_usdai_raw, asset.usdai_arb) : local.zero_usdai
+  pt_maturity_estimated_susdai_raw = local.pt_leg_active ? mul_div_down(local.pt_maturity_face_value_usdai_raw, local.wad, local.sy_exchange_rate_snapshot_wad) : 0
+  pt_maturity_estimated_susdai     = local.pt_leg_active ? raw(local.pt_maturity_estimated_susdai_raw, asset.susdai_arb) : local.zero_susdai
   pt_maturity_face_par_usdc        = local.pt_leg_active ? mul_div_down(local.effective_pt_usdc, 10000, local.safe_pt_price_den) : local.zero_usdc
-  pt_maturity_projected_usdc       = local.pt_leg_active ? apply_bps_down(local.pt_maturity_face_par_usdc, input.usdai_to_usdc_bps) : local.zero_usdc
+  pt_maturity_projected_usdc       = local.pt_leg_active ? apply_bps_down(apply_bps_down(local.pt_maturity_face_par_usdc, input.susdai_to_usdai_exit_bps), input.usdai_to_usdc_bps) : local.zero_usdc
   pt_projected_profit_usdc         = local.pt_leg_active && local.pt_maturity_projected_usdc > local.effective_pt_usdc ? sub(local.pt_maturity_projected_usdc, local.effective_pt_usdc) : local.zero_usdc
   pt_projected_peg_loss_usdc       = local.pt_leg_active && local.effective_pt_usdc > local.pt_maturity_projected_usdc ? sub(local.effective_pt_usdc, local.pt_maturity_projected_usdc) : local.zero_usdc
 
+  # Peg-adjusted annualized USDC gain vs loss of the PT sleeve over `remaining_days`.
+  pt_annualized_usdc_gain = local.pt_leg_active && local.maturity_valid && local.pt_maturity_projected_usdc > local.effective_pt_usdc ? mul_div_down(local.pt_projected_profit_usdc, 365, local.safe_days_den) : local.zero_usdc
+  pt_annualized_usdc_loss = local.pt_leg_active && local.maturity_valid && local.effective_pt_usdc > local.pt_maturity_projected_usdc ? mul_div_up(local.pt_projected_peg_loss_usdc, 365, local.safe_days_den) : local.zero_usdc
+
   # === Optional YT Yield-Leverage Economics (Strictly Gated on `yt_quote_valid && yt_leg_active`) ===
   # `1 SY = 1 PT + 1 YT`, so YT trades at `yt_price_bps = 10000 - pt_price_bps` and expires to 0.
-  underlying_rate_raw             = apply_bps_down(10000, input.expected_underlying_apy_bps)
+  # YT accrues floating yield in `SY` (`sUSDai` -> `USDai` -> `USDC`), so its realized USDC payout is
+  # likewise converted via `susdai_to_usdai_exit_bps` and `usdai_to_usdc_bps`.
   yt_implied_leverage_x100        = local.yt_quote_valid ? mul_div_down(10000, 100, local.safe_yt_price_den) : 0
   yt_breakeven_underlying_apr_bps = local.yt_quote_valid && local.maturity_valid ? mul_div_up(local.yt_price_raw, 365, local.safe_days_den) : 0
   yt_notional_controlled_usdc     = local.yt_leg_active ? mul_div_down(local.effective_yt_usdc, 10000, local.safe_yt_price_den) : local.zero_usdc
-  yt_expected_payout_usdc         = local.yt_leg_active ? mul_div_down(apply_bps_down(local.yt_notional_controlled_usdc, input.expected_underlying_apy_bps), local.remaining_days, 365) : local.zero_usdc
+  yt_expected_payout_par_usdc     = local.yt_leg_active ? mul_div_down(apply_bps_down(local.yt_notional_controlled_usdc, input.expected_underlying_apy_bps), local.remaining_days, 365) : local.zero_usdc
+  yt_expected_payout_usdc         = local.yt_leg_active ? apply_bps_down(apply_bps_down(local.yt_expected_payout_par_usdc, input.susdai_to_usdai_exit_bps), input.usdai_to_usdc_bps) : local.zero_usdc
   yt_expected_net_profit_usdc     = local.yt_leg_active && local.yt_expected_payout_usdc > local.effective_yt_usdc ? sub(local.yt_expected_payout_usdc, local.effective_yt_usdc) : local.zero_usdc
   yt_expected_net_loss_usdc       = local.yt_leg_active && local.effective_yt_usdc > local.yt_expected_payout_usdc ? sub(local.effective_yt_usdc, local.yt_expected_payout_usdc) : local.zero_usdc
 
-  yt_gross_return_on_notional_bps = local.yt_quote_valid && local.maturity_valid ? mul_div_down(local.underlying_rate_raw, local.remaining_days, 365) : 0
-  yt_holding_net_gain_bps         = local.yt_quote_valid && local.yt_gross_return_on_notional_bps > local.yt_price_raw ? mul_div_down(sub(local.yt_gross_return_on_notional_bps, local.yt_price_raw), 10000, local.safe_yt_price_den) : 0
-  yt_holding_net_loss_bps         = local.yt_quote_valid && local.yt_price_raw > local.yt_gross_return_on_notional_bps ? mul_div_up(sub(local.yt_price_raw, local.yt_gross_return_on_notional_bps), 10000, local.safe_yt_price_den) : 0
-  yt_annualized_net_gain_apr_bps  = local.yt_leg_active && local.yt_gross_return_on_notional_bps > local.yt_price_raw ? mul_div_down(sub(local.yt_gross_return_on_notional_bps, local.yt_price_raw) * 365, 10000, local.safe_yt_price_den * local.safe_days_den) : 0
-  yt_annualized_net_loss_apr_bps  = local.yt_leg_active && local.yt_price_raw > local.yt_gross_return_on_notional_bps ? mul_div_up(sub(local.yt_price_raw, local.yt_gross_return_on_notional_bps) * 365, 10000, local.safe_yt_price_den * local.safe_days_den) : 0
+  yt_annualized_usdc_gain = local.yt_leg_active && local.maturity_valid && local.yt_expected_payout_usdc > local.effective_yt_usdc ? mul_div_down(local.yt_expected_net_profit_usdc, 365, local.safe_days_den) : local.zero_usdc
+  yt_annualized_usdc_loss = local.yt_leg_active && local.maturity_valid && local.effective_yt_usdc > local.yt_expected_payout_usdc ? mul_div_up(local.yt_expected_net_loss_usdc, 365, local.safe_days_den) : local.zero_usdc
 
-  # === Actual-Deployed-Amount Weighted Blended Simple APR (Same Simple-APR Basis Across All Sleeves!) ===
-  # Exact U512 deployed sleeve shares (`floor(sleeve_usdc * 10000 / total_deployed_usdc)`):
-  # guaranteed 0 when total_deployed_usdc == 0 or sleeve == 0.
-  aave_deployed_weight_bps = local.has_deployed_capital ? compound_apy_bps(local.total_deployed_usdc, 10000, bps(0), sub(local.total_deployed_usdc, local.effective_aave_usdc), 1) : 0
-  pt_deployed_weight_bps   = local.has_deployed_capital ? compound_apy_bps(local.total_deployed_usdc, 10000, bps(0), sub(local.total_deployed_usdc, local.effective_pt_usdc), 1) : 0
-  yt_deployed_weight_bps   = local.has_deployed_capital ? compound_apy_bps(local.total_deployed_usdc, 10000, bps(0), sub(local.total_deployed_usdc, local.effective_yt_usdc), 1) : 0
-
-  aave_apr_raw                = apply_bps_down(10000, input.aave_supply_apr_bps)
-  fixed_core_weighted_x10k    = add(local.aave_deployed_weight_bps * local.aave_apr_raw, local.pt_deployed_weight_bps * local.fixed_implied_apr_bps)
-  blended_fixed_floor_apr_bps = local.has_deployed_capital ? mul_div_down(local.fixed_core_weighted_x10k, 1, 10000) : 0
-
-  blended_gross_gain_x10k = add(local.fixed_core_weighted_x10k, local.yt_deployed_weight_bps * local.yt_annualized_net_gain_apr_bps)
-  blended_loss_drag_x10k  = local.yt_deployed_weight_bps * local.yt_annualized_net_loss_apr_bps
-
-  blended_is_net_negative        = local.has_deployed_capital && local.blended_loss_drag_x10k > local.blended_gross_gain_x10k
-  blended_portfolio_apr_bps      = local.has_deployed_capital && local.blended_gross_gain_x10k > local.blended_loss_drag_x10k ? mul_div_down(sub(local.blended_gross_gain_x10k, local.blended_loss_drag_x10k), 1, 10000) : 0
-  blended_portfolio_loss_apr_bps = local.blended_is_net_negative ? mul_div_up(sub(local.blended_loss_drag_x10k, local.blended_gross_gain_x10k), 1, 10000) : 0
-
-  # Projected 1-year Aave v3 reserve interest on the active liquid sleeve.
+  # Projected 1-year Aave v3 reserve interest on the active liquid sleeve (native USDC, unaffected by USDai peg).
   aave_projected_annual_yield_usdc = apply_bps_down(local.effective_aave_usdc, input.aave_supply_apr_bps)
+
+  # === Peg-Adjusted USDC Cash-Flow Blended Portfolio APR (Reflects sUSDai Exit & USDai/USDC Peg Losses!) ===
+  # Fixed core (Aave v3 USDC + Pendle PT peg-adjusted USDC cash flow):
+  fixed_core_annual_gain_usdc = add(local.aave_projected_annual_yield_usdc, local.pt_annualized_usdc_gain)
+  fixed_core_annual_loss_usdc = local.pt_annualized_usdc_loss
+  fixed_core_is_net_negative  = local.has_deployed_capital && local.fixed_core_annual_loss_usdc > local.fixed_core_annual_gain_usdc
+  blended_fixed_floor_apr_bps = (
+    local.has_deployed_capital && local.fixed_core_annual_gain_usdc > local.fixed_core_annual_loss_usdc
+    ? mul_div_down(raw(sub(local.fixed_core_annual_gain_usdc, local.fixed_core_annual_loss_usdc)), 10000, raw(local.total_deployed_usdc))
+    : 0
+  )
+  blended_fixed_floor_loss_apr_bps = (
+    local.fixed_core_is_net_negative
+    ? mul_div_up(raw(sub(local.fixed_core_annual_loss_usdc, local.fixed_core_annual_gain_usdc)), 10000, raw(local.total_deployed_usdc))
+    : 0
+  )
+
+  # Full portfolio (Aave v3 USDC + Pendle PT + optional Pendle YT peg-adjusted USDC cash flows):
+  portfolio_annual_gain_usdc = add(local.fixed_core_annual_gain_usdc, local.yt_annualized_usdc_gain)
+  portfolio_annual_loss_usdc = add(local.fixed_core_annual_loss_usdc, local.yt_annualized_usdc_loss)
+  blended_is_net_negative    = local.has_deployed_capital && local.portfolio_annual_loss_usdc > local.portfolio_annual_gain_usdc
+  blended_portfolio_apr_bps = (
+    local.has_deployed_capital && local.portfolio_annual_gain_usdc > local.portfolio_annual_loss_usdc
+    ? mul_div_down(raw(sub(local.portfolio_annual_gain_usdc, local.portfolio_annual_loss_usdc)), 10000, raw(local.total_deployed_usdc))
+    : 0
+  )
+  blended_portfolio_loss_apr_bps = (
+    local.blended_is_net_negative
+    ? mul_div_up(raw(sub(local.portfolio_annual_loss_usdc, local.portfolio_annual_gain_usdc)), 10000, raw(local.total_deployed_usdc))
+    : 0
+  )
+
+  # Reference par-USDai accounting-basis APR (exact cash-flow parity with `blended_portfolio_apr_bps` when
+  # `susdai_to_usdai_exit_bps == 10000` and `usdai_to_usdc_bps == 10000`, isolating peg/exit drag!).
+  pt_par_annualized_usdc_gain    = local.pt_leg_active && local.maturity_valid && local.pt_maturity_face_par_usdc > local.effective_pt_usdc ? mul_div_down(sub(local.pt_maturity_face_par_usdc, local.effective_pt_usdc), 365, local.safe_days_den) : local.zero_usdc
+  yt_par_annualized_usdc_gain    = local.yt_leg_active && local.maturity_valid && local.yt_expected_payout_par_usdc > local.effective_yt_usdc ? mul_div_down(sub(local.yt_expected_payout_par_usdc, local.effective_yt_usdc), 365, local.safe_days_den) : local.zero_usdc
+  yt_par_annualized_usdc_loss    = local.yt_leg_active && local.maturity_valid && local.effective_yt_usdc > local.yt_expected_payout_par_usdc ? mul_div_up(sub(local.effective_yt_usdc, local.yt_expected_payout_par_usdc), 365, local.safe_days_den) : local.zero_usdc
+  par_portfolio_annual_gain_usdc = add(add(local.aave_projected_annual_yield_usdc, local.pt_par_annualized_usdc_gain), local.yt_par_annualized_usdc_gain)
+  blended_par_usdai_apr_bps = (
+    local.has_deployed_capital && local.par_portfolio_annual_gain_usdc > local.yt_par_annualized_usdc_loss
+    ? mul_div_down(raw(sub(local.par_portfolio_annual_gain_usdc, local.yt_par_annualized_usdc_loss)), 10000, raw(local.total_deployed_usdc))
+    : 0
+  )
 }
 
 # === Hierarchical Custody Tree (Arbitrum USDC Root -> Aave v3 + Pendle PT + Optional YT) ===
@@ -538,39 +605,44 @@ output "roll_periods_per_year" {
   description = "Complete maturity roll periods per 365-day year (`floor(365 / remaining_days)`)"
 }
 
-output "pt_roll_apy_representable" {
-  value       = local.pt_roll_apy_representable
-  description = "Whether exact discrete roll APY `(10000 / pt_price_bps)^roll_periods_per_year - 1` computed cleanly within U256 WAD bounds"
+output "pt_roll_apy_wad_representable" {
+  value       = local.pt_roll_apy_wad_representable
+  description = "Whether the 18-decimal WAD (`1e18`) fixed-point gross factor `(10000 / pt_price_bps)^roll_periods_per_year * 1e18` stayed `<= 2^256 - 1` (i.e., `<= ~1.1579e63` bps)"
 }
 
-output "pt_roll_apy_overflow" {
-  value       = local.pt_roll_apy_overflow
-  description = "Whether exact discrete roll APY overflowed U256 WAD representability (explicit flag instead of silent nominal cap)"
+output "pt_roll_apy_wad_overflow" {
+  value       = local.pt_roll_apy_wad_overflow
+  description = "Whether the 18-decimal WAD (`1e18`) roll factor exceeded `2^256 - 1` (triggers beyond `~1.1579e63` bps even if an unscaled `uint256` bps value would still fit)"
 }
 
 output "pt_compounded_roll_apy_bps" {
   value       = local.pt_compounded_roll_apy_bps
-  description = "Uncapped exact discrete compounded APY `(10000 / pt_price_bps)^roll_periods_per_year - 1` in USDai par terms (bps; 0 if inactive or overflow; reported separately from simple APR)"
+  description = "18-decimal WAD (`1e18`) fixed-point floor approximation of discrete roll APY `(10000 / pt_price_bps)^roll_periods_per_year - 1` in USDai accounting terms (rounds intermediate powers down at 18 decimal digits; exact for integer factors like `pt_price_bps=5000` at 12 rolls -> `40950000` bps, ~18-digit accuracy for realistic yields, 0 if inactive or WAD overflow)"
 }
 
 output "pt_maturity_face_value_usdai" {
   value       = local.pt_maturity_face_value_usdai
-  description = "Exact USDai maturity face value redeemed 1:1 via SY-sUSDai (`SY.assetInfo() = USDai`, 0x0A1a...82EF, 18 dec; NOT USDC)"
+  description = "Maturity accounting face value in `SY.assetInfo()` (`USDai`, 0x0A1a...82EF, 18 dec): 1 PT entitles the holder via Pendle `PYIndex` to `1 USDai` worth of `SY` (NOTE: `SY.redeem` outputs ONLY `sUSDai`, not `USDai` or `USDC`!)"
+}
+
+output "pt_maturity_estimated_susdai" {
+  value       = local.pt_maturity_estimated_susdai
+  description = "Illustrative `sUSDai` (`SY.getTokensOut()[0]`, 0x0B2b...5ef9, 18 dec) token quantity returned by `SY.redeem(sUSDai)` at Arbitrum block 529333595 `SY.exchangeRate() = 1.129772828793188550` USDai/sUSDai (actual `sUSDai` count at maturity scales inversely with live `SY.exchangeRate()`)"
 }
 
 output "pt_maturity_projected_usdc" {
   value       = local.pt_maturity_projected_usdc
-  description = "Projected USDC value at maturity after converting redeemed SY/USDai via explicit `usdai_to_usdc_bps` peg/redemption rate"
+  description = "Projected USDC proceeds at maturity along `PT -> SY -> sUSDai -> USDai -> USDC` after applying `susdai_to_usdai_exit_bps` and `usdai_to_usdc_bps`"
 }
 
 output "pt_projected_profit_usdc" {
   value       = local.pt_projected_profit_usdc
-  description = "Projected USDC profit above `effective_pt_usdc` at maturity under `usdai_to_usdc_bps` (0 if inactive or USDai depegs below entry)"
+  description = "Projected USDC profit above `effective_pt_usdc` at maturity under `susdai_to_usdai_exit_bps` & `usdai_to_usdc_bps` (0 if inactive or exit/peg discount exceeds PT discount)"
 }
 
 output "pt_projected_peg_loss_usdc" {
   value       = local.pt_projected_peg_loss_usdc
-  description = "Projected USDC shortfall below `effective_pt_usdc` if `usdai_to_usdc_bps` depegs beyond the PT discount"
+  description = "Projected USDC principal shortfall below `effective_pt_usdc` if `susdai_to_usdai_exit_bps` / `usdai_to_usdc_bps` discounts exceed the PT discount"
 }
 
 output "yt_implied_leverage_x100" {
@@ -580,45 +652,55 @@ output "yt_implied_leverage_x100" {
 
 output "yt_breakeven_underlying_apr_bps" {
   value       = local.yt_breakeven_underlying_apr_bps
-  description = "Minimum realized underlying simple APR (bps) required for YT payout to recover YT purchase cost"
+  description = "Minimum realized underlying simple APR (bps) at USDai/USDC par required for YT payout to recover YT purchase cost"
 }
 
 output "yt_expected_payout_usdc" {
   value       = local.yt_expected_payout_usdc
-  description = "Expected floating yield payout from the active YT leg over `remaining_days`"
+  description = "Expected peg-adjusted USDC floating yield payout from the active YT leg over `remaining_days` after `susdai_to_usdai_exit_bps` and `usdai_to_usdc_bps`"
 }
 
 output "yt_expected_net_profit_usdc" {
   value       = local.yt_expected_net_profit_usdc
-  description = "Expected net profit above YT cost (`max(yt_expected_payout - effective_yt_usdc, 0)`)"
+  description = "Expected peg-adjusted USDC net profit above YT cost (`max(yt_expected_payout_usdc - effective_yt_usdc, 0)`)"
 }
 
 output "yt_expected_net_loss_usdc" {
   value       = local.yt_expected_net_loss_usdc
-  description = "Expected net loss below YT cost (`max(effective_yt_usdc - yt_expected_payout, 0)`)"
+  description = "Expected peg-adjusted USDC net loss below YT cost (`max(effective_yt_usdc - yt_expected_payout_usdc, 0)`)"
 }
 
 output "aave_projected_annual_yield_usdc" {
   value       = local.aave_projected_annual_yield_usdc
-  description = "Projected 1-year USDC interest from the active Aave v3 Arbitrum reserve"
+  description = "Projected 1-year native USDC interest from the active Aave v3 Arbitrum reserve"
 }
 
 output "blended_fixed_floor_apr_bps" {
   value       = local.blended_fixed_floor_apr_bps
-  description = "Actual-deployed-weighted simple annualized APR contribution (bps) from Aave v3 + Pendle PT fixed core alone (at USDai/USDC par; see `usdai_to_usdc_bps` for peg sensitivity)"
+  description = "Peg-adjusted USDC cash-flow simple annualized APR (bps) from Aave v3 + Pendle PT fixed core (incorporates `susdai_to_usdai_exit_bps` & `usdai_to_usdc_bps`; 0 when net negative)"
+}
+
+output "blended_fixed_floor_loss_apr_bps" {
+  value       = local.blended_fixed_floor_loss_apr_bps
+  description = "Peg-adjusted USDC cash-flow annualized loss magnitude (bps) for Aave v3 + Pendle PT fixed core when exit/peg losses exceed Aave interest (0 otherwise)"
 }
 
 output "blended_is_net_negative" {
   value       = local.blended_is_net_negative
-  description = "Whether annualized YT loss drag exceeds fixed-core + YT gains across actual deployed amounts"
+  description = "Whether peg-adjusted annualized USDC losses (PT exit/peg loss + YT loss) exceed annualized USDC gains across actual deployed capital"
 }
 
 output "blended_portfolio_apr_bps" {
   value       = local.blended_portfolio_apr_bps
-  description = "Actual-deployed-weighted positive blended simple annualized portfolio APR (bps; uniform simple-APR basis across Aave + PT + YT at USDai/USDC par; 0 when net negative)"
+  description = "Peg-adjusted USDC cash-flow positive blended simple annualized portfolio APR (bps; combines Aave + PT + YT after `susdai_to_usdai_exit_bps` & `usdai_to_usdc_bps`; 0 when net negative)"
 }
 
 output "blended_portfolio_loss_apr_bps" {
   value       = local.blended_portfolio_loss_apr_bps
-  description = "Actual-deployed-weighted negative blended simple annualized portfolio APR magnitude (bps; explicitly reported, never silently clipped)"
+  description = "Peg-adjusted USDC cash-flow negative blended simple annualized portfolio loss magnitude (bps; reflects full PT/YT exit & peg losses, never silently clipped)"
+}
+
+output "blended_par_usdai_apr_bps" {
+  value       = local.blended_par_usdai_apr_bps
+  description = "Reference par-USDai accounting-basis blended simple APR (bps, ignoring `susdai_to_usdai_exit_bps` and `usdai_to_usdc_bps`; 0 when YT loss drag dominates)"
 }
