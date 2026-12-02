@@ -155,45 +155,131 @@ function formatTokenQtyFromRaw(raw: string, decimals = 18, fixedFractionDigits?:
 /** Lot Ledger quantities share ONE fixed precision down the column (`11.6000`, `7.1200`). */
 const LOT_QTY_FRACTION_DIGITS = 4;
 
-function assetLabelFromId(assetId: string): { symbol: string; decimals: number } {
-  const lower = assetId.toLowerCase();
-  if (lower.endsWith(":native")) return { symbol: "ETH", decimals: 18 };
-  if (
-    lower.includes("4200000000000000000000000000000000000006") ||
-    lower.includes("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2")
-  ) {
-    return { symbol: "WETH", decimals: 18 };
+/**
+ * Pure string exact decimal formatter with `en-US` integer thousands grouping.
+ *
+ * Uses `scaleRawToDecimalString` (exact string scaling, ZERO IEEE-754 `Number(...)` rounding)
+ * and preserves every significant fractional digit without truncation or rounding.
+ */
+export function formatExactDecimalWithGrouping(raw: string, decimals: number): string {
+  const trimmed = raw.trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) return trimmed;
+  const dec = scaleRawToDecimalString(trimmed, decimals);
+  const neg = dec.startsWith("-");
+  const unsigned = neg ? dec.slice(1) : dec;
+  const dotIdx = unsigned.indexOf(".");
+  const intPart = dotIdx >= 0 ? unsigned.slice(0, dotIdx) : unsigned;
+  const fracPart = dotIdx >= 0 ? unsigned.slice(dotIdx + 1) : "";
+  const groupedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const sign = neg ? "-" : "";
+  return fracPart ? `${sign}${groupedInt}.${fracPart}` : `${sign}${groupedInt}`;
+}
+
+interface CanonicalAssetMeta {
+  readonly symbol: string;
+  readonly decimals: number;
+}
+
+/**
+ * Canonical 4-chain (Ethereum Mainnet, Optimism, Base, Arbitrum One) verified token metadata,
+ * keyed by `<chain_id>:<lowercase_address>` so unknown ERC-20s fail closed (`decimals: null`)
+ * and cross-chain address collisions never mis-scale raw amounts.
+ */
+const CANONICAL_ASSET_META: Readonly<Record<string, CanonicalAssetMeta>> = {
+  // Ethereum Mainnet (1)
+  "1:0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2": { symbol: "WETH", decimals: 18 },
+  "1:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": { symbol: "USDC", decimals: 6 },
+  "1:0xdac17f958d2ee523a2206206994597c13d831ec7": { symbol: "USDT", decimals: 6 },
+  "1:0x6b175474e89094c44da98b954eedeac495271d0f": { symbol: "DAI", decimals: 18 },
+  "1:0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0": { symbol: "wstETH", decimals: 18 },
+  "1:0xae78736cd615f374d3085123a210448e74fc6393": { symbol: "rETH", decimals: 18 },
+  "1:0xbe9895146f7af43049ca1c1ae358b0541ea49704": { symbol: "cbETH", decimals: 18 },
+  "1:0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee": { symbol: "weETH", decimals: 18 },
+  "1:0x2260fac5e5542a773aa44fbcfedf7c193bc2c599": { symbol: "WBTC", decimals: 8 },
+  "1:0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf": { symbol: "cbBTC", decimals: 8 },
+  "1:0x4c9edd5852cd905f086c759e8383e09bff1e68b3": { symbol: "USDe", decimals: 18 },
+  "1:0x9d39a5de30e57443bff2a8307a4256c8797a3497": { symbol: "sUSDe", decimals: 18 },
+  "1:0xdc035d45d973e3ec169d2276ddab16f1e407384f": { symbol: "USDS", decimals: 18 },
+
+  // Optimism (10)
+  "10:0x4200000000000000000000000000000000000006": { symbol: "WETH", decimals: 18 },
+  "10:0x0b2c639c533813f4aa9d7837caf62653d097ff85": { symbol: "USDC", decimals: 6 },
+  "10:0x7f5c764cbc14f9669b88837ca1490cca17c31607": { symbol: "USDC.e", decimals: 6 },
+  "10:0x94b008aa00579c1307b0ef2c499ad98a8ce58e58": { symbol: "USDT", decimals: 6 },
+  "10:0xda10009cbd5d07dd0cecc66161fc93d7c9000da1": { symbol: "DAI", decimals: 18 },
+  "10:0x1f32b1c2345538c0c6f582fcb022739c4a194ebb": { symbol: "wstETH", decimals: 18 },
+  "10:0x68f180fcce6836688e9084f035309e29bf0a2095": { symbol: "WBTC", decimals: 8 },
+  "10:0x9560e827af36c94d2ac33a39bce1fe78631088db": { symbol: "VELO", decimals: 18 },
+  "10:0x8ae125e8653821e851f12a49f7765db9a9ce7384": { symbol: "DOLA", decimals: 18 },
+
+  // Base (8453)
+  "8453:0x4200000000000000000000000000000000000006": { symbol: "WETH", decimals: 18 },
+  "8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": { symbol: "USDC", decimals: 6 },
+  "8453:0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca": { symbol: "USDbC", decimals: 6 },
+  "8453:0xfde4c96c8593536e31f229ea8f37b2ada2699bb2": { symbol: "USDT", decimals: 6 },
+  "8453:0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452": { symbol: "wstETH", decimals: 18 },
+  "8453:0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22": { symbol: "cbETH", decimals: 18 },
+  "8453:0x04c0599ae5a44757c0af6f9ec3b93da8976c150a": { symbol: "weETH", decimals: 18 },
+  "8453:0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf": { symbol: "cbBTC", decimals: 8 },
+  "8453:0x820c137fa70c8691f0e44dc420a5e53c168921dc": { symbol: "USDS", decimals: 18 },
+  "8453:0xe00bd3df25fb187d6abbb620b3dfd19839947b81": { symbol: "PT-mooAeroCLM", decimals: 18 },
+  "8453:0x1c7877051af66a0bc519f1245eb1facfdb2f2a41": { symbol: "mooAeroCLM", decimals: 18 },
+  "8453:0x940181a94a35a4569e4529a3cdfb74e38fd98631": { symbol: "AERO", decimals: 18 },
+
+  // Arbitrum One (42161)
+  "42161:0x82af49447d8a07e3bd95bd0d56f35241523fbab1": { symbol: "WETH", decimals: 18 },
+  "42161:0xaf88d065e77c8cc2239327c5edb3a432268e5831": { symbol: "USDC", decimals: 6 },
+  "42161:0xff970a61a04b1ca14834a43f5de4533ebddb5cc8": { symbol: "USDC.e", decimals: 6 },
+  "42161:0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9": { symbol: "USDT", decimals: 6 },
+  "42161:0xda10009cbd5d07dd0cecc66161fc93d7c9000da1": { symbol: "DAI", decimals: 18 },
+  "42161:0x5979d7b546e38e414f7e9822514be443a4800529": { symbol: "wstETH", decimals: 18 },
+  "42161:0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f": { symbol: "WBTC", decimals: 8 },
+  "42161:0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf": { symbol: "cbBTC", decimals: 8 },
+  "42161:0x0a1a1a107e45b7ced86833863f482bc5f4ed82ef": { symbol: "USDai", decimals: 18 },
+  "42161:0x0b2b2b2076d95dda7817e785989fe353fe955ef9": { symbol: "sUSDai", decimals: 18 },
+};
+
+function normalizeAssetChainKey(prefix: string): string {
+  switch (prefix) {
+    case "1":
+    case "mainnet":
+    case "ethereum":
+      return "1";
+    case "10":
+    case "op":
+    case "optimism":
+      return "10";
+    case "8453":
+    case "base":
+      return "8453";
+    case "42161":
+    case "arb":
+    case "arbitrum":
+    case "arbitrum-one":
+      return "42161";
+    default:
+      return prefix;
   }
-  if (
-    lower.includes("833589fcd6edb6e08f4c7c32d4f71b54bda02913") ||
-    lower.includes("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
-  ) {
-    return { symbol: "USDC", decimals: 6 };
+}
+
+function assetLabelFromId(assetId: string): { symbol: string; decimals: number | null } {
+  const trimmed = assetId.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "native" || lower.endsWith(":native")) {
+    return { symbol: "ETH", decimals: 18 };
   }
-  if (
-    lower.includes("c1cba3fcea344f92d9239c08c0568f6f2f0ee452") ||
-    lower.includes("7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0")
-  ) {
-    return { symbol: "wstETH", decimals: 18 };
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx >= 0) {
+    const chainKey = normalizeAssetChainKey(lower.slice(0, colonIdx));
+    const addrLower = lower.slice(colonIdx + 1);
+    const known = CANONICAL_ASSET_META[`${chainKey}:${addrLower}`];
+    if (known) return known;
   }
-  if (lower.includes("2260fac5e5542a773aa44fbcfedf7c193bc2c599")) {
-    return { symbol: "WBTC", decimals: 8 };
-  }
-  if (lower.includes("e00bd3df25fb187d6abbb620b3dfd19839947b81")) {
-    return { symbol: "PT-mooAeroCLM", decimals: 18 };
-  }
-  if (lower.includes("1c7877051af66a0bc519f1245eb1facfdb2f2a41")) {
-    return { symbol: "mooAeroCLM", decimals: 18 };
-  }
-  if (lower.includes("940181a94a35a4569e4529a3cdfb74e38fd98631")) {
-    return { symbol: "AERO", decimals: 18 };
-  }
-  const colonIdx = assetId.indexOf(":");
-  const suffix = colonIdx >= 0 ? assetId.slice(colonIdx + 1) : assetId;
+  const suffix = colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed;
   if (suffix.startsWith("0x") && suffix.length > 12) {
-    return { symbol: `${suffix.slice(0, 6)}…${suffix.slice(-4)}`, decimals: 18 };
+    return { symbol: `${suffix.slice(0, 6)}…${suffix.slice(-4)}`, decimals: null };
   }
-  return { symbol: suffix || "TOKEN", decimals: 18 };
+  return { symbol: suffix || "TOKEN", decimals: null };
 }
 
 export function formatModuleImportSnippet(mod: ProtocolModuleEntry): string {
@@ -269,8 +355,12 @@ function formatFlowList(list: unknown[]): string | null {
       if (!t) return null;
       const asset = strVal(t.asset);
       const meta = assetLabelFromId(asset);
-      const amountRaw = strVal(t.amount_raw);
-      if (amountRaw) return `${formatTokenQtyFromRaw(amountRaw, meta.decimals)} ${meta.symbol}`;
+      const amountRaw = strVal(t.amount_raw).trim();
+      if (amountRaw) {
+        return meta.decimals !== null
+          ? `${formatTokenQtyFromRaw(amountRaw, meta.decimals)} ${meta.symbol}`
+          : `${amountRaw} raw ${meta.symbol}`;
+      }
       const display = strVal(t.display).trim();
       return display || null;
     })
@@ -285,13 +375,10 @@ function formatMinFlowItem(item: unknown): string | null {
   const meta = assetLabelFromId(asset);
   const amountRaw = strVal(t.amount_raw).trim();
   if (amountRaw) {
-    const dec = scaleRawToDecimalString(amountRaw, meta.decimals);
-    const n = Number(dec);
-    const qty =
-      Number.isFinite(n) && n > 0 && n < 0.0001
-        ? dec
-        : formatTokenQtyFromRaw(amountRaw, meta.decimals);
-    return `min ${qty} ${meta.symbol}`;
+    if (meta.decimals !== null) {
+      return `min ${formatExactDecimalWithGrouping(amountRaw, meta.decimals)} ${meta.symbol}`;
+    }
+    return `min ${amountRaw} raw ${meta.symbol}`;
   }
   const display = strVal(t.display).trim();
   if (!display) return null;
@@ -449,16 +536,19 @@ export function normalizeRailDag(
     const tokenIn =
       formatFlowList(asArr(rec.token_in)) ??
       (incomingEdge?.asset ? formatFlowList([incomingEdge]) : null);
-    const minAmountOut = formatMinFlowItem(rec.min_amount_out);
     const minOutRec = asRec(rec.min_amount_out);
-    const outgoingDuplicatesMin =
-      minOutRec !== null &&
-      outgoingEdge !== null &&
-      strVal(outgoingEdge.asset) === strVal(minOutRec.asset) &&
-      strVal(outgoingEdge.amount_raw) === strVal(minOutRec.amount_raw);
+    const minAmountOut = formatMinFlowItem(rec.min_amount_out);
+    const minAmountOutRaw =
+      minAmountOut !== null && minOutRec ? strVal(minOutRec.amount_raw).trim() || null : null;
+    const minAmountOutAsset =
+      minAmountOut !== null && minOutRec ? strVal(minOutRec.asset).trim() || null : null;
+    // Nodes carrying an explicit swap `min_amount_out` take `tokenOut` STRICTLY from explicit
+    // `rec.token_out` — NEVER fall back to `outgoingEdge` (which may represent one downstream
+    // split allocation smaller than the swap floor).
+    const explicitTokenOut = formatFlowList(asArr(rec.token_out));
     const tokenOut =
-      formatFlowList(asArr(rec.token_out)) ??
-      (outgoingEdge?.asset && !outgoingDuplicatesMin ? formatFlowList([outgoingEdge]) : null);
+      explicitTokenOut ??
+      (minAmountOut === null && outgoingEdge?.asset ? formatFlowList([outgoingEdge]) : null);
 
     const valRaw = outgoingEdge?.base_value_raw ?? incomingEdge?.base_value_raw;
     const valueBase = normalizeBaseCurrencyDecimal(valRaw);
@@ -477,6 +567,8 @@ export function normalizeRailDag(
       tokenIn,
       tokenOut,
       minAmountOut,
+      minAmountOutRaw,
+      minAmountOutAsset,
       valueBase,
       baseCurrency,
       x,
@@ -807,7 +899,11 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
     const rawQtyPart =
       displayParts.length >= 1 && displayParts[0]
         ? displayParts[0].replace(/^-/, "−")
-        : `${isOut ? "−" : "+"}${formatTokenQtyFromRaw(absRaw, assetMeta.decimals)}`;
+        : `${isOut ? "−" : "+"}${
+            assetMeta.decimals !== null
+              ? formatTokenQtyFromRaw(absRaw, assetMeta.decimals)
+              : `${absRaw} raw`
+          }`;
 
     // Derive chain per delta from `<chain_id>:<address>` prefix when available
     const colonIdx = assetRaw.indexOf(":");
@@ -1222,7 +1318,11 @@ function normalizePositionNode(raw: unknown, defaultBlock: string): StrataNodeDa
     ? nullableNum(dv.inefficiency_gap_bps)
     : null;
   const receiptAsset = assetLabelFromId(strVal(n.receipt_asset));
-  const receiptQty = formatTokenQtyFromRaw(strVal(n.receipt_quantity_raw, "0"), receiptAsset.decimals);
+  const receiptRaw = strVal(n.receipt_quantity_raw, "0");
+  const receiptQty =
+    receiptAsset.decimals !== null
+      ? formatTokenQtyFromRaw(receiptRaw, receiptAsset.decimals)
+      : `${receiptRaw} raw`;
   const riskFlags = asArr(n.risk_flags).map((f) => strVal(f)).filter(Boolean);
 
   // Extract debt from yield_breakdown if present
@@ -1564,11 +1664,12 @@ export function normalizeAnalyzeResponse(raw: unknown): HistoryResponse | null {
       asset: assetMeta.symbol,
       // Never substitute the chain name for an unknown protocol.
       protocol: strVal(lr.protocol),
-      qty: formatTokenQtyFromRaw(
-        strVal(lr.remaining_quantity_raw ?? lr.original_quantity_raw, "0"),
-        assetMeta.decimals,
-        LOT_QTY_FRACTION_DIGITS,
-      ),
+      qty: (() => {
+        const rawQty = strVal(lr.remaining_quantity_raw ?? lr.original_quantity_raw, "0");
+        return assetMeta.decimals !== null
+          ? formatTokenQtyFromRaw(rawQty, assetMeta.decimals, LOT_QTY_FRACTION_DIGITS)
+          : `${rawQty} raw`;
+      })(),
       costBasisBase: costBasis,
       proceedsBase: nullableBaseNum(lr.proceeds_base_raw),
       // Unknown lot PnL stays `null` (rendered "—") — never fabricated as 0.00.

@@ -651,15 +651,34 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   const boundaryText = (ab: RailAsyncBoundaryData): string =>
     `${humanizeIdentifier(ab.protocol)} · ${t(boundaryStatusKey(ab.actualElapsed))} · ${ab.scheduledEta}`;
 
+  const minOutTooltip = [
+    selectedNode.minAmountOutRaw ? `${selectedNode.minAmountOutRaw} raw` : null,
+    selectedNode.minAmountOutAsset ?? null,
+  ]
+    .filter((part): part is string => part !== null)
+    .join(" · ");
+
   const inspectorRows: HairlineRow[] = [
     { id: "in", term: t("rails.inspector.input"), detail: tokenInText(selectedNode) },
-    { id: "out", term: t("rails.inspector.output"), detail: tokenOutText(selectedNode) },
+    ...(selectedNode.tokenOut !== null || !selectedNode.minAmountOut
+      ? [
+          {
+            id: "out",
+            term: t("rails.inspector.output"),
+            detail: selectedNode.tokenOut ?? tokenOutText(selectedNode),
+          },
+        ]
+      : []),
     ...(selectedNode.minAmountOut
       ? [
           {
             id: "min-out",
             term: t("rails.inspector.minOutput"),
-            detail: <span data-ui-number="true">{selectedNode.minAmountOut}</span>,
+            detail: (
+              <span data-ui-number="true" title={minOutTooltip || undefined}>
+                {selectedNode.minAmountOut}
+              </span>
+            ),
           },
         ]
       : []),

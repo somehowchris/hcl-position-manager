@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeRailDag } from "./adapters";
+import { formatExactDecimalWithGrouping, normalizeRailDag } from "./adapters";
 
-test("normalizeRailDag preserves swap min_amount_out when token_out is empty without fabricating tokenOut", () => {
+test("normalizeRailDag preserves exact lossless Ex 14 swap min_amount_out without rounding or fabricating tokenOut", () => {
   const dag = normalizeRailDag({
     plan_id: "0xex14",
     base_currency: "WETH",
@@ -44,14 +44,98 @@ test("normalizeRailDag preserves swap min_amount_out when token_out is empty wit
   assert.ok(swapNode);
   assert.equal(swapNode.tokenIn, "0.1397 WBTC");
   assert.equal(swapNode.tokenOut, null);
-  assert.equal(swapNode.minAmountOut, "min 5.0000 ETH");
+  assert.equal(swapNode.minAmountOut, "min 5.000000203156720707 ETH");
+  assert.equal(swapNode.minAmountOutRaw, "5000000203156720707");
+  assert.equal(swapNode.minAmountOutAsset, "1:native");
 });
 
-test("normalizeRailDag does not duplicate route-filled swap min_amount_out into tokenOut", () => {
+test("normalizeRailDag formats canonical 4-chain assets accurately and falls back to raw for unknown ERC-20s", () => {
+  const arbUsdc = "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831";
+  const unknownErc20 = "42161:0x1111111111111111111111111111111111111111";
+  const opUsdt = "10:0x94b008aA00579c1307B0EF2c499aD98a8ce58e58";
+  const wrongChainArbUsdc = "1:0xaf88d065e77c8cC2239327C5EDb3A432268e5831";
+  const dag = normalizeRailDag({
+    plan_id: "0xassets",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "swap.arb_usdc",
+          kind: "convex_swap",
+          chain: "arbitrum",
+          wave: 0,
+          stage: "transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          min_amount_out: { asset: arbUsdc, amount_raw: "2900000000", display: "min_out 2900000000" },
+        },
+        {
+          idx: 1,
+          label: "swap.unknown_erc20",
+          kind: "convex_swap",
+          chain: "arbitrum",
+          wave: 0,
+          stage: "transaction",
+          state: "ready",
+          token_in: [{ asset: unknownErc20, amount_raw: "4200000", display: "in 4200000" }],
+          token_out: [],
+          min_amount_out: { asset: unknownErc20, amount_raw: "2900000000", display: "min_out 2900000000" },
+        },
+        {
+          idx: 2,
+          label: "swap.op_usdt",
+          kind: "convex_swap",
+          chain: "optimism",
+          wave: 0,
+          stage: "transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          min_amount_out: { asset: opUsdt, amount_raw: "1500250000", display: "min_out 1500250000" },
+        },
+        {
+          idx: 3,
+          label: "swap.wrong_chain_address",
+          kind: "convex_swap",
+          chain: "mainnet",
+          wave: 0,
+          stage: "transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          min_amount_out: { asset: wrongChainArbUsdc, amount_raw: "2900000000", display: "min_out 2900000000" },
+        },
+      ],
+      edges: [],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+
+  assert.ok(dag);
+  assert.equal(dag.nodes[0]?.minAmountOut, "min 2,900 USDC");
+  assert.equal(dag.nodes[0]?.minAmountOutRaw, "2900000000");
+  assert.equal(dag.nodes[0]?.minAmountOutAsset, arbUsdc);
+  assert.equal(dag.nodes[0]?.tokenOut, null);
+
+  assert.equal(dag.nodes[1]?.tokenIn, "4200000 raw 0x1111…1111");
+  assert.equal(dag.nodes[1]?.minAmountOut, "min 2900000000 raw 0x1111…1111");
+  assert.equal(dag.nodes[1]?.minAmountOutRaw, "2900000000");
+  assert.equal(dag.nodes[1]?.minAmountOutAsset, unknownErc20);
+  assert.equal(dag.nodes[1]?.tokenOut, null);
+
+  assert.equal(dag.nodes[2]?.minAmountOut, "min 1,500.25 USDT");
+  assert.equal(dag.nodes[3]?.minAmountOut, "min 2900000000 raw 0xaf88…5831");
+});
+
+test("normalizeRailDag never fabricates swap tokenOut from single or split downstream outgoing edges", () => {
   const usdc = "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
   const weth = "8453:0x4200000000000000000000000000000000000006";
   const dag = normalizeRailDag({
-    plan_id: "0xroutefill",
+    plan_id: "0xroutefill-split",
     base_currency: "USDC",
     async_strategy: "parallel_pre_async",
     dag: {
@@ -70,9 +154,86 @@ test("normalizeRailDag does not duplicate route-filled swap min_amount_out into 
         },
         {
           idx: 1,
-          label: "deposit.consumer",
+          label: "deposit.consumer_a",
           kind: "deposit",
           chain: "base",
+          wave: 0,
+          stage: "transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          min_amount_out: null,
+        },
+        {
+          idx: 2,
+          label: "deposit.consumer_b",
+          kind: "deposit",
+          chain: "base",
+          wave: 0,
+          stage: "transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          min_amount_out: null,
+        },
+      ],
+      edges: [
+        {
+          from: 0,
+          to: 1,
+          kind: "token_flow",
+          asset: usdc,
+          amount_raw: "1000000000",
+        },
+        {
+          from: 0,
+          to: 2,
+          kind: "token_flow",
+          asset: usdc,
+          amount_raw: "1900000000",
+        },
+      ],
+      atomic_bundles: [],
+      async_boundaries: [],
+    },
+  });
+
+  assert.ok(dag, "expected normalized RailDagData");
+  const swapNode = dag.nodes[0];
+  assert.ok(swapNode);
+  assert.equal(swapNode.tokenOut, null);
+  assert.equal(swapNode.minAmountOut, "min 2,900 USDC");
+  assert.equal(swapNode.minAmountOutRaw, "2900000000");
+  assert.equal(swapNode.minAmountOutAsset, usdc);
+  assert.equal(dag.nodes[1]?.tokenIn, "1,000.00 USDC");
+  assert.equal(dag.nodes[2]?.tokenIn, "1,900.00 USDC");
+});
+
+test("normalizeRailDag keeps outgoingEdge fallback for nodes without min_amount_out", () => {
+  const usdc = "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831";
+  const dag = normalizeRailDag({
+    plan_id: "0xwithdraw-edge",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: {
+      nodes: [
+        {
+          idx: 0,
+          label: "withdraw.aave_usdc",
+          kind: "withdraw",
+          chain: "arbitrum",
+          wave: 0,
+          stage: "transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          min_amount_out: null,
+        },
+        {
+          idx: 1,
+          label: "deposit.vault",
+          kind: "deposit",
+          chain: "arbitrum",
           wave: 0,
           stage: "transaction",
           state: "ready",
@@ -95,14 +256,22 @@ test("normalizeRailDag does not duplicate route-filled swap min_amount_out into 
     },
   });
 
-  assert.ok(dag, "expected normalized RailDagData");
-  const swapNode = dag.nodes[0];
-  assert.ok(swapNode);
-  assert.equal(swapNode.tokenOut, null);
-  assert.equal(swapNode.minAmountOut, "min 2,900.00 USDC");
+  assert.ok(dag);
+  assert.equal(dag.nodes[0]?.minAmountOut, null);
+  assert.equal(dag.nodes[0]?.minAmountOutRaw, null);
+  assert.equal(dag.nodes[0]?.minAmountOutAsset, null);
+  assert.equal(dag.nodes[0]?.tokenOut, "2,900.00 USDC");
 });
 
-test("normalizeRailDag preserves both distinct tokenOut and minAmountOut plus tiny and display-only floors", () => {
+test("normalizeRailDag preserves distinct tokenOut and minAmountOut, tiny, display-only, and full-width 2^128 floors", () => {
+  const twoTo128 = "340282366920938463463374607431768211456";
+  assert.equal(
+    formatExactDecimalWithGrouping(twoTo128, 18),
+    "340,282,366,920,938,463,463.374607431768211456",
+  );
+  assert.equal(formatExactDecimalWithGrouping("2900000000", 6), "2,900");
+  assert.equal(formatExactDecimalWithGrouping("5000000203156720707", 18), "5.000000203156720707");
+
   const dag = normalizeRailDag({
     plan_id: "0xfloors",
     base_currency: "WETH",
@@ -145,6 +314,18 @@ test("normalizeRailDag preserves both distinct tokenOut and minAmountOut plus ti
           token_out: [],
           min_amount_out: { asset: "1:native", amount_raw: "", display: "5.00 ETH" },
         },
+        {
+          idx: 3,
+          label: "swap.u128_floor",
+          kind: "convex_swap",
+          chain: "mainnet",
+          wave: 0,
+          stage: "transaction",
+          state: "ready",
+          token_in: [],
+          token_out: [],
+          min_amount_out: { asset: "1:native", amount_raw: twoTo128, display: `min_out ${twoTo128}` },
+        },
       ],
       edges: [],
       atomic_bundles: [],
@@ -154,8 +335,22 @@ test("normalizeRailDag preserves both distinct tokenOut and minAmountOut plus ti
 
   assert.ok(dag);
   assert.equal(dag.nodes[0]?.tokenOut, "5.0212 ETH");
-  assert.equal(dag.nodes[0]?.minAmountOut, "min 5.0000 ETH");
+  assert.equal(dag.nodes[0]?.minAmountOut, "min 5.000000203156720707 ETH");
+  assert.equal(dag.nodes[0]?.minAmountOutRaw, "5000000203156720707");
+  assert.equal(dag.nodes[0]?.minAmountOutAsset, "1:native");
+
   assert.equal(dag.nodes[1]?.tokenOut, null);
   assert.equal(dag.nodes[1]?.minAmountOut, "min 0.0000003587114085 ETH");
+
   assert.equal(dag.nodes[2]?.minAmountOut, "min 5.00 ETH");
+  assert.equal(dag.nodes[2]?.minAmountOutRaw, null);
+  assert.equal(dag.nodes[2]?.minAmountOutAsset, "1:native");
+
+  assert.equal(dag.nodes[3]?.tokenOut, null);
+  assert.equal(
+    dag.nodes[3]?.minAmountOut,
+    "min 340,282,366,920,938,463,463.374607431768211456 ETH",
+  );
+  assert.equal(dag.nodes[3]?.minAmountOutRaw, twoTo128);
+  assert.equal(dag.nodes[3]?.minAmountOutAsset, "1:native");
 });
