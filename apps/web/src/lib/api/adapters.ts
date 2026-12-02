@@ -170,8 +170,14 @@ function assetLabelFromId(assetId: string): { symbol: string; decimals: number }
   ) {
     return { symbol: "USDC", decimals: 6 };
   }
-  if (lower.includes("c1cba3fcea344f92d9239c08c0568f6f2f0ee452")) {
+  if (
+    lower.includes("c1cba3fcea344f92d9239c08c0568f6f2f0ee452") ||
+    lower.includes("7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0")
+  ) {
     return { symbol: "wstETH", decimals: 18 };
+  }
+  if (lower.includes("2260fac5e5542a773aa44fbcfedf7c193bc2c599")) {
+    return { symbol: "WBTC", decimals: 8 };
   }
   if (lower.includes("e00bd3df25fb187d6abbb620b3dfd19839947b81")) {
     return { symbol: "PT-mooAeroCLM", decimals: 18 };
@@ -270,6 +276,26 @@ function formatFlowList(list: unknown[]): string | null {
     })
     .filter((p): p is string => p !== null);
   return parts.length > 0 ? parts.join(" + ") : null;
+}
+
+function formatMinFlowItem(item: unknown): string | null {
+  const t = asRec(item);
+  if (!t) return null;
+  const asset = strVal(t.asset);
+  const meta = assetLabelFromId(asset);
+  const amountRaw = strVal(t.amount_raw).trim();
+  if (amountRaw) {
+    const dec = scaleRawToDecimalString(amountRaw, meta.decimals);
+    const n = Number(dec);
+    const qty =
+      Number.isFinite(n) && n > 0 && n < 0.0001
+        ? dec
+        : formatTokenQtyFromRaw(amountRaw, meta.decimals);
+    return `min ${qty} ${meta.symbol}`;
+  }
+  const display = strVal(t.display).trim();
+  if (!display) return null;
+  return /^min(\b|_)/i.test(display) ? display : `min ${display}`;
 }
 
 export function normalizeRailDag(
@@ -423,9 +449,16 @@ export function normalizeRailDag(
     const tokenIn =
       formatFlowList(asArr(rec.token_in)) ??
       (incomingEdge?.asset ? formatFlowList([incomingEdge]) : null);
+    const minAmountOut = formatMinFlowItem(rec.min_amount_out);
+    const minOutRec = asRec(rec.min_amount_out);
+    const outgoingDuplicatesMin =
+      minOutRec !== null &&
+      outgoingEdge !== null &&
+      strVal(outgoingEdge.asset) === strVal(minOutRec.asset) &&
+      strVal(outgoingEdge.amount_raw) === strVal(minOutRec.amount_raw);
     const tokenOut =
       formatFlowList(asArr(rec.token_out)) ??
-      (outgoingEdge?.asset ? formatFlowList([outgoingEdge]) : null);
+      (outgoingEdge?.asset && !outgoingDuplicatesMin ? formatFlowList([outgoingEdge]) : null);
 
     const valRaw = outgoingEdge?.base_value_raw ?? incomingEdge?.base_value_raw;
     const valueBase = normalizeBaseCurrencyDecimal(valRaw);
@@ -443,6 +476,7 @@ export function normalizeRailDag(
       status,
       tokenIn,
       tokenOut,
+      minAmountOut,
       valueBase,
       baseCurrency,
       x,

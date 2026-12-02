@@ -209,7 +209,7 @@ hpm check --strict examples/02-aerodrome-cl-autocompound.hcl \
   --var gas_cost_usdc=0.45 --var swap_fee_bps=25
 hpm plan examples/11-multichain-cctp-treasury-bridge.hcl
 
-# Advanced: 4-chain institutional ladder (9 AsyncBoundary checkpoints default, 10 highest_apy, 11 per_position; Base Uni v4 pool_id bound in IR) and Mainnet ETH/WBTC 5 bps (fee=500) Uni v4 3-hop MetaMorpho deleverage (min_amount_out bound in IR)
+# Advanced: 4-chain institutional ladder (9 AsyncBoundary checkpoints default, 10 highest_apy, 11 per_position; Base Uni v4 pool_id bound in IR) and Mainnet ETH/WBTC 5 bps (fee=500) Uni v4 4-hop MetaMorpho deleverage (`withdraw -> swap WBTC->ETH -> WETH9 wrap -> repay`, exact-size quote + `min_amount_out` bound in IR)
 hpm plan examples/13-multichain-4chain-institutional-treasury.hcl
 hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
   --var observed_health_bps=15000

@@ -640,11 +640,7 @@ fn build_swap_leg_vertex(
             amount_raw: leg_in.to_string(),
             display: format!("in {leg_in}"),
         }],
-        token_out: smallvec![TokenAmountDto {
-            asset: leg.token_out,
-            amount_raw: leg_min_out.to_string(),
-            display: format!("min_out {leg_min_out}"),
-        }],
+        token_out: SmallVec::new(),
         min_amount_out: Some(TokenAmountDto {
             asset: leg.token_out,
             amount_raw: format!("{leg_min_out}"),
@@ -906,6 +902,30 @@ mod tests {
                 amount: 1_500,
                 requires_zero_reset: false,
             }
+        );
+
+        // SwapLegSpec carries only `min_out` (no distinct expected output): `token_out` MUST stay
+        // empty and `min_amount_out` MUST carry the floor without duplicating into `token_out`.
+        let first_swap_idx = report
+            .filled
+            .first()
+            .and_then(|r| r.swap_nodes.first())
+            .copied()
+            .ok_or_else(|| FlowGraphError::InvalidInput("missing first swap node".to_owned()))?;
+        let Some(first_swap_v) = arena.get(first_swap_idx) else {
+            return Err(FlowGraphError::InvalidNode(
+                first_swap_idx,
+                arena.node_count(),
+            ));
+        };
+        assert!(first_swap_v.token_out.is_empty());
+        assert_eq!(
+            first_swap_v.min_amount_out,
+            Some(TokenAmountDto {
+                asset: usdc,
+                amount_raw: "2900".to_owned(),
+                display: "min_out 2900".to_owned(),
+            })
         );
 
         // Balance checks: USDC = 500 pre + 1500 min_out = 2000; wstETH = 0 pre + 880 = 880

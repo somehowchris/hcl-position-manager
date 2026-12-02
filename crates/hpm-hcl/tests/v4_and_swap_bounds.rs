@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use alloy_primitives::{Address, B256, U256, address, b256};
-use hpm_domain::{Chain, DiagCode, ProtocolId};
+use hpm_domain::{AssetId, Chain, DiagCode, ProtocolId};
 use hpm_execution_ir::IrOp;
 use hpm_hcl::{CompileMode, CompileOptions, compile_str};
 use hpm_registry::ContractRegistry;
@@ -576,6 +576,65 @@ fn example_14_binds_mainnet_univ4_pool_id_into_ir_and_mutates_program_id() -> Re
     )
 }
 
+const EX14_EMERGENCY_LABELS: [&str; 4] = [
+    "withdraw.emergency_withdraw_morpho_wbtc",
+    "swap.emergency_swap_wbtc_to_eth",
+    "deposit.emergency_wrap_eth_to_weth",
+    "repay.emergency_repay_aave_weth",
+];
+
+fn assert_example_14_4hop_chain(prog: &hpm_hcl::CompiledProgram) -> Result<(), String> {
+    let mut node_ids = BTreeMap::new();
+    for node in prog.ir.graph.nodes() {
+        if EX14_EMERGENCY_LABELS.contains(&node.label.as_str()) {
+            node_ids.insert(node.label.as_str(), node.id);
+        }
+    }
+    for label in EX14_EMERGENCY_LABELS {
+        if !node_ids.contains_key(label) {
+            return Err(format!(
+                "missing 4-hop emergency deleverage node `{label}` in Example 14"
+            ));
+        }
+    }
+    let edges = [
+        (
+            "withdraw.emergency_withdraw_morpho_wbtc",
+            "swap.emergency_swap_wbtc_to_eth",
+        ),
+        (
+            "swap.emergency_swap_wbtc_to_eth",
+            "deposit.emergency_wrap_eth_to_weth",
+        ),
+        (
+            "deposit.emergency_wrap_eth_to_weth",
+            "repay.emergency_repay_aave_weth",
+        ),
+    ];
+    for (from_label, to_label) in edges {
+        let from_id = node_ids
+            .get(from_label)
+            .copied()
+            .ok_or_else(|| format!("missing node `{from_label}`"))?;
+        let to_id = node_ids
+            .get(to_label)
+            .copied()
+            .ok_or_else(|| format!("missing node `{to_label}`"))?;
+        if !prog
+            .ir
+            .graph
+            .edges()
+            .iter()
+            .any(|e| e.from == from_id && e.to == to_id)
+        {
+            return Err(format!(
+                "missing explicit runtime-binding edge `{from_label}` -> `{to_label}` in Example 14"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn example_14_binds_emergency_swap_min_amount_out_into_ir_and_program_id() -> Result<(), String> {
     let rel_path = "examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl";
@@ -587,36 +646,70 @@ fn example_14_binds_emergency_swap_min_amount_out_into_ir_and_program_id() -> Re
     let mut emerg_bindings = BTreeMap::new();
     emerg_bindings.insert(String::from("observed_health_bps"), String::from("15000"));
     let emerg_prog = compile_real_example(rel_path, &src, &registry, emerg_bindings)?;
+    assert_example_14_4hop_chain(&emerg_prog)?;
 
     let expected_min_out = U256::from(5_000_000_203_156_720_707u128);
-    let five_weth = U256::from(5_000_000_000_000_000_000u128);
-    let emerg_min_out = emerg_prog
+    let five_eth = U256::from(5_000_000_000_000_000_000u128);
+    let (emerg_asset_out, emerg_min_out) = emerg_prog
         .ir
         .graph
         .nodes()
         .iter()
         .find_map(|n| match &n.op {
-            IrOp::Swap { min_amount_out, .. } if n.label == "swap.emergency_swap_wbtc_to_weth" => {
-                Some(*min_amount_out)
+            IrOp::Swap {
+                asset_out,
+                min_amount_out,
+                ..
+            } if n.label == "swap.emergency_swap_wbtc_to_eth" => {
+                Some((*asset_out, *min_amount_out))
             }
             _ => None,
         })
         .ok_or_else(|| {
-            String::from("missing IrOp::Swap `swap.emergency_swap_wbtc_to_weth` in Example 14")
+            String::from("missing IrOp::Swap `swap.emergency_swap_wbtc_to_eth` in Example 14")
         })?;
-    if emerg_min_out != Some(expected_min_out) || expected_min_out < five_weth {
+    if emerg_asset_out != AssetId::native(Chain::EthereumMainnet) {
         return Err(format!(
-            "expected swap.emergency_swap_wbtc_to_weth min_amount_out == Some({expected_min_out}), got {emerg_min_out:?}"
+            "expected swap.emergency_swap_wbtc_to_eth asset_out == native ETH, got {emerg_asset_out}"
+        ));
+    }
+    if emerg_min_out != Some(expected_min_out) || expected_min_out < five_eth {
+        return Err(format!(
+            "expected swap.emergency_swap_wbtc_to_eth min_amount_out == Some({expected_min_out}), got {emerg_min_out:?}"
         ));
     }
 
-    // Mutating `emergency_swap_fee_and_impact_bps` inside the pinned 13,965,668-sat envelope
-    // MUST mutate `min_amount_out` AND `program_id`.
-    let mut alt_bindings = BTreeMap::new();
-    alt_bindings.insert(String::from("observed_health_bps"), String::from("15000"));
-    alt_bindings.insert(
+    // Mutating `emergency_swap_fee_and_impact_bps` from 20 -> 15 shrinks the withdrawal size from
+    // 13,965,668 -> 13,958,654 sats: WITHOUT an exact-size operator quote it MUST fail closed!
+    let mut alt_no_quote = BTreeMap::new();
+    alt_no_quote.insert(String::from("observed_health_bps"), String::from("15000"));
+    alt_no_quote.insert(
         String::from("emergency_swap_fee_and_impact_bps"),
         String::from("15"),
+    );
+    let alt_unverified = compile_real_example(rel_path, &src, &registry, alt_no_quote.clone())?;
+    if alt_unverified
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .any(|n| n.label == "swap.emergency_swap_wbtc_to_eth")
+    {
+        return Err(String::from(
+            "shrinking withdrawal below exact pinned 13,965,668 sats without exact-size quote MUST fail closed",
+        ));
+    }
+
+    // Supplying an exact-size operator quote for 13,958,654 sats emits the 4-hop DAG with a
+    // distinct `min_amount_out` AND distinct `program_id`.
+    let mut alt_bindings = alt_no_quote;
+    alt_bindings.insert(
+        String::from("verified_swap_quote_wbtc_sats"),
+        String::from("13958654"),
+    );
+    alt_bindings.insert(
+        String::from("verified_swap_quote_eth"),
+        String::from("5.02"),
     );
     let alt_prog = compile_real_example(rel_path, &src, &registry, alt_bindings)?;
     let alt_min_out = alt_prog
@@ -625,25 +718,19 @@ fn example_14_binds_emergency_swap_min_amount_out_into_ir_and_program_id() -> Re
         .nodes()
         .iter()
         .find_map(|n| match &n.op {
-            IrOp::Swap { min_amount_out, .. } if n.label == "swap.emergency_swap_wbtc_to_weth" => {
+            IrOp::Swap { min_amount_out, .. } if n.label == "swap.emergency_swap_wbtc_to_eth" => {
                 Some(*min_amount_out)
             }
             _ => None,
         })
         .ok_or_else(|| {
-            String::from("missing IrOp::Swap `swap.emergency_swap_wbtc_to_weth` in alt-fee plan")
+            String::from("missing IrOp::Swap `swap.emergency_swap_wbtc_to_eth` in alt-fee plan")
         })?;
-    if alt_min_out == emerg_min_out {
+    if alt_min_out == emerg_min_out || alt_prog.program_id == emerg_prog.program_id {
         return Err(format!(
-            "changing emergency_swap_fee_and_impact_bps MUST mutate min_amount_out (both were {alt_min_out:?})"
+            "changing emergency_swap_fee_and_impact_bps MUST mutate min_amount_out & program_id (alt={alt_min_out:?})"
         ));
     }
-    if alt_prog.program_id == emerg_prog.program_id {
-        return Err(String::from(
-            "changing emergency_swap_fee_and_impact_bps MUST mutate program_id",
-        ));
-    }
-
     Ok(())
 }
 
@@ -980,84 +1067,320 @@ swap "s2" {
     Ok(())
 }
 
+fn build_repay_wrap_shares_src(repay_amount_expr: &str) -> String {
+    format!(
+        r#"
+workspace "repay_wrap_shares_test" {{
+  schema_version = "1.0.0"
+  base_currency  = asset.weth_mainnet
+  owner          = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+  mandate        = risk_mandate.default
+}}
+
+risk_mandate "default" {{
+  chains           = ["mainnet"]
+  protocols        = ["weth", "aave_v3", "uniswap_v4"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(100)
+}}
+
+asset "eth_mainnet" {{
+  chain    = "mainnet"
+  native   = true
+  decimals = 18
+  symbol   = "ETH"
+}}
+
+asset "weth_mainnet" {{
+  chain    = "mainnet"
+  address  = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+  decimals = 18
+  symbol   = "WETH"
+}}
+
+asset "usdc_mainnet" {{
+  chain    = "mainnet"
+  address  = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+  decimals = 6
+  symbol   = "USDC"
+}}
+
+asset "univ4_posm_mainnet" {{
+  chain            = "mainnet"
+  address          = "0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e"
+  decimals         = 0
+  symbol           = "UNI-V4-POSM"
+  receipt_standard = "erc721"
+}}
+
+position "weth_wrap" {{
+  chain            = "mainnet"
+  protocol         = "weth"
+  receipt_standard = "erc20"
+  receipt_asset    = asset.weth_mainnet
+  pool_address     = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+  base_currency    = asset.eth_mainnet
+  layer_kind       = "wrapped_native"
+}}
+
+position "usdc_vault" {{
+  chain            = "mainnet"
+  protocol         = "weth"
+  receipt_standard = "erc20"
+  receipt_asset    = asset.usdc_mainnet
+  pool_address     = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+  base_currency    = asset.usdc_mainnet
+  layer_kind       = "wrapped_native"
+}}
+
+position "v4_nft" {{
+  chain            = "mainnet"
+  protocol         = "uniswap_v4"
+  receipt_standard = "erc721"
+  receipt_asset    = asset.univ4_posm_mainnet
+  pool_address     = "0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e"
+  base_currency    = asset.eth_mainnet
+  layer_kind       = "clmm_lp_nft"
+}}
+
+deposit "wrap_eth" {{
+  position = position.weth_wrap
+  chain    = "mainnet"
+  protocol = "weth"
+  asset    = asset.eth_mainnet
+  amount   = units("1", asset.eth_mainnet)
+}}
+
+deposit "mint_wrong_share" {{
+  position = position.usdc_vault
+  chain    = "mainnet"
+  protocol = "weth"
+  asset    = asset.usdc_mainnet
+  amount   = units("10", asset.usdc_mainnet)
+}}
+
+deposit "mint_nft" {{
+  position = position.v4_nft
+  chain    = "mainnet"
+  protocol = "uniswap_v4"
+  asset    = asset.eth_mainnet
+  amount   = units("1", asset.eth_mainnet)
+}}
+
+repay "repay_weth" {{
+  protocol = "aave_v3"
+  market   = address("0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2")
+  chain    = "mainnet"
+  asset    = asset.weth_mainnet
+  amount   = {repay_amount_expr}
+}}
+"#
+    )
+}
+
 #[test]
-fn example_14_scopes_pinned_quoter_envelope_and_gates_oversized_deleverage() -> Result<(), String> {
+fn repay_accepts_matching_erc20_wrap_shares_and_rejects_mismatched_shares_and_erc721_nft()
+-> Result<(), String> {
+    let opts = CompileOptions {
+        mode: CompileMode::Plan,
+        ..CompileOptions::default()
+    };
+
+    // 1. Matching fungible ERC-20 wrap shares (`Shares<asset.weth_mainnet>`) compile and wire edge!
+    let ok_src = build_repay_wrap_shares_src("deposit.wrap_eth.outputs.receipt_shares");
+    let ok_out = compile_str("repay_ok_wrap.hcl", &ok_src, None, &opts);
+    if ok_out.diagnostics.has_errors() {
+        return Err(format!(
+            "repay with matching WETH9 wrap receipt_shares failed: {:?}",
+            ok_out.diagnostics.diagnostics
+        ));
+    }
+    let ok_prog = ok_out
+        .program
+        .ok_or_else(|| String::from("expected compiled program for matching WETH9 wrap repay"))?;
+    let wrap_id = ok_prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == "deposit.wrap_eth")
+        .map(|n| n.id)
+        .ok_or_else(|| String::from("missing deposit.wrap_eth"))?;
+    let repay_id = ok_prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|n| n.label == "repay.repay_weth")
+        .map(|n| n.id)
+        .ok_or_else(|| String::from("missing repay.repay_weth"))?;
+    if !ok_prog
+        .ir
+        .graph
+        .edges()
+        .iter()
+        .any(|e| e.from == wrap_id && e.to == repay_id)
+    {
+        return Err(String::from(
+            "expected DataFlow edge from deposit.wrap_eth -> repay.repay_weth",
+        ));
+    }
+
+    // 2. Wrong-asset `Shares` (`Shares<asset.usdc_mainnet>`) MUST fail with E3020!
+    let wrong_src = build_repay_wrap_shares_src("deposit.mint_wrong_share.outputs.receipt_shares");
+    let wrong_out = compile_str("repay_wrong_share.hcl", &wrong_src, None, &opts);
+    if !wrong_out
+        .diagnostics
+        .diagnostics
+        .iter()
+        .any(|d| d.code == DiagCode::E3020)
+    {
+        return Err(format!(
+            "expected E3020 for wrong-asset Shares on repay.amount, got {:?}",
+            wrong_out.diagnostics.diagnostics
+        ));
+    }
+
+    // 3. ERC-721 `ReceiptNft` MUST still fail closed (E3004)!
+    let nft_src = build_repay_wrap_shares_src("deposit.mint_nft.outputs.receipt_shares");
+    let nft_out = compile_str("repay_nft.hcl", &nft_src, None, &opts);
+    if !nft_out.diagnostics.has_errors()
+        || !nft_out
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E3004)
+    {
+        return Err(format!(
+            "expected E3004 error for ERC-721 ReceiptNft on repay.amount, got {:?}",
+            nft_out.diagnostics.diagnostics
+        ));
+    }
+
+    Ok(())
+}
+
+fn ex14_emergency_node_count(prog: &hpm_hcl::CompiledProgram) -> usize {
+    prog.ir
+        .graph
+        .nodes()
+        .iter()
+        .filter(|n| EX14_EMERGENCY_LABELS.contains(&n.label.as_str()))
+        .count()
+}
+
+fn bindings_from(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (String::from(*k), String::from(*v)))
+        .collect()
+}
+
+struct Ex14QuoteCase<'a> {
+    label: &'a str,
+    vars: &'a [(&'a str, &'a str)],
+    expected_nodes: usize,
+}
+
+#[test]
+fn example_14_enforces_exact_size_quoter_matching_and_4hop_deleverage() -> Result<(), String> {
     let rel_path = "examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl";
     let registry = load_contract_registry()?;
     let full_path = repo_root().join(rel_path);
     let src = std::fs::read_to_string(&full_path)
         .map_err(|err| format!("failed to read {}: {err}", full_path.display()))?;
 
-    let has_emergency_swap = |prog: &hpm_hcl::CompiledProgram| {
-        prog.ir
-            .graph
-            .nodes()
-            .iter()
-            .any(|n| n.label == "swap.emergency_swap_wbtc_to_weth")
-    };
+    let cases = [
+        Ex14QuoteCase {
+            label: "default exact 13,965,668-sat breach",
+            vars: &[("observed_health_bps", "15000")],
+            expected_nodes: 4,
+        },
+        Ex14QuoteCase {
+            label: "2-sat breach without quote (zero proportional scaling)",
+            vars: &[
+                ("observed_health_bps", "15000"),
+                ("active_debt_weth", "0.000002"),
+            ],
+            expected_nodes: 0,
+        },
+        Ex14QuoteCase {
+            label: "2-sat breach with insufficient live v4 quote",
+            vars: &[
+                ("observed_health_bps", "15000"),
+                ("active_debt_weth", "0.000002"),
+                ("verified_swap_quote_wbtc_sats", "2"),
+                ("verified_swap_quote_eth", "0.000000359790780843"),
+            ],
+            expected_nodes: 0,
+        },
+        Ex14QuoteCase {
+            label: "oversized breach without quote",
+            vars: &[
+                ("observed_health_bps", "15000"),
+                ("active_debt_weth", "1600"),
+                ("morpho_wbtc_deposited_sats", "1200000000"),
+            ],
+            expected_nodes: 0,
+        },
+        Ex14QuoteCase {
+            label: "oversized breach with insufficient live quote (399.519 ETH)",
+            vars: &[
+                ("observed_health_bps", "15000"),
+                ("active_debt_weth", "1600"),
+                ("morpho_wbtc_deposited_sats", "1200000000"),
+                ("verified_swap_quote_wbtc_sats", "1117253395"),
+                ("verified_swap_quote_eth", "399.519590237857559668"),
+            ],
+            expected_nodes: 0,
+        },
+        Ex14QuoteCase {
+            label: "oversized breach 1 wei below exact clearing quote",
+            vars: &[
+                ("observed_health_bps", "15000"),
+                ("active_debt_weth", "1600"),
+                ("morpho_wbtc_deposited_sats", "1200000000"),
+                ("verified_swap_quote_wbtc_sats", "1117253395"),
+                ("verified_swap_quote_eth", "401.203610974525135875"),
+            ],
+            expected_nodes: 0,
+        },
+        Ex14QuoteCase {
+            label: "oversized breach with mismatched quote size (1117253396 != 1117253395)",
+            vars: &[
+                ("observed_health_bps", "15000"),
+                ("active_debt_weth", "1600"),
+                ("morpho_wbtc_deposited_sats", "1200000000"),
+                ("verified_swap_quote_wbtc_sats", "1117253396"),
+                ("verified_swap_quote_eth", "401.203610974525135876"),
+            ],
+            expected_nodes: 0,
+        },
+        Ex14QuoteCase {
+            label: "oversized breach with exact-size clearing quote (1117253395 sats)",
+            vars: &[
+                ("observed_health_bps", "15000"),
+                ("active_debt_weth", "1600"),
+                ("morpho_wbtc_deposited_sats", "1200000000"),
+                ("verified_swap_quote_wbtc_sats", "1117253395"),
+                ("verified_swap_quote_eth", "401.203610974525135876"),
+            ],
+            expected_nodes: 4,
+        },
+    ];
 
-    // 1. Default breach (13,965,668 sats <= pinned envelope) emits 3-hop emergency DAG.
-    let mut small_bindings = BTreeMap::new();
-    small_bindings.insert(String::from("observed_health_bps"), String::from("15000"));
-    let small_prog = compile_real_example(rel_path, &src, &registry, small_bindings)?;
-    if !has_emergency_swap(&small_prog) {
-        return Err(String::from(
-            "expected default breach inside 13,965,668-sat envelope to emit emergency swap",
-        ));
-    }
-
-    // 2. Oversized breach (1,117,253,395 sats > 13,965,668) WITHOUT live quote MUST emit 0 emergency swap actions!
-    let mut large_bindings = BTreeMap::new();
-    large_bindings.insert(String::from("observed_health_bps"), String::from("15000"));
-    large_bindings.insert(String::from("active_debt_weth"), String::from("1600"));
-    large_bindings.insert(
-        String::from("morpho_wbtc_deposited_sats"),
-        String::from("1200000000"),
-    );
-    let large_no_quote = compile_real_example(rel_path, &src, &registry, large_bindings.clone())?;
-    if has_emergency_swap(&large_no_quote) {
-        return Err(String::from(
-            "oversized breach without live size-specific quote MUST NOT emit emergency swap",
-        ));
-    }
-
-    // 3. Oversized breach WITH live block-26539244 quote that fails to clear floor (399.51959... WETH gross)
-    //    MUST STILL emit 0 emergency swap actions!
-    let mut insufficient_quote = large_bindings.clone();
-    insufficient_quote.insert(
-        String::from("verified_swap_quote_wbtc_sats"),
-        String::from("1117253395"),
-    );
-    insufficient_quote.insert(
-        String::from("verified_swap_quote_weth"),
-        String::from("399.519590237857559668"),
-    );
-    let large_insuff = compile_real_example(rel_path, &src, &registry, insufficient_quote)?;
-    if has_emergency_swap(&large_insuff) {
-        return Err(String::from(
-            "oversized breach with insufficient live quote MUST NOT emit emergency swap",
-        ));
-    }
-
-    // 4. Oversized breach WITH sufficient live quote clearing post-slippage floor MUST emit 3-hop DAG!
-    let mut sufficient_quote = large_bindings;
-    sufficient_quote.insert(
-        String::from("emergency_swap_fee_and_impact_bps"),
-        String::from("150"),
-    );
-    sufficient_quote.insert(
-        String::from("verified_swap_quote_wbtc_sats"),
-        String::from("1200000000"),
-    );
-    sufficient_quote.insert(
-        String::from("verified_swap_quote_weth"),
-        String::from("430"),
-    );
-    let large_ok = compile_real_example(rel_path, &src, &registry, sufficient_quote)?;
-    if !has_emergency_swap(&large_ok) {
-        return Err(String::from(
-            "oversized breach with sufficient size-specific quote MUST emit emergency swap",
-        ));
+    for case in cases {
+        let prog = compile_real_example(rel_path, &src, &registry, bindings_from(case.vars))?;
+        let got = ex14_emergency_node_count(&prog);
+        if got != case.expected_nodes {
+            return Err(format!(
+                "case `{}`: expected {} emergency nodes, got {got}",
+                case.label, case.expected_nodes
+            ));
+        }
+        if case.expected_nodes == 4 {
+            assert_example_14_4hop_chain(&prog)?;
+        }
     }
 
     Ok(())

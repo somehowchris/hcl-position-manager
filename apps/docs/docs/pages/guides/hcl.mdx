@@ -175,7 +175,7 @@ Key strategy mechanics verified across the intermediate and advanced tiers:
 
 - **Example `09` (Arbitrum Pendle barbell)**: models the live-verified `PT → SY → sUSDai` (`SY.getTokensOut()`) → `USDai` (`SY.assetInfo()` accounting asset) → `USDC` redemption chain via `susdai_to_usdai_exit_bps` and `usdai_to_usdc_bps`, reporting peg-adjusted USDC portfolio APR (`blended_portfolio_apr_bps` / `blended_portfolio_loss_apr_bps`) and an 18-decimal WAD fixed-point roll APY with explicit overflow flags (`pt_roll_apy_wad_overflow`, `pt_roll_apy_wad_representable`).
 - **Examples `13` & `14` (Uniswap v4 `5 bps` pools, `fee = 500`, `500 ppm` / `0.05%`)**: bind each verified `bytes32` `pool_id` directly in `position`, threading it into `IrOp::Deposit`, `IrOp::Update`, `FlowNode.pool_id`, and the canonical `plan_id`.
-- **Example `14` (Mainnet ETH/WBTC delta-hedged desk)**: binds the exact `U256` emergency deleverage floor `min_amount_out` (`emergency_swap_fee_and_impact_bps` at `20 bps` + `30 bps` slippage) directly in `IrOp::Swap` and `FlowNode.min_amount_out`, scopes its pinned block-26539244 Quoter verification strictly to `<= 13,965,668` WBTC sats (requiring `verified_swap_quote_wbtc_sats` / `verified_swap_quote_weth` for larger withdrawals before emitting ready actions), and evaluates singularity-free WAD CLMM IL (`42` / `62 bps` at full range `[-887270, 887270]`).
+- **Example `14` (Mainnet ETH/WBTC delta-hedged desk)**: wires an explicit 4-hop single-batch emergency deleverage chain (`withdraw` MetaMorpho `gtWBTCc` → `swap` `WBTC → native ETH` with exact `U256` floor `swapped_eth_min_out` [`20 bps` fee/impact + `30 bps` slippage] bound directly in `IrOp::Swap` and `FlowNode.min_amount_out` → `deposit` `WETH9` wrap `ETH → WETH` → `repay` Aave v3 WETH), enforces strict exact-size Quoter verification (exact `13,965,668` WBTC sats at block 26539244 or exact-size `verified_swap_quote_wbtc_sats` / `verified_swap_quote_eth` with zero proportional scaling before emitting ready actions), and evaluates singularity-free WAD CLMM IL (`42` / `62 bps` at full range `[-887270, 887270]`).
 
 | Example | Tier | Chains | Protocols | Mode |
 | --- | --- | --- | --- | --- |
@@ -209,7 +209,7 @@ hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var eth_emode_verifi
 hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl --var usdai_to_usdc_bps=9900
 hpm plan examples/11-multichain-cctp-treasury-bridge.hcl
 
-# Advanced: 4-chain institutional ladder (9 AsyncBoundary checkpoints default, 10 highest_apy, 11 per_position) and Mainnet ETH/WBTC 3-hop MetaMorpho deleverage + full-range WAD IL
+# Advanced: 4-chain institutional ladder (9 AsyncBoundary checkpoints default, 10 highest_apy, 11 per_position) and Mainnet ETH/WBTC 4-hop MetaMorpho deleverage + full-range WAD IL
 hpm plan examples/12-arbitrum-curve-balancer-spectra-yield.hcl --var observed_unix_secs=1777593600
 hpm plan examples/13-multichain-4chain-institutional-treasury.hcl
 hpm plan examples/13-multichain-4chain-institutional-treasury.hcl --var compound_mode=highest_apy

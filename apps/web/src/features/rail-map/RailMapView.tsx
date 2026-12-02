@@ -643,7 +643,9 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       : "—";
 
   const tokenOutText = (node: RailNodeData): string =>
-    node.tokenOut ?? (node.stage === "RCPT" ? t("rails.balanceFloor") : t("rails.receiptPosition"));
+    node.tokenOut ??
+    node.minAmountOut ??
+    (node.stage === "RCPT" ? t("rails.balanceFloor") : t("rails.receiptPosition"));
   const tokenInText = (node: RailNodeData): string => node.tokenIn ?? t("rails.declaredFunding");
 
   const boundaryText = (ab: RailAsyncBoundaryData): string =>
@@ -652,6 +654,15 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   const inspectorRows: HairlineRow[] = [
     { id: "in", term: t("rails.inspector.input"), detail: tokenInText(selectedNode) },
     { id: "out", term: t("rails.inspector.output"), detail: tokenOutText(selectedNode) },
+    ...(selectedNode.minAmountOut
+      ? [
+          {
+            id: "min-out",
+            term: t("rails.inspector.minOutput"),
+            detail: <span data-ui-number="true">{selectedNode.minAmountOut}</span>,
+          },
+        ]
+      : []),
     {
       id: "value",
       term: t("rails.inspector.value"),
@@ -726,10 +737,12 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         const tokenHint = lowerKey.includes("output") || lowerKey.includes("minout")
           ? extractKnownToken(argLookup.get("outputtoken")) ??
             extractKnownToken(selectedNode.tokenOut) ??
+            extractKnownToken(selectedNode.minAmountOut) ??
             extractKnownToken(selectedNode.tokenIn)
           : extractKnownToken(argLookup.get("inputtoken")) ??
             extractKnownToken(selectedNode.tokenIn) ??
-            extractKnownToken(selectedNode.tokenOut);
+            extractKnownToken(selectedNode.tokenOut) ??
+            extractKnownToken(selectedNode.minAmountOut);
 
         const inferred =
           tokenHint ?? (trimmed.length >= 16 ? { symbol: "", decimals: 18 } : null);

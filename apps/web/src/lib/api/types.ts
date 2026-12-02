@@ -187,6 +187,8 @@ export interface RailNodeData {
   /** Token flow display (`12.5000 WETH`), `null` when the DTO carries no flow on that side. */
   readonly tokenIn: string | null;
   readonly tokenOut: string | null;
+  /** Enforced minimum output floor (`min 5.0000 ETH`), `null` when no swap floor is set. */
+  readonly minAmountOut?: string | null;
   /** Exact decimal base-currency value (`"42660.56"`), `null` when unpriced. */
   readonly valueBase: string | null;
   readonly baseCurrency: string;
