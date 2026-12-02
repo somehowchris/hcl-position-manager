@@ -181,24 +181,28 @@
   gap: clamp(1.15rem, 2.2vw, 1.75rem);
 }
 
-/* Boxy architectural ledger card for the Position Hierarchy treegrid. */
+/* Crisp plum-outlined architectural ledger frame for the Position Hierarchy treegrid. */
 .strata-claim-field {
   min-inline-size: 0;
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 24%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 52%, var(--rule));
   border-radius: .625rem;
   background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   overflow: hidden;
+}
+
+[data-scheme="dark"] .strata-claim-field {
+  border-color: color-mix(in oklch, var(--glacier) 38%, var(--rule));
 }
 
 .strata-claim-head {
   padding: .85rem 1.15rem .35rem;
   border-block-end: 1px solid var(--rule);
-  background: color-mix(in oklch, var(--well) 44%, var(--sheet));
+  background: var(--paper);
 }
 
 .strata-table-head {
-  background: color-mix(in oklch, var(--glacier) 10%, var(--well));
+  background: var(--paper);
 }
 
 .strata-table-foot {
@@ -208,17 +212,21 @@
 .strata-composition-legend {
   padding: .65rem 1.15rem;
   border-block-start: 1px solid var(--rule);
-  background: color-mix(in oklch, var(--well) 44%, var(--sheet));
+  background: var(--paper);
 }
 
-/* Boxy architectural inspector card with Velvet Dusk-Plum readout header chamber. */
+/* Precision Swiss framed Layer Attribution instrument (2px plum outline + inset deep-plum focal chamber). */
 .strata-detail {
   min-inline-size: 0;
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 24%, var(--rule));
-  border-radius: .625rem;
+  border: 2px solid var(--glacier);
+  border-radius: .75rem;
   background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   overflow: hidden;
+}
+
+[data-scheme="dark"] .strata-detail {
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 60%, var(--rule));
 }
 
 .strata-plate-heading {
@@ -300,8 +308,10 @@
 }
 
 .strata-detail-header {
-  padding: 1rem 1.15rem 1.1rem;
-  border-block-end: 1px solid var(--rule);
+  margin: .35rem .35rem 0;
+  padding: .95rem 1.05rem 1.05rem;
+  border-radius: .5rem;
+  border: 0;
 }
 
 @media (forced-colors: none) {
@@ -313,21 +323,12 @@
     --line-control: color-mix(in oklch, var(--on-glacier) 44%, var(--glacier-field));
     --sheet: var(--glacier-field);
     --well: var(--field-wash);
-    background: linear-gradient(
-      160deg,
-      color-mix(in oklch, var(--glacier) 78%, var(--glacier-field)),
-      var(--glacier-field)
-    );
+    background: var(--glacier-field);
     color: var(--field-ink);
-    border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 32%, var(--field-rule));
   }
 
   [data-scheme="dark"] .strata-detail-header {
-    background: linear-gradient(
-      160deg,
-      color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
-      var(--glacier-field)
-    );
+    background: color-mix(in oklch, var(--lilac-wash) 42%, var(--glacier-field));
   }
 }
 
@@ -356,18 +357,18 @@
 .strata-ownership-label {
   display: inline-flex;
   align-items: center;
-  padding: .15rem .5rem;
-  border-radius: .375rem;
-  border: 1px solid var(--rule);
-  background: var(--well);
-  color: var(--ink-2);
-  font-size: .75rem;
-  font-weight: 500;
+  padding: .15rem .55rem;
+  border-radius: 9999px;
+  border: 0;
+  background: var(--on-glacier);
+  color: var(--glacier-field);
+  font-size: .6875rem;
+  font-weight: 600;
 }
 
 .strata-ownership-label[data-owned="true"] {
-  color: var(--ink);
-  border-color: color-mix(in oklch, var(--ember-mark) 48%, var(--rule));
+  background: var(--on-glacier);
+  color: var(--glacier-field);
 }
 
 .strata-detail-exit {

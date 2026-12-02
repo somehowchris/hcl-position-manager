@@ -35,10 +35,14 @@
 .score-sheet {
   --score-inset: clamp(.75rem, 2.05cqi, 1.4rem);
   background: var(--sheet);
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 24%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 52%, var(--rule));
   border-radius: .625rem;
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   overflow: clip;
+}
+
+[data-scheme="dark"] .score-sheet {
+  border-color: color-mix(in oklch, var(--glacier) 38%, var(--rule));
 }
 
 .score-toolbar {
@@ -48,7 +52,7 @@
   justify-content: space-between;
   gap: .4rem .9rem;
   padding: .5rem var(--score-inset);
-  background: color-mix(in oklch, var(--well) 46%, var(--sheet));
+  background: var(--paper);
   border-block-end: 1px solid var(--rule);
 }
 
@@ -56,8 +60,13 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .4rem;
+  gap: .5rem;
   min-inline-size: 0;
+}
+
+.score-actions.operate-glass-tray {
+  border: 0;
+  padding: 0;
 }
 
 .score-actions .score-action {
@@ -138,21 +147,13 @@
     --ink-3: var(--field-ink-3);
     --rule: var(--field-rule);
     --well: var(--field-wash);
-    background: linear-gradient(
-      145deg,
-      color-mix(in oklch, var(--glacier) 74%, var(--glacier-field)),
-      var(--glacier-field)
-    );
+    background: var(--glacier-field);
     color: var(--field-ink);
     border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 30%, var(--field-rule));
   }
 
   [data-scheme="dark"] .score-source-header {
-    background: linear-gradient(
-      145deg,
-      color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
-      var(--glacier-field)
-    );
+    background: color-mix(in oklch, var(--lilac-wash) 42%, var(--glacier-field));
   }
 
   .score-source-header kbd {
@@ -257,7 +258,7 @@
   gap: .35rem;
   min-block-size: 1.75rem;
   padding-inline: .45rem;
-  border-radius: .375rem;
+  border-radius: .25rem;
   border: 1px solid var(--rule);
   background: var(--well);
   color: var(--ink);
@@ -272,9 +273,9 @@
 .score-pipeline {
   margin-block: .65rem .2rem;
   padding: .6rem .75rem;
-  border: 1px solid var(--rule);
-  border-radius: .375rem;
-  background: color-mix(in oklch, var(--well) 52%, var(--sheet));
+  border: 1px solid color-mix(in oklch, var(--glacier) 34%, var(--rule));
+  border-radius: .25rem;
+  background: var(--paper);
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: .45rem .75rem;

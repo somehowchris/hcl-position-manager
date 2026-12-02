@@ -198,48 +198,50 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
       className={
         isMobileDrawer
           ? "flex flex-wrap items-center gap-3 pt-3 mt-3 border-t border-rule"
-          : "hidden md:flex items-center gap-3 shrink-0"
+          : "hidden md:flex items-center gap-2 shrink-0"
       }
       data-slot="toolbar"
     >
-      <QuietToggleGroup
-        label={t("topbar.schemeLabel")}
-        value={scheme === "dark" ? "dark" : "light"}
-        onChange={(next) => setScheme(next, { reason: "user-toggle", source: "mouse" })}
-        options={[
-          {
-            value: "light",
-            label: t("topbar.schemeLight"),
-            testId: isMobileDrawer ? undefined : "scheme-light-btn",
-          },
-          {
-            value: "dark",
-            label: t("topbar.schemeDark"),
-            testId: isMobileDrawer ? undefined : "scheme-dark-btn",
-          },
-        ]}
-      />
+      <div className={isMobileDrawer ? "flex flex-wrap items-center gap-3" : "workbench-utility-outline flex items-center gap-2"}>
+        <QuietToggleGroup
+          label={t("topbar.schemeLabel")}
+          value={scheme === "dark" ? "dark" : "light"}
+          onChange={(next) => setScheme(next, { reason: "user-toggle", source: "mouse" })}
+          options={[
+            {
+              value: "light",
+              label: t("topbar.schemeLight"),
+              testId: isMobileDrawer ? undefined : "scheme-light-btn",
+            },
+            {
+              value: "dark",
+              label: t("topbar.schemeDark"),
+              testId: isMobileDrawer ? undefined : "scheme-dark-btn",
+            },
+          ]}
+        />
 
-      <ToggleDivider />
+        <ToggleDivider />
 
-      <button
-        type="button"
-        data-testid={isMobileDrawer ? undefined : "cvd-toggle-btn"}
-        aria-pressed={cvd === "plus"}
-        aria-label={t("topbar.cvdLabel")}
-        data-text={t("topbar.cvdShort")}
-        onClick={() =>
-          setCvd(cvd === "plus" ? "off" : "plus", {
-            reason: "user-toggle",
-            source: "mouse",
-          })
-        }
-        className="firn-toggle type-caption"
-      >
-        {t("topbar.cvdShort")}
-      </button>
+        <button
+          type="button"
+          data-testid={isMobileDrawer ? undefined : "cvd-toggle-btn"}
+          aria-pressed={cvd === "plus"}
+          aria-label={t("topbar.cvdLabel")}
+          data-text={t("topbar.cvdShort")}
+          onClick={() =>
+            setCvd(cvd === "plus" ? "off" : "plus", {
+              reason: "user-toggle",
+              source: "mouse",
+            })
+          }
+          className="firn-toggle type-caption"
+        >
+          {t("topbar.cvdShort")}
+        </button>
+      </div>
 
-      <ToggleDivider />
+      {isMobileDrawer && <ToggleDivider />}
 
       <label
         className="sr-only"
@@ -261,7 +263,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
         className={
           isMobileDrawer
             ? "min-h-11 border-0 border-b border-rule bg-transparent px-2 type-caption font-medium text-ink"
-            : "min-h-8 border-0 border-b border-rule bg-transparent px-1.5 type-caption font-medium text-ink"
+            : "workbench-utility-solid min-h-8 px-2.5 type-caption font-medium"
         }
       >
         <option value="en-US">en-US</option>

@@ -35,15 +35,20 @@
 }
 
 .history-header-tray {
-  padding: .45rem .65rem;
+  padding: 0;
+  border: 0;
 }
 
 .history-query-editor {
   padding: 1.05rem 1.2rem;
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 50%, var(--rule));
   border-radius: .625rem;
   background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
+}
+
+[data-scheme="dark"] .history-query-editor {
+  border-color: color-mix(in oklch, var(--glacier) 36%, var(--rule));
 }
 
 .history-query-form {
@@ -133,35 +138,26 @@
   font-weight: 600;
 }
 
-/* Lonser boxy tactile Poppy-Vermilion (Light) / Poppy-Coral (Dark) submit CTA matching Review Desk hero. */
+/* Crisp rectangular primary submit button matching the Review Desk hero CTAs. */
 .history-submit {
   padding-inline: 1.25rem;
-  border: 1px solid color-mix(in oklch, var(--on-glacier) 28%, transparent);
-  border-radius: .375rem;
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklch, var(--ember-ink) 86%, var(--ember-mark)),
-    var(--ember-ink)
-  );
+  border: 1px solid var(--ember-ink);
+  border-radius: .25rem;
+  background: var(--ember-ink);
   color: var(--on-glacier);
   font-weight: 500;
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 26%, transparent),
-    0 10px 20px -12px color-mix(in oklch, var(--ember-mark) 52%, transparent);
-  transition: transform 140ms var(--ease-enter), opacity 140ms var(--ease-enter);
+  box-shadow: none;
+  transition: opacity 140ms var(--ease-enter);
 }
 
 [data-scheme="dark"] .history-submit {
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklch, var(--glacier) 90%, var(--on-glacier) 10%),
-    var(--glacier)
-  );
+  background: var(--glacier);
   color: var(--canvas);
+  border-color: var(--glacier);
 }
 
 .history-submit:enabled:hover {
-  transform: translateY(-1px);
+  opacity: .92;
 }
 
 .history-submit:disabled {
@@ -264,11 +260,15 @@
 
 .history-plot-stack {
   min-inline-size: 0;
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 50%, var(--rule));
   border-radius: .625rem;
   overflow: hidden;
   background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
+}
+
+[data-scheme="dark"] .history-plot-stack {
+  border-color: color-mix(in oklch, var(--glacier) 36%, var(--rule));
 }
 
 .history-equity-plot {
@@ -380,24 +380,15 @@
     --line-control: color-mix(in oklch, var(--on-glacier) 44%, var(--glacier-field));
     --sheet: var(--glacier-field);
     --well: var(--field-wash);
-    background: linear-gradient(
-      160deg,
-      color-mix(in oklch, var(--glacier) 78%, var(--glacier-field)),
-      var(--glacier-field)
-    );
+    background: var(--glacier-field);
     color: var(--field-ink);
-    border-color: color-mix(in oklch, var(--ember-mark) 34%, var(--field-rule));
-    box-shadow:
-      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 18%, transparent),
-      0 14px 30px -16px color-mix(in oklch, var(--glacier-field) 72%, transparent);
+    border: 2px solid var(--glacier);
+    box-shadow: none;
   }
 
   [data-scheme="dark"] .history-pinned-record {
-    background: linear-gradient(
-      160deg,
-      color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
-      var(--glacier-field)
-    );
+    background: color-mix(in oklch, var(--lilac-wash) 42%, var(--glacier-field));
+    border: 1.5px solid color-mix(in oklch, var(--glacier) 60%, var(--rule));
   }
 }
 
@@ -468,7 +459,7 @@
   font-weight: 500;
 }
 
-/* Boxy frosted-alabaster architectural cards for Window Performance KPIs. */
+/* Crisp plum-outlined architectural frames for Window Performance KPIs & Ledger Card. */
 .history-window-values {
   margin-block-start: .75rem;
   gap: .85rem;
@@ -476,18 +467,23 @@
 
 .history-window-values > div {
   padding: .95rem 1.1rem;
-  border: 1px solid color-mix(in oklch, var(--glacier) 20%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 44%, var(--rule));
   border-radius: .625rem;
   background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
 }
 
 .history-card {
   padding: 1.15rem 1.25rem;
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 50%, var(--rule));
   border-radius: .625rem;
   background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
+}
+
+[data-scheme="dark"] .history-window-values > div,
+[data-scheme="dark"] .history-card {
+  border-color: color-mix(in oklch, var(--glacier) 36%, var(--rule));
 }
 
 .history-card .firn-scroll-x-cue {

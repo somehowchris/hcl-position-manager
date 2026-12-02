@@ -188,20 +188,25 @@
   gap: clamp(.9rem, 2vw, 1.5rem);
 }
 
-/* Boxy architectural cards for Gap Map, Exception Queue, and Virtualized Fleet Ledger. */
+/* Crisp plum-outlined architectural frames for Gap Map, Exception Queue, and Virtualized Fleet Ledger. */
 .fleet-gap-field,
 .fleet-exceptions,
 .fleet-ledger-section {
   min-inline-size: 0;
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 50%, var(--rule));
   border-radius: .625rem;
   background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   overflow: hidden;
 }
 
+[data-scheme="dark"] .fleet-gap-field,
+[data-scheme="dark"] .fleet-ledger-section {
+  border-color: color-mix(in oklch, var(--glacier) 36%, var(--rule));
+}
+
 .fleet-exceptions {
-  border-color: color-mix(in oklch, var(--garnet-ink) 26%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--garnet-ink) 64%, var(--rule));
 }
 
 .fleet-card-head,
@@ -209,12 +214,12 @@
 .fleet-ledger-toolbar {
   padding: .55rem 1.05rem;
   border-block-end: 1px solid var(--rule);
-  background: color-mix(in oklch, var(--well) 44%, var(--sheet));
+  background: var(--paper);
 }
 
 .fleet-exceptions-head {
   padding-block-end: .45rem;
-  background: color-mix(in oklch, var(--garnet-wash) 46%, var(--sheet));
+  background: color-mix(in oklch, var(--garnet-wash) 52%, var(--sheet));
 }
 
 .fleet-card-body,
@@ -262,11 +267,10 @@
   column-gap: clamp(.75rem, 2vw, 1.5rem);
   row-gap: .25rem;
   margin-block-start: .45rem;
-  padding: .35rem .75rem;
-  border: 1px solid var(--rule);
-  border-inline-start: 3px solid var(--glacier);
+  padding: .4rem .75rem;
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 48%, var(--rule));
   border-radius: .375rem;
-  background: color-mix(in oklch, var(--well) 52%, var(--sheet));
+  background: var(--paper);
   font-size: .8125rem;
 }
 
@@ -316,9 +320,9 @@
   color: var(--ink-2);
 }
 
-/* Crisp Lonser rectangular controls & command filter chips. */
+/* Crisp rectangular architectural controls & command filter chips. */
 .fleet-control {
-  border-radius: .375rem;
+  border-radius: .25rem;
   border: 1px solid var(--line-control);
   background: var(--sheet);
 }
@@ -330,7 +334,7 @@
   min-block-size: 1.85rem;
   padding-inline: .65rem;
   padding-block: .2rem;
-  border-radius: .375rem;
+  border-radius: .25rem;
   border: 1px solid var(--rule);
   background: var(--sheet);
   color: var(--ink-2);

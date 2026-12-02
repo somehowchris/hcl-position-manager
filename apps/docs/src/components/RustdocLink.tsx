@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { HeroHorizon } from './HeroHorizon'
 
 const BASE_PATH = (() => {
   const raw =
@@ -149,45 +150,56 @@ const PROTOCOL_STACK = [
 ] as const
 
 /**
- * Lonser boxy architectural 2x2 documentation directory with full-card hit targets.
+ * Precision plum-framed 2x2 documentation directory with full-card hit targets.
  */
 export function DocsDirectory() {
   return (
-    <section className="hpm-directory" aria-label="Documentation sections">
-      {DIRECTORY_ITEMS.map((item) => (
-        <div key={item.href} className="hpm-directory-item">
-          <div className="hpm-directory-head">
-            <h2 className="hpm-directory-title">
-              <a href={`${BASE_PATH}${item.href}`} className="hpm-directory-link">
-                {item.title}
-              </a>
-            </h2>
-            <svg
-              className="hpm-directory-arrow"
-              width="16"
-              height="16"
-              viewBox="0 0 16 16"
-              fill="none"
-              aria-hidden="true"
-            >
-              <path
-                d="M3.5 8h9m0 0-3.5-3.5M12.5 8 9 11.5"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
+    <section className="hpm-directory-section" aria-label="Documentation sections">
+      <div className="hpm-editorial-cue" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+          <path
+            d="M12 1.5C12.85 7.4 16.6 11.15 22.5 12C16.6 12.85 12.85 16.6 12 22.5C11.15 16.6 7.4 12.85 1.5 12C7.4 11.15 11.15 7.4 12 1.5Z"
+            fill="currentColor"
+          />
+        </svg>
+      </div>
+      <div className="hpm-directory">
+        {DIRECTORY_ITEMS.map((item) => (
+          <div key={item.href} className="hpm-directory-item">
+            <div className="hpm-directory-head">
+              <h2 className="hpm-directory-title">
+                <a href={`${BASE_PATH}${item.href}`} className="hpm-directory-link">
+                  {item.title}
+                </a>
+              </h2>
+              <svg
+                className="hpm-directory-arrow"
+                width="16"
+                height="16"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M3.5 8h9m0 0-3.5-3.5M12.5 8 9 11.5"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+            <p className="hpm-directory-summary">{item.summary}</p>
           </div>
-          <p className="hpm-directory-summary">{item.summary}</p>
-        </div>
-      ))}
+        ))}
+      </div>
     </section>
   )
 }
 
 /**
- * Velvet dusk-plum architectural panorama hero with bespoke stipple horizon and quiet stack strip.
+ * Full-bleed Velvet Dusk-Plum panorama hero with twin rectangular CTAs kissing the curved
+ * stipple horizon (Light sunlit parchment & Dark obsidian night variants) and protocol stack strip.
  */
 export function LandingHero() {
   return (
@@ -209,25 +221,12 @@ export function LandingHero() {
             </a>
           </div>
         </div>
-        <div className="hpm-hero-horizon-wrap" aria-hidden="true">
-          <img
-            src={buildStaticAssetHref('/images/art/gonuova-horizon.webp')}
-            alt=""
-            aria-hidden="true"
-            className="hpm-hero-horizon"
-          />
-        </div>
+        <HeroHorizon
+          lightSrc={buildStaticAssetHref('/images/art/gonuova-horizon-light.webp')}
+          darkSrc={buildStaticAssetHref('/images/art/gonuova-horizon.webp')}
+        />
       </div>
       <div className="hpm-hero-strip">
-        <p className="hpm-hero-links">
-          <a href={`${BASE_PATH}/reference/cli`}>CLI Reference</a>
-          <span aria-hidden="true">·</span>
-          <a href={`${BASE_PATH}/api`}>HTTP API</a>
-          <span aria-hidden="true">·</span>
-          <a href={`${BASE_PATH}/reference/crates`}>Rust Crates</a>
-          <span aria-hidden="true">·</span>
-          <a href={`${BASE_PATH}/llms.txt`}>llms.txt</a>
-        </p>
         <ul className="hpm-hero-protocols" aria-label="Verification and protocol stack">
           {PROTOCOL_STACK.map((name, idx) => (
             <li key={name} className="hpm-hero-protocol-item">
@@ -240,6 +239,15 @@ export function LandingHero() {
             </li>
           ))}
         </ul>
+        <p className="hpm-hero-links">
+          <a href={`${BASE_PATH}/reference/cli`}>CLI Reference</a>
+          <span aria-hidden="true">·</span>
+          <a href={`${BASE_PATH}/api`}>HTTP API</a>
+          <span aria-hidden="true">·</span>
+          <a href={`${BASE_PATH}/reference/crates`}>Rust Crates</a>
+          <span aria-hidden="true">·</span>
+          <a href={`${BASE_PATH}/llms.txt`}>llms.txt</a>
+        </p>
       </div>
     </section>
   )

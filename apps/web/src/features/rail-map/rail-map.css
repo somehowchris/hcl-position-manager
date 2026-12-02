@@ -26,16 +26,20 @@
   background: var(--saffron-wash);
 }
 
-/* Boxy Alpine Sunset Glass selected-step bar with Velvet Dusk-Plum top accent chrome. */
+/* Crisp plum-outlined architectural selected-step instrument (flat edges, zero diffuse shadow). */
 .rail-selection {
   grid-area: selection;
   min-inline-size: 0;
-  border: 1px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 52%, var(--rule));
   border-radius: .625rem;
   background: var(--rail-focus-surface);
   color: var(--rail-focus-ink);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   overflow: hidden;
+}
+
+[data-scheme="dark"] .rail-selection {
+  border-color: color-mix(in oklch, var(--glacier) 38%, var(--rule));
 }
 
 .rail-selection-chrome {
@@ -45,21 +49,13 @@
   justify-content: space-between;
   gap: .4rem 1rem;
   padding: .45rem 1.15rem;
-  background: linear-gradient(
-    135deg,
-    color-mix(in oklch, var(--glacier) 72%, var(--glacier-field)),
-    var(--glacier-field)
-  );
+  background: var(--glacier-field);
   color: var(--field-ink);
   border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
 }
 
 [data-scheme="dark"] .rail-selection-chrome {
-  background: linear-gradient(
-    135deg,
-    color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
-    var(--glacier-field)
-  );
+  background: color-mix(in oklch, var(--lilac-wash) 42%, var(--glacier-field));
 }
 
 .rail-selection-meta {
@@ -118,10 +114,10 @@
   justify-content: space-between;
   column-gap: .4rem;
   padding: .3rem .55rem .3rem .95rem;
-  border: 1px solid color-mix(in oklch, var(--glacier) 20%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 48%, var(--rule));
   border-block-end: 0;
   border-radius: .625rem .625rem 0 0;
-  background: color-mix(in oklch, var(--well) 56%, var(--sheet));
+  background: var(--paper);
 }
 
 .rail-map-help {
@@ -136,10 +132,15 @@
   overflow: clip;
   isolation: isolate;
   user-select: none;
-  border: 1px solid color-mix(in oklch, var(--glacier) 20%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 48%, var(--rule));
   border-radius: 0 0 .625rem .625rem;
   background: var(--rail-stage);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
+}
+
+[data-scheme="dark"] .rail-map-tools,
+[data-scheme="dark"] .rail-stage {
+  border-color: color-mix(in oklch, var(--glacier) 36%, var(--rule));
 }
 
 .rail-stage:focus-visible {
@@ -225,7 +226,7 @@
 
 .rail-node {
   border: 1px solid var(--rail-line);
-  border-radius: .625rem;
+  border-radius: .5rem;
   background-color: var(--sheet);
   color: var(--ink);
   transition: border-color 120ms var(--ease-enter), background-color 120ms var(--ease-enter);
@@ -252,9 +253,7 @@
 .rail-node[data-relation="selected"] {
   border-width: 2px;
   background-color: var(--viz-selection);
-  box-shadow:
-    0 0 0 3px color-mix(in oklch, var(--ember-mark) 18%, transparent),
-    var(--shadow-card);
+  box-shadow: none;
 }
 
 .rail-node[data-glow="true"] {
@@ -263,7 +262,7 @@
 
 .rail-boundary {
   border: 1px solid var(--glacier);
-  border-radius: .375rem;
+  border-radius: .25rem;
   background-color: var(--signal-wash);
 }
 
@@ -272,15 +271,19 @@
 }
 
 .rail-steps-card {
-  border: 1px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 50%, var(--rule));
   border-radius: .625rem;
   background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   overflow: hidden;
 }
 
+[data-scheme="dark"] .rail-steps-card {
+  border-color: color-mix(in oklch, var(--glacier) 36%, var(--rule));
+}
+
 .rail-steps-head {
-  background: color-mix(in oklch, var(--glacier) 9%, var(--well));
+  background: var(--paper);
 }
 
 .rail-step-row[aria-selected="true"] > td:first-child::before {
@@ -305,15 +308,19 @@
   background-color: color-mix(in oklch, var(--well) 45%, var(--sheet));
 }
 
-/* Full-width balanced boxy Inspector card with Velvet Dusk-Plum architectural header strip. */
+/* Crisp architectural Inspector frame with flat Velvet Dusk-Plum top band. */
 .rail-inspector {
   grid-area: inspector;
   min-inline-size: 0;
-  border: 1px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
+  border: 1.5px solid color-mix(in oklch, var(--glacier) 52%, var(--rule));
   border-radius: .625rem;
   background-color: var(--sheet);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   overflow: hidden;
+}
+
+[data-scheme="dark"] .rail-inspector {
+  border-color: color-mix(in oklch, var(--glacier) 38%, var(--rule));
 }
 
 .rail-inspector-heading {
@@ -322,22 +329,14 @@
   align-items: center;
   justify-content: space-between;
   gap: .75rem 1.25rem;
-  padding: .95rem 1.25rem;
-  background: linear-gradient(
-    145deg,
-    color-mix(in oklch, var(--glacier) 72%, var(--glacier-field)),
-    var(--glacier-field)
-  );
+  padding: .9rem 1.2rem;
+  background: var(--glacier-field);
   color: var(--field-ink);
   border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
 }
 
 [data-scheme="dark"] .rail-inspector-heading {
-  background: linear-gradient(
-    145deg,
-    color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
-    var(--glacier-field)
-  );
+  background: color-mix(in oklch, var(--lilac-wash) 42%, var(--glacier-field));
 }
 
 .rail-inspector-heading h2 {
