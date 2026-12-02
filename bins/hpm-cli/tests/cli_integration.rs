@@ -2356,10 +2356,34 @@ fn find_sim_token_delta<'a>(
     ))
 }
 
-fn assert_example_06_default_revm_certified(
+fn json_output_str<'a>(doc: &'a Value, name: &str) -> TestResult<&'a str> {
+    doc.pointer(&format!("/outputs/{name}/value"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing string /outputs/{name}/value in JSON:\n{doc}"))
+}
+
+fn write_example_06_with_owner(
+    src: &str,
+    dir: &Path,
+    filename: &str,
+    new_owner: &str,
+) -> TestResult<String> {
+    let needle = "owner           = \"0x1111111111111111111111111111111111111111\"";
+    ensure!(
+        src.contains(needle),
+        "expected default workspace.owner declaration in example 06"
+    );
+    let patched = src.replacen(needle, &format!("owner           = \"{new_owner}\""), 1);
+    let out_path = dir.join(filename);
+    fs::write(&out_path, patched).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    Ok(out_path.to_string_lossy().into_owned())
+}
+
+fn assert_example_06_revm_certified(
     data_str: &str,
     ex6_str: &str,
     root: &Path,
+    expected_owner: &str,
 ) -> TestResult {
     let check_doc = run_example_json("check", data_str, ex6_str, &[], root)?;
     ensure_eq!(
@@ -2367,19 +2391,27 @@ fn assert_example_06_default_revm_certified(
             .get("contract_calls_count")
             .and_then(Value::as_u64),
         Some(2),
-        "default example 06 must emit 2 concrete WETH9 calls"
+        "example 06 ({expected_owner}) must emit 2 concrete WETH9 calls"
+    );
+    ensure!(
+        json_output_bool(&check_doc, "recipient_non_sink")?,
+        "recipient_non_sink for {expected_owner}"
     );
     ensure!(
         json_output_bool(&check_doc, "recipient_valid")?,
-        "default recipient_valid"
+        "recipient_valid for {expected_owner}"
     );
     ensure!(
         json_output_bool(&check_doc, "reserve_valid")?,
-        "default reserve_valid"
+        "reserve_valid for {expected_owner}"
     );
     ensure!(
         json_output_bool(&check_doc, "should_wrap")?,
-        "default should_wrap"
+        "should_wrap for {expected_owner}"
+    );
+    ensure!(
+        json_output_str(&check_doc, "recipient")?.eq_ignore_ascii_case(expected_owner),
+        "recipient output must resolve to workspace.owner {expected_owner}"
     );
     ensure_eq!(
         json_output_qty_raw(&check_doc, "wrap_eth")?,
@@ -2390,17 +2422,21 @@ fn assert_example_06_default_revm_certified(
         &["--data-dir", data_str, "simulate", "--json", ex6_str],
         root,
     )?;
-    assert_exit(&sim_out, 0, "example 06 default simulate --json")?;
+    assert_exit(
+        &sim_out,
+        0,
+        &format!("example 06 ({expected_owner}) simulate --json"),
+    )?;
     let sim_doc = parse_stdout_json(&sim_out)?;
     ensure_eq!(
         sim_doc.get("certified").and_then(Value::as_bool),
         Some(true),
-        "default example 06 must certify"
+        "example 06 ({expected_owner}) must certify"
     );
     ensure_eq!(
         sim_doc.pointer("/report/success").and_then(Value::as_bool),
         Some(true),
-        "default example 06 REVM execution must succeed"
+        "example 06 ({expected_owner}) REVM execution must succeed"
     );
     let risk_alerts_len = sim_doc
         .pointer("/report/risk_alerts")
@@ -2409,7 +2445,7 @@ fn assert_example_06_default_revm_certified(
     ensure_eq!(
         risk_alerts_len,
         0_usize,
-        "default example 06 must emit zero risk alerts"
+        "example 06 ({expected_owner}) must emit zero risk alerts"
     );
     let approval_deltas_len = sim_doc
         .pointer("/report/approval_deltas")
@@ -2418,17 +2454,13 @@ fn assert_example_06_default_revm_certified(
     ensure_eq!(
         approval_deltas_len,
         0_usize,
-        "default example 06 must emit zero approval deltas"
+        "example 06 ({expected_owner}) must emit zero approval deltas"
     );
     let weth_base_asset = "8453:0x4200000000000000000000000000000000000006";
     ensure_eq!(
-        find_sim_token_delta(
-            &sim_doc,
-            "0x1111111111111111111111111111111111111111",
-            weth_base_asset,
-        )?,
+        find_sim_token_delta(&sim_doc, expected_owner, weth_base_asset)?,
         "490000000000000000",
-        "owner must receive exact +0.49 WETH"
+        "owner {expected_owner} must receive exact +0.49 WETH"
     );
     ensure_eq!(
         find_sim_token_delta(
@@ -2447,10 +2479,10 @@ fn assert_example_06_gated_off(
     ex6_str: &str,
     root: &Path,
     label: &str,
-    var_binding: &str,
-    guard_flag: &str,
+    vars: &[&str],
+    guard_flags: &[&str],
 ) -> TestResult {
-    let check_doc = run_example_json("check", data_str, ex6_str, &[var_binding], root)?;
+    let check_doc = run_example_json("check", data_str, ex6_str, vars, root)?;
     ensure_eq!(
         check_doc
             .get("contract_calls_count")
@@ -2458,10 +2490,12 @@ fn assert_example_06_gated_off(
         Some(0),
         "{label}: gated-off check must emit 0 concrete contract calls"
     );
-    ensure!(
-        !json_output_bool(&check_doc, guard_flag)?,
-        "{label}: expected {guard_flag} = false"
-    );
+    for guard_flag in guard_flags {
+        ensure!(
+            !json_output_bool(&check_doc, guard_flag)?,
+            "{label}: expected {guard_flag} = false"
+        );
+    }
     ensure!(
         !json_output_bool(&check_doc, "should_wrap")?,
         "{label}: expected should_wrap = false"
@@ -2477,7 +2511,7 @@ fn assert_example_06_gated_off(
         "{label}: expected 100% ETH retained when wrap is disabled"
     );
 
-    let plan_doc = run_example_json("plan", data_str, ex6_str, &[var_binding], root)?;
+    let plan_doc = run_example_json("plan", data_str, ex6_str, vars, root)?;
     ensure!(
         !json_output_bool(&plan_doc, "should_wrap")?,
         "{label}: plan must keep should_wrap = false"
@@ -2492,18 +2526,12 @@ fn assert_example_06_gated_off(
         "{label}: gated-off plan must contain 0 DAG nodes"
     );
 
-    let sim_out = run_hpm(
-        &[
-            "--data-dir",
-            data_str,
-            "simulate",
-            "--json",
-            ex6_str,
-            "--var",
-            var_binding,
-        ],
-        root,
-    )?;
+    let mut sim_args = vec!["--data-dir", data_str, "simulate", "--json", ex6_str];
+    for binding in vars {
+        sim_args.push("--var");
+        sim_args.push(binding);
+    }
+    let sim_out = run_hpm(&sim_args, root)?;
     ensure!(
         !sim_out.status.success(),
         "{label}: hpm simulate must refuse to certify (non-zero exit), got 0\nstdout:\n{}",
@@ -2573,16 +2601,20 @@ fn assert_example_06_bad_eip55_rejected(
 #[test]
 fn cli_example_06_base_weth_concrete_revm_call_and_adversarial_guards() -> TestResult {
     let root = workspace_root()?;
-    let ex6_str = root
-        .join("examples/06-base-weth-concrete-revm-call.hcl")
-        .to_string_lossy()
-        .into_owned();
+    let ex6_path = root.join("examples/06-base-weth-concrete-revm-call.hcl");
+    let ex6_str = ex6_path.to_string_lossy().into_owned();
+    let ex6_src = fs::read_to_string(&ex6_path).map_err(|e| format!("read ex6: {e}"))?;
     let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
     let data_str = tmp.path().join("data").to_string_lossy().into_owned();
 
     // 1. Default config: REVM 43 certifies with +0.49 WETH to owner, 0 WETH in Multicall3,
     //    0 risk alerts, and 0 approval deltas.
-    assert_example_06_default_revm_certified(&data_str, &ex6_str, &root)?;
+    assert_example_06_revm_certified(
+        &data_str,
+        &ex6_str,
+        &root,
+        "0x1111111111111111111111111111111111111111",
+    )?;
 
     // 2. Valid EIP-55 adversarial overrides MUST gate off both calls (`should_wrap = false`, 0 calls)
     //    and cause `hpm simulate` to refuse certification (exit 2).
@@ -2614,7 +2646,14 @@ fn cli_example_06_base_weth_concrete_revm_call_and_adversarial_guards() -> TestR
         ),
         ("zero_gas_reserve", "gas_reserve_eth=0", "reserve_valid"),
     ] {
-        assert_example_06_gated_off(&data_str, &ex6_str, &root, label, var_binding, guard_flag)?;
+        assert_example_06_gated_off(
+            &data_str,
+            &ex6_str,
+            &root,
+            label,
+            &[var_binding],
+            &[guard_flag],
+        )?;
     }
 
     // 3. Lowercase & uppercase Multicall3 fail EIP-55 address validation at compile time (E3013,
@@ -2631,6 +2670,50 @@ fn cli_example_06_base_weth_concrete_revm_call_and_adversarial_guards() -> TestR
     ] {
         assert_example_06_bad_eip55_rejected(&data_str, &ex6_str, &root, label, var_binding)?;
     }
+
+    // 4. Changing `workspace.owner` propagates dynamically (zero hardcoded owner duplicate):
+    //    a) Owner = 0x2222...2222 (no --var): `input.recipient` defaults to `workspace.owner`,
+    //       both calls deliver +0.49 WETH to 0x2222...2222, and REVM 43 returns CERTIFIED.
+    let ex6_owner_2222 = write_example_06_with_owner(
+        &ex6_src,
+        tmp.path(),
+        "06-owner-2222.hcl",
+        "0x2222222222222222222222222222222222222222",
+    )?;
+    assert_example_06_revm_certified(
+        &data_str,
+        &ex6_owner_2222,
+        &root,
+        "0x2222222222222222222222222222222222222222",
+    )?;
+
+    //    b) Owner = 0x2222...2222 + `--var recipient=0x1111...1111`: old default address is now
+    //       rejected as non-owner (`recipient_valid = false`, `should_wrap = false`, 0 calls).
+    assert_example_06_gated_off(
+        &data_str,
+        &ex6_owner_2222,
+        &root,
+        "owner_2222_stale_recipient_1111",
+        &["recipient=0x1111111111111111111111111111111111111111"],
+        &["recipient_valid"],
+    )?;
+
+    //    c) Owner = forbidden sink `0x0000...dEaD` (no --var): sink check still fails closed
+    //       (`recipient_non_sink = false`, `recipient_valid = false`, `should_wrap = false`, 0 calls).
+    let ex6_owner_dead = write_example_06_with_owner(
+        &ex6_src,
+        tmp.path(),
+        "06-owner-dead.hcl",
+        "0x000000000000000000000000000000000000dEaD",
+    )?;
+    assert_example_06_gated_off(
+        &data_str,
+        &ex6_owner_dead,
+        &root,
+        "owner_dead_sink",
+        &[],
+        &["recipient_non_sink", "recipient_valid"],
+    )?;
 
     Ok(())
 }
