@@ -680,6 +680,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 kind: FlowNodeKind::Deposit,
                 chain: Chain::EthereumMainnet,
                 position_id: Some(PositionId::new("eth_funding_root").map_err(|e| format!("{e}"))?),
+                pool_id: None,
                 wave: 0,
                 bundle_id: Some(1),
                 stage: Stage::Transaction,
@@ -694,6 +695,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                     amount_raw: String::from("12500000000000000000"),
                     display: String::from("12.500000 WETH"),
                 }],
+                min_amount_out: None,
                 source_span: None,
             },
             FlowNode {
@@ -702,6 +704,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 kind: FlowNodeKind::ConvexSwap,
                 chain: Chain::EthereumMainnet,
                 position_id: None,
+                pool_id: None,
                 wave: 0,
                 bundle_id: Some(1),
                 stage: Stage::Transaction,
@@ -716,6 +719,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                     amount_raw: String::from("12500000000000000000"),
                     display: String::from("12.500000 WETH"),
                 }],
+                min_amount_out: None,
                 source_span: None,
             },
             FlowNode {
@@ -724,6 +728,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 kind: FlowNodeKind::Bridge,
                 chain: Chain::EthereumMainnet,
                 position_id: None,
+                pool_id: None,
                 wave: 0,
                 bundle_id: Some(1),
                 stage: Stage::Transaction,
@@ -738,6 +743,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                     amount_raw: String::from("12498100000000000000"),
                     display: String::from("12.498100 WETH"),
                 }],
+                min_amount_out: None,
                 source_span: None,
             },
             FlowNode {
@@ -746,6 +752,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 kind: FlowNodeKind::Claim,
                 chain: Chain::Base,
                 position_id: Some(PositionId::new("base_aero_gauge").map_err(|e| format!("{e}"))?),
+                pool_id: None,
                 wave: b2_wave,
                 bundle_id: Some(2),
                 stage: Stage::Transaction,
@@ -756,6 +763,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                     amount_raw: String::from("148200000000000000000"),
                     display: String::from("148.200000 AERO"),
                 }],
+                min_amount_out: None,
                 source_span: None,
             },
             FlowNode {
@@ -766,6 +774,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 position_id: Some(
                     PositionId::new("eth_stack.beefy_clm").map_err(|e| format!("{e}"))?,
                 ),
+                pool_id: None,
                 wave: 1,
                 bundle_id: Some(3),
                 stage: Stage::Transaction,
@@ -780,6 +789,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                     amount_raw: String::from("11428100000000000000"),
                     display: String::from("11.428100 mooAeroCLM"),
                 }],
+                min_amount_out: None,
                 source_span: None,
             },
             FlowNode {
@@ -790,6 +800,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 position_id: Some(
                     PositionId::new("eth_stack.pendle_pt").map_err(|e| format!("{e}"))?,
                 ),
+                pool_id: None,
                 wave: 1,
                 bundle_id: Some(3),
                 stage: Stage::Transaction,
@@ -804,6 +815,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                     amount_raw: String::from("11428100000000000000"),
                     display: String::from("11.428100 PT-aBasWstETH"),
                 }],
+                min_amount_out: None,
                 source_span: None,
             },
             FlowNode {
@@ -812,12 +824,14 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 kind: FlowNodeKind::Assert,
                 chain: Chain::Base,
                 position_id: None,
+                pool_id: None,
                 wave: 1,
                 bundle_id: Some(3),
                 stage: Stage::Transaction,
                 state: NodeStateDto::Ready,
                 token_in: Vec::new(),
                 token_out: Vec::new(),
+                min_amount_out: None,
                 source_span: None,
             },
         ];

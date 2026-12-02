@@ -610,12 +610,13 @@ fn example_14_binds_emergency_swap_min_amount_out_into_ir_and_program_id() -> Re
         ));
     }
 
-    // Mutating `emergency_swap_fee_and_impact_bps` MUST mutate `min_amount_out` AND `program_id`.
+    // Mutating `emergency_swap_fee_and_impact_bps` inside the pinned 13,965,668-sat envelope
+    // MUST mutate `min_amount_out` AND `program_id`.
     let mut alt_bindings = BTreeMap::new();
     alt_bindings.insert(String::from("observed_health_bps"), String::from("15000"));
     alt_bindings.insert(
         String::from("emergency_swap_fee_and_impact_bps"),
-        String::from("50"),
+        String::from("15"),
     );
     let alt_prog = compile_real_example(rel_path, &src, &registry, alt_bindings)?;
     let alt_min_out = alt_prog
@@ -640,6 +641,422 @@ fn example_14_binds_emergency_swap_min_amount_out_into_ir_and_program_id() -> Re
     if alt_prog.program_id == emerg_prog.program_id {
         return Err(String::from(
             "changing emergency_swap_fee_and_impact_bps MUST mutate program_id",
+        ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn swap_exact_out_rejects_min_amount_out_exceeding_amount_out() -> Result<(), String> {
+    let exact_out_strategy = |amount_out_expr: &str, min_out_expr: &str| {
+        format!(
+            r#"
+workspace "swap_exact_out_test" {{
+  schema_version = "1.0.0"
+  base_currency  = asset.weth_mainnet
+  owner          = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+  mandate        = risk_mandate.default
+}}
+
+risk_mandate "default" {{
+  chains           = ["mainnet"]
+  protocols        = ["weth"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(100)
+}}
+
+asset "weth_mainnet" {{
+  chain    = "mainnet"
+  address  = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+  decimals = 18
+  symbol   = "WETH"
+}}
+
+asset "wbtc_mainnet" {{
+  chain    = "mainnet"
+  address  = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"
+  decimals = 8
+  symbol   = "WBTC"
+}}
+
+swap "exact_out_swap" {{
+  chain            = "mainnet"
+  asset_in         = asset.wbtc_mainnet
+  asset_out        = asset.weth_mainnet
+  amount_out       = {amount_out_expr}
+  min_amount_out   = {min_out_expr}
+  max_slippage_bps = bps(30)
+}}
+"#
+        )
+    };
+
+    for mode in [CompileMode::Check, CompileMode::Plan] {
+        let opts = CompileOptions {
+            mode,
+            ..CompileOptions::default()
+        };
+
+        // Impossible: min_amount_out (2 WETH) > exact amount_out (1 WETH) -> MUST emit E3004!
+        let bad_src = exact_out_strategy(
+            r#"units("1", asset.weth_mainnet)"#,
+            r#"units("2", asset.weth_mainnet)"#,
+        );
+        let bad_out = compile_str("exact_out_impossible.hcl", &bad_src, None, &opts);
+        if !bad_out
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E3004)
+        {
+            return Err(format!(
+                "expected E3004 for min_amount_out > amount_out in {mode:?}, got {:?}",
+                bad_out.diagnostics.diagnostics
+            ));
+        }
+
+        // Exact equality (1 WETH == 1 WETH) and strict lower bound (0.9 WETH < 1 WETH) -> MUST compile cleanly!
+        for ok_min in [
+            r#"units("1", asset.weth_mainnet)"#,
+            r#"units("0.9", asset.weth_mainnet)"#,
+        ] {
+            let ok_src = exact_out_strategy(r#"units("1", asset.weth_mainnet)"#, ok_min);
+            let ok_out = compile_str("exact_out_valid.hcl", &ok_src, None, &opts);
+            if ok_out.diagnostics.has_errors() {
+                return Err(format!(
+                    "expected feasible exact-out swap with min_amount_out={ok_min} to compile in {mode:?}, got {:?}",
+                    ok_out.diagnostics.diagnostics
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn swap_param_floor_strategy(floor_type: &str) -> String {
+    format!(
+        r#"
+workspace "swap_param_floor" {{
+  schema_version = "1.0.0"
+  base_currency  = asset.weth_mainnet
+  owner          = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+  mandate        = risk_mandate.default
+}}
+
+risk_mandate "default" {{
+  chains           = ["mainnet"]
+  protocols        = ["weth", "aave_v3"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(100)
+}}
+
+asset "weth_mainnet" {{
+  chain    = "mainnet"
+  address  = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+  decimals = 18
+  symbol   = "WETH"
+}}
+
+asset "wbtc_mainnet" {{
+  chain    = "mainnet"
+  address  = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"
+  decimals = 8
+  symbol   = "WBTC"
+}}
+
+input "floor" {{
+  type = "{floor_type}"
+}}
+
+swap "guarded_swap" {{
+  chain            = "mainnet"
+  asset_in         = asset.wbtc_mainnet
+  asset_out        = asset.weth_mainnet
+  amount_in        = units("0.15", asset.wbtc_mainnet)
+  min_amount_out   = input.floor
+  max_slippage_bps = bps(30)
+}}
+
+repay "repay_from_swap" {{
+  protocol = "aave_v3"
+  market   = address("0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2")
+  chain    = "mainnet"
+  asset    = asset.weth_mainnet
+  amount   = swap.guarded_swap.outputs.amount_out
+}}
+"#
+    )
+}
+
+#[test]
+fn swap_min_amount_out_accepts_stage0_param_hole_in_check_mode_and_requires_concrete_in_plan_mode()
+-> Result<(), String> {
+    let swap_param_src = swap_param_floor_strategy("quantity<asset.weth_mainnet>");
+    let check_opts = CompileOptions {
+        mode: CompileMode::Check,
+        ..CompileOptions::default()
+    };
+
+    // 1. Check mode with unbound Stage-0 input: ONLY W2005 (0 errors — NO E4002, NO E2002!).
+    let check_out = compile_str("swap_param_check.hcl", &swap_param_src, None, &check_opts);
+    let check_codes: Vec<DiagCode> = check_out
+        .diagnostics
+        .diagnostics
+        .iter()
+        .map(|d| d.code)
+        .collect();
+    if check_out.diagnostics.has_errors() || check_codes != vec![DiagCode::W2005] {
+        return Err(format!(
+            "expected ONLY [W2005] in Check mode with unbound min_amount_out input, got {check_codes:?}: {:?}",
+            check_out.diagnostics.diagnostics
+        ));
+    }
+
+    // 2. Check mode with bound `--var floor=5`: 0 warnings, 0 errors!
+    let mut bound_opts = check_opts.clone();
+    bound_opts
+        .input_bindings
+        .insert(String::from("floor"), String::from("5"));
+    let bound_out = compile_str("swap_param_bound.hcl", &swap_param_src, None, &bound_opts);
+    if !bound_out.diagnostics.diagnostics.is_empty() {
+        return Err(format!(
+            "expected 0 diagnostics when floor=5 is bound, got {:?}",
+            bound_out.diagnostics.diagnostics
+        ));
+    }
+
+    // 3. Plan mode with unbound Stage-0 input: fails closed with E2006 (no ready plan!).
+    let plan_opts = CompileOptions {
+        mode: CompileMode::Plan,
+        ..CompileOptions::default()
+    };
+    let plan_out = compile_str("swap_param_plan.hcl", &swap_param_src, None, &plan_opts);
+    if !plan_out.diagnostics.has_errors()
+        || !plan_out
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E2006)
+    {
+        return Err(format!(
+            "expected Plan mode with unbound min_amount_out input to fail closed with E2006, got {:?}",
+            plan_out.diagnostics.diagnostics
+        ));
+    }
+
+    // 4. Unbound Stage-0 input with WRONG asset still emits E3020 in Check mode!
+    let wrong_asset_param = swap_param_floor_strategy("quantity<asset.wbtc_mainnet>");
+    let wrong_out = compile_str(
+        "swap_param_wrong_asset.hcl",
+        &wrong_asset_param,
+        None,
+        &check_opts,
+    );
+    if !wrong_out
+        .diagnostics
+        .diagnostics
+        .iter()
+        .any(|d| d.code == DiagCode::E3020)
+    {
+        return Err(format!(
+            "expected E3020 for wrong-asset unbound ParamHole on min_amount_out, got {:?}",
+            wrong_out.diagnostics.diagnostics
+        ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn swap_min_amount_out_check_mode_rejects_dynamic_stage_and_position_pool_id_accepts_param_hole()
+-> Result<(), String> {
+    let check_opts = CompileOptions {
+        mode: CompileMode::Check,
+        ..CompileOptions::default()
+    };
+    let plan_opts = CompileOptions {
+        mode: CompileMode::Plan,
+        ..CompileOptions::default()
+    };
+
+    // 1. Stage-3 dynamic value STILL emits E4002 in Check mode!
+    let dynamic_check_src = r#"
+workspace "swap_dyn_check" {
+  schema_version = "1.0.0"
+  base_currency  = asset.weth_mainnet
+  owner          = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+  mandate        = risk_mandate.default
+}
+
+risk_mandate "default" {
+  chains           = ["mainnet"]
+  protocols        = ["weth"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(100)
+}
+
+asset "weth_mainnet" {
+  chain    = "mainnet"
+  address  = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+  decimals = 18
+  symbol   = "WETH"
+}
+
+asset "wbtc_mainnet" {
+  chain    = "mainnet"
+  address  = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"
+  decimals = 8
+  symbol   = "WBTC"
+}
+
+swap "s1" {
+  chain            = "mainnet"
+  asset_in         = asset.wbtc_mainnet
+  asset_out        = asset.weth_mainnet
+  amount_in        = units("0.1", asset.wbtc_mainnet)
+  max_slippage_bps = bps(30)
+}
+
+swap "s2" {
+  chain            = "mainnet"
+  asset_in         = asset.wbtc_mainnet
+  asset_out        = asset.weth_mainnet
+  amount_in        = units("0.1", asset.wbtc_mainnet)
+  min_amount_out   = swap.s1.outputs.amount_out
+  max_slippage_bps = bps(30)
+}
+"#;
+    let dyn_check = compile_str("swap_dyn_check.hcl", dynamic_check_src, None, &check_opts);
+    if !dyn_check
+        .diagnostics
+        .diagnostics
+        .iter()
+        .any(|d| d.code == DiagCode::E4002)
+    {
+        return Err(format!(
+            "expected E4002 for Stage-3 swap output on min_amount_out in Check mode, got {:?}",
+            dyn_check.diagnostics.diagnostics
+        ));
+    }
+
+    // 2. Position `pool_id` with unbound `bytes32` input: ONLY W2005 in Check mode, E2006+E4002 in Plan mode!
+    let pool_id_param_src = format!(
+        "input \"pid\" {{\n  type = \"bytes32\"\n}}\n{}",
+        v4_position_strategy("input.pid")
+    );
+    let pid_check = compile_str("pid_param_check.hcl", &pool_id_param_src, None, &check_opts);
+    let pid_codes: Vec<DiagCode> = pid_check
+        .diagnostics
+        .diagnostics
+        .iter()
+        .map(|d| d.code)
+        .collect();
+    if pid_check.diagnostics.has_errors() || pid_codes != vec![DiagCode::W2005] {
+        return Err(format!(
+            "expected ONLY [W2005] in Check mode with unbound bytes32 position.pool_id, got {pid_codes:?}"
+        ));
+    }
+    let pid_plan = compile_str("pid_param_plan.hcl", &pool_id_param_src, None, &plan_opts);
+    if !pid_plan.diagnostics.has_errors()
+        || !pid_plan
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E2006)
+        || !pid_plan
+            .diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E4002)
+    {
+        return Err(format!(
+            "expected E2006 + E4002 in Plan mode with unbound bytes32 position.pool_id, got {:?}",
+            pid_plan.diagnostics.diagnostics
+        ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn example_14_scopes_pinned_quoter_envelope_and_gates_oversized_deleverage() -> Result<(), String> {
+    let rel_path = "examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl";
+    let registry = load_contract_registry()?;
+    let full_path = repo_root().join(rel_path);
+    let src = std::fs::read_to_string(&full_path)
+        .map_err(|err| format!("failed to read {}: {err}", full_path.display()))?;
+
+    let has_emergency_swap = |prog: &hpm_hcl::CompiledProgram| {
+        prog.ir
+            .graph
+            .nodes()
+            .iter()
+            .any(|n| n.label == "swap.emergency_swap_wbtc_to_weth")
+    };
+
+    // 1. Default breach (13,965,668 sats <= pinned envelope) emits 3-hop emergency DAG.
+    let mut small_bindings = BTreeMap::new();
+    small_bindings.insert(String::from("observed_health_bps"), String::from("15000"));
+    let small_prog = compile_real_example(rel_path, &src, &registry, small_bindings)?;
+    if !has_emergency_swap(&small_prog) {
+        return Err(String::from(
+            "expected default breach inside 13,965,668-sat envelope to emit emergency swap",
+        ));
+    }
+
+    // 2. Oversized breach (1,117,253,395 sats > 13,965,668) WITHOUT live quote MUST emit 0 emergency swap actions!
+    let mut large_bindings = BTreeMap::new();
+    large_bindings.insert(String::from("observed_health_bps"), String::from("15000"));
+    large_bindings.insert(String::from("active_debt_weth"), String::from("1600"));
+    large_bindings.insert(
+        String::from("morpho_wbtc_deposited_sats"),
+        String::from("1200000000"),
+    );
+    let large_no_quote = compile_real_example(rel_path, &src, &registry, large_bindings.clone())?;
+    if has_emergency_swap(&large_no_quote) {
+        return Err(String::from(
+            "oversized breach without live size-specific quote MUST NOT emit emergency swap",
+        ));
+    }
+
+    // 3. Oversized breach WITH live block-26539244 quote that fails to clear floor (399.51959... WETH gross)
+    //    MUST STILL emit 0 emergency swap actions!
+    let mut insufficient_quote = large_bindings.clone();
+    insufficient_quote.insert(
+        String::from("verified_swap_quote_wbtc_sats"),
+        String::from("1117253395"),
+    );
+    insufficient_quote.insert(
+        String::from("verified_swap_quote_weth"),
+        String::from("399.519590237857559668"),
+    );
+    let large_insuff = compile_real_example(rel_path, &src, &registry, insufficient_quote)?;
+    if has_emergency_swap(&large_insuff) {
+        return Err(String::from(
+            "oversized breach with insufficient live quote MUST NOT emit emergency swap",
+        ));
+    }
+
+    // 4. Oversized breach WITH sufficient live quote clearing post-slippage floor MUST emit 3-hop DAG!
+    let mut sufficient_quote = large_bindings;
+    sufficient_quote.insert(
+        String::from("emergency_swap_fee_and_impact_bps"),
+        String::from("150"),
+    );
+    sufficient_quote.insert(
+        String::from("verified_swap_quote_wbtc_sats"),
+        String::from("1200000000"),
+    );
+    sufficient_quote.insert(
+        String::from("verified_swap_quote_weth"),
+        String::from("430"),
+    );
+    let large_ok = compile_real_example(rel_path, &src, &registry, sufficient_quote)?;
+    if !has_emergency_swap(&large_ok) {
+        return Err(String::from(
+            "oversized breach with sufficient size-specific quote MUST emit emergency swap",
         ));
     }
 

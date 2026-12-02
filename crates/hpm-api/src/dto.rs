@@ -1015,6 +1015,9 @@ pub struct FlowNodeDto {
     pub chain: String,
     /// Optional logical position ID.
     pub position_id: Option<String>,
+    /// Optional protocol-specific 32-byte pool/market identifier (`0x`-prefixed hex, e.g., Uniswap v4 `PoolId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_id: Option<String>,
     /// Execution wave (`0` = pre-async, `1+` = post-async).
     pub wave: u16,
     /// Optional owning atomic bundle ID.
@@ -1027,6 +1030,9 @@ pub struct FlowNodeDto {
     pub token_in: Vec<TokenAmountWire>,
     /// Output tokens.
     pub token_out: Vec<TokenAmountWire>,
+    /// Optional exact full-width minimum acceptable output floor for a swap leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_amount_out: Option<TokenAmountWire>,
     /// Optional HCL source span.
     pub source_span: Option<SourceSpanDto>,
     /// Optional lowered ABI call expression (e.g., `WETH9.deposit{value: 12.5 ETH}()`).
@@ -1044,6 +1050,7 @@ impl FlowNodeDto {
             kind: String::from(flow_node_kind_str(node.kind)),
             chain: String::from(node.chain.slug()),
             position_id: node.position_id.as_ref().map(|p| String::from(p.as_str())),
+            pool_id: node.pool_id.map(|pid| format!("{pid:#x}")),
             wave: node.wave,
             bundle_id: node.bundle_id,
             stage: format!("{:?}", node.stage),
@@ -1058,6 +1065,10 @@ impl FlowNodeDto {
                 .iter()
                 .map(TokenAmountWire::from_domain)
                 .collect(),
+            min_amount_out: node
+                .min_amount_out
+                .as_ref()
+                .map(TokenAmountWire::from_domain),
             source_span: node.source_span.map(SourceSpanDto::from_domain),
             abi_call: None,
         }

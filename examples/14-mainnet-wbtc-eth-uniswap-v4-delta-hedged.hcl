@@ -32,10 +32,17 @@
 #     unencumbered WBTC reserve backing a REAL 3-hop emergency deleverage DAG:
 #       `withdraw (gtWBTCc -> WBTC) -> swap (WBTC -> WETH, Quoter-verified fee/impact + slippage floor) -> repay (Aave v3 WETH)`.
 #     Verified live on Mainnet Uniswap v4 Quoter (`0x52F0E24D1c21C8A0cB1e5a5dD6198556BD9E1203`) at
-#     block 26539244: withdrawing `13,965,668` sats (sized with `20 bps` fee/impact + `30 bps` max
-#     slippage = `50 bps` total haircut) quotes `5,021,220,047,898,076,847` wei (`gasEstimate = 41549`),
-#     whose `-30 bps` worst-case floor (`5,006,156,387,754,382,616` wei) strictly clears both
+#     block 26539244 (`slot0.tick = -266102`) for `<= 13,965,668` WBTC sats: withdrawing
+#     `13,965,668` sats (sized with `20 bps` fee/impact + `30 bps` max slippage = `50 bps` total
+#     haircut) quotes `5,021,220,047,898,076,847` wei (`gasEstimate = 41549`), whose `-30 bps`
+#     worst-case floor (`5,006,156,387,754,382,616` wei) strictly clears both
 #     `swapped_weth_min_out` (`5,000,000,203,156,720,707` wei) and `deleverage_repay_weth` (`5.000 WETH`).
+#     Because AMM/CLMM price impact grows with trade size, this pinned quote envelope is STRICTLY
+#     scoped to `emergency_withdraw_wbtc_sats <= 13,965,668` at `v4_spot_tick == -266102`; larger
+#     withdrawals (or overridden spot ticks) remain estimate-only (`deleverage_quote_verified = false`,
+#     `deleverage_estimated_only = true`, 0 emitted swap actions) until a size-specific live quote
+#     (`verified_swap_quote_wbtc_sats` + `verified_swap_quote_weth`) clearing `swapped_weth_min_out`
+#     after slippage is supplied!
 #   - Full-width unclipped `uint256` `projected_post_borrow_health_bps` via exact `mul_div_down`
 #     (zero 20-bit / `1048575` saturation even at 1 wei of debt!).
 #
@@ -56,6 +63,9 @@
 #     --var weth_capital=100 --var active_debt_weth=37
 #   # P1-7 emergency deleverage real 3-hop DAG (withdraw gtWBTCc -> swap WBTC->WETH -> repay Aave):
 #   hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl --var observed_health_bps=15000
+#   # Oversized breach exceeding pinned 13,965,668-sat envelope (fails closed: quote_verified=false, 0 actions):
+#   hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
+#     --var observed_health_bps=15000 --var active_debt_weth=1600 --var morpho_wbtc_deposited_sats=1200000000
 #   # P1-7 empty MetaMorpho reserve fail-closed check (0 emergency actions, health_restored=false):
 #   hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
 #     --var observed_health_bps=15000 --var morpho_wbtc_deposited_sats=0
@@ -299,6 +309,18 @@ input "emergency_swap_slippage_bps" {
   type        = "bps"
   default     = bps(30)
   description = "Slippage cap (bps, bounded by mandate 30 bps) enforced on `emergency_swap_wbtc_to_weth` (combined with `emergency_swap_fee_and_impact_bps` = 50 bps default total haircut)"
+}
+
+input "verified_swap_quote_wbtc_sats" {
+  type        = "uint256"
+  default     = 0
+  description = "Optional live Quoter input size in WBTC sats for withdrawals exceeding the pinned 13,965,668-sat block-26539244 Quoter verification envelope (must be >= required withdrawal sats)"
+}
+
+input "verified_swap_quote_weth" {
+  type        = "quantity<asset.weth_eth>"
+  default     = units("0", asset.weth_eth)
+  description = "Optional live Quoter gross WETH output for `verified_swap_quote_wbtc_sats`; post-slippage output must clear `swapped_weth_min_out` before emitting ready deleverage actions"
 }
 
 # === Unified Live Mainnet Uniswap v4 Native ETH/WBTC Tick Inputs (`fee=500` [500 ppm = 5 bps / 0.05%], `tickSpacing=10`) ===
@@ -786,30 +808,111 @@ locals {
   emergency_swapped_weth_gross = raw(mul_div_down(mul_div_down(local.emergency_withdraw_wbtc_sats, local.tm_q96, local.sp_x96), local.tm_q96, local.sp_x96), asset.weth_eth)
   swapped_weth_min_out         = sub(local.emergency_swapped_weth_gross, apply_bps_up(local.emergency_swapped_weth_gross, local.deleverage_total_haircut_bps))
 
-  # Available total MetaMorpho worst-case WETH liquidity (evaluated under the same combined fee/impact + slippage floor).
-  morpho_reserve_gross_weth                = raw(mul_div_down(mul_div_down(input.morpho_wbtc_deposited_sats, local.tm_q96, local.sp_x96), local.tm_q96, local.sp_x96), asset.weth_eth)
-  total_verified_deleverage_weth_liquidity = sub(local.morpho_reserve_gross_weth, apply_bps_up(local.morpho_reserve_gross_weth, local.deleverage_total_haircut_bps))
+  # === Live Mainnet Uniswap v4 Quoter Verification Envelope (Block 26539244, Quoter 0x52F0...1203) ===
+  # Verified live at Mainnet block 26539244 (`v4_spot_tick == -266102`) for `13,965,668` WBTC sats:
+  #   `quoter_out = 5,021,220,047,898,076,847` wei (`gasEstimate = 41549`).
+  # Because AMM/CLMM price impact is monotonically non-decreasing with trade size, average execution
+  # output per sat for any `0 < x <= 13,965,668` sats at `v4_spot_tick == -266102` is strictly bounded
+  # below by `floor(x * 5,021,220,047,898,076,847 / 13,965,668)`. Larger withdrawals (or altered spot
+  # ticks) MUST provide a size-specific live quote (`verified_swap_quote_wbtc_sats >= x`) whose
+  # proportionally scaled post-slippage output clears `swapped_weth_min_out` before emitting actions.
+  pinned_quoter_spot_tick     = -266102
+  pinned_quoter_max_wbtc_sats = 13965668
+  pinned_quoter_out_wei       = 5021220047898076847
+
+  pinned_conservative_quote_weth = (
+    input.v4_spot_tick == local.pinned_quoter_spot_tick
+    && local.emergency_withdraw_wbtc_sats > 0
+    && local.emergency_withdraw_wbtc_sats <= local.pinned_quoter_max_wbtc_sats
+    ? raw(mul_div_down(local.emergency_withdraw_wbtc_sats, local.pinned_quoter_out_wei, local.pinned_quoter_max_wbtc_sats), asset.weth_eth)
+    : units("0", asset.weth_eth)
+  )
+  pinned_quote_post_slippage_weth = sub(
+    local.pinned_conservative_quote_weth,
+    apply_bps_up(local.pinned_conservative_quote_weth, local.effective_deleverage_slippage_bps)
+  )
+  pinned_quote_clears_floor = (
+    input.v4_spot_tick == local.pinned_quoter_spot_tick
+    && local.emergency_withdraw_wbtc_sats > 0
+    && local.emergency_withdraw_wbtc_sats <= local.pinned_quoter_max_wbtc_sats
+    && local.swapped_weth_min_out > units("0", asset.weth_eth)
+    && local.pinned_quote_post_slippage_weth >= local.swapped_weth_min_out
+  )
+
+  operator_conservative_quote_weth = (
+    local.emergency_withdraw_wbtc_sats > 0
+    && input.verified_swap_quote_wbtc_sats >= local.emergency_withdraw_wbtc_sats
+    ? mul_div_down(input.verified_swap_quote_weth, local.emergency_withdraw_wbtc_sats, input.verified_swap_quote_wbtc_sats)
+    : units("0", asset.weth_eth)
+  )
+  operator_quote_post_slippage_weth = sub(
+    local.operator_conservative_quote_weth,
+    apply_bps_up(local.operator_conservative_quote_weth, local.effective_deleverage_slippage_bps)
+  )
+  operator_quote_clears_floor = (
+    local.emergency_withdraw_wbtc_sats > 0
+    && input.verified_swap_quote_wbtc_sats >= local.emergency_withdraw_wbtc_sats
+    && local.swapped_weth_min_out > units("0", asset.weth_eth)
+    && local.operator_quote_post_slippage_weth >= local.swapped_weth_min_out
+  )
+
+  deleverage_quote_verified = local.pinned_quote_clears_floor || local.operator_quote_clears_floor
+  morpho_wbtc_sufficient    = local.emergency_withdraw_wbtc_sats > 0 && local.swapped_weth_min_out > units("0", asset.weth_eth)
+  deleverage_estimated_only = local.emergency_deleverage_needed && local.morpho_wbtc_sufficient && !local.deleverage_quote_verified
+
+  # Available quote-verified MetaMorpho worst-case WETH liquidity (strictly bounded by either the
+  # pinned 13,965,668-sat block-26539244 Quoter envelope or an explicit operator live quote).
+  pinned_reserve_verified_sats = (
+    input.v4_spot_tick == local.pinned_quoter_spot_tick
+    ? min(input.morpho_wbtc_deposited_sats, local.pinned_quoter_max_wbtc_sats)
+    : 0
+  )
+  pinned_reserve_gross_weth = (
+    local.pinned_reserve_verified_sats > 0
+    ? raw(mul_div_down(local.pinned_reserve_verified_sats, local.pinned_quoter_out_wei, local.pinned_quoter_max_wbtc_sats), asset.weth_eth)
+    : units("0", asset.weth_eth)
+  )
+  pinned_reserve_post_slippage_weth = sub(
+    local.pinned_reserve_gross_weth,
+    apply_bps_up(local.pinned_reserve_gross_weth, local.effective_deleverage_slippage_bps)
+  )
+  operator_reserve_verified_sats = min(input.morpho_wbtc_deposited_sats, input.verified_swap_quote_wbtc_sats)
+  operator_reserve_gross_weth = (
+    local.operator_reserve_verified_sats > 0 && input.verified_swap_quote_wbtc_sats > 0
+    ? mul_div_down(input.verified_swap_quote_weth, local.operator_reserve_verified_sats, input.verified_swap_quote_wbtc_sats)
+    : units("0", asset.weth_eth)
+  )
+  operator_reserve_post_slippage_weth = sub(
+    local.operator_reserve_gross_weth,
+    apply_bps_up(local.operator_reserve_gross_weth, local.effective_deleverage_slippage_bps)
+  )
+  total_verified_deleverage_weth_liquidity = max(local.pinned_reserve_post_slippage_weth, local.operator_reserve_post_slippage_weth)
+
   deleverage_liquidity_sufficient = (
     local.emergency_deleverage_needed
+    && local.deleverage_quote_verified
     && local.deleverage_repay_weth > units("0", asset.weth_eth)
     && local.swapped_weth_min_out >= local.deleverage_repay_weth
   )
 
-  # Execute the 3-hop `withdraw -> swap -> repay` chain whenever breached AND unencumbered MetaMorpho
-  # reserve yields strictly positive worst-case WETH repayment (0 actions when `morpho_wbtc_deposited_sats == 0`).
+  # Execute the 3-hop `withdraw -> swap -> repay` chain ONLY when breached, MetaMorpho reserve is
+  # non-empty, AND either the pinned 13,965,668-sat block-26539244 envelope or a size-specific live
+  # Quoter input verifies post-slippage execution >= `swapped_weth_min_out`!
   emergency_deleverage_executable = (
     local.emergency_deleverage_needed
-    && local.emergency_withdraw_wbtc_sats > 0
-    && local.swapped_weth_min_out > units("0", asset.weth_eth)
+    && local.morpho_wbtc_sufficient
+    && local.deleverage_quote_verified
   )
+  deleverage_estimated_withdraw_wbtc = local.emergency_withdraw_wbtc
+  executed_emergency_withdraw_wbtc   = local.emergency_deleverage_executable ? local.emergency_withdraw_wbtc : units("0", asset.wbtc_eth)
   worst_case_repay_applied_weth = (
     local.emergency_deleverage_executable
     ? min(input.active_debt_weth, local.swapped_weth_min_out)
     : units("0", asset.weth_eth)
   )
   deleverage_unfunded_shortfall_weth = (
-    local.emergency_deleverage_needed && local.deleverage_repay_weth > local.swapped_weth_min_out
-    ? sub(local.deleverage_repay_weth, local.swapped_weth_min_out)
+    local.emergency_deleverage_needed && local.deleverage_repay_weth > local.worst_case_repay_applied_weth
+    ? sub(local.deleverage_repay_weth, local.worst_case_repay_applied_weth)
     : units("0", asset.weth_eth)
   )
 
@@ -1395,28 +1498,43 @@ output "deleverage_repay_weth" {
 }
 
 output "emergency_withdraw_wbtc" {
-  value       = local.emergency_withdraw_wbtc
-  description = "Exact unencumbered WBTC withdrawn from MetaMorpho `gtWBTCc` ERC-4626 vault (`withdraw -> swap -> repay`, sized against both fee/impact and max slippage)"
+  value       = local.executed_emergency_withdraw_wbtc
+  description = "Exact quote-verified unencumbered WBTC scheduled for withdrawal from MetaMorpho `gtWBTCc` (`0` when healthy, reserve empty, or `deleverage_quote_verified == false`)"
+}
+
+output "deleverage_estimated_withdraw_wbtc" {
+  value       = local.deleverage_estimated_withdraw_wbtc
+  description = "Model-estimated WBTC withdrawal size from MetaMorpho `gtWBTCc` (exposed transparently even when `deleverage_estimated_only == true`)"
+}
+
+output "deleverage_quote_verified" {
+  value       = local.deleverage_quote_verified
+  description = "True ONLY when the emergency withdrawal size clears `swapped_weth_min_out` after slippage under either the pinned 13,965,668-sat block-26539244 Quoter envelope or a size-specific live `verified_swap_quote_*` input"
+}
+
+output "deleverage_estimated_only" {
+  value       = local.deleverage_estimated_only
+  description = "True when breached with non-empty MetaMorpho reserve, but `deleverage_quote_verified == false` (0 deleverage actions emitted until a size-specific live quote is supplied)"
 }
 
 output "swapped_weth_min_out" {
   value       = local.swapped_weth_min_out
-  description = "Conservative absolute minimum WETH floor for `emergency_swap_wbtc_to_weth` after combined `emergency_swap_fee_and_impact_bps` + `effective_deleverage_slippage_bps` (50 bps default; verified below live Quoter -30 bps output at block 26539244)"
+  description = "Conservative absolute minimum WETH floor for `emergency_swap_wbtc_to_weth` after combined `emergency_swap_fee_and_impact_bps` + `effective_deleverage_slippage_bps` (enforced only when `deleverage_quote_verified == true`)"
 }
 
 output "total_verified_deleverage_weth_liquidity" {
   value       = local.total_verified_deleverage_weth_liquidity
-  description = "Worst-case WETH repayment capacity of available unencumbered MetaMorpho `gtWBTCc` WBTC after combined fee/impact + max slippage haircut"
+  description = "Quote-verified post-slippage WETH repayment capacity of available unencumbered MetaMorpho `gtWBTCc` WBTC (bounded by pinned 13,965,668-sat block-26539244 envelope or explicit operator quote)"
 }
 
 output "emergency_deleverage_executable" {
   value       = local.emergency_deleverage_executable
-  description = "Whether the 3-hop `withdraw -> swap -> repay` deleverage chain executes (`false` when `morpho_wbtc_deposited_sats == 0`)"
+  description = "Whether the 3-hop `withdraw -> swap -> repay` deleverage chain executes (`false` when reserve is empty or `deleverage_quote_verified == false`)"
 }
 
 output "deleverage_liquidity_sufficient" {
   value       = local.deleverage_liquidity_sufficient
-  description = "Whether `swapped_weth_min_out >= deleverage_repay_weth` covers full restoration to target HF"
+  description = "Whether quote-verified `swapped_weth_min_out >= deleverage_repay_weth` covers full restoration to target HF"
 }
 
 output "deleverage_floor_restored" {

@@ -5,12 +5,16 @@
 
 use std::path::PathBuf;
 
+#[cfg(unix)]
 use hpm_domain::{FileId, SourceFile};
+#[cfg(unix)]
 use hpm_hcl::{CompileMode, CompiledFile, compile_any};
 use hpm_protocols::ProtocolModuleRegistry;
 use hpm_protocols::hcl_modules::{read_confined_regular_file_utf8, validate_rel_module_path};
+#[cfg(unix)]
 use hpm_registry::ContractRegistry;
 
+#[cfg(unix)]
 const DESIRED_V2_EXAMPLES: [(&str, usize); 3] = [
     ("01-weth-wrap-v2.hcl", 1),
     ("02-aave-erc4626-treasury-v2.hcl", 2),
@@ -21,6 +25,7 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+#[cfg(unix)]
 #[test]
 fn production_loader_compiles_desired_v2_examples_01_through_03() -> Result<(), String> {
     let root = repo_root();
@@ -108,4 +113,24 @@ fn production_validate_rel_module_path_enforces_workspace_confinement() -> Resul
     }
 
     Ok(())
+}
+
+#[cfg(not(unix))]
+#[test]
+fn production_loader_reports_requires_unix_on_non_unix_targets() -> Result<(), String> {
+    let root = repo_root();
+    match read_confined_regular_file_utf8(&root, "protocols/manifest.toml") {
+        Err(err) if err.to_string().contains("requires Unix") => {}
+        other => {
+            return Err(format!(
+                "expected non-Unix read_confined_regular_file_utf8 to fail with `requires Unix`, got {other:?}"
+            ));
+        }
+    }
+    match ProtocolModuleRegistry::load_from_workspace(&root) {
+        Err(err) if err.to_string().contains("requires Unix") => Ok(()),
+        other => Err(format!(
+            "expected non-Unix ProtocolModuleRegistry::load_from_workspace to fail with `requires Unix`, got {other:?}"
+        )),
+    }
 }

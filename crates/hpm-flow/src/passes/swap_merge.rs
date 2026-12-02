@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use alloy_primitives::U256;
 use hpm_domain::{
     AssetId, Chain, DiagCode, Diagnostic, FlowNodeKind, GraphIdx, NodeStateDto, TokenAmountDto,
 };
@@ -59,11 +60,12 @@ pub fn run_pass3_swap_merge(
             asset_in,
             asset_out,
             amount_in,
+            exact_min_amount_out,
             max_slippage_bps,
             ..
         } = vertex.payload
         {
-            if amount_in == 0 {
+            if amount_in == 0 || exact_min_amount_out.is_some_and(|v| u128::try_from(v).is_err()) {
                 continue;
             }
             let key = (
@@ -235,11 +237,21 @@ fn try_consolidate_group(
             amount_in,
             expected_out,
             min_amount_out,
+            exact_min_amount_out,
             isolated_gas_units,
             ..
         } = node.payload
         else {
             continue;
+        };
+        let effective_min_out = match exact_min_amount_out {
+            Some(exact) => {
+                let Ok(exact_u128) = u128::try_from(exact) else {
+                    return Ok(());
+                };
+                min_amount_out.max(exact_u128)
+            }
+            None => min_amount_out,
         };
         total_in = total_in
             .checked_add(amount_in)
@@ -250,7 +262,7 @@ fn try_consolidate_group(
         isolated_gas_sum = isolated_gas_sum.saturating_add(isolated_gas_units);
         max_single_gas = max_single_gas.max(isolated_gas_units);
         weights.push(amount_in);
-        child_mins.push(min_amount_out);
+        child_mins.push(effective_min_out);
     }
 
     if weights.len() < 2 || total_in == 0 {
@@ -333,6 +345,7 @@ fn build_consolidated_swap_vertex(
         kind: FlowNodeKind::ConvexSwap,
         chain: spec.chain,
         position_id: None,
+        pool_id: None,
         target: rep_template.target,
         sender: rep_template.sender,
         executor: rep_template.executor,
@@ -357,6 +370,11 @@ fn build_consolidated_swap_vertex(
             amount_raw: spec.quote.merged_expected_out.to_string(),
             display: format!("{} {}", spec.quote.merged_expected_out, spec.asset_out),
         }],
+        min_amount_out: (spec.sealed_aggregate_floor > 0).then(|| TokenAmountDto {
+            asset: spec.asset_out,
+            amount_raw: format!("{}", spec.sealed_aggregate_floor),
+            display: format!("min_out {}", spec.sealed_aggregate_floor),
+        }),
         makina_lock: MakinaLockStatus::Unlocked,
         pre_async_safety: rep_template.pre_async_safety,
         payload: FlowNodePayload::SwapLeg {
@@ -365,6 +383,8 @@ fn build_consolidated_swap_vertex(
             amount_in: spec.total_in,
             expected_out: spec.quote.merged_expected_out,
             min_amount_out: spec.sealed_aggregate_floor,
+            exact_min_amount_out: (spec.sealed_aggregate_floor > 0)
+                .then(|| U256::from(spec.sealed_aggregate_floor)),
             max_slippage_bps: spec.max_slippage_bps,
             isolated_gas_units: spec.quote.merged_gas_units,
         },

@@ -137,6 +137,7 @@ fn make_vertex(
         kind,
         chain,
         position_id: pos.and_then(|p| PositionId::new(p).ok()),
+        pool_id: None,
         target: ExecutionTarget::Weiroll,
         sender: OWNER,
         executor: EXECUTOR,
@@ -165,6 +166,7 @@ fn make_vertex(
         entitlements: smallvec![],
         token_in: smallvec![],
         token_out: smallvec![],
+        min_amount_out: None,
         makina_lock: MakinaLockStatus::Unlocked,
         pre_async_safety: PreAsyncSafetyFlags::default(),
         payload,
@@ -680,6 +682,7 @@ fn pass3_swap_consolidation_merges_optimal_and_rejects_worse_quotes() {
                     amount_in: 100,
                     expected_out: 333,
                     min_amount_out: 330,
+                    exact_min_amount_out: None,
                     max_slippage_bps: 30,
                     isolated_gas_units: 140_000,
                 },
@@ -719,6 +722,7 @@ fn pass3_swap_consolidation_merges_optimal_and_rejects_worse_quotes() {
                     amount_in: 500,
                     expected_out: 1_000,
                     min_amount_out: 995,
+                    exact_min_amount_out: None,
                     max_slippage_bps: 30,
                     isolated_gas_units: 140_000,
                 },
@@ -1139,6 +1143,7 @@ fn push_scale_position_slice(
             amount_in: 500,
             expected_out: 250,
             min_amount_out: 245,
+            exact_min_amount_out: None,
             max_slippage_bps: 30,
             isolated_gas_units: 140_000,
         },
@@ -2004,6 +2009,7 @@ fn pass3_requires_pinned_quote_and_seals_strongest_child_floor_9_to_1() {
                         amount_in: amt_in,
                         expected_out: exp_out,
                         min_amount_out: min_out,
+                        exact_min_amount_out: None,
                         max_slippage_bps: 100,
                         isolated_gas_units: 140_000,
                     },
@@ -3487,6 +3493,7 @@ fn major_m10_simulated_conservative_estimate_blocks_simulation_with_e6001() {
                     amount_in: 1_000,
                     expected_out: 500,
                     min_amount_out: 495,
+                    exact_min_amount_out: None,
                     max_slippage_bps: 50,
                     isolated_gas_units: 140_000,
                 },
@@ -4153,6 +4160,7 @@ fn parallel_pre_async_tracks_cumulative_wave0_erc20_spend_preventing_double_spen
             amount_in: 1_000_000_000,
             expected_out: 300_000_000_000_000_000,
             min_amount_out: 295_000_000_000_000_000,
+            exact_min_amount_out: None,
             max_slippage_bps: 50,
             isolated_gas_units: 140_000,
         },
@@ -4171,6 +4179,7 @@ fn parallel_pre_async_tracks_cumulative_wave0_erc20_spend_preventing_double_spen
             amount_in: 1_000_000_000,
             expected_out: 300_000_000_000_000_000,
             min_amount_out: 295_000_000_000_000_000,
+            exact_min_amount_out: None,
             max_slippage_bps: 50,
             isolated_gas_units: 140_000,
         },
@@ -4349,6 +4358,7 @@ fn pooling_sets_requires_zero_reset_on_unmerged_usdt_approvals() {
                 amount_in: 1_000_000,
                 expected_out: 1_000,
                 min_amount_out: 900,
+                exact_min_amount_out: None,
                 max_slippage_bps: 50,
                 isolated_gas_units: 140_000,
             },
@@ -4489,19 +4499,186 @@ fn netting_prices_heterogeneous_assets_into_base_currency_or_reports_zero_when_u
     );
 }
 
+fn plan_single_ir_op(op: IrOp) -> Result<hpm_flow::FlowPlanOutput, String> {
+    let mut graph = ActionGraph::new();
+    let _ = graph
+        .push_node(make_ir_node(
+            "op_node",
+            Chain::EthereumMainnet,
+            op,
+            SmallVec::new(),
+            Stage::Transaction,
+            AvailabilityProvenance::in_tx(BatchId(0)),
+            Some(ExecutionTarget::Weiroll),
+            Some(BatchId(0)),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+    let ir = hpm_execution_ir::ProgramIr::new(graph, B256::repeat_byte(0xAA));
+    let arena = FlowDagArena::from_program_ir(&ir, ExecutionTarget::Weiroll, OWNER, EXECUTOR)
+        .map_err(|e| format!("{e:?}"))?;
+    FlowPlanner::new(FlowPlannerConfig::new(mainnet_weth()))
+        .plan(arena, Vec::new())
+        .map_err(|e| format!("{e:?}"))
+}
+
 #[test]
 fn mutating_pool_id_or_swap_min_amount_out_changes_plan_dag_json_and_plan_id() {
+    let target = address!("bD216513d74C8cf14cf4747E6AaA6420FF64ee9e");
+    let live_pid = B256::repeat_byte(0x59);
+
+    // 1. Mutating Deposit pool_id preserves pool_id directly on vertex & FlowNode DTO.
+    let dep_a = plan_single_ir_op(IrOp::Deposit {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(live_pid),
+    })
+    .unwrap();
+    let dep_zero = plan_single_ir_op(IrOp::Deposit {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(B256::ZERO),
+    })
+    .unwrap();
+    assert_eq!(
+        dep_a.arena.vertices().first().and_then(|v| v.pool_id),
+        Some(live_pid)
+    );
+    assert_eq!(
+        dep_a.response.dag.nodes.first().and_then(|n| n.pool_id),
+        Some(live_pid)
+    );
+    assert_eq!(
+        dep_zero.arena.vertices().first().and_then(|v| v.pool_id),
+        Some(B256::ZERO)
+    );
+    assert_eq!(
+        dep_zero.response.dag.nodes.first().and_then(|n| n.pool_id),
+        Some(B256::ZERO)
+    );
+    assert_ne!(dep_a.program_id, dep_zero.program_id);
+    assert_ne!(dep_a.response.plan_id, dep_zero.response.plan_id);
+    assert_ne!(
+        serde_json::to_string(&dep_a.response.dag.nodes).unwrap(),
+        serde_json::to_string(&dep_zero.response.dag.nodes).unwrap(),
+    );
+
+    // 2. Mutating Update pool_id preserves PositionUpdate payload & pool_id on vertex & DTO.
+    let upd_a = plan_single_ir_op(IrOp::Update {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(live_pid),
+    })
+    .unwrap();
+    let upd_zero = plan_single_ir_op(IrOp::Update {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(B256::ZERO),
+    })
+    .unwrap();
+    assert_eq!(
+        upd_a.arena.vertices().first().and_then(|v| v.pool_id),
+        Some(live_pid)
+    );
+    assert_eq!(
+        upd_a.response.dag.nodes.first().and_then(|n| n.pool_id),
+        Some(live_pid)
+    );
+    assert_eq!(
+        upd_a.arena.vertices().first().map(|v| &v.payload),
+        Some(&FlowNodePayload::PositionUpdate {
+            protocol: ProtocolId::UniswapV4,
+            target,
+            pool_id: Some(live_pid),
+        })
+    );
+    assert_eq!(
+        upd_zero.arena.vertices().first().and_then(|v| v.pool_id),
+        Some(B256::ZERO)
+    );
+    assert_eq!(
+        upd_zero.response.dag.nodes.first().and_then(|n| n.pool_id),
+        Some(B256::ZERO)
+    );
+    assert_ne!(upd_a.program_id, upd_zero.program_id);
+    assert_ne!(upd_a.response.plan_id, upd_zero.response.plan_id);
+    assert_ne!(
+        serde_json::to_string(&upd_a.response.dag.nodes).unwrap(),
+        serde_json::to_string(&upd_zero.response.dag.nodes).unwrap(),
+    );
+}
+
+#[test]
+fn mutating_swap_min_amount_out_populates_dedicated_field_and_mutates_plan_id() {
     let weth = mainnet_weth();
     let usdc = base_usdc();
+
+    // Mutating Swap min_amount_out populates dedicated FlowNode.min_amount_out (token_out empty!).
+    let swap_5 = plan_single_ir_op(IrOp::Swap {
+        asset_in: usdc,
+        asset_out: weth,
+        max_slippage_bps: 30,
+        min_amount_out: Some(U256::from(5_000_000_000_000_000_000u128)),
+    })
+    .unwrap();
+    let swap_6 = plan_single_ir_op(IrOp::Swap {
+        asset_in: usdc,
+        asset_out: weth,
+        max_slippage_bps: 30,
+        min_amount_out: Some(U256::from(6_000_000_000_000_000_000u128)),
+    })
+    .unwrap();
+    assert_eq!(
+        swap_5.response.dag.nodes.first().map(|n| n.token_out.len()),
+        Some(0)
+    );
+    assert_eq!(
+        swap_6.response.dag.nodes.first().map(|n| n.token_out.len()),
+        Some(0)
+    );
+    assert_eq!(
+        swap_5
+            .response
+            .dag
+            .nodes
+            .first()
+            .and_then(|n| n.min_amount_out.as_ref())
+            .map(|m| m.amount_raw.as_str()),
+        Some("5000000000000000000"),
+    );
+    assert_eq!(
+        swap_6
+            .response
+            .dag
+            .nodes
+            .first()
+            .and_then(|n| n.min_amount_out.as_ref())
+            .map(|m| m.amount_raw.as_str()),
+        Some("6000000000000000000"),
+    );
+    assert_ne!(swap_5.program_id, swap_6.program_id);
+    assert_ne!(swap_5.response.plan_id, swap_6.response.plan_id);
+    assert_ne!(
+        serde_json::to_string(&swap_5.response.dag.nodes).unwrap(),
+        serde_json::to_string(&swap_6.response.dag.nodes).unwrap(),
+    );
+}
+
+#[test]
+fn from_action_graph_update_only_pool_id_mutation_changes_fallback_program_id_and_plan_id() {
+    let weth = mainnet_weth();
     let target = address!("bD216513d74C8cf14cf4747E6AaA6420FF64ee9e");
 
-    let plan_op = |op: IrOp| {
+    let plan_via_action_graph = |pool_id: Option<B256>| {
         let mut graph = ActionGraph::new();
         let _ = graph
             .push_node(make_ir_node(
-                "op_node",
+                "update.set_univ4_ticks",
                 Chain::EthereumMainnet,
-                op,
+                IrOp::Update {
+                    protocol: ProtocolId::UniswapV4,
+                    target,
+                    pool_id,
+                },
                 SmallVec::new(),
                 Stage::Transaction,
                 AvailabilityProvenance::in_tx(BatchId(0)),
@@ -4509,68 +4686,164 @@ fn mutating_pool_id_or_swap_min_amount_out_changes_plan_dag_json_and_plan_id() {
                 Some(BatchId(0)),
             ))
             .unwrap();
-        let ir = hpm_execution_ir::ProgramIr::new(graph, B256::repeat_byte(0xAA));
         let arena =
-            FlowDagArena::from_program_ir(&ir, ExecutionTarget::Weiroll, OWNER, EXECUTOR).unwrap();
+            FlowDagArena::from_action_graph(&graph, ExecutionTarget::Weiroll, OWNER, EXECUTOR)
+                .unwrap();
+        assert!(
+            arena.program_id().is_none(),
+            "from_action_graph exercises fallback compute_arena_program_id"
+        );
         FlowPlanner::new(FlowPlannerConfig::new(weth))
             .plan(arena, Vec::new())
             .unwrap()
     };
 
-    // 1. Mutating Deposit pool_id changes program_id, plan.dag JSON, and plan.plan_id.
-    let dep_a = plan_op(IrOp::Deposit {
-        protocol: ProtocolId::UniswapV4,
-        target,
-        pool_id: Some(B256::repeat_byte(0x59)),
-    });
-    let dep_zero = plan_op(IrOp::Deposit {
-        protocol: ProtocolId::UniswapV4,
-        target,
-        pool_id: Some(B256::ZERO),
-    });
-    assert_ne!(dep_a.program_id, dep_zero.program_id);
-    assert_ne!(dep_a.response.plan_id, dep_zero.response.plan_id);
-    assert_ne!(
-        serde_json::to_string(&dep_a.response.dag).unwrap(),
-        serde_json::to_string(&dep_zero.response.dag).unwrap(),
+    let live_pid = B256::repeat_byte(0x59);
+    let out_live = plan_via_action_graph(Some(live_pid));
+    let out_zero = plan_via_action_graph(Some(B256::ZERO));
+    let out_none = plan_via_action_graph(None);
+
+    assert_eq!(
+        out_live.arena.vertices().first().and_then(|v| v.pool_id),
+        Some(live_pid)
+    );
+    assert_eq!(
+        out_live.response.dag.nodes.first().and_then(|n| n.pool_id),
+        Some(live_pid)
+    );
+    assert_eq!(
+        out_zero.arena.vertices().first().and_then(|v| v.pool_id),
+        Some(B256::ZERO)
+    );
+    assert_eq!(
+        out_zero.response.dag.nodes.first().and_then(|n| n.pool_id),
+        Some(B256::ZERO)
+    );
+    assert_eq!(
+        out_none.response.dag.nodes.first().and_then(|n| n.pool_id),
+        None
     );
 
-    // 2. Mutating Update pool_id changes program_id, plan.dag JSON, and plan.plan_id.
-    let upd_a = plan_op(IrOp::Update {
-        protocol: ProtocolId::UniswapV4,
-        target,
-        pool_id: Some(B256::repeat_byte(0x59)),
-    });
-    let upd_zero = plan_op(IrOp::Update {
-        protocol: ProtocolId::UniswapV4,
-        target,
-        pool_id: Some(B256::ZERO),
-    });
-    assert_ne!(upd_a.program_id, upd_zero.program_id);
-    assert_ne!(upd_a.response.plan_id, upd_zero.response.plan_id);
-    assert_ne!(
-        serde_json::to_string(&upd_a.response.dag).unwrap(),
-        serde_json::to_string(&upd_zero.response.dag).unwrap(),
-    );
+    assert_ne!(out_live.program_id, out_zero.program_id);
+    assert_ne!(out_live.program_id, out_none.program_id);
+    assert_ne!(out_zero.program_id, out_none.program_id);
+    assert_ne!(out_live.response.plan_id, out_zero.response.plan_id);
+    assert_ne!(out_live.response.plan_id, out_none.response.plan_id);
+    assert_ne!(out_zero.response.plan_id, out_none.response.plan_id);
+}
 
-    // 3. Mutating Swap min_amount_out changes program_id, plan.dag JSON (including token_out), and plan.plan_id.
-    let swap_5 = plan_op(IrOp::Swap {
-        asset_in: usdc,
-        asset_out: weth,
-        max_slippage_bps: 30,
-        min_amount_out: Some(U256::from(5_000_000_000_000_000_000u128)),
-    });
-    let swap_6 = plan_op(IrOp::Swap {
-        asset_in: usdc,
-        asset_out: weth,
-        max_slippage_bps: 30,
-        min_amount_out: Some(U256::from(6_000_000_000_000_000_000u128)),
-    });
-    assert_ne!(swap_5.program_id, swap_6.program_id);
-    assert_ne!(swap_5.response.plan_id, swap_6.response.plan_id);
-    let dag_5 = serde_json::to_string(&swap_5.response.dag).unwrap();
-    let dag_6 = serde_json::to_string(&swap_6.response.dag).unwrap();
-    assert_ne!(dag_5, dag_6);
-    assert!(dag_5.contains("5000000000000000000"));
-    assert!(dag_6.contains("6000000000000000000"));
+#[test]
+fn wide_u256_swap_min_amount_out_is_preserved_verbatim_and_distinct_from_u128_max() {
+    let weth = mainnet_weth();
+    let usdc = base_usdc();
+    let two_pow_128 = U256::from(1u128) << 128;
+    let u128_max_u256 = U256::from(u128::MAX);
+
+    let plan_swap_via_action_graph = |min_out: U256| {
+        let mut graph = ActionGraph::new();
+        let _ = graph
+            .push_node(make_ir_node(
+                "swap.wide_floor",
+                Chain::EthereumMainnet,
+                IrOp::Swap {
+                    asset_in: usdc,
+                    asset_out: weth,
+                    max_slippage_bps: 30,
+                    min_amount_out: Some(min_out),
+                },
+                SmallVec::new(),
+                Stage::Transaction,
+                AvailabilityProvenance::in_tx(BatchId(0)),
+                Some(ExecutionTarget::Weiroll),
+                Some(BatchId(0)),
+            ))
+            .unwrap();
+        let arena =
+            FlowDagArena::from_action_graph(&graph, ExecutionTarget::Weiroll, OWNER, EXECUTOR)
+                .unwrap();
+        FlowPlanner::new(FlowPlannerConfig::new(weth))
+            .plan(arena, Vec::new())
+            .unwrap()
+    };
+
+    let out_wide = plan_swap_via_action_graph(two_pow_128);
+    let out_u128_max = plan_swap_via_action_graph(u128_max_u256);
+
+    let node_wide = out_wide
+        .response
+        .dag
+        .nodes
+        .first()
+        .expect("wide swap node must exist");
+    assert_eq!(node_wide.token_out.len(), 0);
+    let min_dto = node_wide
+        .min_amount_out
+        .as_ref()
+        .expect("wide swap node must expose dedicated min_amount_out");
+    assert_eq!(min_dto.asset, weth);
+    assert_eq!(
+        min_dto.amount_raw,
+        "340282366920938463463374607431768211456"
+    );
+    assert_eq!(
+        min_dto.display,
+        "min_out 340282366920938463463374607431768211456"
+    );
+    assert!(matches!(
+        out_wide.arena.vertices().first().map(|v| &v.payload),
+        Some(FlowNodePayload::SwapLeg {
+            min_amount_out: 0,
+            exact_min_amount_out: Some(exact),
+            ..
+        }) if *exact == two_pow_128
+    ));
+    assert_ne!(out_wide.program_id, out_u128_max.program_id);
+    assert_ne!(out_wide.response.plan_id, out_u128_max.response.plan_id);
+}
+
+#[test]
+fn pass3_swap_merge_excludes_wide_u256_min_amount_out_legs() {
+    let two_pow_128 = U256::from(1u128) << 128;
+    let mut merge_arena = FlowDagArena::new();
+    for idx in 0..2 {
+        let mut v = make_vertex(
+            &format!("wide_swap_{idx}"),
+            FlowNodeKind::ConvexSwap,
+            Chain::Base,
+            Some(&format!("pos_{idx}")),
+            FlowNodePayload::SwapLeg {
+                asset_in: base_weth(),
+                asset_out: base_usdc(),
+                amount_in: 1_000,
+                expected_out: 500,
+                min_amount_out: 0,
+                exact_min_amount_out: Some(two_pow_128),
+                max_slippage_bps: 30,
+                isolated_gas_units: 140_000,
+            },
+        );
+        v.min_amount_out = Some(TokenAmountDto {
+            asset: base_usdc(),
+            amount_raw: format!("{two_pow_128}"),
+            display: format!("min_out {two_pow_128}"),
+        });
+        merge_arena.push_vertex(v).unwrap();
+    }
+    let mut merge_cfg = FlowPlannerConfig::new(base_usdc());
+    merge_cfg.swap_merge_policy = SwapMergePolicy::ExplicitQuotes(BTreeMap::from([(
+        (Chain::Base, base_weth(), base_usdc(), 2_000u128),
+        SwapGroupQuote {
+            merged_expected_out: 1_100,
+            merged_gas_units: 200_000,
+            gas_price_out_num: 0,
+            gas_price_out_den: 1,
+        },
+    )]));
+    let merge_out = FlowPlanner::new(merge_cfg)
+        .plan(merge_arena, Vec::new())
+        .unwrap();
+    assert_eq!(
+        merge_out.response.optimization_summary.merged_swap_groups, 0,
+        "swaps with U256 min_amount_out >= 2^128 MUST be excluded from u128-bounded Pass 3 swap_merge"
+    );
 }

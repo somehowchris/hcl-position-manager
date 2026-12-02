@@ -2371,6 +2371,24 @@
             "type": "string",
             "description": "Display label."
           },
+          "min_amount_out": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TokenAmountWire",
+                "description": "Optional exact full-width minimum acceptable output floor for a swap leg."
+              }
+            ]
+          },
+          "pool_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional protocol-specific 32-byte pool/market identifier (`0x`-prefixed hex, e.g., Uniswap v4 `PoolId`)."
+          },
           "position_id": {
             "type": [
               "string",

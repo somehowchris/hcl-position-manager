@@ -563,8 +563,11 @@ pub enum FlowNodePayload {
         amount_in: u128,
         /// Expected output amount (isolated quote) in smallest units.
         expected_out: u128,
-        /// Individual child minimum acceptable output in smallest units.
+        /// Individual child minimum acceptable output in smallest units (`0` when unset or `> u128::MAX`).
         min_amount_out: u128,
+        /// Exact full-width `U256` minimum output floor from IR (never clamped to `u128::MAX`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exact_min_amount_out: Option<U256>,
         /// Slippage policy cap in bps.
         max_slippage_bps: u32,
         /// Estimated isolated gas units.
@@ -608,6 +611,17 @@ pub enum FlowNodePayload {
         /// Action amount in smallest units.
         amount: u128,
     },
+    /// Position update metadata (e.g., Uniswap v4 tick-range update) preserving protocol,
+    /// target contract, and optional 32-byte pool/market identifier.
+    PositionUpdate {
+        /// Protocol identifier.
+        protocol: ProtocolId,
+        /// Target position manager or pool contract address.
+        target: Address,
+        /// Optional protocol-specific 32-byte pool/market identifier (e.g., Uniswap v4 `PoolId`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool_id: Option<B256>,
+    },
     /// Explicit symbolic borrow-cap assertion lowered from `IrOp::CheckedMath("assert_borrow_cap")`
     /// (`M7` — NEVER treated as a no-op compile node; blocks approval until lowered into an
     /// on-chain `HpmPostConditionGuard.assertLendingInvariants` `DebtTokenCapCheck`!).
@@ -645,6 +659,8 @@ pub struct FlowVertex {
     pub chain: Chain,
     /// Optional owning logical position ID.
     pub position_id: Option<PositionId>,
+    /// Optional protocol-specific 32-byte pool/market identifier (e.g., Uniswap v4 `PoolId`).
+    pub pool_id: Option<B256>,
     /// Execution target backend for lowering.
     pub target: ExecutionTarget,
     /// Originating sender EOA.
@@ -677,6 +693,8 @@ pub struct FlowVertex {
     pub token_in: SmallVec<[TokenAmountDto; 2]>,
     /// Output token quantities for display/accounting.
     pub token_out: SmallVec<[TokenAmountDto; 2]>,
+    /// Optional exact full-width minimum acceptable output floor for a swap leg.
+    pub min_amount_out: Option<TokenAmountDto>,
     /// Makina immutability lock status.
     pub makina_lock: MakinaLockStatus,
     /// Safety precondition bitset for `ParallelPreAsync` destination admission.
@@ -729,12 +747,18 @@ impl FlowVertex {
             kind: self.kind,
             chain: self.chain,
             position_id: self.position_id.clone(),
+            pool_id: self.pool_id,
             wave: self.wave,
             bundle_id: self.bundle_id,
             stage: self.stage,
             state: self.state,
             token_in: self.token_in.iter().cloned().collect(),
             token_out: self.token_out.iter().cloned().collect(),
+            min_amount_out: self.min_amount_out.as_ref().map(|t| TokenAmountDto {
+                asset: t.asset,
+                amount_raw: String::from(t.amount_raw.as_str()),
+                display: String::from(t.display.as_str()),
+            }),
             source_span: self.source_span,
         }
     }
@@ -1979,9 +2003,19 @@ fn map_ir_op(
                 amount: resolved_amt.unwrap_or(0),
             },
         ),
-        IrOp::Update { .. } | IrOp::ContractCall { .. } => {
-            (FlowNodeKind::Update, FlowNodePayload::Generic)
-        }
+        IrOp::Update {
+            protocol,
+            target,
+            pool_id,
+        } => (
+            FlowNodeKind::Update,
+            FlowNodePayload::PositionUpdate {
+                protocol: *protocol,
+                target: *target,
+                pool_id: *pool_id,
+            },
+        ),
+        IrOp::ContractCall { .. } => (FlowNodeKind::Update, FlowNodePayload::Generic),
         IrOp::Withdraw { protocol, .. } => (
             FlowNodeKind::Withdraw,
             lending_payload(
@@ -2003,7 +2037,9 @@ fn map_ir_op(
                 amount_in: resolved_amt.unwrap_or(0),
                 expected_out: 0,
                 min_amount_out: min_amount_out
-                    .map_or(0, |v| u128::try_from(v).unwrap_or(u128::MAX)),
+                    .and_then(|v| u128::try_from(v).ok())
+                    .unwrap_or(0),
+                exact_min_amount_out: *min_amount_out,
                 max_slippage_bps: *max_slippage_bps,
                 isolated_gas_units: 140_000,
             },
@@ -2124,19 +2160,23 @@ fn lift_ir_node(
         }
     });
 
-    let mut token_out = SmallVec::new();
-    if let IrOp::Swap {
-        asset_out,
-        min_amount_out: Some(min_out),
-        ..
-    } = &ir.op
-    {
-        token_out.push(TokenAmountDto {
+    let pool_id = match &ir.op {
+        IrOp::Deposit { pool_id, .. } | IrOp::Update { pool_id, .. } => *pool_id,
+        _ => None,
+    };
+
+    let min_amount_out = match &ir.op {
+        IrOp::Swap {
+            asset_out,
+            min_amount_out: Some(min_out),
+            ..
+        } => Some(TokenAmountDto {
             asset: *asset_out,
             amount_raw: format!("{min_out}"),
             display: format!("min_out {min_out}"),
-        });
-    }
+        }),
+        _ => None,
+    };
 
     FlowVertex {
         idx: GraphIdx(ir.id.0),
@@ -2144,6 +2184,7 @@ fn lift_ir_node(
         kind,
         chain: ir.chain,
         position_id: None,
+        pool_id,
         target,
         sender,
         executor,
@@ -2159,7 +2200,8 @@ fn lift_ir_node(
         resources: ir.resources.clone(),
         entitlements: ir.entitlements.clone(),
         token_in: SmallVec::new(),
-        token_out,
+        token_out: SmallVec::new(),
+        min_amount_out,
         makina_lock,
         pre_async_safety: PreAsyncSafetyFlags::default(),
         payload,

@@ -555,18 +555,50 @@ fn compute_arena_program_id(arena: &FlowDagArena) -> ProgramId {
             .write_u64(v.chain.chain_id().0)
             .write_bytes(v.sender.as_slice())
             .write_bytes(v.executor.as_slice());
+        if let Some(pid) = v.pool_id {
+            w.write_u8(1).write_b256(pid);
+        } else {
+            w.write_u8(0);
+        }
+        if let Some(min_out) = &v.min_amount_out {
+            w.write_u8(1)
+                .write_str(&format!("{}", min_out.asset))
+                .write_str(&min_out.amount_raw);
+        } else {
+            w.write_u8(0);
+        }
         match &v.payload {
             FlowNodePayload::LendingAction { market, .. } => {
                 w.write_u8(1).write_b256(*market);
             }
             FlowNodePayload::SwapLeg {
                 min_amount_out,
+                exact_min_amount_out,
                 max_slippage_bps,
                 ..
             } => {
                 w.write_u8(2)
                     .write_u32(*max_slippage_bps)
                     .write_bytes(&min_amount_out.to_be_bytes());
+                if let Some(exact) = exact_min_amount_out {
+                    w.write_u8(1).write_bytes(&exact.to_be_bytes::<32>());
+                } else {
+                    w.write_u8(0);
+                }
+            }
+            FlowNodePayload::PositionUpdate {
+                protocol,
+                target,
+                pool_id,
+            } => {
+                w.write_u8(3)
+                    .write_str(protocol.tag())
+                    .write_bytes(target.as_slice());
+                if let Some(pid) = pool_id {
+                    w.write_u8(1).write_b256(*pid);
+                } else {
+                    w.write_u8(0);
+                }
             }
             _ => {
                 w.write_u8(0);
@@ -607,6 +639,18 @@ pub fn compute_plan_id(
             .write_u64(node.chain.chain_id().0)
             .write_u16(node.wave)
             .write_u32(node.bundle_id.unwrap_or(u32::MAX));
+        if let Some(pid) = node.pool_id {
+            w.write_u8(1).write_b256(pid);
+        } else {
+            w.write_u8(0);
+        }
+        if let Some(min_out) = &node.min_amount_out {
+            w.write_u8(1)
+                .write_str(&format!("{}", min_out.asset))
+                .write_str(&min_out.amount_raw);
+        } else {
+            w.write_u8(0);
+        }
         w.write_u32(u32::try_from(node.token_out.len()).unwrap_or(u32::MAX));
         for tok in &node.token_out {
             w.write_str(&format!("{}", tok.asset))

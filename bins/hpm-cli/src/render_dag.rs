@@ -323,6 +323,9 @@ fn format_node_token_hint(node: &FlowNode) -> String {
     if let Some(first_out) = node.token_out.first() {
         let _ = write!(hint, " [out: {}]", first_out.display);
     }
+    if let Some(min_out) = &node.min_amount_out {
+        let _ = write!(hint, " [{}]", min_out.display);
+    }
     hint
 }
 

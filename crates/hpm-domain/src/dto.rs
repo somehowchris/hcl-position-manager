@@ -886,6 +886,9 @@ pub struct FlowNode {
     pub chain: Chain,
     /// Optional owning logical position ID.
     pub position_id: Option<PositionId>,
+    /// Optional protocol-specific 32-byte pool/market identifier (e.g., Uniswap v4 `PoolId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_id: Option<B256>,
     /// Execution wave (`0` = pre-async, `1+` = post-async).
     pub wave: u16,
     /// Optional owning atomic bundle ID.
@@ -898,6 +901,9 @@ pub struct FlowNode {
     pub token_in: Vec<TokenAmountDto>,
     /// Output token quantities.
     pub token_out: Vec<TokenAmountDto>,
+    /// Optional exact full-width minimum acceptable output floor for a swap leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_amount_out: Option<TokenAmountDto>,
     /// Optional HCL source span.
     pub source_span: Option<SourceSpan>,
 }

@@ -571,6 +571,7 @@ fn push_approval_vertex(
         kind: FlowNodeKind::Update,
         chain: holder.chain,
         position_id: None,
+        pool_id: None,
         target: config.target,
         sender: holder.holder,
         executor: config.executor,
@@ -591,6 +592,7 @@ fn push_approval_vertex(
             display: format!("approve {amount}"),
         }],
         token_out: SmallVec::new(),
+        min_amount_out: None,
         makina_lock: MakinaLockStatus::Unlocked,
         pre_async_safety: PreAsyncSafetyFlags::default(),
         payload: FlowNodePayload::Approval {
@@ -618,6 +620,7 @@ fn build_swap_leg_vertex(
         kind: FlowNodeKind::ConvexSwap,
         chain: fill.query.holder.chain,
         position_id: None,
+        pool_id: None,
         target: config.target,
         sender: fill.query.holder.holder,
         executor: config.executor,
@@ -642,6 +645,11 @@ fn build_swap_leg_vertex(
             amount_raw: leg_min_out.to_string(),
             display: format!("min_out {leg_min_out}"),
         }],
+        min_amount_out: Some(TokenAmountDto {
+            asset: leg.token_out,
+            amount_raw: format!("{leg_min_out}"),
+            display: format!("min_out {leg_min_out}"),
+        }),
         makina_lock: MakinaLockStatus::Unlocked,
         pre_async_safety: PreAsyncSafetyFlags::default(),
         payload: FlowNodePayload::SwapLeg {
@@ -650,6 +658,7 @@ fn build_swap_leg_vertex(
             amount_in: leg_in,
             expected_out: leg_min_out,
             min_amount_out: leg_min_out,
+            exact_min_amount_out: Some(U256::from(leg_min_out)),
             max_slippage_bps: config.default_max_slippage_bps,
             isolated_gas_units: DEFAULT_SWAP_LEG_GAS_UNITS,
         },

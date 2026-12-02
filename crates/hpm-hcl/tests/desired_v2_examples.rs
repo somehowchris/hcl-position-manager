@@ -2,38 +2,57 @@
 //! schema 2.0.0 desired-state examples under `examples/desired-state/`
 //! (excluding the target-grammar north star `04-saero-revenue-split.hcl`).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::path::{Component, Path};
 
-use alloy_primitives::{Address, B256, U256, address};
+use alloy_primitives::B256;
+#[cfg(unix)]
+use alloy_primitives::{Address, U256, address};
+#[cfg(unix)]
 use hpm_domain::{
     AssetId, BorrowAuthority, Bps, CanonicalWriter, Chain, DiagCode, FileId, HealthBand,
     ResourceAddress, SourceFile,
 };
+#[cfg(unix)]
 use hpm_execution_ir::model::{AccountDecl, AttrName, AttrValue, InitialFunding, Reserve};
+#[cfg(unix)]
 use hpm_hcl::{
     CompileMode, CompileOptions, CompiledFile, CompiledStrategy, ModuleResolutionPolicy,
     compile_any, compile_source,
 };
+#[cfg(unix)]
 use hpm_registry::ContractRegistry;
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 
+#[cfg(unix)]
 const SYNTHETIC_EOA: Address = address!("0x1111111111111111111111111111111111111111");
+#[cfg(unix)]
 const WETH_BASE: Address = address!("0x4200000000000000000000000000000000000006");
+#[cfg(unix)]
 const USDC_BASE: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+#[cfg(unix)]
 const MORPHO_USDC_VAULT_BASE: Address = address!("0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca");
 
+#[cfg(unix)]
 const EXCLUDED_NORTH_STAR: &str = "04-saero-revenue-split.hcl";
+#[cfg(unix)]
 const EXPECTED_EXAMPLES: [&str; 3] = [
     "01-weth-wrap-v2.hcl",
     "02-aave-erc4626-treasury-v2.hcl",
     "03-uniswap-v3-aave-weth-v2.hcl",
 ];
 
+#[cfg(unix)]
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+#[cfg(unix)]
 fn load_contract_registry() -> Result<ContractRegistry, String> {
     let contracts = repo_root().join("contracts");
     ContractRegistry::load_from_dir(&contracts)
@@ -47,6 +66,7 @@ struct ManifestModulePin {
     sha256: B256,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 struct VerifiedProtocolModules {
     sources: BTreeMap<String, String>,
@@ -263,6 +283,7 @@ fn parse_manifest_module_pins(manifest_raw: &str) -> Result<Vec<ManifestModulePi
 /// Parses `[[modules]]` entries from `<root>/protocols/manifest.toml` and verifies every pinned
 /// module file on disk matches its declared SHA-256 digest verbatim using workspace-confined
 /// `O_NOFOLLOW` reads (mirroring `ProtocolModuleRegistry` without introducing a crate cycle).
+#[cfg(unix)]
 fn load_verified_protocol_modules_from_root(
     root: &Path,
 ) -> Result<VerifiedProtocolModules, String> {
@@ -298,10 +319,12 @@ fn load_verified_protocol_modules_from_root(
     Ok(VerifiedProtocolModules { sources, hashes })
 }
 
+#[cfg(unix)]
 fn load_verified_protocol_modules() -> Result<VerifiedProtocolModules, String> {
     load_verified_protocol_modules_from_root(&repo_root())
 }
 
+#[cfg(unix)]
 fn v2_compile_options(modules: BTreeMap<String, String>) -> CompileOptions {
     CompileOptions {
         mode: CompileMode::Check,
@@ -312,6 +335,7 @@ fn v2_compile_options(modules: BTreeMap<String, String>) -> CompileOptions {
     }
 }
 
+#[cfg(unix)]
 fn discover_desired_v2_examples() -> Result<Vec<(String, PathBuf)>, String> {
     let dir = repo_root().join("examples/desired-state");
     let entries =
@@ -335,6 +359,7 @@ fn discover_desired_v2_examples() -> Result<Vec<(String, PathBuf)>, String> {
     Ok(found)
 }
 
+#[cfg(unix)]
 fn compile_example_file(
     rel_name: &str,
     path: &Path,
@@ -346,6 +371,7 @@ fn compile_example_file(
     compile_example_text(rel_name, &text, registry, options)
 }
 
+#[cfg(unix)]
 fn compile_example_text(
     rel_name: &str,
     text: &str,
@@ -377,18 +403,22 @@ fn compile_example_text(
     }
 }
 
+#[cfg(unix)]
 fn attr_name(raw: &str) -> Result<AttrName, String> {
     AttrName::new(raw).map_err(|err| format!("invalid AttrName `{raw}`: {err}"))
 }
 
+#[cfg(unix)]
 fn res_addr(raw: &str) -> Result<ResourceAddress, String> {
     ResourceAddress::new(raw, None).map_err(|err| format!("invalid ResourceAddress `{raw}`: {err}"))
 }
 
+#[cfg(unix)]
 fn bps(raw: u32) -> Result<Bps, String> {
     Bps::new(raw).map_err(|err| format!("invalid Bps({raw}): {err}"))
 }
 
+#[cfg(unix)]
 fn quantity_attr(strategy: &CompiledStrategy, pos_name: &str, field: &str) -> Result<U256, String> {
     let key = attr_name(field)?;
     let Some(&AttrValue::Quantity(qty)) = strategy
@@ -402,6 +432,7 @@ fn quantity_attr(strategy: &CompiledStrategy, pos_name: &str, field: &str) -> Re
     Ok(qty)
 }
 
+#[cfg(unix)]
 #[test]
 fn every_desired_state_v2_example_compiles_cleanly_with_verified_manifest_pins()
 -> Result<(), String> {
@@ -431,6 +462,7 @@ fn every_desired_state_v2_example_compiles_cleanly_with_verified_manifest_pins()
     Ok(())
 }
 
+#[cfg(unix)]
 fn verify_strategy_invariants(
     rel: &str,
     strategy: &CompiledStrategy,
@@ -513,6 +545,7 @@ fn verify_strategy_invariants(
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn example_01_weth_wrap_v2_compiles_with_wrap_venue_and_weth_supply() -> Result<(), String> {
     let registry = load_contract_registry()?;
@@ -599,6 +632,7 @@ fn example_01_weth_wrap_v2_compiles_with_wrap_venue_and_weth_supply() -> Result<
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn example_02_aave_erc4626_treasury_v2_conserves_integer_usdc_across_two_providers()
 -> Result<(), String> {
@@ -696,6 +730,7 @@ fn example_02_aave_erc4626_treasury_v2_conserves_integer_usdc_across_two_provide
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn example_02_odd_wei_budget_preserves_exact_dust_free_conservation() -> Result<(), String> {
     let registry = load_contract_registry()?;
@@ -725,6 +760,7 @@ fn example_02_odd_wei_budget_preserves_exact_dust_free_conservation() -> Result<
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn example_03_uniswap_v3_aave_weth_v2_loads_all_five_providers_and_four_positions()
 -> Result<(), String> {
@@ -828,6 +864,7 @@ fn example_03_uniswap_v3_aave_weth_v2_loads_all_five_providers_and_four_position
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn v2_examples_var_bindings_input_refusal_and_compile_source_boundary() -> Result<(), String> {
     let registry = load_contract_registry()?;
@@ -1056,6 +1093,7 @@ depends_on = ["../Cargo.toml"]
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn confined_loader_rejects_outside_workspace_paths_and_symlinks_with_valid_digest()
 -> Result<(), String> {
@@ -1110,21 +1148,18 @@ fn confined_loader_rejects_outside_workspace_paths_and_symlinks_with_valid_diges
 
     // 2. A symlink inside `protocols/` pointing outside `workspace` with a matching SHA-256 must
     //    be rejected by `O_NOFOLLOW`.
-    #[cfg(unix)]
-    {
-        let link_path = protocols_dir.join("escape_link.hcl");
-        std::os::unix::fs::symlink(&outside_path, &link_path)
-            .map_err(|err| format!("create test symlink failed: {err}"))?;
-        let manifest_raw = format!(
-            "[[modules]]\npath = \"protocols/escape_link.hcl\"\nversion = \"2.0.0\"\nsha256 = \"{outside_sha}\"\n"
-        );
-        std::fs::write(&manifest_file, manifest_raw)
-            .map_err(|err| format!("write symlink manifest failed: {err}"))?;
-        if load_verified_protocol_modules_from_root(&workspace).is_ok() {
-            return Err(String::from(
-                "expected confined loader to reject symlink escape with matching sha256",
-            ));
-        }
+    let link_path = protocols_dir.join("escape_link.hcl");
+    std::os::unix::fs::symlink(&outside_path, &link_path)
+        .map_err(|err| format!("create test symlink failed: {err}"))?;
+    let manifest_raw = format!(
+        "[[modules]]\npath = \"protocols/escape_link.hcl\"\nversion = \"2.0.0\"\nsha256 = \"{outside_sha}\"\n"
+    );
+    std::fs::write(&manifest_file, manifest_raw)
+        .map_err(|err| format!("write symlink manifest failed: {err}"))?;
+    if load_verified_protocol_modules_from_root(&workspace).is_ok() {
+        return Err(String::from(
+            "expected confined loader to reject symlink escape with matching sha256",
+        ));
     }
 
     // 3. Control check: a legitimate canonical regular file inside `workspace` loads cleanly.
@@ -1147,4 +1182,15 @@ fn confined_loader_rejects_outside_workspace_paths_and_symlinks_with_valid_diges
     }
 
     Ok(())
+}
+
+#[cfg(not(unix))]
+#[test]
+fn confined_reader_requires_unix_on_non_unix_targets() -> Result<(), String> {
+    match read_confined_regular_file_utf8(Path::new("."), "protocols/manifest.toml") {
+        Err(err) if err.contains("requires Unix") => Ok(()),
+        other => Err(format!(
+            "expected non-Unix confined reader to fail with `requires Unix`, got {other:?}"
+        )),
+    }
 }

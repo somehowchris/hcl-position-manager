@@ -1827,7 +1827,7 @@ impl<'a> CompilerState<'a> {
     }
 
     fn extract_position_fields(
-        &self,
+        &mut self,
         arena: &AstArena,
         block: &BlockNode,
         name: &str,
@@ -1893,7 +1893,14 @@ impl<'a> CompilerState<'a> {
         );
         let pool_address =
             parse_optional_address_attr(arena, block, "pool_address", scope, diagnostics);
-        let pool_id = parse_optional_bytes32_attr(arena, block, "pool_id", scope, diagnostics);
+        let pool_id = self.eval_optional_bytes32_attr(
+            arena,
+            block,
+            "pool_id",
+            chain.unwrap_or(Chain::EthereumMainnet),
+            diagnostics,
+        );
+        let scope = self.eval_scope();
         let parent_name = arena.find_attr(block, "parent").and_then(|a| {
             let (raw_parent, sp) = extract_position_ref_name(arena, a.value, scope, diagnostics)?;
             Some((
@@ -2423,7 +2430,7 @@ impl<'a> CompilerState<'a> {
             return;
         };
 
-        let Some(amount_val) = self.eval_swap_amount(
+        let Some((amount_val, amount_mode)) = self.eval_swap_amount(
             arena,
             block,
             ctx.name,
@@ -2450,15 +2457,17 @@ impl<'a> CompilerState<'a> {
         let explicit_slip =
             attr_bps_with_span(arena, block, "max_slippage_bps", scope, diagnostics)
                 .or_else(|| attr_bps_with_span(arena, block, "slippage_bps", scope, diagnostics));
-        let min_amount_out = match parse_optional_swap_min_amount_out(
+        let min_amount_out = match self.resolve_swap_min_amount_out(
             arena,
             block,
             ctx.name,
+            chain,
             asset_out,
-            scope,
+            amount_mode,
+            &amount_val,
             diagnostics,
         ) {
-            ParsedSwapMinOut::Absent => None,
+            ParsedSwapMinOut::Absent | ParsedSwapMinOut::Deferred => None,
             ParsedSwapMinOut::Bound(raw) => Some(raw),
             ParsedSwapMinOut::Invalid => return,
         };
@@ -2534,10 +2543,10 @@ impl<'a> CompilerState<'a> {
         asset_in: AssetId,
         asset_out: AssetId,
         diagnostics: &mut DiagnosticEnvelope,
-    ) -> Option<TypedValue> {
+    ) -> Option<(TypedValue, SwapAmountMode)> {
         let in_attr = arena.find_attr(block, "amount_in");
         let out_attr = arena.find_attr(block, "amount_out");
-        let (amount_attr, expected_asset) = match (in_attr, out_attr) {
+        let (amount_attr, expected_asset, mode) = match (in_attr, out_attr) {
             (Some(_), Some(out_a)) => {
                 diagnostics.push(
                     Diagnostic::new(
@@ -2548,8 +2557,8 @@ impl<'a> CompilerState<'a> {
                 );
                 return None;
             }
-            (Some(a), None) => (a, asset_in),
-            (None, Some(a)) => (a, asset_out),
+            (Some(a), None) => (a, asset_in, SwapAmountMode::ExactIn),
+            (None, Some(a)) => (a, asset_out, SwapAmountMode::ExactOut),
             (None, None) => {
                 diagnostics.push(missing_attr_diag(
                     "amount_in` or `amount_out",
@@ -2563,7 +2572,166 @@ impl<'a> CompilerState<'a> {
         if !check_quantity_asset(&amount_val, expected_asset, block.ident_span, diagnostics) {
             return None;
         }
-        Some(amount_val)
+        Some((amount_val, mode))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resolves swap min_amount_out and verifies consistency with exact amount_out"
+    )]
+    fn resolve_swap_min_amount_out(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        swap_name: &str,
+        chain: Chain,
+        asset_out: AssetId,
+        amount_mode: SwapAmountMode,
+        amount_val: &TypedValue,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> ParsedSwapMinOut {
+        let parsed = self.eval_optional_swap_min_amount_out(
+            arena,
+            block,
+            swap_name,
+            chain,
+            asset_out,
+            diagnostics,
+        );
+        if let ParsedSwapMinOut::Bound(raw) = parsed
+            && !check_swap_exact_out_floor(
+                arena,
+                block,
+                swap_name,
+                amount_mode,
+                amount_val,
+                Some(raw),
+                diagnostics,
+            )
+        {
+            return ParsedSwapMinOut::Invalid;
+        }
+        parsed
+    }
+
+    fn eval_optional_bytes32_attr(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        key: &str,
+        chain: Chain,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<B256> {
+        let attr = arena.find_attr(block, key)?;
+        let val = self.eval_ssa(arena, attr.value, chain, diagnostics)?;
+        if val.stage != Stage::Const {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E4002,
+                    format!("attribute `{key}` must be a Stage-0 constant `bytes32(...)` value"),
+                )
+                .with_span(val.span),
+            );
+            return None;
+        }
+        if val.ty != IrType::Bytes32 {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("attribute `{key}` must evaluate to a `bytes32(...)` value"),
+                )
+                .with_span(val.span),
+            );
+            return None;
+        }
+        if let Some(ConstValue::Bytes32(word)) = val.as_const() {
+            return Some(*word);
+        }
+        if self.options.mode == CompileMode::Plan {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E4002,
+                    format!(
+                        "attribute `{key}` must resolve to a concrete Stage-0 constant `bytes32(...)` in plan mode"
+                    ),
+                )
+                .with_span(val.span),
+            );
+        }
+        None
+    }
+
+    /// Evaluates an optional Stage-0 `min_amount_out` attribute on a `swap` block, accepting
+    /// type-checked Stage-0 `ParamHole` inputs in `CompileMode::Check` and requiring concrete
+    /// resolution in `CompileMode::Plan`.
+    fn eval_optional_swap_min_amount_out(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        swap_name: &str,
+        chain: Chain,
+        asset_out: AssetId,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> ParsedSwapMinOut {
+        let Some(attr) = arena.find_attr(block, "min_amount_out") else {
+            return ParsedSwapMinOut::Absent;
+        };
+        let Some(val) = self.eval_ssa(arena, attr.value, chain, diagnostics) else {
+            return ParsedSwapMinOut::Invalid;
+        };
+        if val.stage != Stage::Const {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E4002,
+                    format!(
+                        "swap \"{swap_name}\" `min_amount_out` must be a Stage-0 constant `Quantity<{asset_out}>`"
+                    ),
+                )
+                .with_span(val.span),
+            );
+            return ParsedSwapMinOut::Invalid;
+        }
+        match val.ty {
+            IrType::Quantity { asset } if asset == asset_out => {}
+            IrType::Quantity { asset } => {
+                diagnostics.push(asset_mismatch_diag(
+                    asset_out,
+                    asset,
+                    block.ident_span,
+                    val.span,
+                ));
+                return ParsedSwapMinOut::Invalid;
+            }
+            _ => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        format!(
+                            "swap \"{swap_name}\" `min_amount_out` must evaluate to `Quantity<{asset_out}>`, got `{:?}`",
+                            val.ty
+                        ),
+                    )
+                    .with_span(val.span),
+                );
+                return ParsedSwapMinOut::Invalid;
+            }
+        }
+        if let Some(ConstValue::Quantity(qty)) = val.as_const() {
+            return ParsedSwapMinOut::Bound(qty.raw());
+        }
+        if self.options.mode == CompileMode::Check {
+            return ParsedSwapMinOut::Deferred;
+        }
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E4002,
+                format!(
+                    "swap \"{swap_name}\" `min_amount_out` must resolve to a concrete Stage-0 constant `Quantity<{asset_out}>` in plan mode"
+                ),
+            )
+            .with_span(val.span),
+        );
+        ParsedSwapMinOut::Invalid
     }
 
     fn register_swap_outputs(
@@ -5720,31 +5888,6 @@ fn parse_optional_address_attr(
     }
 }
 
-fn parse_optional_bytes32_attr(
-    arena: &AstArena,
-    block: &BlockNode,
-    key: &str,
-    scope: EvalScope<'_>,
-    diagnostics: &mut DiagnosticEnvelope,
-) -> Option<B256> {
-    let attr = arena.find_attr(block, key)?;
-    let val = eval_expr_in_scope(arena, attr.value, scope, diagnostics)?;
-    match val.as_const() {
-        Some(ConstValue::Bytes32(word)) => Some(*word),
-        None if val.ty == IrType::Bytes32 && val.stage == Stage::Const => None,
-        _ => {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3004,
-                    format!("attribute `{key}` must evaluate to a `bytes32(...)` value"),
-                )
-                .with_span(val.span),
-            );
-            None
-        }
-    }
-}
-
 fn build_swap_resources(
     chain: Chain,
     owner: Address,
@@ -5769,66 +5912,49 @@ fn build_swap_resources(
     resources
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwapAmountMode {
+    ExactIn,
+    ExactOut,
+}
+
 enum ParsedSwapMinOut {
     Absent,
     Bound(U256),
+    Deferred,
     Invalid,
 }
 
-/// Evaluates an optional Stage-0 constant `min_amount_out` attribute on a `swap` block.
-fn parse_optional_swap_min_amount_out(
+fn check_swap_exact_out_floor(
     arena: &AstArena,
     block: &BlockNode,
     swap_name: &str,
-    asset_out: AssetId,
-    scope: EvalScope<'_>,
+    amount_mode: SwapAmountMode,
+    amount_val: &TypedValue,
+    min_amount_out: Option<U256>,
     diagnostics: &mut DiagnosticEnvelope,
-) -> ParsedSwapMinOut {
-    let Some(attr) = arena.find_attr(block, "min_amount_out") else {
-        return ParsedSwapMinOut::Absent;
-    };
-    let Some(val) = eval_expr_in_scope(arena, attr.value, scope, diagnostics) else {
-        return ParsedSwapMinOut::Invalid;
-    };
-    match val.as_const() {
-        Some(ConstValue::Quantity(qty)) => {
-            if qty.asset() != asset_out {
-                diagnostics.push(asset_mismatch_diag(
-                    asset_out,
-                    qty.asset(),
-                    block.ident_span,
-                    val.span,
-                ));
-                return ParsedSwapMinOut::Invalid;
-            }
-            ParsedSwapMinOut::Bound(qty.raw())
-        }
-        Some(_) => {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3004,
-                    format!(
-                        "swap \"{swap_name}\" `min_amount_out` must evaluate to `Quantity<{asset_out}>`, got `{:?}`",
-                        val.ty
-                    ),
-                )
-                .with_span(val.span),
-            );
-            ParsedSwapMinOut::Invalid
-        }
-        None => {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E4002,
-                    format!(
-                        "swap \"{swap_name}\" `min_amount_out` must be a Stage-0 constant `Quantity<{asset_out}>`"
-                    ),
-                )
-                .with_span(val.span),
-            );
-            ParsedSwapMinOut::Invalid
-        }
+) -> bool {
+    if amount_mode == SwapAmountMode::ExactOut
+        && let (Some(ConstValue::Quantity(exact_out)), Some(min_out)) =
+            (amount_val.as_const(), min_amount_out)
+        && min_out > exact_out.raw()
+    {
+        let span = arena
+            .find_attr(block, "min_amount_out")
+            .map_or(block.ident_span, |a| a.span);
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "swap \"{swap_name}\" min_amount_out ({min_out}) exceeds exact amount_out ({})",
+                    exact_out.raw()
+                ),
+            )
+            .with_span(span),
+        );
+        return false;
     }
+    true
 }
 
 fn parse_mandate_chains(
