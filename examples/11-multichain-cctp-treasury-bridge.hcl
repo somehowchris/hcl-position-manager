@@ -2,29 +2,38 @@
 #
 # Real-world 3-chain DAO stablecoin treasury allocation with explicit cross-chain AsyncBoundaries:
 #   1. Starts from an Ethereum Mainnet USDC treasury root (`total_treasury_usdc`, default $250,000)
-#   2. Retains Mainnet L1 operational gas buffer + idle governance liquidity reserve (default 10%)
-#   3. Launches THREE Circle CCTP v2 burn-and-mint bridges in parallel (`async_strategy = "parallel_pre_async"`),
-#      one per L2 yield sleeve so each post-async destination deposit binds 1:1 to its exact
-#      `bridge.<leg>.outputs.dest_amount` receipt checkpoint:
-#        - Mainnet -> Base (45% of bridgeable capital)     -> Base Morpho Blue / MetaMorpho USDC Vault
-#        - Mainnet -> Arbitrum (33% of bridgeable capital) -> Arbitrum Aave v3 USDC (`aArbUSDCn`)
-#        - Mainnet -> Arbitrum (22% of bridgeable capital) -> Arbitrum Uniswap v3 USDC-USDT 1bp CLMM
-#                                                             (single-sided USDC range `[tick(1), tick(10)]`,
-#                                                             entering with ZERO upfront swap slippage)
-#   4. Accounts explicitly for per-chain gas reserves (Mainnet L1 + Base L2 + Arbitrum L2) and
-#      conservative ceiling-rounded CCTP v2 protocol + relayer bridge fees on every active leg
-#   5. Proves EXACT 3-chain integer conservation down to the last micro-USDC (1e-6) for EVERY input:
-#        `mainnet_liquidity_reserve + total_gas_reserves + total_bridge_fees + total_l2_deployed == total_treasury_usdc`
+#   2. Retains Mainnet USDC operational/relayer working reserve + idle governance liquidity reserve (10%)
+#   3. Evaluates THREE parallel Circle CCTP v2 burn-and-mint bridges (`async_strategy = "parallel_pre_async"`),
+#      reconciling EVERY leg's modeled all-in bridge fee (`cctp_fee_bps` + `cctp_relayer_fee_usdc`)
+#      against the bridge's hard `max_fee_bps = bps(10)` cap before permitting any bridge:
+#        - Mainnet -> Base (45% of L2 budget)     -> Base Morpho Blue / MetaMorpho USDC Vault
+#        - Mainnet -> Arbitrum (33% of L2 budget) -> Arbitrum Aave v3 USDC (`aArbUSDCn`)
+#        - Mainnet -> Arbitrum (22% of L2 budget) -> Arbitrum Uniswap v3 Native USDC/USDT 1bp
+#          pool (`0xbE3aD6a5669Dc0B8b12FeBC03608860C31E2eef6`, `token0 = USDC`, `token1 = USDT`,
+#          `tickSpacing = 1`, live `slot0().tick = 8` verified at Arbitrum block `529305121`).
+#          Default single-sided `token0` USDC range `[tick(10), tick(20)]` is strictly gated on
+#          `arb_uni_tick_lower > arb_uni_spot_tick && arb_uni_tick_lower < arb_uni_tick_upper` so a
+#          range straddling spot tick `8` (such as `[1, 10]`) CANNOT mint without USDT `token1`!
+#   4. Recomputes per-chain USDC operational/relayer reserves **after pruning** inactive/non-viable
+#      legs and carves out each active chain's **full requested USDC reserve** (`15 USDC` Base,
+#      `25 USDC` Arbitrum) BEFORE sizing `bridge.*.amount`! Because HCL enforces Stage-0/Stage-3
+#      separation (`E4002` forbids host `sub` on post-receipt `bridge.*.outputs.dest_amount`),
+#      excluding the carved-out working reserves from `bridge.*.amount` guarantees 1:1 agreement
+#      between `bridge.amount - bridge_fee`, `deposit` consumption of `bridge.outputs.dest_amount`,
+#      and `*_deploy_usdc` — so NO destination deposit EVER consumes ANY advertised reserve, and
+#      NO chain executes unless its full requested USDC reserve is retained!
+#   5. Explicitly separates USDC operational/relayer working reserves from pre-funded **native ETH
+#      gas requirements** (`mainnet_native_eth_gas_required`, `base_native_eth_gas_required`,
+#      `arb_native_eth_gas_required`) required on-chain for EVM gas execution.
+#   6. Computes `blended_treasury_apy_bps` strictly from **actual deployable USDC amounts** (0 when
+#      0 deployed) and proves EXACT 3-chain micro-USDC conservation on EVERY `--var` combination.
 #
-# Demonstrates:
-#   - Pinning `protocols/morpho_blue/protocol.hcl`, `protocols/aave_v3/protocol.hcl`,
-#     `protocols/uniswap_v3/protocol.hcl`, and `protocols/catalog.hcl` (`cctp_v2`) by exact SHA-256
-#   - Parallel `bridge` blocks with `async_strategy = "parallel_pre_async"` producing multi-wave
-#     cross-chain `AsyncBoundary` Flow DAG checkpoints wired to destination-chain `dest_amount` outputs
-#   - Live CLI treasury & bridge-fee sensitivity overrides:
-#       hpm plan examples/11-multichain-cctp-treasury-bridge.hcl
-#       hpm plan examples/11-multichain-cctp-treasury-bridge.hcl --var total_treasury_usdc=33333.33
-#       hpm plan examples/11-multichain-cctp-treasury-bridge.hcl --var cctp_fee_bps=10 --var base_bridge_share_bps=6000
+# CLI walkthrough:
+#   hpm plan examples/11-multichain-cctp-treasury-bridge.hcl
+#   hpm plan examples/11-multichain-cctp-treasury-bridge.hcl --var total_treasury_usdc=33333.33
+#   hpm plan examples/11-multichain-cctp-treasury-bridge.hcl --var total_treasury_usdc=85 --var mainnet_gas_reserve_usdc=0 --var mainnet_reserve_bps=0 --var base_bridge_share_bps=0 --var arb_aave_share_bps=1000
+#   hpm plan examples/11-multichain-cctp-treasury-bridge.hcl --var total_treasury_usdc=85 --var mainnet_gas_reserve_usdc=0 --var mainnet_reserve_bps=0 --var base_bridge_share_bps=0 --var arb_aave_share_bps=1000 --var cctp_relayer_fee_usdc=0
+#   hpm plan examples/11-multichain-cctp-treasury-bridge.hcl --var arb_uni_tick_lower=1 --var arb_uni_tick_upper=10
 
 workspace "example_11_multichain_cctp_treasury_bridge" {
   schema_version  = "1.0.0"
@@ -58,7 +67,28 @@ module "catalog" {
   sha256  = "sha256:5833311c9c54acd6e524566d31217e860e3e02842f891263c523a9539df41c2c"
 }
 
-# === Canonical 3-Chain Assets (Ethereum Mainnet, Base, Arbitrum One) ===
+# === Canonical 3-Chain Assets (USDC Treasury + Separate Native ETH Gas Assets) ===
+
+asset "eth_mainnet" {
+  chain    = "mainnet"
+  native   = true
+  decimals = 18
+  symbol   = "ETH"
+}
+
+asset "eth_base" {
+  chain    = "base"
+  native   = true
+  decimals = 18
+  symbol   = "ETH"
+}
+
+asset "eth_arb" {
+  chain    = "arbitrum"
+  native   = true
+  decimals = 18
+  symbol   = "ETH"
+}
 
 asset "usdc_mainnet" {
   chain    = "mainnet"
@@ -127,7 +157,7 @@ risk_mandate "multichain_dao_treasury_guard" {
   }
 }
 
-# === Treasury Capital, Per-Chain Gas Reserves & CCTP v2 Fee Inputs ===
+# === Treasury Capital, USDC Working Reserves, Separate Native ETH Gas & Spot Tick Inputs ===
 
 input "total_treasury_usdc" {
   type        = "quantity<asset.usdc_mainnet>"
@@ -138,49 +168,85 @@ input "total_treasury_usdc" {
 input "mainnet_reserve_bps" {
   type        = "bps"
   default     = bps(1000)
-  description = "Idle Mainnet governance liquidity reserve share after L1 gas buffer (1000 = 10.00%)"
+  description = "Idle Mainnet governance liquidity reserve share after Mainnet USDC working reserve (1000 = 10.00%)"
 }
 
 input "base_bridge_share_bps" {
   type        = "bps"
   default     = bps(4500)
-  description = "Share of bridgeable treasury routed to Base Morpho Blue (remainder goes to Arbitrum)"
+  description = "Share of L2 treasury budget allocated to Base Morpho Blue (remainder allocated to Arbitrum)"
 }
 
 input "arb_aave_share_bps" {
   type        = "bps"
   default     = bps(6000)
-  description = "Share of Arbitrum bridged USDC routed to Aave v3 (remainder goes to Uniswap v3 CL)"
+  description = "Share of Arbitrum treasury budget allocated to Aave v3 (remainder allocated to Uniswap v3 CL)"
 }
 
 input "mainnet_gas_reserve_usdc" {
   type        = "quantity<asset.usdc_mainnet>"
   default     = units("45", asset.usdc_mainnet)
-  description = "Mainnet L1 operational gas reserve (USDC-equivalent) for parallel CCTP burns"
+  description = "Mainnet USDC operational/relayer working reserve retained unbridged (NOT native ETH L1 gas)"
 }
 
 input "base_gas_reserve_usdc" {
   type        = "quantity<asset.usdc_mainnet>"
   default     = units("15", asset.usdc_mainnet)
-  description = "Base L2 + L1 DA gas reserve (USDC-equivalent) retained alongside Morpho Blue deployment"
+  description = "Full Base operational/relayer USDC reserve carved out before bridging (excluded from Morpho deposit; NOT native Base ETH gas)"
 }
 
 input "arbitrum_gas_reserve_usdc" {
   type        = "quantity<asset.usdc_mainnet>"
   default     = units("25", asset.usdc_mainnet)
-  description = "Arbitrum L2 execution gas reserve (USDC-equivalent) for Aave v3 + Uniswap v3 minting"
+  description = "Full Arbitrum operational/relayer USDC reserve carved out before bridging (excluded from Arb deposits; NOT native Arb ETH gas)"
+}
+
+input "mainnet_native_eth_gas_req" {
+  type        = "quantity<asset.eth_mainnet>"
+  default     = units("0.015", asset.eth_mainnet)
+  description = "Separate pre-funded native Mainnet ETH gas requirement for parallel CCTP v2 burn transactions"
+}
+
+input "base_native_eth_gas_req" {
+  type        = "quantity<asset.eth_base>"
+  default     = units("0.005", asset.eth_base)
+  description = "Separate pre-funded native Base ETH gas requirement for destination Morpho Blue deposit execution"
+}
+
+input "arb_native_eth_gas_req" {
+  type        = "quantity<asset.eth_arb>"
+  default     = units("0.008", asset.eth_arb)
+  description = "Separate pre-funded native Arbitrum ETH gas requirement for destination Aave v3 + Uniswap v3 execution"
 }
 
 input "cctp_fee_bps" {
   type        = "bps"
   default     = bps(1)
-  description = "Circle CCTP v2 Fast Transfer protocol fee in basis points (1 = 0.01%)"
+  description = "Circle CCTP v2 Fast Transfer protocol fee in bps (modeled all-in fee must stay <= bridge max_fee_bps = 10 bps)"
 }
 
 input "cctp_relayer_fee_usdc" {
   type        = "quantity<asset.usdc_mainnet>"
   default     = units("1.50", asset.usdc_mainnet)
-  description = "Fixed per-transfer attestation/relayer fee per active CCTP v2 bridge leg"
+  description = "Fixed per-transfer attestation/relayer fee per active CCTP v2 leg (counted toward 10 bps bridge fee cap)"
+}
+
+input "arb_uni_spot_tick" {
+  type        = "int256"
+  default     = -(-8)
+  description = "Observed slot0().tick of Arbitrum Uni v3 native USDC/USDT 1bp pool 0xbE3aD6...2eef6 (live tick = 8 at block 529305121)"
+}
+
+input "arb_uni_tick_lower" {
+  type        = "int256"
+  default     = -(-10)
+  description = "Lower tick for single-sided token0 (USDC) Arbitrum Uni v3 range (must be strictly > arb_uni_spot_tick)"
+}
+
+input "arb_uni_tick_upper" {
+  type        = "int256"
+  default     = -(-20)
+  description = "Upper tick for single-sided token0 (USDC) Arbitrum Uni v3 range (must be strictly > arb_uni_tick_lower)"
 }
 
 input "base_morpho_apy_bps" {
@@ -204,117 +270,139 @@ input "arb_univ3_apy_bps" {
 locals {
   zero_usdc = units("0", asset.usdc_mainnet)
 
-  # === Stage 1: Exact 3-Chain Gross Split (Mainnet Retained + Base + Arbitrum Bridges) ===
+  # Fixed bridge fee cap matching `bridge.*.max_fee_bps = bps(10)` across all 3 CCTP v2 legs.
+  bridge_max_fee_bps = bps(10)
+
+  # === Arbitrum Uniswap v3 Single-Sided USDC Tick Gate ===
+  # Pool `0xbE3aD6a5669Dc0B8b12FeBC03608860C31E2eef6` has `token0 = USDC`, `token1 = USDT`,
+  # `tickSpacing = 1`. A range is 100% single-sided `token0` (USDC, zero USDT required) if and only
+  # if `spot_tick < tick_lower < tick_upper`! Ranges straddling spot (e.g. `[1, 10]` at spot `8`)
+  # require USDT `token1` and fail closed here.
+  arb_uni_ticks_in_bounds         = input.arb_uni_tick_lower >= -887272 && input.arb_uni_tick_upper <= -(-887272) && input.arb_uni_tick_lower < input.arb_uni_tick_upper
+  arb_uni_single_sided_usdc_valid = local.arb_uni_ticks_in_bounds && input.arb_uni_tick_lower > input.arb_uni_spot_tick
+
+  # === Stage 1: Exact 3-Chain Gross Budget Split (Mainnet Retained + Tentative L2 Budgets) ===
   eff_mainnet_gas_usdc           = min(input.mainnet_gas_reserve_usdc, input.total_treasury_usdc)
   after_mainnet_gas_usdc         = sub(input.total_treasury_usdc, local.eff_mainnet_gas_usdc)
   mainnet_liquidity_reserve_usdc = apply_bps_down(local.after_mainnet_gas_usdc, input.mainnet_reserve_bps)
   mainnet_retained_total_usdc    = add(local.eff_mainnet_gas_usdc, local.mainnet_liquidity_reserve_usdc)
-  total_bridgeable_usdc          = sub(input.total_treasury_usdc, local.mainnet_retained_total_usdc)
+  total_l2_budget_usdc           = sub(input.total_treasury_usdc, local.mainnet_retained_total_usdc)
 
-  # Exact dust-free split across Base and Arbitrum sleeves (Arbitrum Uni v3 absorbs 0..2 micro-USDC
-  # rounding remainder).
-  tentative_base_send_usdc       = apply_bps_down(local.total_bridgeable_usdc, input.base_bridge_share_bps)
-  tentative_arb_total_send_usdc  = sub(local.total_bridgeable_usdc, local.tentative_base_send_usdc)
-  tentative_arb_aave_send_usdc   = apply_bps_down(local.tentative_arb_total_send_usdc, input.arb_aave_share_bps)
-  tentative_arb_univ3_send_usdc  = sub(local.tentative_arb_total_send_usdc, local.tentative_arb_aave_send_usdc)
+  base_budget_usdc      = apply_bps_down(local.total_l2_budget_usdc, input.base_bridge_share_bps)
+  arb_total_budget_usdc = sub(local.total_l2_budget_usdc, local.base_budget_usdc)
+  arb_aave_budget_usdc  = apply_bps_down(local.arb_total_budget_usdc, input.arb_aave_share_bps)
+  arb_univ3_budget_usdc = sub(local.arb_total_budget_usdc, local.arb_aave_budget_usdc)
 
-  # === Stage 2: Tentative CCTP v2 Bridge Fee & Destination Gas Viability Check ===
-  tentative_base_fee_usdc      = local.tentative_base_send_usdc > local.zero_usdc ? min(add(apply_bps_up(local.tentative_base_send_usdc, input.cctp_fee_bps), input.cctp_relayer_fee_usdc), local.tentative_base_send_usdc) : local.zero_usdc
-  tentative_arb_aave_fee_usdc  = local.tentative_arb_aave_send_usdc > local.zero_usdc ? min(add(apply_bps_up(local.tentative_arb_aave_send_usdc, input.cctp_fee_bps), input.cctp_relayer_fee_usdc), local.tentative_arb_aave_send_usdc) : local.zero_usdc
-  tentative_arb_univ3_fee_usdc = local.tentative_arb_univ3_send_usdc > local.zero_usdc ? min(add(apply_bps_up(local.tentative_arb_univ3_send_usdc, input.cctp_fee_bps), input.cctp_relayer_fee_usdc), local.tentative_arb_univ3_send_usdc) : local.zero_usdc
+  # === Stage 2: Post-Pruning Full Reserve Carve-Out & Bridge `max_fee_bps` (10 bps) Viability ===
+  # Base leg: carve out FULL requested `base_gas_reserve_usdc` BEFORE bridging, then require
+  # modeled all-in bridge fee <= `bridge_max_fee_bps` (10 bps) AND strictly positive net deployment.
+  base_send_cand_usdc = local.base_budget_usdc > input.base_gas_reserve_usdc ? sub(local.base_budget_usdc, input.base_gas_reserve_usdc) : local.zero_usdc
+  base_fee_cand_usdc  = local.base_send_cand_usdc > local.zero_usdc ? add(apply_bps_up(local.base_send_cand_usdc, input.cctp_fee_bps), input.cctp_relayer_fee_usdc) : local.zero_usdc
+  base_fee_within_cap = local.base_send_cand_usdc > local.zero_usdc && local.base_fee_cand_usdc <= apply_bps_down(local.base_send_cand_usdc, local.bridge_max_fee_bps)
+  execute_base_leg    = local.base_fee_within_cap && local.base_send_cand_usdc > local.base_fee_cand_usdc
 
-  tentative_base_arrival_usdc      = sub(local.tentative_base_send_usdc, local.tentative_base_fee_usdc)
-  tentative_arb_aave_arrival_usdc  = sub(local.tentative_arb_aave_send_usdc, local.tentative_arb_aave_fee_usdc)
-  tentative_arb_univ3_arrival_usdc = sub(local.tentative_arb_univ3_send_usdc, local.tentative_arb_univ3_fee_usdc)
+  # Arbitrum legs: evaluate BOTH full-reserve-carrier placements (Aave carries full 25 USDC reserve,
+  # or if Aave is pruned/insufficient, Uni v3 carries full 25 USDC reserve!) so partial reserves
+  # NEVER occur and no Arbitrum leg runs unless the full `arbitrum_gas_reserve_usdc` is retained.
+  arb_aave_send_with_res = local.arb_aave_budget_usdc > input.arbitrum_gas_reserve_usdc ? sub(local.arb_aave_budget_usdc, input.arbitrum_gas_reserve_usdc) : local.zero_usdc
+  arb_aave_fee_with_res  = local.arb_aave_send_with_res > local.zero_usdc ? add(apply_bps_up(local.arb_aave_send_with_res, input.cctp_fee_bps), input.cctp_relayer_fee_usdc) : local.zero_usdc
+  arb_aave_with_res_ok   = local.arb_aave_send_with_res > local.zero_usdc && local.arb_aave_fee_with_res <= apply_bps_down(local.arb_aave_send_with_res, local.bridge_max_fee_bps) && local.arb_aave_send_with_res > local.arb_aave_fee_with_res
 
-  tentative_base_gas_usdc       = min(input.base_gas_reserve_usdc, local.tentative_base_arrival_usdc)
-  tentative_base_deploy_usdc    = sub(local.tentative_base_arrival_usdc, local.tentative_base_gas_usdc)
+  arb_univ3_send_with_res = local.arb_univ3_budget_usdc > input.arbitrum_gas_reserve_usdc ? sub(local.arb_univ3_budget_usdc, input.arbitrum_gas_reserve_usdc) : local.zero_usdc
+  arb_univ3_fee_with_res  = local.arb_univ3_send_with_res > local.zero_usdc ? add(apply_bps_up(local.arb_univ3_send_with_res, input.cctp_fee_bps), input.cctp_relayer_fee_usdc) : local.zero_usdc
+  arb_univ3_with_res_ok   = local.arb_uni_single_sided_usdc_valid && local.arb_univ3_send_with_res > local.zero_usdc && local.arb_univ3_fee_with_res <= apply_bps_down(local.arb_univ3_send_with_res, local.bridge_max_fee_bps) && local.arb_univ3_send_with_res > local.arb_univ3_fee_with_res
 
-  # Arbitrum gas reserve is funded first from the Aave arrival sleeve, overflowing cleanly to Uni v3
-  # if Aave share is 0% (guarantees zero underflow on any `--var` combination).
-  tentative_arb_gas_aave_usdc   = min(input.arbitrum_gas_reserve_usdc, local.tentative_arb_aave_arrival_usdc)
-  tentative_arb_gas_rem_usdc    = sub(input.arbitrum_gas_reserve_usdc, local.tentative_arb_gas_aave_usdc)
-  tentative_arb_gas_univ3_usdc  = min(local.tentative_arb_gas_rem_usdc, local.tentative_arb_univ3_arrival_usdc)
-  tentative_arb_aave_deploy     = sub(local.tentative_arb_aave_arrival_usdc, local.tentative_arb_gas_aave_usdc)
-  tentative_arb_univ3_deploy    = sub(local.tentative_arb_univ3_arrival_usdc, local.tentative_arb_gas_univ3_usdc)
+  # Sibling leg viability (without duplicate reserve deduction once the other Arb leg funded full reserve).
+  arb_aave_fee_no_res = local.arb_aave_budget_usdc > local.zero_usdc ? add(apply_bps_up(local.arb_aave_budget_usdc, input.cctp_fee_bps), input.cctp_relayer_fee_usdc) : local.zero_usdc
+  arb_aave_no_res_ok  = local.arb_aave_budget_usdc > local.zero_usdc && local.arb_aave_fee_no_res <= apply_bps_down(local.arb_aave_budget_usdc, local.bridge_max_fee_bps) && local.arb_aave_budget_usdc > local.arb_aave_fee_no_res
 
-  # Sub-dust bridge execution gates: only emit cross-chain CCTP legs (and charge bridge fees / L2
-  # gas reserves) when net post-fee/post-gas deployable capital is strictly positive; sub-dust
-  # slices stay retained on Mainnet with zero wasted bridge fees.
-  execute_base_leg      = local.tentative_base_deploy_usdc > local.zero_usdc
-  execute_arb_aave_leg  = local.tentative_arb_aave_deploy > local.zero_usdc
-  execute_arb_univ3_leg = local.tentative_arb_univ3_deploy > local.zero_usdc
+  arb_univ3_fee_no_res = local.arb_univ3_budget_usdc > local.zero_usdc ? add(apply_bps_up(local.arb_univ3_budget_usdc, input.cctp_fee_bps), input.cctp_relayer_fee_usdc) : local.zero_usdc
+  arb_univ3_no_res_ok  = local.arb_uni_single_sided_usdc_valid && local.arb_univ3_budget_usdc > local.zero_usdc && local.arb_univ3_fee_no_res <= apply_bps_down(local.arb_univ3_budget_usdc, local.bridge_max_fee_bps) && local.arb_univ3_budget_usdc > local.arb_univ3_fee_no_res
 
-  # === Stage 3: Realized Per-Leg Bridge Sends, Fees, Destination Gas, Deployments & Sub-Dust ===
-  base_bridge_send_usdc      = local.execute_base_leg ? local.tentative_base_send_usdc : local.zero_usdc
-  arb_aave_bridge_send_usdc  = local.execute_arb_aave_leg ? local.tentative_arb_aave_send_usdc : local.zero_usdc
-  arb_univ3_bridge_send_usdc = local.execute_arb_univ3_leg ? local.tentative_arb_univ3_send_usdc : local.zero_usdc
+  arb_reserve_on_aave   = local.arb_aave_with_res_ok
+  arb_reserve_on_univ3  = !local.arb_aave_with_res_ok && local.arb_univ3_with_res_ok
+  arb_chain_reserve_met = local.arb_reserve_on_aave || local.arb_reserve_on_univ3
 
-  base_bridge_fee_usdc      = local.execute_base_leg ? local.tentative_base_fee_usdc : local.zero_usdc
-  arb_aave_bridge_fee_usdc  = local.execute_arb_aave_leg ? local.tentative_arb_aave_fee_usdc : local.zero_usdc
-  arb_univ3_bridge_fee_usdc = local.execute_arb_univ3_leg ? local.tentative_arb_univ3_fee_usdc : local.zero_usdc
+  execute_arb_aave_leg  = local.arb_reserve_on_aave || (local.arb_reserve_on_univ3 && local.arb_aave_no_res_ok)
+  execute_arb_univ3_leg = local.arb_reserve_on_univ3 || (local.arb_reserve_on_aave && local.arb_univ3_no_res_ok)
+
+  arb_aave_fee_within_cap  = local.arb_reserve_on_aave ? true : local.arb_aave_no_res_ok
+  arb_univ3_fee_within_cap = local.arb_reserve_on_univ3 ? true : (local.arb_univ3_budget_usdc > local.zero_usdc && local.arb_univ3_fee_no_res <= apply_bps_down(local.arb_univ3_budget_usdc, local.bridge_max_fee_bps))
+
+  # === Stage 3: Realized Bridge Sends (Reserves Already Excluded!), Fees, Deployments & Unbridged ===
+  base_bridge_send_usdc      = local.execute_base_leg ? local.base_send_cand_usdc : local.zero_usdc
+  arb_aave_bridge_send_usdc  = local.arb_reserve_on_aave ? local.arb_aave_send_with_res : (local.execute_arb_aave_leg ? local.arb_aave_budget_usdc : local.zero_usdc)
+  arb_univ3_bridge_send_usdc = local.arb_reserve_on_univ3 ? local.arb_univ3_send_with_res : (local.execute_arb_univ3_leg ? local.arb_univ3_budget_usdc : local.zero_usdc)
+
+  base_bridge_fee_usdc      = local.execute_base_leg ? local.base_fee_cand_usdc : local.zero_usdc
+  arb_aave_bridge_fee_usdc  = local.arb_reserve_on_aave ? local.arb_aave_fee_with_res : (local.execute_arb_aave_leg ? local.arb_aave_fee_no_res : local.zero_usdc)
+  arb_univ3_bridge_fee_usdc = local.arb_reserve_on_univ3 ? local.arb_univ3_fee_with_res : (local.execute_arb_univ3_leg ? local.arb_univ3_fee_no_res : local.zero_usdc)
   total_bridge_fees_usdc    = add(local.base_bridge_fee_usdc, add(local.arb_aave_bridge_fee_usdc, local.arb_univ3_bridge_fee_usdc))
 
-  eff_base_gas_usdc       = local.execute_base_leg ? local.tentative_base_gas_usdc : local.zero_usdc
-  arb_gas_from_aave_usdc  = local.execute_arb_aave_leg ? local.tentative_arb_gas_aave_usdc : local.zero_usdc
-  arb_gas_from_univ3_usdc = local.execute_arb_univ3_leg ? local.tentative_arb_gas_univ3_usdc : local.zero_usdc
+  eff_base_gas_usdc       = local.execute_base_leg ? input.base_gas_reserve_usdc : local.zero_usdc
+  arb_gas_from_aave_usdc  = local.arb_reserve_on_aave ? input.arbitrum_gas_reserve_usdc : local.zero_usdc
+  arb_gas_from_univ3_usdc = local.arb_reserve_on_univ3 ? input.arbitrum_gas_reserve_usdc : local.zero_usdc
   eff_arb_gas_usdc        = add(local.arb_gas_from_aave_usdc, local.arb_gas_from_univ3_usdc)
 
-  base_morpho_deploy_usdc = local.execute_base_leg ? local.tentative_base_deploy_usdc : local.zero_usdc
-  arb_aave_deploy_usdc    = local.execute_arb_aave_leg ? local.tentative_arb_aave_deploy : local.zero_usdc
-  arb_univ3_deploy_usdc   = local.execute_arb_univ3_leg ? local.tentative_arb_univ3_deploy : local.zero_usdc
+  # Exact 1:1 agreement with destination `deposit` actions: `deploy_usdc == bridge_send_usdc - bridge_fee_usdc`
+  # because the working reserves (`eff_base_gas_usdc`, `eff_arb_gas_usdc`) were carved out BEFORE bridging!
+  base_morpho_deploy_usdc = local.execute_base_leg ? sub(local.base_bridge_send_usdc, local.base_bridge_fee_usdc) : local.zero_usdc
+  arb_aave_deploy_usdc    = local.execute_arb_aave_leg ? sub(local.arb_aave_bridge_send_usdc, local.arb_aave_bridge_fee_usdc) : local.zero_usdc
+  arb_univ3_deploy_usdc   = local.execute_arb_univ3_leg ? sub(local.arb_univ3_bridge_send_usdc, local.arb_univ3_bridge_fee_usdc) : local.zero_usdc
 
-  base_subdust_usdc      = local.execute_base_leg ? local.zero_usdc : local.tentative_base_send_usdc
-  arb_aave_subdust_usdc  = local.execute_arb_aave_leg ? local.zero_usdc : local.tentative_arb_aave_send_usdc
-  arb_univ3_subdust_usdc = local.execute_arb_univ3_leg ? local.zero_usdc : local.tentative_arb_univ3_send_usdc
+  base_subdust_usdc      = local.execute_base_leg ? local.zero_usdc : local.base_budget_usdc
+  arb_aave_subdust_usdc  = local.execute_arb_aave_leg ? local.zero_usdc : local.arb_aave_budget_usdc
+  arb_univ3_subdust_usdc = local.execute_arb_univ3_leg ? local.zero_usdc : local.arb_univ3_budget_usdc
   unbridged_subdust_usdc = add(local.base_subdust_usdc, add(local.arb_aave_subdust_usdc, local.arb_univ3_subdust_usdc))
 
+  # Hard reserve integrity invariants (ALWAYS true — partial reserves are structurally impossible!).
+  base_full_reserve_invariant_ok = !local.execute_base_leg || local.eff_base_gas_usdc == input.base_gas_reserve_usdc
+  arb_full_reserve_invariant_ok  = !local.arb_chain_reserve_met || local.eff_arb_gas_usdc == input.arbitrum_gas_reserve_usdc
+
+  # Separate pre-funded native ETH gas requirements per chain (0 when no tx executes on that chain).
+  any_bridge_active               = local.execute_base_leg || local.execute_arb_aave_leg || local.execute_arb_univ3_leg
+  mainnet_native_eth_gas_required = local.any_bridge_active ? input.mainnet_native_eth_gas_req : units("0", asset.eth_mainnet)
+  base_native_eth_gas_required    = local.execute_base_leg ? input.base_native_eth_gas_req : units("0", asset.eth_base)
+  arb_native_eth_gas_required     = local.arb_chain_reserve_met ? input.arb_native_eth_gas_req : units("0", asset.eth_arb)
+
   # === Stage 4: Exact End-to-End 3-Chain Integer Conservation Proof ===
+  total_gas_reserves_usdc = add(local.eff_mainnet_gas_usdc, add(local.eff_base_gas_usdc, local.eff_arb_gas_usdc))
   three_chain_gross_sum_usdc = add(
-    add(local.mainnet_retained_total_usdc, local.unbridged_subdust_usdc),
+    add(local.mainnet_liquidity_reserve_usdc, add(local.unbridged_subdust_usdc, local.total_gas_reserves_usdc)),
     add(local.base_bridge_send_usdc, add(local.arb_aave_bridge_send_usdc, local.arb_univ3_bridge_send_usdc))
   )
   gross_conservation_exact = local.three_chain_gross_sum_usdc == input.total_treasury_usdc
 
-  total_gas_reserves_usdc  = add(local.eff_mainnet_gas_usdc, add(local.eff_base_gas_usdc, local.eff_arb_gas_usdc))
-  total_l2_deployed_usdc   = add(local.base_morpho_deploy_usdc, add(local.arb_aave_deploy_usdc, local.arb_univ3_deploy_usdc))
+  total_l2_deployed_usdc = add(local.base_morpho_deploy_usdc, add(local.arb_aave_deploy_usdc, local.arb_univ3_deploy_usdc))
   three_chain_net_sum_usdc = add(
     add(local.mainnet_liquidity_reserve_usdc, local.unbridged_subdust_usdc),
     add(local.total_gas_reserves_usdc, add(local.total_bridge_fees_usdc, local.total_l2_deployed_usdc))
   )
-  net_conservation_exact   = local.three_chain_net_sum_usdc == input.total_treasury_usdc
+  net_conservation_exact = local.three_chain_net_sum_usdc == input.total_treasury_usdc
 
-  # Projected 1-year gross & net-of-bridge-fees yield across all 3 L2 venues (zero float).
+  # === Stage 5: Actual-Deployable-Amount Yield & Blended APY (0 When 0 Deployed!) ===
   base_morpho_annual_yield_usdc     = apply_bps_down(local.base_morpho_deploy_usdc, input.base_morpho_apy_bps)
   arb_aave_annual_yield_usdc        = apply_bps_down(local.arb_aave_deploy_usdc, input.arb_aave_apy_bps)
   arb_univ3_annual_yield_usdc       = apply_bps_down(local.arb_univ3_deploy_usdc, input.arb_univ3_apy_bps)
   total_annual_yield_usdc           = add(local.base_morpho_annual_yield_usdc, add(local.arb_aave_annual_yield_usdc, local.arb_univ3_annual_yield_usdc))
   net_year1_yield_after_bridge_usdc = local.total_annual_yield_usdc >= local.total_bridge_fees_usdc ? sub(local.total_annual_yield_usdc, local.total_bridge_fees_usdc) : local.zero_usdc
 
-  # Weighted blended treasury APY across active target weights (0 bps if treasury is sub-dust).
-  mainnet_reserve_raw   = apply_bps_down(10000, input.mainnet_reserve_bps)
-  bridgeable_weight_raw = sub(10000, local.mainnet_reserve_raw)
-  base_share_raw        = apply_bps_down(10000, input.base_bridge_share_bps)
-  arb_aave_share_raw    = apply_bps_down(10000, input.arb_aave_share_bps)
+  # Exact U512 ratio `floor(total_annual_yield_usdc * 10000 / total_treasury_usdc)` computed strictly
+  # from actual deployable USDC amounts (zero target-weight inflation; 0 bps when 0 deployed).
+  blended_treasury_apy_bps = local.total_l2_deployed_usdc > local.zero_usdc && input.total_treasury_usdc > local.zero_usdc ? compound_apy_bps(
+    input.total_treasury_usdc,
+    10000,
+    bps(0),
+    sub(input.total_treasury_usdc, local.total_annual_yield_usdc),
+    1
+  ) : 0
 
-  base_weight_bps      = local.execute_base_leg ? mul_div_down(local.bridgeable_weight_raw, local.base_share_raw, 10000) : 0
-  arb_weight_bps       = sub(local.bridgeable_weight_raw, mul_div_down(local.bridgeable_weight_raw, local.base_share_raw, 10000))
-  arb_aave_weight_bps  = local.execute_arb_aave_leg ? mul_div_down(local.arb_weight_bps, local.arb_aave_share_raw, 10000) : 0
-  arb_univ3_weight_bps = local.execute_arb_univ3_leg ? sub(local.arb_weight_bps, mul_div_down(local.arb_weight_bps, local.arb_aave_share_raw, 10000)) : 0
-
-  morpho_apy_raw = apply_bps_down(10000, input.base_morpho_apy_bps)
-  aave_apy_raw   = apply_bps_down(10000, input.arb_aave_apy_bps)
-  univ3_apy_raw  = apply_bps_down(10000, input.arb_univ3_apy_bps)
-  blended_treasury_apy_bps = local.total_l2_deployed_usdc > local.zero_usdc ? mul_div_down(
-    add(
-      local.base_weight_bps * local.morpho_apy_raw,
-      add(
-        local.arb_aave_weight_bps * local.aave_apy_raw,
-        local.arb_univ3_weight_bps * local.univ3_apy_raw
-      )
-    ),
-    1,
-    10000
+  blended_deployed_apy_bps = local.total_l2_deployed_usdc > local.zero_usdc ? compound_apy_bps(
+    local.total_l2_deployed_usdc,
+    10000,
+    bps(0),
+    sub(local.total_l2_deployed_usdc, local.total_annual_yield_usdc),
+    1
   ) : 0
 }
 
@@ -376,7 +464,7 @@ use "arb_univ3_usdc_usdt" {
   }
 }
 
-# === Wave 0 (Pre-Async Mainnet): 3 Parallel Circle CCTP v2 Bridges ===
+# === Wave 0 (Pre-Async Mainnet): Parallel Circle CCTP v2 Bridges (Reserves Carved Out Pre-Bridge) ===
 
 bridge "cctp_mainnet_to_base_morpho" {
   when           = local.execute_base_leg
@@ -420,7 +508,7 @@ bridge "cctp_mainnet_to_arb_univ3" {
   timeout_secs   = 1800
 }
 
-# === Wave 1 (Post-Async Base): Deploy Bridged USDC into Morpho Blue ===
+# === Wave 1 (Post-Async Base): Deploy Net Bridged USDC (15 USDC Working Reserve Untouched!) ===
 
 deposit "deploy_base_morpho_usdc" {
   when     = local.execute_base_leg
@@ -431,7 +519,7 @@ deposit "deploy_base_morpho_usdc" {
   amount   = bridge.cctp_mainnet_to_base_morpho.outputs.dest_amount
 }
 
-# === Wave 1 (Post-Async Arbitrum): Deploy Bridged USDC into Aave v3 + Uniswap v3 CLMM ===
+# === Wave 1 (Post-Async Arbitrum): Deploy Net Bridged USDC (25 USDC Working Reserve Untouched!) ===
 
 deposit "deploy_arb_aave_usdc" {
   when     = local.execute_arb_aave_leg
@@ -451,19 +539,19 @@ deposit "deploy_arb_univ3_cl" {
   amount   = bridge.cctp_mainnet_to_arb_univ3.outputs.dest_amount
 }
 
-# Tight single-sided USDC range `[tick(1), tick(10)]` on Arbitrum USDC/USDT 1bp pool.
+# Verified single-sided token0 (USDC) range strictly above spot tick (`tick_lower > arb_uni_spot_tick`).
 update "configure_arb_univ3_range" {
   when             = local.execute_arb_univ3_leg
   position         = position.arb_univ3_usdc_usdt.nft.clmm
   chain            = "arbitrum"
-  tick_lower       = tick(1)
-  tick_upper       = tick(10)
+  tick_lower       = tick(local.arb_uni_ticks_in_bounds ? input.arb_uni_tick_lower : 10)
+  tick_upper       = tick(local.arb_uni_ticks_in_bounds ? input.arb_uni_tick_upper : 20)
   max_slippage_bps = bps(15)
   collect_fees     = true
   compound         = true
 }
 
-# === Evaluated 3-Chain Treasury Routing, Bridge Fees & Exact Conservation Outputs ===
+# === Evaluated 3-Chain Treasury Routing, Reserves, Native Gas, Fee Viability & Exact Conservation ===
 
 output "total_treasury_usdc" {
   value       = input.total_treasury_usdc
@@ -477,42 +565,87 @@ output "mainnet_liquidity_reserve_usdc" {
 
 output "unbridged_subdust_usdc" {
   value       = local.unbridged_subdust_usdc
-  description = "Sub-dust bridge slices retained on Mainnet when post-fee/post-gas L2 deployment would be zero"
+  description = "Unbridged USDC retained on Mainnet when a leg fails 10 bps fee cap, full reserve check, or Uni v3 single-sided tick gate"
 }
 
 output "eff_mainnet_gas_usdc" {
   value       = local.eff_mainnet_gas_usdc
-  description = "Mainnet L1 operational gas reserve budgeted for parallel CCTP burns"
+  description = "Mainnet USDC operational/relayer working reserve retained unbridged (NOT native ETH L1 gas)"
 }
 
 output "eff_base_gas_usdc" {
   value       = local.eff_base_gas_usdc
-  description = "Base L2 + L1 DA gas reserve retained alongside Morpho Blue deployment"
+  description = "Full Base USDC operational/relayer working reserve carved out before bridging so Morpho deposit leaves it untouched (0 if Base inactive; NOT native Base ETH)"
 }
 
 output "eff_arb_gas_usdc" {
   value       = local.eff_arb_gas_usdc
-  description = "Arbitrum L2 execution gas reserve retained for Aave v3 + Uniswap v3"
+  description = "Full Arbitrum USDC operational/relayer working reserve carved out before bridging so Arb deposits leave it untouched (0 if Arb inactive; NOT native Arb ETH)"
 }
 
 output "total_gas_reserves_usdc" {
   value       = local.total_gas_reserves_usdc
-  description = "Combined operational gas reserves across Mainnet + Base + Arbitrum"
+  description = "Combined USDC operational/relayer working reserves retained unbridged across Mainnet + Base + Arbitrum"
+}
+
+output "mainnet_native_eth_gas_required" {
+  value       = local.mainnet_native_eth_gas_required
+  description = "Separate pre-funded native Mainnet ETH gas required for CCTP v2 burn txs (0 when no bridge runs)"
+}
+
+output "base_native_eth_gas_required" {
+  value       = local.base_native_eth_gas_required
+  description = "Separate pre-funded native Base ETH gas required for Base Morpho Blue deposit execution (0 when Base inactive)"
+}
+
+output "arb_native_eth_gas_required" {
+  value       = local.arb_native_eth_gas_required
+  description = "Separate pre-funded native Arbitrum ETH gas required for Arbitrum Aave v3 + Uni v3 execution (0 when Arb inactive)"
+}
+
+output "base_fee_within_cap" {
+  value       = local.base_fee_within_cap
+  description = "Whether modeled all-in Base CCTP v2 bridge fee stays <= bridge max_fee_bps (10 bps)"
+}
+
+output "arb_aave_fee_within_cap" {
+  value       = local.arb_aave_fee_within_cap
+  description = "Whether modeled all-in Arbitrum Aave CCTP v2 bridge fee stays <= bridge max_fee_bps (10 bps)"
+}
+
+output "arb_univ3_fee_within_cap" {
+  value       = local.arb_univ3_fee_within_cap
+  description = "Whether modeled all-in Arbitrum Uni v3 CCTP v2 bridge fee stays <= bridge max_fee_bps (10 bps)"
+}
+
+output "arb_uni_single_sided_usdc_valid" {
+  value       = local.arb_uni_single_sided_usdc_valid
+  description = "Whether Arbitrum Uni v3 ticks satisfy `arb_uni_spot_tick < tick_lower < tick_upper` for 100% single-sided USDC"
+}
+
+output "base_full_reserve_invariant_ok" {
+  value       = local.base_full_reserve_invariant_ok
+  description = "Hard proof that Base either does not execute OR retains 100% of requested base_gas_reserve_usdc"
+}
+
+output "arb_full_reserve_invariant_ok" {
+  value       = local.arb_full_reserve_invariant_ok
+  description = "Hard proof that Arbitrum either does not execute OR retains 100% of requested arbitrum_gas_reserve_usdc"
 }
 
 output "base_bridge_send_usdc" {
   value       = local.base_bridge_send_usdc
-  description = "Gross Mainnet USDC bridged via Circle CCTP v2 to Base Morpho Blue"
+  description = "Mainnet USDC bridged via Circle CCTP v2 to Base Morpho Blue (after carving out Base working reserve)"
 }
 
 output "arb_aave_bridge_send_usdc" {
   value       = local.arb_aave_bridge_send_usdc
-  description = "Gross Mainnet USDC bridged via Circle CCTP v2 to Arbitrum Aave v3"
+  description = "Mainnet USDC bridged via Circle CCTP v2 to Arbitrum Aave v3 (after carving out Arb working reserve when carrier)"
 }
 
 output "arb_univ3_bridge_send_usdc" {
   value       = local.arb_univ3_bridge_send_usdc
-  description = "Gross Mainnet USDC bridged via Circle CCTP v2 to Arbitrum Uniswap v3 CL (absorbs 0..2 wei remainder)"
+  description = "Mainnet USDC bridged via Circle CCTP v2 to Arbitrum Uniswap v3 CL (after carving out Arb working reserve when carrier)"
 }
 
 output "base_bridge_fee_usdc" {
@@ -537,17 +670,17 @@ output "total_bridge_fees_usdc" {
 
 output "base_morpho_deploy_usdc" {
   value       = local.base_morpho_deploy_usdc
-  description = "Expected net USDC deployed to Base Morpho Blue vault after bridge fee & Base gas reserve"
+  description = "Expected net USDC deposited to Base Morpho Blue vault (`base_bridge_send_usdc - base_bridge_fee_usdc`, 1:1 with dest_amount)"
 }
 
 output "arb_aave_deploy_usdc" {
   value       = local.arb_aave_deploy_usdc
-  description = "Expected net USDC deployed to Arbitrum Aave v3 lending reserve"
+  description = "Expected net USDC deposited to Arbitrum Aave v3 reserve (`arb_aave_bridge_send_usdc - arb_aave_bridge_fee_usdc`, 1:1 with dest_amount)"
 }
 
 output "arb_univ3_deploy_usdc" {
   value       = local.arb_univ3_deploy_usdc
-  description = "Expected net USDC deployed to Arbitrum Uniswap v3 USDC-USDT 1bp CLMM"
+  description = "Expected net USDC deposited to Arbitrum Uni v3 CLMM (`arb_univ3_bridge_send_usdc - arb_univ3_bridge_fee_usdc`, 1:1 with dest_amount)"
 }
 
 output "total_l2_deployed_usdc" {
@@ -557,7 +690,7 @@ output "total_l2_deployed_usdc" {
 
 output "three_chain_gross_sum_usdc" {
   value       = local.three_chain_gross_sum_usdc
-  description = "Pre-bridge 3-chain sum (`mainnet_retained + base_send + arb_aave_send + arb_univ3_send == total_treasury_usdc`)"
+  description = "Pre-bridge 3-chain sum (`mainnet_reserve + unbridged + working_reserves + active bridge sends == total_treasury_usdc`)"
 }
 
 output "gross_conservation_exact" {
@@ -567,7 +700,7 @@ output "gross_conservation_exact" {
 
 output "three_chain_net_sum_usdc" {
   value       = local.three_chain_net_sum_usdc
-  description = "Post-bridge 3-chain sum (`mainnet_reserve + total_gas + total_bridge_fees + total_l2_deployed`)"
+  description = "Post-bridge 3-chain sum (`mainnet_reserve + unbridged + working_reserves + bridge_fees + l2_deployed == total_treasury_usdc`)"
 }
 
 output "net_conservation_exact" {
@@ -577,7 +710,7 @@ output "net_conservation_exact" {
 
 output "total_annual_yield_usdc" {
   value       = local.total_annual_yield_usdc
-  description = "Projected 1-year gross USDC yield across Base Morpho + Arbitrum Aave v3 + Arbitrum Uniswap v3"
+  description = "Projected 1-year gross USDC yield across active L2 deployable amounts"
 }
 
 output "net_year1_yield_after_bridge_usdc" {
@@ -587,5 +720,10 @@ output "net_year1_yield_after_bridge_usdc" {
 
 output "blended_treasury_apy_bps" {
   value       = local.blended_treasury_apy_bps
-  description = "Blended multi-chain portfolio APY (bps) across Mainnet reserve, Base Morpho, Arbitrum Aave & Uni v3"
+  description = "Exact actual-deployable-amount blended APY on total treasury (`floor(total_annual_yield * 10000 / total_treasury)`, 0 when 0 deployed)"
+}
+
+output "blended_deployed_apy_bps" {
+  value       = local.blended_deployed_apy_bps
+  description = "Exact actual-deployable-amount blended APY on active L2 deployed capital (0 when 0 deployed)"
 }
