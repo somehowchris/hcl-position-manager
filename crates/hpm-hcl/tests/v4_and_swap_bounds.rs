@@ -1,10 +1,24 @@
 //! Unit tests for Uniswap v4 `position.pool_id` threading (`IrOp::Deposit` & `IrOp::Update`)
 //! and `swap.min_amount_out` absolute output floors (`IrOp::Swap` + canonical `ProgramId`).
 
-use alloy_primitives::{B256, U256, b256};
-use hpm_domain::DiagCode;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use alloy_primitives::{Address, B256, U256, address, b256};
+use hpm_domain::{Chain, DiagCode, ProtocolId};
 use hpm_execution_ir::IrOp;
 use hpm_hcl::{CompileMode, CompileOptions, compile_str};
+use hpm_registry::ContractRegistry;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn load_contract_registry() -> Result<ContractRegistry, String> {
+    let contracts = repo_root().join("contracts");
+    ContractRegistry::load_from_dir(&contracts)
+        .map_err(|err| format!("failed to load canonical contracts registry: {err}"))
+}
 
 const POOL_ID_LIVE: &str = "0x599326d9cd5e1ea0893305c87d5ec3199e7f05e94d72159f35dea381479a615e";
 const POOL_ID_ZERO: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
@@ -417,6 +431,215 @@ swap "second_swap" {
         return Err(format!(
             "expected DiagCode::E4002 for non-const swap.min_amount_out, got {:?}",
             dyn_out.diagnostics.diagnostics
+        ));
+    }
+
+    Ok(())
+}
+
+fn compile_real_example(
+    rel_path: &str,
+    src: &str,
+    registry: &ContractRegistry,
+    input_bindings: BTreeMap<String, String>,
+) -> Result<hpm_hcl::CompiledProgram, String> {
+    let opts = CompileOptions {
+        mode: CompileMode::Plan,
+        contracts_dir: Some(repo_root()),
+        input_bindings,
+        ..CompileOptions::default()
+    };
+    let out = compile_str(rel_path, src, Some(registry), &opts);
+    if out.diagnostics.has_errors() {
+        return Err(format!(
+            "{rel_path} failed to compile: {:?}",
+            out.diagnostics.diagnostics
+        ));
+    }
+    out.program
+        .ok_or_else(|| format!("expected compiled program for {rel_path}"))
+}
+
+fn assert_v4_nodes_pool_id(
+    prog: &hpm_hcl::CompiledProgram,
+    chain: Chain,
+    expected_posm: Address,
+    expected_pool_id: B256,
+    label: &str,
+) -> Result<(), String> {
+    let mut deposits = 0usize;
+    let mut updates = 0usize;
+    for node in prog.ir.graph.nodes() {
+        match &node.op {
+            IrOp::Deposit {
+                protocol: ProtocolId::UniswapV4,
+                target,
+                pool_id,
+            } if node.chain == chain => {
+                deposits += 1;
+                if *pool_id != Some(expected_pool_id) || *target != expected_posm {
+                    return Err(format!(
+                        "{label} v4 Deposit `{}` had target={target:#x}, pool_id={pool_id:?}",
+                        node.label
+                    ));
+                }
+            }
+            IrOp::Update {
+                protocol: ProtocolId::UniswapV4,
+                target,
+                pool_id,
+            } if node.chain == chain => {
+                updates += 1;
+                if *pool_id != Some(expected_pool_id) || *target != expected_posm {
+                    return Err(format!(
+                        "{label} v4 Update `{}` had target={target:#x}, pool_id={pool_id:?}",
+                        node.label
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if deposits == 0 || updates == 0 {
+        return Err(format!(
+            "expected >=1 v4 Deposit & Update in {label}, got deposits={deposits}, updates={updates}"
+        ));
+    }
+    Ok(())
+}
+
+fn assert_example_v4_pool_id_binding(
+    rel_path: &str,
+    pos_name: &str,
+    chain: Chain,
+    expected_posm: Address,
+    live_hex: &str,
+    expected_pool_id: B256,
+) -> Result<(), String> {
+    let registry = load_contract_registry()?;
+    let full_path = repo_root().join(rel_path);
+    let live_src = std::fs::read_to_string(&full_path)
+        .map_err(|err| format!("failed to read {}: {err}", full_path.display()))?;
+
+    let live_prog = compile_real_example(rel_path, &live_src, &registry, BTreeMap::new())?;
+    let pos = live_prog
+        .positions
+        .iter()
+        .find(|p| p.id.as_str() == pos_name)
+        .ok_or_else(|| format!("missing compiled position `{pos_name}` in {rel_path}"))?;
+    if pos.pool_id != Some(expected_pool_id) || pos.pool_address != Some(expected_posm) {
+        return Err(format!(
+            "unexpected `{pos_name}` binding: pool_id={:?}, pool_address={:?}",
+            pos.pool_id, pos.pool_address
+        ));
+    }
+    assert_v4_nodes_pool_id(&live_prog, chain, expected_posm, expected_pool_id, rel_path)?;
+
+    // Replacing the v4 pool ID hex with 64 zeroes MUST mutate IrOp.pool_id and program_id.
+    let zero_src = live_src.replace(live_hex, POOL_ID_ZERO);
+    if zero_src == live_src {
+        return Err(format!(
+            "failed to substitute v4 pool_id hex {live_hex} in {rel_path}"
+        ));
+    }
+    let zero_prog = compile_real_example(rel_path, &zero_src, &registry, BTreeMap::new())?;
+    assert_v4_nodes_pool_id(&zero_prog, chain, expected_posm, B256::ZERO, rel_path)?;
+    if live_prog.program_id == zero_prog.program_id {
+        return Err(format!(
+            "replacing {rel_path} v4 pool_id with 64 zeroes MUST change program_id"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn example_13_binds_base_univ4_pool_id_into_ir_and_mutates_program_id() -> Result<(), String> {
+    assert_example_v4_pool_id_binding(
+        "examples/13-multichain-4chain-institutional-treasury.hcl",
+        "univ4_base_pos",
+        Chain::Base,
+        address!("0x7C5f5A4bBd8fD63184577525326123B519429bDc"),
+        "0xf2ea2ff082a026f1a939674d78057b52f6d7d5927dea069ae3093dfc7b15c30b",
+        b256!("f2ea2ff082a026f1a939674d78057b52f6d7d5927dea069ae3093dfc7b15c30b"),
+    )
+}
+
+#[test]
+fn example_14_binds_mainnet_univ4_pool_id_into_ir_and_mutates_program_id() -> Result<(), String> {
+    assert_example_v4_pool_id_binding(
+        "examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl",
+        "univ4_eth_wbtc_lp_pos",
+        Chain::EthereumMainnet,
+        address!("0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e"),
+        POOL_ID_LIVE,
+        b256!("599326d9cd5e1ea0893305c87d5ec3199e7f05e94d72159f35dea381479a615e"),
+    )
+}
+
+#[test]
+fn example_14_binds_emergency_swap_min_amount_out_into_ir_and_program_id() -> Result<(), String> {
+    let rel_path = "examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl";
+    let registry = load_contract_registry()?;
+    let full_path = repo_root().join(rel_path);
+    let src = std::fs::read_to_string(&full_path)
+        .map_err(|err| format!("failed to read {}: {err}", full_path.display()))?;
+
+    let mut emerg_bindings = BTreeMap::new();
+    emerg_bindings.insert(String::from("observed_health_bps"), String::from("15000"));
+    let emerg_prog = compile_real_example(rel_path, &src, &registry, emerg_bindings)?;
+
+    let expected_min_out = U256::from(5_000_000_203_156_720_707u128);
+    let five_weth = U256::from(5_000_000_000_000_000_000u128);
+    let emerg_min_out = emerg_prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find_map(|n| match &n.op {
+            IrOp::Swap { min_amount_out, .. } if n.label == "swap.emergency_swap_wbtc_to_weth" => {
+                Some(*min_amount_out)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            String::from("missing IrOp::Swap `swap.emergency_swap_wbtc_to_weth` in Example 14")
+        })?;
+    if emerg_min_out != Some(expected_min_out) || expected_min_out < five_weth {
+        return Err(format!(
+            "expected swap.emergency_swap_wbtc_to_weth min_amount_out == Some({expected_min_out}), got {emerg_min_out:?}"
+        ));
+    }
+
+    // Mutating `emergency_swap_fee_and_impact_bps` MUST mutate `min_amount_out` AND `program_id`.
+    let mut alt_bindings = BTreeMap::new();
+    alt_bindings.insert(String::from("observed_health_bps"), String::from("15000"));
+    alt_bindings.insert(
+        String::from("emergency_swap_fee_and_impact_bps"),
+        String::from("50"),
+    );
+    let alt_prog = compile_real_example(rel_path, &src, &registry, alt_bindings)?;
+    let alt_min_out = alt_prog
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find_map(|n| match &n.op {
+            IrOp::Swap { min_amount_out, .. } if n.label == "swap.emergency_swap_wbtc_to_weth" => {
+                Some(*min_amount_out)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            String::from("missing IrOp::Swap `swap.emergency_swap_wbtc_to_weth` in alt-fee plan")
+        })?;
+    if alt_min_out == emerg_min_out {
+        return Err(format!(
+            "changing emergency_swap_fee_and_impact_bps MUST mutate min_amount_out (both were {alt_min_out:?})"
+        ));
+    }
+    if alt_prog.program_id == emerg_prog.program_id {
+        return Err(String::from(
+            "changing emergency_swap_fee_and_impact_bps MUST mutate program_id",
         ));
     }
 

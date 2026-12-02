@@ -16,8 +16,9 @@
 #           (`tickSpacing = 1`, `slot0.tick = 22`, `liquidity = 40,205,744,811,024`), bound to
 #           ticks `[12, 32]` with paired two-sided USDC+USDT funding via CCTP v2 + Base swap
 #       10% Base Uniswap v4 PositionManager `0x7C5f5A4bBd8fD63184577525326123B519429bDc`
-#           (`UNI-V4-POSM` ERC-721; USDC/USDT PoolKey `fee=500, tick_spacing=10, hooks=0x0`,
-#           `slot0.tick = 21`, `liquidity = 411,770,333,115`), bound to ticks `[10, 30]` with
+#           (`UNI-V4-POSM` ERC-721; USDC/USDT PoolKey `fee=500` [500 ppm = 5 bps / 0.05%],
+#           `tick_spacing=10, hooks=0x0`, `pool_id=0xf2ea...c30b`, `slot0.tick = 21`,
+#           `liquidity = 411,770,333,115`), bound to ticks `[10, 30]` with
 #           paired two-sided USDC+USDT funding via Across v3 + Base swap
 #       10% Optimism Velodrome Slipstream CL USDC/USDT pool `0x84Ce89B4f6F67E523A81A82f9f2F14D84B726F6B`
 #           (`tickSpacing = 1`, `slot0.tick = 9`, `liquidity = 18,693,482,319,374`), bound to
@@ -852,7 +853,8 @@ position "aero_base_pos" {
 }
 
 # Canonical Base Uniswap v4 PositionManager (`0x7C5f...9bDc`, ERC-721) targeting live-verified
-# Base USDC/USDT PoolKey (`fee = 500`, `tick_spacing = 10`, `hooks = 0x0`, `slot0.tick = 21`).
+# Base USDC/USDT PoolKey (`fee = 500` [500 ppm = 5 bps / 0.05%], `tick_spacing = 10`, `hooks = 0x0`,
+# `slot0.tick = 21`, `poolId = 0xf2ea...c30b` bound directly via `pool_id`).
 position "univ4_base_pos" {
   parent           = position.base_treasury_root
   chain            = "base"
@@ -860,6 +862,7 @@ position "univ4_base_pos" {
   receipt_standard = "erc721"
   receipt_asset    = asset.univ4_posm_base
   pool_address     = local.univ4_base_position_manager
+  pool_id          = local.univ4_base_pool_id
   base_currency    = asset.usdc_base
   layer_kind       = "clmm_lp_nft"
 }

@@ -1033,7 +1033,7 @@ position "morpho_wbtc_reserve_pos" {
 
 # Canonical Ethereum Mainnet Uniswap v4 PositionManager ERC-721 LP receipt (`UNI-V4-POSM`,
 # `0xbD21...ee9e`) targeting live-verified native ETH/WBTC 5-bps pool (`fee = 500`, i.e., 500 ppm / 0.05%;
-# `poolId = 0x5993...615e`).
+# `poolId = 0x5993...615e` bound directly via `pool_id`).
 position "univ4_eth_wbtc_lp_pos" {
   parent           = position.mainnet_eth_root
   chain            = "mainnet"
@@ -1041,6 +1041,7 @@ position "univ4_eth_wbtc_lp_pos" {
   receipt_standard = "erc721"
   receipt_asset    = asset.univ4_posm_eth
   pool_address     = local.univ4_position_manager
+  pool_id          = local.univ4_pool_id
   base_currency    = asset.eth_mainnet
   layer_kind       = "clmm_lp_nft"
 }
@@ -1143,8 +1144,8 @@ update "set_univ4_eth_wbtc_tick_range" {
 
 # === Emergency Deleverage Regime (Real Wired 3-Hop DAG: `withdraw -> swap -> repay`) ===
 # Draws unencumbered WBTC from MetaMorpho `gtWBTCc` ERC-4626 vault (`position.morpho_wbtc_reserve_pos`),
-# swaps WBTC -> WETH with enforced `max_slippage_bps <= 30`, and repays Aave v3 WETH debt directly.
-# Zero actions emitted when `morpho_wbtc_deposited_sats == 0`.
+# swaps WBTC -> WETH with enforced `min_amount_out = local.swapped_weth_min_out` and `max_slippage_bps <= 30`,
+# and repays Aave v3 WETH debt directly. Zero actions emitted when `morpho_wbtc_deposited_sats == 0`.
 
 withdraw "emergency_withdraw_morpho_wbtc" {
   when     = local.emergency_deleverage_executable
@@ -1159,9 +1160,8 @@ swap "emergency_swap_wbtc_to_weth" {
   asset_in         = asset.wbtc_eth
   asset_out        = asset.weth_eth
   amount_in        = withdraw.emergency_withdraw_morpho_wbtc.outputs.received_amount
+  min_amount_out   = local.swapped_weth_min_out
   max_slippage_bps = local.effective_deleverage_slippage_bps
-  # NOTE (r3-integrator): attach `min_amount_out = local.swapped_weth_min_out` here once the
-  # `min_amount_out` swap attribute lands from `r3-fix-ir-compiler-tests`.
   gas_aware        = true
 }
 

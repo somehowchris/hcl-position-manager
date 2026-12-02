@@ -169,7 +169,13 @@ The `examples/` directory ships 14 schema `1.0.0` strategies (`01` through `14`)
 
 - **Plan-only (`1.0.0`)**: `01`–`05` and `07`–`14` pass `hpm check --strict` and `hpm plan` with live `--var` overrides; their high-level action verbs do not lower to calldata yet.
 - **REVM-simulatable (`1.0.0`)**: example `06` binds concrete ABI `call` blocks dynamically to `workspace.owner` (with owner-change/sink guards and a strictly positive pre-fee gas reserve) and passes offline `hpm simulate` on local REVM with zero RPC.
-- **Desired-state (`2.0.0`)**: `desired-state/01`–`03` compile via `hpm_hcl::compile_any` (`desired_v2_examples`), while CLI `hpm check` still targets `1.x` and exits with `E1203`.
+- **Desired-state (`2.0.0`)**: `desired-state/01`–`03` compile via `hpm_hcl::compile_any` (`desired_v2_examples` and the production `hpm-protocols` loader parity test), while CLI `hpm check` still targets `1.x` and exits with `E1203`.
+
+Key strategy mechanics verified across the intermediate and advanced tiers:
+
+- **Example `09` (Arbitrum Pendle barbell)**: models the live-verified `PT → SY → sUSDai` (`SY.getTokensOut()`) → `USDai` (`SY.assetInfo()` accounting asset) → `USDC` redemption chain via `susdai_to_usdai_exit_bps` and `usdai_to_usdc_bps`, reporting peg-adjusted USDC portfolio APR (`blended_portfolio_apr_bps` / `blended_portfolio_loss_apr_bps`) and an 18-decimal WAD fixed-point roll APY with explicit overflow flags (`pt_roll_apy_wad_overflow`, `pt_roll_apy_wad_representable`).
+- **Examples `13` & `14` (Uniswap v4 `5 bps` pools, `fee = 500`, `500 ppm` / `0.05%`)**: bind each verified `bytes32` `pool_id` directly in `position`, threading it into `IrOp::Deposit`, `IrOp::Update`, and the canonical `plan_id`.
+- **Example `14` (Mainnet ETH/WBTC delta-hedged desk)**: binds the Quoter-verified emergency deleverage floor `min_amount_out` (`emergency_swap_fee_and_impact_bps` at `20 bps` + `30 bps` slippage) directly in `IrOp::Swap` and evaluates singularity-free WAD CLMM IL (`42` / `62 bps` at full range `[-887270, 887270]`).
 
 | Example | Tier | Chains | Protocols | Mode |
 | --- | --- | --- | --- | --- |
@@ -186,7 +192,7 @@ The `examples/` directory ships 14 schema `1.0.0` strategies (`01` through `14`)
 | 11 CCTP v2 DAO treasury | Intermediate | Mainnet, Base, Arbitrum | CCTP v2, Morpho, Aave v3, Uni v3 | Plan |
 | 12 Multi-DEX + Spectra yield | Advanced | Arbitrum | Curve NG, Balancer v2, Spectra, Uni v3 | Plan |
 | 13 4-chain treasury ladder | Advanced | Mainnet, Arbitrum, Base, Optimism | Morpho, Aave, Aero, Uni v4, Velo, Lido, CCTP v2, Across v3 | Plan |
-| 14 Native ETH/WBTC Uni v4 desk | Advanced | Mainnet | Uniswap v4, Aave v3, Lido, Morpho | Plan |
+| 14 Native ETH/WBTC Uni v4 desk (5 bps / fee=500) | Advanced | Mainnet | Uniswap v4, Aave v3, Lido, Morpho | Plan |
 | v2-01 WETH + Aave supply | Declarative v2 | Base | `weth`, `aave_v3` | `compile_any` |
 | v2-02 Aave + ERC-4626 treasury | Declarative v2 | Base | `aave_v3`, `erc4626` | `compile_any` |
 | v2-03 Multi-provider portfolio | Declarative v2 | Base | `weth`, `uniswap_v3`, `aave_v3`, `erc4626`, `aero` | `compile_any` |
@@ -197,19 +203,21 @@ hpm check --strict examples/04-weth-wrap-minimal.hcl
 hpm simulate examples/06-base-weth-concrete-revm-call.hcl
 hpm plan examples/07-optimism-velodrome-v2-lp.hcl --var gauge_is_alive=true
 
-# Intermediate: negative-carry shutoff / eMode opt-in (Mainnet) and 3-chain CCTP v2 routing
+# Intermediate: negative-carry shutoff / eMode opt-in (Mainnet), Pendle peg-adjusted cash-flow stress, and 3-chain CCTP v2 routing
 hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var weth_borrow_apr_bps=350
 hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var eth_emode_verified=true
+hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl --var usdai_to_usdc_bps=9900
 hpm plan examples/11-multichain-cctp-treasury-bridge.hcl
 
-# Advanced: 4-chain institutional ladder (9 AsyncBoundary checkpoints default, 10 highest_apy, 11 per_position) and Mainnet ETH/WBTC 3-hop MetaMorpho deleverage
+# Advanced: 4-chain institutional ladder (9 AsyncBoundary checkpoints default, 10 highest_apy, 11 per_position) and Mainnet ETH/WBTC 3-hop MetaMorpho deleverage + full-range WAD IL
 hpm plan examples/12-arbitrum-curve-balancer-spectra-yield.hcl --var observed_unix_secs=1777593600
 hpm plan examples/13-multichain-4chain-institutional-treasury.hcl
 hpm plan examples/13-multichain-4chain-institutional-treasury.hcl --var compound_mode=highest_apy
 hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl --var observed_health_bps=15000
+hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl --var v4_tick_lower=-887270 --var v4_tick_upper=887270
 
-# Declarative schema 2.0.0 targets (examples/desired-state/01..03)
-cargo nextest run -p hpm-hcl --test desired_v2_examples --locked
+# Declarative schema 2.0.0 targets (examples/desired-state/01..03, direct + production loader parity)
+cargo nextest run -p hpm-hcl --test desired_v2_examples -p hpm-protocols --test desired_v2_examples_production_loader --locked
 ```
 
 ## Reference
