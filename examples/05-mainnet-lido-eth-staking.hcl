@@ -5,8 +5,12 @@
 #   - Mandatory Ethereum Mainnet L1 `gas_buffer_eth` (default 0.05 ETH) + optional liquid `WETH9`
 #     buffer (`weth_liquidity_bps`, default 0 bps = 100% staked into non-rebasing `wstETH`)
 #   - Live read binding (`lido.read_exchange_rate` -> `wstETH.stEthPerToken()`) for rate provenance
-#   - Exact zero-float 256-bit `wstETH` share conversion (`floor(net_stake_eth * 1e18 / stEthPerToken)`)
-#     with explicit `0..ceil(rate/1e18)` wei integer division rounding-dust accounting (zero silent dust)
+#   - Exact Lido `StETH.sol` / `WstETH.sol` share accounting using `lido_total_shares` and
+#     `lido_total_pooled_ether` snapshotted from Ethereum Mainnet block `26538946`:
+#       `expected_wsteth_shares = floor(stake_eth * lido_total_shares / lido_total_pooled_ether)`
+#     matching live `wstETH.getWstETHByStETH(stake_eth)` to **0 wei** (eliminating rounded-WAD drift)
+#   - Fail-closed guards: zero or inverted Lido pool totals set `rate_valid = false`, `should_stake = false`
+#     without raising E3004 division-by-zero; dust stakes yielding 0 shares (e.g. 1 wei) never emit a deposit
 #   - Projected 1-year and average monthly ETH staking yield plus year-end `stEthPerToken` rate
 #   - Passive zero-borrow Ethereum Mainnet `risk_mandate`
 
@@ -87,10 +91,16 @@ input "weth_liquidity_bps" {
   description = "Optional instant-liquidity WETH9 sleeve (bps of deployable ETH; 0 = stake 100% into wstETH)"
 }
 
-input "steth_per_wsteth_wad" {
+input "lido_total_shares" {
   type        = "uint256"
-  default     = 1250597899917282118
-  description = "Current Lido wstETH.stEthPerToken() exchange rate scaled by 1e18 (1.250597899917282118 ETH/wstETH)"
+  default     = raw("7730002711346756898288616")
+  description = "Live Ethereum Mainnet stETH.getTotalShares() snapshot at block 26538946 (must be > 0)"
+}
+
+input "lido_total_pooled_ether" {
+  type        = "uint256"
+  default     = raw("9667125157165150904169264")
+  description = "Live Ethereum Mainnet stETH.getTotalPooledEther() wei snapshot at block 26538946 (must be >= lido_total_shares)"
 }
 
 input "expected_staking_apr_bps" {
@@ -100,32 +110,43 @@ input "expected_staking_apr_bps" {
 }
 
 locals {
-  # Exact 3-way wei conservation: retained_gas_eth + weth_liquidity_eth + net_stake_eth == total_eth.
+  # Exact pre-gate wei split: retained_gas_eth + weth_liquidity_eth + candidate_stake_eth == total_eth.
   retained_gas_eth    = min(input.total_eth, input.gas_buffer_eth)
   deployable_eth      = sub(input.total_eth, local.retained_gas_eth)
   weth_liquidity_eth  = apply_bps_down(local.deployable_eth, input.weth_liquidity_bps)
-  net_stake_eth       = sub(local.deployable_eth, local.weth_liquidity_eth)
-  total_accounted_eth = add(local.retained_gas_eth, add(local.weth_liquidity_eth, local.net_stake_eth))
+  candidate_stake_eth = sub(local.deployable_eth, local.weth_liquidity_eth)
 
+  # Fail-closed validation of Lido pool totals: prevents E3004 division-by-zero on zero inputs and
+  # rejects inverted (< 1.0 ETH/wstETH) ratios by gating `rate_valid = false`, `should_stake = false`.
+  rate_valid = input.lido_total_shares > 0 && input.lido_total_pooled_ether >= input.lido_total_shares
+
+  # Exact Lido StETH.sol / WstETH.sol integer share conversion (0-wei parity at Mainnet block 26538946):
+  #   steth_per_wsteth_wad   = floor(1e18 * totalPooledEther / totalShares) == wstETH.stEthPerToken()
+  #   wsteth_per_one_eth     = floor(1e18 * totalShares / totalPooledEther) == wstETH.tokensPerStEth()
+  #   expected_wsteth_shares = floor(candidate_stake_eth * totalShares / totalPooledEther)
+  #                            == wstETH.getWstETHByStETH(candidate_stake_eth) to 0 wei
+  #                            (Stage-0 mul_div_down retains arg 0's 18-dec asset tag; raw U256 is exact wstETH share wei)
+  steth_per_wsteth_wad   = local.rate_valid ? mul_div_down(1000000000000000000, input.lido_total_pooled_ether, input.lido_total_shares) : 0
+  wsteth_per_one_eth     = local.rate_valid ? mul_div_down(units("1", asset.wsteth_mainnet), input.lido_total_shares, input.lido_total_pooled_ether) : units("0", asset.wsteth_mainnet)
+  expected_wsteth_shares = local.rate_valid ? mul_div_down(local.candidate_stake_eth, input.lido_total_shares, input.lido_total_pooled_ether) : units("0", asset.eth_mainnet)
+
+  # Gate staking on valid Lido totals AND strictly positive minted wstETH shares (> 0 share wei)
+  # so a 1-wei dust stake yielding 0 wstETH shares NEVER emits a deposit action.
   should_wrap_weth = local.weth_liquidity_eth > units("0", asset.eth_mainnet)
-  should_stake     = local.net_stake_eth > units("0", asset.eth_mainnet)
+  should_stake     = local.rate_valid && local.candidate_stake_eth > units("0", asset.eth_mainnet) && local.expected_wsteth_shares > units("0", asset.eth_mainnet)
 
-  # Exact Lido WstETH.sol integer share conversion:
-  #   wsteth_per_one_eth       = floor(1e18 * 1e18 / stEthPerToken) typed as wstETH
-  #   expected_wsteth_shares   = floor(net_stake_eth * 1e18 / stEthPerToken)
-  #                              (Stage-0 mul_div_down retains arg 0's 18-dec tag; raw U256 is exact wstETH wei)
-  #   implied_steth_backing    = floor(expected_wsteth_shares * stEthPerToken / 1e18) <= net_stake_eth
-  #   share_rounding_dust_eth  = net_stake_eth - implied_steth_backing (0..ceil(rate/1e18) wei; <= 2 wei at ~1.25)
-  wsteth_per_one_eth       = mul_div_down(units("1", asset.wsteth_mainnet), 1000000000000000000, input.steth_per_wsteth_wad)
-  expected_wsteth_shares   = mul_div_down(local.net_stake_eth, 1000000000000000000, input.steth_per_wsteth_wad)
-  implied_steth_backing    = mul_div_down(local.expected_wsteth_shares, input.steth_per_wsteth_wad, 1000000000000000000)
-  share_rounding_dust_eth  = sub(local.net_stake_eth, local.implied_steth_backing)
+  # Exact post-gate 4-way wei conservation: retained_gas + weth_liquidity + net_stake + unallocated_dust == total_eth.
+  net_stake_eth           = local.should_stake ? local.candidate_stake_eth : units("0", asset.eth_mainnet)
+  unallocated_dust_eth    = sub(local.candidate_stake_eth, local.net_stake_eth)
+  total_accounted_eth     = add(local.retained_gas_eth, add(local.weth_liquidity_eth, add(local.net_stake_eth, local.unallocated_dust_eth)))
+  implied_steth_backing   = local.should_stake ? mul_div_down(local.expected_wsteth_shares, input.lido_total_pooled_ether, input.lido_total_shares) : units("0", asset.eth_mainnet)
+  share_rounding_dust_eth = local.should_stake ? sub(local.net_stake_eth, local.implied_steth_backing) : units("0", asset.eth_mainnet)
 
   # Projected passive ETH staking yield (non-rebasing wstETH accrues value via stEthPerToken growth).
   projected_annual_yield_eth  = apply_bps_down(local.net_stake_eth, input.expected_staking_apr_bps)
   projected_monthly_yield_eth = mul_div_down(local.projected_annual_yield_eth, 1, 12)
   projected_year_end_eth      = add(local.net_stake_eth, local.projected_annual_yield_eth)
-  projected_year_end_rate_wad = add(input.steth_per_wsteth_wad, apply_bps_down(input.steth_per_wsteth_wad, input.expected_staking_apr_bps))
+  projected_year_end_rate_wad = local.rate_valid ? add(local.steth_per_wsteth_wad, apply_bps_down(local.steth_per_wsteth_wad, input.expected_staking_apr_bps)) : 0
 }
 
 # === Hierarchical Mainnet ETH Custody Tree ===
@@ -197,32 +218,52 @@ output "weth_liquidity_eth" {
 
 output "net_stake_eth" {
   value       = local.net_stake_eth
-  description = "Exact Mainnet ETH staked into Lido wstETH"
+  description = "Exact Mainnet ETH staked into Lido wstETH (0 when rate_valid is false or stake yields 0 shares)"
+}
+
+output "unallocated_dust_eth" {
+  value       = local.unallocated_dust_eth
+  description = "Unstaked ETH retained in wallet when rate_valid is false or stake amount yields 0 wstETH shares"
 }
 
 output "total_accounted_eth" {
   value       = local.total_accounted_eth
-  description = "Verified 3-way wei sum `retained_gas + weth_liquidity + net_stake == total_eth`"
+  description = "Verified 4-way wei sum `retained_gas + weth_liquidity + net_stake + unallocated_dust == total_eth`"
+}
+
+output "rate_valid" {
+  value       = local.rate_valid
+  description = "Whether `lido_total_shares > 0` and `lido_total_pooled_ether >= lido_total_shares`"
+}
+
+output "should_stake" {
+  value       = local.should_stake
+  description = "Whether Lido pool totals are valid and `expected_wsteth_shares > 0`, authorizing the staking deposit"
+}
+
+output "steth_per_wsteth_wad" {
+  value       = local.steth_per_wsteth_wad
+  description = "Exact 1e18-scaled `wstETH.stEthPerToken()` derived from `floor(1e18 * totalPooledEther / totalShares)`"
 }
 
 output "wsteth_per_one_eth" {
   value       = local.wsteth_per_one_eth
-  description = "Exact wstETH minted per 1.000 ETH staked at current `steth_per_wsteth_wad`"
+  description = "Exact `wstETH.tokensPerStEth()` minted per 1.000 ETH (`floor(1e18 * totalShares / totalPooledEther)`)"
 }
 
 output "expected_wsteth_shares" {
   value       = local.expected_wsteth_shares
-  description = "Floor-rounded 18-decimal wstETH shares minted (floor(net_stake_eth * 1e18 / rate); raw U256 is exact wstETH wei)"
+  description = "Exact Lido `getWstETHByStETH` share count (`floor(stake_eth * totalShares / totalPooledEther)`; raw U256 matches on-chain to 0 wei)"
 }
 
 output "implied_steth_backing" {
   value       = local.implied_steth_backing
-  description = "Conservative ETH/stETH value backed by `expected_wsteth_shares` (`floor(shares * rate / 1e18)`)"
+  description = "Exact `wstETH.getStETHByWstETH(expected_wsteth_shares)` (`floor(shares * totalPooledEther / totalShares)`)"
 }
 
 output "share_rounding_dust_eth" {
   value       = local.share_rounding_dust_eth
-  description = "Explicit integer division remainder (`net_stake_eth - implied_steth_backing`, <= ceil(rate/1e18) wei)"
+  description = "Explicit integer division remainder (`net_stake_eth - implied_steth_backing`, <= ceil(pooled/shares) wei)"
 }
 
 output "expected_staking_apr_bps" {

@@ -2329,3 +2329,308 @@ fn cli_example_03_compound_sweep_underweight_rebalance_and_sub_dust_deferral() -
 
     Ok(())
 }
+
+fn find_sim_token_delta<'a>(
+    sim_doc: &'a Value,
+    account_lower: &str,
+    asset_lower: &str,
+) -> TestResult<&'a str> {
+    let deltas = sim_doc
+        .pointer("/report/token_deltas")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            format!("missing /report/token_deltas array in simulate JSON:\n{sim_doc}")
+        })?;
+    for entry in deltas {
+        let acct = entry.get("account").and_then(Value::as_str).unwrap_or("");
+        let asset = entry.get("asset").and_then(Value::as_str).unwrap_or("");
+        if acct.eq_ignore_ascii_case(account_lower) && asset.eq_ignore_ascii_case(asset_lower) {
+            return entry
+                .get("delta_raw_signed")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("missing delta_raw_signed on token delta entry:\n{entry}"));
+        }
+    }
+    Err(format!(
+        "token delta not found for account={account_lower} asset={asset_lower} in:\n{sim_doc}"
+    ))
+}
+
+fn assert_example_06_default_revm_certified(
+    data_str: &str,
+    ex6_str: &str,
+    root: &Path,
+) -> TestResult {
+    let check_doc = run_example_json("check", data_str, ex6_str, &[], root)?;
+    ensure_eq!(
+        check_doc
+            .get("contract_calls_count")
+            .and_then(Value::as_u64),
+        Some(2),
+        "default example 06 must emit 2 concrete WETH9 calls"
+    );
+    ensure!(
+        json_output_bool(&check_doc, "recipient_valid")?,
+        "default recipient_valid"
+    );
+    ensure!(
+        json_output_bool(&check_doc, "reserve_valid")?,
+        "default reserve_valid"
+    );
+    ensure!(
+        json_output_bool(&check_doc, "should_wrap")?,
+        "default should_wrap"
+    );
+    ensure_eq!(
+        json_output_qty_raw(&check_doc, "wrap_eth")?,
+        490_000_000_000_000_000_u128
+    );
+
+    let sim_out = run_hpm(
+        &["--data-dir", data_str, "simulate", "--json", ex6_str],
+        root,
+    )?;
+    assert_exit(&sim_out, 0, "example 06 default simulate --json")?;
+    let sim_doc = parse_stdout_json(&sim_out)?;
+    ensure_eq!(
+        sim_doc.get("certified").and_then(Value::as_bool),
+        Some(true),
+        "default example 06 must certify"
+    );
+    ensure_eq!(
+        sim_doc.pointer("/report/success").and_then(Value::as_bool),
+        Some(true),
+        "default example 06 REVM execution must succeed"
+    );
+    let risk_alerts_len = sim_doc
+        .pointer("/report/risk_alerts")
+        .and_then(Value::as_array)
+        .map_or(usize::MAX, Vec::len);
+    ensure_eq!(
+        risk_alerts_len,
+        0_usize,
+        "default example 06 must emit zero risk alerts"
+    );
+    let approval_deltas_len = sim_doc
+        .pointer("/report/approval_deltas")
+        .and_then(Value::as_array)
+        .map_or(usize::MAX, Vec::len);
+    ensure_eq!(
+        approval_deltas_len,
+        0_usize,
+        "default example 06 must emit zero approval deltas"
+    );
+    let weth_base_asset = "8453:0x4200000000000000000000000000000000000006";
+    ensure_eq!(
+        find_sim_token_delta(
+            &sim_doc,
+            "0x1111111111111111111111111111111111111111",
+            weth_base_asset,
+        )?,
+        "490000000000000000",
+        "owner must receive exact +0.49 WETH"
+    );
+    ensure_eq!(
+        find_sim_token_delta(
+            &sim_doc,
+            "0xca11bde05977b3631167028862be2a173976ca11",
+            weth_base_asset,
+        )?,
+        "0",
+        "Multicall3 must retain 0 stranded WETH"
+    );
+    Ok(())
+}
+
+fn assert_example_06_gated_off(
+    data_str: &str,
+    ex6_str: &str,
+    root: &Path,
+    label: &str,
+    var_binding: &str,
+    guard_flag: &str,
+) -> TestResult {
+    let check_doc = run_example_json("check", data_str, ex6_str, &[var_binding], root)?;
+    ensure_eq!(
+        check_doc
+            .get("contract_calls_count")
+            .and_then(Value::as_u64),
+        Some(0),
+        "{label}: gated-off check must emit 0 concrete contract calls"
+    );
+    ensure!(
+        !json_output_bool(&check_doc, guard_flag)?,
+        "{label}: expected {guard_flag} = false"
+    );
+    ensure!(
+        !json_output_bool(&check_doc, "should_wrap")?,
+        "{label}: expected should_wrap = false"
+    );
+    ensure_eq!(
+        json_output_qty_raw(&check_doc, "wrap_eth")?,
+        0_u128,
+        "{label}: expected wrap_eth = 0"
+    );
+    ensure_eq!(
+        json_output_qty_raw(&check_doc, "retained_gas_eth")?,
+        500_000_000_000_000_000_u128,
+        "{label}: expected 100% ETH retained when wrap is disabled"
+    );
+
+    let plan_doc = run_example_json("plan", data_str, ex6_str, &[var_binding], root)?;
+    ensure!(
+        !json_output_bool(&plan_doc, "should_wrap")?,
+        "{label}: plan must keep should_wrap = false"
+    );
+    let node_count = plan_doc
+        .pointer("/plan/dag/nodes")
+        .and_then(Value::as_array)
+        .map_or(usize::MAX, Vec::len);
+    ensure_eq!(
+        node_count,
+        0_usize,
+        "{label}: gated-off plan must contain 0 DAG nodes"
+    );
+
+    let sim_out = run_hpm(
+        &[
+            "--data-dir",
+            data_str,
+            "simulate",
+            "--json",
+            ex6_str,
+            "--var",
+            var_binding,
+        ],
+        root,
+    )?;
+    ensure!(
+        !sim_out.status.success(),
+        "{label}: hpm simulate must refuse to certify (non-zero exit), got 0\nstdout:\n{}",
+        stdout_str(&sim_out)
+    );
+    assert_exit(&sim_out, 2, &format!("{label}: simulate refusal exit 2"))?;
+    Ok(())
+}
+
+fn assert_example_06_bad_eip55_rejected(
+    data_str: &str,
+    ex6_str: &str,
+    root: &Path,
+    label: &str,
+    var_binding: &str,
+) -> TestResult {
+    let bad_check = run_hpm(
+        &[
+            "--data-dir",
+            data_str,
+            "check",
+            "--strict",
+            "--json",
+            ex6_str,
+            "--var",
+            var_binding,
+        ],
+        root,
+    )?;
+    assert_exit(&bad_check, 1, &format!("{label}: check EIP-55 rejection"))?;
+    let bad_doc = parse_stdout_json(&bad_check)?;
+    ensure_eq!(bad_doc.get("ok").and_then(Value::as_bool), Some(false));
+    ensure_eq!(
+        bad_doc.get("contract_calls_count").and_then(Value::as_u64),
+        Some(0),
+        "{label}: rejected address must emit 0 calls"
+    );
+    let has_e3013 = bad_doc
+        .pointer("/diagnostics/diagnostics")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|d| d.get("code").and_then(Value::as_str) == Some("E3013"))
+        });
+    ensure!(has_e3013, "{label}: expected E3013 EIP-55 diagnostic");
+
+    let bad_sim = run_hpm(
+        &[
+            "--data-dir",
+            data_str,
+            "simulate",
+            "--json",
+            ex6_str,
+            "--var",
+            var_binding,
+        ],
+        root,
+    )?;
+    ensure!(
+        !bad_sim.status.success(),
+        "{label}: simulate must refuse to certify non-EIP-55 address"
+    );
+    assert_exit(&bad_sim, 1, &format!("{label}: simulate EIP-55 refusal"))?;
+    Ok(())
+}
+
+#[test]
+fn cli_example_06_base_weth_concrete_revm_call_and_adversarial_guards() -> TestResult {
+    let root = workspace_root()?;
+    let ex6_str = root
+        .join("examples/06-base-weth-concrete-revm-call.hcl")
+        .to_string_lossy()
+        .into_owned();
+    let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+    let data_str = tmp.path().join("data").to_string_lossy().into_owned();
+
+    // 1. Default config: REVM 43 certifies with +0.49 WETH to owner, 0 WETH in Multicall3,
+    //    0 risk alerts, and 0 approval deltas.
+    assert_example_06_default_revm_certified(&data_str, &ex6_str, &root)?;
+
+    // 2. Valid EIP-55 adversarial overrides MUST gate off both calls (`should_wrap = false`, 0 calls)
+    //    and cause `hpm simulate` to refuse certification (exit 2).
+    for (label, var_binding, guard_flag) in [
+        (
+            "multicall3_eip55",
+            "recipient=0xcA11bde05977b3631167028862bE2a173976CA11",
+            "recipient_valid",
+        ),
+        (
+            "zero_address",
+            "recipient=0x0000000000000000000000000000000000000000",
+            "recipient_valid",
+        ),
+        (
+            "weth9_contract",
+            "recipient=0x4200000000000000000000000000000000000006",
+            "recipient_valid",
+        ),
+        (
+            "dead_address",
+            "recipient=0x000000000000000000000000000000000000dEaD",
+            "recipient_valid",
+        ),
+        (
+            "non_owner_eoa",
+            "recipient=0x2222222222222222222222222222222222222222",
+            "recipient_valid",
+        ),
+        ("zero_gas_reserve", "gas_reserve_eth=0", "reserve_valid"),
+    ] {
+        assert_example_06_gated_off(&data_str, &ex6_str, &root, label, var_binding, guard_flag)?;
+    }
+
+    // 3. Lowercase & uppercase Multicall3 fail EIP-55 address validation at compile time (E3013,
+    //    0 calls) and refuse certification (non-zero exit 1) in `hpm simulate`.
+    for (label, var_binding) in [
+        (
+            "multicall3_lowercase",
+            "recipient=0xca11bde05977b3631167028862be2a173976ca11",
+        ),
+        (
+            "multicall3_uppercase",
+            "recipient=0xCA11BDE05977B3631167028862BE2A173976CA11",
+        ),
+    ] {
+        assert_example_06_bad_eip55_rejected(&data_str, &ex6_str, &root, label, var_binding)?;
+    }
+
+    Ok(())
+}
