@@ -168,40 +168,42 @@ E3023
 The `examples/` directory ships 14 schema `1.0.0` strategies (`01` through `14`) and 3 compiling schema `2.0.0` desired-state targets (`desired-state/01` through `03`) across Base, Ethereum Mainnet, Arbitrum One, and Optimism. Every strategy pins its protocol modules by exact SHA-256 digest from `protocols/manifest.toml`.
 
 - **Plan-only (`1.0.0`)**: `01`–`05` and `07`–`14` pass `hpm check --strict` and `hpm plan` with live `--var` overrides; their high-level action verbs do not lower to calldata yet.
-- **REVM-simulatable (`1.0.0`)**: example `06` binds concrete ABI `call` blocks (with strict owner-only delivery and a strictly positive pre-fee gas reserve) and passes offline `hpm simulate` on local REVM with zero RPC.
+- **REVM-simulatable (`1.0.0`)**: example `06` binds concrete ABI `call` blocks dynamically to `workspace.owner` (with owner-change/sink guards and a strictly positive pre-fee gas reserve) and passes offline `hpm simulate` on local REVM with zero RPC.
 - **Desired-state (`2.0.0`)**: `desired-state/01`–`03` compile via `hpm_hcl::compile_any` (`desired_v2_examples`), while CLI `hpm check` still targets `1.x` and exits with `E1203`.
 
 | Example | Tier | Chains | Protocols | Mode |
 | --- | --- | --- | --- | --- |
 | 04 WETH wrap minimal | Foundations | Base | WETH9 | Plan |
 | 01 Aave v3 USDC lending | Foundations | Base | Aave v3 | Plan |
-| 05 Lido ETH staking | Foundations | Mainnet | Lido, WETH9 | Plan |
+| 05 Lido ETH staking (wstETH) | Foundations | Mainnet | Lido, WETH9 | Plan |
 | 06 WETH concrete REVM call | Foundations | Base | WETH9 (`Multicall3`) | REVM simulate |
-| 07 Velodrome v2 LP + gauge | Foundations | Optimism | Velodrome v2 | Plan |
+| 07 Velodrome v2 USDC/DOLA LP + sunset gauge | Foundations | Optimism | Velodrome v2 | Plan |
 | 02 Aerodrome CL autocompound | Intermediate | Base | Aerodrome CL | Plan |
 | 03 Stablecoin portfolio | Intermediate | Base | Aero CL, Morpho, Moonwell, Aave v3 | Plan |
 | 08 wstETH Aave borrow carry | Intermediate | Mainnet | Lido, Aave v3 | Plan |
-| 09 Pendle fixed-yield barbell | Intermediate | Arbitrum | Pendle v4, Aave v3 | Plan |
-| 10 Beefy CLM nested wrapper | Intermediate | Base | Beefy CLM, Aero CL, Beefy V7 | Plan |
+| 09 Pendle PT/YT-sUSDai barbell | Intermediate | Arbitrum | Pendle v4, Aave v3 | Plan |
+| 10 Beefy CLM nested wrapper (CL50) | Intermediate | Base | Beefy CLM, Aero CL, Beefy V7 | Plan |
 | 11 CCTP v2 DAO treasury | Intermediate | Mainnet, Base, Arbitrum | CCTP v2, Morpho, Aave v3, Uni v3 | Plan |
 | 12 Multi-DEX + Spectra yield | Advanced | Arbitrum | Curve NG, Balancer v2, Spectra, Uni v3 | Plan |
 | 13 4-chain treasury ladder | Advanced | Mainnet, Arbitrum, Base, Optimism | Morpho, Aave, Aero, Uni v4, Velo, Lido, CCTP v2, Across v3 | Plan |
-| 14 BTC+ETH Uni v4 desk | Advanced | Mainnet | Uniswap v4, Aave v3, Lido, Morpho | Plan |
+| 14 Native ETH/WBTC Uni v4 desk | Advanced | Mainnet | Uniswap v4, Aave v3, Lido, Morpho | Plan |
 | v2-01 WETH + Aave supply | Declarative v2 | Base | `weth`, `aave_v3` | `compile_any` |
 | v2-02 Aave + ERC-4626 treasury | Declarative v2 | Base | `aave_v3`, `erc4626` | `compile_any` |
 | v2-03 Multi-provider portfolio | Declarative v2 | Base | `weth`, `uniswap_v3`, `aave_v3`, `erc4626`, `aero` | `compile_any` |
 
 ```bash
-# Foundations: check minimal wrap and run offline REVM simulation on concrete call blocks
+# Foundations: check minimal wrap, offline REVM simulation, and Velodrome sunset-gauge replay
 hpm check --strict examples/04-weth-wrap-minimal.hcl
 hpm simulate examples/06-base-weth-concrete-revm-call.hcl
+hpm plan examples/07-optimism-velodrome-v2-lp.hcl --var gauge_is_alive=true
 
 # Intermediate: negative-carry shutoff / eMode opt-in (Mainnet) and 3-chain CCTP v2 routing
 hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var weth_borrow_apr_bps=350
 hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl --var eth_emode_verified=true
 hpm plan examples/11-multichain-cctp-treasury-bridge.hcl
 
-# Advanced: 4-chain institutional ladder (6 AsyncBoundary checkpoints under default underweight_rebalance and compound_mode=highest_apy) and Mainnet BTC+ETH deleverage guard
+# Advanced: 4-chain institutional ladder (9 AsyncBoundary checkpoints default, 10 highest_apy, 11 per_position) and Mainnet ETH/WBTC 3-hop MetaMorpho deleverage
+hpm plan examples/12-arbitrum-curve-balancer-spectra-yield.hcl --var observed_unix_secs=1777593600
 hpm plan examples/13-multichain-4chain-institutional-treasury.hcl
 hpm plan examples/13-multichain-4chain-institutional-treasury.hcl --var compound_mode=highest_apy
 hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl --var observed_health_bps=15000

@@ -25,9 +25,9 @@ Organized by sophistication tier across all 4 supported chains:
 | --- | --- | --- | --- | --- |
 | [`04-weth-wrap-minimal.hcl`](04-weth-wrap-minimal.hcl) | Foundations | Base | WETH9 | Minimal starter: native ETH → WETH9 wrap with strictly positive pre-fee `gas_reserve_eth` (`> 0 ETH`, retained before Base L2 + L1 DA gas fees), exact wei conservation (`wrap + retained == total`), passive zero-borrow mandate. |
 | [`01-aave-v3-lending.hcl`](01-aave-v3-lending.hcl) | Foundations | Base | Aave v3 | Passive Base USDC lending (`aBasUSDC`), 1.50x min health floor, 50 bps slippage/drain cap, optional wallet reserve (`reserve_buffer_bps`), projected annual/monthly yield. |
-| [`05-mainnet-lido-eth-staking.hcl`](05-mainnet-lido-eth-staking.hcl) | Foundations | Ethereum Mainnet | Lido + WETH9 | Passive L1 ETH staking into non-rebasing `wstETH` with live `stEthPerToken()` read binding, exact Mainnet Lido `lido_total_shares` / `lido_total_pooled_ether` accounting (block `26538946`, 0-wei parity with `getWstETHByStETH`), fail-closed zero/inverted-rate & 0-share dust guards, and optional liquid WETH buffer (`weth_liquidity_bps`). |
-| [`06-base-weth-concrete-revm-call.hcl`](06-base-weth-concrete-revm-call.hcl) | Foundations (**REVM-Simulatable**) | Base | WETH9 (`Multicall3` concrete `call`) | **Turnkey offline REVM 43 demo** (`hpm simulate`, zero RPC): atomic `WETH9.deposit()` + `WETH9.transfer(owner)` bound to `contracts/manifest.toml` codehash, gated by strict owner-only delivery (`recipient_valid` rejecting zero/burn/Multicall3/WETH9/non-owner) and strictly positive pre-fee `gas_reserve_eth` (verified by `cli_example_06_base_weth_concrete_revm_call_and_adversarial_guards`). |
-| [`07-optimism-velodrome-v2-lp.hcl`](07-optimism-velodrome-v2-lp.hcl) | Foundations | Optimism | Velodrome v2 | Stablecoin LP (`sAMMV2-USDC/USDT`) + 3-level custody staking into live Optimism Velodrome gauge `0xC444...1d30` (`g-sAMMV2-USDC/USDT`), exact dust-free 50/50 split with `min_leg_usdc` floor, and conditional gauge-wired VELO claim + swap gated by staked balance, min reward floor, and OP L2 + L1 DA gas drag. |
+| [`05-mainnet-lido-eth-staking.hcl`](05-mainnet-lido-eth-staking.hcl) | Foundations | Ethereum Mainnet | Lido + WETH9 | Passive L1 ETH staking into non-rebasing `wstETH` with live `stEthPerToken()` read binding, exact Mainnet Lido `lido_total_shares` / `lido_total_pooled_ether` accounting (block `26538946`, 0-wei parity with `getWstETHByStETH`), `expected_wsteth_shares` tagged with `asset.wsteth_mainnet` (`7.956194 wstETH` default), fail-closed zero/inverted-rate & 0-share dust guards, and optional liquid WETH buffer (`weth_liquidity_bps`). |
+| [`06-base-weth-concrete-revm-call.hcl`](06-base-weth-concrete-revm-call.hcl) | Foundations (**REVM-Simulatable**) | Base | WETH9 (`Multicall3` concrete `call`) | **Turnkey offline REVM 43 demo** (`hpm simulate`, zero RPC): atomic `WETH9.deposit()` + `WETH9.transfer(owner)` bound to `contracts/manifest.toml` codehash and dynamic `workspace.owner` (`input.recipient` defaults to `workspace.owner`, zero duplicated owner literal), gated by owner-change + sink guards (`recipient_non_sink`, `recipient_valid` rejecting zero/burn/Multicall3/WETH9/non-owner) and strictly positive pre-fee `gas_reserve_eth` (verified by `cli_example_06_base_weth_concrete_revm_call_and_adversarial_guards`). |
+| [`07-optimism-velodrome-v2-lp.hcl`](07-optimism-velodrome-v2-lp.hcl) | Foundations | Optimism | Velodrome v2 | Live-verified Optimism `sAMMV2-USDC/DOLA` (`0xA56a...8378`, block `160288786`, default `1,000 USDC`) + sunset Velodrome v2 gauge `0x853C...1CaF` (`Voter.isAlive == false` post-Oct 2026 Aero migration; `gauge_is_alive = false` default prunes `stake_lp_in_gauge` and sets `effective_velo_apr_bps = 0 bps`, while explicit non-zero `claim.gauge = 0x853C...1CaF` harvests residual VELO on `existing_staked_lp_usdc`; pass `--var gauge_is_alive=true` for live/historical-fork gauge staking & emissions replay), honest `position.velodrome_gauge_stake` LP-receipt mapping, exact dust-free 50/50 split with `min_leg_usdc` floor (`--var total_capital_usdc=0.000002 --var existing_staked_lp_usdc=0` → 0 total actions), and OP L2 + L1 DA gas drag gating. |
 
 ### Tier 2 — Intermediate
 
@@ -35,18 +35,18 @@ Organized by sophistication tier across all 4 supported chains:
 | --- | --- | --- | --- | --- |
 | [`02-aerodrome-cl-autocompound.hcl`](02-aerodrome-cl-autocompound.hcl) | Intermediate | Base | Aerodrome Slipstream CL | Tight USDC–USDT CLMM (`tick(-10)..tick(10)`), on-the-fly `optimal_compound_cadence` + `compound_apy_bps`, `--var` gas/swap sensitivity, and 4 trigger modes including marginal-gas `on_execution` piggybacking. |
 | [`03-base-stablecoin-portfolio.hcl`](03-base-stablecoin-portfolio.hcl) | Intermediate | Base | Aerodrome CL + Morpho Blue + Moonwell + Aave v3 | Exact dust-free `10% / 50% / 20% / 20%` stablecoin treasury, weighted blended net APY, and generalized cross-protocol harvest sweep (`plan_compound_sweep`) with organic `underweight_rebalance` routing toward target weights without forced sells. |
-| [`08-mainnet-wsteth-aave-borrow-carry.hcl`](08-mainnet-wsteth-aave-borrow-carry.hcl) | Intermediate | Ethereum Mainnet | Lido + Aave v3 | Collateralized `wstETH` supply + bounded WETH carry borrow (`borrow = "permitted"`, hard `100 WETH` `borrow_cap`, standard-mode default `8200 bps` LT with opt-in `--var eth_emode_verified=true` for `9500 bps` LT, mandate-clamped `15000 bps` floor & 1.85x target HF, post-slippage collateral sizing); automatically shuts off borrowing when net carry compresses below `+50 bps` or turns negative. |
-| [`09-arbitrum-pendle-fixed-yield-ladder.hcl`](09-arbitrum-pendle-fixed-yield-ladder.hcl) | Intermediate | Arbitrum One | Pendle v4 + Aave v3 | Fixed-yield barbell (`40%` Aave v3 USDC + `55%` live unexpired `PT-sUSDai-25FEB2027` + `5%` `YT-sUSDai-25FEB2027`), honest `fixed_implied_apr_bps` + discrete `pt_compounded_roll_apy_bps`, separate net gain/loss reporting (`blended_net_gain_bps` / `blended_net_loss_bps`), and expiry/quote roll guard (`min_roll_days`) parking 100% in Aave when near expiry. |
-| [`10-base-beefy-clm-nested-wrapper.hcl`](10-base-beefy-clm-nested-wrapper.hcl) | Intermediate | Base | Beefy CLM + Aerodrome CL + Beefy V7 | 3-level nested custody tree on live matched Base `WETH-USDC` Slipstream CL50 (`cowAerodromeBaseUSDC-WETH` CLM `0x45C0...8FcD` → Slipstream `tickSpacing=50` look-through + `mooBeefyAerodromeBaseUSDC-WETH` V7 `0xB77E...9b67`), strict `execution_mode` validation, and quantitative fee-drag vs gas-drag crossover (`execution_mode=auto`). |
-| [`11-multichain-cctp-treasury-bridge.hcl`](11-multichain-cctp-treasury-bridge.hcl) | Intermediate | Mainnet → Base + Arbitrum | Circle CCTP v2 + Morpho Blue + Aave v3 + Uniswap v3 | 3-chain DAO treasury with 3 parallel CCTP v2 `AsyncBoundary` bridges (`parallel_pre_async`) reconciled against `max_fee_bps`, single-sided Arbitrum Uni v3 `[tick(10), tick(20)]` gated on `arb_uni_spot_tick=tick(8)`, pre-bridge carved USDC working reserves, explicit per-chain native ETH gas outputs, and exact micro-USDC conservation. |
+| [`08-mainnet-wsteth-aave-borrow-carry.hcl`](08-mainnet-wsteth-aave-borrow-carry.hcl) | Intermediate | Ethereum Mainnet | Lido + Aave v3 | Collateralized `wstETH` supply + bounded WETH carry borrow (`borrow = "permitted"`, hard `100 WETH` `borrow_cap`, hard-capped Aave v3 LTs at `8200 bps` standard / `9500 bps` opt-in `--var eth_emode_verified=true` with `lt_ceiling_clamped` and fail-closed `effective_lt_valid`, mandate-clamped `15000 bps` floor & 1.85x target HF, post-slippage collateral sizing), exact uniform integer ROE floor (`net_equity_roe_bps` = `14394 bps` at 100% staking / 0% borrow, + `net_equity_roe_loss_bps`), and automatic borrow shutoff when net carry compresses below `+50 bps` or turns negative. |
+| [`09-arbitrum-pendle-fixed-yield-ladder.hcl`](09-arbitrum-pendle-fixed-yield-ladder.hcl) | Intermediate | Arbitrum One | Pendle v4 + Aave v3 | Fixed-yield barbell (`40%` Aave v3 USDC + `55%` live unexpired `PT-sUSDai-25FEB2027` + `5%` `YT-sUSDai-25FEB2027`), immutable pinned on-chain expiry `series_expiry_unix = 1803513600` derived solely from `observed_unix_secs` (no `days_to_maturity` input), exact `fixed_implied_apr_bps` (`959 bps` default at 84 remaining days), overflow-checked `pt_compounded_roll_apy_bps` (`pt_roll_apy_overflow` / `pt_roll_apy_representable`), unified simple-APR blended outputs (`blended_fixed_floor_apr_bps`, `blended_portfolio_apr_bps`, `blended_portfolio_loss_apr_bps`), live-verified `SY.assetInfo()` = `USDai` redemption (`pt_maturity_face_value_usdai`) with `usdai_to_usdc_bps` conversion (`pt_maturity_projected_usdc`), and expiry/quote roll guard (`min_roll_days`) parking 100% in Aave near/past expiry. |
+| [`10-base-beefy-clm-nested-wrapper.hcl`](10-base-beefy-clm-nested-wrapper.hcl) | Intermediate | Base | Beefy CLM + Aerodrome CL + Beefy V7 | 3-level nested custody tree on live matched Base `WETH-USDC` Slipstream CL50 (`cowAerodromeBaseUSDC-WETH` CLM `0x45C0...8FcD` → Slipstream `0x4A7a...366c` `tickSpacing=50` look-through + `mooBeefyAerodromeBaseUSDC-WETH` V7 `0xB77E...9b67`), explicit self-managed `position.self_managed_aero_cl` bound to `pool_address = 0x4A7a...366c` (pinning both `deposit` & `update` targets), strict CL50 `tick_spacing = 50` alignment & `[-887250, 887250]` validation (`selected_venue = "invalid_ticks"` → 0 actions), strict `execution_mode` validation, and quantitative fee-drag vs gas-drag crossover (`execution_mode=auto`). |
+| [`11-multichain-cctp-treasury-bridge.hcl`](11-multichain-cctp-treasury-bridge.hcl) | Intermediate | Mainnet → Base + Arbitrum | Circle CCTP v2 + Morpho Blue + Aave v3 + Uniswap v3 | 3-chain DAO treasury with 3 parallel CCTP v2 `AsyncBoundary` bridges (`parallel_pre_async`), `projected_*` fee-subtracted deployment/yield/APY estimates (`projected_base_net_deploy_usdc`, `projected_blended_treasury_apy_bps`) separated from exact CCTP 0-fee standard vs 10-bps ceiling settlement bounds (`max_*` / `min_*_bridge_settlement_usdc`), 4-tier Arbitrum reserve placement (`aave_solo` → `univ3_solo` → `split_proportional` → `split_slack`), single-sided Arbitrum Uni v3 `[tick(10), tick(20)]` gated on `arb_uni_spot_tick=tick(8)` within `[-887272, 887272]` (`arb_uni_spot_tick_valid`), explicit per-chain native ETH gas outputs, and exact micro-USDC conservation. |
 
 ### Tier 3 — Advanced / Institutional
 
 | File | Tier | Chain(s) | Protocols | Highlights |
 | --- | --- | --- | --- | --- |
-| [`12-arbitrum-curve-balancer-spectra-yield.hcl`](12-arbitrum-curve-balancer-spectra-yield.hcl) | Advanced / Institutional | Arbitrum One | Curve StableSwap-NG + Balancer v2 + Spectra v2 + Uniswap v3 | 4-venue stablecoin desk across live Arbitrum Curve StableSwap-NG (`USDCUSDT0`), Balancer v2 (`4POOL-BPT`), Spectra v2 (`PT-oLP(USDC)-2026/07/30`, `spectra_implied_fixed_apr_bps` + maturity/quote gate), and Uni v3 (`optimal_compound_cadence`) with `--var regime=conservative\|balanced\|yield_max` profiles and 4-sleeve 1:1 wired USDC `plan_compound_sweep` actions. |
-| [`13-multichain-4chain-institutional-treasury.hcl`](13-multichain-4chain-institutional-treasury.hcl) | Advanced / Institutional | Mainnet + Arbitrum + Base + Optimism | Morpho Blue + Aave v3 + Aerodrome CL + Uniswap v4 + Velodrome CL + Lido (+ CCTP v2 & Across v3) | Flagship 4-chain, 6-protocol 3-tier liquidity ladder (`10%` instant cash / `50%` core lending / `40%` active CLMM & LST carry, incl. Base Uniswap v4 PositionManager ERC-721 `UNI-V4-POSM` + live `PoolKey`), 6 `AsyncBoundary` checkpoints under both default (`underweight_rebalance`) and `compound_mode=highest_apy` (5 initial L2 bridges + 1 L2 sweep bridge; 7 under `per_position`, 5 when `reward_pool_usdc=0`), 3× independent CLMM cadences, and 6 active sweep-eligible yield sleeves wired 1:1 to funding actions. |
-| [`14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl`](14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl) | Advanced / Institutional | Ethereum Mainnet | Uniswap v4 + Aave v3 + Lido + Morpho Blue | Non-stablecoin BTC+ETH desk (`wstETH` + `WBTC` Aave v3 collateral + Mainnet MetaMorpho `gtWBTCc` ERC-4626 vault, total-debt incremental WETH borrow capped at `40 WETH` with mandate-clamped 2.00x target / 1.65x floor HF, Uniswap v4 PositionManager ERC-721 `UNI-V4-POSM` `WBTC/WETH` `tick(262260)..tick(265260)` with tick-derived LP ratio), `isqrt` upside/downside/worst-case IL shocks, and conditional `when` single-batch `withdraw` (unencumbered MetaMorpho `gtWBTCc` WBTC) → slippage-bounded `WBTC→WETH swap` → Aave v3 WETH `repay` deleverage funding chain below `1.65x` HF. |
+| [`12-arbitrum-curve-balancer-spectra-yield.hcl`](12-arbitrum-curve-balancer-spectra-yield.hcl) | Advanced / Institutional | Arbitrum One | Curve StableSwap-NG + Balancer v2 + Spectra v2 + Uniswap v3 | 4-venue Arbitrum stablecoin desk across live Curve StableSwap-NG (`USDCUSDT0`), Balancer v2 (`4POOL-BPT`), Spectra v2 (`PT-oLP(USDC)-2026/07/30` with immutable pinned `spectra_maturity_unix = 1785369611`, pruned by default on `observed_unix_secs = 1796169600` with weight reallocated to Curve; opt-in historical replay via `--var observed_unix_secs=1777593600`), and explicitly bound Arbitrum Uni v3 (`0xbE3a...eef6`, validated ticks `[-1, 19]` around live `slot0.tick = 9`, `optimal_compound_cadence`), with `--var regime=conservative\|balanced\|yield_max`, strict `>= 2` micro-USDC two-sided CLMM sweep (retaining sub-pair dust in `retained_sweep_dust_usdc`), and full-width unclipped `uint256` `blended_portfolio_net_apy_bps`. |
+| [`13-multichain-4chain-institutional-treasury.hcl`](13-multichain-4chain-institutional-treasury.hcl) | Advanced / Institutional | Mainnet + Arbitrum + Base + Optimism | Morpho Blue + Aave v3 + Aerodrome CL + Uniswap v4 + Velodrome CL + Lido (+ CCTP v2 & Across v3) | Flagship 4-chain, 6-protocol 3-tier liquidity ladder (`10%` instant cash / `50%` core lending / `40%` active CLMM & LST carry) with live-verified CLMM bindings on Base Aerodrome Slipstream (`0xa41B...fcD1`, `[12, 32]`), Base Uniswap v4 (`PositionManager` `0x7C5f...9bDc`, `poolId = 0xf2ea...c30b`, `[10, 30]`), and Optimism Velodrome Slipstream (`0x84Ce...6F6B`, `[-1, 19]`), paired two-sided `bridge + swap + deposit + update` across all 3 CLMM sleeves, **9 `AsyncBoundary` checkpoints** under default `underweight_rebalance` (24 action nodes; **10** under `compound_mode=highest_apy`, **11** under `per_position`, **8** when `reward_pool_usdc=0` or sub-fee dust is pruned), 3× independent CLMM cadences, and zero-dest cross-chain sweep dust retention (`retained_sweep_dust_usdc`, `sweep_pruned_zero_dest_usdc`). |
+| [`14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl`](14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl) | Advanced / Institutional | Ethereum Mainnet | Uniswap v4 + Aave v3 + Lido + Morpho Blue | Non-stablecoin BTC+ETH desk (`wstETH` + `WBTC` Aave v3 collateral with verified live LT ceilings `wstETH <= 8200 bps` & `WBTC <= 8500 bps` + Mainnet MetaMorpho `gtWBTCc` ERC-4626 vault, total-debt incremental WETH borrow capped at `40 WETH` with mandate-clamped 2.00x target / 1.65x floor HF), live Mainnet Uniswap v4 native **`ETH/WBTC`** (`fee=500`, `tickSpacing=10`, `slot0.tick=-266102`, `liquidity=1.174e17`, `PositionManager` `0xbD21...ee9e`, `tick(-267600)..tick(-264600)`) with `WETH9` unwrap feeding strictly matched two-sided `(ETH, WBTC)` deposits (zero WETH-only top-up), unified zero-float `TickMath` valuation/pairing & `isqrt` upside/downside IL (`555` / `766 bps`), full-width unclipped `uint256` `projected_post_borrow_health_bps`, and conditional `when` single-batch 3-hop MetaMorpho `gtWBTCc` `withdraw` → slippage-bounded `WBTC→WETH swap` → Aave v3 WETH `repay` deleverage chain below `1.65x` HF (`deleverage_health_restored = true`). |
 
 ---
 
@@ -121,9 +121,13 @@ target/debug/hpm plan examples/01-aave-v3-lending.hcl \
 target/debug/hpm plan examples/05-mainnet-lido-eth-staking.hcl \
   --var total_eth=10 --var weth_liquidity_bps=1000
 
-# 07: Optimism Velodrome v2 LP — elevated L1 DA gas suppresses uneconomic VELO claim
+# 07: Optimism Velodrome v2 (`sAMMV2-USDC/DOLA`) — L1 DA gas check, live/historical gauge replay, and dust zero-action guard
 target/debug/hpm plan examples/07-optimism-velodrome-v2-lp.hcl \
   --var accrued_velo_usdc=30 --var op_l1_da_gas_usdc=0.45 --var max_gas_drag_bps=100
+target/debug/hpm plan examples/07-optimism-velodrome-v2-lp.hcl \
+  --var gauge_is_alive=true
+target/debug/hpm plan examples/07-optimism-velodrome-v2-lp.hcl \
+  --var total_capital_usdc=0.000002 --var existing_staked_lp_usdc=0
 ```
 
 #### Intermediate (`02`, `03`, `08`, `09`, `10`, `11`)
@@ -137,20 +141,22 @@ target/debug/hpm plan examples/02-aerodrome-cl-autocompound.hcl \
 target/debug/hpm plan examples/03-base-stablecoin-portfolio.hcl \
   --var total_capital_usdc=33333.33 --var compound_mode=highest_apy --var reward_pool_usdc=500
 
-# 08: Mainnet wstETH/Aave carry — opt-in ETH eMode (9500 bps LT) vs negative-carry shutoff
+# 08: Mainnet wstETH/Aave carry — opt-in ETH eMode (9500 bps LT cap) vs negative-carry shutoff
 target/debug/hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl \
   --var eth_emode_verified=true
 target/debug/hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl \
   --var weth_borrow_apr_bps=350
 
-# 09: Arbitrum Pendle barbell (`PT/YT-sUSDai-25FEB2027`) — maturity < min_roll_days parks 100% in Aave
+# 09: Arbitrum Pendle barbell (`PT/YT-sUSDai-25FEB2027`, pinned expiry 1803513600) — 15d before expiry (< min_roll_days=30) parks 100% in Aave
 target/debug/hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl \
-  --var days_to_maturity=15 --var min_roll_days=30
+  --var observed_unix_secs=1802217600 --var min_roll_days=30
 
-# 10: Base WETH-USDC Beefy CLM vs self-managed auto-compound crossover (switches to beefy_managed)
+# 10: Base WETH-USDC Beefy CLM vs self-managed CL50 (`0x4A7a...366c`) crossover + misaligned tick guard (`invalid_ticks` -> 0 actions)
 target/debug/hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl \
   --var principal_usdc=200 --var self_gas_cost_usdc=5 \
   --var beefy_amortized_gas_usdc=0 --var execution_mode=auto
+target/debug/hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl \
+  --var execution_mode=self_managed --var tick_lower=-203351
 
 # 11: 3-chain Circle CCTP v2 DAO treasury routing (Mainnet -> Base + Arbitrum AsyncBoundaries)
 target/debug/hpm plan examples/11-multichain-cctp-treasury-bridge.hcl \
@@ -160,17 +166,19 @@ target/debug/hpm plan examples/11-multichain-cctp-treasury-bridge.hcl \
 #### Advanced / Institutional (`12`, `13`, `14`)
 
 ```bash
-# 12: Arbitrum 4-DEX + Spectra desk — switch regime weights (`conservative | balanced | yield_max`)
+# 12: Arbitrum 4-DEX + Spectra desk — opt-in pre-maturity Spectra replay (`observed_unix_secs=1777593600`, 90d before pinned maturity 1785369611)
 target/debug/hpm plan examples/12-arbitrum-curve-balancer-spectra-yield.hcl \
-  --var regime=yield_max --var spectra_days_to_maturity=90
+  --var regime=yield_max --var observed_unix_secs=1777593600
 
-# 13: 4-chain, 6-protocol institutional liquidity ladder (6 AsyncBoundary checkpoints under default underweight_rebalance and compound_mode=highest_apy)
+# 13: 4-chain, 6-protocol institutional liquidity ladder (9 AsyncBoundary checkpoints under default underweight_rebalance, 10 under highest_apy, 11 under per_position, 8 when reward_pool_usdc=0)
 target/debug/hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
   --var total_treasury_usdc=1000000 --var compound_mode=underweight_rebalance --var max_compound_legs=3
 target/debug/hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
   --var compound_mode=highest_apy
+target/debug/hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
+  --var compound_mode=per_position
 
-# 14: Mainnet WBTC+WETH delta-hedged Uniswap v4 desk — observed HF < 1.65x triggers single-batch MetaMorpho WBTC withdraw -> slippage-bounded WBTC->WETH swap -> Aave v3 WETH repay
+# 14: Mainnet ETH/WBTC delta-hedged Uniswap v4 desk — observed HF < 1.65x triggers single-batch MetaMorpho gtWBTCc WBTC withdraw -> slippage-bounded WBTC->WETH swap -> Aave v3 WETH repay
 target/debug/hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
   --var observed_health_bps=15000
 ```

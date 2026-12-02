@@ -133,7 +133,8 @@ Keystore signing also needs the local fork to run against live chain state (`--r
 
 ```bash
 hpm execute strategy.hcl --approve-digest 0x... --keystore ~/.ethereum/key.json \
-  --rpc-url <RPC_URL> --guard-address <GUARD_ADDRESS>
+  --rpc-url "${RPC_URL:?set RPC URL}" \
+  --guard-address "${GUARD_ADDRESS:?set deployed HpmPostConditionGuard address}"
 ```
 
 ## Pool indexing and routing
@@ -169,8 +170,10 @@ Keep the two latency numbers separate:
 ```bash
 # Compare hpm's route with a 1inch quote; the 1inch calldata is simulated locally first
 hpm plan strategy.hcl --compare-1inch \
-  --swap-in <TOKEN_IN> --swap-out <TOKEN_OUT> --swap-amount <RAW_AMOUNT> \
-  --guard-address <GUARD_ADDRESS>
+  --swap-in "${TOKEN_IN:?set input token address}" \
+  --swap-out "${TOKEN_OUT:?set output token address}" \
+  --swap-amount "${RAW_AMOUNT:?set raw integer input amount}" \
+  --guard-address "${GUARD_ADDRESS:?set deployed HpmPostConditionGuard address}"
 ```
 
 ## Cross-chain runs
@@ -206,7 +209,7 @@ hpm check --strict examples/02-aerodrome-cl-autocompound.hcl \
   --var gas_cost_usdc=0.45 --var swap_fee_bps=25
 hpm plan examples/11-multichain-cctp-treasury-bridge.hcl
 
-# Advanced: 4-chain institutional ladder (6 AsyncBoundary checkpoints) and Mainnet WBTC+ETH Uniswap v4 deleverage guard
+# Advanced: 4-chain institutional ladder (9 AsyncBoundary checkpoints default, 10 highest_apy, 11 per_position) and Mainnet ETH/WBTC Uniswap v4 3-hop MetaMorpho deleverage guard
 hpm plan examples/13-multichain-4chain-institutional-treasury.hcl
 hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
   --var observed_health_bps=15000
