@@ -284,8 +284,19 @@ pub async fn post_plan(
             .default_owner
             .unwrap_or(DEFAULT_SIM_SENDER)
     };
-    let executor = if let Some(raw_exec) = req.executor.as_deref() {
+    let executor = if target == Some(ExecutionTarget::RawCalldata) {
+        sender
+    } else if let Some(raw_exec) = req.executor.as_deref() {
         parse_evm_address(raw_exec, "executor", &instance, &trace_id)?
+    } else if target == Some(ExecutionTarget::Multicall3)
+        && program
+            .ir
+            .graph
+            .nodes()
+            .iter()
+            .any(|node| matches!(node.op, IrOp::Swap { .. }))
+    {
+        sender
     } else {
         CANONICAL_MULTICALL3
     };
@@ -316,12 +327,19 @@ pub async fn post_plan(
     let planned = state
         .runtime()
         .plan_and_route(PlanAndRouteRequest {
-            input: PlanInput::Compiled {
-                program: &program,
-                default_target: target,
-                default_sender: sender,
-                default_executor: executor,
-            },
+            input: PlanInput::for_backend(
+                &program,
+                target.unwrap_or(program.workspace.default_backend),
+                sender,
+                executor,
+            )
+            .map_err(|e| {
+                map_runtime_error(
+                    e,
+                    String::from(instance.as_str()),
+                    String::from(trace_id.as_str()),
+                )
+            })?,
             planner_config: Some(planner_cfg),
             initial_diagnostics: outcome.diagnostics.diagnostics,
             route_request: None,
@@ -569,20 +587,18 @@ pub async fn post_simulate(
     } else {
         program.workspace.default_backend
     };
-    let effective_target = match requested_target {
-        ExecutionTarget::Multicall3 => ExecutionTarget::Multicall3,
-        other => {
-            return Err(ApiError::BadRequest {
-                diag_code: DiagCode::E1003,
-                title: "Unsupported Concrete Lowering Backend",
-                detail: format!(
-                    "POST /v1/simulate concrete lowering currently supports `multicall3`; requested `{other:?}`"
-                ),
-                instance,
-                trace_id,
-            });
-        }
-    };
+    let effective_target = requested_target;
+    let raw = effective_target == ExecutionTarget::RawCalldata;
+    let vm = matches!(
+        effective_target,
+        ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. }
+    );
+    let has_swaps = program
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .any(|node| matches!(node.op, IrOp::Swap { .. }));
 
     let target_chain = if let Some(raw_chain) = req.chain.as_deref() {
         let Some(parsed) = parse_chain_param(raw_chain) else {
@@ -600,21 +616,18 @@ pub async fn post_simulate(
             .contract_calls
             .first()
             .map(|c| c.chain)
+            .or_else(|| {
+                program
+                    .ir
+                    .graph
+                    .nodes()
+                    .iter()
+                    .find(|node| matches!(node.op, IrOp::Swap { .. }))
+                    .map(|node| node.chain)
+            })
             .or_else(|| program.positions.first().map(|p| p.chain))
             .unwrap_or(Chain::EthereumMainnet)
     };
-    if !matches!(target_chain, Chain::EthereumMainnet | Chain::Base) {
-        return Err(ApiError::BadRequest {
-            diag_code: DiagCode::E1003,
-            title: "Unsupported Local REVM Chain Rules",
-            detail: format!(
-                "local REVM 43 chain rules currently support `mainnet` and `base`, got `{}`",
-                target_chain.slug()
-            ),
-            instance,
-            trace_id,
-        });
-    }
     let sim_chain = target_chain;
 
     // Resolve and validate governing risk mandate (runtime config intersected with compiled HCL
@@ -656,9 +669,67 @@ pub async fn post_simulate(
             .default_owner
             .unwrap_or(DEFAULT_SIM_SENDER)
     };
-    let executor = cached_plan
-        .as_ref()
-        .map_or(CANONICAL_MULTICALL3, |cached| cached.executor);
+    let explicit_executor = req
+        .executor
+        .as_deref()
+        .map(|addr| parse_evm_address(addr, "executor", &instance, &trace_id))
+        .transpose()?;
+    if let Some(executor) = explicit_executor
+        && cached_plan
+            .as_ref()
+            .is_some_and(|cached| cached.executor != executor)
+    {
+        return Err(ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Conflicting Simulation Executor",
+            detail: String::from("executor conflicts with the cached plan"),
+            instance,
+            trace_id,
+        });
+    }
+    let executor = if raw {
+        sender
+    } else {
+        explicit_executor
+            .or_else(|| cached_plan.as_ref().map(|cached| cached.executor))
+            .unwrap_or(if has_swaps && !vm {
+                sender
+            } else {
+                CANONICAL_MULTICALL3
+            })
+    };
+    if vm && (executor == CANONICAL_MULTICALL3 || req.guard_address.is_none()) {
+        return Err(ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Missing VM Deployment",
+            detail: String::from("VM simulation requires a deployed executor and guard_address"),
+            instance,
+            trace_id,
+        });
+    }
+    let needs_guard = !(raw || has_swaps && !vm && executor == sender);
+    let makina: Option<hpm_lowering::MakinaContext> = req
+        .makina_context
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|err| ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Invalid Makina Context",
+            detail: err.to_string(),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?;
+    let target_address = match makina.as_ref().map(|context| &context.metadata) {
+        Some(hpm_lowering::MakinaInstructionMetadata::MakinaX { module_address, .. }) => {
+            *module_address
+        }
+        _ => executor,
+    };
+    let delta_math = req
+        .delta_math
+        .as_deref()
+        .map(|address| parse_evm_address(address, "delta_math", &instance, &trace_id))
+        .transpose()?;
     let async_strategy = cached_plan
         .as_ref()
         .map_or(program.workspace.async_strategy, |cached| {
@@ -682,7 +753,7 @@ pub async fn post_simulate(
         .or_else(|| crate::handlers::portfolio::canonical_token_decimals(sim_chain, base_currency))
         .unwrap_or(18);
 
-    if program.contract_calls.is_empty() {
+    if program.contract_calls.is_empty() && !has_swaps {
         return Err(ApiError::Unprocessable {
             diag_code: DiagCode::E1003,
             title: "Strategy Contains Zero Lowerable Calls",
@@ -716,12 +787,15 @@ pub async fn post_simulate(
     let mut planned = state
         .runtime()
         .plan_and_route(PlanAndRouteRequest {
-            input: PlanInput::Compiled {
-                program: &program,
-                default_target: Some(effective_target),
-                default_sender: sender,
-                default_executor: executor,
-            },
+            input: PlanInput::for_backend(&program, effective_target, sender, executor).map_err(
+                |e| {
+                    map_runtime_error(
+                        e,
+                        String::from(instance.as_str()),
+                        String::from(trace_id.as_str()),
+                    )
+                },
+            )?,
             planner_config: Some(planner_cfg),
             initial_diagnostics: outcome.diagnostics.diagnostics,
             route_request: None,
@@ -761,8 +835,15 @@ pub async fn post_simulate(
         &trace_id,
     )?;
     let lowering_calls = translated.calls;
-    let target_selectors = translated.target_selectors;
+    let mut target_selectors = translated.target_selectors;
+    if needs_guard && executor != CANONICAL_MULTICALL3 {
+        target_selectors.entry(executor).or_default();
+        target_selectors.entry(target_address).or_default();
+    }
     let total_native_value = translated.total_native_value;
+    let routed = hpm_runtime::compiled_bundle_swaps(&program, selected_bundle)
+        .next()
+        .is_some();
     let plan_id = planned.plan.response.plan_id;
 
     let explicit_guard_addr = if let Some(raw_guard) = req.guard_address.as_deref() {
@@ -807,6 +888,8 @@ pub async fn post_simulate(
         nonce_override: req.nonce,
         guard_address,
         explicit_guard: explicit_guard_addr.is_some(),
+        needs_guard,
+        use_multicall: executor == CANONICAL_MULTICALL3,
         guard_bytes,
         guard_hash,
         multicall3_bytes: &bytecodes.multicall3,
@@ -817,15 +900,18 @@ pub async fn post_simulate(
         trace_id: &trace_id,
     };
 
-    let sim_env = if let Some(ref parsed_url) = custom_rpc_url {
-        let erpc_client = build_sim_erpc_for_url(parsed_url, sim_chain, &instance, &trace_id)?;
+    let custom_erpc = custom_rpc_url
+        .as_ref()
+        .map(|url| build_sim_erpc_for_url(url, sim_chain, &instance, &trace_id).map(Arc::new))
+        .transpose()?;
+    let sim_env = if let (Some(erpc), Some(parsed_url)) = (&custom_erpc, &custom_rpc_url) {
         prepare_live_or_offline_sim_env(
-            &erpc_client,
+            erpc,
             LiveForkBuilder::CustomLoopbackUrl(parsed_url),
             &env_params,
         )
         .await?
-    } else if let Some(erpc_arc) = server_erpc {
+    } else if let Some(erpc_arc) = &server_erpc {
         prepare_live_or_offline_sim_env(
             erpc_arc.as_ref(),
             LiveForkBuilder::ServerRuntime(state.runtime()),
@@ -851,19 +937,27 @@ pub async fn post_simulate(
         ..PostConditionBundle::default()
     };
 
+    let routing_rpc = custom_erpc.as_ref().or(server_erpc.as_ref());
+    let gas_quote = if !routed && simulation_mode == "live_fork" {
+        if let Some(rpc) = routing_rpc {
+            Some(rpc.fetch_pinned_gas_quote(&header).await.map_err(|e| {
+                map_runtime_error(
+                    e.into(),
+                    String::from(instance.as_str()),
+                    String::from(trace_id.as_str()),
+                )
+            })?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let max_priority = gas_quote.map_or(0, |quote| quote.priority_fee_wei);
     let max_fee = header
         .base_fee_per_gas
         .saturating_mul(2)
-        .max(if sim_chain == Chain::Base {
-            50_000_000
-        } else {
-            2_000_000_000
-        });
-    let max_priority = if sim_chain == Chain::Base {
-        10_000_000u128.min(max_fee)
-    } else {
-        1_000_000_000u128.min(max_fee)
-    };
+        .saturating_add(max_priority);
 
     // B1: Insert ONLY the base-currency identity price (`1:1`), exact mathematical 1:1 ETH/WETH
     // identity when `base_currency` is canonical WETH on `sim_chain`, plus verified onchain
@@ -884,7 +978,11 @@ pub async fn post_simulate(
     let mut tracked_balances = Vec::new();
     for &addr in sim_env.verified_codehashes.keys() {
         let _ = allowed_recipients.insert(addr);
-        if addr != CANONICAL_MULTICALL3 && addr != guard_address {
+        if addr != CANONICAL_MULTICALL3
+            && addr != guard_address
+            && addr != executor
+            && addr != target_address
+        {
             tracked_balances.push(TrackedBalanceQuery {
                 account: sender,
                 token: addr,
@@ -896,7 +994,11 @@ pub async fn post_simulate(
         }
     }
 
-    let gas_limit = estimate_bundle_gas_limit(&lowering_calls);
+    let gas_limit = if routed {
+        2_000_000
+    } else {
+        estimate_bundle_gas_limit(&lowering_calls)
+    };
     let lowering_req = LoweringRequest {
         bundle_id,
         program_id: planned.plan.program_id,
@@ -906,7 +1008,7 @@ pub async fn post_simulate(
         target: effective_target,
         sender,
         executor,
-        target_address: executor,
+        target_address,
         native_value: total_native_value,
         nonce: sim_env.nonce,
         max_fee_per_gas: max_fee,
@@ -918,72 +1020,144 @@ pub async fn post_simulate(
         sealed_code_pins: sim_env.sealed_code_pins,
         mandate_hash: mandate.canonical_hash(),
         expires_at_unix_secs: expires_at,
-        atomicity: AtomicityRequirement::AtomicSingleTx,
+        atomicity: if raw {
+            AtomicityRequirement::SequentialAllowed
+        } else {
+            AtomicityRequirement::AtomicSingleTx
+        },
         calls: lowering_calls,
-        post_condition_guard: Some(build_post_condition_guard_spec(
-            guard_address,
-            &guard_bundle,
-        )),
-        makina: None,
+        post_condition_guard: (needs_guard && !routed)
+            .then(|| build_post_condition_guard_spec(guard_address, &guard_bundle)),
+        makina,
     };
 
     let lowering_policy = LoweringPolicy {
         erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+        post_condition_guard_policy: if raw {
+            hpm_lowering::PostConditionGuardPolicy::AllowUnguardedSequential
+        } else {
+            hpm_lowering::PostConditionGuardPolicy::MandatoryForStateChanges
+        },
         ..LoweringPolicy::default()
     };
 
-    let sim_out = state
-        .runtime()
-        .lower_and_simulate(LowerAndSimulateRequest {
-            lowering_request: &lowering_req,
-            lowering_policy: Some(&lowering_policy),
-            backend: sim_env.backend,
-            sim_context: SimulationContextInput {
-                plan_id,
-                header,
-                block_mode: SimulationBlockMode::HistoricalReplay,
-                beneficiary: DEFAULT_SIM_COINBASE,
-                prevrandao: header.prevrandao.unwrap_or(b256!(
-                    "0x5e1a9d74b2c8f6039a5e1d74c2b8f3067d4a9e15b2c8603f5e9d4a1b2c7086f3"
-                )),
-                base_l1_fee_config: sim_env.base_l1_fee_config,
-                mandate,
-                base_currency: Some(base_currency),
-                postcondition_enforcement: Some(
-                    PostConditionEnforcement::MandatoryForStateChanging,
-                ),
-                registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
-                contract_checks: Vec::new(),
-                tracked_balances,
-                tracked_allowances: Vec::new(),
-                allowed_spenders: BTreeSet::new(),
-                allowed_recipients,
-                managed_accounts: BTreeSet::new(),
-                void_return_erc20_allowlist: hpm_sim::default_void_return_erc20_allowlist(
-                    sim_chain,
-                ),
-                expected_safe_module: None,
-                asset_prices,
-                realizable_unwind_override_base: None,
-                health_readings: Vec::new(),
-                health_probes: Vec::new(),
-                expected_outputs: Vec::new(),
-                max_call_frames: None,
-            },
-            // Authoritative REVM `DualValuation` from real execution (NEVER overwrite with
-            // synthetic `1e18` mark or hardcoded spread — matches `hpm-cli` `lowering_bridge.rs`!).
-            accounting: None,
-            plan_output: Some(&mut planned.plan),
-            expected_approval_digest: None,
-            now_unix_secs: now_secs,
+    let sim_context = SimulationContextInput {
+        plan_id,
+        header,
+        block_mode: SimulationBlockMode::HistoricalReplay,
+        beneficiary: DEFAULT_SIM_COINBASE,
+        prevrandao: header.prevrandao.unwrap_or(b256!(
+            "0x5e1a9d74b2c8f6039a5e1d74c2b8f3067d4a9e15b2c8603f5e9d4a1b2c7086f3"
+        )),
+        base_l1_fee_config: sim_env.base_l1_fee_config,
+        mandate,
+        base_currency: Some(base_currency),
+        postcondition_enforcement: Some(if needs_guard {
+            PostConditionEnforcement::MandatoryForStateChanging
+        } else {
+            PostConditionEnforcement::AllowUnguardedDryRun
+        }),
+        registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
+        contract_checks: Vec::new(),
+        tracked_balances,
+        tracked_allowances: Vec::new(),
+        allowed_spenders: BTreeSet::new(),
+        allowed_recipients,
+        managed_accounts: BTreeSet::new(),
+        void_return_erc20_allowlist: hpm_sim::default_void_return_erc20_allowlist(sim_chain),
+        expected_safe_module: None,
+        asset_prices,
+        realizable_unwind_override_base: None,
+        health_readings: Vec::new(),
+        health_probes: Vec::new(),
+        expected_outputs: Vec::new(),
+        max_call_frames: None,
+    };
+
+    let runtime_error = |error| {
+        map_runtime_error(
+            error,
+            String::from(instance.as_str()),
+            String::from(trace_id.as_str()),
+        )
+    };
+    let (program, planned, sim_out) = if routed {
+        let rpc = routing_rpc
+            .filter(|_| simulation_mode == "live_fork")
+            .map(Arc::clone)
+            .ok_or_else(|| ApiError::Unprocessable {
+                diag_code: DiagCode::E7002,
+                title: "Routed Simulation Requires Live State",
+                detail: String::from("routed swaps require a live pinned REVM witness"),
+                instance: String::from(instance.as_str()),
+                trace_id: String::from(trace_id.as_str()),
+                diagnostics: Vec::new(),
+            })?;
+        let worker_state = state.share();
+        tokio::task::spawn_blocking(move || {
+            let io = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    hpm_runtime::RuntimeError::InvalidRequest(std::borrow::Cow::Owned(format!(
+                        "cannot start pinned route worker: {err}"
+                    )))
+                })?;
+            let bundle = planned
+                .plan
+                .response
+                .dag
+                .atomic_bundles
+                .iter()
+                .find(|bundle| bundle.bundle_id == bundle_id);
+            let validated = io.block_on(worker_state.runtime().validate_live_routes(
+                hpm_runtime::LiveRouteRequest {
+                    program: &program,
+                    bundle,
+                    route: None,
+                    snapshot: None,
+                    rpc: &rpc,
+                    backend: sim_env.backend,
+                    lowering: &lowering_req,
+                    holder: sender,
+                    vm: Some(hpm_lowering::SwapVmConfig {
+                        guard: guard_address,
+                        delta_math,
+                    }),
+                    simulation: &sim_context,
+                    limit: hpm_routing::FinalistLimit::DEFAULT,
+                },
+            ))?;
+            let output = validated.into_winner(&mut planned.plan, now_secs)?;
+            Ok::<_, Box<hpm_runtime::RuntimeError>>((program, planned, output))
         })
-        .map_err(|e| {
-            map_runtime_error(
-                e,
-                String::from(instance.as_str()),
-                String::from(trace_id.as_str()),
+        .await
+        .map_err(|err| ApiError::Internal {
+            diag_code: DiagCode::E7002,
+            detail: format!("pinned route worker failed: {err}"),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?
+        .map_err(|error| runtime_error(*error))?
+    } else {
+        let output = state
+            .runtime()
+            .lower_and_simulate_with_gas_quote(
+                LowerAndSimulateRequest {
+                    lowering_request: &lowering_req,
+                    lowering_policy: Some(&lowering_policy),
+                    backend: sim_env.backend,
+                    sim_context,
+                    accounting: None,
+                    plan_output: Some(&mut planned.plan),
+                    expected_approval_digest: None,
+                    now_unix_secs: now_secs,
+                },
+                gas_quote,
             )
-        })?;
+            .map_err(runtime_error)?;
+        (program, planned, output)
+    };
 
     let execution_id_hex = format!("{:#x}", sim_out.sealed.execution_id.0);
     let approval_digest_hex = format!("{:#x}", sim_out.simulation.report.approval_digest);
@@ -2086,6 +2260,10 @@ fn select_single_wave0_bundle<'a>(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "translates and validates every member of the flow bundle"
+)]
 fn translate_bundle_compiled_calls(
     program: &CompiledProgram,
     selected_bundle: &AtomicBundle,
@@ -2097,9 +2275,25 @@ fn translate_bundle_compiled_calls(
     let mut target_selectors: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
     let mut total_value = U256::ZERO;
 
+    let routed = hpm_runtime::compiled_bundle_swaps(program, selected_bundle).count();
     for &g_idx in &selected_bundle.node_indices {
         let Some(cc) = program.contract_call_for_node(NodeId(g_idx.0)) else {
-            continue;
+            if program
+                .ir
+                .graph
+                .get_node(NodeId(g_idx.0))
+                .is_some_and(|node| matches!(node.op, IrOp::Swap { .. }))
+            {
+                continue;
+            }
+            return Err(ApiError::Unprocessable {
+                diag_code: DiagCode::E1003,
+                title: "Unsupported Bundle Member",
+                detail: format!("bundle member {} has no concrete lowering", g_idx.0),
+                instance: String::from(instance),
+                trace_id: String::from(trace_id),
+                diagnostics: Vec::new(),
+            });
         };
         if cc.chain != chain {
             return Err(ApiError::Unprocessable {
@@ -2173,7 +2367,7 @@ fn translate_bundle_compiled_calls(
         });
     }
 
-    if calls.is_empty() {
+    if calls.is_empty() && routed == 0 {
         return Err(ApiError::Unprocessable {
             diag_code: DiagCode::E1003,
             title: "Selected Wave 0 Bundle Contains Zero Lowerable Calls",
@@ -2268,6 +2462,10 @@ fn build_sim_erpc_for_url(
     })
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent executor and guard deployment checks"
+)]
 struct SimEnvParams<'a> {
     chain: Chain,
     sender: Address,
@@ -2277,6 +2475,8 @@ struct SimEnvParams<'a> {
     nonce_override: Option<u64>,
     guard_address: Address,
     explicit_guard: bool,
+    needs_guard: bool,
+    use_multicall: bool,
     guard_bytes: &'a [u8],
     guard_hash: B256,
     multicall3_bytes: &'a [u8],
@@ -2406,7 +2606,10 @@ async fn prepare_live_or_offline_sim_env(
     )
     .await;
 
-    if guard_matches_onchain && !mc3_code.is_empty() && all_targets_have_live_code {
+    if (!params.needs_guard || guard_matches_onchain)
+        && (!params.use_multicall || !mc3_code.is_empty())
+        && all_targets_have_live_code
+    {
         assemble_live_fork_env(
             erpc,
             fork_builder,
@@ -2642,18 +2845,21 @@ async fn assemble_live_fork_env(
     fetched_targets: &BTreeMap<Address, Vec<u8>>,
     canonical_prices: BTreeMap<AssetId, AssetBasePrice>,
 ) -> Result<PreparedSimEnv, ApiError> {
-    let mc3_hash = keccak256(mc3_code);
     let mut verified_codehashes = BTreeMap::new();
-    let _ = verified_codehashes.insert(CANONICAL_MULTICALL3, mc3_hash);
-    let _ = verified_codehashes.insert(params.guard_address, params.guard_hash);
-
     let mut sealed_code_pins = Vec::with_capacity(params.target_selectors.len().saturating_add(1));
-    sealed_code_pins.push(SealedCodePin {
-        address: CANONICAL_MULTICALL3,
-        expected_runtime_codehash: mc3_hash,
-        invoked_selectors: Vec::new(),
-        proxy: SealedProxyExpectation::None,
-    });
+    if params.use_multicall {
+        let mc3_hash = keccak256(mc3_code);
+        let _ = verified_codehashes.insert(CANONICAL_MULTICALL3, mc3_hash);
+        sealed_code_pins.push(SealedCodePin {
+            address: CANONICAL_MULTICALL3,
+            expected_runtime_codehash: mc3_hash,
+            invoked_selectors: Vec::new(),
+            proxy: SealedProxyExpectation::None,
+        });
+    }
+    if params.needs_guard {
+        let _ = verified_codehashes.insert(params.guard_address, params.guard_hash);
+    }
     let mut guard_code_checks = Vec::with_capacity(params.target_selectors.len());
 
     for (&target_addr, selectors) in params.target_selectors {
@@ -2674,7 +2880,7 @@ async fn assemble_live_fork_env(
         });
     }
 
-    let base_l1_fee_config = if params.chain == Chain::Base {
+    let base_l1_fee_config = if matches!(params.chain, Chain::Base | Chain::Optimism) {
         let has_oracle = erpc
             .get_code_pinned(&live_header, BASE_GAS_PRICE_ORACLE)
             .await
@@ -2721,7 +2927,7 @@ async fn assemble_live_fork_env(
         base_l1_fee_config,
         canonical_prices,
         simulation_mode: "live_fork",
-        guard_verified_onchain: true,
+        guard_verified_onchain: params.needs_guard,
     })
 }
 

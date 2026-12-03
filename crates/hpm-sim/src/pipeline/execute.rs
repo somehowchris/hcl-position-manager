@@ -2,15 +2,19 @@
 //! `Multicall3` sub-call return checks.
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use alloy_eips::eip2930::AccessList;
 use alloy_evm::{EthEvmFactory, Evm, EvmFactory};
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Log, TxKind, U256};
-use alloy_sol_types::SolCall;
+use alloy_sol_types::{SolCall, sol};
 use base_common_evm::{BaseEvmFactory, BaseHaltReason};
-use hpm_domain::{Chain, ExecutionTarget};
-use hpm_execution_ir::{LoweredBundle, LoweredPayload, Multicall3Call};
+use hpm_domain::ExecutionTarget;
+use hpm_execution_ir::{
+    LoweredBundle, LoweredDispatch, LoweredPayload, MakinaCaliberDispatch, MakinaCaliberEntrypoint,
+    Multicall3Call,
+};
 use revm::DatabaseCommit;
 use revm::context::TxEnv;
 use revm::context::result::{ExecutionResult, Output};
@@ -18,6 +22,8 @@ use revm::database::CacheDB;
 use revm::state::EvmState;
 use revm_inspectors::access_list::AccessListInspector;
 
+use super::observe::observe_erc20_balances;
+use super::request::TrackedBalanceQuery;
 use super::{
     Call3, Call3Value, aggregate3Call, aggregate3ValueCall, executeAndReturnData11818653Call,
     executeCall,
@@ -54,96 +60,96 @@ pub(super) struct ExecutedBundle {
     pub(super) touched_accounts: BTreeSet<Address>,
     pub(super) storage_writes: u32,
     pub(super) access_list: AccessList,
+    pub(super) tx_range_balances: Option<TxRangeBalances>,
 }
+
+pub(super) type TxRangeBalances = (
+    BTreeMap<TrackedBalanceQuery, U256>,
+    BTreeMap<TrackedBalanceQuery, U256>,
+);
 
 pub(super) fn materialize_exact_lowered_calls(
     bundle: &LoweredBundle,
 ) -> Result<Vec<ConcreteCall>, SimError> {
-    // FC-01: Execute the SINGLE immutable sealed `bundle.transactions` list verbatim (zero
-    // external envelope override!), while cross-checking deterministically encodable payload
-    // variants byte-for-byte against `bundle.transactions` so payload and envelope NEVER diverge!
-    let expected_single_calldata: Option<Vec<u8>> = match &bundle.payload {
-        LoweredPayload::RawCalldata { txs } => {
-            if txs.is_empty() {
-                return Err(SimError::InvalidTxEnv(
-                    "RawCalldata bundle contains zero transactions".to_owned(),
-                ));
+    let expected_calldata = match (bundle.payload.dispatch(), &bundle.payload) {
+        (LoweredDispatch::RawCalldata, LoweredPayload::RawCalldata { txs }) => {
+            if txs.is_empty()
+                || txs.len() != bundle.transactions.len()
+                || txs.iter().zip(&bundle.transactions).any(|(raw, sealed)| {
+                    let same_calldata = raw.call_data == sealed.data;
+                    raw.to != sealed.to || raw.value != sealed.value || !same_calldata
+                })
+            {
+                return Err(calldata_mismatch());
             }
             None
         }
-        LoweredPayload::Multicall3 { calls } => {
-            if calls.is_empty() {
-                return Err(SimError::InvalidTxEnv(
-                    "Multicall3 bundle contains zero calls".to_owned(),
-                ));
+        (
+            LoweredDispatch::Multicall3Aggregate3 | LoweredDispatch::Multicall3Aggregate3Value,
+            LoweredPayload::Multicall3 { calls },
+        ) if !calls.is_empty() => {
+            let value = calls
+                .iter()
+                .try_fold(U256::ZERO, |sum, call| sum.checked_add(call.value));
+            if bundle.transactions.first().map(|tx| tx.value) != value {
+                return Err(calldata_mismatch());
             }
             Some(encode_multicall3_calldata(calls).to_vec())
         }
-        LoweredPayload::Weiroll { commands, state } => {
-            if commands.is_empty() {
-                return Err(SimError::InvalidTxEnv(
-                    "Weiroll bundle contains zero commands".to_owned(),
-                ));
-            }
-            let state_alloy: Vec<AlloyBytes> = state
-                .iter()
-                .map(|b| AlloyBytes::copy_from_slice(b))
-                .collect();
+        (LoweredDispatch::WeirollExecute, LoweredPayload::Weiroll { commands, state })
+            if !commands.is_empty() =>
+        {
             Some(
                 executeCall {
                     commands: commands.clone(),
-                    state: state_alloy,
+                    state: abi_state(state),
                 }
                 .abi_encode(),
             )
         }
-        LoweredPayload::Makina {
-            dialect,
+        (
+            LoweredDispatch::MediciV1,
+            LoweredPayload::Makina {
+                commands,
+                state,
+                checked_bitmap,
+                merkle_proof,
+                ..
+            },
+        ) if !commands.is_empty() => Some(encode_makina_medici_v1(
             commands,
             state,
-            checked_bitmap,
+            *checked_bitmap,
             merkle_proof,
-            ..
-        } => {
-            if commands.is_empty() {
-                return Err(SimError::InvalidTxEnv(
-                    "Makina bundle contains zero commands".to_owned(),
-                ));
-            }
-            match dialect {
-                hpm_domain::MakinaDialect::MediciV1 => Some(encode_makina_medici_v1(
-                    commands,
-                    state,
-                    *checked_bitmap,
-                    merkle_proof,
-                )),
-                hpm_domain::MakinaDialect::MakinaCoreV2 | hpm_domain::MakinaDialect::MakinaX => {
-                    // Sealed verbatim inside `bundle.transactions[0].data` by `hpm-lowering`!
-                    if let Some(first) = bundle.transactions.first()
-                        && first.data.len() < 4
-                    {
-                        return Err(SimError::InvalidTxEnv(
-                            "MakinaCoreV2/MakinaX sealed transaction calldata must contain at least a 4-byte selector"
-                                .to_owned(),
-                        ));
-                    }
-                    None
-                }
-            }
-        }
+        )),
+        (
+            LoweredDispatch::MakinaCaliber {
+                dispatch: Some(dispatch),
+                ..
+            },
+            LoweredPayload::Makina {
+                commands,
+                state,
+                checked_bitmap,
+                merkle_proof,
+                ..
+            },
+        ) if !commands.is_empty() => Some(encode_makina_caliber(
+            dispatch,
+            commands,
+            state,
+            *checked_bitmap,
+            merkle_proof,
+        )),
+        _ => return Err(calldata_mismatch()),
     };
 
-    if let Some(expected_bytes) = expected_single_calldata {
+    if let Some(expected) = expected_calldata {
         let [single] = bundle.transactions.as_slice() else {
-            return Err(SimError::InvalidTxEnv(
-                "atomic lowered bundle must seal exactly one transaction".to_owned(),
-            ));
+            return Err(calldata_mismatch());
         };
-        if single.data.as_ref() != expected_bytes.as_slice() {
-            return Err(SimError::InvalidTxEnv(
-                "sealed transaction calldata bytes diverge from canonical encoding of bundle.payload (FC-01)"
-                    .to_owned(),
-            ));
+        if single.data.as_ref() != expected.as_slice() {
+            return Err(calldata_mismatch());
         }
     }
 
@@ -157,6 +163,111 @@ pub(super) fn materialize_exact_lowered_calls(
             data: AlloyBytes::copy_from_slice(&tx.data),
         })
         .collect())
+}
+
+fn calldata_mismatch() -> SimError {
+    SimError::InvalidTxEnv(
+        "sealed transactions diverge from the canonical lowered payload (FC-01)".to_owned(),
+    )
+}
+
+sol! {
+    #[derive(Default)]
+    struct CaliberInstruction {
+        uint256 positionId;
+        bool isDebt;
+        uint256 groupId;
+        uint8 instructionType;
+        address[] affectedTokens;
+        address[] positionTokens;
+        bytes32[] commands;
+        bytes[] state;
+        uint128 stateBitmap;
+        bytes32[] merkleProof;
+    }
+
+    struct CaliberSwapOrder {
+        uint16 swapperId;
+        bytes data;
+        address inputToken;
+        address outputToken;
+        uint256 inputAmount;
+        uint256 minOutputAmount;
+    }
+
+    function accountForPosition(CaliberInstruction instruction) external;
+    function managePosition(CaliberInstruction mgmtInstruction, CaliberInstruction acctInstruction) external;
+    function harvest(CaliberInstruction instruction, CaliberSwapOrder[] swapOrders) external;
+}
+
+fn abi_state(state: &[bytes::Bytes]) -> Vec<AlloyBytes> {
+    state
+        .iter()
+        .map(|slot| AlloyBytes::from(slot.slice(..)))
+        .collect()
+}
+
+fn encode_makina_caliber(
+    dispatch: &MakinaCaliberDispatch,
+    commands: &[B256],
+    state: &[bytes::Bytes],
+    checked_bitmap: u128,
+    merkle_proof: &[B256],
+) -> Vec<u8> {
+    let instruction = CaliberInstruction {
+        positionId: dispatch.position_id,
+        isDebt: dispatch.is_debt,
+        groupId: dispatch.group_id,
+        instructionType: dispatch.entrypoint.instruction_type(),
+        affectedTokens: dispatch.affected_tokens.clone(),
+        positionTokens: dispatch.position_tokens.clone(),
+        commands: commands.to_vec(),
+        state: abi_state(state),
+        stateBitmap: checked_bitmap,
+        merkleProof: merkle_proof.to_vec(),
+    };
+    match &dispatch.entrypoint {
+        MakinaCaliberEntrypoint::AccountForPosition => {
+            accountForPositionCall { instruction }.abi_encode()
+        }
+        MakinaCaliberEntrypoint::ManagePosition { paired_accounting } => {
+            let accounting =
+                paired_accounting
+                    .as_ref()
+                    .map_or_else(CaliberInstruction::default, |paired| CaliberInstruction {
+                        positionId: dispatch.position_id,
+                        isDebt: dispatch.is_debt,
+                        groupId: paired.group_id,
+                        instructionType: 1,
+                        affectedTokens: paired.affected_tokens.clone(),
+                        positionTokens: paired.position_tokens.clone(),
+                        commands: paired.commands.clone(),
+                        state: abi_state(&paired.state),
+                        stateBitmap: paired.state_bitmap,
+                        merkleProof: paired.merkle_proof.clone(),
+                    });
+            managePositionCall {
+                mgmtInstruction: instruction,
+                acctInstruction: accounting,
+            }
+            .abi_encode()
+        }
+        MakinaCaliberEntrypoint::Harvest { swap_orders } => harvestCall {
+            instruction,
+            swapOrders: swap_orders
+                .iter()
+                .map(|order| CaliberSwapOrder {
+                    swapperId: order.swapper_id,
+                    data: AlloyBytes::from(order.data.slice(..)),
+                    inputToken: order.input_token,
+                    outputToken: order.output_token,
+                    inputAmount: order.input_amount,
+                    minOutputAmount: order.min_output_amount,
+                })
+                .collect(),
+        }
+        .abi_encode(),
+    }
 }
 
 fn encode_makina_medici_v1(
@@ -222,6 +333,43 @@ struct SingleTxExec {
     op_fee: U256,
 }
 
+fn prepare_nitro_posting(
+    nitro: &crate::chain_rules::ArbitrumSimContext,
+    candidate: &mut CacheDB<SimBackendDb>,
+    bundle: &LoweredBundle,
+    tx_env: &mut TxEnv,
+    call: &ConcreteCall,
+) -> Result<U256, SimError> {
+    let envelope = encode_placeholder_eip1559_envelope(EnvelopeFeeInput {
+        chain_id: bundle.chain.chain_id().0,
+        nonce: tx_env.nonce,
+        gas_limit: bundle.gas_limit,
+        max_fee_per_gas: bundle.max_fee_per_gas,
+        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+        to: call.to,
+        value: call.value,
+        input: call.data.clone(),
+    });
+    let gas_price =
+        nitro.effective_gas_price(bundle.max_fee_per_gas, bundle.max_priority_fee_per_gas);
+    let (posting_gas, posting_fee) = nitro.posting_charge(&envelope, gas_price)?;
+    tx_env.gas_limit = tx_env.gas_limit.checked_sub(posting_gas).ok_or_else(|| {
+        SimError::InvalidTxEnv("Nitro posting gas exceeds the transaction limit".to_owned())
+    })?;
+    let account = candidate.load_account(bundle.sender)?;
+    account.info.balance = account
+        .info
+        .balance
+        .checked_sub(posting_fee)
+        .ok_or_else(|| {
+            SimError::InvalidTxEnv("sender cannot pay the Nitro posting fee".to_owned())
+        })?;
+    if !nitro.collects_tips() {
+        tx_env.gas_priority_fee = Some(0);
+    }
+    Ok(posting_fee)
+}
+
 fn execute_single_tx(
     chain_sim: &ChainSimulator,
     overlay: &CacheDB<SimBackendDb>,
@@ -230,7 +378,7 @@ fn execute_single_tx(
     tx_nonce: u64,
     max_call_frames: usize,
 ) -> Result<SingleTxExec, SimError> {
-    let tx_env = TxEnv::builder()
+    let mut tx_env = TxEnv::builder()
         .caller(bundle.sender)
         .kind(TxKind::Call(call.to))
         .value(call.value)
@@ -249,10 +397,17 @@ fn execute_single_tx(
     );
 
     match chain_sim {
-        ChainSimulator::EthereumMainnet(ctx) => {
+        ChainSimulator::EthereumMainnet(ctx)
+        | ChainSimulator::ArbitrumOne(crate::chain_rules::ArbitrumSimContext { l2: ctx, .. }) => {
             let env = ctx.build_evm_env();
+            let mut candidate = overlay.clone();
+            let l1_fee = if let ChainSimulator::ArbitrumOne(nitro) = chain_sim {
+                prepare_nitro_posting(nitro, &mut candidate, bundle, &mut tx_env, call)?
+            } else {
+                U256::ZERO
+            };
             let mut evm =
-                EthEvmFactory::default().create_evm_with_inspector(overlay.clone(), env, inspector);
+                EthEvmFactory::default().create_evm_with_inspector(candidate, env, inspector);
             let result_and_state = evm
                 .transact(tx_env)
                 .map_err(|e| SimError::EvmExecutionError(format!("Mainnet REVM error: {e}")))?;
@@ -262,11 +417,11 @@ fn execute_single_tx(
                 state: result_and_state.state,
                 hpm_insp,
                 al_insp,
-                l1_fee: U256::ZERO,
+                l1_fee,
                 op_fee: U256::ZERO,
             })
         }
-        ChainSimulator::BaseMainnet(ctx) => {
+        ChainSimulator::BaseMainnet(ctx) | ChainSimulator::Optimism(ctx) => {
             let env = ctx.build_evm_env();
             let mut evm = BaseEvmFactory::default().create_evm_with_inspector(
                 overlay.clone(),
@@ -277,7 +432,7 @@ fn execute_single_tx(
                 evm.ctx_mut().chain = l1_info.as_ref().clone();
             }
             let envelope = encode_placeholder_eip1559_envelope(EnvelopeFeeInput {
-                chain_id: Chain::Base.chain_id().0,
+                chain_id: chain_sim.chain().chain_id().0,
                 nonce: tx_nonce,
                 gas_limit: bundle.gas_limit,
                 max_fee_per_gas: bundle.max_fee_per_gas,
@@ -313,7 +468,15 @@ pub(super) fn execute_calls_on_overlay(
     bundle: &LoweredBundle,
     calls: &[ConcreteCall],
     max_call_frames: usize,
+    balance_range: Option<(&Range<usize>, &[TrackedBalanceQuery])>,
 ) -> Result<ExecutedBundle, SimError> {
+    if balance_range.is_some_and(|(range, _)| range.is_empty() || range.end > calls.len()) {
+        return Err(SimError::InvalidTxEnv(
+            "balance observation range must contain sealed transactions".to_owned(),
+        ));
+    }
+    let mut pre_range = None;
+    let mut tx_range_balances = None;
     let mut total_gas_used: u64 = 0;
     let mut total_l1_data_fee = U256::ZERO;
     let mut total_operator_fee = U256::ZERO;
@@ -325,7 +488,12 @@ pub(super) fn execute_calls_on_overlay(
     let mut storage_writes: u32 = 0;
     let mut merged_access_items = Vec::new();
 
-    for call in calls {
+    for (index, call) in calls.iter().enumerate() {
+        if let Some((range, queries)) = balance_range
+            && index == range.start
+        {
+            pre_range = Some(observe_erc20_balances(chain_sim, overlay, queries)?);
+        }
         let exec = execute_single_tx(
             chain_sim,
             overlay,
@@ -370,7 +538,15 @@ pub(super) fn execute_calls_on_overlay(
                 touched_accounts,
                 storage_writes,
                 access_list: AccessList(merged_access_items),
+                tx_range_balances: None,
             });
+        }
+        if let Some((range, queries)) = balance_range
+            && index.saturating_add(1) == range.end
+            && let Some(before) = pre_range.take()
+        {
+            let after = observe_erc20_balances(chain_sim, overlay, queries)?;
+            tx_range_balances = Some((before, after));
         }
     }
 
@@ -388,6 +564,7 @@ pub(super) fn execute_calls_on_overlay(
         touched_accounts,
         storage_writes,
         access_list: AccessList(merged_access_items),
+        tx_range_balances,
     })
 }
 
@@ -649,6 +826,28 @@ pub(super) fn inspect_multicall3_returns(
         }
     }
     failures
+}
+
+/// Observes token calls even when a VM discards the return slot.
+pub(super) fn inspect_silent_token_failures(
+    frames: &[CallFrame],
+) -> impl Iterator<Item = Multicall3SubcallFailure> + '_ {
+    frames.iter().enumerate().filter_map(|(call_index, frame)| {
+        let selector = extract_selector(frame.input.as_ref())?;
+        // NFT approvals and transfers share these selectors but return no bytes.
+        (frame.committed
+            && matches!(
+                selector,
+                ERC20_TRANSFER_SEL | ERC20_TRANSFER_FROM_SEL | ERC20_APPROVE_SEL
+            )
+            && frame.output.as_ref() == [0; 32])
+            .then(|| Multicall3SubcallFailure {
+                call_index,
+                target: frame.target,
+                selector: Some(selector),
+                reason: format!("ERC-20 call to {} silently returned false", frame.target),
+            })
+    })
 }
 
 fn accumulate_state_diff(

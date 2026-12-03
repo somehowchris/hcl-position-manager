@@ -12,6 +12,8 @@
 //!   and `MakinaXModule.sol` matching the exact same `IWeirollComponent.Instruction` verifier
 //!   preimage and module entrypoints.
 
+pub use crate::swap_batch::lower_swap_batch_to_makina;
+
 use alloy_primitives::{Address, B256, I256, U256, keccak256};
 use alloy_sol_types::{SolCall, SolValue, sol};
 use bytes::Bytes;
@@ -19,7 +21,10 @@ pub use hpm_domain::merkle::{
     compute_merkle_root_from_proof, hash_sorted_pair, verify_merkle_proof,
 };
 use hpm_domain::{DiagCode, MakinaDialect};
-use hpm_execution_ir::{BackendCapFlags, LoweredPayload, backend_capabilities};
+use hpm_execution_ir::{
+    BackendCapFlags, LoweredPayload, MakinaAccountingDispatch, MakinaCaliberDispatch,
+    MakinaCaliberEntrypoint, MakinaDispatchSwapOrder, backend_capabilities,
+};
 
 use crate::error::{LoweringError, LoweringWarning};
 use crate::spec::{
@@ -832,6 +837,7 @@ pub fn decode_makina_x_account_for_position_return(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "dispatches verified Caliber/MakinaX instruction into its exact Solidity entrypoint"
 )]
 fn encode_caliber_or_makinax_envelope(
@@ -848,7 +854,8 @@ fn encode_caliber_or_makinax_envelope(
     checked_bitmap: u128,
     merkle_proof: &[B256],
     expected_root: B256,
-) -> Result<Bytes, LoweringError> {
+    policy: &LoweringPolicy,
+) -> Result<(Bytes, Option<Box<MakinaCaliberDispatch>>), LoweringError> {
     if dispatch.expected_instruction_type() != instruction_type {
         return Err(LoweringError::InvalidCallSpec(format!(
             "Makina instruction_type {instruction_type:?} does not match dispatch {:?}",
@@ -872,29 +879,94 @@ fn encode_caliber_or_makinax_envelope(
         merkleProof: merkle_proof.to_vec(),
     };
 
-    match dispatch {
-        MakinaDispatchSpec::AccountForPosition => match dialect {
-            MakinaDialect::MakinaX => Ok(encode_makina_x_account_for_position_calldata(primary)),
-            MakinaDialect::MakinaCoreV2 | MakinaDialect::MediciV1 => {
-                Ok(encode_caliber_account_for_position_calldata(primary))
-            }
-        },
+    let (envelope, entrypoint) = match dispatch {
+        MakinaDispatchSpec::AccountForPosition => (
+            match dialect {
+                MakinaDialect::MakinaX => encode_makina_x_account_for_position_calldata(primary),
+                MakinaDialect::MakinaCoreV2 | MakinaDialect::MediciV1 => {
+                    encode_caliber_account_for_position_calldata(primary)
+                }
+            },
+            MakinaCaliberEntrypoint::AccountForPosition,
+        ),
         MakinaDispatchSpec::ManagePosition { paired_accounting } => {
-            let acct = if let Some(paired) = paired_accounting {
-                build_verified_paired_accounting(position_id, debt_kind, paired, expected_root)?
-            } else {
-                CaliberInstruction::default()
-            };
-            Ok(encode_caliber_manage_position_calldata(primary, acct))
+            let has_pair = paired_accounting.is_some();
+            let accounting = paired_accounting.as_ref().map_or_else(
+                || Ok(CaliberInstruction::default()),
+                |paired| {
+                    build_verified_paired_accounting(
+                        position_id,
+                        debt_kind,
+                        paired,
+                        expected_root,
+                        policy,
+                    )
+                },
+            )?;
+            let call = managePositionCall { mgmtInstruction: primary, acctInstruction: accounting };
+            let envelope = Bytes::from(call.abi_encode());
+            let paired_accounting = has_pair.then(|| {
+                let paired = call.acctInstruction;
+                Box::new(MakinaAccountingDispatch {
+                    group_id: paired.groupId,
+                    affected_tokens: paired.affectedTokens,
+                    position_tokens: paired.positionTokens,
+                    commands: paired.commands,
+                    state: paired.state.into_iter().map(|slot| slot.0).collect(),
+                    state_bitmap: paired.stateBitmap,
+                    merkle_proof: paired.merkleProof,
+                })
+            });
+            (
+                envelope,
+                MakinaCaliberEntrypoint::ManagePosition { paired_accounting },
+            )
         }
         MakinaDispatchSpec::Harvest { swap_orders } => {
-            Ok(encode_caliber_harvest_calldata(primary, swap_orders))
+            if swap_orders
+                .iter()
+                .any(|order| !order.input_amount.is_zero() && order.min_output_amount.is_zero())
+            {
+                return Err(LoweringError::PolicyViolation {
+                    code: DiagCode::E5005,
+                    detail: String::from(
+                        "Makina Harvest swap order with nonzero input requires a positive min_output_amount floor",
+                    ),
+                });
+            }
+            (
+                encode_caliber_harvest_calldata(primary, swap_orders),
+                MakinaCaliberEntrypoint::Harvest {
+                    swap_orders: swap_orders
+                        .iter()
+                        .map(|order| MakinaDispatchSwapOrder {
+                            swapper_id: order.swapper_id,
+                            data: order.data.slice(..),
+                            input_token: order.input_token,
+                            output_token: order.output_token,
+                            input_amount: order.input_amount,
+                            min_output_amount: order.min_output_amount,
+                        })
+                        .collect(),
+                },
+            )
         }
-        MakinaDispatchSpec::ManageFlashLoan { .. } => Err(LoweringError::InvalidCallSpec(
+        MakinaDispatchSpec::ManageFlashLoan { .. } => return Err(LoweringError::InvalidCallSpec(
             "manageFlashLoan cannot be dispatched as a standalone top-level transaction; invoke it inside an active flash-loan callback initiated by managePosition (M1)"
                 .to_owned(),
         )),
-    }
+    };
+    Ok((
+        envelope,
+        Some(Box::new(MakinaCaliberDispatch {
+            position_id,
+            is_debt: matches!(debt_kind, DebtPositionKind::Debt),
+            group_id,
+            affected_tokens: affected_tokens.to_vec(),
+            position_tokens: position_tokens.to_vec(),
+            entrypoint,
+        })),
+    ))
 }
 
 fn build_verified_paired_accounting(
@@ -902,7 +974,29 @@ fn build_verified_paired_accounting(
     debt_kind: DebtPositionKind,
     paired: &MakinaPairedAccounting,
     expected_root: B256,
+    policy: &LoweringPolicy,
 ) -> Result<CaliberInstruction, LoweringError> {
+    crate::weiroll::validate_weiroll_program_for_dialect(
+        &paired.commands,
+        &paired.state,
+        WeirollDialect::MakinaVerifiedVm,
+        policy,
+    )?;
+    let mut cmd_iter = paired.commands.iter().copied();
+    while let Some(word) = cmd_iter.next() {
+        let decoded = crate::weiroll::decode_weiroll_command_word(word);
+        if decoded.call_kind != crate::spec::CallKind::StaticCall {
+            return Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: String::from(
+                    "FC-03 violation: Makina paired accounting commands must be read-only StaticCall",
+                ),
+            });
+        }
+        if decoded.is_extended() {
+            let _ = cmd_iter.next();
+        }
+    }
     let acct_leaf = compute_makina_core_v2_leaf(
         position_id,
         debt_kind,
@@ -960,20 +1054,40 @@ pub(crate) fn lower_makina(
     dialect: MakinaDialect,
     policy: &LoweringPolicy,
 ) -> Result<(LoweredPayload, Bytes, Vec<LoweringWarning>), LoweringError> {
-    let ctx: &MakinaContext = request.makina.as_ref().ok_or_else(|| {
-        LoweringError::InvalidCallSpec(
-            "ExecutionTarget::Makina requires LoweringRequest::makina context".to_owned(),
-        )
-    })?;
+    let ctx = require_makina_authorization(request)?;
+    validate_makina_capabilities_and_value(request, calls, dialect)?;
+    encode_makina_program(calls, dialect, ctx, policy)
+}
 
+pub(crate) fn require_makina_authorization(
+    request: &LoweringRequest,
+) -> Result<&MakinaContext, LoweringError> {
+    request
+        .makina
+        .as_ref()
+        .filter(|context| !context.expected_root.is_zero())
+        .ok_or(LoweringError::MakinaAuthorizationMissing {
+            code: DiagCode::E5015,
+        })
+}
+
+pub(crate) fn encode_makina_program(
+    calls: &[crate::spec::LoweringCall],
+    dialect: MakinaDialect,
+    ctx: &MakinaContext,
+    policy: &LoweringPolicy,
+) -> Result<(LoweredPayload, Bytes, Vec<LoweringWarning>), LoweringError> {
+    if ctx.expected_root.is_zero() {
+        return Err(LoweringError::MakinaAuthorizationMissing {
+            code: DiagCode::E5015,
+        });
+    }
     if ctx.metadata.dialect() != dialect {
         return Err(LoweringError::InvalidCallSpec(format!(
             "Makina dialect mismatch: target={dialect:?}, metadata={:?}",
             ctx.metadata.dialect()
         )));
     }
-
-    validate_makina_capabilities_and_value(request, calls, dialect)?;
 
     let encoded =
         compile_weiroll_program_for_dialect(calls, WeirollDialect::MakinaVerifiedVm, policy)?;
@@ -994,12 +1108,15 @@ pub(crate) fn lower_makina(
         });
     }
 
-    let envelope = match &ctx.metadata {
-        MakinaInstructionMetadata::MediciV1 => encode_medici_v1_calldata(
-            &encoded.commands,
-            &encoded.state,
-            checked_bitmap,
-            &ctx.merkle_proof,
+    let (envelope, dispatch) = match &ctx.metadata {
+        MakinaInstructionMetadata::MediciV1 => (
+            encode_medici_v1_calldata(
+                &encoded.commands,
+                &encoded.state,
+                checked_bitmap,
+                &ctx.merkle_proof,
+            ),
+            None,
         ),
         MakinaInstructionMetadata::MakinaCoreV2 {
             position_id,
@@ -1037,6 +1154,7 @@ pub(crate) fn lower_makina(
             checked_bitmap,
             &ctx.merkle_proof,
             ctx.expected_root,
+            policy,
         )?,
     };
 
@@ -1048,6 +1166,7 @@ pub(crate) fn lower_makina(
         merkle_leaf,
         merkle_proof: ctx.merkle_proof.clone(),
         expected_root: ctx.expected_root,
+        dispatch,
     };
 
     Ok((payload, envelope, Vec::new()))

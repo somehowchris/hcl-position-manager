@@ -22,17 +22,16 @@ use bytes::Bytes;
 use hashbrown::HashMap;
 use hpm_domain::Chain;
 use hpm_pool_state::{
-    AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, ClmmDelta, ClmmSoA,
-    JournalGeneration, PoolBitmaps, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator, PoolSnapshot,
-    RangeU32, ReversibleBlockDelta, TickWordCoverage, TokenId, TokenMeta, U256Bytes, UniV2Delta,
-    VaultPauseState, apply_forward_delta,
+    AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BalancerFlavor, BlockHeaderRecord, ClmmDelta,
+    ClmmSoA, JournalGeneration, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
+    PoolLocator, PoolSnapshot, RangeU32, ReversibleBlockDelta, TickWordCoverage, TokenId,
+    TokenMeta, U256Bytes, UniV2Delta, VaultPauseState, apply_forward_delta,
 };
 use hpm_protocols::abi::{
     erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_cl as solidly_cl_abi,
     solidly_v2 as solidly_v2_abi, tier2 as tier2_abi, uniswap_v2 as uni_v2_abi,
     uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi,
 };
-use hpm_protocols::discovery::factories_for_chain;
 use hpm_registry::ContractRegistry;
 use hpm_rpc::{
     DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, LogScanRequest, MulticallFailurePolicy,
@@ -44,19 +43,68 @@ use crate::error::IndexerError;
 use crate::hydration::{
     BalancerVaultBinding, BytecodeCheckPolicy, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, HubTokenClass,
     HydrationConfig, HydrationRequest, HydrationStrictness, PoolSeed, TickHydrationMode, TokenSeed,
-    compute_erc4626_max_redeem, compute_univ4_pool_id, hydrate_pool_snapshot_with,
-    tick_to_word_pos,
+    compute_erc4626_max_redeem, compute_univ4_pool_id, hydrate_pool_snapshot_with_store,
+    refresh_extended_pools, tick_to_word_pos,
 };
 use crate::pool_discovery::{
-    TokenCachePolicy, collect_seed_tokens, is_canonical_hub_token,
-    probe_factory_creations_to_seeds, reconstruct_seed_ref, resolve_chain_pendle_router,
-    resolve_chain_univ4_state_view, resolve_discovered_tokens,
+    PoolDiscoveryReport, TokenCachePolicy, collect_seed_tokens, composed_venues_for_chain,
+    is_canonical_hub_token, probe_factory_creations_to_seeds, reconstruct_seed_ref,
+    resolve_chain_pendle_router, resolve_chain_univ4_state_view, resolve_discovered_tokens,
 };
 use crate::store::{
-    AeroV2AuxDelta, BalancerAuxDelta, ClmmTickNetAuxDelta, CurveNgAuxDelta, Erc4626AuxDelta,
-    IndexerStore, PendleAuxDelta, PersistedDiscoveredPool, PersistedFactoryCreation,
-    ReversibleAuxiliaryDelta, StructuralSnapshotSwap,
+    AeroV2AuxDelta, BalancerAuxDelta, BalancerAuxParameters, ClmmTickNetAuxDelta, CurveNgAuxDelta,
+    Erc4626AuxDelta, IndexerStore, PendleAuxDelta, PersistedDiscoveredPool,
+    PersistedFactoryCreation, ReversibleAuxiliaryDelta, StructuralSnapshotSwap,
 };
+
+/// Hydrates pair-discovered pools absent from the caller's pinned snapshot.
+///
+/// # Errors
+///
+/// Returns an error if the snapshots disagree on their block pin or hydration fails.
+pub async fn hydrate_discovered_route_pools(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    registry: &ContractRegistry,
+    store: Option<&IndexerStore>,
+    snapshot: &mut PoolSnapshot,
+    report: PoolDiscoveryReport,
+) -> Result<(), IndexerError> {
+    if snapshot.header.chain_id != header.chain.chain_id().0
+        || snapshot.header.block_number != header.block_number
+        || snapshot.header.block_hash.to_b256() != header.block_hash
+        || report.chain != header.chain
+        || report.scanned_to_block != header.block_number
+    {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "pair discovery and snapshot must be pinned to the same block",
+        )));
+    }
+    let mut pools = Vec::new();
+    for seed in report.pools {
+        if !is_seed_already_indexed(snapshot, &seed)? {
+            pools.push(seed);
+        }
+    }
+    if pools.is_empty() {
+        return Ok(());
+    }
+    let request = HydrationRequest {
+        config: HydrationConfig::new(header.chain),
+        strictness: HydrationStrictness::FailClosed,
+        tokens: &report.tokens,
+        pools: &pools,
+        fee_caps: &report.fee_caps,
+        registry: Some(registry),
+    };
+    let result =
+        hydrate_pool_snapshot_with_store(client, header, &request, store, Some(&report.venue_meta))
+            .await?;
+    let addition = Arc::try_unwrap(result.snapshot).map_err(|_| {
+        IndexerError::InvalidInput(Cow::Borrowed("new pair snapshot is unexpectedly shared"))
+    })?;
+    merge_hydrated_pools_into_snapshot(snapshot, addition)
+}
 
 /// Default maximum reorg rollback search depth (`SPEC-06 §3.5`: 128 unfinalized blocks).
 pub const DEFAULT_MAX_REORG_DEPTH: u64 = 128;
@@ -123,7 +171,7 @@ pub struct DeltaSyncReport {
     /// Number of CLMM (`UniV3`/`AeroCL`/`UniV4`) reversible updates recorded.
     pub clmm_updates: usize,
     /// Number of reversible auxiliary pool updates applied (`AeroV2`, `CurveNg`, `Balancer`,
-    /// `Pendle`, `Erc4626`, CLMM tick-net diffs).
+    /// `Pendle`, `Erc4626`, CLMM tick-net diffs, and pinned native pool refreshes).
     pub auxiliary_pool_updates: usize,
     /// Factory pool-creation events observed across synced blocks (also persisted in `IndexerStore`
     /// and automatically pruned on reorg rollback).
@@ -146,10 +194,14 @@ pub fn factory_creation_topic0s() -> Vec<B256> {
         uni_v3_abi::PoolCreated::SIGNATURE_HASH,
         solidly_cl_abi::PoolCreated::SIGNATURE_HASH,
         uni_v4_abi::Initialize::SIGNATURE_HASH,
+        crate::abi_ext::singleton_ext::infinity_cl::Initialize::SIGNATURE_HASH,
+        crate::abi_ext::singleton_ext::infinity_bin::Initialize::SIGNATURE_HASH,
+        crate::abi_ext::algebra_ext::Pool::SIGNATURE_HASH,
         tier2_abi::PlainPoolDeployed::SIGNATURE_HASH,
         curve_ng_ext::MetaPoolDeployed::SIGNATURE_HASH,
         balancer_ext::PoolRegistered::SIGNATURE_HASH,
         balancer_ext::PoolInitialized::SIGNATURE_HASH,
+        balancer_ext::LOG_NEW_POOL::SIGNATURE_HASH,
         pendle_abi::CreateNewMarket::SIGNATURE_HASH,
     ]
 }
@@ -213,6 +265,8 @@ pub struct DeltaSyncEngine<'a> {
     watched_factories: Vec<WatchedFactory>,
     state_view_addr: Option<Address>,
     pendle_router_addr: Option<Address>,
+    verified_venues: Vec<crate::pool_discovery::ComposedDiscoveryVenue>,
+    allowlisted_v4_hooks: Vec<Address>,
 }
 
 impl<'a> DeltaSyncEngine<'a> {
@@ -230,6 +284,8 @@ impl<'a> DeltaSyncEngine<'a> {
             watched_factories: Vec::new(),
             state_view_addr: None,
             pendle_router_addr: None,
+            verified_venues: Vec::new(),
+            allowlisted_v4_hooks: Vec::new(),
         }
     }
 
@@ -242,21 +298,29 @@ impl<'a> DeltaSyncEngine<'a> {
         self
     }
 
+    /// Sets the explicit allowlist used when admitting newly initialized Uniswap v4 pools.
+    #[must_use]
+    pub fn with_v4_hook_allowlist(mut self, hooks: Vec<Address>) -> Self {
+        self.allowlisted_v4_hooks = hooks;
+        self
+    }
+
     /// Populates watched factories (and chain `StateView` / Pendle router addresses for live
-    /// incremental hydration) automatically from `contracts/manifest.toml` via
-    /// [`factories_for_chain`].
+    /// incremental hydration) from manifest and verified AMM deployments via
+    /// [`composed_venues_for_chain`].
     #[must_use]
     pub fn with_registry_factories(mut self, registry: &ContractRegistry, chain: Chain) -> Self {
-        let factories = factories_for_chain(registry, chain)
+        self.verified_venues = composed_venues_for_chain(registry, chain);
+        let mut factories = BTreeMap::new();
+        for venue in &self.verified_venues {
+            factories
+                .entry(venue.factory_or_vault)
+                .or_insert(venue.pool_kind);
+        }
+        self.watched_factories = factories
             .into_iter()
-            .filter_map(|f| {
-                f.pool_kind.map(|pool_kind| WatchedFactory {
-                    address: f.address,
-                    pool_kind,
-                })
-            })
+            .map(|(address, pool_kind)| WatchedFactory { address, pool_kind })
             .collect();
-        self.watched_factories = factories;
         self.state_view_addr = resolve_chain_univ4_state_view(registry, chain);
         self.pendle_router_addr = resolve_chain_pendle_router(registry, chain);
         self
@@ -284,6 +348,10 @@ impl<'a> DeltaSyncEngine<'a> {
     ///
     /// Returns [`IndexerError`] on missing baseline snapshot, transport failure, deep reorg, or
     /// journal/snapshot integrity violation.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps the canonical block and factory watch lifecycle together"
+    )]
     pub async fn sync_to_block(
         &self,
         chain: Chain,
@@ -326,9 +394,13 @@ impl<'a> DeltaSyncEngine<'a> {
             });
         }
 
-        // Build lookup indices over all 9 indexed pool families + watched factories for O(1) log dispatch.
-        let mut lookup =
-            PoolAddressLookup::from_snapshot(&working, self.store, chain, &self.watched_factories)?;
+        let factory_watch = self.factory_watch(chain, &working).await?;
+        let mut lookup = PoolAddressLookup::from_snapshot(
+            &working,
+            self.store,
+            chain,
+            &factory_watch.factories,
+        )?;
 
         // Pin canonical contiguous headers FIRST, fetch logs AFTER, and verify canonicality
         // + exact log blockHash parity before applying a single block (`M9`).
@@ -357,7 +429,14 @@ impl<'a> DeltaSyncEngine<'a> {
                 .map_or(&[][..], Vec::as_slice);
             let block_log_count = block_logs.len();
             let (counts, block_creations, new_watch_addrs, snap_path) = self
-                .apply_and_journal_single_block(chain, &mut working, &lookup, hdr, block_logs)
+                .apply_and_journal_single_block(
+                    chain,
+                    &mut working,
+                    &lookup,
+                    hdr,
+                    block_logs,
+                    &factory_watch,
+                )
                 .await?;
             blocks_applied = blocks_applied.saturating_add(1);
             logs_processed = logs_processed.saturating_add(block_log_count);
@@ -374,7 +453,7 @@ impl<'a> DeltaSyncEngine<'a> {
                     &working,
                     self.store,
                     chain,
-                    &self.watched_factories,
+                    &factory_watch.factories,
                 )?;
                 if let Some(remaining_headers) = headers.get(idx.saturating_add(1)..)
                     && !remaining_headers.is_empty()
@@ -405,6 +484,46 @@ impl<'a> DeltaSyncEngine<'a> {
             published_snapshot_path: last_snapshot_path,
             snapshot: published_arc,
         })
+    }
+
+    async fn factory_watch(
+        &self,
+        chain: Chain,
+        snapshot: &PoolSnapshot,
+    ) -> Result<FactoryWatch, IndexerError> {
+        let mut venues = Vec::from(self.verified_venues.as_slice());
+        let mut factories: BTreeMap<_, _> = self
+            .watched_factories
+            .iter()
+            .map(|watch| (watch.address, watch.pool_kind))
+            .collect();
+        if !venues.is_empty() {
+            let header = SnapshotHeader {
+                chain,
+                block_number: snapshot.header.block_number,
+                block_hash: snapshot.header.block_hash.to_b256(),
+                parent_hash: snapshot.header.parent_hash.to_b256(),
+                state_root: snapshot.header.state_root.to_b256(),
+                timestamp: snapshot.header.timestamp,
+                base_fee_per_gas: 0,
+                excess_blob_gas: None,
+                prevrandao: None,
+            };
+            let registered = venues.len();
+            crate::pool_discovery::expand_dynamic_registries(self.client, &header, &mut venues)
+                .await?;
+            crate::pool_discovery::record_registry_parents(self.store, &header, &venues)?;
+            for venue in venues.iter().skip(registered) {
+                factories
+                    .entry(venue.factory_or_vault)
+                    .or_insert(venue.pool_kind);
+            }
+        }
+        let factories = factories
+            .into_iter()
+            .map(|(address, pool_kind)| WatchedFactory { address, pool_kind })
+            .collect();
+        Ok(FactoryWatch { factories, venues })
     }
 
     async fn fetch_verified_headers_and_logs(
@@ -557,6 +676,7 @@ impl<'a> DeltaSyncEngine<'a> {
             curve_ng_deltas: Vec::new(),
             balancer_deltas: Vec::new(),
             pendle_deltas: Vec::new(),
+            extended_pool_deltas: Vec::new(),
             structural_swap: None,
         };
         self.store.append_block_delta_atomic(
@@ -708,6 +828,7 @@ impl<'a> DeltaSyncEngine<'a> {
         lookup: &PoolAddressLookup,
         header: &SnapshotHeader,
         logs: &[Log],
+        factory_watch: &FactoryWatch,
     ) -> Result<
         (
             BlockApplyCounts,
@@ -740,10 +861,34 @@ impl<'a> DeltaSyncEngine<'a> {
         self.refresh_non_log_pools_pinned(chain, working, header, &mut aux_delta)
             .await?;
 
+        aux_delta
+            .extended_pool_deltas
+            .extend(refresh_extended_pools(self.client, header, working, self.store).await?);
+        aux_delta.extended_pool_deltas.extend(
+            crate::hydration::refresh::refresh_v4_fees(
+                self.client,
+                header,
+                working,
+                self.store,
+                self.state_view_addr,
+            )
+            .await?,
+        );
+
+        aux_delta.extended_pool_deltas.extend(
+            crate::hydration::refresh::refresh_solidly_fees(self.client, header, working).await?,
+        );
+
         let aux_count = aux_delta.total_updates();
         let counts = BlockApplyCounts {
             uni_v2: delta.uni_v2_deltas.len(),
-            clmm: delta.clmm_deltas.len(),
+            clmm: delta.clmm_deltas.len().saturating_add(
+                aux_delta
+                    .extended_pool_deltas
+                    .iter()
+                    .filter(|delta| delta.is_native_clmm())
+                    .count(),
+            ),
             auxiliary: aux_count,
         };
 
@@ -764,8 +909,14 @@ impl<'a> DeltaSyncEngine<'a> {
         let live_hyd = if factory_creations.is_empty() {
             LiveFactoryHydrationResult::default()
         } else {
-            self.hydrate_and_merge_factory_creations(chain, working, header, &factory_creations)
-                .await?
+            self.hydrate_and_merge_factory_creations(
+                chain,
+                working,
+                header,
+                &factory_creations,
+                &factory_watch.venues,
+            )
+            .await?
         };
 
         let hdr_record = BlockHeaderRecord {
@@ -812,6 +963,7 @@ impl<'a> DeltaSyncEngine<'a> {
                 curve_ng_deltas: Vec::new(),
                 balancer_deltas: Vec::new(),
                 pendle_deltas: Vec::new(),
+                extended_pool_deltas: Vec::new(),
                 structural_swap: Some(StructuralSnapshotSwap {
                     pre_block_snapshot_rkyv: pre_bytes,
                     post_block_snapshot_rkyv: post_bytes,
@@ -829,6 +981,7 @@ impl<'a> DeltaSyncEngine<'a> {
             working,
             header.block_number,
             &live_hyd.unhydrated_factories,
+            &factory_watch.factories,
         )?;
         let snap_path = self.store.write_snapshot_files(chain, working)?;
         let _ = self.store.cache_block_header(header);
@@ -916,6 +1069,7 @@ impl<'a> DeltaSyncEngine<'a> {
         working: &mut PoolSnapshot,
         header: &SnapshotHeader,
         factory_creations: &[PersistedFactoryCreation],
+        venues: &[crate::pool_discovery::ComposedDiscoveryVenue],
     ) -> Result<LiveFactoryHydrationResult, IndexerError> {
         let mut out = LiveFactoryHydrationResult::default();
         let pendle_router = self
@@ -929,6 +1083,8 @@ impl<'a> DeltaSyncEngine<'a> {
             self.state_view_addr,
             pendle_router,
             DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
+            venues,
+            &self.allowlisted_v4_hooks,
         )
         .await?;
 
@@ -992,9 +1148,30 @@ impl<'a> DeltaSyncEngine<'a> {
             }
 
             let mut fee_caps: BTreeMap<Address, u32> = BTreeMap::new();
+            let mut venue_provenance = BTreeMap::new();
             for (rec, seed) in candidate_records.iter().zip(candidate_seeds.iter()) {
                 if let Some(cap_addr) = seed.fee_cap_address() {
                     fee_caps.insert(cap_addr, rec.fee_cap_ppm);
+                    let factory = rec.factory_address.to_address();
+                    if let Some(meta) = venues
+                        .iter()
+                        .filter(|venue| venue.chain == chain && venue.factory_or_vault == factory)
+                        .find_map(|venue| {
+                            crate::pool_discovery::discovery_meta(venue, seed.kind_tag())
+                        })
+                        .or_else(|| {
+                            hpm_protocols::amm_registry::venues_for_pool_kind(
+                                chain,
+                                seed.kind_tag(),
+                            )
+                            .find(|venue| venue.factory_or_vault == factory)
+                            .map(
+                                hpm_protocols::amm_registry::AmmVenueDescriptor::to_pool_venue_meta,
+                            )
+                        })
+                    {
+                        venue_provenance.insert(cap_addr, meta);
+                    }
                 }
             }
 
@@ -1011,7 +1188,15 @@ impl<'a> DeltaSyncEngine<'a> {
                 fee_caps: &fee_caps,
                 registry: None,
             };
-            let hyd_report = hydrate_pool_snapshot_with(self.client, header, &req).await?;
+            let overrides = (!working.venue_meta.is_empty()).then_some(&venue_provenance);
+            let hyd_report = hydrate_pool_snapshot_with_store(
+                self.client,
+                header,
+                &req,
+                Some(self.store),
+                overrides,
+            )
+            .await?;
             if hyd_report.hydrated_pools > 0 {
                 let addition = Arc::try_unwrap(hyd_report.snapshot).map_err(|_| {
                     IndexerError::InvalidInput(Cow::Borrowed(
@@ -1078,12 +1263,13 @@ impl<'a> DeltaSyncEngine<'a> {
         working: &PoolSnapshot,
         block_number: u64,
         unhydrated_in_block: &BTreeSet<Address>,
+        watched_factories: &[WatchedFactory],
     ) -> Result<(), IndexerError> {
-        if self.watched_factories.is_empty() {
+        if watched_factories.is_empty() {
             return Ok(());
         }
         let persisted_creations = self.store.load_factory_creations(chain)?;
-        for wf in &self.watched_factories {
+        for wf in watched_factories {
             if unhydrated_in_block.contains(&wf.address) {
                 continue;
             }
@@ -1117,7 +1303,7 @@ impl<'a> DeltaSyncEngine<'a> {
         chain: Chain,
         working: &PoolSnapshot,
         header: &SnapshotHeader,
-    ) -> Result<Vec<BalancerVaultBinding>, IndexerError> {
+    ) -> Result<Vec<Option<BalancerVaultBinding>>, IndexerError> {
         let count = working.balancer.pool_ids.len();
         if count == 0 {
             return Ok(Vec::new());
@@ -1128,7 +1314,9 @@ impl<'a> DeltaSyncEngine<'a> {
         let mut discovery_reqs = Vec::new();
         for (row, addr_bytes) in working.balancer.addresses.iter().enumerate() {
             let pool_addr = addr_bytes.to_address();
-            if let Some(binding) = self.store.get_balancer_vault_binding(chain, pool_addr)? {
+            if working.balancer.flavor.get(row) == Some(&BalancerFlavor::CowBPool) {
+                bindings.push(None);
+            } else if let Some(binding) = self.store.get_balancer_vault_binding(chain, pool_addr)? {
                 bindings.push(Some(binding));
             } else {
                 bindings.push(None);
@@ -1189,14 +1377,7 @@ impl<'a> DeltaSyncEngine<'a> {
             }
         }
 
-        bindings
-            .into_iter()
-            .map(|b| {
-                b.ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                    "unresolved Balancer vault binding during delta refresh",
-                )))
-            })
-            .collect()
+        Ok(bindings)
     }
 
     #[expect(
@@ -1269,6 +1450,8 @@ impl<'a> DeltaSyncEngine<'a> {
                 curve_ng_ext::offpeg_fee_multiplierCall {}.abi_encode(),
             ));
             reqs.push(mc_allow(addr, curve_ng_ext::admin_feeCall {}.abi_encode()));
+            crate::hydration::append_curve_legacy_probes(addr, &mut reqs);
+            crate::hydration::append_curve_signed_balances(addr, n, &mut reqs);
             curve_spans.push((row, n, start, reqs.len()));
         }
 
@@ -1280,6 +1463,7 @@ impl<'a> DeltaSyncEngine<'a> {
             .zip(bal_bindings.iter())
             .enumerate()
         {
+            let Some(binding) = binding else { continue };
             let addr = addr_bytes.to_address();
             let start = reqs.len();
             match binding {
@@ -1316,6 +1500,12 @@ impl<'a> DeltaSyncEngine<'a> {
                 addr,
                 balancer_ext::getAmplificationParameterCall {}.abi_encode(),
             ));
+            if let BalancerVaultBinding::V3 { vault } = binding {
+                reqs.push(mc_allow(
+                    vault,
+                    balancer_ext::getHooksConfigCall { pool: addr }.abi_encode(),
+                ));
+            }
             bal_spans.push((row, binding, start, reqs.len()));
         }
 
@@ -1369,6 +1559,9 @@ impl<'a> DeltaSyncEngine<'a> {
             .zip(working.erc4626.asset_token.iter())
             .enumerate()
         {
+            if working.erc4626.mode_at(row) != Some(hpm_pool_state::WrapperMode::Standard4626) {
+                continue;
+            }
             let vault = vault_bytes.to_address();
             let asset_idx = usize::try_from(asset_tid.0)
                 .map_err(|_| IndexerError::Overflow("erc4626 asset tid"))?;
@@ -1397,6 +1590,21 @@ impl<'a> DeltaSyncEngine<'a> {
                 asset_addr,
                 erc20_abi::balanceOfCall { account: vault }.abi_encode(),
             ));
+            let asset_decimals = working
+                .token_meta(asset_tid)
+                .map_or(18, |meta| meta.decimals);
+            let share_decimals = working
+                .erc4626
+                .share_token
+                .get(row)
+                .and_then(|&id| working.token_meta(id))
+                .map_or(18, |meta| meta.decimals);
+            crate::hydration::native::append_vault_spread_calls(
+                vault,
+                asset_decimals,
+                share_decimals,
+                &mut reqs,
+            );
             erc4626_spans.push((row, start, reqs.len()));
         }
 
@@ -1407,6 +1615,24 @@ impl<'a> DeltaSyncEngine<'a> {
             )));
         }
 
+        let curve_metadata = crate::hydration::curve::read_curve_metadata(
+            self.client,
+            header,
+            working
+                .curve_ng
+                .pool_ids
+                .iter()
+                .zip(&working.curve_ng.addresses)
+                .map(|(&pool, address)| {
+                    (
+                        address.to_address(),
+                        working
+                            .venue_meta(pool)
+                            .map(|meta| meta.venue_anchor.to_address()),
+                    )
+                }),
+        )
+        .await?;
         for (row, n, start, end) in curve_spans {
             let slice =
                 results
@@ -1414,10 +1640,32 @@ impl<'a> DeltaSyncEngine<'a> {
                     .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
                         "CurveNg refresh slice out of bounds",
                     )))?;
-            if let Some(d) = decode_curve_ng_refresh_delta(working, row, n, slice)? {
+            let pool = *working
+                .curve_ng
+                .pool_ids
+                .get(row)
+                .ok_or(IndexerError::Overflow("Curve row"))?;
+            let address = working
+                .curve_ng
+                .addresses
+                .get(row)
+                .ok_or(IndexerError::Overflow("Curve address row"))?
+                .to_address();
+            let meta = curve_metadata.get(&address);
+            let base_price = meta
+                .map(|meta| meta.base_virtual_price)
+                .filter(|price| !price.is_zero());
+            if let Some(d) = decode_curve_ng_refresh_delta(working, row, n, slice, base_price)? {
                 aux_delta.curve_ng_deltas.push(d);
             }
+            if let Some(delta) =
+                crate::hydration::refresh::curve_metadata_delta(working, pool, meta)?
+            {
+                aux_delta.extended_pool_deltas.push(delta);
+            }
         }
+        let surge_configs =
+            refresh_balancer_surge(self.client, header, working, &bal_spans, &results).await?;
         for (row, binding, start, end) in bal_spans {
             let slice =
                 results
@@ -1425,7 +1673,13 @@ impl<'a> DeltaSyncEngine<'a> {
                     .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
                         "Balancer refresh slice out of bounds",
                     )))?;
-            if let Some(d) = decode_balancer_refresh_delta(working, row, binding, slice)? {
+            if let Some(d) = decode_balancer_refresh_delta(
+                working,
+                row,
+                binding,
+                slice,
+                surge_configs.get(&row).copied(),
+            )? {
                 aux_delta.balancer_deltas.push(d);
             }
         }
@@ -1447,7 +1701,36 @@ impl<'a> DeltaSyncEngine<'a> {
                     .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
                         "ERC4626 refresh slice out of bounds",
                     )))?;
-            if let Some(d) = decode_erc4626_refresh_delta(working, row, slice)? {
+            let state = decode_erc4626_refresh_delta(working, row, slice)?;
+            let pool = *working
+                .erc4626
+                .pool_ids
+                .get(row)
+                .ok_or(IndexerError::Overflow("ERC4626 refresh row"))?;
+            let liquid = state.as_ref().map_or_else(
+                || {
+                    [
+                        working.erc4626.max_deposit.get(row),
+                        working.erc4626.max_redeem.get(row),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|value| !value.to_u256().is_zero())
+                },
+                |state| {
+                    !state.next_max_deposit.to_u256().is_zero()
+                        || !state.next_max_redeem.to_u256().is_zero()
+                },
+            );
+            if let Some(delta) = crate::hydration::refresh::vault_spread_delta(
+                working,
+                pool,
+                slice.get(4..).unwrap_or_default(),
+                liquid,
+            )? {
+                aux_delta.extended_pool_deltas.push(delta);
+            }
+            if let Some(d) = state {
                 aux_delta.erc4626_deltas.push(d);
             }
         }
@@ -1491,6 +1774,7 @@ fn decode_curve_ng_refresh_delta(
     row: usize,
     n: usize,
     results: &[MulticallResult],
+    base_price: Option<U256>,
 ) -> Result<Option<CurveNgAuxDelta>, IndexerError> {
     let row_u32 = u32::try_from(row).map_err(|_| IndexerError::Overflow("curve row u32"))?;
     let range = working
@@ -1565,39 +1849,102 @@ fn decode_curve_ng_refresh_delta(
 
     let mut next_balances = Vec::with_capacity(n);
     for idx in 0..n {
-        let raw = require_refresh_ok(results, idx, "CurveNg.balances")?;
+        let raw = require_refresh_ok(results, idx, "Curve.balances(uint256)")
+            .or_else(|_| require_refresh_ok(results, n + 12 + idx, "Curve.balances(int128)"))?;
         let bal = curve_ng_ext::balancesCall::abi_decode_returns(raw).map_err(|e| {
             IndexerError::InvalidInput(Cow::Owned(format!("CurveNg.balances decode: {e}")))
         })?;
         next_balances.push(U256Bytes::from(bal));
     }
-    let rates_raw = require_refresh_ok(results, n, "CurveNg.stored_rates")?;
-    let rates_u256 =
-        curve_ng_ext::stored_ratesCall::abi_decode_returns(rates_raw).map_err(|e| {
-            IndexerError::InvalidInput(Cow::Owned(format!("CurveNg.stored_rates decode: {e}")))
-        })?;
-    if rates_u256.len() != n {
-        return Err(IndexerError::InvalidInput(Cow::Borrowed(
-            "CurveNg.stored_rates length mismatch on refresh",
-        )));
-    }
-    let next_stored_rates: Vec<U256Bytes> = rates_u256.into_iter().map(U256Bytes::from).collect();
-
     let decode_u64_slot = |offset: usize, name: &'static str| -> Result<u64, IndexerError> {
         let raw = require_refresh_ok(results, n.saturating_add(offset), name)?;
         let val = curve_ng_ext::feeCall::abi_decode_returns(raw)
             .map_err(|e| IndexerError::InvalidInput(Cow::Owned(format!("{name} decode: {e}"))))?;
         u64::try_from(val).map_err(|_| IndexerError::Overflow(name))
     };
-    let next_params = [
-        decode_u64_slot(1, "CurveNg.initial_A")?,
-        decode_u64_slot(2, "CurveNg.future_A")?,
-        decode_u64_slot(3, "CurveNg.initial_A_time")?,
-        decode_u64_slot(4, "CurveNg.future_A_time")?,
-        decode_u64_slot(5, "CurveNg.fee")?,
-        decode_u64_slot(6, "CurveNg.offpeg_fee_multiplier")?,
-        decode_u64_slot(7, "CurveNg.admin_fee")?,
-    ];
+    let (next_stored_rates, next_params) = if results.get(n).is_none_or(|result| !result.succeeded)
+    {
+        let precision = working
+            .curve_ng
+            .a_precision_at(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "missing Curve v1 A precision",
+            )))?;
+        let a = decode_u64_slot(8, "CurveV1.A")?;
+        let precise_a = if precision == 100 {
+            let precise = decode_u64_slot(9, "CurveV1.A_precise")?;
+            if precise / precision != a {
+                return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                    "inconsistent Curve v1 amplification",
+                )));
+            }
+            precise
+        } else {
+            a
+        };
+        let virtual_price = curve_ng_ext::get_virtual_priceCall::abi_decode_returns(
+            require_refresh_ok(results, n + 10, "CurveV1.get_virtual_price")?,
+        )
+        .map_err(|e| {
+            IndexerError::InvalidInput(Cow::Owned(format!("Curve v1 virtual price decode: {e}")))
+        })?;
+        if virtual_price.is_zero() {
+            return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                "zero Curve v1 virtual price",
+            )));
+        }
+        (
+            Vec::from(prev_stored_rates.as_slice()),
+            [
+                precise_a,
+                precise_a,
+                0,
+                0,
+                decode_u64_slot(5, "CurveV1.fee")?,
+                0,
+                decode_u64_slot(7, "CurveV1.admin_fee")?,
+            ],
+        )
+    } else {
+        let rates_raw = require_refresh_ok(results, n, "CurveNg.stored_rates")?;
+        let rates_u256 =
+            curve_ng_ext::stored_ratesCall::abi_decode_returns(rates_raw).map_err(|e| {
+                IndexerError::InvalidInput(Cow::Owned(format!("CurveNg.stored_rates decode: {e}")))
+            })?;
+        if rates_u256.len() != n {
+            return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                "CurveNg.stored_rates length mismatch on refresh",
+            )));
+        }
+        let mut next_stored_rates: Vec<U256Bytes> =
+            rates_u256.into_iter().map(U256Bytes::from).collect();
+        if working.curve_ng.flavor_at(row) == Some(hpm_pool_state::CurveStableFlavor::MetaPool)
+            && let Some(rate) = next_stored_rates.get_mut(1)
+        {
+            let value = base_price.ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "missing pinned Curve base virtual price",
+            )))?;
+            *rate = rate
+                .to_u256()
+                .checked_mul(U256::from(hpm_pool_state::soa::WAD_FEE_DENOMINATOR))
+                .and_then(|rate| rate.checked_div(value))
+                .ok_or(IndexerError::Overflow("Curve metapool LP rate"))?
+                .into();
+        }
+
+        (
+            next_stored_rates,
+            [
+                decode_u64_slot(1, "CurveNg.initial_A")?,
+                decode_u64_slot(2, "CurveNg.future_A")?,
+                decode_u64_slot(3, "CurveNg.initial_A_time")?,
+                decode_u64_slot(4, "CurveNg.future_A_time")?,
+                decode_u64_slot(5, "CurveNg.fee")?,
+                decode_u64_slot(6, "CurveNg.offpeg_fee_multiplier")?,
+                decode_u64_slot(7, "CurveNg.admin_fee")?,
+            ],
+        )
+    };
 
     if prev_balances == next_balances
         && prev_stored_rates == next_stored_rates
@@ -1617,15 +1964,90 @@ fn decode_curve_ng_refresh_delta(
     }))
 }
 
+async fn refresh_balancer_surge(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    snapshot: &PoolSnapshot,
+    spans: &[(usize, BalancerVaultBinding, usize, usize)],
+    results: &[MulticallResult],
+) -> Result<BTreeMap<usize, [u64; 2]>, IndexerError> {
+    let mut calls = Vec::new();
+    let mut pending = Vec::new();
+    let mut fees = BTreeMap::new();
+    for &(row, binding, start, _) in spans {
+        if !matches!(binding, BalancerVaultBinding::V3 { .. }) {
+            continue;
+        }
+        let Some(config) = balancer_hook_config(results, start + 4) else {
+            continue;
+        };
+        if config.shouldCallBeforeSwap || config.shouldCallAfterSwap {
+            continue;
+        }
+        if !config.shouldCallComputeDynamicSwapFee {
+            fees.insert(row, [0, 0]);
+            continue;
+        }
+        if snapshot.balancer.flavor_at(row) != Some(BalancerFlavor::StableSurge)
+            || config.hooksContract.is_zero()
+        {
+            continue;
+        }
+        let Some(pool) = snapshot
+            .balancer
+            .addresses
+            .get(row)
+            .map(|address| address.to_address())
+        else {
+            continue;
+        };
+        calls.extend([
+            mc_allow(
+                config.hooksContract,
+                balancer_ext::getMaxSurgeFeePercentageCall { pool }.abi_encode(),
+            ),
+            mc_allow(
+                config.hooksContract,
+                balancer_ext::getSurgeThresholdPercentageCall { pool }.abi_encode(),
+            ),
+        ]);
+        pending.push(row);
+    }
+    let results = client.multicall3_pinned(header, &calls).await?;
+    for (row, [fee, threshold]) in pending.into_iter().zip(results.as_chunks::<2>().0) {
+        if fee.succeeded
+            && threshold.succeeded
+            && let Ok(fee) =
+                balancer_ext::getMaxSurgeFeePercentageCall::abi_decode_returns(&fee.return_data)
+            && let Ok(threshold) = balancer_ext::getSurgeThresholdPercentageCall::abi_decode_returns(
+                &threshold.return_data,
+            )
+            && let (Ok(fee), Ok(threshold)) = (u64::try_from(fee), u64::try_from(threshold))
+        {
+            fees.insert(row, [fee, threshold]);
+        }
+    }
+    Ok(fees)
+}
+
+fn balancer_hook_config(
+    results: &[MulticallResult],
+    index: usize,
+) -> Option<balancer_ext::getHooksConfigReturn> {
+    let result = results.get(index).filter(|result| result.succeeded)?;
+    balancer_ext::getHooksConfigCall::abi_decode_returns(&result.return_data).ok()
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "validates Balancer V2/V3 Vault token order, scaling factors, swap fee, and normalized amplification on pinned refresh"
+    reason = "validates Balancer V2/V3 Vault token order, scaling factors, swap fee, raw amplification, and hook parameters on pinned refresh"
 )]
 fn decode_balancer_refresh_delta(
     working: &PoolSnapshot,
     row: usize,
     binding: BalancerVaultBinding,
     results: &[MulticallResult],
+    surge: Option<[u64; 2]>,
 ) -> Result<Option<BalancerAuxDelta>, IndexerError> {
     let row_u32 = u32::try_from(row).map_err(|_| IndexerError::Overflow("balancer row u32"))?;
     let pool_id = *working
@@ -1704,7 +2126,24 @@ fn decode_balancer_refresh_delta(
                 "balancer amplification out of bounds",
             )))?;
 
-    let (returned_tokens, raw_balances) =
+    let prev_precision = working.balancer.amp_precision.get(row).copied();
+    let prev_surge = [
+        working
+            .balancer
+            .max_surge_fee_wad
+            .get(row)
+            .copied()
+            .unwrap_or_default(),
+        working
+            .balancer
+            .surge_threshold_wad
+            .get(row)
+            .copied()
+            .unwrap_or_default(),
+    ];
+    let prev_active = working.bitmaps.active_pools.contains(pool_id.0);
+
+    let (mut returned_tokens, mut raw_balances) =
         match binding {
             BalancerVaultBinding::V2 { .. } => {
                 let ret = balancer_ext::getPoolTokensCall::abi_decode_returns(require_refresh_ok(
@@ -1736,6 +2175,22 @@ fn decode_balancer_refresh_delta(
                 (ret.tokens, ret.balancesRaw)
             }
         };
+    let phantom_index = if matches!(binding, BalancerVaultBinding::V2 { .. }) {
+        let address = working
+            .balancer
+            .addresses
+            .get(row)
+            .ok_or(IndexerError::Overflow("Balancer address row"))?
+            .to_address();
+        crate::hydration::native::remove_phantom_bpt(
+            address,
+            &mut returned_tokens,
+            &mut raw_balances,
+        )
+        .map_err(IndexerError::InvalidInput)?
+    } else {
+        None
+    };
     if returned_tokens.len() != n || raw_balances.len() != n || returned_tokens != expected_tokens {
         return Err(IndexerError::InvalidInput(Cow::Borrowed(
             "Balancer vault token list/count mismatch during pinned refresh",
@@ -1781,12 +2236,14 @@ fn decode_balancer_refresh_delta(
         }
         BalancerVaultBinding::V2 { .. } => {
             let raw_sf = require_refresh_ok(results, 1, "BalancerV2.getScalingFactors")?;
-            let s =
+            let mut s =
                 balancer_ext::getScalingFactorsCall::abi_decode_returns(raw_sf).map_err(|e| {
                     IndexerError::InvalidInput(Cow::Owned(format!(
                         "BalancerV2.getScalingFactors decode: {e}"
                     )))
                 })?;
+            crate::hydration::native::remove_phantom_scale(&mut s, phantom_index, n)
+                .map_err(IndexerError::InvalidInput)?;
             if s.len() != n {
                 return Err(IndexerError::InvalidInput(Cow::Borrowed(
                     "BalancerV2.getScalingFactors length mismatch on refresh",
@@ -1830,7 +2287,7 @@ fn decode_balancer_refresh_delta(
     let next_swap_fee_wad =
         u64::try_from(fee_raw).map_err(|_| IndexerError::Overflow("Balancer swapFee u64"))?;
 
-    let next_amplification = match results.get(3) {
+    let (next_amplification, next_precision) = match results.get(3) {
         Some(r) if r.succeeded => {
             let amp = balancer_ext::getAmplificationParameterCall::abi_decode_returns(
                 r.return_data.as_ref(),
@@ -1845,25 +2302,58 @@ fn decode_balancer_refresh_delta(
                     "Balancer amplification precision is zero on refresh",
                 )));
             }
-            let normalized = amp
-                .value
-                .checked_div(amp.precision)
-                .ok_or(IndexerError::Overflow("Balancer amplification div"))?;
-            u64::try_from(normalized)
-                .map_err(|_| IndexerError::Overflow("Balancer amplification exceeds u64"))?
+            (
+                u64::try_from(amp.value)
+                    .map_err(|_| IndexerError::Overflow("Balancer amplification exceeds u64"))?,
+                Some(u64::try_from(amp.precision).map_err(|_| {
+                    IndexerError::Overflow("Balancer amplification precision exceeds u64")
+                })?),
+            )
         }
         _ if prev_amplification > 0 => {
             return Err(IndexerError::InvalidInput(Cow::Borrowed(
                 "Balancer StablePool getAmplificationParameter failed on refresh; refusing silent WeightedPool downgrade",
             )));
         }
-        _ => 0,
+        _ => (0, prev_precision),
     };
+
+    let next_surge = match binding {
+        BalancerVaultBinding::V2 { .. } => Some(prev_surge),
+        BalancerVaultBinding::V3 { .. } => surge.filter(|&[fee, threshold]| {
+            let dynamic = balancer_hook_config(results, 4)
+                .is_some_and(|config| config.shouldCallComputeDynamicSwapFee);
+            if dynamic {
+                fee >= next_swap_fee_wad
+                    && fee < hpm_pool_state::soa::WAD_FEE_DENOMINATOR
+                    && threshold <= hpm_pool_state::soa::WAD_FEE_DENOMINATOR
+            } else {
+                working.balancer.flavor_at(row) != Some(BalancerFlavor::StableSurge)
+            }
+        }),
+    };
+    let flags = working
+        .csr
+        .locator(pool_id)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "Balancer pool locator missing",
+        )))?
+        .flags;
+    let next_active = next_surge.is_some()
+        && next_balances
+            .iter()
+            .all(|balance| !balance.to_u256().is_zero())
+        && flags.contains(PoolFlags::VERIFIED_CODEHASH)
+        && !flags.contains(PoolFlags::PAUSED);
+    let next_surge = next_surge.unwrap_or(prev_surge);
 
     if prev_balances == next_balances
         && prev_scaling_factors == next_scaling_factors
         && prev_swap_fee_wad == next_swap_fee_wad
         && prev_amplification == next_amplification
+        && prev_precision == next_precision
+        && prev_surge == next_surge
+        && prev_active == next_active
     {
         return Ok(None);
     }
@@ -1878,6 +2368,14 @@ fn decode_balancer_refresh_delta(
         next_scaling_factors,
         next_swap_fee_wad,
         next_amplification,
+        parameters: Some(BalancerAuxParameters {
+            prev_precision,
+            next_precision,
+            prev_surge,
+            next_surge,
+            prev_active,
+            next_active,
+        }),
     }))
 }
 
@@ -2156,6 +2654,11 @@ struct BlockApplyCounts {
     auxiliary: usize,
 }
 
+struct FactoryWatch {
+    factories: Vec<WatchedFactory>,
+    venues: Vec<crate::pool_discovery::ComposedDiscoveryVenue>,
+}
+
 struct PoolAddressLookup {
     uni_v2: HashMap<Address, u32>,
     aero_v2: HashMap<Address, u32>,
@@ -2180,7 +2683,10 @@ impl PoolAddressLookup {
     ) -> Result<Self, IndexerError> {
         let mut uni_v2 = HashMap::with_capacity(snap.uni_v2.addresses.len());
         for (idx, addr) in snap.uni_v2.addresses.iter().enumerate() {
-            if let Ok(r) = u32::try_from(idx) {
+            if snap.uni_v2.pool_ids.get(idx).is_none_or(|&pool| {
+                crate::hydration::refresh::native_protocol(snap, pool).is_none()
+            }) && let Ok(r) = u32::try_from(idx)
+            {
                 uni_v2.insert(addr.to_address(), r);
             }
         }
@@ -2192,7 +2698,12 @@ impl PoolAddressLookup {
         }
         let mut uni_v3 = HashMap::with_capacity(snap.uni_v3.addresses.len());
         for (idx, addr) in snap.uni_v3.addresses.iter().enumerate() {
-            if let Ok(r) = u32::try_from(idx) {
+            if !crate::hydration::is_native_clmm(&snap.uni_v3, idx)
+                && snap.uni_v3.pool_ids.get(idx).is_none_or(|&pool| {
+                    crate::hydration::refresh::native_protocol(snap, pool).is_none()
+                })
+                && let Ok(r) = u32::try_from(idx)
+            {
                 uni_v3.insert(addr.to_address(), r);
             }
         }
@@ -2674,6 +3185,7 @@ fn build_block_delta(
         curve_ng_deltas: Vec::new(),
         balancer_deltas: Vec::new(),
         pendle_deltas: Vec::new(),
+        extended_pool_deltas: Vec::new(),
         structural_swap: None,
     };
 
@@ -2707,6 +3219,36 @@ fn decode_factory_creation_log(
     let block_hash = B256Bytes::from(header.block_hash);
     let factory = AddressBytes::from(emitter);
 
+    if let Some(event) = decode_infinity_creation(header, log, topic0, emitter, expected_kind)? {
+        return Ok(Some(event));
+    }
+
+    if topic0 == crate::abi_ext::algebra_ext::Pool::SIGNATURE_HASH
+        && expected_kind == PoolKindTag::UniV3
+    {
+        let event = crate::abi_ext::algebra_ext::Pool::decode_raw_log(
+            log.topics().iter().copied(),
+            &log.data().data,
+        )
+        .map_err(|error| IndexerError::AbiDecode {
+            context: "Algebra.Factory.Pool",
+            detail: Cow::Owned(error.to_string()),
+        })?;
+        return Ok(Some(PersistedFactoryCreation {
+            block_number: header.block_number,
+            block_hash,
+            log_index,
+            factory,
+            pool_kind: expected_kind,
+            pool_address: event.pool.into(),
+            pool_id: None,
+            tokens: vec![event.token0.into(), event.token1.into()],
+            fee_param: None,
+            tick_spacing: None,
+            hooks: None,
+        }));
+    }
+
     if topic0 == uni_v2_abi::PairCreated::SIGNATURE_HASH && expected_kind == PoolKindTag::UniV2 {
         let ev =
             uni_v2_abi::PairCreated::decode_raw_log(log.topics().iter().copied(), &log.data().data)
@@ -2723,7 +3265,8 @@ fn decode_factory_creation_log(
             pool_address: AddressBytes::from(ev.pair),
             pool_id: None,
             tokens: vec![AddressBytes::from(ev.token0), AddressBytes::from(ev.token1)],
-            fee_param: Some(3_000),
+            fee_param: hpm_protocols::amm_registry::venue_by_factory(header.chain, emitter)
+                .map(|venue| venue.default_fee_ppm),
             tick_spacing: None,
             hooks: None,
         }));
@@ -2907,6 +3450,32 @@ fn decode_factory_creation_log(
         }));
     }
 
+    if topic0 == balancer_ext::LOG_NEW_POOL::SIGNATURE_HASH
+        && expected_kind == PoolKindTag::Balancer
+    {
+        let event = balancer_ext::LOG_NEW_POOL::decode_raw_log(
+            log.topics().iter().copied(),
+            &log.data().data,
+        )
+        .map_err(|e| IndexerError::AbiDecode {
+            context: "CoW.LOG_NEW_POOL",
+            detail: Cow::Owned(e.to_string()),
+        })?;
+        return Ok(Some(PersistedFactoryCreation {
+            block_number: header.block_number,
+            block_hash,
+            log_index,
+            factory,
+            pool_kind: expected_kind,
+            pool_address: event.pool.into(),
+            pool_id: None,
+            tokens: Vec::new(),
+            fee_param: None,
+            tick_spacing: None,
+            hooks: None,
+        }));
+    }
+
     if topic0 == balancer_ext::PoolInitialized::SIGNATURE_HASH
         && expected_kind == PoolKindTag::Balancer
     {
@@ -2959,6 +3528,51 @@ fn decode_factory_creation_log(
     }
 
     Ok(None)
+}
+
+fn decode_infinity_creation(
+    header: &SnapshotHeader,
+    log: &Log,
+    topic: B256,
+    manager: Address,
+    kind: PoolKindTag,
+) -> Result<Option<PersistedFactoryCreation>, IndexerError> {
+    use crate::abi_ext::singleton_ext::{infinity_bin, infinity_cl};
+    let topics = log.topics().iter().copied();
+    let data = &log.data().data;
+    let (id, token0, token1, hooks, fee, parameters) = match (kind, topic) {
+        (PoolKindTag::UniV3, infinity_cl::Initialize::SIGNATURE_HASH) => {
+            infinity_cl::Initialize::decode_raw_log(topics, data)
+                .map(|e| (e.id, e.currency0, e.currency1, e.hooks, e.fee, e.parameters))
+        }
+        (PoolKindTag::DiscreteBin, infinity_bin::Initialize::SIGNATURE_HASH) => {
+            infinity_bin::Initialize::decode_raw_log(topics, data)
+                .map(|e| (e.id, e.currency0, e.currency1, e.hooks, e.fee, e.parameters))
+        }
+        _ => return Ok(None),
+    }
+    .map_err(|error| IndexerError::AbiDecode {
+        context: "Pancake Infinity.Initialize",
+        detail: Cow::Owned(error.to_string()),
+    })?;
+    let spacing =
+        crate::hydration::singleton::infinity_tick_spacing(parameters, kind == PoolKindTag::UniV3);
+    if !hooks.is_zero() || spacing.is_none() || fee.to::<u32>() >= 1_000_000 {
+        return Ok(None);
+    }
+    Ok(Some(PersistedFactoryCreation {
+        block_number: header.block_number,
+        block_hash: header.block_hash.into(),
+        log_index: log.log_index.unwrap_or_default(),
+        factory: manager.into(),
+        pool_kind: kind,
+        pool_address: manager.into(),
+        pool_id: Some(id.into()),
+        tokens: vec![token0.into(), token1.into()],
+        fee_param: Some(fee.to::<u32>()),
+        tick_spacing: spacing,
+        hooks: Some(hooks.into()),
+    }))
 }
 
 fn lookup_clmm_v3_or_aero(
@@ -3650,6 +4264,9 @@ fn apply_balancer_delta_forward(
     if let Some(s) = working.balancer.amplification.get_mut(row) {
         *s = d.next_amplification;
     }
+    if let Some(params) = &d.parameters {
+        apply_balancer_parameters(working, row, params, false)?;
+    }
     Ok(())
 }
 
@@ -3706,11 +4323,94 @@ fn apply_balancer_delta_reverse(
         ));
     }
     sf_slice.copy_from_slice(&d.prev_scaling_factors);
+    if working.balancer.swap_fee_wad.get(row) != Some(&d.next_swap_fee_wad)
+        || working.balancer.amplification.get(row) != Some(&d.next_amplification)
+    {
+        return Err(hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+            "Balancer row {row} swap fee or amplification mismatch rolling back block {block_number}"
+        )).into());
+    }
     if let Some(s) = working.balancer.swap_fee_wad.get_mut(row) {
         *s = d.prev_swap_fee_wad;
     }
     if let Some(s) = working.balancer.amplification.get_mut(row) {
         *s = d.prev_amplification;
+    }
+    if let Some(params) = &d.parameters {
+        apply_balancer_parameters(working, row, params, true)?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "matches auxiliary replay direction"
+)]
+fn apply_balancer_parameters(
+    working: &mut PoolSnapshot,
+    row: usize,
+    params: &BalancerAuxParameters,
+    reverse: bool,
+) -> Result<(), IndexerError> {
+    let table = &mut working.balancer;
+    let pool = *table
+        .pool_ids
+        .get(row)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "Balancer row missing from pool IDs",
+        )))?;
+    if reverse {
+        let observed_precision = table.amp_precision.get(row).copied();
+        let observed_surge = [
+            table
+                .max_surge_fee_wad
+                .get(row)
+                .copied()
+                .unwrap_or_default(),
+            table
+                .surge_threshold_wad
+                .get(row)
+                .copied()
+                .unwrap_or_default(),
+        ];
+        if params
+            .next_precision
+            .is_some_and(|precision| Some(precision) != observed_precision)
+            || observed_surge != params.next_surge
+            || working.bitmaps.active_pools.contains(pool.0) != params.next_active
+        {
+            return Err(hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "Balancer pool {pool:?} parameters or eligibility mismatch rolling back"
+            ))
+            .into());
+        }
+    }
+    let (precision, surge, active) = if reverse {
+        (params.prev_precision, params.prev_surge, params.prev_active)
+    } else {
+        (params.next_precision, params.next_surge, params.next_active)
+    };
+    if let Some(precision) = precision {
+        if table.amp_precision.is_empty() {
+            table.amp_precision.resize(table.pool_ids.len(), 1);
+        }
+        *table
+            .amp_precision
+            .get_mut(row)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "Balancer amplification precision row missing",
+            )))? = precision;
+    }
+    if let Some(max_fee) = table.max_surge_fee_wad.get_mut(row) {
+        *max_fee = surge[0];
+    }
+    if let Some(threshold) = table.surge_threshold_wad.get_mut(row) {
+        *threshold = surge[1];
+    }
+    if active {
+        working.bitmaps.active_pools.insert(pool.0);
+    } else {
+        working.bitmaps.active_pools.remove(pool.0);
     }
     Ok(())
 }
@@ -3964,9 +4664,16 @@ pub(crate) fn apply_forward_auxiliary_delta(
     for d in &aux.pendle_deltas {
         apply_pendle_delta_forward(working, d)?;
     }
+    for delta in &aux.extended_pool_deltas {
+        delta.apply(working, false)?;
+    }
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates and restores each auxiliary partition in reverse order"
+)]
 fn apply_reverse_auxiliary_deltas(
     working: &mut PoolSnapshot,
     reverse_deltas: &[ReversibleAuxiliaryDelta],
@@ -3976,11 +4683,25 @@ fn apply_reverse_auxiliary_deltas(
             apply_structural_swap_reverse(working, aux, swap)?;
             continue;
         }
+        for delta in aux.extended_pool_deltas.iter().rev() {
+            delta.apply(working, true)?;
+        }
+        if let Some(first) = aux.extended_pool_deltas.first() {
+            first.restore_optional_columns(working);
+        }
         for d in aux.pendle_deltas.iter().rev() {
             apply_pendle_delta_reverse(working, d, aux.block_number)?;
         }
         for d in aux.balancer_deltas.iter().rev() {
             apply_balancer_delta_reverse(working, d, aux.block_number)?;
+        }
+        if aux.balancer_deltas.iter().any(|delta| {
+            delta
+                .parameters
+                .as_ref()
+                .is_some_and(|params| params.prev_precision.is_none())
+        }) {
+            working.balancer.amp_precision.clear();
         }
         for d in aux.curve_ng_deltas.iter().rev() {
             apply_curve_ng_delta_reverse(working, d, aux.block_number)?;
@@ -4091,6 +4812,12 @@ fn snapshot_tables_equal(lhs: &PoolSnapshot, rhs: &PoolSnapshot) -> bool {
         && lhs.balancer == rhs.balancer
         && lhs.pendle == rhs.pendle
         && lhs.erc4626 == rhs.erc4626
+        && lhs.curve_crypto == rhs.curve_crypto
+        && lhs.gyro == rhs.gyro
+        && lhs.discrete_bin == rhs.discrete_bin
+        && lhs.proactive_pmm == rhs.proactive_pmm
+        && lhs.shifted_cp == rhs.shifted_cp
+        && lhs.venue_meta == rhs.venue_meta
 }
 
 fn first_known_pendle_router(
@@ -4112,6 +4839,15 @@ fn is_creation_already_indexed(
     working: &PoolSnapshot,
     ev: &PersistedFactoryCreation,
 ) -> Result<bool, IndexerError> {
+    if let Some(id) = ev.pool_id
+        && ev.pool_address == ev.factory
+    {
+        match ev.pool_kind {
+            PoolKindTag::UniV3 => return Ok(working.uni_v3.pool_key_id.contains(&id)),
+            PoolKindTag::DiscreteBin => return Ok(working.discrete_bin.pool_key_id.contains(&id)),
+            _ => {}
+        }
+    }
     let found = match ev.pool_kind {
         PoolKindTag::UniV2 => working.uni_v2.addresses.contains(&ev.pool_address),
         PoolKindTag::AeroV2 => working.aero_v2.addresses.contains(&ev.pool_address),
@@ -4136,12 +4872,40 @@ fn is_creation_already_indexed(
         PoolKindTag::Balancer => working.balancer.addresses.contains(&ev.pool_address),
         PoolKindTag::Pendle => working.pendle.addresses.contains(&ev.pool_address),
         PoolKindTag::Erc4626 => working.erc4626.vault_addresses.contains(&ev.pool_address),
+        PoolKindTag::CurveCrypto => working.curve_crypto.addresses.contains(&ev.pool_address),
+        PoolKindTag::GyroElliptic => working.gyro.addresses.contains(&ev.pool_address),
+        PoolKindTag::DiscreteBin => working.discrete_bin.addresses.contains(&ev.pool_address),
+        PoolKindTag::ProactivePmm => working.proactive_pmm.addresses.contains(&ev.pool_address),
+        PoolKindTag::ShiftedCp => working.shifted_cp.addresses.contains(&ev.pool_address),
     };
     Ok(found)
 }
 
 fn is_seed_already_indexed(working: &PoolSnapshot, seed: &PoolSeed) -> Result<bool, IndexerError> {
     let found = match seed {
+        PoolSeed::ConvexBooster { booster, pid, .. } => working
+            .erc4626
+            .vault_addresses
+            .iter()
+            .zip(&working.erc4626.booster_pid)
+            .any(|(&address, &id)| address.to_address() == *booster && id == *pid),
+        PoolSeed::WooFi { .. } => false,
+        PoolSeed::Ambient { .. }
+        | PoolSeed::Ekubo { .. }
+        | PoolSeed::PancakeInfinityCl { .. }
+        | PoolSeed::PancakeInfinityBin { .. } => {
+            let key = seed.fee_cap_key()?;
+            if let crate::hydration::PoolFeeCapKey::UniV4PoolId(id) = key {
+                let keys = if seed.kind_tag() == PoolKindTag::DiscreteBin {
+                    &working.discrete_bin.pool_key_id
+                } else {
+                    &working.uni_v3.pool_key_id
+                };
+                keys.contains(&B256Bytes::from(id))
+            } else {
+                false
+            }
+        }
         PoolSeed::UniV2 { address, .. } => working
             .uni_v2
             .addresses
@@ -4173,7 +4937,7 @@ fn is_seed_already_indexed(working: &PoolSnapshot, seed: &PoolSeed) -> Result<bo
             .curve_ng
             .addresses
             .contains(&AddressBytes::from(*address)),
-        PoolSeed::Balancer { address, .. } => working
+        PoolSeed::Balancer { address, .. } | PoolSeed::CowBPool { address, .. } => working
             .balancer
             .addresses
             .contains(&AddressBytes::from(*address)),
@@ -4185,23 +4949,61 @@ fn is_seed_already_indexed(working: &PoolSnapshot, seed: &PoolSeed) -> Result<bo
             .erc4626
             .vault_addresses
             .contains(&AddressBytes::from(*vault)),
+        PoolSeed::CurveCrypto { address, .. } => working
+            .curve_crypto
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::GyroElliptic { address, .. } => working
+            .gyro
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::DiscreteBin { address, .. } => working
+            .discrete_bin
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::ProactivePmm { address, .. } => working
+            .proactive_pmm
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::ShiftedCp { address, .. } => working
+            .shifted_cp
+            .addresses
+            .contains(&AddressBytes::from(*address)),
     };
     Ok(found)
 }
 
 fn collect_watch_addresses_for_seed(seed: &PoolSeed, out: &mut BTreeSet<Address>) {
     match seed {
+        PoolSeed::ConvexBooster { .. }
+        | PoolSeed::WooFi { .. }
+        | PoolSeed::Ambient { .. }
+        | PoolSeed::Ekubo { .. }
+        | PoolSeed::PancakeInfinityCl { .. }
+        | PoolSeed::PancakeInfinityBin { .. } => {
+            out.insert(seed.verification_address());
+        }
         PoolSeed::UniV2 { address, .. }
         | PoolSeed::AeroV2 { address, .. }
         | PoolSeed::UniV3 { address, .. }
         | PoolSeed::AeroCl { address, .. }
-        | PoolSeed::CurveNg { address, .. } => {
+        | PoolSeed::CurveNg { address, .. }
+        | PoolSeed::CowBPool { address, .. }
+        | PoolSeed::CurveCrypto { address, .. }
+        | PoolSeed::DiscreteBin { address, .. }
+        | PoolSeed::ProactivePmm { address, .. }
+        | PoolSeed::ShiftedCp { address, .. } => {
             out.insert(*address);
         }
         PoolSeed::UniV4 { pool_manager, .. } => {
             out.insert(*pool_manager);
         }
         PoolSeed::Balancer {
+            address,
+            vault_binding,
+            ..
+        }
+        | PoolSeed::GyroElliptic {
             address,
             vault_binding,
             ..
@@ -4260,9 +5062,114 @@ fn rebase_pool_ids(
     Ok(())
 }
 
+fn merge_optional_column<T: Copy>(
+    dst: &mut Vec<T>,
+    src: Vec<T>,
+    old_rows: usize,
+    new_rows: usize,
+    default: T,
+) {
+    if dst.is_empty() && src.is_empty() {
+        return;
+    }
+    if dst.is_empty() {
+        dst.resize(old_rows, default);
+    }
+    if src.is_empty() {
+        dst.resize(old_rows + new_rows, default);
+    } else {
+        dst.extend(src);
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "rebases each native CLMM partition column"
+)]
 fn merge_clmm_soa(dst: &mut ClmmSoA, src: ClmmSoA, base_pools: u32) -> Result<(), IndexerError> {
+    let old_rows = dst.pool_ids.len();
+    let new_rows = src.pool_ids.len();
     let base_ticks = u32::try_from(dst.ticks.tick_idx.len())
         .map_err(|_| IndexerError::Overflow("clmm ticks"))?;
+    merge_optional_column(
+        &mut dst.flavor,
+        src.flavor,
+        old_rows,
+        new_rows,
+        hpm_pool_state::ClmmFlavor::default(),
+    );
+    merge_optional_column(&mut dst.fee_otz_ppm, src.fee_otz_ppm, old_rows, new_rows, 0);
+    merge_optional_column(&mut dst.ambient_liq, src.ambient_liq, old_rows, new_rows, 0);
+    merge_optional_column(
+        &mut dst.tick_spacing_ext,
+        src.tick_spacing_ext,
+        old_rows,
+        new_rows,
+        0,
+    );
+    merge_optional_column(
+        &mut dst.pool_key_id,
+        src.pool_key_id,
+        old_rows,
+        new_rows,
+        B256Bytes::default(),
+    );
+    merge_optional_column(
+        &mut dst.ambient_pool_idx,
+        src.ambient_pool_idx,
+        old_rows,
+        new_rows,
+        0,
+    );
+    merge_optional_column(
+        &mut dst.ambient_query,
+        src.ambient_query,
+        old_rows,
+        new_rows,
+        AddressBytes::default(),
+    );
+    merge_optional_column(
+        &mut dst.ekubo_fee_q64,
+        src.ekubo_fee_q64,
+        old_rows,
+        new_rows,
+        None,
+    );
+    merge_optional_column(
+        &mut dst.ekubo_extension,
+        src.ekubo_extension,
+        old_rows,
+        new_rows,
+        AddressBytes::default(),
+    );
+    merge_optional_column(
+        &mut dst.pancake_infinity_key,
+        src.pancake_infinity_key,
+        old_rows,
+        new_rows,
+        None,
+    );
+    merge_optional_column(
+        &mut dst.protocol_fee_01_ppm,
+        src.protocol_fee_01_ppm,
+        old_rows,
+        new_rows,
+        Default::default(),
+    );
+    merge_optional_column(
+        &mut dst.protocol_fee_10_ppm,
+        src.protocol_fee_10_ppm,
+        old_rows,
+        new_rows,
+        Default::default(),
+    );
+    merge_optional_column(
+        &mut dst.protocol_take,
+        src.protocol_take,
+        old_rows,
+        new_rows,
+        Default::default(),
+    );
     rebase_pool_ids(&mut dst.pool_ids, src.pool_ids, base_pools)?;
     dst.addresses.extend(src.addresses);
     dst.sqrt_price_x96.extend(src.sqrt_price_x96);
@@ -4352,6 +5259,16 @@ fn merge_hydrated_pools_into_snapshot(
             .map_err(|_| IndexerError::Overflow("pendle base rows"))?,
         u32::try_from(working.erc4626.pool_ids.len())
             .map_err(|_| IndexerError::Overflow("erc4626 base rows"))?,
+        u32::try_from(working.curve_crypto.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("curve_crypto base rows"))?,
+        u32::try_from(working.gyro.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("gyro base rows"))?,
+        u32::try_from(working.discrete_bin.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("discrete_bin base rows"))?,
+        u32::try_from(working.proactive_pmm.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("proactive_pmm base rows"))?,
+        u32::try_from(working.shifted_cp.pool_ids.len())
+            .map_err(|_| IndexerError::Overflow("shifted_cp base rows"))?,
     ];
 
     // 3. Rebuild combined CSR hypergraph (existing pools keep PoolId 0..base_num_pools).
@@ -4415,6 +5332,13 @@ fn merge_hydrated_pools_into_snapshot(
 
     // 4. Rebuild combined Roaring bitmaps preserving existing + newly hydrated liquid/hub flags.
     let mut bitmaps = PoolBitmaps::from_csr(&merged_csr);
+    bitmaps.active_pools = std::mem::take(&mut working.bitmaps.active_pools);
+    for pid in addition.bitmaps.active_pools {
+        let rebased = base_num_pools
+            .checked_add(pid)
+            .ok_or(IndexerError::Overflow("merged active pool ID"))?;
+        bitmaps.active_pools.insert(rebased);
+    }
     let old_bitmaps = std::mem::take(&mut working.bitmaps);
     bitmaps.liquid_tier_pools = old_bitmaps.liquid_tier_pools;
     bitmaps.touching_hubs = old_bitmaps.touching_hubs;
@@ -4433,6 +5357,58 @@ fn merge_hydrated_pools_into_snapshot(
 
     // 5. Move all 9 SoA tables out of `working` and append `addition`'s rows with zero clones.
     let mut uni_v2 = std::mem::take(&mut working.uni_v2);
+    if !uni_v2.fee_ppm_01.is_empty() || !addition.uni_v2.fee_ppm_01.is_empty() {
+        if uni_v2.fee_ppm_01.is_empty() {
+            uni_v2.fee_ppm_01.extend(
+                uni_v2
+                    .fee_bps
+                    .iter()
+                    .copied()
+                    .map(hpm_pool_state::soa::bps_to_ppm),
+            );
+        }
+        if uni_v2.fee_ppm_10.is_empty() {
+            uni_v2.fee_ppm_10.extend_from_slice(&uni_v2.fee_ppm_01);
+        }
+        for (row, &bps) in addition.uni_v2.fee_bps.iter().enumerate() {
+            let first = addition
+                .uni_v2
+                .fee_ppm_01
+                .get(row)
+                .copied()
+                .unwrap_or_else(|| hpm_pool_state::soa::bps_to_ppm(bps));
+            uni_v2.fee_ppm_01.push(first);
+            uni_v2.fee_ppm_10.push(
+                addition
+                    .uni_v2
+                    .fee_ppm_10
+                    .get(row)
+                    .copied()
+                    .unwrap_or(first),
+            );
+        }
+    }
+    merge_optional_column(
+        &mut uni_v2.flavor,
+        addition.uni_v2.flavor,
+        uni_v2.pool_ids.len(),
+        addition.uni_v2.pool_ids.len(),
+        hpm_pool_state::UniV2Flavor::default(),
+    );
+    merge_optional_column(
+        &mut uni_v2.twamm_virtual_offset0,
+        addition.uni_v2.twamm_virtual_offset0,
+        uni_v2.pool_ids.len(),
+        addition.uni_v2.pool_ids.len(),
+        0,
+    );
+    merge_optional_column(
+        &mut uni_v2.twamm_virtual_offset1,
+        addition.uni_v2.twamm_virtual_offset1,
+        uni_v2.pool_ids.len(),
+        addition.uni_v2.pool_ids.len(),
+        0,
+    );
     rebase_pool_ids(
         &mut uni_v2.pool_ids,
         addition.uni_v2.pool_ids,
@@ -4471,11 +5447,109 @@ fn merge_hydrated_pools_into_snapshot(
     merge_clmm_soa(&mut aero_cl, addition.aero_cl, base_num_pools)?;
 
     let mut uni_v4 = std::mem::take(&mut working.uni_v4);
+    merge_optional_column(
+        &mut uni_v4.protocol_fee_01_ppm,
+        addition.uni_v4.protocol_fee_01_ppm,
+        uni_v4.clmm.pool_ids.len(),
+        addition.uni_v4.clmm.pool_ids.len(),
+        Default::default(),
+    );
+    merge_optional_column(
+        &mut uni_v4.protocol_fee_10_ppm,
+        addition.uni_v4.protocol_fee_10_ppm,
+        uni_v4.clmm.pool_ids.len(),
+        addition.uni_v4.clmm.pool_ids.len(),
+        Default::default(),
+    );
+    let prev_v4_len = uni_v4.clmm.pool_ids.len();
+    let add_v4_len = addition.uni_v4.clmm.pool_ids.len();
     uni_v4.pool_keys.extend(addition.uni_v4.pool_keys);
     uni_v4.hook_policy.extend(addition.uni_v4.hook_policy);
+    if !uni_v4.dynamic_lp_fee_ppm.is_empty() || !addition.uni_v4.dynamic_lp_fee_ppm.is_empty() {
+        if uni_v4.dynamic_lp_fee_ppm.is_empty() {
+            uni_v4
+                .dynamic_lp_fee_ppm
+                .extend(uni_v4.clmm.fee_ppm.iter().copied());
+        }
+        if addition.uni_v4.dynamic_lp_fee_ppm.is_empty() {
+            uni_v4
+                .dynamic_lp_fee_ppm
+                .extend(addition.uni_v4.clmm.fee_ppm.iter().copied());
+        } else {
+            uni_v4
+                .dynamic_lp_fee_ppm
+                .extend(addition.uni_v4.dynamic_lp_fee_ppm);
+        }
+    }
+    if !uni_v4.fee_cap_ppm.is_empty() || !addition.uni_v4.fee_cap_ppm.is_empty() {
+        if uni_v4.fee_cap_ppm.is_empty() {
+            for r in 0..prev_v4_len {
+                uni_v4
+                    .fee_cap_ppm
+                    .push(uni_v4.clmm.replay_fee_ppm(r).unwrap_or(0));
+            }
+        }
+        if addition.uni_v4.fee_cap_ppm.is_empty() {
+            for r in 0..add_v4_len {
+                uni_v4
+                    .fee_cap_ppm
+                    .push(addition.uni_v4.clmm.replay_fee_ppm(r).unwrap_or(0));
+            }
+        } else {
+            uni_v4.fee_cap_ppm.extend(addition.uni_v4.fee_cap_ppm);
+        }
+    }
     merge_clmm_soa(&mut uni_v4.clmm, addition.uni_v4.clmm, base_num_pools)?;
 
     let mut curve_ng = std::mem::take(&mut working.curve_ng);
+    merge_optional_column(
+        &mut curve_ng.lp_total_supply,
+        addition.curve_ng.lp_total_supply,
+        curve_ng.pool_ids.len(),
+        addition.curve_ng.pool_ids.len(),
+        U256Bytes::default(),
+    );
+    merge_optional_column(
+        &mut curve_ng.flavor,
+        addition.curve_ng.flavor,
+        curve_ng.pool_ids.len(),
+        addition.curve_ng.pool_ids.len(),
+        hpm_pool_state::CurveStableFlavor::default(),
+    );
+    merge_optional_column(
+        &mut curve_ng.a_precision,
+        addition.curve_ng.a_precision,
+        curve_ng.pool_ids.len(),
+        addition.curve_ng.pool_ids.len(),
+        100,
+    );
+    merge_optional_column(
+        &mut curve_ng.base_virtual_price,
+        addition.curve_ng.base_virtual_price,
+        curve_ng.pool_ids.len(),
+        addition.curve_ng.pool_ids.len(),
+        U256Bytes::default(),
+    );
+    let addition_base_ids = addition
+        .curve_ng
+        .base_pool_id
+        .into_iter()
+        .map(|id| {
+            if id == hpm_pool_state::NO_LINKED_POOL {
+                Ok(id)
+            } else {
+                id.checked_add(base_num_pools)
+                    .ok_or(IndexerError::Overflow("Curve base pool Id"))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    merge_optional_column(
+        &mut curve_ng.base_pool_id,
+        addition_base_ids,
+        curve_ng.pool_ids.len(),
+        addition.curve_ng.pool_ids.len(),
+        hpm_pool_state::NO_LINKED_POOL,
+    );
     let curve_base_bal = u32::try_from(curve_ng.balances.len())
         .map_err(|_| IndexerError::Overflow("curve_ng base balances"))?;
     rebase_pool_ids(
@@ -4513,6 +5587,22 @@ fn merge_hydrated_pools_into_snapshot(
     curve_ng.admin_fee.extend(addition.curve_ng.admin_fee);
 
     let mut balancer = std::mem::take(&mut working.balancer);
+    merge_optional_column(
+        &mut balancer.max_surge_fee_wad,
+        addition.balancer.max_surge_fee_wad,
+        balancer.pool_ids.len(),
+        addition.balancer.pool_ids.len(),
+        0,
+    );
+    merge_optional_column(
+        &mut balancer.surge_threshold_wad,
+        addition.balancer.surge_threshold_wad,
+        balancer.pool_ids.len(),
+        addition.balancer.pool_ids.len(),
+        0,
+    );
+    let prev_bal_len = balancer.pool_ids.len();
+    let add_bal_len = addition.balancer.pool_ids.len();
     let bal_base_tok = u32::try_from(balancer.balances.len())
         .map_err(|_| IndexerError::Overflow("balancer base balances"))?;
     rebase_pool_ids(
@@ -4542,6 +5632,98 @@ fn merge_hydrated_pools_into_snapshot(
     balancer
         .amplification
         .extend(addition.balancer.amplification);
+    if !balancer.flavor.is_empty() || !addition.balancer.flavor.is_empty() {
+        if balancer.flavor.is_empty() {
+            balancer
+                .flavor
+                .resize(prev_bal_len, BalancerFlavor::Weighted);
+        }
+        if addition.balancer.flavor.is_empty() {
+            balancer.flavor.resize(
+                prev_bal_len.saturating_add(add_bal_len),
+                BalancerFlavor::Weighted,
+            );
+        } else {
+            balancer.flavor.extend(addition.balancer.flavor);
+        }
+    }
+    if !balancer.vault_version.is_empty() || !addition.balancer.vault_version.is_empty() {
+        if balancer.vault_version.is_empty() {
+            balancer.vault_version.resize(prev_bal_len, 3u8);
+        }
+        if addition.balancer.vault_version.is_empty() {
+            balancer
+                .vault_version
+                .resize(prev_bal_len.saturating_add(add_bal_len), 3u8);
+        } else {
+            balancer
+                .vault_version
+                .extend(addition.balancer.vault_version);
+        }
+    }
+    if !balancer.v2_pool_id.is_empty() || !addition.balancer.v2_pool_id.is_empty() {
+        if balancer.v2_pool_id.is_empty() {
+            balancer
+                .v2_pool_id
+                .resize(prev_bal_len, B256Bytes::default());
+        }
+        if addition.balancer.v2_pool_id.is_empty() {
+            balancer.v2_pool_id.resize(
+                prev_bal_len.saturating_add(add_bal_len),
+                B256Bytes::default(),
+            );
+        } else {
+            balancer.v2_pool_id.extend(addition.balancer.v2_pool_id);
+        }
+    }
+    if !balancer.amp_precision.is_empty() || !addition.balancer.amp_precision.is_empty() {
+        if balancer.amp_precision.is_empty() {
+            balancer.amp_precision.resize(prev_bal_len, 1u64);
+        }
+        if addition.balancer.amp_precision.is_empty() {
+            balancer
+                .amp_precision
+                .resize(prev_bal_len.saturating_add(add_bal_len), 1u64);
+        } else {
+            balancer
+                .amp_precision
+                .extend(addition.balancer.amp_precision);
+        }
+    }
+    if !balancer.virtual_balance_0.is_empty() || !addition.balancer.virtual_balance_0.is_empty() {
+        if balancer.virtual_balance_0.is_empty() {
+            balancer
+                .virtual_balance_0
+                .resize(prev_bal_len, U256Bytes::default());
+        }
+        if addition.balancer.virtual_balance_0.is_empty() {
+            balancer.virtual_balance_0.resize(
+                prev_bal_len.saturating_add(add_bal_len),
+                U256Bytes::default(),
+            );
+        } else {
+            balancer
+                .virtual_balance_0
+                .extend(addition.balancer.virtual_balance_0);
+        }
+    }
+    if !balancer.virtual_balance_1.is_empty() || !addition.balancer.virtual_balance_1.is_empty() {
+        if balancer.virtual_balance_1.is_empty() {
+            balancer
+                .virtual_balance_1
+                .resize(prev_bal_len, U256Bytes::default());
+        }
+        if addition.balancer.virtual_balance_1.is_empty() {
+            balancer.virtual_balance_1.resize(
+                prev_bal_len.saturating_add(add_bal_len),
+                U256Bytes::default(),
+            );
+        } else {
+            balancer
+                .virtual_balance_1
+                .extend(addition.balancer.virtual_balance_1);
+        }
+    }
 
     let mut pendle = std::mem::take(&mut working.pendle);
     rebase_pool_ids(
@@ -4573,6 +5755,40 @@ fn merge_hydrated_pools_into_snapshot(
         .extend(addition.pendle.py_index_last_updated);
 
     let mut erc4626 = std::mem::take(&mut working.erc4626);
+    let added_linked_pools = addition
+        .erc4626
+        .linked_pool_id
+        .into_iter()
+        .map(|id| {
+            if id == hpm_pool_state::NO_LINKED_POOL {
+                Ok(id)
+            } else {
+                id.checked_add(base_num_pools)
+                    .ok_or(IndexerError::Overflow("Convex linked pool ID"))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    merge_optional_column(
+        &mut erc4626.mode,
+        addition.erc4626.mode,
+        erc4626.pool_ids.len(),
+        addition.erc4626.pool_ids.len(),
+        hpm_pool_state::WrapperMode::default(),
+    );
+    merge_optional_column(
+        &mut erc4626.booster_pid,
+        addition.erc4626.booster_pid,
+        erc4626.pool_ids.len(),
+        addition.erc4626.pool_ids.len(),
+        u32::MAX,
+    );
+    merge_optional_column(
+        &mut erc4626.linked_pool_id,
+        added_linked_pools,
+        erc4626.pool_ids.len(),
+        addition.erc4626.pool_ids.len(),
+        hpm_pool_state::NO_LINKED_POOL,
+    );
     rebase_pool_ids(
         &mut erc4626.pool_ids,
         addition.erc4626.pool_ids,
@@ -4615,7 +5831,363 @@ fn merge_hydrated_pools_into_snapshot(
     erc4626.exit_fee_bps.extend(addition.erc4626.exit_fee_bps);
     erc4626.pause_state.extend(addition.erc4626.pause_state);
 
+    let mut curve_crypto = std::mem::take(&mut working.curve_crypto);
+    let cc_base_bal = u32::try_from(curve_crypto.balances.len())
+        .map_err(|_| IndexerError::Overflow("curve_crypto base balances"))?;
+    merge_optional_column(
+        &mut curve_crypto.future_a_gamma_time,
+        addition.curve_crypto.future_a_gamma_time,
+        curve_crypto.pool_ids.len(),
+        addition.curve_crypto.pool_ids.len(),
+        Default::default(),
+    );
+    rebase_pool_ids(
+        &mut curve_crypto.pool_ids,
+        addition.curve_crypto.pool_ids,
+        base_num_pools,
+    )?;
+    curve_crypto
+        .addresses
+        .extend(addition.curve_crypto.addresses);
+    curve_crypto
+        .token_count
+        .extend(addition.curve_crypto.token_count);
+    for range in addition.curve_crypto.coin_range {
+        let start = cc_base_bal
+            .checked_add(range.start)
+            .ok_or(IndexerError::Overflow("curve_crypto coin_range start"))?;
+        curve_crypto.coin_range.push(RangeU32 {
+            start,
+            len: range.len,
+        });
+    }
+    curve_crypto.balances.extend(addition.curve_crypto.balances);
+    curve_crypto
+        .price_scale
+        .extend(addition.curve_crypto.price_scale);
+    curve_crypto
+        .precisions
+        .extend(addition.curve_crypto.precisions);
+    curve_crypto.a.extend(addition.curve_crypto.a);
+    curve_crypto.gamma.extend(addition.curve_crypto.gamma);
+    curve_crypto.d.extend(addition.curve_crypto.d);
+    curve_crypto.mid_fee.extend(addition.curve_crypto.mid_fee);
+    curve_crypto.out_fee.extend(addition.curve_crypto.out_fee);
+    curve_crypto
+        .fee_gamma
+        .extend(addition.curve_crypto.fee_gamma);
+    curve_crypto
+        .admin_fee
+        .extend(addition.curve_crypto.admin_fee);
+
+    let mut gyro = std::mem::take(&mut working.gyro);
+    let gyro_base_bal = u32::try_from(gyro.balances.len())
+        .map_err(|_| IndexerError::Overflow("gyro base balances"))?;
+    rebase_pool_ids(&mut gyro.pool_ids, addition.gyro.pool_ids, base_num_pools)?;
+    gyro.addresses.extend(addition.gyro.addresses);
+    gyro.flavor.extend(addition.gyro.flavor);
+    for range in addition.gyro.token_range {
+        let start = gyro_base_bal
+            .checked_add(range.start)
+            .ok_or(IndexerError::Overflow("gyro token_range start"))?;
+        gyro.token_range.push(RangeU32 {
+            start,
+            len: range.len,
+        });
+    }
+    gyro.balances.extend(addition.gyro.balances);
+    gyro.scaling_factors.extend(addition.gyro.scaling_factors);
+    gyro.swap_fee_wad.extend(addition.gyro.swap_fee_wad);
+    gyro.vault_version.extend(addition.gyro.vault_version);
+    gyro.v2_pool_id.extend(addition.gyro.v2_pool_id);
+    gyro.c.extend(addition.gyro.c);
+    gyro.s.extend(addition.gyro.s);
+    gyro.alpha.extend(addition.gyro.alpha);
+    gyro.beta.extend(addition.gyro.beta);
+    gyro.lambda.extend(addition.gyro.lambda);
+    gyro.tau_alpha_x.extend(addition.gyro.tau_alpha_x);
+    gyro.tau_alpha_y.extend(addition.gyro.tau_alpha_y);
+    gyro.tau_beta_x.extend(addition.gyro.tau_beta_x);
+    gyro.tau_beta_y.extend(addition.gyro.tau_beta_y);
+    gyro.u.extend(addition.gyro.u);
+    gyro.v.extend(addition.gyro.v);
+    gyro.w.extend(addition.gyro.w);
+    gyro.z.extend(addition.gyro.z);
+    gyro.d_sq.extend(addition.gyro.d_sq);
+
+    let mut discrete_bin = std::mem::take(&mut working.discrete_bin);
+    merge_optional_column(
+        &mut discrete_bin.protocol_fee_01_ppm,
+        addition.discrete_bin.protocol_fee_01_ppm,
+        discrete_bin.pool_ids.len(),
+        addition.discrete_bin.pool_ids.len(),
+        Default::default(),
+    );
+    merge_optional_column(
+        &mut discrete_bin.protocol_fee_10_ppm,
+        addition.discrete_bin.protocol_fee_10_ppm,
+        discrete_bin.pool_ids.len(),
+        addition.discrete_bin.pool_ids.len(),
+        Default::default(),
+    );
+    merge_optional_column(
+        &mut discrete_bin.protocol_share_bps,
+        addition.discrete_bin.protocol_share_bps,
+        discrete_bin.pool_ids.len(),
+        addition.discrete_bin.pool_ids.len(),
+        Default::default(),
+    );
+    merge_optional_column(
+        &mut discrete_bin.id_reference,
+        addition.discrete_bin.id_reference,
+        discrete_bin.pool_ids.len(),
+        addition.discrete_bin.pool_ids.len(),
+        0,
+    );
+    merge_optional_column(
+        &mut discrete_bin.volatility_reference,
+        addition.discrete_bin.volatility_reference,
+        discrete_bin.pool_ids.len(),
+        addition.discrete_bin.pool_ids.len(),
+        0,
+    );
+    merge_optional_column(
+        &mut discrete_bin.max_volatility_accumulator,
+        addition.discrete_bin.max_volatility_accumulator,
+        discrete_bin.pool_ids.len(),
+        addition.discrete_bin.pool_ids.len(),
+        0,
+    );
+    merge_optional_column(
+        &mut discrete_bin.pancake_infinity_key,
+        addition.discrete_bin.pancake_infinity_key,
+        discrete_bin.pool_ids.len(),
+        addition.discrete_bin.pool_ids.len(),
+        None,
+    );
+    let bin_base = u32::try_from(discrete_bin.bins.bin_id.len())
+        .map_err(|_| IndexerError::Overflow("discrete_bin base bins"))?;
+    merge_optional_column(
+        &mut discrete_bin.filter_period,
+        addition.discrete_bin.filter_period,
+        discrete_bin.pool_ids.len(),
+        addition.discrete_bin.pool_ids.len(),
+        Default::default(),
+    );
+    merge_optional_column(
+        &mut discrete_bin.decay_period,
+        addition.discrete_bin.decay_period,
+        discrete_bin.pool_ids.len(),
+        addition.discrete_bin.pool_ids.len(),
+        Default::default(),
+    );
+    merge_optional_column(
+        &mut discrete_bin.reduction_factor,
+        addition.discrete_bin.reduction_factor,
+        discrete_bin.pool_ids.len(),
+        addition.discrete_bin.pool_ids.len(),
+        Default::default(),
+    );
+    merge_optional_column(
+        &mut discrete_bin.time_of_last_update,
+        addition.discrete_bin.time_of_last_update,
+        discrete_bin.pool_ids.len(),
+        addition.discrete_bin.pool_ids.len(),
+        Default::default(),
+    );
+    rebase_pool_ids(
+        &mut discrete_bin.pool_ids,
+        addition.discrete_bin.pool_ids,
+        base_num_pools,
+    )?;
+    discrete_bin
+        .addresses
+        .extend(addition.discrete_bin.addresses);
+    discrete_bin
+        .pool_key_id
+        .extend(addition.discrete_bin.pool_key_id);
+    discrete_bin.flavor.extend(addition.discrete_bin.flavor);
+    discrete_bin
+        .active_id
+        .extend(addition.discrete_bin.active_id);
+    discrete_bin.bin_step.extend(addition.discrete_bin.bin_step);
+    discrete_bin
+        .base_factor
+        .extend(addition.discrete_bin.base_factor);
+    discrete_bin
+        .var_fee_ctl
+        .extend(addition.discrete_bin.var_fee_ctl);
+    discrete_bin
+        .vol_accum
+        .extend(addition.discrete_bin.vol_accum);
+    discrete_bin
+        .fee_a_in_ppm
+        .extend(addition.discrete_bin.fee_a_in_ppm);
+    discrete_bin
+        .fee_b_in_ppm
+        .extend(addition.discrete_bin.fee_b_in_ppm);
+    for range in addition.discrete_bin.bin_page_range {
+        let start = bin_base
+            .checked_add(range.start)
+            .ok_or(IndexerError::Overflow("discrete_bin page start"))?;
+        discrete_bin.bin_page_range.push(RangeU32 {
+            start,
+            len: range.len,
+        });
+    }
+    discrete_bin
+        .bins
+        .bin_id
+        .extend(addition.discrete_bin.bins.bin_id);
+    discrete_bin
+        .bins
+        .reserve_x
+        .extend(addition.discrete_bin.bins.reserve_x);
+    discrete_bin
+        .bins
+        .reserve_y
+        .extend(addition.discrete_bin.bins.reserve_y);
+
+    let mut proactive_pmm = std::mem::take(&mut working.proactive_pmm);
+    merge_optional_column(
+        &mut proactive_pmm.oracle_decimals,
+        addition.proactive_pmm.oracle_decimals,
+        proactive_pmm.pool_ids.len(),
+        addition.proactive_pmm.pool_ids.len(),
+        0,
+    );
+    merge_optional_column(
+        &mut proactive_pmm.fee_rate_e5,
+        addition.proactive_pmm.fee_rate_e5,
+        proactive_pmm.pool_ids.len(),
+        addition.proactive_pmm.pool_ids.len(),
+        0,
+    );
+    merge_optional_column(
+        &mut proactive_pmm.max_notional_swap,
+        addition.proactive_pmm.max_notional_swap,
+        proactive_pmm.pool_ids.len(),
+        addition.proactive_pmm.pool_ids.len(),
+        U256Bytes::default(),
+    );
+    merge_optional_column(
+        &mut proactive_pmm.woofi_second_base,
+        addition.proactive_pmm.woofi_second_base,
+        proactive_pmm.pool_ids.len(),
+        addition.proactive_pmm.pool_ids.len(),
+        None,
+    );
+    rebase_pool_ids(
+        &mut proactive_pmm.pool_ids,
+        addition.proactive_pmm.pool_ids,
+        base_num_pools,
+    )?;
+    proactive_pmm
+        .addresses
+        .extend(addition.proactive_pmm.addresses);
+    proactive_pmm.flavor.extend(addition.proactive_pmm.flavor);
+    proactive_pmm
+        .reserve0
+        .extend(addition.proactive_pmm.reserve0);
+    proactive_pmm
+        .reserve1
+        .extend(addition.proactive_pmm.reserve1);
+    proactive_pmm
+        .guide_price_e18
+        .extend(addition.proactive_pmm.guide_price_e18);
+    proactive_pmm.k_e18.extend(addition.proactive_pmm.k_e18);
+    proactive_pmm.b0.extend(addition.proactive_pmm.b0);
+    proactive_pmm.q0.extend(addition.proactive_pmm.q0);
+    proactive_pmm.r_state.extend(addition.proactive_pmm.r_state);
+    proactive_pmm
+        .lp_fee_e18
+        .extend(addition.proactive_pmm.lp_fee_e18);
+    proactive_pmm
+        .mt_fee_e18
+        .extend(addition.proactive_pmm.mt_fee_e18);
+    proactive_pmm
+        .spread_e18
+        .extend(addition.proactive_pmm.spread_e18);
+    proactive_pmm
+        .coeff_e18
+        .extend(addition.proactive_pmm.coeff_e18);
+    proactive_pmm
+        .max_gamma_e18
+        .extend(addition.proactive_pmm.max_gamma_e18);
+
+    let mut shifted_cp = std::mem::take(&mut working.shifted_cp);
+    merge_optional_column(
+        &mut shifted_cp.smardex_fictitious,
+        addition.shifted_cp.smardex_fictitious,
+        shifted_cp.pool_ids.len(),
+        addition.shifted_cp.pool_ids.len(),
+        None,
+    );
+    merge_optional_column(
+        &mut shifted_cp.strategy_id,
+        addition.shifted_cp.strategy_id,
+        shifted_cp.pool_ids.len(),
+        addition.shifted_cp.pool_ids.len(),
+        0,
+    );
+    merge_optional_column(
+        &mut shifted_cp.carbon_strategy_id,
+        addition.shifted_cp.carbon_strategy_id,
+        shifted_cp.pool_ids.len(),
+        addition.shifted_cp.pool_ids.len(),
+        U256Bytes::default(),
+    );
+    merge_optional_column(
+        &mut shifted_cp.max_out_0,
+        addition.shifted_cp.max_out_0,
+        shifted_cp.pool_ids.len(),
+        addition.shifted_cp.pool_ids.len(),
+        U256Bytes::default(),
+    );
+    merge_optional_column(
+        &mut shifted_cp.max_out_1,
+        addition.shifted_cp.max_out_1,
+        shifted_cp.pool_ids.len(),
+        addition.shifted_cp.pool_ids.len(),
+        U256Bytes::default(),
+    );
+    merge_optional_column(
+        &mut shifted_cp.carbon_orders,
+        addition.shifted_cp.carbon_orders,
+        shifted_cp.pool_ids.len(),
+        addition.shifted_cp.pool_ids.len(),
+        None,
+    );
+    merge_optional_column(
+        &mut shifted_cp.fluid_curves,
+        addition.shifted_cp.fluid_curves,
+        shifted_cp.pool_ids.len(),
+        addition.shifted_cp.pool_ids.len(),
+        None,
+    );
+    rebase_pool_ids(
+        &mut shifted_cp.pool_ids,
+        addition.shifted_cp.pool_ids,
+        base_num_pools,
+    )?;
+    shifted_cp.addresses.extend(addition.shifted_cp.addresses);
+    shifted_cp.flavor.extend(addition.shifted_cp.flavor);
+    shifted_cp.real_r0.extend(addition.shifted_cp.real_r0);
+    shifted_cp.real_r1.extend(addition.shifted_cp.real_r1);
+    shifted_cp.virtual_r0.extend(addition.shifted_cp.virtual_r0);
+    shifted_cp.virtual_r1.extend(addition.shifted_cp.virtual_r1);
+    shifted_cp.fee_ppm_01.extend(addition.shifted_cp.fee_ppm_01);
+    shifted_cp.fee_ppm_10.extend(addition.shifted_cp.fee_ppm_10);
+
+    let mut merged_venue_meta = std::mem::take(&mut working.venue_meta);
+    if !merged_venue_meta.is_empty() && !addition.venue_meta.is_empty() {
+        merged_venue_meta.extend(addition.venue_meta);
+    } else {
+        merged_venue_meta.clear();
+    }
+
     let mut merged = PoolSnapshot::new(header, merged_tokens, merged_csr, bitmaps);
+    merged.set_venue_meta(merged_venue_meta)?;
     merged.uni_v2 = uni_v2;
     merged.aero_v2 = aero_v2;
     merged.uni_v3 = uni_v3;
@@ -4625,6 +6197,11 @@ fn merge_hydrated_pools_into_snapshot(
     merged.balancer = balancer;
     merged.pendle = pendle;
     merged.erc4626 = erc4626;
+    merged.curve_crypto = curve_crypto;
+    merged.gyro = gyro;
+    merged.discrete_bin = discrete_bin;
+    merged.proactive_pmm = proactive_pmm;
+    merged.shifted_cp = shifted_cp;
     merged.validate_invariants()?;
     *working = merged;
     Ok(())

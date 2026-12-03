@@ -20,26 +20,23 @@
 }
 
 .rail-preview-banner {
-  padding: .65rem 1rem;
-  border: 1px solid var(--saffron-ink);
-  border-radius: .625rem;
+  padding: .6rem .85rem;
+  border: 0;
+  border-block: 1px solid var(--saffron-mark);
+  border-radius: 0;
   background: var(--saffron-wash);
 }
 
-/* Crisp plum-outlined architectural selected-step instrument (flat edges, zero diffuse shadow). */
+/* Flat unboxed selected-step header strip directly on the canvas. */
 .rail-selection {
   grid-area: selection;
   min-inline-size: 0;
-  border: 1.5px solid color-mix(in oklch, var(--glacier) 52%, var(--rule));
-  border-radius: .625rem;
-  background: var(--rail-focus-surface);
+  border: 0;
+  border-block-end: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
   color: var(--rail-focus-ink);
   box-shadow: none;
-  overflow: hidden;
-}
-
-[data-scheme="dark"] .rail-selection {
-  border-color: color-mix(in oklch, var(--glacier) 38%, var(--rule));
 }
 
 .rail-selection-chrome {
@@ -48,18 +45,14 @@
   align-items: center;
   justify-content: space-between;
   gap: .4rem 1rem;
-  padding: .45rem 1.15rem;
-  background: var(--glacier-field);
-  color: var(--field-ink);
-  border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
-}
-
-[data-scheme="dark"] .rail-selection-chrome {
-  background: color-mix(in oklch, var(--lilac-wash) 42%, var(--glacier-field));
+  padding: 0 0 .25rem;
+  background: transparent;
+  color: var(--ink-2);
+  border: 0;
 }
 
 .rail-selection-meta {
-  color: var(--field-ink-2);
+  color: var(--ink-2);
 }
 
 .rail-selection-body {
@@ -68,7 +61,7 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: .5rem 1.25rem;
-  padding: .75rem 1.15rem;
+  padding: .1rem 0 .85rem;
 }
 
 .rail-selection-title {
@@ -113,11 +106,10 @@
   align-items: center;
   justify-content: space-between;
   column-gap: .4rem;
-  padding: .3rem .55rem .3rem .95rem;
-  border: 1.5px solid color-mix(in oklch, var(--glacier) 48%, var(--rule));
-  border-block-end: 0;
-  border-radius: .625rem .625rem 0 0;
-  background: var(--paper);
+  padding: 0 0 .45rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .rail-map-help {
@@ -132,15 +124,11 @@
   overflow: clip;
   isolation: isolate;
   user-select: none;
-  border: 1.5px solid color-mix(in oklch, var(--glacier) 48%, var(--rule));
-  border-radius: 0 0 .625rem .625rem;
-  background: var(--rail-stage);
+  border: 0;
+  border-block: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
   box-shadow: none;
-}
-
-[data-scheme="dark"] .rail-map-tools,
-[data-scheme="dark"] .rail-stage {
-  border-color: color-mix(in oklch, var(--glacier) 36%, var(--rule));
 }
 
 .rail-stage:focus-visible {
@@ -225,8 +213,8 @@
 }
 
 .rail-node {
-  border: 1px solid var(--rail-line);
-  border-radius: .5rem;
+  border: 1px solid var(--rule);
+  border-radius: .375rem;
   background-color: var(--sheet);
   color: var(--ink);
   transition: border-color 120ms var(--ease-enter), background-color 120ms var(--ease-enter);
@@ -251,7 +239,7 @@
 }
 
 .rail-node[data-relation="selected"] {
-  border-width: 2px;
+  border-width: 1.5px;
   background-color: var(--viz-selection);
   box-shadow: none;
 }
@@ -261,7 +249,7 @@
 }
 
 .rail-boundary {
-  border: 1px solid var(--glacier);
+  border: 1px solid color-mix(in oklch, var(--glacier) 32%, var(--rule));
   border-radius: .25rem;
   background-color: var(--signal-wash);
 }
@@ -271,15 +259,12 @@
 }
 
 .rail-steps-card {
-  border: 1.5px solid color-mix(in oklch, var(--glacier) 50%, var(--rule));
-  border-radius: .625rem;
-  background: var(--sheet);
+  border: 0;
+  border-block-start: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
   box-shadow: none;
-  overflow: hidden;
-}
-
-[data-scheme="dark"] .rail-steps-card {
-  border-color: color-mix(in oklch, var(--glacier) 36%, var(--rule));
+  overflow: visible;
 }
 
 .rail-steps-head {
@@ -305,22 +290,19 @@
 }
 
 .rail-step-row:not([aria-selected="true"]):hover {
-  background-color: color-mix(in oklch, var(--well) 45%, var(--sheet));
+  background-color: color-mix(in oklch, var(--well) 45%, transparent);
 }
 
-/* Crisp architectural Inspector frame with flat Velvet Dusk-Plum top band. */
+/* Flat open Inspector section directly on canvas below a hairline rule. */
 .rail-inspector {
   grid-area: inspector;
   min-inline-size: 0;
-  border: 1.5px solid color-mix(in oklch, var(--glacier) 52%, var(--rule));
-  border-radius: .625rem;
-  background-color: var(--sheet);
+  border: 0;
+  border-block-start: 1px solid var(--rule);
+  border-radius: 0;
+  background-color: transparent;
   box-shadow: none;
-  overflow: hidden;
-}
-
-[data-scheme="dark"] .rail-inspector {
-  border-color: color-mix(in oklch, var(--glacier) 38%, var(--rule));
+  padding-block-start: 1.25rem;
 }
 
 .rail-inspector-heading {
@@ -329,28 +311,24 @@
   align-items: center;
   justify-content: space-between;
   gap: .75rem 1.25rem;
-  padding: .9rem 1.2rem;
-  background: var(--glacier-field);
-  color: var(--field-ink);
-  border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
-}
-
-[data-scheme="dark"] .rail-inspector-heading {
-  background: color-mix(in oklch, var(--lilac-wash) 42%, var(--glacier-field));
+  padding: 0 0 .9rem;
+  background: transparent;
+  color: var(--ink);
+  border-block-end: 1px solid var(--rule);
 }
 
 .rail-inspector-heading h2 {
-  color: var(--field-ink);
+  color: var(--ink);
 }
 
 .rail-inspector-sub {
-  color: var(--field-ink-2);
+  color: var(--ink-2);
 }
 
 .rail-inspector-body {
   display: grid;
   gap: 1rem;
-  padding: 1.25rem;
+  padding: 1rem 0 0;
   min-inline-size: 0;
 }
 

@@ -5,7 +5,7 @@
 //! 1. Round-trip bridge collapse (`Chain A -> Chain B -> Chain A` only with zero intervening
 //!    writes and `IntermediateYieldRequirement::None`);
 //! 2. Bidirectional bridge cancellation (`A -> B` vs `B -> A` preserving `IntermediateYieldRequirement`,
-//!    scaling destination minima proportionally via exact ceiling ratios, and skipping causally
+//!    preserving the entire quoted bridge fee on any residual, and skipping causally
 //!    dependent or unresolved-amount legs);
 //! 3. Same-direction bridge consolidation reusing `ReachabilityScratch` + batch edge redirect;
 //! 4. Wave partitioning supporting BOTH:
@@ -29,8 +29,8 @@ use hpm_domain::{
 };
 use hpm_execution_ir::{AccessMode, ResourceKey};
 use hpm_kernel::{
-    CheckpointAttestation, RewriteProofInput, Rounding, checked_mul_div_u128, net_opposing_flows,
-    verify_netting_rewrite, verify_topo_order,
+    CheckpointAttestation, RewriteProofInput, net_opposing_flows, verify_netting_rewrite,
+    verify_topo_order,
 };
 
 use crate::dag::{
@@ -1802,20 +1802,14 @@ fn bridge_pair_is_cancellable(a: &BridgeInfo, b: &BridgeInfo) -> bool {
         && b.min_dest_amount <= b.amount
 }
 
-fn scale_bridge_min_dest(
-    min_dest: u128,
-    old_amount: u128,
-    remaining: u128,
-) -> Result<u128, FlowGraphError> {
-    if remaining == 0 || min_dest == 0 || old_amount == 0 {
-        return Ok(0);
+// A bridge leg records a guaranteed net output but no fee curve. Charge the entire
+// original input-to-floor spread to any residual, conservatively treating it as fixed.
+fn bridge_residual_floor(leg: &BridgeInfo, remaining: u128) -> Option<u128> {
+    if remaining == 0 {
+        return Some(0);
     }
-    Ok(checked_mul_div_u128(
-        min_dest,
-        remaining,
-        old_amount,
-        Rounding::Up,
-    )?)
+    let fee = leg.amount.checked_sub(leg.min_dest_amount)?;
+    remaining.checked_sub(fee).filter(|&floor| floor > 0)
 }
 
 /// Verifies dual-chain conservation and destination-minimum preservation on BOTH chains (`M12`)
@@ -1834,17 +1828,18 @@ fn try_cancel_bridge_pair(
     }
     let rem_a = net_res.remaining_supply;
     let rem_b = net_res.remaining_demand;
-    let scaled_min_a = scale_bridge_min_dest(leg_a.min_dest_amount, leg_a.amount, rem_a)?;
-    let scaled_min_b = scale_bridge_min_dest(leg_b.min_dest_amount, leg_b.amount, rem_b)?;
-    if scaled_min_a > rem_a || scaled_min_b > rem_b {
+    let (Some(residual_floor_a), Some(residual_floor_b)) = (
+        bridge_residual_floor(leg_a, rem_a),
+        bridge_residual_floor(leg_b, rem_b),
+    ) else {
         return Ok(None);
-    }
+    };
 
     // Realized delivery on Chain A (for leg_b's destination) and Chain B (for leg_a's destination).
-    let Some(delivered_on_a) = net_res.netted.checked_add(scaled_min_b) else {
+    let Some(delivered_on_a) = net_res.netted.checked_add(residual_floor_b) else {
         return Err(FlowGraphError::CapacityExceeded);
     };
-    let Some(delivered_on_b) = net_res.netted.checked_add(scaled_min_a) else {
+    let Some(delivered_on_b) = net_res.netted.checked_add(residual_floor_a) else {
         return Err(FlowGraphError::CapacityExceeded);
     };
     if delivered_on_a < leg_b.min_dest_amount
@@ -1892,8 +1887,8 @@ fn try_cancel_bridge_pair(
     acc.rewrite_witnesses.push(witness_a);
     acc.rewrite_witnesses.push(witness_b);
 
-    update_bridge_residual(arena, idx_a, rem_a, scaled_min_a, acc);
-    update_bridge_residual(arena, idx_b, rem_b, scaled_min_b, acc);
+    update_bridge_residual(arena, idx_a, rem_a, residual_floor_a, acc);
+    update_bridge_residual(arena, idx_b, rem_b, residual_floor_b, acc);
     Ok(Some(net_res.netted))
 }
 
@@ -1967,7 +1962,7 @@ fn build_and_verify_bridge_chain_witness(
     Ok(witness)
 }
 
-/// Applies the kernel-verified residual source amount and scaled `min_dest_amount` onto a bridge
+/// Applies the kernel-verified residual source amount and recomputed `min_dest_amount` onto a bridge
 /// leg, marking fully cancelled legs `OptimizedAway`.
 fn update_bridge_residual(
     arena: &mut FlowDagArena,

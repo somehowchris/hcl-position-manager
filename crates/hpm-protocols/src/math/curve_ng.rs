@@ -5,11 +5,12 @@
 //! [`ProtocolError::CurveNoConvergence`] cleanly instead of looping or panicking.
 
 use alloy_primitives::U256;
-use hpm_kernel::KernelMathError;
+use hpm_kernel::{KernelMathError, Rounding};
+use hpm_pool_state::CurveStableFlavor;
 use smallvec::SmallVec;
 
 use crate::error::ProtocolError;
-use crate::math::fixed::{WAD, mul_div_down, mul_div_up};
+use crate::math::fixed::{WAD, mul_div_down, mul_div_up, mul_wad_down};
 
 /// Curve StableSwap-NG `A_PRECISION` scaling factor (`100`).
 pub const A_PRECISION: u64 = 100;
@@ -142,17 +143,37 @@ pub fn dynamic_fee(
 }
 
 /// Computes the Curve `StableSwap` invariant `D` via Newton-Raphson iteration (max 255 iterations),
-/// matching Vyper `StableSwapNG.get_D(xp, amp)`.
+/// matching Vyper `StableSwapNG.get_D(xp, amp)` with `A_PRECISION = 100`.
 ///
 /// # Errors
 ///
 /// Returns [`ProtocolError::InvalidParameters`], [`ProtocolError::CurveNoConvergence`], or
 /// [`ProtocolError::Math`].
 pub fn compute_d(xp: &[U256], amp_precise: U256) -> Result<U256, ProtocolError> {
+    compute_d_with_precision(xp, amp_precise, A_PRECISION)
+}
+
+/// Computes the Curve / Balancer `StableSwap` invariant `D` with explicit `a_precision` divisor
+/// (`1` for Curve v1 unscaled `A`, `100` for Curve StableSwap-NG, `1_000` for Balancer Stable).
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::InvalidParameters`], [`ProtocolError::CurveNoConvergence`], or
+/// [`ProtocolError::Math`].
+pub fn compute_d_with_precision(
+    xp: &[U256],
+    amp_precise: U256,
+    a_precision: u64,
+) -> Result<U256, ProtocolError> {
     let n_usize = xp.len();
     if n_usize < 2 {
         return Err(ProtocolError::InvalidParameters(
             "Curve pool requires at least 2 coins",
+        ));
+    }
+    if a_precision == 0 {
+        return Err(ProtocolError::InvalidParameters(
+            "StableSwap a_precision must be > 0",
         ));
     }
     let n = U256::from(
@@ -161,7 +182,7 @@ pub fn compute_d(xp: &[U256], amp_precise: U256) -> Result<U256, ProtocolError> 
     let ann = amp_precise
         .checked_mul(n)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let a_prec = U256::from(A_PRECISION);
+    let a_prec = U256::from(a_precision);
     if amp_precise.is_zero() || ann < a_prec {
         return Err(ProtocolError::InvalidParameters(
             "Curve amplification A must be non-zero with Ann >= A_PRECISION",
@@ -198,7 +219,7 @@ pub fn compute_d(xp: &[U256], amp_precise: U256) -> Result<U256, ProtocolError> 
             d_p = mul_div_down(d_p, d, denom)?;
         }
         let d_prev = d;
-        // D = (Ann * S / A_PRECISION + D_P * N) * D / ((Ann - A_PRECISION) * D / A_PRECISION + (N + 1) * D_P)
+        // D = (Ann * S / a_prec + D_P * N) * D / ((Ann - a_prec) * D / a_prec + (N + 1) * D_P)
         let term_s = mul_div_down(ann, sum, a_prec)?;
         let term_dp_n = d_p
             .checked_mul(n)
@@ -236,7 +257,7 @@ pub fn compute_d(xp: &[U256], amp_precise: U256) -> Result<U256, ProtocolError> 
 }
 
 /// Computes post-swap normalized balance `y` of coin `j` when coin `i` has normalized balance `x`,
-/// matching Vyper `StableSwapNG.get_y(i, j, x, xp, amp, D)`.
+/// matching Vyper `StableSwapNG.get_y(i, j, x, xp, amp, D)` with `A_PRECISION = 100`.
 ///
 /// # Errors
 ///
@@ -250,14 +271,66 @@ pub fn compute_y(
     amp_precise: U256,
     invariant_d: U256,
 ) -> Result<U256, ProtocolError> {
+    compute_y_with_precision(
+        coin_in_idx,
+        coin_out_idx,
+        x_new_scaled,
+        xp,
+        amp_precise,
+        invariant_d,
+        A_PRECISION,
+    )
+}
+
+/// Computes post-swap normalized balance `y` with explicit `a_precision` divisor (`1`, `100`, or `1_000`).
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::InvalidParameters`], [`ProtocolError::CurveNoConvergence`], or
+/// [`ProtocolError::Math`].
+pub fn compute_y_with_precision(
+    coin_in_idx: usize,
+    coin_out_idx: usize,
+    x_new_scaled: U256,
+    xp: &[U256],
+    amp_precise: U256,
+    invariant_d: U256,
+    a_precision: u64,
+) -> Result<U256, ProtocolError> {
+    let y = solve_curve_y(
+        Some((coin_in_idx, x_new_scaled)),
+        coin_out_idx,
+        xp,
+        amp_precise,
+        invariant_d,
+        a_precision,
+        Rounding::Up,
+    )?;
+    y.checked_add(U256::ONE)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+}
+
+fn solve_curve_y(
+    input: Option<(usize, U256)>,
+    coin_out_idx: usize,
+    xp: &[U256],
+    amp_precise: U256,
+    invariant_d: U256,
+    a_precision: u64,
+    rounding: Rounding,
+) -> Result<U256, ProtocolError> {
     let n_usize = xp.len();
     if n_usize < 2
-        || coin_in_idx == coin_out_idx
-        || coin_in_idx >= n_usize
+        || input.is_some_and(|(i, _)| i >= n_usize || i == coin_out_idx)
         || coin_out_idx >= n_usize
     {
         return Err(ProtocolError::InvalidParameters(
             "invalid Curve coin indices (i, j)",
+        ));
+    }
+    if a_precision == 0 {
+        return Err(ProtocolError::InvalidParameters(
+            "StableSwap a_precision must be > 0",
         ));
     }
     let coin_count = U256::from(
@@ -271,21 +344,21 @@ pub fn compute_y(
             "Curve amplification A must be non-zero",
         ));
     }
-    let a_prec = U256::from(A_PRECISION);
+    let a_prec = U256::from(a_precision);
     let one = U256::from(1u64);
     let two = U256::from(2u64);
 
+    let mul_div = match rounding {
+        Rounding::Up => mul_div_up,
+        Rounding::Down => mul_div_down,
+    };
     let mut coeff_c = invariant_d;
     let mut sum_other = U256::ZERO;
     for (idx, &bal) in xp.iter().enumerate() {
         if idx == coin_out_idx {
             continue;
         }
-        let x_k = if idx == coin_in_idx {
-            x_new_scaled
-        } else {
-            bal
-        };
+        let x_k = input.filter(|&(i, _)| i == idx).map_or(bal, |(_, x)| x);
         if x_k.is_zero() {
             return Err(ProtocolError::InsufficientLiquidity {
                 pool_id: None,
@@ -298,9 +371,9 @@ pub fn compute_y(
         let denom = x_k
             .checked_mul(coin_count)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        coeff_c = mul_div_up(coeff_c, invariant_d, denom)?;
+        coeff_c = mul_div(coeff_c, invariant_d, denom)?;
     }
-    coeff_c = mul_div_up(
+    coeff_c = mul_div(
         coeff_c,
         invariant_d
             .checked_mul(a_prec)
@@ -342,10 +415,7 @@ pub fn compute_y(
             y_prev.saturating_sub(bal_y)
         };
         if diff <= one {
-            // Round UP conservatively by 1 wei matching Vyper's `dy = xp[j] - y - 1`.
-            return bal_y
-                .checked_add(one)
-                .ok_or(ProtocolError::Math(KernelMathError::Overflow));
+            return Ok(bal_y);
         }
     }
 
@@ -361,18 +431,74 @@ pub fn compute_y(
 /// Returns [`ProtocolError::ZeroInputAmount`], [`ProtocolError::InvalidParameters`],
 /// [`ProtocolError::InsufficientLiquidity`], [`ProtocolError::CurveNoConvergence`], or
 /// [`ProtocolError::Math`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "single sequential Vyper-parity Curve StableSwap-NG exchange quote and balance update"
-)]
 pub fn quote_curve_ng_exchange(
     pool: &CurveNgPoolView<'_>,
     coin_in_idx: usize,
     coin_out_idx: usize,
     amount_in: U256,
 ) -> Result<CurveNgSwapQuote, ProtocolError> {
+    quote_curve_with_flavor(
+        pool,
+        CurveStableFlavor::StableNg,
+        A_PRECISION,
+        None,
+        coin_in_idx,
+        coin_out_idx,
+        amount_in,
+    )
+}
+
+/// Quotes an exact-input Curve `StableSwap` exchange parameterized by [`CurveStableFlavor`]:
+/// - [`CurveStableFlavor::V1Plain`]: static fee (ignores `offpeg_fee_multiplier`), custom `a_precision` (`1` or `100`)
+/// - [`CurveStableFlavor::StableNg`]: dynamic `offpeg_fee_multiplier`, `a_precision = 100`
+/// - [`CurveStableFlavor::MetaPool`]: scales the trailing base-pool LP token rate by `base_virtual_price` when supplied
+/// - [`CurveStableFlavor::LendingUnderlying`]: uses on-chain accrual `stored_rates` + `a_precision`.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::ZeroInputAmount`], [`ProtocolError::InvalidParameters`],
+/// [`ProtocolError::InsufficientLiquidity`], [`ProtocolError::CurveNoConvergence`], or
+/// [`ProtocolError::Math`].
+pub fn quote_curve_with_flavor(
+    pool: &CurveNgPoolView<'_>,
+    flavor: CurveStableFlavor,
+    a_precision: u64,
+    base_virtual_price: Option<U256>,
+    coin_in_idx: usize,
+    coin_out_idx: usize,
+    amount_in: U256,
+) -> Result<CurveNgSwapQuote, ProtocolError> {
+    quote_curve_swap(
+        pool,
+        flavor,
+        a_precision,
+        base_virtual_price,
+        (coin_in_idx, coin_out_idx),
+        amount_in,
+        Rounding::Up,
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "normalizes coin rates and accounts for protocol fees in the swap"
+)]
+fn quote_curve_swap(
+    pool: &CurveNgPoolView<'_>,
+    flavor: CurveStableFlavor,
+    a_precision: u64,
+    base_virtual_price: Option<U256>,
+    (coin_in_idx, coin_out_idx): (usize, usize),
+    amount_in: U256,
+    rounding: Rounding,
+) -> Result<CurveNgSwapQuote, ProtocolError> {
     if amount_in.is_zero() {
         return Err(ProtocolError::ZeroInputAmount);
+    }
+    if a_precision == 0 {
+        return Err(ProtocolError::InvalidParameters(
+            "Curve a_precision must be > 0",
+        ));
     }
     if U256::from(pool.fee) >= FEE_DENOM || U256::from(pool.admin_fee) >= FEE_DENOM {
         return Err(ProtocolError::InvalidParameters(
@@ -391,23 +517,40 @@ pub fn quote_curve_ng_exchange(
         ));
     }
 
-    let mut xp: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::with_capacity(coin_count);
-    for (bal, rate) in pool.balances.iter().zip(pool.stored_rates.iter()) {
+    let mut eff_rates: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::with_capacity(coin_count);
+    for (idx, &rate) in pool.stored_rates.iter().enumerate() {
         if rate.is_zero() {
             return Err(ProtocolError::InvalidParameters(
                 "Curve stored_rate must be non-zero",
             ));
         }
+        let adjusted = if flavor == CurveStableFlavor::MetaPool
+            && idx + 1 == coin_count
+            && let Some(vp) = base_virtual_price
+            && !vp.is_zero()
+        {
+            mul_wad_down(rate, vp)?
+        } else {
+            rate
+        };
+        if adjusted.is_zero() {
+            return Err(ProtocolError::InvalidParameters(
+                "Curve effective rate must be non-zero",
+            ));
+        }
+        eff_rates.push(adjusted);
+    }
+
+    let mut xp: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::with_capacity(coin_count);
+    for (bal, rate) in pool.balances.iter().zip(eff_rates.iter()) {
         xp.push(mul_div_down(*bal, *rate, WAD)?);
     }
 
-    let rate_in = pool
-        .stored_rates
+    let rate_in = eff_rates
         .get(coin_in_idx)
         .copied()
         .ok_or(ProtocolError::InvalidParameters("missing stored_rate i"))?;
-    let rate_out = pool
-        .stored_rates
+    let rate_out = eff_rates
         .get(coin_out_idx)
         .copied()
         .ok_or(ProtocolError::InvalidParameters("missing stored_rate j"))?;
@@ -442,33 +585,60 @@ pub fn quote_curve_ng_exchange(
         pool.future_a_time,
         pool.now_timestamp,
     );
-    let invariant_d = compute_d(&xp, amp)?;
+    let invariant_d = compute_d_with_precision(&xp, amp, a_precision)?;
     if invariant_d.is_zero() {
         return Err(ProtocolError::InsufficientLiquidity {
             pool_id: None,
             detail: "Curve pool invariant D == 0",
         });
     }
-    let post_y = compute_y(coin_in_idx, coin_out_idx, x_new, &xp, amp, invariant_d)?;
+    let y = solve_curve_y(
+        Some((coin_in_idx, x_new)),
+        coin_out_idx,
+        &xp,
+        amp,
+        invariant_d,
+        a_precision,
+        rounding,
+    )?;
+    let post_y = curve_add(y, U256::ONE)?;
     let out_scaled = xp_out.saturating_sub(post_y);
 
-    // Evaluate dynamic fee at mid-state matching Vyper StableSwapNG.
-    let mid_in = xp_in
-        .checked_add(x_new)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
-        >> 1;
-    let mid_out = xp_out
-        .checked_add(post_y)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
-        >> 1;
-    let eff_fee = dynamic_fee(mid_in, mid_out, pool.fee, pool.offpeg_fee_multiplier)?;
+    // V1 plain pools charge static fee; NG / Meta / Lending support offpeg_fee_multiplier.
+    let eff_fee = match flavor {
+        CurveStableFlavor::V1Plain => U256::from(pool.fee),
+        CurveStableFlavor::StableNg
+        | CurveStableFlavor::MetaPool
+        | CurveStableFlavor::LendingUnderlying => {
+            let mid_in = xp_in
+                .checked_add(x_new)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+                >> 1;
+            let mid_out = xp_out
+                .checked_add(post_y)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+                >> 1;
+            match rounding {
+                Rounding::Up => dynamic_fee(mid_in, mid_out, pool.fee, pool.offpeg_fee_multiplier)?,
+                Rounding::Down => curve_native_dynamic_fee(
+                    mid_in,
+                    curve_add(xp_out, y)? >> 1,
+                    pool.fee,
+                    pool.offpeg_fee_multiplier,
+                )?,
+            }
+        }
+    };
 
-    // Fee rounds UP; output after fee rounds DOWN.
-    let fee_out_scaled = mul_div_up(out_scaled, eff_fee, FEE_DENOM)?;
+    let scale_fee = match rounding {
+        Rounding::Up => mul_div_up,
+        Rounding::Down => mul_div_down,
+    };
+    let fee_out_scaled = scale_fee(out_scaled, eff_fee, FEE_DENOM)?;
     let net_out_scaled = out_scaled.saturating_sub(fee_out_scaled);
 
     let amount_out = mul_div_down(net_out_scaled, WAD, rate_out)?;
-    let fee_paid = mul_div_up(fee_out_scaled, WAD, rate_out)?;
+    let fee_paid = scale_fee(fee_out_scaled, WAD, rate_out)?;
     let admin_fee_paid = mul_div_down(fee_paid, U256::from(pool.admin_fee), FEE_DENOM)?;
 
     let total_out_from_pool = amount_out
@@ -496,4 +666,371 @@ pub fn quote_curve_ng_exchange(
         new_balance_in,
         new_balance_out,
     })
+}
+
+/// Pinned state needed to mint or redeem the LP token of a Curve base pool.
+#[derive(Clone, Copy, Debug)]
+pub struct CurveBasePoolView<'a> {
+    /// The base pool in its native coin order.
+    pub pool: CurveNgPoolView<'a>,
+    /// Native base pool flavor.
+    pub flavor: CurveStableFlavor,
+    /// Amplification precision for the base pool.
+    pub a_precision: u64,
+    /// ERC-20 LP supply at the snapshot block.
+    pub lp_total_supply: U256,
+}
+
+/// Result and reserve changes of a metapool underlying swap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurveMetaUnderlyingQuote {
+    /// Amount of the final underlying coin received.
+    pub amount_out: U256,
+    /// Fee charged by the metapool, in that leg's output token.
+    pub meta_fee_paid: U256,
+    /// Fee charged by the base withdrawal or base-only swap, in the final output token.
+    pub base_fee_paid: U256,
+    /// Updated native balances in the metapool.
+    pub meta_balances: [U256; 2],
+    /// Updated native balances of the base pool.
+    pub base_balances: SmallVec<[U256; MAX_STACK_COINS]>,
+    /// Updated base LP supply after a deposit or withdrawal.
+    pub base_lp_total_supply: U256,
+}
+
+/// Quotes `exchange_underlying` for a two-coin Curve metapool.
+///
+/// Underlying index 0 is the metacoin. Indices starting at 1 are the pinned base pool's
+/// coins. The virtual price is applied to the LP slot, with the base pool LP supply used to
+/// price its single-sided deposit or withdrawal. The metapool's LP rate must exclude the
+/// virtual price supplied separately here.
+///
+/// # Errors
+///
+/// Returns an error for missing or invalid pool parameters, invalid indices, or insufficient
+/// liquidity in either pool.
+pub fn quote_curve_metapool_underlying(
+    meta: &CurveNgPoolView<'_>,
+    meta_a_precision: u64,
+    base_virtual_price: U256,
+    base: CurveBasePoolView<'_>,
+    i: usize,
+    j: usize,
+    amount_in: U256,
+) -> Result<CurveMetaUnderlyingQuote, ProtocolError> {
+    let [meta_coin, lp] = meta.balances else {
+        return Err(ProtocolError::InvalidParameters(
+            "Curve metapool must have two balances",
+        ));
+    };
+    let n = base.pool.balances.len();
+    if i == j
+        || i > n
+        || j > n
+        || !(2..=MAX_STACK_COINS).contains(&n)
+        || n != base.pool.stored_rates.len()
+        || base_virtual_price.is_zero()
+        || base.flavor == CurveStableFlavor::MetaPool
+    {
+        return Err(ProtocolError::InvalidParameters(
+            "invalid Curve metapool indices or base state",
+        ));
+    }
+    if amount_in.is_zero() {
+        return Err(ProtocolError::ZeroInputAmount);
+    }
+    let mut result = CurveMetaUnderlyingQuote {
+        amount_out: U256::ZERO,
+        meta_fee_paid: U256::ZERO,
+        base_fee_paid: U256::ZERO,
+        meta_balances: [*meta_coin, *lp],
+        base_balances: SmallVec::from_slice(base.pool.balances),
+        base_lp_total_supply: base.lp_total_supply,
+    };
+    if let (Some(i), Some(j)) = (i.checked_sub(1), j.checked_sub(1)) {
+        let quote = quote_curve_swap(
+            &base.pool,
+            base.flavor,
+            base.a_precision,
+            None,
+            (i, j),
+            amount_in,
+            Rounding::Down,
+        )?;
+        *curve_coin_mut(&mut result.base_balances, i)? = quote.new_balance_in;
+        *curve_coin_mut(&mut result.base_balances, j)? = quote.new_balance_out;
+        result.base_fee_paid = quote.fee_paid;
+        result.amount_out = quote.amount_out;
+        return Ok(result);
+    }
+
+    let rounded_base = CurveBaseLpMath::new(base)?;
+    if let Some(base_i) = i.checked_sub(1) {
+        let minted = rounded_base.deposit_one(&mut result.base_balances, base_i, amount_in)?;
+        let quote = quote_curve_swap(
+            meta,
+            CurveStableFlavor::MetaPool,
+            meta_a_precision,
+            Some(base_virtual_price),
+            (1, 0),
+            minted,
+            Rounding::Down,
+        )?;
+        result.meta_balances = [quote.new_balance_out, quote.new_balance_in];
+        result.meta_fee_paid = quote.fee_paid;
+        result.amount_out = quote.amount_out;
+        result.base_lp_total_supply = curve_add(base.lp_total_supply, minted)?;
+    } else if let Some(base_j) = j.checked_sub(1) {
+        let quote = quote_curve_swap(
+            meta,
+            CurveStableFlavor::MetaPool,
+            meta_a_precision,
+            Some(base_virtual_price),
+            (0, 1),
+            amount_in,
+            Rounding::Down,
+        )?;
+        let (received, withdrawal_fee) =
+            rounded_base.withdraw_one(&mut result.base_balances, base_j, quote.amount_out)?;
+        result.meta_balances = [quote.new_balance_in, quote.new_balance_out];
+        result.meta_fee_paid = quote.fee_paid;
+        result.base_fee_paid = withdrawal_fee;
+        result.amount_out = received;
+        result.base_lp_total_supply = curve_sub(base.lp_total_supply, quote.amount_out)?;
+    }
+    Ok(result)
+}
+
+const INVALID_COIN: ProtocolError =
+    ProtocolError::InvalidParameters("Curve coin index out of bounds");
+
+fn curve_coin(coins: &[U256], i: usize) -> Result<U256, ProtocolError> {
+    coins.get(i).copied().ok_or(INVALID_COIN)
+}
+
+fn curve_coin_mut(coins: &mut [U256], i: usize) -> Result<&mut U256, ProtocolError> {
+    coins.get_mut(i).ok_or(INVALID_COIN)
+}
+
+fn curve_add(a: U256, b: U256) -> Result<U256, ProtocolError> {
+    a.checked_add(b)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+}
+
+fn curve_sub(a: U256, b: U256) -> Result<U256, ProtocolError> {
+    a.checked_sub(b)
+        .ok_or(ProtocolError::Math(KernelMathError::Underflow))
+}
+
+struct CurveBaseLpMath<'a> {
+    base: CurveBasePoolView<'a>,
+    xp: SmallVec<[U256; MAX_STACK_COINS]>,
+    amp: U256,
+    d0: U256,
+    n: U256,
+    fee: u64,
+}
+
+impl<'a> CurveBaseLpMath<'a> {
+    fn new(base: CurveBasePoolView<'a>) -> Result<Self, ProtocolError> {
+        let pool = base.pool;
+        let n_coins = u64::try_from(pool.balances.len())
+            .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+        let xp = Self::scaled_balances(pool.stored_rates, pool.balances)?;
+        let amp = ramped_a(
+            pool.initial_a,
+            pool.future_a,
+            pool.initial_a_time,
+            pool.future_a_time,
+            pool.now_timestamp,
+        );
+        let d0 = compute_d_with_precision(&xp, amp, base.a_precision)?;
+        if d0.is_zero() || base.lp_total_supply.is_zero() {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Curve base invariant or LP supply is zero",
+            });
+        }
+        let fee = pool
+            .fee
+            .checked_mul(n_coins)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+            / (4 * (n_coins - 1));
+        Ok(Self {
+            base,
+            xp,
+            amp,
+            d0,
+            n: U256::from(n_coins),
+            fee,
+        })
+    }
+
+    fn scaled_balances(
+        rates: &[U256],
+        balances: &[U256],
+    ) -> Result<SmallVec<[U256; MAX_STACK_COINS]>, ProtocolError> {
+        rates
+            .iter()
+            .zip(balances)
+            .map(|(&r, &b)| mul_div_down(b, r, WAD))
+            .collect()
+    }
+
+    fn fee_rate(&self, xs: U256, ys: U256) -> Result<U256, ProtocolError> {
+        if self.base.flavor == CurveStableFlavor::V1Plain {
+            return Ok(U256::from(self.fee));
+        }
+        curve_native_dynamic_fee(xs, ys, self.fee, self.base.pool.offpeg_fee_multiplier)
+    }
+
+    fn deposit_one(
+        &self,
+        balances: &mut [U256],
+        i: usize,
+        amount: U256,
+    ) -> Result<U256, ProtocolError> {
+        let slot = curve_coin_mut(balances, i)?;
+        *slot = curve_add(*slot, amount)?;
+        let rates = self.base.pool.stored_rates;
+        let next_xp = Self::scaled_balances(rates, balances)?;
+        let d1 = compute_d_with_precision(&next_xp, self.amp, self.base.a_precision)?;
+        let ys = curve_add(self.d0, d1)? / self.n;
+        let mut after_fees = SmallVec::<[U256; MAX_STACK_COINS]>::new();
+        for ((raw, &old), &rate) in balances.iter_mut().zip(self.base.pool.balances).zip(rates) {
+            let ideal = mul_div_down(d1, old, self.d0)?;
+            let xs = mul_div_down(curve_add(old, *raw)?, rate, WAD)?;
+            let fee = mul_div_down(self.fee_rate(xs, ys)?, ideal.abs_diff(*raw), FEE_DENOM)?;
+            after_fees.push(mul_div_down(curve_sub(*raw, fee)?, rate, WAD)?);
+            let admin = mul_div_down(fee, U256::from(self.base.pool.admin_fee), FEE_DENOM)?;
+            *raw = curve_sub(*raw, admin)?;
+        }
+        let d2 = compute_d_with_precision(&after_fees, self.amp, self.base.a_precision)?;
+        mul_div_down(self.base.lp_total_supply, curve_sub(d2, self.d0)?, self.d0)
+    }
+
+    fn withdraw_one(
+        &self,
+        balances: &mut [U256],
+        i: usize,
+        burn: U256,
+    ) -> Result<(U256, U256), ProtocolError> {
+        if burn.is_zero() || burn >= self.base.lp_total_supply {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Curve base withdrawal requires a partial LP burn",
+            });
+        }
+        let d1 = curve_sub(
+            self.d0,
+            mul_div_down(burn, self.d0, self.base.lp_total_supply)?,
+        )?;
+        let solve = |xp| {
+            solve_curve_y(
+                None,
+                i,
+                xp,
+                self.amp,
+                d1,
+                self.base.a_precision,
+                Rounding::Down,
+            )
+        };
+        let new_y = solve(&self.xp)?;
+        let ys = curve_add(self.d0, d1)? / (self.n * U256::from(2u8));
+        let mut reduced = SmallVec::<[U256; MAX_STACK_COINS]>::new();
+        for (j, &xp) in self.xp.iter().enumerate() {
+            let ideal = mul_div_down(xp, d1, self.d0)?;
+            let (expected, xavg) = if i == j {
+                (curve_sub(ideal, new_y)?, curve_add(xp, new_y)? >> 1)
+            } else {
+                (curve_sub(xp, ideal)?, xp)
+            };
+            let fee = mul_div_down(self.fee_rate(xavg, ys)?, expected, FEE_DENOM)?;
+            reduced.push(curve_sub(xp, fee)?);
+        }
+        let dy = curve_sub(
+            curve_sub(curve_coin(&reduced, i)?, solve(&reduced)?)?,
+            U256::ONE,
+        )?;
+        let rate = curve_coin(self.base.pool.stored_rates, i)?;
+        let out = mul_div_down(dy, WAD, rate)?;
+        let gross = mul_div_down(curve_sub(curve_coin(&self.xp, i)?, new_y)?, WAD, rate)?;
+        let fee = curve_sub(gross, out)?;
+        let admin = mul_div_down(fee, U256::from(self.base.pool.admin_fee), FEE_DENOM)?;
+        let slot = curve_coin_mut(balances, i)?;
+        *slot = curve_sub(*slot, curve_add(out, admin)?)?;
+        Ok((out, fee))
+    }
+}
+
+fn curve_native_dynamic_fee(
+    xs: U256,
+    ys: U256,
+    fee: u64,
+    multiplier: u64,
+) -> Result<U256, ProtocolError> {
+    let multiplier = U256::from(multiplier);
+    if multiplier <= FEE_DENOM {
+        return Ok(U256::from(fee));
+    }
+    let sum = curve_add(xs, ys)?;
+    let denom = sum
+        .checked_mul(sum)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let product = xs
+        .checked_mul(ys)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let boost = mul_div_down((multiplier - FEE_DENOM) * U256::from(4u8), product, denom)?;
+    mul_div_down(multiplier, U256::from(fee), curve_add(FEE_DENOM, boost)?)
+}
+
+#[cfg(test)]
+mod metapool_tests {
+    use super::*;
+
+    #[test]
+    fn underlying_swap_composes_lp_mint_and_burn_against_the_pinned_base_pool() {
+        let base_balances = [U256::from(1_000_000u64) * WAD; 3];
+        let base_rates = [WAD; 3];
+        let meta_balances = [U256::from(1_000_000u64) * WAD; 2];
+        let meta_rates = [WAD; 2];
+        let meta = CurveNgPoolView {
+            balances: &meta_balances,
+            stored_rates: &meta_rates,
+            initial_a: 10_000,
+            future_a: 10_000,
+            initial_a_time: 0,
+            future_a_time: 0,
+            fee: 4_000_000,
+            offpeg_fee_multiplier: 0,
+            admin_fee: 5_000_000_000,
+            now_timestamp: 1,
+        };
+        let base = CurveBasePoolView {
+            pool: CurveNgPoolView {
+                balances: &base_balances,
+                stored_rates: &base_rates,
+                ..meta
+            },
+            flavor: CurveStableFlavor::V1Plain,
+            a_precision: 100,
+            lp_total_supply: U256::from(3_000_000u64) * WAD,
+        };
+        let dx = U256::from(1_000u16) * WAD;
+        let mint = quote_curve_metapool_underlying(&meta, 100, WAD, base, 2, 0, dx).unwrap();
+        let burn = quote_curve_metapool_underlying(&meta, 100, WAD, base, 0, 2, dx).unwrap();
+        let base_only = quote_curve_metapool_underlying(&meta, 100, WAD, base, 2, 3, dx).unwrap();
+        for q in [&mint, &burn, &base_only] {
+            assert!(q.amount_out > U256::from(999u16) * WAD);
+            assert!(q.amount_out < dx);
+        }
+        assert!(mint.base_lp_total_supply > base.lp_total_supply);
+        assert!(mint.meta_balances[1] > meta_balances[1]);
+        assert!(burn.base_lp_total_supply < base.lp_total_supply);
+        assert!(burn.base_balances.get(1).unwrap() < &base_balances[1]);
+        assert_eq!(base_only.base_lp_total_supply, base.lp_total_supply);
+        assert_eq!(base_only.meta_balances, meta_balances);
+        assert!(quote_curve_metapool_underlying(&meta, 100, WAD, base, 0, 4, dx).is_err());
+    }
 }

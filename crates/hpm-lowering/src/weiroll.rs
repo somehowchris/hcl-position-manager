@@ -20,6 +20,8 @@
 //!    labels!), must be pinned canonical 20-byte `StaticWord`s (never `RuntimeReturn`), and
 //!    `MutableBounded` slots must carry an enforceable `[min, max]` interval containing the value.
 
+pub use crate::swap_batch::lower_swap_batch_to_weiroll;
+
 use alloy_primitives::{Address, B256, U256};
 use bytes::Bytes;
 use hpm_domain::{DiagCode, ExecutionTarget, RawCalldataPolicy};
@@ -541,6 +543,11 @@ fn validate_weiroll_call_header(
             ),
         });
     }
+    if crate::approval::has_packed_token_recipients(selector)
+        && crate::swap_batch::encode_lowering_call_calldata(call).is_err()
+    {
+        return Err(crate::approval::public_multicall3_refusal(call_idx));
+    }
     if !call.native_value.is_zero() && call.call_kind != CallKind::CallWithValue {
         return Err(LoweringError::InvalidCallSpec(format!(
             "call #{call_idx} forwards native value {} but call_kind is {:?} (expected CallWithValue)",
@@ -790,6 +797,7 @@ pub(crate) fn enforce_call_arg_fc03(
     arg: &CallArg,
     policy: &LoweringPolicy,
 ) -> Result<CallArgRole, LoweringError> {
+    crate::approval::check_approval_arg(call_idx, arg_idx, target, selector, arg)?;
     let caller_role = match arg {
         CallArg::StaticWord { role, .. }
         | CallArg::DynamicBytes { role, .. }
@@ -903,6 +911,18 @@ fn validate_static_word_fc03(
                 code: DiagCode::E5005,
                 detail: format!(
                     "FC-03 violation: call #{call_idx} arg #{arg_idx} ({effective_role:?}) cannot be address(0)"
+                ),
+            });
+        }
+        if matches!(
+            effective_role,
+            CallArgRole::Recipient | CallArgRole::Spender
+        ) && addr == crate::multicall3::MULTICALL3_ADDRESS
+        {
+            return Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: format!(
+                    "FC-03 violation: call #{call_idx} arg #{arg_idx} ({effective_role:?}) cannot grant custody or spending authority to public Multicall3"
                 ),
             });
         }

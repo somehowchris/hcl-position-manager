@@ -3983,14 +3983,28 @@
               "string",
               "null"
             ],
-            "description": "Optional explicit lowering backend (`\"multicall3\"`; unsupported backends fail closed!)."
+            "description": "Optional explicit lowering backend."
           },
           "chain": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Target chain override (`\"mainnet\"` or `\"base\"`, defaults to `\"base\"`)."
+            "description": "Target chain override (`mainnet`, `base`, `optimism`, or `arbitrum`)."
+          },
+          "delta_math": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Verified subtraction contract for VM swap balance deltas."
+          },
+          "executor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Deployed execution contract for atomic backends."
           },
           "guard_address": {
             "type": [
@@ -4008,6 +4022,10 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "makina_context": {
+            "type": "object",
+            "description": "Makina instruction metadata, active root and Merkle proof."
           },
           "max_drain_bps": {
             "type": [

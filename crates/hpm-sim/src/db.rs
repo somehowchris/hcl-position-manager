@@ -12,7 +12,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256, keccak256};
-use hpm_rpc::{ErpcClient, SnapshotHeader};
+use hpm_rpc::{ErpcClient, PinnedGasQuote, SnapshotHeader};
 use parking_lot::RwLock;
 use revm::DatabaseRef;
 use revm::database::CacheDB;
@@ -305,6 +305,9 @@ enum BridgeRequest {
         number: u64,
         reply: mpsc::SyncSender<Result<Vec<(u64, B256)>, SimError>>,
     },
+    PinnedGasQuote {
+        reply: mpsc::SyncSender<Result<PinnedGasQuote, SimError>>,
+    },
     VerifyHeaderCanonical {
         reply: mpsc::SyncSender<Result<(), SimError>>,
     },
@@ -352,6 +355,16 @@ impl ErpcDbBridge {
                             let res =
                                 rt.block_on(fetch_ancestor_block_hashes(&client, &header, number));
                             let _ = reply.send(res);
+                        }
+                        BridgeRequest::PinnedGasQuote { reply } => {
+                            let quote = rt
+                                .block_on(client.fetch_pinned_gas_quote(&header))
+                                .map_err(|error| SimError::RpcUnavailable {
+                                    chain: header.chain,
+                                    block_hash: header.block_hash,
+                                    reason: error.to_string(),
+                                });
+                            let _ = reply.send(quote);
                         }
                         BridgeRequest::VerifyHeaderCanonical { reply } => {
                             let res = rt.block_on(verify_header_canonical_pinned(&client, &header));
@@ -531,6 +544,7 @@ struct ErpcForkInner {
     bridge: ErpcDbBridge,
     cache: RwLock<ForkStateCache>,
     known_nonces: BTreeMap<Address, u64>,
+    gas_quote: parking_lot::Mutex<Option<PinnedGasQuote>>,
 }
 
 /// EIP-1898 block-hash-pinned RPC-only REVM state database wrapping [`ErpcClient`].
@@ -564,6 +578,7 @@ impl ErpcForkDb {
                 bridge,
                 cache: RwLock::new(ForkStateCache::default()),
                 known_nonces,
+                gas_quote: parking_lot::Mutex::new(None),
             }),
         })
     }
@@ -605,6 +620,29 @@ impl ErpcForkDb {
             block_hash: self.inner.header.block_hash,
             reason: format!("eRPC bridge reply dropped: {e}"),
         })?
+    }
+
+    pub(crate) fn pinned_gas_quote(&self) -> Result<PinnedGasQuote, SimError> {
+        let mut cache = self.inner.gas_quote.lock();
+        if let Some(quote) = *cache {
+            return Ok(quote);
+        }
+        let rpc_error = |reason| SimError::RpcUnavailable {
+            chain: self.inner.header.chain,
+            block_hash: self.inner.header.block_hash,
+            reason,
+        };
+        let (reply, result) = mpsc::sync_channel(1);
+        self.inner
+            .bridge
+            .tx
+            .send(BridgeRequest::PinnedGasQuote { reply })
+            .map_err(|error| rpc_error(error.to_string()))?;
+        let quote = result
+            .recv()
+            .map_err(|error| rpc_error(error.to_string()))??;
+        *cache = Some(quote);
+        Ok(quote)
     }
 
     /// Pre-warms the snapshot cache with a known account state (e.g., prefetched via `Multicall3`).
@@ -795,6 +833,18 @@ impl SimBackendDb {
             Self::OfflineWitness(db) => db.snapshot().pinned_header.as_ref(),
             Self::ErpcFork(db) => Some(db.header()),
         }
+    }
+
+    /// Reads a contract's runtime codehash from the pinned backend's shared account cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend cannot read the account.
+    pub fn runtime_codehash(&self, address: Address) -> Result<Option<B256>, SimError> {
+        Ok(self
+            .basic_ref(address)?
+            .map(|info| info.code_hash)
+            .filter(|hash| !hash.is_zero() && *hash != alloy_primitives::KECCAK256_EMPTY))
     }
 
     /// Returns `true` if a live fork DB was constructed with non-empty caller `known_nonces`

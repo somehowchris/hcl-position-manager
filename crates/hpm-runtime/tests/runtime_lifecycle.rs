@@ -576,6 +576,7 @@ fn build_test_univ2_snapshot(header: SnapshotHeader) -> PoolSnapshot {
         reserve1: vec![100_000_000_000_000_000_000u128],
         fee_bps: vec![30],
         gas_overhead: vec![110_000],
+        ..UniV2SoA::default()
     };
     snap
 }
@@ -606,6 +607,272 @@ const fn base_header(block_number: u64, hash_byte: u8) -> SnapshotHeader {
         excess_blob_gas: Some(0),
         prevrandao: Some(B256::repeat_byte(0x66)),
     }
+}
+
+#[tokio::test]
+async fn live_planning_hydrates_candidate_tick_and_bin_pages_at_the_pinned_block() {
+    use hpm_pool_state::{
+        BinFlavor, ClmmSoA, DiscreteBinSoA, RangeU32, TickWordCoverage, U256Bytes,
+    };
+
+    let header = mainnet_header();
+    let chain = header.chain;
+    let base = AssetId::native(chain);
+    let mut snapshot = build_test_univ2_snapshot(header);
+    snapshot.uni_v2 = UniV2SoA::default();
+    let locators = [PoolKindTag::UniV3, PoolKindTag::DiscreteBin].map(|protocol_tag| PoolLocator {
+        protocol_tag,
+        flags: PoolFlags::new(
+            PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+        ),
+        row_index: 0,
+    });
+    let pair: &[TokenId] = &[TokenId(1), TokenId(2)];
+    snapshot.csr =
+        PoolGraphCsr::build(3, &[pair; 2], locators.to_vec()).expect("build cold snapshot CSR");
+    snapshot.bitmaps = PoolBitmaps::from_csr(&snapshot.csr);
+    snapshot.bitmaps.liquid_tier_pools.extend([0, 1]);
+    snapshot.uni_v3 = ClmmSoA {
+        pool_ids: vec![PoolId(0)],
+        addresses: vec![AddressBytes::from(POOL_ADDR)],
+        sqrt_price_x96: vec![U256Bytes::from(U256::from(1u8) << 96usize)],
+        tick: vec![0],
+        liquidity: vec![10u128.pow(24)],
+        fee_ppm: vec![500],
+        tick_spacing: vec![10],
+        tick_page_range: vec![RangeU32::default()],
+        hydrated_word_bounds: vec![TickWordCoverage::None],
+        ..ClmmSoA::default()
+    };
+    snapshot.discrete_bin = DiscreteBinSoA {
+        pool_ids: vec![PoolId(1)],
+        addresses: vec![AddressBytes::from(COINBASE)],
+        pool_key_id: vec![hpm_pool_state::B256Bytes::default()],
+        flavor: vec![BinFlavor::LiquidityBook],
+        active_id: vec![1 << 23],
+        bin_step: vec![20],
+        base_factor: vec![5_000],
+        var_fee_ctl: vec![0],
+        vol_accum: vec![0],
+        fee_a_in_ppm: vec![1_000],
+        fee_b_in_ppm: vec![1_000],
+        bin_page_range: vec![RangeU32::default()],
+        ..DiscreteBinSoA::default()
+    };
+    snapshot
+        .validate_invariants()
+        .expect("valid header-only snapshot");
+    let store_dir = TempDir::new().expect("index directory");
+    let store = Arc::new(IndexerStore::open(store_dir.path()).expect("open indexer store"));
+    store
+        .set_active_snapshot_in_memory(chain, snapshot)
+        .expect("publish header-only snapshot");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock RPC");
+    let port = listener.local_addr().expect("RPC address").port();
+    let app = axum::Router::new().route(
+        "/main/evm/1",
+        axum::routing::post(
+            move |axum::Json(request): axum::Json<serde_json::Value>| async move {
+                axum::Json(candidate_page_rpc_response(header, &request))
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let endpoint = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1")).expect("RPC URL");
+    let erpc = Arc::new(
+        ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(chain, endpoint)]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::RequireErpcChainPath,
+            )
+            .expect("RPC config"),
+        )
+        .expect("RPC client"),
+    );
+    let runtime = HpmRuntime::new(
+        RuntimeConfig::strict_defaults(base).expect("runtime config"),
+        load_workspace_registry(),
+    )
+    .with_indexer_store(Arc::clone(&store))
+    .with_erpc(Arc::clone(&erpc));
+
+    let mut request = RouteRequest::single_swap(
+        header.to_block_ref(),
+        TokenDemand::simple(
+            AssetId::erc20(chain, TOKEN_ADDR),
+            AssetId::erc20(chain, TOKEN_B),
+            U256::from(10u128.pow(18)),
+            U256::ZERO,
+        ),
+        base,
+        0,
+    );
+    request.budget = hpm_routing::SolveBudget::DETERMINISTIC;
+    for (excluded, expected, min_rpc_batches) in [
+        (PoolKindTag::DiscreteBin, PoolKindTag::UniV3, 2),
+        (PoolKindTag::UniV3, PoolKindTag::DiscreteBin, 1),
+    ] {
+        request.exclude_protocols = ProtocolMask::NONE.with(excluded);
+        let before = erpc.telemetry().multicall_chunks_executed;
+        let route = runtime
+            .plan_and_route_with_candidate_hydration(candidate_page_plan(&request), false)
+            .await
+            .expect("hydrate and route a cold candidate")
+            .route
+            .expect("route");
+        assert_eq!(route.best.legs.len(), 1);
+        assert_eq!(route.best.legs[0].protocol_tag, expected);
+        assert!(route.best.legs[0].expected_amount_out > U256::ZERO);
+        let after = erpc.telemetry().multicall_chunks_executed;
+        assert_eq!(after - before, min_rpc_batches);
+
+        let replay = runtime
+            .plan_and_route_with_candidate_hydration(candidate_page_plan(&request), true)
+            .await
+            .expect("route using cached pages")
+            .route
+            .expect("cached route");
+        assert_eq!(route.best.legs, replay.best.legs);
+        assert_eq!(erpc.telemetry().multicall_chunks_executed, after);
+    }
+
+    let published = store.active_snapshot(chain).expect("published snapshot");
+    assert!(published.needs_route_pages(PoolId(0)));
+    assert!(published.needs_route_pages(PoolId(1)));
+    server.abort();
+}
+
+fn candidate_page_plan(route_request: &RouteRequest) -> PlanAndRouteRequest<'_> {
+    PlanAndRouteRequest {
+        input: PlanInput::Arena(hpm_flow::FlowDagArena::new()),
+        planner_config: None,
+        initial_diagnostics: Vec::new(),
+        route_request: Some(route_request),
+        pool_snapshot: None,
+    }
+}
+
+fn candidate_page_rpc_response(
+    header: SnapshotHeader,
+    request: &serde_json::Value,
+) -> serde_json::Value {
+    use alloy_sol_types::{SolCall, SolValue};
+    use hpm_rpc::multicall::{
+        Result3, aggregate3Call, getBlockNumberCall, getCurrentBlockTimestampCall,
+        getLastBlockHashCall,
+    };
+    use serde_json::json;
+
+    let result = match request["method"].as_str() {
+        Some("eth_getBlockByNumber") => json!({
+            "number": format!("{:#x}", header.block_number),
+            "hash": format!("{:#x}", header.block_hash),
+            "parentHash": format!("{:#x}", header.parent_hash),
+            "stateRoot": format!("{:#x}", header.state_root),
+            "timestamp": format!("{:#x}", header.timestamp),
+            "sha3Uncles": format!("{:#x}", B256::ZERO),
+            "transactionsRoot": format!("{:#x}", B256::ZERO),
+            "receiptsRoot": format!("{:#x}", B256::ZERO),
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "miner": format!("{:#x}", Address::ZERO),
+            "mixHash": format!("{:#x}", B256::repeat_byte(0x77)),
+            "nonce": "0x0000000000000000",
+            "difficulty": "0x0",
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x5208",
+            "extraData": "0x",
+            "transactions": [],
+            "uncles": [],
+            "baseFeePerGas": "0x3b9aca00",
+        }),
+        Some("eth_call") => {
+            assert_eq!(
+                request["params"][1]["blockHash"],
+                json!(header.block_hash),
+                "hydrate at the routing snapshot hash"
+            );
+            assert_eq!(
+                request["params"][1]["requireCanonical"], true,
+                "require a canonical page pin"
+            );
+            let data = &request["params"][0];
+            let bytes: AlloyBytes =
+                serde_json::from_value(data.get("input").unwrap_or_else(|| &data["data"]).clone())
+                    .expect("multicall calldata");
+            let calls = aggregate3Call::abi_decode(&bytes).expect("aggregate3 calldata");
+            let responses = calls
+                .calls
+                .into_iter()
+                .map(|call| {
+                    let args = &call.callData[4..];
+                    let result = match &call.callData[..4] {
+                        selector if selector == getBlockNumberCall::SELECTOR => {
+                            U256::from(header.block_number).abi_encode()
+                        }
+                        selector if selector == getCurrentBlockTimestampCall::SELECTOR => {
+                            U256::from(header.timestamp).abi_encode()
+                        }
+                        selector if selector == getLastBlockHashCall::SELECTOR => {
+                            header.parent_hash.abi_encode()
+                        }
+                        selector if selector == &keccak256("tickBitmap(int16)")[..4] => {
+                            assert_eq!(
+                                call.target, POOL_ADDR,
+                                "tick reads stay on the selected CLMM"
+                            );
+                            let word = i16::from_be_bytes([args[30], args[31]]);
+                            let bitmap = match word {
+                                -1 => U256::from(1u8) << 255usize,
+                                0 => U256::from(2u8),
+                                _ => U256::ZERO,
+                            };
+                            bitmap.abi_encode()
+                        }
+                        selector if selector == &keccak256("ticks(int24)")[..4] => {
+                            assert_eq!(
+                                call.target, POOL_ADDR,
+                                "tick reads stay on the selected CLMM"
+                            );
+                            (
+                                10_000u128,
+                                0i128,
+                                U256::ZERO,
+                                U256::ZERO,
+                                alloy_primitives::I256::ZERO,
+                                U256::ZERO,
+                                0u32,
+                                true,
+                            )
+                                .abi_encode()
+                        }
+                        selector if selector == &keccak256("getBin(uint24)")[..4] => {
+                            assert_eq!(
+                                call.target, COINBASE,
+                                "bin reads stay on the selected pair"
+                            );
+                            let id = u32::from_be_bytes([0, args[29], args[30], args[31]]);
+                            let reserve = if id == 1 << 23 { 10u128.pow(24) } else { 0 };
+                            (reserve, reserve).abi_encode()
+                        }
+                        _ => panic!("unexpected multicall {:?}", call.callData),
+                    };
+                    Result3 {
+                        success: true,
+                        returnData: AlloyBytes::from(result),
+                    }
+                })
+                .collect();
+            json!(AlloyBytes::from(aggregate3Call::abi_encode_returns(
+                &responses
+            )))
+        }
+        method => panic!("unexpected RPC method {method:?}"),
+    };
+    json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
 }
 
 #[test]
@@ -707,6 +974,7 @@ deposit "wrap_deposit" {{
         gas_price_wei: 1_000_000_000,
         l1_base_fee_wei: None,
         exclude_protocols: ProtocolMask::NONE,
+        exclude_protocol_ids: hpm_domain::ProtocolIdMask::NONE,
         budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
         top_m_candidates: 2,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
@@ -2380,6 +2648,7 @@ fn simulate_and_compare_external_quote_binds_revm_evidence_and_rejects_inflated_
         reserve1: vec![100_000_000_000_000_000_000u128],
         fee_bps: vec![30],
         gas_overhead: vec![110_000],
+        ..UniV2SoA::default()
     };
 
     // 1. Produce a real local convex RouteCandidate pinned to `header` and mark it REVM-verified.
@@ -2402,6 +2671,7 @@ fn simulate_and_compare_external_quote_binds_revm_evidence_and_rejects_inflated_
         gas_price_wei: 1_000_000_000,
         l1_base_fee_wei: None,
         exclude_protocols: ProtocolMask::NONE,
+        exclude_protocol_ids: hpm_domain::ProtocolIdMask::NONE,
         budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
         top_m_candidates: 2,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,

@@ -26,7 +26,15 @@ import {
   type ViewUpdate,
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { forceLinting } from "@codemirror/lint";
 import type { HclDiagnosticItem } from "@/lib/api/types";
+import {
+  createHclLspExtensions,
+  glacierLspTheme,
+  refreshServerDiagnosticsEffect,
+} from "@/features/score/lsp/cm6Extensions";
+import type { DefinitionLocationDto, HclAnalyzeResponse } from "@/features/score/lsp/types";
+import type { HclLspWorkerClient } from "@/features/score/lsp/workerClient";
 
 const externalValue = Annotation.define<boolean>();
 
@@ -263,6 +271,14 @@ export interface HclCodeMirrorProps {
   readonly onCompileShortcut?: () => void;
   /** Invoked on `Mod-Shift-Enter` (⇧⌘↵ / Ctrl+Shift+↵). */
   readonly onSimulateShortcut?: () => void;
+  /** Optional browser-only Rust WASM / fallback LSP client. Omitting preserves standalone Storybook mode. */
+  readonly lspClient?: HclLspWorkerClient | null;
+  /** Invoked whenever live WASM / fallback analysis returns a fresh diagnostics + DAG snapshot. */
+  readonly onAnalysisResult?: (result: HclAnalyzeResponse) => void;
+  /** Debounced UTF-16 caret offset for bidirectional Editor <-> Live Graph highlighting. */
+  readonly onCursorOffsetChange?: (offset: number) => void;
+  /** Invoked when F12 or Mod-Click resolves a symbol definition (local or external module). */
+  readonly onDefinitionResolved?: (def: DefinitionLocationDto) => void;
   readonly contentAriaLabel?: string;
   readonly regionAriaLabel?: string;
 }
@@ -276,21 +292,34 @@ export function HclCodeMirror({
   jumpTo = null,
   onCompileShortcut,
   onSimulateShortcut,
+  lspClient = null,
+  onAnalysisResult,
+  onCursorOffsetChange,
+  onDefinitionResolved,
   contentAriaLabel = "HCL strategy source editor",
   regionAriaLabel = "HCL strategy code editor",
 }: HclCodeMirrorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const [diagnosticConfig] = useState(() => new Compartment());
+  const [lspConfig] = useState(() => new Compartment());
   const [focusConfig] = useState(() => new Compartment());
   const [labelConfig] = useState(() => new Compartment());
   const initialValue = useRef(value);
+  const diagnosticsRef = useRef(diagnostics);
+  diagnosticsRef.current = diagnostics;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const onCompileRef = useRef(onCompileShortcut);
   onCompileRef.current = onCompileShortcut;
   const onSimulateRef = useRef(onSimulateShortcut);
   onSimulateRef.current = onSimulateShortcut;
+  const onAnalysisRef = useRef(onAnalysisResult);
+  onAnalysisRef.current = onAnalysisResult;
+  const onCursorOffsetRef = useRef(onCursorOffsetChange);
+  onCursorOffsetRef.current = onCursorOffsetChange;
+  const onDefResolvedRef = useRef(onDefinitionResolved);
+  onDefResolvedRef.current = onDefinitionResolved;
 
   useEffect(() => {
     const host = hostRef.current;
@@ -300,6 +329,7 @@ export function HclCodeMirror({
       doc: initialValue.current,
       extensions: [
         glacierTheme,
+        glacierLspTheme,
         lineNumbers(),
         highlightActiveLine(),
         highlightActiveLineGutter(),
@@ -322,6 +352,7 @@ export function HclCodeMirror({
             },
           ]),
         ),
+        lspConfig.of([]),
         keymap.of([...defaultKeymap, ...historyKeymap]),
         EditorView.lineWrapping,
         monochromeHclPlugin,
@@ -345,7 +376,25 @@ export function HclCodeMirror({
       view.destroy();
       viewRef.current = null;
     };
-  }, [diagnosticConfig, focusConfig, labelConfig]);
+  }, [diagnosticConfig, focusConfig, labelConfig, lspConfig]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    if (!lspClient) {
+      view.dispatch({ effects: lspConfig.reconfigure([]) });
+      return;
+    }
+    const extensions = createHclLspExtensions({
+      client: lspClient,
+      getServerDiagnostics: () => diagnosticsRef.current,
+      onAnalysisResult: (res) => onAnalysisRef.current?.(res),
+      onCursorOffsetChange: (offset) => onCursorOffsetRef.current?.(offset),
+      onDefinitionResolved: (def) => onDefResolvedRef.current?.(def),
+    });
+    view.dispatch({ effects: lspConfig.reconfigure(extensions) });
+    forceLinting(view);
+  }, [lspClient, lspConfig]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -363,8 +412,19 @@ export function HclCodeMirror({
   }, [value, recordExternalEdit]);
 
   useEffect(() => {
-    viewRef.current?.dispatch({ effects: diagnosticConfig.reconfigure(buildDiagnosticPlugin(diagnostics)) });
-  }, [diagnosticConfig, diagnostics]);
+    const view = viewRef.current;
+    if (!view) return;
+    if (lspClient) {
+      view.dispatch({
+        effects: [
+          diagnosticConfig.reconfigure([]),
+          refreshServerDiagnosticsEffect.of(null),
+        ],
+      });
+    } else {
+      view.dispatch({ effects: diagnosticConfig.reconfigure(buildDiagnosticPlugin(diagnostics)) });
+    }
+  }, [diagnosticConfig, diagnostics, lspClient]);
 
   useEffect(() => {
     const view = viewRef.current;

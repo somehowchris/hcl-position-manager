@@ -219,12 +219,26 @@ pub struct SwapConsolidation {
 pub struct SwapGroupQuote {
     /// Expected output of the merged swap in smallest units of `asset_out`.
     pub merged_expected_out: u128,
-    /// Estimated total gas units for executing the merged swap.
+    /// Estimated execution gas units for the merged swap. With a separate
+    /// [`SwapGroupFeeDelta`], this excludes approval gas.
     pub merged_gas_units: u64,
     /// Gas-to-output-asset conversion numerator (`gas_cost_out = gas_units * num / den`).
     pub gas_price_out_num: u128,
     /// Gas-to-output-asset conversion denominator (must be > 0; `1` when price is 0).
     pub gas_price_out_den: u128,
+}
+
+/// Overhead of the isolated and merged transaction layouts in a pinned swap comparison.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwapGroupFeeDelta {
+    /// Isolated approval gas after deduplication by token and spender.
+    pub isolated_approval_gas_units: u64,
+    /// Merged approval gas after deduplication by token and spender.
+    pub merged_approval_gas_units: u64,
+    /// Isolated calldata DA fees in output-asset units.
+    pub isolated_da_fee_out: u128,
+    /// Merged calldata DA fees in output-asset units.
+    pub merged_da_fee_out: u128,
 }
 
 /// Policy supplying Pass 3 merged swap quotes without trait objects (zero `dyn`).
@@ -237,6 +251,10 @@ pub enum SwapMergePolicy {
     /// Default fail-closed: requires an explicit pinned joint quote keyed by
     /// `(chain, asset_in, asset_out, total_in)`; skips consolidation whenever no pinned quote exists.
     ExplicitQuotes(BTreeMap<(Chain, AssetId, AssetId, u128), SwapGroupQuote>),
+    /// Pinned joint quotes that separately account for approval gas and calldata DA.
+    ExplicitPricedQuotes(
+        BTreeMap<(Chain, AssetId, AssetId, u128), (SwapGroupQuote, SwapGroupFeeDelta)>,
+    ),
     /// Opt-in offline estimation mode (ONLY for synthetic benchmarks/offline previews) assuming
     /// merged execution preserves isolated gross output while saving per-leg base router overhead.
     SimulatedConservativeEstimate,

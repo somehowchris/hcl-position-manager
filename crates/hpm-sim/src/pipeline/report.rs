@@ -20,7 +20,9 @@ use super::allowanceCall;
 use super::certificate::{
     ReportPayloadParts, SimulationOutcomeEvidence, finalize_simulation_report,
 };
-use super::execute::{ConcreteCall, ExecutedBundle, inspect_multicall3_returns};
+use super::execute::{
+    ConcreteCall, ExecutedBundle, inspect_multicall3_returns, inspect_silent_token_failures,
+};
 use super::fc10_guard::verify_mandatory_postcondition_guard;
 use super::observe::{
     ObservedStates, collect_managed_custody_accounts, run_protocol_health_probes, static_view_u256,
@@ -50,6 +52,8 @@ pub struct SimulationOutput {
     pub outcome_evidence: SimulationOutcomeEvidence,
     /// Captured internal call frames across all transactions in the bundle.
     pub call_frames: Vec<CallFrame>,
+    /// ERC-20 balance changes across the requested transaction range, when it completed.
+    pub tx_range_token_deltas: Option<Vec<TokenDeltaDto>>,
     /// EIP-2930 access list recorded by `revm_inspectors::access_list::AccessListInspector`.
     pub access_list: AccessList,
     /// Pre-state contract & proxy verification receipts (`FC-02`).
@@ -298,12 +302,16 @@ pub(super) fn assemble_simulation_output(
         ctx.req.expected_safe_module,
     );
     let multicall3_failures = if executed.top_level_success {
-        inspect_multicall3_returns(
+        let mut failures = inspect_multicall3_returns(
             ctx.bundle,
             ctx.concrete_calls,
             &executed.tx_return_bytes,
             &ctx.req.void_return_erc20_allowlist,
-        )
+        );
+        if failures.is_empty() {
+            failures.extend(inspect_silent_token_failures(&executed.call_frames));
+        }
+        failures
     } else {
         Vec::new()
     };
@@ -374,6 +382,16 @@ pub(super) fn assemble_simulation_output(
         report,
         outcome_evidence,
         call_frames: executed.call_frames,
+        tx_range_token_deltas: executed.tx_range_balances.map(|(before, after)| {
+            build_token_deltas(
+                ctx.bundle.chain,
+                &managed_custody,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &before,
+                &after,
+            )
+        }),
         access_list: executed.access_list,
         verification_receipts: prestate.receipts,
     })
@@ -657,9 +675,13 @@ fn build_gas_breakdown(
     req: &SimulationRequest<'_>,
 ) -> Result<GasBreakdown, SimError> {
     let base_fee = u128::from(chain_sim.base_fee());
-    let effective_gas_price = bundle
-        .max_fee_per_gas
-        .min(base_fee.saturating_add(bundle.max_priority_fee_per_gas));
+    let effective_gas_price = if let ChainSimulator::ArbitrumOne(ctx) = chain_sim {
+        ctx.effective_gas_price(bundle.max_fee_per_gas, bundle.max_priority_fee_per_gas)
+    } else {
+        bundle
+            .max_fee_per_gas
+            .min(base_fee.saturating_add(bundle.max_priority_fee_per_gas))
+    };
     let priority_fee = effective_gas_price.saturating_sub(base_fee);
     let execution_fee =
         U256::from(executed.total_gas_used).saturating_mul(U256::from(effective_gas_price));

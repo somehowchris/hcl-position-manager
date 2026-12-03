@@ -1,15 +1,17 @@
 //! Integration tests covering CSR incidence, all 9 `SoA` tables, sparse tick pages, Roaring
 //! bitmap pruning, safe zero-copy `rkyv` snapshots, and `redb` ACID reorg rollback.
 
-use alloy_primitives::{Address, B256, U256, address};
-use hpm_domain::{BlockRef, Chain};
+use alloy_primitives::{Address, B256, I256, U256, address};
+use hpm_domain::{BlockRef, Chain, ProtocolId, ProtocolVersion, SwapWireAbi};
 use hpm_pool_state::{
-    AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, ClmmDelta, CustodyKind,
-    HookPolicy, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator,
-    PoolSnapshot, PoolSnapshotArchive, PoolSnapshotHeader, PoolStateError, RangeU32, RedbJournal,
-    ReversibleBlockDelta, SolidlyCurveKind, SubgraphFilterFlags, TickWordCoverage, TokenFlags,
-    TokenId, TokenMeta, U256Bytes, UniV2Delta, UniV4PoolKey, apply_forward_delta,
-    apply_reverse_deltas,
+    AddressBytes, ArchivedPoolVenueMeta, AuxDeltaPresencePolicy, B256Bytes, BalancerFlavor,
+    BinFlavor, BlockHeaderRecord, ClmmDelta, ClmmFlavor, CurveStableFlavor, CustodyKind,
+    GyroFlavor, HookPolicy, I256Bytes, NO_LINKED_POOL, PmmFlavor, PoolBitmaps, PoolFlags,
+    PoolGraphCsr, PoolId, PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotArchive,
+    PoolSnapshotHeader, PoolStateError, PoolVenueMeta, RangeU32, RedbJournal, ReversibleBlockDelta,
+    ShiftedFlavor, SingletonVariant, SolidlyCurveKind, SubgraphFilterFlags, TickWordCoverage,
+    TokenFlags, TokenId, TokenMeta, U256Bytes, UniV2Delta, UniV2Flavor, UniV4PoolKey,
+    VaultPauseState, WrapperMode, apply_forward_delta, apply_reverse_deltas,
 };
 use tempfile::tempdir;
 
@@ -841,8 +843,41 @@ fn r2_m4_m5_snapshot_invariants_reject_invalid_tick_coverage_zero_gross_and_inva
 }
 
 #[test]
-fn fee_cap_archive_round_trip_format_v3_and_rejects_v2() {
-    assert_eq!(PoolSnapshot::FORMAT_VERSION, 3);
+fn v8_native_fee_and_reserve_columns_validate_and_round_trip() {
+    let mut snap = sample_all_14_tables_snapshot().unwrap();
+    snap.uni_v3.protocol_fee_01_ppm.push(1_000);
+    snap.uni_v3.protocol_fee_10_ppm.push(500);
+    snap.uni_v3.protocol_take.push(64);
+    snap.uni_v4.protocol_fee_01_ppm.push(800);
+    snap.uni_v4.protocol_fee_10_ppm.push(900);
+    snap.discrete_bin.protocol_fee_01_ppm.push(0);
+    snap.discrete_bin.protocol_fee_10_ppm.push(0);
+    snap.discrete_bin.protocol_share_bps.push(2_000);
+    snap.shifted_cp
+        .smardex_fictitious
+        .push(Some([U256::from(200).into(), U256::from(100).into()]));
+    snap.curve_ng
+        .lp_total_supply
+        .push(U256::from(2_000_000).into());
+
+    let bytes = snap.to_rkyv_bytes().unwrap();
+    PoolSnapshot::access_archived(&bytes).unwrap();
+    let restored = PoolSnapshot::from_rkyv_bytes(&bytes).unwrap();
+    assert_eq!(restored.uni_v3, snap.uni_v3);
+    assert_eq!(restored.uni_v4, snap.uni_v4);
+    assert_eq!(restored.discrete_bin, snap.discrete_bin);
+    assert_eq!(restored.shifted_cp, snap.shifted_cp);
+    assert_eq!(restored.curve_ng, snap.curve_ng);
+
+    snap.discrete_bin.protocol_share_bps = vec![10_001];
+    assert!(snap.validate_invariants().is_err());
+    let bytes = snap.to_rkyv_bytes().unwrap();
+    assert!(PoolSnapshot::access_archived(&bytes).is_err());
+}
+
+#[test]
+fn fee_cap_archive_round_trip_and_rejects_v3_and_v2() {
+    assert_eq!(PoolSnapshot::FORMAT_VERSION, 8);
 
     // 1. Round-trip valid fee_cap_ppm columns on AeroV2 and AeroCl.
     let mut snap = sample_snapshot().unwrap();
@@ -852,7 +887,10 @@ fn fee_cap_archive_round_trip_format_v3_and_rejects_v2() {
 
     let bytes = snap.to_rkyv_bytes().unwrap();
     let archived = PoolSnapshot::access_archived(bytes.as_slice()).unwrap();
-    assert_eq!(archived.format_version.to_native(), 3);
+    assert_eq!(
+        archived.format_version.to_native(),
+        PoolSnapshot::FORMAT_VERSION
+    );
     assert_eq!(
         archived.aero_v2.fee_cap_ppm.len(),
         snap.aero_v2.fee_ppm.len()
@@ -865,23 +903,26 @@ fn fee_cap_archive_round_trip_format_v3_and_rejects_v2() {
     assert_eq!(decoded.aero_v2.fee_cap_ppm, snap.aero_v2.fee_cap_ppm);
     assert_eq!(decoded.aero_cl.fee_cap_ppm, snap.aero_cl.fee_cap_ppm);
 
-    // 2. Old format_version = 2 archive is refused clearly in both deserialization & zero-copy access.
-    let mut v2_archive: PoolSnapshotArchive =
-        rkyv::from_bytes::<PoolSnapshotArchive, rkyv::rancor::Error>(bytes.as_slice()).unwrap();
-    v2_archive.format_version = 2;
-    let v2_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&v2_archive).unwrap();
-    let err_access = PoolSnapshot::access_archived(v2_bytes.as_slice())
-        .err()
-        .expect("v2 archive must be rejected");
-    assert!(
-        matches!(err_access, PoolStateError::Archive(ref msg) if msg.contains("format_version 2")),
-        "expected format_version 2 rejection, got {err_access:?}"
-    );
-    let err_decode = PoolSnapshot::from_rkyv_bytes(v2_bytes.as_slice()).unwrap_err();
-    assert!(
-        matches!(err_decode, PoolStateError::Archive(ref msg) if msg.contains("format_version 2")),
-        "expected format_version 2 rejection, got {err_decode:?}"
-    );
+    // 2. Old format_version = 3 and 2 archives are refused clearly in both access & decode.
+    for old_ver in [3u32, 2u32] {
+        let mut old_archive: PoolSnapshotArchive =
+            rkyv::from_bytes::<PoolSnapshotArchive, rkyv::rancor::Error>(bytes.as_slice()).unwrap();
+        old_archive.format_version = old_ver;
+        let old_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&old_archive).unwrap();
+        let expected_needle = format!("format_version {old_ver}");
+        let err_access = PoolSnapshot::access_archived(old_bytes.as_slice())
+            .err()
+            .expect("legacy format_version archive must be rejected");
+        assert!(
+            matches!(err_access, PoolStateError::Archive(ref msg) if msg.contains(&expected_needle)),
+            "expected {expected_needle} rejection, got {err_access:?}"
+        );
+        let err_decode = PoolSnapshot::from_rkyv_bytes(old_bytes.as_slice()).unwrap_err();
+        assert!(
+            matches!(err_decode, PoolStateError::Archive(ref msg) if msg.contains(&expected_needle)),
+            "expected {expected_needle} rejection, got {err_decode:?}"
+        );
+    }
 }
 
 #[test]
@@ -1077,4 +1118,842 @@ fn w3_reorg_rollback_restores_surviving_ancestor_same_second_timestamp_index() {
             .unwrap(),
         Some(99)
     );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "constructs one populated row for every single one of the 14 PoolKindTag SoA tables + PoolVenueMeta"
+)]
+fn sample_all_14_tables_snapshot() -> Result<PoolSnapshot, PoolStateError> {
+    let tokens: Vec<TokenMeta> = (0u8..4u8)
+        .map(|idx| TokenMeta {
+            address: AddressBytes::from(Address::repeat_byte(idx + 1)),
+            decimals: if idx == 1 { 6 } else { 18 },
+            flags: TokenFlags::NONE,
+            custody_kind: if idx == 3 {
+                CustodyKind::VaultShare
+            } else {
+                CustodyKind::FungibleErc20
+            },
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+        })
+        .collect();
+
+    let flags =
+        PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+    let locators: Vec<PoolLocator> = PoolKindTag::ALL
+        .into_iter()
+        .map(|tag| PoolLocator {
+            protocol_tag: tag,
+            flags,
+            row_index: 0,
+        })
+        .collect();
+
+    let pair_01 = [TokenId(0), TokenId(1)];
+    let triple_012 = [TokenId(0), TokenId(1), TokenId(2)];
+    let pair_03 = [TokenId(0), TokenId(3)];
+    let pool_tokens: Vec<&[TokenId]> = vec![
+        &pair_01,    // 0: UniV2
+        &pair_01,    // 1: AeroV2
+        &pair_01,    // 2: UniV3 (Algebra)
+        &pair_01,    // 3: AeroCl
+        &pair_01,    // 4: UniV4 (PancakeInfinityCl)
+        &pair_01,    // 5: CurveNg (MetaPool -> links to pool 9)
+        &pair_01,    // 6: Balancer (StableSurge)
+        &pair_01,    // 7: Pendle
+        &pair_03,    // 8: Erc4626 (ConvexCurveBooster -> links to pool 5)
+        &triple_012, // 9: CurveCrypto (3-coin TriCrypto-NG)
+        &pair_01,    // 10: GyroElliptic (GyroE)
+        &pair_01,    // 11: DiscreteBin (LiquidityBook)
+        &pair_01,    // 12: ProactivePmm (WooFiSpmm)
+        &pair_01,    // 13: ShiftedCp (FluidDex)
+    ];
+
+    let csr = PoolGraphCsr::build(4, &pool_tokens, locators)?;
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    bitmaps.liquid_tier_pools.insert_range(0..14);
+    bitmaps.touching_hubs.insert_range(0..14);
+
+    let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+        chain: Chain::EthereumMainnet,
+        number: 26_543_876,
+        hash: B256::repeat_byte(0x41),
+        parent_hash: B256::repeat_byte(0x40),
+        state_root: B256::repeat_byte(0x42),
+        timestamp: 1_796_000_000,
+    });
+
+    let venue_meta = vec![
+        PoolVenueMeta {
+            protocol_id: ProtocolId::CamelotV2,
+            version: ProtocolVersion::V2,
+            wire_abi: SwapWireAbi::UniV2,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xA0)),
+            base_gas_units: 95_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::AeroMetaDex,
+            version: ProtocolVersion::MetaDex,
+            wire_abi: SwapWireAbi::AeroMetaRouter,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xA1)),
+            base_gas_units: 110_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::CamelotV3,
+            version: ProtocolVersion::Algebra,
+            wire_abi: SwapWireAbi::AlgebraV3,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xA2)),
+            base_gas_units: 130_000,
+            per_step_gas_units: 22_000,
+            singleton_group: 0,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::AerodromeSlipstream,
+            version: ProtocolVersion::SlipstreamV2,
+            wire_abi: SwapWireAbi::SlipstreamCl,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xA3)),
+            base_gas_units: 120_000,
+            per_step_gas_units: 20_000,
+            singleton_group: 0,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::PancakeSwapInfinity,
+            version: ProtocolVersion::Infinity,
+            wire_abi: SwapWireAbi::PancakeInfinity,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xA4)),
+            base_gas_units: 115_000,
+            per_step_gas_units: 18_000,
+            singleton_group: 1,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::CurveStableSwapNg,
+            version: ProtocolVersion::Ng,
+            wire_abi: SwapWireAbi::CurveNgReceiver,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xA5)),
+            base_gas_units: 140_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::BalancerV3,
+            version: ProtocolVersion::V3,
+            wire_abi: SwapWireAbi::BalancerV3Router,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xA6)),
+            base_gas_units: 135_000,
+            per_step_gas_units: 0,
+            singleton_group: 2,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::PendleV4,
+            version: ProtocolVersion::V4,
+            wire_abi: SwapWireAbi::PendleV4,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xA7)),
+            base_gas_units: 185_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::Convex,
+            version: ProtocolVersion::Boosted,
+            wire_abi: SwapWireAbi::ConvexBooster,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xA8)),
+            base_gas_units: 150_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::CurveCryptoSwap,
+            version: ProtocolVersion::Ng,
+            wire_abi: SwapWireAbi::CurveV2Uint256,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xA9)),
+            base_gas_units: 210_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::Gyroscope,
+            version: ProtocolVersion::V2,
+            wire_abi: SwapWireAbi::BalancerV2Vault,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xAA)),
+            base_gas_units: 165_000,
+            per_step_gas_units: 0,
+            singleton_group: 3,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::TraderJoeLb,
+            version: ProtocolVersion::V2_2,
+            wire_abi: SwapWireAbi::LiquidityBook,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xAB)),
+            base_gas_units: 145_000,
+            per_step_gas_units: 14_000,
+            singleton_group: 0,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::WooFi,
+            version: ProtocolVersion::Spmm,
+            wire_abi: SwapWireAbi::WooFiRouter,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xAC)),
+            base_gas_units: 125_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        },
+        PoolVenueMeta {
+            protocol_id: ProtocolId::FluidDex,
+            version: ProtocolVersion::V1,
+            wire_abi: SwapWireAbi::FluidDex,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xAD)),
+            base_gas_units: 105_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        },
+    ];
+
+    let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps).with_venue_meta(venue_meta)?;
+
+    // 0: UniV2 with asymmetric Camelot fees + TWAMM offsets
+    snap.uni_v2.pool_ids.push(PoolId(0));
+    snap.uni_v2
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x10)));
+    snap.uni_v2.reserve0.push(10_000_000);
+    snap.uni_v2.reserve1.push(20_000_000);
+    snap.uni_v2.fee_bps.push(30);
+    snap.uni_v2.gas_overhead.push(95_000);
+    snap.uni_v2.fee_ppm_01.push(2_500);
+    snap.uni_v2.fee_ppm_10.push(3_500);
+    snap.uni_v2.flavor.push(UniV2Flavor::AsymmetricFee);
+    snap.uni_v2.twamm_virtual_offset0.push(-100);
+    snap.uni_v2.twamm_virtual_offset1.push(250);
+
+    // 1: AeroV2
+    snap.aero_v2.pool_ids.push(PoolId(1));
+    snap.aero_v2
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x11)));
+    snap.aero_v2.curve_kind.push(SolidlyCurveKind::Volatile);
+    snap.aero_v2
+        .reserve0
+        .push(U256Bytes::from(U256::from(1_000_000u64)));
+    snap.aero_v2
+        .reserve1
+        .push(U256Bytes::from(U256::from(2_000_000u64)));
+    snap.aero_v2
+        .dec0_scale
+        .push(U256Bytes::from(U256::from(10u128.pow(18))));
+    snap.aero_v2
+        .dec1_scale
+        .push(U256Bytes::from(U256::from(10u128.pow(6))));
+    snap.aero_v2.fee_ppm.push(500);
+    snap.aero_v2.fee_cap_ppm.push(5_000);
+
+    // 2: UniV3 (AlgebraDynFee + ambient_liq + tick_spacing_ext)
+    let t_v3 = snap
+        .uni_v3
+        .ticks
+        .push_page(&[(-60, 10_000), (60, -10_000)])
+        .ok_or(PoolStateError::CapacityExceeded)?;
+    snap.uni_v3.pool_ids.push(PoolId(2));
+    snap.uni_v3
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x12)));
+    snap.uni_v3
+        .sqrt_price_x96
+        .push(U256Bytes::from(U256::from(1u128 << 96)));
+    snap.uni_v3.tick.push(0);
+    snap.uni_v3.liquidity.push(500_000);
+    snap.uni_v3.fee_ppm.push(400);
+    snap.uni_v3.fee_cap_ppm.push(3_000);
+    snap.uni_v3.tick_spacing.push(60);
+    snap.uni_v3.tick_page_range.push(t_v3);
+    snap.uni_v3
+        .hydrated_word_bounds
+        .push(TickWordCoverage::inclusive(-1, 1));
+    snap.uni_v3.flavor.push(ClmmFlavor::AlgebraDynFee);
+    snap.uni_v3.fee_otz_ppm.push(650);
+    snap.uni_v3.ambient_liq.push(12_345);
+    snap.uni_v3.tick_spacing_ext.push(60);
+
+    // 3: AeroCl
+    let t_acl = snap
+        .aero_cl
+        .ticks
+        .push_page(&[(-10, 5_000), (10, -5_000)])
+        .ok_or(PoolStateError::CapacityExceeded)?;
+    snap.aero_cl.pool_ids.push(PoolId(3));
+    snap.aero_cl
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x13)));
+    snap.aero_cl
+        .sqrt_price_x96
+        .push(U256Bytes::from(U256::from(1u128 << 96)));
+    snap.aero_cl.tick.push(0);
+    snap.aero_cl.liquidity.push(250_000);
+    snap.aero_cl.fee_ppm.push(100);
+    snap.aero_cl.tick_spacing.push(10);
+    snap.aero_cl.tick_page_range.push(t_acl);
+    snap.aero_cl
+        .hydrated_word_bounds
+        .push(TickWordCoverage::inclusive(-1, 1));
+
+    // 4: UniV4 (PancakeInfinityCl + dynamic_lp_fee_ppm + fee_cap_ppm)
+    snap.uni_v4.pool_keys.push(UniV4PoolKey {
+        currency0: AddressBytes::from(Address::repeat_byte(0x01)),
+        currency1: AddressBytes::from(Address::repeat_byte(0x02)),
+        fee: 0x0080_0000,
+        tick_spacing: 10,
+        hooks: AddressBytes::from(Address::repeat_byte(0x99)),
+    });
+    snap.uni_v4
+        .hook_policy
+        .push(HookPolicy::AllowlistedDeterministic(42));
+    snap.uni_v4
+        .singleton_variant
+        .push(SingletonVariant::PancakeInfinityCl);
+    snap.uni_v4.dynamic_lp_fee_ppm.push(1_200);
+    snap.uni_v4.fee_cap_ppm.push(5_000);
+    snap.uni_v4.clmm.pool_ids.push(PoolId(4));
+    snap.uni_v4
+        .clmm
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x14)));
+    snap.uni_v4
+        .clmm
+        .sqrt_price_x96
+        .push(U256Bytes::from(U256::from(1u128 << 96)));
+    snap.uni_v4.clmm.tick.push(0);
+    snap.uni_v4.clmm.liquidity.push(300_000);
+    snap.uni_v4.clmm.fee_ppm.push(1_200);
+    snap.uni_v4.clmm.tick_spacing.push(10);
+    snap.uni_v4.clmm.tick_page_range.push(RangeU32::default());
+    snap.uni_v4
+        .clmm
+        .hydrated_word_bounds
+        .push(TickWordCoverage::None);
+
+    // 5: CurveNg (MetaPool with a_precision=100, base_pool_id=NO_LINKED_POOL)
+    snap.curve_ng.pool_ids.push(PoolId(5));
+    snap.curve_ng
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x15)));
+    snap.curve_ng.coin_range.push(RangeU32 { start: 0, len: 2 });
+    snap.curve_ng
+        .balances
+        .push(U256Bytes::from(U256::from(1_000_000u64)));
+    snap.curve_ng
+        .balances
+        .push(U256Bytes::from(U256::from(1_000_000u64)));
+    snap.curve_ng
+        .stored_rates
+        .push(U256Bytes::from(U256::from(10u128.pow(18))));
+    snap.curve_ng
+        .stored_rates
+        .push(U256Bytes::from(U256::from(10u128.pow(18))));
+    snap.curve_ng.initial_a.push(200);
+    snap.curve_ng.future_a.push(200);
+    snap.curve_ng.initial_a_time.push(0);
+    snap.curve_ng.future_a_time.push(0);
+    snap.curve_ng.fee.push(4_000_000);
+    snap.curve_ng.offpeg_fee_multiplier.push(20_000_000_000);
+    snap.curve_ng.admin_fee.push(5_000_000_000);
+    snap.curve_ng.flavor.push(CurveStableFlavor::MetaPool);
+    snap.curve_ng.a_precision.push(100);
+    snap.curve_ng.base_pool_id.push(NO_LINKED_POOL);
+    snap.curve_ng
+        .base_virtual_price
+        .push(U256Bytes::from(U256::from(1_020_000_000_000_000_000u128)));
+
+    // 6: Balancer (StableSurge, v3, amp_precision=1000)
+    snap.balancer.pool_ids.push(PoolId(6));
+    snap.balancer
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x16)));
+    snap.balancer
+        .token_range
+        .push(RangeU32 { start: 0, len: 2 });
+    snap.balancer
+        .balances
+        .push(U256Bytes::from(U256::from(5_000_000u64)));
+    snap.balancer
+        .balances
+        .push(U256Bytes::from(U256::from(5_000_000u64)));
+    snap.balancer
+        .weights_wad
+        .push(U256Bytes::from(U256::from(500_000_000_000_000_000u128)));
+    snap.balancer
+        .weights_wad
+        .push(U256Bytes::from(U256::from(500_000_000_000_000_000u128)));
+    snap.balancer
+        .scaling_factors
+        .push(U256Bytes::from(U256::from(10u128.pow(18))));
+    snap.balancer
+        .scaling_factors
+        .push(U256Bytes::from(U256::from(10u128.pow(18))));
+    snap.balancer.swap_fee_wad.push(1_000_000_000_000_000);
+    snap.balancer.amplification.push(500_000);
+    snap.balancer.flavor.push(BalancerFlavor::StableSurge);
+    snap.balancer.vault_version.push(3);
+    snap.balancer.v2_pool_id.push(B256Bytes::default());
+    snap.balancer.amp_precision.push(1_000);
+    snap.balancer
+        .max_surge_fee_wad
+        .push(950_000_000_000_000_000);
+    snap.balancer
+        .surge_threshold_wad
+        .push(300_000_000_000_000_000);
+    snap.balancer.virtual_balance_0.push(U256Bytes::default());
+    snap.balancer.virtual_balance_1.push(U256Bytes::default());
+
+    // 7: Pendle
+    snap.pendle.pool_ids.push(PoolId(7));
+    snap.pendle
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x17)));
+    snap.pendle.total_pt.push(1_000_000);
+    snap.pendle.total_sy.push(1_000_000);
+    snap.pendle.total_lp.push(1_000_000);
+    snap.pendle.expiry.push(1_900_000_000);
+    snap.pendle.scalar_root.push(50_000_000_000_000_000_000);
+    snap.pendle.initial_anchor.push(1_050_000_000_000_000_000);
+    snap.pendle.ln_fee_rate_root.push(1_000_000_000_000_000);
+    snap.pendle.reserve_fee_percent.push(80);
+    snap.pendle
+        .last_ln_implied_rate
+        .push(50_000_000_000_000_000);
+    snap.pendle
+        .py_index_stored
+        .push(U256Bytes::from(U256::from(10u128.pow(18))));
+    snap.pendle.py_index_last_updated.push(1_796_000_000);
+
+    // 8: Erc4626 (ConvexCurveBooster linked to CurveNg PoolId(5))
+    snap.erc4626.pool_ids.push(PoolId(8));
+    snap.erc4626
+        .vault_addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x18)));
+    snap.erc4626.asset_token.push(TokenId(0));
+    snap.erc4626.share_token.push(TokenId(3));
+    snap.erc4626
+        .total_assets
+        .push(U256Bytes::from(U256::from(10_000_000u64)));
+    snap.erc4626
+        .total_supply
+        .push(U256Bytes::from(U256::from(10_000_000u64)));
+    snap.erc4626.max_deposit.push(U256Bytes::from(U256::MAX));
+    snap.erc4626.max_redeem.push(U256Bytes::from(U256::MAX));
+    snap.erc4626.entry_fee_bps.push(0);
+    snap.erc4626.exit_fee_bps.push(0);
+    snap.erc4626.pause_state.push(VaultPauseState::Active);
+    snap.erc4626.mode.push(WrapperMode::ConvexCurveBooster);
+    snap.erc4626.linked_pool_id.push(5);
+    snap.erc4626.booster_pid.push(177);
+
+    // 9: CurveCrypto (3-coin TriCrypto-NG)
+    snap.curve_crypto.pool_ids.push(PoolId(9));
+    snap.curve_crypto
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x19)));
+    snap.curve_crypto.token_count.push(3);
+    snap.curve_crypto
+        .coin_range
+        .push(RangeU32 { start: 0, len: 3 });
+    for bal in [1_000_000u64, 2_000_000u64, 3_000_000u64] {
+        snap.curve_crypto
+            .balances
+            .push(U256Bytes::from(U256::from(bal)));
+    }
+    for ps in [
+        1_000_000_000_000_000_000u128,
+        3_000_000_000_000_000_000_000u128,
+        90_000_000_000_000_000_000_000u128,
+    ] {
+        snap.curve_crypto
+            .price_scale
+            .push(U256Bytes::from(U256::from(ps)));
+    }
+    for prec in [1u64, 1_000_000_000_000u64, 1u64] {
+        snap.curve_crypto
+            .precisions
+            .push(U256Bytes::from(U256::from(prec)));
+    }
+    snap.curve_crypto
+        .a
+        .push(U256Bytes::from(U256::from(2_000_000u64)));
+    snap.curve_crypto
+        .gamma
+        .push(U256Bytes::from(U256::from(10_000_000_000_000u64)));
+    snap.curve_crypto
+        .d
+        .push(U256Bytes::from(U256::from(10u128.pow(24))));
+    snap.curve_crypto.mid_fee.push(3_000_000);
+    snap.curve_crypto.out_fee.push(30_000_000);
+    snap.curve_crypto
+        .fee_gamma
+        .push(U256Bytes::from(U256::from(500_000_000_000_000u64)));
+    snap.curve_crypto.admin_fee.push(5_000_000_000);
+
+    // 10: GyroElliptic (GyroE with signed I256 E-CLP derived params)
+    snap.gyro.pool_ids.push(PoolId(10));
+    snap.gyro
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x1A)));
+    snap.gyro.flavor.push(GyroFlavor::GyroE);
+    snap.gyro.token_range.push(RangeU32 { start: 0, len: 2 });
+    snap.gyro
+        .balances
+        .push(U256Bytes::from(U256::from(4_000_000u64)));
+    snap.gyro
+        .balances
+        .push(U256Bytes::from(U256::from(4_000_000u64)));
+    snap.gyro
+        .scaling_factors
+        .push(U256Bytes::from(U256::from(10u128.pow(18))));
+    snap.gyro
+        .scaling_factors
+        .push(U256Bytes::from(U256::from(10u128.pow(18))));
+    snap.gyro.swap_fee_wad.push(500_000_000_000_000);
+    snap.gyro.vault_version.push(2);
+    snap.gyro
+        .v2_pool_id
+        .push(B256Bytes::from(B256::repeat_byte(0x55)));
+    let neg_sample = I256Bytes::from(
+        I256::try_from(-123_456_789_i128).map_err(|_| PoolStateError::CapacityExceeded)?,
+    );
+    let pos_sample = I256Bytes::from(
+        I256::try_from(1_000_000_000_000_000_000_i128)
+            .map_err(|_| PoolStateError::CapacityExceeded)?,
+    );
+    snap.gyro.c.push(pos_sample);
+    snap.gyro.s.push(pos_sample);
+    snap.gyro.alpha.push(pos_sample);
+    snap.gyro.beta.push(pos_sample);
+    snap.gyro.lambda.push(pos_sample);
+    snap.gyro.tau_alpha_x.push(neg_sample);
+    snap.gyro.tau_alpha_y.push(pos_sample);
+    snap.gyro.tau_beta_x.push(pos_sample);
+    snap.gyro.tau_beta_y.push(pos_sample);
+    snap.gyro.u.push(neg_sample);
+    snap.gyro.v.push(pos_sample);
+    snap.gyro.w.push(neg_sample);
+    snap.gyro.z.push(pos_sample);
+    snap.gyro.d_sq.push(pos_sample);
+
+    // 11: DiscreteBin (LiquidityBook with BinPageStore)
+    let bin_page = snap
+        .discrete_bin
+        .bins
+        .push_page(&[
+            (8_388_607, 0, 500_000),
+            (8_388_608, 250_000, 250_000),
+            (8_388_609, 500_000, 0),
+        ])
+        .ok_or(PoolStateError::CapacityExceeded)?;
+    snap.discrete_bin.pool_ids.push(PoolId(11));
+    snap.discrete_bin
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x1B)));
+    snap.discrete_bin.pool_key_id.push(B256Bytes::default());
+    snap.discrete_bin.flavor.push(BinFlavor::LiquidityBook);
+    snap.discrete_bin.active_id.push(8_388_608);
+    snap.discrete_bin.bin_step.push(15);
+    snap.discrete_bin.base_factor.push(5_000);
+    snap.discrete_bin.var_fee_ctl.push(20_000);
+    snap.discrete_bin.vol_accum.push(0);
+    snap.discrete_bin.fee_a_in_ppm.push(750);
+    snap.discrete_bin.fee_b_in_ppm.push(750);
+    snap.discrete_bin.bin_page_range.push(bin_page);
+
+    // 12: ProactivePmm (WooFi sPMM v2.1)
+    snap.proactive_pmm.pool_ids.push(PoolId(12));
+    snap.proactive_pmm
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x1C)));
+    snap.proactive_pmm.flavor.push(PmmFlavor::WooFiSpmm);
+    snap.proactive_pmm
+        .reserve0
+        .push(U256Bytes::from(U256::from(100_000_000u64)));
+    snap.proactive_pmm
+        .reserve1
+        .push(U256Bytes::from(U256::from(300_000_000u64)));
+    snap.proactive_pmm.guide_price_e18.push(U256Bytes::from(
+        U256::from(3_000u64) * U256::from(10u128.pow(18)),
+    ));
+    snap.proactive_pmm.k_e18.push(U256Bytes::default());
+    snap.proactive_pmm.b0.push(U256Bytes::default());
+    snap.proactive_pmm.q0.push(U256Bytes::default());
+    snap.proactive_pmm.r_state.push(0);
+    snap.proactive_pmm.lp_fee_e18.push(250_000_000_000_000);
+    snap.proactive_pmm.mt_fee_e18.push(0);
+    snap.proactive_pmm.spread_e18.push(100_000_000_000_000);
+    snap.proactive_pmm.coeff_e18.push(10_000_000_000);
+    snap.proactive_pmm
+        .max_gamma_e18
+        .push(100_000_000_000_000_000);
+
+    // 13: ShiftedCp (FluidDex)
+    snap.shifted_cp.pool_ids.push(PoolId(13));
+    snap.shifted_cp
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(0x1D)));
+    snap.shifted_cp.flavor.push(ShiftedFlavor::FluidDex);
+    snap.shifted_cp
+        .real_r0
+        .push(U256Bytes::from(U256::from(2_000_000u64)));
+    snap.shifted_cp
+        .real_r1
+        .push(U256Bytes::from(U256::from(6_000_000u64)));
+    snap.shifted_cp
+        .virtual_r0
+        .push(U256Bytes::from(U256::from(8_000_000u64)));
+    snap.shifted_cp
+        .virtual_r1
+        .push(U256Bytes::from(U256::from(24_000_000u64)));
+    snap.shifted_cp.fee_ppm_01.push(100);
+    snap.shifted_cp.fee_ppm_10.push(150);
+
+    snap.validate_invariants()?;
+    Ok(snap)
+}
+
+#[test]
+fn all_14_soa_tables_and_venue_meta_zero_copy_rkyv_round_trip() {
+    let snap = sample_all_14_tables_snapshot().unwrap();
+
+    // Verify accessors across extended existing & new tables.
+    assert_eq!(snap.uni_v2.fee_ppm_01_at(0), Some(2_500));
+    assert_eq!(snap.uni_v2.fee_ppm_10_at(0), Some(3_500));
+    assert_eq!(snap.uni_v2.flavor_at(0), Some(UniV2Flavor::AsymmetricFee));
+    assert_eq!(snap.uni_v2.twamm_offsets_at(0), (-100, 250));
+    assert_eq!(snap.uni_v3.flavor_at(0), Some(ClmmFlavor::AlgebraDynFee));
+    assert_eq!(snap.uni_v3.fee_otz_ppm_at(0), Some(650));
+    assert_eq!(snap.uni_v3.replay_fee_otz_ppm(0), Some(650));
+    assert_eq!(snap.uni_v3.ambient_liq_at(0), 12_345);
+    assert_eq!(
+        snap.uni_v4.singleton_variant_at(0),
+        Some(SingletonVariant::PancakeInfinityCl)
+    );
+    assert_eq!(snap.uni_v4.effective_fee_ppm_at(0), Some(5_000));
+    assert_eq!(
+        snap.curve_ng.flavor_at(0),
+        Some(CurveStableFlavor::MetaPool)
+    );
+    assert_eq!(snap.curve_ng.a_precision_at(0), Some(100));
+    assert_eq!(snap.curve_ng.base_pool_id_at(0), None);
+    assert_eq!(
+        snap.balancer.flavor_at(0),
+        Some(BalancerFlavor::StableSurge)
+    );
+    assert_eq!(snap.balancer.vault_version_at(0), Some(3));
+    assert_eq!(snap.balancer.amp_precision_at(0), Some(1_000));
+    assert_eq!(
+        snap.erc4626.mode_at(0),
+        Some(WrapperMode::ConvexCurveBooster)
+    );
+    assert_eq!(snap.erc4626.linked_pool_id_at(0), Some(PoolId(5)));
+    assert_eq!(snap.erc4626.booster_pid_at(0), Some(177));
+    assert_eq!(snap.curve_crypto.effective_fee_ppm_at(0), Some(3_000));
+    assert_eq!(snap.gyro.fee_ppm_at(0), Some(500));
+    assert_eq!(snap.discrete_bin.max_fee_ppm_at(0), Some(750));
+    assert_eq!(snap.proactive_pmm.total_fee_ppm_at(0), Some(250));
+    assert_eq!(snap.shifted_cp.max_fee_ppm_at(0), Some(150));
+
+    // Verify orthogonal PoolVenueMeta lookup for every pool.
+    assert_eq!(
+        snap.venue_meta(PoolId(11))
+            .map(|m| (m.protocol_id, m.version, m.wire_abi)),
+        Some((
+            ProtocolId::TraderJoeLb,
+            ProtocolVersion::V2_2,
+            SwapWireAbi::LiquidityBook
+        ))
+    );
+    assert_eq!(
+        snap.venue_meta(PoolId(13))
+            .map(|m| (m.protocol_id, m.wire_abi)),
+        Some((ProtocolId::FluidDex, SwapWireAbi::FluidDex))
+    );
+
+    // Zero-clone rkyv serialization via PoolSnapshotArchiveRef -> zero-copy access -> decode.
+    let bytes = snap.to_rkyv_bytes().unwrap();
+    let archived = PoolSnapshot::access_archived(bytes.as_slice()).unwrap();
+    assert_eq!(
+        archived.format_version.to_native(),
+        PoolSnapshot::FORMAT_VERSION
+    );
+    assert_eq!(archived.venue_meta.len(), 14);
+    assert_eq!(
+        archived
+            .venue_meta
+            .get(10)
+            .and_then(ArchivedPoolVenueMeta::protocol_id),
+        Some(ProtocolId::Gyroscope)
+    );
+    assert_eq!(archived.curve_crypto.pool_ids.len(), 1);
+    assert_eq!(archived.gyro.pool_ids.len(), 1);
+    assert_eq!(archived.discrete_bin.bins.bin_id.len(), 3);
+    assert_eq!(archived.proactive_pmm.pool_ids.len(), 1);
+    assert_eq!(archived.shifted_cp.pool_ids.len(), 1);
+
+    let restored = PoolSnapshot::from_rkyv_bytes(bytes.as_slice()).unwrap();
+    assert_eq!(restored.venue_meta, snap.venue_meta);
+    assert_eq!(restored.uni_v2, snap.uni_v2);
+    assert_eq!(restored.uni_v3, snap.uni_v3);
+    assert_eq!(restored.uni_v4, snap.uni_v4);
+    assert_eq!(restored.curve_ng, snap.curve_ng);
+    assert_eq!(restored.balancer, snap.balancer);
+    assert_eq!(restored.erc4626, snap.erc4626);
+    assert_eq!(restored.curve_crypto, snap.curve_crypto);
+    assert_eq!(restored.gyro, snap.gyro);
+    assert_eq!(restored.discrete_bin, snap.discrete_bin);
+    assert_eq!(restored.proactive_pmm, snap.proactive_pmm);
+    assert_eq!(restored.shifted_cp, snap.shifted_cp);
+    assert_eq!(restored.bitmaps, snap.bitmaps);
+
+    // Verify Roaring bitmap filtering covers all 5 new PoolKindTag bits!
+    let new_5_mask = PoolKindTag::CurveCrypto.mask_bit()
+        | PoolKindTag::GyroElliptic.mask_bit()
+        | PoolKindTag::DiscreteBin.mask_bit()
+        | PoolKindTag::ProactivePmm.mask_bit()
+        | PoolKindTag::ShiftedCp.mask_bit();
+    let new_5 = restored
+        .bitmaps
+        .eligible_pools(new_5_mask, SubgraphFilterFlags::DEFAULT_ROUTING);
+    let ids: Vec<u32> = new_5.iter().collect();
+    assert_eq!(ids, vec![9, 10, 11, 12, 13]);
+}
+
+#[test]
+fn new_soa_tables_and_venue_meta_reject_corrupt_invariants_in_owned_and_archived_paths() {
+    let base = sample_all_14_tables_snapshot().unwrap();
+    let valid_bytes = base.to_rkyv_bytes().unwrap();
+    let base_arch: PoolSnapshotArchive =
+        rkyv::from_bytes::<PoolSnapshotArchive, rkyv::rancor::Error>(valid_bytes.as_slice())
+            .unwrap();
+
+    // 1. Partial venue_meta rejected in owned, setter, and archived paths.
+    let mut partial_vm = base.clone();
+    partial_vm.venue_meta.pop();
+    assert!(partial_vm.validate_invariants().is_err());
+    assert!(base.clone().with_venue_meta(partial_vm.venue_meta).is_err());
+    let mut partial_vm_arch = base_arch.clone();
+    partial_vm_arch.venue_meta.pop();
+    let bad_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&partial_vm_arch).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_bytes.as_slice()).is_err());
+
+    // 2. CurveCrypto invalid token_count (4) rejected in owned & archived paths.
+    let mut bad_cc = base.clone();
+    *bad_cc.curve_crypto.token_count.first_mut().unwrap() = 4;
+    assert!(bad_cc.validate_invariants().is_err());
+    let mut bad_cc_arch = base_arch.clone();
+    *bad_cc_arch.curve_crypto.token_count.first_mut().unwrap() = 4;
+    let bad_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_cc_arch).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_bytes.as_slice()).is_err());
+
+    // 3. Gyro invalid vault_version (1) rejected in owned & archived paths.
+    let mut bad_gyro = base.clone();
+    *bad_gyro.gyro.vault_version.first_mut().unwrap() = 1;
+    assert!(bad_gyro.validate_invariants().is_err());
+    let mut bad_gyro_arch = base_arch.clone();
+    *bad_gyro_arch.gyro.vault_version.first_mut().unwrap() = 1;
+    let bad_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_gyro_arch).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_bytes.as_slice()).is_err());
+
+    // 4. DiscreteBin non-ascending bin_id rejected in owned & archived paths.
+    let mut bad_bins = base.clone();
+    *bad_bins.discrete_bin.bins.bin_id.get_mut(1).unwrap() = 8_388_607;
+    assert!(bad_bins.validate_invariants().is_err());
+    let mut bad_bins_arch = base_arch.clone();
+    *bad_bins_arch.discrete_bin.bins.bin_id.get_mut(1).unwrap() = 8_388_607;
+    let bad_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_bins_arch).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_bytes.as_slice()).is_err());
+
+    // 5. ProactivePmm invalid r_state (3) rejected in owned & archived paths.
+    let mut bad_pmm = base.clone();
+    *bad_pmm.proactive_pmm.r_state.first_mut().unwrap() = 3;
+    assert!(bad_pmm.validate_invariants().is_err());
+    let mut bad_pmm_arch = base_arch.clone();
+    *bad_pmm_arch.proactive_pmm.r_state.first_mut().unwrap() = 3;
+    let bad_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_pmm_arch).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_bytes.as_slice()).is_err());
+
+    // 6. ShiftedCp fee >= 1_000_000 ppm rejected in owned & archived paths.
+    let mut bad_scp = base.clone();
+    *bad_scp.shifted_cp.fee_ppm_01.first_mut().unwrap() = 1_000_000;
+    assert!(bad_scp.validate_invariants().is_err());
+    let mut bad_scp_arch = base_arch.clone();
+    *bad_scp_arch.shifted_cp.fee_ppm_01.first_mut().unwrap() = 1_000_000;
+    let bad_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_scp_arch).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_bytes.as_slice()).is_err());
+
+    // 7. Out-of-bounds linked_pool_id on Erc4626 rejected in owned & archived paths.
+    let mut bad_link = base;
+    *bad_link.erc4626.linked_pool_id.first_mut().unwrap() = 99;
+    assert!(bad_link.validate_invariants().is_err());
+    let mut bad_link_arch = base_arch;
+    *bad_link_arch.erc4626.linked_pool_id.first_mut().unwrap() = 99;
+    let bad_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_link_arch).unwrap();
+    assert!(PoolSnapshot::access_archived(bad_bytes.as_slice()).is_err());
+}
+
+#[test]
+fn redb_journal_rollback_preserves_all_14_tables_and_venue_meta_v4() {
+    let dir = tempdir().unwrap();
+    let journal = RedbJournal::open(&dir.path().join("v4_all14.redb")).unwrap();
+    let mut snap = sample_all_14_tables_snapshot().unwrap();
+
+    let h099 = B256Bytes::from(B256::repeat_byte(0x09));
+    let h100 = B256Bytes::from(B256::repeat_byte(0x10));
+    let h101 = B256Bytes::from(B256::repeat_byte(0x11));
+
+    journal
+        .append_block_delta(
+            Chain::EthereumMainnet,
+            header_rec(100, h100, h099, 1_796_000_100),
+            &empty_delta(100, h100, h099),
+        )
+        .unwrap();
+    let delta_101 = ReversibleBlockDelta {
+        block_number: 101,
+        block_hash: h101,
+        parent_hash: h100,
+        uni_v2_deltas: vec![UniV2Delta {
+            row_index: 0,
+            prev_reserve0: 10_000_000,
+            prev_reserve1: 20_000_000,
+            next_reserve0: 10_500_000,
+            next_reserve1: 19_500_000,
+        }],
+        clmm_deltas: Vec::new(),
+    };
+    journal
+        .append_block_delta(
+            Chain::EthereumMainnet,
+            header_rec(101, h101, h100, 1_796_000_112),
+            &delta_101,
+        )
+        .unwrap();
+    apply_forward_delta(&mut snap, &delta_101).unwrap();
+    snap.header.block_number = 101;
+    snap.header.block_hash = h101;
+    snap.header.parent_hash = h100;
+
+    let (generation, unwound) = journal
+        .rollback_snapshot_to_block(Chain::EthereumMainnet, &mut snap, 100, h100, dir.path())
+        .unwrap();
+    assert_eq!(unwound.len(), 1);
+    assert_eq!(snap.uni_v2.reserve0.first().copied(), Some(10_000_000));
+    assert_eq!(snap.venue_meta.len(), 14);
+
+    let disk =
+        PoolSnapshot::read_aligned_file(&dir.path().join(&generation.snapshot_file)).unwrap();
+    let reloaded = PoolSnapshot::from_rkyv_bytes(disk.as_slice()).unwrap();
+    assert_eq!(reloaded.venue_meta, snap.venue_meta);
+    assert_eq!(reloaded.curve_crypto, snap.curve_crypto);
+    assert_eq!(reloaded.gyro, snap.gyro);
+    assert_eq!(reloaded.discrete_bin, snap.discrete_bin);
+    assert_eq!(reloaded.proactive_pmm, snap.proactive_pmm);
+    assert_eq!(reloaded.shifted_cp, snap.shifted_cp);
 }

@@ -607,6 +607,32 @@ impl ContractRegistry {
         contracts_dir: &Path,
         manifest: &ManifestFile,
     ) -> Result<Self, RegistryError> {
+        Self::from_manifest_with_source(manifest, AbiSource::Dir(contracts_dir))
+    }
+
+    /// Hydrates and cryptographically verifies a [`ContractRegistry`] completely in memory (sans-IO)
+    /// from a `contracts/manifest.json` string and a map of relative ABI paths to raw JSON strings.
+    ///
+    /// Performs the exact same EIP-55, deployment-recipe, SHA-256, ABI entry-count, and `JsonAbi`
+    /// verification as [`Self::load_from_dir`] with zero filesystem access (suitable for `wasm32`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] on invalid manifest JSON, unsafe relative paths, missing ABI
+    /// entries, SHA-256 mismatch, entry-count mismatch, invalid ABI JSON, invalid EIP-55 address,
+    /// inconsistent deployment metadata, or duplicate entries.
+    pub fn from_in_memory(
+        manifest_json: &str,
+        abis: &BTreeMap<String, String>,
+    ) -> Result<Self, RegistryError> {
+        let manifest = ManifestFile::from_json_str(manifest_json)?;
+        Self::from_manifest_with_source(&manifest, AbiSource::InMemory(abis))
+    }
+
+    fn from_manifest_with_source(
+        manifest: &ManifestFile,
+        source: AbiSource<'_>,
+    ) -> Result<Self, RegistryError> {
         let mut verified_blocks = BTreeMap::new();
         for (chain_str, &block_num) in &manifest.verified_blocks {
             let id = chain_str
@@ -624,7 +650,7 @@ impl ContractRegistry {
 
         for std_entry in &manifest.standards {
             let (sha, abi, count) = load_and_verify_abi(
-                contracts_dir,
+                source,
                 &std_entry.abi_path,
                 &std_entry.abi_sha256,
                 std_entry.abi_entries,
@@ -639,8 +665,7 @@ impl ContractRegistry {
         let mut contracts_by_addr = BTreeMap::new();
 
         for entry in &manifest.contracts {
-            let (verified, abi_arc) =
-                verify_contract_entry(contracts_dir, entry, &mut abi_cache_by_path)?;
+            let (verified, abi_arc) = verify_contract_entry(source, entry, &mut abi_cache_by_path)?;
             if !abis_by_id.contains_key(&entry.abi_path) {
                 abis_by_id.insert(entry.abi_path.clone(), (verified.abi_sha256, abi_arc));
             }
@@ -1026,8 +1051,14 @@ fn parse_manifest_proxy_pins(
     })
 }
 
+#[derive(Clone, Copy)]
+enum AbiSource<'a> {
+    Dir(&'a Path),
+    InMemory(&'a BTreeMap<String, String>),
+}
+
 fn verify_contract_entry(
-    contracts_dir: &Path,
+    source: AbiSource<'_>,
     entry: &ContractEntry,
     abi_cache: &mut BTreeMap<String, (B256, Arc<JsonAbi>, usize)>,
 ) -> Result<(VerifiedContract, Arc<JsonAbi>), RegistryError> {
@@ -1057,7 +1088,7 @@ fn verify_contract_entry(
     }
 
     let (abi_sha256, abi_arc, _count) = load_and_verify_abi(
-        contracts_dir,
+        source,
         &entry.abi_path,
         &entry.abi_sha256,
         entry.abi_entries,
@@ -1148,7 +1179,7 @@ fn parse_deployment_recipe(recipe: &DeploymentRecipe) -> Result<Create2Deploymen
 }
 
 fn load_and_verify_abi(
-    contracts_dir: &Path,
+    source: AbiSource<'_>,
     rel_path: &str,
     expected_sha256_hex: &str,
     expected_entries: usize,
@@ -1174,19 +1205,32 @@ fn load_and_verify_abi(
         return Ok((*cached_sha, Arc::clone(cached_abi), *cached_count));
     }
 
-    let safe_path = safe_join_relative(contracts_dir, rel_path)?;
-    let meta = fs::symlink_metadata(&safe_path).map_err(|source| RegistryError::Io {
-        path: safe_path.clone(),
-        source,
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(RegistryError::UnsafePath(rel_path.to_owned()));
-    }
-    let raw_bytes = fs::read(&safe_path).map_err(|source| RegistryError::Io {
-        path: safe_path,
-        source,
-    })?;
-    let actual_sha = B256::from_slice(&Sha256::digest(&raw_bytes));
+    let raw_bytes_owned: Vec<u8>;
+    let raw_bytes: &[u8] = match source {
+        AbiSource::Dir(contracts_dir) => {
+            let safe_path = safe_join_relative(contracts_dir, rel_path)?;
+            let meta = fs::symlink_metadata(&safe_path).map_err(|err| RegistryError::Io {
+                path: safe_path.clone(),
+                source: err,
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(RegistryError::UnsafePath(rel_path.to_owned()));
+            }
+            raw_bytes_owned = fs::read(&safe_path).map_err(|err| RegistryError::Io {
+                path: safe_path,
+                source: err,
+            })?;
+            &raw_bytes_owned
+        }
+        AbiSource::InMemory(abis) => {
+            validate_relative_abi_path(rel_path)?;
+            let raw_str = abis
+                .get(rel_path)
+                .ok_or_else(|| RegistryError::NotFound(String::from(rel_path)))?;
+            raw_str.as_bytes()
+        }
+    };
+    let actual_sha = B256::from_slice(&Sha256::digest(raw_bytes));
     if actual_sha != expected_sha {
         return Err(RegistryError::AbiHashMismatch {
             path: rel_path.to_owned(),
@@ -1197,7 +1241,7 @@ fn load_and_verify_abi(
 
     // Count top-level JSON ABI entries without materializing an intermediate `serde_json::Value`
     // DOM tree (`IgnoredAny` is zero-sized).
-    let raw_json_arr: Vec<IgnoredAny> = serde_json::from_slice(&raw_bytes)?;
+    let raw_json_arr: Vec<IgnoredAny> = serde_json::from_slice(raw_bytes)?;
     let actual_count = raw_json_arr.len();
     if actual_count != expected_entries {
         return Err(RegistryError::AbiEntryCountMismatch {
@@ -1206,7 +1250,7 @@ fn load_and_verify_abi(
             actual: actual_count,
         });
     }
-    let abi = Arc::new(serde_json::from_slice::<JsonAbi>(&raw_bytes)?);
+    let abi = Arc::new(serde_json::from_slice::<JsonAbi>(raw_bytes)?);
 
     cache.insert(
         rel_path.to_owned(),
@@ -1215,10 +1259,10 @@ fn load_and_verify_abi(
     Ok((actual_sha, abi, actual_count))
 }
 
-fn safe_join_relative(base: &Path, rel: &str) -> Result<PathBuf, RegistryError> {
+fn validate_relative_abi_path(rel: &str) -> Result<&Path, RegistryError> {
     let rel_path = Path::new(rel);
-    if rel_path.is_absolute() {
-        return Err(RegistryError::UnsafePath(rel.to_owned()));
+    if rel_path.is_absolute() || rel.is_empty() {
+        return Err(RegistryError::UnsafePath(String::from(rel)));
     }
     for comp in rel_path.components() {
         match comp {
@@ -1227,10 +1271,15 @@ fn safe_join_relative(base: &Path, rel: &str) -> Result<PathBuf, RegistryError> 
             | Component::ParentDir
             | Component::RootDir
             | Component::Prefix(_) => {
-                return Err(RegistryError::UnsafePath(rel.to_owned()));
+                return Err(RegistryError::UnsafePath(String::from(rel)));
             }
         }
     }
+    Ok(rel_path)
+}
+
+fn safe_join_relative(base: &Path, rel: &str) -> Result<PathBuf, RegistryError> {
+    let rel_path = validate_relative_abi_path(rel)?;
     Ok(base.join(rel_path))
 }
 
@@ -1595,5 +1644,87 @@ source_repo = "test/test"
             assert_eq!(factory.archetype, ProtocolArchetype::DeterministicDeployer);
             assert_eq!(factory.status, DeploymentStatus::Deployed);
         }
+    }
+
+    #[test]
+    fn from_in_memory_matches_load_from_dir_on_full_workspace_manifest() {
+        let dir = contracts_dir();
+        let disk_registry = ContractRegistry::load_from_dir(&dir).unwrap();
+        let manifest_json = fs::read_to_string(dir.join("manifest.json")).unwrap();
+        let manifest = ManifestFile::from_json_str(&manifest_json).unwrap();
+
+        let mut abis: BTreeMap<String, String> = BTreeMap::new();
+        for std_entry in &manifest.standards {
+            let raw = fs::read_to_string(dir.join(&std_entry.abi_path)).unwrap();
+            abis.insert(std_entry.abi_path.clone(), raw);
+        }
+        for contract in &manifest.contracts {
+            abis.entry(contract.abi_path.clone())
+                .or_insert_with(|| fs::read_to_string(dir.join(&contract.abi_path)).unwrap());
+        }
+
+        let mem_registry = ContractRegistry::from_in_memory(&manifest_json, &abis).unwrap();
+        assert_eq!(
+            mem_registry.contract_count(),
+            disk_registry.contract_count(),
+            "in-memory contract count must match disk loader"
+        );
+        assert_eq!(
+            mem_registry.abi_count(),
+            disk_registry.abi_count(),
+            "in-memory ABI count must match disk loader"
+        );
+        assert_eq!(
+            mem_registry.schema_version(),
+            disk_registry.schema_version()
+        );
+        assert_eq!(
+            mem_registry.verified_blocks(),
+            disk_registry.verified_blocks()
+        );
+
+        let weth_base = mem_registry
+            .get_by_id(&ContractId::new("weth_base").unwrap())
+            .expect("weth_base present");
+        let weth_disk = disk_registry
+            .get_by_id(&ContractId::new("weth_base").unwrap())
+            .expect("weth_base present on disk");
+        assert_eq!(weth_base.address, weth_disk.address);
+        assert_eq!(weth_base.abi_sha256, weth_disk.abi_sha256);
+        assert_eq!(weth_base.abi.functions.len(), weth_disk.abi.functions.len());
+    }
+
+    #[test]
+    fn from_in_memory_rejects_tampered_sha256_missing_abi_and_unsafe_paths() {
+        let dir = contracts_dir();
+        let manifest =
+            ManifestFile::from_toml_str(&manifest_toml(predicted_address(), "")).unwrap();
+        let manifest_json = serde_json::to_string(&manifest).unwrap();
+        let erc20_path = "abis/standards/ERC20.json";
+        let erc20_raw = fs::read_to_string(dir.join(erc20_path)).unwrap();
+
+        // Missing ABI -> NotFound
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        assert!(matches!(
+            ContractRegistry::from_in_memory(&manifest_json, &empty),
+            Err(RegistryError::NotFound(p)) if p == erc20_path
+        ));
+
+        // Tampered ABI -> AbiHashMismatch
+        let mut tampered: BTreeMap<String, String> = BTreeMap::new();
+        tampered.insert(erc20_path.to_owned(), format!("{erc20_raw} "));
+        assert!(matches!(
+            ContractRegistry::from_in_memory(&manifest_json, &tampered),
+            Err(RegistryError::AbiHashMismatch { .. })
+        ));
+
+        // Path traversal in manifest -> UnsafePath
+        let bad_manifest_json = manifest_json.replace(erc20_path, "../abis/standards/ERC20.json");
+        let mut bad_abis: BTreeMap<String, String> = BTreeMap::new();
+        bad_abis.insert("../abis/standards/ERC20.json".to_owned(), erc20_raw);
+        assert!(matches!(
+            ContractRegistry::from_in_memory(&bad_manifest_json, &bad_abis),
+            Err(RegistryError::UnsafePath(_))
+        ));
     }
 }

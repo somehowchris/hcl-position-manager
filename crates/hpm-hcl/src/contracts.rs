@@ -1768,6 +1768,7 @@ fn read_safe_abi_file(
     contracts_dir: Option<&Path>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Vec<u8>> {
+    #[cfg(unix)]
     use crate::template::ConfinedReadError;
 
     let Some(base) = contracts_dir else {
@@ -1786,6 +1787,7 @@ fn read_safe_abi_file(
     if let Some(stripped) = rel.strip_prefix("contracts/") {
         match crate::template::read_confined_regular_file_bytes(Some(base), stripped) {
             Ok(bytes) => return Some(bytes),
+            #[cfg(unix)]
             Err(ConfinedReadError::NotFound(_)) => {
                 // Only fall through to try `rel` beneath `base` directly on ENOENT.
             }

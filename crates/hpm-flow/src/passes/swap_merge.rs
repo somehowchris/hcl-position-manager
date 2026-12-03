@@ -24,7 +24,7 @@ use crate::dag::{FlowDagArena, FlowNodePayload, FlowVertex, MakinaLockStatus};
 use crate::error::FlowGraphError;
 use crate::passes::{
     AvailabilityKey, CustodyKey, FlowPlannerConfig, OptimizationAccumulator, SwapConsolidation,
-    SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance,
+    SwapGroupFeeDelta, SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance,
 };
 
 /// Conservative per-extra-leg gas overhead saved by consolidating same-pair swaps in one route.
@@ -142,6 +142,7 @@ pub fn compute_strongest_child_aggregate_floor(
 
 fn evaluate_quote_optimality_and_floor(
     quote: SwapGroupQuote,
+    overhead: SwapGroupFeeDelta,
     isolated_out_sum: u128,
     isolated_gas_sum: u64,
     weights: &[u128],
@@ -149,20 +150,28 @@ fn evaluate_quote_optimality_and_floor(
     total_in: u128,
 ) -> Result<Option<(u128, Vec<u128>, u128)>, FlowGraphError> {
     let isolated_gas_cost = checked_mul_div_u128(
-        u128::from(isolated_gas_sum),
+        u128::from(isolated_gas_sum.saturating_add(overhead.isolated_approval_gas_units)),
         quote.gas_price_out_num,
         quote.gas_price_out_den.max(1),
         Rounding::Up,
     )?;
     let merged_gas_cost = checked_mul_div_u128(
-        u128::from(quote.merged_gas_units),
+        u128::from(
+            quote
+                .merged_gas_units
+                .saturating_add(overhead.merged_approval_gas_units),
+        ),
         quote.gas_price_out_num,
         quote.gas_price_out_den.max(1),
         Rounding::Up,
     )?;
-    let isolated_net = isolated_out_sum.saturating_sub(isolated_gas_cost);
-    let merged_net = quote.merged_expected_out.saturating_sub(merged_gas_cost);
-    if merged_net < isolated_net {
+    let isolated_cost =
+        U256::from(isolated_gas_cost).saturating_add(U256::from(overhead.isolated_da_fee_out));
+    let merged_cost =
+        U256::from(merged_gas_cost).saturating_add(U256::from(overhead.merged_da_fee_out));
+    if U256::from(quote.merged_expected_out).saturating_add(isolated_cost)
+        < U256::from(isolated_out_sum).saturating_add(merged_cost)
+    {
         return Ok(None);
     }
 
@@ -270,7 +279,7 @@ fn try_consolidate_group(
     }
 
     // 1. Require pinned joint quote (never silently execute isolated-sum estimates!).
-    let Some((quote, quote_provenance)) = resolve_swap_group_quote(
+    let Some((quote, overhead, quote_provenance)) = resolve_swap_group_quote(
         config,
         chain,
         asset_in,
@@ -287,6 +296,7 @@ fn try_consolidate_group(
     let Some((sealed_aggregate_floor, allocations, remainder)) =
         evaluate_quote_optimality_and_floor(
             quote,
+            overhead,
             isolated_out_sum,
             isolated_gas_sum,
             &weights,
@@ -297,7 +307,13 @@ fn try_consolidate_group(
         return Ok(());
     };
 
-    let gas_saved = isolated_gas_sum.saturating_sub(quote.merged_gas_units);
+    let gas_saved = isolated_gas_sum
+        .saturating_add(overhead.isolated_approval_gas_units)
+        .saturating_sub(
+            quote
+                .merged_gas_units
+                .saturating_add(overhead.merged_approval_gas_units),
+        );
     materialize_consolidated_swap(
         arena,
         acc,
@@ -521,12 +537,22 @@ fn resolve_swap_group_quote(
     isolated_gas_sum: u64,
     max_single_gas: u64,
     member_count: usize,
-) -> Option<(SwapGroupQuote, SwapQuoteProvenance)> {
+) -> Option<(SwapGroupQuote, SwapGroupFeeDelta, SwapQuoteProvenance)> {
     match &config.swap_merge_policy {
         SwapMergePolicy::ExplicitQuotes(table) => table
             .get(&(chain, asset_in, asset_out, total_in))
             .copied()
-            .map(|q| (q, SwapQuoteProvenance::PinnedJointQuote)),
+            .map(|q| {
+                (
+                    q,
+                    SwapGroupFeeDelta::default(),
+                    SwapQuoteProvenance::PinnedJointQuote,
+                )
+            }),
+        SwapMergePolicy::ExplicitPricedQuotes(table) => table
+            .get(&(chain, asset_in, asset_out, total_in))
+            .copied()
+            .map(|(q, overhead)| (q, overhead, SwapQuoteProvenance::PinnedJointQuote)),
         SwapMergePolicy::SimulatedConservativeEstimate => {
             let extra_legs = u64::try_from(member_count.saturating_sub(1)).unwrap_or(0);
             let saved_estimate = extra_legs.saturating_mul(CONSERVATIVE_PER_LEG_GAS_OVERHEAD);
@@ -540,6 +566,7 @@ fn resolve_swap_group_quote(
                     gas_price_out_num: 0,
                     gas_price_out_den: 1,
                 },
+                SwapGroupFeeDelta::default(),
                 SwapQuoteProvenance::DryRunIsolatedEstimateOnly,
             ))
         }
@@ -578,5 +605,46 @@ fn distribute_remainder_deterministically(
         if idx >= allocations.len() {
             idx = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn da_and_approval_gas_can_outweigh_a_dispatch_saving() {
+        let quote = SwapGroupQuote {
+            merged_expected_out: 200,
+            merged_gas_units: 70_000,
+            gas_price_out_num: 1,
+            gas_price_out_den: 1_000,
+        };
+        let evaluate = |overhead| {
+            evaluate_quote_optimality_and_floor(
+                quote,
+                overhead,
+                200,
+                100_000,
+                &[10, 10],
+                &[95, 95],
+                20,
+            )
+            .expect("comparison")
+        };
+        assert!(
+            evaluate(SwapGroupFeeDelta::default()).is_some(),
+            "merged gas saves 30 output units"
+        );
+        assert!(
+            evaluate(SwapGroupFeeDelta {
+                isolated_approval_gas_units: 25_000,
+                merged_approval_gas_units: 50_000,
+                isolated_da_fee_out: 20,
+                merged_da_fee_out: 30,
+            })
+            .is_none(),
+            "an extra spender plus DA costs more than the merged dispatch saves"
+        );
     }
 }

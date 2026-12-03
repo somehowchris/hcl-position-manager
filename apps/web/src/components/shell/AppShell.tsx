@@ -241,7 +241,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
         </button>
       </div>
 
-      {isMobileDrawer && <ToggleDivider />}
+      <ToggleDivider />
 
       <label
         className="sr-only"
@@ -263,7 +263,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
         className={
           isMobileDrawer
             ? "min-h-11 border-0 border-b border-rule bg-transparent px-2 type-caption font-medium text-ink"
-            : "workbench-utility-solid min-h-8 px-2.5 type-caption font-medium"
+            : "workbench-utility-solid min-h-8 px-1.5 type-caption font-medium"
         }
       >
         <option value="en-US">en-US</option>

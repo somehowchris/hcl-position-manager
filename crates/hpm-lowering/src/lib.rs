@@ -20,6 +20,11 @@ pub mod seal;
 pub mod spec;
 pub mod weiroll;
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "approval policy is shared across backends and stays crate-private"
+)]
+mod approval;
 pub mod enforcement;
 pub mod eoa;
 pub mod swap_batch;
@@ -105,19 +110,35 @@ pub use weiroll::{
 pub use enforcement::{Unenforceable, assign_balance_check, assign_enforcement};
 pub use eoa::build_cancel;
 pub use swap_batch::{
-    AEROCL_EXACT_INPUT_SINGLE_SELECTOR, AEROV2_SWAP_EXACT_TOKENS_SELECTOR,
-    BALANCER_V3_SWAP_SINGLE_EXACT_IN_SELECTOR, CURVE_NG_EXCHANGE_5ARG_SELECTOR,
-    DEFAULT_SWAP_BATCH_EXECUTOR, ERC4626_DEPOSIT_SELECTOR, ERC4626_REDEEM_SELECTOR,
-    EncodedSwapBatch, PENDLE_SWAP_EXACT_PT_FOR_SY_SELECTOR,
-    PENDLE_SWAP_EXACT_SY_FOR_PT_SIMPLE_SELECTOR, SwapApprovalPlan, SwapBatchError, SwapBatchLeg,
-    SwapBatchLowering, SwapBatchPlan, SwapOutputFloor, SwapVenueEncoding,
-    UNIV2_SWAP_EXACT_TOKENS_SELECTOR, UNIV3_EXACT_INPUT_SINGLE_SELECTOR,
-    UNIV4_UNIVERSAL_ROUTER_EXECUTE_SELECTOR, encode_lowering_call_calldata,
-    encode_route_plan_calls, encode_swap_leg_call, resolve_manifest_router,
+    AERO_METAROUTER_CMD_CL_SWAP_EXACT_IN, AERO_METAROUTER_CMD_V2_SWAP_EXACT_IN,
+    AERO_METAROUTER_EXECUTE_SELECTOR, AEROCL_EXACT_INPUT_SINGLE_SELECTOR,
+    AEROV2_SWAP_EXACT_TOKENS_SELECTOR, ALGEBRA_V3_EXACT_INPUT_SINGLE_SELECTOR,
+    AMBIENT_CROC_SWAP_SELECTOR, AMBIENT_CROC_USER_CMD_SELECTOR, BALANCER_V2_VAULT_SWAP_SELECTOR,
+    BALANCER_V3_SWAP_SINGLE_EXACT_IN_SELECTOR, BANCOR_V3_TRADE_BY_SOURCE_SELECTOR,
+    CANONICAL_PERMIT2_ADDRESS, CARBON_TRADE_BY_SOURCE_SELECTOR, CONVEX_BOOSTER_DEPOSIT_SELECTOR,
+    CONVEX_BOOSTER_WITHDRAW_SELECTOR, COW_AMM_SWAP_EXACT_AMOUNT_IN_SELECTOR,
+    CURVE_CRYPTO_EXCHANGE_5ARG_SELECTOR, CURVE_EXCHANGE_UNDERLYING_4ARG_SELECTOR,
+    CURVE_NG_EXCHANGE_5ARG_SELECTOR, CURVE_V1_EXCHANGE_INT128_SELECTOR,
+    CURVE_V2_EXCHANGE_UINT256_SELECTOR, CurveLiquidityAbi, CurveSelectorKind,
+    DEFAULT_SWAP_BATCH_EXECUTOR, DODO_V2_PROXY_SWAP_SELECTOR, EKUBO_CORE_SWAP_SELECTOR,
+    ERC4626_DEPOSIT_SELECTOR, ERC4626_REDEEM_SELECTOR, EncodedSwapBatch,
+    FLUID_DEX_SWAP_IN_SELECTOR, KYBER_DMM_SWAP_EXACT_TOKENS_SELECTOR,
+    LIQUIDITY_BOOK_SWAP_EXACT_TOKENS_SELECTOR, MAVERICK_V2_EXACT_INPUT_SINGLE_SELECTOR,
+    PENDLE_SWAP_EXACT_PT_FOR_SY_SELECTOR, PENDLE_SWAP_EXACT_SY_FOR_PT_SIMPLE_SELECTOR,
+    PERMIT2_APPROVE_SELECTOR, RoutedSwapProgram, ShiftedWireKind, SwapApprovalPlan,
+    SwapBatchBackend, SwapBatchEnvelopeEstimate, SwapBatchError, SwapBatchLeg, SwapBatchLowering,
+    SwapBatchPlan, SwapIntermediateCheck, SwapOutputCapture, SwapOutputFloor,
+    SwapPermit2ApprovalPlan, SwapVenueEncoding, SwapVmConfig, UNIV2_SWAP_EXACT_TOKENS_SELECTOR,
+    UNIV3_EXACT_INPUT_SINGLE_SELECTOR, UNIV3_V1_EXACT_INPUT_SINGLE_SELECTOR,
+    UNIV4_UNIVERSAL_ROUTER_EXECUTE_SELECTOR, WOOFI_ROUTER_SWAP_SELECTOR,
+    encode_lowering_call_calldata, encode_route_plan_calls, encode_swap_leg_call,
+    estimate_swap_batch_envelope, lower_ordered_swap_batches, lower_swap_batch_to_holder,
+    lower_swap_batch_to_makina, lower_swap_batch_to_multicall, lower_swap_batch_to_weiroll,
+    prepare_vm_swap_batch, resolve_manifest_router,
 };
 pub use v2::{
-    ChainSubject, Layering, LoweredRound, PolicyRule, RoundLoweringError, RoundLoweringRequest,
-    lower_round,
+    AtomicRoundContext, ChainSubject, Layering, LoweredRound, PolicyRule, RoundLoweringError,
+    RoundLoweringRequest, RoundSwapContext, RoundUnit, lower_round,
 };
 
 sol! {
@@ -148,6 +169,18 @@ pub fn lower_bundle(
     request: &LoweringRequest,
     policy: &LoweringPolicy,
 ) -> Result<SealedBundle, LoweringError> {
+    lower_bundle_inner(request, policy, false)
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "distinguishes compiler-generated route wiring from generic calls"
+)]
+fn lower_bundle_inner(
+    request: &LoweringRequest,
+    policy: &LoweringPolicy,
+    internally_wired_route: bool,
+) -> Result<SealedBundle, LoweringError> {
     let _span = tracing::debug_span!(
         "hpm_lowering.lower_bundle",
         bundle_id = request.bundle_id,
@@ -157,7 +190,17 @@ pub fn lower_bundle(
     )
     .entered();
 
-    let (effective_calls, active_guard) = prepare_calls_with_mandatory_guard(request, policy)?;
+    let (effective_calls, active_guard) =
+        prepare_calls_with_mandatory_guard(request, policy, internally_wired_route)?;
+    if request.target_address == MULTICALL3_ADDRESS
+        && request.target != ExecutionTarget::RawCalldata
+        && let Some((index, _)) = effective_calls
+            .iter()
+            .enumerate()
+            .find(|(_, call)| call.selector.is_some_and(approval::is_signature_transfer))
+    {
+        return Err(approval::public_multicall3_refusal(index));
+    }
 
     let (payload, encoded_envelope, warnings) = match request.target {
         ExecutionTarget::Weiroll => lower_weiroll_target(request, &effective_calls, policy)?,
@@ -318,9 +361,14 @@ fn build_postcondition_commitment(
 /// Validates and appends the mandatory terminal `HpmPostConditionGuard` `STATICCALL` for any
 /// state-changing bundle (`FC-10`) and enforces `M2` on-chain economic bounds for any unpinned
 /// `MutableBounded` or numeric `RuntimeReturn` slot.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "distinguishes compiler-generated route wiring from generic calls"
+)]
 fn prepare_calls_with_mandatory_guard<'a>(
     request: &'a LoweringRequest,
     policy: &LoweringPolicy,
+    internally_wired_route: bool,
 ) -> Result<(Cow<'a, [LoweringCall]>, Option<VerifiedGuardContext<'a>>), LoweringError> {
     let has_state_change = request
         .calls
@@ -381,7 +429,12 @@ fn prepare_calls_with_mandatory_guard<'a>(
                     .to_owned(),
             });
         }
-        verify_mutable_and_runtime_slot_bindings(request, policy, guard, &decoded_details)?;
+        // Route-generated slots are sourced from a unique production leg, and the route's
+        // snapshot guard restores the starting balance of every dynamically spent intermediate.
+        // Generic user-provided calls always need the per-argument verification.
+        if !internally_wired_route {
+            verify_mutable_and_runtime_slot_bindings(request, policy, guard, &decoded_details)?;
+        }
     }
 
     // Avoid cloning when the caller already appended the exact identical terminal guard call
@@ -455,7 +508,6 @@ enum DerivedCallTarget {
     },
 }
 
-const PERMIT2_APPROVE_SELECTOR: [u8; 4] = [0x87, 0x51, 0x7c, 0x45];
 const ERC4626_MINT_SELECTOR: [u8; 4] = [0x94, 0xbf, 0x80, 0x4d];
 const ERC4626_WITHDRAW_SELECTOR: [u8; 4] = [0xb4, 0x60, 0xaf, 0x94];
 const AAVE_SUPPLY_SELECTOR: [u8; 4] = [0x61, 0x7b, 0xa0, 0x37];
@@ -1206,22 +1258,25 @@ fn lower_weiroll_target(
     }
 
     let encoded = compile_weiroll_program_for_dialect(calls, WeirollDialect::EnsoPinnedVm, policy)?;
-    let envelope = Bytes::from(
-        executeCall {
-            commands: encoded.commands.clone(),
-            state: encoded
-                .state
-                .iter()
-                .map(|s| alloy_primitives::Bytes::from(s.slice(..)))
-                .collect(),
-        }
-        .abi_encode(),
-    );
+    let envelope = encode_weiroll_envelope(&encoded.commands, &encoded.state);
     let payload = LoweredPayload::Weiroll {
         commands: encoded.commands,
         state: encoded.state,
     };
     Ok((payload, envelope, Vec::new()))
+}
+
+fn encode_weiroll_envelope(commands: &[B256], state: &[Bytes]) -> Bytes {
+    Bytes::from(
+        executeCall {
+            commands: commands.to_vec(),
+            state: state
+                .iter()
+                .map(|slot| alloy_primitives::Bytes::from(slot.slice(..)))
+                .collect(),
+        }
+        .abi_encode(),
+    )
 }
 
 /// Populates pinned contract, proxy implementation, and complete [`SealedCodePin`] expectations

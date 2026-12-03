@@ -392,6 +392,9 @@ pub(crate) fn encode_static_calldata(
     out.extend_from_slice(&selector);
     out.extend_from_slice(&head);
     out.extend_from_slice(&tail);
+    if crate::approval::unsafe_approval_calldata(call.target, Address::ZERO, &out) {
+        return Err(crate::approval::public_multicall3_refusal(call_idx));
+    }
     Ok((Bytes::from(out), Some(selector)))
 }
 
@@ -412,7 +415,7 @@ pub(crate) fn lower_multicall3(
     let mut warnings = Vec::new();
     if !caps.flags.contains(BackendCapFlags::HOLDER_IS_MSG_SENDER) {
         warnings.push(LoweringWarning::Multicall3CallerContext {
-            multicall3: MULTICALL3_ADDRESS,
+            multicall3: request.target_address,
             call_count: calls.len(),
         });
     }

@@ -39,8 +39,8 @@ use hpm_bridge::{
 use hpm_domain::SimulationCertificate;
 use hpm_domain::{
     AssetId, AssetKind, BundleSimulationRef, Chain, CostBasisMethod, Diagnostic, DualValuation,
-    ExecutionId, ExecutionTarget, HistoricalAnalyticsExport, Known, PlanId, PositionId,
-    RiskMandate,
+    ExecutionId, ExecutionTarget, HistoricalAnalyticsExport, Known, PlanId, PositionId, ProtocolId,
+    ProtocolVersion, RiskMandate, SwapWireAbi,
 };
 #[cfg(feature = "execution")]
 use hpm_exec::{
@@ -55,18 +55,30 @@ use hpm_flow::{
 };
 use hpm_hcl::{CompileOptions, CompileOutcome, CompiledProgram, compile_str};
 use hpm_indexer::{
-    CashflowDirection, DeltaSyncEngine, DeltaSyncReport, IndexerStore, WalletDiscoveryReport,
+    CashflowDirection, DEFAULT_ACTIVE_BIN_WINDOW, DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
+    DeltaSyncEngine, DeltaSyncReport, IndexerStore, LazyPageCache, WalletDiscoveryReport,
     WalletDiscoveryRequest, WalletHistoryReport, WalletHistoryRequest, discover_wallet_positions,
-    reconstruct_wallet_history,
+    hydrate_candidate_pages_for_snapshot, reconstruct_wallet_history,
 };
 use hpm_lowering::{
-    LoweringPolicy, LoweringRequest, SealedBundle, attach_sealed_to_atomic_bundle, lower_bundle,
+    CANONICAL_PERMIT2_ADDRESS, CurveLiquidityAbi, CurveSelectorKind, LoweringPolicy,
+    LoweringRequest, SealedBundle, ShiftedWireKind, SwapVenueEncoding,
+    attach_sealed_to_atomic_bundle, lower_bundle, resolve_manifest_router,
 };
-use hpm_pool_state::PoolSnapshot;
+use hpm_pool_state::{
+    BinFlavor, ClmmFlavor, CurveStableFlavor, HookPolicy, PmmFlavor, PoolKindTag, PoolSnapshot,
+    PoolVenueMeta, ShiftedFlavor, SolidlyCurveKind, WrapperMode,
+};
+use hpm_protocols::amm_registry::{
+    DiscoveryAdapterKind, factory_registry_for_protocol_wire, router_for_protocol_wire,
+    router_for_venue_wire, venue_by_factory, venues_by_factory,
+};
+use hpm_protocols::protocol_from_manifest_fields;
 use hpm_registry::ContractRegistry;
 use hpm_routing::{
     ConvexRouter, ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission,
-    RouteCandidate, RouteRequest, RoutingError, RoutingResult, compute_external_calldata_hash,
+    RouteCandidate, RouteRequest, RoutingError, RoutingResult, SwapLeg,
+    compute_external_calldata_hash,
 };
 use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, SnapshotHeader};
 use hpm_sim::{
@@ -82,6 +94,12 @@ use url::Url;
 
 use crate::config::RuntimeConfig;
 use crate::error::RuntimeError;
+
+mod route_validation;
+pub use route_validation::{
+    DesiredRouteValidationRequest, LiveRouteRequest, RouteValidationOutput, RouteValidationRequest,
+    compiled_bundle_route_request, compiled_bundle_swaps,
+};
 
 /// Closed input selector for [`HpmRuntime::plan_and_route`] (static dispatch, zero `dyn`).
 #[expect(
@@ -103,6 +121,26 @@ pub enum PlanInput<'a> {
     },
     /// Plan directly over an already constructed [`FlowDagArena`].
     Arena(FlowDagArena),
+}
+
+impl PlanInput<'_> {
+    /// Lifts a strategy into the chosen concrete backend, preserving its SSA node identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy cannot be lifted into a flow arena.
+    pub fn for_backend(
+        program: &CompiledProgram,
+        target: ExecutionTarget,
+        sender: Address,
+        executor: Address,
+    ) -> Result<Self, RuntimeError> {
+        let mut arena = FlowDagArena::from_program_ir(&program.ir, target, sender, executor)?;
+        for vertex in arena.vertices_mut() {
+            vertex.target = target;
+        }
+        Ok(Self::Arena(arena))
+    }
 }
 
 /// Request payload for [`HpmRuntime::plan_and_route`].
@@ -530,6 +568,7 @@ pub struct HpmRuntime {
     #[cfg(feature = "execution")]
     broadcaster: Option<Arc<Broadcaster>>,
     router: Mutex<ConvexRouter>,
+    lazy_route_pages: LazyPageCache,
 }
 
 impl fmt::Debug for HpmRuntime {
@@ -560,6 +599,7 @@ impl HpmRuntime {
             #[cfg(feature = "execution")]
             broadcaster: None,
             router: Mutex::new(ConvexRouter::new()),
+            lazy_route_pages: LazyPageCache::new(),
         }
     }
 
@@ -610,6 +650,61 @@ impl HpmRuntime {
     #[must_use]
     pub fn registry(&self) -> &ContractRegistry {
         self.registry.as_ref()
+    }
+
+    /// Deterministically resolves a routed [`SwapLeg`] into its exact [`SwapVenueEncoding`]
+    /// using pinned [`PoolVenueMeta`] (`protocol_id`, `version`, `wire_abi`, `venue_anchor`),
+    /// the wire-specific deployment registry, and this runtime's verified [`ContractRegistry`].
+    /// A caller-supplied lookup is available when the runtime permits unregistered dry runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::VenueResolution`] fail-closed if the pool lacks required snapshot
+    /// rows, uses an unsupported native asset or denied `UniV4` hook, or lacks a verified router.
+    pub fn resolve_swap_leg_venue_with<F>(
+        &self,
+        leg: &SwapLeg,
+        snapshot: &PoolSnapshot,
+        chain: Chain,
+        router_lookup: F,
+    ) -> Result<SwapVenueEncoding, RuntimeError>
+    where
+        F: Fn(Chain, ProtocolId, Address) -> Option<Address>,
+    {
+        let dynamic_router = if let (Some(store), Some(meta)) =
+            (self.indexer_store(), snapshot.venue_meta(leg.pool_id))
+            && let Some(parent) =
+                factory_registry_for_protocol_wire(chain, meta.protocol_id, meta.wire_abi)
+            && store.get_factory_registry_parent_at(
+                chain,
+                meta.venue_anchor.to_address(),
+                snapshot.header.block_number,
+            )? == Some(parent)
+        {
+            router_for_protocol_wire(chain, meta.protocol_id, meta.wire_abi)
+        } else {
+            None
+        };
+        let strict = self.config.registry_enforcement
+            == RegistryEnforcement::RequireManifestForCertification;
+        if strict {
+            require_venue_provenance(leg, snapshot, self.registry(), chain, dynamic_router)?;
+        }
+        resolve_swap_leg_venue_with(
+            leg,
+            snapshot,
+            self.registry(),
+            chain,
+            |chain, protocol, anchor| {
+                dynamic_router.or_else(|| {
+                    if strict {
+                        None
+                    } else {
+                        router_lookup(chain, protocol, anchor)
+                    }
+                })
+            },
+        )
     }
 
     /// Returns a zero-cost `Arc` handle to the configured [`ErpcClient`], if present.
@@ -758,6 +853,73 @@ impl HpmRuntime {
         &self,
         req: PlanAndRouteRequest<'_>,
     ) -> Result<PlanAndRouteOutput, RuntimeError> {
+        let atomic_tx_batching = match &req.input {
+            PlanInput::Compiled {
+                default_target,
+                default_sender,
+                default_executor,
+                ..
+            } => {
+                default_target.unwrap_or(self.config.default_target) != ExecutionTarget::RawCalldata
+                    && default_sender != default_executor
+            }
+            PlanInput::Arena(_) => self.config.default_target != ExecutionTarget::RawCalldata,
+        };
+        self.plan_and_route_with_batching(req, atomic_tx_batching)
+    }
+
+    /// Plans and routes after hydrating missing pages for candidates at the snapshot's pinned block.
+    ///
+    /// Set batching to false for holder sequences and true for a private executor's atomic batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on planning, routing, or pinned RPC hydration failure, or if candidate
+    /// pages are missing and no RPC client is configured.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "mirrors the routing transaction batching flag"
+    )]
+    pub async fn plan_and_route_with_candidate_hydration(
+        &self,
+        mut req: PlanAndRouteRequest<'_>,
+        atomic_tx_batching: bool,
+    ) -> Result<PlanAndRouteOutput, RuntimeError> {
+        if let Some(route_request) = req.route_request {
+            let mut snapshot = self.route_snapshot(req.pool_snapshot.take(), route_request)?;
+            let candidate_pools = self
+                .router
+                .lock()
+                .candidate_pools_for_hydration(&snapshot, route_request)?;
+            if !candidate_pools.is_empty() {
+                let client = self
+                    .erpc
+                    .as_deref()
+                    .ok_or(RuntimeError::MissingComponent("erpc"))?;
+                hydrate_candidate_pages_for_snapshot(
+                    client,
+                    Arc::make_mut(&mut snapshot),
+                    &candidate_pools,
+                    &self.lazy_route_pages,
+                    DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
+                    DEFAULT_ACTIVE_BIN_WINDOW,
+                )
+                .await?;
+            }
+            req.pool_snapshot = Some(snapshot);
+        }
+        self.plan_and_route_with_batching(req, atomic_tx_batching)
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "mirrors the routing transaction batching flag"
+    )]
+    fn plan_and_route_with_batching(
+        &self,
+        req: PlanAndRouteRequest<'_>,
+        atomic_tx_batching: bool,
+    ) -> Result<PlanAndRouteOutput, RuntimeError> {
         let arena = match req.input {
             PlanInput::Compiled {
                 program,
@@ -782,26 +944,34 @@ impl HpmRuntime {
         let plan = FlowPlanner::new(planner_cfg).plan(arena, req.initial_diagnostics)?;
 
         let route = if let Some(route_req) = req.route_request {
-            let snapshot = if let Some(snap) = req.pool_snapshot {
-                snap
-            } else {
-                let store = self
-                    .indexer_store
-                    .as_deref()
-                    .ok_or(RuntimeError::MissingComponent("indexer_store"))?;
-                store
-                    .active_snapshot(route_req.snapshot_block.chain)
-                    .ok_or(RuntimeError::InvalidRequest(Cow::Borrowed(
-                        "no active PoolSnapshot published in IndexerStore for route chain",
-                    )))?
-            };
+            let snapshot = self.route_snapshot(req.pool_snapshot, route_req)?;
             let mut router_guard = self.router.lock();
+            router_guard.set_atomic_tx_batching(atomic_tx_batching);
             Some(router_guard.route(snapshot.as_ref(), route_req)?)
         } else {
             None
         };
 
         Ok(PlanAndRouteOutput { plan, route })
+    }
+
+    fn route_snapshot(
+        &self,
+        snapshot: Option<Arc<PoolSnapshot>>,
+        route_request: &RouteRequest,
+    ) -> Result<Arc<PoolSnapshot>, RuntimeError> {
+        if let Some(snapshot) = snapshot {
+            return Ok(snapshot);
+        }
+        let store = self
+            .indexer_store
+            .as_deref()
+            .ok_or(RuntimeError::MissingComponent("indexer_store"))?;
+        store
+            .active_snapshot(route_request.snapshot_block.chain)
+            .ok_or(RuntimeError::InvalidRequest(Cow::Borrowed(
+                "no active PoolSnapshot published in IndexerStore for route chain",
+            )))
     }
 
     /// Lowers a concrete [`hpm_execution_ir::LoweredBundle`] via `hpm-lowering` (enforcing
@@ -817,6 +987,19 @@ impl HpmRuntime {
         &self,
         req: LowerAndSimulateRequest<'_>,
     ) -> Result<LowerAndSimulateOutput, RuntimeError> {
+        self.lower_and_simulate_with_gas_quote(req, None)
+    }
+
+    /// Lowers and simulates a prepared bundle with optional pinned rollup gas pricing.
+    ///
+    /// # Errors
+    ///
+    /// Returns errors from concrete lowering and REVM simulation.
+    pub fn lower_and_simulate_with_gas_quote(
+        &self,
+        req: LowerAndSimulateRequest<'_>,
+        gas_quote: Option<hpm_rpc::PinnedGasQuote>,
+    ) -> Result<LowerAndSimulateOutput, RuntimeError> {
         let policy = req.lowering_policy.unwrap_or(&self.config.lowering_policy);
         let sealed = lower_bundle(req.lowering_request, policy)?;
         let base_currency = req
@@ -825,7 +1008,13 @@ impl HpmRuntime {
             .unwrap_or(self.config.base_currency);
         let sim_req = self.build_simulation_request(req.sim_context, sealed.execution_id);
 
-        let simulation = Simulator::new(req.backend).simulate_bundle(&sealed.bundle, &sim_req)?;
+        let simulator = Simulator::new(req.backend);
+        let simulator = if let Some(quote) = gas_quote {
+            simulator.with_pinned_gas_quote(quote)
+        } else {
+            simulator
+        };
+        let simulation = simulator.simulate_bundle(&sealed.bundle, &sim_req)?;
 
         let (accounting_dual_valuation, nav_summary) = match req.accounting {
             Some(acct) => {
@@ -2155,6 +2344,1400 @@ fn reconcile_closing_checkpoint_lots(
     }
 }
 
+/// Deterministically resolves a routed [`SwapLeg`] into its exact [`SwapVenueEncoding`].
+///
+/// Reads pinned [`PoolVenueMeta`] (`protocol_id`, `version`, `wire_abi`, `venue_anchor`) from the
+/// [`PoolSnapshot`], verified [`ContractRegistry`], and static `router_lookup` (typically
+/// `hpm_protocols::amm_registry::router_for_venue`). Eliminates lossy `(PoolKindTag, Chain)`
+/// guessing and refuses cross-brand router substitution (e.g., never mis-routing a `SushiSwap`
+/// pool through a Uniswap router). Falls back cleanly to exhaustive [`PoolKindTag`] resolution
+/// ONLY for legacy snapshots that carry an empty `venue_meta` table.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::VenueResolution`] fail-closed if any token is an unwrapped native asset,
+/// snapshot rows/indices are missing, a Uniswap v4 hook is `HookPolicy::Denied`, or no verified
+/// router/vault exists for the venue on `chain`.
+pub fn resolve_swap_leg_venue_with<F>(
+    leg: &SwapLeg,
+    snapshot: &PoolSnapshot,
+    contracts: &ContractRegistry,
+    chain: Chain,
+    router_lookup: F,
+) -> Result<SwapVenueEncoding, RuntimeError>
+where
+    F: Fn(Chain, ProtocolId, Address) -> Option<Address>,
+{
+    let in_addr = erc20_asset_addr(leg.token_in).ok_or_else(|| {
+        RuntimeError::VenueResolution(format!(
+            "local route leg for pool {:#x} uses native asset without ERC-20 wrapper; refusing unverified fallback",
+            leg.pool_address
+        ))
+    })?;
+    let out_addr = erc20_asset_addr(leg.token_out).ok_or_else(|| {
+        RuntimeError::VenueResolution(format!(
+            "local route leg for pool {:#x} outputs native asset without ERC-20 wrapper; refusing unverified fallback",
+            leg.pool_address
+        ))
+    })?;
+    let loc = snapshot.csr.locator(leg.pool_id).ok_or_else(|| {
+        RuntimeError::VenueResolution(format!(
+            "local route leg pool {:?} ({:#x}) missing from pinned PoolSnapshot CSR",
+            leg.pool_id, leg.pool_address
+        ))
+    })?;
+    let row = usize::try_from(loc.row_index).map_err(|_| {
+        RuntimeError::VenueResolution("pool snapshot row_index overflows usize".to_owned())
+    })?;
+
+    if let Some(meta) = snapshot.venue_meta(leg.pool_id) {
+        return resolve_venue_from_meta(
+            leg,
+            loc.protocol_tag,
+            row,
+            in_addr,
+            out_addr,
+            meta,
+            snapshot,
+            contracts,
+            chain,
+            &router_lookup,
+        );
+    }
+
+    resolve_legacy_pool_kind_venue(
+        leg,
+        row,
+        in_addr,
+        out_addr,
+        snapshot,
+        contracts,
+        chain,
+        &router_lookup,
+    )
+}
+
+/// Resolves a swap leg using pinned venue provenance and wire-specific deployment records.
+///
+/// # Errors
+///
+/// Returns an error if the venue provenance or execution metadata is missing or inconsistent.
+pub fn resolve_swap_leg_venue_strict(
+    leg: &SwapLeg,
+    snapshot: &PoolSnapshot,
+    contracts: &ContractRegistry,
+    chain: Chain,
+) -> Result<SwapVenueEncoding, RuntimeError> {
+    require_venue_provenance(leg, snapshot, contracts, chain, None)?;
+    resolve_swap_leg_venue_with(leg, snapshot, contracts, chain, |_, _, _| None)
+}
+
+fn require_venue_provenance(
+    leg: &SwapLeg,
+    snapshot: &PoolSnapshot,
+    contracts: &ContractRegistry,
+    chain: Chain,
+    registry_child_router: Option<Address>,
+) -> Result<(), RuntimeError> {
+    let verified = snapshot.header.chain_id == chain.chain_id().0
+        && leg.token_in.chain == chain
+        && leg.token_out.chain == chain
+        && snapshot
+            .csr
+            .locator(leg.pool_id)
+            .is_some_and(|loc| loc.protocol_tag == leg.protocol_tag)
+        && snapshot.venue_meta(leg.pool_id).is_some_and(|meta| {
+            let anchor = meta.venue_anchor.to_address();
+            !anchor.is_zero()
+                && meta.protocol_id == leg.protocol_id
+                && (registry_child_router.is_some()
+                    || verified_venue_anchor(leg.protocol_tag, meta, contracts, chain))
+        });
+    if verified {
+        Ok(())
+    } else {
+        Err(RuntimeError::VenueResolution(format!(
+            "pool {:#x} on {chain} lacks consistent executable venue provenance",
+            leg.pool_address
+        )))
+    }
+}
+
+fn verified_venue_anchor(
+    kind: PoolKindTag,
+    meta: PoolVenueMeta,
+    contracts: &ContractRegistry,
+    chain: Chain,
+) -> bool {
+    let anchor = meta.venue_anchor.to_address();
+    if venue_by_factory(chain, anchor).is_some() {
+        return venues_by_factory(chain, anchor).any(|venue| {
+            venue.pool_kind == kind
+                && venue.protocol_id == meta.protocol_id
+                && venue.wire_abi == meta.wire_abi
+        }) || curve_anchor_matches(chain, kind, meta);
+    }
+    contracts
+        .get_by_address(chain.chain_id(), anchor)
+        .is_some_and(|contract| {
+            protocol_from_manifest_fields(&contract.protocol, &contract.version, contract.archetype)
+                == Some(meta.protocol_id)
+        })
+}
+
+fn venue_anchor_matches_wire(chain: Chain, meta: PoolVenueMeta) -> bool {
+    let anchor = meta.venue_anchor.to_address();
+    let mut entries = venues_by_factory(chain, anchor).peekable();
+    entries.peek().is_none()
+        || entries
+            .any(|venue| venue.protocol_id == meta.protocol_id && venue.wire_abi == meta.wire_abi)
+}
+
+fn curve_anchor_matches(chain: Chain, kind: PoolKindTag, meta: PoolVenueMeta) -> bool {
+    // A pinned per-pool selector probe can refine the factory's default Curve wire ABI.
+    matches!(
+        (meta.protocol_id, meta.wire_abi),
+        (
+            ProtocolId::CurveStableV1 | ProtocolId::CurveStableSwapNg,
+            SwapWireAbi::CurveV1Int128
+                | SwapWireAbi::CurveNgReceiver
+                | SwapWireAbi::CurveUnderlying
+        ) | (
+            ProtocolId::CurveCryptoSwap,
+            SwapWireAbi::CurveV2Uint256 | SwapWireAbi::CurveCryptoReceiver
+        )
+    ) && venues_by_factory(chain, meta.venue_anchor.to_address())
+        .any(|venue| venue.pool_kind == kind && venue.protocol_family == "curve")
+}
+
+const fn erc20_asset_addr(asset: AssetId) -> Option<Address> {
+    match asset.kind {
+        AssetKind::Erc20(addr) => Some(addr),
+        AssetKind::Native => None,
+    }
+}
+
+/// Maps ONLY manifest-pinned canonical protocol brands to their own router ABI path in
+/// `contracts/manifest.toml` (never cross-brand-substituting forks like `SushiSwap` -> Uniswap).
+const fn manifest_router_abi_for_wire(
+    protocol: ProtocolId,
+    wire: SwapWireAbi,
+) -> Option<&'static str> {
+    match (protocol, wire) {
+        (ProtocolId::UniswapV2, SwapWireAbi::UniV2) => Some("abis/uniswap/UniswapV2Router02.json"),
+        (ProtocolId::AerodromeV2, SwapWireAbi::SolidlyV2) => Some("abis/aerodrome/Router.json"),
+        (ProtocolId::VelodromeV2, SwapWireAbi::SolidlyV2) => Some("abis/velodrome/Router.json"),
+        (ProtocolId::UniswapV3, SwapWireAbi::UniV3Router02) => {
+            Some("abis/uniswap/UniswapV3SwapRouter02.json")
+        }
+        (ProtocolId::AerodromeSlipstream, SwapWireAbi::SlipstreamCl) => {
+            Some("abis/aerodrome/CLSwapRouter.json")
+        }
+        (ProtocolId::AeroMetaDex, SwapWireAbi::AeroMetaRouter) => {
+            Some("abis/aero/IMetarouter.json")
+        }
+        (ProtocolId::UniswapV4, SwapWireAbi::UniV4Singleton) => {
+            Some("abis/uniswap/UniversalRouter.json")
+        }
+        (ProtocolId::PendleV4, SwapWireAbi::PendleV4) => Some("abis/pendle/PendleRouterV4.json"),
+        (ProtocolId::BalancerV3, SwapWireAbi::BalancerV3Router) => {
+            Some("abis/tier2/BalancerV3Router.json")
+        }
+        _ => None,
+    }
+}
+
+const fn manifest_solidly_factory_abi_for_protocol(protocol: ProtocolId) -> Option<&'static str> {
+    match protocol {
+        ProtocolId::AerodromeV2 => Some("abis/aerodrome/PoolFactory.json"),
+        ProtocolId::VelodromeV2 => Some("abis/velodrome/PoolFactory.json"),
+        _ => None,
+    }
+}
+
+fn resolve_router_for_meta<F>(
+    contracts: &ContractRegistry,
+    chain: Chain,
+    meta: PoolVenueMeta,
+    router_lookup: &F,
+) -> Option<Address>
+where
+    F: Fn(Chain, ProtocolId, Address) -> Option<Address>,
+{
+    if !venue_anchor_matches_wire(chain, meta) {
+        return None;
+    }
+    let anchor = meta.venue_anchor.to_address();
+    router_for_venue_wire(chain, meta.protocol_id, anchor, meta.wire_abi)
+        .or_else(|| {
+            manifest_router_abi_for_wire(meta.protocol_id, meta.wire_abi)
+                .and_then(|abi_path| resolve_manifest_router(contracts, chain, abi_path))
+        })
+        .or_else(|| router_lookup(chain, meta.protocol_id, anchor))
+        .filter(|addr| !addr.is_zero())
+}
+
+fn require_router_for_meta<F>(
+    leg: &SwapLeg,
+    contracts: &ContractRegistry,
+    chain: Chain,
+    meta: PoolVenueMeta,
+    router_lookup: &F,
+) -> Result<Address, RuntimeError>
+where
+    F: Fn(Chain, ProtocolId, Address) -> Option<Address>,
+{
+    resolve_router_for_meta(contracts, chain, meta, router_lookup).ok_or_else(|| {
+        RuntimeError::VenueResolution(format!(
+            "{} ({}) leg for pool {:#x} on {chain} has no verified router for wire ABI {}",
+            meta.protocol_id, meta.version, leg.pool_address, meta.wire_abi
+        ))
+    })
+}
+
+fn clmm_fee_ppm_for_tag(
+    snapshot: &PoolSnapshot,
+    tag: PoolKindTag,
+    row: usize,
+    pool_address: Address,
+) -> Result<u32, RuntimeError> {
+    let fee_opt = match tag {
+        PoolKindTag::UniV3 => snapshot.uni_v3.fee_ppm.get(row).copied(),
+        PoolKindTag::AeroCl => snapshot.aero_cl.fee_ppm.get(row).copied(),
+        PoolKindTag::UniV4 => snapshot.uni_v4.clmm.fee_ppm.get(row).copied(),
+        _ => None,
+    };
+    fee_opt.ok_or_else(|| {
+        RuntimeError::VenueResolution(format!(
+            "CLMM pool {pool_address:#x} ({}) missing fee_ppm row {row}",
+            tag.slug()
+        ))
+    })
+}
+
+fn clmm_tick_spacing_for_tag(
+    snapshot: &PoolSnapshot,
+    tag: PoolKindTag,
+    row: usize,
+    pool_address: Address,
+) -> Result<i32, RuntimeError> {
+    let spacing_opt = match tag {
+        PoolKindTag::AeroCl => snapshot.aero_cl.tick_spacing.get(row).copied(),
+        PoolKindTag::UniV3 => snapshot.uni_v3.tick_spacing.get(row).copied(),
+        PoolKindTag::UniV4 => snapshot.uni_v4.clmm.tick_spacing.get(row).copied(),
+        _ => None,
+    };
+    spacing_opt.ok_or_else(|| {
+        RuntimeError::VenueResolution(format!(
+            "Slipstream CL pool {pool_address:#x} ({}) missing tick_spacing row {row}",
+            tag.slug()
+        ))
+    })
+}
+
+fn resolve_curve_coin_indices(
+    leg: &SwapLeg,
+    in_addr: Address,
+    out_addr: Address,
+    snapshot: &PoolSnapshot,
+) -> Result<(i128, i128), RuntimeError> {
+    let pool_tokens = snapshot.csr.tokens_for_pool(leg.pool_id).ok_or_else(|| {
+        RuntimeError::VenueResolution(format!(
+            "Curve pool {:#x} missing CSR token incidence",
+            leg.pool_address
+        ))
+    })?;
+    let in_tok = snapshot.token_id(in_addr).ok_or_else(|| {
+        RuntimeError::VenueResolution("Curve leg token_in missing from snapshot".to_owned())
+    })?;
+    let out_tok = snapshot.token_id(out_addr).ok_or_else(|| {
+        RuntimeError::VenueResolution("Curve leg token_out missing from snapshot".to_owned())
+    })?;
+    let i_idx = pool_tokens
+        .iter()
+        .position(|&t| t == in_tok)
+        .ok_or_else(|| {
+            RuntimeError::VenueResolution("Curve token_in absent from pool coins".to_owned())
+        })?;
+    let j_idx = pool_tokens
+        .iter()
+        .position(|&t| t == out_tok)
+        .ok_or_else(|| {
+            RuntimeError::VenueResolution("Curve token_out absent from pool coins".to_owned())
+        })?;
+    let i = i128::try_from(i_idx)
+        .map_err(|_| RuntimeError::VenueResolution("Curve coin index i overflow".to_owned()))?;
+    let j = i128::try_from(j_idx)
+        .map_err(|_| RuntimeError::VenueResolution("Curve coin index j overflow".to_owned()))?;
+    Ok((i, j))
+}
+
+fn resolve_erc4626_direction(
+    leg: &SwapLeg,
+    row: usize,
+    in_addr: Address,
+    out_addr: Address,
+    snapshot: &PoolSnapshot,
+) -> Result<bool, RuntimeError> {
+    let asset_tok = snapshot
+        .erc4626
+        .asset_token
+        .get(row)
+        .copied()
+        .ok_or_else(|| {
+            RuntimeError::VenueResolution("ERC-4626 missing asset_token row".to_owned())
+        })?;
+    let share_tok = snapshot
+        .erc4626
+        .share_token
+        .get(row)
+        .copied()
+        .ok_or_else(|| {
+            RuntimeError::VenueResolution("ERC-4626 missing share_token row".to_owned())
+        })?;
+    let in_tok = snapshot.token_id(in_addr).ok_or_else(|| {
+        RuntimeError::VenueResolution("ERC-4626 leg token_in missing from snapshot".to_owned())
+    })?;
+    let out_tok = snapshot.token_id(out_addr).ok_or_else(|| {
+        RuntimeError::VenueResolution("ERC-4626 leg token_out missing from snapshot".to_owned())
+    })?;
+    if in_tok == asset_tok && out_tok == share_tok {
+        Ok(true)
+    } else if in_tok == share_tok && out_tok == asset_tok {
+        Ok(false)
+    } else {
+        Err(RuntimeError::VenueResolution(format!(
+            "ERC-4626 / wrapper vault {:#x} leg tokens do not match (asset, share)",
+            leg.pool_address
+        )))
+    }
+}
+
+fn resolve_pendle_direction(
+    leg: &SwapLeg,
+    in_addr: Address,
+    out_addr: Address,
+    snapshot: &PoolSnapshot,
+) -> Result<bool, RuntimeError> {
+    let pool_tokens = snapshot.csr.tokens_for_pool(leg.pool_id).ok_or_else(|| {
+        RuntimeError::VenueResolution(format!(
+            "Pendle market {:#x} missing CSR token incidence",
+            leg.pool_address
+        ))
+    })?;
+    let (Some(&pt_tok), Some(&sy_tok)) = (pool_tokens.first(), pool_tokens.get(1)) else {
+        return Err(RuntimeError::VenueResolution(format!(
+            "Pendle market {:#x} must expose exactly [PT, SY] tokens",
+            leg.pool_address
+        )));
+    };
+    let in_tok = snapshot.token_id(in_addr).ok_or_else(|| {
+        RuntimeError::VenueResolution("Pendle leg token_in missing from snapshot".to_owned())
+    })?;
+    let out_tok = snapshot.token_id(out_addr).ok_or_else(|| {
+        RuntimeError::VenueResolution("Pendle leg token_out missing from snapshot".to_owned())
+    })?;
+    if in_tok == sy_tok && out_tok == pt_tok {
+        Ok(true)
+    } else if in_tok == pt_tok && out_tok == sy_tok {
+        Ok(false)
+    } else {
+        Err(RuntimeError::VenueResolution(format!(
+            "Pendle market {:#x} leg tokens do not match [PT, SY] pair",
+            leg.pool_address
+        )))
+    }
+}
+
+fn resolve_univ4_encoding(
+    leg: &SwapLeg,
+    row: usize,
+    snapshot: &PoolSnapshot,
+    universal_router: Address,
+) -> Result<SwapVenueEncoding, RuntimeError> {
+    let hook_policy = snapshot
+        .uni_v4
+        .hook_policy
+        .get(row)
+        .copied()
+        .unwrap_or(HookPolicy::Denied);
+    if matches!(hook_policy, HookPolicy::Denied) {
+        return Err(RuntimeError::VenueResolution(format!(
+            "UniV4 pool {:#x} has HookPolicy::Denied; refusing swap calldata synthesis",
+            leg.pool_address
+        )));
+    }
+    let key = snapshot.uni_v4.pool_keys.get(row).ok_or_else(|| {
+        RuntimeError::VenueResolution(format!(
+            "UniV4 pool {:#x} missing PoolKey row {row} in pinned PoolSnapshot",
+            leg.pool_address
+        ))
+    })?;
+    let currency0 = key.currency0.to_address();
+    let currency1 = key.currency1.to_address();
+    if currency0.is_zero() || currency1.is_zero() {
+        return Err(RuntimeError::VenueResolution(format!(
+            "UniV4 pool {:#x} uses native ETH currency0; refusing unverified native swap synthesis",
+            leg.pool_address
+        )));
+    }
+    Ok(SwapVenueEncoding::UniV4 {
+        universal_router,
+        currency0,
+        currency1,
+        fee_ppm: key.fee,
+        tick_spacing: key.tick_spacing,
+        hooks: key.hooks.to_address(),
+    })
+}
+
+fn resolve_balancer_v2_pool_id(
+    leg: &SwapLeg,
+    tag: PoolKindTag,
+    row: usize,
+    snapshot: &PoolSnapshot,
+) -> Result<B256, RuntimeError> {
+    let raw = match tag {
+        PoolKindTag::Balancer => snapshot.balancer.v2_pool_id_at(row),
+        PoolKindTag::GyroElliptic => snapshot.gyro.v2_pool_id.get(row).copied(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        RuntimeError::VenueResolution(format!(
+            "Balancer v2 pool {:#x} ({}) missing v2_pool_id row {row}",
+            leg.pool_address,
+            tag.slug()
+        ))
+    })?
+    .to_b256();
+    if raw.is_zero() {
+        return Err(RuntimeError::VenueResolution(format!(
+            "Balancer v2 pool {:#x} has zero bytes32 pool_id; refusing swap synthesis",
+            leg.pool_address
+        )));
+    }
+    Ok(raw)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "deterministic PoolVenueMeta dispatch carries snapshot, registry, and static generic router lookup"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "closed exhaustive dispatch over all 29 SwapWireAbi variants"
+)]
+fn resolve_venue_from_meta<F>(
+    leg: &SwapLeg,
+    tag: PoolKindTag,
+    row: usize,
+    in_addr: Address,
+    out_addr: Address,
+    meta: PoolVenueMeta,
+    snapshot: &PoolSnapshot,
+    contracts: &ContractRegistry,
+    chain: Chain,
+    router_lookup: &F,
+) -> Result<SwapVenueEncoding, RuntimeError>
+where
+    F: Fn(Chain, ProtocolId, Address) -> Option<Address>,
+{
+    let anchor = meta.venue_anchor.to_address();
+    match meta.wire_abi {
+        SwapWireAbi::UniV2 => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            if meta.protocol_id == ProtocolId::CamelotV2 {
+                return Ok(SwapVenueEncoding::CamelotV2 {
+                    router,
+                    referrer: Address::ZERO,
+                });
+            }
+            Ok(SwapVenueEncoding::UniV2 { router })
+        }
+        SwapWireAbi::SolidlyV2 => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            let factory = if !anchor.is_zero() {
+                anchor
+            } else if let Some(abi) = manifest_solidly_factory_abi_for_protocol(meta.protocol_id) {
+                resolve_manifest_router(contracts, chain, abi).ok_or_else(|| {
+                    RuntimeError::VenueResolution(format!(
+                        "{} Solidly v2 leg for pool {:#x} on {chain} has no verified factory",
+                        meta.protocol_id, leg.pool_address
+                    ))
+                })?
+            } else {
+                return Err(RuntimeError::VenueResolution(format!(
+                    "{} Solidly v2 leg for pool {:#x} missing venue_anchor factory address",
+                    meta.protocol_id, leg.pool_address
+                )));
+            };
+            let curve = snapshot
+                .aero_v2
+                .curve_kind
+                .get(row)
+                .copied()
+                .ok_or_else(|| {
+                    RuntimeError::VenueResolution(format!(
+                        "Solidly v2 pool {:#x} missing curve_kind row {row} in pinned PoolSnapshot",
+                        leg.pool_address
+                    ))
+                })?;
+            Ok(SwapVenueEncoding::AeroV2 {
+                router,
+                factory,
+                stable: curve == SolidlyCurveKind::Stable,
+            })
+        }
+        SwapWireAbi::UniV3Router02 => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            let fee_ppm = clmm_fee_ppm_for_tag(snapshot, tag, row, leg.pool_address)?;
+            if meta.protocol_id == ProtocolId::KyberSwapElastic {
+                return Ok(SwapVenueEncoding::KyberElastic {
+                    router,
+                    fee: fee_ppm,
+                    limit_sqrt_p: U256::ZERO,
+                });
+            }
+            Ok(SwapVenueEncoding::UniV3 {
+                router,
+                fee_ppm,
+                has_deadline: false,
+            })
+        }
+        SwapWireAbi::UniV3RouterV1 => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            let fee_ppm = clmm_fee_ppm_for_tag(snapshot, tag, row, leg.pool_address)?;
+            Ok(SwapVenueEncoding::UniV3 {
+                router,
+                fee_ppm,
+                has_deadline: true,
+            })
+        }
+        SwapWireAbi::SlipstreamCl => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            let tick_spacing = clmm_tick_spacing_for_tag(snapshot, tag, row, leg.pool_address)?;
+            Ok(SwapVenueEncoding::AeroCl {
+                router,
+                tick_spacing,
+            })
+        }
+        SwapWireAbi::AeroMetaRouter => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            Ok(SwapVenueEncoding::AeroMetaRouter {
+                router,
+                pool: leg.pool_address,
+                is_cl: tag == PoolKindTag::AeroCl,
+            })
+        }
+        SwapWireAbi::AlgebraV3 => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            Ok(SwapVenueEncoding::AlgebraV3 { router })
+        }
+        SwapWireAbi::UniV4Singleton => {
+            if tag != PoolKindTag::UniV4 {
+                return Err(RuntimeError::VenueResolution(format!(
+                    "{} ({}) pool {:#x} with kind {} requires PoolKindTag::UniV4 PoolKey metadata",
+                    meta.protocol_id,
+                    meta.wire_abi,
+                    leg.pool_address,
+                    tag.slug()
+                )));
+            }
+            let universal_router =
+                require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            resolve_univ4_encoding(leg, row, snapshot, universal_router)
+        }
+        SwapWireAbi::PancakeInfinity | SwapWireAbi::PancakeInfinityBin => {
+            resolve_infinity_venue(leg, tag, row, meta, snapshot, chain)
+        }
+        SwapWireAbi::CurveV1Int128
+        | SwapWireAbi::CurveV2Uint256
+        | SwapWireAbi::CurveNgReceiver
+        | SwapWireAbi::CurveCryptoReceiver
+        | SwapWireAbi::CurveUnderlying => {
+            let selector_kind = match meta.wire_abi {
+                SwapWireAbi::CurveV1Int128 => CurveSelectorKind::V1Int128,
+                SwapWireAbi::CurveV2Uint256 => CurveSelectorKind::V2Uint256,
+                SwapWireAbi::CurveNgReceiver => CurveSelectorKind::NgReceiver,
+                SwapWireAbi::CurveCryptoReceiver => CurveSelectorKind::CryptoReceiver,
+                _ => CurveSelectorKind::Underlying,
+            };
+            if let Some(liquidity) =
+                resolve_curve_liquidity(leg, in_addr, out_addr, snapshot, meta)?
+            {
+                return Ok(liquidity);
+            }
+            let (i, j) = resolve_curve_coin_indices(leg, in_addr, out_addr, snapshot)?;
+            Ok(SwapVenueEncoding::CurveExchange {
+                pool: leg.pool_address,
+                selector_kind,
+                i,
+                j,
+            })
+        }
+        SwapWireAbi::BalancerV2Vault => {
+            let vault = if anchor.is_zero() {
+                require_router_for_meta(leg, contracts, chain, meta, router_lookup)?
+            } else {
+                anchor
+            };
+            let pool_id = resolve_balancer_v2_pool_id(leg, tag, row, snapshot)?;
+            Ok(SwapVenueEncoding::BalancerV2Vault { vault, pool_id })
+        }
+        SwapWireAbi::BalancerV3Router => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            let permit2 = resolve_manifest_router(contracts, chain, "abis/standards/Permit2.json")
+                .unwrap_or(CANONICAL_PERMIT2_ADDRESS);
+            Ok(SwapVenueEncoding::Balancer {
+                router,
+                pool: leg.pool_address,
+                permit2,
+            })
+        }
+        SwapWireAbi::LiquidityBook => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            let bin_step = snapshot
+                .discrete_bin
+                .bin_step
+                .get(row)
+                .copied()
+                .ok_or_else(|| {
+                    RuntimeError::VenueResolution(format!(
+                        "Liquidity Book pool {:#x} missing bin_step row {row}",
+                        leg.pool_address
+                    ))
+                })?;
+            if meta.protocol_id == ProtocolId::TraderJoeLb && meta.version == ProtocolVersion::V2 {
+                return Ok(SwapVenueEncoding::LiquidityBookV20 { router, bin_step });
+            }
+            let version = match meta.version {
+                ProtocolVersion::V1 => 0,
+                ProtocolVersion::V2 => 1,
+                ProtocolVersion::V2_2 => 3,
+                _ => 2,
+            };
+            Ok(SwapVenueEncoding::LiquidityBook {
+                router,
+                bin_step,
+                version,
+            })
+        }
+        SwapWireAbi::MaverickV2 => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            if meta.protocol_id == ProtocolId::MaverickV1 {
+                return Ok(SwapVenueEncoding::MaverickV1 {
+                    router,
+                    pool: leg.pool_address,
+                    sqrt_price_limit_d18: U256::ZERO,
+                });
+            }
+            Ok(SwapVenueEncoding::MaverickV2 {
+                router,
+                pool: leg.pool_address,
+            })
+        }
+        SwapWireAbi::FluidDex => Ok(SwapVenueEncoding::FluidDex {
+            pool: leg.pool_address,
+        }),
+        SwapWireAbi::AmbientCroc => {
+            let dex = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            let pool_idx = (tag == PoolKindTag::UniV3
+                && snapshot.uni_v3.flavor_at(row) == Some(ClmmFlavor::AmbientL))
+            .then(|| snapshot.uni_v3.ambient_pool_idx.get(row).copied())
+            .flatten()
+            .ok_or_else(|| missing_native_venue_metadata(leg, meta))?;
+            Ok(SwapVenueEncoding::AmbientCroc {
+                dex,
+                pool_idx: U256::from(pool_idx),
+            })
+        }
+        SwapWireAbi::EkuboCore => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            let clmm = &snapshot.uni_v3;
+            if tag != PoolKindTag::UniV3 || clmm.flavor_at(row) != Some(ClmmFlavor::EkuboQ128) {
+                return Err(missing_native_venue_metadata(leg, meta));
+            }
+            let Some((fee, (tick_spacing, extension))) =
+                clmm.ekubo_fee_q64.get(row).copied().flatten().zip(
+                    clmm.tick_spacing_ext_at(row)
+                        .filter(|&spacing| spacing > 0)
+                        .zip(clmm.ekubo_extension.get(row)),
+                )
+            else {
+                return Err(missing_native_venue_metadata(leg, meta));
+            };
+            Ok(SwapVenueEncoding::EkuboCore {
+                router,
+                fee,
+                tick_spacing,
+                extension: extension.to_address(),
+            })
+        }
+        SwapWireAbi::DodoProxy => {
+            let proxy = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            let approval_spender = venues_by_factory(chain, anchor)
+                .find(|d| {
+                    d.discovery_adapter == DiscoveryAdapterKind::DodoFactory
+                        && d.router == Some(proxy)
+                })
+                .and_then(|d| d.aux_address)
+                .ok_or_else(|| missing_native_venue_metadata(leg, meta))?;
+            let base = snapshot
+                .csr
+                .tokens_for_pool(leg.pool_id)
+                .and_then(|tokens| tokens.first())
+                .copied()
+                .ok_or_else(|| missing_native_venue_metadata(leg, meta))?;
+            Ok(SwapVenueEncoding::DodoProxyWithFunding {
+                proxy,
+                pool: leg.pool_address,
+                approval_spender,
+                sell_base: snapshot.token_id(in_addr) == Some(base),
+            })
+        }
+        SwapWireAbi::WooFiRouter => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            Ok(SwapVenueEncoding::WooFiRouter { router })
+        }
+        SwapWireAbi::ShiftedDirect => resolve_shifted_direct_from_meta(
+            leg,
+            row,
+            meta,
+            snapshot,
+            contracts,
+            chain,
+            router_lookup,
+        ),
+        SwapWireAbi::PendleV4 => {
+            let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+            let sy_to_pt = resolve_pendle_direction(leg, in_addr, out_addr, snapshot)?;
+            Ok(SwapVenueEncoding::Pendle {
+                router,
+                market: leg.pool_address,
+                sy_to_pt,
+            })
+        }
+        SwapWireAbi::Erc4626Vault => {
+            let is_deposit = resolve_erc4626_direction(leg, row, in_addr, out_addr, snapshot)?;
+            Ok(SwapVenueEncoding::Erc4626 { is_deposit })
+        }
+        SwapWireAbi::ConvexBooster => {
+            let booster = if anchor.is_zero() {
+                return Err(RuntimeError::VenueResolution(format!(
+                    "Convex Booster pool {:#x} missing venue_anchor booster address",
+                    leg.pool_address
+                )));
+            } else {
+                anchor
+            };
+            let is_deposit = resolve_erc4626_direction(leg, row, in_addr, out_addr, snapshot)?;
+            if venues_by_factory(chain, booster)
+                .any(|d| d.discovery_adapter == DiscoveryAdapterKind::ConvexCrvDepositor)
+            {
+                if !is_deposit {
+                    return Err(missing_native_venue_metadata(leg, meta));
+                }
+                return Ok(SwapVenueEncoding::ConvexCrvDepositor {
+                    depositor: booster,
+                    lock: true,
+                });
+            }
+            let pid = (tag == PoolKindTag::Erc4626
+                && snapshot.erc4626.mode_at(row) == Some(WrapperMode::ConvexCurveBooster))
+            .then(|| snapshot.erc4626.booster_pid_at(row))
+            .flatten()
+            .ok_or_else(|| missing_native_venue_metadata(leg, meta))?;
+            if chain != Chain::EthereumMainnet
+                && venues_by_factory(chain, booster)
+                    .any(|d| d.discovery_adapter == DiscoveryAdapterKind::ConvexBooster)
+            {
+                return Ok(SwapVenueEncoding::ConvexSidechainBooster {
+                    booster,
+                    reward_pool: leg.pool_address,
+                    pid,
+                    is_deposit,
+                });
+            }
+            Ok(SwapVenueEncoding::ConvexBooster {
+                booster,
+                pid,
+                is_deposit,
+            })
+        }
+        SwapWireAbi::CowAmmPool => Ok(SwapVenueEncoding::ShiftedDirect {
+            router: leg.pool_address,
+            wire_kind: ShiftedWireKind::CowAmm,
+        }),
+    }
+}
+
+fn resolve_curve_liquidity(
+    leg: &SwapLeg,
+    in_addr: Address,
+    out_addr: Address,
+    snapshot: &PoolSnapshot,
+    meta: PoolVenueMeta,
+) -> Result<Option<SwapVenueEncoding>, RuntimeError> {
+    // Only NG pools with a self-issued share token expose an unambiguous LP address here.
+    let abi = match meta.wire_abi {
+        SwapWireAbi::CurveNgReceiver => CurveLiquidityAbi::StableNg,
+        SwapWireAbi::CurveCryptoReceiver => CurveLiquidityAbi::CryptoNg,
+        _ => return Ok(None),
+    };
+    let is_deposit = out_addr == leg.pool_address;
+    if !is_deposit && in_addr != leg.pool_address {
+        return Ok(None);
+    }
+    let coin = snapshot.token_id(if is_deposit { in_addr } else { out_addr });
+    let share = snapshot.token_id(leg.pool_address);
+    let tokens = snapshot
+        .csr
+        .tokens_for_pool(leg.pool_id)
+        .ok_or_else(|| missing_native_venue_metadata(leg, meta))?;
+    let coins = || tokens.iter().copied().filter(|token| Some(*token) != share);
+    let coin_index = coins()
+        .position(|token| Some(token) == coin)
+        .and_then(|value| u8::try_from(value).ok())
+        .ok_or_else(|| missing_native_venue_metadata(leg, meta))?;
+    let coin_count =
+        u8::try_from(coins().count()).map_err(|_| missing_native_venue_metadata(leg, meta))?;
+    Ok(Some(SwapVenueEncoding::CurveLiquidity {
+        pool: leg.pool_address,
+        abi,
+        coin_index,
+        coin_count,
+        is_deposit,
+    }))
+}
+
+fn missing_native_venue_metadata(leg: &SwapLeg, meta: PoolVenueMeta) -> RuntimeError {
+    RuntimeError::VenueResolution(format!(
+        "{} ({}) pool {:#x} lacks native execution metadata",
+        meta.protocol_id, meta.wire_abi, leg.pool_address
+    ))
+}
+
+fn resolve_infinity_venue(
+    leg: &SwapLeg,
+    tag: PoolKindTag,
+    row: usize,
+    meta: PoolVenueMeta,
+    snapshot: &PoolSnapshot,
+    chain: Chain,
+) -> Result<SwapVenueEncoding, RuntimeError> {
+    let anchor = meta.venue_anchor.to_address();
+    let adapter = venues_by_factory(chain, anchor)
+        .find(|venue| venue.protocol_id == meta.protocol_id && venue.wire_abi == meta.wire_abi);
+    let (Some(universal_router), Some(permit2)) = (
+        router_for_venue_wire(chain, meta.protocol_id, anchor, meta.wire_abi),
+        adapter.and_then(|venue| venue.aux_address),
+    ) else {
+        return Err(missing_native_venue_metadata(leg, meta));
+    };
+    let column = match (tag, meta.wire_abi) {
+        (PoolKindTag::UniV3, SwapWireAbi::PancakeInfinity) => &snapshot.uni_v3.pancake_infinity_key,
+        (PoolKindTag::DiscreteBin, SwapWireAbi::PancakeInfinityBin) => {
+            &snapshot.discrete_bin.pancake_infinity_key
+        }
+        _ => return Err(missing_native_venue_metadata(leg, meta)),
+    };
+    let pool_key = column
+        .get(row)
+        .copied()
+        .flatten()
+        .filter(|key| key.pool_manager.to_address() == anchor)
+        .ok_or_else(|| missing_native_venue_metadata(leg, meta))?;
+    Ok(if meta.wire_abi == SwapWireAbi::PancakeInfinity {
+        SwapVenueEncoding::PancakeInfinityCl {
+            universal_router,
+            permit2,
+            pool_key,
+        }
+    } else {
+        SwapVenueEncoding::PancakeInfinityBin {
+            universal_router,
+            permit2,
+            pool_key,
+        }
+    })
+}
+
+fn carbon_wire_kind(
+    leg: &SwapLeg,
+    snapshot: &PoolSnapshot,
+    row: usize,
+) -> Result<ShiftedWireKind, RuntimeError> {
+    let strategy_id = snapshot.shifted_cp.strategy_id_at(row);
+    if strategy_id.is_zero() {
+        return Err(RuntimeError::VenueResolution(format!(
+            "Carbon pool {:#x} is missing a nonzero strategy ID",
+            leg.pool_address
+        )));
+    }
+    Ok(ShiftedWireKind::Carbon { strategy_id })
+}
+
+fn resolve_shifted_direct_from_meta<F>(
+    leg: &SwapLeg,
+    row: usize,
+    meta: PoolVenueMeta,
+    snapshot: &PoolSnapshot,
+    contracts: &ContractRegistry,
+    chain: Chain,
+    router_lookup: &F,
+) -> Result<SwapVenueEncoding, RuntimeError>
+where
+    F: Fn(Chain, ProtocolId, Address) -> Option<Address>,
+{
+    let wire_kind = match meta.protocol_id {
+        ProtocolId::SmarDex => ShiftedWireKind::SmarDex,
+        ProtocolId::KyberSwapClassic => ShiftedWireKind::KyberDmm,
+        ProtocolId::BancorV3 => ShiftedWireKind::BancorV3,
+        ProtocolId::CarbonDefi => carbon_wire_kind(leg, snapshot, row)?,
+        ProtocolId::CowAmm => {
+            return Ok(SwapVenueEncoding::ShiftedDirect {
+                router: leg.pool_address,
+                wire_kind: ShiftedWireKind::CowAmm,
+            });
+        }
+        _ => match snapshot.shifted_cp.flavor.get(row).copied() {
+            Some(ShiftedFlavor::FluidDex) => {
+                return Ok(SwapVenueEncoding::FluidDex {
+                    pool: leg.pool_address,
+                });
+            }
+            Some(ShiftedFlavor::KyberDmm) => ShiftedWireKind::KyberDmm,
+            Some(ShiftedFlavor::SmardexFictitious) => ShiftedWireKind::SmarDex,
+            Some(ShiftedFlavor::BancorV3) => ShiftedWireKind::BancorV3,
+            Some(ShiftedFlavor::CarbonAsym) => carbon_wire_kind(leg, snapshot, row)?,
+            None => {
+                return Err(RuntimeError::VenueResolution(format!(
+                    "shifted-direct pool {:#x} ({}) missing ShiftedFlavor row {row}",
+                    leg.pool_address, meta.protocol_id
+                )));
+            }
+        },
+    };
+    let router = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
+    Ok(SwapVenueEncoding::ShiftedDirect { router, wire_kind })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "legacy fallback resolution when PoolSnapshot carries empty venue_meta"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "closed exhaustive fallback over all 14 PoolKindTag variants for legacy snapshots"
+)]
+fn resolve_legacy_pool_kind_venue<F>(
+    leg: &SwapLeg,
+    row: usize,
+    in_addr: Address,
+    out_addr: Address,
+    snapshot: &PoolSnapshot,
+    contracts: &ContractRegistry,
+    chain: Chain,
+    router_lookup: &F,
+) -> Result<SwapVenueEncoding, RuntimeError>
+where
+    F: Fn(Chain, ProtocolId, Address) -> Option<Address>,
+{
+    match leg.protocol_tag {
+        PoolKindTag::UniV2 => {
+            let router =
+                resolve_manifest_router(contracts, chain, "abis/uniswap/UniswapV2Router02.json")
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "UniV2 leg for pool {:#x} on {chain} has no manifest-verified UniswapV2Router02",
+                            leg.pool_address
+                        ))
+                    })?;
+            Ok(SwapVenueEncoding::UniV2 { router })
+        }
+        PoolKindTag::AeroV2 => {
+            let (router_abi, factory_abi) = match chain {
+                Chain::Optimism => (
+                    "abis/velodrome/Router.json",
+                    "abis/velodrome/PoolFactory.json",
+                ),
+                _ => (
+                    "abis/aerodrome/Router.json",
+                    "abis/aerodrome/PoolFactory.json",
+                ),
+            };
+            let router = resolve_manifest_router(contracts, chain, router_abi).ok_or_else(|| {
+                RuntimeError::VenueResolution(format!(
+                    "AeroV2/Solidly leg for pool {:#x} on {chain} has no manifest-verified router ({router_abi})",
+                    leg.pool_address
+                ))
+            })?;
+            let factory = resolve_manifest_router(contracts, chain, factory_abi).ok_or_else(|| {
+                RuntimeError::VenueResolution(format!(
+                    "AeroV2/Solidly leg for pool {:#x} on {chain} has no manifest-verified factory ({factory_abi})",
+                    leg.pool_address
+                ))
+            })?;
+            let curve = snapshot
+                .aero_v2
+                .curve_kind
+                .get(row)
+                .copied()
+                .ok_or_else(|| {
+                    RuntimeError::VenueResolution(format!(
+                        "AeroV2 pool {:#x} missing curve_kind row {row} in pinned PoolSnapshot",
+                        leg.pool_address
+                    ))
+                })?;
+            Ok(SwapVenueEncoding::AeroV2 {
+                router,
+                factory,
+                stable: curve == SolidlyCurveKind::Stable,
+            })
+        }
+        PoolKindTag::UniV3 => {
+            let router = resolve_manifest_router(
+                contracts,
+                chain,
+                "abis/uniswap/UniswapV3SwapRouter02.json",
+            )
+            .ok_or_else(|| {
+                RuntimeError::VenueResolution(format!(
+                    "UniV3 leg for pool {:#x} on {chain} has no manifest-verified UniswapV3SwapRouter02",
+                    leg.pool_address
+                ))
+            })?;
+            let fee_ppm = snapshot.uni_v3.fee_ppm.get(row).copied().ok_or_else(|| {
+                RuntimeError::VenueResolution(format!(
+                    "UniV3 pool {:#x} missing fee_ppm row {row}",
+                    leg.pool_address
+                ))
+            })?;
+            Ok(SwapVenueEncoding::UniV3 {
+                router,
+                fee_ppm,
+                has_deadline: false,
+            })
+        }
+        PoolKindTag::AeroCl => {
+            let router = resolve_manifest_router(
+                contracts,
+                chain,
+                "abis/aerodrome/CLSwapRouter.json",
+            )
+            .ok_or_else(|| {
+                RuntimeError::VenueResolution(format!(
+                    "AeroCl leg for pool {:#x} on {chain} has no manifest-verified CLSwapRouter",
+                    leg.pool_address
+                ))
+            })?;
+            let tick_spacing =
+                snapshot
+                    .aero_cl
+                    .tick_spacing
+                    .get(row)
+                    .copied()
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "AeroCl pool {:#x} missing tick_spacing row {row}",
+                            leg.pool_address
+                        ))
+                    })?;
+            Ok(SwapVenueEncoding::AeroCl {
+                router,
+                tick_spacing,
+            })
+        }
+        PoolKindTag::UniV4 => {
+            let universal_router = resolve_manifest_router(
+                contracts,
+                chain,
+                "abis/uniswap/UniversalRouter.json",
+            )
+            .ok_or_else(|| {
+                RuntimeError::VenueResolution(format!(
+                    "UniV4 leg for pool {:#x} on {chain} has no manifest-verified UniversalRouter",
+                    leg.pool_address
+                ))
+            })?;
+            resolve_univ4_encoding(leg, row, snapshot, universal_router)
+        }
+        PoolKindTag::CurveNg => {
+            let (i, j) = resolve_curve_coin_indices(leg, in_addr, out_addr, snapshot)?;
+            match snapshot.curve_ng.flavor_at(row) {
+                Some(CurveStableFlavor::V1Plain) => Ok(SwapVenueEncoding::CurveExchange {
+                    pool: leg.pool_address,
+                    selector_kind: CurveSelectorKind::V1Int128,
+                    i,
+                    j,
+                }),
+                Some(CurveStableFlavor::MetaPool | CurveStableFlavor::LendingUnderlying) => {
+                    Ok(SwapVenueEncoding::CurveExchange {
+                        pool: leg.pool_address,
+                        selector_kind: CurveSelectorKind::Underlying,
+                        i,
+                        j,
+                    })
+                }
+                _ => Ok(SwapVenueEncoding::CurveNg { i, j }),
+            }
+        }
+        PoolKindTag::Balancer => {
+            if snapshot.balancer.vault_version_at(row) == Some(2) {
+                let vault = router_lookup(chain, ProtocolId::BalancerV2, Address::ZERO)
+                    .filter(|addr| !addr.is_zero())
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "Balancer v2 pool {:#x} on {chain} has no verified Balancer v2 Vault",
+                            leg.pool_address
+                        ))
+                    })?;
+                let pool_id =
+                    resolve_balancer_v2_pool_id(leg, PoolKindTag::Balancer, row, snapshot)?;
+                return Ok(SwapVenueEncoding::BalancerV2Vault { vault, pool_id });
+            }
+            let router =
+                resolve_manifest_router(contracts, chain, "abis/tier2/BalancerV3Router.json")
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "Balancer pool {:#x} on {chain} has no manifest-verified BalancerV3Router; refusing unverified fallback to strategy contract_calls",
+                            leg.pool_address
+                        ))
+                    })?;
+            let permit2 = resolve_manifest_router(contracts, chain, "abis/standards/Permit2.json")
+                .ok_or_else(|| {
+                    RuntimeError::VenueResolution(format!(
+                        "Balancer pool {:#x} on {chain} has no manifest-verified canonical Permit2 allowance router",
+                        leg.pool_address
+                    ))
+                })?;
+            Ok(SwapVenueEncoding::Balancer {
+                router,
+                pool: leg.pool_address,
+                permit2,
+            })
+        }
+        PoolKindTag::Pendle => {
+            let router =
+                resolve_manifest_router(contracts, chain, "abis/pendle/PendleRouterV4.json")
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "Pendle leg for market {:#x} on {chain} has no manifest-verified PendleRouterV4",
+                            leg.pool_address
+                        ))
+                    })?;
+            let sy_to_pt = resolve_pendle_direction(leg, in_addr, out_addr, snapshot)?;
+            Ok(SwapVenueEncoding::Pendle {
+                router,
+                market: leg.pool_address,
+                sy_to_pt,
+            })
+        }
+        PoolKindTag::Erc4626 => {
+            let is_deposit = resolve_erc4626_direction(leg, row, in_addr, out_addr, snapshot)?;
+            Ok(SwapVenueEncoding::Erc4626 { is_deposit })
+        }
+        PoolKindTag::CurveCrypto => {
+            let (i, j) = resolve_curve_coin_indices(leg, in_addr, out_addr, snapshot)?;
+            Ok(SwapVenueEncoding::CurveExchange {
+                pool: leg.pool_address,
+                selector_kind: CurveSelectorKind::V2Uint256,
+                i,
+                j,
+            })
+        }
+        PoolKindTag::GyroElliptic => match snapshot.gyro.vault_version.get(row).copied() {
+            Some(2) => {
+                let vault = router_lookup(chain, ProtocolId::BalancerV2, Address::ZERO)
+                    .filter(|addr| !addr.is_zero())
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "Gyroscope v2 pool {:#x} on {chain} has no verified Balancer v2 Vault",
+                            leg.pool_address
+                        ))
+                    })?;
+                let pool_id =
+                    resolve_balancer_v2_pool_id(leg, PoolKindTag::GyroElliptic, row, snapshot)?;
+                Ok(SwapVenueEncoding::BalancerV2Vault { vault, pool_id })
+            }
+            Some(3) => {
+                let router =
+                    resolve_manifest_router(contracts, chain, "abis/tier2/BalancerV3Router.json")
+                        .ok_or_else(|| {
+                            RuntimeError::VenueResolution(format!(
+                                "Gyroscope v3 pool {:#x} on {chain} has no manifest-verified BalancerV3Router",
+                                leg.pool_address
+                            ))
+                        })?;
+                let permit2 = resolve_manifest_router(
+                    contracts,
+                    chain,
+                    "abis/standards/Permit2.json",
+                )
+                .ok_or_else(|| {
+                    RuntimeError::VenueResolution(format!(
+                        "Gyroscope v3 pool {:#x} on {chain} has no manifest-verified Permit2",
+                        leg.pool_address
+                    ))
+                })?;
+                Ok(SwapVenueEncoding::Balancer {
+                    router,
+                    pool: leg.pool_address,
+                    permit2,
+                })
+            }
+            other => Err(RuntimeError::VenueResolution(format!(
+                "Gyroscope pool {:#x} has unsupported vault_version {other:?}",
+                leg.pool_address
+            ))),
+        },
+        PoolKindTag::DiscreteBin => match snapshot.discrete_bin.flavor.get(row).copied() {
+            Some(BinFlavor::LiquidityBook) => {
+                let router = router_lookup(chain, ProtocolId::TraderJoeLb, Address::ZERO)
+                    .filter(|addr| !addr.is_zero())
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "Liquidity Book pool {:#x} on {chain} has no verified LBRouter",
+                            leg.pool_address
+                        ))
+                    })?;
+                let bin_step = snapshot
+                    .discrete_bin
+                    .bin_step
+                    .get(row)
+                    .copied()
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "Liquidity Book pool {:#x} missing bin_step row {row}",
+                            leg.pool_address
+                        ))
+                    })?;
+                Ok(SwapVenueEncoding::LiquidityBook {
+                    router,
+                    bin_step,
+                    version: 2,
+                })
+            }
+            Some(BinFlavor::MaverickV1V2) => {
+                let router = router_lookup(chain, ProtocolId::MaverickV2, Address::ZERO)
+                    .filter(|addr| !addr.is_zero())
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "Maverick pool {:#x} on {chain} has no verified Maverick router",
+                            leg.pool_address
+                        ))
+                    })?;
+                Ok(SwapVenueEncoding::MaverickV2 {
+                    router,
+                    pool: leg.pool_address,
+                })
+            }
+            Some(BinFlavor::PancakeInfinityBin) | None => {
+                Err(RuntimeError::VenueResolution(format!(
+                    "DiscreteBin pool {:#x} on {chain} requires PoolVenueMeta for deterministic venue resolution",
+                    leg.pool_address
+                )))
+            }
+        },
+        PoolKindTag::ProactivePmm => match snapshot.proactive_pmm.flavor.get(row).copied() {
+            Some(PmmFlavor::WooFiSpmm) => {
+                let router = router_lookup(chain, ProtocolId::WooFi, Address::ZERO)
+                    .filter(|addr| !addr.is_zero())
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "WOOFi pool {:#x} on {chain} has no verified WooRouterV2",
+                            leg.pool_address
+                        ))
+                    })?;
+                Ok(SwapVenueEncoding::WooFiRouter { router })
+            }
+            Some(PmmFlavor::Dodo) => {
+                let proxy = router_lookup(chain, ProtocolId::Dodo, Address::ZERO)
+                    .filter(|addr| !addr.is_zero())
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "DODO pool {:#x} on {chain} has no verified DODOV2Proxy",
+                            leg.pool_address
+                        ))
+                    })?;
+                Ok(SwapVenueEncoding::DodoProxy {
+                    proxy,
+                    pool: leg.pool_address,
+                })
+            }
+            None => Err(RuntimeError::VenueResolution(format!(
+                "ProactivePmm pool {:#x} missing PmmFlavor row {row}",
+                leg.pool_address
+            ))),
+        },
+        PoolKindTag::ShiftedCp => match snapshot.shifted_cp.flavor.get(row).copied() {
+            Some(ShiftedFlavor::FluidDex) => Ok(SwapVenueEncoding::FluidDex {
+                pool: leg.pool_address,
+            }),
+            Some(ShiftedFlavor::KyberDmm) => {
+                let router = router_lookup(chain, ProtocolId::KyberSwapClassic, Address::ZERO)
+                    .filter(|addr| !addr.is_zero())
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "KyberSwap DMM pool {:#x} on {chain} has no verified DMMRouter02",
+                            leg.pool_address
+                        ))
+                    })?;
+                Ok(SwapVenueEncoding::ShiftedDirect {
+                    router,
+                    wire_kind: ShiftedWireKind::KyberDmm,
+                })
+            }
+            Some(ShiftedFlavor::SmardexFictitious) => {
+                let router = router_lookup(chain, ProtocolId::SmarDex, Address::ZERO)
+                    .filter(|addr| !addr.is_zero())
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "SmarDex pool {:#x} on {chain} has no verified SmarDex router",
+                            leg.pool_address
+                        ))
+                    })?;
+                Ok(SwapVenueEncoding::ShiftedDirect {
+                    router,
+                    wire_kind: ShiftedWireKind::SmarDex,
+                })
+            }
+            Some(ShiftedFlavor::BancorV3) => {
+                let router = router_lookup(chain, ProtocolId::BancorV3, Address::ZERO)
+                    .filter(|addr| !addr.is_zero())
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "Bancor v3 pool {:#x} on {chain} has no verified BancorNetwork",
+                            leg.pool_address
+                        ))
+                    })?;
+                Ok(SwapVenueEncoding::ShiftedDirect {
+                    router,
+                    wire_kind: ShiftedWireKind::BancorV3,
+                })
+            }
+            Some(ShiftedFlavor::CarbonAsym) => {
+                let router = router_lookup(chain, ProtocolId::CarbonDefi, Address::ZERO)
+                    .filter(|addr| !addr.is_zero())
+                    .ok_or_else(|| {
+                        RuntimeError::VenueResolution(format!(
+                            "Carbon DeFi pool {:#x} on {chain} has no verified CarbonController",
+                            leg.pool_address
+                        ))
+                    })?;
+                Ok(SwapVenueEncoding::ShiftedDirect {
+                    router,
+                    wire_kind: carbon_wire_kind(leg, snapshot, row)?,
+                })
+            }
+            None => Err(RuntimeError::VenueResolution(format!(
+                "ShiftedCp pool {:#x} missing ShiftedFlavor row {row}",
+                leg.pool_address
+            ))),
+        },
+    }
+}
+
 #[cfg(test)]
 mod lot_reconciliation_tests {
     use alloy_primitives::{Address, B256, U256};
@@ -2633,6 +4216,852 @@ mod lot_reconciliation_tests {
                 .first()
                 .is_some_and(|w| w.contains("closing balance") && w.contains("is unavailable")),
             "expected unavailable closing balance warning: {unknown_warnings:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod venue_resolution_tests {
+    use std::path::Path;
+
+    use alloy_primitives::{Address, B256, U256, address};
+    use hpm_domain::{AssetId, BlockRef, Chain, ProtocolId, ProtocolVersion, SwapWireAbi};
+    use hpm_lowering::{CurveSelectorKind, ShiftedWireKind, SwapVenueEncoding};
+    use hpm_pool_state::{
+        AddressBytes, B256Bytes, BalancerSoA, BinFlavor, ClmmSoA, CurveNgSoA, CustodyKind,
+        DiscreteBinSoA, Erc4626EdgeSoA, PmmFlavor, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId,
+        PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotHeader, PoolVenueMeta, ProactivePmmSoA,
+        RangeU32, ShiftedCpSoA, ShiftedFlavor, TickPageStore, TickWordCoverage, TokenFlags,
+        TokenId, TokenMeta, U256Bytes, UniV2SoA, VaultPauseState, WrapperMode,
+    };
+    use hpm_registry::ContractRegistry;
+    use hpm_routing::SwapLeg;
+
+    use super::resolve_swap_leg_venue_with;
+
+    fn load_contracts() -> ContractRegistry {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        ContractRegistry::load_from_dir(&root.join("contracts")).expect("load contracts manifest")
+    }
+
+    fn make_leg(
+        pool_id: u32,
+        pool_address: Address,
+        protocol_tag: PoolKindTag,
+        protocol_id: ProtocolId,
+        token_in: AssetId,
+        token_out: AssetId,
+    ) -> SwapLeg {
+        SwapLeg {
+            pool_id: PoolId(pool_id),
+            pool_address,
+            protocol_tag,
+            protocol_id,
+            token_in,
+            token_out,
+            amount_in: U256::from(1_000u64),
+            expected_amount_out: U256::from(990u64),
+            min_amount_out: U256::from(980u64),
+            estimated_gas: 120_000,
+            crossed_ticks: 0,
+            split_index: 0,
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises native execution metadata and failure cases across six venue families"
+    )]
+    #[expect(
+        clippy::panic,
+        reason = "test fixtures must explicitly define each selected wire ABI"
+    )]
+    fn resolves_native_venue_keys_and_rejects_missing_provenance() {
+        use hpm_pool_state::{ClmmFlavor, PancakeInfinityPoolKey};
+        use hpm_protocols::amm_registry::AMM_VENUES;
+
+        let contracts = load_contracts();
+        let token0 = Address::repeat_byte(1);
+        let token1 = Address::repeat_byte(2);
+        let ekubo_fee = 938_473_732_491_555;
+        let strategy_id = (U256::from(17u8) << 128usize) | U256::from(42u8);
+        for wire in [
+            SwapWireAbi::CurveCryptoReceiver,
+            SwapWireAbi::PancakeInfinity,
+            SwapWireAbi::PancakeInfinityBin,
+            SwapWireAbi::AmbientCroc,
+            SwapWireAbi::EkuboCore,
+            SwapWireAbi::ShiftedDirect,
+        ] {
+            let venue = AMM_VENUES
+                .iter()
+                .find(|venue| {
+                    venue.wire_abi == wire
+                        && (wire != SwapWireAbi::ShiftedDirect
+                            || venue.protocol_id == ProtocolId::CarbonDefi)
+                })
+                .expect("verified venue descriptor");
+            let chain = venue.chain;
+            let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+                chain,
+                number: 25_000_000,
+                hash: B256::repeat_byte(0x11),
+                parent_hash: B256::repeat_byte(0x10),
+                state_root: B256::repeat_byte(0x12),
+                timestamp: 1_750_000_000,
+            });
+            let metadata = [token0, token1].map(|token| TokenMeta {
+                address: AddressBytes::from(token),
+                decimals: 18,
+                flags: TokenFlags::default(),
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 0,
+            });
+            let csr = PoolGraphCsr::build(
+                2,
+                &[&[TokenId(0), TokenId(1)]],
+                vec![PoolLocator {
+                    protocol_tag: venue.pool_kind,
+                    flags: PoolFlags::new(PoolFlags::ACTIVE),
+                    row_index: 0,
+                }],
+            )
+            .expect("fixture CSR");
+            let bitmaps = PoolBitmaps::from_csr(&csr);
+            let mut snapshot = PoolSnapshot::new(header, metadata.into(), csr, bitmaps);
+            let anchor = venue.factory_or_vault;
+            let leg = make_leg(
+                0,
+                anchor,
+                venue.pool_kind,
+                venue.protocol_id,
+                AssetId::erc20(chain, token0),
+                AssetId::erc20(chain, token1),
+            );
+            let resolve = |snapshot: &PoolSnapshot| {
+                super::resolve_swap_leg_venue_strict(&leg, snapshot, &contracts, chain).ok()
+            };
+            assert_eq!(resolve(&snapshot), None, "{wire} without venue provenance");
+            snapshot
+                .set_venue_meta(vec![PoolVenueMeta {
+                    venue_anchor: AddressBytes::from(Address::repeat_byte(0xf2)),
+                    ..venue.to_pool_venue_meta()
+                }])
+                .expect("unregistered venue metadata");
+            assert_eq!(
+                resolve(&snapshot),
+                None,
+                "{wire} without a verified venue anchor"
+            );
+            snapshot
+                .set_venue_meta(vec![venue.to_pool_venue_meta()])
+                .expect("venue metadata");
+
+            let pool_key = PancakeInfinityPoolKey {
+                currency0: AddressBytes::from(token0),
+                currency1: AddressBytes::from(token1),
+                pool_manager: AddressBytes::from(anchor),
+                fee: 500,
+                ..PancakeInfinityPoolKey::default()
+            };
+            let expected = match wire {
+                SwapWireAbi::CurveCryptoReceiver => SwapVenueEncoding::CurveExchange {
+                    pool: anchor,
+                    selector_kind: CurveSelectorKind::CryptoReceiver,
+                    i: 0,
+                    j: 1,
+                },
+                SwapWireAbi::PancakeInfinity => {
+                    snapshot.uni_v3.pancake_infinity_key.push(Some(pool_key));
+                    SwapVenueEncoding::PancakeInfinityCl {
+                        universal_router: address!("d9C500DfF816a1Da21A48A732d3498Bf09dc9AEB"),
+                        permit2: address!("31c2F6fcFf4F8759b3Bd5Bf0e1084A055615c768"),
+                        pool_key,
+                    }
+                }
+                SwapWireAbi::PancakeInfinityBin => {
+                    snapshot
+                        .discrete_bin
+                        .pancake_infinity_key
+                        .push(Some(pool_key));
+                    SwapVenueEncoding::PancakeInfinityBin {
+                        universal_router: address!("d9C500DfF816a1Da21A48A732d3498Bf09dc9AEB"),
+                        permit2: address!("31c2F6fcFf4F8759b3Bd5Bf0e1084A055615c768"),
+                        pool_key,
+                    }
+                }
+                SwapWireAbi::AmbientCroc => {
+                    snapshot.uni_v3.pool_ids.push(PoolId(0));
+                    snapshot.uni_v3.flavor.push(ClmmFlavor::AmbientL);
+                    snapshot.uni_v3.ambient_pool_idx.push(42_000);
+                    SwapVenueEncoding::AmbientCroc {
+                        dex: anchor,
+                        pool_idx: U256::from(42_000u64),
+                    }
+                }
+                SwapWireAbi::EkuboCore => {
+                    snapshot.uni_v3.pool_ids.push(PoolId(0));
+                    snapshot.uni_v3.flavor.push(ClmmFlavor::EkuboQ128);
+                    snapshot.uni_v3.tick_spacing_ext.push(128);
+                    snapshot
+                        .uni_v3
+                        .ekubo_extension
+                        .push(AddressBytes::default());
+                    assert_eq!(resolve(&snapshot), None, "Ekubo without native fee");
+                    snapshot.uni_v3.ekubo_fee_q64.push(Some(ekubo_fee));
+                    SwapVenueEncoding::EkuboCore {
+                        router: address!("9995855C00494d039aB6792f18e368e530DFf931"),
+                        fee: ekubo_fee,
+                        tick_spacing: 128,
+                        extension: Address::ZERO,
+                    }
+                }
+                SwapWireAbi::ShiftedDirect => {
+                    assert_eq!(resolve(&snapshot), None, "Carbon without strategy ID");
+                    snapshot
+                        .shifted_cp
+                        .carbon_strategy_id
+                        .push(U256Bytes::from(strategy_id));
+                    SwapVenueEncoding::ShiftedDirect {
+                        router: venue.router.expect("Carbon controller"),
+                        wire_kind: ShiftedWireKind::Carbon { strategy_id },
+                    }
+                }
+                _ => panic!("unexpected fixture wire {wire}"),
+            };
+            assert_eq!(resolve(&snapshot), Some(expected), "{wire}");
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies deterministic PoolVenueMeta resolution across all new wire-ABI families and cross-brand refusal"
+    )]
+    fn resolves_pool_venue_meta_deterministically_and_refuses_cross_brand_router_substitution() {
+        let contracts = load_contracts();
+        let chain = Chain::Base;
+        let weth = address!("0x4200000000000000000000000000000000000006");
+        let usdc = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        let token_in = AssetId::erc20(chain, weth);
+        let token_out = AssetId::erc20(chain, usdc);
+
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain,
+            number: 25_000_000,
+            hash: B256::repeat_byte(0x11),
+            parent_hash: B256::repeat_byte(0x10),
+            state_root: B256::repeat_byte(0x12),
+            timestamp: 1_750_000_000,
+        });
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(weth),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(usdc),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let active =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let locators = vec![
+            // 0: AeroMetaDex CL -> AeroMetaRouter { is_cl: true }
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroCl,
+                flags: active,
+                row_index: 0,
+            },
+            // 1: SushiSwapV2 with no verified router -> MUST fail closed (never UniswapV2 router!)
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags: active,
+                row_index: 0,
+            },
+            // 2: RamsesCL v2 (SwapRouter v1 with deadline) -> UniV3 { has_deadline: true }
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                flags: active,
+                row_index: 0,
+            },
+            // 3: BalancerV2Vault
+            PoolLocator {
+                protocol_tag: PoolKindTag::Balancer,
+                flags: active,
+                row_index: 0,
+            },
+            // 4: Curve v1 MetaPool Underlying
+            PoolLocator {
+                protocol_tag: PoolKindTag::CurveNg,
+                flags: active,
+                row_index: 0,
+            },
+            // 5: LiquidityBook v2.2
+            PoolLocator {
+                protocol_tag: PoolKindTag::DiscreteBin,
+                flags: active,
+                row_index: 0,
+            },
+            // 6: WOOFi sPMM
+            PoolLocator {
+                protocol_tag: PoolKindTag::ProactivePmm,
+                flags: active,
+                row_index: 0,
+            },
+            // 7: Fluid DEX
+            PoolLocator {
+                protocol_tag: PoolKindTag::ShiftedCp,
+                flags: active,
+                row_index: 0,
+            },
+            // 8: Convex Booster
+            PoolLocator {
+                protocol_tag: PoolKindTag::Erc4626,
+                flags: active,
+                row_index: 0,
+            },
+        ];
+        let pairs: [&[TokenId]; 9] = [&[TokenId(0), TokenId(1)]; 9];
+        let csr = PoolGraphCsr::build(2, &pairs, locators).expect("csr");
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+
+        let pool_aero = address!("0x1000000000000000000000000000000000000001");
+        let pool_sushi = address!("0x1000000000000000000000000000000000000002");
+        let pool_ramses = address!("0x1000000000000000000000000000000000000003");
+        let pool_bal2 = address!("0x1000000000000000000000000000000000000004");
+        let pool_curve = address!("0x1000000000000000000000000000000000000005");
+        let pool_lb = address!("0x1000000000000000000000000000000000000006");
+        let pool_woofi = address!("0x1000000000000000000000000000000000000007");
+        let pool_fluid = address!("0x1000000000000000000000000000000000000008");
+        let pool_cvx = address!("0x1000000000000000000000000000000000000009");
+
+        let bal2_vault = address!("0xBA12222222228d8Ba445958a75a0704d566BF2C8");
+        let bal2_id = B256::repeat_byte(0x99);
+        let ramses_router = address!("0x2000000000000000000000000000000000000003");
+        let lb_router = address!("0x2000000000000000000000000000000000000006");
+        let woofi_router = address!("0x4c4AF8DBc524681930a27b2F1Af5bcC8062E6fB7");
+        let cvx_booster = address!("0xF403C135812408BFbE8713b5A23a04b3D48AAE31");
+
+        snap.aero_cl = ClmmSoA {
+            pool_ids: vec![PoolId(0)],
+            addresses: vec![AddressBytes::from(pool_aero)],
+            sqrt_price_x96: vec![U256Bytes::from(U256::from(1u128 << 96))],
+            tick: vec![0],
+            liquidity: vec![1_000_000],
+            fee_ppm: vec![500],
+            tick_spacing: vec![100],
+            tick_page_range: vec![RangeU32 { start: 0, len: 0 }],
+            hydrated_word_bounds: vec![TickWordCoverage::None],
+            ticks: TickPageStore::default(),
+            ..ClmmSoA::default()
+        };
+        snap.uni_v2 = UniV2SoA {
+            pool_ids: vec![PoolId(1)],
+            addresses: vec![AddressBytes::from(pool_sushi)],
+            reserve0: vec![1_000_000],
+            reserve1: vec![1_000_000],
+            fee_bps: vec![30],
+            gas_overhead: vec![105_000],
+            ..UniV2SoA::default()
+        };
+        snap.uni_v3 = ClmmSoA {
+            pool_ids: vec![PoolId(2)],
+            addresses: vec![AddressBytes::from(pool_ramses)],
+            sqrt_price_x96: vec![U256Bytes::from(U256::from(1u128 << 96))],
+            tick: vec![0],
+            liquidity: vec![1_000_000],
+            fee_ppm: vec![2_500],
+            tick_spacing: vec![50],
+            tick_page_range: vec![RangeU32 { start: 0, len: 0 }],
+            hydrated_word_bounds: vec![TickWordCoverage::None],
+            ticks: TickPageStore::default(),
+            ..ClmmSoA::default()
+        };
+        snap.balancer = BalancerSoA {
+            pool_ids: vec![PoolId(3)],
+            addresses: vec![AddressBytes::from(pool_bal2)],
+            token_range: vec![RangeU32 { start: 0, len: 2 }],
+            balances: vec![U256Bytes::from(U256::from(1000u64)); 2],
+            weights_wad: vec![U256Bytes::from(U256::from(500_000_000_000_000_000u128)); 2],
+            scaling_factors: vec![U256Bytes::from(U256::from(1_000_000_000_000_000_000u128)); 2],
+            swap_fee_wad: vec![3_000_000_000_000_000],
+            amplification: vec![0],
+            vault_version: vec![2],
+            v2_pool_id: vec![B256Bytes::from(bal2_id)],
+            ..BalancerSoA::default()
+        };
+        snap.curve_ng = CurveNgSoA {
+            pool_ids: vec![PoolId(4)],
+            addresses: vec![AddressBytes::from(pool_curve)],
+            coin_range: vec![RangeU32 { start: 0, len: 2 }],
+            balances: vec![U256Bytes::from(U256::from(1000u64)); 2],
+            stored_rates: vec![U256Bytes::from(U256::from(1_000_000_000_000_000_000u128)); 2],
+            initial_a: vec![100],
+            future_a: vec![100],
+            initial_a_time: vec![0],
+            future_a_time: vec![0],
+            fee: vec![4_000_000],
+            offpeg_fee_multiplier: vec![0],
+            admin_fee: vec![0],
+            ..CurveNgSoA::default()
+        };
+        snap.discrete_bin = DiscreteBinSoA {
+            pool_ids: vec![PoolId(5)],
+            addresses: vec![AddressBytes::from(pool_lb)],
+            pool_key_id: vec![B256Bytes::default()],
+            flavor: vec![BinFlavor::LiquidityBook],
+            active_id: vec![1 << 23],
+            bin_step: vec![15],
+            base_factor: vec![5_000],
+            var_fee_ctl: vec![0],
+            vol_accum: vec![0],
+            fee_a_in_ppm: vec![1_500],
+            fee_b_in_ppm: vec![1_500],
+            bin_page_range: vec![RangeU32 { start: 0, len: 0 }],
+            ..DiscreteBinSoA::default()
+        };
+        snap.proactive_pmm = ProactivePmmSoA {
+            pool_ids: vec![PoolId(6)],
+            addresses: vec![AddressBytes::from(pool_woofi)],
+            flavor: vec![PmmFlavor::WooFiSpmm],
+            reserve0: vec![U256Bytes::from(U256::from(1000u64))],
+            reserve1: vec![U256Bytes::from(U256::from(1000u64))],
+            guide_price_e18: vec![U256Bytes::from(U256::from(1_000_000_000_000_000_000u128))],
+            k_e18: vec![U256Bytes::default()],
+            b0: vec![U256Bytes::default()],
+            q0: vec![U256Bytes::default()],
+            r_state: vec![0],
+            lp_fee_e18: vec![0],
+            mt_fee_e18: vec![0],
+            spread_e18: vec![0],
+            coeff_e18: vec![0],
+            max_gamma_e18: vec![0],
+            ..ProactivePmmSoA::default()
+        };
+        snap.shifted_cp = ShiftedCpSoA {
+            pool_ids: vec![PoolId(7)],
+            addresses: vec![AddressBytes::from(pool_fluid)],
+            flavor: vec![ShiftedFlavor::FluidDex],
+            real_r0: vec![U256Bytes::from(U256::from(1000u64))],
+            real_r1: vec![U256Bytes::from(U256::from(1000u64))],
+            virtual_r0: vec![U256Bytes::from(U256::from(500u64))],
+            virtual_r1: vec![U256Bytes::from(U256::from(500u64))],
+            fee_ppm_01: vec![500],
+            fee_ppm_10: vec![500],
+            ..ShiftedCpSoA::default()
+        };
+        snap.erc4626 = Erc4626EdgeSoA {
+            pool_ids: vec![PoolId(8)],
+            vault_addresses: vec![AddressBytes::from(pool_cvx)],
+            asset_token: vec![TokenId(0)],
+            share_token: vec![TokenId(1)],
+            total_assets: vec![U256Bytes::from(U256::from(1000u64))],
+            total_supply: vec![U256Bytes::from(U256::from(1000u64))],
+            max_deposit: vec![U256Bytes::from(U256::from(1000u64))],
+            max_redeem: vec![U256Bytes::from(U256::from(1000u64))],
+            entry_fee_bps: vec![0],
+            exit_fee_bps: vec![0],
+            pause_state: vec![VaultPauseState::Active],
+            mode: vec![WrapperMode::ConvexCurveBooster],
+            linked_pool_id: vec![u32::MAX],
+            booster_pid: vec![77],
+        };
+
+        snap.set_venue_meta(vec![
+            PoolVenueMeta {
+                protocol_id: ProtocolId::AeroMetaDex,
+                version: ProtocolVersion::MetaDex,
+                wire_abi: SwapWireAbi::AeroMetaRouter,
+                venue_anchor: AddressBytes::from(address!(
+                    "0x9CB220581b91b0C83223012FE69688b92aD07a76"
+                )),
+                base_gas_units: 118_000,
+                per_step_gas_units: 30_000,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::SushiSwapV2,
+                version: ProtocolVersion::V2,
+                wire_abi: SwapWireAbi::UniV2,
+                venue_anchor: AddressBytes::from(address!(
+                    "0x71524B4f93c58fcbF659783284E38825f0622859"
+                )),
+                base_gas_units: 105_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::RamsesCl,
+                version: ProtocolVersion::V2,
+                wire_abi: SwapWireAbi::UniV3RouterV1,
+                venue_anchor: AddressBytes::from(address!(
+                    "0xAA2cd7477c451E703f3B9Ba5663334914763edF8"
+                )),
+                base_gas_units: 120_000,
+                per_step_gas_units: 32_000,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::BalancerV2,
+                version: ProtocolVersion::V2,
+                wire_abi: SwapWireAbi::BalancerV2Vault,
+                venue_anchor: AddressBytes::from(bal2_vault),
+                base_gas_units: 150_000,
+                per_step_gas_units: 0,
+                singleton_group: 2,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::CurveStableV1,
+                version: ProtocolVersion::V1,
+                wire_abi: SwapWireAbi::CurveUnderlying,
+                venue_anchor: AddressBytes::from(address!(
+                    "0xB9fC157394Af804a3578134A6585C0dc9cc990d4"
+                )),
+                base_gas_units: 230_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::TraderJoeLb,
+                version: ProtocolVersion::V2_2,
+                wire_abi: SwapWireAbi::LiquidityBook,
+                venue_anchor: AddressBytes::from(address!(
+                    "0xb43120c4745967fa9b93E79C149E66B0f2D6Fe0c"
+                )),
+                base_gas_units: 135_000,
+                per_step_gas_units: 24_000,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::WooFi,
+                version: ProtocolVersion::Spmm,
+                wire_abi: SwapWireAbi::WooFiRouter,
+                venue_anchor: AddressBytes::from(address!(
+                    "0x5520385bFcf07Ec87C4c53A7d8d65595Dff69FA4"
+                )),
+                base_gas_units: 120_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::FluidDex,
+                version: ProtocolVersion::V1,
+                wire_abi: SwapWireAbi::FluidDex,
+                venue_anchor: AddressBytes::from(address!(
+                    "0x91716C4EDA1Fb55e84Bf8b4c7085f84285c19085"
+                )),
+                base_gas_units: 135_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::Convex,
+                version: ProtocolVersion::V1,
+                wire_abi: SwapWireAbi::ConvexBooster,
+                venue_anchor: AddressBytes::from(cvx_booster),
+                base_gas_units: 160_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+        ])
+        .expect("venue_meta length matches CSR");
+
+        let router_lookup = |_c: Chain, p: ProtocolId, _a: Address| match p {
+            ProtocolId::RamsesCl => Some(ramses_router),
+            ProtocolId::TraderJoeLb => Some(lb_router),
+            ProtocolId::WooFi => Some(woofi_router),
+            _ => None,
+        };
+
+        // 0. AeroMetaDex CL resolves manifest-pinned Aero MetaRouter with `is_cl: true`
+        let aero = resolve_swap_leg_venue_with(
+            &make_leg(
+                0,
+                pool_aero,
+                PoolKindTag::AeroCl,
+                ProtocolId::AeroMetaDex,
+                token_in,
+                token_out,
+            ),
+            &snap,
+            &contracts,
+            chain,
+            router_lookup,
+        )
+        .expect("AeroMetaRouter CL");
+        assert_eq!(
+            aero,
+            SwapVenueEncoding::AeroMetaRouter {
+                router: address!("0x0fEf9e88A7b76BCDBF451780C6774FE32965Ee98"),
+                pool: pool_aero,
+                is_cl: true,
+            }
+        );
+
+        // The registry now authenticates the exact Base SushiSwapV2 deployment.
+        let sushi = resolve_swap_leg_venue_with(
+            &make_leg(
+                1,
+                pool_sushi,
+                PoolKindTag::UniV2,
+                ProtocolId::SushiSwapV2,
+                token_in,
+                token_out,
+            ),
+            &snap,
+            &contracts,
+            chain,
+            router_lookup,
+        )
+        .expect("verified Base SushiSwapV2 router");
+        assert_eq!(
+            sushi,
+            SwapVenueEncoding::UniV2 {
+                router: address!("0x6BdEd42c6DA8FBf0d2bA55B2fa120C5e0c8D7891"),
+            },
+            "SushiSwapV2 must use its own registered router"
+        );
+
+        // 2. RamsesCL v2 resolves UniV3 { has_deadline: true, fee_ppm: 2500 }
+        let ramses = resolve_swap_leg_venue_with(
+            &make_leg(
+                2,
+                pool_ramses,
+                PoolKindTag::UniV3,
+                ProtocolId::RamsesCl,
+                token_in,
+                token_out,
+            ),
+            &snap,
+            &contracts,
+            chain,
+            router_lookup,
+        )
+        .expect("RamsesCL v2");
+        assert_eq!(
+            ramses,
+            SwapVenueEncoding::UniV3 {
+                router: ramses_router,
+                fee_ppm: 2_500,
+                has_deadline: true,
+            }
+        );
+
+        // 3. BalancerV2Vault resolves vault + bytes32 pool_id
+        let bal2 = resolve_swap_leg_venue_with(
+            &make_leg(
+                3,
+                pool_bal2,
+                PoolKindTag::Balancer,
+                ProtocolId::BalancerV2,
+                token_in,
+                token_out,
+            ),
+            &snap,
+            &contracts,
+            chain,
+            router_lookup,
+        )
+        .expect("BalancerV2Vault");
+        assert_eq!(
+            bal2,
+            SwapVenueEncoding::BalancerV2Vault {
+                vault: bal2_vault,
+                pool_id: bal2_id,
+            }
+        );
+
+        // 4. Curve v1 Underlying resolves CurveExchange { Underlying, i: 0, j: 1 }
+        let curve = resolve_swap_leg_venue_with(
+            &make_leg(
+                4,
+                pool_curve,
+                PoolKindTag::CurveNg,
+                ProtocolId::CurveStableV1,
+                token_in,
+                token_out,
+            ),
+            &snap,
+            &contracts,
+            chain,
+            router_lookup,
+        )
+        .expect("CurveUnderlying");
+        assert_eq!(
+            curve,
+            SwapVenueEncoding::CurveExchange {
+                pool: pool_curve,
+                selector_kind: CurveSelectorKind::Underlying,
+                i: 0,
+                j: 1,
+            }
+        );
+
+        // 5. LiquidityBook v2.2 resolves version = 3, bin_step = 15
+        let lb = resolve_swap_leg_venue_with(
+            &make_leg(
+                5,
+                pool_lb,
+                PoolKindTag::DiscreteBin,
+                ProtocolId::TraderJoeLb,
+                token_in,
+                token_out,
+            ),
+            &snap,
+            &contracts,
+            chain,
+            router_lookup,
+        )
+        .expect("LiquidityBook v2.2");
+        assert_eq!(
+            lb,
+            SwapVenueEncoding::LiquidityBook {
+                router: lb_router,
+                bin_step: 15,
+                version: 3,
+            }
+        );
+
+        // 6. WOOFi resolves WooFiRouter
+        let woofi = resolve_swap_leg_venue_with(
+            &make_leg(
+                6,
+                pool_woofi,
+                PoolKindTag::ProactivePmm,
+                ProtocolId::WooFi,
+                token_in,
+                token_out,
+            ),
+            &snap,
+            &contracts,
+            chain,
+            router_lookup,
+        )
+        .expect("WooFiRouter");
+        assert_eq!(
+            woofi,
+            SwapVenueEncoding::WooFiRouter {
+                router: woofi_router
+            }
+        );
+
+        // 7. FluidDex resolves directly to pool
+        let fluid = resolve_swap_leg_venue_with(
+            &make_leg(
+                7,
+                pool_fluid,
+                PoolKindTag::ShiftedCp,
+                ProtocolId::FluidDex,
+                token_in,
+                token_out,
+            ),
+            &snap,
+            &contracts,
+            chain,
+            router_lookup,
+        )
+        .expect("FluidDex");
+        assert_eq!(fluid, SwapVenueEncoding::FluidDex { pool: pool_fluid });
+
+        // 8. ConvexBooster resolves booster, pid = 77, is_deposit = true
+        let cvx = resolve_swap_leg_venue_with(
+            &make_leg(
+                8,
+                pool_cvx,
+                PoolKindTag::Erc4626,
+                ProtocolId::Convex,
+                token_in,
+                token_out,
+            ),
+            &snap,
+            &contracts,
+            chain,
+            router_lookup,
+        )
+        .expect("ConvexBooster");
+        assert_eq!(
+            cvx,
+            SwapVenueEncoding::ConvexBooster {
+                booster: cvx_booster,
+                pid: 77,
+                is_deposit: true,
+            }
+        );
+
+        let convex_leg = make_leg(
+            8,
+            pool_cvx,
+            PoolKindTag::Erc4626,
+            ProtocolId::Convex,
+            token_in,
+            token_out,
+        );
+        for bad_pid_column in [Vec::new(), vec![u32::MAX]] {
+            snap.erc4626.booster_pid = bad_pid_column;
+            assert!(
+                resolve_swap_leg_venue_with(&convex_leg, &snap, &contracts, chain, router_lookup)
+                    .is_err()
+            );
+        }
+        snap.erc4626.booster_pid = vec![0];
+        assert_eq!(
+            resolve_swap_leg_venue_with(&convex_leg, &snap, &contracts, chain, router_lookup).ok(),
+            Some(SwapVenueEncoding::ConvexBooster {
+                booster: cvx_booster,
+                pid: 0,
+                is_deposit: true
+            })
+        );
+
+        // 9. CowAmmPool maps to ShiftedDirect { router: pool, CowAmm }
+        snap.set_pool_venue_meta(
+            PoolId(3),
+            PoolVenueMeta {
+                protocol_id: ProtocolId::CowAmm,
+                version: ProtocolVersion::V1,
+                wire_abi: SwapWireAbi::CowAmmPool,
+                venue_anchor: AddressBytes::from(address!(
+                    "0x03362f847B4fAbC12e1Ce98b6b59F94401E4588e"
+                )),
+                base_gas_units: 115_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+        )
+        .expect("override venue meta");
+        let cow = resolve_swap_leg_venue_with(
+            &make_leg(
+                3,
+                pool_bal2,
+                PoolKindTag::Balancer,
+                ProtocolId::CowAmm,
+                token_in,
+                token_out,
+            ),
+            &snap,
+            &contracts,
+            chain,
+            router_lookup,
+        )
+        .expect("CowAmmPool");
+        assert_eq!(
+            cow,
+            SwapVenueEncoding::ShiftedDirect {
+                router: pool_bal2,
+                wire_kind: ShiftedWireKind::CowAmm,
+            }
         );
     }
 }

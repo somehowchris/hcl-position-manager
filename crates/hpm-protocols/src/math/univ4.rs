@@ -7,11 +7,17 @@
 
 use alloy_primitives::{Address, B256, I256, U256, keccak256};
 use alloy_sol_types::SolValue;
-use hpm_pool_state::{HookPolicy, UniV4PoolKey};
+use hpm_pool_state::{HookPolicy, SingletonVariant, UniV4PoolKey};
 
 use crate::abi::uniswap_v4 as v4_abi;
 use crate::error::ProtocolError;
-use crate::math::clmm::{ClmmPoolView, ClmmSwapQuote, SwapDirection, quote_clmm_exact_in};
+use crate::math::clmm::{
+    ClmmFeeSplit, ClmmPoolView, ClmmSwapQuote, SwapDirection, composite_swap_fee_ppm,
+    quote_clmm_with_fee_split,
+};
+
+/// Base execution gas for a `PancakeSwap` Infinity CL singleton swap.
+pub const PANCAKE_INFINITY_CL_BASE_GAS: u64 = 120_000;
 
 /// Native ETH `Currency` sentinel in Uniswap v4 (`Currency.wrap(address(0))`).
 pub const NATIVE_CURRENCY: Address = Address::ZERO;
@@ -207,10 +213,66 @@ pub fn classify_hook_policy(
 /// # Errors
 ///
 /// Returns [`ProtocolError::HookDenied`], [`ProtocolError::HookRequiresSimulation`], or any
-/// underlying CLMM error from [`quote_clmm_exact_in`].
+/// underlying CLMM error from [`super::clmm::quote_clmm_exact_in`].
 pub fn quote_univ4_exact_in(
     key: &UniV4PoolKey,
     policy: HookPolicy,
+    clmm: &ClmmPoolView<'_>,
+    direction: SwapDirection,
+    amount_in: U256,
+) -> Result<ClmmSwapQuote, ProtocolError> {
+    quote_univ4_with_variant(
+        key,
+        policy,
+        SingletonVariant::UniV4,
+        clmm.fee_ppm,
+        clmm,
+        direction,
+        amount_in,
+    )
+}
+
+/// Quotes an exact-input Uniswap v4 or `PancakeSwap` Infinity CL singleton swap honoring
+/// [`HookPolicy`], [`SingletonVariant`], and allowlisted dynamic `lpFee` / `fee_cap_ppm`.
+///
+/// The supplied fee in ppm is used for the exact CLMM tick walk.
+/// - [`HookPolicy::Denied`] returns [`ProtocolError::HookDenied`].
+/// - [`HookPolicy::SimulationBounded`] returns [`ProtocolError::HookRequiresSimulation`].
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::HookDenied`], [`ProtocolError::HookRequiresSimulation`],
+/// [`ProtocolError::InvalidParameters`], or any underlying CLMM error.
+pub fn quote_univ4_with_variant(
+    key: &UniV4PoolKey,
+    policy: HookPolicy,
+    variant: SingletonVariant,
+    effective_fee_ppm: u32,
+    clmm: &ClmmPoolView<'_>,
+    direction: SwapDirection,
+    amount_in: U256,
+) -> Result<ClmmSwapQuote, ProtocolError> {
+    quote_univ4_with_fees(
+        key,
+        policy,
+        variant,
+        (effective_fee_ppm, 0),
+        clmm,
+        direction,
+        amount_in,
+    )
+}
+
+/// Quotes a singleton swap with (LP fee, directional protocol fee) in ppm.
+///
+/// # Errors
+///
+/// Returns a hook-policy error, an invalid fee error, or an underlying CLMM swap error.
+pub fn quote_univ4_with_fees(
+    key: &UniV4PoolKey,
+    policy: HookPolicy,
+    variant: SingletonVariant,
+    (lp_ppm, protocol_ppm): (u32, u32),
     clmm: &ClmmPoolView<'_>,
     direction: SwapDirection,
     amount_in: U256,
@@ -219,7 +281,27 @@ pub fn quote_univ4_exact_in(
     let flags = HookPermissionFlags::from_address(hooks).bits();
     match policy {
         HookPolicy::Hookless | HookPolicy::AllowlistedDeterministic(_) => {
-            quote_clmm_exact_in(clmm, direction, amount_in)
+            let swap_ppm = composite_swap_fee_ppm(protocol_ppm, lp_ppm)?;
+            let effective_view = ClmmPoolView {
+                fee_ppm: swap_ppm,
+                ..*clmm
+            };
+            let mut quote = quote_clmm_with_fee_split(
+                &effective_view,
+                direction,
+                amount_in,
+                ClmmFeeSplit::Singleton {
+                    protocol_ppm,
+                    swap_ppm,
+                },
+            )?;
+            if variant == SingletonVariant::PancakeInfinityCl {
+                quote.estimated_gas = PANCAKE_INFINITY_CL_BASE_GAS.saturating_add(
+                    u64::from(quote.crossed_ticks)
+                        .saturating_mul(crate::math::clmm::CLMM_PER_TICK_GAS),
+                );
+            }
+            Ok(quote)
         }
         HookPolicy::SimulationBounded => {
             Err(ProtocolError::HookRequiresSimulation { hooks, flags })

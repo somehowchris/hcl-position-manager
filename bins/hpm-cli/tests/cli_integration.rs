@@ -1604,6 +1604,30 @@ fn cli_audit_418_offline_provenance_keystore_block_calls_and_backend() -> TestRe
     )?;
     assert_exit(&ok_backend, 0, "accept explicit --backend multicall3")?;
 
+    let raw_backend = run_hpm(
+        &[
+            "--config",
+            &config_str,
+            "--data-dir",
+            &data_str,
+            "simulate",
+            &strategy_str,
+            "--backend",
+            "raw_calldata",
+            "--finalists",
+            "5",
+            "--json",
+        ],
+        &project_dir,
+    )?;
+    assert_exit(&raw_backend, 0, "simulate concrete RawCalldata bundle")?;
+    let raw = parse_stdout_json(&raw_backend)?;
+    ensure!(
+        raw.get("certified").and_then(Value::as_bool) == Some(true)
+            && raw.pointer("/report/success").and_then(Value::as_bool) == Some(true),
+        "RawCalldata must simulate and certify the typed calls: {raw}"
+    );
+
     // 4. Blocker 2a: position-only HCL strategy with ZERO `call` blocks passes `check` (exit 0)
     //    and FAILS CLOSED on `simulate` (exit 2, INV-CLI-07 — never fabricates WETH9 deposit!).
     let base_hcl = fs::read_to_string(&strategy_path).map_err(|e| format!("read main.hcl: {e}"))?;

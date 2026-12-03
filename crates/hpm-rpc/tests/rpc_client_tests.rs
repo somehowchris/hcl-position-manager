@@ -17,10 +17,11 @@ use hpm_rpc::multicall::{
     arbBlockNumberCall, getBlockNumberCall, getCurrentBlockTimestampCall, getLastBlockHashCall,
 };
 use hpm_rpc::{
-    AdaptiveRangeCursor, ErpcClient, ErpcConfig, ErpcEndpointPolicy, LogScanRequest,
-    MulticallFailurePolicy, MulticallRequest, PathValidationMode, PinnedCallOutcome, RpcError,
-    SnapshotHeader, decode_aggregate3_output, encode_aggregate3_call, partition_multicall_batches,
-    redact_url_for_debug, validate_erpc_url,
+    AdaptiveRangeCursor, DEFAULT_CODE_BATCH_CONCURRENCY, ErpcClient, ErpcConfig,
+    ErpcEndpointPolicy, LogScanRequest, MAX_MULTICALL_CALLDATA_BYTES, MulticallFailurePolicy,
+    MulticallRequest, PathValidationMode, PinnedCallOutcome, RpcError, SnapshotHeader,
+    decode_aggregate3_output, encode_aggregate3_call, estimated_aggregate3_calldata_bytes,
+    partition_multicall_batches, redact_url_for_debug, validate_erpc_url,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1611,4 +1612,939 @@ async fn w5_checked_multicall_on_arbitrum_verifies_via_arbsys_l2_height_and_pare
             ..
         }
     ));
+}
+
+/// Spawns an async mock eRPC server whose responder can await (for concurrency fan-out tests).
+async fn spawn_async_scripted_erpc<F, Fut>(
+    chain: Chain,
+    respond: F,
+) -> Result<(Url, Arc<AtomicUsize>), String>
+where
+    F: Fn(Value, String, Vec<Value>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Value> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|error| error.to_string())?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| error.to_string())?
+        .port();
+    let call_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&call_counter);
+    let respond = Arc::new(respond);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let counter = Arc::clone(&counter_clone);
+            let respond = Arc::clone(&respond);
+            tokio::spawn(async move {
+                let mut read = BufReader::new(&mut stream);
+                let mut line = String::new();
+                let mut content_length = None;
+                while let Ok(size) = read.read_line(&mut line).await {
+                    if size == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse::<usize>().ok();
+                    }
+                    line.clear();
+                }
+                let Some(length) = content_length else {
+                    return;
+                };
+                let mut body = vec![0; length];
+                if read.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+                    return;
+                };
+                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let params = request
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                counter.fetch_add(1, Ordering::SeqCst);
+                let response = respond(id, method, params).await.to_string();
+                let http_response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                let _ = stream.write_all(http_response.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = Url::parse(&format!(
+        "http://127.0.0.1:{port}/main/evm/{}",
+        chain.chain_id().0
+    ))
+    .map_err(|error| error.to_string())?;
+    Ok((url, call_counter))
+}
+
+#[tokio::test]
+async fn get_codes_pinned_batch_empty_input_makes_zero_rpc_calls() {
+    let chain = Chain::EthereumMainnet;
+    let (url, total_calls) = spawn_mock_erpc().await.unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    assert_eq!(total_calls.load(Ordering::SeqCst), 1);
+
+    let out = client
+        .get_codes_pinned_batch(&header, &[], DEFAULT_CODE_BATCH_CONCURRENCY)
+        .await
+        .unwrap();
+    assert!(out.is_empty());
+    assert_eq!(
+        total_calls.load(Ordering::SeqCst),
+        1,
+        "empty batch must not issue canonicality or eth_getCode calls"
+    );
+    let telemetry = client.telemetry();
+    assert_eq!(telemetry.canonical_checks, 0);
+    assert_eq!(telemetry.code_cache_hits, 0);
+    assert_eq!(telemetry.code_cache_misses, 0);
+}
+
+#[tokio::test]
+async fn get_codes_pinned_batch_deduplicates_caches_and_checks_canonicality_once() {
+    let chain = Chain::EthereumMainnet;
+    let block_checks = Arc::new(AtomicUsize::new(0));
+    let get_code_calls = Arc::new(AtomicUsize::new(0));
+
+    let (url, _) = spawn_scripted_erpc(chain, {
+        let block_checks = Arc::clone(&block_checks);
+        let get_code_calls = Arc::clone(&get_code_calls);
+        move |id, method, params| {
+            if method == "eth_getBlockByNumber" {
+                block_checks.fetch_add(1, Ordering::SeqCst);
+                return build_mock_rpc_response(id, method, params);
+            }
+            if method == "eth_getCode" {
+                assert!(
+                    has_eip1898_canonical_pin(params),
+                    "batch eth_getCode MUST preserve EIP-1898 canonical blockHash pin"
+                );
+                get_code_calls.fetch_add(1, Ordering::SeqCst);
+                let addr_str = params.first().and_then(Value::as_str).unwrap();
+                let addr: Address = addr_str.parse().unwrap();
+                let tag = *addr.as_slice().last().unwrap();
+                return rpc_result(id, json!(format!("0x60806040{tag:02x}")));
+            }
+            build_mock_rpc_response(id, method, params)
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    assert_eq!(block_checks.load(Ordering::SeqCst), 1);
+
+    let [a1, a2, a3, a4, a5, a6] = [1_u8, 2, 3, 4, 5, 6].map(Address::repeat_byte);
+
+    // Pass 1: unsorted with duplicates -> 4 unique addresses fetched, 1 canonical check.
+    let batch1 = client
+        .get_codes_pinned_batch(
+            &header,
+            &[a3, a1, a2, a1, a4, a3, a2],
+            DEFAULT_CODE_BATCH_CONCURRENCY,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        batch1.keys().copied().collect::<Vec<_>>(),
+        vec![a1, a2, a3, a4]
+    );
+    for (addr, tag) in [(a1, 1_u8), (a2, 2), (a3, 3), (a4, 4)] {
+        assert_eq!(
+            batch1.get(&addr).unwrap().as_ref(),
+            &[0x60, 0x80, 0x60, 0x40, tag]
+        );
+    }
+    assert_eq!(block_checks.load(Ordering::SeqCst), 2);
+    assert_eq!(get_code_calls.load(Ordering::SeqCst), 4);
+
+    // Pass 2: all cache hits (with duplicates) -> ONLY 1 canonicality check and 0 eth_getCode!
+    let batch2 = client
+        .get_codes_pinned_batch(&header, &[a4, a2, a1, a3, a4, a1], 8)
+        .await
+        .unwrap();
+    assert_eq!(batch2, batch1);
+    assert_eq!(block_checks.load(Ordering::SeqCst), 3);
+    assert_eq!(get_code_calls.load(Ordering::SeqCst), 4);
+
+    // Pass 3: mixed hits (a1, a2) + misses (a5, a6) -> 1 canonicality check, 2 eth_getCode!
+    let batch3 = client
+        .get_codes_pinned_batch(&header, &[a5, a1, a6, a2, a5], 8)
+        .await
+        .unwrap();
+    assert_eq!(batch3.len(), 4);
+    assert_eq!(
+        batch3.get(&a5).unwrap().as_ref(),
+        &[0x60, 0x80, 0x60, 0x40, 0x05]
+    );
+    assert_eq!(
+        batch3.get(&a6).unwrap().as_ref(),
+        &[0x60, 0x80, 0x60, 0x40, 0x06]
+    );
+    assert_eq!(block_checks.load(Ordering::SeqCst), 4);
+    assert_eq!(get_code_calls.load(Ordering::SeqCst), 6);
+
+    // Assumed-canonical fast path: cache hit issues 0 block checks and 0 eth_getCode calls.
+    let fast_hit = client
+        .get_code_pinned_assumed_canonical(&header, a1)
+        .await
+        .unwrap();
+    assert_eq!(fast_hit.as_ref(), &[0x60, 0x80, 0x60, 0x40, 0x01]);
+    assert_eq!(block_checks.load(Ordering::SeqCst), 4);
+    assert_eq!(get_code_calls.load(Ordering::SeqCst), 6);
+
+    let telemetry = client.telemetry();
+    assert_eq!(telemetry.canonical_checks, 3);
+    assert_eq!(telemetry.code_cache_misses, 6);
+    assert_eq!(telemetry.code_cache_hits, 7);
+}
+
+#[tokio::test]
+async fn get_codes_pinned_batch_fans_out_concurrent_misses_and_coalesces_duplicates() {
+    let chain = Chain::EthereumMainnet;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let get_code_calls = Arc::new(AtomicUsize::new(0));
+
+    let (url, _) = spawn_async_scripted_erpc(chain, {
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        let get_code_calls = Arc::clone(&get_code_calls);
+        move |id, method, params| {
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let get_code_calls = Arc::clone(&get_code_calls);
+            async move {
+                if method == "eth_getCode" {
+                    assert!(has_eip1898_canonical_pin(&params));
+                    get_code_calls.fetch_add(1, Ordering::SeqCst);
+                    let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(active, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let addr_str = params.first().and_then(Value::as_str).unwrap();
+                    let addr: Address = addr_str.parse().unwrap();
+                    let tag = *addr.as_slice().last().unwrap();
+                    return rpc_result(&id, json!(format!("0x60{tag:02x}")));
+                }
+                build_mock_rpc_response(&id, &method, &params)
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = Arc::new(test_client(chain, url).unwrap());
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+
+    let addrs: Vec<Address> = (1_u8..=12).map(Address::repeat_byte).collect();
+    let out = client
+        .get_codes_pinned_batch(&header, &addrs, 4)
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 12);
+    for (idx, addr) in addrs.iter().enumerate() {
+        let tag = u8::try_from(idx + 1).unwrap();
+        assert_eq!(out.get(addr).unwrap().as_ref(), &[0x60, tag]);
+    }
+    let observed_peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        observed_peak >= 2,
+        "expected concurrent fan-out >= 2, observed {observed_peak}"
+    );
+    assert!(
+        observed_peak <= 4,
+        "concurrency must stay bounded by max_concurrency=4, observed {observed_peak}"
+    );
+    assert_eq!(get_code_calls.load(Ordering::SeqCst), 12);
+
+    // Concurrency clamp: 0 clamps to 1 (strictly sequential).
+    max_in_flight.store(0, Ordering::SeqCst);
+    let seq_addrs: Vec<Address> = (20_u8..=22).map(Address::repeat_byte).collect();
+    let seq_out = client
+        .get_codes_pinned_batch(&header, &seq_addrs, 0)
+        .await
+        .unwrap();
+    assert_eq!(seq_out.len(), 3);
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+
+    // Concurrent singleflight coalescing across two overlapping batches for uncached addresses.
+    let shared_addrs: Vec<Address> = (30_u8..=33).map(Address::repeat_byte).collect();
+    let before = get_code_calls.load(Ordering::SeqCst);
+    let (res_a, res_b) = tokio::join!(
+        client.get_codes_pinned_batch(&header, &shared_addrs, 4),
+        client.get_codes_pinned_batch(&header, &shared_addrs, 4),
+    );
+    assert_eq!(res_a.unwrap(), res_b.unwrap());
+    assert_eq!(
+        get_code_calls.load(Ordering::SeqCst) - before,
+        4,
+        "singleflight coalescing must issue exactly 1 upstream eth_getCode per overlapping address"
+    );
+}
+
+#[tokio::test]
+async fn get_codes_pinned_batch_propagates_errors_and_invalidates_cache_on_reorg() {
+    let chain = Chain::EthereumMainnet;
+    let reorg_header = Arc::new(AtomicBool::new(false));
+    let fail_addr = Address::repeat_byte(0xfa);
+    let reorg_code_addr = Address::repeat_byte(0xfb);
+    let get_code_calls = Arc::new(AtomicUsize::new(0));
+
+    let (url, _) = spawn_scripted_erpc(chain, {
+        let reorg_header = Arc::clone(&reorg_header);
+        let get_code_calls = Arc::clone(&get_code_calls);
+        move |id, method, params| {
+            if method == "eth_getBlockByNumber" && reorg_header.load(Ordering::SeqCst) {
+                let mut v = build_mock_rpc_response(id, method, params);
+                set_block_field(&mut v, "hash", json!(B256::repeat_byte(0x99)));
+                return v;
+            }
+            if method == "eth_getCode" {
+                get_code_calls.fetch_add(1, Ordering::SeqCst);
+                let addr: Address = params
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                if addr == fail_addr {
+                    return rpc_error(id, -32000, "upstream eth_getCode execution failed");
+                }
+                if addr == reorg_code_addr {
+                    return rpc_error(id, -32000, "block is not currently canonical");
+                }
+                return rpc_result(id, json!("0x6080604052"));
+            }
+            build_mock_rpc_response(id, method, params)
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+
+    let [a1, a2] = [0x11_u8, 0x12].map(Address::repeat_byte);
+    assert_eq!(
+        client
+            .get_codes_pinned_batch(&header, &[a1, a2], 4)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(get_code_calls.load(Ordering::SeqCst), 2);
+
+    // 1. Up-front reorg fails closed with ReorgDetected and purges code_cache for the block.
+    reorg_header.store(true, Ordering::SeqCst);
+    let err = client
+        .get_codes_pinned_batch(&header, &[a1, a2], 4)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RpcError::ReorgDetected { .. }));
+    assert_eq!(get_code_calls.load(Ordering::SeqCst), 2);
+
+    reorg_header.store(false, Ordering::SeqCst);
+    let refetched = client
+        .get_code_pinned_assumed_canonical(&header, a1)
+        .await
+        .unwrap();
+    assert_eq!(
+        refetched,
+        Bytes::from_static(&[0x60, 0x80, 0x60, 0x40, 0x52])
+    );
+    assert_eq!(get_code_calls.load(Ordering::SeqCst), 3);
+
+    // 2. Upstream RPC failure on any address propagates cleanly and does not wedge coalescer.
+    let rpc_err = client
+        .get_codes_pinned_batch(&header, &[a1, fail_addr, a2], 4)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        rpc_err,
+        RpcError::RpcCallFailed {
+            method: "eth_getCode",
+            ..
+        }
+    ));
+    assert_eq!(
+        client
+            .get_codes_pinned_batch(&header, &[a1, a2], 4)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 3. Mid-batch non-canonicality during eth_getCode maps to ReorgDetected and purges cache.
+    let mid_reorg_err = client
+        .get_codes_pinned_batch(&header, &[a1, reorg_code_addr], 4)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        mid_reorg_err,
+        RpcError::ReorgDetected { expected, .. } if expected == header.block_hash
+    ));
+    let before_recheck = get_code_calls.load(Ordering::SeqCst);
+    let _ = client
+        .get_code_pinned_assumed_canonical(&header, a1)
+        .await
+        .unwrap();
+    assert_eq!(get_code_calls.load(Ordering::SeqCst), before_recheck + 1);
+}
+
+#[test]
+fn multicall3_wire_size_estimator_matches_abi_and_bounds_heterogeneous_chunks() {
+    let heterogeneous: Vec<MulticallRequest> = (0_usize..400)
+        .map(|idx| {
+            let payload_len = match idx % 4 {
+                0 => 4,
+                1 => 36,
+                2 => 196,
+                _ => 1_024,
+            };
+            let payload = vec![u8::try_from(idx % 251).unwrap(); payload_len];
+            let target = Address::repeat_byte(u8::try_from((idx % 250) + 1).unwrap());
+            if idx % 5 == 0 {
+                MulticallRequest::revert_on_failure(target, Bytes::from(payload))
+            } else {
+                MulticallRequest::allow_failure(target, Bytes::from(payload))
+            }
+        })
+        .collect();
+
+    assert_eq!(
+        estimated_aggregate3_calldata_bytes(&[]),
+        encode_aggregate3_call(&[]).len()
+    );
+    let prefix = heterogeneous.get(..17).unwrap();
+    assert_eq!(
+        estimated_aggregate3_calldata_bytes(prefix),
+        encode_aggregate3_call(prefix).len()
+    );
+
+    let batches = partition_multicall_batches(&heterogeneous);
+    assert!(batches.len() >= 2);
+    let mut total_calls = 0_usize;
+    for batch in batches {
+        total_calls += batch.len();
+        let encoded = encode_aggregate3_call(batch);
+        assert_eq!(estimated_aggregate3_calldata_bytes(batch), encoded.len());
+        assert!(
+            encoded.len() <= MAX_MULTICALL_CALLDATA_BYTES,
+            "partitioned heterogeneous batch wire size {} must stay <= {MAX_MULTICALL_CALLDATA_BYTES}",
+            encoded.len()
+        );
+    }
+    assert_eq!(total_calls, heterogeneous.len());
+}
+
+#[tokio::test]
+async fn multicall3_pinned_concurrent_handles_large_heterogeneous_splits_failures_and_telemetry() {
+    let chain = Chain::Base;
+    let (url, _) = spawn_scripted_erpc(chain, move |id, method, params| {
+        if method == "eth_call" {
+            assert!(has_eip1898_canonical_pin(params));
+            let data = hex::decode(
+                params
+                    .first()
+                    .and_then(|tx| tx.get("input"))
+                    .and_then(Value::as_str)
+                    .unwrap(),
+            )
+            .unwrap();
+            let batch = aggregate3Call::abi_decode(&data).unwrap();
+            // Simulate upstream gas-cap limit forcing iterative halving on slices > 130 calls.
+            if batch.calls.len() > 130 {
+                return rpc_error(id, -32000, "gas required exceeds allowance (50000000)");
+            }
+            let results: Vec<Result3> = batch
+                .calls
+                .iter()
+                .map(|call| {
+                    let idx_bytes: [u8; 4] =
+                        call.callData.as_ref().get(..4).unwrap().try_into().unwrap();
+                    let idx = u32::from_be_bytes(idx_bytes);
+                    // Simulate heterogeneous protocol call reverting every 7th entry while
+                    // preserving sibling results (`allowFailure: true`).
+                    if idx.is_multiple_of(7) {
+                        assert!(call.allowFailure);
+                        Result3 {
+                            success: false,
+                            returnData: vec![0xee, 0x01].into(),
+                        }
+                    } else {
+                        Result3 {
+                            success: true,
+                            returnData: call.callData.clone(),
+                        }
+                    }
+                })
+                .collect();
+            return rpc_result(
+                id,
+                json!(format!(
+                    "0x{}",
+                    hex::encode(aggregate3Call::abi_encode_returns(&results))
+                )),
+            );
+        }
+        build_mock_rpc_response(id, method, params)
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+
+    // 520 calls partition into 3 chunks (250 + 250 + 20); both 250-call chunks halve to 125 + 125!
+    let calls: Vec<MulticallRequest> = (0_u32..520)
+        .map(|idx| {
+            let mut payload = idx.to_be_bytes().to_vec();
+            payload.resize(4 + usize::try_from(idx % 64).unwrap(), 0xab);
+            MulticallRequest::allow_failure(
+                Address::repeat_byte(u8::try_from((idx % 250) + 1).unwrap()),
+                Bytes::from(payload),
+            )
+        })
+        .collect();
+
+    let results = client
+        .multicall3_pinned_concurrent(&header, &calls, 4)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), calls.len());
+    for (idx, (req, res)) in calls.iter().zip(results.iter()).enumerate() {
+        if idx.is_multiple_of(7) {
+            assert!(!res.succeeded);
+            assert_eq!(res.return_data.as_ref(), &[0xee, 0x01]);
+        } else {
+            assert!(res.succeeded);
+            assert_eq!(res.return_data, req.call_data);
+        }
+    }
+
+    let telemetry = client.telemetry();
+    assert_eq!(telemetry.multicall_calls_executed, 520);
+    assert_eq!(
+        telemetry.multicall_chunk_splits, 2,
+        "both 250-call chunks halve once into 125 + 125"
+    );
+    assert_eq!(
+        telemetry.multicall_chunks_executed, 7,
+        "2 initial 250-call attempts + 4 halved 125-call chunks + 1 tail 20-call chunk"
+    );
+}
+
+#[test]
+fn batched_rpc_futures_are_send_for_axum_and_tokio_spawn_callers() {
+    fn assert_send<F: Future + Send>(_: F) {}
+
+    fn check_all<'a>(
+        client: &'a ErpcClient,
+        header: &'a SnapshotHeader,
+        addrs: &'a [Address],
+        calls: &'a [MulticallRequest],
+    ) {
+        assert_send(client.get_codes_pinned_batch(header, addrs, 8));
+        assert_send(client.get_code_pinned_assumed_canonical(header, Address::ZERO));
+        assert_send(client.multicall3_pinned(header, calls));
+        assert_send(client.multicall3_pinned_concurrent(header, calls, 4));
+        assert_send(client.multicall3_pinned_checked_concurrent(header, calls, 4));
+    }
+
+    let _ = check_all;
+}
+
+const fn gas_quote_header(chain: Chain) -> SnapshotHeader {
+    SnapshotHeader {
+        chain,
+        block_number: 21_000_000,
+        block_hash: B256::repeat_byte(0x11),
+        parent_hash: B256::repeat_byte(0x22),
+        state_root: B256::repeat_byte(0x33),
+        timestamp: 0x6700_0000,
+        base_fee_per_gas: 1_000_000_000,
+        excess_blob_gas: None,
+        prevrandao: None,
+    }
+}
+
+#[tokio::test]
+async fn mainnet_gas_quote_is_repeatable_and_saturates_the_effective_price() {
+    let chain = Chain::EthereumMainnet;
+    let (url, requests) = spawn_scripted_erpc(chain, |id, method, params| {
+        assert_eq!(method, "eth_maxPriorityFeePerGas");
+        let no_params: [Value; 0] = [];
+        assert_eq!(params, no_params);
+        rpc_result(id, json!("0x2"))
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = SnapshotHeader {
+        base_fee_per_gas: u128::MAX - 1,
+        ..gas_quote_header(chain)
+    };
+    let quote = client.fetch_pinned_gas_quote(&header).await.unwrap();
+    assert_eq!(quote, client.fetch_pinned_gas_quote(&header).await.unwrap());
+    assert_eq!(quote.chain, chain);
+    assert_eq!(quote.block_hash, header.block_hash);
+    assert_eq!(quote.block_number, header.block_number);
+    assert_eq!(quote.base_fee_wei, header.base_fee_per_gas);
+    assert_eq!(quote.priority_fee_wei, 2);
+    assert_eq!(quote.effective_gas_price_wei, u128::MAX);
+    assert_eq!(quote.da_model, hpm_rpc::RollupDaModel::None);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn fee_history_fallback_uses_pinned_height_and_rejects_a_reorg() {
+    let chain = Chain::EthereumMainnet;
+    for reorg in [false, true] {
+        let (url, requests) = spawn_scripted_erpc(chain, move |id, method, params| match method {
+            "eth_getBlockByHash" => {
+                assert_eq!(params, [json!(B256::repeat_byte(0x11)), json!(false)]);
+                build_mock_rpc_response(id, method, params)
+            }
+            "eth_maxPriorityFeePerGas" => rpc_error(id, -32601, "method not found"),
+            "eth_feeHistory" => {
+                assert_eq!(params, [json!("0x1"), json!("0x1406f40"), json!([50])]);
+                rpc_result(
+                    id,
+                    json!({
+                        "oldestBlock": "0x1406f40",
+                        "baseFeePerGas": ["0x3b9aca00", "0x1"],
+                        "gasUsedRatio": [0],
+                        "reward": [["0x2a"]]
+                    }),
+                )
+            }
+            "eth_getBlockByNumber" => {
+                assert_eq!(params, [json!("0x1406f40"), json!(false)]);
+                let mut response = build_mock_rpc_response(id, method, params);
+                if reorg {
+                    set_block_field(&mut response, "hash", json!(B256::repeat_byte(0xac)));
+                }
+                response
+            }
+            _ => rpc_error(id, -32601, method),
+        })
+        .await
+        .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = SnapshotHeader {
+            base_fee_per_gas: 0,
+            ..gas_quote_header(chain)
+        };
+        let quote = client.fetch_pinned_gas_quote(&header).await;
+        if reorg {
+            assert!(matches!(quote, Err(RpcError::ReorgDetected { .. })));
+        } else {
+            let quote = quote.unwrap();
+            assert_eq!(quote.base_fee_wei, 1_000_000_000);
+            assert_eq!(quote.priority_fee_wei, 42);
+            assert_eq!(quote.effective_gas_price_wei, 1_000_000_042);
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+    }
+}
+
+#[tokio::test]
+async fn fee_history_fallback_preserves_operational_rpc_errors() {
+    let chain = Chain::EthereumMainnet;
+    let (url, requests) = spawn_scripted_erpc(chain, |id, method, _| {
+        assert_eq!(method, "eth_maxPriorityFeePerGas");
+        rpc_error(id, -32000, "upstream unavailable")
+    })
+    .await
+    .unwrap();
+    let error = test_client(chain, url)
+        .unwrap()
+        .fetch_pinned_gas_quote(&gas_quote_header(chain))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        RpcError::RpcCallFailed {
+            method: "eth_maxPriorityFeePerGas",
+            ..
+        }
+    ));
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+const TEST_GAS_PRICE_ORACLE: Address = address!("420000000000000000000000000000000000000f");
+const TEST_OP_L1_BLOCK: Address = address!("4200000000000000000000000000000000000015");
+const TEST_ARB_GAS_INFO: Address = address!("000000000000000000000000000000000000006c");
+
+alloy_sol_types::sol! {
+    function getL1Fee(bytes txBytes) external view returns (uint256);
+}
+
+fn gas_quote_pinned_call(params: &[Value]) -> Option<(Address, Vec<u8>)> {
+    let [tx, pin] = params else { return None };
+    (has_eip1898_canonical_pin(params) && pin["blockHash"] == json!(B256::repeat_byte(0x11)))
+        .then_some(())?;
+    let target = serde_json::from_value(tx["to"].clone()).ok()?;
+    let data = hex::decode(tx["input"].as_str()?).ok()?;
+    Some((target, data))
+}
+
+fn gas_quote_batch_result(
+    id: &Value,
+    data: &[u8],
+    expected: &[(Address, &str, Option<&[u64]>)],
+) -> Value {
+    let Ok(batch) = aggregate3Call::abi_decode_validate(data) else {
+        return rpc_error(id, -32602, "expected aggregate3 calldata");
+    };
+    assert_eq!(
+        batch.calls.len(),
+        expected.len(),
+        "unexpected oracle call count"
+    );
+    let results: Vec<_> = batch
+        .calls
+        .iter()
+        .zip(expected)
+        .map(|(call, &(target, signature, words))| {
+            assert_eq!(call.target, target, "wrong target for {signature}");
+            assert!(
+                call.allowFailure,
+                "{signature} must allow an individual revert"
+            );
+            let hash = alloy_primitives::keccak256(signature.as_bytes());
+            assert_eq!(
+                Some(call.callData.as_ref()),
+                hash.get(..4),
+                "wrong selector for {signature}"
+            );
+            Result3 {
+                success: words.is_some(),
+                returnData: words
+                    .unwrap_or_default()
+                    .iter()
+                    .flat_map(|word| U256::from(*word).to_be_bytes::<32>())
+                    .collect::<Vec<_>>()
+                    .into(),
+            }
+        })
+        .collect();
+    rpc_result(
+        id,
+        json!(format!(
+            "0x{}",
+            hex::encode(aggregate3Call::abi_encode_returns(&results))
+        )),
+    )
+}
+
+#[tokio::test]
+async fn base_and_optimism_quote_pinned_ecotone_fjord_and_operator_parameters() {
+    for (chain, is_fjord, operator_fee) in [
+        (Chain::Base, true, true),
+        (Chain::Optimism, true, false),
+        (Chain::Optimism, false, false),
+    ] {
+        let (url, requests) = spawn_scripted_erpc(chain, move |id, method, params| match method {
+            "eth_maxPriorityFeePerGas" => rpc_result(id, json!("0x7")),
+            "eth_call" => {
+                let (to, data) = gas_quote_pinned_call(params).unwrap();
+                if to == TEST_GAS_PRICE_ORACLE {
+                    let call = getL1FeeCall::abi_decode_validate(&data).unwrap();
+                    assert_eq!(call.txBytes.as_ref(), [0x02, 0xc0]);
+                    return rpc_result(
+                        id,
+                        json!(format!(
+                            "0x{}",
+                            hex::encode(getL1FeeCall::abi_encode_returns(&U256::from(1234)))
+                        )),
+                    );
+                }
+                assert_eq!(to, MULTICALL3_ADDRESS);
+                let expected: [(Address, &str, Option<&[u64]>); 9] = [
+                    (TEST_GAS_PRICE_ORACLE, "l1BaseFee()", Some(&[1_000_000_000])),
+                    (
+                        TEST_GAS_PRICE_ORACLE,
+                        "blobBaseFee()",
+                        Some(&[2_000_000_000]),
+                    ),
+                    (TEST_GAS_PRICE_ORACLE, "baseFeeScalar()", Some(&[1_000_000])),
+                    (
+                        TEST_GAS_PRICE_ORACLE,
+                        "blobBaseFeeScalar()",
+                        Some(&[500_000]),
+                    ),
+                    (TEST_GAS_PRICE_ORACLE, "isFjord()", is_fjord.then_some(&[1])),
+                    (TEST_GAS_PRICE_ORACLE, "operatorFeeScalar()", None),
+                    (TEST_GAS_PRICE_ORACLE, "operatorFeeConstant()", None),
+                    (
+                        TEST_OP_L1_BLOCK,
+                        "operatorFeeScalar()",
+                        operator_fee.then_some(&[19]),
+                    ),
+                    (
+                        TEST_OP_L1_BLOCK,
+                        "operatorFeeConstant()",
+                        operator_fee.then_some(&[550]),
+                    ),
+                ];
+                gas_quote_batch_result(id, &data, &expected)
+            }
+            _ => rpc_error(id, -32601, method),
+        })
+        .await
+        .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = gas_quote_header(chain);
+        let quote = client.fetch_pinned_gas_quote(&header).await.unwrap();
+        assert_eq!(
+            quote.da_model,
+            hpm_rpc::RollupDaModel::OpStack {
+                l1_base_fee_wei: 1_000_000_000,
+                blob_base_fee_wei: 2_000_000_000,
+                base_fee_scalar: 1_000_000,
+                blob_fee_scalar: 500_000,
+                is_fjord,
+                operator_fee_scalar: if operator_fee { 19 } else { 0 },
+                operator_fee_constant: if operator_fee { 550 } else { 0 },
+            }
+        );
+        assert_eq!(quote, client.fetch_pinned_gas_quote(&header).await.unwrap());
+        assert_eq!(quote.effective_gas_price_wei, 1_000_000_007);
+        assert_eq!(client.telemetry().multicall_chunks_executed, 2);
+        assert_eq!(
+            client
+                .estimate_op_stack_l1_fee_pinned(&header, &[0x02, 0xc0])
+                .await
+                .unwrap(),
+            1234
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 5);
+    }
+}
+
+#[tokio::test]
+async fn arbitrum_quote_decodes_the_full_arb_gas_info_tuple_and_required_reverts() {
+    let chain = Chain::ArbitrumOne;
+    for (version, brotli_level, collects_tips, revert) in [
+        (116, 1, true, false),
+        (115, 1, false, false),
+        (64, 0, true, false),
+        (74, 0, false, false),
+        (116, 1, true, true),
+    ] {
+        let (url, requests) = spawn_scripted_erpc(chain, move |id, method, params| match method {
+            "eth_maxPriorityFeePerGas" => rpc_result(id, json!("0x7")),
+            "eth_call" => {
+                let (to, data) = gas_quote_pinned_call(params).unwrap();
+                assert_eq!(to, MULTICALL3_ADDRESS);
+                let level = [u64::from(brotli_level)];
+                let tips = [u64::from(collects_tips)];
+                let expected: [(Address, &str, Option<&[u64]>); 5] = [
+                    (
+                        TEST_ARB_GAS_INFO,
+                        "getL1BaseFeeEstimate()",
+                        (!revert).then_some(&[12]),
+                    ),
+                    (
+                        TEST_ARB_GAS_INFO,
+                        "getPricesInWei()",
+                        Some(&[26_880, 192, 11, 13, 7, 20]),
+                    ),
+                    (
+                        address!("0000000000000000000000000000000000000064"),
+                        "arbOSVersion()",
+                        Some(&[version]),
+                    ),
+                    (
+                        address!("000000000000000000000000000000000000006b"),
+                        "getBrotliCompressionLevel()",
+                        (version >= 75).then_some(&level),
+                    ),
+                    (
+                        address!("000000000000000000000000000000000000006b"),
+                        "getCollectTips()",
+                        (version >= 115).then_some(&tips),
+                    ),
+                ];
+                gas_quote_batch_result(id, &data, &expected)
+            }
+            _ => rpc_error(id, -32601, method),
+        })
+        .await
+        .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = gas_quote_header(chain);
+        let quote = client.fetch_pinned_gas_quote(&header).await;
+        if revert {
+            assert!(matches!(
+                quote,
+                Err(RpcError::RpcCallFailed {
+                    method: "eth_call",
+                    ..
+                })
+            ));
+        } else {
+            let quote = quote.unwrap();
+            assert_eq!(
+                quote.da_model,
+                hpm_rpc::RollupDaModel::ArbitrumNitro {
+                    l1_base_fee_estimate_wei: 12,
+                    per_l1_calldata_byte_wei: 192,
+                    l2_base_fee_wei: 20,
+                    brotli_level,
+                    collects_tips,
+                }
+            );
+            assert_eq!(quote.da_model.estimate_l1_da_fee_for_bytes(100), 19_200);
+            assert_eq!(quote.priority_fee_wei, if collects_tips { 7 } else { 0 });
+        }
+        assert!(
+            client
+                .estimate_op_stack_l1_fee_pinned(&header, &[])
+                .await
+                .is_err()
+        );
+        assert_eq!(client.telemetry().multicall_chunks_executed, 1);
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1 + usize::from(collects_tips && !revert)
+        );
+    }
 }

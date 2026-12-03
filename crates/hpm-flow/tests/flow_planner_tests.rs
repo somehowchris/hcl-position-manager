@@ -1042,7 +1042,11 @@ fn pass5_parallel_pre_async_cancels_bridges_and_enforces_5_preconditions() {
     );
     assert!(matches!(
         out.arena.get(fx.b_fwd).map(|n| &n.payload),
-        Some(FlowNodePayload::BridgeLeg { amount: 8_000, .. })
+        Some(FlowNodePayload::BridgeLeg {
+            amount: 8_000,
+            min_dest_amount: 7_900,
+            ..
+        })
     ));
     assert_eq!(
         out.response.optimization_summary.eliminated_bridges_count,
@@ -1066,6 +1070,43 @@ fn pass5_parallel_pre_async_cancels_bridges_and_enforces_5_preconditions() {
                 & PreAsyncSafetyFlags::DISJOINT_NONCE_ALLOWANCE_COOLDOWN)
                 != 0
     }));
+}
+
+#[test]
+fn bridge_cancellation_refuses_a_residual_smaller_than_its_fixed_fee() {
+    let mut fixture = build_cross_chain_fixture().expect("bridge pair");
+    let forward = fixture
+        .arena
+        .get_mut(fixture.b_fwd)
+        .expect("forward bridge");
+    assert!(
+        matches!(forward.payload, FlowNodePayload::BridgeLeg { .. }),
+        "bridge fixture"
+    );
+    if let FlowNodePayload::BridgeLeg {
+        amount,
+        min_dest_amount,
+        ..
+    } = &mut forward.payload
+    {
+        *amount = 12_050;
+        *min_dest_amount = 11_950;
+    }
+    let plan = FlowPlanner::new(FlowPlannerConfig::new(base_usdc()))
+        .plan(fixture.arena, Vec::new())
+        .expect("plan");
+    assert_eq!(
+        plan.response.optimization_summary.eliminated_bridges_count,
+        0
+    );
+    assert!(matches!(
+        plan.arena.get(fixture.b_fwd).map(|node| &node.payload),
+        Some(FlowNodePayload::BridgeLeg {
+            amount: 12_050,
+            min_dest_amount: 11_950,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -2241,7 +2282,7 @@ fn make_bridge_leg(
 }
 
 #[test]
-fn pass5_preserves_yield_hop_and_scales_proportional_dest_minima() {
+fn pass5_preserves_yield_hop_and_recomputes_the_residual_floor() {
     let usdc_eth = eth_usdc();
     let usdc_base = base_usdc();
 
@@ -2281,7 +2322,7 @@ fn pass5_preserves_yield_hop_and_scales_proportional_dest_minima() {
         0
     );
 
-    // 2. Proportional min_dest_amount scaling on partial cancellation (ceil(995*600/1000) == 597!).
+    // 2. The residual bears the original five-unit fee.
     let mut prop_arena = FlowDagArena::new();
     let f = prop_arena
         .push_vertex(make_bridge_leg(
@@ -2316,7 +2357,7 @@ fn pass5_preserves_yield_hop_and_scales_proportional_dest_minima() {
         p_out.arena.get(f).map(|v| &v.payload),
         Some(FlowNodePayload::BridgeLeg {
             amount: 600,
-            min_dest_amount: 597,
+            min_dest_amount: 595,
             ..
         })
     ));
@@ -2500,6 +2541,34 @@ fn make_ir_node(
         entitlements: SmallVec::new(),
         source_span: None,
     }
+}
+
+#[test]
+fn makina_target_alone_leaves_lifted_nodes_unlocked() {
+    let mut graph = ActionGraph::new();
+    let target = ExecutionTarget::Makina {
+        dialect: hpm_domain::MakinaDialect::MakinaCoreV2,
+    };
+    let _ = graph
+        .push_node(make_ir_node(
+            "makina_unbound",
+            Chain::Base,
+            IrOp::ConstLiteral {
+                canonical_bytes: vec![0],
+            },
+            SmallVec::new(),
+            Stage::Const,
+            AvailabilityProvenance::default(),
+            Some(target),
+            None,
+        ))
+        .expect("IR node");
+    let arena =
+        FlowDagArena::from_action_graph(&graph, target, OWNER, EXECUTOR).expect("flow graph");
+    assert_eq!(
+        arena.get(GraphIdx(0)).expect("node").makina_lock,
+        MakinaLockStatus::Unlocked
+    );
 }
 
 #[test]

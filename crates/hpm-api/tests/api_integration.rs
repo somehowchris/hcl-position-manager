@@ -1818,6 +1818,7 @@ async fn live_fork_simulation_with_verified_guard_enables_execute_session_isolat
                     "transactions": [],
                     "uncles": []
                 }),
+                "eth_maxPriorityFeePerGas" => serde_json::json!("0x989680"),
                 "eth_getTransactionCount" => {
                     let addr = req_v["params"][0]
                         .as_str()
@@ -1882,6 +1883,9 @@ async fn live_fork_simulation_with_verified_guard_enables_execute_session_isolat
                     {
                         let out =
                             mock_multicall3_aggregate3_with_calldata(&raw, |_target, inner| {
+                                if let Some(output) = mock_pinned_op_stack_fee(inner) {
+                                    return (true, output);
+                                }
                                 if inner.len() >= 36 && inner[..4] == [0xb3, 0x59, 0x6f, 0x07] {
                                     let token_hex = format!("0x{}", hex::encode(&inner[16..36]));
                                     if token_hex.eq_ignore_ascii_case(&weth_addr_lower) {
@@ -2934,6 +2938,7 @@ async fn per_caller_scoped_session_isolates_plans_executions_reviews_and_sse_eve
                     "transactions": [],
                     "uncles": []
                 }),
+                "eth_maxPriorityFeePerGas" => serde_json::json!("0x989680"),
                 "eth_getTransactionCount" => {
                     let addr = req_v["params"][0]
                         .as_str()
@@ -2992,6 +2997,9 @@ async fn per_caller_scoped_session_isolates_plans_executions_reviews_and_sse_eve
                         && raw[..4] == [0x82, 0xad, 0x56, 0xcb]
                     {
                         let out = mock_multicall3_aggregate3_with_calldata(&raw, |_t, inner| {
+                            if let Some(output) = mock_pinned_op_stack_fee(inner) {
+                                return (true, output);
+                            }
                             if inner.len() >= 36 && inner[..4] == [0xb3, 0x59, 0x6f, 0x07] {
                                 let tok = format!("0x{}", hex::encode(&inner[16..36]));
                                 if tok.eq_ignore_ascii_case(&weth_addr_lower) {
@@ -3233,6 +3241,23 @@ where
         };
         handler(target, sel)
     })
+}
+
+fn mock_pinned_op_stack_fee(calldata: &[u8]) -> Option<[u8; 32]> {
+    let fee = [
+        ("l1BaseFee()", 2_000_000_000_u64),
+        ("blobBaseFee()", 1_000_000),
+        ("baseFeeScalar()", 2_269),
+        ("blobBaseFeeScalar()", 1_055_762),
+        ("isFjord()", 1),
+        ("operatorFeeScalar()", 2),
+        ("operatorFeeConstant()", 1_000),
+    ]
+    .into_iter()
+    .find_map(|(signature, fee)| {
+        (calldata == hpm_lowering::swap_batch::selector_of(signature)).then_some(fee)
+    })?;
+    Some(U256::from(fee).to_be_bytes())
 }
 
 fn mock_multicall3_aggregate3_with_calldata<F>(calldata: &[u8], mut handler: F) -> Vec<u8>

@@ -19,6 +19,10 @@ hpm plan [OPTIONS] <FILE>
 | Option | Description |
 | :--- | :--- |
 | `--backend` | Execution backend override: `weiroll`, `makina`, `multicall3`, `raw_calldata` |
+| `--finalists` | Maximum number of route finalists to validate (1–16) (default `5`) |
+| `--executor` | Deployed private Multicall3 executor, Weiroll VM, or Makina executor |
+| `--makina-context` | JSON file containing the active Makina root, instruction metadata, and Merkle proof |
+| `--delta-math` | Verified pure subtraction contract for piping balance-delta outputs into VM swaps |
 | `--async-mode` | Cross-chain async strategy override: `parallel_pre_async`, `sequential_source_first` |
 | `--var` | Input variable binding as `KEY=VALUE`; repeatable |
 | `--compare-1inch` | Compare with a 1inch v6 swap quote |

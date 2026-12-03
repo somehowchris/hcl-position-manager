@@ -1814,7 +1814,7 @@ pub struct SimulateRequest {
     /// by `POST /v1/plan`; supplying conflicting bindings fails closed with `400 HPM-E1003`.
     #[serde(default)]
     pub input_bindings: BTreeMap<String, String>,
-    /// Target chain override (`"mainnet"` or `"base"`, defaults to `"base"`).
+    /// Target chain override (`mainnet`, `base`, `optimism`, or `arbitrum`).
     #[serde(default)]
     pub chain: Option<String>,
     /// Optional originating sender EIP-55 address.
@@ -1834,9 +1834,19 @@ pub struct SimulateRequest {
     /// governing runtime and HCL `risk_mandate` limit).
     #[serde(default)]
     pub max_drain_bps: Option<u16>,
-    /// Optional explicit lowering backend (`"multicall3"`; unsupported backends fail closed!).
+    /// Optional explicit lowering backend.
     #[serde(default)]
     pub backend: Option<String>,
+    /// Deployed execution contract for atomic backends.
+    #[serde(default)]
+    pub executor: Option<String>,
+    /// Makina instruction metadata, active root and Merkle proof.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub makina_context: Option<serde_json::Value>,
+    /// Verified subtraction contract for VM swap balance deltas.
+    #[serde(default)]
+    pub delta_math: Option<String>,
     /// Optional explicit onchain `HpmPostConditionGuard` contract address (`0x...`) verified
     /// against `CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH` on live fork simulations (`FC-10`).
     #[serde(default)]

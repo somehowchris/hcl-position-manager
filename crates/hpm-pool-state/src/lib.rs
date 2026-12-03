@@ -1,9 +1,10 @@
 #![doc = include_str!("../README.md")]
 
 //! High-performance, zero-RPC pool state snapshots: dense `TokenId`/`PoolId` interning,
-//! Compressed Sparse Row (CSR) token-pool incidence hypergraph, protocol-partitioned
-//! Structure-of-Arrays (`SoA`) buffers for 9 `DeFi` pool families, sparse initialized-tick pages,
-//! Roaring bitmaps, `rkyv` zero-copy persistence, and `redb` ACID reorg-reversible journals.
+//! Compressed Sparse Row (CSR) token-pool incidence hypergraph, orthogonal `PoolVenueMeta`,
+//! protocol-partitioned Structure-of-Arrays (`SoA`) buffers for 14 `DeFi` pool families, sparse
+//! initialized-tick and discrete-bin pages, Roaring bitmaps, `rkyv` zero-copy persistence, and
+//! `redb` ACID reorg-reversible journals.
 //!
 //! Strictly ZERO RPC or async runtime dependency (`hpm-pool-state -> hpm-domain`).
 
@@ -15,8 +16,9 @@ pub mod soa;
 
 pub use csr::PoolGraphCsr;
 pub use ids::{
-    AddressBytes, B256Bytes, CustodyKind, HookPolicy, PoolFlags, PoolId, PoolKindTag, PoolLocator,
-    PoolStateError, RangeU32, TokenFlags, TokenId, TokenMeta, U256Bytes,
+    AddressBytes, ArchivedPoolVenueMeta, B256Bytes, CustodyKind, HookPolicy, I256Bytes, PoolFlags,
+    PoolId, PoolKindTag, PoolLocator, PoolStateError, PoolVenueMeta, ProtocolIdRkyv,
+    ProtocolVersionRkyv, RangeU32, SwapWireAbiRkyv, TokenFlags, TokenId, TokenMeta, U256Bytes,
 };
 pub use journal::{
     AuxDeltaPresencePolicy, BlockHeaderRecord, ClmmDelta, JournalGeneration, PlannedBlockUnwind,
@@ -24,9 +26,13 @@ pub use journal::{
 };
 pub use snapshot::{
     ArchivedPoolSnapshotArchive, PoolBitmaps, PoolSnapshot, PoolSnapshotArchive,
-    PoolSnapshotHeader, SubgraphFilterFlags,
+    PoolSnapshotArchiveRef, PoolSnapshotHeader, SubgraphFilterFlags,
 };
 pub use soa::{
-    AeroV2SoA, BalancerSoA, ClmmSoA, CurveNgSoA, Erc4626EdgeSoA, PendleLogitSoA, SolidlyCurveKind,
-    TickPageStore, TickWordCoverage, UniV2SoA, UniV4PoolKey, UniV4SoA, VaultPauseState,
+    AeroV2SoA, BalancerFlavor, BalancerSoA, BinFlavor, BinPageStore, CarbonOrder, ClmmFlavor,
+    ClmmSoA, CurveCryptoSoA, CurveNgSoA, CurveStableFlavor, DiscreteBinSoA, Erc4626EdgeSoA,
+    FluidDualCurve, GyroFlavor, GyroSoA, NO_LINKED_POOL, PancakeInfinityPoolKey, PendleLogitSoA,
+    PmmFlavor, ProactivePmmSoA, ShiftedCpSoA, ShiftedFlavor, SingletonVariant, SolidlyCurveKind,
+    TickPageStore, TickWordCoverage, UniV2Flavor, UniV2SoA, UniV4PoolKey, UniV4SoA,
+    VaultPauseState, WooFiSecondBase, WrapperMode,
 };

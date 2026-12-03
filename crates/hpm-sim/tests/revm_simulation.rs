@@ -34,8 +34,8 @@ use hpm_domain::{
     ProtocolId, RawCalldataPolicy, RiskMandate,
 };
 use hpm_execution_ir::{
-    LoweredBundle, LoweredPayload, Multicall3Call, PostConditionCommitment, RawCallTx,
-    SealedCodePin, SealedProxyExpectation, SealedTxEnvelope,
+    LoweredBundle, LoweredPayload, MakinaCaliberDispatch, MakinaCaliberEntrypoint, Multicall3Call,
+    PostConditionCommitment, RawCallTx, SealedCodePin, SealedProxyExpectation, SealedTxEnvelope,
 };
 use hpm_kernel::{ApprovalCheckResult, ReceiptGate};
 use hpm_registry::{
@@ -43,7 +43,7 @@ use hpm_registry::{
     MutableProxyPolicy, ProxyVerificationMode, eip7702_designator_bytes,
     eip7702_designator_codehash,
 };
-use hpm_rpc::{ErpcClient, ErpcConfig, SnapshotHeader};
+use hpm_rpc::{ErpcClient, ErpcConfig, PinnedGasQuote, RollupDaModel, SnapshotHeader};
 use hpm_sim::{
     AssetBasePrice, BASE_BERYL_TIMESTAMP, BASE_FEE_VAULT, BASE_L1_FEE_VAULT,
     BASE_OPERATOR_FEE_VAULT, BaseL1FeeConfig, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
@@ -69,6 +69,20 @@ const IMPL_V1_ADDR: Address = address!("0x81000000000000000000000000000000000000
 const IMPL_V2_ADDR: Address = address!("0x8200000000000000000000000000000000000002");
 
 sol! {
+    #[derive(Default)]
+    struct TestCaliberInstruction {
+        uint256 positionId;
+        bool isDebt;
+        uint256 groupId;
+        uint8 instructionType;
+        address[] affectedTokens;
+        address[] positionTokens;
+        bytes32[] commands;
+        bytes[] state;
+        uint128 stateBitmap;
+        bytes32[] merkleProof;
+    }
+    function accountForPosition(TestCaliberInstruction instruction) external;
     function setBalance(address account, uint256 amount) external;
     function setAllowance(address owner, address spender, uint256 amount) external;
     function transferWithTax(address from, address to, uint256 amount, uint256 taxBps) external;
@@ -491,26 +505,17 @@ fn mainnet_and_base_chain_rule_divergence_fc08() {
     );
 
     let base_hdr = base_header();
-    let arb_header = SnapshotHeader {
-        chain: Chain::ArbitrumOne,
-        ..base_hdr
-    };
-    let unsupported_chain = ChainSimulator::for_header(
-        arb_header,
-        SimulationBlockMode::HistoricalReplay,
-        COINBASE,
-        BaseL1FeeConfig::LoadFromPredeploy,
-    );
-    assert!(
-        matches!(
-            unsupported_chain,
-            Err(SimError::UnsupportedFork {
-                chain: Chain::ArbitrumOne,
-                ..
-            })
-        ),
-        "FC-08: unsupported chain must return SimError::UnsupportedFork"
-    );
+    for chain in [Chain::Optimism, Chain::ArbitrumOne] {
+        let header = SnapshotHeader { chain, ..base_hdr };
+        let simulator = ChainSimulator::for_header(
+            header,
+            SimulationBlockMode::HistoricalReplay,
+            COINBASE,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .unwrap();
+        assert_eq!(simulator.chain(), chain);
+    }
 
     let pre_fjord_base = SnapshotHeader {
         timestamp: 1_600_000_000,
@@ -1504,7 +1509,7 @@ fn multicall3_aggregate3_vs_value_encoded_envelope_and_makina_fail_closed() {
     let mc3_with_val_code =
         build_selector_assert_contract_returning([0x17, 0x4d, 0xea, 0x71], &ok_mc3_ret);
     let makina_caliber_code =
-        build_selector_assert_contract_returning([0x12, 0x34, 0x56, 0x78], &[0u8; 32]);
+        build_selector_assert_contract_returning(accountForPositionCall::SELECTOR, &[0u8; 32]);
 
     let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
     snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
@@ -1554,65 +1559,160 @@ fn assert_makina_sealed_tx_binding(
     base_bundle: LoweredBundle,
     req: &SimulationRequest<'_>,
 ) {
-    let makina_empty_bundle = LoweredBundle {
-        target: ExecutionTarget::Makina {
-            dialect: MakinaDialect::MakinaCoreV2,
-        },
-        target_address: PROXY_ADDR,
-        native_value: U256::ZERO,
-        transactions: Vec::new(),
-        payload: LoweredPayload::Makina {
-            dialect: MakinaDialect::MakinaCoreV2,
-            commands: vec![B256::repeat_byte(0x11)],
-            state: vec![Bytes::from_static(&[0u8; 32])],
-            checked_bitmap: 1,
-            merkle_leaf: B256::repeat_byte(0x22),
-            merkle_proof: Vec::new(),
-            expected_root: B256::repeat_byte(0x22),
-        },
-        ..base_bundle
-    };
-    let missing_env_err = sim
-        .simulate_bundle(&makina_empty_bundle, req)
-        .expect_err("MakinaCoreV2 without sealed transaction envelope must fail closed");
+    let mut makina = caliber_fixture(base_bundle, MakinaDialect::MakinaCoreV2, PROXY_ADDR);
+    let sealed = core::mem::take(&mut makina.transactions);
     assert!(
-        matches!(missing_env_err, SimError::InvalidTxEnv(_)),
-        "expected InvalidTxEnv for MakinaCoreV2 without sealed tx, got {missing_env_err:?}"
+        matches!(
+            sim.simulate_bundle(&makina, req),
+            Err(SimError::InvalidTxEnv(_))
+        ),
+        "a divergent envelope must be refused"
     );
+    makina.transactions = sealed;
 
-    let mut makina_e1 = makina_empty_bundle.clone();
-    makina_e1.transactions = vec![SealedTxEnvelope {
-        to: PROXY_ADDR,
-        value: U256::ZERO,
-        nonce: 0,
-        data: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78, 0x01]),
-    }];
-    let mut makina_e2 = makina_empty_bundle;
-    makina_e2.transactions = vec![SealedTxEnvelope {
-        to: PROXY_ADDR,
-        value: U256::ZERO,
-        nonce: 0,
-        data: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78, 0x02]),
-    }];
+    let good_id = makina.compute_execution_id();
+    let out = sim
+        .simulate_bundle(&makina, req)
+        .expect("canonical Caliber envelope");
+    assert!(out.report.success, "canonical envelope succeeds");
+
+    let tx = makina.transactions.first_mut().expect("sealed transaction");
+    let mut data = tx.data.to_vec();
+    *data.last_mut().expect("calldata") ^= 1;
+    tx.data = Bytes::from(data);
     assert_ne!(
-        makina_e1.compute_execution_id(),
-        makina_e2.compute_execution_id(),
-        "FC-01: 1-byte sealed transaction change MUST alter ExecutionId"
+        makina.compute_execution_id(),
+        good_id,
+        "sealed byte mutation changes execution ID"
     );
-    let out_e1 = sim
-        .simulate_bundle(&makina_e1, req)
-        .expect("sealed envelope 1 executes verbatim");
-    let out_e2 = sim
-        .simulate_bundle(&makina_e2, req)
-        .expect("sealed envelope 2 executes verbatim");
     assert!(
-        out_e1.report.success && out_e2.report.success,
-        "both sealed MakinaCoreV2 envelopes must simulate successfully"
+        matches!(
+            sim.simulate_bundle(&makina, req),
+            Err(SimError::InvalidTxEnv(_))
+        ),
+        "a divergent envelope must be refused"
     );
-    assert_ne!(
-        out_e1.report.approval_digest, out_e2.report.approval_digest,
-        "FC-01: 1-byte sealed transaction change MUST change approval_digest"
+}
+
+fn caliber_fixture(
+    mut bundle: LoweredBundle,
+    dialect: MakinaDialect,
+    target: Address,
+) -> LoweredBundle {
+    let command = B256::repeat_byte(0x11);
+    let state = [0u8; 32];
+    let data = accountForPositionCall {
+        instruction: TestCaliberInstruction {
+            positionId: U256::from(9),
+            instructionType: 1,
+            commands: vec![command],
+            state: vec![alloy_primitives::Bytes::from_static(&[0u8; 32])],
+            stateBitmap: 1,
+            ..TestCaliberInstruction::default()
+        },
+    }
+    .abi_encode();
+    bundle.target = ExecutionTarget::Makina { dialect };
+    bundle.target_address = target;
+    bundle.native_value = U256::ZERO;
+    bundle.transactions = vec![SealedTxEnvelope {
+        to: target,
+        value: U256::ZERO,
+        nonce: 0,
+        data: Bytes::from(data),
+    }];
+    bundle.payload = LoweredPayload::Makina {
+        dialect,
+        commands: vec![command],
+        state: vec![Bytes::copy_from_slice(&state)],
+        checked_bitmap: 1,
+        merkle_leaf: B256::repeat_byte(0x22),
+        merkle_proof: Vec::new(),
+        expected_root: B256::repeat_byte(0x22),
+        dispatch: Some(Box::new(MakinaCaliberDispatch {
+            position_id: U256::from(9),
+            is_debt: false,
+            group_id: U256::ZERO,
+            affected_tokens: Vec::new(),
+            position_tokens: Vec::new(),
+            entrypoint: MakinaCaliberEntrypoint::AccountForPosition,
+        })),
+    };
+    bundle
+}
+
+#[test]
+fn raw_and_vm_executions_detect_committed_erc20_false() {
+    let header = mainnet_header();
+    let mandate = default_mandate(500);
+    let mut calldata = vec![0x09, 0x5e, 0xa7, 0xb3];
+    calldata.extend_from_slice(RECEIVER.into_word().as_slice());
+    calldata.extend_from_slice(&U256::from(1).to_be_bytes::<32>());
+    let mut witness = OfflineWitnessSnapshot::pinned_to(header);
+    witness.insert_eoa(SENDER, U256::from(1_000_000_000_000_000_000u128), 0);
+    witness.insert_empty_account(COINBASE);
+    witness.insert_contract(
+        TOKEN,
+        &build_static_return_bytecode(&[0u8; 32]),
+        U256::ZERO,
+        1,
     );
+    witness.insert_contract(
+        GUARD,
+        &build_fixed_batch_executor_bytecode(&[(TOKEN, &calldata)]),
+        U256::ZERO,
+        1,
+    );
+    let simulator = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+        witness,
+        WitnessMissPolicy::FailClosed,
+    )));
+    let raw = build_raw_bundle(
+        &header,
+        &mandate,
+        vec![RawCallTx {
+            to: TOKEN,
+            value: U256::ZERO,
+            call_data: Bytes::from(calldata),
+        }],
+        500_000,
+        5_000_000_000,
+        0,
+    );
+    let mut vm = raw.clone();
+    vm.target = ExecutionTarget::Weiroll;
+    vm.target_address = GUARD;
+    let command = B256::repeat_byte(0x11);
+    vm.transactions = vec![SealedTxEnvelope {
+        to: GUARD,
+        value: U256::ZERO,
+        nonce: 0,
+        data: Bytes::from(
+            executeCall {
+                commands: vec![command],
+                state: Vec::new(),
+            }
+            .abi_encode(),
+        ),
+    }];
+    vm.payload = LoweredPayload::Weiroll {
+        commands: vec![command],
+        state: Vec::new(),
+    };
+    let core = caliber_fixture(raw.clone(), MakinaDialect::MakinaCoreV2, GUARD);
+    let makina_x = caliber_fixture(raw.clone(), MakinaDialect::MakinaX, GUARD);
+    let req = default_sim_request(0x9B, header, mandate, AssetId::native(header.chain));
+    for bundle in [&raw, &vm, &core, &makina_x] {
+        let report = simulator
+            .simulate_bundle(bundle, &req)
+            .expect("EVM execution")
+            .report;
+        assert!(!report.success, "{:?} emitted false", bundle.target);
+        assert!(report.certificate.is_none());
+        let revert = report.revert_reason.expect("reported failure");
+        assert_eq!(revert.target, TOKEN);
+        assert!(revert.reason.contains("silently returned false"));
+    }
 }
 
 #[test]
@@ -3870,6 +3970,136 @@ fn m15_erpc_fork_db_revalidates_canonicality_on_100pct_cache_hit_and_rejects_non
 }
 
 #[test]
+fn shared_fork_candidates_reuse_reads_and_isolate_writes() {
+    use revm::DatabaseRef;
+
+    let header = mainnet_header();
+    let (port, server) =
+        spawn_mock_canonical_rpc_server(header, Arc::new(AtomicBool::new(false)), 1);
+    let client = ErpcClient::new(
+        ErpcConfig::from_base_url(&format!("http://127.0.0.1:{port}"), &[header.chain])
+            .expect("RPC config"),
+    )
+    .expect("RPC client");
+    let fork = ErpcForkDb::new(Arc::new(client), header, BTreeMap::new()).expect("fork");
+    fork.seed_account(
+        SENDER,
+        revm::state::AccountInfo::from_balance(U256::from(1_000_000_000_000_000_000u128)),
+    );
+    fork.seed_account(
+        RECEIVER,
+        revm::state::AccountInfo::from_balance(U256::from(7)),
+    );
+    fork.seed_account(COINBASE, revm::state::AccountInfo::default());
+    let sim = Simulator::new(SimBackendDb::ErpcFork(fork.clone()));
+    let mandate = default_mandate(500);
+    let bundles = [10, 20].map(|amount| {
+        build_raw_bundle(
+            &header,
+            &mandate,
+            vec![RawCallTx {
+                to: RECEIVER,
+                value: U256::from(amount),
+                call_data: Bytes::new(),
+            }],
+            21_000,
+            5_000_000_000,
+            0,
+        )
+    });
+    let mut req = default_sim_request(0x9C, header, mandate, AssetId::native(header.chain));
+    req.allowed_recipients.insert(RECEIVER);
+    let candidates: Vec<_> = bundles.iter().map(|bundle| (bundle, &req)).collect();
+    let results = sim
+        .simulate_candidates(&candidates)
+        .expect("one canonicality check");
+    assert_eq!(results.len(), 2);
+    for result in results {
+        let output = result.expect("both candidates can spend nonce zero");
+        assert!(output.report.success);
+        assert!(output.report.certificate.is_some());
+    }
+    assert_eq!(
+        fork.basic_ref(RECEIVER)
+            .expect("shared cached read")
+            .expect("receiver")
+            .balance,
+        U256::from(7)
+    );
+    assert_eq!(
+        fork.basic_ref(SENDER)
+            .expect("shared cached read")
+            .expect("sender")
+            .nonce,
+        0
+    );
+    server.join().expect("only canonicality required RPC");
+}
+
+#[test]
+fn optimism_and_arbitrum_execute_native_transfers_with_rollup_fees() {
+    for chain in [Chain::Optimism, Chain::ArbitrumOne] {
+        let header = SnapshotHeader {
+            chain,
+            ..base_header()
+        };
+        let mut witness = OfflineWitnessSnapshot::pinned_to(header);
+        witness.insert_eoa(SENDER, U256::from(1_000_000_000_000_000_000u128), 0);
+        for address in [
+            RECEIVER,
+            COINBASE,
+            BASE_FEE_VAULT,
+            BASE_L1_FEE_VAULT,
+            BASE_OPERATOR_FEE_VAULT,
+        ] {
+            witness.insert_empty_account(address);
+        }
+        let sim = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            witness,
+            WitnessMissPolicy::FailClosed,
+        )))
+        .with_pinned_gas_quote(PinnedGasQuote {
+            chain,
+            block_number: header.block_number,
+            block_hash: header.block_hash,
+            base_fee_wei: header.base_fee_per_gas,
+            priority_fee_wei: 0,
+            effective_gas_price_wei: header.base_fee_per_gas,
+            da_model: RollupDaModel::ArbitrumNitro {
+                l1_base_fee_estimate_wei: 2_000_000_000,
+                per_l1_calldata_byte_wei: 100_000_000,
+                l2_base_fee_wei: header.base_fee_per_gas,
+                brotli_level: 1,
+                collects_tips: false,
+            },
+        });
+        let mandate = default_mandate(500);
+        let bundle = build_raw_bundle(
+            &header,
+            &mandate,
+            vec![RawCallTx {
+                to: RECEIVER,
+                value: U256::from(1_000),
+                call_data: Bytes::new(),
+            }],
+            200_000,
+            10_000_000,
+            1_000_000,
+        );
+        let mut req = default_sim_request(0x9D, header, mandate, AssetId::native(chain));
+        req.allowed_recipients.insert(RECEIVER);
+        req.base_l1_fee_config =
+            BaseL1FeeConfig::realistic_offline_post_jovian(header.block_number);
+        let output = sim.simulate_bundle(&bundle, &req).expect("rollup transfer");
+        assert!(output.report.success, "{chain}");
+        let gas = output.report.gas_breakdown;
+        assert_eq!(gas.tx_gas_used, 21_000);
+        assert_ne!(gas.l1_data_fee_wei, "0");
+        assert_eq!(gas.operator_fee_wei != "0", chain == Chain::Optimism);
+    }
+}
+
+#[test]
 fn minor1_safe_false_return_respects_expected_module_and_reports_actual_caller() {
     let mut verified_safes = BTreeSet::new();
     verified_safes.insert(SAFE_PROXY);
@@ -4994,6 +5224,7 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
         reserve1: vec![100_000_000_000_000_000_000u128],
         fee_bps: vec![30],
         gas_overhead: vec![110_000],
+        ..UniV2SoA::default()
     };
 
     let route_req = RouteRequest {
@@ -5012,6 +5243,7 @@ fn r3m7_simulate_and_compare_verified_external_quote_revm_tests() {
         gas_price_wei: 1_000_000_000,
         l1_base_fee_wei: None,
         exclude_protocols: ProtocolMask::NONE,
+        exclude_protocol_ids: hpm_domain::ProtocolIdMask::NONE,
         budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
         top_m_candidates: 2,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
@@ -6002,6 +6234,7 @@ fn w3_external_quote_no_double_gas_deduction_and_scales_with_revm_gas() {
         reserve1: vec![100_000_000_000_000_000_000u128],
         fee_bps: vec![30],
         gas_overhead: vec![110_000],
+        ..UniV2SoA::default()
     };
     let route_req = RouteRequest {
         chain_id: Chain::EthereumMainnet.chain_id(),
@@ -6019,6 +6252,7 @@ fn w3_external_quote_no_double_gas_deduction_and_scales_with_revm_gas() {
         gas_price_wei: 50_000_000_000,
         l1_base_fee_wei: None,
         exclude_protocols: ProtocolMask::NONE,
+        exclude_protocol_ids: hpm_domain::ProtocolIdMask::NONE,
         budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
         top_m_candidates: 1,
         filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,

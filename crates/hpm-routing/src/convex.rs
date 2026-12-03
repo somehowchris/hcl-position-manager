@@ -23,7 +23,8 @@ use bumpalo::collections::Vec as BumpVec;
 use clarabel::algebra::CscMatrix;
 use clarabel::solver::{DefaultSettings, DefaultSolver, IPSolver, SolverStatus, SupportedConeT};
 use hpm_pool_state::{
-    PoolId, PoolKindTag, PoolSnapshot, SolidlyCurveKind, TokenId, VaultPauseState,
+    BalancerFlavor, ClmmFlavor, PoolId, PoolKindTag, PoolSnapshot, ShiftedFlavor, SolidlyCurveKind,
+    TokenId, UniV2Flavor, VaultPauseState, WrapperMode,
 };
 use smallvec::SmallVec;
 
@@ -33,7 +34,10 @@ use crate::num::{
     f64_fraction_to_weight, f64_to_u128_floor, pow10_f64, u64_to_f64, u128_to_f64, u256_to_f64,
 };
 use crate::replay::{PoolStateOverlay, quote_single_hop_readonly};
-use crate::subgraph::{CandidatePath, CandidateSubgraph, PathHop, RoutingScratchpad};
+use crate::subgraph::{
+    CandidatePath, CandidateSubgraph, MAX_CANDIDATE_PATHS, MAX_CANDIDATE_POOLS, PathHop,
+    RoutingScratchpad,
+};
 use crate::types::{ConvexBackendUsed, SolveBudget, SwapDirection};
 
 /// Weight quantization denominator (`1_000_000_000` = parts per billion) converting Stage-2
@@ -58,17 +62,25 @@ pub struct ContinuousSplitCandidate {
 /// Per-pool continuous convex trade-set specification (`SPEC-06 §5.2`).
 #[derive(Clone, Debug)]
 enum PoolConeSpec {
-    /// Exact rotated `SecondOrderConeT(3)` for `x' * y' >= x * y`.
-    ConstantProductSocp { r0: f64, r1: f64, gamma: f64 },
-    /// Exact `PowerConeT(w0)` (2-token) or `GenPowerConeT(weights, 1)` (m-token) for `prod R'_k^w_k >= k`.
+    /// Exact rotated `SecondOrderConeT(3)` for `(r0 + gamma0*d0 - l0)(r1 + gamma1*d1 - l1) >= r0*r1`
+    /// with real output caps `l0 <= 0.9999 * cap_out0`, `l1 <= 0.9999 * cap_out1`.
+    /// Covers `UniV2`, `AeroV2(Volatile)`, and `ShiftedCp` (`r_k = real_r_k + virtual_r_k`).
+    ConstantProductSocp {
+        r0: f64,
+        r1: f64,
+        cap_out0: f64,
+        cap_out1: f64,
+        gamma0: f64,
+        gamma1: f64,
+    },
+    /// Exact `PowerConeT(w0)` (2-token) or `GenPowerConeT(weights, 1)` (up to 8-token) for `prod R'_k^w_k >= k`.
     WeightedPowerCone {
-        reserves: SmallVec<[f64; 4]>,
-        weights: SmallVec<[f64; 4]>,
+        reserves: SmallVec<[f64; 8]>,
+        weights: SmallVec<[f64; 8]>,
         gamma: f64,
     },
     /// Directed concave piecewise-linear hypograph cuts (`out <= slope * in + intercept`) bounded
-    /// strictly by exact hydrated capacity `max_in` (`CLMM` tick windows, Curve, `AeroStable`,
-    /// Pendle, `ERC4626`).
+    /// strictly by exact hydrated capacity `max_in` across all non-SOCP/non-Weighted curve families.
     DirectedHypograph { edges: Vec<HypographEdge> },
 }
 
@@ -84,10 +96,22 @@ struct HypographEdge {
 }
 
 /// Active directed `(token_in, token_out)` pairs tracked per candidate pool.
-type ActivePoolDirections = SmallVec<[(PoolId, SmallVec<[(TokenId, TokenId); 4]>); 32]>;
+type ActivePoolDirections =
+    SmallVec<[(PoolId, SmallVec<[(TokenId, TokenId); 4]>); MAX_CANDIDATE_POOLS]>;
 
-/// Constant-product pool entry for closed-form Dual Decomposition arbitrage oracles.
-type ConstantProductOracle = (PoolId, usize, usize, f64, f64, f64);
+/// Constant-product / shifted-CP pool entry for closed-form Dual Decomposition arbitrage oracles.
+#[derive(Clone, Copy, Debug)]
+struct CpOracle {
+    pid: PoolId,
+    l0: usize,
+    l1: usize,
+    r0: f64,
+    r1: f64,
+    cap_out0: f64,
+    cap_out1: f64,
+    gamma0: f64,
+    gamma1: f64,
+}
 
 /// Directed continuous flow edge extracted from Clarabel's primal solution.
 type DecomposedEdgeFlow = (PoolId, TokenId, TokenId, f64, f64);
@@ -96,14 +120,36 @@ type DecomposedEdgeFlow = (PoolId, TokenId, TokenId, f64, f64);
 #[derive(Clone, Debug)]
 struct ConicPoolModel {
     pool_id: PoolId,
-    /// Local token indices inside the subgraph's compact token list `0..num_local_tokens`.
-    local_tokens: SmallVec<[usize; 4]>,
-    /// Corresponding global `TokenId`s.
-    token_ids: SmallVec<[TokenId; 4]>,
+    /// Local token indices inside the subgraph's compact token list `0..num_local_tokens` (up to 8 coins).
+    local_tokens: SmallVec<[usize; 8]>,
+    /// Corresponding global `TokenId`s (up to 8 coins).
+    token_ids: SmallVec<[TokenId; 8]>,
     /// Column offset for `delta_{i,0}` (`lambda_{i,k}` is at `col_offset + n_i + k`).
     col_offset: usize,
     /// Exact convex cone / hypograph representation.
     cone: PoolConeSpec,
+}
+
+impl ConicPoolModel {
+    fn aggregate_var_count(&self) -> usize {
+        self.local_tokens.len().saturating_mul(2)
+    }
+
+    fn var_count(&self) -> usize {
+        let directed = match &self.cone {
+            PoolConeSpec::DirectedHypograph { edges } => edges.len().saturating_mul(2),
+            _ => 0,
+        };
+        self.aggregate_var_count().saturating_add(directed)
+    }
+
+    fn direction_cols(&self, edge_index: usize) -> (usize, usize) {
+        let input = self
+            .col_offset
+            .saturating_add(self.aggregate_var_count())
+            .saturating_add(edge_index.saturating_mul(2));
+        (input, input.saturating_add(1))
+    }
 }
 
 /// Sparse matrix builder accumulating `(col, row, val)` triplets inside a `bumpalo` arena and
@@ -205,7 +251,7 @@ pub fn solve_clarabel_conic(
     }
 
     // 1. Collect compact local token set `0..num_local_tokens` across all candidate pools.
-    let mut local_token_ids: SmallVec<[TokenId; 32]> = SmallVec::new();
+    let mut local_token_ids: SmallVec<[TokenId; 64]> = SmallVec::new();
     let src_local = intern_local_token(&mut local_token_ids, subgraph.src);
     let dst_local = intern_local_token(&mut local_token_ids, subgraph.dst);
 
@@ -242,7 +288,7 @@ pub fn solve_clarabel_conic(
     );
 
     // 2. Build exact per-pool convex cone / hypograph models.
-    let mut models: SmallVec<[ConicPoolModel; 32]> = SmallVec::new();
+    let mut models: SmallVec<[ConicPoolModel; MAX_CANDIDATE_POOLS]> = SmallVec::new();
     let mut next_col = 0usize;
     for &(pid, ref active_dirs) in &active_dirs_per_pool {
         if let Some(model) = build_pool_cone_model(
@@ -253,9 +299,8 @@ pub fn solve_clarabel_conic(
             &token_scales,
             next_col,
         ) {
-            let n_i = model.local_tokens.len();
             next_col = next_col
-                .checked_add(n_i.saturating_mul(2))
+                .checked_add(model.var_count())
                 .ok_or(RoutingError::MathOverflow)?;
             models.push(model);
         }
@@ -355,10 +400,11 @@ fn solve_conic_instance(
     let mut upper_bound_count = 0usize;
     let mut hypograph_cut_count = 0usize;
     let mut conic_extra_rows = 0usize;
+    let mut direction_sum_rows = 0usize;
 
     for model in models {
         let n_i = model.local_tokens.len();
-        pool_var_count = pool_var_count.saturating_add(n_i.saturating_mul(2));
+        pool_var_count = pool_var_count.saturating_add(model.var_count());
         match &model.cone {
             PoolConeSpec::ConstantProductSocp { .. } => {
                 // Upper bounds on Lambda_0, Lambda_1 (< reserve) + 3 rows for SOCP.
@@ -371,8 +417,11 @@ fn solve_conic_instance(
                     conic_extra_rows.saturating_add(reserves.len().saturating_add(1));
             }
             PoolConeSpec::DirectedHypograph { edges } => {
-                // Upper bounds on every local delta/lambda (zeroing unused output slots!) + cuts.
-                upper_bound_count = upper_bound_count.saturating_add(n_i.saturating_mul(2));
+                direction_sum_rows = direction_sum_rows.saturating_add(n_i.saturating_mul(2));
+                // Keep aggregate pool caps and apply each direction's own sampled domain.
+                upper_bound_count = upper_bound_count
+                    .saturating_add(n_i.saturating_mul(2))
+                    .saturating_add(edges.len().saturating_mul(2));
                 for edge in edges {
                     hypograph_cut_count = hypograph_cut_count.saturating_add(edge.cuts.len());
                 }
@@ -380,7 +429,9 @@ fn solve_conic_instance(
         }
     }
 
-    let zero_cone_rows = num_tokens.saturating_add(mid_token_count);
+    let zero_cone_rows = num_tokens
+        .saturating_add(mid_token_count)
+        .saturating_add(direction_sum_rows);
     let nonneg_rows = 2usize // src budget + dst nonneg
         .saturating_add(pool_var_count)
         .saturating_add(upper_bound_count)
@@ -424,6 +475,32 @@ fn solve_conic_instance(
         b_vec.push(0.0);
         row = row.saturating_add(1);
     }
+    // Aggregate directed inputs and outputs into the pool's per-token conservation slots.
+    for model in models {
+        if let PoolConeSpec::DirectedHypograph { edges } = &model.cone {
+            let n_i = model.local_tokens.len();
+            for k in 0..n_i {
+                let out_row = row.saturating_add(1);
+                a_builder.push(row, model.col_offset.saturating_add(k), 1.0);
+                a_builder.push(
+                    out_row,
+                    model.col_offset.saturating_add(n_i).saturating_add(k),
+                    1.0,
+                );
+                for (idx, edge) in edges.iter().enumerate() {
+                    let (col_in, col_out) = model.direction_cols(idx);
+                    if edge.slot_in == k {
+                        a_builder.push(row, col_in, -1.0);
+                    }
+                    if edge.slot_out == k {
+                        a_builder.push(out_row, col_out, -1.0);
+                    }
+                }
+                b_vec.extend_from_slice(&[0.0, 0.0]);
+                row = row.saturating_add(2);
+            }
+        }
+    }
     if zero_cone_rows > 0 {
         cones.push(SupportedConeT::ZeroConeT(zero_cone_rows));
     }
@@ -441,8 +518,7 @@ fn solve_conic_instance(
 
     // C3: All Delta_{i,k} >= 0 and Lambda_{i,k} >= 0
     for model in models {
-        let n_i = model.local_tokens.len();
-        for offset in 0..n_i.saturating_mul(2) {
+        for offset in 0..model.var_count() {
             a_builder.push(row, model.col_offset.saturating_add(offset), -1.0);
             b_vec.push(0.0);
             row = row.saturating_add(1);
@@ -453,7 +529,9 @@ fn solve_conic_instance(
     for model in models {
         let n_i = model.local_tokens.len();
         match &model.cone {
-            PoolConeSpec::ConstantProductSocp { r0, r1, .. } => {
+            PoolConeSpec::ConstantProductSocp {
+                cap_out0, cap_out1, ..
+            } => {
                 let s0 = model
                     .local_tokens
                     .first()
@@ -466,17 +544,17 @@ fn solve_conic_instance(
                     .and_then(|&lt| token_scales.get(lt).copied())
                     .unwrap_or(1.0)
                     .max(1e-18);
-                // Lambda_0 <= 0.9999 * r0 / s0
+                // Lambda_0 <= 0.9999 * real_r0 / s0
                 a_builder.push(row, model.col_offset.saturating_add(n_i), 1.0);
-                b_vec.push((0.9999 * r0) / s0);
+                b_vec.push((0.9999 * cap_out0) / s0);
                 row = row.saturating_add(1);
-                // Lambda_1 <= 0.9999 * r1 / s1
+                // Lambda_1 <= 0.9999 * real_r1 / s1
                 a_builder.push(
                     row,
                     model.col_offset.saturating_add(n_i).saturating_add(1),
                     1.0,
                 );
-                b_vec.push((0.9999 * r1) / s1);
+                b_vec.push((0.9999 * cap_out1) / s1);
                 row = row.saturating_add(1);
             }
             PoolConeSpec::WeightedPowerCone { reserves, .. } => {
@@ -531,30 +609,20 @@ fn solve_conic_instance(
         }
     }
 
-    // C5: Concave hypograph tangent/envelope cuts:
-    // Lambda_out * S_out <= slope * (Delta_in * S_in) + intercept
-    // <=> Lambda_out - (slope * S_in / S_out) * Delta_in <= intercept / S_out
+    // C5: Per-direction capacity and concave hypograph cuts.
+    // Lambda_dir * S_out <= slope * (Delta_dir * S_in) + intercept
     for model in models {
-        let n_i = model.local_tokens.len();
         if let PoolConeSpec::DirectedHypograph { edges } = &model.cone {
-            for edge in edges {
-                let s_in = model
-                    .local_tokens
-                    .get(edge.slot_in)
-                    .and_then(|&lt| token_scales.get(lt).copied())
-                    .unwrap_or(1.0)
-                    .max(1e-18);
-                let s_out = model
-                    .local_tokens
-                    .get(edge.slot_out)
-                    .and_then(|&lt| token_scales.get(lt).copied())
-                    .unwrap_or(1.0)
-                    .max(1e-18);
-                let col_in = model.col_offset.saturating_add(edge.slot_in);
-                let col_out = model
-                    .col_offset
-                    .saturating_add(n_i)
-                    .saturating_add(edge.slot_out);
+            for (idx, edge) in edges.iter().enumerate() {
+                let s_in = conic_token_scale(model, token_scales, edge.slot_in);
+                let s_out = conic_token_scale(model, token_scales, edge.slot_out);
+                let (col_in, col_out) = model.direction_cols(idx);
+                a_builder.push(row, col_in, 1.0);
+                b_vec.push(edge.max_in / s_in);
+                row = row.saturating_add(1);
+                a_builder.push(row, col_out, 1.0);
+                b_vec.push(edge.max_out / s_out);
+                row = row.saturating_add(1);
                 for &(slope, intercept) in &edge.cuts {
                     let scaled_slope = slope * (s_in / s_out);
                     let scaled_intercept = intercept / s_out;
@@ -574,7 +642,13 @@ fn solve_conic_instance(
     for model in models {
         let n_i = model.local_tokens.len();
         match &model.cone {
-            PoolConeSpec::ConstantProductSocp { r0, r1, gamma } => {
+            PoolConeSpec::ConstantProductSocp {
+                r0,
+                r1,
+                gamma0,
+                gamma1,
+                ..
+            } => {
                 let s0 = model
                     .local_tokens
                     .first()
@@ -585,9 +659,9 @@ fn solve_conic_instance(
                     .get(1)
                     .and_then(|&lt| token_scales.get(lt).copied())
                     .unwrap_or(1.0);
-                let a0 = (gamma * s0) / r0.max(1e-18);
+                let a0 = (gamma0 * s0) / r0.max(1e-18);
                 let b0 = s0 / r0.max(1e-18);
-                let a1 = (gamma * s1) / r1.max(1e-18);
+                let a1 = (gamma1 * s1) / r1.max(1e-18);
                 let b1 = s1 / r1.max(1e-18);
 
                 let d0 = model.col_offset;
@@ -646,7 +720,22 @@ fn solve_conic_instance(
                     let w0 = weights.first().copied().unwrap_or(0.5).clamp(0.01, 0.99);
                     cones.push(SupportedConeT::PowerConeT(w0));
                 } else {
-                    cones.push(SupportedConeT::GenPowerConeT(weights.to_vec(), 1));
+                    let mut norm_weights = weights.to_vec();
+                    let w_sum: f64 = norm_weights.iter().copied().sum();
+                    if w_sum > 0.0 && w_sum.is_finite() {
+                        for w in &mut norm_weights {
+                            *w = (*w / w_sum).max(1e-6);
+                        }
+                        let new_sum: f64 = norm_weights.iter().copied().sum();
+                        if let Some(last) = norm_weights.last_mut() {
+                            let rest = new_sum - *last;
+                            let adjusted = 1.0 - rest;
+                            if adjusted > 0.0 {
+                                *last = adjusted;
+                            }
+                        }
+                    }
+                    cones.push(SupportedConeT::GenPowerConeT(norm_weights, 1));
                 }
             }
             PoolConeSpec::DirectedHypograph { .. } => {}
@@ -784,11 +873,11 @@ pub fn solve_dual_decomposition(
         ));
     }
 
-    // Collect direct & multi-hop constant-product pools for closed-form arbitrage oracles.
-    let mut local_tokens: SmallVec<[TokenId; 32]> = SmallVec::new();
+    // Collect direct & multi-hop constant-product and shifted-CP pools for closed-form arbitrage oracles.
+    let mut local_tokens: SmallVec<[TokenId; 64]> = SmallVec::new();
     let src_idx = intern_local_token(&mut local_tokens, subgraph.src);
     let dst_idx = intern_local_token(&mut local_tokens, subgraph.dst);
-    let mut cp_pools: SmallVec<[ConstantProductOracle; 32]> = SmallVec::new();
+    let mut cp_pools: SmallVec<[CpOracle; MAX_CANDIDATE_POOLS]> = SmallVec::new();
 
     for &pid in &subgraph.pools {
         let Some(loc) = snapshot.csr.locator(pid) else {
@@ -803,22 +892,34 @@ pub fn solve_dual_decomposition(
         let Ok(row) = usize::try_from(loc.row_index) else {
             continue;
         };
-        let (r0, r1, gamma) = match loc.protocol_tag {
+        let (r0, r1, cap_out0, cap_out1, gamma0, gamma1) = match loc.protocol_tag {
             PoolKindTag::UniV2 => {
+                if snapshot.uni_v2.flavor_at(row) == Some(UniV2Flavor::FraxswapTwamm) {
+                    let (off0, off1) = snapshot.uni_v2.twamm_offsets_at(row);
+                    if off0 != 0 || off1 != 0 {
+                        continue;
+                    }
+                }
                 let Some(&res0) = snapshot.uni_v2.reserve0.get(row) else {
                     continue;
                 };
                 let Some(&res1) = snapshot.uni_v2.reserve1.get(row) else {
                     continue;
                 };
-                let fee_bps = snapshot.uni_v2.fee_bps.get(row).copied().unwrap_or(30);
-                if res0 == 0 || res1 == 0 || fee_bps >= 10_000 {
+                let fee01 = snapshot.uni_v2.fee_ppm_01_at(row).unwrap_or(3_000);
+                let fee10 = snapshot.uni_v2.fee_ppm_10_at(row).unwrap_or(3_000);
+                if res0 == 0 || res1 == 0 || fee01 >= 1_000_000 || fee10 >= 1_000_000 {
                     continue;
                 }
+                let r0_f = u128_to_f64(res0);
+                let r1_f = u128_to_f64(res1);
                 (
-                    u128_to_f64(res0),
-                    u128_to_f64(res1),
-                    f64::from(10_000u32.saturating_sub(u32::from(fee_bps))) / 10_000.0,
+                    r0_f,
+                    r1_f,
+                    r0_f,
+                    r1_f,
+                    f64::from(1_000_000u32.saturating_sub(fee01)) / 1_000_000.0,
+                    f64::from(1_000_000u32.saturating_sub(fee10)) / 1_000_000.0,
                 )
             }
             PoolKindTag::AeroV2 => {
@@ -836,10 +937,65 @@ pub fn solve_dual_decomposition(
                 if res0.is_zero() || res1.is_zero() || fee_ppm >= 1_000_000 {
                     continue;
                 }
+                let r0_f = u256_to_f64(res0);
+                let r1_f = u256_to_f64(res1);
+                let g = f64::from(1_000_000u32.saturating_sub(fee_ppm)) / 1_000_000.0;
+                (r0_f, r1_f, r0_f, r1_f, g, g)
+            }
+            PoolKindTag::ShiftedCp if uses_native_shifted_math(snapshot, row) => {
+                let paths: SmallVec<[&CandidatePath; MAX_CANDIDATE_PATHS]> =
+                    subgraph.paths.iter().collect();
+                return solve_projected_frank_wolfe(snapshot, &paths, amount_in);
+            }
+            PoolKindTag::ShiftedCp => {
+                let Some(real0) = snapshot.shifted_cp.real_r0.get(row).map(|v| v.to_u256()) else {
+                    continue;
+                };
+                let Some(real1) = snapshot.shifted_cp.real_r1.get(row).map(|v| v.to_u256()) else {
+                    continue;
+                };
+                let Some(virt0) = snapshot.shifted_cp.virtual_r0.get(row).map(|v| v.to_u256())
+                else {
+                    continue;
+                };
+                let Some(virt1) = snapshot.shifted_cp.virtual_r1.get(row).map(|v| v.to_u256())
+                else {
+                    continue;
+                };
+                let fee01 = snapshot
+                    .shifted_cp
+                    .fee_ppm_01
+                    .get(row)
+                    .copied()
+                    .unwrap_or(0);
+                let fee10 = snapshot
+                    .shifted_cp
+                    .fee_ppm_10
+                    .get(row)
+                    .copied()
+                    .unwrap_or(0);
+                if fee01 >= 1_000_000 || fee10 >= 1_000_000 {
+                    continue;
+                }
+                let Some([cap0, cap1]) =
+                    shifted_output_caps(&snapshot.shifted_cp, row, [real0, real1])
+                else {
+                    continue;
+                };
+                let real0_f = u256_to_f64(real0);
+                let real1_f = u256_to_f64(real1);
+                let eff0_f = real0_f + u256_to_f64(virt0);
+                let eff1_f = real1_f + u256_to_f64(virt1);
+                if eff0_f <= 0.0 || eff1_f <= 0.0 || (real0_f <= 0.0 && real1_f <= 0.0) {
+                    continue;
+                }
                 (
-                    u256_to_f64(res0),
-                    u256_to_f64(res1),
-                    f64::from(1_000_000u32.saturating_sub(fee_ppm)) / 1_000_000.0,
+                    eff0_f,
+                    eff1_f,
+                    cap0,
+                    cap1,
+                    f64::from(1_000_000u32.saturating_sub(fee01)) / 1_000_000.0,
+                    f64::from(1_000_000u32.saturating_sub(fee10)) / 1_000_000.0,
                 )
             }
             _ => continue,
@@ -848,12 +1004,22 @@ pub fn solve_dual_decomposition(
         let Some(&t1) = toks.get(1) else { continue };
         let l0 = intern_local_token(&mut local_tokens, t0);
         let l1 = intern_local_token(&mut local_tokens, t1);
-        cp_pools.push((pid, l0, l1, r0, r1, gamma));
+        cp_pools.push(CpOracle {
+            pid,
+            l0,
+            l1,
+            r0,
+            r1,
+            cap_out0,
+            cap_out1,
+            gamma0,
+            gamma1,
+        });
     }
 
     if cp_pools.is_empty() {
         // Fallback to path Frank-Wolfe when subgraph contains non-CP pools (CLMM/Curve/Balancer).
-        let refs: SmallVec<[&CandidatePath; 24]> = subgraph.paths.iter().collect();
+        let refs: SmallVec<[&CandidatePath; MAX_CANDIDATE_PATHS]> = subgraph.paths.iter().collect();
         return solve_projected_frank_wolfe(snapshot, &refs, amount_in);
     }
 
@@ -866,10 +1032,11 @@ pub fn solve_dual_decomposition(
     }
 
     // Subgradient / Barzilai-Borwein dual ascent on normalized dual variables nu[t] > 0.
-    // Closed-form constant-product pool arbitrage oracle:
-    // Given scaled dual prices (p0, p1), maximize p1*Lambda1 - p0*Delta0 s.t. (r0 + gamma*Delta0)(r1 - Lambda1) >= r0*r1:
-    //   Delta0* = max(0, sqrt(p1 * r0 * r1 / (gamma * p0)) - r0 / gamma)
-    let mut best_pool_in: SmallVec<[(PoolId, f64); 32]> = SmallVec::new();
+    // Closed-form constant-product / shifted-CP pool arbitrage oracle:
+    // Given scaled dual prices (p0, p1), maximize p1*Lambda1 - p0*Delta0 s.t.
+    //   (r0 + gamma0*Delta0)(r1 - Lambda1) >= r0*r1  and  Lambda1 <= 0.9999 * cap_out1:
+    //   Delta0* = clamp(sqrt(p1 * r0 * r1 / (gamma0 * p0)) - r0 / gamma0, 0, delta0_cap)
+    let mut best_pool_in: SmallVec<[(PoolId, f64); MAX_CANDIDATE_POOLS]> = SmallVec::new();
     let mut iters: u32 = 0;
 
     for iter in 0u32..max_iterations {
@@ -880,22 +1047,37 @@ pub fn solve_dual_decomposition(
         }
         best_pool_in.clear();
 
-        for &(pid, l0, l1, r0, r1, gamma) in &cp_pools {
+        for &oracle in &cp_pools {
+            let CpOracle {
+                pid,
+                l0,
+                l1,
+                r0,
+                r1,
+                cap_out0,
+                cap_out1,
+                gamma0,
+                gamma1,
+            } = oracle;
             let s0 = scales.get(l0).copied().unwrap_or(1.0).max(1e-18);
             let s1 = scales.get(l1).copied().unwrap_or(1.0).max(1e-18);
             let p0 = nu.get(l0).copied().unwrap_or(1.0) / s0;
             let p1 = nu.get(l1).copied().unwrap_or(1.0) / s1;
 
-            // Check 0 -> 1 arbitrage: marginal rate gamma * r1 / r0 vs p0 / p1.
-            let (d0, l_out1, d1, l_out0) = if gamma * r1 * p1 > r0 * p0 {
-                let delta0 = ((p1 * r0 * r1) / (gamma * p0)).sqrt() - (r0 / gamma);
-                let delta0 = delta0.max(0.0);
-                let out1 = (gamma * delta0 * r1) / gamma.mul_add(delta0, r0);
+            // Check 0 -> 1 arbitrage: marginal rate gamma0 * r1 / r0 vs p0 / p1, capped by cap_out1.
+            let (d0, l_out1, d1, l_out0) = if cap_out1 > 0.0 && gamma0 * r1 * p1 > r0 * p0 {
+                let raw_delta0 = ((p1 * r0 * r1) / (gamma0 * p0)).sqrt() - (r0 / gamma0);
+                let out1_cap = (0.9999 * cap_out1).min(0.9999 * r1);
+                let delta0_max = (r0 * out1_cap) / (gamma0 * (r1 - out1_cap).max(1e-18));
+                let delta0 = raw_delta0.clamp(0.0, delta0_max);
+                let out1 = ((gamma0 * delta0 * r1) / gamma0.mul_add(delta0, r0)).min(out1_cap);
                 (delta0, out1, 0.0, 0.0)
-            } else if gamma * r0 * p0 > r1 * p1 {
-                let delta1 = ((p0 * r0 * r1) / (gamma * p1)).sqrt() - (r1 / gamma);
-                let delta1 = delta1.max(0.0);
-                let out0 = (gamma * delta1 * r0) / gamma.mul_add(delta1, r1);
+            } else if cap_out0 > 0.0 && gamma1 * r0 * p0 > r1 * p1 {
+                let raw_delta1 = ((p0 * r0 * r1) / (gamma1 * p1)).sqrt() - (r1 / gamma1);
+                let out0_cap = (0.9999 * cap_out0).min(0.9999 * r0);
+                let delta1_max = (r1 * out0_cap) / (gamma1 * (r0 - out0_cap).max(1e-18));
+                let delta1 = raw_delta1.clamp(0.0, delta1_max);
+                let out0 = ((gamma1 * delta1 * r0) / gamma1.mul_add(delta1, r1)).min(out0_cap);
                 (0.0, 0.0, delta1, out0)
             } else {
                 (0.0, 0.0, 0.0, 0.0)
@@ -957,7 +1139,7 @@ pub fn solve_dual_decomposition(
     }
 
     if out_paths.is_empty() {
-        let refs: SmallVec<[&CandidatePath; 24]> = subgraph.paths.iter().collect();
+        let refs: SmallVec<[&CandidatePath; MAX_CANDIDATE_PATHS]> = subgraph.paths.iter().collect();
         let mut fw = solve_projected_frank_wolfe(snapshot, &refs, amount_in)?;
         fw.iterations = fw.iterations.saturating_add(iters);
         return Ok(fw);
@@ -992,7 +1174,7 @@ fn solve_bracketed_kkt(
         .checked_div(U256::from(10_000u64))
         .unwrap_or(U256::ZERO)
         .max(U256::from(1u64));
-    let mut spot_rates: SmallVec<[f64; 24]> = SmallVec::with_capacity(k);
+    let mut spot_rates: SmallVec<[f64; MAX_CANDIDATE_PATHS]> = SmallVec::with_capacity(k);
     let mut max_rate = 0.0_f64;
     for &path in paths {
         let out_eps = evaluate_single_path_f64(snapshot, Some(path), eps_in);
@@ -1009,7 +1191,7 @@ fn solve_bracketed_kkt(
     // Outer bisection on KKT shadow price lambda in [0, max_rate] so sum_p Delta_p(lambda) == total_f.
     let mut lo = 0.0_f64;
     let mut hi = max_rate;
-    let mut allocs: SmallVec<[f64; 24]> = SmallVec::from_elem(0.0, k);
+    let mut allocs: SmallVec<[f64; MAX_CANDIDATE_PATHS]> = SmallVec::from_elem(0.0, k);
     let mut iters: u32 = 0;
 
     for _ in 0..24u8 {
@@ -1042,7 +1224,7 @@ fn solve_bracketed_kkt(
         return None;
     }
 
-    let mut ranked: SmallVec<[(usize, f64); 24]> = allocs
+    let mut ranked: SmallVec<[(usize, f64); MAX_CANDIDATE_PATHS]> = allocs
         .iter()
         .copied()
         .enumerate()
@@ -1170,7 +1352,7 @@ fn solve_projected_frank_wolfe(
         }
     }
 
-    let mut alpha: SmallVec<[f64; 24]> = SmallVec::from_elem(0.0, k);
+    let mut alpha: SmallVec<[f64; MAX_CANDIDATE_PATHS]> = SmallVec::from_elem(0.0, k);
     if let Some(slot) = alpha.get_mut(best_idx) {
         *slot = 1.0;
     }
@@ -1181,7 +1363,7 @@ fn solve_projected_frank_wolfe(
     for iter in 0u32..32 {
         iters = iter.saturating_add(1);
         // Compute marginal gradient g_p = d F / d alpha_p at current allocation.
-        let mut grad: SmallVec<[f64; 24]> = SmallVec::with_capacity(k);
+        let mut grad: SmallVec<[f64; MAX_CANDIDATE_PATHS]> = SmallVec::with_capacity(k);
         for (p_idx, &path) in paths.iter().enumerate() {
             let cur_in = alpha.get(p_idx).copied().unwrap_or(0.0) * total_f;
             let rate = path_marginal_rate_f64(snapshot, path, cur_in, total_f);
@@ -1248,7 +1430,7 @@ fn solve_projected_frank_wolfe(
     }
 
     // Collect top-8 active paths.
-    let mut active: SmallVec<[(usize, f64); 24]> = alpha
+    let mut active: SmallVec<[(usize, f64); MAX_CANDIDATE_PATHS]> = alpha
         .iter()
         .copied()
         .enumerate()
@@ -1340,7 +1522,7 @@ fn evaluate_single_path_f64(
 }
 
 fn paths_are_edge_disjoint(paths: &[&CandidatePath]) -> bool {
-    let mut seen: SmallVec<[PoolId; 32]> = SmallVec::new();
+    let mut seen: SmallVec<[PoolId; MAX_CANDIDATE_POOLS]> = SmallVec::new();
     for &path in paths {
         for hop in &path.hops {
             if seen.contains(&hop.pool_id) {
@@ -1352,7 +1534,7 @@ fn paths_are_edge_disjoint(paths: &[&CandidatePath]) -> bool {
     true
 }
 
-fn intern_local_token(list: &mut SmallVec<[TokenId; 32]>, tid: TokenId) -> usize {
+fn intern_local_token(list: &mut SmallVec<[TokenId; 64]>, tid: TokenId) -> usize {
     list.iter().position(|&t| t == tid).unwrap_or_else(|| {
         let idx = list.len();
         list.push(tid);
@@ -1367,13 +1549,13 @@ fn compute_token_scales(
     pools: &[PoolId],
     src_local: usize,
     amount_in_f64: f64,
-) -> SmallVec<[f64; 32]> {
+) -> SmallVec<[f64; 64]> {
     let src_tid = local_tokens.get(src_local).copied();
     let src_meta = src_tid.and_then(|t| snapshot.token_meta(t));
     let src_hint = src_meta.map_or(0, |m| m.base_price_hint_e18);
     let src_dec = src_meta.map_or(18, |m| m.decimals);
 
-    let mut scales: SmallVec<[f64; 32]> = SmallVec::with_capacity(local_tokens.len());
+    let mut scales: SmallVec<[f64; 64]> = SmallVec::with_capacity(local_tokens.len());
     for (idx, &tid) in local_tokens.iter().enumerate() {
         if idx == src_local {
             scales.push(amount_in_f64.max(1.0));
@@ -1398,8 +1580,19 @@ fn compute_token_scales(
 }
 
 fn clmm_virtual_reserve_f64(clmm: &hpm_pool_state::ClmmSoA, row: usize, pos: usize) -> Option<f64> {
-    let q96_f64 = u128_to_f64(1u128 << 96);
-    let liq = u128_to_f64(*clmm.liquidity.get(row)?);
+    let flavor = clmm.flavor_at(row).unwrap_or(ClmmFlavor::UniV3Q96);
+    let q_f64 = if flavor == ClmmFlavor::EkuboQ128 {
+        u128_to_f64(1u128 << 64) * u128_to_f64(1u128 << 64)
+    } else {
+        u128_to_f64(1u128 << 96)
+    };
+    let active_liq = *clmm.liquidity.get(row)?;
+    let eff_liq = if flavor == ClmmFlavor::AmbientL {
+        active_liq.saturating_add(clmm.ambient_liq_at(row))
+    } else {
+        active_liq
+    };
+    let liq = u128_to_f64(eff_liq);
     if liq <= 0.0 {
         return None;
     }
@@ -1407,7 +1600,7 @@ fn clmm_virtual_reserve_f64(clmm: &hpm_pool_state::ClmmSoA, row: usize, pos: usi
     if !sqrt_p.is_finite() || sqrt_p <= 0.0 {
         return None;
     }
-    let p_sqrt = sqrt_p / q96_f64;
+    let p_sqrt = sqrt_p / q_f64;
     if !p_sqrt.is_finite() || p_sqrt <= 0.0 {
         return None;
     }
@@ -1415,6 +1608,10 @@ fn clmm_virtual_reserve_f64(clmm: &hpm_pool_state::ClmmSoA, row: usize, pos: usi
     (res.is_finite() && res > 0.0).then_some(res)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive 14-family PoolKindTag reserve scale lookup"
+)]
 fn pool_token_reserve_f64(
     snapshot: &PoolSnapshot,
     tag: PoolKindTag,
@@ -1490,6 +1687,60 @@ fn pool_token_reserve_f64(
                 None
             }
         }
+        PoolKindTag::CurveCrypto => snapshot
+            .curve_crypto
+            .coin_range
+            .get(row)
+            .and_then(|r| usize::try_from(r.start).ok()?.checked_add(pos))
+            .and_then(|idx| snapshot.curve_crypto.balances.get(idx))
+            .map(|v| u256_to_f64(v.to_u256())),
+        PoolKindTag::GyroElliptic => snapshot
+            .gyro
+            .token_range
+            .get(row)
+            .and_then(|r| usize::try_from(r.start).ok()?.checked_add(pos))
+            .and_then(|idx| snapshot.gyro.balances.get(idx))
+            .map(|v| u256_to_f64(v.to_u256())),
+        PoolKindTag::DiscreteBin => {
+            let range = *snapshot.discrete_bin.bin_page_range.get(row)?;
+            let (_, rx, ry) = snapshot.discrete_bin.bins.page(range)?;
+            let slice = if pos == 0 { rx } else { ry };
+            let sum: u128 = slice.iter().copied().fold(0u128, u128::saturating_add);
+            (sum > 0).then(|| u128_to_f64(sum))
+        }
+        PoolKindTag::ProactivePmm => {
+            let v = match pos {
+                0 => snapshot.proactive_pmm.reserve0.get(row),
+                1 => snapshot.proactive_pmm.reserve1.get(row),
+                2 => snapshot
+                    .proactive_pmm
+                    .woofi_second_base
+                    .get(row)?
+                    .as_ref()
+                    .map(|base| &base.reserve),
+                _ => None,
+            };
+            v.map(|x| u256_to_f64(x.to_u256())).filter(|&r| r > 0.0)
+        }
+        PoolKindTag::ShiftedCp => {
+            let real = if pos == 0 {
+                snapshot.shifted_cp.real_r0.get(row)
+            } else {
+                snapshot.shifted_cp.real_r1.get(row)
+            }
+            .map(|x| u256_to_f64(x.to_u256()))?;
+            if real > 0.0 {
+                Some(real)
+            } else {
+                let virt = if pos == 0 {
+                    snapshot.shifted_cp.virtual_r0.get(row)
+                } else {
+                    snapshot.shifted_cp.virtual_r1.get(row)
+                }
+                .map(|x| u256_to_f64(x.to_u256()))?;
+                (virt > 0.0).then_some(virt)
+            }
+        }
     }
 }
 
@@ -1525,10 +1776,36 @@ fn typical_token_reserve_f64(
     }
 }
 
+fn uses_native_shifted_math(snapshot: &PoolSnapshot, row: usize) -> bool {
+    matches!(
+        snapshot.shifted_cp.flavor.get(row),
+        Some(ShiftedFlavor::FluidDex | ShiftedFlavor::CarbonAsym)
+    )
+}
+
+fn shifted_output_caps(
+    table: &hpm_pool_state::ShiftedCpSoA,
+    row: usize,
+    real: [U256; 2],
+) -> Option<[f64; 2]> {
+    let caps = table.output_limits_at(row)?;
+    let cap = |reserve: U256, limit: U256| {
+        let available = reserve.saturating_sub(U256::ONE);
+        u256_to_f64(if limit.is_zero() {
+            available
+        } else {
+            available.min(limit)
+        })
+    };
+    let [r0, r1] = real;
+    let [c0, c1] = caps;
+    Some([cap(r0, c0), cap(r1, c1)])
+}
+
 /// Builds a pool's exact conic or piecewise-concave hypograph model from `PoolSnapshot`.
 #[expect(
     clippy::too_many_lines,
-    reason = "exhaustive 9-family PoolKindTag convex geometry dispatch"
+    reason = "exhaustive 14-family PoolKindTag convex geometry dispatch"
 )]
 fn build_pool_cone_model(
     snapshot: &PoolSnapshot,
@@ -1541,12 +1818,12 @@ fn build_pool_cone_model(
     let loc = snapshot.csr.locator(pid)?;
     let row = usize::try_from(loc.row_index).ok()?;
     let pool_toks = snapshot.csr.tokens_for_pool(pid)?;
-    if pool_toks.len() < 2 || pool_toks.len() > 4 {
+    if pool_toks.len() < 2 || pool_toks.len() > 8 {
         return None;
     }
 
-    let mut local_tokens: SmallVec<[usize; 4]> = SmallVec::with_capacity(pool_toks.len());
-    let mut token_ids: SmallVec<[TokenId; 4]> = SmallVec::with_capacity(pool_toks.len());
+    let mut local_tokens: SmallVec<[usize; 8]> = SmallVec::with_capacity(pool_toks.len());
+    let mut token_ids: SmallVec<[TokenId; 8]> = SmallVec::with_capacity(pool_toks.len());
     for &t in pool_toks {
         let lt = local_token_ids.iter().position(|&x| x == t)?;
         local_tokens.push(lt);
@@ -1555,14 +1832,36 @@ fn build_pool_cone_model(
 
     let cone = match loc.protocol_tag {
         PoolKindTag::UniV2 => {
-            let r0 = u128_to_f64(*snapshot.uni_v2.reserve0.get(row)?);
-            let r1 = u128_to_f64(*snapshot.uni_v2.reserve1.get(row)?);
-            let fee_bps = *snapshot.uni_v2.fee_bps.get(row)?;
-            if r0 <= 0.0 || r1 <= 0.0 || fee_bps >= 10_000 {
-                return None;
+            let is_twamm = snapshot.uni_v2.flavor_at(row) == Some(UniV2Flavor::FraxswapTwamm)
+                && snapshot.uni_v2.twamm_offsets_at(row) != (0, 0);
+            if is_twamm {
+                build_sampled_hypograph(
+                    snapshot,
+                    pid,
+                    &token_ids,
+                    &local_tokens,
+                    active_dirs,
+                    token_scales,
+                )?
+            } else {
+                let r0 = u128_to_f64(*snapshot.uni_v2.reserve0.get(row)?);
+                let r1 = u128_to_f64(*snapshot.uni_v2.reserve1.get(row)?);
+                let fee01 = snapshot.uni_v2.fee_ppm_01_at(row)?;
+                let fee10 = snapshot.uni_v2.fee_ppm_10_at(row)?;
+                if r0 <= 0.0 || r1 <= 0.0 || fee01 >= 1_000_000 || fee10 >= 1_000_000 {
+                    return None;
+                }
+                let gamma0 = f64::from(1_000_000u32.saturating_sub(fee01)) / 1_000_000.0;
+                let gamma1 = f64::from(1_000_000u32.saturating_sub(fee10)) / 1_000_000.0;
+                PoolConeSpec::ConstantProductSocp {
+                    r0,
+                    r1,
+                    cap_out0: r0,
+                    cap_out1: r1,
+                    gamma0,
+                    gamma1,
+                }
             }
-            let gamma = f64::from(10_000u32.saturating_sub(u32::from(fee_bps))) / 10_000.0;
-            PoolConeSpec::ConstantProductSocp { r0, r1, gamma }
         }
         PoolKindTag::AeroV2 => {
             let kind = *snapshot.aero_v2.curve_kind.get(row)?;
@@ -1578,7 +1877,14 @@ fn build_pool_cone_model(
                         return None;
                     }
                     let gamma = f64::from(1_000_000u32.saturating_sub(fee_ppm)) / 1_000_000.0;
-                    PoolConeSpec::ConstantProductSocp { r0, r1, gamma }
+                    PoolConeSpec::ConstantProductSocp {
+                        r0,
+                        r1,
+                        cap_out0: r0,
+                        cap_out1: r1,
+                        gamma0: gamma,
+                        gamma1: gamma,
+                    }
                 }
                 SolidlyCurveKind::Stable => build_sampled_hypograph(
                     snapshot,
@@ -1590,9 +1896,60 @@ fn build_pool_cone_model(
                 )?,
             }
         }
+        PoolKindTag::ShiftedCp if uses_native_shifted_math(snapshot, row) => {
+            build_sampled_hypograph(
+                snapshot,
+                pid,
+                &token_ids,
+                &local_tokens,
+                active_dirs,
+                token_scales,
+            )?
+        }
+        PoolKindTag::ShiftedCp => {
+            let real0 = snapshot.shifted_cp.real_r0.get(row)?.to_u256();
+            let real1 = snapshot.shifted_cp.real_r1.get(row)?.to_u256();
+            let [cap0, cap1] = shifted_output_caps(&snapshot.shifted_cp, row, [real0, real1])?;
+            let eff0 = u256_to_f64(real0)
+                + u256_to_f64(snapshot.shifted_cp.virtual_r0.get(row)?.to_u256());
+            let eff1 = u256_to_f64(real1)
+                + u256_to_f64(snapshot.shifted_cp.virtual_r1.get(row)?.to_u256());
+            let fee01 = *snapshot.shifted_cp.fee_ppm_01.get(row)?;
+            let fee10 = *snapshot.shifted_cp.fee_ppm_10.get(row)?;
+            if eff0 > 0.0
+                && eff1 > 0.0
+                && (cap0 > 0.0 || cap1 > 0.0)
+                && fee01 < 1_000_000
+                && fee10 < 1_000_000
+            {
+                let gamma0 = f64::from(1_000_000u32.saturating_sub(fee01)) / 1_000_000.0;
+                let gamma1 = f64::from(1_000_000u32.saturating_sub(fee10)) / 1_000_000.0;
+                PoolConeSpec::ConstantProductSocp {
+                    r0: eff0,
+                    r1: eff1,
+                    cap_out0: cap0,
+                    cap_out1: cap1,
+                    gamma0,
+                    gamma1,
+                }
+            } else {
+                build_sampled_hypograph(
+                    snapshot,
+                    pid,
+                    &token_ids,
+                    &local_tokens,
+                    active_dirs,
+                    token_scales,
+                )?
+            }
+        }
         PoolKindTag::Balancer => {
             let amp = *snapshot.balancer.amplification.get(row)?;
-            if amp == 0 {
+            let flavor = snapshot
+                .balancer
+                .flavor_at(row)
+                .unwrap_or(BalancerFlavor::Weighted);
+            if flavor == BalancerFlavor::Weighted && amp == 0 {
                 let range = *snapshot.balancer.token_range.get(row)?;
                 let start = usize::try_from(range.start).ok()?;
                 let len = usize::try_from(range.len).ok()?;
@@ -1643,17 +2000,63 @@ fn build_pool_cone_model(
             }
         }
         PoolKindTag::Erc4626 => {
-            build_erc4626_hypograph(snapshot, pid, row, &token_ids, active_dirs)?
+            if snapshot.erc4626.mode_at(row) == Some(WrapperMode::ConvexCurveBooster) {
+                build_sampled_hypograph(
+                    snapshot,
+                    pid,
+                    &token_ids,
+                    &local_tokens,
+                    active_dirs,
+                    token_scales,
+                )?
+            } else {
+                build_erc4626_hypograph(snapshot, pid, row, &token_ids, active_dirs)?
+            }
         }
-        PoolKindTag::UniV3 | PoolKindTag::AeroCl | PoolKindTag::UniV4 => build_clmm_hypograph(
-            snapshot,
-            pid,
-            loc.protocol_tag,
-            row,
-            &token_ids,
-            active_dirs,
-        )?,
-        PoolKindTag::CurveNg | PoolKindTag::Pendle => build_sampled_hypograph(
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl | PoolKindTag::UniV4 => {
+            let clmm = match loc.protocol_tag {
+                PoolKindTag::UniV3 => &snapshot.uni_v3,
+                PoolKindTag::AeroCl => &snapshot.aero_cl,
+                PoolKindTag::UniV4 => &snapshot.uni_v4.clmm,
+                _ => return None,
+            };
+            let flavor = clmm.flavor_at(row).unwrap_or(ClmmFlavor::UniV3Q96);
+            if flavor == ClmmFlavor::UniV3Q96 {
+                build_clmm_hypograph(
+                    snapshot,
+                    pid,
+                    loc.protocol_tag,
+                    row,
+                    &token_ids,
+                    active_dirs,
+                )
+                .or_else(|| {
+                    build_sampled_hypograph(
+                        snapshot,
+                        pid,
+                        &token_ids,
+                        &local_tokens,
+                        active_dirs,
+                        token_scales,
+                    )
+                })?
+            } else {
+                build_sampled_hypograph(
+                    snapshot,
+                    pid,
+                    &token_ids,
+                    &local_tokens,
+                    active_dirs,
+                    token_scales,
+                )?
+            }
+        }
+        PoolKindTag::CurveNg
+        | PoolKindTag::Pendle
+        | PoolKindTag::CurveCrypto
+        | PoolKindTag::GyroElliptic
+        | PoolKindTag::DiscreteBin
+        | PoolKindTag::ProactivePmm => build_sampled_hypograph(
             snapshot,
             pid,
             &token_ids,
@@ -1718,6 +2121,9 @@ fn build_erc4626_hypograph(
                 cuts: vec![(eff_rate, 0.0)],
             });
         } else if t_in == share && t_out == asset {
+            if snapshot.erc4626.mode_at(row) == Some(WrapperMode::OneWayMintOnly) {
+                continue;
+            }
             if matches!(
                 pause,
                 VaultPauseState::RedemptionsPaused | VaultPauseState::FullyPaused
@@ -1873,7 +2279,7 @@ fn build_sampled_hypograph(
 
         let mut cap = probe_cap;
         let mut valid_out = U256::ZERO;
-        for _ in 0..8u8 {
+        for _ in 0..16u8 {
             if cap.is_zero() {
                 break;
             }
@@ -1950,19 +2356,53 @@ fn estimate_pool_input_cap(
             let safe_cap = r.wrapping_shr(1).max(U256::from(1u64));
             Some(target.min(safe_cap))
         }
-        _ => Some(target),
+        PoolKindTag::CurveCrypto => {
+            let range = *snapshot.curve_crypto.coin_range.get(row)?;
+            let idx = usize::try_from(range.start).ok()?.checked_add(slot_in)?;
+            let bal = snapshot.curve_crypto.balances.get(idx)?.to_u256();
+            Some(target.min(bal))
+        }
+        PoolKindTag::GyroElliptic => {
+            let range = *snapshot.gyro.token_range.get(row)?;
+            let idx = usize::try_from(range.start).ok()?.checked_add(slot_in)?;
+            let bal = snapshot.gyro.balances.get(idx)?.to_u256();
+            Some(target.min(bal))
+        }
+        PoolKindTag::ShiftedCp if uses_native_shifted_math(snapshot, row) => Some(target),
+        PoolKindTag::ShiftedCp => {
+            let (real, virt) = if slot_in == 0 {
+                (
+                    snapshot.shifted_cp.real_r0.get(row)?.to_u256(),
+                    snapshot.shifted_cp.virtual_r0.get(row)?.to_u256(),
+                )
+            } else {
+                (
+                    snapshot.shifted_cp.real_r1.get(row)?.to_u256(),
+                    snapshot.shifted_cp.virtual_r1.get(row)?.to_u256(),
+                )
+            };
+            let cap = real.saturating_add(virt).max(U256::from(1u64));
+            Some(target.min(cap))
+        }
+        PoolKindTag::DiscreteBin
+        | PoolKindTag::ProactivePmm
+        | PoolKindTag::UniV2
+        | PoolKindTag::UniV3
+        | PoolKindTag::AeroCl
+        | PoolKindTag::UniV4
+        | PoolKindTag::Erc4626 => Some(target),
     }
 }
 
-/// Samples 8 logarithmically/uniformly spaced points in `(0, cap]` using exact `U256` quotes and
-/// returns supporting concave tangent cuts `(slope, intercept)` where `y <= slope * x + intercept`.
+/// Samples 8 log-dense points in `(0, cap]` using exact `U256` quotes and returns supporting
+/// concave tangent cuts `(slope, intercept)` where `y <= slope * x + intercept`.
 fn sample_concave_tangent_cuts(
     snapshot: &PoolSnapshot,
     hop: PathHop,
     cap: U256,
 ) -> Vec<(f64, f64)> {
-    const FRACS_NUM: [u64; 8] = [1, 5, 15, 30, 50, 70, 85, 100];
-    const FRACS_DEN: u64 = 100;
+    const FRACS_NUM: [u64; 8] = [2, 10, 30, 100, 250, 500, 750, 1_000];
+    const FRACS_DEN: u64 = 1_000;
 
     let mut pts: SmallVec<[(f64, f64); 10]> = SmallVec::new();
     pts.push((0.0, 0.0));
@@ -2023,6 +2463,44 @@ fn sample_concave_tangent_cuts(
     cuts
 }
 
+fn conic_token_scale(model: &ConicPoolModel, token_scales: &[f64], slot: usize) -> f64 {
+    model
+        .local_tokens
+        .get(slot)
+        .and_then(|&token| token_scales.get(token).copied())
+        .unwrap_or(1.0)
+        .max(1e-18)
+}
+
+fn collect_directed_flows(
+    model: &ConicPoolModel,
+    edges: &[HypographEdge],
+    sol_x: &[f64],
+    token_scales: &[f64],
+    edge_flows: &mut SmallVec<[DecomposedEdgeFlow; 128]>,
+) {
+    for (idx, edge) in edges.iter().enumerate() {
+        let (col_in, col_out) = model.direction_cols(idx);
+        let delta = sol_x.get(col_in).copied().unwrap_or_default();
+        let lambda = sol_x.get(col_out).copied().unwrap_or_default();
+        if delta > 1e-7
+            && lambda > 1e-7
+            && let (Some(&token_in), Some(&token_out)) = (
+                model.token_ids.get(edge.slot_in),
+                model.token_ids.get(edge.slot_out),
+            )
+        {
+            edge_flows.push((
+                model.pool_id,
+                token_in,
+                token_out,
+                delta * conic_token_scale(model, token_scales, edge.slot_in),
+                lambda * conic_token_scale(model, token_scales, edge.slot_out),
+            ));
+        }
+    }
+}
+
 /// Decomposes Clarabel's optimal per-pool trade vectors `(Delta_i*, Lambda_i*)` into concrete
 /// ordered simple paths from `subgraph.src` to `subgraph.dst`.
 #[expect(
@@ -2036,11 +2514,15 @@ fn decompose_pool_flows_to_paths(
     subgraph: &CandidateSubgraph,
     amount_in_f64: f64,
 ) -> SmallVec<[(CandidatePath, f64); 16]> {
-    let mut edge_flows: SmallVec<[DecomposedEdgeFlow; 64]> = SmallVec::new();
+    let mut edge_flows: SmallVec<[DecomposedEdgeFlow; 128]> = SmallVec::new();
     for model in models {
+        if let PoolConeSpec::DirectedHypograph { edges } = &model.cone {
+            collect_directed_flows(model, edges, sol_x, token_scales, &mut edge_flows);
+            continue;
+        }
         let n_i = model.local_tokens.len();
-        let mut inflows: SmallVec<[(usize, f64); 4]> = SmallVec::new();
-        let mut outflows: SmallVec<[(usize, f64); 4]> = SmallVec::new();
+        let mut inflows: SmallVec<[(usize, f64); 8]> = SmallVec::new();
+        let mut outflows: SmallVec<[(usize, f64); 8]> = SmallVec::new();
         for k in 0..n_i {
             let sk = model
                 .local_tokens
@@ -2088,11 +2570,12 @@ fn decompose_pool_flows_to_paths(
     // First match flows directly onto enumerated candidate paths in `subgraph.paths` (preserving
     // canonical path structure and extracting exact path bottlenecks without inventing cycles!).
     let mut results: SmallVec<[(CandidatePath, f64); 16]> = SmallVec::new();
-    let mut rem_in: SmallVec<[f64; 64]> = edge_flows.iter().map(|e| e.3).collect();
-    let mut rem_out: SmallVec<[f64; 64]> = edge_flows.iter().map(|e| e.4).collect();
+    let mut rem_in: SmallVec<[f64; 128]> = edge_flows.iter().map(|e| e.3).collect();
+    let mut rem_out: SmallVec<[f64; 128]> = edge_flows.iter().map(|e| e.4).collect();
 
     // Sort candidate paths shortest-first so direct 1-hop pools claim their exact flow first.
-    let mut path_order: SmallVec<[usize; 24]> = (0..subgraph.paths.len()).collect();
+    let mut path_order: SmallVec<[usize; MAX_CANDIDATE_PATHS]> =
+        (0..subgraph.paths.len()).collect();
     path_order.sort_by_key(|&idx| subgraph.paths.get(idx).map_or(usize::MAX, |p| p.hops.len()));
 
     for p_idx in path_order {
@@ -2172,4 +2655,140 @@ fn f64_to_u256_approx(val: f64) -> Option<U256> {
     let scaled = val / crate::num::TWO_POW_64;
     let hi = f64_to_u128_floor(scaled)?;
     Some(U256::from(hi).wrapping_shl(64))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{Address, B256};
+    use hpm_domain::{BlockRef, Chain};
+    use hpm_pool_state::{
+        AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolLocator,
+        PoolSnapshotHeader, RangeU32, TokenFlags, TokenMeta, U256Bytes,
+    };
+    use smallvec::smallvec;
+
+    use super::*;
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs a pinned three-coin Curve and unfunded feeder"
+    )]
+    fn curve_conic_output_is_independent_of_idle_direction() {
+        let (a, b, c) = (TokenId(0), TokenId(1), TokenId(2));
+        let curve = PoolId(0);
+        let unfunded = PoolId(1);
+        let tokens = [1, 2, 3].map(|i| TokenMeta {
+            address: AddressBytes::from(Address::repeat_byte(i)),
+            decimals: 18,
+            flags: TokenFlags::default(),
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 0,
+        });
+        let csr = PoolGraphCsr::build(
+            3,
+            &[&[a, b, c], &[a, c]],
+            vec![
+                PoolLocator {
+                    protocol_tag: PoolKindTag::CurveNg,
+                    flags: PoolFlags::default(),
+                    row_index: 0,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags: PoolFlags::default(),
+                    row_index: 0,
+                },
+            ],
+        )
+        .unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snapshot = PoolSnapshot::new(
+            PoolSnapshotHeader::from_block_ref(BlockRef {
+                chain: Chain::Base,
+                number: 1,
+                hash: B256::repeat_byte(1),
+                parent_hash: B256::ZERO,
+                state_root: B256::ZERO,
+                timestamp: 1,
+            }),
+            Vec::from(tokens),
+            csr,
+            bitmaps,
+        );
+        let table = &mut snapshot.curve_ng;
+        let wad = U256::from(10u64.pow(18));
+        table.pool_ids.push(curve);
+        table
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(4)));
+        table.coin_range.push(RangeU32 { start: 0, len: 3 });
+        table.balances = vec![U256Bytes::from(U256::from(100_000) * wad); 3];
+        table.stored_rates = vec![U256Bytes::from(wad); 3];
+        table.initial_a.push(5_000);
+        table.future_a.push(5_000);
+        table.initial_a_time.push(0);
+        table.future_a_time.push(0);
+        table.fee.push(4_000_000);
+        table.offpeg_fee_multiplier.push(0);
+        table.admin_fee.push(0);
+        let v2 = &mut snapshot.uni_v2;
+        v2.pool_ids.push(unfunded);
+        v2.addresses
+            .push(AddressBytes::from(Address::repeat_byte(5)));
+        v2.reserve0.push(0);
+        v2.reserve1.push(0);
+        v2.fee_bps.push(30);
+        v2.gas_overhead.push(0);
+        snapshot.validate_invariants().unwrap();
+
+        let direct = PathHop {
+            pool_id: curve,
+            token_in: a,
+            token_out: b,
+        };
+        let graph = CandidateSubgraph {
+            src: a,
+            dst: b,
+            pools: smallvec![curve, unfunded],
+            paths: smallvec![
+                CandidatePath {
+                    hops: smallvec![direct],
+                    heuristic_score: 1
+                },
+                CandidatePath {
+                    hops: smallvec![
+                        PathHop {
+                            pool_id: unfunded,
+                            token_in: a,
+                            token_out: c
+                        },
+                        PathHop {
+                            pool_id: curve,
+                            token_in: c,
+                            token_out: b
+                        },
+                    ],
+                    heuristic_score: 0,
+                },
+            ],
+            pools_scanned: 2,
+        };
+        let amount_in = U256::from(50_000) * wad;
+        let expected_out = quote_single_hop_readonly(&snapshot, direct, amount_in)
+            .unwrap()
+            .amount_out;
+        let solved = solve_clarabel_conic(
+            &snapshot,
+            &graph,
+            amount_in,
+            SolveBudget::DETERMINISTIC,
+            &mut RoutingScratchpad::new(),
+        )
+        .unwrap();
+        assert_eq!(solved.paths.len(), 1);
+        assert_eq!(solved.paths.first().unwrap().hops.as_slice(), &[direct]);
+        assert_eq!(solved.weights.as_slice(), &[SPLIT_WEIGHT_SCALE]);
+        assert!((solved.relaxed_objective_out / u256_to_f64(expected_out) - 1.0).abs() < 1e-5);
+    }
 }

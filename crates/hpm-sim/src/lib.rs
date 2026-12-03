@@ -8,9 +8,9 @@
 //! - [`db`]: Static-dispatch [`SimBackendDb`] uniting deterministic [`OfflineWitnessDb`] and
 //!   EIP-1898 block-hash-pinned [`ErpcForkDb`] with per-candidate [`revm::database::CacheDB`]
 //!   overlays.
-//! - [`chain_rules`]: Explicit closed-enum [`ChainSimulator`] for Ethereum Mainnet (Osaka/BPO2)
-//!   and Base Mainnet (Jovian/Azul/Beryl/Cobalt/Denim + Fjord L1 DA fee + Jovian operator fee),
-//!   failing closed with [`SimError::UnsupportedFork`] on unknown chain rules (`FC-08`).
+//! - [`chain_rules`]: Chain-specific [`ChainSimulator`] for Ethereum Mainnet, Base, Optimism,
+//!   and Arbitrum One. Base and Optimism share OP Stack fee execution. Arbitrum uses local EVM
+//!   execution with a pinned Nitro posting-fee estimate.
 //! - [`inspector`]: Static-dispatch [`HpmInspector`] recording call trees, emitted logs, Gnosis
 //!   Safe `ExecutionFromModuleFailure` silent module failures, and `SELFDESTRUCT` traces.
 //! - [`decode`]: Standard `Error(string)`, `Panic(uint256)`, `HpmPostConditionGuard` custom error,
@@ -42,11 +42,12 @@ pub mod inspector;
 pub mod pipeline;
 
 pub use chain_rules::{
-    BASE_AZUL_TIMESTAMP, BASE_BERYL_TIMESTAMP, BASE_COBALT_TIMESTAMP, BASE_FEE_VAULT,
-    BASE_JOVIAN_TIMESTAMP, BASE_L1_BLOCK_PREDEPLOY, BASE_L1_FEE_VAULT, BASE_OPERATOR_FEE_VAULT,
-    BaseL1FeeConfig, BaseSimContext, ChainSimulator, EnvelopeFeeInput, MAINNET_BPO1_TIMESTAMP,
-    MAINNET_BPO2_TIMESTAMP, MAINNET_OSAKA_TIMESTAMP, MainnetSimContext, SimulationBlockMode,
-    compute_base_operator_fee, encode_placeholder_eip1559_envelope, mainnet_blob_params_at,
+    ArbitrumSimContext, BASE_AZUL_TIMESTAMP, BASE_BERYL_TIMESTAMP, BASE_COBALT_TIMESTAMP,
+    BASE_FEE_VAULT, BASE_JOVIAN_TIMESTAMP, BASE_L1_BLOCK_PREDEPLOY, BASE_L1_FEE_VAULT,
+    BASE_OPERATOR_FEE_VAULT, BaseL1FeeConfig, BaseSimContext, ChainSimulator, EnvelopeFeeInput,
+    MAINNET_BPO1_TIMESTAMP, MAINNET_BPO2_TIMESTAMP, MAINNET_OSAKA_TIMESTAMP, MainnetSimContext,
+    SimulationBlockMode, compute_base_operator_fee, encode_placeholder_eip1559_envelope,
+    mainnet_blob_params_at,
 };
 pub use chain_rules::{
     BASE_DENIM_TIMESTAMP, base_evm_factory, is_supported_base_upgrade, resolve_base_spec,

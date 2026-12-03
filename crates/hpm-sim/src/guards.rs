@@ -83,11 +83,11 @@ pub struct BalanceReconciliationEntry {
     pub actual_net_in: U256,
 }
 
-/// Observed silent sub-call failure inside a `Multicall3` batch (including non-reverting ERC-20
-/// `transfer`/`transferFrom`/`approve` calls returning `false`).
+/// Observed mandatory sub-call failure or a non-reverting ERC-20
+/// `transfer`, `transferFrom` or `approve` call returning `false`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Multicall3SubcallFailure {
-    /// Zero-based index of the failing sub-call inside the `Multicall3` batch.
+    /// Zero-based index of the failing sub-call or committed call frame.
     pub call_index: usize,
     /// Target contract address of the failing sub-call.
     pub target: Address,

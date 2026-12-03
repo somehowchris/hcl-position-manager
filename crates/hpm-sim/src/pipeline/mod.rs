@@ -2,6 +2,8 @@
 //! without re-lowering (`SPEC-03 §3.1`, `FC-01`/`FC-02`/`FC-08`/`FC-10`).
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::ops::Range;
+
 mod certificate;
 mod execute;
 mod fc10_guard;
@@ -26,6 +28,7 @@ pub use request::{
 
 use alloy_sol_types::sol;
 use hpm_execution_ir::LoweredBundle;
+use hpm_rpc::{PinnedGasQuote, RollupDaModel};
 #[cfg(doc)]
 use revm::database::CacheDB;
 
@@ -110,13 +113,25 @@ sol! {
 #[derive(Clone, Debug)]
 pub struct Simulator {
     backend: SimBackendDb,
+    gas_quote: Option<PinnedGasQuote>,
 }
 
 impl Simulator {
     /// Creates a new [`Simulator`] backed by `backend` (`OfflineWitness` or `ErpcFork`).
     #[must_use]
     pub const fn new(backend: SimBackendDb) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            gas_quote: None,
+        }
+    }
+
+    /// Supplies a gas quote for an offline Nitro simulation or reuses a live batch's quote.
+    /// The quote must bind the same chain, height and hash as every candidate's state.
+    #[must_use]
+    pub const fn with_pinned_gas_quote(mut self, gas_quote: PinnedGasQuote) -> Self {
+        self.gas_quote = Some(gas_quote);
+        self
     }
 
     /// Borrows the underlying [`SimBackendDb`].
@@ -140,6 +155,62 @@ impl Simulator {
         bundle: &LoweredBundle,
         req: &SimulationRequest<'_>,
     ) -> Result<SimulationOutput, SimError> {
+        let output = self.simulate_on_overlay(bundle, req, None)?;
+        if output.report.certificate.is_some() {
+            self.backend.verify_canonical_before_certification()?;
+        }
+        Ok(output)
+    }
+
+    /// Runs each candidate in its own write overlay over the simulator's shared read cache.
+    ///
+    /// Results retain input order, including individual simulation errors. Live canonicality is
+    /// checked once at the end, before any result can be used.
+    ///
+    /// # Errors
+    ///
+    /// Returns a batch-level error if the shared pinned block fails canonicality verification.
+    pub fn simulate_candidates(
+        &self,
+        candidates: &[(&LoweredBundle, &SimulationRequest<'_>)],
+    ) -> Result<Vec<Result<SimulationOutput, SimError>>, SimError> {
+        self.simulate_candidates_with_tx_balance_ranges(
+            candidates.iter().map(|&(bundle, req)| (bundle, req, None)),
+        )
+    }
+
+    /// Simulates candidates and optionally measures tracked ERC-20 balances across a
+    /// contiguous range of sealed transactions, excluding any surrounding statements.
+    ///
+    /// # Errors
+    ///
+    /// Returns a batch-level error if the shared pinned block fails canonicality verification.
+    pub fn simulate_candidates_with_tx_balance_ranges<'a>(
+        &self,
+        candidates: impl IntoIterator<
+            Item = (
+                &'a LoweredBundle,
+                &'a SimulationRequest<'a>,
+                Option<&'a Range<usize>>,
+            ),
+        >,
+    ) -> Result<Vec<Result<SimulationOutput, SimError>>, SimError> {
+        let outputs: Vec<_> = candidates
+            .into_iter()
+            .map(|(bundle, req, range)| self.simulate_on_overlay(bundle, req, range))
+            .collect();
+        if !outputs.is_empty() {
+            self.backend.verify_canonical_before_certification()?;
+        }
+        Ok(outputs)
+    }
+
+    fn simulate_on_overlay(
+        &self,
+        bundle: &LoweredBundle,
+        req: &SimulationRequest<'_>,
+        balance_range: Option<&Range<usize>>,
+    ) -> Result<SimulationOutput, SimError> {
         // Step 1: Context pinning (including DB header binding & rejecting caller nonce overrides),
         // ExecutionId check (FC-01), Chain rules (FC-08), & Codehash/Proxy verification (FC-02).
         validate_bundle_context(bundle, req, &self.backend)?;
@@ -148,13 +219,35 @@ impl Simulator {
         } else {
             WitnessPinningStatus::Unpinned
         };
-        let chain_sim = ChainSimulator::for_header(
+        let mut chain_sim = ChainSimulator::for_header(
             req.header,
             req.block_mode,
             req.beneficiary,
             req.base_l1_fee_config.clone(),
         )?
         .with_prevrandao(req.prevrandao);
+
+        if let ChainSimulator::ArbitrumOne(ctx) = &mut chain_sim {
+            let quote = match (&self.gas_quote, &self.backend) {
+                (Some(quote), _) => *quote,
+                (None, SimBackendDb::ErpcFork(db)) => db.pinned_gas_quote()?,
+                (None, SimBackendDb::OfflineWitness(_)) => {
+                    return Err(SimError::ContextMismatch(
+                        "offline Arbitrum simulation requires a pinned Nitro gas quote".to_owned(),
+                    ));
+                }
+            };
+            if quote.chain != req.header.chain
+                || quote.block_number != req.header.block_number
+                || quote.block_hash != req.header.block_hash
+                || !matches!(quote.da_model, RollupDaModel::ArbitrumNitro { .. })
+            {
+                return Err(SimError::ContextMismatch(
+                    "Nitro gas quote does not match the pinned simulation block".to_owned(),
+                ));
+            }
+            ctx.da_model = Some(quote.da_model);
+        }
 
         let mut overlay = self.backend.into_candidate_overlay();
         let prestate = verify_pre_state_contracts(&chain_sim, &overlay, bundle, req)?;
@@ -172,6 +265,7 @@ impl Simulator {
             bundle,
             &concrete_calls,
             req.max_call_frames,
+            balance_range.map(|range| (range, req.tracked_balances.as_slice())),
         )?;
 
         // Step 4-7: Post-state diffing (including auto-discovery of EVERY custody ERC-20 token
@@ -189,7 +283,7 @@ impl Simulator {
             &mut pre.erc20,
             &mut post.erc20,
         );
-        let output = assemble_simulation_output(
+        assemble_simulation_output(
             AssembleContext {
                 bundle,
                 req,
@@ -203,13 +297,6 @@ impl Simulator {
             },
             executed,
             prestate,
-        )?;
-
-        // M15: Before issuing ANY live `ErpcForkDb` SimulationCertificate, live-revalidate that the
-        // pinned block header is STILL canonical on upstream RPC (even on 100% cache hits!).
-        if output.report.certificate.is_some() {
-            self.backend.verify_canonical_before_certification()?;
-        }
-        Ok(output)
+        )
     }
 }

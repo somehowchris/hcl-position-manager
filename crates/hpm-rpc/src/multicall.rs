@@ -21,6 +21,14 @@ pub const MAX_MULTICALL_BATCH_SIZE: usize = 250;
 /// Maximum aggregate calldata bytes packed into a single `Multicall3.aggregate3` RPC request.
 pub const MAX_MULTICALL_CALLDATA_BYTES: usize = 128 * 1024;
 
+/// Fixed ABI outer overhead of `aggregate3(Call3[])`: 4-byte selector + 32-byte array offset +
+/// 32-byte array length.
+const AGGREGATE3_HEADER_BYTES: usize = 68;
+
+/// Fixed ABI per-element overhead of a `Call3` tuple: 32-byte element offset + 32-byte `target` +
+/// 32-byte `allowFailure` + 32-byte `callData` offset + 32-byte `callData` length.
+const CALL3_OVERHEAD_BYTES: usize = 160;
+
 sol! {
     /// Canonical `Multicall3.Call3` tuple.
     struct Call3 {
@@ -77,6 +85,29 @@ pub struct MulticallRequest {
     pub failure_policy: MulticallFailurePolicy,
 }
 
+impl MulticallRequest {
+    /// Constructs a [`MulticallRequest`] with `allowFailure = true` so individual sub-call
+    /// reverts do not abort sibling calls in heterogeneous multi-protocol batches.
+    #[must_use]
+    pub const fn allow_failure(target: Address, call_data: Bytes) -> Self {
+        Self {
+            target,
+            call_data,
+            failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+        }
+    }
+
+    /// Constructs a [`MulticallRequest`] with `allowFailure = false` so a revert aborts the batch.
+    #[must_use]
+    pub const fn revert_on_failure(target: Address, call_data: Bytes) -> Self {
+        Self {
+            target,
+            call_data,
+            failure_policy: MulticallFailurePolicy::RevertOnFailure,
+        }
+    }
+}
+
 /// Decoded per-call outcome from `Multicall3.aggregate3`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MulticallResult {
@@ -86,8 +117,24 @@ pub struct MulticallResult {
     pub return_data: Bytes,
 }
 
-/// Partitions `calls` into sub-batches respecting both [`MAX_MULTICALL_BATCH_SIZE`] (`250`) and
-/// [`MAX_MULTICALL_CALLDATA_BYTES`] (`128 KiB`) without cloning any calldata buffers.
+const fn call3_abi_wire_bytes(call_data_len: usize) -> usize {
+    let padded_data = call_data_len.div_ceil(32).saturating_mul(32);
+    CALL3_OVERHEAD_BYTES.saturating_add(padded_data)
+}
+
+/// Computes the exact ABI-encoded calldata byte length produced by [`encode_aggregate3_call`] for
+/// `calls` without allocating.
+#[must_use]
+pub fn estimated_aggregate3_calldata_bytes(calls: &[MulticallRequest]) -> usize {
+    calls.iter().fold(AGGREGATE3_HEADER_BYTES, |acc, call| {
+        acc.saturating_add(call3_abi_wire_bytes(call.call_data.len()))
+    })
+}
+
+/// Partitions `calls` into size-bounded sub-batches without cloning calldata buffers.
+///
+/// Each batch respects both [`MAX_MULTICALL_BATCH_SIZE`] (`250`) and
+/// [`MAX_MULTICALL_CALLDATA_BYTES`] (`128 KiB`, counting full `aggregate3` ABI wire overhead).
 #[must_use]
 pub fn partition_multicall_batches(calls: &[MulticallRequest]) -> Vec<&[MulticallRequest]> {
     partition_with_suffix(calls, &[])
@@ -99,7 +146,7 @@ pub(crate) fn partition_with_suffix<'a>(
 ) -> Vec<&'a [MulticallRequest]> {
     let mut batches = Vec::new();
     let mut start: usize = 0;
-    let reserved_bytes = suffix.iter().map(|call| call.call_data.len()).sum();
+    let reserved_bytes = estimated_aggregate3_calldata_bytes(suffix);
 
     while start < calls.len() {
         let mut end = start;
@@ -110,12 +157,14 @@ pub(crate) fn partition_with_suffix<'a>(
             if count.saturating_add(suffix.len()) >= MAX_MULTICALL_BATCH_SIZE && count > 0 {
                 break;
             }
-            let call_len = calls.get(end).map_or(0, |c| c.call_data.len());
+            let call_wire_len = calls
+                .get(end)
+                .map_or(0, |c| call3_abi_wire_bytes(c.call_data.len()));
             // Always admit at least 1 call even if a single call exceeds the soft byte cap.
-            if count > 0 && bytes_acc.saturating_add(call_len) > MAX_MULTICALL_CALLDATA_BYTES {
+            if count > 0 && bytes_acc.saturating_add(call_wire_len) > MAX_MULTICALL_CALLDATA_BYTES {
                 break;
             }
-            bytes_acc = bytes_acc.saturating_add(call_len);
+            bytes_acc = bytes_acc.saturating_add(call_wire_len);
             end = end.saturating_add(1);
         }
 
@@ -141,7 +190,7 @@ pub(crate) fn encode_with_suffix(calls: &[MulticallRequest], suffix: &[Multicall
         .map(|req| Call3 {
             target: req.target,
             allowFailure: req.failure_policy == MulticallFailurePolicy::AllowIndividualFailure,
-            callData: req.call_data.clone().into(),
+            callData: Bytes::clone(&req.call_data).into(),
         })
         .collect();
     Bytes::from(
@@ -248,7 +297,7 @@ pub fn decode_aggregate3_output(
         .into_iter()
         .map(|r| MulticallResult {
             succeeded: r.success,
-            return_data: Bytes::from(r.returnData.to_vec()),
+            return_data: r.returnData.0,
         })
         .collect())
 }

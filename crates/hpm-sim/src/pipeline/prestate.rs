@@ -736,6 +736,19 @@ fn verify_remaining_bundle_pins(
                     address: addr,
                     detail: e.to_string(),
                 })?;
+            if req.registry_enforcement == RegistryEnforcement::RequireManifestForCertification
+                && let Some(entry) = registry.get_by_address(chain_id, addr)
+                && entry.codehash != expected_hash
+            {
+                return Err(SimError::VerificationFailed {
+                    code: DiagCode::E3031,
+                    address: addr,
+                    detail: format!(
+                        "bundle codehash pin {expected_hash:#x} for manifest contract '{}' ({addr}) disagrees with manifest codehash {:#x}",
+                        entry.id, entry.codehash
+                    ),
+                });
+            }
         }
         let spec = ContractVerificationSpec {
             address: addr,

@@ -21,6 +21,7 @@ members = [
     "crates/hpm-exec",
     "crates/hpm-runtime",
     "crates/hpm-api",
+    "crates/hpm-wasm",
     "crates/hpm-fork-proofs",
     # CLI, SDK examples & automation
     "bins/hpm-cli",
@@ -128,6 +129,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "jso
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "std", "termios"] }
+wasm-bindgen = "=0.2.130"
 
 # === Testing & Benchmarks ===
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
@@ -225,3 +227,11 @@ debug = false
 
 [profile.bench]
 debug = true
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

@@ -572,6 +572,56 @@
           "short": null
         },
         {
+          "defaults": [
+            "5"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Maximum number of route finalists to validate (1–16)",
+          "id": "finalists",
+          "long": "--finalists",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Deployed private Multicall3 executor, Weiroll VM, or Makina executor",
+          "id": "executor",
+          "long": "--executor",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "JSON file containing the active Makina root, instruction metadata, and Merkle proof",
+          "id": "makina_context",
+          "long": "--makina-context",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Verified pure subtraction contract for piping balance-delta outputs into VM swaps",
+          "id": "delta_math",
+          "long": "--delta-math",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
           "defaults": [],
           "env": null,
           "global": false,
@@ -674,7 +724,7 @@
           "defaults": [],
           "env": null,
           "global": false,
-          "help": "Optional explicit RPC URL used for live REVM verification of `--compare-1inch`",
+          "help": "Optional explicit RPC URL for pinned swap hydration and live REVM verification",
           "id": "rpc_url",
           "long": "--rpc-url",
           "positional": false,
@@ -735,6 +785,56 @@
           "help": "Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`)",
           "id": "backend",
           "long": "--backend",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [
+            "5"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Maximum number of route finalists to validate (1–16)",
+          "id": "finalists",
+          "long": "--finalists",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Deployed private Multicall3 executor, Weiroll VM, or Makina executor",
+          "id": "executor",
+          "long": "--executor",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "JSON file containing the active Makina root, instruction metadata, and Merkle proof",
+          "id": "makina_context",
+          "long": "--makina-context",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Verified pure subtraction contract for piping balance-delta outputs into VM swaps",
+          "id": "delta_math",
+          "long": "--delta-math",
           "positional": false,
           "possible_values": [],
           "required": false,
@@ -947,6 +1047,56 @@
           "help": "Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`)",
           "id": "backend",
           "long": "--backend",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [
+            "5"
+          ],
+          "env": null,
+          "global": false,
+          "help": "Maximum number of route finalists to validate (1–16)",
+          "id": "finalists",
+          "long": "--finalists",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Deployed private Multicall3 executor, Weiroll VM, or Makina executor",
+          "id": "executor",
+          "long": "--executor",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "JSON file containing the active Makina root, instruction metadata, and Merkle proof",
+          "id": "makina_context",
+          "long": "--makina-context",
+          "positional": false,
+          "possible_values": [],
+          "required": false,
+          "short": null
+        },
+        {
+          "defaults": [],
+          "env": null,
+          "global": false,
+          "help": "Verified pure subtraction contract for piping balance-delta outputs into VM swaps",
+          "id": "delta_math",
+          "long": "--delta-math",
           "positional": false,
           "possible_values": [],
           "required": false,

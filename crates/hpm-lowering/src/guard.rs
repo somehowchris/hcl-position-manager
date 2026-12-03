@@ -122,6 +122,48 @@ sol! {
         DebtTokenCapCheck[] debtTokenCaps;
     }
 
+    /// Spend cap relative to this caller's in-transaction snapshot.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct SnapshotMaxSpendCheck {
+        address token;
+        address account;
+        uint256 maxSpend;
+    }
+
+    /// Balance delta relative to this caller's in-transaction snapshot.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct SnapshotBalanceDeltaCheck {
+        address token;
+        address account;
+        uint256 minIncrease;
+        uint256 maxDecrease;
+    }
+
+    /// Complete postconditions checked against batch-start snapshots.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct SnapshotPostConditionBundle {
+        uint256 deadline;
+        CodehashCheck[] codeChecks;
+        BeaconCodehashCheck[] beaconChecks;
+        DiamondFacetCheck[] diamondChecks;
+        BalanceFloorCheck[] balanceFloors;
+        SnapshotMaxSpendCheck[] snapshotMaxSpends;
+        SnapshotBalanceDeltaCheck[] snapshotBalanceDeltas;
+        ZeroAllowanceCheck[] zeroAllowances;
+        AaveHealthCheck[] aaveHealthChecks;
+        CompoundLiquidityCheck[] compoundLiquidityChecks;
+        DebtTokenCapCheck[] debtTokenCaps;
+    }
+
+    /// Captures balances under the caller's transient-storage namespace.
+    function snapshotBalances(address account, address[] tokens) external;
+
+    /// Asserts a balance delta against a previous capture in this transaction.
+    function assertSnapshotBalanceDeltas(SnapshotBalanceDeltaCheck[] checks) external view;
+
+    /// Asserts full postconditions against this caller's captured balances.
+    function assertSnapshotPostConditions(SnapshotPostConditionBundle bundle) external view;
+
     /// `HpmPostConditionGuard.assertDeadline(uint256)`
     function assertDeadline(uint256 deadline) external view;
 
@@ -155,8 +197,9 @@ sol! {
     function assertPostConditions(PostConditionBundle bundle) external view;
 }
 
-/// Complete allowlist of the 8 real `HpmPostConditionGuard.sol` view entrypoints (`FC-10`).
-pub const ALLOWLISTED_GUARD_SELECTORS: [[u8; 4]; 8] = [
+/// Allowlist of supported `HpmPostConditionGuard.sol` view entrypoints (`FC-10`).
+pub const ALLOWLISTED_GUARD_SELECTORS: [[u8; 4]; 9] = [
+    assertSnapshotPostConditionsCall::SELECTOR,
     assertPostConditionsCall::SELECTOR,
     assertDeadlineCall::SELECTOR,
     assertCodehashesCall::SELECTOR,
@@ -167,12 +210,13 @@ pub const ALLOWLISTED_GUARD_SELECTORS: [[u8; 4]; 8] = [
     assertLendingInvariantsCall::SELECTOR,
 ];
 
-/// Returns `true` iff `selector` is one of the 8 allowlisted `HpmPostConditionGuard` entrypoints.
+/// Returns `true` iff `selector` is one of the allowlisted `HpmPostConditionGuard` entrypoints.
 #[must_use]
 pub const fn is_allowlisted_guard_selector(selector: [u8; 4]) -> bool {
     matches!(
         selector,
         assertPostConditionsCall::SELECTOR
+            | assertSnapshotPostConditionsCall::SELECTOR
             | assertDeadlineCall::SELECTOR
             | assertCodehashesCall::SELECTOR
             | assertBalanceFloorsCall::SELECTOR
@@ -407,6 +451,7 @@ pub fn decode_and_verify_guard_details(
 
     match selector {
         assertPostConditionsCall::SELECTOR => decode_assert_post_conditions(calldata),
+        assertSnapshotPostConditionsCall::SELECTOR => decode_snapshot_post_conditions(calldata),
         assertDeadlineCall::SELECTOR => decode_assert_deadline(calldata),
         assertCodehashesCall::SELECTOR => decode_assert_codehashes(calldata),
         assertBalanceFloorsCall::SELECTOR => decode_balance_floors(calldata),
@@ -428,7 +473,58 @@ fn decode_assert_post_conditions(calldata: &[u8]) -> Result<DecodedGuardDetails,
             detail: format!("invalid assertPostConditions ABI calldata: {err}"),
         }
     })?;
+    decode_post_condition_bundle(call.bundle, assertPostConditionsCall::SELECTOR, 0)
+}
+
+fn decode_snapshot_post_conditions(calldata: &[u8]) -> Result<DecodedGuardDetails, LoweringError> {
+    let call = assertSnapshotPostConditionsCall::abi_decode_validate(calldata).map_err(|err| {
+        LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: format!("invalid assertSnapshotPostConditions ABI calldata: {err}"),
+        }
+    })?;
     let b = call.bundle;
+    if b.snapshotMaxSpends
+        .iter()
+        .any(|c| c.account.is_zero() || c.maxSpend == U256::MAX)
+        || b.snapshotBalanceDeltas.iter().any(|c| {
+            c.account.is_zero()
+                || (!c.minIncrease.is_zero() && !c.maxDecrease.is_zero())
+                || c.maxDecrease == U256::MAX
+        })
+    {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: "invalid snapshot-based spend or balance delta check".to_owned(),
+        });
+    }
+    let snapshot_checks = b
+        .snapshotMaxSpends
+        .len()
+        .saturating_add(b.snapshotBalanceDeltas.len());
+    decode_post_condition_bundle(
+        PostConditionBundle {
+            deadline: b.deadline,
+            codeChecks: b.codeChecks,
+            beaconChecks: b.beaconChecks,
+            diamondChecks: b.diamondChecks,
+            balanceFloors: b.balanceFloors,
+            zeroAllowances: b.zeroAllowances,
+            aaveHealthChecks: b.aaveHealthChecks,
+            compoundLiquidityChecks: b.compoundLiquidityChecks,
+            debtTokenCaps: b.debtTokenCaps,
+            ..PostConditionBundle::default()
+        },
+        assertSnapshotPostConditionsCall::SELECTOR,
+        snapshot_checks,
+    )
+}
+
+fn decode_post_condition_bundle(
+    b: PostConditionBundle,
+    selector: [u8; 4],
+    snapshot_checks: usize,
+) -> Result<DecodedGuardDetails, LoweringError> {
     if b.deadline.is_zero() {
         return Err(LoweringError::MissingMandatoryPostConditionGuard {
             code: DiagCode::E5001,
@@ -450,6 +546,7 @@ fn decode_assert_post_conditions(calldata: &[u8]) -> Result<DecodedGuardDetails,
         b.balanceFloors.len(),
         b.maxSpends.len(),
         b.balanceDeltas.len(),
+        snapshot_checks,
     ])?;
     let health_checks = checked_count_sum(&[
         b.aaveHealthChecks.len(),
@@ -465,7 +562,7 @@ fn decode_assert_post_conditions(calldata: &[u8]) -> Result<DecodedGuardDetails,
         .map_err(|_| LoweringError::InvalidCallSpec("zeroAllowances count overflow".to_owned()))?;
 
     let summary = DecodedGuardChecks {
-        selector: assertPostConditionsCall::SELECTOR,
+        selector,
         min_output_checks,
         health_checks,
         codehash_pins,

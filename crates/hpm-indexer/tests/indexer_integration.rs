@@ -18,6 +18,8 @@
     reason = "end-to-end loopback JSON-RPC integration test fixtures"
 )]
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1756,8 +1758,18 @@ async fn live_multicall3_hydration_covers_all_9_pool_families_ticks_and_registry
     assert_eq!(v4_ticks, &[10]);
     assert_eq!(v4_nets, &[555]);
 
-    // Verify Roaring bitmaps: all 9 protocol partitions non-empty, denied UniV4 excluded from hook_safe!
-    for tag in PoolKindTag::ALL {
+    // Verify Roaring bitmaps: all 9 seeded protocol partitions non-empty, denied UniV4 excluded from hook_safe!
+    for tag in [
+        PoolKindTag::UniV2,
+        PoolKindTag::AeroV2,
+        PoolKindTag::UniV3,
+        PoolKindTag::AeroCl,
+        PoolKindTag::UniV4,
+        PoolKindTag::CurveNg,
+        PoolKindTag::Balancer,
+        PoolKindTag::Pendle,
+        PoolKindTag::Erc4626,
+    ] {
         assert!(
             !snap
                 .bitmaps
@@ -5325,6 +5337,7 @@ async fn m8_interrupted_sync_and_crash_ahead_of_snapshot_reconciles_without_pare
         curve_ng_deltas: Vec::new(),
         balancer_deltas: Vec::new(),
         pendle_deltas: Vec::new(),
+        extended_pool_deltas: Vec::new(),
         structural_swap: None,
     };
     let delta_1003 = ReversibleBlockDelta {
@@ -5801,6 +5814,25 @@ async fn m10_delta_sync_refreshes_curve_balancer_pendle_erc4626_reversibly_and_f
         m.set_call_ok(
             bh,
             bal_v3_vault,
+            balancer_ext::getHooksConfigCall { pool: p_bal_v3 }.abi_encode(),
+            (
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Address::ZERO,
+            )
+                .abi_encode(),
+        );
+        m.set_call_ok(
+            bh,
+            bal_v3_vault,
             balancer_ext::getPoolTokenInfoCall { pool: p_bal_v3 }.abi_encode(),
             balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
                 &balancer_ext::getPoolTokenInfoReturn {
@@ -5887,6 +5919,9 @@ async fn m10_delta_sync_refreshes_curve_balancer_pendle_erc4626_reversibly_and_f
         );
 
         // 5. ERC-4626 (yield accrual / direct donation changes totalAssets & balanceOf with ZERO logs!)
+        for (calldata, output) in support::vault_previews(6, 6, [0, 0]) {
+            m.set_call_ok(bh, vault, calldata, output);
+        }
         m.set_call_ok(
             bh,
             vault,
@@ -7213,6 +7248,25 @@ async fn m14_m16_m17_pendle_directional_quote_balancer_v2_v3_and_erc4626_zero_ma
     mock.set_call_ok(
         bh,
         bal_v3_vault,
+        balancer_ext::getHooksConfigCall { pool: p_bal_v3 }.abi_encode(),
+        (
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Address::ZERO,
+        )
+            .abi_encode(),
+    );
+    mock.set_call_ok(
+        bh,
+        bal_v3_vault,
         balancer_ext::getPoolTokenInfoCall { pool: p_bal_v3 }.abi_encode(),
         balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
             &balancer_ext::getPoolTokenInfoReturn {
@@ -7927,6 +7981,25 @@ async fn r2_m5_balancer_v3_failed_rates_erc4626_failed_balance_and_pendle_reserv
     mock.set_call_ok(
         b1000.hash,
         bal_v3_vault,
+        balancer_ext::getHooksConfigCall { pool: p_bal_v3_bad }.abi_encode(),
+        (
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Address::ZERO,
+        )
+            .abi_encode(),
+    );
+    mock.set_call_ok(
+        b1000.hash,
+        bal_v3_vault,
         balancer_ext::getPoolTokenInfoCall { pool: p_bal_v3_bad }.abi_encode(),
         balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
             &balancer_ext::getPoolTokenInfoReturn {
@@ -8063,6 +8136,28 @@ async fn r2_m5_balancer_v3_failed_rates_erc4626_failed_balance_and_pendle_reserv
     // 5. Live Balancer V3 pool (valid at 1000, `getPoolTokenRates` reverts at 1001_a) AND
     //    rate-bearing Balancer V2 pool (non-decimal scaling `1.05e18` at 1000, reverts at 1001_a).
     for bh in [b1000.hash, b1001_a.hash] {
+        mock.set_call_ok(
+            bh,
+            bal_v3_vault,
+            balancer_ext::getHooksConfigCall {
+                pool: p_bal_v3_live,
+            }
+            .abi_encode(),
+            (
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Address::ZERO,
+            )
+                .abi_encode(),
+        );
         mock.set_call_ok(
             bh,
             bal_v3_vault,
@@ -10910,6 +11005,7 @@ fn w7_reset_chain_state_for_rehydrate_clears_journal_and_discovery_cleanly_acros
                 curve_ng_deltas: Vec::new(),
                 balancer_deltas: Vec::new(),
                 pendle_deltas: Vec::new(),
+                extended_pool_deltas: Vec::new(),
                 structural_swap: None,
             };
             store
@@ -11124,6 +11220,7 @@ fn w7b_open_resetting_chain_recovers_from_journal_integrity_mismatch_and_unlinks
                 curve_ng_deltas: Vec::new(),
                 balancer_deltas: Vec::new(),
                 pendle_deltas: Vec::new(),
+                extended_pool_deltas: Vec::new(),
                 structural_swap: None,
             };
             store
@@ -11328,6 +11425,7 @@ fn w7c_open_purges_orphaned_journal_and_discovery_state_after_interrupted_reset(
                 curve_ng_deltas: Vec::new(),
                 balancer_deltas: Vec::new(),
                 pendle_deltas: Vec::new(),
+                extended_pool_deltas: Vec::new(),
                 structural_swap: None,
             };
             store

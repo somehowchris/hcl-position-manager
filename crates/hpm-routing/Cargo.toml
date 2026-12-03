@@ -30,7 +30,7 @@ hpm-pool-state.workspace = true
 hpm-protocols.workspace = true
 roaring.workspace = true
 serde.workspace = true
-smallvec.workspace = true
+smallvec = { workspace = true, features = ["const_generics"] }
 thiserror.workspace = true
 
 [dev-dependencies]

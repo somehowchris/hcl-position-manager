@@ -1545,7 +1545,13 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   {!verdict.isHazardSlab && hasPanorama && !verifiedPayloadPanel && (
                     <div
                       data-testid="certificate-expiry-box"
-                      className="review-chamber-expiry"
+                      className={`review-chamber-expiry ${
+                        isExpired && ttlVisible
+                          ? "border-t border-garnet-ink pt-2.5"
+                          : isExpiringSoon
+                            ? "border-t border-saffron-ink pt-2.5"
+                            : ""
+                      }`.trim()}
                     >
                       <div className="review-chamber-pill">
                         <StatusGlyph state={railStatus.state} size={12} decorative />
@@ -1734,11 +1740,6 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                           className="review-desktop-export review-card-cta w-full min-h-11 type-body-sm"
                         >
                           <span className="truncate">{isVerifying ? t("review.export.verifying") : t("review.signAction")}</span>
-                          <span className="review-card-cta-icon" aria-hidden="true">
-                            <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
-                              <path d="M3 8.25L13 3L9.5 13L7.5 8.75L3 8.25Z" fill="currentColor" />
-                            </svg>
-                          </span>
                         </button>
                       </div>
                     ) : (
@@ -2380,7 +2381,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                           </span>
                           <span
                             data-testid="active-basis-badge"
-                            className="rounded-full border border-rule bg-well px-2 py-0.5 type-caption text-ink-2"
+                            className="rounded bg-well px-1.5 py-0.5 type-caption text-ink-2"
                           >
                             {activeBasisLabel}
                           </span>

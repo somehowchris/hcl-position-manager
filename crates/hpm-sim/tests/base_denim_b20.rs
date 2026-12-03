@@ -145,9 +145,7 @@ fn denim_context() -> TestResult<BaseSimContext> {
     .map_err(|e| format!("Denim header must resolve: {e}"))?;
     match chain_sim {
         ChainSimulator::BaseMainnet(ctx) => Ok(ctx.with_prevrandao(B256::repeat_byte(0xD3))),
-        ChainSimulator::EthereumMainnet(_) => {
-            Err("a Base header built a Mainnet context".to_owned())
-        }
+        _ => Err("a Base header built a Mainnet context".to_owned()),
     }
 }
 

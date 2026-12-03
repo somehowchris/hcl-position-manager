@@ -409,12 +409,7 @@ fn bench_routing(c: &mut Criterion) {
         seeds.push(fs);
     }
 
-    let gas_ctx = GasContext {
-        gas_price_wei: 50_000_000, // 0.05 gwei Base L2
-        l1_base_fee_wei: Some(2_000_000_000),
-        base_currency: usdc_asset,
-        output_token_id: TokenId(1),
-    };
+    let gas_ctx = GasContext::new(50_000_000, Some(2_000_000_000), usdc_asset, TokenId(1));
 
     // No deadline and no binding cap, as the former `None` deadline.
     let clock = SolveClock::default();

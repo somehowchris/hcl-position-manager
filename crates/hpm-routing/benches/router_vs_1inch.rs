@@ -751,6 +751,7 @@ fn make_route_request(
         gas_price_wei,
         l1_base_fee_wei,
         exclude_protocols: ProtocolMask::NONE,
+        exclude_protocol_ids: hpm_domain::ProtocolIdMask::NONE,
         budget: SolveBudget::WallClock {
             ms: solve_budget_ms,
         },
@@ -1403,6 +1404,11 @@ fn format_venue_tag(tag: PoolKindTag, pool_id: PoolId) -> String {
         PoolKindTag::CurveNg => "CurveNg",
         PoolKindTag::Pendle => "Pendle",
         PoolKindTag::Erc4626 => "ERC4626",
+        PoolKindTag::CurveCrypto => "CurveCrypto",
+        PoolKindTag::GyroElliptic => "GyroElliptic",
+        PoolKindTag::DiscreteBin => "DiscreteBin",
+        PoolKindTag::ProactivePmm => "ProactivePmm",
+        PoolKindTag::ShiftedCp => "ShiftedCp",
     };
     format!("{name}#{}", pool_id.0)
 }
@@ -1429,12 +1435,12 @@ fn run_full_deterministic_comparison(
     let mut all_revm_parity_pass = true;
     let mut e4021_verified = false;
 
-    let base_gas_ctx = GasContext {
-        gas_price_wei: BASE_GAS_PRICE_WEI,
-        l1_base_fee_wei: Some(BASE_L1_DA_FEE_WEI),
-        base_currency: fixture.usdc_asset,
-        output_token_id: TokenId(0), // WETH
-    };
+    let base_gas_ctx = GasContext::new(
+        BASE_GAS_PRICE_WEI,
+        Some(BASE_L1_DA_FEE_WEI),
+        fixture.usdc_asset,
+        TokenId(0),
+    );
 
     // Use a generous deterministic budget (5,000 ms) in the offline exact-U256 comparison table so
     // results are 100% bit-for-bit deterministic regardless of host CPU load (Criterion benchmarks
@@ -1987,12 +1993,12 @@ fn run_criterion_benchmarks(fixture: &BenchFixture) -> Result<(), String> {
 
     // 2. Opt-in 1inch v6 local verification overhead benchmarks (100k USD representative trade).
     let amt_100k = U256::from(100_000u128.saturating_mul(USDC_SCALE));
-    let gas_ctx = GasContext {
-        gas_price_wei: BASE_GAS_PRICE_WEI,
-        l1_base_fee_wei: Some(BASE_L1_DA_FEE_WEI),
-        base_currency: fixture.usdc_asset,
-        output_token_id: TokenId(0),
-    };
+    let gas_ctx = GasContext::new(
+        BASE_GAS_PRICE_WEI,
+        Some(BASE_L1_DA_FEE_WEI),
+        fixture.usdc_asset,
+        TokenId(0),
+    );
     let synth_100k = solve_synthetic_10part_onchain_split(fixture, amt_100k, gas_ctx)?;
     let calldata_100k = encode_mock_oneinch_swap_calldata(
         fixture.usdc_addr,

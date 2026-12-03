@@ -33,3 +33,4 @@ hpm-routing      = { max_clones = 32 }  # 22 + 10: routing core (PR-35)
 hpm-rpc          = { max_clones = 14 }
 hpm-runtime      = { max_clones = 25 }  # 0 + 25: observation executor, state store, plan and apply (PR-19, PR-20, PR-27, PR-28)
 hpm-sim          = { max_clones = 63 }  # 48 + 15: simulator sequences and gates (PR-25, PR-26)
+hpm-wasm         = { max_clones = 0 }   # sans-IO browser WASM LSP + FlowPlanner bridge (zero clones)

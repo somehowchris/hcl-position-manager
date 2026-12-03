@@ -1259,6 +1259,7 @@ pub(crate) fn validate_canonical_relative_path(rel: &str) -> Result<Vec<&str>, S
 }
 
 /// Maximum size of a confined module, ABI, or bytecode file read from disk (16 MiB).
+#[cfg(unix)]
 const MAX_CONFINED_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Structured error from [`read_confined_regular_file_bytes`] distinguishing missing files from
@@ -1266,10 +1267,12 @@ const MAX_CONFINED_FILE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ConfinedReadError {
     /// Target file or parent directory does not exist (`ENOENT`).
+    #[cfg(unix)]
     NotFound(String),
     /// Non-canonical path, traversal (`..`), symlink (`ELOOP`), or non-regular file rejected.
     SymlinkOrTraversal(String),
     /// File exceeded [`MAX_CONFINED_FILE_BYTES`].
+    #[cfg(unix)]
     TooLarge(String),
     /// Any other I/O or platform error.
     Other(String),
@@ -1278,10 +1281,9 @@ pub(crate) enum ConfinedReadError {
 impl core::fmt::Display for ConfinedReadError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::NotFound(m)
-            | Self::SymlinkOrTraversal(m)
-            | Self::TooLarge(m)
-            | Self::Other(m) => f.write_str(m),
+            #[cfg(unix)]
+            Self::NotFound(m) | Self::TooLarge(m) => f.write_str(m),
+            Self::SymlinkOrTraversal(m) | Self::Other(m) => f.write_str(m),
         }
     }
 }
@@ -1400,7 +1402,7 @@ pub(crate) fn extract_module_alias_map(
 /// Resolves and reads `rel` beneath `base_dir` (or current working directory if `None`) using
 /// TOCTOU-free directory-relative `openat` + `O_NOFOLLOW` + `fstat` on Unix (`R3-M8`), rejecting
 /// non-canonical relative paths, symlinks in the base dir, ANY intermediate directory, or the
-/// leaf file, non-regular files, and files exceeding [`MAX_CONFINED_FILE_BYTES`].
+/// leaf file, non-regular files, and files exceeding `MAX_CONFINED_FILE_BYTES`.
 pub(crate) fn read_confined_regular_file_bytes(
     base_dir: Option<&Path>,
     rel: &str,

@@ -337,23 +337,19 @@ mod tests {
             .amount_out
     }
 
-    /// The cap a capped row's replay fee resolves to quotes below the row's pinned fee. This is
-    /// the fee arithmetic only; which fee the router's replay reads is `math::mod`'s.
     #[test]
-    fn a_capped_fee_quotes_below_the_pinned_fee() {
+    fn solidly_live_fee_is_independent_of_slippage_bound() {
         let table = AeroV2SoA {
             fee_ppm: vec![500],
             fee_cap_ppm: vec![10_000],
             ..AeroV2SoA::default()
         };
-        let replay_fee = table.replay_fee_ppm(0).unwrap();
-        assert_eq!(replay_fee, 10_000);
+        let live = table.replay_fee_ppm(0).unwrap();
+        let bound = table.fee_caps().replay_fee_ppm(0).unwrap();
+        assert_eq!((live, bound), (500, 10_000));
         let amount_in = U256::from(1_000u64) * WAD;
         for kind in [SolidlyCurveKind::Volatile, SolidlyCurveKind::Stable] {
-            assert!(
-                quote(kind, amount_in, replay_fee) < quote(kind, amount_in, 500),
-                "{kind:?}: the cap's floor sits below the pinned fee's"
-            );
+            assert!(quote(kind, amount_in, live) > quote(kind, amount_in, bound));
         }
     }
 

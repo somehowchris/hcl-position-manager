@@ -2125,10 +2125,7 @@ fn lift_ir_node(
 ) -> FlowVertex {
     let target = ir.execution_target.unwrap_or(default_target);
     let (kind, payload) = map_ir_op(graph, ir, const_amounts);
-    let makina_lock = match target {
-        ExecutionTarget::Makina { .. } => MakinaLockStatus::LockedInApprovedLeaf,
-        _ => MakinaLockStatus::Unlocked,
-    };
+    let makina_lock = MakinaLockStatus::Unlocked;
     let in_tx_avail = match ir.availability {
         Availability::InTx(b) => Some(b),
         _ => None,

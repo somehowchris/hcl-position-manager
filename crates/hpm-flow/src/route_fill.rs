@@ -35,6 +35,19 @@ use crate::passes::MAINNET_USDT_ADDRESS;
 /// Conservative default per-leg gas estimate attached to materialized `SwapLeg` vertices.
 const DEFAULT_SWAP_LEG_GAS_UNITS: u64 = 140_000;
 
+/// Pinned pricing accompanying a routed answer, in the same order as its swap legs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteFillPricing {
+    /// Execution gas per routed leg, including venue and tick costs.
+    pub leg_gas_units: Vec<u64>,
+    /// Estimated total execution gas, including approval, funding, and dispatch.
+    pub total_gas_units: u64,
+    /// Total gas, DA and operator fees in the route's output token units.
+    pub total_fee_in_output_units: U256,
+    /// Total gas, DA and operator fees in the route's base valuation units.
+    pub total_fee_in_base_units: U256,
+}
+
 /// Configuration governing how [`fill_routed_queries`] materializes swap and approval vertices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteFillConfig {
@@ -54,6 +67,8 @@ pub struct RouteFillConfig {
     pub observed_balances: BTreeMap<(HolderRef, AssetId), U256>,
     /// Default slippage cap (bps) annotated onto materialized `FlowNodePayload::SwapLeg` nodes.
     pub default_max_slippage_bps: u32,
+    /// Pricing carried alongside routed answers by query ID.
+    pub route_pricing: BTreeMap<RouteQueryId, RouteFillPricing>,
 }
 
 impl RouteFillConfig {
@@ -70,6 +85,7 @@ impl RouteFillConfig {
             demand_consumer_nodes: BTreeMap::new(),
             observed_balances: BTreeMap::new(),
             default_max_slippage_bps: 50,
+            route_pricing: BTreeMap::new(),
         }
     }
 }
@@ -87,6 +103,12 @@ pub struct FilledRouteRecord {
     pub total_amount_in: u128,
     /// Enforced aggregate minimum output delivered across terminal legs.
     pub enforced_min_out: u128,
+    /// Total estimated execution gas when pricing was provided.
+    pub total_gas_units: Option<u64>,
+    /// Total priced fee in the output asset's smallest units when provided.
+    pub total_fee_in_output_units: Option<U256>,
+    /// Total priced fee in the supplied base valuation units.
+    pub total_fee_in_base_units: Option<U256>,
 }
 
 /// Output of [`fill_routed_queries`].
@@ -437,6 +459,8 @@ fn validate_query_answer<'a>(
         )));
     };
 
+    validate_route_pricing(query.id, legs.len(), config.route_pricing.get(&query.id))?;
+
     if legs.is_empty() {
         return Err(FlowGraphError::InvalidInput(format!(
             "RouteQueryId({}) answered with zero swap legs",
@@ -516,6 +540,28 @@ fn validate_query_answer<'a>(
         leg_approvals: checked.leg_approvals,
         leg_spenders: checked.leg_spenders,
     })
+}
+
+fn validate_route_pricing(
+    query_id: RouteQueryId,
+    leg_count: usize,
+    pricing: Option<&RouteFillPricing>,
+) -> Result<(), FlowGraphError> {
+    if pricing.is_some_and(|pricing| {
+        pricing.leg_gas_units.len() != leg_count
+            || pricing
+                .leg_gas_units
+                .iter()
+                .copied()
+                .fold(0_u64, u64::saturating_add)
+                > pricing.total_gas_units
+    }) {
+        return Err(FlowGraphError::InvalidInput(format!(
+            "RouteQueryId({query_id}) pricing does not match its swap legs"
+        )));
+    }
+
+    Ok(())
 }
 
 fn resolve_leg_approval(
@@ -656,7 +702,12 @@ fn build_swap_leg_vertex(
             min_amount_out: leg_min_out,
             exact_min_amount_out: Some(U256::from(leg_min_out)),
             max_slippage_bps: config.default_max_slippage_bps,
-            isolated_gas_units: DEFAULT_SWAP_LEG_GAS_UNITS,
+            isolated_gas_units: config
+                .route_pricing
+                .get(&fill.query.id)
+                .and_then(|pricing| pricing.leg_gas_units.get(idx))
+                .copied()
+                .unwrap_or(DEFAULT_SWAP_LEG_GAS_UNITS),
         },
         source_span: None,
     }
@@ -740,6 +791,18 @@ fn materialize_query_swaps(
         swap_nodes,
         total_amount_in: fill.total_amount_in,
         enforced_min_out: fill.enforced_min_out,
+        total_gas_units: config
+            .route_pricing
+            .get(&fill.query.id)
+            .map(|price| price.total_gas_units),
+        total_fee_in_output_units: config
+            .route_pricing
+            .get(&fill.query.id)
+            .map(|price| price.total_fee_in_output_units),
+        total_fee_in_base_units: config
+            .route_pricing
+            .get(&fill.query.id)
+            .map(|price| price.total_fee_in_base_units),
     })
 }
 
@@ -875,6 +938,15 @@ mod tests {
         let mut cfg = RouteFillConfig::new(ExecutionTarget::Multicall3, EXECUTOR);
         cfg.venue_spenders
             .insert((chain, "uniswap_v3".to_owned()), ROUTER_V3);
+        cfg.route_pricing.insert(
+            RouteQueryId(0),
+            RouteFillPricing {
+                leg_gas_units: vec![88_000, 107_000],
+                total_gas_units: 249_000,
+                total_fee_in_output_units: U256::from(17),
+                total_fee_in_base_units: U256::from(42),
+            },
+        );
         cfg.observed_balances
             .insert((holder, usdc), U256::from(500u64));
 
@@ -918,7 +990,36 @@ mod tests {
                 arena.node_count(),
             ));
         };
+        assert!(
+            matches!(
+                first_swap_v.payload,
+                FlowNodePayload::SwapLeg {
+                    isolated_gas_units: 88_000,
+                    ..
+                }
+            ),
+            "the first hop keeps its routed gas"
+        );
+        let first_fill = report
+            .filled
+            .first()
+            .ok_or_else(|| FlowGraphError::InvalidInput("missing priced fill".to_owned()))?;
+        assert_eq!(
+            first_fill.total_gas_units,
+            Some(249_000),
+            "total execution gas"
+        );
+        assert_eq!(
+            first_fill.total_fee_in_output_units,
+            Some(U256::from(17)),
+            "total priced fee"
+        );
         assert!(first_swap_v.token_out.is_empty());
+        assert_eq!(
+            first_fill.total_fee_in_base_units,
+            Some(U256::from(42)),
+            "base valuation fee"
+        );
         assert_eq!(
             first_swap_v.min_amount_out,
             Some(TokenAmountDto {

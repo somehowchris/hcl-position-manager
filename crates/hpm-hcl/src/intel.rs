@@ -1,0 +1,5183 @@
+//! Sans-IO HCL Language Intelligence engine for editor tooling and `wasm32` (`SPEC-01`).
+//!
+//! Provides clone-free, zero-`unsafe`, zero-`dyn` primitives shared by `hpm-wasm` and native
+//! tooling:
+//! - UTF-8 <-> UTF-16 offset & 1-based line/column mapping ([`Utf16Mapper`])
+//! - Pre-parsed in-memory protocol module & template catalog ([`ProtocolCatalogIndex`])
+//! - Structured diagnostics with machine-applicable quick-fixes ([`build_diagnostics`])
+//! - Mid-keystroke-resilient context-aware completions ([`complete_at_cursor`])
+//! - Hover cards with asset/position/ABI metadata and exact U256 wei scaling ([`hover_at_cursor`])
+//! - Go-to-definition for local declarations and imported module templates ([`definition_at_cursor`])
+//! - AST fallback dependency graph for invalid/partial documents ([`extract_ast_fallback_graph`])
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use alloy_json_abi::Function;
+use alloy_primitives::U256;
+use hpm_domain::{
+    DiagCode, Diagnostic, DiagnosticEnvelope, FileId, FixApplicability, Severity, SourceFile,
+    SourceSpan,
+};
+use hpm_registry::ContractRegistry;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::ast::{
+    ActionKind, AstArena, BlockKind, BlockNode, ExprId, ExprKind, ObjectKeyKind, TraversalOpKind,
+};
+use crate::eval::BUILTIN_SPECS;
+use crate::parser::parse_source;
+use crate::schema::{BLOCK_SCHEMAS, allowed_attrs_for_block};
+
+// ============================================================================
+// Wire DTOs (1:1 Frozen Contract with apps/web/src/features/score/lsp/types.ts)
+// ============================================================================
+
+/// Exact UTF-16 and UTF-8 byte source span with 1-based line and UTF-16 column coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpanDto {
+    /// Inclusive `CodeMirror` 6 UTF-16 document offset.
+    pub start_utf16: usize,
+    /// Exclusive `CodeMirror` 6 UTF-16 document offset.
+    pub end_utf16: usize,
+    /// Inclusive UTF-8 byte offset.
+    pub start_byte: usize,
+    /// Exclusive UTF-8 byte offset.
+    pub end_byte: usize,
+    /// 1-based start line number.
+    pub line: u32,
+    /// 1-based start UTF-16 column number.
+    pub col: u32,
+    /// 1-based end line number.
+    pub end_line: u32,
+    /// 1-based end UTF-16 column number.
+    pub end_col: u32,
+    /// UTF-16 code unit length (`max(1, end_utf16 - start_utf16)`).
+    pub length: usize,
+}
+
+/// Single UTF-16/UTF-8 text replacement edit inside a [`QuickFixDto`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickFixEditDto {
+    /// Span to replace.
+    pub span: SpanDto,
+    /// Replacement UTF-8 text.
+    pub replacement: String,
+}
+
+/// Confidence level of an LSP quick-fix remediation.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed quick-fix applicability classification matching wire contract"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickFixApplicability {
+    /// Safe to auto-apply without altering author intent.
+    MachineApplicable,
+    /// Heuristic fix requiring operator confirmation.
+    MaybeIncorrect,
+}
+
+/// Structured editor quick-fix attached to an [`IntelDiagnosticDto`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickFixDto {
+    /// Human-readable quick-fix button title.
+    pub title: String,
+    /// Applicability classification.
+    pub applicability: QuickFixApplicability,
+    /// Non-overlapping text edits implementing the fix.
+    pub edits: Vec<QuickFixEditDto>,
+}
+
+/// Diagnostic severity level on the wire.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 3-level diagnostic severity matching CodeMirror lint"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverityDto {
+    /// Blocks compilation or planning.
+    Error,
+    /// Non-blocking warning.
+    Warning,
+    /// Supplemental informational hint.
+    Info,
+}
+
+/// Structured live HCL diagnostic emitted to the editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntelDiagnosticDto {
+    /// Deterministic identifier (`${code}:${line}:${col}:${idx}`).
+    pub id: String,
+    /// Short canonical code (e.g. `"E1002"`, `"E3013"`).
+    pub code: String,
+    /// Prefixed HPM code (e.g. `"HPM-E1002"`).
+    pub hpm_code: String,
+    /// Diagnostic severity.
+    pub severity: DiagnosticSeverityDto,
+    /// Remapped `FileId(0)` editor span.
+    pub span: SpanDto,
+    /// Primary human-readable diagnostic message.
+    pub message: String,
+    /// Optional remediation help guidance.
+    pub help: Option<String>,
+    /// Optional structured one-click quick fixes.
+    pub quick_fixes: Vec<QuickFixDto>,
+}
+
+/// Completion item kind tag aligned with `CodeMirror` 6 kind badges.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed completion kind taxonomy matching wire contract"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionKindDto {
+    /// Top-level or nested HCL block keyword.
+    Block,
+    /// Block attribute key.
+    Attribute,
+    /// Enum or literal value.
+    Value,
+    /// Pure Stage-0 builtin function.
+    Function,
+    /// Declared `asset.*` identifier.
+    Asset,
+    /// Declared `position.*` identifier.
+    Position,
+    /// Imported `module.*` alias or module path.
+    Module,
+    /// Declared or registry `contract` identifier.
+    Contract,
+    /// Verified ABI contract method (`contract::method`).
+    Method,
+    /// Local or module-exported `template` name.
+    Template,
+    /// Template parameter key inside `params = { ... }`.
+    Param,
+    /// Declared `input`/`var` parameter.
+    Variable,
+    /// Declared `locals.*` binding.
+    Local,
+    /// Declared action or `use` instance.
+    Action,
+}
+
+/// Single autocomplete suggestion returned by [`complete_at_cursor`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionItemDto {
+    /// Displayed completion label.
+    pub label: String,
+    /// Text inserted upon acceptance.
+    pub insert_text: String,
+    /// Semantic kind tag.
+    pub kind: CompletionKindDto,
+    /// Concise badge/type/signature detail.
+    pub detail: String,
+    /// Longer human-readable prose documentation.
+    pub documentation: Option<String>,
+    /// Optional exact span replaced by this completion.
+    pub replace_span: Option<SpanDto>,
+    /// `CodeMirror` 6 ranking priority (`-99..=99`).
+    pub boost: i32,
+}
+
+/// Response envelope returned by `complete`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HclCompletionsResponse {
+    /// Context-aware completion candidates.
+    pub items: Vec<CompletionItemDto>,
+    /// Fallback UTF-16 token start offset for `CodeMirror` `CompletionResult.from`.
+    pub replace_from_utf16: usize,
+}
+
+/// Key-value fact row rendered inside a hover card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoverFactDto {
+    /// Fact label (e.g. `"Chain"`, `"Decimals"`).
+    pub key: String,
+    /// Fact value.
+    pub value: String,
+}
+
+/// Hover tooltip payload returned at a cursor position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoverInfoDto {
+    /// Card heading title.
+    pub title: String,
+    /// Symbol kind tag.
+    pub kind: String,
+    /// Optional function or ABI signature.
+    pub signature: Option<String>,
+    /// Concise summary prose.
+    pub summary: String,
+    /// Structured metadata key-value rows.
+    pub facts: Vec<HoverFactDto>,
+    /// Highlighted token span.
+    pub span: SpanDto,
+}
+
+/// Response envelope returned by `hover`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HclHoverResponse {
+    /// Hover card payload, or `None` when nothing inspectable is under cursor.
+    pub hover: Option<HoverInfoDto>,
+}
+
+/// Go-to-definition target returned by [`definition_at_cursor`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefinitionLocationDto {
+    /// In-document `FileId(0)` declaration span, when local.
+    pub target_span: Option<SpanDto>,
+    /// External catalog module path (e.g. `"protocols/weth/protocol.hcl"`).
+    pub external_module_path: Option<String>,
+    /// 1-based line inside `external_module_path`.
+    pub external_line: Option<u32>,
+    /// Resolved symbol name.
+    pub symbol_name: String,
+    /// Resolved symbol kind (e.g. `"asset"`, `"position"`, `"template"`, `"module"`).
+    pub symbol_kind: String,
+}
+
+/// Response envelope returned by `definition`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HclDefinitionResponse {
+    /// Definition target, or `None` when cursor is not on a resolvable reference.
+    pub definition: Option<DefinitionLocationDto>,
+}
+
+/// Visual category of a live dependency graph node.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed live graph node category taxonomy matching wire contract"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphNodeCategoryDto {
+    /// Declarative position layer node.
+    Position,
+    /// Onchain action or contract call node.
+    Action,
+    /// Offchain RPC snapshot read node.
+    Read,
+    /// Invariant or post-condition guard assertion node.
+    Assert,
+    /// Cross-chain bridge action node.
+    Bridge,
+}
+
+/// Execution stage badge rendered on a live graph node.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 4-stage execution badge taxonomy matching wire contract"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum GraphStageDto {
+    /// Compile-time constant.
+    Const,
+    /// Offchain pinned snapshot read.
+    Snap,
+    /// Onchain atomic transaction execution.
+    Tx,
+    /// Post-receipt / async settlement checkpoint.
+    Rcpt,
+}
+
+/// Node evaluation status inside the live dependency graph.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed live graph node state taxonomy matching wire contract"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphNodeStateDto {
+    /// Ready and planned cleanly.
+    Ready,
+    /// Pooled or eliminated by optimization pass.
+    OptimizedAway,
+    /// Blocked due to an upstream node failure.
+    Blocked,
+    /// Failed directly during compilation or planning.
+    Failed,
+    /// Partially extracted from AST fallback while source contains errors.
+    Partial,
+}
+
+/// Single vertex inside [`LiveGraphDto`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveGraphNodeDto {
+    /// Stable node identifier (e.g. `"pos:eth_root"`, `"dag:0"`, `"ast:wrap_eth"`).
+    pub id: String,
+    /// Human-readable block or action label.
+    pub label: String,
+    /// Specific node kind (`"position"`, `"deposit"`, `"swap"`, `"call"`, `"bridge"`, `"use"`, etc.).
+    pub kind: String,
+    /// Coarse visual category.
+    pub category: GraphNodeCategoryDto,
+    /// Chain slug (`"mainnet"`, `"base"`, `"optimism"`, `"arbitrum"`, or `"unknown"`).
+    pub chain: String,
+    /// Optional protocol tag.
+    pub protocol: Option<String>,
+    /// Execution wave (`0` = pre-async, `1+` = post-async).
+    pub wave: u16,
+    /// Optional owning atomic bundle ID.
+    pub bundle_id: Option<u32>,
+    /// Coarse execution stage badge.
+    pub stage: GraphStageDto,
+    /// Node state.
+    pub state: GraphNodeStateDto,
+    /// Optional logical position ID.
+    pub position_id: Option<String>,
+    /// Formatted input assets/amounts.
+    pub inputs: Vec<String>,
+    /// Formatted output assets/amounts.
+    pub outputs: Vec<String>,
+    /// Source span strictly mapped to root editor `FileId(0)`.
+    pub span: Option<SpanDto>,
+    /// Highest severity diagnostic overlapping this node, if any.
+    pub diagnostic_severity: Option<DiagnosticSeverityDto>,
+    /// Count of diagnostics overlapping this node.
+    pub diagnostic_count: usize,
+}
+
+/// Directed edge semantics inside [`LiveGraphDto`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed live graph edge kind taxonomy matching wire contract"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphEdgeKindDto {
+    /// Runtime SSA or data dependency.
+    DataFlow,
+    /// Token or share flow between nodes.
+    AssetFlow,
+    /// Nested position parent -> child hierarchy.
+    PositionParent,
+    /// Cross-chain async bridge arrival dependency.
+    AsyncBridge,
+    /// Snapshot or post-condition guard edge.
+    Guard,
+    /// Resource or health-factor serialization order edge.
+    Order,
+}
+
+/// Single directed edge inside [`LiveGraphDto`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveGraphEdgeDto {
+    /// Deterministic edge identifier.
+    pub id: String,
+    /// Source [`LiveGraphNodeDto::id`].
+    pub from: String,
+    /// Target [`LiveGraphNodeDto::id`].
+    pub to: String,
+    /// Edge visual and semantic classification.
+    pub kind: GraphEdgeKindDto,
+    /// Optional short edge label.
+    pub label: Option<String>,
+    /// Optional transferred asset identifier.
+    pub asset: Option<String>,
+    /// Optional formatted amount display string.
+    pub amount_display: Option<String>,
+}
+
+/// Atomic bundle bracket grouping nodes inside [`LiveGraphDto`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveGraphBundleDto {
+    /// Bundle ID.
+    pub bundle_id: u32,
+    /// Execution wave (`0` = pre-async, `1+` = post-async).
+    pub wave: u16,
+    /// Target chain slug.
+    pub chain: String,
+    /// Lowering backend slug (`"weiroll"`, `"makina"`, `"multicall3"`, `"raw_calldata"`).
+    pub target: String,
+    /// Member [`LiveGraphNodeDto::id`] list.
+    pub node_ids: Vec<String>,
+    /// Upstream async boundary IDs required before this bundle runs.
+    pub required_boundaries: Vec<u32>,
+}
+
+/// Cross-chain asynchronous settlement checkpoint inside [`LiveGraphDto`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveGraphBoundaryDto {
+    /// Unique boundary ID.
+    pub boundary_id: u32,
+    /// Preceding wave.
+    pub from_wave: u16,
+    /// Dependent wave.
+    pub to_wave: u16,
+    /// Source chain slug.
+    pub source_chain: String,
+    /// Destination chain slug.
+    pub dest_chain: String,
+    /// Bridge protocol tag.
+    pub bridge_protocol: String,
+    /// Source bundle ID producing the bridge transfer.
+    pub source_bundle_id: u32,
+    /// Dependent destination bundle IDs gated by this boundary.
+    pub dependent_bundle_ids: Vec<u32>,
+    /// Median settlement ETA in seconds.
+    pub eta_p50_secs: u64,
+    /// 95th-percentile settlement ETA in seconds.
+    pub eta_p95_secs: u64,
+}
+
+/// Summary metrics for [`LiveGraphDto`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveGraphSummaryDto {
+    /// Total graph node count.
+    pub node_count: usize,
+    /// Total graph edge count.
+    pub edge_count: usize,
+    /// Count of position nodes.
+    pub position_count: usize,
+    /// Count of non-position action/read/bridge/assert nodes.
+    pub action_count: usize,
+    /// Distinct wave count.
+    pub wave_count: usize,
+    /// Atomic bundle count.
+    pub bundle_count: usize,
+    /// Async cross-chain boundary count.
+    pub async_boundary_count: usize,
+    /// Distinct chains in canonical display order.
+    pub chains: Vec<String>,
+    /// Deduplicated snapshot reads (Pass 1).
+    pub pooled_reads: u32,
+    /// Coalesced ERC-20 approvals (Pass 1).
+    pub coalesced_approvals: u32,
+    /// Internally netted opposing flows (Pass 2).
+    pub netted_flows: usize,
+    /// Consolidated swap groups (Pass 3).
+    pub merged_swaps: u32,
+    /// Eliminated bidirectional/round-trip bridges (Pass 5).
+    pub eliminated_bridges: u32,
+}
+
+/// Graph provenance mode indicating solved DAG vs AST fallback vs empty.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed live graph mode taxonomy matching wire contract"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphModeDto {
+    /// Full 5-pass solved `FlowPlanner` execution DAG.
+    Solved,
+    /// Structural fallback graph extracted from partial AST during edits.
+    AstFallback,
+    /// No graphable positions or actions declared yet.
+    Empty,
+}
+
+/// Cross-chain async orchestration strategy string matching wire contract.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed async execution strategy wire enum"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsyncStrategyDto {
+    /// Execute independent pre-async source & destination bundles in Wave 0.
+    ParallelPreAsync,
+    /// Execute source chain first, deferring all destination work behind boundaries.
+    SequentialSourceFirst,
+}
+
+/// Complete live dependency graph payload emitted by `analyze`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveGraphDto {
+    /// Solved vs AST fallback vs empty mode.
+    pub mode: GraphModeDto,
+    /// Content-addressed `PlanId` hex string when solved.
+    pub plan_id: Option<String>,
+    /// Active cross-chain async execution strategy.
+    pub async_strategy: AsyncStrategyDto,
+    /// Distinct chains present in this graph.
+    pub chains: Vec<String>,
+    /// Graph vertices.
+    pub nodes: Vec<LiveGraphNodeDto>,
+    /// Directed dependency and hierarchy edges.
+    pub edges: Vec<LiveGraphEdgeDto>,
+    /// Atomic execution bundles.
+    pub bundles: Vec<LiveGraphBundleDto>,
+    /// Cross-chain async boundaries.
+    pub boundaries: Vec<LiveGraphBoundaryDto>,
+    /// Aggregate summary counts & optimization telemetry.
+    pub summary: LiveGraphSummaryDto,
+}
+
+// ============================================================================
+// UTF-8 <-> UTF-16 Offset & Line/Column Mapper (Zero Panics, Zero Clones)
+// ============================================================================
+
+/// Precomputed UTF-8 <-> UTF-16 line-index table guaranteeing exact `CodeMirror` 6 offsets across
+/// multi-byte UTF-8 characters (such as `…` U+2026) and surrogate pairs.
+#[derive(Debug)]
+pub struct Utf16Mapper<'a> {
+    text: &'a str,
+    /// Byte offset of the start of each 0-based line.
+    line_byte_starts: Vec<usize>,
+    /// Cumulative UTF-16 code unit offset of the start of each 0-based line.
+    line_utf16_starts: Vec<usize>,
+    /// Total UTF-16 code units in `text`.
+    total_utf16: usize,
+}
+
+impl<'a> Utf16Mapper<'a> {
+    /// Indexes newline boundaries and cumulative UTF-16 offsets in a single linear pass.
+    #[must_use]
+    pub fn new(text: &'a str) -> Self {
+        let mut line_byte_starts = Vec::with_capacity(64);
+        let mut line_utf16_starts = Vec::with_capacity(64);
+        line_byte_starts.push(0);
+        line_utf16_starts.push(0);
+
+        let mut utf16_acc = 0usize;
+        for (byte_idx, ch) in text.char_indices() {
+            utf16_acc = utf16_acc.saturating_add(ch.len_utf16());
+            if ch == '\n' {
+                line_byte_starts.push(byte_idx.saturating_add(1));
+                line_utf16_starts.push(utf16_acc);
+            }
+        }
+
+        Self {
+            text,
+            line_byte_starts,
+            line_utf16_starts,
+            total_utf16: utf16_acc,
+        }
+    }
+
+    /// Borrows the underlying UTF-8 source text.
+    #[must_use]
+    pub const fn text(&self) -> &'a str {
+        self.text
+    }
+
+    /// Total UTF-16 code unit length of the document.
+    #[must_use]
+    pub const fn total_utf16(&self) -> usize {
+        self.total_utf16
+    }
+
+    /// Converts a UTF-8 byte offset to its exact UTF-16 code unit offset (clamping safely).
+    #[must_use]
+    pub fn byte_to_utf16(&self, byte_offset: usize) -> usize {
+        let safe = self.snap_byte(byte_offset);
+        let line_idx = self.line_index_for_byte(safe);
+        let line_byte_start = self.line_byte_starts.get(line_idx).copied().unwrap_or(0);
+        let line_utf16_start = self.line_utf16_starts.get(line_idx).copied().unwrap_or(0);
+        let prefix = self.text.get(line_byte_start..safe).unwrap_or("");
+        let col_utf16: usize = prefix.chars().map(char::len_utf16).sum();
+        line_utf16_start.saturating_add(col_utf16)
+    }
+
+    /// Converts a UTF-16 code unit offset to its exact UTF-8 byte offset (clamping safely).
+    #[must_use]
+    pub fn utf16_to_byte(&self, utf16_offset: usize) -> usize {
+        if utf16_offset >= self.total_utf16 {
+            return self.text.len();
+        }
+        let line_idx = match self.line_utf16_starts.binary_search(&utf16_offset) {
+            Ok(i) => i,
+            Err(insert_pos) => insert_pos.saturating_sub(1),
+        };
+        let line_byte_start = self.line_byte_starts.get(line_idx).copied().unwrap_or(0);
+        let line_utf16_start = self.line_utf16_starts.get(line_idx).copied().unwrap_or(0);
+        let line_byte_end = self
+            .line_byte_starts
+            .get(line_idx.saturating_add(1))
+            .copied()
+            .unwrap_or(self.text.len());
+        let line_slice = self.text.get(line_byte_start..line_byte_end).unwrap_or("");
+        let target_col = utf16_offset.saturating_sub(line_utf16_start);
+
+        let mut acc = 0usize;
+        for (rel_byte, ch) in line_slice.char_indices() {
+            if acc >= target_col {
+                return line_byte_start.saturating_add(rel_byte);
+            }
+            acc = acc.saturating_add(ch.len_utf16());
+        }
+        line_byte_end
+    }
+
+    /// Returns 1-based `(line, utf16_col)` for a UTF-8 byte offset.
+    #[must_use]
+    pub fn line_col_utf16(&self, byte_offset: usize) -> (u32, u32) {
+        let safe = self.snap_byte(byte_offset);
+        let line_idx = self.line_index_for_byte(safe);
+        let line_byte_start = self.line_byte_starts.get(line_idx).copied().unwrap_or(0);
+        let prefix = self.text.get(line_byte_start..safe).unwrap_or("");
+        let col_utf16: usize = prefix.chars().map(char::len_utf16).sum();
+        let line_1 = u32::try_from(line_idx)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        let col_1 = u32::try_from(col_utf16)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        (line_1, col_1)
+    }
+
+    /// Converts a byte range `[start_byte, end_byte)` into a canonical [`SpanDto`].
+    #[must_use]
+    pub fn byte_range_to_dto(&self, start_byte: usize, end_byte: usize) -> SpanDto {
+        let s = self.snap_byte(start_byte);
+        let e = self.snap_byte(end_byte.max(s));
+        let start_utf16 = self.byte_to_utf16(s);
+        let end_utf16 = self.byte_to_utf16(e);
+        let (line, col) = self.line_col_utf16(s);
+        let (end_line, end_col) = self.line_col_utf16(e);
+        SpanDto {
+            start_utf16,
+            end_utf16,
+            start_byte: s,
+            end_byte: e,
+            line,
+            col,
+            end_line,
+            end_col,
+            length: end_utf16.saturating_sub(start_utf16).max(1),
+        }
+    }
+
+    /// Converts a `FileId(0)` [`SourceSpan`] into a canonical [`SpanDto`].
+    #[must_use]
+    pub fn span_to_dto(&self, span: SourceSpan) -> SpanDto {
+        let s = usize::try_from(span.start).unwrap_or(self.text.len());
+        let e = usize::try_from(span.end).unwrap_or(self.text.len());
+        self.byte_range_to_dto(s, e)
+    }
+
+    fn snap_byte(&self, raw: usize) -> usize {
+        self.text.floor_char_boundary(raw.min(self.text.len()))
+    }
+
+    fn line_index_for_byte(&self, safe_byte: usize) -> usize {
+        match self.line_byte_starts.binary_search(&safe_byte) {
+            Ok(i) => i,
+            Err(insert_pos) => insert_pos.saturating_sub(1),
+        }
+    }
+}
+
+// ============================================================================
+// Pre-Parsed In-Memory Protocol Module & Template Catalog Index
+// ============================================================================
+
+/// Indexed metadata for a single `template "<name>"` inside a protocol module.
+#[derive(Debug)]
+pub struct CatalogTemplateInfo {
+    /// Unqualified template name (e.g. `"wrap_base"`).
+    pub name: String,
+    /// Defining module path (e.g. `"protocols/weth/protocol.hcl"`).
+    pub module_path: String,
+    /// 1-based line number of `template "<name>"` inside `module_path`.
+    pub line: u32,
+    /// Parameter names referenced as `param.<key>` inside this template (sorted).
+    pub params: BTreeSet<String>,
+    /// Summary of emitted block kinds (e.g. `["call"]`, `["position"]`).
+    pub emitted_blocks: Vec<String>,
+}
+
+/// Indexed metadata for a `contract` block declared inside a protocol module.
+#[derive(Debug)]
+pub struct CatalogModuleContract {
+    /// Contract alias inside the module (e.g. `"weth_base"`).
+    pub alias: String,
+    /// Optional `registry_ref` / `registry_id`.
+    pub registry_ref: Option<String>,
+    /// Optional chain slug.
+    pub chain: Option<String>,
+    /// 1-based line number inside the module file.
+    pub line: u32,
+}
+
+/// Indexed metadata for a single `protocols/**/*.hcl` module file.
+#[derive(Debug)]
+pub struct CatalogModuleInfo {
+    /// Canonical relative path (e.g. `"protocols/weth/protocol.hcl"`).
+    pub path: String,
+    /// Lowercase 64-hex SHA-256 digest of the raw module bytes (without `"sha256:"`).
+    pub sha256_hex: String,
+    /// Semantic version declared by the module's primary `protocol` block (default `"1.0.0"`).
+    pub version: String,
+    /// Protocol slugs declared in this module.
+    pub protocols: Vec<String>,
+    /// Direct child `module` imports as `(alias, source_path)`.
+    pub imports: Vec<(String, String)>,
+    /// Direct `contract` blocks declared in this module.
+    pub contracts: Vec<CatalogModuleContract>,
+    /// Direct `template` declarations keyed by template name.
+    pub templates: BTreeMap<String, CatalogTemplateInfo>,
+}
+
+/// Pre-parsed index over all in-memory protocol `.hcl` modules for sub-millisecond LSP queries.
+#[derive(Debug, Default)]
+pub struct ProtocolCatalogIndex {
+    modules: BTreeMap<String, CatalogModuleInfo>,
+    total_templates: usize,
+}
+
+impl ProtocolCatalogIndex {
+    /// Builds a [`ProtocolCatalogIndex`] by hashing and parsing every module in `modules_map`.
+    #[must_use]
+    pub fn build(modules_map: &BTreeMap<String, String>) -> Self {
+        let mut modules = BTreeMap::new();
+        let mut total_templates = 0usize;
+
+        for (path, text) in modules_map {
+            let sha_bytes = Sha256::digest(text.as_bytes());
+            let sha256_hex = hex::encode(sha_bytes.as_slice());
+
+            let mut info = CatalogModuleInfo {
+                path: String::from(path.as_str()),
+                sha256_hex,
+                version: String::from("1.0.0"),
+                protocols: Vec::new(),
+                imports: Vec::new(),
+                contracts: Vec::new(),
+                templates: BTreeMap::new(),
+            };
+
+            if let Ok(sf) = SourceFile::new(FileId(0), path.as_str(), text.as_str()) {
+                let parsed = parse_source(&sf);
+                let mapper = Utf16Mapper::new(text.as_str());
+                index_module_ast(&parsed.arena, &mapper, path.as_str(), &mut info);
+            }
+
+            total_templates = total_templates.saturating_add(info.templates.len());
+            modules.insert(String::from(path.as_str()), info);
+        }
+
+        Self {
+            modules,
+            total_templates,
+        }
+    }
+
+    /// Number of indexed `.hcl` protocol modules.
+    #[must_use]
+    pub fn module_count(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Total number of indexed `template` definitions across all modules.
+    #[must_use]
+    pub const fn template_count(&self) -> usize {
+        self.total_templates
+    }
+
+    /// Looks up an indexed module by its canonical source path.
+    #[must_use]
+    pub fn get_module(&self, source_path: &str) -> Option<&CatalogModuleInfo> {
+        self.modules.get(source_path)
+    }
+
+    /// Iterates over all indexed modules in deterministic path order.
+    pub fn iter_modules(&self) -> impl Iterator<Item = &CatalogModuleInfo> {
+        self.modules.values()
+    }
+
+    /// Collects all transitively imported module source paths starting from `direct_sources`.
+    #[must_use]
+    pub fn transitive_closure(&self, direct_sources: &[String]) -> BTreeSet<String> {
+        let mut visited = BTreeSet::new();
+        let mut stack: Vec<String> = direct_sources
+            .iter()
+            .map(|s| String::from(s.as_str()))
+            .collect();
+        while let Some(path) = stack.pop() {
+            if !visited.insert(String::from(path.as_str())) {
+                continue;
+            }
+            if let Some(info) = self.modules.get(path.as_str()) {
+                for (_, child_path) in &info.imports {
+                    if !visited.contains(child_path.as_str()) {
+                        stack.push(String::from(child_path.as_str()));
+                    }
+                }
+            }
+        }
+        visited
+    }
+
+    /// Resolves a qualified template reference (e.g. `("weth", "position")` where `weth` maps to
+    /// `"protocols/weth/protocol.hcl"`) across direct and transitive module exports.
+    #[must_use]
+    pub fn resolve_template<'a>(
+        &'a self,
+        root_source_path: &str,
+        template_subpath: &str,
+    ) -> Option<&'a CatalogTemplateInfo> {
+        let mut current_path = root_source_path;
+        let mut remaining = template_subpath;
+        for _ in 0..8 {
+            let mod_info = self.modules.get(current_path)?;
+            if let Some(tpl) = mod_info.templates.get(remaining) {
+                return Some(tpl);
+            }
+            let (head, tail) = remaining.split_once('.')?;
+            let (_, next_path) = mod_info.imports.iter().find(|(alias, _)| alias == head)?;
+            current_path = next_path.as_str();
+            remaining = tail;
+        }
+        None
+    }
+
+    /// Lists all exported templates reachable from `module_source_path` under `alias_prefix`.
+    #[must_use]
+    pub fn exported_templates_for_alias(
+        &self,
+        alias_prefix: &str,
+        module_source_path: &str,
+    ) -> Vec<(String, &CatalogTemplateInfo)> {
+        let mut out = Vec::new();
+        let mut visited = BTreeSet::new();
+        self.collect_exported_templates(
+            alias_prefix,
+            module_source_path,
+            0,
+            &mut visited,
+            &mut out,
+        );
+        out
+    }
+
+    fn collect_exported_templates<'a>(
+        &'a self,
+        prefix: &str,
+        source_path: &str,
+        depth: usize,
+        visited: &mut BTreeSet<String>,
+        out: &mut Vec<(String, &'a CatalogTemplateInfo)>,
+    ) {
+        if depth > 4 || !visited.insert(String::from(source_path)) {
+            return;
+        }
+        let Some(info) = self.modules.get(source_path) else {
+            return;
+        };
+        for (name, tpl) in &info.templates {
+            out.push((format!("{prefix}.{name}"), tpl));
+        }
+        for (child_alias, child_path) in &info.imports {
+            let child_prefix = format!("{prefix}.{child_alias}");
+            self.collect_exported_templates(
+                &child_prefix,
+                child_path.as_str(),
+                depth.saturating_add(1),
+                visited,
+                out,
+            );
+        }
+    }
+}
+
+fn index_module_ast(
+    arena: &AstArena,
+    mapper: &Utf16Mapper<'_>,
+    module_path: &str,
+    out: &mut CatalogModuleInfo,
+) {
+    let mut version_set = false;
+    for block in arena.blocks(&arena.top_blocks) {
+        match block.kind {
+            BlockKind::Protocol => {
+                if let Some(lbl) = first_block_label(arena, block) {
+                    out.protocols.push(String::from(lbl));
+                }
+                if !version_set && let Some(v) = find_string_attr(arena, block, "version") {
+                    out.version = String::from(v);
+                    version_set = true;
+                }
+            }
+            BlockKind::Module => {
+                if let Some(alias) = first_block_label(arena, block)
+                    && let Some(src) = find_string_attr(arena, block, "source")
+                {
+                    out.imports.push((String::from(alias), String::from(src)));
+                }
+            }
+            BlockKind::Contract => {
+                if let Some(alias) = first_block_label(arena, block) {
+                    let (line, _) =
+                        mapper.line_col_utf16(usize::try_from(block.ident_span.start).unwrap_or(0));
+                    let registry_ref = find_string_attr(arena, block, "registry_ref")
+                        .or_else(|| find_string_attr(arena, block, "registry_id"))
+                        .map(String::from);
+                    let chain = find_string_attr(arena, block, "chain").map(String::from);
+                    out.contracts.push(CatalogModuleContract {
+                        alias: String::from(alias),
+                        registry_ref,
+                        chain,
+                        line,
+                    });
+                }
+            }
+            BlockKind::Template => {
+                if let Some(name) = first_block_label(arena, block) {
+                    let (line, _) =
+                        mapper.line_col_utf16(usize::try_from(block.ident_span.start).unwrap_or(0));
+                    let mut params = BTreeSet::new();
+                    let mut emitted_blocks = Vec::new();
+                    collect_template_params_and_blocks(
+                        arena,
+                        block,
+                        &mut params,
+                        &mut emitted_blocks,
+                    );
+                    out.templates.insert(
+                        String::from(name),
+                        CatalogTemplateInfo {
+                            name: String::from(name),
+                            module_path: String::from(module_path),
+                            line,
+                            params,
+                            emitted_blocks,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Hard recursion limit for AST traversals in language intelligence (prevents `wasm32` stack overflow).
+const MAX_INTEL_AST_DEPTH: usize = 128;
+
+fn collect_template_params_and_blocks(
+    arena: &AstArena,
+    block: &BlockNode,
+    params: &mut BTreeSet<String>,
+    emitted_blocks: &mut Vec<String>,
+) {
+    collect_template_params_and_blocks_bounded(arena, block, params, emitted_blocks, 0);
+}
+
+fn collect_template_params_and_blocks_bounded(
+    arena: &AstArena,
+    block: &BlockNode,
+    params: &mut BTreeSet<String>,
+    emitted_blocks: &mut Vec<String>,
+    depth: usize,
+) {
+    if depth >= MAX_INTEL_AST_DEPTH {
+        return;
+    }
+    let next_depth = depth.saturating_add(1);
+    for &attr_id in arena.child_attrs(block.attrs) {
+        if let Some(attr) = arena.get_attr(attr_id) {
+            collect_param_refs_in_expr(arena, attr.value, params, next_depth);
+        }
+    }
+    for child in arena.blocks(arena.child_blocks(block.blocks)) {
+        if child.kind == BlockKind::Params {
+            for &attr_id in arena.child_attrs(child.attrs) {
+                if let Some(attr) = arena.get_attr(attr_id) {
+                    if let Some(key) = arena.resolve(attr.key) {
+                        params.insert(String::from(key));
+                    }
+                    collect_param_refs_in_expr(arena, attr.value, params, next_depth);
+                }
+            }
+        } else {
+            if let Some(kw) = child.kind.keyword()
+                && !emitted_blocks.iter().any(|b| b == kw)
+            {
+                emitted_blocks.push(String::from(kw));
+            }
+            collect_template_params_and_blocks_bounded(
+                arena,
+                child,
+                params,
+                emitted_blocks,
+                next_depth,
+            );
+        }
+    }
+}
+
+fn collect_param_refs_in_expr(
+    arena: &AstArena,
+    expr_id: ExprId,
+    params: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth >= MAX_INTEL_AST_DEPTH {
+        return;
+    }
+    let next_depth = depth.saturating_add(1);
+    let Some(expr) = arena.get_expr(expr_id) else {
+        return;
+    };
+    match expr.kind {
+        ExprKind::Traversal { root, ops } => {
+            if let Some(root_node) = arena.get_expr(root)
+                && let ExprKind::Var(root_sym) = root_node.kind
+                && arena.resolve(root_sym) == Some("param")
+                && let Some(first_op) = arena.traversal_ops(ops).first()
+                && let TraversalOpKind::GetAttr(field_sym) = first_op.kind
+                && let Some(field) = arena.resolve(field_sym)
+            {
+                params.insert(String::from(field));
+            }
+            collect_param_refs_in_expr(arena, root, params, next_depth);
+            for op in arena.traversal_ops(ops) {
+                if let TraversalOpKind::Index(idx_expr) = op.kind {
+                    collect_param_refs_in_expr(arena, idx_expr, params, next_depth);
+                }
+            }
+        }
+        ExprKind::Array(slice) | ExprKind::TemplateParts(slice) => {
+            for &id in arena.expr_list(slice) {
+                collect_param_refs_in_expr(arena, id, params, next_depth);
+            }
+        }
+        ExprKind::Object(slice) => {
+            for entry in arena.object_entries(slice) {
+                if let ObjectKeyKind::Expr(k) = entry.key {
+                    collect_param_refs_in_expr(arena, k, params, next_depth);
+                }
+                collect_param_refs_in_expr(arena, entry.value, params, next_depth);
+            }
+        }
+        ExprKind::FuncCall { args, .. } => {
+            for &id in arena.expr_list(args) {
+                collect_param_refs_in_expr(arena, id, params, next_depth);
+            }
+        }
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_param_refs_in_expr(arena, cond, params, next_depth);
+            collect_param_refs_in_expr(arena, then_expr, params, next_depth);
+            collect_param_refs_in_expr(arena, else_expr, params, next_depth);
+        }
+        ExprKind::Unary { expr: inner, .. } => {
+            collect_param_refs_in_expr(arena, inner, params, next_depth);
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_param_refs_in_expr(arena, lhs, params, next_depth);
+            collect_param_refs_in_expr(arena, rhs, params, next_depth);
+        }
+        ExprKind::ForExpr {
+            collection,
+            key_expr,
+            value_expr,
+            cond,
+            ..
+        } => {
+            collect_param_refs_in_expr(arena, collection, params, next_depth);
+            if let Some(k) = key_expr {
+                collect_param_refs_in_expr(arena, k, params, next_depth);
+            }
+            collect_param_refs_in_expr(arena, value_expr, params, next_depth);
+            if let Some(c) = cond {
+                collect_param_refs_in_expr(arena, c, params, next_depth);
+            }
+        }
+        ExprKind::Null
+        | ExprKind::Bool(_)
+        | ExprKind::Int { .. }
+        | ExprKind::Float { .. }
+        | ExprKind::String(_)
+        | ExprKind::TemplateString(_)
+        | ExprKind::Var(_) => {}
+    }
+}
+
+// ============================================================================
+// Local Document Symbol Index (Mid-Keystroke Tolerant)
+// ============================================================================
+
+/// Local `asset` declaration metadata extracted from the active editor buffer.
+#[derive(Debug)]
+struct LocalAssetInfo {
+    name: String,
+    chain: Option<String>,
+    address: Option<String>,
+    native: bool,
+    decimals: Option<u8>,
+    symbol: Option<String>,
+    span: SourceSpan,
+}
+
+/// Local `position` declaration metadata extracted from the active editor buffer.
+#[derive(Debug)]
+struct LocalPositionInfo {
+    name: String,
+    chain: Option<String>,
+    parent: Option<String>,
+    protocol: Option<String>,
+    receipt_standard: Option<String>,
+    receipt_asset: Option<String>,
+    layer_kind: Option<String>,
+    span: SourceSpan,
+}
+
+/// Local `module` declaration metadata extracted from the active editor buffer.
+#[derive(Debug)]
+struct LocalModuleInfo {
+    alias: String,
+    source: Option<String>,
+    version: Option<String>,
+    sha256_span: Option<SourceSpan>,
+    span: SourceSpan,
+}
+
+/// Local `contract` declaration metadata extracted from the active editor buffer.
+#[derive(Debug)]
+struct LocalContractInfo {
+    alias: String,
+    chain: Option<String>,
+    registry_ref: Option<String>,
+    span: SourceSpan,
+}
+
+/// Local `use` block metadata extracted from the active editor buffer.
+#[derive(Debug)]
+struct LocalUseInfo {
+    name: String,
+    template: Option<String>,
+    span: SourceSpan,
+}
+
+/// Local `input` / `var` metadata.
+#[derive(Debug)]
+struct LocalInputInfo {
+    name: String,
+    ty: Option<String>,
+    description: Option<String>,
+    span: SourceSpan,
+}
+
+/// Local `locals` attribute metadata.
+#[derive(Debug)]
+struct LocalBindingInfo {
+    name: String,
+    span: SourceSpan,
+}
+
+/// Local `template` block metadata.
+#[derive(Debug)]
+struct LocalTemplateInfo {
+    name: String,
+    params: BTreeSet<String>,
+    span: SourceSpan,
+}
+
+/// Local `read` or action block metadata.
+#[derive(Debug)]
+struct LocalActionInfo {
+    name: String,
+    kind: &'static str,
+    chain: Option<String>,
+    span: SourceSpan,
+}
+
+/// Lightweight symbol table extracted from a best-effort AST parse of the root editor buffer.
+#[derive(Debug, Default)]
+struct DocumentSymbols {
+    assets: BTreeMap<String, LocalAssetInfo>,
+    positions: BTreeMap<String, LocalPositionInfo>,
+    modules: BTreeMap<String, LocalModuleInfo>,
+    contracts: BTreeMap<String, LocalContractInfo>,
+    uses: BTreeMap<String, LocalUseInfo>,
+    inputs: BTreeMap<String, LocalInputInfo>,
+    locals: BTreeMap<String, LocalBindingInfo>,
+    templates: BTreeMap<String, LocalTemplateInfo>,
+    reads: BTreeMap<String, LocalActionInfo>,
+    actions: BTreeMap<String, LocalActionInfo>,
+}
+
+impl DocumentSymbols {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-pass AST walk indexing all top-level HCL declaration kinds"
+    )]
+    fn from_arena(arena: &AstArena) -> Self {
+        let mut syms = Self::default();
+        for block in arena.blocks(&arena.top_blocks) {
+            match block.kind {
+                BlockKind::Asset => {
+                    if let Some(name) = first_block_label(arena, block) {
+                        syms.assets.insert(
+                            String::from(name),
+                            LocalAssetInfo {
+                                name: String::from(name),
+                                chain: find_string_attr(arena, block, "chain").map(String::from),
+                                address: find_string_attr(arena, block, "address")
+                                    .map(String::from),
+                                native: find_bool_attr(arena, block, "native").unwrap_or(false),
+                                decimals: find_u8_attr(arena, block, "decimals"),
+                                symbol: find_string_attr(arena, block, "symbol").map(String::from),
+                                span: block.span,
+                            },
+                        );
+                    }
+                }
+                BlockKind::Position => {
+                    if let Some(name) = first_block_label(arena, block) {
+                        syms.positions.insert(
+                            String::from(name),
+                            LocalPositionInfo {
+                                name: String::from(name),
+                                chain: find_string_attr(arena, block, "chain").map(String::from),
+                                parent: find_traversal_leaf_attr(arena, block, "parent"),
+                                protocol: find_string_attr(arena, block, "protocol")
+                                    .map(String::from),
+                                receipt_standard: find_string_attr(
+                                    arena,
+                                    block,
+                                    "receipt_standard",
+                                )
+                                .map(String::from),
+                                receipt_asset: find_traversal_full_attr(
+                                    arena,
+                                    block,
+                                    "receipt_asset",
+                                ),
+                                layer_kind: find_string_attr(arena, block, "layer_kind")
+                                    .map(String::from),
+                                span: block.span,
+                            },
+                        );
+                    }
+                }
+                BlockKind::Module => {
+                    if let Some(alias) = first_block_label(arena, block) {
+                        let sha_attr = arena.find_attr(block, "sha256");
+                        let sha_span = sha_attr
+                            .and_then(|a| arena.get_expr(a.value))
+                            .map(|e| e.span);
+                        syms.modules.insert(
+                            String::from(alias),
+                            LocalModuleInfo {
+                                alias: String::from(alias),
+                                source: find_string_attr(arena, block, "source").map(String::from),
+                                version: find_string_attr(arena, block, "version")
+                                    .map(String::from),
+                                sha256_span: sha_span,
+                                span: block.span,
+                            },
+                        );
+                    }
+                }
+                BlockKind::Contract => {
+                    if let Some(alias) = first_block_label(arena, block) {
+                        syms.contracts.insert(
+                            String::from(alias),
+                            LocalContractInfo {
+                                alias: String::from(alias),
+                                chain: find_string_attr(arena, block, "chain").map(String::from),
+                                registry_ref: find_string_attr(arena, block, "registry_ref")
+                                    .or_else(|| find_string_attr(arena, block, "registry_id"))
+                                    .map(String::from),
+                                span: block.span,
+                            },
+                        );
+                    }
+                }
+                BlockKind::Use => {
+                    if let Some(name) = first_block_label(arena, block) {
+                        syms.uses.insert(
+                            String::from(name),
+                            LocalUseInfo {
+                                name: String::from(name),
+                                template: find_string_attr(arena, block, "template")
+                                    .map(String::from),
+                                span: block.span,
+                            },
+                        );
+                    }
+                }
+                BlockKind::Input | BlockKind::Var => {
+                    if let Some(name) = first_block_label(arena, block) {
+                        syms.inputs.insert(
+                            String::from(name),
+                            LocalInputInfo {
+                                name: String::from(name),
+                                ty: find_string_attr(arena, block, "type").map(String::from),
+                                description: find_string_attr(arena, block, "description")
+                                    .map(String::from),
+                                span: block.span,
+                            },
+                        );
+                    }
+                }
+                BlockKind::Locals => {
+                    for &attr_id in arena.child_attrs(block.attrs) {
+                        if let Some(attr) = arena.get_attr(attr_id)
+                            && let Some(key) = arena.resolve(attr.key)
+                        {
+                            syms.locals.insert(
+                                String::from(key),
+                                LocalBindingInfo {
+                                    name: String::from(key),
+                                    span: attr.span,
+                                },
+                            );
+                        }
+                    }
+                }
+                BlockKind::Template => {
+                    if let Some(name) = first_block_label(arena, block) {
+                        let mut params = BTreeSet::new();
+                        let mut emitted = Vec::new();
+                        collect_template_params_and_blocks(arena, block, &mut params, &mut emitted);
+                        syms.templates.insert(
+                            String::from(name),
+                            LocalTemplateInfo {
+                                name: String::from(name),
+                                params,
+                                span: block.span,
+                            },
+                        );
+                    }
+                }
+                BlockKind::Read => {
+                    if let Some(name) = first_block_label(arena, block) {
+                        syms.reads.insert(
+                            String::from(name),
+                            LocalActionInfo {
+                                name: String::from(name),
+                                kind: "read",
+                                chain: find_string_attr(arena, block, "chain").map(String::from),
+                                span: block.span,
+                            },
+                        );
+                    }
+                }
+                BlockKind::Action(action) => {
+                    if let Some(name) = first_block_label(arena, block) {
+                        let chain = find_string_attr(arena, block, "chain")
+                            .or_else(|| find_string_attr(arena, block, "source_chain"))
+                            .map(String::from);
+                        syms.actions.insert(
+                            String::from(name),
+                            LocalActionInfo {
+                                name: String::from(name),
+                                kind: action.keyword(),
+                                chain,
+                                span: block.span,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        syms
+    }
+}
+
+/// Parses `source` directly, falling back to an offset-preserving patched parse when the line
+/// around `cursor_byte` contains an incomplete expression or unclosed braces mid-keystroke.
+#[must_use]
+pub fn parse_best_effort(source: &str, cursor_byte: Option<usize>) -> AstArena {
+    let Ok(sf) = SourceFile::new(FileId(0), "strategy.hcl", source) else {
+        return AstArena::new();
+    };
+    let raw = parse_source(&sf);
+    if !raw.diagnostics.has_errors() {
+        return raw.arena;
+    }
+
+    let patched = patch_incomplete_hcl(source, cursor_byte);
+    let Ok(sf_patched) = SourceFile::new(FileId(0), "strategy.hcl", patched.as_str()) else {
+        return raw.arena;
+    };
+    let recovered = parse_source(&sf_patched);
+    if recovered.arena.top_blocks.len() >= raw.arena.top_blocks.len() {
+        recovered.arena
+    } else {
+        raw.arena
+    }
+}
+
+/// Replaces an incomplete cursor line with equal-byte spaces/comment and balances trailing braces
+/// so earlier and later declarations retain their exact UTF-8 byte offsets.
+fn patch_incomplete_hcl(source: &str, cursor_byte: Option<usize>) -> String {
+    let mut bytes: Vec<u8> = source.as_bytes().to_vec();
+
+    if let Some(cursor) = cursor_byte {
+        let safe_cursor = source.floor_char_boundary(cursor.min(source.len()));
+        let line_start = source
+            .get(..safe_cursor)
+            .and_then(|s| s.rfind('\n').map(|i| i.saturating_add(1)))
+            .unwrap_or(0);
+        let line_end = source
+            .get(safe_cursor..)
+            .and_then(|s| s.find('\n').map(|rel| safe_cursor.saturating_add(rel)))
+            .unwrap_or(source.len());
+
+        let line_str = source.get(line_start..line_end).unwrap_or("");
+        let trimmed = line_str.trim();
+        let looks_incomplete = trimmed.ends_with('.')
+            || trimmed.ends_with("::")
+            || trimmed.ends_with('=')
+            || trimmed.ends_with('(')
+            || count_unescaped_quotes(line_str) % 2 == 1;
+
+        if looks_incomplete {
+            for b in bytes.iter_mut().take(line_end).skip(line_start) {
+                if *b != b'\r' && *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+        }
+    }
+
+    let mut out = String::from_utf8(bytes).unwrap_or_else(|_| String::from(source));
+
+    // Balance any unclosed `{` braces at EOF.
+    let mut brace_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    for ch in out.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '#' => in_comment = true,
+            '"' => in_string = true,
+            '{' => brace_depth = brace_depth.saturating_add(1),
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if in_string {
+        out.push('"');
+    }
+    for _ in 0..brace_depth {
+        out.push_str("\n}");
+    }
+    out
+}
+
+fn count_unescaped_quotes(line: &str) -> usize {
+    let mut count = 0usize;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            count = count.saturating_add(1);
+        } else if ch == '#' && count.is_multiple_of(2) {
+            break;
+        }
+    }
+    count
+}
+
+// ============================================================================
+// Diagnostics & Structured Quick-Fixes
+// ============================================================================
+
+/// Converts a compiler [`DiagnosticEnvelope`] into wire [`IntelDiagnosticDto`]s with `FileId(0)`
+/// span remapping, UTF-16 offsets, and structured one-click quick-fixes.
+#[must_use]
+pub fn build_diagnostics(
+    source: &str,
+    mapper: &Utf16Mapper<'_>,
+    arena: &AstArena,
+    envelope: &DiagnosticEnvelope,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: Option<&ContractRegistry>,
+) -> Vec<IntelDiagnosticDto> {
+    let syms = DocumentSymbols::from_arena(arena);
+    let mut out = Vec::with_capacity(envelope.diagnostics.len());
+
+    for (idx, diag) in envelope.diagnostics.iter().enumerate() {
+        let raw_span = diag
+            .primary_span
+            .or_else(|| diag.labels.first().map(|l| l.span))
+            .unwrap_or(SourceSpan::new(FileId(0), 0, 0));
+
+        let remapped_span = remap_diagnostic_span(raw_span, &diag.message, &syms);
+        let span_dto = mapper.span_to_dto(remapped_span);
+
+        let severity = match diag.severity {
+            Severity::Error => DiagnosticSeverityDto::Error,
+            Severity::Warning => DiagnosticSeverityDto::Warning,
+            Severity::Note => DiagnosticSeverityDto::Info,
+        };
+        let code_str = diag.code.as_str();
+        let id = format!("{code_str}:{}:{}:{idx}", span_dto.line, span_dto.col);
+
+        let mut quick_fixes = Vec::new();
+        for rem in &diag.remediations {
+            let mut edits = Vec::new();
+            for edit in &rem.edits {
+                if edit.span.file_id == FileId(0) {
+                    edits.push(QuickFixEditDto {
+                        span: mapper.span_to_dto(edit.span),
+                        replacement: String::from(edit.replacement.as_str()),
+                    });
+                }
+            }
+            if !edits.is_empty() {
+                quick_fixes.push(QuickFixDto {
+                    title: String::from(rem.message.as_str()),
+                    applicability: match rem.applicability {
+                        FixApplicability::MachineApplicable => {
+                            QuickFixApplicability::MachineApplicable
+                        }
+                        FixApplicability::MaybeIncorrect => QuickFixApplicability::MaybeIncorrect,
+                    },
+                    edits,
+                });
+            }
+        }
+
+        if quick_fixes.is_empty() && remapped_span.file_id == FileId(0) {
+            append_smart_quick_fixes(
+                source,
+                mapper,
+                arena,
+                &syms,
+                diag,
+                remapped_span,
+                catalog,
+                registry,
+                &mut quick_fixes,
+            );
+        }
+
+        out.push(IntelDiagnosticDto {
+            id,
+            code: String::from(code_str),
+            hpm_code: format!("HPM-{code_str}"),
+            severity,
+            span: span_dto,
+            message: String::from(diag.message.as_str()),
+            help: diag.help.as_deref().map(String::from),
+            quick_fixes,
+        });
+    }
+
+    out
+}
+
+fn remap_diagnostic_span(span: SourceSpan, message: &str, syms: &DocumentSymbols) -> SourceSpan {
+    if span.file_id == FileId(0) {
+        return span;
+    }
+    // Remap module/template-expanded diagnostics back to the matching root `use` or `module` block.
+    for (name, u) in &syms.uses {
+        if message.contains(name.as_str()) {
+            return u.span;
+        }
+    }
+    for (alias, m) in &syms.modules {
+        if message.contains(alias.as_str())
+            || m.source.as_deref().is_some_and(|src| message.contains(src))
+        {
+            return m.span;
+        }
+    }
+    syms.uses
+        .values()
+        .next()
+        .map(|u| u.span)
+        .or_else(|| syms.modules.values().next().map(|m| m.span))
+        .unwrap_or(SourceSpan::new(FileId(0), 0, 0))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "quick-fix synthesis inspects source, AST, symbols, catalog, and registry without cloning"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single dispatch across diagnostic codes E1001/E1002/E1003/E2002/E2011/E3004"
+)]
+fn append_smart_quick_fixes(
+    source: &str,
+    mapper: &Utf16Mapper<'_>,
+    arena: &AstArena,
+    syms: &DocumentSymbols,
+    diag: &Diagnostic,
+    span: SourceSpan,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: Option<&ContractRegistry>,
+    out: &mut Vec<QuickFixDto>,
+) {
+    let start = usize::try_from(span.start).unwrap_or(0);
+    let end = usize::try_from(span.end).unwrap_or(start);
+    let bad_token = source.get(start..end).unwrap_or("").trim();
+    let bad_unquoted = bad_token.trim_matches('"');
+
+    match diag.code {
+        DiagCode::E1001 => {
+            // Unknown block keyword -> Levenshtein match against valid top-level/nested block names.
+            let candidates: Vec<&str> = BLOCK_SCHEMAS
+                .iter()
+                .filter(|s| matches!(s.category, "top_level" | "action" | "nested"))
+                .map(|s| s.kind)
+                .collect();
+            if let Some((best, dist)) = closest_match(bad_unquoted, &candidates, 2) {
+                out.push(QuickFixDto {
+                    title: format!("Replace with `{best}`"),
+                    applicability: if dist <= 1 {
+                        QuickFixApplicability::MachineApplicable
+                    } else {
+                        QuickFixApplicability::MaybeIncorrect
+                    },
+                    edits: vec![QuickFixEditDto {
+                        span: mapper.span_to_dto(span),
+                        replacement: String::from(best),
+                    }],
+                });
+            }
+        }
+        DiagCode::E1002 => {
+            // Unknown attribute key inside a block -> match against enclosing block's allowed attrs.
+            if let Some(enclosing) = find_enclosing_block(arena, start) {
+                let allowed = allowed_attrs_for_block(enclosing.kind);
+                if let Some((best, dist)) = closest_match(bad_unquoted, allowed, 2) {
+                    out.push(QuickFixDto {
+                        title: format!("Replace with `{best}`"),
+                        applicability: if dist <= 1 {
+                            QuickFixApplicability::MachineApplicable
+                        } else {
+                            QuickFixApplicability::MaybeIncorrect
+                        },
+                        edits: vec![QuickFixEditDto {
+                            span: mapper.span_to_dto(span),
+                            replacement: String::from(best),
+                        }],
+                    });
+                }
+            }
+        }
+        DiagCode::E1003 => {
+            // Missing required attribute -> insert scaffold inside enclosing block before `}`.
+            if let Some(enclosing) = find_enclosing_block(arena, start)
+                && let Some(missing_attr) = extract_backticked_after(&diag.message, "requires")
+                    .or_else(|| extract_backticked_after(&diag.message, "missing"))
+            {
+                let insert_pos = usize::try_from(enclosing.span.end)
+                    .unwrap_or(source.len())
+                    .saturating_sub(1);
+                let scaffold = default_attr_scaffold(missing_attr, enclosing, arena, catalog);
+                let insert_span = mapper.byte_range_to_dto(insert_pos, insert_pos);
+                out.push(QuickFixDto {
+                    title: format!("Add `{missing_attr}` attribute"),
+                    applicability: QuickFixApplicability::MaybeIncorrect,
+                    edits: vec![QuickFixEditDto {
+                        span: insert_span,
+                        replacement: format!("  {scaffold}\n"),
+                    }],
+                });
+            }
+        }
+        DiagCode::E2011 => {
+            // Module SHA-256 mismatch -> exact catalog SHA-256 pin replacement!
+            if let Some(cat) = catalog {
+                for m in syms.modules.values() {
+                    let Some(src_path) = m.source.as_deref() else {
+                        continue;
+                    };
+                    let Some(mod_info) = cat.get_module(src_path) else {
+                        continue;
+                    };
+                    let matches_module = diag.message.contains(src_path)
+                        || diag.message.contains(m.alias.as_str())
+                        || (span.start >= m.span.start && span.end <= m.span.end);
+                    if matches_module {
+                        let edit_span = m.sha256_span.unwrap_or(span);
+                        out.push(QuickFixDto {
+                            title: format!(
+                                "Update sha256 pin for `{}` to verified catalog digest",
+                                m.alias
+                            ),
+                            applicability: QuickFixApplicability::MachineApplicable,
+                            edits: vec![QuickFixEditDto {
+                                span: mapper.span_to_dto(edit_span),
+                                replacement: format!("\"sha256:{}\"", mod_info.sha256_hex),
+                            }],
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        DiagCode::E3004 => {
+            // Enum literal typos: chain, backend, receipt_standard, async_strategy.
+            let candidates: &[&str] = if diag.message.contains("chain") {
+                &["mainnet", "base", "optimism", "arbitrum"]
+            } else if diag.message.contains("backend") {
+                &["weiroll", "multicall3", "makina", "raw_calldata"]
+            } else if diag.message.contains("receipt_standard") {
+                &[
+                    "native",
+                    "erc20",
+                    "erc4626",
+                    "erc721",
+                    "erc6909",
+                    "rebasing",
+                    "debt",
+                    "bridge_intent",
+                ]
+            } else if diag.message.contains("async_strategy") {
+                &["parallel_pre_async", "sequential_source_first"]
+            } else {
+                &[]
+            };
+            if !candidates.is_empty()
+                && let Some((best, _)) = closest_match(bad_unquoted, candidates, 3)
+            {
+                let replacement = if bad_token.starts_with('"') {
+                    format!("\"{best}\"")
+                } else {
+                    String::from(best)
+                };
+                out.push(QuickFixDto {
+                    title: format!("Replace with `{best}`"),
+                    applicability: QuickFixApplicability::MachineApplicable,
+                    edits: vec![QuickFixEditDto {
+                        span: mapper.span_to_dto(span),
+                        replacement,
+                    }],
+                });
+            }
+        }
+        DiagCode::E2002 => {
+            // Unresolved template, asset, position, or registry_ref -> closest match.
+            if diag.message.contains("template")
+                && let Some(cat) = catalog
+            {
+                let mut candidates: Vec<String> = syms
+                    .templates
+                    .keys()
+                    .map(|k| String::from(k.as_str()))
+                    .collect();
+                for m in syms.modules.values() {
+                    if let Some(src) = m.source.as_deref() {
+                        for (full_name, _) in cat.exported_templates_for_alias(&m.alias, src) {
+                            candidates.push(full_name);
+                        }
+                    }
+                }
+                let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+                if let Some((best, _)) = closest_match(bad_unquoted, &refs, 4) {
+                    let replacement = if bad_token.starts_with('"') {
+                        format!("\"{best}\"")
+                    } else {
+                        String::from(best)
+                    };
+                    out.push(QuickFixDto {
+                        title: format!("Use template `{best}`"),
+                        applicability: QuickFixApplicability::MaybeIncorrect,
+                        edits: vec![QuickFixEditDto {
+                            span: mapper.span_to_dto(span),
+                            replacement,
+                        }],
+                    });
+                }
+            } else if diag.message.contains("asset") {
+                let refs: Vec<&str> = syms.assets.keys().map(String::as_str).collect();
+                let leaf = bad_unquoted.strip_prefix("asset.").unwrap_or(bad_unquoted);
+                if let Some((best, _)) = closest_match(leaf, &refs, 3) {
+                    let replacement = if bad_unquoted.starts_with("asset.") {
+                        format!("asset.{best}")
+                    } else {
+                        String::from(best)
+                    };
+                    out.push(QuickFixDto {
+                        title: format!("Replace with `asset.{best}`"),
+                        applicability: QuickFixApplicability::MaybeIncorrect,
+                        edits: vec![QuickFixEditDto {
+                            span: mapper.span_to_dto(span),
+                            replacement,
+                        }],
+                    });
+                }
+            } else if diag.message.contains("position") {
+                let refs: Vec<&str> = syms.positions.keys().map(String::as_str).collect();
+                let leaf = bad_unquoted
+                    .strip_prefix("position.")
+                    .unwrap_or(bad_unquoted);
+                if let Some((best, _)) = closest_match(leaf, &refs, 3) {
+                    let replacement = if bad_unquoted.starts_with("position.") {
+                        format!("position.{best}")
+                    } else {
+                        String::from(best)
+                    };
+                    out.push(QuickFixDto {
+                        title: format!("Replace with `position.{best}`"),
+                        applicability: QuickFixApplicability::MaybeIncorrect,
+                        edits: vec![QuickFixEditDto {
+                            span: mapper.span_to_dto(span),
+                            replacement,
+                        }],
+                    });
+                }
+            } else if diag.message.contains("registry")
+                && let Some(reg) = registry
+            {
+                let ids: Vec<&str> = reg.iter_contracts().map(|c| c.id.as_str()).collect();
+                if let Some((best, _)) = closest_match(bad_unquoted, &ids, 3) {
+                    out.push(QuickFixDto {
+                        title: format!("Replace with `{best}`"),
+                        applicability: QuickFixApplicability::MaybeIncorrect,
+                        edits: vec![QuickFixEditDto {
+                            span: mapper.span_to_dto(span),
+                            replacement: format!("\"{best}\""),
+                        }],
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn default_attr_scaffold(
+    attr_name: &str,
+    enclosing: &BlockNode,
+    arena: &AstArena,
+    catalog: Option<&ProtocolCatalogIndex>,
+) -> String {
+    match attr_name {
+        "chain" | "source_chain" => String::from("chain = \"base\""),
+        "dest_chain" => String::from("dest_chain = \"mainnet\""),
+        "decimals" => String::from("decimals = 18"),
+        "sha256" => {
+            if enclosing.kind == BlockKind::Module
+                && let Some(src) = find_string_attr(arena, enclosing, "source")
+                && let Some(info) = catalog.and_then(|c| c.get_module(src))
+            {
+                return format!("sha256 = \"sha256:{}\"", info.sha256_hex);
+            }
+            String::from("sha256 = \"sha256:\"")
+        }
+        "source" => String::from("source = \"protocols/weth/protocol.hcl\""),
+        "template" => String::from("template = \"\""),
+        "receipt_standard" => String::from("receipt_standard = \"erc20\""),
+        "layer_kind" => String::from("layer_kind = \"base_asset\""),
+        _ => format!("{attr_name} = \"\""),
+    }
+}
+
+fn extract_backticked_after<'a>(msg: &'a str, marker: &str) -> Option<&'a str> {
+    let idx = msg.find(marker)?;
+    let rest = msg.get(idx.saturating_add(marker.len())..)?;
+    let open = rest.find('`')?;
+    let after_open = rest.get(open.saturating_add(1)..)?;
+    let close = after_open.find('`')?;
+    after_open.get(..close)
+}
+
+// ============================================================================
+// Context-Aware Cursor Completions
+// ============================================================================
+
+/// Computes context-aware HCL completions at `cursor_utf16` with sub-millisecond latency.
+#[must_use]
+pub fn complete_at_cursor(
+    source: &str,
+    cursor_utf16: usize,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: Option<&ContractRegistry>,
+) -> HclCompletionsResponse {
+    let mapper = Utf16Mapper::new(source);
+    let cursor_byte = mapper.utf16_to_byte(cursor_utf16);
+    let arena = parse_best_effort(source, Some(cursor_byte));
+    let syms = DocumentSymbols::from_arena(&arena);
+
+    let prefix_text = source.get(..cursor_byte).unwrap_or("");
+    let line_start = prefix_text.rfind('\n').map_or(0, |i| i.saturating_add(1));
+    let line_before = source.get(line_start..cursor_byte).unwrap_or("");
+
+    // Skip completions inside `#` comments.
+    if is_inside_comment(line_before) {
+        return HclCompletionsResponse {
+            items: Vec::new(),
+            replace_from_utf16: cursor_utf16,
+        };
+    }
+
+    // 1. Contract method completion after `alias::prefix`
+    if let Some((contract_alias, method_prefix, replace_from_byte)) =
+        detect_namespace_call_prefix(line_start, line_before)
+    {
+        let items =
+            complete_contract_methods(contract_alias, method_prefix, &syms, catalog, registry);
+        return HclCompletionsResponse {
+            items,
+            replace_from_utf16: mapper.byte_to_utf16(replace_from_byte),
+        };
+    }
+
+    // 2. Inside a quoted string literal (e.g. `template = "weth.`, `chain = "`, `source = "`)
+    if let Some((quote_content, content_start_byte, attr_name)) =
+        detect_string_attr_context(line_start, line_before)
+    {
+        let enclosing_block = find_enclosing_block(&arena, cursor_byte)
+            .or_else(|| find_enclosing_block_lexical(prefix_text));
+        let items = complete_string_attr_value(
+            attr_name,
+            quote_content,
+            enclosing_block,
+            &arena,
+            &syms,
+            catalog,
+            registry,
+        );
+        return HclCompletionsResponse {
+            items,
+            replace_from_utf16: mapper.byte_to_utf16(content_start_byte),
+        };
+    }
+
+    // 3. Member access after `root.prefix` (e.g. `asset.`, `position.`, `module.`, `var.`, `locals.`, `read.`, `action.`, `use.`)
+    if let Some((root_ident, member_prefix, replace_from_byte)) =
+        detect_member_access_prefix(line_start, line_before)
+    {
+        let items = complete_member_access(root_ident, member_prefix, &syms, catalog);
+        return HclCompletionsResponse {
+            items,
+            replace_from_utf16: mapper.byte_to_utf16(replace_from_byte),
+        };
+    }
+
+    // Current word prefix being typed.
+    let (word_prefix, word_start_byte) = trailing_ident_prefix(line_start, line_before);
+    let replace_from_utf16 = mapper.byte_to_utf16(word_start_byte);
+
+    // 4. Inside `params = { ... }` or `params { ... }` of a `use` block!
+    if let Some(use_block) = find_enclosing_use_params(source, cursor_byte, &arena) {
+        let items =
+            complete_use_param_keys(use_block, word_prefix, line_before, &arena, &syms, catalog);
+        if !items.is_empty() {
+            return HclCompletionsResponse {
+                items,
+                replace_from_utf16,
+            };
+        }
+    }
+
+    // 5. Expression value position after `key = ...`
+    if let Some(eq_idx) = line_before.rfind('=') {
+        if !rhs_expects_expr_completion(line_before, eq_idx, word_prefix) {
+            return HclCompletionsResponse {
+                items: Vec::new(),
+                replace_from_utf16,
+            };
+        }
+        let attr_key = extract_lhs_attr_key(line_before);
+        let items = complete_expr_values(attr_key, word_prefix, &syms, catalog);
+        return HclCompletionsResponse {
+            items,
+            replace_from_utf16,
+        };
+    }
+
+    // 6. Inside a block body -> remaining allowed attributes + nested block keywords.
+    let brace_depth = compute_brace_depth(prefix_text);
+    if brace_depth > 0
+        && let Some(enclosing_kind) = find_enclosing_block_kind(&arena, prefix_text, cursor_byte)
+    {
+        let existing_attrs = find_enclosing_block(&arena, cursor_byte)
+            .map_or_default(|b| existing_attr_keys(&arena, b));
+        let items = complete_block_body(enclosing_kind, word_prefix, &existing_attrs);
+        return HclCompletionsResponse {
+            items,
+            replace_from_utf16,
+        };
+    }
+
+    // 7. Top-level HCL block keywords.
+    let items = complete_top_level_blocks(word_prefix);
+    HclCompletionsResponse {
+        items,
+        replace_from_utf16,
+    }
+}
+
+fn complete_contract_methods(
+    contract_alias: &str,
+    prefix: &str,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: Option<&ContractRegistry>,
+) -> Vec<CompletionItemDto> {
+    let Some(reg) = registry else {
+        return Vec::new();
+    };
+    let Some(abi) = resolve_contract_abi(contract_alias, syms, catalog, reg) else {
+        return Vec::new();
+    };
+
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let mut items = Vec::new();
+    for funcs in abi.functions.values() {
+        for func in funcs {
+            if !prefix.is_empty()
+                && !func
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with(prefix_lower.as_str())
+            {
+                continue;
+            }
+            let sig = format_abi_signature(func);
+            let mutability = format_state_mutability(func.state_mutability);
+            let insert_text = if func.inputs.is_empty() {
+                format!("{}()", func.name)
+            } else {
+                let args: Vec<&str> = func
+                    .inputs
+                    .iter()
+                    .map(|p| {
+                        if p.name.is_empty() {
+                            p.ty.as_str()
+                        } else {
+                            p.name.as_str()
+                        }
+                    })
+                    .collect();
+                format!("{}({})", func.name, args.join(", "))
+            };
+            items.push(CompletionItemDto {
+                label: String::from(func.name.as_str()),
+                insert_text,
+                kind: CompletionKindDto::Method,
+                detail: format!("{mutability} · {sig}"),
+                documentation: Some(format!("Verified ABI method `{contract_alias}::{sig}`")),
+                replace_span: None,
+                boost: 40,
+            });
+        }
+    }
+    items.sort_by(|a, b| a.label.cmp(&b.label));
+    items
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single dispatch across all HCL string-valued attributes"
+)]
+fn complete_string_attr_value(
+    attr_name: &str,
+    prefix: &str,
+    enclosing: Option<&BlockNode>,
+    arena: &AstArena,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: Option<&ContractRegistry>,
+) -> Vec<CompletionItemDto> {
+    let mut items = Vec::new();
+    let prefix_lower = prefix.to_ascii_lowercase();
+
+    match attr_name {
+        "chain" | "source_chain" | "dest_chain" => {
+            for (slug, desc) in [
+                ("base", "Base Mainnet (chain_id 8453)"),
+                ("mainnet", "Ethereum Mainnet (chain_id 1)"),
+                ("arbitrum", "Arbitrum One (chain_id 42161)"),
+                ("optimism", "OP Mainnet (chain_id 10)"),
+            ] {
+                if slug.starts_with(prefix_lower.as_str()) {
+                    items.push(value_item(slug, desc, 50));
+                }
+            }
+        }
+        "default_backend" | "backend" => {
+            for (slug, desc) in [
+                ("multicall3", "Canonical Multicall3 atomic batcher"),
+                ("weiroll", "Stateful Weiroll command-chaining VM"),
+                ("makina", "Merkle-guarded MakinaCore v2 execution"),
+                (
+                    "raw_calldata",
+                    "Sequential EIP-1559 EOA calldata transactions",
+                ),
+            ] {
+                if slug.starts_with(prefix_lower.as_str()) {
+                    items.push(value_item(slug, desc, 50));
+                }
+            }
+        }
+        "async_strategy" => {
+            for (slug, desc) in [
+                (
+                    "parallel_pre_async",
+                    "Run independent source & destination bundles in Wave 0",
+                ),
+                (
+                    "sequential_source_first",
+                    "Run source chain first; defer all destination waves",
+                ),
+            ] {
+                if slug.starts_with(prefix_lower.as_str()) {
+                    items.push(value_item(slug, desc, 50));
+                }
+            }
+        }
+        "receipt_standard" => {
+            for (slug, desc) in [
+                ("native", "Native gas currency (ETH)"),
+                ("erc20", "Fungible ERC-20 token or LP share"),
+                ("erc4626", "ERC-4626 tokenized vault share"),
+                ("erc721", "Non-fungible ERC-721 position NFT"),
+                (
+                    "erc6909",
+                    "ERC-6909 singleton multi-token claim (Uniswap v4)",
+                ),
+                ("rebasing", "Rebasing balance token (aToken / stETH)"),
+                ("debt", "Protocol debt liability token"),
+                ("bridge_intent", "Cross-chain bridge settlement receipt"),
+            ] {
+                if slug.starts_with(prefix_lower.as_str()) {
+                    items.push(value_item(slug, desc, 45));
+                }
+            }
+        }
+        "layer_kind" => {
+            for (slug, desc) in [
+                ("funding_root", "Root wallet capital funding layer"),
+                ("base_asset", "Base portfolio denominator asset"),
+                ("wrapped_native", "Wrapped native ETH (WETH9)"),
+                ("lst_lrt", "Liquid staking / restaking receipt"),
+                ("clmm_vault_wrapper", "Automated CLMM vault wrapper"),
+                ("lending_supply", "Lending market collateral supply"),
+                ("yield_tokenization", "Principal/yield token split layer"),
+            ] {
+                if slug.starts_with(prefix_lower.as_str()) {
+                    items.push(value_item(slug, desc, 40));
+                }
+            }
+        }
+        "schema_version" => {
+            for (slug, desc) in [
+                ("1.0.0", "Imperative Stage-1 HCL strategy schema"),
+                ("2.0.0", "Declarative desired-state strategy schema"),
+            ] {
+                if slug.starts_with(prefix_lower.as_str()) {
+                    items.push(value_item(slug, desc, 50));
+                }
+            }
+        }
+        "mode" => {
+            for (slug, desc) in [
+                (
+                    "allowlist_only",
+                    "Fail-closed: only allowlisted chains & protocols",
+                ),
+                (
+                    "permissive",
+                    "Allow all supported chains & verified protocols",
+                ),
+            ] {
+                if slug.starts_with(prefix_lower.as_str()) {
+                    items.push(value_item(slug, desc, 40));
+                }
+            }
+        }
+        "source" => {
+            if let Some(cat) = catalog {
+                for info in cat.iter_modules() {
+                    if !prefix.is_empty()
+                        && !info
+                            .path
+                            .to_ascii_lowercase()
+                            .contains(prefix_lower.as_str())
+                    {
+                        continue;
+                    }
+                    let protos = if info.protocols.is_empty() {
+                        String::from("archetype")
+                    } else {
+                        info.protocols.join(", ")
+                    };
+                    items.push(CompletionItemDto {
+                        label: String::from(info.path.as_str()),
+                        insert_text: String::from(info.path.as_str()),
+                        kind: CompletionKindDto::Module,
+                        detail: format!("v{} · {protos}", info.version),
+                        documentation: Some(format!(
+                            "SHA-256: `sha256:{}` ({} templates)",
+                            info.sha256_hex,
+                            info.templates.len()
+                        )),
+                        replace_span: None,
+                        boost: 45,
+                    });
+                }
+            }
+        }
+        "template" => {
+            // Local templates + imported module templates
+            for (name, tpl) in &syms.templates {
+                if name.to_ascii_lowercase().contains(prefix_lower.as_str()) {
+                    let params_doc = format_param_list(&tpl.params);
+                    items.push(CompletionItemDto {
+                        label: String::from(name.as_str()),
+                        insert_text: String::from(name.as_str()),
+                        kind: CompletionKindDto::Template,
+                        detail: format!("local template ({params_doc})"),
+                        documentation: Some(format!("Local template `{name}`")),
+                        replace_span: None,
+                        boost: 60,
+                    });
+                }
+            }
+            if let Some(cat) = catalog {
+                for m in syms.modules.values() {
+                    let Some(src) = m.source.as_deref() else {
+                        continue;
+                    };
+                    for (full_name, tpl) in cat.exported_templates_for_alias(&m.alias, src) {
+                        if !prefix.is_empty()
+                            && !full_name
+                                .to_ascii_lowercase()
+                                .contains(prefix_lower.as_str())
+                        {
+                            continue;
+                        }
+                        let params_doc = format_param_list(&tpl.params);
+                        let blocks_doc = if tpl.emitted_blocks.is_empty() {
+                            String::from("template")
+                        } else {
+                            tpl.emitted_blocks.join(", ")
+                        };
+                        items.push(CompletionItemDto {
+                            label: String::from(full_name.as_str()),
+                            insert_text: full_name,
+                            kind: CompletionKindDto::Template,
+                            detail: format!("{blocks_doc} ({params_doc})"),
+                            documentation: Some(format!(
+                                "Exported from `{}` (line {}). Parameters: {params_doc}.",
+                                tpl.module_path, tpl.line
+                            )),
+                            replace_span: None,
+                            boost: 55,
+                        });
+                    }
+                }
+            }
+        }
+        "registry_ref" | "registry_id" => {
+            if let Some(reg) = registry {
+                let block_chain = enclosing.and_then(|b| find_string_attr(arena, b, "chain"));
+                for contract in reg.iter_contracts() {
+                    let chain_slug = hpm_domain::Chain::from_chain_id(contract.chain_id.0)
+                        .map_or("unknown", hpm_domain::Chain::slug);
+                    if let Some(wanted) = block_chain
+                        && chain_slug != wanted
+                    {
+                        continue;
+                    }
+                    if !prefix.is_empty()
+                        && !contract
+                            .id
+                            .as_str()
+                            .to_ascii_lowercase()
+                            .contains(prefix_lower.as_str())
+                    {
+                        continue;
+                    }
+                    items.push(CompletionItemDto {
+                        label: String::from(contract.id.as_str()),
+                        insert_text: String::from(contract.id.as_str()),
+                        kind: CompletionKindDto::Contract,
+                        detail: format!("{} · {chain_slug}", contract.protocol),
+                        documentation: Some(format!(
+                            "{} on {chain_slug} (`{}`)",
+                            contract.protocol,
+                            contract.address.to_checksum(None)
+                        )),
+                        replace_span: None,
+                        boost: 45,
+                    });
+                }
+            }
+        }
+        "protocol" => {
+            let mut seen = BTreeSet::new();
+            if let Some(cat) = catalog {
+                for info in cat.iter_modules() {
+                    for proto in &info.protocols {
+                        if seen.insert(String::from(proto.as_str()))
+                            && proto.to_ascii_lowercase().contains(prefix_lower.as_str())
+                        {
+                            items.push(value_item(proto.as_str(), info.path.as_str(), 40));
+                        }
+                    }
+                }
+            }
+            for fallback_proto in [
+                "weth",
+                "aave_v3",
+                "aerodrome_slipstream",
+                "beefy_clm",
+                "pendle_v4",
+                "morpho_blue",
+                "uniswap_v3",
+                "across_v3",
+            ] {
+                if seen.insert(String::from(fallback_proto))
+                    && fallback_proto.starts_with(prefix_lower.as_str())
+                {
+                    items.push(value_item(fallback_proto, "Built-in protocol", 35));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    items
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single dispatch across all HCL member namespaces (asset, position, module, var, locals, read, action, use)"
+)]
+fn complete_member_access(
+    root: &str,
+    prefix: &str,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+) -> Vec<CompletionItemDto> {
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let mut items = Vec::new();
+
+    match root {
+        "asset" => {
+            for asset in syms.assets.values() {
+                if !asset
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with(prefix_lower.as_str())
+                {
+                    continue;
+                }
+                let chain = asset.chain.as_deref().unwrap_or("unknown");
+                let dec = asset
+                    .decimals
+                    .map_or_else(|| String::from("?"), |d| format!("{d} dec"));
+                let addr_desc = if asset.native {
+                    String::from("native")
+                } else {
+                    asset
+                        .address
+                        .as_deref()
+                        .map_or_else(|| String::from("ERC-20"), String::from)
+                };
+                items.push(CompletionItemDto {
+                    label: String::from(asset.name.as_str()),
+                    insert_text: String::from(asset.name.as_str()),
+                    kind: CompletionKindDto::Asset,
+                    detail: format!("{chain} · {dec}"),
+                    documentation: Some(format!("Asset `{}` ({addr_desc})", asset.name)),
+                    replace_span: None,
+                    boost: 70,
+                });
+            }
+        }
+        "position" => {
+            for pos in syms.positions.values() {
+                if !pos
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with(prefix_lower.as_str())
+                {
+                    continue;
+                }
+                let chain = pos.chain.as_deref().unwrap_or("unknown");
+                let layer = pos.layer_kind.as_deref().unwrap_or("position");
+                items.push(CompletionItemDto {
+                    label: String::from(pos.name.as_str()),
+                    insert_text: String::from(pos.name.as_str()),
+                    kind: CompletionKindDto::Position,
+                    detail: format!("{chain} · {layer}"),
+                    documentation: Some(format!(
+                        "Position `{}` (receipt: {})",
+                        pos.name,
+                        pos.receipt_standard.as_deref().unwrap_or("erc20")
+                    )),
+                    replace_span: None,
+                    boost: 70,
+                });
+            }
+        }
+        "module" => {
+            for m in syms.modules.values() {
+                if !m
+                    .alias
+                    .to_ascii_lowercase()
+                    .starts_with(prefix_lower.as_str())
+                {
+                    continue;
+                }
+                let src = m.source.as_deref().unwrap_or("");
+                let tpl_count = catalog
+                    .and_then(|c| c.get_module(src))
+                    .map_or(0, |info| info.templates.len());
+                items.push(CompletionItemDto {
+                    label: String::from(m.alias.as_str()),
+                    insert_text: String::from(m.alias.as_str()),
+                    kind: CompletionKindDto::Module,
+                    detail: format!("{src} ({tpl_count} templates)"),
+                    documentation: Some(format!("Imported module `{}`", m.alias)),
+                    replace_span: None,
+                    boost: 60,
+                });
+            }
+        }
+        "var" | "input" | "variable" => {
+            for inp in syms.inputs.values() {
+                if !inp
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with(prefix_lower.as_str())
+                {
+                    continue;
+                }
+                items.push(CompletionItemDto {
+                    label: String::from(inp.name.as_str()),
+                    insert_text: String::from(inp.name.as_str()),
+                    kind: CompletionKindDto::Variable,
+                    detail: inp
+                        .ty
+                        .as_deref()
+                        .map_or_else(|| String::from("input"), String::from),
+                    documentation: inp.description.as_deref().map(String::from),
+                    replace_span: None,
+                    boost: 65,
+                });
+            }
+        }
+        "locals" | "local" => {
+            for loc in syms.locals.values() {
+                if !loc
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with(prefix_lower.as_str())
+                {
+                    continue;
+                }
+                items.push(CompletionItemDto {
+                    label: String::from(loc.name.as_str()),
+                    insert_text: String::from(loc.name.as_str()),
+                    kind: CompletionKindDto::Local,
+                    detail: String::from("Stage 0 local"),
+                    documentation: Some(format!("Local constant binding `locals.{}`", loc.name)),
+                    replace_span: None,
+                    boost: 65,
+                });
+            }
+        }
+        "read" => {
+            for r in syms.reads.values() {
+                if !r
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with(prefix_lower.as_str())
+                {
+                    continue;
+                }
+                items.push(CompletionItemDto {
+                    label: String::from(r.name.as_str()),
+                    insert_text: String::from(r.name.as_str()),
+                    kind: CompletionKindDto::Action,
+                    detail: format!("read · {}", r.chain.as_deref().unwrap_or("unknown")),
+                    documentation: Some(format!("Offchain snapshot read `read.{}`", r.name)),
+                    replace_span: None,
+                    boost: 60,
+                });
+            }
+        }
+        "action" => {
+            for act in syms.actions.values() {
+                if !act
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with(prefix_lower.as_str())
+                {
+                    continue;
+                }
+                items.push(CompletionItemDto {
+                    label: String::from(act.name.as_str()),
+                    insert_text: String::from(act.name.as_str()),
+                    kind: CompletionKindDto::Action,
+                    detail: format!(
+                        "{} · {}",
+                        act.kind,
+                        act.chain.as_deref().unwrap_or("unknown")
+                    ),
+                    documentation: Some(format!("Action `{}` ({})", act.name, act.kind)),
+                    replace_span: None,
+                    boost: 60,
+                });
+            }
+        }
+        "use" => {
+            for u in syms.uses.values() {
+                if !u
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with(prefix_lower.as_str())
+                {
+                    continue;
+                }
+                items.push(CompletionItemDto {
+                    label: String::from(u.name.as_str()),
+                    insert_text: String::from(u.name.as_str()),
+                    kind: CompletionKindDto::Action,
+                    detail: u
+                        .template
+                        .as_deref()
+                        .map_or_else(|| String::from("use"), String::from),
+                    documentation: Some(format!("Template instantiation `use \"{}\"`", u.name)),
+                    replace_span: None,
+                    boost: 60,
+                });
+            }
+        }
+        other => {
+            // Check if `other` is an imported module alias (e.g. `weth.` -> templates)
+            if let Some(m) = syms.modules.get(other)
+                && let Some(src) = m.source.as_deref()
+                && let Some(cat) = catalog
+            {
+                for (full_name, tpl) in cat.exported_templates_for_alias(&m.alias, src) {
+                    let suffix = full_name
+                        .strip_prefix(&format!("{other}."))
+                        .unwrap_or(full_name.as_str());
+                    if suffix
+                        .to_ascii_lowercase()
+                        .starts_with(prefix_lower.as_str())
+                    {
+                        items.push(CompletionItemDto {
+                            label: String::from(suffix),
+                            insert_text: String::from(suffix),
+                            kind: CompletionKindDto::Template,
+                            detail: format_param_list(&tpl.params),
+                            documentation: Some(format!(
+                                "Template from `{}` (line {})",
+                                tpl.module_path, tpl.line
+                            )),
+                            replace_span: None,
+                            boost: 55,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    items
+}
+
+fn complete_use_param_keys(
+    use_block: &BlockNode,
+    prefix: &str,
+    line_before: &str,
+    arena: &AstArena,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+) -> Vec<CompletionItemDto> {
+    if line_before.contains('=') {
+        return Vec::new();
+    }
+    let Some(tpl_ref) = find_string_attr(arena, use_block, "template") else {
+        return Vec::new();
+    };
+    let expected = resolve_template_params(tpl_ref, syms, catalog);
+    if expected.is_empty() {
+        return Vec::new();
+    }
+
+    // Collect already-specified keys in `params = { ... }` or `params { ... }`.
+    let mut existing = BTreeSet::new();
+    if let Some(params_attr) = arena.find_attr(use_block, "params")
+        && let Some(expr) = arena.get_expr(params_attr.value)
+        && let ExprKind::Object(entries) = expr.kind
+    {
+        for entry in arena.object_entries(entries) {
+            if let ObjectKeyKind::Ident(sym) = entry.key
+                && let Some(k) = arena.resolve(sym)
+            {
+                existing.insert(String::from(k));
+            }
+        }
+    }
+    for child in arena.blocks(arena.child_blocks(use_block.blocks)) {
+        if child.kind == BlockKind::Params {
+            for &aid in arena.child_attrs(child.attrs) {
+                if let Some(a) = arena.get_attr(aid)
+                    && let Some(k) = arena.resolve(a.key)
+                {
+                    existing.insert(String::from(k));
+                }
+            }
+        }
+    }
+
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let mut items = Vec::new();
+    for key in expected {
+        if existing.contains(key.as_str()) {
+            continue;
+        }
+        if !prefix.is_empty() && !key.to_ascii_lowercase().starts_with(prefix_lower.as_str()) {
+            continue;
+        }
+        items.push(CompletionItemDto {
+            label: String::from(key.as_str()),
+            insert_text: format!("{key} = "),
+            kind: CompletionKindDto::Param,
+            detail: format!("param of `{tpl_ref}`"),
+            documentation: Some(format!(
+                "Template parameter `{key}` required by `{tpl_ref}`."
+            )),
+            replace_span: None,
+            boost: 80,
+        });
+    }
+    items
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "ranks local symbols, 19 Stage-0 builtins, and contract namespaces in one pass"
+)]
+fn complete_expr_values(
+    attr_key: Option<&str>,
+    prefix: &str,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+) -> Vec<CompletionItemDto> {
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let mut items = Vec::new();
+
+    // Prioritize contextually relevant namespaces based on attribute key!
+    let wants_asset = matches!(
+        attr_key,
+        Some(
+            "base_currency"
+                | "receipt_asset"
+                | "asset"
+                | "asset_in"
+                | "asset_out"
+                | "wrapped_asset"
+                | "native_asset"
+                | "reward_asset"
+        )
+    );
+    let wants_position = matches!(attr_key, Some("parent" | "position"));
+    let wants_bool = matches!(
+        attr_key,
+        Some(
+            "native"
+                | "gas_aware"
+                | "full"
+                | "compound"
+                | "collect_fees"
+                | "unwind_to_base"
+                | "claim_rewards"
+                | "auto_swap_to_base"
+                | "use_collateral"
+                | "allow_raw_calldata"
+                | "allow_metamorphic"
+                | "requires_fungible_input"
+        )
+    );
+
+    if wants_bool {
+        for b in ["true", "false"] {
+            if b.starts_with(prefix_lower.as_str()) {
+                items.push(value_item(b, "Boolean literal", 75));
+            }
+        }
+    }
+
+    for asset in syms.assets.values() {
+        let full = format!("asset.{}", asset.name);
+        if full.to_ascii_lowercase().starts_with(prefix_lower.as_str())
+            || asset
+                .name
+                .to_ascii_lowercase()
+                .starts_with(prefix_lower.as_str())
+        {
+            items.push(CompletionItemDto {
+                label: String::from(full.as_str()),
+                insert_text: full,
+                kind: CompletionKindDto::Asset,
+                detail: format!(
+                    "{} · {} dec",
+                    asset.chain.as_deref().unwrap_or("unknown"),
+                    asset.decimals.unwrap_or(18)
+                ),
+                documentation: None,
+                replace_span: None,
+                boost: if wants_asset { 85 } else { 40 },
+            });
+        }
+    }
+
+    for pos in syms.positions.values() {
+        let full = format!("position.{}", pos.name);
+        if full.to_ascii_lowercase().starts_with(prefix_lower.as_str())
+            || pos
+                .name
+                .to_ascii_lowercase()
+                .starts_with(prefix_lower.as_str())
+        {
+            items.push(CompletionItemDto {
+                label: String::from(full.as_str()),
+                insert_text: full,
+                kind: CompletionKindDto::Position,
+                detail: String::from(pos.chain.as_deref().unwrap_or("position")),
+                documentation: None,
+                replace_span: None,
+                boost: if wants_position { 85 } else { 35 },
+            });
+        }
+    }
+
+    for inp in syms.inputs.values() {
+        let full = format!("var.{}", inp.name);
+        if full.to_ascii_lowercase().starts_with(prefix_lower.as_str()) {
+            items.push(CompletionItemDto {
+                label: String::from(full.as_str()),
+                insert_text: full,
+                kind: CompletionKindDto::Variable,
+                detail: String::from(inp.ty.as_deref().unwrap_or("input")),
+                documentation: inp.description.as_deref().map(String::from),
+                replace_span: None,
+                boost: 35,
+            });
+        }
+    }
+
+    for loc in syms.locals.values() {
+        let full = format!("locals.{}", loc.name);
+        if full.to_ascii_lowercase().starts_with(prefix_lower.as_str()) {
+            items.push(CompletionItemDto {
+                label: String::from(full.as_str()),
+                insert_text: full,
+                kind: CompletionKindDto::Local,
+                detail: String::from("local"),
+                documentation: None,
+                replace_span: None,
+                boost: 35,
+            });
+        }
+    }
+
+    // All 19 Stage-0 pure builtins.
+    for spec in BUILTIN_SPECS {
+        if spec
+            .name
+            .to_ascii_lowercase()
+            .starts_with(prefix_lower.as_str())
+        {
+            items.push(CompletionItemDto {
+                label: String::from(spec.name),
+                insert_text: format!("{}()", spec.name),
+                kind: CompletionKindDto::Function,
+                detail: format!("{} -> {}", spec.signature, spec.return_type),
+                documentation: Some(String::from(spec.summary)),
+                replace_span: None,
+                boost: 25,
+            });
+        }
+    }
+
+    // Contract namespaces for `call = ...`
+    if attr_key == Some("call") {
+        let mut seen = BTreeSet::new();
+        for c in syms.contracts.values() {
+            if seen.insert(String::from(c.alias.as_str()))
+                && c.alias
+                    .to_ascii_lowercase()
+                    .starts_with(prefix_lower.as_str())
+            {
+                items.push(CompletionItemDto {
+                    label: format!("{}::", c.alias),
+                    insert_text: format!("{}::", c.alias),
+                    kind: CompletionKindDto::Contract,
+                    detail: String::from(c.chain.as_deref().unwrap_or("contract")),
+                    documentation: None,
+                    replace_span: None,
+                    boost: 70,
+                });
+            }
+        }
+        if let Some(cat) = catalog {
+            for m in syms.modules.values() {
+                if let Some(src) = m.source.as_deref()
+                    && let Some(info) = cat.get_module(src)
+                {
+                    for c in &info.contracts {
+                        if seen.insert(String::from(c.alias.as_str()))
+                            && c.alias
+                                .to_ascii_lowercase()
+                                .starts_with(prefix_lower.as_str())
+                        {
+                            items.push(CompletionItemDto {
+                                label: format!("{}::", c.alias),
+                                insert_text: format!("{}::", c.alias),
+                                kind: CompletionKindDto::Contract,
+                                detail: format!(
+                                    "{} (from {})",
+                                    c.chain.as_deref().unwrap_or("contract"),
+                                    m.alias
+                                ),
+                                documentation: None,
+                                replace_span: None,
+                                boost: 65,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    items
+}
+
+fn complete_block_body(
+    kind: BlockKind,
+    prefix: &str,
+    existing_attrs: &BTreeSet<String>,
+) -> Vec<CompletionItemDto> {
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let mut items = Vec::new();
+
+    let allowed = if kind == BlockKind::Use {
+        &["template", "params"][..]
+    } else {
+        allowed_attrs_for_block(kind)
+    };
+
+    for &attr in allowed {
+        if existing_attrs.contains(attr) {
+            continue;
+        }
+        if !prefix.is_empty() && !attr.starts_with(prefix_lower.as_str()) {
+            continue;
+        }
+        let insert_text = if attr == "params" {
+            String::from("params = {\n    \n  }")
+        } else {
+            format!("{attr} = ")
+        };
+        items.push(CompletionItemDto {
+            label: String::from(attr),
+            insert_text,
+            kind: CompletionKindDto::Attribute,
+            detail: format!("{} attribute", kind.keyword().unwrap_or("block")),
+            documentation: None,
+            replace_span: None,
+            boost: 60,
+        });
+    }
+
+    for &nested in kind.nested_kinds() {
+        let Some(kw) = nested.keyword() else {
+            continue;
+        };
+        if !prefix.is_empty() && !kw.starts_with(prefix_lower.as_str()) {
+            continue;
+        }
+        let summary = block_schema_summary(kw);
+        items.push(CompletionItemDto {
+            label: String::from(kw),
+            insert_text: format!("{kw} {{\n    \n  }}"),
+            kind: CompletionKindDto::Block,
+            detail: String::from("nested block"),
+            documentation: summary.map(String::from),
+            replace_span: None,
+            boost: 45,
+        });
+    }
+
+    items
+}
+
+fn complete_top_level_blocks(prefix: &str) -> Vec<CompletionItemDto> {
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let mut items = Vec::new();
+    for spec in BLOCK_SCHEMAS {
+        if !matches!(spec.category, "top_level" | "action") {
+            continue;
+        }
+        if !prefix.is_empty() && !spec.kind.starts_with(prefix_lower.as_str()) {
+            continue;
+        }
+        let insert_text = if spec.kind == "locals" {
+            String::from("locals {\n  \n}")
+        } else {
+            format!("{} \"\" {{\n  \n}}", spec.kind)
+        };
+        items.push(CompletionItemDto {
+            label: String::from(spec.kind),
+            insert_text,
+            kind: CompletionKindDto::Block,
+            detail: String::from(spec.category),
+            documentation: Some(String::from(spec.summary)),
+            replace_span: None,
+            boost: if spec.category == "top_level" { 50 } else { 40 },
+        });
+    }
+    items
+}
+
+fn value_item(val: &str, detail: &str, boost: i32) -> CompletionItemDto {
+    CompletionItemDto {
+        label: String::from(val),
+        insert_text: String::from(val),
+        kind: CompletionKindDto::Value,
+        detail: String::from(detail),
+        documentation: None,
+        replace_span: None,
+        boost,
+    }
+}
+
+// ============================================================================
+// Hover Documentation, Types, ABI Signatures & Exact U256 Wei Scaling
+// ============================================================================
+
+/// Returns structured hover metadata for the symbol or literal under `cursor_utf16`.
+#[must_use]
+pub fn hover_at_cursor(
+    source: &str,
+    cursor_utf16: usize,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: Option<&ContractRegistry>,
+) -> HclHoverResponse {
+    let mapper = Utf16Mapper::new(source);
+    let cursor_byte = mapper.utf16_to_byte(cursor_utf16);
+    if is_offset_in_comment(source, cursor_byte) {
+        return HclHoverResponse { hover: None };
+    }
+    let arena = parse_best_effort(source, Some(cursor_byte));
+    let syms = DocumentSymbols::from_arena(&arena);
+
+    let Some((token, start_byte, end_byte)) = token_under_cursor(source, cursor_byte) else {
+        return HclHoverResponse { hover: None };
+    };
+    let span = mapper.byte_range_to_dto(start_byte, end_byte);
+
+    // 1. Check quoted string literal under cursor (e.g. `template = "weth.wrap_base"`, `registry_ref`, `source`).
+    if let Some((quoted, q_start, q_end)) = quoted_string_under_cursor(source, cursor_byte) {
+        let q_span = mapper.byte_range_to_dto(q_start, q_end);
+        if let Some(info) = hover_quoted_literal(quoted, q_span, &syms, catalog, registry) {
+            return HclHoverResponse { hover: Some(info) };
+        }
+    }
+
+    // 2. Qualified member reference: `asset.X`, `position.X`, `module.X`, `var.X`, `locals.X`, `read.X`.
+    if let Some((ns, leaf)) = token.split_once('.')
+        && let Some(info) = hover_member_ref(ns, leaf, span, &syms, catalog)
+    {
+        return HclHoverResponse { hover: Some(info) };
+    }
+
+    // 3. Namespaced contract call: `contract::method`.
+    if let Some((alias, method)) = token.split_once("::")
+        && let Some(info) = hover_contract_call(alias, method, span, &syms, catalog, registry)
+    {
+        return HclHoverResponse { hover: Some(info) };
+    }
+
+    // 4. Exact U256 wei integer literal scaling (zero floats!).
+    if !token.is_empty()
+        && token.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(val) = U256::from_str_radix(token, 10)
+        && val >= U256::from(1_000_000u64)
+    {
+        return HclHoverResponse {
+            hover: Some(hover_wei_literal(
+                token,
+                val,
+                span,
+                cursor_byte,
+                &arena,
+                &syms,
+            )),
+        };
+    }
+
+    // 5. Builtin function specs (all 19 pure Stage-0 builtins).
+    if let Some(spec) = BUILTIN_SPECS.iter().find(|s| s.name == token) {
+        return HclHoverResponse {
+            hover: Some(HoverInfoDto {
+                title: String::from(spec.name),
+                kind: String::from("function"),
+                signature: Some(String::from(spec.signature)),
+                summary: String::from(spec.summary),
+                facts: vec![
+                    HoverFactDto {
+                        key: String::from("Return"),
+                        value: String::from(spec.return_type),
+                    },
+                    HoverFactDto {
+                        key: String::from("Stage"),
+                        value: String::from(spec.stage),
+                    },
+                ],
+                span,
+            }),
+        };
+    }
+
+    // 6. Block keywords in BLOCK_SCHEMAS.
+    if let Some(spec) = BLOCK_SCHEMAS.iter().find(|s| s.kind == token) {
+        let mut facts = vec![HoverFactDto {
+            key: String::from("Category"),
+            value: String::from(spec.category),
+        }];
+        if !spec.allowed_attrs.is_empty() {
+            let preview: Vec<&str> = spec.allowed_attrs.iter().copied().take(8).collect();
+            let suffix = if spec.allowed_attrs.len() > 8 {
+                ", ..."
+            } else {
+                ""
+            };
+            facts.push(HoverFactDto {
+                key: String::from("Attributes"),
+                value: format!("{}{suffix}", preview.join(", ")),
+            });
+        }
+        return HclHoverResponse {
+            hover: Some(HoverInfoDto {
+                title: String::from(spec.kind),
+                kind: String::from("block"),
+                signature: None,
+                summary: String::from(spec.summary),
+                facts,
+                span,
+            }),
+        };
+    }
+
+    // 7. Declared asset/position/module/contract name (e.g. hovering the block label itself).
+    if let Some(info) = hover_local_decl(token, span, &syms, catalog) {
+        return HclHoverResponse { hover: Some(info) };
+    }
+
+    HclHoverResponse { hover: None }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolves quoted module paths, exported templates, registry contracts, and local labels"
+)]
+fn hover_quoted_literal(
+    text: &str,
+    span: SpanDto,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: Option<&ContractRegistry>,
+) -> Option<HoverInfoDto> {
+    // Module source path
+    if let Some(cat) = catalog
+        && let Some(info) = cat.get_module(text)
+    {
+        let templates: Vec<&str> = info.templates.keys().map(String::as_str).collect();
+        return Some(HoverInfoDto {
+            title: String::from(info.path.as_str()),
+            kind: String::from("module"),
+            signature: None,
+            summary: format!(
+                "Verified content-addressed protocol module (v{}).",
+                info.version
+            ),
+            facts: vec![
+                HoverFactDto {
+                    key: String::from("SHA-256"),
+                    value: format!("sha256:{}", info.sha256_hex),
+                },
+                HoverFactDto {
+                    key: String::from("Protocols"),
+                    value: if info.protocols.is_empty() {
+                        String::from("archetype")
+                    } else {
+                        info.protocols.join(", ")
+                    },
+                },
+                HoverFactDto {
+                    key: String::from("Templates"),
+                    value: if templates.is_empty() {
+                        String::from("none")
+                    } else {
+                        templates.join(", ")
+                    },
+                },
+            ],
+            span,
+        });
+    }
+
+    // Template reference `"alias.template"` or local `"template"`
+    if let Some((alias, rest)) = text.split_once('.')
+        && let Some(m) = syms.modules.get(alias)
+        && let Some(src) = m.source.as_deref()
+        && let Some(tpl) = catalog.and_then(|c| c.resolve_template(src, rest))
+    {
+        return Some(HoverInfoDto {
+            title: String::from(text),
+            kind: String::from("template"),
+            signature: Some(format!("use \"{alias}\" {{ template = \"{text}\" }}")),
+            summary: format!(
+                "Template `{}` exported from `{}`.",
+                tpl.name, tpl.module_path
+            ),
+            facts: vec![
+                HoverFactDto {
+                    key: String::from("Module"),
+                    value: format!("{}:{}", tpl.module_path, tpl.line),
+                },
+                HoverFactDto {
+                    key: String::from("Parameters"),
+                    value: format_param_list(&tpl.params),
+                },
+                HoverFactDto {
+                    key: String::from("Emits"),
+                    value: if tpl.emitted_blocks.is_empty() {
+                        String::from("blocks")
+                    } else {
+                        tpl.emitted_blocks.join(", ")
+                    },
+                },
+            ],
+            span,
+        });
+    }
+
+    if let Some(local_tpl) = syms.templates.get(text) {
+        return Some(HoverInfoDto {
+            title: String::from(local_tpl.name.as_str()),
+            kind: String::from("template"),
+            signature: None,
+            summary: String::from("Local reusable HCL strategy template."),
+            facts: vec![HoverFactDto {
+                key: String::from("Parameters"),
+                value: format_param_list(&local_tpl.params),
+            }],
+            span,
+        });
+    }
+
+    // Registry contract ID
+    if let Some(reg) = registry
+        && let Ok(cid) = hpm_domain::ContractId::new(text)
+        && let Some(contract) = reg.get_by_id(&cid)
+    {
+        let chain_slug = hpm_domain::Chain::from_chain_id(contract.chain_id.0)
+            .map_or("unknown", hpm_domain::Chain::slug);
+        return Some(HoverInfoDto {
+            title: String::from(contract.id.as_str()),
+            kind: String::from("contract"),
+            signature: None,
+            summary: format!(
+                "Verified manifest contract for `{}` v{}.",
+                contract.protocol, contract.version
+            ),
+            facts: vec![
+                HoverFactDto {
+                    key: String::from("Chain"),
+                    value: format!("{chain_slug} ({})", contract.chain_id.0),
+                },
+                HoverFactDto {
+                    key: String::from("Address"),
+                    value: contract.address.to_checksum(None),
+                },
+                HoverFactDto {
+                    key: String::from("ABI"),
+                    value: format!(
+                        "{} ({} functions)",
+                        contract.abi_path,
+                        contract.abi.functions.len()
+                    ),
+                },
+                HoverFactDto {
+                    key: String::from("Proxy"),
+                    value: format!("{:?}", contract.proxy_kind),
+                },
+            ],
+            span,
+        });
+    }
+
+    // Local declaration label inside quotes (e.g. `asset "weth_base"`, `position "eth_root"`)
+    hover_local_decl(text, span, syms, catalog)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single dispatch formatting hover facts for every HCL reference namespace"
+)]
+fn hover_member_ref(
+    ns: &str,
+    leaf: &str,
+    span: SpanDto,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+) -> Option<HoverInfoDto> {
+    match ns {
+        "asset" => {
+            let asset = syms.assets.get(leaf)?;
+            let mut facts = vec![HoverFactDto {
+                key: String::from("Chain"),
+                value: String::from(asset.chain.as_deref().unwrap_or("unknown")),
+            }];
+            if let Some(d) = asset.decimals {
+                facts.push(HoverFactDto {
+                    key: String::from("Decimals"),
+                    value: format!("{d}"),
+                });
+            }
+            if asset.native {
+                facts.push(HoverFactDto {
+                    key: String::from("Kind"),
+                    value: String::from("Native gas currency"),
+                });
+            } else if let Some(addr) = asset.address.as_deref() {
+                facts.push(HoverFactDto {
+                    key: String::from("Address"),
+                    value: String::from(addr),
+                });
+            }
+            if let Some(sym) = asset.symbol.as_deref() {
+                facts.push(HoverFactDto {
+                    key: String::from("Symbol"),
+                    value: String::from(sym),
+                });
+            }
+            Some(HoverInfoDto {
+                title: format!("asset.{leaf}"),
+                kind: String::from("asset"),
+                signature: None,
+                summary: String::from("Typed chain-qualified asset reference."),
+                facts,
+                span,
+            })
+        }
+        "position" => {
+            let pos = syms.positions.get(leaf)?;
+            let mut facts = vec![HoverFactDto {
+                key: String::from("Chain"),
+                value: String::from(pos.chain.as_deref().unwrap_or("unknown")),
+            }];
+            if let Some(layer) = pos.layer_kind.as_deref() {
+                facts.push(HoverFactDto {
+                    key: String::from("Layer"),
+                    value: String::from(layer),
+                });
+            }
+            if let Some(std) = pos.receipt_standard.as_deref() {
+                facts.push(HoverFactDto {
+                    key: String::from("Receipt Standard"),
+                    value: String::from(std),
+                });
+            }
+            if let Some(ra) = pos.receipt_asset.as_deref() {
+                facts.push(HoverFactDto {
+                    key: String::from("Receipt Asset"),
+                    value: String::from(ra),
+                });
+            }
+            if let Some(parent) = pos.parent.as_deref() {
+                facts.push(HoverFactDto {
+                    key: String::from("Parent"),
+                    value: format!("position.{parent}"),
+                });
+            }
+            if let Some(proto) = pos.protocol.as_deref() {
+                facts.push(HoverFactDto {
+                    key: String::from("Protocol"),
+                    value: String::from(proto),
+                });
+            }
+            Some(HoverInfoDto {
+                title: format!("position.{leaf}"),
+                kind: String::from("position"),
+                signature: None,
+                summary: String::from("Declarative DeFi position node."),
+                facts,
+                span,
+            })
+        }
+        "module" => {
+            let m = syms.modules.get(leaf)?;
+            let src = m.source.as_deref().unwrap_or("");
+            let tpl_names = catalog
+                .and_then(|c| c.get_module(src))
+                .map_or_default(|info| {
+                    info.templates
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                });
+            Some(HoverInfoDto {
+                title: format!("module.{leaf}"),
+                kind: String::from("module"),
+                signature: None,
+                summary: String::from("Content-addressed SHA-256 pinned module import."),
+                facts: vec![
+                    HoverFactDto {
+                        key: String::from("Source"),
+                        value: String::from(src),
+                    },
+                    HoverFactDto {
+                        key: String::from("Version"),
+                        value: String::from(m.version.as_deref().unwrap_or("1.0.0")),
+                    },
+                    HoverFactDto {
+                        key: String::from("Templates"),
+                        value: if tpl_names.is_empty() {
+                            String::from("none")
+                        } else {
+                            tpl_names
+                        },
+                    },
+                ],
+                span,
+            })
+        }
+        "var" | "input" | "variable" => {
+            let inp = syms.inputs.get(leaf)?;
+            Some(HoverInfoDto {
+                title: format!("var.{leaf}"),
+                kind: String::from("variable"),
+                signature: None,
+                summary: String::from(
+                    inp.description
+                        .as_deref()
+                        .unwrap_or("Typed strategy input parameter."),
+                ),
+                facts: vec![HoverFactDto {
+                    key: String::from("Type"),
+                    value: String::from(inp.ty.as_deref().unwrap_or("string")),
+                }],
+                span,
+            })
+        }
+        "locals" | "local" => {
+            let _loc = syms.locals.get(leaf)?;
+            Some(HoverInfoDto {
+                title: format!("locals.{leaf}"),
+                kind: String::from("local"),
+                signature: None,
+                summary: String::from("Stage-0 compile-time constant local binding."),
+                facts: Vec::new(),
+                span,
+            })
+        }
+        "read" => {
+            let r = syms.reads.get(leaf)?;
+            Some(HoverInfoDto {
+                title: format!("read.{leaf}"),
+                kind: String::from("read"),
+                signature: None,
+                summary: String::from("Stage-1 offchain snapshot RPC view read."),
+                facts: vec![HoverFactDto {
+                    key: String::from("Chain"),
+                    value: String::from(r.chain.as_deref().unwrap_or("unknown")),
+                }],
+                span,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn hover_local_decl(
+    name: &str,
+    span: SpanDto,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+) -> Option<HoverInfoDto> {
+    if syms.assets.contains_key(name) {
+        return hover_member_ref("asset", name, span, syms, catalog);
+    }
+    if syms.positions.contains_key(name) {
+        return hover_member_ref("position", name, span, syms, catalog);
+    }
+    if syms.modules.contains_key(name) {
+        return hover_member_ref("module", name, span, syms, catalog);
+    }
+    if let Some(u) = syms.uses.get(name) {
+        return Some(HoverInfoDto {
+            title: format!("use \"{name}\""),
+            kind: String::from("action"),
+            signature: u.template.as_deref().map(|t| format!("template = \"{t}\"")),
+            summary: String::from(
+                "Template instantiation expanding into compiled strategy blocks.",
+            ),
+            facts: vec![HoverFactDto {
+                key: String::from("Template"),
+                value: String::from(u.template.as_deref().unwrap_or("unresolved")),
+            }],
+            span,
+        });
+    }
+    None
+}
+
+fn hover_contract_call(
+    alias: &str,
+    method: &str,
+    span: SpanDto,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: Option<&ContractRegistry>,
+) -> Option<HoverInfoDto> {
+    let reg = registry?;
+    let abi = resolve_contract_abi(alias, syms, catalog, reg)?;
+    let func = abi.functions.get(method)?.first()?;
+    let sig = format_abi_signature(func);
+    let selector = hex::encode(func.selector());
+    Some(HoverInfoDto {
+        title: format!("{alias}::{method}"),
+        kind: String::from("method"),
+        signature: Some(sig),
+        summary: format!(
+            "Verified Solidity ABI function on contract `{alias}` (selector `0x{selector}`)."
+        ),
+        facts: vec![
+            HoverFactDto {
+                key: String::from("Selector"),
+                value: format!("0x{selector}"),
+            },
+            HoverFactDto {
+                key: String::from("Mutability"),
+                value: String::from(format_state_mutability(func.state_mutability)),
+            },
+        ],
+        span,
+    })
+}
+
+fn hover_wei_literal(
+    raw: &str,
+    val: U256,
+    span: SpanDto,
+    cursor_byte: usize,
+    arena: &AstArena,
+    syms: &DocumentSymbols,
+) -> HoverInfoDto {
+    let inferred = infer_context_asset_for_wei(cursor_byte, arena, syms);
+    let mut facts = Vec::new();
+
+    let (summary, primary_dec) = if let Some((sym_label, dec)) = inferred {
+        let scaled = format_scaled_u256(val, dec);
+        facts.push(HoverFactDto {
+            key: format!("Scaled ({dec} dec)"),
+            value: format!("{scaled} {sym_label}"),
+        });
+        (
+            format!("Exact integer literal `{raw}` = **{scaled} {sym_label}**."),
+            dec,
+        )
+    } else {
+        let scaled18 = format_scaled_u256(val, 18);
+        facts.push(HoverFactDto {
+            key: String::from("18 decimals (ETH/WETH)"),
+            value: format!("{scaled18} WETH"),
+        });
+        (
+            format!("Exact integer literal `{raw}` = **{scaled18}** (at 18 decimals)."),
+            18,
+        )
+    };
+
+    if primary_dec != 6 {
+        facts.push(HoverFactDto {
+            key: String::from("6 decimals (USDC/USDT)"),
+            value: format_scaled_u256(val, 6),
+        });
+    }
+    if primary_dec != 18 {
+        facts.push(HoverFactDto {
+            key: String::from("18 decimals (ETH/WETH)"),
+            value: format_scaled_u256(val, 18),
+        });
+    }
+    facts.push(HoverFactDto {
+        key: String::from("Raw U256"),
+        value: String::from(raw),
+    });
+
+    HoverInfoDto {
+        title: String::from(raw),
+        kind: String::from("wei_amount"),
+        signature: None,
+        summary,
+        facts,
+        span,
+    }
+}
+
+fn infer_context_asset_for_wei(
+    cursor_byte: usize,
+    arena: &AstArena,
+    syms: &DocumentSymbols,
+) -> Option<(String, u8)> {
+    let block = find_enclosing_block(arena, cursor_byte)?;
+    // Check explicit `asset` or `asset_in` attribute on the enclosing block.
+    for attr_name in ["asset", "asset_in", "receipt_asset"] {
+        if let Some(leaf) = find_traversal_leaf_attr(arena, block, attr_name)
+            && let Some(a) = syms.assets.get(leaf.as_str())
+        {
+            let label = a
+                .symbol
+                .as_deref()
+                .map_or_else(|| leaf.to_ascii_uppercase(), String::from);
+            return Some((label, a.decimals.unwrap_or(18)));
+        }
+    }
+    // Check `use` template name (e.g. `weth.wrap_base` -> WETH, 18 decimals).
+    if block.kind == BlockKind::Use
+        && let Some(tpl) = find_string_attr(arena, block, "template")
+        && tpl.to_ascii_lowercase().contains("weth")
+    {
+        return Some((String::from("WETH"), 18));
+    }
+    None
+}
+
+/// Formats an exact `U256` integer divided by `10^decimals` with zero floating-point math.
+#[must_use]
+pub fn format_scaled_u256(value: U256, decimals: u8) -> String {
+    if decimals == 0 {
+        return format!("{value}");
+    }
+    let Some(denom) = U256::from(10u64).checked_pow(U256::from(decimals)) else {
+        return format!("{value}");
+    };
+    if denom.is_zero() {
+        return format!("{value}");
+    }
+    let whole = value / denom;
+    let rem = value % denom;
+    if rem.is_zero() {
+        return format!("{whole}.0");
+    }
+    let width = usize::from(decimals);
+    let frac_padded = format!("{rem:0width$}");
+    let frac_trimmed = frac_padded.trim_end_matches('0');
+    format!("{whole}.{frac_trimmed}")
+}
+
+// ============================================================================
+// Go-to-Definition (Local FileId(0) + External Module File & Line)
+// ============================================================================
+
+/// Resolves the declaration target of the symbol under `cursor_utf16`.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolves quoted module/template definitions alongside qualified local and contract references"
+)]
+pub fn definition_at_cursor(
+    source: &str,
+    cursor_utf16: usize,
+    catalog: Option<&ProtocolCatalogIndex>,
+) -> HclDefinitionResponse {
+    let mapper = Utf16Mapper::new(source);
+    let cursor_byte = mapper.utf16_to_byte(cursor_utf16);
+    if is_offset_in_comment(source, cursor_byte) {
+        return HclDefinitionResponse { definition: None };
+    }
+    let arena = parse_best_effort(source, Some(cursor_byte));
+    let syms = DocumentSymbols::from_arena(&arena);
+
+    // 1. Quoted string references: `template = "weth.wrap_base"`, `source = "protocols/..."`
+    if let Some((quoted, q_start, _q_end)) = quoted_string_under_cursor(source, cursor_byte) {
+        if let Some(cat) = catalog
+            && cat.get_module(quoted).is_some()
+        {
+            return HclDefinitionResponse {
+                definition: Some(DefinitionLocationDto {
+                    target_span: None,
+                    external_module_path: Some(String::from(quoted)),
+                    external_line: Some(1),
+                    symbol_name: String::from(quoted),
+                    symbol_kind: String::from("module"),
+                }),
+            };
+        }
+
+        if let Some((alias, rest)) = quoted.split_once('.') {
+            // Check whether caret is specifically on the `<alias>` prefix before `.`!
+            let alias_end_byte = q_start.saturating_add(1).saturating_add(alias.len());
+            if cursor_byte <= alias_end_byte
+                && let Some(m) = syms.modules.get(alias)
+            {
+                return HclDefinitionResponse {
+                    definition: Some(DefinitionLocationDto {
+                        target_span: Some(mapper.span_to_dto(m.span)),
+                        external_module_path: None,
+                        external_line: None,
+                        symbol_name: String::from(alias),
+                        symbol_kind: String::from("module"),
+                    }),
+                };
+            }
+            if let Some(m) = syms.modules.get(alias)
+                && let Some(src) = m.source.as_deref()
+                && let Some(tpl) = catalog.and_then(|c| c.resolve_template(src, rest))
+            {
+                return HclDefinitionResponse {
+                    definition: Some(DefinitionLocationDto {
+                        target_span: None,
+                        external_module_path: Some(String::from(tpl.module_path.as_str())),
+                        external_line: Some(tpl.line),
+                        symbol_name: String::from(quoted),
+                        symbol_kind: String::from("template"),
+                    }),
+                };
+            }
+        }
+
+        if let Some(local_tpl) = syms.templates.get(quoted) {
+            return HclDefinitionResponse {
+                definition: Some(DefinitionLocationDto {
+                    target_span: Some(mapper.span_to_dto(local_tpl.span)),
+                    external_module_path: None,
+                    external_line: None,
+                    symbol_name: String::from(quoted),
+                    symbol_kind: String::from("template"),
+                }),
+            };
+        }
+    }
+
+    // 2. Qualified token under cursor (`asset.X`, `position.X`, `module.X`, `var.X`, `locals.X`, `action.X`, `use.X`, `read.X`, `contract::method`).
+    let Some((token, _, _)) = token_under_cursor(source, cursor_byte) else {
+        return HclDefinitionResponse { definition: None };
+    };
+
+    if let Some((ns, leaf)) = token.split_once('.') {
+        let local_target: Option<(SourceSpan, &str)> = match ns {
+            "asset" => syms.assets.get(leaf).map(|a| (a.span, "asset")),
+            "position" => syms.positions.get(leaf).map(|p| (p.span, "position")),
+            "module" => syms.modules.get(leaf).map(|m| (m.span, "module")),
+            "var" | "input" | "variable" => syms.inputs.get(leaf).map(|v| (v.span, "variable")),
+            "locals" | "local" => syms.locals.get(leaf).map(|l| (l.span, "local")),
+            "read" => syms.reads.get(leaf).map(|r| (r.span, "read")),
+            "action" => syms.actions.get(leaf).map(|a| (a.span, "action")),
+            "use" => syms.uses.get(leaf).map(|u| (u.span, "use")),
+            _ => None,
+        };
+        if let Some((target_span, sym_kind)) = local_target {
+            return HclDefinitionResponse {
+                definition: Some(DefinitionLocationDto {
+                    target_span: Some(mapper.span_to_dto(target_span)),
+                    external_module_path: None,
+                    external_line: None,
+                    symbol_name: String::from(token),
+                    symbol_kind: String::from(sym_kind),
+                }),
+            };
+        }
+    }
+
+    if let Some((alias, _method)) = token.split_once("::") {
+        if let Some(c) = syms.contracts.get(alias) {
+            return HclDefinitionResponse {
+                definition: Some(DefinitionLocationDto {
+                    target_span: Some(mapper.span_to_dto(c.span)),
+                    external_module_path: None,
+                    external_line: None,
+                    symbol_name: String::from(alias),
+                    symbol_kind: String::from("contract"),
+                }),
+            };
+        }
+        if let Some(cat) = catalog {
+            for m in syms.modules.values() {
+                if let Some(src) = m.source.as_deref()
+                    && let Some(info) = cat.get_module(src)
+                    && let Some(c) = info.contracts.iter().find(|c| c.alias == alias)
+                {
+                    return HclDefinitionResponse {
+                        definition: Some(DefinitionLocationDto {
+                            target_span: None,
+                            external_module_path: Some(String::from(info.path.as_str())),
+                            external_line: Some(c.line),
+                            symbol_name: String::from(alias),
+                            symbol_kind: String::from("contract"),
+                        }),
+                    };
+                }
+            }
+        }
+    }
+
+    HclDefinitionResponse { definition: None }
+}
+
+// ============================================================================
+// AST Fallback Live Graph (Partial / Mid-Keystroke Syntax Errors)
+// ============================================================================
+
+/// Extracts a structural [`LiveGraphDto`] directly from a best-effort parsed AST whenever full
+/// compilation cannot produce a solved execution DAG.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "extracts positions, uses, reads, actions, edges, and diagnostic badges in one pass"
+)]
+pub fn extract_ast_fallback_graph(
+    source: &str,
+    mapper: &Utf16Mapper<'_>,
+    diagnostics: &[IntelDiagnosticDto],
+) -> LiveGraphDto {
+    let arena = parse_best_effort(source, None);
+    let mut nodes: Vec<LiveGraphNodeDto> = Vec::new();
+    let mut edges: Vec<LiveGraphEdgeDto> = Vec::new();
+    let mut chains_set: BTreeSet<String> = BTreeSet::new();
+    let mut position_ids: BTreeSet<String> = BTreeSet::new();
+    let mut async_strategy = AsyncStrategyDto::ParallelPreAsync;
+
+    // First pass: detect workspace async_strategy and declared position IDs.
+    for block in arena.blocks(&arena.top_blocks) {
+        if matches!(block.kind, BlockKind::Workspace | BlockKind::Portfolio)
+            && find_string_attr(&arena, block, "async_strategy") == Some("sequential_source_first")
+        {
+            async_strategy = AsyncStrategyDto::SequentialSourceFirst;
+        }
+        if block.kind == BlockKind::Position
+            && let Some(name) = first_block_label(&arena, block)
+        {
+            position_ids.insert(String::from(name));
+        }
+    }
+
+    let mut edge_seq = 0usize;
+    let mut position_count = 0usize;
+    let mut action_count = 0usize;
+
+    for block in arena.blocks(&arena.top_blocks) {
+        let Some(label_raw) = first_block_label(&arena, block) else {
+            continue;
+        };
+        let span_dto = mapper.span_to_dto(block.span);
+        let (diag_sev, diag_count) = diagnostics_for_span(span_dto, diagnostics);
+        let state = if diag_sev == Some(DiagnosticSeverityDto::Error) {
+            GraphNodeStateDto::Failed
+        } else {
+            GraphNodeStateDto::Partial
+        };
+
+        match block.kind {
+            BlockKind::Position => {
+                position_count = position_count.saturating_add(1);
+                let chain =
+                    String::from(find_string_attr(&arena, block, "chain").unwrap_or("unknown"));
+                chains_set.insert(String::from(chain.as_str()));
+                let protocol = find_string_attr(&arena, block, "protocol").map(String::from);
+                let receipt_asset = find_traversal_full_attr(&arena, block, "receipt_asset");
+                let node_id = format!("pos:{label_raw}");
+
+                if let Some(parent_name) = find_traversal_leaf_attr(&arena, block, "parent")
+                    && position_ids.contains(parent_name.as_str())
+                {
+                    edges.push(LiveGraphEdgeDto {
+                        id: format!("e:{edge_seq}"),
+                        from: format!("pos:{parent_name}"),
+                        to: String::from(node_id.as_str()),
+                        kind: GraphEdgeKindDto::PositionParent,
+                        label: Some(String::from("parent")),
+                        asset: None,
+                        amount_display: None,
+                    });
+                    edge_seq = edge_seq.saturating_add(1);
+                }
+
+                nodes.push(LiveGraphNodeDto {
+                    id: node_id,
+                    label: String::from(label_raw),
+                    kind: String::from("position"),
+                    category: GraphNodeCategoryDto::Position,
+                    chain,
+                    protocol,
+                    wave: 0,
+                    bundle_id: None,
+                    stage: GraphStageDto::Const,
+                    state,
+                    position_id: Some(String::from(label_raw)),
+                    inputs: Vec::new(),
+                    outputs: receipt_asset.into_iter().collect(),
+                    span: Some(span_dto),
+                    diagnostic_severity: diag_sev,
+                    diagnostic_count: diag_count,
+                });
+            }
+            BlockKind::Use => {
+                action_count = action_count.saturating_add(1);
+                let tpl = find_string_attr(&arena, block, "template");
+                let (chain_opt, parent_opt) = extract_use_params_hints(&arena, block);
+                let chain = chain_opt.unwrap_or_else(|| String::from("unknown"));
+                chains_set.insert(String::from(chain.as_str()));
+                let node_id = format!("ast:{label_raw}");
+                let is_pos_tpl =
+                    tpl.is_some_and(|t| t.ends_with(".position") || t.contains("position"));
+
+                if let Some(parent_name) = parent_opt
+                    && position_ids.contains(parent_name.as_str())
+                {
+                    edges.push(LiveGraphEdgeDto {
+                        id: format!("e:{edge_seq}"),
+                        from: format!("pos:{parent_name}"),
+                        to: String::from(node_id.as_str()),
+                        kind: if is_pos_tpl {
+                            GraphEdgeKindDto::PositionParent
+                        } else {
+                            GraphEdgeKindDto::AssetFlow
+                        },
+                        label: tpl.map(String::from),
+                        asset: None,
+                        amount_display: None,
+                    });
+                    edge_seq = edge_seq.saturating_add(1);
+                }
+
+                nodes.push(LiveGraphNodeDto {
+                    id: node_id,
+                    label: String::from(label_raw),
+                    kind: String::from("use"),
+                    category: if is_pos_tpl {
+                        GraphNodeCategoryDto::Position
+                    } else {
+                        GraphNodeCategoryDto::Action
+                    },
+                    chain,
+                    protocol: tpl.and_then(|t| t.split('.').next()).map(String::from),
+                    wave: 0,
+                    bundle_id: None,
+                    stage: if is_pos_tpl {
+                        GraphStageDto::Const
+                    } else {
+                        GraphStageDto::Tx
+                    },
+                    state,
+                    position_id: None,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    span: Some(span_dto),
+                    diagnostic_severity: diag_sev,
+                    diagnostic_count: diag_count,
+                });
+            }
+            BlockKind::Read => {
+                action_count = action_count.saturating_add(1);
+                let chain =
+                    String::from(find_string_attr(&arena, block, "chain").unwrap_or("unknown"));
+                chains_set.insert(String::from(chain.as_str()));
+                nodes.push(LiveGraphNodeDto {
+                    id: format!("ast:read:{label_raw}"),
+                    label: String::from(label_raw),
+                    kind: String::from("offchain_read"),
+                    category: GraphNodeCategoryDto::Read,
+                    chain,
+                    protocol: None,
+                    wave: 0,
+                    bundle_id: None,
+                    stage: GraphStageDto::Snap,
+                    state,
+                    position_id: None,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    span: Some(span_dto),
+                    diagnostic_severity: diag_sev,
+                    diagnostic_count: diag_count,
+                });
+            }
+            BlockKind::Action(action) => {
+                action_count = action_count.saturating_add(1);
+                let chain = String::from(
+                    find_string_attr(&arena, block, "chain")
+                        .or_else(|| find_string_attr(&arena, block, "source_chain"))
+                        .unwrap_or("unknown"),
+                );
+                chains_set.insert(String::from(chain.as_str()));
+                if let Some(dest) = find_string_attr(&arena, block, "dest_chain") {
+                    chains_set.insert(String::from(dest));
+                }
+                let node_id = format!("ast:{label_raw}");
+                let pos_target = find_traversal_leaf_attr(&arena, block, "position");
+                if let Some(ref p) = pos_target
+                    && position_ids.contains(p.as_str())
+                {
+                    edges.push(LiveGraphEdgeDto {
+                        id: format!("e:{edge_seq}"),
+                        from: format!("pos:{p}"),
+                        to: String::from(node_id.as_str()),
+                        kind: GraphEdgeKindDto::AssetFlow,
+                        label: Some(String::from(action.keyword())),
+                        asset: None,
+                        amount_display: None,
+                    });
+                    edge_seq = edge_seq.saturating_add(1);
+                }
+
+                let category = match action {
+                    ActionKind::Bridge => GraphNodeCategoryDto::Bridge,
+                    _ => GraphNodeCategoryDto::Action,
+                };
+                let exec_stage = match action {
+                    ActionKind::Bridge => GraphStageDto::Rcpt,
+                    _ => GraphStageDto::Tx,
+                };
+                nodes.push(LiveGraphNodeDto {
+                    id: node_id,
+                    label: String::from(label_raw),
+                    kind: String::from(action.keyword()),
+                    category,
+                    chain,
+                    protocol: find_string_attr(&arena, block, "protocol").map(String::from),
+                    wave: 0,
+                    bundle_id: None,
+                    stage: exec_stage,
+                    state,
+                    position_id: pos_target,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    span: Some(span_dto),
+                    diagnostic_severity: diag_sev,
+                    diagnostic_count: diag_count,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let chains: Vec<String> = chains_set.into_iter().collect();
+    let mode = if nodes.is_empty() {
+        GraphModeDto::Empty
+    } else {
+        GraphModeDto::AstFallback
+    };
+
+    LiveGraphDto {
+        mode,
+        plan_id: None,
+        async_strategy,
+        chains: chains.iter().map(|c| String::from(c.as_str())).collect(),
+        summary: LiveGraphSummaryDto {
+            node_count: nodes.len(),
+            edge_count: edges.len(),
+            position_count,
+            action_count,
+            wave_count: usize::from(!nodes.is_empty()),
+            bundle_count: 0,
+            async_boundary_count: 0,
+            chains,
+            pooled_reads: 0,
+            coalesced_approvals: 0,
+            netted_flows: 0,
+            merged_swaps: 0,
+            eliminated_bridges: 0,
+        },
+        nodes,
+        edges,
+        bundles: Vec::new(),
+        boundaries: Vec::new(),
+    }
+}
+
+/// Counts diagnostics overlapping `span` and returns the most severe level (`Error > Warning > Info`).
+#[must_use]
+pub fn diagnostics_for_span(
+    span: SpanDto,
+    diagnostics: &[IntelDiagnosticDto],
+) -> (Option<DiagnosticSeverityDto>, usize) {
+    let mut best: Option<DiagnosticSeverityDto> = None;
+    let mut count = 0usize;
+    for d in diagnostics {
+        let overlaps = d.span.start_byte < span.end_byte.max(span.start_byte.saturating_add(1))
+            && d.span.end_byte.max(d.span.start_byte.saturating_add(1)) > span.start_byte;
+        if overlaps {
+            count = count.saturating_add(1);
+            best = Some(match best {
+                Some(prev) if prev <= d.severity => prev,
+                _ => d.severity,
+            });
+        }
+    }
+    (best, count)
+}
+
+// ============================================================================
+// Private AST, Lexical & Levenshtein Helpers (Zero Clones, Zero Panics)
+// ============================================================================
+
+fn first_block_label<'a>(arena: &'a AstArena, block: &BlockNode) -> Option<&'a str> {
+    arena
+        .labels(block.labels)
+        .first()
+        .and_then(|l| arena.resolve(l.value))
+}
+
+fn find_string_attr<'a>(arena: &'a AstArena, block: &BlockNode, key: &str) -> Option<&'a str> {
+    let attr = arena.find_attr(block, key)?;
+    let expr = arena.get_expr(attr.value)?;
+    if let ExprKind::String(sym) = expr.kind {
+        arena.resolve(sym)
+    } else {
+        None
+    }
+}
+
+fn find_bool_attr(arena: &AstArena, block: &BlockNode, key: &str) -> Option<bool> {
+    let attr = arena.find_attr(block, key)?;
+    let expr = arena.get_expr(attr.value)?;
+    if let ExprKind::Bool(b) = expr.kind {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+fn find_u8_attr(arena: &AstArena, block: &BlockNode, key: &str) -> Option<u8> {
+    let attr = arena.find_attr(block, key)?;
+    let expr = arena.get_expr(attr.value)?;
+    if let ExprKind::Int { value, .. } = expr.kind {
+        u8::try_from(value).ok()
+    } else {
+        None
+    }
+}
+
+fn find_traversal_leaf_attr(arena: &AstArena, block: &BlockNode, key: &str) -> Option<String> {
+    let attr = arena.find_attr(block, key)?;
+    traversal_leaf(arena, attr.value)
+}
+
+fn find_traversal_full_attr(arena: &AstArena, block: &BlockNode, key: &str) -> Option<String> {
+    let attr = arena.find_attr(block, key)?;
+    traversal_full(arena, attr.value)
+}
+
+fn traversal_leaf(arena: &AstArena, expr_id: ExprId) -> Option<String> {
+    let expr = arena.get_expr(expr_id)?;
+    match expr.kind {
+        ExprKind::Traversal { ops, .. } => {
+            let last = arena.traversal_ops(ops).last()?;
+            if let TraversalOpKind::GetAttr(sym) = last.kind {
+                arena.resolve(sym).map(String::from)
+            } else {
+                None
+            }
+        }
+        ExprKind::String(sym) | ExprKind::Var(sym) => arena.resolve(sym).map(String::from),
+        _ => None,
+    }
+}
+
+fn traversal_full(arena: &AstArena, expr_id: ExprId) -> Option<String> {
+    let expr = arena.get_expr(expr_id)?;
+    match expr.kind {
+        ExprKind::Traversal { root, ops } => {
+            let root_expr = arena.get_expr(root)?;
+            let ExprKind::Var(root_sym) = root_expr.kind else {
+                return None;
+            };
+            let mut out = String::from(arena.resolve(root_sym)?);
+            for op in arena.traversal_ops(ops) {
+                if let TraversalOpKind::GetAttr(sym) = op.kind
+                    && let Some(part) = arena.resolve(sym)
+                {
+                    out.push('.');
+                    out.push_str(part);
+                }
+            }
+            Some(out)
+        }
+        ExprKind::String(sym) | ExprKind::Var(sym) => arena.resolve(sym).map(String::from),
+        _ => None,
+    }
+}
+
+fn extract_use_params_hints(
+    arena: &AstArena,
+    use_block: &BlockNode,
+) -> (Option<String>, Option<String>) {
+    let mut chain: Option<String> = None;
+    let mut parent: Option<String> = None;
+
+    if let Some(params_attr) = arena.find_attr(use_block, "params")
+        && let Some(expr) = arena.get_expr(params_attr.value)
+        && let ExprKind::Object(entries) = expr.kind
+    {
+        for entry in arena.object_entries(entries) {
+            if let ObjectKeyKind::Ident(sym) = entry.key
+                && let Some(k) = arena.resolve(sym)
+            {
+                if k == "chain"
+                    && let Some(v) = arena.get_expr(entry.value)
+                    && let ExprKind::String(s) = v.kind
+                {
+                    chain = arena.resolve(s).map(String::from);
+                } else if k == "parent" {
+                    parent = traversal_leaf(arena, entry.value);
+                }
+            }
+        }
+    }
+
+    if chain.is_none()
+        && let Some(tpl) = find_string_attr(arena, use_block, "template")
+    {
+        if tpl.contains("_base") {
+            chain = Some(String::from("base"));
+        } else if tpl.contains("_mainnet") {
+            chain = Some(String::from("mainnet"));
+        } else if tpl.contains("_arbitrum") {
+            chain = Some(String::from("arbitrum"));
+        } else if tpl.contains("_optimism") {
+            chain = Some(String::from("optimism"));
+        }
+    }
+
+    (chain, parent)
+}
+
+fn find_enclosing_block(arena: &AstArena, byte_offset: usize) -> Option<&BlockNode> {
+    let off = u32::try_from(byte_offset).unwrap_or(u32::MAX);
+    let mut best: Option<&BlockNode> = None;
+    for block in arena.blocks(&arena.top_blocks) {
+        if block.span.start <= off && off <= block.span.end {
+            best = Some(block);
+            if let Some(inner) = find_enclosing_child(arena, block, off) {
+                best = Some(inner);
+            }
+        }
+    }
+    best
+}
+
+fn find_enclosing_child<'a>(
+    arena: &'a AstArena,
+    parent: &BlockNode,
+    off: u32,
+) -> Option<&'a BlockNode> {
+    find_enclosing_child_bounded(arena, parent, off, 0)
+}
+
+fn find_enclosing_child_bounded<'a>(
+    arena: &'a AstArena,
+    parent: &BlockNode,
+    off: u32,
+    depth: usize,
+) -> Option<&'a BlockNode> {
+    if depth >= MAX_INTEL_AST_DEPTH {
+        return None;
+    }
+    let next_depth = depth.saturating_add(1);
+    for child in arena.blocks(arena.child_blocks(parent.blocks)) {
+        if child.span.start <= off && off <= child.span.end {
+            return Some(
+                find_enclosing_child_bounded(arena, child, off, next_depth).unwrap_or(child),
+            );
+        }
+    }
+    None
+}
+
+const fn find_enclosing_block_lexical(_prefix: &str) -> Option<&BlockNode> {
+    None
+}
+
+fn find_enclosing_block_kind(
+    arena: &AstArena,
+    prefix: &str,
+    cursor_byte: usize,
+) -> Option<BlockKind> {
+    if let Some(block) = find_enclosing_block(arena, cursor_byte) {
+        return Some(block.kind);
+    }
+    // Lexical fallback: scan backwards for the nearest unclosed block header keyword.
+    let mut depth = 0isize;
+    for line in prefix.lines().rev() {
+        let trimmed = line.trim();
+        for ch in trimmed.chars().rev() {
+            if ch == '}' {
+                depth = depth.saturating_add(1);
+            } else if ch == '{' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        if depth < 0 {
+            let first_word = trimmed.split_whitespace().next()?;
+            let mut tmp = hpm_domain::StringPool::new();
+            let sym = tmp.intern(first_word).ok()?;
+            let kind = BlockKind::resolve(first_word, sym, None);
+            if !matches!(kind, BlockKind::Unknown(_)) {
+                return Some(kind);
+            }
+        }
+    }
+    None
+}
+
+fn find_enclosing_use_params<'a>(
+    source: &str,
+    cursor_byte: usize,
+    arena: &'a AstArena,
+) -> Option<&'a BlockNode> {
+    let off = u32::try_from(cursor_byte).unwrap_or(u32::MAX);
+    for block in arena.blocks(&arena.top_blocks) {
+        if block.kind != BlockKind::Use {
+            continue;
+        }
+        if block.span.start <= off && off <= block.span.end {
+            if let Some(params_attr) = arena.find_attr(block, "params")
+                && let Some(expr) = arena.get_expr(params_attr.value)
+                && expr.span.start <= off
+                && off <= expr.span.end
+            {
+                return Some(block);
+            }
+            for child in arena.blocks(arena.child_blocks(block.blocks)) {
+                if child.kind == BlockKind::Params
+                    && child.span.start <= off
+                    && off <= child.span.end
+                {
+                    return Some(block);
+                }
+            }
+            // Also check lexically if `params = {` is unclosed right before cursor.
+            let slice = source
+                .get(usize::try_from(block.span.start).unwrap_or(0)..cursor_byte)
+                .unwrap_or("");
+            if slice.contains("params") && compute_brace_depth(slice) >= 2 {
+                return Some(block);
+            }
+        }
+    }
+    None
+}
+
+fn existing_attr_keys(arena: &AstArena, block: &BlockNode) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for &aid in arena.child_attrs(block.attrs) {
+        if let Some(attr) = arena.get_attr(aid)
+            && let Some(k) = arena.resolve(attr.key)
+        {
+            keys.insert(String::from(k));
+        }
+    }
+    keys
+}
+
+fn resolve_template_params(
+    tpl_ref: &str,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+) -> BTreeSet<String> {
+    if let Some(local) = syms.templates.get(tpl_ref) {
+        return local
+            .params
+            .iter()
+            .map(|s| String::from(s.as_str()))
+            .collect();
+    }
+    if let Some((alias, rest)) = tpl_ref.split_once('.')
+        && let Some(m) = syms.modules.get(alias)
+        && let Some(src) = m.source.as_deref()
+        && let Some(tpl) = catalog.and_then(|c| c.resolve_template(src, rest))
+    {
+        return tpl
+            .params
+            .iter()
+            .map(|s| String::from(s.as_str()))
+            .collect();
+    }
+    BTreeSet::new()
+}
+
+fn resolve_contract_abi<'a>(
+    alias: &str,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: &'a ContractRegistry,
+) -> Option<&'a alloy_json_abi::JsonAbi> {
+    if let Some(local) = syms.contracts.get(alias)
+        && let Some(rref) = local.registry_ref.as_deref()
+        && let Ok(cid) = hpm_domain::ContractId::new(rref)
+        && let Some(vc) = registry.get_by_id(&cid)
+    {
+        return Some(vc.abi_ref());
+    }
+    if let Some(cat) = catalog {
+        for m in syms.modules.values() {
+            if let Some(src) = m.source.as_deref()
+                && let Some(info) = cat.get_module(src)
+                && let Some(c) = info.contracts.iter().find(|c| c.alias == alias)
+                && let Some(rref) = c.registry_ref.as_deref()
+                && let Ok(cid) = hpm_domain::ContractId::new(rref)
+                && let Some(vc) = registry.get_by_id(&cid)
+            {
+                return Some(vc.abi_ref());
+            }
+        }
+    }
+    if let Ok(cid) = hpm_domain::ContractId::new(alias)
+        && let Some(vc) = registry.get_by_id(&cid)
+    {
+        return Some(vc.abi_ref());
+    }
+    None
+}
+
+fn format_abi_signature(func: &Function) -> String {
+    let mut out = String::from(func.name.as_str());
+    out.push('(');
+    for (idx, param) in func.inputs.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(param.ty.as_str());
+        if !param.name.is_empty() {
+            out.push(' ');
+            out.push_str(param.name.as_str());
+        }
+    }
+    out.push(')');
+    if !func.outputs.is_empty() {
+        out.push_str(" -> ");
+        if func.outputs.len() > 1 {
+            out.push('(');
+        }
+        for (idx, param) in func.outputs.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(param.ty.as_str());
+        }
+        if func.outputs.len() > 1 {
+            out.push(')');
+        }
+    }
+    out
+}
+
+const fn format_state_mutability(sm: alloy_json_abi::StateMutability) -> &'static str {
+    match sm {
+        alloy_json_abi::StateMutability::Pure => "pure",
+        alloy_json_abi::StateMutability::View => "view",
+        alloy_json_abi::StateMutability::NonPayable => "nonpayable",
+        alloy_json_abi::StateMutability::Payable => "payable",
+    }
+}
+
+fn format_param_list(params: &BTreeSet<String>) -> String {
+    if params.is_empty() {
+        return String::from("no params");
+    }
+    let mut out = String::new();
+    for (idx, p) in params.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{p}");
+    }
+    out
+}
+
+fn block_schema_summary(keyword: &str) -> Option<&'static str> {
+    BLOCK_SCHEMAS
+        .iter()
+        .find(|s| s.kind == keyword)
+        .map(|s| s.summary)
+}
+
+fn is_offset_in_comment(source: &str, byte_offset: usize) -> bool {
+    let safe = source.floor_char_boundary(byte_offset.min(source.len()));
+    let line_start = source
+        .get(..safe)
+        .and_then(|s| s.rfind('\n').map(|i| i.saturating_add(1)))
+        .unwrap_or(0);
+    let line_before = source.get(line_start..safe).unwrap_or("");
+    is_inside_comment(line_before)
+}
+
+fn is_inside_comment(line_before: &str) -> bool {
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in line_before.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        } else if ch == '#' {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_namespace_call_prefix(
+    line_start: usize,
+    line_before: &str,
+) -> Option<(&str, &str, usize)> {
+    let (method_prefix, method_start_rel) = trailing_ident_rel(line_before);
+    let before_method = line_before.get(..method_start_rel)?;
+    let before_colons = before_method.strip_suffix("::")?;
+    let (alias, _) = trailing_ident_rel(before_colons);
+    if alias.is_empty() {
+        return None;
+    }
+    Some((
+        alias,
+        method_prefix,
+        line_start.saturating_add(method_start_rel),
+    ))
+}
+
+fn detect_member_access_prefix(
+    line_start: usize,
+    line_before: &str,
+) -> Option<(&str, &str, usize)> {
+    let (member_prefix, member_start_rel) = trailing_ident_rel(line_before);
+    let before_member = line_before.get(..member_start_rel)?;
+    let before_dot = before_member.strip_suffix('.')?;
+    let (root, _) = trailing_ident_rel(before_dot);
+    if root.is_empty() {
+        return None;
+    }
+    Some((
+        root,
+        member_prefix,
+        line_start.saturating_add(member_start_rel),
+    ))
+}
+
+fn detect_string_attr_context(line_start: usize, line_before: &str) -> Option<(&str, usize, &str)> {
+    // Check if an unclosed double quote is active on `line_before`.
+    let mut open_quote_rel: Option<usize> = None;
+    let mut escaped = false;
+    for (idx, ch) in line_before.char_indices() {
+        if open_quote_rel.is_some() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                open_quote_rel = None;
+            }
+        } else if ch == '"' {
+            open_quote_rel = Some(idx);
+        }
+    }
+    let q_rel = open_quote_rel?;
+    let content_start_rel = q_rel.saturating_add(1);
+    let content = line_before.get(content_start_rel..)?;
+    let before_quote = line_before.get(..q_rel)?;
+    let attr_key = extract_lhs_attr_key(before_quote)?;
+    Some((
+        content,
+        line_start.saturating_add(content_start_rel),
+        attr_key,
+    ))
+}
+
+fn rhs_expects_expr_completion(line_before: &str, eq_idx: usize, word_prefix: &str) -> bool {
+    if !word_prefix.is_empty() {
+        // Do not suggest identifiers/builtins while typing a numeric literal (e.g. `1000000`).
+        return !word_prefix
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_digit());
+    }
+    let rhs_trimmed = line_before
+        .get(eq_idx.saturating_add(1)..)
+        .unwrap_or("")
+        .trim_end();
+    if rhs_trimmed.is_empty() {
+        return true;
+    }
+    // Only suggest a new expression after an open delimiter, separator, or operator —
+    // never after a completed literal/expression ending in `"`, `)`, `]`, `}`, or an ident.
+    rhs_trimmed.chars().last().is_some_and(|ch| {
+        matches!(
+            ch,
+            '(' | '['
+                | '{'
+                | ','
+                | '+'
+                | '-'
+                | '*'
+                | '/'
+                | '%'
+                | '&'
+                | '|'
+                | '!'
+                | '?'
+                | ':'
+                | '<'
+                | '>'
+        )
+    })
+}
+
+fn extract_lhs_attr_key(slice: &str) -> Option<&str> {
+    let eq_idx = slice.rfind('=')?;
+    let lhs = slice.get(..eq_idx)?.trim();
+    let key = lhs
+        .rsplit(|c: char| !is_ident_char(c))
+        .next()
+        .filter(|s| !s.is_empty())?;
+    Some(key)
+}
+
+fn trailing_ident_rel(slice: &str) -> (&str, usize) {
+    let mut start = slice.len();
+    for (idx, ch) in slice.char_indices().rev() {
+        if is_ident_char(ch) {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    (slice.get(start..).unwrap_or(""), start)
+}
+
+fn trailing_ident_prefix(line_start: usize, line_before: &str) -> (&str, usize) {
+    let (word, rel) = trailing_ident_rel(line_before);
+    (word, line_start.saturating_add(rel))
+}
+
+fn compute_brace_depth(text: &str) -> usize {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    for ch in text.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '#' => in_comment = true,
+            '"' => in_string = true,
+            '{' => depth = depth.saturating_add(1),
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
+}
+
+const fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+const fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':'
+}
+
+fn token_under_cursor(source: &str, cursor_byte: usize) -> Option<(&str, usize, usize)> {
+    if source.is_empty() {
+        return None;
+    }
+    let safe = source.floor_char_boundary(cursor_byte.min(source.len()));
+    let probe = if safe == source.len() && safe > 0 {
+        source.floor_char_boundary(safe.saturating_sub(1))
+    } else if source
+        .get(safe..)
+        .and_then(|s| s.chars().next())
+        .is_some_and(is_token_char)
+    {
+        safe
+    } else if safe > 0 {
+        let prev = source.floor_char_boundary(safe.saturating_sub(1));
+        if source
+            .get(prev..)
+            .and_then(|s| s.chars().next())
+            .is_some_and(is_token_char)
+        {
+            prev
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let mut start = probe;
+    for (idx, ch) in source.get(..probe).unwrap_or("").char_indices().rev() {
+        if is_token_char(ch) {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    let mut end = probe;
+    for (rel, ch) in source.get(probe..).unwrap_or("").char_indices() {
+        if is_token_char(ch) {
+            end = probe.saturating_add(rel).saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    let tok = source.get(start..end)?;
+    if tok.is_empty() {
+        None
+    } else {
+        Some((tok, start, end))
+    }
+}
+
+fn quoted_string_under_cursor(source: &str, cursor_byte: usize) -> Option<(&str, usize, usize)> {
+    let safe = source.floor_char_boundary(cursor_byte.min(source.len()));
+    let line_start = source
+        .get(..safe)
+        .and_then(|s| s.rfind('\n').map(|i| i.saturating_add(1)))
+        .unwrap_or(0);
+    let line_end = source
+        .get(safe..)
+        .and_then(|s| s.find('\n').map(|rel| safe.saturating_add(rel)))
+        .unwrap_or(source.len());
+    let line = source.get(line_start..line_end)?;
+    let rel_cursor = safe.saturating_sub(line_start);
+
+    let mut open: Option<usize> = None;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if let Some(q_start) = open {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                if rel_cursor >= q_start && rel_cursor <= idx {
+                    let inner = line.get(q_start.saturating_add(1)..idx)?;
+                    return Some((
+                        inner,
+                        line_start.saturating_add(q_start),
+                        line_start.saturating_add(idx).saturating_add(1),
+                    ));
+                }
+                open = None;
+            }
+        } else if ch == '"' {
+            open = Some(idx);
+        } else if ch == '#' {
+            break;
+        }
+    }
+    None
+}
+
+fn closest_match<'a>(
+    needle: &str,
+    candidates: &[&'a str],
+    max_dist: usize,
+) -> Option<(&'a str, usize)> {
+    if needle.is_empty() || needle.len() > 64 {
+        return None;
+    }
+    let mut best: Option<(&'a str, usize)> = None;
+    for &cand in candidates {
+        if cand == needle || cand.len() > 64 {
+            continue;
+        }
+        let d = levenshtein(needle, cand);
+        if d <= max_dist && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((cand, d));
+        }
+    }
+    best
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let m = a_chars.len();
+    let n = b_chars.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr: Vec<usize> = vec![0; n.saturating_add(1)];
+
+    for (i, &ac) in a_chars.iter().enumerate() {
+        if let Some(c0) = curr.first_mut() {
+            *c0 = i.saturating_add(1);
+        }
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            let del = prev.get(j.saturating_add(1)).copied().unwrap_or(usize::MAX);
+            let ins = curr.get(j).copied().unwrap_or(usize::MAX);
+            let sub = prev.get(j).copied().unwrap_or(usize::MAX);
+            let best = del
+                .saturating_add(1)
+                .min(ins.saturating_add(1))
+                .min(sub.saturating_add(cost));
+            if let Some(slot) = curr.get_mut(j.saturating_add(1)) {
+                *slot = best;
+            }
+        }
+        core::mem::swap(&mut prev, &mut curr);
+    }
+    prev.get(n).copied().unwrap_or(usize::MAX)
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::{CompileMode, CompileOptions, ModuleResolutionPolicy, compile_str};
+
+    #[test]
+    fn utf16_mapper_handles_ellipsis_emoji_and_crlf() {
+        // U+2026 `…` is 3 UTF-8 bytes, 1 UTF-16 code unit; U+1F600 is 4 UTF-8 bytes, 2 UTF-16 units.
+        let src = "a\r\n# owner = \"0x…\"\r\n# 😀x";
+        let mapper = Utf16Mapper::new(src);
+
+        let ellipsis_byte = src.find('…').unwrap();
+        let after_ellipsis_byte = ellipsis_byte + '…'.len_utf8();
+        let start_u16 = mapper.byte_to_utf16(ellipsis_byte);
+        let end_u16 = mapper.byte_to_utf16(after_ellipsis_byte);
+        assert_eq!(end_u16 - start_u16, 1, "U+2026 must be 1 UTF-16 unit");
+        assert_eq!(mapper.utf16_to_byte(start_u16), ellipsis_byte);
+        assert_eq!(mapper.utf16_to_byte(end_u16), after_ellipsis_byte);
+
+        let emoji_byte = src.find('😀').unwrap();
+        let after_emoji_byte = emoji_byte + '😀'.len_utf8();
+        let e_start = mapper.byte_to_utf16(emoji_byte);
+        let e_end = mapper.byte_to_utf16(after_emoji_byte);
+        assert_eq!(e_end - e_start, 2, "surrogate pair must be 2 UTF-16 units");
+        assert_eq!(mapper.utf16_to_byte(e_end), after_emoji_byte);
+
+        let (line, col) = mapper.line_col_utf16(after_emoji_byte);
+        assert_eq!((line, col), (3, 5));
+    }
+
+    #[test]
+    fn format_scaled_u256_is_exact_without_floats() {
+        assert_eq!(
+            format_scaled_u256(U256::from(1_000_000_000_000_000_000u128), 18),
+            "1.0"
+        );
+        assert_eq!(
+            format_scaled_u256(U256::from(1_500_000_000_000_000_000u128), 18),
+            "1.5"
+        );
+        assert_eq!(format_scaled_u256(U256::from(1_250_000u64), 6), "1.25");
+        assert_eq!(format_scaled_u256(U256::from(1u64), 6), "0.000001");
+    }
+
+    #[test]
+    fn catalog_index_indexes_weth_and_archetype_templates_and_params() {
+        let mut mods = BTreeMap::new();
+        mods.insert(
+            "protocols/archetypes/erc20_wrap.hcl".to_owned(),
+            std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../protocols/archetypes/erc20_wrap.hcl"),
+            )
+            .unwrap(),
+        );
+        mods.insert(
+            "protocols/weth/protocol.hcl".to_owned(),
+            std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../protocols/weth/protocol.hcl"),
+            )
+            .unwrap(),
+        );
+        let idx = ProtocolCatalogIndex::build(&mods);
+        assert_eq!(idx.module_count(), 2);
+        let wrap_base = idx
+            .resolve_template("protocols/weth/protocol.hcl", "wrap_base")
+            .expect("weth.wrap_base indexed");
+        assert!(wrap_base.params.contains("amount"));
+        assert!(wrap_base.emitted_blocks.iter().any(|b| b == "call"));
+
+        let pos = idx
+            .resolve_template("protocols/weth/protocol.hcl", "position")
+            .expect("weth.position indexed");
+        assert!(pos.params.contains("parent"));
+        assert!(pos.params.contains("chain"));
+        assert!(pos.params.contains("wrapped_asset"));
+        assert!(pos.params.contains("base_currency"));
+    }
+
+    #[test]
+    fn completions_hover_and_definition_work_on_strategy_with_ellipsis() {
+        let mut mods = BTreeMap::new();
+        let weth_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../protocols/weth/protocol.hcl"),
+        )
+        .unwrap();
+        let weth_sha = hex::encode(Sha256::digest(weth_src.as_bytes()));
+        mods.insert("protocols/weth/protocol.hcl".to_owned(), weth_src);
+        let catalog = ProtocolCatalogIndex::build(&mods);
+
+        let src = format!(
+            r#"workspace "test" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.usdc_base
+  # owner         = "0x…"
+}}
+
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "9.0.0"
+  sha256  = "sha256:{weth_sha}"
+}}
+
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+
+use "wrap_eth" {{
+  template = "weth.wrap_base"
+  params = {{
+    amount = 1000000000000000000
+  }}
+}}
+"#
+        );
+
+        let mapper = Utf16Mapper::new(&src);
+
+        // Hover on `asset.usdc_base`
+        let asset_ref_byte = src.find("asset.usdc_base").unwrap() + 7;
+        let hover_asset = hover_at_cursor(
+            &src,
+            mapper.byte_to_utf16(asset_ref_byte),
+            Some(&catalog),
+            None,
+        );
+        let info = hover_asset.hover.expect("asset hover present");
+        assert_eq!(info.title, "asset.usdc_base");
+        assert!(
+            info.facts
+                .iter()
+                .any(|f| f.key == "Decimals" && f.value == "6")
+        );
+
+        // Hover on wei literal `1000000000000000000`
+        let wei_byte = src.find("1000000000000000000").unwrap() + 3;
+        let hover_wei = hover_at_cursor(&src, mapper.byte_to_utf16(wei_byte), Some(&catalog), None);
+        let wei_info = hover_wei.hover.expect("wei hover present");
+        assert!(wei_info.summary.contains("1.0 WETH"));
+
+        // Go-to-definition on `asset.usdc_base` -> jumps to `asset "usdc_base"`
+        let def_asset =
+            definition_at_cursor(&src, mapper.byte_to_utf16(asset_ref_byte), Some(&catalog));
+        let target = def_asset.definition.expect("asset definition found");
+        assert!(target.target_span.is_some());
+        assert_eq!(target.symbol_kind, "asset");
+
+        // Go-to-definition on `"weth.wrap_base"` -> jumps to external module file & line
+        let tpl_byte = src.find("weth.wrap_base").unwrap() + 7;
+        let def_tpl = definition_at_cursor(&src, mapper.byte_to_utf16(tpl_byte), Some(&catalog));
+        let tpl_target = def_tpl.definition.expect("template definition found");
+        assert_eq!(
+            tpl_target.external_module_path.as_deref(),
+            Some("protocols/weth/protocol.hcl")
+        );
+        assert!(tpl_target.external_line.unwrap() > 1);
+
+        // Mid-keystroke completion after `asset.`
+        let editing = format!("{src}\nposition \"p\" {{\n  receipt_asset = asset.\n}}\n");
+        let edit_mapper = Utf16Mapper::new(&editing);
+        let dot_end = editing.find("asset.\n").unwrap() + "asset.".len();
+        let comp = complete_at_cursor(
+            &editing,
+            edit_mapper.byte_to_utf16(dot_end),
+            Some(&catalog),
+            None,
+        );
+        assert!(
+            comp.items.iter().any(|i| i.label == "usdc_base"),
+            "expected usdc_base completion after `asset.`, got {:?}",
+            comp.items
+        );
+    }
+
+    #[test]
+    fn quick_fixes_cover_e1002_typos_e3013_checksum_and_e2011_sha() {
+        let mut mods = BTreeMap::new();
+        let weth_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../protocols/weth/protocol.hcl"),
+        )
+        .unwrap();
+        let real_sha = hex::encode(Sha256::digest(weth_src.as_bytes()));
+        mods.insert("protocols/weth/protocol.hcl".to_owned(), weth_src);
+        let catalog = ProtocolCatalogIndex::build(&mods);
+
+        let bad_hcl = r#"workspace "bad" {
+  schema_version = "1.0.0"
+  default_backnd = "multicall3"
+}
+
+module "weth" {
+  source  = "protocols/weth/protocol.hcl"
+  version = "9.0.0"
+  sha256  = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+  decimals = 6
+}
+"#;
+        let opts = CompileOptions {
+            mode: CompileMode::Check,
+            module_resolution: ModuleResolutionPolicy::RegistryOnly,
+            modules: mods,
+            ..CompileOptions::default()
+        };
+        let outcome = compile_str("strategy.hcl", bad_hcl, None, &opts);
+        let mapper = Utf16Mapper::new(bad_hcl);
+        let arena = parse_best_effort(bad_hcl, None);
+        let diags = build_diagnostics(
+            bad_hcl,
+            &mapper,
+            &arena,
+            &outcome.diagnostics,
+            Some(&catalog),
+            None,
+        );
+
+        let e1002 = diags
+            .iter()
+            .find(|d| d.code == "E1002")
+            .expect("E1002 present");
+        assert!(
+            e1002
+                .quick_fixes
+                .iter()
+                .any(|f| f.edits.iter().any(|e| e.replacement == "default_backend")),
+            "expected E1002 typo quick-fix, got {:?}",
+            e1002.quick_fixes
+        );
+
+        let e3013 = diags
+            .iter()
+            .find(|d| d.code == "E3013")
+            .expect("E3013 present");
+        assert!(
+            e3013.quick_fixes.iter().any(|f| {
+                f.edits.iter().any(|e| {
+                    e.replacement
+                        .contains("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")
+                })
+            }),
+            "expected EIP-55 quick-fix on E3013"
+        );
+
+        let e2011 = diags
+            .iter()
+            .find(|d| d.code == "E2011")
+            .expect("E2011 present");
+        assert!(
+            e2011
+                .quick_fixes
+                .iter()
+                .any(|f| f.edits.iter().any(|e| e.replacement.contains(&real_sha))),
+            "expected catalog sha256 pin fix on E2011, got {:?}",
+            e2011.quick_fixes
+        );
+    }
+
+    #[test]
+    fn completions_cover_params_enums_and_verified_contract_abi_methods() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let reg = ContractRegistry::load_from_dir(&dir).unwrap();
+        let mut mods = BTreeMap::new();
+        let weth_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../protocols/weth/protocol.hcl"),
+        )
+        .unwrap();
+        mods.insert("protocols/weth/protocol.hcl".to_owned(), weth_src);
+        let catalog = ProtocolCatalogIndex::build(&mods);
+
+        // 1. Inside `params = { ` of `use` -> suggests missing param `amount`
+        let use_src = r#"module "weth" {
+  source = "protocols/weth/protocol.hcl"
+}
+use "wrap_eth" {
+  template = "weth.wrap_base"
+  params = {
+    
+  }
+}
+"#;
+        let mapper = Utf16Mapper::new(use_src);
+        let pos = use_src.find("    \n").unwrap() + 4;
+        let comp = complete_at_cursor(
+            use_src,
+            mapper.byte_to_utf16(pos),
+            Some(&catalog),
+            Some(&reg),
+        );
+        assert!(
+            comp.items
+                .iter()
+                .any(|i| i.label == "amount" && i.kind == CompletionKindDto::Param),
+            "expected `amount` param completion, got {:?}",
+            comp.items
+        );
+
+        // 2. Contract ABI method completion after `weth_base::`
+        let call_src = r#"module "weth" {
+  source = "protocols/weth/protocol.hcl"
+}
+call "wrap" {
+  chain = "base"
+  call  = weth_base::
+}
+"#;
+        let call_mapper = Utf16Mapper::new(call_src);
+        let call_pos = call_src.find("weth_base::").unwrap() + "weth_base::".len();
+        let abi_comp = complete_at_cursor(
+            call_src,
+            call_mapper.byte_to_utf16(call_pos),
+            Some(&catalog),
+            Some(&reg),
+        );
+        assert!(
+            abi_comp
+                .items
+                .iter()
+                .any(|i| i.label == "deposit" && i.kind == CompletionKindDto::Method),
+            "expected ABI `deposit` method completion, got {:?}",
+            abi_comp.items
+        );
+
+        // 3. String enum value completion for `async_strategy = "`
+        let enum_src = "workspace \"s\" {\n  async_strategy = \"\n}\n";
+        let enum_mapper = Utf16Mapper::new(enum_src);
+        let enum_pos = enum_src.find("async_strategy = \"").unwrap() + "async_strategy = \"".len();
+        let enum_comp = complete_at_cursor(
+            enum_src,
+            enum_mapper.byte_to_utf16(enum_pos),
+            Some(&catalog),
+            Some(&reg),
+        );
+        assert!(
+            enum_comp
+                .items
+                .iter()
+                .any(|i| i.label == "parallel_pre_async"),
+            "expected async_strategy completion, got {:?}",
+            enum_comp.items
+        );
+
+        // 4. Hover inside `#` comment returns None
+        let comment_src = "# 1000000000000000000\n";
+        let comment_hover = hover_at_cursor(comment_src, 5, Some(&catalog), Some(&reg));
+        assert!(comment_hover.hover.is_none());
+    }
+
+    #[test]
+    fn completions_do_not_trigger_after_completed_exprs_or_closing_quotes() {
+        // No spurious completions after closing `"`, closing `)`, or numeric literals (P1)
+        for completed_line in [
+            "workspace \"s\" {\n  default_backned = \"multicall3\"",
+            "workspace \"s\" {\n  default_backned = \"multicall3\" ",
+            "use \"u\" {\n  params = {\n    amount = units(\"10\", asset.usdc_base)",
+            "use \"u\" {\n  params = {\n    amount = 1000000",
+        ] {
+            let m = Utf16Mapper::new(completed_line);
+            let c = complete_at_cursor(completed_line, m.total_utf16(), None, None);
+            assert_eq!(
+                c.items.len(),
+                0,
+                "expected 0 completions after completed expr `{completed_line}`, got {:?}",
+                c.items
+            );
+        }
+
+        // Still suggests expressions right after `= ` and after `, ` inside function calls
+        let after_eq = "asset \"usdc_base\" {\n  chain = \"base\"\n  decimals = 6\n}\nworkspace \"s\" {\n  base_currency = ";
+        let eq_mapper = Utf16Mapper::new(after_eq);
+        let eq_comp = complete_at_cursor(after_eq, eq_mapper.total_utf16(), None, None);
+        assert!(
+            eq_comp.items.iter().any(|i| i.label == "asset.usdc_base"),
+            "expected asset completion right after `= `"
+        );
+
+        let after_comma = "asset \"usdc_base\" {\n  chain = \"base\"\n  decimals = 6\n}\nlocals {\n  x = units(\"10\", ";
+        let comma_mapper = Utf16Mapper::new(after_comma);
+        let comma_comp = complete_at_cursor(after_comma, comma_mapper.total_utf16(), None, None);
+        assert!(
+            comma_comp
+                .items
+                .iter()
+                .any(|i| i.label == "asset.usdc_base"),
+            "expected asset completion right after `, `"
+        );
+    }
+}

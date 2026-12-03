@@ -1,5 +1,5 @@
 {
-  "crate_count": 20,
+  "crate_count": 21,
   "crates": [
     {
       "key_enums": [
@@ -224,18 +224,18 @@
         "EvaluatedOutputJson",
         "ExecuteArgs",
         "ExecuteContext",
+        "ExecutionOptions",
         "ExitCodeSpec",
         "HpmProjectConfig",
         "HpmRiskConfig",
-        "IndexArgs",
-        "InitArgs"
+        "IndexArgs"
       ],
       "name": "hpm-cli",
       "public_api_counts": {
         "consts": 35,
         "enums": 12,
         "functions": 46,
-        "structs": 26,
+        "structs": 27,
         "traits": 0,
         "type_aliases": 0
       },
@@ -299,9 +299,9 @@
       "name": "hpm-domain",
       "public_api_counts": {
         "consts": 2,
-        "enums": 48,
+        "enums": 50,
         "functions": 5,
-        "structs": 80,
+        "structs": 81,
         "traits": 0,
         "type_aliases": 0
       },
@@ -415,9 +415,9 @@
       "name": "hpm-execution-ir",
       "public_api_counts": {
         "consts": 10,
-        "enums": 97,
+        "enums": 99,
         "functions": 10,
-        "structs": 124,
+        "structs": 127,
         "traits": 3,
         "type_aliases": 1
       },
@@ -474,7 +474,7 @@
         "consts": 4,
         "enums": 14,
         "functions": 16,
-        "structs": 31,
+        "structs": 33,
         "traits": 0,
         "type_aliases": 0
       },
@@ -559,14 +559,15 @@
         "ActionBoundKind",
         "ActionKind",
         "ActionPart",
+        "AsyncStrategyDto",
         "BinaryOp",
         "BinaryOpKind",
         "BindError",
         "BlockKind",
-        "BoundBySpec",
-        "BoundUnit"
+        "BoundBySpec"
       ],
       "key_functions": [
+        "build_diagnostics",
         "check_block_tree",
         "check_call_provenance",
         "compile_any",
@@ -577,8 +578,7 @@
         "compile_provider_namespaces",
         "compile_source",
         "compile_str",
-        "compound_apy_bps",
-        "const_value_to_dyn_sol_value"
+        "complete_at_cursor"
       ],
       "key_structs": [
         "AbiFunction",
@@ -597,9 +597,9 @@
       "name": "hpm-hcl",
       "public_api_counts": {
         "consts": 13,
-        "enums": 62,
-        "functions": 40,
-        "structs": 81,
+        "enums": 71,
+        "functions": 48,
+        "structs": 103,
         "traits": 0,
         "type_aliases": 0
       },
@@ -630,15 +630,15 @@
         "bracket_archive_block_range",
         "canonical_oracle_token_specs",
         "classify_archive_error",
+        "composed_venues_for_chain",
         "compute_univ4_pool_id",
         "delta_sync_topic0s",
         "discover_chain_pools",
+        "discover_pools_for_pair",
         "discover_wallet_positions",
+        "extract_eip1167_implementation",
         "factory_creation_topic0s",
-        "fee_caps_from_keys",
-        "fetch_canonical_block_pricing",
-        "hydrate_latest_pool_snapshot",
-        "hydrate_pool_snapshot"
+        "fee_caps_from_keys"
       ],
       "key_structs": [
         "AeroV2AuxDelta",
@@ -646,20 +646,20 @@
         "BalancerAuxDelta",
         "CachedHeaderRecord",
         "CachedTimestampBracket",
+        "CanonicalPoolCacheKey",
         "CanonicalPricingReport",
         "ClmmPositionObservation",
         "ClmmTickNetAuxDelta",
+        "ComposedDiscoveryVenue",
         "CurveNgAuxDelta",
-        "DeltaSyncConfig",
-        "DeltaSyncEngine",
-        "DeltaSyncReport"
+        "DeltaSyncConfig"
       ],
       "name": "hpm-indexer",
       "public_api_counts": {
-        "consts": 10,
+        "consts": 11,
         "enums": 19,
-        "functions": 22,
-        "structs": 46,
+        "functions": 29,
+        "structs": 54,
         "traits": 0,
         "type_aliases": 0
       },
@@ -724,6 +724,7 @@
     {
       "key_enums": [
         "ArgMutability",
+        "AtomicRoundContext",
         "AtomicityRequirement",
         "BroadcastReceiptStatus",
         "CallArg",
@@ -731,8 +732,7 @@
         "CallFailureMode",
         "CallKind",
         "CallerContextRequirement",
-        "ChainSubject",
-        "DebtPositionKind"
+        "ChainSubject"
       ],
       "key_functions": [
         "abi_encode_weiroll_dynamic_bytes",
@@ -764,10 +764,10 @@
       ],
       "name": "hpm-lowering",
       "public_api_counts": {
-        "consts": 35,
-        "enums": 32,
-        "functions": 60,
-        "structs": 23,
+        "consts": 59,
+        "enums": 39,
+        "functions": 67,
+        "structs": 28,
         "traits": 0,
         "type_aliases": 0
       },
@@ -777,20 +777,22 @@
       "workspace_deps": [
         "hpm-domain",
         "hpm-execution-ir",
+        "hpm-pool-state",
         "hpm-registry"
       ]
     },
     {
       "key_enums": [
         "AuxDeltaPresencePolicy",
+        "BalancerFlavor",
+        "BinFlavor",
+        "ClmmFlavor",
+        "CurveStableFlavor",
         "CustodyKind",
         "FeeCapViolation",
+        "GyroFlavor",
         "HookPolicy",
-        "PoolKindTag",
-        "PoolStateError",
-        "SolidlyCurveKind",
-        "TickWordCoverage",
-        "VaultPauseState"
+        "PmmFlavor"
       ],
       "key_functions": [
         "apply_forward_delta",
@@ -804,21 +806,21 @@
         "AeroV2SoA",
         "B256Bytes",
         "BalancerSoA",
+        "BinPageStore",
         "BlockHeaderRecord",
+        "CarbonOrder",
         "ClmmDelta",
         "ClmmSoA",
+        "CurveCryptoSoA",
         "CurveNgSoA",
-        "Erc4626EdgeSoA",
-        "FeeCaps",
-        "JournalGeneration",
-        "PendleLogitSoA"
+        "DiscreteBinSoA"
       ],
       "name": "hpm-pool-state",
       "public_api_counts": {
-        "consts": 3,
-        "enums": 9,
+        "consts": 4,
+        "enums": 19,
         "functions": 5,
-        "structs": 34,
+        "structs": 50,
         "traits": 0,
         "type_aliases": 0
       },
@@ -832,6 +834,7 @@
     {
       "key_enums": [
         "CooldownStatus",
+        "DiscoveryAdapterKind",
         "ExitLiquidityKind",
         "GaugeStakingStatus",
         "HookBytecodeStatus",
@@ -839,45 +842,44 @@
         "OwnerTopicSlot",
         "PendleSwapDirection",
         "ProbeKind",
-        "ProtocolAdapter",
-        "ProtocolError"
+        "ProtocolAdapter"
       ],
       "key_functions": [
         "aave_atoken_balance",
         "aave_variable_debt_balance",
+        "adjust_fluid_t1_reserve",
         "all_position_log_filters",
         "apply_exact_in_bps",
         "apply_pool_swap",
+        "apply_twamm_virtual_offset",
+        "bin_price_x128",
         "build_chain_discovery_spec",
+        "carbon_trade_by_source_amount",
         "check_compound_error_code",
-        "classify_hook_policy",
-        "compute_d",
-        "compute_pendle_approx_params",
-        "compute_pool_id",
-        "compute_y"
+        "classify_hook_policy"
       ],
       "key_structs": [
         "AaveV4SpokeContext",
         "AllowlistedHookEntry",
+        "AmmVenueDescriptor",
+        "BalancerExtendedView",
         "BalancerPoolView",
         "BalancerSwapQuote",
         "BeefyClmVaultState",
         "BeefyClmWithdrawAmounts",
         "BeefyV7Valuation",
+        "BinProtocolFees",
         "ChainMask",
-        "ClmmPoolView",
-        "ClmmPostState",
-        "ClmmSwapQuote",
-        "CompiledDiscoveryBinding"
+        "ClmmPoolView"
       ],
       "name": "hpm-protocols",
       "public_api_counts": {
-        "consts": 38,
-        "enums": 16,
-        "functions": 105,
-        "structs": 43,
+        "consts": 93,
+        "enums": 17,
+        "functions": 176,
+        "structs": 65,
         "traits": 0,
-        "type_aliases": 0
+        "type_aliases": 1
       },
       "rustdoc_path": "/rustdoc/hpm_protocols/index.html",
       "summary": "Declarative `.hcl` protocol module registry (`ADR-025`: 35 content-addressed modules, 58 protocols, 130 contract bindings), exact `U256` swap/lending/vault/yield math kernels, ABI descriptors, and generalized RPC-only discovery.",
@@ -943,21 +945,22 @@
     },
     {
       "key_enums": [
+        "CandidateValidationOutcome",
+        "CandidateValidationStatus",
         "ConvexBackendUsed",
+        "ExecutionBackendKind",
         "ExternalQuoteOptIn",
+        "GasPricingMode",
+        "HolderFunding",
         "NettingMode",
         "PathFamilies",
-        "RevmVerificationState",
-        "RoutingError",
-        "SolveBudget",
-        "SolveClock",
-        "SwapDemandKind",
-        "SwapDirection"
+        "RevmVerificationState"
       ],
       "key_functions": [
         "aerov2_swap_exact_in",
         "allocate_proceeds_to_demands",
         "allocate_trade_proceeds",
+        "apply_singleton_warm_gas_and_da_bytes",
         "apply_slippage_floor",
         "balancer_swap_exact_in",
         "clmm_hydrated_max_in",
@@ -965,29 +968,28 @@
         "clmm_swap_exact_in",
         "clmm_tick_at_sqrt_ratio",
         "compute_discontinuous_gas_cost",
-        "compute_external_calldata_hash",
-        "convert_wei_fee_to_token_units_ceil"
+        "compute_discontinuous_gas_cost_for_legs"
       ],
       "key_structs": [
         "ActiveSetSearchOutput",
         "BudgetGate",
         "CandidatePath",
         "CandidateSubgraph",
+        "CandidateValidation",
         "ContinuousSplitCandidate",
         "ConvexRouter",
         "CowNettingOutcome",
         "CowNettingRecord",
+        "DirectScreenContext",
         "EvaluatedActiveSet",
-        "ExactOutSolution",
-        "ExactSwapOutput",
-        "ExternalQuoteComparison"
+        "ExactOutSolution"
       ],
       "name": "hpm-routing",
       "public_api_counts": {
         "consts": 14,
-        "enums": 12,
-        "functions": 52,
-        "structs": 37,
+        "enums": 18,
+        "functions": 62,
+        "structs": 41,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1007,6 +1009,7 @@
         "MulticallFailurePolicy",
         "PathValidationMode",
         "PinnedCallOutcome",
+        "RollupDaModel",
         "RpcError"
       ],
       "key_functions": [
@@ -1014,6 +1017,7 @@
         "build_strict_erpc_http_client_with_timeouts",
         "decode_aggregate3_output",
         "encode_aggregate3_call",
+        "estimated_aggregate3_calldata_bytes",
         "is_log_limit_error",
         "partition_multicall_batches",
         "redact_url_for_debug",
@@ -1024,17 +1028,19 @@
         "CanonicalReceipt",
         "ErpcClient",
         "ErpcConfig",
+        "ErpcTelemetry",
         "LogScanRequest",
         "MulticallRequest",
         "MulticallResult",
+        "PinnedGasQuote",
         "SnapshotHeader"
       ],
       "name": "hpm-rpc",
       "public_api_counts": {
-        "consts": 9,
-        "enums": 5,
-        "functions": 8,
-        "structs": 8,
+        "consts": 12,
+        "enums": 6,
+        "functions": 9,
+        "structs": 10,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1060,36 +1066,36 @@
         "binding_key",
         "binding_prefix",
         "chain_prefix",
+        "compiled_bundle_route_request",
+        "compiled_bundle_swaps",
         "compute_inventory",
         "default_gas_reserve",
         "derive_holds",
         "earmark_chain_bounds",
         "earmark_key",
         "final_key",
-        "is_open",
-        "pending_key",
-        "pending_move"
+        "is_open"
       ],
       "key_structs": [
         "AccountingEvaluationInput",
         "AdvanceSagaRequest",
         "AnalyzeWalletHistoryRequest",
         "ApprovalGrant",
+        "DesiredRouteValidationRequest",
         "ExecuteApprovedRequest",
         "ExternalQuoteCompareOutput",
         "ExternalQuoteCompareRequest",
         "HolderEarmarks",
         "HpmRuntime",
-        "LowerAndSimulateOutput",
-        "LowerAndSimulateRequest",
-        "PlanAndRouteOutput"
+        "LiveRouteRequest",
+        "LowerAndSimulateOutput"
       ],
       "name": "hpm-runtime",
       "public_api_counts": {
         "consts": 11,
         "enums": 8,
-        "functions": 17,
-        "structs": 21,
+        "functions": 21,
+        "structs": 25,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1108,6 +1114,7 @@
         "hpm-kernel",
         "hpm-lowering",
         "hpm-pool-state",
+        "hpm-protocols",
         "hpm-registry",
         "hpm-routing",
         "hpm-rpc",
@@ -1142,6 +1149,7 @@
         "encode_placeholder_eip1559_envelope"
       ],
       "key_structs": [
+        "ArbitrumSimContext",
         "AssetBasePrice",
         "BalanceReconciliationEntry",
         "BaseScheduleEvidence",
@@ -1152,15 +1160,14 @@
         "DecodedErc20Approval",
         "DecodedErc20Transfer",
         "EnvelopeFeeInput",
-        "ErpcForkDb",
-        "ExpectedOutputCheck"
+        "ErpcForkDb"
       ],
       "name": "hpm-sim",
       "public_api_counts": {
         "consts": 22,
         "enums": 13,
         "functions": 29,
-        "structs": 30,
+        "structs": 31,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1175,6 +1182,49 @@
         "hpm-registry",
         "hpm-routing",
         "hpm-rpc"
+      ]
+    },
+    {
+      "key_enums": [
+        "SchemaGenerationDto"
+      ],
+      "key_functions": [
+        "analyze",
+        "analyze_hcl",
+        "complete",
+        "complete_hcl",
+        "definition",
+        "definition_hcl",
+        "hover",
+        "hover_hcl",
+        "init_catalog"
+      ],
+      "key_structs": [
+        "CatalogBundle",
+        "HclAnalyzeRequest",
+        "HclAnalyzeResponse",
+        "HclCursorRequest",
+        "InitCatalogResponse",
+        "LoadedCatalog"
+      ],
+      "name": "hpm-wasm",
+      "public_api_counts": {
+        "consts": 0,
+        "enums": 1,
+        "functions": 9,
+        "structs": 6,
+        "traits": 0,
+        "type_aliases": 0
+      },
+      "rustdoc_path": "/rustdoc/hpm_wasm/index.html",
+      "summary": "Sans-IO WebAssembly HCL language intelligence engine and live solved Flow DAG analyzer for the browser editor.",
+      "version": "0.1.0",
+      "workspace_deps": [
+        "hpm-domain",
+        "hpm-execution-ir",
+        "hpm-flow",
+        "hpm-hcl",
+        "hpm-registry"
       ]
     }
   ],

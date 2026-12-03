@@ -34,7 +34,7 @@ impl CoverTarget {
     }
 
     pub(super) fn admits(self, input: U256, output: ProbeOutput) -> bool {
-        output.amount >= self.output
+        output.floor >= self.output
             && self
                 .floor_at(input)
                 .is_some_and(|floor| output.floor >= floor)
@@ -66,7 +66,7 @@ struct PathPoints<'a> {
 }
 
 pub(super) struct GridOutcome {
-    pub(super) cover: Option<(SplitShape, U256)>,
+    pub(super) covers: Vec<(SplitShape, U256)>,
     pub(super) max_out: U256,
     pub(super) complete: bool,
     pub(super) price_breach: Option<RoutingError>,
@@ -78,7 +78,9 @@ pub(super) fn search_cover_splits(
     path_caps: &[Option<U256>],
     target: CoverTarget,
     max_splits: u8,
-) -> GridOutcome {
+    finalist_limit: u8,
+    mut input_cost: impl FnMut(&[&CandidatePath], &[U256]) -> Result<U256, RoutingError>,
+) -> Result<GridOutcome, RoutingError> {
     let limit = u128::try_from(target.ceiling).unwrap_or(u128::MAX);
     let exact_grid = limit <= EXACT_GRID_CEILING;
     let mut candidates = Vec::with_capacity(paths.len());
@@ -95,7 +97,7 @@ pub(super) fn search_cover_splits(
             paths: core::iter::once(path.clone()).collect(),
             weights: smallvec::smallvec![1],
         };
-        let mut probe = ShapeProbe::new(snapshot, &shape);
+        let mut probe = ShapeProbe::new(snapshot, &shape).with_hop_slippage(target.slippage_bps);
         let samples = if exact_grid {
             high
         } else {
@@ -123,29 +125,40 @@ pub(super) fn search_cover_splits(
         limit,
         max_splits: usize::from(max_splits),
         nodes_left: MAX_GRID_NODES,
-        best: None,
+        best: Vec::new(),
+        finalist_limit: usize::from(finalist_limit),
         max_out: U256::ZERO,
         price_breach: None,
     };
-    search.visit(&candidates, 0, ProbeOutput::default(), &mut SmallVec::new());
+    search.visit(
+        &candidates,
+        0,
+        ProbeOutput::default(),
+        &mut SmallVec::new(),
+        &mut input_cost,
+    )?;
     let disjoint = paths.iter().enumerate().all(|(index, path)| {
         paths
             .iter()
             .skip(index.saturating_add(1))
             .all(|other| pool_disjoint(path, other))
     });
-    GridOutcome {
-        cover: search.best.map(|(input, _, legs)| {
-            let (paths, weights) = legs
-                .into_iter()
-                .map(|(row, input)| (row.path.clone(), input))
-                .unzip();
-            (SplitShape { paths, weights }, U256::from(input))
-        }),
+    Ok(GridOutcome {
+        covers: search
+            .best
+            .into_iter()
+            .map(|(input, _, _, legs)| {
+                let (paths, weights) = legs
+                    .into_iter()
+                    .map(|(row, input)| (row.path.clone(), input))
+                    .unzip();
+                (SplitShape { paths, weights }, U256::from(input))
+            })
+            .collect(),
         max_out: search.max_out,
         complete: exact_grid && disjoint && search.nodes_left != 0,
         price_breach: search.price_breach,
-    }
+    })
 }
 
 type GridLegs<'a, 'p> = SmallVec<[(&'a PathPoints<'p>, u128); 6]>;
@@ -155,7 +168,8 @@ struct GridSearch<'a, 'p> {
     limit: u128,
     max_splits: usize,
     nodes_left: u32,
-    best: Option<(u128, U256, GridLegs<'a, 'p>)>,
+    best: Vec<(u128, U256, U256, GridLegs<'a, 'p>)>,
+    finalist_limit: usize,
     max_out: U256,
     price_breach: Option<RoutingError>,
 }
@@ -167,22 +181,54 @@ impl<'a, 'p> GridSearch<'a, 'p> {
         spent: u128,
         output: ProbeOutput,
         legs: &mut GridLegs<'a, 'p>,
-    ) {
+        input_cost: &mut impl FnMut(&[&CandidatePath], &[U256]) -> Result<U256, RoutingError>,
+    ) -> Result<(), RoutingError> {
         self.max_out = self.max_out.max(output.amount);
         let input = U256::from(spent);
-        if self.target.admits(input, output) {
-            if self.best.as_ref().is_none_or(|(input, floor, _)| {
-                spent < *input || (spent == *input && output.floor > *floor)
-            }) {
-                self.best = Some((spent, output.floor, legs.clone()));
+        if self.target.admits(input, output) && !legs.is_empty() {
+            let existing = self.best.iter().position(|(_, _, _, previous)| {
+                previous.len() == legs.len()
+                    && previous
+                        .iter()
+                        .zip(legs.iter())
+                        .all(|((a, _), (b, _))| a.path.hops == b.path.hops)
+            });
+            let would_improve = existing
+                .and_then(|index| self.best.get(index))
+                .is_none_or(|(_, cost, _, _)| input <= *cost);
+            if would_improve {
+                let paths: SmallVec<[&CandidatePath; 6]> =
+                    legs.iter().map(|(row, _)| row.path).collect();
+                let amounts: SmallVec<[U256; 6]> =
+                    legs.iter().map(|(_, amount)| U256::from(*amount)).collect();
+                let cost = match input_cost(&paths, &amounts) {
+                    Ok(cost) => cost,
+                    Err(error) if error.is_trade_local() => return Ok(()),
+                    Err(error) => return Err(error),
+                };
+                let key = (cost, core::cmp::Reverse(output.floor));
+                if existing.and_then(|idx| self.best.get(idx)).is_none_or(
+                    |(_, prev_cost, prev_floor, _)| {
+                        key < (*prev_cost, core::cmp::Reverse(*prev_floor))
+                    },
+                ) {
+                    if let Some(index) = existing {
+                        self.best.remove(index);
+                    }
+                    self.best.push((spent, cost, output.floor, legs.clone()));
+                    self.best
+                        .sort_by_key(|(_, cost, floor, _)| (*cost, core::cmp::Reverse(*floor)));
+                    self.best.truncate(self.finalist_limit);
+                }
             }
-            return;
+            // Once a partial split covers, descendants can still have distinct executable
+            // topologies. The global all-in bound below limits their search.
         }
         if self.price_breach.is_none() {
             self.price_breach = self.target.price_breach(input, output);
         }
         if legs.len() >= self.max_splits {
-            return;
+            return Ok(());
         }
         for (index, row) in candidates.iter().enumerate() {
             if legs
@@ -198,12 +244,17 @@ impl<'a, 'p> GridSearch<'a, 'p> {
                 let Some(total) = spent.checked_add(point.input) else {
                     break;
                 };
-                if total > self.limit || self.best.as_ref().is_some_and(|(best, ..)| total > *best)
+                if total > self.limit
+                    || (self.best.len() >= self.finalist_limit
+                        && self
+                            .best
+                            .last()
+                            .is_some_and(|(_, worst_cost, _, _)| U256::from(total) > *worst_cost))
                 {
                     break;
                 }
                 if self.nodes_left == 0 {
-                    return;
+                    return Ok(());
                 }
                 self.nodes_left = self.nodes_left.saturating_sub(1);
                 let (Some(amount), Some(floor)) = (
@@ -213,10 +264,11 @@ impl<'a, 'p> GridSearch<'a, 'p> {
                     continue;
                 };
                 legs.push((row, point.input));
-                self.visit(rest, total, ProbeOutput { amount, floor }, legs);
+                self.visit(rest, total, ProbeOutput { amount, floor }, legs, input_cost)?;
                 legs.pop();
             }
         }
+        Ok(())
     }
 }
 

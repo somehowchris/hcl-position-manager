@@ -57,8 +57,8 @@ pub use dto::{
 pub use error::DomainError;
 pub use ids::{
     AbiId, AssetId, AssetKind, BatchId, BoundaryId, ContractId, ExecutionId, GraphIdx, PlanId,
-    PositionId, ProgramId, ProtocolArchetype, ProtocolId, ReceiptStandard, SnapshotId, StringPool,
-    Sym, parse_eip55_address,
+    PositionId, ProgramId, ProtocolArchetype, ProtocolId, ProtocolIdMask, ProtocolVersion,
+    ReceiptStandard, SnapshotId, StringPool, SwapWireAbi, Sym, parse_eip55_address,
 };
 pub use policy::{
     BorrowAuthority, HealthBand, MandateMode, MetamorphicPolicy, RawCalldataPolicy, RiskMandate,

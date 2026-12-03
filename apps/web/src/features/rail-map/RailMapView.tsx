@@ -2930,7 +2930,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         subtitle={t("rails.titleContext")}
         rightSlot={
           <div className="operate-glass-tray">
-            <div role="group" aria-label={t("rails.strategyLabel")} className="inline-flex flex-wrap items-center gap-1">
+            <div role="group" aria-label={t("rails.strategyLabel")} className="inline-flex flex-wrap items-center gap-4">
               <button
                 type="button"
                 data-testid="async-mode-parallel"
@@ -2951,7 +2951,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               </button>
             </div>
             <span aria-hidden="true" className="operate-glass-divider hidden sm:block" />
-            <div role="group" aria-label={t("rails.modeLabel")} className="inline-flex items-center gap-1">
+            <div role="group" aria-label={t("rails.modeLabel")} className="inline-flex items-center gap-4">
               <button
                 type="button"
                 data-testid="rails-view-canvas"
@@ -3525,7 +3525,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               />
               <a
                 href="#rail-selected-step"
-                className="operate-glass-btn type-caption"
+                className="firn-ghost-btn min-h-11 type-caption"
                 onClick={(ev) => {
                   ev.preventDefault();
                   focusRailEvidence("rail-selected-step");

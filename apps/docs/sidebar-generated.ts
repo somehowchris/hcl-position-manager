@@ -48,4 +48,5 @@ export const cratesReferenceSidebar = [
   { text: 'hpm-rpc', link: '/reference/crates/hpm-rpc' },
   { text: 'hpm-runtime', link: '/reference/crates/hpm-runtime' },
   { text: 'hpm-sim', link: '/reference/crates/hpm-sim' },
+  { text: 'hpm-wasm', link: '/reference/crates/hpm-wasm' },
 ]

@@ -25,6 +25,17 @@ import type { StatusGlyphState } from "@/lib/domain/glyphForState";
 import { DemoModeBanner, OfflineStateCard } from "@/components/glacier/BrandArt";
 import { HairlineRows, type HairlineRow } from "@/components/glacier/Surfaces";
 import { HclCodeMirror } from "@/features/score/HclCodeMirror";
+import { LiveDependencyGraph } from "@/features/score/graph/LiveDependencyGraph";
+import { findActiveNodeForCursor, resolveDisplayGraph } from "@/features/score/graph/graphLayout";
+import { analyzeFallback } from "@/features/score/lsp/fallbackAnalyzer";
+import type {
+  DefinitionLocationDto,
+  HclAnalyzeResponse,
+  LiveGraphDto,
+  LiveGraphNodeDto,
+  LspEngineMode,
+} from "@/features/score/lsp/types";
+import { createHclLspClient, type HclLspWorkerClient } from "@/features/score/lsp/workerClient";
 import { formatModuleImportSnippet } from "@/lib/api/adapters";
 import {
   compileHclSource,
@@ -281,6 +292,12 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
   const [jumpTarget, setJumpTarget] = useState<{ line: number; col: number; nonce: number } | null>(null);
+  const [lspClient, setLspClient] = useState<HclLspWorkerClient | null>(null);
+  const [lspMode, setLspMode] = useState<LspEngineMode>("initializing");
+  const [liveAnalysis, setLiveAnalysis] = useState<HclAnalyzeResponse | null>(null);
+  const [lastValidGraph, setLastValidGraph] = useState<LiveGraphDto | null>(null);
+  const [cursorOffset, setCursorOffset] = useState<number | null>(null);
+  const [externalDefHint, setExternalDefHint] = useState<DefinitionLocationDto | null>(null);
   const jumpToDiagnostic = useCallback((line: number, col: number) => {
     setJumpTarget((prev) => ({ line, col, nonce: (prev?.nonce ?? 0) + 1 }));
   }, []);
@@ -300,6 +317,43 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     },
     [],
   );
+
+  // Lazy browser-only Rust WASM / fallback HCL LSP client (strictly SSR-safe; never mutates compileState).
+  useEffect(() => {
+    const client = createHclLspClient();
+    const unsub = client.subscribeMode(setLspMode);
+    setLspMode(client.getMode());
+    setLspClient(client);
+    return () => {
+      unsub();
+      client.dispose();
+      setLspClient(null);
+    };
+  }, []);
+
+  const handleAnalysisResult = useCallback((res: HclAnalyzeResponse) => {
+    setLiveAnalysis(res);
+    if (res.ok && res.graph.nodes.length > 0) {
+      setLastValidGraph(res.graph);
+    }
+  }, []);
+
+  const handleSelectGraphNode = useCallback(
+    (node: LiveGraphNodeDto) => {
+      if (node.span) {
+        jumpToDiagnostic(node.span.line, node.span.col);
+      }
+    },
+    [jumpToDiagnostic],
+  );
+
+  const handleDefinitionResolved = useCallback((def: DefinitionLocationDto) => {
+    if (!def.target_span && def.external_module_path) {
+      setExternalDefHint(def);
+    } else {
+      setExternalDefHint(null);
+    }
+  }, []);
 
   const invalidateChecks = useCallback(() => {
     sourceRevisionRef.current += 1;
@@ -374,6 +428,29 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     () => (catalogResult.ok ? sortCanonically(catalogResult.data) : []),
     [catalogResult],
   );
+
+  useEffect(() => {
+    lspClient?.setCatalogModules(modules);
+  }, [lspClient, modules]);
+
+  const initialPreviewGraph = useMemo(
+    () =>
+      initialModules.length > 0
+        ? analyzeFallback({ version: 0, source: buildStarterHcl(initialModules) }, initialModules).graph
+        : null,
+    [initialModules],
+  );
+
+  const { displayGraph, isStale: isGraphStale, staleErrorLine, staleErrorCol } = useMemo(
+    () => resolveDisplayGraph(liveAnalysis, lastValidGraph ?? initialPreviewGraph),
+    [liveAnalysis, lastValidGraph, initialPreviewGraph],
+  );
+
+  const activeGraphNodeId = useMemo(() => {
+    if (!displayGraph) return null;
+    return findActiveNodeForCursor(displayGraph, cursorOffset) ?? liveAnalysis?.active_node_id ?? null;
+  }, [displayGraph, cursorOffset, liveAnalysis]);
+
   const starterHcl = useMemo(() => buildStarterHcl(modules), [modules]);
   const isDirtyDraft = hclSource !== starterHcl;
 
@@ -386,6 +463,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     setLastCompileMeta(null);
     setLastPlanMeta(null);
     setLastSimMeta(null);
+    setExternalDefHint(null);
     setHclSource(starterHcl);
     setStatusBanner({ kind: "ready" });
   }, [invalidateChecks, starterHcl]);
@@ -766,7 +844,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                     type="button"
                     data-testid="score-reset-draft-btn"
                     onClick={handleResetDraft}
-                    className="operate-glass-btn score-reset-btn type-caption"
+                    className="firn-ghost-btn score-reset-btn type-caption"
                   >
                     {t("score.resetDraft")}
                   </button>
@@ -786,9 +864,42 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
               onSimulateShortcut={() => {
                 if (!busyAction) void handleSimulate();
               }}
+              lspClient={lspClient}
+              onAnalysisResult={handleAnalysisResult}
+              onCursorOffsetChange={setCursorOffset}
+              onDefinitionResolved={handleDefinitionResolved}
               contentAriaLabel={t("score.editorAria")}
               regionAriaLabel={t("score.editorRegion")}
             />
+            {externalDefHint && externalDefHint.external_module_path && (
+              <div
+                role="status"
+                data-testid="score-external-def-notice"
+                className="score-external-def-notice type-caption"
+              >
+                <span>
+                  {t("score.lsp.externalDefLead")}{" "}
+                  <code className="type-hash text-ink">{externalDefHint.external_module_path}</code>
+                  {externalDefHint.external_line !== null && (
+                    <>
+                      {" "}
+                      ({t("score.lineLabel")}{" "}
+                      <span data-ui-number="true">
+                        {formatInteger(externalDefHint.external_line, locale)}
+                      </span>
+                      )
+                    </>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setExternalDefHint(null)}
+                  className="firn-ghost-btn score-reset-btn type-caption"
+                >
+                  {t("score.focusDismiss")}
+                </button>
+              </div>
+            )}
           </section>
 
           <section aria-labelledby="score-results-title" className="score-results">
@@ -1062,7 +1173,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                           {isProviderV2 && (
                             <span
                               data-testid={`module-v2-badge-${mod.id}`}
-                              className="rounded-md border border-saffron-ink/40 bg-saffron-wash px-2 py-0.5 type-caption font-medium text-saffron-ink"
+                              className="rounded bg-saffron-wash px-2 py-0.5 type-caption font-medium text-saffron-ink"
                             >
                               {t("score.schemaV2Badge")}
                             </span>
@@ -1120,6 +1231,17 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
               </div>
             </details>
           </aside>
+
+          <LiveDependencyGraph
+            graph={displayGraph}
+            engineMode={lspMode}
+            activeNodeId={activeGraphNodeId}
+            isStale={isGraphStale}
+            staleErrorLine={staleErrorLine}
+            staleErrorCol={staleErrorCol}
+            onSelectNode={handleSelectGraphNode}
+            onJumpToError={jumpToDiagnostic}
+          />
         </div>
         </div>
       </div>

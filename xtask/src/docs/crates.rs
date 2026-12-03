@@ -774,7 +774,7 @@ fn extract_readme_lead(path: &Path) -> String {
 /// Short plain-language summary per crate for the generated pages, condensed from each crate's
 /// README lead. Crates missing here fall back to their README lead.
 /// Each entry must be one sentence with no colon, so it is also a valid frontmatter description.
-const CRATE_SUMMARIES: [(&str, &str); 20] = [
+const CRATE_SUMMARIES: [(&str, &str); 21] = [
     (
         "hpm-accounting",
         "Nested position accounting, Accounting NAV and Realizable Exit valuations, tax lots, and historical returns.",
@@ -855,6 +855,10 @@ const CRATE_SUMMARIES: [(&str, &str); 20] = [
         "hpm-sim",
         "Simulates transactions on a local fork (REVM) with chain hardfork selection, ABI revert decoding, and scam and drain guards.",
     ),
+    (
+        "hpm-wasm",
+        "Sans-IO WebAssembly HCL language intelligence engine and solved Flow DAG analyzer for the browser editor.",
+    ),
 ];
 
 /// Sentence after "`<crate>` is test-only and not in Rustdoc." on the crates index, for test-only
@@ -907,7 +911,7 @@ const CRATE_LAYERS: [(&str, &[&str]); 4] = [
     ),
     (
         "Runtime, API and CLI",
-        &["hpm-runtime", "hpm-api", "hpm-cli"],
+        &["hpm-runtime", "hpm-api", "hpm-wasm", "hpm-cli"],
     ),
 ];
 

@@ -8,7 +8,6 @@ use alloy_evm::{EthEvmFactory, Evm, EvmFactory};
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256};
 use alloy_sol_types::SolCall;
 use base_common_evm::BaseEvmFactory;
-use hpm_domain::Chain;
 use hpm_execution_ir::LoweredBundle;
 use hpm_kernel::BPS_DENOMINATOR;
 use revm::context::TxEnv;
@@ -173,7 +172,8 @@ fn static_view_call(
         .map_err(|e| SimError::InvalidTxEnv(format!("view tx build failed: {e:?}")))?;
 
     match chain_sim {
-        ChainSimulator::EthereumMainnet(ctx) => {
+        ChainSimulator::EthereumMainnet(ctx)
+        | ChainSimulator::ArbitrumOne(crate::chain_rules::ArbitrumSimContext { l2: ctx, .. }) => {
             let mut env = ctx.build_evm_env();
             env.block_env.basefee = 0;
             let mut evm = EthEvmFactory::default().create_evm(view_db, env);
@@ -182,7 +182,7 @@ fn static_view_call(
                 .map_err(|e| SimError::EvmExecutionError(format!("view call failed: {e}")))?;
             extract_output_bytes(res.result)
         }
-        ChainSimulator::BaseMainnet(ctx) => {
+        ChainSimulator::BaseMainnet(ctx) | ChainSimulator::Optimism(ctx) => {
             let mut env = ctx.build_evm_env();
             env.block_env.basefee = 0;
             let mut evm = BaseEvmFactory::default().create_evm(view_db, env);
@@ -190,7 +190,7 @@ fn static_view_call(
                 evm.ctx_mut().chain = l1_info.as_ref().clone();
             }
             let envelope = encode_placeholder_eip1559_envelope(EnvelopeFeeInput {
-                chain_id: Chain::Base.chain_id().0,
+                chain_id: chain_sim.chain().chain_id().0,
                 nonce: 0,
                 gas_limit: 2_000_000,
                 max_fee_per_gas: u128::from(ctx.base_fee).saturating_add(1),
@@ -391,7 +391,7 @@ fn observe_eth_balances(
     Ok(out)
 }
 
-fn observe_erc20_balances(
+pub(super) fn observe_erc20_balances(
     chain_sim: &ChainSimulator,
     overlay: &CacheDB<SimBackendDb>,
     queries: &[TrackedBalanceQuery],

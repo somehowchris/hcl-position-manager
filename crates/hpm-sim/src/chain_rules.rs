@@ -1,8 +1,5 @@
-//! Explicit Ethereum Mainnet & Base Mainnet chain rules, hardfork resolution, and fee accounting
-//! (`FC-08`, `SPEC-03 §2.2`).
-//!
-//! Uses closed enum dispatch ([`ChainSimulator`]) with ZERO `dyn` trait objects and NEVER silently
-//! simulates Base or unsupported chains under Ethereum Mainnet rules.
+//! Ethereum Mainnet, OP Stack, and Arbitrum One chain rules, hardfork resolution, and fee
+//! accounting (`FC-08`, `SPEC-03 §2.2`).
 
 use std::sync::Arc;
 
@@ -20,7 +17,7 @@ use alloy_primitives::{
 use base_common_chains::{BaseUpgradeExt, ChainConfig, ChainUpgrades, Upgrades};
 use base_common_evm::{BaseEvmFactory, BaseSpecId, BaseTransaction, BaseUpgrade, L1BlockInfo};
 use hpm_domain::Chain;
-use hpm_rpc::SnapshotHeader;
+use hpm_rpc::{RollupDaModel, SnapshotHeader};
 use revm::context::{BlockEnv, CfgEnv, TxEnv};
 use revm::context_interface::block::BlobExcessGasAndPrice;
 use revm::primitives::hardfork::SpecId;
@@ -240,17 +237,23 @@ impl MainnetSimContext {
             mix_hash: self.prevrandao,
             ..Header::default()
         };
-        EvmEnv::for_eth_block(
+        let mut env = EvmEnv::for_eth_block(
             consensus_header,
             EthSpec::mainnet(),
-            Chain::EthereumMainnet.chain_id().0,
+            self.header.chain.chain_id().0,
             Some(self.blob_params),
-        )
+        );
+        if self.header.chain == Chain::ArbitrumOne {
+            env.cfg_env =
+                CfgEnv::new_with_spec(self.spec_id).with_chain_id(self.header.chain.chain_id().0);
+            env.cfg_env.tx_gas_limit_cap = Some(self.block_gas_limit);
+        }
+        env
     }
 }
 
-/// Base Mainnet execution context (`BaseEvmFactory`, `BaseSpecId::from_timestamp`, Fjord/Ecotone
-/// L1 DA fee + Jovian operator fee + OP Stack fee vaults).
+/// Shared OP Stack execution context for Base and Optimism, including L1 DA, operator
+/// fees and fee vaults.
 #[derive(Clone, Debug)]
 pub struct BaseSimContext {
     /// Pinned snapshot header.
@@ -278,23 +281,20 @@ impl BaseSimContext {
     ///
     /// # Errors
     ///
-    /// Returns [`SimError::UnsupportedFork`] if `header.chain != Chain::Base` or if the upgrade
-    /// active at the timestamp is outside the supported list ([`is_supported_base_upgrade`]: one
-    /// before the Fjord fee schedule, or one above the Denim ceiling).
+    /// Returns [`SimError::UnsupportedFork`] if the header is from another chain or the
+    /// active upgrade lies outside that chain's supported schedule.
     pub fn from_header(
         header: SnapshotHeader,
         mode: SimulationBlockMode,
         beneficiary: Address,
         l1_fee_config: BaseL1FeeConfig,
     ) -> Result<Self, SimError> {
-        if header.chain != Chain::Base {
-            return Err(SimError::UnsupportedFork {
-                chain: header.chain,
-                timestamp: header.timestamp,
-            });
-        }
         let (block_number, timestamp, base_fee) = mode.resolve_block_fields(&header);
-        let spec_id = resolve_base_spec(ChainUpgrades::mainnet(), timestamp)?;
+        let spec_id = match header.chain {
+            Chain::Base => resolve_base_spec(ChainUpgrades::mainnet(), timestamp)?,
+            Chain::Optimism => optimism_spec(timestamp)?,
+            chain => return Err(SimError::UnsupportedFork { chain, timestamp }),
+        };
 
         Ok(Self {
             header,
@@ -319,7 +319,8 @@ impl BaseSimContext {
     /// Builds an [`EvmEnv<BaseSpecId>`] mirroring `BaseEvmEnvBuilder` without linking `reth`.
     #[must_use]
     pub fn build_evm_env(&self) -> EvmEnv<BaseSpecId> {
-        let mut cfg = CfgEnv::new_with_spec(self.spec_id).with_chain_id(Chain::Base.chain_id().0);
+        let mut cfg =
+            CfgEnv::new_with_spec(self.spec_id).with_chain_id(self.header.chain.chain_id().0);
         if self.spec_id.is_enabled_in(BaseUpgrade::Azul) {
             cfg.tx_gas_limit_cap = Some(MAX_TX_GAS_LIMIT_OSAKA);
         }
@@ -340,7 +341,7 @@ impl BaseSimContext {
         EvmEnv::new(cfg, block)
     }
 
-    /// Computes exact Base Fjord/Ecotone L1 data fee and Jovian operator fee for a transaction
+    /// Computes the OP Stack L1 data fee and operator fee under the active upgrade
     /// given the active [`L1BlockInfo`] and gas consumed.
     #[must_use]
     pub fn compute_l1_and_operator_fees(
@@ -356,6 +357,107 @@ impl BaseSimContext {
     }
 }
 
+// OP Mainnet activation times from the Superchain Registry's mainnet/op.toml.
+const fn optimism_spec(timestamp: u64) -> Result<BaseSpecId, SimError> {
+    let upgrade = match timestamp {
+        1_783_526_401.. => BaseUpgrade::Azul, // Karst's Osaka execution and Jovian fee rules.
+        1_764_691_201.. => BaseUpgrade::Jovian,
+        1_746_806_401.. => BaseUpgrade::Isthmus,
+        1_736_445_601.. => BaseUpgrade::Holocene,
+        1_726_070_401.. => BaseUpgrade::Granite,
+        1_720_627_201.. => BaseUpgrade::Fjord,
+        1_710_374_401.. => BaseUpgrade::Ecotone,
+        1_704_992_401.. => BaseUpgrade::Canyon,
+        1_686_068_903.. => BaseUpgrade::Regolith,
+        _ => {
+            return Err(SimError::UnsupportedFork {
+                chain: Chain::Optimism,
+                timestamp,
+            });
+        }
+    };
+    Ok(BaseSpecId::new(upgrade))
+}
+
+/// Arbitrum One execution context with pinned Nitro posting prices.
+#[derive(Clone, Debug)]
+pub struct ArbitrumSimContext {
+    pub(crate) l2: MainnetSimContext,
+    pub(crate) da_model: Option<RollupDaModel>,
+}
+
+impl ArbitrumSimContext {
+    fn from_header(
+        header: SnapshotHeader,
+        mode: SimulationBlockMode,
+        beneficiary: Address,
+    ) -> Self {
+        let (block_number, timestamp, base_fee) = mode.resolve_block_fields(&header);
+        // Arbitrum DAO activation times for Callisto and Dia.
+        let spec_id = if timestamp >= 1_767_891_673 {
+            SpecId::OSAKA
+        } else if timestamp >= 1_750_200_983 {
+            SpecId::PRAGUE
+        } else {
+            SpecId::CANCUN
+        };
+        Self {
+            l2: MainnetSimContext {
+                header,
+                block_number,
+                timestamp,
+                base_fee,
+                beneficiary,
+                prevrandao: B256::ZERO,
+                block_gas_limit: 32_000_000,
+                spec_id,
+                blob_params: BlobParams::cancun(),
+            },
+            da_model: None,
+        }
+    }
+
+    pub(crate) const fn collects_tips(&self) -> bool {
+        matches!(
+            self.da_model,
+            Some(RollupDaModel::ArbitrumNitro {
+                collects_tips: true,
+                ..
+            })
+        )
+    }
+
+    pub(crate) fn effective_gas_price(&self, max_fee: u128, max_tip: u128) -> u128 {
+        let base_fee = u128::from(self.l2.base_fee);
+        if self.collects_tips() {
+            max_fee.min(base_fee.saturating_add(max_tip))
+        } else {
+            base_fee
+        }
+    }
+
+    pub(crate) fn posting_charge(
+        &self,
+        envelope: &[u8],
+        gas_price: u128,
+    ) -> Result<(u64, U256), SimError> {
+        let Some(model @ RollupDaModel::ArbitrumNitro { .. }) = self.da_model else {
+            return Err(SimError::ContextMismatch(
+                "Arbitrum simulation requires a pinned Nitro gas quote".to_owned(),
+            ));
+        };
+        // ArbOS converts the compressed envelope's charge to whole L2 gas units, then
+        // debits that many units at the paid L2 gas price, including tips when enabled.
+        let gas = model
+            .estimate_l1_da_fee_wei(envelope)
+            .checked_div(gas_price)
+            .ok_or_else(|| SimError::InvalidTxEnv("Arbitrum L2 gas price is zero".to_owned()))?;
+        let gas = u64::try_from(gas)
+            .map_err(|_| SimError::InvalidTxEnv("Nitro posting gas overflows u64".to_owned()))?;
+        Ok((gas, U256::from(gas).saturating_mul(U256::from(gas_price))))
+    }
+}
+
 /// Closed enum dispatching chain-specific local REVM rules without trait objects (`FC-08`).
 #[expect(
     clippy::exhaustive_enums,
@@ -367,12 +469,15 @@ pub enum ChainSimulator {
     EthereumMainnet(MainnetSimContext),
     /// Base Mainnet (`chain_id = 8453`, `BaseEvmFactory`, Jovian to Denim + L1/operator fees).
     BaseMainnet(BaseSimContext),
+    /// Optimism Mainnet using the shared OP Stack execution and fee engine.
+    Optimism(BaseSimContext),
+    /// Arbitrum One using the Nitro posting model alongside L2 EVM execution.
+    ArbitrumOne(ArbitrumSimContext),
 }
 
 impl ChainSimulator {
     /// Constructs the exact chain-specific simulator context, failing closed with
-    /// [`SimError::UnsupportedFork`] for any chain without a pinned EVM rule adapter (such as
-    /// Optimism or Arbitrum) or unsupported hardfork timestamp (`FC-08`).
+    /// [`SimError::UnsupportedFork`] for an unsupported hardfork timestamp (`FC-08`).
     ///
     /// # Errors
     ///
@@ -395,10 +500,17 @@ impl ChainSimulator {
                 beneficiary,
                 base_l1_fee_config,
             )?)),
-            Chain::Optimism | Chain::ArbitrumOne => Err(SimError::UnsupportedFork {
-                chain: header.chain,
-                timestamp: header.timestamp,
-            }),
+            Chain::Optimism => Ok(Self::Optimism(BaseSimContext::from_header(
+                header,
+                mode,
+                beneficiary,
+                base_l1_fee_config,
+            )?)),
+            Chain::ArbitrumOne => Ok(Self::ArbitrumOne(ArbitrumSimContext::from_header(
+                header,
+                mode,
+                beneficiary,
+            ))),
         }
     }
 
@@ -408,6 +520,11 @@ impl ChainSimulator {
         match self {
             Self::EthereumMainnet(ctx) => Self::EthereumMainnet(ctx.with_prevrandao(prevrandao)),
             Self::BaseMainnet(ctx) => Self::BaseMainnet(ctx.with_prevrandao(prevrandao)),
+            Self::Optimism(ctx) => Self::Optimism(ctx.with_prevrandao(prevrandao)),
+            Self::ArbitrumOne(mut ctx) => {
+                ctx.l2 = ctx.l2.with_prevrandao(prevrandao);
+                Self::ArbitrumOne(ctx)
+            }
         }
     }
 
@@ -417,6 +534,8 @@ impl ChainSimulator {
         match self {
             Self::EthereumMainnet(_) => Chain::EthereumMainnet,
             Self::BaseMainnet(_) => Chain::Base,
+            Self::Optimism(_) => Chain::Optimism,
+            Self::ArbitrumOne(_) => Chain::ArbitrumOne,
         }
     }
 
@@ -425,7 +544,8 @@ impl ChainSimulator {
     pub const fn base_fee(&self) -> u64 {
         match self {
             Self::EthereumMainnet(ctx) => ctx.base_fee,
-            Self::BaseMainnet(ctx) => ctx.base_fee,
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => ctx.base_fee,
+            Self::ArbitrumOne(ctx) => ctx.l2.base_fee,
         }
     }
 
@@ -434,7 +554,8 @@ impl ChainSimulator {
     pub const fn block_number(&self) -> u64 {
         match self {
             Self::EthereumMainnet(ctx) => ctx.block_number,
-            Self::BaseMainnet(ctx) => ctx.block_number,
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => ctx.block_number,
+            Self::ArbitrumOne(ctx) => ctx.l2.block_number,
         }
     }
 
@@ -443,7 +564,8 @@ impl ChainSimulator {
     pub const fn timestamp(&self) -> u64 {
         match self {
             Self::EthereumMainnet(ctx) => ctx.timestamp,
-            Self::BaseMainnet(ctx) => ctx.timestamp,
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => ctx.timestamp,
+            Self::ArbitrumOne(ctx) => ctx.l2.timestamp,
         }
     }
 }
@@ -869,7 +991,7 @@ pub fn mainnet_blob_params_at(eth_spec: &EthSpec, timestamp: u64) -> BlobParams 
     }
 }
 
-/// Fields required to encode a deterministic EIP-2718 EIP-1559 envelope for Base L1 DA fee
+/// Fields required to encode a deterministic EIP-2718 EIP-1559 envelope for rollup L1 DA fee
 /// estimation (placeholder 65-byte ECDSA signature — zero keys touched).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvelopeFeeInput {
@@ -891,10 +1013,10 @@ pub struct EnvelopeFeeInput {
     pub input: AlloyBytes,
 }
 
-/// Encodes a deterministic EIP-2718 EIP-1559 envelope for Base L1 DA fee estimation.
+/// Encodes a deterministic EIP-2718 EIP-1559 envelope for rollup L1 DA fee estimation.
 ///
-/// Uses a fixed 65-byte placeholder ECDSA signature (zero keys touched) so `BaseEvm` computes
-/// accurate Fjord L1 DA fees over realistic RLP-encoded transaction bytes.
+/// Uses a fixed 65-byte placeholder ECDSA signature for unsigned simulation. A real signature
+/// can change the exact compressed size when the transaction is posted.
 #[must_use]
 pub fn encode_placeholder_eip1559_envelope(params: EnvelopeFeeInput) -> AlloyBytes {
     let tx = TxEip1559 {
@@ -977,6 +1099,65 @@ mod tests {
 
     /// Base Mainnet Fjord activation (`2024-07-10T16:00:01Z`), the oldest supported upgrade.
     const BASE_FJORD_TIMESTAMP: u64 = 1_720_627_201;
+
+    #[test]
+    fn nitro_rpc_routing_and_simulation_agree_on_posting_fee_units() {
+        use hpm_routing::RoutingDaModel;
+
+        let header = SnapshotHeader {
+            chain: Chain::ArbitrumOne,
+            block_number: 300_000_000,
+            timestamp: 1_755_000_000,
+            block_hash: B256::repeat_byte(1),
+            parent_hash: B256::repeat_byte(2),
+            state_root: B256::repeat_byte(3),
+            base_fee_per_gas: 5_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+        let model = RollupDaModel::ArbitrumNitro {
+            l1_base_fee_estimate_wei: 9_000_000,
+            per_l1_calldata_byte_wei: 144_000_000,
+            l2_base_fee_wei: header.base_fee_per_gas,
+            brotli_level: 1,
+            collects_tips: true,
+        };
+        let routing = RoutingDaModel::ArbitrumNitro {
+            l1_base_fee_estimate_wei: 9_000_000,
+            per_l1_calldata_byte_wei: 144_000_000,
+            l2_base_fee_wei: header.base_fee_per_gas,
+        };
+        let mut ctx = ArbitrumSimContext::from_header(
+            header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+        );
+        ctx.da_model = Some(model);
+        let envelope = encode_placeholder_eip1559_envelope(EnvelopeFeeInput {
+            chain_id: header.chain.chain_id().0,
+            nonce: 4,
+            gas_limit: 200_000,
+            max_fee_per_gas: 10_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+            to: Address::repeat_byte(0x20),
+            value: U256::from(1_000),
+            input: AlloyBytes::from_static(&[0; 1024]),
+        });
+        assert_eq!(envelope.len(), 1139);
+        // Brotli reference encoder, generic mode, quality 1 and window 22.
+        let quoted = 144 * 144_000_000_u128;
+        assert_eq!(model.estimate_l1_da_fee_wei(&envelope), quoted);
+        assert_eq!(routing.l1_fee(144), U256::from(quoted));
+        assert_eq!(
+            routing.estimate_l1_fee_for_calldata(1024),
+            U256::from(model.estimate_l1_da_fee_for_bytes(1024 + 140))
+        );
+        let gas_price = ctx.effective_gas_price(10_000_000, 1_000_000);
+        assert_eq!(gas_price, 6_000_000);
+        let (posting_gas, posting_fee) = ctx.posting_charge(&envelope, gas_price).unwrap();
+        assert_eq!(posting_gas, 3_456);
+        assert_eq!(posting_fee, U256::from(quoted));
+    }
 
     /// The exact supported ladder, oldest first.
     const SUPPORTED: [BaseUpgrade; 9] = [

@@ -6,15 +6,16 @@ use std::collections::BTreeMap;
 use alloy_primitives::{B256, U256, address};
 use bytes::Bytes;
 use hpm_domain::{
-    AssetId, Availability, AvailabilityProvenance, BatchId, BlockRef, BoundaryId, Chain,
-    DependencyKind, EffectSet, ExecutionTarget, FileId, MakinaDialect, ProtocolId, ReceiptStandard,
-    SnapshotId, SourceSpan, Stage,
+    AssetId, Availability, AvailabilityProvenance, BatchId, BlockRef, BoundaryId, CanonicalWriter,
+    Chain, DependencyKind, EffectSet, ExecutionTarget, FileId, MakinaDialect, ProtocolId,
+    ReceiptStandard, SnapshotId, SourceSpan, Stage,
 };
 use hpm_execution_ir::{
     AccessMode, ActionGraph, BackendCapFlags, CustodyDomain, EntitlementEffect, IrError, IrNode,
-    IrOp, IrType, LoweredBundle, LoweredPayload, Multicall3Call, NodeId, PostConditionCommitment,
-    ProgramIr, ResourceAccess, ResourceKey, SealedCodePin, SealedDiamondFacetPin,
-    SealedProxyExpectation, SealedTxEnvelope, backend_capabilities,
+    IrOp, IrType, LoweredBundle, LoweredDispatch, LoweredPayload, MakinaAccountingDispatch,
+    MakinaCaliberDispatch, MakinaCaliberEntrypoint, MakinaDispatchSwapOrder, Multicall3Call,
+    NodeId, PostConditionCommitment, ProgramIr, ResourceAccess, ResourceKey, SealedCodePin,
+    SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope, backend_capabilities,
 };
 use smallvec::smallvec;
 
@@ -22,6 +23,11 @@ use smallvec::smallvec;
 fn backend_capabilities_match_spec_matrix() {
     let weiroll = backend_capabilities(ExecutionTarget::Weiroll);
     assert!(weiroll.flags.contains(BackendCapFlags::ATOMIC_MULTI_CALL));
+    assert!(
+        !weiroll
+            .flags
+            .contains(BackendCapFlags::SUPPORTS_DELEGATECALL)
+    );
     assert!(
         weiroll
             .flags
@@ -921,4 +927,180 @@ fn swap_min_amount_out_commits_into_program_id_and_serde() -> Result<(), String>
         ));
     }
     Ok(())
+}
+
+#[test]
+fn lowered_payload_exposes_dispatch_for_every_backend() {
+    assert_eq!(
+        LoweredPayload::Weiroll {
+            commands: Vec::new(),
+            state: Vec::new()
+        }
+        .dispatch(),
+        LoweredDispatch::WeirollExecute,
+    );
+    assert_eq!(
+        LoweredPayload::RawCalldata { txs: Vec::new() }.dispatch(),
+        LoweredDispatch::RawCalldata,
+    );
+    let call = |value| Multicall3Call {
+        target: address!("0000000000000000000000000000000000000001"),
+        allow_failure: false,
+        value,
+        call_data: Bytes::new(),
+    };
+    assert_eq!(
+        LoweredPayload::Multicall3 {
+            calls: vec![call(U256::ZERO)]
+        }
+        .dispatch(),
+        LoweredDispatch::Multicall3Aggregate3,
+    );
+    assert_eq!(
+        LoweredPayload::Multicall3 {
+            calls: vec![call(U256::ONE)]
+        }
+        .dispatch(),
+        LoweredDispatch::Multicall3Aggregate3Value,
+    );
+    let medici = LoweredPayload::Makina {
+        dialect: MakinaDialect::MediciV1,
+        commands: vec![B256::ZERO],
+        state: Vec::new(),
+        checked_bitmap: 0,
+        merkle_leaf: B256::ZERO,
+        merkle_proof: Vec::new(),
+        expected_root: B256::ZERO,
+        dispatch: None,
+    };
+    assert_eq!(medici.dispatch(), LoweredDispatch::MediciV1);
+}
+
+#[test]
+fn legacy_makina_payload_keeps_its_wire_format_and_commitment() {
+    let legacy = serde_json::json!({
+        "backend": "makina",
+        "dialect": MakinaDialect::MakinaCoreV2,
+        "commands": [],
+        "state": [],
+        "checked_bitmap": 123,
+        "merkle_leaf": B256::ZERO,
+        "merkle_proof": [B256::repeat_byte(0x44)],
+        "expected_root": B256::repeat_byte(0x55)
+    });
+    let payload: LoweredPayload = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&payload).unwrap(), legacy);
+    assert_eq!(
+        payload.dispatch(),
+        LoweredDispatch::MakinaCaliber {
+            dialect: MakinaDialect::MakinaCoreV2,
+            dispatch: None
+        },
+    );
+    let mut canonical = CanonicalWriter::new("hpm.dev/v1/lowered-payload");
+    canonical
+        .write_u8(1)
+        .write_u8(1)
+        .write_u32(0)
+        .write_u32(0)
+        .write_u128(123)
+        .write_b256(B256::ZERO)
+        .write_b256(B256::repeat_byte(0x55))
+        .write_u32(1)
+        .write_b256(B256::repeat_byte(0x44));
+    assert_eq!(payload.calldata_hash(), canonical.finalize());
+
+    let wide = legacy.to_string().replace(
+        "\"checked_bitmap\":123",
+        &format!("\"checked_bitmap\":{}", u128::MAX),
+    );
+    let wide_payload: LoweredPayload = serde_json::from_str(&wide).unwrap();
+    assert!(matches!(
+        wide_payload,
+        LoweredPayload::Makina {
+            checked_bitmap: u128::MAX,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn caliber_and_makinax_dispatch_round_trip_and_bind_secondary_calldata_arguments() {
+    let token = address!("0000000000000000000000000000000000000001");
+    for dialect in [MakinaDialect::MakinaCoreV2, MakinaDialect::MakinaX] {
+        let make_bundle = |entrypoint| {
+            let mut bundle = sample_sealed_bundle(hpm_domain::ProgramId(B256::repeat_byte(0x11)));
+            bundle.target = ExecutionTarget::Makina { dialect };
+            bundle.payload = LoweredPayload::Makina {
+                dialect,
+                commands: vec![B256::repeat_byte(0x12)],
+                state: vec![Bytes::from_static(b"primary")],
+                checked_bitmap: 1 << 127,
+                merkle_leaf: B256::repeat_byte(0x14),
+                merkle_proof: vec![B256::repeat_byte(0x15)],
+                expected_root: B256::repeat_byte(0x16),
+                dispatch: Some(Box::new(MakinaCaliberDispatch {
+                    position_id: U256::from(11),
+                    is_debt: true,
+                    group_id: U256::from(12),
+                    affected_tokens: vec![token],
+                    position_tokens: vec![token],
+                    entrypoint,
+                })),
+            };
+            bundle
+        };
+
+        let with_accounting = |state| {
+            make_bundle(MakinaCaliberEntrypoint::ManagePosition {
+                paired_accounting: Some(Box::new(MakinaAccountingDispatch {
+                    group_id: U256::from(13),
+                    affected_tokens: vec![token],
+                    position_tokens: vec![],
+                    commands: vec![B256::repeat_byte(0x23)],
+                    state: vec![Bytes::from_static(state)],
+                    state_bitmap: 1 << 127,
+                    merkle_proof: vec![B256::repeat_byte(0x24)],
+                })),
+            })
+        };
+        let harvest = |min_output_amount| {
+            make_bundle(MakinaCaliberEntrypoint::Harvest {
+                swap_orders: vec![MakinaDispatchSwapOrder {
+                    swapper_id: 7,
+                    data: Bytes::from_static(b"swap"),
+                    input_token: token,
+                    output_token: token,
+                    input_amount: U256::from(42),
+                    min_output_amount,
+                }],
+            })
+        };
+        let account = make_bundle(MakinaCaliberEntrypoint::AccountForPosition);
+        for (bundle, instruction_type) in [
+            (with_accounting(b"one"), 0),
+            (account, 1),
+            (harvest(U256::ONE), 2),
+        ] {
+            let restored: LoweredPayload =
+                serde_json::from_str(&serde_json::to_string(&bundle.payload).unwrap()).unwrap();
+            assert_eq!(restored, bundle.payload);
+            let observed = match restored.dispatch() {
+                LoweredDispatch::MakinaCaliber {
+                    dialect,
+                    dispatch: Some(dispatch),
+                } => Some((dialect, dispatch.entrypoint.instruction_type())),
+                _ => None,
+            };
+            assert_eq!(observed, Some((dialect, instruction_type)));
+        }
+        assert_ne!(
+            with_accounting(b"one").compute_execution_id(),
+            with_accounting(b"two").compute_execution_id(),
+        );
+        assert_ne!(
+            harvest(U256::ONE).payload.calldata_hash(),
+            harvest(U256::ZERO).payload.calldata_hash(),
+        );
+    }
 }

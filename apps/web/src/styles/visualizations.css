@@ -109,18 +109,17 @@
     --viz-selection: color-mix(in oklch, var(--on-glacier) 14%, transparent);
     color: var(--field-ink);
     background: var(--glacier-field);
-    border-block-end: 2px solid color-mix(in oklch, var(--ember-mark) 34%, var(--glacier-field));
+    border-block-end: 1px solid var(--field-rule);
   }
 
-  /* Crisp flat wireframe control group (zero heavy blurred dark glass slab). */
+  /* Flat borderless control row inside the Dusk-Plum header band. */
   .operate-glass-tray {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: .45rem .6rem;
-    padding: .35rem .5rem;
-    border-radius: .25rem;
-    border: 1px solid color-mix(in oklch, var(--on-glacier) 28%, transparent);
+    gap: .5rem 1.25rem;
+    padding: 0;
+    border: 0;
     background: transparent;
   }
 
@@ -129,27 +128,32 @@
     align-items: center;
     justify-content: center;
     min-block-size: 2.25rem;
-    padding: .3rem .75rem;
-    border-radius: .25rem;
-    border: 1px solid transparent;
+    padding: .25rem .15rem;
+    border: 0;
+    border-block-end: 1.5px solid transparent;
+    border-radius: 0;
+    background: transparent;
     color: var(--field-ink-2);
     font-size: .8125rem;
-    font-weight: 500;
+    font-weight: 400;
     line-height: 1.25;
     white-space: nowrap;
-    transition: background-color 140ms var(--ease-enter), color 140ms var(--ease-enter), border-color 140ms var(--ease-enter);
+    transition: color 140ms var(--ease-enter), border-color 140ms var(--ease-enter);
   }
 
   .operate-glass-tab:hover:not(:disabled) {
     color: var(--field-ink);
-    border-color: color-mix(in oklch, var(--on-glacier) 28%, transparent);
   }
 
   .operate-glass-tab[aria-pressed="true"] {
-    color: var(--glacier-field);
-    background: var(--on-glacier);
-    border-color: var(--on-glacier);
-    font-weight: 600;
+    color: var(--field-ink);
+    background: transparent;
+    border-block-end-color: var(--ember-mark);
+    font-weight: 500;
+  }
+
+  [data-scheme="dark"] .operate-glass-tab[aria-pressed="true"] {
+    border-block-end-color: var(--glacier);
   }
 
   .operate-glass-btn {
@@ -158,21 +162,21 @@
     justify-content: center;
     gap: .4rem;
     min-block-size: 2.25rem;
-    padding: .35rem .9rem;
-    border-radius: .25rem;
-    border: 1px solid color-mix(in oklch, var(--on-glacier) 36%, transparent);
+    padding: .35rem .65rem;
+    border-radius: .375rem;
+    border: 0;
     background: transparent;
-    color: var(--field-ink);
+    color: var(--field-ink-2);
     font-size: .8125rem;
     font-weight: 500;
     line-height: 1.25;
     white-space: nowrap;
-    transition: background-color 140ms var(--ease-enter), border-color 140ms var(--ease-enter), color 140ms var(--ease-enter);
+    transition: background-color 140ms var(--ease-enter), color 140ms var(--ease-enter);
   }
 
   .operate-glass-btn:hover:not(:disabled):not([aria-disabled="true"]) {
     background: color-mix(in oklch, var(--on-glacier) 12%, transparent);
-    border-color: var(--on-glacier);
+    color: var(--field-ink);
   }
 
   .operate-glass-btn:is(:disabled, [aria-disabled="true"]) {
@@ -180,7 +184,7 @@
     cursor: not-allowed;
   }
 
-  /* Crisp rectangular primary CTA matching the Review Desk hero buttons. */
+  /* Flat borderless primary CTA matching the Review Desk hero action. */
   .operate-poppy-btn {
     display: inline-flex;
     align-items: center;
@@ -188,15 +192,15 @@
     gap: .4rem;
     min-block-size: 2.25rem;
     padding: .35rem 1.05rem;
-    border-radius: .25rem;
-    border: 1px solid var(--ember-ink);
+    border-radius: .375rem;
+    border: 0;
     background: var(--ember-ink);
     color: var(--on-glacier);
     font-size: .8125rem;
     font-weight: 500;
     line-height: 1.25;
     white-space: nowrap;
-    transition: opacity 140ms var(--ease-enter), border-color 140ms var(--ease-enter);
+    transition: opacity 140ms var(--ease-enter);
   }
 
   .operate-poppy-btn:hover:not(:disabled):not([aria-disabled="true"]) {
@@ -211,13 +215,12 @@
   [data-scheme="dark"] .operate-poppy-btn {
     background: var(--glacier);
     color: var(--canvas);
-    border-color: var(--glacier);
   }
 
   .operate-glass-divider {
     inline-size: 1px;
-    block-size: 1.35rem;
-    background: color-mix(in oklch, var(--on-glacier) 24%, transparent);
+    block-size: 1.15rem;
+    background: color-mix(in oklch, var(--on-glacier) 22%, transparent);
     flex-shrink: 0;
   }
 
@@ -225,13 +228,12 @@
     display: inline-flex;
     align-items: center;
     gap: .35rem;
-    padding: .2rem .55rem;
-    border-radius: .25rem;
-    border: 1px solid color-mix(in oklch, var(--on-glacier) 26%, transparent);
+    padding: 0;
+    border: 0;
     background: transparent;
-    color: var(--field-ink);
+    color: var(--ink-3);
     font-size: .75rem;
-    font-weight: 500;
+    font-weight: 400;
     line-height: 1.3;
   }
 }
@@ -278,22 +280,18 @@ main:not(.workbench-canvas) .workbench-route-content {
 
 .viz-stage {
   position: relative;
-  border: 1.5px solid color-mix(in oklch, var(--glacier) 44%, var(--rule));
-  border-radius: .625rem;
-  background: var(--sheet);
+  border: 0;
+  border-block: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
   box-shadow: none;
   isolation: isolate;
   min-inline-size: 0;
   overflow: clip;
 }
 
-[data-scheme="dark"] .viz-stage {
-  border-color: color-mix(in oklch, var(--glacier) 34%, var(--rule));
-}
-
 .viz-series-stage {
-  background:
-    linear-gradient(180deg, color-mix(in oklch, var(--well) 48%, var(--sheet)), var(--sheet) 76%);
+  background: transparent;
 }
 
 .viz-stage svg {
@@ -327,8 +325,8 @@ main:not(.workbench-canvas) .workbench-route-content {
 }
 
 .viz-waterfall {
-  padding: .85rem 1rem .8rem;
-  background: var(--sheet);
+  padding: .25rem 0;
+  background: transparent;
   border-block: 1px solid var(--rule);
 }
 
@@ -556,25 +554,30 @@ main:not(.workbench-canvas) .workbench-route-content {
 @media (min-width: 48rem) {
   .workbench-utilities .workbench-utility-outline {
     min-block-size: 2rem;
-    padding: 0 .55rem;
-    border-radius: .25rem;
-    border: 1px solid color-mix(in oklch, var(--on-glacier) 32%, transparent);
+    padding: 0;
+    border-radius: 0;
+    border: 0;
     background: transparent;
   }
 
   .workbench-utilities .workbench-utility-solid {
     min-block-size: 2rem;
     border-radius: .25rem;
-    border: 1px solid var(--on-glacier);
-    background: var(--on-glacier);
-    color: var(--glacier-field);
-    color-scheme: light;
+    border: 0;
+    background: transparent;
+    color: var(--field-ink-2);
+    color-scheme: dark;
     cursor: pointer;
+    transition: color 120ms var(--ease-enter);
+  }
+
+  .workbench-utilities .workbench-utility-solid:hover {
+    color: var(--field-ink);
   }
 
   .workbench-utilities .workbench-utility-solid option {
-    background: var(--on-glacier);
-    color: var(--glacier-field);
+    background: var(--glacier-field);
+    color: var(--field-ink);
   }
 }
 
@@ -780,7 +783,7 @@ main:not(.workbench-canvas) .workbench-route-content {
   font-weight: 600;
 }
 
-/* Twin flat rectangular CTAs seated directly astride the luminous curved horizon crest. */
+/* Twin flat borderless CTAs seated directly astride the luminous curved horizon crest. */
 .review-horizon-actions {
   position: relative;
   z-index: 4;
@@ -795,7 +798,7 @@ main:not(.workbench-canvas) .workbench-route-content {
 
 .review-horizon-actions .review-horizon-action,
 .review-horizon-link {
-  border-radius: .25rem;
+  border-radius: .375rem;
   min-block-size: 2.75rem;
   padding-inline: 1.5rem;
   padding-block: .55rem;
@@ -806,20 +809,19 @@ main:not(.workbench-canvas) .workbench-route-content {
 .viz-verdict[data-layout="panorama"] .review-horizon-action {
   background: var(--ember-ink);
   color: var(--on-glacier);
-  border: 1px solid color-mix(in oklch, var(--on-glacier) 24%, var(--ember-ink));
+  border: 0;
   box-shadow: none;
-  transition: opacity 140ms var(--ease-enter), border-color 140ms var(--ease-enter);
+  transition: opacity 140ms var(--ease-enter);
 }
 
 .viz-verdict[data-layout="panorama"] .review-horizon-action:hover:not(:disabled) {
   opacity: .92;
-  border-color: color-mix(in oklch, var(--on-glacier) 48%, var(--ember-ink));
 }
 
 [data-scheme="dark"] .viz-verdict[data-layout="panorama"] .review-horizon-action {
   background: var(--glacier);
   color: var(--canvas);
-  border: 1px solid var(--glacier);
+  border: 0;
   box-shadow: none;
 }
 
@@ -829,7 +831,7 @@ main:not(.workbench-canvas) .workbench-route-content {
   justify-content: center;
   color: var(--glacier-field);
   background: var(--on-glacier);
-  border: 1px solid var(--on-glacier);
+  border: 0;
   box-shadow: none;
   transition: opacity 140ms var(--ease-enter);
 }
@@ -947,62 +949,46 @@ main:not(.workbench-canvas) .workbench-route-content {
   z-index: 3;
 }
 
-/* Precision Swiss framed instrument card (2px brand ink outline, flat architectural edges). */
+/* Flat, un-nested Swiss certificate sheet (whisper-thin 1px hairline, zero shadow, zero inner box). */
 .review-desk[data-panorama="true"] .review-decision.firn-rail-card {
   padding: 0;
   inline-size: 100%;
   max-inline-size: var(--certificate-width);
   margin-inline: auto;
   background: var(--sheet);
-  border: 2px solid var(--glacier);
-  border-radius: .75rem;
+  border: 1px solid var(--rule);
+  border-radius: .625rem;
   box-shadow: none;
   overflow: hidden;
   transition: max-inline-size 220ms var(--ease-enter);
 }
 
 [data-scheme="dark"] .review-desk[data-panorama="true"] .review-decision.firn-rail-card {
-  border: 1.5px solid color-mix(in oklch, var(--glacier) 65%, var(--rule));
+  border: 1px solid var(--rule);
   box-shadow: none;
 }
 
-/* Slim warm-sand top bar with solid plum emblem badge + title/subtitle + Certified status. */
+/* Quiet top row with minimal brand mark + title/subtitle + Certified status. */
 .review-desk[data-panorama="true"] .review-decision-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: .5rem;
   color: var(--ink);
-  background: var(--paper);
-  border-block-end: 0;
-  padding: .65rem .85rem;
+  background: transparent;
+  border-block-end: 1px solid var(--rule);
+  padding: .85rem 1.05rem;
 }
 
 .review-card-emblem {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  inline-size: 1.85rem;
-  block-size: 1.85rem;
-  border-radius: .45rem;
-  background: var(--glacier);
+  inline-size: 1.75rem;
+  block-size: 1.75rem;
+  border-radius: .375rem;
+  background: var(--well);
   flex-shrink: 0;
-}
-
-.review-card-emblem > svg {
-  --glacier: var(--on-glacier);
-  --ink: var(--on-glacier);
-  --ink-3: color-mix(in oklch, var(--on-glacier) 68%, transparent);
-}
-
-[data-scheme="dark"] .review-card-emblem {
-  background: var(--glacier-field);
-  border: 1px solid color-mix(in oklch, var(--glacier) 55%, transparent);
-}
-
-[data-scheme="dark"] .review-card-emblem > svg {
-  --glacier: var(--ember-mark);
-  --ink: var(--on-glacier);
 }
 
 .review-desk[data-panorama="true"] .review-card-title {
@@ -1024,57 +1010,43 @@ main:not(.workbench-canvas) .workbench-route-content {
   padding: 0;
 }
 
-/* Deep Velvet Dusk-Plum inner readout chamber (unsealed panorama centerpiece). */
+/* Flat unified valuation readout directly on the certificate sheet (zero nested dark box). */
 .review-decision-chamber {
   display: contents;
 }
 
 .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber {
   display: grid;
-  gap: .65rem;
-  margin: 0 .3rem;
-  padding: .85rem .9rem .9rem;
-  border-radius: .5rem;
-  background: var(--glacier-field);
-  color: var(--on-glacier);
-  --ink: var(--on-glacier);
-  --ink-2: var(--field-ink-2);
-  --ink-3: var(--field-ink-3);
-  --rule: color-mix(in oklch, var(--on-glacier) 18%, transparent);
-  --line-hair: color-mix(in oklch, var(--on-glacier) 20%, transparent);
-  --well: color-mix(in oklch, var(--on-glacier) 14%, transparent);
-}
-
-[data-scheme="dark"] .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber {
-  background: color-mix(in oklch, var(--lilac-wash) 42%, var(--glacier-field));
+  gap: .7rem;
+  margin: 0;
+  padding: .95rem 1.05rem;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
 }
 
 .review-chamber-bubble {
   display: inline-flex;
   align-items: center;
-  justify-self: end;
+  justify-self: start;
   gap: .35rem;
-  padding: .25rem .6rem;
-  border-radius: .35rem;
-  background: var(--paper);
-  color: var(--glacier-field);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-3);
+  font-family: var(--font-mono);
   font-size: .6875rem;
-  font-weight: 500;
-  line-height: 1.25;
+  font-weight: 400;
+  line-height: 1.3;
   max-inline-size: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-[data-scheme="dark"] .review-chamber-bubble {
-  background: var(--on-glacier);
-  color: var(--glacier-field);
-}
-
 .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .review-decision-amount {
   display: grid;
-  gap: .15rem;
+  gap: .1rem;
   margin-block-end: 0;
   padding-block-end: 0;
   border-block-end: 0;
@@ -1082,34 +1054,35 @@ main:not(.workbench-canvas) .workbench-route-content {
 
 .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .review-decision-amount dt {
   font-size: .75rem;
-  color: var(--field-ink-2);
+  color: var(--ink-2);
 }
 
 .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .review-decision-amount .type-figure {
-  font-size: clamp(1.45rem, 2.2vw, 1.7rem);
+  font-size: clamp(1.5rem, 2.3vw, 1.8rem);
   font-weight: 500;
   letter-spacing: -0.028em;
-  line-height: 1.12;
-  color: var(--on-glacier);
+  line-height: 1.1;
+  color: var(--ink);
 }
 
-/* Inset summary box inside the deep-plum chamber (mirrors reference inner metrics box). */
+/* Flat hairline-separated certificate TTL & mark/gap breakdown (zero inner box). */
 .review-chamber-inset {
   display: contents;
 }
 
 .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-chamber-inset {
   display: grid;
-  gap: .5rem;
-  padding: .6rem .7rem;
-  border-radius: .45rem;
-  background: color-mix(in oklch, var(--on-glacier) 8%, var(--glacier-field));
-  border: 1px solid color-mix(in oklch, var(--on-glacier) 14%, transparent);
+  gap: .65rem;
+  padding: .75rem 0 0;
+  border-radius: 0;
+  background: transparent;
+  border: 0;
+  border-block-start: 1px solid var(--rule);
 }
 
 .review-chamber-expiry {
   display: grid;
-  gap: .4rem;
+  gap: .35rem;
 }
 
 .review-chamber-pill {
@@ -1117,32 +1090,32 @@ main:not(.workbench-canvas) .workbench-route-content {
   align-items: center;
   justify-self: start;
   gap: .35rem;
-  padding: .18rem .55rem;
-  border-radius: 9999px;
-  background: var(--on-glacier);
-  color: var(--glacier-field);
-  font-size: .6875rem;
-  font-weight: 600;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: .75rem;
+  font-weight: 500;
   line-height: 1.25;
 }
 
 .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-chamber-inset .firn-ttl-track {
   height: .25rem;
   border: 0;
-  background: color-mix(in oklch, var(--on-glacier) 18%, transparent);
+  background: var(--well);
 }
 
 .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-chamber-inset .firn-ttl-fill[data-tone="rest"] {
-  background: var(--ember-mark);
+  background: var(--glacier);
 }
 
 [data-cvd="plus"] .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-chamber-inset .firn-ttl-fill[data-tone="rest"] {
-  background: var(--on-glacier);
+  background: var(--ink);
 }
 
 .review-chamber-kvs {
   display: grid;
-  gap: .25rem;
+  gap: .3rem;
 }
 
 .review-chamber-kv {
@@ -1154,13 +1127,14 @@ main:not(.workbench-canvas) .workbench-route-content {
 }
 
 .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-actions {
-  padding: .55rem .65rem .55rem;
-  background: var(--paper);
+  padding: .75rem 1.05rem .85rem;
+  border-block-start: 1px solid var(--rule);
+  background: transparent;
 }
 
 .review-card-footer {
   display: grid;
-  gap: .45rem;
+  gap: .5rem;
 }
 
 .review-card-footer-meta {
@@ -1168,19 +1142,19 @@ main:not(.workbench-canvas) .workbench-route-content {
   align-items: center;
   justify-content: space-between;
   gap: .5rem;
-  padding-inline: .15rem;
+  padding-inline: 0;
 }
 
 .review-card-download-btn {
   display: inline-flex;
   align-items: center;
   min-block-size: 1.75rem;
-  padding: .15rem .35rem;
+  padding: .15rem .25rem;
   border-radius: .25rem;
   color: var(--glacier);
   font-weight: 500;
   text-decoration: underline;
-  text-underline-offset: 2px;
+  text-underline-offset: 3px;
   transition: opacity 120ms var(--ease-enter);
 }
 
@@ -1201,14 +1175,14 @@ main:not(.workbench-canvas) .workbench-route-content {
   }
 }
 
-/* Integrated full-width solid plum pill CTA bar with circular white send badge inside the footer. */
+/* Flat full-width institutional export button. */
 .review-card-cta {
   display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: .6rem;
-  padding: .25rem .3rem .25rem .95rem;
-  border-radius: 9999px;
+  justify-content: center;
+  gap: .5rem;
+  padding: .5rem 1rem;
+  border-radius: .375rem;
   background: var(--glacier);
   color: var(--on-glacier);
   border: 0;
@@ -1227,41 +1201,24 @@ main:not(.workbench-canvas) .workbench-route-content {
   cursor: not-allowed;
 }
 
-.review-card-cta-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  inline-size: 2rem;
-  block-size: 2rem;
-  border-radius: 9999px;
-  background: var(--on-glacier);
-  color: var(--glacier-field);
-  flex-shrink: 0;
-}
-
 [data-scheme="dark"] .review-card-cta {
   background: var(--glacier);
   color: var(--canvas);
 }
 
-[data-scheme="dark"] .review-card-cta-icon {
-  background: var(--canvas);
-  color: var(--glacier);
-}
-
-/* Compact single-line hairline proof footer inside the bottom of the centerpiece frame. */
+/* Compact flat hairline proof footer (borderless inline hashes, zero grey chip boxes). */
 .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-proof {
   margin: 0;
-  padding: .45rem .75rem .55rem;
+  padding: .65rem 1.05rem .8rem;
   border-radius: 0;
   border-block-start: 1px solid var(--rule);
-  background: color-mix(in oklch, var(--well) 55%, var(--paper));
+  background: transparent;
 }
 
 .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-proof > dl {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: .3rem;
+  gap: .35rem;
   border-block-start: 0;
   padding-block-start: 0;
 }
@@ -1282,6 +1239,11 @@ main:not(.workbench-canvas) .workbench-route-content {
 .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-proof dd {
   margin-block: 0;
   min-inline-size: 0;
+}
+
+.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-proof [data-slot="address-chip"] {
+  background: transparent;
+  padding: 0;
 }
 
 .review-desk[data-panorama="true"] #sealed-confirmation {
@@ -1363,50 +1325,46 @@ main:not(.workbench-canvas) .workbench-route-content {
   gap: .4rem;
   inline-size: 100%;
   min-block-size: 2.75rem;
-  padding: .3rem .85rem .3rem .4rem;
+  padding: .3rem .85rem .3rem .6rem;
   border-radius: 9999px;
-  background: var(--glacier);
-  color: var(--on-glacier);
-  border: 0;
+  background: var(--sheet);
+  color: var(--ink);
+  border: 1px solid var(--rule);
   box-shadow: none;
   font-size: .78125rem;
   font-weight: 500;
   line-height: 1.25;
   text-decoration: none;
-  transition: opacity 140ms var(--ease-enter), transform 140ms var(--ease-enter);
+  transition: border-color 140ms var(--ease-enter), color 140ms var(--ease-enter), background-color 140ms var(--ease-enter);
 }
 
 .review-cobalt-pill:hover {
-  opacity: .92;
-  transform: translateY(-1px);
+  border-color: var(--glacier);
+  color: var(--glacier);
 }
 
 [data-scheme="dark"] .review-cobalt-pill {
-  background: var(--glacier-field);
-  color: var(--on-glacier);
-  border: 1px solid color-mix(in oklch, var(--glacier) 55%, transparent);
+  background: var(--sheet);
+  color: var(--ink);
+  border: 1px solid var(--rule);
 }
 
 [data-scheme="dark"] .review-cobalt-pill:hover {
   border-color: var(--glacier);
+  color: var(--glacier);
 }
 
-/* Crisp circular white icon badge seated inside the left cap of each solid pill. */
+/* Minimal inline glyph seated inside each interactive constellation anchor. */
 .review-pill-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  inline-size: 1.25rem;
-  block-size: 1.25rem;
-  border-radius: 9999px;
-  background: var(--on-glacier);
+  inline-size: 1rem;
+  block-size: 1rem;
+  border-radius: 0;
+  background: transparent;
   color: var(--glacier);
   flex-shrink: 0;
-}
-
-[data-scheme="dark"] .review-pill-icon {
-  background: var(--glacier);
-  color: var(--canvas);
 }
 
 .review-pill-label {
@@ -1414,7 +1372,7 @@ main:not(.workbench-canvas) .workbench-route-content {
 }
 
 .review-pill-metric {
-  color: var(--field-ink-2);
+  color: var(--ink-2);
   font-weight: 400;
   white-space: nowrap;
 }
@@ -1610,19 +1568,19 @@ main:not(.workbench-canvas) .workbench-route-content {
     position: absolute;
     display: inline-flex;
     align-items: center;
-    gap: .38rem;
-    min-block-size: 1.95rem;
-    padding: .24rem .78rem .24rem .32rem;
-    border-radius: 9999px;
-    background: color-mix(in oklch, var(--glacier) 60%, var(--paper));
-    color: var(--on-glacier);
+    gap: .35rem;
+    min-block-size: 1.75rem;
+    padding: .15rem .5rem;
+    border-radius: 0;
+    background: var(--paper);
+    color: var(--ink-2);
     border: 0;
     box-shadow: none;
     font-size: .75rem;
-    font-weight: 500;
+    font-weight: 400;
     line-height: 1.2;
     white-space: nowrap;
-    max-inline-size: 13.5rem;
+    max-inline-size: 14rem;
     transform: translate(-50%, -50%);
   }
 
@@ -1630,23 +1588,23 @@ main:not(.workbench-canvas) .workbench-route-content {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    inline-size: 1.15rem;
-    block-size: 1.15rem;
-    border-radius: 9999px;
-    background: color-mix(in oklch, var(--on-glacier) 88%, transparent);
-    color: color-mix(in oklch, var(--glacier) 72%, var(--paper));
+    inline-size: .95rem;
+    block-size: .95rem;
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink-3);
     flex-shrink: 0;
   }
 
   [data-scheme="dark"] .review-satellite-pill {
-    background: color-mix(in oklch, var(--lilac-wash) 72%, var(--surface) 28%);
+    background: var(--paper);
     color: var(--ink-2);
-    border: 1px solid color-mix(in oklch, var(--glacier) 24%, var(--line-hair));
+    border: 0;
   }
 
   [data-scheme="dark"] .review-satellite-icon {
-    background: color-mix(in oklch, var(--glacier) 24%, transparent);
-    color: var(--glacier);
+    background: transparent;
+    color: var(--ink-3);
   }
 
   /* Outer translucent pills locked dead-center on the 4 diagonal rays (x = 8.0% / 92.0%) */
@@ -1707,10 +1665,11 @@ main:not(.workbench-canvas) .workbench-route-content {
 }
 
 .review-decision.firn-rail-card {
-  border-radius: 1rem;
+  border-radius: .625rem;
   padding: clamp(1rem, 2.4vw, 2rem);
   background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  border: 1px solid var(--rule);
+  box-shadow: none;
 }
 
 .review-decision-heading,

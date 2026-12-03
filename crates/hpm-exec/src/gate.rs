@@ -2999,6 +2999,7 @@ pub(crate) mod tests {
                 merkle_leaf: B256::ZERO,
                 merkle_proof: Vec::new(),
                 expected_root: B256::ZERO,
+                dispatch: None,
             },
             LoweredPayload::Multicall3 {
                 calls: vec![Multicall3Call {

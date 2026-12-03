@@ -1,0 +1,2120 @@
+//! Pinned routing and measured selection of concrete executable finalists.
+
+use alloy_primitives::{I256, keccak256};
+use bytes::Bytes as PinnedBytes;
+use hpm_domain::RawCalldataPolicy;
+use hpm_execution_ir::model::RouteQueryId;
+use hpm_flow::{RouteFillConfig, RouteFillPricing};
+use hpm_indexer::{PairDiscoveryRequest, discover_pools_for_pair};
+use hpm_lowering::{
+    AtomicityRequirement, PostConditionGuardPolicy, SafeErc20ReturnPolicy, SwapBatchLeg,
+    SwapBatchPlan, SwapVmConfig, lower_ordered_swap_batches, lower_swap_batch_to_holder,
+    lower_swap_batch_to_makina, lower_swap_batch_to_multicall, lower_swap_batch_to_weiroll,
+};
+use hpm_routing::{
+    CandidateValidation, CandidateValidationOutcome, CandidateValidationStatus, CowNettingRecord,
+    ExecutionBackendKind, FinalistLimit, GasPricingMode, HolderFunding, PortfolioFinalist,
+    RevmVerificationState, RoutePlan, RoutedTrade, RoutingDaModel, RoutingResultV2, SwapDemandKind,
+    SwapRouter, convert_wei_fee_to_token_units_ceil, rank_candidate_validations, run_cow_netting,
+};
+use hpm_rpc::{PinnedGasQuote, RollupDaModel};
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::sync::Arc;
+
+use alloy_primitives::{Address, B256, U256};
+use hpm_domain::{AssetId, AssetKind, Chain, ExecutionId, ExecutionTarget, TokenDeltaDto};
+use hpm_flow::FlowPlanOutput;
+use hpm_hcl::CompiledProgram;
+use hpm_indexer::{
+    DEFAULT_ACTIVE_BIN_WINDOW, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, LazyPageCache,
+    hydrate_candidate_pages_for_snapshot,
+};
+use hpm_lowering::{
+    AMBIENT_CROC_SWAP_SELECTOR, AMBIENT_CROC_USER_CMD_SELECTOR, BANCOR_V3_TRADE_BY_SOURCE_SELECTOR,
+    CARBON_TRADE_BY_SOURCE_SELECTOR, EKUBO_CORE_SWAP_SELECTOR, LoweringRequest, SealedBundle,
+    WOOFI_ROUTER_SWAP_SELECTOR,
+};
+use hpm_pool_state::{
+    BinFlavor, ClmmFlavor, PancakeInfinityPoolKey, PmmFlavor, PoolKindTag, PoolSnapshot,
+    ShiftedFlavor,
+};
+use hpm_registry::ContractRegistry;
+use hpm_routing::{ConvexRouter, RouteCandidate, RouteRequest, RoutingResult, SwapLeg};
+use hpm_rpc::{ErpcClient, SnapshotHeader};
+use hpm_sim::{
+    PostConditionEnforcement, RegistryEnforcement, SimBackendDb, SimulationOutput,
+    SimulationRequest, Simulator, TrackedBalanceQuery,
+};
+
+use super::{
+    HpmRuntime, LowerAndSimulateOutput, SimulationContextInput, bind_single_simulation_to_plan,
+    erc20_asset_addr,
+};
+use crate::RuntimeError;
+
+/// Pinned state, routing demands, and execution context for a shortlist.
+#[derive(Debug)]
+pub struct RouteValidationRequest<'a> {
+    /// Pool state used by the analytical router.
+    pub snapshot: Arc<PoolSnapshot>,
+    /// Routing demands and search constraints. Gas inputs come from the pinned quote.
+    pub route: RouteRequest,
+    /// Maximum number of candidates to simulate. The default is five.
+    pub limit: FinalistLimit,
+    /// Execution and rollup DA pricing at the pool snapshot.
+    pub gas_quote: PinnedGasQuote,
+    /// Common lowering metadata. Each candidate supplies its own calls.
+    pub lowering: &'a LoweringRequest,
+    /// Number of ordinary bundle calls ordered before the routed swaps.
+    pub swap_insertion_index: usize,
+    /// Wallet that supplies the input and receives the output.
+    pub holder: Address,
+    /// Required execution settings for a private executor or VM.
+    pub vm: Option<SwapVmConfig>,
+    /// Shared immutable state backend with one overlay per candidate.
+    pub backend: SimBackendDb,
+    /// Common REVM configuration.
+    pub simulation: &'a SimulationContextInput,
+    /// Optional live RPC for pair discovery and lazy page hydration.
+    pub rpc: Option<&'a ErpcClient>,
+    /// Optional shared page cache. Defaults to the runtime's cache.
+    pub page_cache: Option<&'a LazyPageCache>,
+}
+
+/// The analytical shortlist, terminal diagnostics, and winning artifact.
+#[derive(Debug)]
+pub struct RouteValidationOutput {
+    /// Analytical ranking before REVM measurement.
+    pub routing: RoutingResultV2,
+    /// The pinned snapshot, including any discoveries and hydrated pages used by the router.
+    pub snapshot: Arc<PoolSnapshot>,
+    /// One terminal result for every analytical finalist.
+    pub validations: Vec<CandidateValidation>,
+    /// Pinned internal matches completed before AMM routing.
+    pub cow_netting: Vec<CowNettingRecord>,
+    /// Measured winner and the simulation of its exact sealed bytes.
+    pub winner: Option<LowerAndSimulateOutput>,
+}
+
+impl RouteValidationOutput {
+    /// Adapts a measured single-pair shortlist for the existing CLI route display and quote parity.
+    #[must_use]
+    pub fn legacy_route(&self) -> Option<RoutingResult> {
+        let winner = self.winner.as_ref()?;
+        let mut finalists = self
+            .routing
+            .finalists
+            .iter()
+            .zip(&self.validations)
+            .filter_map(|(finalist, validation)| {
+                let trade = single_trade(finalist)?;
+                let verified = if validation.status == CandidateValidationStatus::Verified {
+                    RevmVerificationState::Verified {
+                        observed_net_out: validation
+                            .observed_out?
+                            .saturating_sub(validation.total_fee_in_score_units),
+                        observed_gas_used: validation.gas_used?,
+                        observed_net_value_base: U256::ZERO,
+                    }
+                } else {
+                    RevmVerificationState::Rejected {
+                        diag_code: hpm_domain::DiagCode::E5010,
+                    }
+                };
+                Some(RouteCandidate {
+                    rank: finalist.rank,
+                    plan: RoutePlan {
+                        source: SwapRouter::LocalConvex,
+                        snapshot_block_hash: self.routing.snapshot_block_hash,
+                        legs: trade.legs.clone(),
+                        cow_netting: self.cow_netting.clone(),
+                        position_allocations: trade.allocations.clone(),
+                        net_in_by_token: std::iter::once((trade.token_in, trade.amount_in))
+                            .collect(),
+                        net_out_by_token: std::iter::once((trade.token_out, trade.amount_out))
+                            .collect(),
+                        expected_gas_units: validation.gas_used.unwrap_or(trade.expected_gas_units),
+                        gas_cost_base: trade.gas_cost_base,
+                        gas_cost_out_token: trade.gas_cost_out_token,
+                        net_output_after_gas: match verified {
+                            RevmVerificationState::Verified {
+                                observed_net_out, ..
+                            } => observed_net_out,
+                            _ => trade.amount_out.saturating_sub(trade.gas_cost_out_token),
+                        },
+                        price_impact_bps: trade.price_impact_bps,
+                        telemetry: trade.telemetry,
+                    },
+                    revm_verified: verified,
+                })
+            })
+            .collect::<Vec<_>>();
+        let winning_rank = self
+            .validations
+            .iter()
+            .find(|v| {
+                v.status == CandidateValidationStatus::Verified
+                    && v.execution_id == Some(winner.sealed.execution_id)
+            })?
+            .analytical_rank;
+        finalists.sort_by_key(|candidate| (candidate.rank != winning_rank, candidate.rank));
+        let best = finalists.first()?.plan.clone();
+        Some(RoutingResult {
+            best,
+            finalists: finalists.into_iter().collect(),
+        })
+    }
+
+    /// Attaches the measured winner to the owning flow plan and returns its exact artifact.
+    ///
+    /// # Errors
+    ///
+    /// Returns all terminal validation diagnostics if no finalist passed.
+    pub fn into_winner(
+        self,
+        plan: &mut FlowPlanOutput,
+        now_unix_secs: u64,
+    ) -> Result<LowerAndSimulateOutput, RuntimeError> {
+        let winner = self.winner.ok_or_else(|| {
+            RuntimeError::InvalidRequest(Cow::Owned(format!(
+                "no passing route finalist: {:?}",
+                self.validations
+            )))
+        })?;
+        let _ = bind_single_simulation_to_plan(
+            plan,
+            &winner.sealed,
+            &winner.simulation,
+            None,
+            now_unix_secs,
+        );
+        Ok(winner)
+    }
+
+    /// Feeds the winning route's costs into flow materialization for a single route query.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the winning trade or its pricing is unavailable.
+    pub fn price_route_fill(
+        &self,
+        snapshot: &PoolSnapshot,
+        query: RouteQueryId,
+        config: &mut RouteFillConfig,
+        base_currency: AssetId,
+    ) -> Result<(), RuntimeError> {
+        let winner = self
+            .winner
+            .as_ref()
+            .ok_or_else(|| invalid("no measured route winner"))?;
+        let measured = self
+            .validations
+            .iter()
+            .find(|v| {
+                v.execution_id == Some(winner.sealed.execution_id)
+                    && v.status == CandidateValidationStatus::Verified
+            })
+            .ok_or_else(|| invalid("winning route observations are missing"))?;
+        let trade = self
+            .routing
+            .finalists
+            .iter()
+            .find(|f| f.candidate_id == measured.candidate_id)
+            .and_then(single_trade)
+            .ok_or_else(|| invalid("priced flow query requires a single winning trade"))?;
+        let fee = native_fee(&winner.simulation.report.gas_breakdown.total_native_fee_wei)?;
+        let _ = config.route_pricing.insert(
+            query,
+            RouteFillPricing {
+                leg_gas_units: distribute_leg_gas(
+                    &trade.legs,
+                    winner.simulation.report.gas_breakdown.tx_gas_used,
+                ),
+                total_gas_units: winner.simulation.report.gas_breakdown.tx_gas_used,
+                total_fee_in_output_units: fee_in_asset(snapshot, fee, trade.token_out)?,
+                total_fee_in_base_units: fee_in_asset(snapshot, fee, base_currency)?,
+            },
+        );
+        Ok(())
+    }
+}
+
+impl HpmRuntime {
+    /// Routes at one pinned block and simulates the entire shortlist with a shared read cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on inconsistent block pins, RPC failures or invalid routing inputs.
+    /// Individual candidate failures are returned in the output.
+    pub async fn validate_top_n_routes(
+        &self,
+        mut req: RouteValidationRequest<'_>,
+    ) -> Result<RouteValidationOutput, RuntimeError> {
+        validate_pins(&req)?;
+        let (da, l1_fee) = routing_da(req.gas_quote.da_model);
+        req.route.gas_price_wei = req.gas_quote.effective_gas_price_wei;
+        req.route.l1_base_fee_wei = l1_fee;
+        req.route.top_m_candidates = req.limit.get();
+        let kind = execution_backend(req.lowering.target, req.holder, req.lowering.executor);
+        let mut router = ConvexRouter::new();
+        router.set_execution_backend(kind);
+        router.set_holder_funding(if req.holder == req.lowering.executor {
+            HolderFunding::ExecutorInventory
+        } else {
+            HolderFunding::PullFromHolder
+        });
+        router.set_gas_pricing(GasPricingMode::Priced, da);
+        router.set_require_executable_venue(true);
+        if let Some(rpc) = req.rpc {
+            self.discover_route_pairs(&mut req.snapshot, rpc, &req.simulation.header, &req.route)
+                .await?;
+            let pools = router.candidate_pools_for_hydration(&req.snapshot, &req.route)?;
+            if !pools.is_empty() {
+                hydrate_candidate_pages_for_snapshot(
+                    rpc,
+                    Arc::make_mut(&mut req.snapshot),
+                    &pools,
+                    req.page_cache.unwrap_or(&self.lazy_route_pages),
+                    DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
+                    DEFAULT_ACTIVE_BIN_WINDOW,
+                )
+                .await?;
+            }
+        }
+        let cow_netting = apply_strategy_netting(&req.snapshot, &mut req.route)?;
+        if req.route.demands.is_empty() {
+            return Ok(RouteValidationOutput {
+                routing: RoutingResultV2 {
+                    trades: Vec::new(),
+                    finalists: Vec::new(),
+                    snapshot_block_hash: req.gas_quote.block_hash,
+                },
+                snapshot: req.snapshot,
+                validations: Vec::new(),
+                cow_netting,
+                winner: None,
+            });
+        }
+        let routing = router.route_v2(&req.snapshot, &req.route)?;
+        let mut output = self.validate_route_finalists(req, routing)?;
+        output.cow_netting = cow_netting;
+        Ok(output)
+    }
+
+    /// Lowers and measures an analytical shortlist at its pinned state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the shortlist or the pinned state is inconsistent or the shared
+    /// database fails the final canonicality check.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "retains every terminal validation and moves the winning artifact without cloning"
+    )]
+    pub fn validate_route_finalists(
+        &self,
+        req: RouteValidationRequest<'_>,
+        routing: RoutingResultV2,
+    ) -> Result<RouteValidationOutput, RuntimeError> {
+        validate_pins(&req)?;
+        if routing.snapshot_block_hash != req.gas_quote.block_hash
+            || routing.finalists.len() > usize::from(req.limit.get())
+        {
+            return Err(invalid("finalists do not match the pinned routing request"));
+        }
+        let mut validations = Vec::with_capacity(routing.finalists.len());
+        let mut lowered = Vec::with_capacity(routing.finalists.len());
+        let unfilled = routing
+            .trades
+            .iter()
+            .any(|trade| matches!(trade, hpm_routing::TradeOutcome::Unroutable { .. }));
+        for finalist in &routing.finalists {
+            let mut validation = terminal_record(finalist);
+            if unfilled {
+                validation.failure_detail =
+                    Some(String::from("candidate does not settle all routed demands"));
+                validations.push(validation);
+                continue;
+            }
+            match self.lower_route_candidate(&req, finalist) {
+                Ok(candidate) => {
+                    validation.execution_id = Some(candidate.sealed.execution_id);
+                    lowered.push((validations.len(), candidate));
+                }
+                Err(error) => validation.failure_detail = Some(error.to_string()),
+            }
+            validations.push(validation);
+        }
+        let RouteValidationRequest {
+            backend,
+            snapshot,
+            gas_quote,
+            holder,
+            route,
+            ..
+        } = req;
+        let jobs = lowered.iter().map(|(_, job)| {
+            (
+                &job.sealed.bundle,
+                &job.simulation,
+                job.balance_range.as_ref(),
+            )
+        });
+        let outputs = Simulator::new(backend)
+            .with_pinned_gas_quote(gas_quote)
+            .simulate_candidates_with_tx_balance_ranges(jobs)?;
+        let mut artifacts = Vec::with_capacity(lowered.len());
+        for ((index, job), output) in lowered.into_iter().zip(outputs) {
+            let Some(result) = validations.get_mut(index) else {
+                return Err(invalid("simulation result has no corresponding finalist"));
+            };
+            match output {
+                Ok(simulation) => {
+                    let status = measure_candidate(
+                        result,
+                        &job.finalist.trades,
+                        &snapshot,
+                        &route,
+                        &job.simulation.asset_prices,
+                        holder,
+                        &simulation,
+                    );
+                    if let Err((code, detail)) = status {
+                        result.status = code;
+                        result.failure_detail = Some(detail);
+                    } else {
+                        result.status = CandidateValidationStatus::Verified;
+                        artifacts.push((result.candidate_id, job.sealed, simulation));
+                    }
+                }
+                Err(error) => {
+                    result.status = CandidateValidationStatus::SimulationError;
+                    result.failure_detail = Some(error.to_string());
+                }
+            }
+        }
+
+        let ids = routing
+            .finalists
+            .iter()
+            .map(|f| f.candidate_id)
+            .collect::<Vec<_>>();
+        let winner = if ids.is_empty() {
+            None
+        } else {
+            let kind = if route
+                .demands
+                .iter()
+                .all(|d| matches!(d.kind, SwapDemandKind::CoverDeficit { .. }))
+            {
+                SwapDemandKind::CoverDeficit {
+                    amount_out: U256::ZERO,
+                }
+            } else {
+                SwapDemandKind::SpendBucket
+            };
+            match rank_candidate_validations(kind, &ids, &mut validations)? {
+                CandidateValidationOutcome::Winner { winner, .. } => artifacts
+                    .into_iter()
+                    .find(|(id, _, _)| *id == winner.candidate_id)
+                    .map(|(_, sealed, simulation)| LowerAndSimulateOutput {
+                        sealed,
+                        simulation,
+                        accounting_dual_valuation: None,
+                        nav_summary: None,
+                        approval_eligible: false,
+                    }),
+                _ => None,
+            }
+        };
+        Ok(RouteValidationOutput {
+            routing,
+            snapshot,
+            validations,
+            cow_netting: Vec::new(),
+            winner,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "seals the exact ordered backend program with candidate-specific pins"
+    )]
+    fn lower_route_candidate<'a>(
+        &self,
+        req: &RouteValidationRequest<'_>,
+        finalist: &'a PortfolioFinalist,
+    ) -> Result<PreparedCandidate<'a, '_>, RuntimeError> {
+        if finalist.trades.is_empty() {
+            return Err(invalid("candidate has no routed trades"));
+        }
+        let mut lowering = req.lowering.clone();
+        let mut context = req.simulation.clone();
+        let mut policy = self.config.lowering_policy.clone();
+        policy.erc20_return_policy = SafeErc20ReturnPolicy::RecordManifestForPostVerification;
+
+        let enforcement = context
+            .registry_enforcement
+            .unwrap_or(self.config.registry_enforcement);
+        let chain = lowering.chain;
+        let leg_groups = finalist
+            .trades
+            .iter()
+            .map(|trade| {
+                self.prepare_route_legs(req, &mut lowering, &mut context, trade, enforcement)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let _ = context.allowed_recipients.insert(req.holder);
+        let _ = context.allowed_recipients.insert(lowering.executor);
+        let _ = context.managed_accounts.insert(req.holder);
+        lowering.max_fee_per_gas = req
+            .gas_quote
+            .base_fee_wei
+            .saturating_mul(2)
+            .saturating_add(req.gas_quote.priority_fee_wei);
+        lowering.max_priority_fee_per_gas = req.gas_quote.priority_fee_wei;
+        let zero_resets = BTreeSet::new();
+        let plans: Vec<_> = finalist
+            .trades
+            .iter()
+            .zip(&leg_groups)
+            .map(|(trade, legs)| SwapBatchPlan {
+                chain,
+                holder: req.holder,
+                executor: lowering.executor,
+                token_in: trade.token_in,
+                token_out: trade.token_out,
+                total_amount_in: trade.amount_in,
+                deadline: lowering.expires_at_unix_secs,
+                legs,
+                zero_reset_tokens: &zero_resets,
+            })
+            .collect();
+
+        let execution = execution_backend(lowering.target, req.holder, lowering.executor);
+        let vm = if execution == ExecutionBackendKind::DirectHolderSequence {
+            lowering.target = ExecutionTarget::RawCalldata;
+            lowering.target_address = req.holder;
+            lowering.atomicity = AtomicityRequirement::SequentialAllowed;
+            policy.raw_calldata = RawCalldataPolicy::Allowed;
+            policy.post_condition_guard_policy = PostConditionGuardPolicy::AllowUnguardedSequential;
+            context.postcondition_enforcement =
+                Some(PostConditionEnforcement::AllowUnguardedDryRun);
+            None
+        } else {
+            let vm = req
+                .vm
+                .ok_or_else(|| invalid("atomic route requires a verified guard and executor"))?;
+            for target in [
+                Some(lowering.executor),
+                Some(lowering.target_address),
+                Some(vm.guard),
+                vm.delta_math,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                pin_route_target(
+                    self.registry(),
+                    chain,
+                    &req.backend,
+                    &mut lowering,
+                    target,
+                    enforcement,
+                )?;
+                let _ = context.allowed_recipients.insert(target);
+            }
+            Some(vm)
+        };
+        for target in lowering
+            .calls
+            .iter()
+            .map(|call| call.target)
+            .collect::<BTreeSet<_>>()
+        {
+            let in_manifest = self
+                .registry()
+                .get_by_address(chain.chain_id(), target)
+                .is_some();
+            let already_pinned = lowering.verified_codehashes.contains_key(&target);
+            if enforcement == RegistryEnforcement::RequireManifestForCertification
+                && !in_manifest
+                && !already_pinned
+            {
+                return Err(RuntimeError::VenueResolution(format!(
+                    "ordinary call target {target} is neither in the verified contract manifest nor pre-pinned under RequireManifestForCertification"
+                )));
+            }
+            pin_route_target(
+                self.registry(),
+                chain,
+                &req.backend,
+                &mut lowering,
+                target,
+                enforcement,
+            )?;
+        }
+        let ordinary_calls = lowering.calls.len();
+        let sealed = if let ([plan], 0) = (plans.as_slice(), ordinary_calls) {
+            match (execution, vm) {
+                (ExecutionBackendKind::DirectHolderSequence, _) => {
+                    lower_swap_batch_to_holder(plan, lowering, &policy)?
+                }
+                (ExecutionBackendKind::PrivateExecutorMulticall, Some(vm)) => {
+                    lower_swap_batch_to_multicall(plan, vm.guard, lowering, &policy)?
+                }
+                (ExecutionBackendKind::WeirollVm, Some(vm)) => {
+                    lower_swap_batch_to_weiroll(plan, vm, lowering, &policy)?
+                }
+                (ExecutionBackendKind::MakinaMachine, Some(vm)) => {
+                    lower_swap_batch_to_makina(plan, vm, lowering, &policy)?
+                }
+                _ => return Err(invalid("unsupported route execution backend")),
+            }
+        } else {
+            lower_ordered_swap_batches(&plans, vm, lowering, req.swap_insertion_index, &policy)?
+        };
+        let balance_range = (execution == ExecutionBackendKind::DirectHolderSequence
+            && ordinary_calls != 0)
+            .then(|| {
+                let suffix = ordinary_calls.saturating_sub(req.swap_insertion_index);
+                req.swap_insertion_index..sealed.bundle.transactions.len().saturating_sub(suffix)
+            });
+        let simulation = self.build_simulation_request(context, sealed.execution_id);
+        Ok(PreparedCandidate {
+            sealed,
+            simulation,
+            finalist,
+            balance_range,
+        })
+    }
+
+    fn prepare_route_legs(
+        &self,
+        req: &RouteValidationRequest<'_>,
+        lowering: &mut LoweringRequest,
+        context: &mut SimulationContextInput,
+        trade: &RoutedTrade,
+        enforcement: RegistryEnforcement,
+    ) -> Result<Vec<SwapBatchLeg>, RuntimeError> {
+        let chain = lowering.chain;
+        let mut legs = Vec::with_capacity(trade.legs.len());
+        for leg in &trade.legs {
+            let venue =
+                self.resolve_swap_leg_venue_with(leg, &req.snapshot, chain, |_, _, _| None)?;
+            for target in [
+                leg.pool_address,
+                venue.target(leg.pool_address),
+                venue.approval_spender(leg.pool_address),
+            ] {
+                if target.is_zero() {
+                    continue;
+                }
+                let _ = context.allowed_recipients.insert(target);
+                pin_route_target(
+                    self.registry(),
+                    chain,
+                    &req.backend,
+                    lowering,
+                    target,
+                    enforcement,
+                )?;
+            }
+            let _ = context
+                .allowed_spenders
+                .insert(venue.approval_spender(leg.pool_address));
+            for asset in [leg.token_in, leg.token_out] {
+                if let AssetKind::Erc20(token) = asset.kind {
+                    pin_route_target(
+                        self.registry(),
+                        chain,
+                        &req.backend,
+                        lowering,
+                        token,
+                        enforcement,
+                    )?;
+                    for account in [req.holder, lowering.executor] {
+                        let query = TrackedBalanceQuery { account, token };
+                        if !context.tracked_balances.contains(&query) {
+                            context.tracked_balances.push(query);
+                        }
+                    }
+                }
+            }
+            legs.push(SwapBatchLeg {
+                pool_address: leg.pool_address,
+                token_in: leg.token_in,
+                token_out: leg.token_out,
+                amount_in: leg.amount_in,
+                min_amount_out: leg.min_amount_out,
+                venue,
+            });
+        }
+        Ok(legs)
+    }
+
+    async fn discover_route_pairs(
+        &self,
+        snapshot: &mut Arc<PoolSnapshot>,
+        rpc: &ErpcClient,
+        header: &SnapshotHeader,
+        route: &RouteRequest,
+    ) -> Result<(), RuntimeError> {
+        let mut pairs = BTreeSet::new();
+        for demand in &route.demands {
+            if let (Some(src), Some(dst)) = (
+                erc20_asset_addr(demand.token_in),
+                erc20_asset_addr(demand.token_out),
+            ) && pairs.insert((src.min(dst), src.max(dst)))
+            {
+                let report = discover_pools_for_pair(
+                    rpc,
+                    header,
+                    self.registry(),
+                    self.indexer_store(),
+                    &PairDiscoveryRequest::new(header.chain, src, dst),
+                )
+                .await?;
+                hpm_indexer::hydrate_discovered_route_pools(
+                    rpc,
+                    header,
+                    self.registry(),
+                    self.indexer_store(),
+                    Arc::make_mut(snapshot),
+                    report,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct PreparedCandidate<'a, 'r> {
+    sealed: SealedBundle,
+    simulation: SimulationRequest<'r>,
+    finalist: &'a PortfolioFinalist,
+    balance_range: Option<Range<usize>>,
+}
+
+const fn invalid(message: &'static str) -> RuntimeError {
+    RuntimeError::InvalidRequest(Cow::Borrowed(message))
+}
+
+#[expect(
+    clippy::suspicious_operation_groupings,
+    reason = "binds RPC base fee to the header's differently named field"
+)]
+fn validate_pins(req: &RouteValidationRequest<'_>) -> Result<(), RuntimeError> {
+    if req.swap_insertion_index > req.lowering.calls.len() {
+        return Err(invalid("routed swaps fall outside the ordered call list"));
+    }
+    let header = req.simulation.header;
+    let quote = req.gas_quote;
+    let pool = &req.snapshot.header;
+    if quote.chain != header.chain
+        || quote.block_number != header.block_number
+        || quote.block_hash != header.block_hash
+        || quote.base_fee_wei != header.base_fee_per_gas
+        || pool.chain_id != header.chain.chain_id().0
+        || pool.block_number != header.block_number
+        || pool.block_hash.to_b256() != header.block_hash
+        || req.lowering.chain != header.chain
+        || req.lowering.block_ref != header.to_block_ref()
+        || req.route.snapshot_block != header.to_block_ref()
+        || req.backend.pinned_header().is_none_or(|pin| *pin != header)
+        || !matches!(
+            (quote.chain, quote.da_model),
+            (Chain::EthereumMainnet, RollupDaModel::None)
+                | (Chain::Optimism | Chain::Base, RollupDaModel::OpStack { .. })
+                | (Chain::ArbitrumOne, RollupDaModel::ArbitrumNitro { .. })
+        )
+    {
+        return Err(invalid(
+            "route, snapshot, gas quote, lowering and simulation require the same block pin",
+        ));
+    }
+    Ok(())
+}
+
+fn execution_backend(
+    target: ExecutionTarget,
+    holder: Address,
+    executor: Address,
+) -> ExecutionBackendKind {
+    match target {
+        ExecutionTarget::RawCalldata => ExecutionBackendKind::DirectHolderSequence,
+        ExecutionTarget::Multicall3 if holder == executor => {
+            ExecutionBackendKind::DirectHolderSequence
+        }
+        ExecutionTarget::Multicall3 => ExecutionBackendKind::PrivateExecutorMulticall,
+        ExecutionTarget::Weiroll => ExecutionBackendKind::WeirollVm,
+        ExecutionTarget::Makina { .. } => ExecutionBackendKind::MakinaMachine,
+    }
+}
+
+const fn routing_da(model: RollupDaModel) -> (RoutingDaModel, Option<u128>) {
+    match model {
+        RollupDaModel::None => (RoutingDaModel::None, None),
+        RollupDaModel::OpStack {
+            l1_base_fee_wei,
+            blob_base_fee_wei,
+            base_fee_scalar,
+            blob_fee_scalar,
+            is_fjord,
+            operator_fee_scalar,
+            operator_fee_constant,
+        } => (
+            RoutingDaModel::OpStack {
+                l1_base_fee_wei,
+                blob_base_fee_wei,
+                base_fee_scalar,
+                blob_fee_scalar,
+                is_fjord,
+                operator_fee_scalar,
+                operator_fee_constant,
+            },
+            Some(l1_base_fee_wei),
+        ),
+        RollupDaModel::ArbitrumNitro {
+            l1_base_fee_estimate_wei,
+            per_l1_calldata_byte_wei,
+            l2_base_fee_wei,
+            ..
+        } => (
+            RoutingDaModel::ArbitrumNitro {
+                l1_base_fee_estimate_wei,
+                per_l1_calldata_byte_wei,
+                l2_base_fee_wei,
+            },
+            Some(l1_base_fee_estimate_wei),
+        ),
+    }
+}
+
+fn single_trade(finalist: &PortfolioFinalist) -> Option<&RoutedTrade> {
+    let [trade] = finalist.trades.as_slice() else {
+        return None;
+    };
+    Some(trade)
+}
+
+fn pin_route_target(
+    registry: &ContractRegistry,
+    chain: Chain,
+    backend: &SimBackendDb,
+    request: &mut LoweringRequest,
+    target: Address,
+    enforcement: RegistryEnforcement,
+) -> Result<(), RuntimeError> {
+    let hash = backend.runtime_codehash(target)?.ok_or_else(|| {
+        RuntimeError::VenueResolution(format!(
+            "route target {target} has no deployed code at the pinned block"
+        ))
+    })?;
+    if enforcement == RegistryEnforcement::RequireManifestForCertification
+        && let Some(entry) = registry.get_by_address(chain.chain_id(), target)
+        && entry.codehash != hash
+    {
+        return Err(RuntimeError::VenueResolution(format!(
+            "route target {target} ('{}') live codehash {hash:#x} disagrees with manifest codehash {:#x}",
+            entry.id, entry.codehash
+        )));
+    }
+    if request
+        .verified_codehashes
+        .insert(target, hash)
+        .is_some_and(|expected| expected != hash)
+    {
+        return Err(RuntimeError::VenueResolution(format!(
+            "route target {target} disagrees with its code pin"
+        )));
+    }
+    Ok(())
+}
+
+fn terminal_record(finalist: &PortfolioFinalist) -> CandidateValidation {
+    let trade = single_trade(finalist);
+    CandidateValidation {
+        candidate_id: finalist.candidate_id,
+        analytical_rank: finalist.rank,
+        execution_id: None,
+        status: CandidateValidationStatus::LoweringRefused,
+        quoted_in: trade.map_or(U256::ZERO, |t| t.amount_in),
+        quoted_out: trade.map_or(U256::ZERO, |t| t.amount_out),
+        observed_in: None,
+        observed_out: None,
+        gas_used: None,
+        execution_fee_wei: U256::ZERO,
+        da_fee_wei: U256::ZERO,
+        operator_fee_wei: U256::ZERO,
+        total_fee_in_score_units: U256::ZERO,
+        signed_score: I256::ZERO,
+        failure_detail: None,
+    }
+}
+
+fn native_fee(raw: &str) -> Result<U256, RuntimeError> {
+    U256::from_str_radix(raw, 10).map_err(|_| invalid("invalid measured gas fee"))
+}
+
+fn fee_in_asset(snapshot: &PoolSnapshot, fee: U256, asset: AssetId) -> Result<U256, RuntimeError> {
+    if asset.kind == AssetKind::Native {
+        return Ok(fee);
+    }
+    let token = erc20_asset_addr(asset)
+        .and_then(|addr| snapshot.token_id(addr))
+        .ok_or_else(|| invalid("fee score asset is missing from the pinned snapshot"))?;
+    Ok(convert_wei_fee_to_token_units_ceil(snapshot, fee, token)?)
+}
+
+type CandidateFailure = (CandidateValidationStatus, String);
+
+fn measure_candidate(
+    result: &mut CandidateValidation,
+    trades: &[Arc<RoutedTrade>],
+    snapshot: &PoolSnapshot,
+    route: &RouteRequest,
+    prices: &BTreeMap<AssetId, hpm_sim::AssetBasePrice>,
+    holder: Address,
+    simulation: &SimulationOutput,
+) -> Result<(), CandidateFailure> {
+    use CandidateValidationStatus::{Reverted, SimulationError};
+    let report = &simulation.report;
+    let gas = &report.gas_breakdown;
+    result.gas_used = Some(gas.tx_gas_used);
+    result.execution_fee_wei =
+        native_fee(&gas.execution_fee_wei).map_err(|e| (SimulationError, e.to_string()))?;
+    result.da_fee_wei =
+        native_fee(&gas.l1_data_fee_wei).map_err(|e| (SimulationError, e.to_string()))?;
+    result.operator_fee_wei =
+        native_fee(&gas.operator_fee_wei).map_err(|e| (SimulationError, e.to_string()))?;
+    if !report.success {
+        return Err((
+            Reverted,
+            report.revert_reason.as_ref().map_or_else(
+                || String::from("candidate failed in REVM"),
+                |revert| revert.reason.clone(),
+            ),
+        ));
+    }
+    let route_deltas = simulation
+        .tx_range_token_deltas
+        .as_deref()
+        .unwrap_or(&report.token_deltas);
+    let score_asset = if let [trade] = trades {
+        measure_single_trade(result, trade, route, holder, route_deltas)?
+    } else {
+        measure_portfolio(result, trades, route, prices, holder, route_deltas)?;
+        route.base_currency
+    };
+    verify_pool_frames(
+        snapshot,
+        trades.iter().flat_map(|trade| &trade.legs),
+        &simulation.call_frames,
+    )?;
+    if report
+        .certificate
+        .as_ref()
+        .is_none_or(|cert| result.execution_id != Some(ExecutionId(cert.execution_id)))
+    {
+        return Err((
+            SimulationError,
+            report
+                .risk_alerts
+                .iter()
+                .find(|alert| alert.blocks_approval)
+                .map_or_else(
+                    || {
+                        String::from(
+                            "candidate lacks a valid simulation certificate for its execution ID",
+                        )
+                    },
+                    |alert| alert.summary.clone(),
+                ),
+        ));
+    }
+    result.total_fee_in_score_units = native_fee(&gas.total_native_fee_wei)
+        .and_then(|fee| fee_in_asset(snapshot, fee, score_asset))
+        .map_err(|e| (SimulationError, e.to_string()))?;
+    Ok(())
+}
+
+fn measure_single_trade(
+    result: &mut CandidateValidation,
+    trade: &RoutedTrade,
+    route: &RouteRequest,
+    holder: Address,
+    deltas: &[TokenDeltaDto],
+) -> Result<AssetId, CandidateFailure> {
+    use CandidateValidationStatus::{FloorMissed, SimulationError};
+    let observed_in = balance_magnitude(deltas, holder, trade.token_in, BalanceDirection::Debit)?;
+    let observed_out =
+        balance_magnitude(deltas, holder, trade.token_out, BalanceDirection::Credit)?;
+    result.observed_in = Some(observed_in);
+    result.observed_out = Some(observed_out);
+
+    let score_asset = match trade.kind {
+        SwapDemandKind::SpendBucket => {
+            if observed_in != trade.amount_in {
+                return Err((
+                    FloorMissed,
+                    format!(
+                        "spent {observed_in} instead of exact input {}",
+                        trade.amount_in
+                    ),
+                ));
+            }
+            trade.token_out
+        }
+        SwapDemandKind::CoverDeficit { amount_out } => {
+            let ceiling = route
+                .demands
+                .iter()
+                .filter(|demand| {
+                    demand.token_in == trade.token_in && demand.token_out == trade.token_out
+                })
+                .try_fold(U256::ZERO, |sum, demand| sum.checked_add(demand.amount_in))
+                .ok_or_else(|| {
+                    (
+                        SimulationError,
+                        String::from("exact-output input ceiling overflow"),
+                    )
+                })?;
+            if observed_in > ceiling || observed_out < amount_out {
+                return Err((
+                    FloorMissed,
+                    format!(
+                        "observed input {observed_in} and output {observed_out} violate ceiling {ceiling} or target {amount_out}"
+                    ),
+                ));
+            }
+            trade.token_in
+        }
+    };
+    if observed_out < trade.min_amount_out {
+        return Err((
+            FloorMissed,
+            format!(
+                "observed output {observed_out} is below {}",
+                trade.min_amount_out
+            ),
+        ));
+    }
+    Ok(score_asset)
+}
+
+#[derive(Default)]
+struct SpendBounds {
+    exact_input: U256,
+    ceiling: U256,
+}
+
+fn measure_portfolio(
+    result: &mut CandidateValidation,
+    trades: &[Arc<RoutedTrade>],
+    route: &RouteRequest,
+    prices: &BTreeMap<AssetId, hpm_sim::AssetBasePrice>,
+    holder: Address,
+    deltas: &[TokenDeltaDto],
+) -> Result<(), CandidateFailure> {
+    use CandidateValidationStatus::{FloorMissed, SimulationError};
+    let mut inputs = BTreeMap::<AssetId, SpendBounds>::new();
+    let mut outputs = BTreeMap::<AssetId, U256>::new();
+    let mut exact_out_targets = BTreeMap::<AssetId, U256>::new();
+    for trade in trades {
+        let input = inputs.entry(trade.token_in).or_default();
+        input.ceiling = measured_add(input.ceiling, trade.amount_in)?;
+        let minimum = match trade.kind {
+            SwapDemandKind::SpendBucket => {
+                input.exact_input = measured_add(input.exact_input, trade.amount_in)?;
+                trade.min_amount_out
+            }
+            SwapDemandKind::CoverDeficit { amount_out } => {
+                let bought = exact_out_targets.entry(trade.token_out).or_default();
+                *bought = measured_add(*bought, amount_out)?;
+                trade.min_amount_out.max(amount_out)
+            }
+        };
+        let floor = outputs.entry(trade.token_out).or_default();
+        *floor = measured_add(*floor, minimum)?;
+    }
+    let mut observed_spend = U256::ZERO;
+    let mut released_budget = U256::ZERO;
+    let mut requested_budget = BTreeMap::<AssetId, U256>::new();
+    for demand in &route.demands {
+        let ceiling = requested_budget.entry(demand.token_in).or_default();
+        *ceiling = measured_add(*ceiling, demand.amount_in)?;
+    }
+    for (asset, bounds) in inputs {
+        if outputs.contains_key(&asset) {
+            return Err((
+                SimulationError,
+                format!("cannot attribute overlapping input and output balances for {asset}"),
+            ));
+        }
+        let measured = balance_magnitude(deltas, holder, asset, BalanceDirection::Debit)?;
+        let ceiling = requested_budget.get(&asset).copied().unwrap_or_default();
+        if measured < bounds.exact_input || measured > bounds.ceiling || measured > ceiling {
+            return Err((
+                FloorMissed,
+                format!("observed portfolio spend {measured} violates {asset} bounds"),
+            ));
+        }
+        observed_spend = measured_add(
+            observed_spend,
+            priced_amount(prices, route, asset, measured)?,
+        )?;
+        if !bounds.exact_input.is_zero() && bounds.ceiling == bounds.exact_input {
+            continue;
+        }
+        released_budget = measured_add(
+            released_budget,
+            priced_amount(prices, route, asset, ceiling.saturating_sub(measured))?,
+        )?;
+    }
+    let mut observed_output = U256::ZERO;
+    let mut discretionary_output = U256::ZERO;
+    for (asset, floor) in outputs {
+        let measured = balance_magnitude(deltas, holder, asset, BalanceDirection::Credit)?;
+        if measured < floor {
+            return Err((
+                FloorMissed,
+                format!("observed portfolio output {measured} is below {asset} floor {floor}"),
+            ));
+        }
+        let required = exact_out_targets.get(&asset).copied().unwrap_or_default();
+        observed_output = measured_add(
+            observed_output,
+            priced_amount(prices, route, asset, measured)?,
+        )?;
+        discretionary_output = measured_add(
+            discretionary_output,
+            priced_amount(prices, route, asset, measured.saturating_sub(required))?,
+        )?;
+    }
+    result.observed_in = Some(observed_spend);
+    result.observed_out = Some(
+        if route
+            .demands
+            .iter()
+            .any(|d| d.kind == SwapDemandKind::SpendBucket)
+        {
+            measured_add(discretionary_output, released_budget)?
+        } else {
+            observed_output
+        },
+    );
+    Ok(())
+}
+
+fn measured_add(lhs: U256, rhs: U256) -> Result<U256, CandidateFailure> {
+    lhs.checked_add(rhs).ok_or_else(|| {
+        (
+            CandidateValidationStatus::SimulationError,
+            String::from("measured portfolio total overflow"),
+        )
+    })
+}
+
+fn priced_amount(
+    prices: &BTreeMap<AssetId, hpm_sim::AssetBasePrice>,
+    route: &RouteRequest,
+    asset: AssetId,
+    amount: U256,
+) -> Result<U256, CandidateFailure> {
+    if asset == route.base_currency || amount.is_zero() {
+        return Ok(amount);
+    }
+    prices
+        .get(&asset)
+        .ok_or_else(|| {
+            (
+                CandidateValidationStatus::SimulationError,
+                format!("{asset} lacks a pinned portfolio price"),
+            )
+        })?
+        .convert(amount, hpm_kernel::Rounding::Down)
+        .map_err(|e| (CandidateValidationStatus::SimulationError, e.to_string()))
+}
+
+#[derive(Clone, Copy)]
+enum BalanceDirection {
+    Debit,
+    Credit,
+}
+
+fn balance_magnitude(
+    deltas: &[TokenDeltaDto],
+    holder: Address,
+    asset: AssetId,
+    direction: BalanceDirection,
+) -> Result<U256, CandidateFailure> {
+    let raw = deltas
+        .iter()
+        .find(|delta| delta.account == holder && delta.asset == asset)
+        .map_or("0", |delta| delta.delta_raw_signed.as_str());
+    let (negative, magnitude) = raw.strip_prefix('-').map_or((false, raw), |s| (true, s));
+    let amount = U256::from_str_radix(magnitude, 10).map_err(|_| {
+        (
+            CandidateValidationStatus::SimulationError,
+            String::from("invalid observed balance delta"),
+        )
+    })?;
+    Ok(
+        if matches!(direction, BalanceDirection::Debit) == negative {
+            amount
+        } else {
+            U256::ZERO
+        },
+    )
+}
+
+fn verify_pool_frames<'a>(
+    snapshot: &PoolSnapshot,
+    legs: impl IntoIterator<Item = &'a SwapLeg>,
+    frames: &[hpm_sim::CallFrame],
+) -> Result<(), CandidateFailure> {
+    let mut used = BTreeSet::new();
+    for leg in legs {
+        let found = frames.iter().enumerate().find(|(index, frame)| {
+            !used.contains(index)
+                && frame.target == leg.pool_address
+                && frame.committed
+                && frame.succeeded
+                && matches!(
+                    frame.kind,
+                    hpm_sim::CallFrameKind::Call | hpm_sim::CallFrameKind::DelegateCall
+                )
+                && singleton_frame_matches(snapshot, leg, &frame.input)
+        });
+        let Some((index, _)) = found else {
+            return Err((
+                CandidateValidationStatus::SimulationError,
+                format!(
+                    "no committed swap frame for pool {:?} at {}",
+                    leg.pool_id, leg.pool_address,
+                ),
+            ));
+        };
+        let _ = used.insert(index);
+    }
+    Ok(())
+}
+
+fn word_address(word: &[u8]) -> Option<Address> {
+    let (prefix, addr) = word.split_at_checked(12)?;
+    (addr.len() == 20 && prefix.iter().all(|&b| b == 0)).then(|| Address::from_slice(addr))
+}
+
+fn word_bool(word: &[u8]) -> Option<bool> {
+    let (prefix, last) = word.split_at_checked(31)?;
+    let (&flag, rest) = last.split_first()?;
+    if !rest.is_empty() || prefix.iter().any(|&b| b != 0) {
+        return None;
+    }
+    match flag {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+fn infinity_key_matches(key: &PancakeInfinityPoolKey, raw: &[u8]) -> bool {
+    raw.len() == 192
+        && raw.get(0..32).and_then(word_address) == Some(key.currency0.to_address())
+        && raw.get(32..64).and_then(word_address) == Some(key.currency1.to_address())
+        && raw.get(64..96).and_then(word_address) == Some(key.hooks.to_address())
+        && raw.get(96..128).and_then(word_address) == Some(key.pool_manager.to_address())
+        && raw
+            .get(128..160)
+            .is_some_and(|w| U256::from_be_slice(w) == U256::from(key.fee))
+        && raw.get(160..192) == Some(key.parameters.0.as_slice())
+}
+
+fn ambient_words_match(
+    words: &[u8],
+    expected_pool_idx: u128,
+    in_addr: Address,
+    out_addr: Address,
+) -> bool {
+    let Some(base) = words.get(0..32).and_then(word_address) else {
+        return false;
+    };
+    let Some(quote) = words.get(32..64).and_then(word_address) else {
+        return false;
+    };
+    let Some(pool_idx_raw) = words.get(64..96) else {
+        return false;
+    };
+    let Some(is_buy) = words.get(96..128).and_then(word_bool) else {
+        return false;
+    };
+    U256::from_be_slice(pool_idx_raw) == U256::from(expected_pool_idx)
+        && ((is_buy && base == in_addr && quote == out_addr)
+            || (!is_buy && base == out_addr && quote == in_addr))
+}
+
+fn ekubo_config_bytes(fee: u64, tick_spacing: u32, extension: Address) -> B256 {
+    let mut config = B256::ZERO;
+    if let Some(slot) = config.0.get_mut(..20) {
+        slot.copy_from_slice(extension.as_slice());
+    }
+    if let Some(slot) = config.0.get_mut(20..28) {
+        slot.copy_from_slice(&fee.to_be_bytes());
+    }
+    if let Some(slot) = config.0.get_mut(28..32) {
+        slot.copy_from_slice(&tick_spacing.to_be_bytes());
+    }
+    config
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies exact singleton selector, pool key / strategy id, and swap direction for all 8 singleton venue families"
+)]
+fn singleton_frame_matches(snapshot: &PoolSnapshot, leg: &SwapLeg, input: &[u8]) -> bool {
+    const UNIV4_SWAP: [u8; 4] = [0xf3, 0xcd, 0x91, 0x4c];
+    const INFINITY_CL_SWAP: [u8; 4] = [0xcd, 0x0c, 0xc1, 0xce];
+    const INFINITY_BIN_SWAP: [u8; 4] = [0x5c, 0x61, 0x74, 0xa6];
+    const EKUBO_CORE_RAW_SWAP: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
+
+    let Some(row) = snapshot
+        .csr
+        .locator(leg.pool_id)
+        .and_then(|loc| usize::try_from(loc.row_index).ok())
+    else {
+        return false;
+    };
+    let (Some(in_addr), Some(out_addr)) = (
+        erc20_asset_addr(leg.token_in),
+        erc20_asset_addr(leg.token_out),
+    ) else {
+        return true;
+    };
+
+    match leg.protocol_tag {
+        PoolKindTag::UniV4 => {
+            let Some(key) = snapshot.uni_v4.pool_keys.get(row) else {
+                return false;
+            };
+            if snapshot.uni_v4.singleton_variant_at(row)
+                != Some(hpm_pool_state::SingletonVariant::UniV4)
+            {
+                return false;
+            }
+            let Ok(id) = hpm_indexer::compute_univ4_pool_id(key) else {
+                return false;
+            };
+            let zero_for_one =
+                in_addr == key.currency0.to_address() && out_addr == key.currency1.to_address();
+            let one_for_zero =
+                in_addr == key.currency1.to_address() && out_addr == key.currency0.to_address();
+            let valid_pair = zero_for_one || one_for_zero;
+            valid_pair
+                && input.starts_with(&UNIV4_SWAP)
+                && input.get(4..164).is_some_and(|data| keccak256(data) == id)
+                && input
+                    .get(164..196)
+                    .is_some_and(|data| word_bool(data) == Some(zero_for_one))
+        }
+        PoolKindTag::UniV3 => {
+            if let Some(Some(key)) = snapshot.uni_v3.pancake_infinity_key.get(row) {
+                let zero_for_one =
+                    in_addr == key.currency0.to_address() && out_addr == key.currency1.to_address();
+                let one_for_zero =
+                    in_addr == key.currency1.to_address() && out_addr == key.currency0.to_address();
+                let valid_pair = zero_for_one || one_for_zero;
+                return valid_pair
+                    && input.starts_with(&INFINITY_CL_SWAP)
+                    && input
+                        .get(4..196)
+                        .is_some_and(|raw| infinity_key_matches(key, raw))
+                    && input
+                        .get(196..228)
+                        .is_some_and(|data| word_bool(data) == Some(zero_for_one));
+            }
+            match snapshot.uni_v3.flavor_at(row) {
+                Some(ClmmFlavor::AmbientL) => {
+                    let Some(pool_idx) = snapshot.uni_v3.ambient_pool_idx.get(row).copied() else {
+                        return false;
+                    };
+                    if input.starts_with(&AMBIENT_CROC_SWAP_SELECTOR) {
+                        return input.get(4..132).is_some_and(|words| {
+                            ambient_words_match(words, pool_idx, in_addr, out_addr)
+                        });
+                    }
+                    if input.starts_with(&AMBIENT_CROC_USER_CMD_SELECTOR) {
+                        let Some(params) = input.get(4..) else {
+                            return false;
+                        };
+                        let callpath_ok = params
+                            .get(0..32)
+                            .is_some_and(|w| U256::from_be_slice(w) == U256::from(1u16));
+                        let cmd_offset = params
+                            .get(32..64)
+                            .and_then(|w| usize::try_from(U256::from_be_slice(w)).ok());
+                        let cmd_len = cmd_offset
+                            .and_then(|off| params.get(off..off.saturating_add(32)))
+                            .and_then(|w| usize::try_from(U256::from_be_slice(w)).ok());
+                        let cmd_words = cmd_offset.zip(cmd_len).and_then(|(off, len)| {
+                            let start = off.checked_add(32)?;
+                            let end = start.checked_add(len)?;
+                            params.get(start..end)
+                        });
+                        return callpath_ok
+                            && cmd_words.is_some_and(|words| {
+                                ambient_words_match(words, pool_idx, in_addr, out_addr)
+                            });
+                    }
+                    false
+                }
+                Some(ClmmFlavor::EkuboQ128) => {
+                    let Some(fee) = snapshot.uni_v3.ekubo_fee_q64_at(row) else {
+                        return false;
+                    };
+                    let Some(spacing) = snapshot.uni_v3.tick_spacing_ext_at(row) else {
+                        return false;
+                    };
+                    let Some(ext) = snapshot.uni_v3.ekubo_extension.get(row) else {
+                        return false;
+                    };
+                    let (token0, token1) = (in_addr.min(out_addr), in_addr.max(out_addr));
+                    let expected_config = ekubo_config_bytes(fee, spacing, ext.to_address());
+                    let is_token1 = in_addr == token1;
+                    let key_matches = input.get(4..36).and_then(word_address) == Some(token0)
+                        && input.get(36..68).and_then(word_address) == Some(token1)
+                        && input.get(68..100) == Some(expected_config.as_slice());
+                    if input.starts_with(&EKUBO_CORE_RAW_SWAP) {
+                        return key_matches
+                            && input.get(132..164).and_then(word_bool) == Some(is_token1);
+                    }
+                    if input.starts_with(&EKUBO_CORE_SWAP_SELECTOR) {
+                        return key_matches
+                            && input.get(100..132).and_then(word_bool) == Some(is_token1);
+                    }
+                    false
+                }
+                _ => true,
+            }
+        }
+        PoolKindTag::DiscreteBin => {
+            if snapshot.discrete_bin.flavor.get(row).copied() == Some(BinFlavor::PancakeInfinityBin)
+            {
+                let Some(Some(key)) = snapshot.discrete_bin.pancake_infinity_key.get(row) else {
+                    return false;
+                };
+                let swap_for_y =
+                    in_addr == key.currency0.to_address() && out_addr == key.currency1.to_address();
+                let swap_for_x =
+                    in_addr == key.currency1.to_address() && out_addr == key.currency0.to_address();
+                let valid_pair = swap_for_y || swap_for_x;
+                return valid_pair
+                    && input.starts_with(&INFINITY_BIN_SWAP)
+                    && input
+                        .get(4..196)
+                        .is_some_and(|raw| infinity_key_matches(key, raw))
+                    && input
+                        .get(196..228)
+                        .is_some_and(|data| word_bool(data) == Some(swap_for_y));
+            }
+            true
+        }
+        PoolKindTag::ProactivePmm => {
+            if snapshot.proactive_pmm.flavor.get(row).copied() == Some(PmmFlavor::WooFiSpmm) {
+                return input.starts_with(&WOOFI_ROUTER_SWAP_SELECTOR)
+                    && input.get(4..36).and_then(word_address) == Some(in_addr)
+                    && input.get(36..68).and_then(word_address) == Some(out_addr);
+            }
+            true
+        }
+        PoolKindTag::ShiftedCp => match snapshot.shifted_cp.flavor.get(row).copied() {
+            Some(ShiftedFlavor::BancorV3) => {
+                input.starts_with(&BANCOR_V3_TRADE_BY_SOURCE_SELECTOR)
+                    && input.get(4..36).and_then(word_address) == Some(in_addr)
+                    && input.get(36..68).and_then(word_address) == Some(out_addr)
+            }
+            Some(ShiftedFlavor::CarbonAsym) => {
+                let Some(expected_strategy) = snapshot
+                    .shifted_cp
+                    .carbon_strategy_id
+                    .get(row)
+                    .map(|id| id.to_u256())
+                    .filter(|id| !id.is_zero())
+                else {
+                    return false;
+                };
+                if !input.starts_with(&CARBON_TRADE_BY_SOURCE_SELECTOR)
+                    || input.get(4..36).and_then(word_address) != Some(in_addr)
+                    || input.get(36..68).and_then(word_address) != Some(out_addr)
+                {
+                    return false;
+                }
+                let Some(params) = input.get(4..) else {
+                    return false;
+                };
+                let Some(actions_off) = params
+                    .get(64..96)
+                    .and_then(|w| usize::try_from(U256::from_be_slice(w)).ok())
+                else {
+                    return false;
+                };
+                let Some(count) = params
+                    .get(actions_off..actions_off.saturating_add(32))
+                    .and_then(|w| usize::try_from(U256::from_be_slice(w)).ok())
+                else {
+                    return false;
+                };
+                let Some(base) = actions_off.checked_add(32) else {
+                    return false;
+                };
+                (0..count).any(|idx| {
+                    idx.checked_mul(64)
+                        .and_then(|rel| base.checked_add(rel))
+                        .and_then(|start| params.get(start..start.checked_add(32)?))
+                        .is_some_and(|w| U256::from_be_slice(w) == expected_strategy)
+                })
+            }
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// Live route configuration shared by the CLI and HTTP API.
+#[derive(Debug)]
+pub struct LiveRouteRequest<'a> {
+    /// Strategy used to extract swap demands when no explicit request was supplied.
+    pub program: &'a CompiledProgram,
+    /// Bundle whose routed members must be executed together.
+    pub bundle: Option<&'a hpm_domain::AtomicBundle>,
+    /// Explicit route request, such as an interactive CLI quote.
+    pub route: Option<RouteRequest>,
+    /// Snapshot override. A live request can discover pools when the store has no matching pin.
+    pub snapshot: Option<Arc<PoolSnapshot>>,
+    /// Live RPC connection at the simulation header.
+    pub rpc: &'a ErpcClient,
+    /// Shared pinned execution state.
+    pub backend: SimBackendDb,
+    /// Common lowering metadata.
+    pub lowering: &'a LoweringRequest,
+    /// Beneficiary supplying funds and receiving the output.
+    pub holder: Address,
+    /// Verified guard and optional math contract for an atomic executor.
+    pub vm: Option<SwapVmConfig>,
+    /// Common pinned REVM context.
+    pub simulation: &'a SimulationContextInput,
+    /// Maximum shortlist size.
+    pub limit: FinalistLimit,
+}
+
+impl HpmRuntime {
+    /// Extracts a strategy's residual swaps, attaches pinned pricing and runs measured routing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a required route input, RPC pin or execution context is unavailable.
+    pub async fn validate_live_routes(
+        &self,
+        req: LiveRouteRequest<'_>,
+    ) -> Result<RouteValidationOutput, RuntimeError> {
+        let header = &req.simulation.header;
+        let snapshot = if let Some(snapshot) = req
+            .snapshot
+            .or_else(|| {
+                self.indexer_store()
+                    .and_then(|store| store.active_snapshot(header.chain))
+            })
+            .filter(|s| s.header.block_hash.to_b256() == header.block_hash)
+        {
+            snapshot
+        } else {
+            Arc::new(PoolSnapshot::new(
+                hpm_pool_state::PoolSnapshotHeader::from_block_ref(header.to_block_ref()),
+                Vec::new(),
+                hpm_pool_state::PoolGraphCsr::build(0, &[], Vec::new())
+                    .map_err(|e| RuntimeError::InvalidRequest(Cow::Owned(e.to_string())))?,
+                hpm_pool_state::PoolBitmaps::default(),
+            ))
+        };
+        let gas_quote = req.rpc.fetch_pinned_gas_quote(header).await?;
+        let route = if let Some(mut route) = req.route {
+            route.snapshot_block = header.to_block_ref();
+            route
+        } else {
+            let bundle = req
+                .bundle
+                .ok_or_else(|| invalid("strategy routing requires a concrete bundle"))?;
+            compiled_bundle_route_request(req.program, bundle, req.holder, req.rpc, req.simulation)
+                .await?
+        };
+        self.validate_top_n_routes(RouteValidationRequest {
+            snapshot,
+            route,
+            limit: req.limit,
+            gas_quote,
+            lowering: req.lowering,
+            swap_insertion_index: swap_insertion_index(req.program, req.bundle)?,
+            holder: req.holder,
+            vm: req.vm,
+            backend: req.backend,
+            simulation: req.simulation,
+            rpc: Some(req.rpc),
+            page_cache: None,
+        })
+        .await
+    }
+}
+
+/// Finds swap members of an existing flow bundle.
+///
+/// Bundle indices refer to the original SSA vertices. Optimized vertices without a matching
+/// SSA action are left for the caller to reject or lower explicitly.
+pub fn compiled_bundle_swaps<'a>(
+    program: &'a CompiledProgram,
+    bundle: &hpm_domain::AtomicBundle,
+) -> impl Iterator<Item = &'a hpm_execution_ir::IrNode> {
+    bundle
+        .node_indices
+        .iter()
+        .filter_map(|idx| program.ir.graph.get_node(hpm_execution_ir::NodeId(idx.0)))
+        .filter(|node| matches!(node.op, hpm_execution_ir::IrOp::Swap { .. }))
+}
+
+/// Returns the number of ordered calls before the contiguous routed members.
+///
+/// # Errors
+///
+/// Returns an error when ordinary calls divide the routed members or a member has no translation.
+fn swap_insertion_index(
+    program: &CompiledProgram,
+    bundle: Option<&hpm_domain::AtomicBundle>,
+) -> Result<usize, RuntimeError> {
+    let Some(bundle) = bundle else {
+        return Ok(0);
+    };
+    let mut prefix = 0usize;
+    let mut in_swap_range = false;
+    let mut ended_swap_range = false;
+    for idx in &bundle.node_indices {
+        let node = program
+            .ir
+            .graph
+            .get_node(hpm_execution_ir::NodeId(idx.0))
+            .ok_or_else(|| invalid("bundle member has no compiled node"))?;
+        if matches!(node.op, hpm_execution_ir::IrOp::Swap { .. }) {
+            if ended_swap_range {
+                return Err(invalid(
+                    "cannot net swaps across an intervening contract call",
+                ));
+            }
+            in_swap_range = true;
+        } else if in_swap_range {
+            ended_swap_range = true;
+        } else {
+            prefix = prefix.saturating_add(1);
+        }
+    }
+    Ok(prefix)
+}
+
+fn apply_strategy_netting(
+    snapshot: &PoolSnapshot,
+    request: &mut RouteRequest,
+) -> Result<Vec<CowNettingRecord>, RuntimeError> {
+    if request.netting == hpm_routing::NettingMode::FlowOnly {
+        return Ok(Vec::new());
+    }
+    let netting = run_cow_netting(snapshot, &request.demands, request.netting)?;
+    for ((demand, spent), received) in request
+        .demands
+        .iter_mut()
+        .zip(netting.cow_netted_in)
+        .zip(netting.cow_received_out)
+    {
+        demand.amount_in = demand.amount_in.saturating_sub(spent);
+        demand.min_amount_out = demand.min_amount_out.saturating_sub(received);
+    }
+    request.demands.retain(|demand| !demand.amount_in.is_zero());
+    request.netting = hpm_routing::NettingMode::FlowOnly;
+    request.budget = hpm_routing::SolveBudget::DETERMINISTIC;
+    Ok(netting.records)
+}
+
+/// Extracts typed exact-input and exact-output demands from the actual compiled bundle.
+///
+/// # Errors
+///
+/// Returns an error on unbound quantities, mixed custody, or failure to observe an exact-output
+/// funding budget at the pinned block.
+pub async fn compiled_bundle_route_request(
+    program: &CompiledProgram,
+    bundle: &hpm_domain::AtomicBundle,
+    holder: Address,
+    rpc: &ErpcClient,
+    sim: &SimulationContextInput,
+) -> Result<RouteRequest, RuntimeError> {
+    use hpm_execution_ir::{IrOp, IrType};
+    use hpm_routing::TokenDemand;
+    let mut demands = Vec::new();
+    let mut slippage = u16::try_from(sim.mandate.max_slippage_bps.raw()).unwrap_or(u16::MAX);
+    let mut input_ceilings = BTreeMap::new();
+    for node in compiled_bundle_swaps(program, bundle) {
+        let IrOp::Swap {
+            asset_in,
+            asset_out,
+            max_slippage_bps,
+            min_amount_out,
+        } = node.op
+        else {
+            return Err(invalid("invalid swap bundle member"));
+        };
+        if node.chain != sim.header.chain
+            || node
+                .custody
+                .as_ref()
+                .is_some_and(|custody| !custody.owner.is_zero() && custody.owner != holder)
+        {
+            return Err(invalid(
+                "routed bundle members must share one pinned chain and custody account",
+            ));
+        }
+        let value = node
+            .inputs
+            .first()
+            .and_then(|&id| program.ir.graph.get_value(id))
+            .ok_or_else(|| invalid("swap has no concrete amount"))?;
+        let Some(IrOp::ConstLiteral { canonical_bytes }) = program
+            .ir
+            .graph
+            .get_node(value.producer)
+            .map(|source| &source.op)
+        else {
+            return Err(invalid(
+                "routed swap amounts must be known at the pinned block",
+            ));
+        };
+        let Some(raw) = canonical_bytes
+            .len()
+            .checked_sub(32)
+            .and_then(|start| canonical_bytes.get(start..))
+            .filter(|_| canonical_bytes.first() == Some(&11))
+        else {
+            return Err(invalid("invalid canonical swap quantity"));
+        };
+        let amount = U256::from_be_slice(raw);
+        slippage = slippage.min(u16::try_from(max_slippage_bps).unwrap_or(u16::MAX));
+        let floor = min_amount_out.unwrap_or(U256::ZERO);
+        let mut demand = match value.ty {
+            IrType::Quantity { asset } if asset == asset_in => {
+                TokenDemand::simple(asset_in, asset_out, amount, floor)
+            }
+            IrType::Quantity { asset } if asset == asset_out => {
+                let budget = if let Some(&budget) = input_ceilings.get(&asset_in) {
+                    budget
+                } else {
+                    let budget = pinned_token_balance(rpc, &sim.header, asset_in, holder).await?;
+                    let _ = input_ceilings.insert(asset_in, budget);
+                    budget
+                };
+                TokenDemand::cover_deficit(asset_in, asset_out, budget, amount, floor)
+            }
+            _ => return Err(invalid("swap amount disagrees with its asset unit")),
+        };
+        demand.custody_domain = keccak256(holder).0;
+        demands.push(demand);
+    }
+    let first = demands
+        .first()
+        .ok_or_else(|| invalid("bundle contains no routed swaps"))?;
+    let mut request = RouteRequest::single_swap(
+        sim.header.to_block_ref(),
+        first.clone(),
+        sim.base_currency
+            .unwrap_or_else(|| AssetId::native(bundle.chain)),
+        0,
+    );
+    request.netting = hpm_routing::NettingMode::RouterCow;
+    request.demands = demands.into_iter().collect();
+    request.max_slippage_bps = slippage;
+    request.budget = hpm_routing::SolveBudget::DETERMINISTIC;
+    Ok(request)
+}
+
+async fn pinned_token_balance(
+    rpc: &ErpcClient,
+    header: &SnapshotHeader,
+    asset: AssetId,
+    holder: Address,
+) -> Result<U256, RuntimeError> {
+    let token =
+        erc20_asset_addr(asset).ok_or_else(|| invalid("routed swap funding requires ERC-20"))?;
+    let mut data = Vec::with_capacity(36);
+    data.extend([0x70, 0xa0, 0x82, 0x31]);
+    data.extend([0; 12]);
+    data.extend(holder);
+    let raw = rpc
+        .eth_call_pinned(header, token, PinnedBytes::from(data))
+        .await?;
+    if raw.len() != 32 {
+        return Err(invalid("invalid pinned ERC-20 balance"));
+    }
+    Ok(U256::from_be_slice(&raw))
+}
+
+/// Residual routing inputs from the desired-state flow planner.
+#[derive(Debug)]
+pub struct DesiredRouteValidationRequest<'a> {
+    /// Common pinned routing and REVM state. The residual queries supply the demands.
+    pub validation: RouteValidationRequest<'a>,
+    /// Flow queries after custody-scoped inventory netting.
+    pub queries: &'a [hpm_execution_ir::model::RouteQuery],
+    /// Reserved maximum spend per exact-output query, in the query's input asset.
+    pub input_ceilings: &'a BTreeMap<RouteQueryId, U256>,
+    /// Fill configuration that receives the winning execution and fee pricing.
+    pub fill: &'a mut RouteFillConfig,
+}
+
+impl HpmRuntime {
+    /// Routes and prices the residual queries emitted for a schema 2.0 strategy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on inconsistent custody, a missing input ceiling, or invalid
+    /// pinned state or pricing. Candidate refusals remain in the returned diagnostics.
+    pub async fn validate_desired_state_routes(
+        &self,
+        req: DesiredRouteValidationRequest<'_>,
+    ) -> Result<RouteValidationOutput, RuntimeError> {
+        use hpm_execution_ir::model::RouteQueryKind;
+        use hpm_routing::TokenDemand;
+
+        let DesiredRouteValidationRequest {
+            mut validation,
+            queries,
+            input_ceilings,
+            fill,
+        } = req;
+        let mut demands = Vec::with_capacity(queries.len());
+        for query in queries {
+            if query.holder.chain != validation.lowering.chain
+                || query.holder.holder != validation.holder
+            {
+                return Err(invalid(
+                    "desired-state queries require a single pinned holder",
+                ));
+            }
+            let demand = match query.kind {
+                RouteQueryKind::SpendBucket {
+                    asset_in,
+                    asset_out,
+                    amount_in,
+                    ..
+                } => TokenDemand::simple(asset_in, asset_out, amount_in, U256::ZERO),
+                RouteQueryKind::CoverDeficit {
+                    asset_in,
+                    asset_out,
+                    amount_out,
+                } => {
+                    let ceiling = input_ceilings
+                        .get(&query.id)
+                        .copied()
+                        .filter(|value| !value.is_zero())
+                        .ok_or_else(|| {
+                            invalid("exact-output query requires a reserved input ceiling")
+                        })?;
+                    TokenDemand::cover_deficit(asset_in, asset_out, ceiling, amount_out, U256::ZERO)
+                }
+            };
+            demands.push(demand);
+        }
+        validation.route.demands = demands.into_iter().collect();
+        validation.route.netting = hpm_routing::NettingMode::FlowOnly;
+        validation.route.budget = hpm_routing::SolveBudget::DETERMINISTIC;
+        let base = validation.route.base_currency;
+        let output = self.validate_top_n_routes(validation).await?;
+        output.price_desired_queries(queries, fill, base)?;
+        Ok(output)
+    }
+}
+
+impl RouteValidationOutput {
+    fn price_desired_queries(
+        &self,
+        queries: &[hpm_execution_ir::model::RouteQuery],
+        fill: &mut RouteFillConfig,
+        base: AssetId,
+    ) -> Result<(), RuntimeError> {
+        let Some(winner) = &self.winner else {
+            return Ok(());
+        };
+        if let [query] = queries {
+            return self.price_route_fill(&self.snapshot, query.id, fill, base);
+        }
+        let selected = self
+            .validations
+            .iter()
+            .find(|v| {
+                v.status == CandidateValidationStatus::Verified
+                    && v.execution_id == Some(winner.sealed.execution_id)
+            })
+            .ok_or_else(|| invalid("winner has no measured validation record"))?;
+        let finalist = self
+            .routing
+            .finalists
+            .iter()
+            .find(|f| f.candidate_id == selected.candidate_id)
+            .ok_or_else(|| invalid("winner has no routed trades"))?;
+        let gas = &winner.simulation.report.gas_breakdown;
+        let fee = native_fee(&gas.total_native_fee_wei)?;
+        let base_fee = fee_in_asset(&self.snapshot, fee, base)?;
+        let total = finalist
+            .trades
+            .iter()
+            .map(|trade| trade.expected_gas_units.max(1))
+            .fold(0, u64::saturating_add);
+        let mut gas_remaining = gas.tx_gas_used;
+        let mut wei_remaining = fee;
+        let mut base_remaining = base_fee;
+        for (position, trade) in finalist.trades.iter().enumerate() {
+            let last = position.saturating_add(1) == finalist.trades.len();
+            let weight = U256::from(trade.expected_gas_units.max(1));
+            let divisor = U256::from(total);
+            let gas_share = if last {
+                gas_remaining
+            } else {
+                u64::try_from(prorate(U256::from(gas.tx_gas_used), weight, divisor)?)
+                    .map_err(|_| invalid("allocated execution gas overflows"))?
+            };
+            let wei_share = if last {
+                wei_remaining
+            } else {
+                prorate(fee, weight, divisor)?
+            };
+            let base_share = if last {
+                base_remaining
+            } else {
+                prorate(base_fee, weight, divisor)?
+            };
+            gas_remaining = gas_remaining.saturating_sub(gas_share);
+            wei_remaining = wei_remaining.saturating_sub(wei_share);
+            base_remaining = base_remaining.saturating_sub(base_share);
+            price_trade_queries(
+                queries,
+                fill,
+                trade,
+                gas_share,
+                base_share,
+                fee_in_asset(&self.snapshot, wei_share, trade.token_out)?,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn price_trade_queries(
+    queries: &[hpm_execution_ir::model::RouteQuery],
+    fill: &mut RouteFillConfig,
+    trade: &RoutedTrade,
+    gas: u64,
+    fee_base: U256,
+    fee_out: U256,
+) -> Result<(), RuntimeError> {
+    let mut remaining_gas = gas;
+    let mut remaining_base = fee_base;
+    let mut remaining_out = fee_out;
+    for (position, allocation) in trade.allocations.iter().enumerate() {
+        let query = queries
+            .get(allocation.demand_index)
+            .ok_or_else(|| invalid("routed allocation has no flow query"))?;
+        let last = position.saturating_add(1) == trade.allocations.len();
+        let share = allocation.external_routed_in;
+        let gas_share = if last {
+            remaining_gas
+        } else {
+            u64::try_from(prorate(U256::from(gas), share, trade.amount_in)?)
+                .map_err(|_| invalid("allocated execution gas overflows"))?
+        };
+        let base = if last {
+            remaining_base
+        } else {
+            prorate(fee_base, share, trade.amount_in)?
+        };
+        let out = if last {
+            remaining_out
+        } else {
+            prorate(fee_out, share, trade.amount_in)?
+        };
+        remaining_gas = remaining_gas.saturating_sub(gas_share);
+        remaining_base = remaining_base.saturating_sub(base);
+        remaining_out = remaining_out.saturating_sub(out);
+        let _ = fill.route_pricing.insert(
+            query.id,
+            RouteFillPricing {
+                leg_gas_units: distribute_leg_gas(&trade.legs, gas_share),
+                total_gas_units: gas_share,
+                total_fee_in_output_units: out,
+                total_fee_in_base_units: base,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn prorate(value: U256, share: U256, total: U256) -> Result<U256, RuntimeError> {
+    let result = hpm_kernel::checked_mul_div_u256(
+        *value.as_limbs(),
+        *share.as_limbs(),
+        *total.as_limbs(),
+        hpm_kernel::Rounding::Down,
+    )
+    .map_err(|_| invalid("allocated route costs overflow"))?;
+    Ok(U256::from_limbs(result))
+}
+
+fn distribute_leg_gas(legs: &[SwapLeg], gas: u64) -> Vec<u64> {
+    let total = legs
+        .iter()
+        .map(|leg| u128::from(leg.estimated_gas.max(1)))
+        .fold(0, u128::saturating_add)
+        .max(1);
+    legs.iter()
+        .map(|leg| {
+            let share = u128::from(gas).saturating_mul(u128::from(leg.estimated_gas.max(1)));
+            u64::try_from(share.checked_div(total).unwrap_or_default()).unwrap_or(u64::MAX)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{Address, B256, Bytes, U256};
+    use hpm_domain::{AssetId, Chain, ProtocolId};
+    use hpm_pool_state::{
+        PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator, PoolSnapshot,
+        PoolSnapshotHeader, UniV4PoolKey,
+    };
+    use hpm_routing::SwapLeg;
+    use hpm_sim::{CallFrame, CallFrameKind};
+
+    use super::verify_pool_frames;
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds two exact PoolKeys and their REVM frames"
+    )]
+    fn one_manager_frame_cannot_attest_another_key_or_direction() {
+        let chain = Chain::Base;
+        let manager = Address::repeat_byte(0xd1);
+        let a = Address::repeat_byte(0xd2);
+        let b = Address::repeat_byte(0xd3);
+        let capacity = PoolGraphCsr::build(
+            0,
+            &[&[], &[]],
+            [0, 1]
+                .map(|row_index| PoolLocator {
+                    protocol_tag: PoolKindTag::UniV4,
+                    flags: PoolFlags::new(PoolFlags::ACTIVE),
+                    row_index,
+                })
+                .to_vec(),
+        )
+        .expect("two pool rows");
+        let mut snapshot = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: chain.chain_id().0,
+                block_number: 1,
+                block_hash: B256::ZERO.into(),
+                parent_hash: B256::ZERO.into(),
+                state_root: B256::ZERO.into(),
+                timestamp: 1,
+            },
+            Vec::new(),
+            capacity,
+            PoolBitmaps::default(),
+        );
+        let key = |fee| UniV4PoolKey {
+            currency0: a.into(),
+            currency1: b.into(),
+            fee,
+            tick_spacing: 10,
+            hooks: Address::ZERO.into(),
+        };
+        snapshot.uni_v4.pool_keys = vec![key(100), key(300)];
+        snapshot.uni_v4.clmm.pool_ids = vec![PoolId(0), PoolId(1)];
+        let leg = |pool_id| SwapLeg {
+            pool_id: PoolId(pool_id),
+            pool_address: manager,
+            protocol_tag: PoolKindTag::UniV4,
+            protocol_id: ProtocolId::UniswapV4,
+            token_in: AssetId::erc20(chain, a),
+            token_out: AssetId::erc20(chain, b),
+            amount_in: U256::ONE,
+            expected_amount_out: U256::ONE,
+            min_amount_out: U256::ONE,
+            estimated_gas: 100_000,
+            crossed_ticks: 0,
+            split_index: 0,
+        };
+        let make_frame = |fee: u32, zero_for_one: bool| {
+            let mut input = Vec::from([0xf3, 0xcd, 0x91, 0x4c]);
+            for word in [
+                U256::from_be_slice(a.as_slice()),
+                U256::from_be_slice(b.as_slice()),
+                U256::from(fee),
+                U256::from(10),
+                U256::ZERO,
+                U256::from(u8::from(zero_for_one)),
+            ] {
+                input.extend(word.to_be_bytes::<32>());
+            }
+            CallFrame {
+                depth: 2,
+                kind: CallFrameKind::Call,
+                caller: Address::repeat_byte(0xd4),
+                target: manager,
+                bytecode_address: manager,
+                codehash: B256::repeat_byte(0xd5),
+                value: U256::ZERO,
+                gas_limit: 100_000,
+                gas_used: 50_000,
+                input: Bytes::from(input),
+                output: Bytes::new(),
+                succeeded: true,
+                committed: true,
+            }
+        };
+        let legs = [leg(0), leg(1)];
+        assert!(
+            verify_pool_frames(
+                &snapshot,
+                &legs,
+                &[make_frame(100, true), make_frame(100, true)]
+            )
+            .is_err(),
+            "two frames for the first key cannot also prove the second key"
+        );
+        assert!(
+            verify_pool_frames(
+                &snapshot,
+                &legs,
+                &[make_frame(100, true), make_frame(300, false)]
+            )
+            .is_err(),
+            "the second pool key still requires the ordered swap direction"
+        );
+        assert!(
+            verify_pool_frames(
+                &snapshot,
+                &legs,
+                &[make_frame(100, true), make_frame(300, true)]
+            )
+            .is_ok(),
+            "one committed frame per exact key and direction is sufficient"
+        );
+    }
+}

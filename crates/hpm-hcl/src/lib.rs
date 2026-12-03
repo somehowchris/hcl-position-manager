@@ -17,6 +17,7 @@ pub mod compiler;
 pub mod contracts;
 pub mod eval;
 pub mod import;
+pub mod intel;
 pub mod observe;
 pub mod parser;
 pub mod provider;
