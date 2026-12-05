@@ -1,0 +1,841 @@
+"use client";
+
+/**
+ * Live Solved Dependency Graph for `/score` (ADR-026 / Glacier Ledger Flat Swiss Schematic).
+ *
+ * - Full-width open hairline band below Editor + Results (zero boxed cards, zero drop shadows).
+ * - Renders chain swimlanes, wave columns, corner-tick SVG atomic bundle brackets,
+ *   async bridge diamond checkpoints, CVD+ distinct dash patterns & terminal markers.
+ * - Dimmed last-valid-graph Saffron strip with "Jump to error" on mid-keystroke syntax error.
+ * - Bidirectional sync: editor caret highlights node + traces upstream/downstream edges;
+ *   clicking or pressing Enter on a node jumps the CodeMirror caret to its declaration line.
+ * - Uses `role="group"` + `aria-pressed` for Graph/List switcher (never a second `role="tablist"`).
+ */
+
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { usePreferences } from "@/components/providers/PreferencesProvider";
+import { StatusGlyph } from "@/components/glacier/StatusGlyph";
+import type { StatusGlyphState } from "@/lib/domain/glyphForState";
+import { formatInteger } from "@/lib/format/amount";
+import { useRailViewport } from "@/lib/rail-viewport/useRailViewport";
+import type {
+  LiveGraphDto,
+  LiveGraphEdgeKind,
+  LiveGraphNodeDto,
+  LspEngineMode,
+} from "../lsp/types";
+import {
+  computeGraphLayout,
+  computeNodeRelations,
+  formatCategoryCode,
+  formatChainDisplayName,
+} from "./graphLayout";
+import "./score-graph.css";
+
+export interface LiveDependencyGraphProps {
+  readonly graph: LiveGraphDto | null;
+  readonly engineMode: LspEngineMode;
+  readonly activeNodeId: string | null;
+  readonly isStale: boolean;
+  readonly staleErrorLine: number | null;
+  readonly staleErrorCol: number | null;
+  readonly onSelectNode: (node: LiveGraphNodeDto) => void;
+  readonly onJumpToError?: (line: number, col: number) => void;
+  /** Optional initial view mode override (useful for unit tests). */
+  readonly initialViewMode?: "graph" | "list";
+}
+
+function glyphForNode(node: LiveGraphNodeDto): StatusGlyphState {
+  if (node.diagnostic_severity === "error" || node.state === "failed") return "failed";
+  if (node.diagnostic_severity === "warning" || node.state === "blocked") return "caution";
+  if (node.category === "bridge") return "bridge-pending";
+  if (node.state === "optimized_away") return "skipped";
+  if (node.category === "position") return "succeeded";
+  if (node.category === "read") return "queued";
+  if (node.bundle_id !== null) return "atomic-bundle";
+  return "queued";
+}
+
+const NODE_LABEL_CALL_RE = /^(.+?)\s+\(([^)]+)\)$/;
+
+/**
+ * Splits a Rust-formatted action label like `"wrap_eth_deposit_weth (weth_base::deposit)"`
+ * into a clean primary title and optional `contract::method` detail so nodes never truncate
+ * mid-parenthetical.
+ */
+export function splitNodeLabel(label: string): {
+  readonly title: string;
+  readonly callDetail: string | null;
+} {
+  const match = NODE_LABEL_CALL_RE.exec(label.trim());
+  if (!match || !match[1] || !match[2]) {
+    return { title: label, callDetail: null };
+  }
+  return { title: match[1].trim(), callDetail: match[2].trim() };
+}
+
+function markerIdForEdge(prefix: string, kind: LiveGraphEdgeKind): string {
+  switch (kind) {
+    case "position_parent":
+      return `url(#${prefix}-diamond)`;
+    case "guard":
+      return `url(#${prefix}-bar)`;
+    case "order":
+      return `url(#${prefix}-chevron)`;
+    case "asset_flow":
+    case "data_flow":
+    case "async_bridge":
+      return `url(#${prefix}-arrow)`;
+  }
+}
+
+export function LiveDependencyGraph({
+  graph,
+  engineMode,
+  activeNodeId,
+  isStale,
+  staleErrorLine,
+  staleErrorCol,
+  onSelectNode,
+  onJumpToError,
+  initialViewMode,
+}: LiveDependencyGraphProps) {
+  const { locale, t } = usePreferences();
+  const markerPrefix = useId().replace(/:/g, "");
+  const [viewMode, setViewMode] = useState<"graph" | "list">(initialViewMode ?? "graph");
+  const userToggledModeRef = useRef(false);
+  const [selectedId, setSelectedId] = useState<string | null>(activeNodeId);
+  const [focusedIndex, setFocusedIndex] = useState(0);
+  const nodeRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const lastFittedShapeRef = useRef<string | null>(null);
+
+  // Sync external caret-driven active node into local selection
+  useEffect(() => {
+    if (activeNodeId !== null) {
+      setSelectedId(activeNodeId);
+    }
+  }, [activeNodeId]);
+
+  // Default to compact List view on < 48rem (mobile phones) unless operator toggled manually
+  useEffect(() => {
+    if (initialViewMode) return undefined;
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return undefined;
+    const mq = window.matchMedia("(max-width: 47.99rem)");
+    const apply = () => {
+      if (!userToggledModeRef.current) {
+        setViewMode(mq.matches ? "list" : "graph");
+      }
+    };
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [initialViewMode]);
+
+  const layout = useMemo(
+    () => (graph ? computeGraphLayout(graph) : null),
+    [graph],
+  );
+
+  const effectiveSelectedId = useMemo(() => {
+    if (!graph || graph.nodes.length === 0) return null;
+    if (selectedId && graph.nodes.some((n) => n.id === selectedId)) return selectedId;
+    if (activeNodeId && graph.nodes.some((n) => n.id === activeNodeId)) return activeNodeId;
+    return null;
+  }, [graph, selectedId, activeNodeId]);
+
+  const relations = useMemo(
+    () => (graph ? computeNodeRelations(graph, effectiveSelectedId) : null),
+    [graph, effectiveSelectedId],
+  );
+
+  const viewport = useRailViewport({
+    initial: { x: 0, y: 6, zoom: 1 },
+    minZoom: 0.45,
+    maxZoom: 1.8,
+  });
+
+  const { fitBounds, revealBounds, reset } = viewport;
+
+  // Auto-fit when graph topology (lanes/waves) changes and exceeds stage bounds; otherwise flush-left 100%
+  useEffect(() => {
+    if (!layout || layout.nodes.length === 0 || viewMode !== "graph") return;
+    const shapeKey = `${layout.lanes.length}x${layout.waves.length}`;
+    if (lastFittedShapeRef.current !== shapeKey) {
+      lastFittedShapeRef.current = shapeKey;
+      const el = viewport.containerRef.current;
+      const cw = el?.clientWidth ?? 960;
+      const ch = el?.clientHeight ?? 236;
+      if (layout.worldWidth > cw - 8 || layout.worldHeight > ch - 8) {
+        fitBounds(
+          { minX: 0, minY: 0, maxX: layout.worldWidth, maxY: layout.worldHeight },
+          12,
+        );
+      } else {
+        reset();
+      }
+    }
+  }, [layout, viewMode, fitBounds, reset, viewport.containerRef]);
+
+  useEffect(() => {
+    if (!layout || !effectiveSelectedId || viewMode !== "graph") return;
+    const pn = layout.nodes.find((n) => n.node.id === effectiveSelectedId);
+    if (!pn) return;
+    const idx = layout.nodes.indexOf(pn);
+    if (idx >= 0) setFocusedIndex(idx);
+    revealBounds(
+      { minX: pn.x - 16, minY: pn.y - 16, maxX: pn.x + pn.width + 16, maxY: pn.y + pn.height + 16 },
+      24,
+    );
+  }, [effectiveSelectedId, layout, viewMode, revealBounds]);
+
+  const handleFit = useCallback(() => {
+    if (!layout || layout.nodes.length === 0) return;
+    const el = viewport.containerRef.current;
+    const cw = el?.clientWidth ?? 960;
+    const ch = el?.clientHeight ?? 224;
+    if (layout.worldWidth > cw - 8 || layout.worldHeight > ch - 8) {
+      fitBounds(
+        { minX: 0, minY: 0, maxX: layout.worldWidth, maxY: layout.worldHeight },
+        12,
+      );
+    } else {
+      reset();
+    }
+  }, [layout, fitBounds, reset, viewport.containerRef]);
+
+  const handleActivateNode = useCallback(
+    (node: LiveGraphNodeDto, index: number) => {
+      setSelectedId(node.id);
+      setFocusedIndex(index);
+      onSelectNode(node);
+    },
+    [onSelectNode],
+  );
+
+  const handleNodeKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+      if (!layout || layout.nodes.length === 0) return;
+      const total = layout.nodes.length;
+      let nextIdx: number | null = null;
+
+      switch (event.key) {
+        case "ArrowRight":
+        case "ArrowDown":
+          nextIdx = (index + 1) % total;
+          break;
+        case "ArrowLeft":
+        case "ArrowUp":
+          nextIdx = (index - 1 + total) % total;
+          break;
+        case "Home":
+          nextIdx = 0;
+          break;
+        case "End":
+          nextIdx = total - 1;
+          break;
+        default:
+          return;
+      }
+
+      event.preventDefault();
+      setFocusedIndex(nextIdx);
+      const nextNode = layout.nodes[nextIdx];
+      if (nextNode) {
+        setSelectedId(nextNode.node.id);
+      }
+      nodeRefs.current[nextIdx]?.focus();
+    },
+    [layout],
+  );
+
+  const nodeCount = graph?.summary.node_count ?? 0;
+  const waveCount = graph?.summary.wave_count ?? 0;
+  const bundleCount = graph?.summary.bundle_count ?? 0;
+  const chainCount = graph?.summary.chains.length ?? 0;
+
+  const modeLabel =
+    graph?.mode === "solved"
+      ? t("score.graph.modeSolved")
+      : graph?.mode === "ast_fallback"
+        ? t("score.graph.modeAst")
+        : t("score.graph.modeEmpty");
+
+  const engineLabel =
+    engineMode === "wasm"
+      ? t("score.lsp.engineWasm")
+      : engineMode === "fallback"
+        ? t("score.lsp.engineFallback")
+        : t("score.lsp.engineLoading");
+
+  return (
+    <section
+      aria-labelledby="score-graph-title"
+      data-testid="score-live-graph-section"
+      data-engine-mode={engineMode}
+      data-graph-mode={graph?.mode ?? "empty"}
+      data-stale-graph={isStale ? "true" : "false"}
+      className="score-graph-section"
+    >
+      <div className="score-graph-header">
+        <div className="score-graph-title-group">
+          <h2 id="score-graph-title" className="score-section-title">
+            {t("score.graph.title")}
+          </h2>
+          <span className="score-graph-meta type-caption">
+            <span
+              data-testid="score-graph-mode-label"
+              className="score-graph-meta-item score-graph-mode-tag"
+            >
+              {modeLabel}
+            </span>
+            <span data-testid="score-lsp-engine-label" className="score-graph-meta-item">
+              {engineLabel}
+            </span>
+            {nodeCount > 0 && (
+              <>
+                <span className="score-graph-meta-item" data-ui-number="true">
+                  {formatInteger(nodeCount, locale)}{" "}
+                  {t(nodeCount === 1 ? "score.graph.nodeSingular" : "score.graph.nodes")}
+                </span>
+                <span className="score-graph-meta-item" data-ui-number="true">
+                  {formatInteger(waveCount, locale)}{" "}
+                  {t(waveCount === 1 ? "score.graph.waveSingular" : "score.waves")}
+                </span>
+                <span className="score-graph-meta-item" data-ui-number="true">
+                  {formatInteger(bundleCount, locale)}{" "}
+                  {t(bundleCount === 1 ? "score.graph.bundleSingular" : "score.graph.bundlesShort")}
+                </span>
+                <span className="score-graph-meta-item" data-ui-number="true">
+                  {formatInteger(chainCount, locale)}{" "}
+                  {t(chainCount === 1 ? "score.graph.chainSingular" : "score.graph.chains")}
+                </span>
+              </>
+            )}
+          </span>
+        </div>
+
+        <div className="score-graph-controls">
+          <div
+            role="group"
+            aria-label={t("score.graph.viewModeLabel")}
+            className="score-graph-mode-switch"
+          >
+            <button
+              type="button"
+              data-testid="score-graph-view-graph"
+              aria-pressed={viewMode === "graph"}
+              onClick={() => {
+                userToggledModeRef.current = true;
+                setViewMode("graph");
+              }}
+              className="firn-toggle type-caption"
+              data-text={t("score.graph.viewGraph")}
+            >
+              {t("score.graph.viewGraph")}
+            </button>
+            <button
+              type="button"
+              data-testid="score-graph-view-list"
+              aria-pressed={viewMode === "list"}
+              onClick={() => {
+                userToggledModeRef.current = true;
+                setViewMode("list");
+              }}
+              className="firn-toggle type-caption"
+              data-text={t("score.graph.viewList")}
+            >
+              {t("score.graph.viewList")}
+            </button>
+          </div>
+
+          {viewMode === "graph" && nodeCount > 0 && (
+            <div
+              role="group"
+              aria-label={t("score.graph.cameraControlsAria")}
+              className="score-graph-camera"
+            >
+              <button
+                type="button"
+                onClick={viewport.zoomOut}
+                aria-label={t("score.graph.zoomOut")}
+                className="firn-ghost-btn score-graph-cam-btn type-caption"
+              >
+                −
+              </button>
+              <span
+                className="score-graph-zoom-readout type-hash"
+                data-ui-number="true"
+                aria-live="off"
+              >
+                {viewport.zoomPercent}%
+              </span>
+              <button
+                type="button"
+                onClick={viewport.zoomIn}
+                aria-label={t("score.graph.zoomIn")}
+                className="firn-ghost-btn score-graph-cam-btn type-caption"
+              >
+                +
+              </button>
+              <button
+                type="button"
+                onClick={handleFit}
+                className="firn-ghost-btn score-graph-cam-btn type-caption"
+              >
+                {t("score.graph.fitView")}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {isStale && staleErrorLine !== null && (
+        <div
+          role="status"
+          data-testid="score-graph-stale-banner"
+          className="score-graph-stale-banner"
+        >
+          <span className="score-graph-stale-text type-body-sm">
+            <StatusGlyph state="caution" size={14} decorative />
+            <span>
+              {t("score.graph.stalePrefix")}{" "}
+              <span data-ui-number="true">{formatInteger(staleErrorLine, locale)}</span>{" "}
+              {t("score.graph.staleSuffix")}
+            </span>
+          </span>
+          {onJumpToError && (
+            <button
+              type="button"
+              data-testid="score-graph-jump-error-btn"
+              onClick={() => onJumpToError(staleErrorLine, staleErrorCol ?? 1)}
+              className="firn-ghost-btn score-graph-jump-btn type-caption"
+            >
+              {t("score.graph.jumpToError")}
+            </button>
+          )}
+        </div>
+      )}
+
+      {!graph || !layout || layout.nodes.length === 0 ? (
+        <div data-testid="score-graph-empty" className="score-graph-empty type-body-sm">
+          <StatusGlyph state="queued" size={14} decorative />
+          <span>{t("score.graph.empty")}</span>
+        </div>
+      ) : viewMode === "list" ? (
+        <div
+          data-testid="score-graph-list"
+          data-stale-graph={isStale ? "true" : "false"}
+          className="score-graph-list-wrap"
+        >
+          <ul
+            aria-label={t("score.graph.listAria")}
+            className="score-graph-list divide-y divide-rule"
+          >
+            {layout.nodes.map((pn, index) => {
+              const { node } = pn;
+              const relation = relations?.nodeRelations.get(node.id) ?? "remote";
+              const isSelected = relation === "selected";
+              const { title, callDetail } = splitNodeLabel(node.label);
+              const flowDetail = node.inputs[0] ?? node.outputs[0] ?? null;
+              const listSubtitle = [callDetail, flowDetail].filter(Boolean).join(" · ");
+              return (
+                <li key={node.id} className="score-graph-list-item">
+                  <button
+                    type="button"
+                    ref={(el) => {
+                      nodeRefs.current[index] = el;
+                    }}
+                    data-testid={`score-graph-node-${node.id}`}
+                    data-node-id={node.id}
+                    data-relation={relation}
+                    data-category={node.category}
+                    aria-current={isSelected ? "true" : undefined}
+                    tabIndex={index === focusedIndex ? 0 : -1}
+                    onKeyDown={(ev) => handleNodeKeyDown(ev, index)}
+                    onClick={() => handleActivateNode(node, index)}
+                    className="score-graph-list-btn"
+                  >
+                    <span className="score-graph-list-main">
+                      <StatusGlyph state={glyphForNode(node)} size={14} decorative />
+                      <span className="score-graph-cat-tag type-hash">
+                        {formatCategoryCode(node.category)}
+                      </span>
+                      <span className="score-graph-node-label type-body-sm" title={node.label}>
+                        {title}
+                      </span>
+                      {listSubtitle && (
+                        <span className="score-graph-node-sub type-caption" title={listSubtitle}>
+                          {listSubtitle}
+                        </span>
+                      )}
+                    </span>
+                    <span className="score-graph-list-meta type-caption">
+                      <span>{formatChainDisplayName(node.chain)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span data-ui-number="true">
+                        {t("rails.wave")} {formatInteger(node.wave, locale)}
+                      </span>
+                      {node.bundle_id !== null && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="type-hash" data-ui-number="true">
+                            B{node.bundle_id}
+                          </span>
+                        </>
+                      )}
+                      {node.diagnostic_count > 0 && (
+                        <span
+                          className={`score-graph-diag-pill type-hash ${
+                            node.diagnostic_severity === "error"
+                              ? "score-graph-diag-pill-error"
+                              : "score-graph-diag-pill-warn"
+                          }`}
+                          data-ui-number="true"
+                        >
+                          {formatInteger(node.diagnostic_count, locale)}{" "}
+                          {node.diagnostic_severity === "error"
+                            ? t("score.graph.errShort")
+                            : t("score.graph.warnShort")}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : (
+        <div
+          ref={viewport.containerRef}
+          data-testid="score-graph-canvas"
+          data-stale-graph={isStale ? "true" : "false"}
+          data-dragging={viewport.isDragging ? "true" : "false"}
+          role="region"
+          aria-label={t("score.graph.canvasAria")}
+          tabIndex={0}
+          className="score-graph-stage"
+          {...viewport.bindContainer}
+        >
+          <div
+            className="score-graph-world"
+            style={{
+              minWidth: "100%",
+              width: `${layout.worldWidth}px`,
+              height: `${layout.worldHeight}px`,
+              transform: viewport.transform,
+            }}
+          >
+            {/* 1. Chain Swimlanes */}
+            {layout.lanes.map((lane) => (
+              <div
+                key={lane.chain}
+                data-testid={`score-graph-lane-${lane.chain}`}
+                data-parity={lane.index % 2 === 0 ? "even" : "odd"}
+                className="score-graph-lane"
+                style={{
+                  top: `${lane.y}px`,
+                  height: `${lane.height}px`,
+                  width: "100%",
+                }}
+              >
+                <span className="score-graph-lane-label type-caption">{lane.displayName}</span>
+              </div>
+            ))}
+
+            {/* 2. Wave Column Headers & Hairlines */}
+            {layout.waves.map((wave) => (
+              <div
+                key={wave.wave}
+                data-testid={`score-graph-wave-${wave.wave}`}
+                className="score-graph-wave-col"
+                style={{
+                  left: `${wave.x}px`,
+                  width: `${wave.width}px`,
+                  height: `${layout.worldHeight}px`,
+                }}
+              >
+                <span className="score-graph-wave-label type-hash" data-ui-number="true">
+                  {t("rails.wave")} {formatInteger(wave.wave, locale)}
+                </span>
+              </div>
+            ))}
+
+            {/* 3. SVG Layer: Atomic Bundle Corner Ticks + CVD+ Directed Edges */}
+            <svg
+              aria-hidden="true"
+              className="score-graph-svg"
+              width={layout.worldWidth}
+              height={layout.worldHeight}
+              viewBox={`0 0 ${layout.worldWidth} ${layout.worldHeight}`}
+            >
+              <defs>
+                <marker
+                  id={`${markerPrefix}-arrow`}
+                  viewBox="0 0 10 10"
+                  refX="8.5"
+                  refY="5"
+                  markerWidth="6.5"
+                  markerHeight="6.5"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 1 1.5 L 9 5 L 1 8.5 Z" fill="currentColor" />
+                </marker>
+                <marker
+                  id={`${markerPrefix}-diamond`}
+                  viewBox="0 0 12 12"
+                  refX="10"
+                  refY="6"
+                  markerWidth="7"
+                  markerHeight="7"
+                  orient="auto"
+                >
+                  <polygon
+                    points="6,1.5 10.5,6 6,10.5 1.5,6"
+                    fill="var(--sheet)"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                  />
+                </marker>
+                <marker
+                  id={`${markerPrefix}-bar`}
+                  viewBox="0 0 8 12"
+                  refX="6"
+                  refY="6"
+                  markerWidth="6"
+                  markerHeight="8"
+                  orient="auto"
+                >
+                  <line
+                    x1="6"
+                    y1="1.5"
+                    x2="6"
+                    y2="10.5"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                  />
+                </marker>
+                <marker
+                  id={`${markerPrefix}-chevron`}
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto"
+                >
+                  <path
+                    d="M 2 1.8 L 8 5 L 2 8.2"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </marker>
+              </defs>
+
+              {/* Corner-tick SVG atomic bundle brackets */}
+              {layout.bundles.map((pb) => {
+                const tick = 9;
+                const x1 = pb.x;
+                const y1 = pb.y;
+                const x2 = pb.x + pb.width;
+                const y2 = pb.y + pb.height;
+                const isBundleSelected =
+                  effectiveSelectedId !== null &&
+                  pb.bundle.node_ids.includes(effectiveSelectedId);
+                return (
+                  <g
+                    key={pb.bundle.bundle_id}
+                    data-testid={`score-graph-bundle-${pb.bundle.bundle_id}`}
+                    data-selected={isBundleSelected ? "true" : "false"}
+                    className="score-graph-bundle"
+                  >
+                    <path
+                      d={[
+                        `M ${x1} ${y1 + tick} V ${y1} H ${x1 + tick}`,
+                        `M ${x2 - tick} ${y1} H ${x2} V ${y1 + tick}`,
+                        `M ${x1} ${y2 - tick} V ${y2} H ${x1 + tick}`,
+                        `M ${x2 - tick} ${y2} H ${x2} V ${y2 - tick}`,
+                      ].join(" ")}
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.25"
+                    />
+                    <text
+                      x={x1 + tick + 5}
+                      y={y1 + 4}
+                      className="score-graph-bundle-caption"
+                    >
+                      B{pb.bundle.bundle_id} · {pb.bundle.target}
+                    </text>
+                  </g>
+                );
+              })}
+
+              {/* CVD+ Separable Edges */}
+              {layout.edges.map((re) => {
+                const edgeRel = relations?.edgeRelations.get(re.edge.id) ?? "context";
+                return (
+                  <g
+                    key={re.edge.id}
+                    data-edge-kind={re.edge.kind}
+                    data-relation={edgeRel}
+                    className="score-graph-edge"
+                  >
+                    <path
+                      d={re.path}
+                      fill="none"
+                      stroke="currentColor"
+                      markerEnd={markerIdForEdge(markerPrefix, re.edge.kind)}
+                      className="score-graph-edge-path"
+                    />
+                    {re.edge.label &&
+                      !(re.edge.kind === "async_bridge" && layout.boundaries.length > 0) && (
+                        <text
+                          x={re.labelX}
+                          y={re.labelY}
+                          textAnchor="middle"
+                          className="score-graph-edge-label"
+                        >
+                          {re.edge.label}
+                        </text>
+                      )}
+                  </g>
+                );
+              })}
+            </svg>
+
+            {/* 4. Async Bridge Diamond Checkpoints */}
+            {layout.boundaries.map((pb) => (
+              <div
+                key={pb.boundary.boundary_id}
+                data-testid={`score-graph-boundary-${pb.boundary.boundary_id}`}
+                className="score-graph-boundary"
+                style={{ left: `${pb.x}px`, top: `${pb.y}px` }}
+              >
+                <StatusGlyph state="bridge-pending" size={14} decorative />
+                <span className="score-graph-boundary-text type-hash">
+                  {pb.boundary.bridge_protocol}
+                  {pb.boundary.eta_p50_secs > 0 ? ` ~${pb.boundary.eta_p50_secs}s` : ""}
+                </span>
+              </div>
+            ))}
+
+            {/* 5. Interactive Roving-Tabindex Graph Nodes */}
+            {layout.nodes.map((pn, index) => {
+              const { node } = pn;
+              const relation = relations?.nodeRelations.get(node.id) ?? "remote";
+              const isSelected = relation === "selected";
+              const { title, callDetail } = splitNodeLabel(node.label);
+              const flowPart = node.inputs[0] ?? node.outputs[0] ?? null;
+              const flowSummary =
+                [callDetail, flowPart].filter(Boolean).join(" · ") ||
+                node.protocol ||
+                node.stage;
+
+              return (
+                <button
+                  key={node.id}
+                  type="button"
+                  ref={(el) => {
+                    nodeRefs.current[index] = el;
+                  }}
+                  data-testid={`score-graph-node-${node.id}`}
+                  data-node-id={node.id}
+                  data-relation={relation}
+                  data-category={node.category}
+                  data-diag={node.diagnostic_severity ?? undefined}
+                  aria-current={isSelected ? "true" : undefined}
+                  tabIndex={index === focusedIndex ? 0 : -1}
+                  onKeyDown={(ev) => handleNodeKeyDown(ev, index)}
+                  onClick={() => handleActivateNode(node, index)}
+                  className="score-graph-node"
+                  style={{
+                    left: `${pn.x}px`,
+                    top: `${pn.y}px`,
+                    width: `${pn.width}px`,
+                    height: `${pn.height}px`,
+                  }}
+                >
+                  <span className="score-graph-node-top">
+                    <span className="score-graph-node-kind">
+                      <StatusGlyph state={glyphForNode(node)} size={14} decorative />
+                      <span className="score-graph-cat-tag type-hash">
+                        {formatCategoryCode(node.category)}
+                      </span>
+                    </span>
+                    <span className="score-graph-node-badges">
+                      {node.diagnostic_count > 0 && (
+                        <span
+                          className={`score-graph-diag-pill type-hash ${
+                            node.diagnostic_severity === "error"
+                              ? "score-graph-diag-pill-error"
+                              : "score-graph-diag-pill-warn"
+                          }`}
+                          data-ui-number="true"
+                        >
+                          {formatInteger(node.diagnostic_count, locale)}{" "}
+                          {node.diagnostic_severity === "error"
+                            ? t("score.graph.errShort")
+                            : t("score.graph.warnShort")}
+                        </span>
+                      )}
+                      {node.span && (
+                        <span className="score-graph-line-tag type-hash" data-ui-number="true">
+                          L{node.span.line}
+                        </span>
+                      )}
+                    </span>
+                  </span>
+                  <span className="score-graph-node-label type-body-sm" title={node.label}>
+                    {title}
+                  </span>
+                  <span className="score-graph-node-sub type-caption" title={flowSummary}>
+                    {flowSummary}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {nodeCount > 0 && (
+        <div className="score-graph-legend type-caption" aria-label={t("score.graph.legendAria")}>
+          <span className="score-graph-legend-item">
+            <svg width="24" height="10" viewBox="0 0 24 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="18" y2="5" stroke="currentColor" strokeWidth="2" />
+              <polygon points="17,2 23,5 17,8" fill="currentColor" />
+            </svg>
+            <span>{t("score.graph.legendFlow")}</span>
+          </span>
+          <span className="score-graph-legend-item score-graph-legend-parent">
+            <svg width="24" height="10" viewBox="0 0 24 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="15" y2="5" stroke="currentColor" strokeWidth="1.8" strokeDasharray="6 3" />
+              <polygon points="19,1.5 23,5 19,8.5 15,5" fill="var(--sheet)" stroke="currentColor" strokeWidth="1.4" />
+            </svg>
+            <span>{t("score.graph.legendParent")}</span>
+          </span>
+          <span className="score-graph-legend-item score-graph-legend-bridge">
+            <svg width="24" height="10" viewBox="0 0 24 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="18" y2="5" stroke="currentColor" strokeWidth="1.8" strokeDasharray="4 3" />
+              <polygon points="17,2 23,5 17,8" fill="currentColor" />
+            </svg>
+            <span>{t("score.graph.legendBridge")}</span>
+          </span>
+          <span className="score-graph-legend-item score-graph-legend-guard">
+            <svg width="24" height="10" viewBox="0 0 24 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="19" y2="5" stroke="currentColor" strokeWidth="1.8" strokeDasharray="5 2 2 2" />
+              <line x1="20" y1="1.5" x2="20" y2="8.5" stroke="currentColor" strokeWidth="2" />
+            </svg>
+            <span>{t("score.graph.legendGuard")}</span>
+          </span>
+          <span className="score-graph-legend-hint">{t("score.graph.syncHint")}</span>
+        </div>
+      )}
+    </section>
+  );
+}

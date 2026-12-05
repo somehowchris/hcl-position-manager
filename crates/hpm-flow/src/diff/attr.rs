@@ -313,11 +313,18 @@ fn filter_followed_by_unavailable<'a>(
     followed_by: &'a BTreeMap<TransitionKey, Vec<AttrName>>,
     unavailable: &BTreeMap<&'a AttrName, bool>,
 ) {
+    let update_deps: BTreeMap<&'a AttrName, &'a [AttrName]> = followed_by
+        .iter()
+        .filter_map(|(key, deps)| match key {
+            TransitionKey::Update(name) => Some((name, deps.as_slice())),
+            _ => None,
+        })
+        .collect();
     let changes = core::mem::take(&mut outcome.changes);
     let mut kept = Vec::with_capacity(changes.len());
     for change in changes {
         if let Some((dependency, code_pin)) =
-            followed_by_unavailable(&change.transition, followed_by, unavailable)
+            followed_by_unavailable(&change.transition, followed_by, &update_deps, unavailable)
         {
             let blocked_attr = match change.reason {
                 ChangeReason::Drift { attr } | ChangeReason::Replace { attr } => attr,
@@ -345,6 +352,7 @@ fn filter_followed_by_unavailable<'a>(
 fn followed_by_unavailable<'a>(
     transition: &TransitionKey,
     followed_by: &'a BTreeMap<TransitionKey, Vec<AttrName>>,
+    update_deps: &BTreeMap<&'a AttrName, &'a [AttrName]>,
     unavailable: &BTreeMap<&'a AttrName, bool>,
 ) -> Option<(&'a AttrName, bool)> {
     let mut visited: BTreeSet<&'a AttrName> = BTreeSet::new();
@@ -362,10 +370,7 @@ fn followed_by_unavailable<'a>(
             }
             first_unobserved.get_or_insert(dep);
         }
-        if let Some((_, next_deps)) = followed_by
-            .iter()
-            .find(|(key, _)| matches!(key, TransitionKey::Update(name) if name == dep))
-        {
+        if let Some(&next_deps) = update_deps.get(dep) {
             stack.extend(next_deps.iter());
         }
     }

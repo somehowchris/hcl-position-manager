@@ -1818,6 +1818,7 @@ async fn live_fork_simulation_with_verified_guard_enables_execute_session_isolat
                     "transactions": [],
                     "uncles": []
                 }),
+                "eth_maxPriorityFeePerGas" => serde_json::json!("0x989680"),
                 "eth_getTransactionCount" => {
                     let addr = req_v["params"][0]
                         .as_str()
@@ -1882,6 +1883,9 @@ async fn live_fork_simulation_with_verified_guard_enables_execute_session_isolat
                     {
                         let out =
                             mock_multicall3_aggregate3_with_calldata(&raw, |_target, inner| {
+                                if let Some(output) = mock_pinned_op_stack_fee(inner) {
+                                    return (true, output);
+                                }
                                 if inner.len() >= 36 && inner[..4] == [0xb3, 0x59, 0x6f, 0x07] {
                                     let token_hex = format!("0x{}", hex::encode(&inner[16..36]));
                                     if token_hex.eq_ignore_ascii_case(&weth_addr_lower) {
@@ -2934,6 +2938,7 @@ async fn per_caller_scoped_session_isolates_plans_executions_reviews_and_sse_eve
                     "transactions": [],
                     "uncles": []
                 }),
+                "eth_maxPriorityFeePerGas" => serde_json::json!("0x989680"),
                 "eth_getTransactionCount" => {
                     let addr = req_v["params"][0]
                         .as_str()
@@ -2992,6 +2997,9 @@ async fn per_caller_scoped_session_isolates_plans_executions_reviews_and_sse_eve
                         && raw[..4] == [0x82, 0xad, 0x56, 0xcb]
                     {
                         let out = mock_multicall3_aggregate3_with_calldata(&raw, |_t, inner| {
+                            if let Some(output) = mock_pinned_op_stack_fee(inner) {
+                                return (true, output);
+                            }
                             if inner.len() >= 36 && inner[..4] == [0xb3, 0x59, 0x6f, 0x07] {
                                 let tok = format!("0x{}", hex::encode(&inner[16..36]));
                                 if tok.eq_ignore_ascii_case(&weth_addr_lower) {
@@ -3233,6 +3241,23 @@ where
         };
         handler(target, sel)
     })
+}
+
+fn mock_pinned_op_stack_fee(calldata: &[u8]) -> Option<[u8; 32]> {
+    let fee = [
+        ("l1BaseFee()", 2_000_000_000_u64),
+        ("blobBaseFee()", 1_000_000),
+        ("baseFeeScalar()", 2_269),
+        ("blobBaseFeeScalar()", 1_055_762),
+        ("isFjord()", 1),
+        ("operatorFeeScalar()", 2),
+        ("operatorFeeConstant()", 1_000),
+    ]
+    .into_iter()
+    .find_map(|(signature, fee)| {
+        (calldata == hpm_lowering::swap_batch::selector_of(signature)).then_some(fee)
+    })?;
+    Some(U256::from(fee).to_be_bytes())
 }
 
 fn mock_multicall3_aggregate3_with_calldata<F>(calldata: &[u8], mut handler: F) -> Vec<u8>
@@ -4753,6 +4778,138 @@ async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricate
     assert_eq!(cg_d.total_liabilities_base, "0");
     assert_eq!(cg_d.net_mark_base, "500");
     assert!(snap_d.total_dual_valuation.joint_realizable_base.is_none());
+}
+
+#[tokio::test]
+async fn cached_compile_options_share_arc_virtual_modules_unfiltered_positions_and_direct_execute_custody()
+ {
+    use std::collections::BTreeMap;
+
+    use axum::extract::State;
+    use axum::response::IntoResponse as _;
+    use bytes::Bytes;
+    use hpm_hcl::CompileMode;
+
+    let state = build_test_state(test_api_config());
+
+    // 1. #41: Cached base CompileOptions & per-request bound CompileOptions MUST share the exact
+    //    same `Arc<BTreeMap<String, String>>` via O(1) `Arc::clone` (zero module copies!).
+    let check_opts = state.base_compile_options(CompileMode::Check);
+    let plan_opts = state.base_compile_options(CompileMode::Plan);
+    let mut bindings = BTreeMap::new();
+    let _ = bindings.insert(String::from("amount"), String::from("1000"));
+    let bound_opts = state.compile_options_with_bindings(CompileMode::Plan, bindings);
+
+    let check_shared = check_opts
+        .shared_virtual_modules
+        .as_ref()
+        .expect("check shared_virtual_modules");
+    let plan_shared = plan_opts
+        .shared_virtual_modules
+        .as_ref()
+        .expect("plan shared_virtual_modules");
+    let bound_shared = bound_opts
+        .shared_virtual_modules
+        .as_ref()
+        .expect("bound shared_virtual_modules");
+    assert!(
+        check_opts.modules.is_empty()
+            && plan_opts.modules.is_empty()
+            && bound_opts.modules.is_empty(),
+        "per-request virtual modules map must remain empty; corpus must live in Arc-shared map"
+    );
+    assert!(
+        Arc::ptr_eq(check_shared, plan_shared),
+        "Check and Plan base CompileOptions must share identical Arc module corpus"
+    );
+    assert!(
+        Arc::ptr_eq(check_shared, bound_shared),
+        "compile_options_with_bindings must share identical Arc module corpus"
+    );
+
+    // 2. #49: Unfiltered GET /v1/positions zero-copy path preserves full snapshot & claim_graph.
+    let base_usdc = default_base_usdc();
+    let mut snapshot = empty_portfolio_snapshot(SYNTH_WALLET, base_usdc, 1_795_876_200_000);
+    snapshot.positions = vec![make_test_position(
+        "base-aave",
+        "base",
+        "aave_v3",
+        "1000",
+        "980",
+    )];
+    snapshot.claim_graph = Some(hpm_api::dto::ClaimGraphSummaryDto {
+        base_currency: format!("{base_usdc}"),
+        held_root_count: 1,
+        excluded_look_through_count: 0,
+        gross_mark_base: String::from("1000"),
+        gross_realizable_base: String::from("980"),
+        total_liabilities_base: String::from("250"),
+        net_mark_base: String::from("750"),
+        net_realizable_base: String::from("730"),
+        capacity_haircut_base: String::from("0"),
+    });
+    let expected_snapshot = snapshot.clone();
+    state.set_portfolio(snapshot);
+
+    let app = build_router(state.share());
+    let unfiltered_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unfiltered_resp.status(), StatusCode::OK);
+    let actual_snapshot: PortfolioSnapshotDto =
+        serde_json::from_slice(&read_body_bytes(unfiltered_resp).await).unwrap();
+    assert_eq!(actual_snapshot, expected_snapshot);
+
+    // 3. #49: Streaming ZeroCustodyScanner rejects Unicode-escaped keys & array-nested secrets
+    //    through router middleware AND when post_execute is invoked directly without middleware!
+    for raw_payload in [
+        r#"{"source":"workspace \"x\" { schema_version = \"1.0.0\" }","private\u005fkey":"0xdead"}"#,
+        r#"{"source":"workspace \"x\" { schema_version = \"1.0.0\" }","items":[{"nested":[{"Wallet_Secret":"s"}]}]}"#,
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/compile")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                    .body(Body::from(raw_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let prob: ProblemDetailsDto = serde_json::from_slice(&read_body_bytes(resp).await).unwrap();
+        assert_eq!(prob.code, "HPM-CUSTODY-REJECTED");
+    }
+
+    // Direct handler call without middleware (`custody_verified = None`) MUST still enforce INV-CLI-06!
+    let direct_res = hpm_api::handlers::strategy::post_execute(
+        State(state.share()),
+        None,
+        None,
+        None,
+        Bytes::from_static(br#"{"nested":[{"private\u005fkey":"0xdead"}]}"#),
+    )
+    .await;
+    assert!(
+        direct_res.is_err(),
+        "direct post_execute invocation without middleware must reject forbidden custody field"
+    );
+    let direct_resp = direct_res.unwrap_err().into_response();
+    assert_eq!(direct_resp.status(), StatusCode::BAD_REQUEST);
+    let direct_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(direct_resp).await).unwrap();
+    assert_eq!(direct_prob.code, "HPM-CUSTODY-REJECTED");
 }
 
 // Keep AssetId import used across address checks if needed

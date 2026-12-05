@@ -10,15 +10,19 @@
 //!   resumable `eth_getLogs` watermarks, and historical wallet checkpoints.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloy_primitives::{Address, B256};
+use hashbrown::HashMap;
 use hpm_domain::Chain;
 use hpm_pool_state::{
     AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, CustodyKind, PoolKindTag,
-    PoolSnapshot, RedbJournal, ReversibleBlockDelta, TokenFlags, U256Bytes, apply_forward_delta,
+    PoolSnapshot, PoolStateError, PoolVenueMeta, RedbJournal, ReversibleBlockDelta, TokenFlags,
+    U256Bytes, apply_forward_delta,
 };
 use hpm_rpc::SnapshotHeader;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -28,6 +32,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::IndexerError;
+use crate::hydration::ExtendedPoolDelta;
 use crate::hydration::{BalancerVaultBinding, HubTokenClass, PoolSeed, TokenSeed};
 
 /// `(chain_id, block_number) -> rkyv CachedHeaderRecord` for archive binary-search reuse.
@@ -55,6 +60,14 @@ const POOL_REFRESH_META_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'stati
 const FACTORY_WATERMARK_TABLE: TableDefinition<'static, (u64, [u8; 20]), u64> =
     TableDefinition::new("factory_scan_watermarks");
 
+/// `(chain, factory, pinned block) -> next enumeration index`.
+const FACTORY_INDEX_CURSOR_TABLE: TableDefinition<'static, (u64, [u8; 20], u64), u64> =
+    TableDefinition::new("factory_index_cursors");
+
+/// `(chain, child factory, pinned block) -> verified parent registry`.
+const FACTORY_REGISTRY_PARENT_TABLE: TableDefinition<'static, (u64, [u8; 20], u64), [u8; 20]> =
+    TableDefinition::new("factory_registry_parents");
+
 /// `(chain_id, seed_key_hash) -> rkyv PersistedDiscoveredPool` for durable discovered pool seeds.
 const DISCOVERED_POOL_SEEDS_TABLE: TableDefinition<'static, (u64, [u8; 32]), &'static [u8]> =
     TableDefinition::new("discovered_pool_seeds");
@@ -69,11 +82,113 @@ const DISCOVERED_TOKENS_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'stati
 const FACTORY_CREATION_EVENTS_TABLE: TableDefinition<'static, (u64, u64, u64), &'static [u8]> =
     TableDefinition::new("factory_creation_events");
 
+/// `(chain_id, contract_address) -> rkyv PersistedCodehashRecord` for durable immutable runtime
+/// bytecode & EIP-1167 clone verification caching across hydration passes.
+const VERIFIED_CODEHASHES_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'static [u8]> =
+    TableDefinition::new("verified_codehashes");
+
+/// `(chain_id, pool_key_address) -> rkyv PoolVenueMeta` for durable 29-protocol venue metadata
+/// discovered alongside pool seeds (archived using `ProtocolIdRkyv`).
+const DISCOVERED_VENUE_META_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'static [u8]> =
+    TableDefinition::new("discovered_venue_meta");
+
+/// `meta_key -> u32` schema/format version metadata for snapshot migration.
+const STORE_SCHEMA_META_TABLE: TableDefinition<'static, &'static str, u32> =
+    TableDefinition::new("store_schema_meta");
+
+/// Records a chain reset before any snapshot file is unlinked.
+const PENDING_CHAIN_RESET_TABLE: TableDefinition<'static, u64, u8> =
+    TableDefinition::new("pending_chain_reset");
+
+/// Schema meta key recording the persisted `PoolSnapshot::FORMAT_VERSION`.
+const SCHEMA_KEY_SNAPSHOT_FORMAT_VERSION: &str = "snapshot_format_version";
+
+/// Durable `rkyv` cache record for a verified immutable contract's runtime bytecode hash and
+/// optional EIP-1167 minimal-proxy implementation target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct PersistedCodehashRecord {
+    /// `keccak256(runtime_bytecode)` of the target contract.
+    pub codehash: B256Bytes,
+    /// Implementation contract address if `target` is an EIP-1167 minimal proxy clone.
+    pub eip1167_impl: Option<AddressBytes>,
+    /// Verified safety bitflags (`bit 0` = non-empty, no SELFDESTRUCT, no EIP-7702).
+    pub safety_flags: u8,
+}
+
+impl PersistedCodehashRecord {
+    /// Safety bit indicating bytecode passed empty, EIP-7702, and SELFDESTRUCT checks.
+    pub const SAFETY_VERIFIED_CLEAN: u8 = 1 << 0;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 enum PoolRefreshMetaRecord {
     BalancerV2 { vault: [u8; 20], pool_id: [u8; 32] },
     BalancerV3 { vault: [u8; 20] },
     PendleRouter { router: [u8; 20] },
+    UniV4StateView { address: [u8; 20] },
+}
+
+impl PoolRefreshMetaRecord {
+    const fn into_meta(self) -> PoolRefreshMeta {
+        match self {
+            Self::BalancerV2 { vault, pool_id } => {
+                PoolRefreshMeta::BalancerVault(BalancerVaultBinding::V2 {
+                    vault: Address::new(vault),
+                    pool_id: B256::new(pool_id),
+                })
+            }
+            Self::BalancerV3 { vault } => {
+                PoolRefreshMeta::BalancerVault(BalancerVaultBinding::V3 {
+                    vault: Address::new(vault),
+                })
+            }
+            Self::PendleRouter { router } => PoolRefreshMeta::PendleRouter(Address::new(router)),
+            Self::UniV4StateView { address } => {
+                PoolRefreshMeta::UniV4StateView(Address::new(address))
+            }
+        }
+    }
+}
+
+/// Decoded per-pool pinned-refresh metadata cached in [`IndexerStore`] for `M10` delta sync.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolRefreshMeta {
+    /// Balancer V2 or V3 Vault binding (also used by Gyroscope pools backed by a Balancer Vault).
+    BalancerVault(BalancerVaultBinding),
+    /// Pendle router address used for `market.readState(router)`.
+    PendleRouter(Address),
+    /// Uniswap v4 `StateView` lens address associated with a `PoolManager`.
+    UniV4StateView(Address),
+}
+
+impl PoolRefreshMeta {
+    /// Extracts the [`BalancerVaultBinding`] if this entry is a Balancer or Gyro Vault binding.
+    #[must_use]
+    pub const fn balancer_vault_binding(self) -> Option<BalancerVaultBinding> {
+        match self {
+            Self::BalancerVault(binding) => Some(binding),
+            Self::PendleRouter(_) | Self::UniV4StateView(_) => None,
+        }
+    }
+
+    /// Extracts the Pendle router address if this entry is a Pendle market binding.
+    #[must_use]
+    pub const fn pendle_router(self) -> Option<Address> {
+        match self {
+            Self::PendleRouter(router) => Some(router),
+            Self::BalancerVault(_) | Self::UniV4StateView(_) => None,
+        }
+    }
+
+    /// Extracts the Uniswap v4 `StateView` lens address if this entry is a v4 manager binding.
+    #[must_use]
+    pub const fn univ4_state_view(self) -> Option<Address> {
+        match self {
+            Self::UniV4StateView(address) => Some(address),
+            Self::BalancerVault(_) | Self::PendleRouter(_) => None,
+        }
+    }
 }
 
 /// Durable `rkyv` record of an RPC-discovered [`PoolSeed`] across all 9 `PoolKindTag` families.
@@ -91,18 +206,19 @@ pub struct PersistedDiscoveredPool {
 
 #[expect(
     clippy::exhaustive_enums,
-    reason = "rkyv Archive derives mirror and resolver enums for closed 9-family PoolSeed storage"
+    reason = "rkyv Archive derives mirror and resolver enums for closed 14-family PoolSeed storage"
 )]
 mod archived_seed_payload {
     use hpm_domain::CanonicalWriter;
     use hpm_pool_state::{
-        AddressBytes, B256Bytes, HookPolicy, SolidlyCurveKind, UniV4PoolKey, VaultPauseState,
+        AddressBytes, B256Bytes, BinFlavor, GyroFlavor, HookPolicy, PancakeInfinityPoolKey,
+        PmmFlavor, ShiftedFlavor, SolidlyCurveKind, UniV4PoolKey, VaultPauseState,
     };
     use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
     use crate::hydration::{BalancerVaultBinding, PoolSeed};
 
-    /// Durable `rkyv`-archived mirror of [`PoolSeed`] covering all 9 families.
+    /// Durable `rkyv`-archived mirror of [`PoolSeed`] covering all 14 families.
     #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
     pub enum ArchivedPoolSeedPayload {
         /// Uniswap v2 constant-product pair.
@@ -184,7 +300,7 @@ mod archived_seed_payload {
             /// Optional pinned bytecode hash.
             expected_codehash: Option<B256Bytes>,
         },
-        /// Curve StableSwap-NG pool.
+        /// Curve `StableSwap`-NG pool.
         CurveNg {
             /// Pool contract address.
             address: AddressBytes,
@@ -238,6 +354,154 @@ mod archived_seed_payload {
             /// Optional pinned bytecode hash.
             expected_codehash: Option<B256Bytes>,
         },
+        /// Curve `CryptoSwap` v2 / TwoCrypto-NG / TriCrypto-NG pool.
+        CurveCrypto {
+            /// Pool contract address.
+            address: AddressBytes,
+            /// Ordered coin addresses (`2` or `3`).
+            coins: Vec<AddressBytes>,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// Gyroscope 2-CLP / 3-CLP / E-CLP pool backed by Balancer v2/v3 Vault.
+        GyroElliptic {
+            /// Pool contract address.
+            address: AddressBytes,
+            /// Backing Balancer Vault address.
+            vault: AddressBytes,
+            /// Optional Balancer v2 `bytes32` pool ID (`None` = v3).
+            v2_pool_id: Option<B256Bytes>,
+            /// Gyroscope curve flavor.
+            flavor: GyroFlavor,
+            /// Ordered token addresses (`2` or `3`).
+            tokens: Vec<AddressBytes>,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// Discrete constant-sum bin AMM (Liquidity Book v2.1/v2.2, Maverick v1/v2, Infinity Bin).
+        DiscreteBin {
+            /// Pool contract address (or `BinPoolManager`).
+            address: AddressBytes,
+            /// Token 0 / X / A address.
+            token0: AddressBytes,
+            /// Token 1 / Y / B address.
+            token1: AddressBytes,
+            /// Discrete bin flavor.
+            flavor: BinFlavor,
+            /// Bin step in bps or tick spacing.
+            bin_step: u16,
+            /// Optional 32-byte pool key ID (zero for standalone pools).
+            pool_key_id: B256Bytes,
+            /// Half-width in bins around `active_id` hydrated in `Full` mode.
+            bin_window: u16,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// Proactive / oracle-guided market maker (DODO DVM/DSP, `WOOFi` sPMM).
+        ProactivePmm {
+            /// Pool or `WooPPV2` contract address.
+            address: AddressBytes,
+            /// Base token (token0).
+            token0: AddressBytes,
+            /// Quote token (token1).
+            token1: AddressBytes,
+            /// PMM flavor.
+            flavor: PmmFlavor,
+            /// Optional oracle contract address (`WooracleV2` for `WOOFi`, zero for DODO).
+            oracle: AddressBytes,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// Shifted / virtual-reserve constant product (Fluid DEX, Kyber DMM, `SmarDex`, Bancor, Carbon).
+        ShiftedCp {
+            /// Pool or controller contract address.
+            address: AddressBytes,
+            /// Token 0 address.
+            token0: AddressBytes,
+            /// Token 1 address.
+            token1: AddressBytes,
+            /// Shifted CP flavor.
+            flavor: ShiftedFlavor,
+            /// Directional `0 -> 1` fee hint in ppm.
+            fee_ppm_01: u32,
+            /// Directional `1 -> 0` fee hint in ppm.
+            fee_ppm_10: u32,
+            /// Optional pinned bytecode hash.
+            expected_codehash: Option<B256Bytes>,
+        },
+        /// Convex Booster wrapper backed by a Curve LP token.
+        ConvexBooster {
+            /// Convex Booster contract.
+            booster: AddressBytes,
+            /// Booster pool ID.
+            pid: u32,
+            /// Underlying Curve LP token.
+            lp_token: AddressBytes,
+            /// Convex deposit token.
+            deposit_token: AddressBytes,
+            /// Verified Curve pool address, or zero if unavailable.
+            underlying_curve_pool: AddressBytes,
+        },
+        /// `WooFi` proactive market maker with one or two base tokens.
+        WooFi {
+            /// `WooPPV2` pool contract.
+            address: AddressBytes,
+            /// First base token.
+            base: AddressBytes,
+            /// Quote token.
+            quote: AddressBytes,
+            /// Optional second base token.
+            second_base: Option<AddressBytes>,
+            /// `WooracleV2` contract.
+            oracle: AddressBytes,
+        },
+        /// Ambient singleton liquidity curve.
+        Ambient {
+            /// `CrocSwapDex` singleton.
+            dex: AddressBytes,
+            /// `CrocQuery` lens for this singleton.
+            query: AddressBytes,
+            /// Base token.
+            base: AddressBytes,
+            /// Quote token.
+            quote: AddressBytes,
+            /// Ambient pool index.
+            pool_idx: u128,
+        },
+        /// Ekubo singleton concentrated-liquidity pool.
+        Ekubo {
+            /// Ekubo Core singleton.
+            core: AddressBytes,
+            /// First currency.
+            token0: AddressBytes,
+            /// Second currency.
+            token1: AddressBytes,
+            /// Raw Q0.64 swap fee.
+            fee: u64,
+            /// Native tick spacing.
+            tick_spacing: u32,
+            /// Pool extension contract.
+            extension: AddressBytes,
+        },
+        /// `PancakeSwap` Infinity concentrated-liquidity pool.
+        PancakeInfinityCl {
+            /// Native Infinity CL pool key.
+            key: PancakeInfinityPoolKey,
+        },
+        /// `PancakeSwap` Infinity bin pool.
+        PancakeInfinityBin {
+            /// Native Infinity Bin pool key.
+            key: PancakeInfinityPoolKey,
+            /// Half-width in bins around the active bin.
+            bin_window: u16,
+        },
+        /// Finalized native `CoW` `BPool`.
+        CowBPool {
+            /// Pool contract address.
+            address: AddressBytes,
+            /// Ordered final tokens.
+            tokens: Vec<AddressBytes>,
+        },
     }
 
     impl ArchivedPoolSeedPayload {
@@ -249,6 +513,65 @@ mod archived_seed_payload {
         #[must_use]
         pub fn from_seed(seed: &PoolSeed) -> Self {
             match seed {
+                PoolSeed::ConvexBooster {
+                    booster,
+                    pid,
+                    lp_token,
+                    deposit_token,
+                    underlying_curve_pool,
+                } => Self::ConvexBooster {
+                    booster: AddressBytes::from(*booster),
+                    pid: *pid,
+                    lp_token: AddressBytes::from(*lp_token),
+                    deposit_token: AddressBytes::from(*deposit_token),
+                    underlying_curve_pool: AddressBytes::from(*underlying_curve_pool),
+                },
+                PoolSeed::WooFi {
+                    address,
+                    base,
+                    quote,
+                    second_base,
+                    oracle,
+                } => Self::WooFi {
+                    address: AddressBytes::from(*address),
+                    base: AddressBytes::from(*base),
+                    quote: AddressBytes::from(*quote),
+                    second_base: second_base.map(AddressBytes::from),
+                    oracle: AddressBytes::from(*oracle),
+                },
+                PoolSeed::Ambient {
+                    dex,
+                    query,
+                    base,
+                    quote,
+                    pool_idx,
+                } => Self::Ambient {
+                    dex: AddressBytes::from(*dex),
+                    query: AddressBytes::from(*query),
+                    base: AddressBytes::from(*base),
+                    quote: AddressBytes::from(*quote),
+                    pool_idx: *pool_idx,
+                },
+                PoolSeed::Ekubo {
+                    core,
+                    token0,
+                    token1,
+                    fee,
+                    tick_spacing,
+                    extension,
+                } => Self::Ekubo {
+                    core: AddressBytes::from(*core),
+                    token0: AddressBytes::from(*token0),
+                    token1: AddressBytes::from(*token1),
+                    fee: *fee,
+                    tick_spacing: *tick_spacing,
+                    extension: AddressBytes::from(*extension),
+                },
+                PoolSeed::PancakeInfinityCl { key } => Self::PancakeInfinityCl { key: *key },
+                PoolSeed::PancakeInfinityBin { key, bin_window } => Self::PancakeInfinityBin {
+                    key: *key,
+                    bin_window: *bin_window,
+                },
                 PoolSeed::UniV2 {
                     address,
                     token0,
@@ -337,6 +660,10 @@ mod archived_seed_payload {
                     coins: coins.iter().copied().map(AddressBytes::from).collect(),
                     expected_codehash: expected_codehash.map(B256Bytes::from),
                 },
+                PoolSeed::CowBPool { address, tokens } => Self::CowBPool {
+                    address: (*address).into(),
+                    tokens: tokens.iter().copied().map(AddressBytes::from).collect(),
+                },
                 PoolSeed::Balancer {
                     address,
                     vault_binding,
@@ -389,6 +716,88 @@ mod archived_seed_payload {
                     pause_state: *pause_state,
                     expected_codehash: expected_codehash.map(B256Bytes::from),
                 },
+                PoolSeed::CurveCrypto {
+                    address,
+                    coins,
+                    expected_codehash,
+                } => Self::CurveCrypto {
+                    address: AddressBytes::from(*address),
+                    coins: coins.iter().copied().map(AddressBytes::from).collect(),
+                    expected_codehash: expected_codehash.map(B256Bytes::from),
+                },
+                PoolSeed::GyroElliptic {
+                    address,
+                    vault_binding,
+                    flavor,
+                    tokens,
+                    expected_codehash,
+                } => {
+                    let (vault, v2_pool_id) = match *vault_binding {
+                        BalancerVaultBinding::V2 { vault, pool_id } => {
+                            (AddressBytes::from(vault), Some(B256Bytes::from(pool_id)))
+                        }
+                        BalancerVaultBinding::V3 { vault } => (AddressBytes::from(vault), None),
+                    };
+                    Self::GyroElliptic {
+                        address: AddressBytes::from(*address),
+                        vault,
+                        v2_pool_id,
+                        flavor: *flavor,
+                        tokens: tokens.iter().copied().map(AddressBytes::from).collect(),
+                        expected_codehash: expected_codehash.map(B256Bytes::from),
+                    }
+                }
+                PoolSeed::DiscreteBin {
+                    address,
+                    token0,
+                    token1,
+                    flavor,
+                    bin_step,
+                    pool_key_id,
+                    bin_window,
+                    expected_codehash,
+                } => Self::DiscreteBin {
+                    address: AddressBytes::from(*address),
+                    token0: AddressBytes::from(*token0),
+                    token1: AddressBytes::from(*token1),
+                    flavor: *flavor,
+                    bin_step: *bin_step,
+                    pool_key_id: B256Bytes::from(*pool_key_id),
+                    bin_window: *bin_window,
+                    expected_codehash: expected_codehash.map(B256Bytes::from),
+                },
+                PoolSeed::ProactivePmm {
+                    address,
+                    token0,
+                    token1,
+                    flavor,
+                    oracle,
+                    expected_codehash,
+                } => Self::ProactivePmm {
+                    address: AddressBytes::from(*address),
+                    token0: AddressBytes::from(*token0),
+                    token1: AddressBytes::from(*token1),
+                    flavor: *flavor,
+                    oracle: AddressBytes::from(*oracle),
+                    expected_codehash: expected_codehash.map(B256Bytes::from),
+                },
+                PoolSeed::ShiftedCp {
+                    address,
+                    token0,
+                    token1,
+                    flavor,
+                    fee_ppm_01,
+                    fee_ppm_10,
+                    expected_codehash,
+                } => Self::ShiftedCp {
+                    address: AddressBytes::from(*address),
+                    token0: AddressBytes::from(*token0),
+                    token1: AddressBytes::from(*token1),
+                    flavor: *flavor,
+                    fee_ppm_01: *fee_ppm_01,
+                    fee_ppm_10: *fee_ppm_10,
+                    expected_codehash: expected_codehash.map(B256Bytes::from),
+                },
             }
         }
 
@@ -400,6 +809,64 @@ mod archived_seed_payload {
         #[must_use]
         pub fn into_seed(self) -> PoolSeed {
             match self {
+                Self::ConvexBooster {
+                    booster,
+                    pid,
+                    lp_token,
+                    deposit_token,
+                    underlying_curve_pool,
+                } => PoolSeed::ConvexBooster {
+                    booster: booster.to_address(),
+                    pid,
+                    lp_token: lp_token.to_address(),
+                    deposit_token: deposit_token.to_address(),
+                    underlying_curve_pool: underlying_curve_pool.to_address(),
+                },
+                Self::WooFi {
+                    address,
+                    base,
+                    quote,
+                    second_base,
+                    oracle,
+                } => PoolSeed::WooFi {
+                    address: address.to_address(),
+                    base: base.to_address(),
+                    quote: quote.to_address(),
+                    second_base: second_base.map(AddressBytes::to_address),
+                    oracle: oracle.to_address(),
+                },
+                Self::Ambient {
+                    dex,
+                    query,
+                    base,
+                    quote,
+                    pool_idx,
+                } => PoolSeed::Ambient {
+                    dex: dex.to_address(),
+                    query: query.to_address(),
+                    base: base.to_address(),
+                    quote: quote.to_address(),
+                    pool_idx,
+                },
+                Self::Ekubo {
+                    core,
+                    token0,
+                    token1,
+                    fee,
+                    tick_spacing,
+                    extension,
+                } => PoolSeed::Ekubo {
+                    core: core.to_address(),
+                    token0: token0.to_address(),
+                    token1: token1.to_address(),
+                    fee,
+                    tick_spacing,
+                    extension: extension.to_address(),
+                },
+                Self::PancakeInfinityCl { key } => PoolSeed::PancakeInfinityCl { key },
+                Self::PancakeInfinityBin { key, bin_window } => {
+                    PoolSeed::PancakeInfinityBin { key, bin_window }
+                }
                 Self::UniV2 {
                     address,
                     token0,
@@ -488,6 +955,24 @@ mod archived_seed_payload {
                     coins: coins.into_iter().map(AddressBytes::to_address).collect(),
                     expected_codehash: expected_codehash.map(B256Bytes::to_b256),
                 },
+                Self::CowBPool { address, tokens } => PoolSeed::CowBPool {
+                    address: address.to_address(),
+                    tokens: tokens.into_iter().map(AddressBytes::to_address).collect(),
+                },
+                Self::Balancer {
+                    address,
+                    vault,
+                    v2_pool_id: None,
+                    tokens,
+                    ..
+                } if address == vault => PoolSeed::CowBPool {
+                    address: address.to_address(),
+                    tokens: tokens
+                        .iter()
+                        .copied()
+                        .map(AddressBytes::to_address)
+                        .collect(),
+                },
                 Self::Balancer {
                     address,
                     vault,
@@ -540,14 +1025,160 @@ mod archived_seed_payload {
                     pause_state,
                     expected_codehash: expected_codehash.map(B256Bytes::to_b256),
                 },
+                Self::CurveCrypto {
+                    address,
+                    coins,
+                    expected_codehash,
+                } => PoolSeed::CurveCrypto {
+                    address: address.to_address(),
+                    coins: coins.into_iter().map(AddressBytes::to_address).collect(),
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+                Self::GyroElliptic {
+                    address,
+                    vault,
+                    v2_pool_id,
+                    flavor,
+                    tokens,
+                    expected_codehash,
+                } => PoolSeed::GyroElliptic {
+                    address: address.to_address(),
+                    vault_binding: v2_pool_id.map_or_else(
+                        || BalancerVaultBinding::V3 {
+                            vault: vault.to_address(),
+                        },
+                        |pid| BalancerVaultBinding::V2 {
+                            vault: vault.to_address(),
+                            pool_id: pid.to_b256(),
+                        },
+                    ),
+                    flavor,
+                    tokens: tokens.into_iter().map(AddressBytes::to_address).collect(),
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+                Self::DiscreteBin {
+                    address,
+                    token0,
+                    token1,
+                    flavor,
+                    bin_step,
+                    pool_key_id,
+                    bin_window,
+                    expected_codehash,
+                } => PoolSeed::DiscreteBin {
+                    address: address.to_address(),
+                    token0: token0.to_address(),
+                    token1: token1.to_address(),
+                    flavor,
+                    bin_step,
+                    pool_key_id: pool_key_id.to_b256(),
+                    bin_window,
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+                Self::ProactivePmm {
+                    address,
+                    token0,
+                    token1,
+                    flavor,
+                    oracle,
+                    expected_codehash,
+                } => PoolSeed::ProactivePmm {
+                    address: address.to_address(),
+                    token0: token0.to_address(),
+                    token1: token1.to_address(),
+                    flavor,
+                    oracle: oracle.to_address(),
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
+                Self::ShiftedCp {
+                    address,
+                    token0,
+                    token1,
+                    flavor,
+                    fee_ppm_01,
+                    fee_ppm_10,
+                    expected_codehash,
+                } => PoolSeed::ShiftedCp {
+                    address: address.to_address(),
+                    token0: token0.to_address(),
+                    token1: token1.to_address(),
+                    flavor,
+                    fee_ppm_01,
+                    fee_ppm_10,
+                    expected_codehash: expected_codehash.map(B256Bytes::to_b256),
+                },
             }
         }
 
         /// Computes a deterministic 32-byte primary key for this pool seed.
         #[must_use]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "explicitly encodes each persisted seed identity"
+        )]
         pub fn storage_key_hash(&self) -> [u8; 32] {
             let mut w = CanonicalWriter::new("hpm.dev/v1/discovered-pool-seed");
             match self {
+                Self::ConvexBooster { booster, pid, .. } => {
+                    w.write_u8(14);
+                    w.write_bytes(&booster.0);
+                    w.write_u32(*pid);
+                }
+                Self::WooFi {
+                    address,
+                    base,
+                    quote,
+                    second_base,
+                    ..
+                } => {
+                    w.write_u8(15);
+                    w.write_bytes(&address.0);
+                    w.write_bytes(&base.0);
+                    w.write_bytes(&quote.0);
+                    w.write_bytes(&second_base.unwrap_or_default().0);
+                }
+                Self::Ambient {
+                    dex,
+                    base,
+                    quote,
+                    pool_idx,
+                    ..
+                } => {
+                    w.write_u8(16);
+                    w.write_bytes(&dex.0);
+                    w.write_bytes(&base.0);
+                    w.write_bytes(&quote.0);
+                    w.write_bytes(&pool_idx.to_be_bytes());
+                }
+                Self::Ekubo {
+                    core,
+                    token0,
+                    token1,
+                    fee,
+                    tick_spacing,
+                    extension,
+                } => {
+                    w.write_u8(17);
+                    w.write_bytes(&core.0);
+                    w.write_bytes(&token0.0);
+                    w.write_bytes(&token1.0);
+                    w.write_bytes(&fee.to_be_bytes());
+                    w.write_u32(*tick_spacing);
+                    w.write_bytes(&extension.0);
+                }
+                Self::PancakeInfinityCl { key } | Self::PancakeInfinityBin { key, .. } => {
+                    w.write_u8(if matches!(self, Self::PancakeInfinityCl { .. }) {
+                        18
+                    } else {
+                        19
+                    });
+                    w.write_bytes(&key.currency0.0);
+                    w.write_bytes(&key.currency1.0);
+                    w.write_bytes(&key.hooks.0);
+                    w.write_bytes(&key.pool_manager.0);
+                    w.write_u32(key.fee);
+                    w.write_bytes(&key.parameters.0);
+                }
                 Self::UniV2 { address, .. } => {
                     w.write_u8(0);
                     w.write_bytes(&address.0);
@@ -581,7 +1212,7 @@ mod archived_seed_payload {
                     w.write_u8(5);
                     w.write_bytes(&address.0);
                 }
-                Self::Balancer { address, .. } => {
+                Self::Balancer { address, .. } | Self::CowBPool { address, .. } => {
                     w.write_u8(6);
                     w.write_bytes(&address.0);
                 }
@@ -592,6 +1223,45 @@ mod archived_seed_payload {
                 Self::Erc4626 { vault, .. } => {
                     w.write_u8(8);
                     w.write_bytes(&vault.0);
+                }
+                Self::CurveCrypto { address, .. } => {
+                    w.write_u8(9);
+                    w.write_bytes(&address.0);
+                }
+                Self::GyroElliptic { address, .. } => {
+                    w.write_u8(10);
+                    w.write_bytes(&address.0);
+                }
+                Self::DiscreteBin {
+                    address,
+                    pool_key_id,
+                    ..
+                } => {
+                    w.write_u8(11);
+                    w.write_bytes(&address.0);
+                    w.write_bytes(&pool_key_id.0);
+                }
+                Self::ProactivePmm {
+                    address,
+                    token0,
+                    token1,
+                    ..
+                } => {
+                    w.write_u8(12);
+                    w.write_bytes(&address.0);
+                    w.write_bytes(&token0.0);
+                    w.write_bytes(&token1.0);
+                }
+                Self::ShiftedCp {
+                    address,
+                    token0,
+                    token1,
+                    ..
+                } => {
+                    w.write_u8(13);
+                    w.write_bytes(&address.0);
+                    w.write_bytes(&token0.0);
+                    w.write_bytes(&token1.0);
                 }
             }
             w.finalize().0
@@ -779,7 +1449,7 @@ pub struct BalancerAuxDelta {
     pub prev_scaling_factors: Vec<U256Bytes>,
     /// Pre-block swap fee (`1e18` WAD).
     pub prev_swap_fee_wad: u64,
-    /// Pre-block normalized amplification `A`.
+    /// Pre-block raw amplification `A`.
     pub prev_amplification: u64,
     /// Post-block token balances slice.
     pub next_balances: Vec<U256Bytes>,
@@ -787,8 +1457,41 @@ pub struct BalancerAuxDelta {
     pub next_scaling_factors: Vec<U256Bytes>,
     /// Post-block swap fee (`1e18` WAD).
     pub next_swap_fee_wad: u64,
-    /// Post-block normalized amplification `A`.
+    /// Post-block raw amplification `A`.
     pub next_amplification: u64,
+    pub(crate) parameters: Option<BalancerAuxParameters>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
+pub(crate) struct BalancerAuxParameters {
+    pub(crate) prev_precision: Option<u64>,
+    pub(crate) next_precision: Option<u64>,
+    pub(crate) prev_surge: [u64; 2],
+    pub(crate) next_surge: [u64; 2],
+    pub(crate) prev_active: bool,
+    pub(crate) next_active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
+struct LegacyBalancerAuxDelta {
+    /// Row index inside `BalancerSoA`.
+    row_index: u32,
+    /// Pre-block token balances slice.
+    prev_balances: Vec<U256Bytes>,
+    /// Pre-block WAD scaling factors slice.
+    prev_scaling_factors: Vec<U256Bytes>,
+    /// Pre-block swap fee (`1e18` WAD).
+    prev_swap_fee_wad: u64,
+    /// Pre-block normalized amplification `A`.
+    prev_amplification: u64,
+    /// Post-block token balances slice.
+    next_balances: Vec<U256Bytes>,
+    /// Post-block WAD scaling factors slice.
+    next_scaling_factors: Vec<U256Bytes>,
+    /// Post-block swap fee (`1e18` WAD).
+    next_swap_fee_wad: u64,
+    /// Post-block normalized amplification `A`.
+    next_amplification: u64,
 }
 
 /// Reversible before/after diff for one `PendleLogitSoA` row (`M10`).
@@ -875,9 +1578,29 @@ pub struct ReversibleAuxiliaryDelta {
     pub balancer_deltas: Vec<BalancerAuxDelta>,
     /// `Pendle` pinned refresh diffs.
     pub pendle_deltas: Vec<PendleAuxDelta>,
+    /// Pinned extended AMM row and eligibility changes.
+    pub extended_pool_deltas: Vec<ExtendedPoolDelta>,
     /// Present ONLY when newly created factory pool(s) were structurally hydrated into the
     /// snapshot at this block.
     pub structural_swap: Option<StructuralSnapshotSwap>,
+}
+
+// The pre-v5 journal layout remains readable during crash recovery and reorg rollback.
+const AUX_DELTA_V8_PREFIX: &[u8] = b"HPM-AUX-8\0";
+const AUX_DELTA_V7_PREFIX: &[u8] = b"HPM-AUX-7\0";
+const AUX_DELTA_V5_PREFIX: &[u8] = b"HPM-AUX-5\0";
+
+#[derive(Archive, RkyvSerialize, RkyvDeserialize)]
+struct LegacyAuxiliaryDelta {
+    block_number: u64,
+    block_hash: B256Bytes,
+    aero_v2_deltas: Vec<AeroV2AuxDelta>,
+    erc4626_deltas: Vec<Erc4626AuxDelta>,
+    clmm_tick_net_deltas: Vec<ClmmTickNetAuxDelta>,
+    curve_ng_deltas: Vec<CurveNgAuxDelta>,
+    balancer_deltas: Vec<LegacyBalancerAuxDelta>,
+    pendle_deltas: Vec<PendleAuxDelta>,
+    structural_swap: Option<StructuralSnapshotSwap>,
 }
 
 impl ReversibleAuxiliaryDelta {
@@ -891,6 +1614,7 @@ impl ReversibleAuxiliaryDelta {
             .saturating_add(self.curve_ng_deltas.len())
             .saturating_add(self.balancer_deltas.len())
             .saturating_add(self.pendle_deltas.len())
+            .saturating_add(self.extended_pool_deltas.len())
     }
 }
 
@@ -934,8 +1658,7 @@ impl CachedHeaderRecord {
     ///
     /// Returns [`IndexerError::PoolState`] if `chain_id` is unsupported.
     pub fn to_snapshot_header(self) -> Result<SnapshotHeader, IndexerError> {
-        let chain =
-            Chain::from_chain_id(self.chain_id).map_err(hpm_pool_state::PoolStateError::from)?;
+        let chain = Chain::from_chain_id(self.chain_id).map_err(PoolStateError::from)?;
         Ok(SnapshotHeader {
             chain,
             block_number: self.block_number,
@@ -1036,6 +1759,15 @@ impl IndexerStore {
             let _ = write_txn.open_table(POOL_REFRESH_META_TABLE).map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("init pool refresh meta: {e}")))
             })?;
+            let _ = write_txn
+                .open_table(PENDING_CHAIN_RESET_TABLE)
+                .map_err(factory_cursor_error)?;
+            let _ = write_txn
+                .open_table(FACTORY_REGISTRY_PARENT_TABLE)
+                .map_err(factory_cursor_error)?;
+            let _ = write_txn
+                .open_table(FACTORY_INDEX_CURSOR_TABLE)
+                .map_err(factory_cursor_error)?;
             let _ = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("init factory watermarks: {e}")))
             })?;
@@ -1052,6 +1784,19 @@ impl IndexerStore {
                 .map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("init factory creations: {e}")))
                 })?;
+            let _ = write_txn
+                .open_table(VERIFIED_CODEHASHES_TABLE)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("init verified codehashes: {e}")))
+                })?;
+            let _ = write_txn
+                .open_table(DISCOVERED_VENUE_META_TABLE)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("init discovered venue meta: {e}")))
+                })?;
+            let _ = write_txn.open_table(STORE_SCHEMA_META_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("init store schema meta: {e}")))
+            })?;
         }
         write_txn
             .commit()
@@ -1159,8 +1904,12 @@ impl IndexerStore {
         let versioned_path = self.snapshot_dir.join(&file_name);
         let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
 
-        snapshot.write_rkyv_file(&versioned_path)?;
-        snapshot.write_rkyv_file(&latest_path)?;
+        // Serialize ONCE, persist `versioned_path` crash-atomically, then publish `latest_path`
+        // via atomic sibling hard-link + rename + single parent-dir `sync_all` (falling back to
+        // writing the pre-encoded bytes only if `hard_link` fails across devices/filesystems).
+        let bytes = snapshot.to_rkyv_bytes()?;
+        PoolSnapshot::write_preencoded_rkyv_file(bytes.as_slice(), &versioned_path)?;
+        publish_hard_link_or_preencoded(&versioned_path, &latest_path, bytes.as_slice())?;
         Ok(versioned_path)
     }
 
@@ -1169,24 +1918,17 @@ impl IndexerStore {
     /// `RedbJournal` state for `chain` prior to a full rehydration or deep-reorg rebuild,
     /// leaving all other chains untouched.
     ///
-    /// Exact crash-safe sequence across `snapshots/`, `history_cache.redb`, and `index.redb`:
-    /// 1. Evict in-memory snapshot and unlink ALL on-disk `.rkyv` snapshot files for `chain` FIRST
-    ///    (so an interruption can NEVER reactivate an old snapshot).
-    /// 2. Clear all 9 per-chain discovery/cache/metadata tables in `history_cache.redb` in ONE
-    ///    ACID write transaction SECOND.
-    /// 3. Clear all `RedbJournal` tables for `chain` in `index.redb` in ONE ACID write transaction
-    ///    LAST.
-    ///
-    /// Combined with `recover_published_snapshots` purging any orphaned residual journal or
-    /// discovery metadata whenever a chain has no snapshot file on disk, a crash between ANY two
-    /// steps recovers cleanly on the next ordinary [`Self::open`] without stale seeds/watermarks
-    /// or `JournalIntegrity` errors.
+    /// The reset marker is committed before deleting snapshot files. The store then clears the
+    /// per-chain metadata and journal in their respective transactions and clears the marker.
+    /// An interrupted reset is completed on the next [`Self::open`].
     ///
     /// # Errors
     ///
     /// Returns [`IndexerError`] on `redb` or filesystem removal failure.
     pub fn reset_chain_state_for_rehydrate(&self, chain: Chain) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
+
+        self.set_pending_chain_reset(chain, true)?;
 
         // 1. Evict the active in-memory snapshot and unlink ALL on-disk `.rkyv` snapshot files
         //    for `chain` FIRST (`latest-chain-{cid}.rkyv`, any committed generation snapshot file,
@@ -1249,6 +1991,12 @@ impl IndexerStore {
                 POOL_REFRESH_META_TABLE,
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
+            clear_factory_registry_parents(&write_txn, cid)?;
+            clear_meta_range_u64_table(
+                &write_txn,
+                FACTORY_INDEX_CURSOR_TABLE,
+                (cid, [0; 20], 0)..=(cid, [0xff; 20], u64::MAX),
+            )?;
             clear_meta_range_u64_table(
                 &write_txn,
                 FACTORY_WATERMARK_TABLE,
@@ -1269,6 +2017,16 @@ impl IndexerStore {
                 FACTORY_CREATION_EVENTS_TABLE,
                 (cid, 0u64, 0u64)..=(cid, u64::MAX, u64::MAX),
             )?;
+            clear_meta_range_table(
+                &write_txn,
+                VERIFIED_CODEHASHES_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                DISCOVERED_VENUE_META_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
         }
         write_txn
             .commit()
@@ -1278,7 +2036,39 @@ impl IndexerStore {
         //    `generations`) for `chain` in ONE ACID write transaction LAST.
         self.journal.reset_chain(chain)?;
 
+        self.set_pending_chain_reset(chain, false)?;
         Ok(())
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "commits or clears the on-disk reset marker"
+    )]
+    fn set_pending_chain_reset(&self, chain: Chain, pending: bool) -> Result<(), IndexerError> {
+        let write = self.meta_db.begin_write().map_err(factory_cursor_error)?;
+        {
+            let mut table = write
+                .open_table(PENDING_CHAIN_RESET_TABLE)
+                .map_err(factory_cursor_error)?;
+            let chain_id = chain.chain_id().0;
+            if pending {
+                table.insert(chain_id, 1).map_err(factory_cursor_error)?;
+            } else {
+                table.remove(chain_id).map_err(factory_cursor_error)?;
+            }
+        }
+        write.commit().map_err(factory_cursor_error)
+    }
+
+    fn has_pending_chain_reset(&self, chain: Chain) -> Result<bool, IndexerError> {
+        let read = self.meta_db.begin_read().map_err(factory_cursor_error)?;
+        let table = read
+            .open_table(PENDING_CHAIN_RESET_TABLE)
+            .map_err(factory_cursor_error)?;
+        table
+            .get(chain.chain_id().0)
+            .map_err(factory_cursor_error)
+            .map(|value| value.is_some())
     }
 
     fn purge_orphaned_discovery_metadata(&self, chain: Chain) -> Result<(), IndexerError> {
@@ -1292,6 +2082,12 @@ impl IndexerStore {
                 POOL_REFRESH_META_TABLE,
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
+            clear_factory_registry_parents(&write_txn, cid)?;
+            clear_meta_range_u64_table(
+                &write_txn,
+                FACTORY_INDEX_CURSOR_TABLE,
+                (cid, [0; 20], 0)..=(cid, [0xff; 20], u64::MAX),
+            )?;
             clear_meta_range_u64_table(
                 &write_txn,
                 FACTORY_WATERMARK_TABLE,
@@ -1311,6 +2107,16 @@ impl IndexerStore {
                 &write_txn,
                 FACTORY_CREATION_EVENTS_TABLE,
                 (cid, 0u64, 0u64)..=(cid, u64::MAX, u64::MAX),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                VERIFIED_CODEHASHES_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
+                DISCOVERED_VENUE_META_TABLE,
+                (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
         }
         write_txn.commit().map_err(|e| {
@@ -1657,17 +2463,20 @@ impl IndexerStore {
         aux: &ReversibleAuxiliaryDelta,
     ) -> Result<(), IndexerError> {
         if aux.block_number != header.block_number || aux.block_hash != header.block_hash {
-            return Err(IndexerError::PoolState(
-                hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+            return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
+                format!(
                     "auxiliary delta ({}, {}) disagrees with header ({}, {})",
                     aux.block_number, aux.block_hash, header.block_number, header.block_hash
-                )),
-            ));
+                ),
+            )));
         }
         let encoded_aux = rkyv::to_bytes::<RkyvError>(aux)
             .map_err(|e| IndexerError::Archive(Cow::Owned(format!("encode aux delta: {e}"))))?;
+        let mut record = Vec::with_capacity(AUX_DELTA_V8_PREFIX.len() + encoded_aux.len());
+        record.extend_from_slice(AUX_DELTA_V8_PREFIX);
+        record.extend_from_slice(encoded_aux.as_slice());
         self.journal
-            .append_block_delta_with_aux(chain, header, delta, encoded_aux.as_slice())?;
+            .append_block_delta_with_aux(chain, header, delta, &record)?;
         Ok(())
     }
 
@@ -1705,7 +2514,7 @@ impl IndexerStore {
         let mut out = Vec::with_capacity(planned.len());
         for item in planned {
             let raw = item.aux_bytes.ok_or_else(|| {
-                IndexerError::PoolState(hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                IndexerError::PoolState(PoolStateError::JournalIntegrity(format!(
                     "missing atomic auxiliary delta row for block {}",
                     item.delta.block_number
                 )))
@@ -1714,12 +2523,12 @@ impl IndexerStore {
             if aux.block_number != item.delta.block_number
                 || aux.block_hash != item.delta.block_hash
             {
-                return Err(IndexerError::PoolState(
-                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
+                    format!(
                         "auxiliary delta header mismatch at block {}",
                         item.delta.block_number
-                    )),
-                ));
+                    ),
+                )));
             }
             out.push(aux);
         }
@@ -1746,6 +2555,11 @@ impl IndexerStore {
                     address,
                     vault_binding,
                     ..
+                }
+                | PoolSeed::GyroElliptic {
+                    address,
+                    vault_binding,
+                    ..
                 } => {
                     let rec = match *vault_binding {
                         BalancerVaultBinding::V2 { vault, pool_id } => {
@@ -1760,6 +2574,16 @@ impl IndexerStore {
                     };
                     records.push((address.into_array(), rec));
                 }
+                PoolSeed::UniV4 {
+                    pool_manager,
+                    state_view,
+                    ..
+                } => records.push((
+                    pool_manager.into_array(),
+                    PoolRefreshMetaRecord::UniV4StateView {
+                        address: state_view.into_array(),
+                    },
+                )),
                 PoolSeed::Pendle { market, router, .. } => {
                     records.push((
                         market.into_array(),
@@ -1799,6 +2623,43 @@ impl IndexerStore {
         Ok(())
     }
 
+    /// Loads all persisted [`PoolRefreshMeta`] entries for `chain` in a single `redb` read
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on read/decode failure.
+    pub fn load_all_refresh_meta(
+        &self,
+        chain: Chain,
+    ) -> Result<HashMap<Address, PoolRefreshMeta>, IndexerError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin refresh meta read: {e}")))
+        })?;
+        let table = read_txn.open_table(POOL_REFRESH_META_TABLE).map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open refresh meta table: {e}")))
+        })?;
+        let mut out = HashMap::new();
+        let mut aligned = AlignedVec::<16>::new();
+        for entry in table
+            .range((cid, [0u8; 20])..=(cid, [0xFFu8; 20]))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range refresh meta: {e}"))))?
+        {
+            let (k, v) = entry
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter refresh meta: {e}"))))?;
+            let addr = Address::new(k.value().1);
+            aligned.clear();
+            aligned.extend_from_slice(v.value());
+            let record = rkyv::from_bytes::<PoolRefreshMetaRecord, RkyvError>(aligned.as_slice())
+                .map_err(|e| {
+                IndexerError::Archive(Cow::Owned(format!("decode refresh meta: {e}")))
+            })?;
+            out.insert(addr, record.into_meta());
+        }
+        Ok(out)
+    }
+
     /// Looks up a previously registered [`BalancerVaultBinding`] for `(chain, pool_address)`.
     ///
     /// # Errors
@@ -1822,19 +2683,9 @@ impl IndexerStore {
         else {
             return Ok(None);
         };
-        let binding = match decode_refresh_meta(guard.value())? {
-            PoolRefreshMetaRecord::BalancerV2 { vault, pool_id } => {
-                Some(BalancerVaultBinding::V2 {
-                    vault: Address::new(vault),
-                    pool_id: B256::new(pool_id),
-                })
-            }
-            PoolRefreshMetaRecord::BalancerV3 { vault } => Some(BalancerVaultBinding::V3 {
-                vault: Address::new(vault),
-            }),
-            PoolRefreshMetaRecord::PendleRouter { .. } => None,
-        };
-        Ok(binding)
+        Ok(decode_refresh_meta(guard.value())?
+            .into_meta()
+            .balancer_vault_binding())
     }
 
     /// Looks up a previously registered Pendle router address for `(chain, market_address)`.
@@ -1861,13 +2712,136 @@ impl IndexerStore {
         else {
             return Ok(None);
         };
-        let router = match decode_refresh_meta(guard.value())? {
-            PoolRefreshMetaRecord::PendleRouter { router } => Some(Address::new(router)),
-            PoolRefreshMetaRecord::BalancerV2 { .. } | PoolRefreshMetaRecord::BalancerV3 { .. } => {
-                None
+        Ok(decode_refresh_meta(guard.value())?
+            .into_meta()
+            .pendle_router())
+    }
+
+    /// Returns the verified registry parent most recently observed for a child factory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata database cannot read the parent.
+    pub fn get_factory_registry_parent(
+        &self,
+        chain: Chain,
+        factory: Address,
+    ) -> Result<Option<Address>, IndexerError> {
+        self.get_factory_registry_parent_at(chain, factory, u64::MAX)
+    }
+
+    /// Returns the latest parent observation no later than the pinned snapshot height.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata database cannot read the parent.
+    pub fn get_factory_registry_parent_at(
+        &self,
+        chain: Chain,
+        factory: Address,
+        block_number: u64,
+    ) -> Result<Option<Address>, IndexerError> {
+        let read = self.meta_db.begin_read().map_err(factory_cursor_error)?;
+        let table = read
+            .open_table(FACTORY_REGISTRY_PARENT_TABLE)
+            .map_err(factory_cursor_error)?;
+        let prefix = (chain.chain_id().0, factory.into_array());
+        table
+            .range((prefix.0, prefix.1, 0)..=(prefix.0, prefix.1, block_number))
+            .map_err(factory_cursor_error)?
+            .next_back()
+            .transpose()
+            .map_err(factory_cursor_error)
+            .map(|result| result.map(|(_, parent)| Address::new(parent.value())))
+    }
+
+    pub(crate) fn record_factory_registry_parents(
+        &self,
+        header: &SnapshotHeader,
+        pairs: impl IntoIterator<Item = (Address, Address)>,
+    ) -> Result<(), IndexerError> {
+        let mut pairs = pairs.into_iter().peekable();
+        if pairs.peek().is_none() {
+            return Ok(());
+        }
+        let write = self.meta_db.begin_write().map_err(factory_cursor_error)?;
+        {
+            let mut table = write
+                .open_table(FACTORY_REGISTRY_PARENT_TABLE)
+                .map_err(factory_cursor_error)?;
+            for (child, parent) in pairs {
+                let prefix = (header.chain.chain_id().0, child.into_array());
+                let key = (prefix.0, prefix.1, header.block_number);
+                let latest = table
+                    .range((prefix.0, prefix.1, 0)..=key)
+                    .map_err(factory_cursor_error)?
+                    .next_back()
+                    .transpose()
+                    .map_err(factory_cursor_error)?
+                    .map(|(_, existing)| existing.value());
+                let parent = parent.into_array();
+                if latest != Some(parent) {
+                    table.insert(key, parent).map_err(factory_cursor_error)?;
+                }
             }
-        };
-        Ok(router)
+        }
+        write.commit().map_err(factory_cursor_error)
+    }
+
+    /// Reads `(pinned block, next enumeration index)` for a factory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata database cannot read the cursor.
+    pub fn get_factory_index_cursor(
+        &self,
+        chain: Chain,
+        factory: Address,
+    ) -> Result<Option<(u64, u64)>, IndexerError> {
+        let read = self.meta_db.begin_read().map_err(factory_cursor_error)?;
+        let table = read
+            .open_table(FACTORY_INDEX_CURSOR_TABLE)
+            .map_err(factory_cursor_error)?;
+        let prefix = (chain.chain_id().0, factory.into_array());
+        let range = (prefix.0, prefix.1, 0)..=(prefix.0, prefix.1, u64::MAX);
+        table
+            .range(range)
+            .map_err(factory_cursor_error)?
+            .next_back()
+            .transpose()
+            .map_err(factory_cursor_error)
+            .map(|result| result.map(|(key, value)| (key.value().2, value.value())))
+    }
+
+    pub(crate) fn set_factory_index_cursor(
+        &self,
+        chain: Chain,
+        factory: Address,
+        block: u64,
+        next_index: u64,
+    ) -> Result<(), IndexerError> {
+        let write = self.meta_db.begin_write().map_err(factory_cursor_error)?;
+        {
+            let mut table = write
+                .open_table(FACTORY_INDEX_CURSOR_TABLE)
+                .map_err(factory_cursor_error)?;
+            let prefix = (chain.chain_id().0, factory.into_array());
+            let key = (prefix.0, prefix.1, block);
+            let range = (prefix.0, prefix.1, 0)..=key;
+            let latest = table
+                .range(range)
+                .map_err(factory_cursor_error)?
+                .next_back()
+                .transpose()
+                .map_err(factory_cursor_error)?
+                .map(|(_, value)| value.value());
+            if latest.is_none_or(|index| next_index > index) {
+                table
+                    .insert(key, next_index)
+                    .map_err(factory_cursor_error)?;
+            }
+        }
+        write.commit().map_err(factory_cursor_error)
     }
 
     /// Reads the last scanned block watermark for `(chain, factory_address)`.
@@ -1905,6 +2879,23 @@ impl IndexerStore {
         factory_address: Address,
         last_scanned_block: u64,
     ) -> Result<(), IndexerError> {
+        self.advance_factory_watermarks_batch(chain, &[(factory_address, last_scanned_block)])
+    }
+
+    /// Persists a batch of `(factory_address, last_scanned_block)` watermark updates for `chain`
+    /// inside a single atomic `redb` write transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] on `redb` write failure.
+    pub fn advance_factory_watermarks_batch(
+        &self,
+        chain: Chain,
+        updates: &[(Address, u64)],
+    ) -> Result<(), IndexerError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
         let cid = chain.chain_id().0;
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin factory watermark write: {e}")))
@@ -1913,11 +2904,13 @@ impl IndexerStore {
             let mut table = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
             })?;
-            table
-                .insert((cid, factory_address.into_array()), last_scanned_block)
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("insert factory watermark: {e}")))
-                })?;
+            for &(factory_address, last_scanned_block) in updates {
+                table
+                    .insert((cid, factory_address.into_array()), last_scanned_block)
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("insert factory watermark: {e}")))
+                    })?;
+            }
         }
         write_txn.commit().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("commit factory watermark: {e}")))
@@ -2102,6 +3095,188 @@ impl IndexerStore {
         Ok(())
     }
 
+    /// Reads the persisted `PoolSnapshot::FORMAT_VERSION` recorded in `store_schema_meta`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] on `redb` read failure.
+    pub fn persisted_snapshot_format_version(&self) -> Result<Option<u32>, IndexerError> {
+        let read_txn = self
+            .meta_db
+            .begin_read()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin schema meta read: {e}"))))?;
+        let table = read_txn
+            .open_table(STORE_SCHEMA_META_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("open schema meta table: {e}"))))?;
+        let val = table
+            .get(SCHEMA_KEY_SNAPSHOT_FORMAT_VERSION)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("get schema meta: {e}"))))?
+            .map(|g| g.value());
+        Ok(val)
+    }
+
+    fn record_snapshot_format_version(&self, version: u32) -> Result<(), IndexerError> {
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin schema meta write: {e}")))
+        })?;
+        {
+            let mut table = write_txn.open_table(STORE_SCHEMA_META_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open schema meta table: {e}")))
+            })?;
+            let _ = table
+                .insert(SCHEMA_KEY_SNAPSHOT_FORMAT_VERSION, version)
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert schema meta: {e}"))))?;
+        }
+        write_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit schema meta write: {e}")))
+        })?;
+        Ok(())
+    }
+
+    /// Looks up a batch of previously verified immutable contract codehashes on `chain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on read/decode failure.
+    pub fn get_verified_codehashes_batch(
+        &self,
+        chain: Chain,
+        addresses: &[Address],
+    ) -> Result<BTreeMap<Address, PersistedCodehashRecord>, IndexerError> {
+        let mut out = BTreeMap::new();
+        if addresses.is_empty() {
+            return Ok(out);
+        }
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin verified codehash read: {e}")))
+        })?;
+        let table = read_txn
+            .open_table(VERIFIED_CODEHASHES_TABLE)
+            .map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open verified codehash table: {e}")))
+            })?;
+        for &addr in addresses {
+            if let Some(guard) = table.get((cid, addr.into_array())).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("get verified codehash: {e}")))
+            })? {
+                out.insert(addr, decode_codehash_record(guard.value())?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Persists a batch of verified immutable contract codehashes & EIP-1167 implementation links.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on persistence failure.
+    pub fn upsert_verified_codehashes(
+        &self,
+        chain: Chain,
+        records: &[(Address, PersistedCodehashRecord)],
+    ) -> Result<(), IndexerError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let cid = chain.chain_id().0;
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin verified codehash write: {e}")))
+        })?;
+        {
+            let mut table = write_txn
+                .open_table(VERIFIED_CODEHASHES_TABLE)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open verified codehash table: {e}")))
+                })?;
+            for &(addr, record) in records {
+                let encoded = rkyv::to_bytes::<RkyvError>(&record).map_err(|e| {
+                    IndexerError::Archive(Cow::Owned(format!("encode codehash record: {e}")))
+                })?;
+                table
+                    .insert((cid, addr.into_array()), encoded.as_slice())
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("insert verified codehash: {e}")))
+                    })?;
+            }
+        }
+        write_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit verified codehash write: {e}")))
+        })?;
+        Ok(())
+    }
+
+    /// Persists orthogonal 29-protocol [`PoolVenueMeta`] rows keyed by pool fee-cap address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on persistence failure.
+    pub fn upsert_discovered_venue_meta(
+        &self,
+        chain: Chain,
+        entries: &BTreeMap<Address, PoolVenueMeta>,
+    ) -> Result<(), IndexerError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let cid = chain.chain_id().0;
+        let write_txn = self
+            .meta_db
+            .begin_write()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin venue meta write: {e}"))))?;
+        {
+            let mut table = write_txn
+                .open_table(DISCOVERED_VENUE_META_TABLE)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open venue meta table: {e}")))
+                })?;
+            for (&addr, meta) in entries {
+                let encoded = rkyv::to_bytes::<RkyvError>(meta).map_err(|e| {
+                    IndexerError::Archive(Cow::Owned(format!("encode venue meta: {e}")))
+                })?;
+                table
+                    .insert((cid, addr.into_array()), encoded.as_slice())
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("insert venue meta: {e}")))
+                    })?;
+            }
+        }
+        write_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit venue meta write: {e}")))
+        })?;
+        Ok(())
+    }
+
+    /// Loads all persisted [`PoolVenueMeta`] entries for `chain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on read/decode failure.
+    pub fn load_discovered_venue_meta(
+        &self,
+        chain: Chain,
+    ) -> Result<BTreeMap<Address, PoolVenueMeta>, IndexerError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self
+            .meta_db
+            .begin_read()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin venue meta read: {e}"))))?;
+        let table = read_txn
+            .open_table(DISCOVERED_VENUE_META_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("open venue meta table: {e}"))))?;
+        let mut out = BTreeMap::new();
+        for entry in table
+            .range((cid, [0u8; 20])..=(cid, [0xFFu8; 20]))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range venue meta: {e}"))))?
+        {
+            let (k, v) = entry
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter venue meta: {e}"))))?;
+            let addr = Address::new(k.value().1);
+            out.insert(addr, decode_venue_meta(v.value())?);
+        }
+        Ok(out)
+    }
+
     /// Loads all persisted factory pool-creation events for `chain` in canonical block/log order.
     ///
     /// # Errors
@@ -2115,22 +3290,65 @@ impl IndexerStore {
         let read_txn = self.meta_db.begin_read().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin factory creations read: {e}")))
         })?;
-        let table = read_txn
-            .open_table(FACTORY_CREATION_EVENTS_TABLE)
-            .map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("open factory creations table: {e}")))
-            })?;
-        let mut out = Vec::new();
-        for entry in table
-            .range((cid, 0u64, 0u64)..=(cid, u64::MAX, u64::MAX))
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range factory creations: {e}"))))?
-        {
-            let (_, v) = entry.map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("iter factory creations: {e}")))
-            })?;
-            out.push(decode_factory_creation(v.value())?);
+        read_factory_creations_from_block(&read_txn, cid, 0)
+    }
+
+    /// Loads persisted factory pool-creation events for `chain` strictly after `after_block`
+    /// (`block_number > after_block`) via B-tree range scan in canonical block/log order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on read/decode failure.
+    pub fn load_factory_creations_after_block(
+        &self,
+        chain: Chain,
+        after_block: u64,
+    ) -> Result<Vec<PersistedFactoryCreation>, IndexerError> {
+        let Some(start_block) = after_block.checked_add(1) else {
+            return Ok(Vec::new());
+        };
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin factory creations read: {e}")))
+        })?;
+        read_factory_creations_from_block(&read_txn, cid, start_block)
+    }
+
+    /// Reads current watermarks for `factories` and all factory creation events strictly above
+    /// their minimum watermark (`block_number > min_watermark`) inside a single `redb` read
+    /// transaction.
+    pub(crate) fn load_watermarks_and_creations_after_min(
+        &self,
+        chain: Chain,
+        factories: &[Address],
+    ) -> Result<(HashMap<Address, u64>, Vec<PersistedFactoryCreation>), IndexerError> {
+        if factories.is_empty() {
+            return Ok((HashMap::new(), Vec::new()));
         }
-        Ok(out)
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin factory watermark read: {e}")))
+        })?;
+        let wm_table = read_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
+        })?;
+        let mut watermarks = HashMap::with_capacity(factories.len());
+        let mut min_watermark = u64::MAX;
+        for &factory in factories {
+            let wm = wm_table
+                .get((cid, factory.into_array()))
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("get factory watermark: {e}")))
+                })?
+                .map_or(0, |g| g.value());
+            min_watermark = min_watermark.min(wm);
+            watermarks.insert(factory, wm);
+        }
+        let creations = match min_watermark.checked_add(1) {
+            Some(start_block) => read_factory_creations_from_block(&read_txn, cid, start_block)?,
+            None => Vec::new(),
+        };
+        Ok((watermarks, creations))
     }
 
     /// Purges cached block headers, `ts_to_block` entries, historical wallet checkpoints, factory
@@ -2298,6 +3516,36 @@ impl IndexerStore {
                 }
             }
 
+            let mut cursors = meta_txn
+                .open_table(FACTORY_INDEX_CURSOR_TABLE)
+                .map_err(factory_cursor_error)?;
+            let obsolete: Vec<_> = cursors
+                .range((cid, [0; 20], 0)..=(cid, [0xff; 20], u64::MAX))
+                .map_err(factory_cursor_error)?
+                .filter_map(|entry| match entry {
+                    Ok((key, _)) => (key.value().2 >= from_block).then(|| Ok(key.value())),
+                    Err(error) => Some(Err(factory_cursor_error(error))),
+                })
+                .collect::<Result<_, _>>()?;
+            for key in obsolete {
+                cursors.remove(key).map_err(factory_cursor_error)?;
+            }
+
+            let mut parents = meta_txn
+                .open_table(FACTORY_REGISTRY_PARENT_TABLE)
+                .map_err(factory_cursor_error)?;
+            let obsolete: Vec<_> = parents
+                .range((cid, [0; 20], 0)..=(cid, [0xff; 20], u64::MAX))
+                .map_err(factory_cursor_error)?
+                .filter_map(|entry| match entry {
+                    Ok((key, _)) => (key.value().2 >= from_block).then(|| Ok(key.value())),
+                    Err(error) => Some(Err(factory_cursor_error(error))),
+                })
+                .collect::<Result<_, _>>()?;
+            for key in obsolete {
+                parents.remove(key).map_err(factory_cursor_error)?;
+            }
+
             // 6. Purge discovered pool seeds observed at block >= from_block.
             let mut pool_table = meta_txn
                 .open_table(DISCOVERED_POOL_SEEDS_TABLE)
@@ -2434,15 +3682,15 @@ impl IndexerStore {
                     }
                 }
             }
-            return Err(IndexerError::PoolState(
-                hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+            return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
+                format!(
                     "active snapshot ({}, {}) disagrees with committed journal tip ({}, {})",
                     active.header.block_number,
                     active.header.block_hash,
                     tip.block_number,
                     tip.block_hash
-                )),
-            ));
+                ),
+            )));
         }
 
         let working = PoolSnapshot::clone(active.as_ref());
@@ -2473,31 +3721,29 @@ impl IndexerStore {
         for item in forward_items {
             let delta = item.delta;
             let raw_aux = item.aux_bytes.ok_or_else(|| {
-                IndexerError::PoolState(hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                IndexerError::PoolState(PoolStateError::JournalIntegrity(format!(
                     "missing atomic auxiliary delta row for block {} during snapshot reconciliation",
                     delta.block_number
                 )))
             })?;
             let aux = decode_aux_delta(&raw_aux)?;
             if aux.block_number != delta.block_number || aux.block_hash != delta.block_hash {
-                return Err(IndexerError::PoolState(
-                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
+                    format!(
                         "auxiliary delta block_hash mismatch at block {} during reconciliation",
                         delta.block_number
-                    )),
-                ));
+                    ),
+                )));
             }
 
             let hdr = self
                 .journal
                 .block_header(chain, delta.block_number)?
                 .ok_or_else(|| {
-                    IndexerError::PoolState(hpm_pool_state::PoolStateError::JournalIntegrity(
-                        format!(
-                            "missing journal header for block {} during snapshot reconciliation",
-                            delta.block_number
-                        ),
-                    ))
+                    IndexerError::PoolState(PoolStateError::JournalIntegrity(format!(
+                        "missing journal header for block {} during snapshot reconciliation",
+                        delta.block_number
+                    )))
                 })?;
             apply_forward_delta(&mut working, &delta)?;
             crate::delta_sync::apply_forward_auxiliary_delta(&mut working, &aux)?;
@@ -2512,14 +3758,65 @@ impl IndexerStore {
         Ok(working)
     }
 
+    fn purge_v4_discovery_seeds(&self, chain: Chain) -> Result<(), IndexerError> {
+        // The seed enum grew and v4 discovery included fabricated singleton seeds and venues.
+        let cid = chain.chain_id().0;
+        let write = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin v5 discovery migration: {e}")))
+        })?;
+        clear_meta_range_table(
+            &write,
+            DISCOVERED_POOL_SEEDS_TABLE,
+            (cid, [0; 32])..=(cid, [0xff; 32]),
+        )?;
+        clear_meta_range_table(
+            &write,
+            DISCOVERED_VENUE_META_TABLE,
+            (cid, [0; 20])..=(cid, [0xff; 20]),
+        )?;
+        clear_meta_range_u64_table(
+            &write,
+            FACTORY_WATERMARK_TABLE,
+            (cid, [0; 20])..=(cid, [0xff; 20]),
+        )?;
+        write.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit v5 discovery migration: {e}")))
+        })?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "recovers committed per-chain snapshots crash-atomically and migrates legacy archives"
+    )]
     fn recover_published_snapshots(&self) -> Result<(), IndexerError> {
+        let persisted_format_version = self.persisted_snapshot_format_version()?;
+        let legacy_store_schema =
+            persisted_format_version.is_none_or(|v| v < PoolSnapshot::FORMAT_VERSION);
+
         for chain in [
             Chain::EthereumMainnet,
             Chain::Base,
             Chain::Optimism,
             Chain::ArbitrumOne,
         ] {
+            if self.has_pending_chain_reset(chain)? {
+                self.reset_chain_state_for_rehydrate(chain)?;
+                continue;
+            }
+            if persisted_format_version == Some(4) {
+                self.purge_v4_discovery_seeds(chain)?;
+            }
             let journal_tip = self.journal.latest_block(chain)?;
+            let old_auxiliary_layout = if let Some(tip) = journal_tip {
+                self.journal
+                    .aux_delta_bytes(chain, tip.block_number)?
+                    .is_some_and(|raw| {
+                        raw.starts_with(AUX_DELTA_V5_PREFIX) || raw.starts_with(AUX_DELTA_V7_PREFIX)
+                    })
+            } else {
+                false
+            };
             let latest_path = self
                 .snapshot_dir
                 .join(format!("latest-chain-{}.rkyv", chain.chain_id().0));
@@ -2544,10 +3841,29 @@ impl IndexerStore {
             let mut no_journal_fallback: Option<PoolSnapshot> = None;
             let mut saw_any_candidate = false;
             let mut matched_tip = false;
+            let mut migrated_legacy = false;
 
             for cand in candidates.into_iter().flatten() {
                 saw_any_candidate = true;
-                let snap = Self::load_snapshot_file(cand)?;
+                let snap = match Self::load_snapshot_file(cand) {
+                    Ok(s) => s,
+                    Err(IndexerError::PoolState(PoolStateError::Archive(ref msg)))
+                        if msg.contains("unsupported snapshot format_version")
+                            || legacy_store_schema =>
+                    {
+                        tracing::warn!(
+                            chain = %chain,
+                            path = %cand.display(),
+                            target_format_version = PoolSnapshot::FORMAT_VERSION,
+                            reason = %msg,
+                            "resetting an unsupported PoolSnapshot archive for a re-index in the current format"
+                        );
+                        self.reset_chain_state_for_rehydrate(chain)?;
+                        migrated_legacy = true;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                };
                 if let Some(tip) = journal_tip {
                     if snap.header.block_number == tip.block_number
                         && snap.header.block_hash == tip.block_hash
@@ -2556,10 +3872,14 @@ impl IndexerStore {
                         // rollback committed `gen-N.rkyv` before updating `latest-chain-N.rkyv`),
                         // atomically repair `latest-chain-{cid}.rkyv` so the orphaned file cannot
                         // linger on disk!
-                        if cand != latest_path.as_path() {
-                            snap.write_rkyv_file(&latest_path)?;
+                        if old_auxiliary_layout {
+                            self.checkpoint_current_journal(chain, snap)?;
+                        } else {
+                            if cand != latest_path.as_path() {
+                                snap.write_rkyv_file(&latest_path)?;
+                            }
+                            let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
                         }
-                        let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
                         matched_tip = true;
                         break;
                     }
@@ -2582,6 +3902,10 @@ impl IndexerStore {
                 }
             }
 
+            if migrated_legacy {
+                continue;
+            }
+
             if !matched_tip {
                 if !saw_any_candidate {
                     // Wave-7c crash-safe orphan purge: when a chain has NO snapshot file on disk
@@ -2590,29 +3914,142 @@ impl IndexerStore {
                     // seeds/watermarks/tokens/creations for `chain` so the next ordinary `hpm index`
                     // starts completely clean (while keeping historical archive caches intact!).
                     if journal_tip.is_some() {
+                        self.purge_orphaned_discovery_metadata(chain)?;
                         self.journal.reset_chain(chain)?;
                     }
-                    self.purge_orphaned_discovery_metadata(chain)?;
                 } else if let Some(tip) = journal_tip {
                     if let Some(snap) = best_canonical_ancestor {
-                        let caught_up =
-                            self.replay_ahead_of_snapshot_journal(chain, snap, tip.block_number)?;
-                        let _ = self.publish_snapshot(chain, caught_up)?;
+                        if old_auxiliary_layout {
+                            self.invalidate_history_caches_from_block(
+                                chain,
+                                snap.header.block_number.saturating_add(1),
+                            )?;
+                            self.checkpoint_current_journal(chain, snap)?;
+                        } else {
+                            let caught_up = self.replay_ahead_of_snapshot_journal(
+                                chain,
+                                snap,
+                                tip.block_number,
+                            )?;
+                            let _ = self.publish_snapshot(chain, caught_up)?;
+                        }
                     } else {
-                        return Err(IndexerError::PoolState(
-                            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
+                            format!(
                                 "no on-disk snapshot for {chain} matches committed journal tip ({}, {}) or any surviving ancestor",
                                 tip.block_number, tip.block_hash
-                            )),
-                        ));
+                            ),
+                        )));
                     }
                 } else if let Some(snap) = no_journal_fallback {
                     let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
                 }
             }
         }
+        if persisted_format_version != Some(PoolSnapshot::FORMAT_VERSION) {
+            self.record_snapshot_format_version(PoolSnapshot::FORMAT_VERSION)?;
+        }
         Ok(())
     }
+    fn checkpoint_current_journal(
+        &self,
+        chain: Chain,
+        snapshot: PoolSnapshot,
+    ) -> Result<(), IndexerError> {
+        // The old journal uses a different auxiliary row layout. Save the
+        // compatible snapshot before retiring that journal so the next sync can seed a baseline.
+        tracing::info!(%chain, block = snapshot.header.block_number, "checkpointing legacy auxiliary journal");
+        let _ = self.publish_snapshot(chain, snapshot)?;
+        self.journal.reset_chain(chain)?;
+        Ok(())
+    }
+}
+
+fn clear_factory_registry_parents(
+    write: &redb::WriteTransaction,
+    chain_id: u64,
+) -> Result<(), IndexerError> {
+    let mut table = write
+        .open_table(FACTORY_REGISTRY_PARENT_TABLE)
+        .map_err(factory_cursor_error)?;
+    let keys = table
+        .range((chain_id, [0; 20], 0)..=(chain_id, [0xff; 20], u64::MAX))
+        .map_err(factory_cursor_error)?
+        .map(|item| {
+            item.map(|(key, _)| key.value())
+                .map_err(factory_cursor_error)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for key in keys {
+        table.remove(key).map_err(factory_cursor_error)?;
+    }
+    Ok(())
+}
+
+fn factory_cursor_error(error: impl std::fmt::Display) -> IndexerError {
+    IndexerError::Store(Cow::Owned(format!("factory index cursor: {error}")))
+}
+
+fn read_factory_creations_from_block(
+    read_txn: &redb::ReadTransaction,
+    cid: u64,
+    start_block: u64,
+) -> Result<Vec<PersistedFactoryCreation>, IndexerError> {
+    let table = read_txn
+        .open_table(FACTORY_CREATION_EVENTS_TABLE)
+        .map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open factory creations table: {e}")))
+        })?;
+    let mut out = Vec::new();
+    let mut aligned = AlignedVec::<16>::new();
+    for entry in table
+        .range((cid, start_block, 0u64)..=(cid, u64::MAX, u64::MAX))
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("range factory creations: {e}"))))?
+    {
+        let (_, v) = entry
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter factory creations: {e}"))))?;
+        aligned.clear();
+        aligned.extend_from_slice(v.value());
+        let creation = rkyv::from_bytes::<PersistedFactoryCreation, RkyvError>(aligned.as_slice())
+            .map_err(|e| {
+                IndexerError::Archive(Cow::Owned(format!("decode factory creation: {e}")))
+            })?;
+        out.push(creation);
+    }
+    Ok(out)
+}
+
+fn publish_hard_link_or_preencoded(
+    canonical_path: &Path,
+    latest_path: &Path,
+    preencoded_bytes: &[u8],
+) -> Result<(), IndexerError> {
+    static LINK_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = latest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = latest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("latest.rkyv");
+    let seq = LINK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_latest = parent.join(format!(".{base_name}.link.{}.{seq}", std::process::id()));
+
+    if fs::hard_link(canonical_path, &tmp_latest).is_ok() {
+        if let Err(err) = fs::rename(&tmp_latest, latest_path) {
+            let _ = fs::remove_file(&tmp_latest);
+            return Err(IndexerError::Io(err));
+        }
+        // Defensive cleanup in the degenerate POSIX case where both names already referenced the
+        // same inode (in which case `rename` is a no-op and leaves `tmp_latest` behind).
+        let _ = fs::remove_file(&tmp_latest);
+        sync_directory(parent)?;
+        return Ok(());
+    }
+    let _ = fs::remove_file(&tmp_latest);
+    PoolSnapshot::write_preencoded_rkyv_file(preencoded_bytes, latest_path)?;
+    Ok(())
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<(), IndexerError> {
@@ -2703,10 +4140,49 @@ fn decode_cached_header(raw: &[u8]) -> Result<CachedHeaderRecord, IndexerError> 
 }
 
 fn decode_aux_delta(raw: &[u8]) -> Result<ReversibleAuxiliaryDelta, IndexerError> {
+    let v8 = raw.strip_prefix(AUX_DELTA_V8_PREFIX);
+    if raw.starts_with(AUX_DELTA_V5_PREFIX) || raw.starts_with(AUX_DELTA_V7_PREFIX) {
+        return Err(IndexerError::Archive(Cow::Borrowed(
+            "pre-v8 auxiliary journal requires a fresh hydration checkpoint",
+        )));
+    }
+    let raw = v8.unwrap_or(raw);
     let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
     aligned.extend_from_slice(raw);
-    rkyv::from_bytes::<ReversibleAuxiliaryDelta, RkyvError>(aligned.as_slice())
-        .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode aux delta: {e}"))))
+    let decode_error = |e| IndexerError::Archive(Cow::Owned(format!("decode aux delta: {e}")));
+    if v8.is_some() {
+        return rkyv::from_bytes::<ReversibleAuxiliaryDelta, RkyvError>(aligned.as_slice())
+            .map_err(decode_error);
+    }
+    let old = rkyv::from_bytes::<LegacyAuxiliaryDelta, RkyvError>(aligned.as_slice())
+        .map_err(decode_error)?;
+    Ok(ReversibleAuxiliaryDelta {
+        block_number: old.block_number,
+        block_hash: old.block_hash,
+        aero_v2_deltas: old.aero_v2_deltas,
+        erc4626_deltas: old.erc4626_deltas,
+        clmm_tick_net_deltas: old.clmm_tick_net_deltas,
+        curve_ng_deltas: old.curve_ng_deltas,
+        balancer_deltas: old
+            .balancer_deltas
+            .into_iter()
+            .map(|d| BalancerAuxDelta {
+                row_index: d.row_index,
+                prev_balances: d.prev_balances,
+                prev_scaling_factors: d.prev_scaling_factors,
+                prev_swap_fee_wad: d.prev_swap_fee_wad,
+                prev_amplification: d.prev_amplification,
+                next_balances: d.next_balances,
+                next_scaling_factors: d.next_scaling_factors,
+                next_swap_fee_wad: d.next_swap_fee_wad,
+                next_amplification: d.next_amplification,
+                parameters: None,
+            })
+            .collect(),
+        pendle_deltas: old.pendle_deltas,
+        extended_pool_deltas: Vec::new(),
+        structural_swap: old.structural_swap,
+    })
 }
 
 fn decode_refresh_meta(raw: &[u8]) -> Result<PoolRefreshMetaRecord, IndexerError> {
@@ -2730,9 +4206,354 @@ fn decode_discovered_token(raw: &[u8]) -> Result<PersistedDiscoveredToken, Index
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode discovered token: {e}"))))
 }
 
-fn decode_factory_creation(raw: &[u8]) -> Result<PersistedFactoryCreation, IndexerError> {
+fn decode_codehash_record(raw: &[u8]) -> Result<PersistedCodehashRecord, IndexerError> {
     let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
     aligned.extend_from_slice(raw);
-    rkyv::from_bytes::<PersistedFactoryCreation, RkyvError>(aligned.as_slice())
-        .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode factory creation: {e}"))))
+    rkyv::from_bytes::<PersistedCodehashRecord, RkyvError>(aligned.as_slice())
+        .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode codehash record: {e}"))))
+}
+
+fn decode_venue_meta(raw: &[u8]) -> Result<PoolVenueMeta, IndexerError> {
+    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
+    aligned.extend_from_slice(raw);
+    rkyv::from_bytes::<PoolVenueMeta, RkyvError>(aligned.as_slice())
+        .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode venue meta: {e}"))))
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::{Address, B256, Chain, IndexerStore, SnapshotHeader};
+
+    #[test]
+    fn discovery_cursors_survive_reopen_and_rewind_to_canonical_state() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let chain = Chain::Base;
+        let factory = Address::repeat_byte(0x11);
+        let first = Address::repeat_byte(0x22);
+        let second = Address::repeat_byte(0x33);
+        let header = |block_number| SnapshotHeader {
+            chain,
+            block_number,
+            block_hash: B256::ZERO,
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: block_number,
+            base_fee_per_gas: 0,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+        let store = IndexerStore::open(dir.path()).unwrap();
+        store
+            .set_factory_index_cursor(chain, factory, 10, 5)
+            .unwrap();
+        store
+            .set_factory_index_cursor(chain, factory, 11, 8)
+            .unwrap();
+        store.set_factory_watermark(chain, factory, 11).unwrap();
+        store
+            .record_factory_registry_parents(&header(10), [(factory, first)])
+            .unwrap();
+        store
+            .record_factory_registry_parents(&header(11), [(factory, second)])
+            .unwrap();
+        drop(store);
+        let store = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.get_factory_index_cursor(chain, factory).unwrap(),
+            Some((11, 8))
+        );
+        assert_eq!(
+            store.get_factory_registry_parent(chain, factory).unwrap(),
+            Some(second)
+        );
+        store
+            .invalidate_history_caches_from_block(chain, 11)
+            .unwrap();
+        assert_eq!(
+            store.get_factory_index_cursor(chain, factory).unwrap(),
+            Some((10, 5))
+        );
+        assert_eq!(
+            store.get_factory_registry_parent(chain, factory).unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            store.get_factory_watermark(chain, factory).unwrap(),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn write_snapshot_files_shares_inode_via_hard_link_and_survives_unlink() {
+        use hpm_pool_state::{
+            PoolBitmaps, PoolGraphCsr, PoolSnapshot, PoolSnapshotHeader, TokenMeta,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let chain = Chain::Base;
+
+        let make_snap = |block_number: u64, hash_byte: u8| {
+            let csr = PoolGraphCsr::build(1, &[], Vec::new()).unwrap();
+            let bitmaps = PoolBitmaps::from_csr(&csr);
+            let tokens = vec![TokenMeta {
+                address: super::AddressBytes::from(Address::repeat_byte(0x01)),
+                decimals: 18,
+                flags: super::TokenFlags::NONE,
+                custody_kind: super::CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            }];
+            PoolSnapshot::new(
+                PoolSnapshotHeader {
+                    chain_id: chain.chain_id().0,
+                    block_number,
+                    block_hash: super::B256Bytes::from(B256::repeat_byte(hash_byte)),
+                    parent_hash: super::B256Bytes::from(B256::repeat_byte(
+                        hash_byte.saturating_sub(1),
+                    )),
+                    state_root: super::B256Bytes::from(B256::repeat_byte(0xAA)),
+                    timestamp: 1_780_000_000u64.saturating_add(block_number),
+                },
+                tokens,
+                csr,
+                bitmaps,
+            )
+        };
+
+        let snap100 = make_snap(100, 0x10);
+        let versioned100 = store.write_snapshot_files(chain, &snap100).unwrap();
+        let latest_path = store
+            .snapshot_dir()
+            .join(format!("latest-chain-{}.rkyv", chain.chain_id().0));
+
+        assert!(versioned100.is_file());
+        assert!(latest_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let v_meta = std::fs::metadata(&versioned100).unwrap();
+            let l_meta = std::fs::metadata(&latest_path).unwrap();
+            assert_eq!(v_meta.dev(), l_meta.dev());
+            assert_eq!(v_meta.ino(), l_meta.ino());
+            assert_eq!(v_meta.nlink(), 2);
+        }
+
+        // Ensure zero lingering `.link.` temp files exist in `snapshot_dir`.
+        for entry in std::fs::read_dir(store.snapshot_dir()).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name_str = name.to_string_lossy();
+            assert!(
+                !name_str.contains(".link."),
+                "leftover temp hard-link file: {name_str}"
+            );
+        }
+
+        // Unlinking the versioned file must leave `latest` completely readable.
+        std::fs::remove_file(&versioned100).unwrap();
+        let loaded = IndexerStore::load_snapshot_file(&latest_path).unwrap();
+        assert_eq!(loaded.header.block_number, 100);
+        assert_eq!(loaded.header.block_hash.to_b256(), B256::repeat_byte(0x10));
+
+        // Publishing block 101 atomically updates `latest` to block 101's fresh inode.
+        let snap101 = make_snap(101, 0x11);
+        let versioned101 = store.write_snapshot_files(chain, &snap101).unwrap();
+        let loaded101 = IndexerStore::load_snapshot_file(&latest_path).unwrap();
+        assert_eq!(loaded101.header.block_number, 101);
+        assert_eq!(
+            loaded101.header.block_hash.to_b256(),
+            B256::repeat_byte(0x11)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let v_meta = std::fs::metadata(&versioned101).unwrap();
+            let l_meta = std::fs::metadata(&latest_path).unwrap();
+            assert_eq!(v_meta.ino(), l_meta.ino());
+        }
+    }
+
+    #[test]
+    fn advance_factory_watermarks_batch_and_range_creations_after_block() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let chain = Chain::Base;
+        let f1 = Address::repeat_byte(0xA1);
+        let f2 = Address::repeat_byte(0xA2);
+        let f3 = Address::repeat_byte(0xA3);
+
+        // Empty batch is a clean no-op.
+        store.advance_factory_watermarks_batch(chain, &[]).unwrap();
+        assert_eq!(store.get_factory_watermark(chain, f1).unwrap(), None);
+
+        store
+            .advance_factory_watermarks_batch(chain, &[(f1, 100), (f2, 105), (f3, 110)])
+            .unwrap();
+        assert_eq!(store.get_factory_watermark(chain, f1).unwrap(), Some(100));
+        assert_eq!(store.get_factory_watermark(chain, f2).unwrap(), Some(105));
+        assert_eq!(store.get_factory_watermark(chain, f3).unwrap(), Some(110));
+
+        let make_creation =
+            |block_number: u64, log_index: u64, factory: Address| super::PersistedFactoryCreation {
+                block_number,
+                log_index,
+                block_hash: super::B256Bytes::from(B256::repeat_byte(0x55)),
+                factory: super::AddressBytes::from(factory),
+                pool_kind: super::PoolKindTag::UniV2,
+                pool_address: super::AddressBytes::from(Address::repeat_byte(0xCC)),
+                pool_id: None,
+                tokens: vec![
+                    super::AddressBytes::from(Address::repeat_byte(0x01)),
+                    super::AddressBytes::from(Address::repeat_byte(0x02)),
+                ],
+                fee_param: Some(3_000),
+                tick_spacing: None,
+                hooks: None,
+            };
+        store
+            .record_factory_creations(
+                chain,
+                &[
+                    make_creation(99, 0, f1),
+                    make_creation(100, 1, f1),
+                    make_creation(101, 2, f2),
+                    make_creation(110, 3, f3),
+                ],
+            )
+            .unwrap();
+
+        let after_100 = store
+            .load_factory_creations_after_block(chain, 100)
+            .unwrap();
+        let blocks: Vec<u64> = after_100.iter().map(|c| c.block_number).collect();
+        assert_eq!(blocks, vec![101, 110]);
+
+        let after_max = store
+            .load_factory_creations_after_block(chain, u64::MAX)
+            .unwrap();
+        assert_eq!(after_max.len(), 0);
+
+        let (wms, pending) = store
+            .load_watermarks_and_creations_after_min(chain, &[f2, f3])
+            .unwrap();
+        assert_eq!(wms.get(&f2), Some(&105));
+        assert_eq!(wms.get(&f3), Some(&110));
+        let pending_blocks: Vec<u64> = pending.iter().map(|c| c.block_number).collect();
+        assert_eq!(pending_blocks, vec![110]);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies all 4 PoolRefreshMeta variants and chain isolation in one fixture"
+    )]
+    fn load_all_refresh_meta_returns_all_bindings_in_one_read() {
+        use crate::hydration::{BalancerVaultBinding, PoolSeed};
+        use hpm_pool_state::{HookPolicy, UniV4PoolKey};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+
+        let bal_v2_pool = Address::repeat_byte(0x11);
+        let bal_v2_vault = Address::repeat_byte(0x12);
+        let bal_v2_pid = B256::repeat_byte(0x13);
+        let bal_v3_pool = Address::repeat_byte(0x21);
+        let bal_v3_vault = Address::repeat_byte(0x22);
+        let pendle_mkt = Address::repeat_byte(0x31);
+        let pendle_rtr = Address::repeat_byte(0x32);
+        let v4_mgr = Address::repeat_byte(0x41);
+        let v4_view = Address::repeat_byte(0x42);
+        let other_chain_pool = Address::repeat_byte(0x99);
+
+        let seeds = vec![
+            PoolSeed::Balancer {
+                address: bal_v2_pool,
+                vault_binding: BalancerVaultBinding::V2 {
+                    vault: bal_v2_vault,
+                    pool_id: bal_v2_pid,
+                },
+                tokens: vec![Address::repeat_byte(0x01), Address::repeat_byte(0x02)],
+                expected_codehash: None,
+            },
+            PoolSeed::Balancer {
+                address: bal_v3_pool,
+                vault_binding: BalancerVaultBinding::V3 {
+                    vault: bal_v3_vault,
+                },
+                tokens: vec![Address::repeat_byte(0x01), Address::repeat_byte(0x02)],
+                expected_codehash: None,
+            },
+            PoolSeed::Pendle {
+                market: pendle_mkt,
+                sy: Address::repeat_byte(0x03),
+                pt: Address::repeat_byte(0x04),
+                router: pendle_rtr,
+                initial_anchor: 1_000_000_000_000_000_000,
+                expected_codehash: None,
+            },
+            PoolSeed::UniV4 {
+                state_view: v4_view,
+                pool_manager: v4_mgr,
+                pool_key: UniV4PoolKey {
+                    currency0: super::AddressBytes::from(Address::repeat_byte(0x01)),
+                    currency1: super::AddressBytes::from(Address::repeat_byte(0x02)),
+                    fee: 500,
+                    tick_spacing: 10,
+                    hooks: super::AddressBytes::from(Address::ZERO),
+                },
+                hook_policy: HookPolicy::Hookless,
+                tick_window_words: 1,
+                expected_codehash: None,
+            },
+        ];
+        store
+            .register_refresh_metadata_from_seeds(Chain::Base, &seeds)
+            .unwrap();
+        store
+            .register_refresh_metadata_from_seeds(
+                Chain::ArbitrumOne,
+                &[PoolSeed::Balancer {
+                    address: other_chain_pool,
+                    vault_binding: BalancerVaultBinding::V3 {
+                        vault: bal_v3_vault,
+                    },
+                    tokens: vec![Address::repeat_byte(0x01), Address::repeat_byte(0x02)],
+                    expected_codehash: None,
+                }],
+            )
+            .unwrap();
+
+        let meta = store.load_all_refresh_meta(Chain::Base).unwrap();
+        assert_eq!(meta.len(), 4);
+        assert_eq!(
+            meta.get(&bal_v2_pool)
+                .copied()
+                .and_then(super::PoolRefreshMeta::balancer_vault_binding),
+            Some(BalancerVaultBinding::V2 {
+                vault: bal_v2_vault,
+                pool_id: bal_v2_pid,
+            })
+        );
+        assert_eq!(
+            meta.get(&bal_v3_pool)
+                .copied()
+                .and_then(super::PoolRefreshMeta::balancer_vault_binding),
+            Some(BalancerVaultBinding::V3 {
+                vault: bal_v3_vault,
+            })
+        );
+        assert_eq!(
+            meta.get(&pendle_mkt)
+                .copied()
+                .and_then(super::PoolRefreshMeta::pendle_router),
+            Some(pendle_rtr)
+        );
+        assert_eq!(
+            meta.get(&v4_mgr)
+                .copied()
+                .and_then(super::PoolRefreshMeta::univ4_state_view),
+            Some(v4_view)
+        );
+        assert!(!meta.contains_key(&other_chain_pool));
+    }
 }

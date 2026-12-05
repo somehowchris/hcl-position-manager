@@ -9,24 +9,46 @@
 //! How much optional work a solve may do is decided by a [`BudgetGate`] built from the request's
 //! [`SolveBudget`] (design §5.5).
 
-use alloy_primitives::{Address, U256};
-use hpm_domain::{AssetId, AssetKind, Chain};
-use hpm_pool_state::{CustodyKind, PoolFlags, PoolId, PoolSnapshot, TokenId};
+use alloy_primitives::{Address, U256, address};
+use hashbrown::HashMap;
+use hpm_domain::{AssetId, AssetKind, Chain, SwapWireAbi};
+use hpm_pool_state::{CustodyKind, PoolFlags, PoolId, PoolSnapshot, PoolVenueMeta, TokenId};
+use hpm_protocols::amm_registry::{
+    gas_profile_for_wire_abi, router_for_protocol_wire_indexed, router_for_venue_wire_indexed,
+    swap_calldata_bytes,
+};
 use smallvec::SmallVec;
 
-use crate::convex::{ContinuousSplitCandidate, SPLIT_WEIGHT_SCALE, solve_fast_convex_split};
+use crate::convex::{ContinuousSplitCandidate, SPLIT_WEIGHT_SCALE, Stage3PathModelCache};
 use crate::error::RoutingError;
 use crate::math::WAD;
 use crate::num::{pow10_u256, u256_mul_div_ceil};
-use crate::replay::{SplitReplayOutcome, SplitShape, replay_weighted_split};
-use crate::subgraph::{CandidatePath, CandidateSubgraph, fast_pool_depth_score};
-use crate::types::{ConvexBackendUsed, SolveBudget, SolveClock};
+use crate::replay::{
+    SplitReplayOutcome, SplitShape, replay_weighted_split_at_guaranteed_inputs, widen,
+};
+use crate::subgraph::{
+    CandidatePath, CandidateSubgraph, MAX_CANDIDATE_PATHS, fast_pool_depth_score,
+};
+use crate::types::{
+    ConvexBackendUsed, FinalistLimit, MonotonicClock, SolveBudget, SolveClock, SwapLeg,
+};
 
-/// Fixed base transaction + router dispatch gas overhead paid whenever `legs.len() > 0`.
-pub const BASE_TX_GAS_UNITS: u64 = 45_000;
+/// Intrinsic gas per actual transaction, excluding calldata.
+pub const BASE_TX_GAS_UNITS: u64 = 21_000;
+
+const APPROVAL_GAS: u64 = 25_000;
+const PERMIT2_APPROVAL_GAS: u64 = 30_000;
+const TRANSFER_GAS: u64 = 35_000;
+const APPROVAL_BYTES: u64 = 68;
+const PERMIT2_APPROVAL_BYTES: u64 = 132;
+const TRANSFER_FROM_BYTES: u64 = 100;
+const PERMIT2: Address = address!("000000000022D473030F116dDEE9F6B43aC78BA3");
+const MAINNET_USDT: Address = address!("dAC17F958D2ee523a2206206994597C13D831ec7");
 
 /// Approximate calldata bytes for transaction envelope overhead.
 const BASE_CALLDATA_BYTES: u64 = 68;
+/// `ArbGasInfo`'s assumed simple transaction size for estimates without a wire envelope.
+const NITRO_ASSUMED_ENVELOPE_BYTES: u64 = 140;
 
 /// Approximate calldata bytes per encoded swap leg (pool address, tokens, amounts, routing flags).
 const PER_LEG_CALLDATA_BYTES: u64 = 160;
@@ -115,8 +137,118 @@ impl<'c> BudgetGate<'c> {
         self.clock.now_us().saturating_sub(since_us)
     }
 
+    /// Returns `(budget, deadline_us, monotonic_clock)` when this gate uses real wall-clock
+    /// telemetry so worker threads can construct local `Sync`-safe [`BudgetGate`]s without sharing `Cell`.
+    #[must_use]
+    pub(crate) const fn monotonic_parts(&self) -> Option<(SolveBudget, u64, MonotonicClock)> {
+        match *self.clock {
+            SolveClock::Monotonic(clock) => Some((self.budget, self.deadline_us, clock)),
+            SolveClock::Stepped(_) => None,
+        }
+    }
+
+    /// Constructs a gate with an explicit budget, deadline, and thread-local clock.
+    #[must_use]
+    pub(crate) const fn from_parts(
+        budget: SolveBudget,
+        deadline_us: u64,
+        clock: &'c SolveClock,
+    ) -> Self {
+        Self {
+            clock,
+            budget,
+            deadline_us,
+        }
+    }
+
     fn before_deadline(&self) -> bool {
         self.clock.now_us() < self.deadline_us
+    }
+}
+
+/// Offline data-availability fee inputs bound to the routing snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RoutingDaModel {
+    /// No separate data-availability fee.
+    #[default]
+    None,
+    /// Base or Optimism Ecotone/Fjord data and operator fee inputs.
+    OpStack {
+        /// L1 execution base fee.
+        l1_base_fee_wei: u128,
+        /// L1 blob base fee.
+        blob_base_fee_wei: u128,
+        /// L1 execution fee scalar, in millionths.
+        base_fee_scalar: u32,
+        /// Blob fee scalar, in millionths.
+        blob_fee_scalar: u32,
+        /// Whether Fjord compression pricing is active.
+        is_fjord: bool,
+        /// Operator fee scalar at the pinned block.
+        operator_fee_scalar: u32,
+        /// Flat operator fee charged per transaction.
+        operator_fee_constant: u64,
+    },
+    /// Arbitrum Nitro posting price.
+    ArbitrumNitro {
+        /// `ArbOS` L1 base fee estimate.
+        l1_base_fee_estimate_wei: u128,
+        /// Posting price per compressed calldata byte.
+        per_l1_calldata_byte_wei: u128,
+        /// L2 base fee in wei.
+        l2_base_fee_wei: u128,
+    },
+}
+
+/// Whether execution pricing is supplied, explicitly zero, or unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GasPricingMode {
+    /// Caller explicitly requested a zero-fee comparison.
+    ExplicitZero,
+    /// Pricing was unavailable, so routing must fail closed.
+    Unpriced,
+    /// Execution price and rollup model are pinned to the snapshot.
+    Priced,
+}
+
+/// Execution and funding topology selected before routing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExecutionBackendKind {
+    /// Holder sends one transaction per funding or swap call.
+    DirectHolderSequence,
+    /// Private executor pulls funds and executes the calls atomically.
+    PrivateExecutorMulticall,
+    /// The Weiroll VM executes commands with runtime output registers.
+    WeirollVm,
+    /// A Makina machine executes a verified instruction in its own custody.
+    MakinaMachine,
+}
+
+/// Initial token custody for an atomic execution backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HolderFunding {
+    /// The executor pulls input from a distinct holder using a holder-side allowance.
+    PullFromHolder,
+    /// The executor already has custody of its input.
+    ExecutorInventory,
+}
+
+impl ExecutionBackendKind {
+    pub(crate) const fn pipes_outputs(self) -> bool {
+        matches!(self, Self::WeirollVm | Self::MakinaMachine)
+    }
+
+    const fn dispatch_gas(self) -> u64 {
+        match self {
+            Self::DirectHolderSequence => 0,
+            Self::PrivateExecutorMulticall => 24_000,
+            Self::WeirollVm => 38_000,
+            Self::MakinaMachine => 60_000,
+        }
     }
 }
 
@@ -131,6 +263,109 @@ pub struct GasContext {
     pub base_currency: AssetId,
     /// Primary output token ID.
     pub output_token_id: TokenId,
+    /// Whether the route's legs execute in one transaction and share warmed singleton state.
+    pub atomic_tx_batching: bool,
+    /// Concrete lowered execution topology.
+    pub backend: ExecutionBackendKind,
+    /// Whether the gas inputs may be used to rank this request.
+    pub pricing_mode: GasPricingMode,
+    /// Chain-specific pinned DA parameters.
+    pub da_model: RoutingDaModel,
+    /// Initial atomic custody policy, if the caller overrides the backend default.
+    pub fund_from_holder: Option<HolderFunding>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TransactionBatching {
+    Atomic,
+    Separate,
+}
+
+impl From<bool> for TransactionBatching {
+    fn from(atomic_tx_batching: bool) -> Self {
+        if atomic_tx_batching {
+            Self::Atomic
+        } else {
+            Self::Separate
+        }
+    }
+}
+
+impl GasContext {
+    /// Creates a gas context for an atomic transaction batch.
+    #[must_use]
+    pub const fn new(
+        gas_price_wei: u128,
+        l1_base_fee_wei: Option<u128>,
+        base_currency: AssetId,
+        output_token_id: TokenId,
+    ) -> Self {
+        Self {
+            gas_price_wei,
+            l1_base_fee_wei,
+            base_currency,
+            output_token_id,
+            atomic_tx_batching: true,
+            backend: ExecutionBackendKind::PrivateExecutorMulticall,
+            pricing_mode: if gas_price_wei == 0
+                && match l1_base_fee_wei {
+                    Some(fee) => fee == 0,
+                    None => true,
+                } {
+                GasPricingMode::ExplicitZero
+            } else {
+                GasPricingMode::Priced
+            },
+            da_model: RoutingDaModel::None,
+            fund_from_holder: None,
+        }
+    }
+    /// Configures pinned rollup pricing or explicitly records that pricing is unavailable.
+    #[must_use]
+    pub const fn with_pricing(mut self, mode: GasPricingMode, da_model: RoutingDaModel) -> Self {
+        self.pricing_mode = mode;
+        self.da_model = da_model;
+        self.l1_base_fee_wei = None;
+        self
+    }
+
+    /// Selects the backend whose funding and transaction layout is estimated.
+    #[must_use]
+    pub const fn with_backend(mut self, backend: ExecutionBackendKind) -> Self {
+        self.backend = backend;
+        self.atomic_tx_batching = !matches!(backend, ExecutionBackendKind::DirectHolderSequence);
+        self
+    }
+
+    /// Sets whether an atomic executor needs to pull inputs from a separate holder.
+    #[must_use]
+    pub const fn with_holder_funding(mut self, funding: HolderFunding) -> Self {
+        self.fund_from_holder = Some(funding);
+        self
+    }
+
+    const fn pulls_holder_input(self) -> bool {
+        let backend = self.execution_backend();
+        if matches!(backend, ExecutionBackendKind::DirectHolderSequence) {
+            return false;
+        }
+        match self.fund_from_holder {
+            Some(HolderFunding::PullFromHolder) => true,
+            Some(HolderFunding::ExecutorInventory) => false,
+            None => matches!(
+                backend,
+                ExecutionBackendKind::PrivateExecutorMulticall | ExecutionBackendKind::WeirollVm
+            ),
+        }
+    }
+
+    pub(crate) const fn execution_backend(self) -> ExecutionBackendKind {
+        if self.atomic_tx_batching {
+            self.backend
+        } else {
+            ExecutionBackendKind::DirectHolderSequence
+        }
+    }
 }
 
 /// Complete exact-`U256` evaluation of one concrete discrete active set `S` after Stage-4 replay.
@@ -140,12 +375,14 @@ pub struct EvaluatedActiveSet {
     pub shape: SplitShape,
     /// Concrete sequential replay legs and gross totals.
     pub replay: SplitReplayOutcome,
-    /// Total discontinuous execution gas units (`BASE_TX_GAS_UNITS + replay.total_legs_gas`).
+    /// Total execution gas including transaction, approval, funding and dispatch costs.
     pub total_gas_units: u64,
     /// Gas + L1 DA cost expressed in `base_currency` smallest units (rounded UP).
     pub gas_cost_base: U256,
     /// Gas + L1 DA cost expressed in output token smallest units (rounded UP).
     pub gas_cost_out_token: U256,
+    /// Total native execution, posting and operator fee.
+    pub total_fee_wei: U256,
     /// Net-of-gas output (`replay.total_amount_out.saturating_sub(gas_cost_out_token)`).
     pub net_output_after_gas: U256,
     /// Stage-2 backend provenance for telemetry.
@@ -189,6 +426,427 @@ pub fn convert_wei_fee_to_token_units_ceil(
     wei_to_token_units_ceil(snapshot, total_fee_wei, native_info, output_token_id)
 }
 
+/// Applies singleton flash-accounting warm-gas discounts and computes wire-ABI L1 DA bytes.
+///
+/// Updates each leg's `estimated_gas` in place. When `k >= 2` legs share a
+/// non-zero `singleton_group`, only the first leg pays cold `base_gas_units`; legs `2..=k` pay
+/// `warm_singleton_gas_units` plus per-step gas. Falls back gracefully to each leg's replay
+/// `estimated_gas` and `PER_LEG_CALLDATA_BYTES` when `snapshot.venue_meta(pool_id)` is absent.
+pub fn apply_singleton_warm_gas_and_da_bytes(
+    snapshot: &PoolSnapshot,
+    legs: &mut [SwapLeg],
+) -> (u64, u64) {
+    apply_leg_gas_and_da_bytes(snapshot, legs, TransactionBatching::Atomic)
+}
+
+pub(crate) fn apply_leg_gas_and_da_bytes(
+    snapshot: &PoolSnapshot,
+    legs: &mut [SwapLeg],
+    batching: TransactionBatching,
+) -> (u64, u64) {
+    let mut seen_singletons: SmallVec<[(u16, Address); 8]> = SmallVec::new();
+    let mut total_legs_gas: u64 = 0;
+    let mut total_da_bytes: u64 = 0;
+
+    for leg in legs.iter_mut() {
+        let seen = matches!(batching, TransactionBatching::Atomic).then_some(&mut seen_singletons);
+        let (effective_gas, da_bytes) = resolve_leg_gas_and_da_bytes(snapshot, leg, seen);
+        leg.estimated_gas = effective_gas;
+        total_legs_gas = total_legs_gas.saturating_add(effective_gas);
+        total_da_bytes = total_da_bytes.saturating_add(da_bytes);
+    }
+
+    (total_legs_gas, total_da_bytes)
+}
+
+/// Read-only computation of effective discontinuous execution gas units (including singleton
+/// flash-accounting warm-gas discounts) and wire-ABI-parameterized L1 DA calldata bytes.
+#[must_use]
+pub fn compute_legs_gas_and_da_bytes(snapshot: &PoolSnapshot, legs: &[SwapLeg]) -> (u64, u64) {
+    compute_legs_gas_and_da_bytes_for_mode(snapshot, legs, TransactionBatching::Atomic)
+}
+
+fn compute_legs_gas_and_da_bytes_for_mode(
+    snapshot: &PoolSnapshot,
+    legs: &[SwapLeg],
+    batching: TransactionBatching,
+) -> (u64, u64) {
+    let mut seen_singletons: SmallVec<[(u16, Address); 8]> = SmallVec::new();
+    let mut total_legs_gas: u64 = 0;
+    let mut total_da_bytes: u64 = 0;
+
+    for leg in legs {
+        let seen = matches!(batching, TransactionBatching::Atomic).then_some(&mut seen_singletons);
+        let (effective_gas, da_bytes) = resolve_leg_gas_and_da_bytes(snapshot, leg, seen);
+        total_legs_gas = total_legs_gas.saturating_add(effective_gas);
+        total_da_bytes = total_da_bytes.saturating_add(da_bytes);
+    }
+
+    (total_legs_gas, total_da_bytes)
+}
+
+#[must_use]
+fn leg_l1_calldata_bytes_with_meta(
+    snapshot: &PoolSnapshot,
+    leg: &SwapLeg,
+    venue: Option<PoolVenueMeta>,
+) -> u64 {
+    let Some(meta) = venue else {
+        return PER_LEG_CALLDATA_BYTES;
+    };
+    let asset_to_share = match meta.wire_abi {
+        SwapWireAbi::PendleV4 => snapshot
+            .csr
+            .tokens_for_pool(leg.pool_id)
+            .and_then(|tokens| tokens.get(1))
+            .and_then(|&sy| snapshot.token_meta(sy))
+            .is_some_and(|sy| AssetKind::Erc20(sy.address.to_address()) == leg.token_in.kind),
+        SwapWireAbi::Erc4626Vault | SwapWireAbi::ConvexBooster => snapshot
+            .csr
+            .locator(leg.pool_id)
+            .and_then(|loc| usize::try_from(loc.row_index).ok())
+            .and_then(|row| snapshot.erc4626.asset_token.get(row))
+            .and_then(|&id| snapshot.token_meta(id))
+            .is_some_and(|asset| {
+                let addr = asset.address.to_address();
+                let kind = if addr.is_zero() {
+                    AssetKind::Native
+                } else {
+                    AssetKind::Erc20(addr)
+                };
+                kind == leg.token_in.kind
+            }),
+        _ => false,
+    };
+    u64::from(swap_calldata_bytes(
+        meta.wire_abi,
+        meta.protocol_id,
+        asset_to_share,
+    ))
+}
+
+fn resolve_leg_gas_and_da_bytes(
+    snapshot: &PoolSnapshot,
+    leg: &SwapLeg,
+    seen_singletons: Option<&mut SmallVec<[(u16, Address); 8]>>,
+) -> (u64, u64) {
+    resolve_leg_gas_and_da_bytes_with_meta(
+        snapshot,
+        leg,
+        snapshot.venue_meta(leg.pool_id),
+        seen_singletons,
+    )
+}
+
+fn resolve_leg_gas_and_da_bytes_with_meta(
+    snapshot: &PoolSnapshot,
+    leg: &SwapLeg,
+    venue: Option<PoolVenueMeta>,
+    seen_singletons: Option<&mut SmallVec<[(u16, Address); 8]>>,
+) -> (u64, u64) {
+    let Some(meta) = venue else {
+        return (leg.estimated_gas, PER_LEG_CALLDATA_BYTES);
+    };
+    let profile = gas_profile_for_wire_abi(meta.wire_abi);
+    let cold_base = if meta.base_gas_units > 0 {
+        u64::from(meta.base_gas_units)
+    } else {
+        u64::from(profile.base_gas_units)
+    };
+    let per_step = if meta.per_step_gas_units > 0 {
+        u64::from(meta.per_step_gas_units)
+    } else {
+        u64::from(profile.per_step_gas_units)
+    };
+    let anchor = meta.venue_anchor.to_address();
+    let key = (meta.singleton_group, anchor);
+    let base_for_leg = if meta.singleton_group != 0
+        && !anchor.is_zero()
+        && let Some(seen_singletons) = seen_singletons
+    {
+        if seen_singletons.contains(&key) {
+            u64::from(profile.warm_singleton_gas_units).min(cold_base)
+        } else {
+            seen_singletons.push(key);
+            cold_base
+        }
+    } else {
+        cold_base
+    };
+    let step_gas = u64::from(leg.crossed_ticks).saturating_mul(per_step);
+    let effective_gas = base_for_leg.saturating_add(step_gas);
+    let da_bytes = leg_l1_calldata_bytes_with_meta(snapshot, leg, Some(meta));
+    (effective_gas, da_bytes)
+}
+
+#[inline]
+fn insert_unique<T: PartialEq, const N: usize>(set: &mut SmallVec<[T; N]>, item: T) -> bool {
+    if set.contains(&item) {
+        false
+    } else {
+        set.push(item);
+        true
+    }
+}
+
+/// Computes exact discontinuous gas + L1 DA cost for a slice of concrete [`SwapLeg`]s.
+///
+/// Applies singleton warm-gas discounts for atomic batches and `SwapWireAbi`-parameterized L1 DA
+/// calldata bytes when `snapshot.venue_meta(pool_id)` is populated.
+///
+/// # Errors
+///
+/// As [`compute_discontinuous_gas_cost`].
+pub fn compute_discontinuous_gas_cost_for_legs(
+    snapshot: &PoolSnapshot,
+    gas_ctx: GasContext,
+    legs: &[SwapLeg],
+) -> Result<(u64, U256, U256), RoutingError> {
+    if legs.is_empty() {
+        return Ok((0, U256::ZERO, U256::ZERO));
+    }
+    let (gas, fee) = price_execution_layout(snapshot, gas_ctx, legs)?;
+    let (base, out) = price_fee(snapshot, gas_ctx, fee)?;
+    Ok((gas, base, out))
+}
+
+#[derive(Default)]
+struct ExecutionLayout {
+    gas: u64,
+    calldata: SmallVec<[u64; 16]>,
+    atomic_calldata: Option<u64>,
+}
+
+impl ExecutionLayout {
+    fn add_call(&mut self, backend: ExecutionBackendKind, gas: u64, bytes: u64) {
+        self.gas = self.gas.saturating_add(gas);
+        if matches!(backend, ExecutionBackendKind::DirectHolderSequence) {
+            self.calldata.push(bytes);
+        } else {
+            let total = self.atomic_calldata.get_or_insert(0);
+            *total = total.saturating_add(bytes).saturating_add(96);
+        }
+    }
+    fn approve(&mut self, backend: ExecutionBackendKind, chain: Chain, token: Address) {
+        if chain == Chain::EthereumMainnet && token == MAINNET_USDT {
+            self.add_call(backend, APPROVAL_GAS, APPROVAL_BYTES);
+        }
+        self.add_call(backend, APPROVAL_GAS, APPROVAL_BYTES);
+    }
+}
+
+pub(crate) fn price_execution_layout(
+    snapshot: &PoolSnapshot,
+    ctx: GasContext,
+    legs: &[SwapLeg],
+) -> Result<(u64, U256), RoutingError> {
+    let (gas, fee, _) = price_execution_layout_core(snapshot, ctx, legs)?;
+    Ok((gas, fee))
+}
+
+/// Single-pass layout pricing + in-place leg gas application (zero redundant `venue_meta` lookups).
+pub(crate) fn price_and_apply_execution_layout(
+    snapshot: &PoolSnapshot,
+    ctx: GasContext,
+    legs: &mut [SwapLeg],
+) -> Result<(u64, U256, u64), RoutingError> {
+    let (total_gas, fee, leg_gases) = price_execution_layout_core(snapshot, ctx, legs)?;
+    let mut effective_legs_gas = 0u64;
+    for (leg, gas) in legs.iter_mut().zip(leg_gases) {
+        leg.estimated_gas = gas;
+        effective_legs_gas = effective_legs_gas.saturating_add(gas);
+    }
+    Ok((total_gas, fee, effective_legs_gas))
+}
+
+struct Erc20AllowanceState {
+    approvals: SmallVec<[(Address, Address); 8]>,
+    permit_allowances: SmallVec<[(Address, Address); 8]>,
+    holder_funding: SmallVec<[Address; 8]>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring ERC-20 approval/permit/funding layout steps out of price_execution_layout_core"
+)]
+fn price_erc20_input_allowance(
+    snapshot: &PoolSnapshot,
+    chain: Chain,
+    backend: ExecutionBackendKind,
+    ctx: GasContext,
+    legs: &[SwapLeg],
+    leg: &SwapLeg,
+    token: Address,
+    venue: Option<PoolVenueMeta>,
+    root_leg_mode: SplitLegPosition,
+    last_token_out: Option<AssetId>,
+    layout: &mut ExecutionLayout,
+    state: &mut Erc20AllowanceState,
+) {
+    let root_leg = root_leg_mode == SplitLegPosition::Root;
+    if root_leg && ctx.pulls_holder_input() && insert_unique(&mut state.holder_funding, token) {
+        // The holder allowance is a distinct transaction from the executor call.
+        layout.approve(ExecutionBackendKind::DirectHolderSequence, chain, token);
+    }
+    let wire = venue.map(|meta| meta.wire_abi);
+    let target = venue
+        .and_then(|meta| {
+            router_for_venue_wire_indexed(
+                chain,
+                meta.protocol_id,
+                meta.venue_anchor.to_address(),
+                meta.wire_abi,
+            )
+            .or_else(|| router_for_protocol_wire_indexed(chain, meta.protocol_id, meta.wire_abi))
+        })
+        .unwrap_or(leg.pool_address);
+    match wire {
+        Some(SwapWireAbi::UniV4Singleton) => {
+            layout.add_call(backend, TRANSFER_GAS, APPROVAL_BYTES);
+        }
+        Some(SwapWireAbi::Erc4626Vault | SwapWireAbi::ConvexBooster)
+            if is_vault_share(snapshot, token) => {}
+        _ => {
+            let permit = matches!(
+                wire,
+                Some(
+                    SwapWireAbi::BalancerV3Router
+                        | SwapWireAbi::PancakeInfinity
+                        | SwapWireAbi::PancakeInfinityBin
+                )
+            );
+            let spender = if permit { PERMIT2 } else { target };
+            let dynamic_allowance = backend.pipes_outputs()
+                && !root_leg
+                && !permit
+                && last_token_out == Some(leg.token_in)
+                && legs
+                    .iter()
+                    .filter(|hop| hop.token_out == leg.token_in)
+                    .count()
+                    == 1
+                && legs
+                    .iter()
+                    .filter(|hop| hop.token_in == leg.token_in)
+                    .count()
+                    == 1;
+            if dynamic_allowance || insert_unique(&mut state.approvals, (token, spender)) {
+                layout.approve(backend, chain, token);
+                if dynamic_allowance {
+                    // An input sourced from a runtime return uses a temporary allowance.
+                    layout.add_call(backend, APPROVAL_GAS, APPROVAL_BYTES);
+                }
+            }
+            if permit && insert_unique(&mut state.permit_allowances, (token, target)) {
+                layout.add_call(backend, PERMIT2_APPROVAL_GAS, PERMIT2_APPROVAL_BYTES);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitLegPosition {
+    Root,
+    Continuation,
+}
+
+fn price_execution_layout_core(
+    snapshot: &PoolSnapshot,
+    ctx: GasContext,
+    legs: &[SwapLeg],
+) -> Result<(u64, U256, SmallVec<[u64; 16]>), RoutingError> {
+    let backend = ctx.execution_backend();
+    let chain = Chain::from_chain_id(snapshot.header.chain_id)
+        .map_err(|_| RoutingError::InvalidSnapshot("unsupported snapshot chain_id"))?;
+    let mut layout = ExecutionLayout::default();
+    let mut allowance = Erc20AllowanceState {
+        approvals: SmallVec::new(),
+        permit_allowances: SmallVec::new(),
+        holder_funding: SmallVec::new(),
+    };
+    let mut seen: SmallVec<[(u16, Address); 8]> = SmallVec::new();
+    let mut leg_gases: SmallVec<[u64; 16]> = SmallVec::with_capacity(legs.len());
+    let mut prior_split = None;
+    let pulls_holder_input = ctx.pulls_holder_input();
+    let atomic = !matches!(backend, ExecutionBackendKind::DirectHolderSequence);
+    let mut last_token_out = None;
+
+    for (index, leg) in legs.iter().enumerate() {
+        let venue = snapshot.venue_meta(leg.pool_id);
+        let wire = venue.map(|meta| meta.wire_abi);
+        let (swap_gas, swap_bytes) = resolve_leg_gas_and_da_bytes_with_meta(
+            snapshot,
+            leg,
+            venue,
+            atomic.then_some(&mut seen),
+        );
+        leg_gases.push(swap_gas);
+        let leg_pos = if prior_split == Some(leg.split_index) {
+            SplitLegPosition::Continuation
+        } else {
+            SplitLegPosition::Root
+        };
+        prior_split = Some(leg.split_index);
+        if let AssetKind::Erc20(token) = leg.token_in.kind {
+            price_erc20_input_allowance(
+                snapshot,
+                chain,
+                backend,
+                ctx,
+                legs,
+                leg,
+                token,
+                venue,
+                leg_pos,
+                last_token_out,
+                &mut layout,
+                &mut allowance,
+            );
+        }
+        layout.add_call(backend, swap_gas, swap_bytes);
+        let terminal = legs
+            .get(index.saturating_add(1))
+            .is_none_or(|next| next.split_index != leg.split_index);
+        if terminal && pulls_holder_input && needs_terminal_transfer(wire) {
+            layout.add_call(backend, TRANSFER_GAS, APPROVAL_BYTES);
+        }
+        last_token_out = Some(leg.token_out);
+    }
+    // Isolate the private executor's one batch from the holder-side approvals.
+    for _ in 0..allowance.holder_funding.len() {
+        layout.add_call(backend, TRANSFER_GAS, TRANSFER_FROM_BYTES);
+    }
+    if let Some(atomic) = layout.atomic_calldata {
+        layout.calldata.push(atomic);
+    }
+    layout.gas = layout.gas.saturating_add(backend.dispatch_gas());
+    let (total_gas, fee) = price_transactions(snapshot, ctx, layout.gas, &layout.calldata)?;
+    Ok((total_gas, fee, leg_gases))
+}
+
+const fn needs_terminal_transfer(wire: Option<SwapWireAbi>) -> bool {
+    matches!(
+        wire,
+        Some(
+            SwapWireAbi::BalancerV3Router
+                | SwapWireAbi::CurveV1Int128
+                | SwapWireAbi::CurveV2Uint256
+                | SwapWireAbi::CurveUnderlying
+                | SwapWireAbi::AmbientCroc
+                | SwapWireAbi::DodoProxy
+                | SwapWireAbi::ConvexBooster
+                | SwapWireAbi::CowAmmPool
+        )
+    )
+}
+
+fn is_vault_share(snapshot: &PoolSnapshot, token: Address) -> bool {
+    snapshot
+        .token_id(token)
+        .and_then(|id| snapshot.token_meta(id))
+        .is_some_and(|meta| meta.custody_kind == CustodyKind::VaultShare)
+}
+
 /// Computes exact discontinuous gas + optional L1 DA cost in native wei, output token units,
 /// and `base_currency` units (conservative `Rounding::Up` so gas is NEVER underestimated!).
 ///
@@ -207,96 +865,203 @@ pub fn compute_discontinuous_gas_cost(
     legs_count: usize,
     legs_gas_units: u64,
 ) -> Result<(u64, U256, U256), RoutingError> {
+    let legs_u64 = u64::try_from(legs_count).unwrap_or(u64::MAX);
+    let legs_da_bytes = PER_LEG_CALLDATA_BYTES.saturating_mul(legs_u64);
+    compute_discontinuous_gas_cost_with_da_bytes(
+        snapshot,
+        gas_ctx,
+        legs_count,
+        legs_gas_units,
+        legs_da_bytes,
+    )
+}
+
+pub(crate) fn compute_discontinuous_gas_cost_with_da_bytes(
+    snapshot: &PoolSnapshot,
+    gas_ctx: GasContext,
+    legs_count: usize,
+    legs_gas_units: u64,
+    legs_da_bytes: u64,
+) -> Result<(u64, U256, U256), RoutingError> {
     if legs_count == 0 {
         return Ok((0, U256::ZERO, U256::ZERO));
     }
-    let (total_gas_units, total_wei) = gas_fee_wei(
-        gas_ctx.gas_price_wei,
-        gas_ctx.l1_base_fee_wei,
-        legs_count,
-        legs_gas_units,
+    let backend = gas_ctx.execution_backend();
+    let legs_count = u64::try_from(legs_count).map_err(|_| RoutingError::MathOverflow)?;
+    let bytes = if matches!(backend, ExecutionBackendKind::DirectHolderSequence) {
+        let each = legs_da_bytes.div_ceil(legs_count);
+        let count = usize::try_from(legs_count).map_err(|_| RoutingError::MathOverflow)?;
+        SmallVec::<[u64; 16]>::from_vec(vec![each; count])
+    } else {
+        smallvec::smallvec![legs_da_bytes]
+    };
+    let (gas, fee) = price_transactions(
+        snapshot,
+        gas_ctx,
+        legs_gas_units.saturating_add(backend.dispatch_gas()),
+        &bytes,
     )?;
-    if total_wei.is_zero() {
-        return Ok((total_gas_units, U256::ZERO, U256::ZERO));
-    }
-
-    let native_info = resolve_native_token_and_hint(snapshot);
-    let gas_cost_base = wei_to_base_units(snapshot, total_wei, native_info, gas_ctx.base_currency)?;
-    let gas_cost_out =
-        wei_to_token_units_ceil(snapshot, total_wei, native_info, gas_ctx.output_token_id)?;
-    Ok((total_gas_units, gas_cost_base, gas_cost_out))
+    let (base, out) = price_fee(snapshot, gas_ctx, fee)?;
+    Ok((gas, base, out))
 }
 
-/// Checks, once per request, that gas can be valued in `base_currency` (design §5.5).
-///
-/// Nothing is checked when no gas is priced. Otherwise a representative one-leg fee is
-/// converted into the base currency, as every trade's gas will be.
-///
-/// # Errors
-///
-/// [`RoutingError::InvalidRequest`] for a base currency that is absent from the snapshot or has
-/// no price hint and no active native pool, [`RoutingError::InvalidSnapshot`] if the native
-/// token is unpriced, or [`RoutingError::MathOverflow`].
-pub(crate) fn validate_request_gas_pricing(
+fn price_fee(
     snapshot: &PoolSnapshot,
-    gas_price_wei: u128,
-    l1_base_fee_wei: Option<u128>,
-    base_currency: AssetId,
-) -> Result<(), RoutingError> {
-    let (_, total_wei) = gas_fee_wei(gas_price_wei, l1_base_fee_wei, 1, PREFLIGHT_LEGS_GAS_UNITS)?;
-    if total_wei.is_zero() {
-        return Ok(());
+    ctx: GasContext,
+    fee: U256,
+) -> Result<(U256, U256), RoutingError> {
+    if fee.is_zero() {
+        return Ok((U256::ZERO, U256::ZERO));
     }
     let native_info = resolve_native_token_and_hint(snapshot);
-    wei_to_base_units(snapshot, total_wei, native_info, base_currency).map(|_| ())
+    let base = wei_to_base_units(snapshot, fee, native_info, ctx.base_currency)?;
+    let out = wei_to_token_units_ceil(snapshot, fee, native_info, ctx.output_token_id)?;
+    Ok((base, out))
 }
 
-/// Checks that a trade's gas can be valued at all before it is searched: the base currency and
-/// `gas_ctx`'s output token, with a representative one-leg fee. A no-op when no gas is priced.
-///
-/// # Errors
-///
-/// As [`compute_discontinuous_gas_cost`].
-pub(crate) fn preflight_gas_pricing(
+pub(crate) fn validate_request_gas_pricing(
     snapshot: &PoolSnapshot,
     gas_ctx: GasContext,
 ) -> Result<(), RoutingError> {
-    if gas_ctx.gas_price_wei > 0 || gas_ctx.l1_base_fee_wei.is_some_and(|f| f > 0) {
-        compute_discontinuous_gas_cost(snapshot, gas_ctx, 1, PREFLIGHT_LEGS_GAS_UNITS)?;
-    }
-    Ok(())
+    let (_, fee) = price_transactions(
+        snapshot,
+        gas_ctx,
+        PREFLIGHT_LEGS_GAS_UNITS,
+        &[PER_LEG_CALLDATA_BYTES],
+    )?;
+    wei_to_base_units(
+        snapshot,
+        fee,
+        resolve_native_token_and_hint(snapshot),
+        gas_ctx.base_currency,
+    )
+    .map(|_| ())
 }
 
-/// Total gas units of `legs_count` legs using `legs_gas_units`, and their execution plus L1
-/// data fee in native wei.
-fn gas_fee_wei(
-    gas_price_wei: u128,
-    l1_base_fee_wei: Option<u128>,
-    legs_count: usize,
-    legs_gas_units: u64,
+pub(crate) fn estimate_screen_fee(
+    snapshot: &PoolSnapshot,
+    ctx: GasContext,
+    gas: u64,
+    bytes: u64,
+) -> Result<U256, RoutingError> {
+    price_transactions(snapshot, ctx, gas, &[bytes]).map(|(_, fee)| fee)
+}
+
+fn price_transactions(
+    snapshot: &PoolSnapshot,
+    ctx: GasContext,
+    calls_gas: u64,
+    calldata: &[u64],
 ) -> Result<(u64, U256), RoutingError> {
-    let total_gas_units = BASE_TX_GAS_UNITS.saturating_add(legs_gas_units);
-    let exec_fee_wei = U256::from(total_gas_units)
-        .checked_mul(U256::from(gas_price_wei))
-        .ok_or(RoutingError::MathOverflow)?;
-
-    let l1_da_fee_wei = match l1_base_fee_wei {
-        Some(l1_fee) if l1_fee > 0 => {
-            let legs_u64 = u64::try_from(legs_count).unwrap_or(u64::MAX);
-            let bytes =
-                BASE_CALLDATA_BYTES.saturating_add(PER_LEG_CALLDATA_BYTES.saturating_mul(legs_u64));
-            let da_gas = bytes.saturating_mul(L1_DA_GAS_PER_BYTE);
-            U256::from(da_gas)
-                .checked_mul(U256::from(l1_fee))
-                .ok_or(RoutingError::MathOverflow)?
+    let tx_count = u64::try_from(calldata.len()).map_err(|_| RoutingError::MathOverflow)?;
+    let gas = calls_gas.saturating_add(BASE_TX_GAS_UNITS.saturating_mul(tx_count));
+    match ctx.pricing_mode {
+        GasPricingMode::Unpriced => {
+            return Err(RoutingError::InvalidRequest(
+                "pinned gas pricing is unavailable",
+            ));
         }
-        _ => U256::ZERO,
-    };
-
-    let total_wei = exec_fee_wei
-        .checked_add(l1_da_fee_wei)
+        GasPricingMode::ExplicitZero => return Ok((gas, U256::ZERO)),
+        GasPricingMode::Priced => {}
+    }
+    let mut fee = U256::from(gas).saturating_mul(U256::from(ctx.gas_price_wei));
+    for &bytes in calldata {
+        let da_fee = if matches!(ctx.da_model, RoutingDaModel::None) {
+            let bytes = bytes.saturating_add(BASE_CALLDATA_BYTES);
+            U256::from(bytes.saturating_mul(L1_DA_GAS_PER_BYTE))
+                .saturating_mul(U256::from(ctx.l1_base_fee_wei.unwrap_or_default()))
+        } else {
+            ctx.da_model.estimate_l1_fee_for_calldata(bytes)
+        };
+        fee = fee.checked_add(da_fee).ok_or(RoutingError::MathOverflow)?;
+    }
+    fee = fee
+        .checked_add(
+            ctx.da_model
+                .operator_fee(gas, tx_count, snapshot.header.timestamp),
+        )
         .ok_or(RoutingError::MathOverflow)?;
-    Ok((total_gas_units, total_wei))
+    Ok((gas, fee))
+}
+
+impl RoutingDaModel {
+    /// Estimates L1 DA from an uncompressed calldata size when the envelope is unavailable.
+    #[must_use]
+    pub fn estimate_l1_fee_for_calldata(self, calldata_bytes: u64) -> U256 {
+        let envelope_bytes = if matches!(self, Self::ArbitrumNitro { .. }) {
+            NITRO_ASSUMED_ENVELOPE_BYTES
+        } else {
+            BASE_CALLDATA_BYTES
+        };
+        self.l1_fee(calldata_bytes.saturating_add(envelope_bytes))
+    }
+
+    /// Estimates a transaction's L1 DA fee from its total encoded byte count.
+    ///
+    /// Pass the compressed envelope size for Fjord or Nitro, or a size estimate when
+    /// the signed envelope is unavailable.
+    #[must_use]
+    pub fn l1_fee(self, bytes: u64) -> U256 {
+        match self {
+            Self::None => U256::ZERO,
+            Self::ArbitrumNitro {
+                per_l1_calldata_byte_wei,
+                ..
+            } => U256::from(bytes).saturating_mul(U256::from(per_l1_calldata_byte_wei)),
+            Self::OpStack {
+                l1_base_fee_wei,
+                blob_base_fee_wei,
+                base_fee_scalar,
+                blob_fee_scalar,
+                is_fjord,
+                ..
+            } => {
+                let rate = U256::from(l1_base_fee_wei)
+                    .saturating_mul(U256::from(16u64.saturating_mul(u64::from(base_fee_scalar))))
+                    .saturating_add(
+                        U256::from(blob_base_fee_wei).saturating_mul(U256::from(blob_fee_scalar)),
+                    );
+                let (size, divisor) = if is_fjord {
+                    (
+                        u128::from(bytes)
+                            .saturating_mul(836_500)
+                            .saturating_sub(42_585_600)
+                            .max(100_000_000),
+                        1_000_000_000_000u64,
+                    )
+                } else {
+                    (u128::from(bytes).saturating_mul(16), 16_000_000)
+                };
+                rate.saturating_mul(U256::from(size))
+                    .checked_div(U256::from(divisor))
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    fn operator_fee(self, gas: u64, tx_count: u64, timestamp: u64) -> U256 {
+        if timestamp < 1_746_806_401 {
+            return U256::ZERO;
+        }
+        let Self::OpStack {
+            operator_fee_scalar,
+            operator_fee_constant,
+            ..
+        } = self
+        else {
+            return U256::ZERO;
+        };
+        let scalar = U256::from(gas).saturating_mul(U256::from(operator_fee_scalar));
+        let variable = if timestamp >= 1_764_691_201 {
+            scalar.saturating_mul(U256::from(100))
+        } else {
+            scalar
+                .checked_div(U256::from(1_000_000))
+                .unwrap_or_default()
+        };
+        variable
+            .saturating_add(U256::from(operator_fee_constant).saturating_mul(U256::from(tx_count)))
+    }
 }
 
 /// `total_wei` of gas valued in `base_currency` (rounded up).
@@ -345,14 +1110,75 @@ pub fn evaluate_active_set<W: Copy + Into<u128>>(
     gas_ctx: GasContext,
     backend: ConvexBackendUsed,
 ) -> Result<EvaluatedActiveSet, RoutingError> {
-    let replay =
-        replay_weighted_split(snapshot, chain, paths, weights, amount_in, max_slippage_bps)?;
-    let (total_gas_units, gas_cost_base, gas_cost_out_token) = compute_discontinuous_gas_cost(
+    evaluate_active_set_using(
         snapshot,
+        snapshot,
+        chain,
+        paths,
+        weights,
+        amount_in,
+        max_slippage_bps,
         gas_ctx,
-        replay.legs.len(),
-        replay.total_legs_gas,
+        backend,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "replay state and pinned gas valuation are distinct"
+)]
+pub(crate) fn evaluate_active_set_using<W: Copy + Into<u128>>(
+    snapshot: &PoolSnapshot,
+    pricing_snapshot: &PoolSnapshot,
+    chain: Chain,
+    paths: &[&CandidatePath],
+    weights: &[W],
+    amount_in: U256,
+    max_slippage_bps: u16,
+    gas_ctx: GasContext,
+    backend: ConvexBackendUsed,
+) -> Result<EvaluatedActiveSet, RoutingError> {
+    let mut pricer = ResolvedGasPricer::new(pricing_snapshot);
+    evaluate_active_set_with_pricer(
+        snapshot,
+        &mut pricer,
+        chain,
+        paths,
+        weights,
+        amount_in,
+        max_slippage_bps,
+        gas_ctx,
+        backend,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot active-set evaluator taking borrowed snapshot, pricer cache, and split arrays"
+)]
+pub(crate) fn evaluate_active_set_with_pricer<W: Copy + Into<u128>>(
+    snapshot: &PoolSnapshot,
+    pricer: &mut ResolvedGasPricer<'_>,
+    chain: Chain,
+    paths: &[&CandidatePath],
+    weights: &[W],
+    amount_in: U256,
+    max_slippage_bps: u16,
+    gas_ctx: GasContext,
+    backend: ConvexBackendUsed,
+) -> Result<EvaluatedActiveSet, RoutingError> {
+    let mut replay = replay_weighted_split_at_guaranteed_inputs(
+        snapshot,
+        chain,
+        paths,
+        weights,
+        amount_in,
+        max_slippage_bps,
     )?;
+    let (total_gas_units, total_fee_wei, effective_legs_gas) =
+        price_and_apply_execution_layout(snapshot, gas_ctx, &mut replay.legs)?;
+    let (gas_cost_base, gas_cost_out_token) = pricer.price_fee(gas_ctx, total_fee_wei)?;
+    replay.total_legs_gas = effective_legs_gas;
     let net_output_after_gas = replay.total_amount_out.saturating_sub(gas_cost_out_token);
 
     Ok(EvaluatedActiveSet {
@@ -364,13 +1190,15 @@ pub fn evaluate_active_set<W: Copy + Into<u128>>(
         total_gas_units,
         gas_cost_base,
         gas_cost_out_token,
+        total_fee_wei,
         net_output_after_gas,
         backend,
     })
 }
 
-/// Type alias for a bounded slice of `(CandidatePath, weight)` split assignments.
-type WeightedSplitList = SmallVec<[(CandidatePath, u64); 8]>;
+/// Type alias for a bounded slice of borrowed `(&CandidatePath, weight)` split assignments.
+type WeightedSplitRefList<'a> = SmallVec<[(&'a CandidatePath, u64); 8]>;
+type SeedSignature = SmallVec<[(u32, u64); 8]>;
 
 /// Runs Stage-3 discontinuous fixed-gas active-set selection & dust-split pruning (`SPEC-06 §5.3`).
 ///
@@ -403,7 +1231,9 @@ pub fn select_active_sets_with_fixed_gas(
     gas_ctx: GasContext,
     gate: &BudgetGate<'_>,
 ) -> Result<ActiveSetSearchOutput, RoutingError> {
+    let finalist_limit = FinalistLimit::new(top_m)?;
     let search = search_active_sets(
+        snapshot,
         snapshot,
         chain,
         subgraph,
@@ -411,7 +1241,7 @@ pub fn select_active_sets_with_fixed_gas(
         amount_in,
         max_splits,
         max_slippage_bps,
-        top_m,
+        finalist_limit.get(),
         gas_ctx,
         gate,
     )?;
@@ -433,11 +1263,48 @@ pub(crate) const STAGE3_INFEASIBLE: &str =
 /// A gas pricing fault from the pre-flight check.
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "Stage-3 active-set orchestrator combining subgraph, continuous seeds, gas, and budget parameters"
 )]
 pub(crate) fn search_active_sets(
     snapshot: &PoolSnapshot,
+    pricing_snapshot: &PoolSnapshot,
+    chain: Chain,
+    subgraph: &CandidateSubgraph,
+    continuous_seeds: &[ContinuousSplitCandidate],
+    amount_in: U256,
+    max_splits: u8,
+    max_slippage_bps: u16,
+    top_m: u8,
+    gas_ctx: GasContext,
+    gate: &BudgetGate<'_>,
+) -> Result<ActiveSetSearchOutput, RoutingError> {
+    let mut pricer = ResolvedGasPricer::new(pricing_snapshot);
+    let mut model_cache = Stage3PathModelCache::new(amount_in);
+    search_active_sets_with_caches(
+        snapshot,
+        &mut pricer,
+        &mut model_cache,
+        chain,
+        subgraph,
+        continuous_seeds,
+        amount_in,
+        max_splits,
+        max_slippage_bps,
+        top_m,
+        gas_ctx,
+        gate,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Stage-3 active-set orchestrator sharing per-trade pricer and concave relaxation cache"
+)]
+pub(crate) fn search_active_sets_with_caches(
+    snapshot: &PoolSnapshot,
+    pricer: &mut ResolvedGasPricer<'_>,
+    model_cache: &mut Stage3PathModelCache,
     chain: Chain,
     subgraph: &CandidateSubgraph,
     continuous_seeds: &[ContinuousSplitCandidate],
@@ -449,12 +1316,16 @@ pub(crate) fn search_active_sets(
     gate: &BudgetGate<'_>,
 ) -> Result<ActiveSetSearchOutput, RoutingError> {
     let max_splits_us = usize::from(max_splits.clamp(1, 6));
-    let top_m_us = usize::from(top_m.clamp(1, 8));
+    let top_m_us = if top_m == u8::MAX {
+        usize::MAX
+    } else {
+        usize::from(FinalistLimit::new(top_m)?.get())
+    };
 
     // Pre-flight dimensional gas validation so missing native/base/output price hints fail closed
     // immediately (`InvalidSnapshot` / `InvalidRequest` / `GasUnpriced`) instead of collapsing
-    // into `Infeasible`.
-    preflight_gas_pricing(snapshot, gas_ctx)?;
+    // into `Infeasible`. Also primes `pricer` for `base_currency` and `output_token_id`.
+    pricer.preflight(gas_ctx)?;
 
     let mut evaluated: Vec<EvaluatedActiveSet> = Vec::with_capacity(32);
     let mut evaluations: u32 = 0;
@@ -462,11 +1333,13 @@ pub(crate) fn search_active_sets(
     let mut replay_us: u64 = 0;
 
     // 1. Evaluate all k = 1 single-path incumbents first (immediate executable fallback!).
-    let mut single_path_scores: SmallVec<[(usize, U256); 24]> = SmallVec::new();
+    let mut single_path_scores: SmallVec<[(usize, U256, usize); MAX_CANDIDATE_PATHS]> =
+        SmallVec::new();
     for (idx, path) in subgraph.paths.iter().enumerate() {
         let t0 = gate.now_us();
-        let res = evaluate_active_set(
+        let res = evaluate_active_set_with_pricer(
             snapshot,
+            pricer,
             chain,
             &[path],
             &[SPLIT_WEIGHT_SCALE],
@@ -478,13 +1351,32 @@ pub(crate) fn search_active_sets(
         replay_us = replay_us.saturating_add(gate.elapsed_us(t0));
         evaluations = evaluations.saturating_add(1);
         if let Ok(eval) = res {
-            single_path_scores.push((idx, eval.net_output_after_gas));
+            let eval_idx = evaluated.len();
+            single_path_scores.push((idx, eval.net_output_after_gas, eval_idx));
             evaluated.push(eval);
         }
     }
 
     // 2. Evaluate and backward-prune each Stage-2 continuous split candidate.
     if max_splits_us >= 2 {
+        // Deduplicate identical re-optimized path subsets across backward-prune and forward-greedy!
+        let mut seen_subsets: HashMap<SmallVec<[u32; 8]>, Option<usize>> =
+            HashMap::with_capacity(32);
+        let mut seen_seed_sigs: SmallVec<[SeedSignature; 8]> = SmallVec::new();
+
+        for &(sub_idx, _, eval_idx) in &single_path_scores {
+            if let Some(p) = subgraph.paths.get(sub_idx) {
+                let mut key: SmallVec<[u32; 8]> = SmallVec::new();
+                let id = if let Some(ev) = evaluated.get(eval_idx) {
+                    model_cache.seed_full_out(p, ev.replay.total_amount_out)
+                } else {
+                    model_cache.intern_path_id(p)
+                };
+                key.push(id);
+                seen_subsets.insert(key, Some(eval_idx));
+            }
+        }
+
         for seed in continuous_seeds {
             if !gate.admits_evaluation(evaluations) {
                 break;
@@ -493,13 +1385,13 @@ pub(crate) fn search_active_sets(
                 continue;
             }
 
-            // Trim seed to at most max_splits highest-weight paths.
-            let mut active: WeightedSplitList = seed
+            // Trim seed to at most max_splits highest-weight paths (borrowed, zero path clones!).
+            let mut active: WeightedSplitRefList<'_> = seed
                 .paths
                 .iter()
                 .zip(seed.weights.iter())
                 .filter(|(_, w)| **w > 0)
-                .map(|(p, &w)| (p.clone(), w))
+                .map(|(p, &w)| (p, w))
                 .collect();
             active.sort_by_key(|entry| core::cmp::Reverse(entry.1));
             active.truncate(max_splits_us);
@@ -507,8 +1399,20 @@ pub(crate) fn search_active_sets(
                 continue;
             }
 
-            let eval_cur = evaluate_owned_pairs(
+            // Skip re-evaluating an identical (path_ids, weights) seed produced by two Stage-2 engines.
+            let mut seed_sig: SmallVec<[(u32, u64); 8]> = SmallVec::with_capacity(active.len());
+            for &(p, w) in &active {
+                seed_sig.push((model_cache.intern_path_id(p), w));
+            }
+            seed_sig.sort_unstable();
+            if seen_seed_sigs.contains(&seed_sig) {
+                continue;
+            }
+            seen_seed_sigs.push(seed_sig);
+
+            let eval_cur = evaluate_ref_pairs(
                 snapshot,
+                pricer,
                 chain,
                 &active,
                 amount_in,
@@ -519,10 +1423,11 @@ pub(crate) fn search_active_sets(
                 &mut evaluations,
                 &mut replay_us,
             );
-            let Ok(mut current_best) = eval_cur else {
+            let Ok(cur_eval) = eval_cur else {
                 continue;
             };
-            evaluated.push(current_best.clone());
+            let mut current_best_idx = evaluated.len();
+            evaluated.push(cur_eval);
 
             // Backward greedy discontinuous-gas dust-split elimination:
             // Drop any split whose removal strictly increases net-of-gas output (or ties with less gas)!
@@ -530,7 +1435,7 @@ pub(crate) fn search_active_sets(
                 if !gate.admits_evaluation(evaluations) {
                     break;
                 }
-                let mut best_drop: Option<(usize, EvaluatedActiveSet, WeightedSplitList)> = None;
+                let mut best_drop: Option<(usize, usize, WeightedSplitRefList<'_>)> = None;
 
                 for drop_idx in 0..active.len() {
                     if !gate.admits_evaluation(evaluations) {
@@ -540,66 +1445,93 @@ pub(crate) fn search_active_sets(
                         .iter()
                         .enumerate()
                         .filter(|(i, _)| *i != drop_idx)
-                        .map(|(_, (p, _))| p)
+                        .map(|(_, &(p, _))| p)
                         .collect();
                     if reduced_paths.is_empty() {
                         continue;
                     }
 
-                    // Re-optimize weights over the reduced active set!
-                    let reduced_pairs: SmallVec<[(CandidatePath, u64); 8]> =
-                        if reduced_paths.len() == 1 {
+                    let subset_key = canonical_subset_key(model_cache, &reduced_paths);
+                    let cand_opt = if let Some(&cached) = seen_subsets.get(&subset_key) {
+                        cached.map(|cand_idx| {
+                            let pairs = rebuild_pairs_from_evaluated(
+                                evaluated.get(cand_idx),
+                                &reduced_paths,
+                            );
+                            (cand_idx, pairs)
+                        })
+                    } else {
+                        // Re-optimize weights over the reduced active set using cached relaxation models!
+                        let reduced_pairs: WeightedSplitRefList<'_> = if reduced_paths.len() == 1 {
                             let mut single = SmallVec::new();
                             if let Some(&p0) = reduced_paths.first() {
-                                single.push((p0.clone(), SPLIT_WEIGHT_SCALE));
+                                single.push((p0, SPLIT_WEIGHT_SCALE));
                             }
                             single
-                        } else if let Ok(reopt) =
-                            solve_fast_convex_split(snapshot, &reduced_paths, amount_in)
+                        } else if let Some((indexed, _, _)) =
+                            model_cache.solve_split_weights(snapshot, &reduced_paths)
                         {
-                            reopt.paths.into_iter().zip(reopt.weights).collect()
+                            indexed
+                                .into_iter()
+                                .filter_map(|(i, w)| reduced_paths.get(i).map(|&p| (p, w)))
+                                .collect()
                         } else {
                             // Proportional redistribution fallback.
                             active
                                 .iter()
                                 .enumerate()
                                 .filter(|(i, _)| *i != drop_idx)
-                                .map(|(_, (p, w))| (p.clone(), *w))
+                                .map(|(_, &(p, w))| (p, w))
                                 .collect()
                         };
 
-                    let reduced_backend = if reduced_pairs.len() == 1 {
-                        ConvexBackendUsed::SinglePathIncumbent
-                    } else {
-                        seed.backend
+                        let reduced_backend = if reduced_pairs.len() == 1 {
+                            ConvexBackendUsed::SinglePathIncumbent
+                        } else {
+                            seed.backend
+                        };
+
+                        let res = evaluate_ref_pairs(
+                            snapshot,
+                            pricer,
+                            chain,
+                            &reduced_pairs,
+                            amount_in,
+                            max_slippage_bps,
+                            gas_ctx,
+                            reduced_backend,
+                            gate,
+                            &mut evaluations,
+                            &mut replay_us,
+                        );
+                        if let Ok(cand) = res {
+                            let cand_idx = evaluated.len();
+                            evaluated.push(cand);
+                            seen_subsets.insert(subset_key, Some(cand_idx));
+                            Some((cand_idx, reduced_pairs))
+                        } else {
+                            seen_subsets.insert(subset_key, None);
+                            None
+                        }
                     };
 
-                    if let Ok(cand) = evaluate_owned_pairs(
-                        snapshot,
-                        chain,
-                        &reduced_pairs,
-                        amount_in,
-                        max_slippage_bps,
-                        gas_ctx,
-                        reduced_backend,
-                        gate,
-                        &mut evaluations,
-                        &mut replay_us,
-                    ) {
-                        evaluated.push(cand.clone());
-                        if is_strictly_better(&cand, &current_best)
-                            && best_drop
-                                .as_ref()
-                                .is_none_or(|(_, prev, _)| is_strictly_better(&cand, prev))
-                        {
-                            best_drop = Some((drop_idx, cand, reduced_pairs));
-                        }
+                    if let Some((cand_idx, reduced_pairs)) = cand_opt
+                        && let (Some(cand), Some(current_best)) =
+                            (evaluated.get(cand_idx), evaluated.get(current_best_idx))
+                        && is_strictly_better(cand, current_best)
+                        && best_drop.as_ref().is_none_or(|&(_, prev_idx, _)| {
+                            evaluated
+                                .get(prev_idx)
+                                .is_none_or(|prev| is_strictly_better(cand, prev))
+                        })
+                    {
+                        best_drop = Some((drop_idx, cand_idx, reduced_pairs));
                     }
                 }
 
-                if let Some((_, improved, new_active)) = best_drop {
+                if let Some((_, improved_idx, new_active)) = best_drop {
                     pruned_dust_splits = pruned_dust_splits.saturating_add(1);
-                    current_best = improved;
+                    current_best_idx = improved_idx;
                     active = new_active;
                 } else {
                     break;
@@ -609,28 +1541,29 @@ pub(crate) fn search_active_sets(
 
         // 3. Bounded forward greedy active-set expansion from best single-path incumbent (k = 2..=max_splits).
         single_path_scores.sort_by_key(|entry| core::cmp::Reverse(entry.1));
-        if let Some(&(best_single_idx, _)) = single_path_scores.first()
+        if let Some(&(best_single_idx, _, _)) = single_path_scores.first()
             && let Some(first_path) = subgraph.paths.get(best_single_idx)
         {
             let mut greedy_set: SmallVec<[usize; 6]> = SmallVec::new();
             greedy_set.push(best_single_idx);
-            let mut greedy_best = evaluated
+            let mut greedy_best_idx = evaluated
                 .iter()
-                .filter(|e| e.replay.legs.len() == first_path.hops.len())
-                .max_by(|a, b| cmp_candidates(b, a))
-                .cloned();
+                .enumerate()
+                .filter(|(_, e)| e.replay.legs.len() == first_path.hops.len())
+                .max_by(|(_, a), (_, b)| cmp_candidates(b, a))
+                .map(|(i, _)| i);
 
             let top_pool_indices: SmallVec<[usize; 8]> = single_path_scores
                 .iter()
                 .take(8)
-                .map(|&(idx, _)| idx)
+                .map(|&(idx, _, _)| idx)
                 .collect();
 
             while greedy_set.len() < max_splits_us {
                 if !gate.admits_evaluation(evaluations) {
                     break;
                 }
-                let mut best_addition: Option<(usize, EvaluatedActiveSet)> = None;
+                let mut best_addition: Option<(usize, usize)> = None;
                 for &cand_idx in &top_pool_indices {
                     if !gate.admits_evaluation(evaluations) {
                         break;
@@ -647,38 +1580,63 @@ pub(crate) fn search_active_sets(
                     if let Some(p) = subgraph.paths.get(cand_idx) {
                         trial_refs.push(p);
                     }
-                    if let Ok(opt) = solve_fast_convex_split(snapshot, &trial_refs, amount_in) {
-                        let pairs: SmallVec<[(CandidatePath, u64); 8]> =
-                            opt.paths.into_iter().zip(opt.weights).collect();
-                        if let Ok(eval) = evaluate_owned_pairs(
+                    let subset_key = canonical_subset_key(model_cache, &trial_refs);
+                    let eval_idx_opt = if let Some(&cached) = seen_subsets.get(&subset_key) {
+                        cached
+                    } else if let Some((indexed, backend, _)) =
+                        model_cache.solve_split_weights(snapshot, &trial_refs)
+                    {
+                        let pairs: WeightedSplitRefList<'_> = indexed
+                            .into_iter()
+                            .filter_map(|(i, w)| trial_refs.get(i).map(|&p| (p, w)))
+                            .collect();
+                        let res = evaluate_ref_pairs(
                             snapshot,
+                            pricer,
                             chain,
                             &pairs,
                             amount_in,
                             max_slippage_bps,
                             gas_ctx,
-                            opt.backend,
+                            backend,
                             gate,
                             &mut evaluations,
                             &mut replay_us,
-                        ) {
-                            evaluated.push(eval.clone());
-                            let beats_current = greedy_best
-                                .as_ref()
-                                .is_none_or(|cur| is_strictly_better(&eval, cur));
-                            if beats_current
-                                && best_addition
-                                    .as_ref()
-                                    .is_none_or(|(_, prev)| is_strictly_better(&eval, prev))
-                            {
-                                best_addition = Some((cand_idx, eval));
-                            }
+                        );
+                        if let Ok(eval) = res {
+                            let idx = evaluated.len();
+                            evaluated.push(eval);
+                            seen_subsets.insert(subset_key, Some(idx));
+                            Some(idx)
+                        } else {
+                            seen_subsets.insert(subset_key, None);
+                            None
+                        }
+                    } else {
+                        seen_subsets.insert(subset_key, None);
+                        None
+                    };
+
+                    if let Some(eval_idx) = eval_idx_opt
+                        && let Some(eval) = evaluated.get(eval_idx)
+                    {
+                        let beats_current = greedy_best_idx
+                            .and_then(|i| evaluated.get(i))
+                            .is_none_or(|cur| is_strictly_better(eval, cur));
+                        if beats_current
+                            && best_addition.is_none_or(|(_, prev_idx)| {
+                                evaluated
+                                    .get(prev_idx)
+                                    .is_none_or(|prev| is_strictly_better(eval, prev))
+                            })
+                        {
+                            best_addition = Some((cand_idx, eval_idx));
                         }
                     }
                 }
-                if let Some((added_idx, improved)) = best_addition {
+                if let Some((added_idx, improved_idx)) = best_addition {
                     greedy_set.push(added_idx);
-                    greedy_best = Some(improved);
+                    greedy_best_idx = Some(improved_idx);
                 } else {
                     break;
                 }
@@ -693,10 +1651,11 @@ pub(crate) fn search_active_sets(
         if ranked.len() >= top_m_us {
             break;
         }
-        let is_dup = ranked
-            .iter()
-            .any(|existing| same_leg_signature(existing, &cand));
-        if !is_dup {
+        if top_m == u8::MAX
+            || !ranked
+                .iter()
+                .any(|existing| same_leg_signature(existing, &cand))
+        {
             ranked.push(cand);
         }
     }
@@ -709,14 +1668,50 @@ pub(crate) fn search_active_sets(
     })
 }
 
+fn canonical_subset_key(
+    cache: &mut Stage3PathModelCache,
+    paths: &[&CandidatePath],
+) -> SmallVec<[u32; 8]> {
+    let mut key: SmallVec<[u32; 8]> = SmallVec::with_capacity(paths.len());
+    for &p in paths {
+        key.push(cache.intern_path_id(p));
+    }
+    key.sort_unstable();
+    key
+}
+
+fn rebuild_pairs_from_evaluated<'a>(
+    eval: Option<&EvaluatedActiveSet>,
+    reduced_paths: &[&'a CandidatePath],
+) -> WeightedSplitRefList<'a> {
+    let mut pairs: WeightedSplitRefList<'a> = SmallVec::new();
+    if let Some(ev) = eval {
+        for (sp, &w) in ev.shape.paths.iter().zip(ev.shape.weights.iter()) {
+            if let Some(&orig) = reduced_paths.iter().find(|&&p| p.hops == sp.hops)
+                && let Ok(w_u64) = u64::try_from(w)
+                && w_u64 > 0
+            {
+                pairs.push((orig, w_u64));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        for &p in reduced_paths {
+            pairs.push((p, SPLIT_WEIGHT_SCALE));
+        }
+    }
+    pairs
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal wrapper bridging owned (path, weight) pairs into evaluate_active_set"
+    reason = "internal wrapper bridging borrowed (path, weight) pairs into evaluate_active_set_with_pricer"
 )]
-fn evaluate_owned_pairs(
+fn evaluate_ref_pairs(
     snapshot: &PoolSnapshot,
+    pricer: &mut ResolvedGasPricer<'_>,
     chain: Chain,
-    pairs: &[(CandidatePath, u64)],
+    pairs: &[(&CandidatePath, u64)],
     amount_in: U256,
     max_slippage_bps: u16,
     gas_ctx: GasContext,
@@ -725,11 +1720,12 @@ fn evaluate_owned_pairs(
     evaluations: &mut u32,
     replay_us: &mut u64,
 ) -> Result<EvaluatedActiveSet, RoutingError> {
-    let path_refs: SmallVec<[&CandidatePath; 8]> = pairs.iter().map(|(p, _)| p).collect();
-    let weights: SmallVec<[u64; 8]> = pairs.iter().map(|(_, w)| *w).collect();
+    let path_refs: SmallVec<[&CandidatePath; 8]> = pairs.iter().map(|&(p, _)| p).collect();
+    let weights: SmallVec<[u64; 8]> = pairs.iter().map(|&(_, w)| w).collect();
     let t0 = gate.now_us();
-    let res = evaluate_active_set(
+    let res = evaluate_active_set_with_pricer(
         snapshot,
+        pricer,
         chain,
         &path_refs,
         &weights,
@@ -750,8 +1746,9 @@ fn is_strictly_better(a: &EvaluatedActiveSet, b: &EvaluatedActiveSet) -> bool {
 /// Canonical total order: highest `net_output_after_gas`, then highest gross output, then lowest
 /// `total_gas_units`, then deterministic lexicographical leg ordering.
 fn cmp_candidates(a: &EvaluatedActiveSet, b: &EvaluatedActiveSet) -> core::cmp::Ordering {
-    b.net_output_after_gas
-        .cmp(&a.net_output_after_gas)
+    widen(b.replay.total_amount_out)
+        .saturating_add(widen(a.gas_cost_out_token))
+        .cmp(&widen(a.replay.total_amount_out).saturating_add(widen(b.gas_cost_out_token)))
         .then_with(|| b.replay.total_amount_out.cmp(&a.replay.total_amount_out))
         .then_with(|| a.total_gas_units.cmp(&b.total_gas_units))
         .then_with(|| a.replay.legs.len().cmp(&b.replay.legs.len()))
@@ -765,21 +1762,357 @@ pub(crate) fn cmp_leg_order(a: &EvaluatedActiveSet, b: &EvaluatedActiveSet) -> c
     iter_a.cmp(iter_b)
 }
 
-/// Whether `a` and `b` execute the same legs with the same inputs.
+/// Whether `a` and `b` execute the same directed pool sequence and split boundaries.
 pub(crate) fn same_leg_signature(a: &EvaluatedActiveSet, b: &EvaluatedActiveSet) -> bool {
-    if a.replay.legs.len() != b.replay.legs.len() {
-        return false;
-    }
-    a.replay
-        .legs
-        .iter()
-        .zip(b.replay.legs.iter())
-        .all(|(la, lb)| {
+    same_topology(&a.replay.legs, &b.replay.legs)
+}
+
+pub(crate) fn same_topology(a: &[SwapLeg], b: &[SwapLeg]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).enumerate().all(|(index, (la, lb))| {
+            let previous = index.checked_sub(1);
+            let same_split = |legs: &[SwapLeg], leg: &SwapLeg| {
+                previous
+                    .and_then(|i| legs.get(i))
+                    .is_some_and(|prev| prev.split_index == leg.split_index)
+            };
             la.pool_id == lb.pool_id
                 && la.token_in == lb.token_in
                 && la.token_out == lb.token_out
-                && la.amount_in == lb.amount_in
+                && same_split(a, la) == same_split(b, lb)
         })
+}
+
+/// Reference notional (`1e15 wei` = 0.001 ETH) used to price small rollup fees that round to 0.
+const GAS_PROBE_REF_WEI: U256 = U256::from_limbs([1_000_000_000_000_000u64, 0, 0, 0]);
+
+#[derive(Clone, Copy, Debug)]
+struct CachedGasPool {
+    source: TokenId,
+    pool: PoolId,
+    /// Pre-quoted `quote_pool_swap(snapshot, pool, source, target, GAS_PROBE_REF_WEI)` output.
+    ref_probe_out: Option<U256>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ResolvedTokenGasRate {
+    Identity,
+    DirectPools {
+        native_pool: Option<CachedGasPool>,
+        wrapped_pool: Option<CachedGasPool>,
+        decimals: u8,
+        target_hint_e18: u128,
+    },
+    HintOnly {
+        decimals: u8,
+        target_hint_e18: u128,
+    },
+    MissingToken,
+}
+
+/// Per-trade stack-allocated gas conversion cache (zero cross-request state, zero heap allocs).
+///
+/// Resolves native/wrapped token IDs, price hints, and deepest verified native-to-token gas pools
+/// (plus their `1e15 wei` reference probe output) once per trade instead of rescanning all
+/// native/WETH-incident pools on every Stage-1 edge and Stage-3 candidate.
+#[derive(Debug)]
+pub(crate) struct ResolvedGasPricer<'a> {
+    snapshot: &'a PoolSnapshot,
+    native_tid: Option<TokenId>,
+    wrapped_tid: Option<TokenId>,
+    wrapped_addr: Option<Address>,
+    native_hint_e18: Option<u128>,
+    /// Ring-bounded stack cache of resolved token gas rates.
+    token_rates: SmallVec<[(TokenId, ResolvedTokenGasRate); 8]>,
+    rate_cursor: usize,
+    /// Ring-bounded stack cache of recent `(target_token, total_wei) -> token_units` hits.
+    last_quotes: SmallVec<[(TokenId, U256, U256); 8]>,
+    quote_cursor: usize,
+    /// Single-slot cache of the most recent `(base_currency, output_token_id, fee_wei) -> (base, out)`.
+    last_fee: Option<(AssetId, TokenId, U256, U256, U256)>,
+    /// Cached `TokenId` resolution for `base_currency` ERC-20 lookups.
+    base_token_cache: Option<(AssetId, Option<TokenId>)>,
+}
+
+impl<'a> ResolvedGasPricer<'a> {
+    /// Constructs a per-trade gas pricer pinned to `snapshot`.
+    #[must_use]
+    pub(crate) fn new(snapshot: &'a PoolSnapshot) -> Self {
+        let (native_tid, native_hint_e18) = resolve_native_token_and_hint(snapshot);
+        let wrapped_addr = wrapped_native(snapshot.header.chain_id);
+        let wrapped_tid = wrapped_addr.and_then(|address| snapshot.token_id(address));
+        Self {
+            snapshot,
+            native_tid,
+            wrapped_tid,
+            wrapped_addr,
+            native_hint_e18,
+            token_rates: SmallVec::new(),
+            rate_cursor: 0,
+            last_quotes: SmallVec::new(),
+            quote_cursor: 0,
+            last_fee: None,
+            base_token_cache: None,
+        }
+    }
+
+    /// Runs the Stage-3 preflight validation using this pricer (priming `base_currency` and
+    /// `output_token_id` rate entries in the process).
+    pub(crate) fn preflight(&mut self, gas_ctx: GasContext) -> Result<(), RoutingError> {
+        let backend = gas_ctx.execution_backend();
+        let (_, fee) = price_transactions(
+            self.snapshot,
+            gas_ctx,
+            PREFLIGHT_LEGS_GAS_UNITS.saturating_add(backend.dispatch_gas()),
+            &[PER_LEG_CALLDATA_BYTES],
+        )?;
+        self.price_fee(gas_ctx, fee).map(|_| ())
+    }
+
+    /// Converts `fee` wei into `(base_currency_units, output_token_units)` rounded up.
+    pub(crate) fn price_fee(
+        &mut self,
+        ctx: GasContext,
+        fee: U256,
+    ) -> Result<(U256, U256), RoutingError> {
+        if fee.is_zero() {
+            return Ok((U256::ZERO, U256::ZERO));
+        }
+        if let Some((cached_base, cached_out_tid, cached_fee, base, out)) = self.last_fee
+            && cached_base == ctx.base_currency
+            && cached_out_tid == ctx.output_token_id
+            && cached_fee == fee
+        {
+            return Ok((base, out));
+        }
+        let base = self.wei_to_base_units(fee, ctx.base_currency)?;
+        let out = self.convert_wei_to_token_units_ceil(fee, ctx.output_token_id)?;
+        self.last_fee = Some((ctx.base_currency, ctx.output_token_id, fee, base, out));
+        Ok((base, out))
+    }
+
+    fn wei_to_base_units(
+        &mut self,
+        total_wei: U256,
+        base_currency: AssetId,
+    ) -> Result<U256, RoutingError> {
+        match base_currency.kind {
+            AssetKind::Native => Ok(total_wei),
+            AssetKind::Erc20(addr) => {
+                let base_tid_opt = match self.base_token_cache {
+                    Some((cached, tid)) if cached == base_currency => tid,
+                    _ => {
+                        let tid = self.snapshot.token_id(addr);
+                        self.base_token_cache = Some((base_currency, tid));
+                        tid
+                    }
+                };
+                let base_tid = base_tid_opt.ok_or(RoutingError::InvalidRequest(
+                    "base_currency ERC-20 token is absent from pinned PoolSnapshot",
+                ))?;
+                self.convert_wei_to_token_units_ceil(total_wei, base_tid)
+                    .map_err(|err| match err {
+                        RoutingError::GasUnpriced { .. } => RoutingError::InvalidRequest(
+                            "base_currency has no price hint and no active native pool",
+                        ),
+                        other => other,
+                    })
+            }
+        }
+    }
+
+    /// Converts `total_wei` into `target_token` smallest units (conservative ceiling).
+    pub(crate) fn convert_wei_to_token_units_ceil(
+        &mut self,
+        total_wei: U256,
+        target_token: TokenId,
+    ) -> Result<U256, RoutingError> {
+        if total_wei.is_zero() {
+            return Ok(U256::ZERO);
+        }
+        for &(tok, wei, out) in &self.last_quotes {
+            if tok == target_token && wei == total_wei {
+                return Ok(out);
+            }
+        }
+        let rate = self.token_rate(target_token);
+        let result = match rate {
+            ResolvedTokenGasRate::Identity => Ok(total_wei),
+            ResolvedTokenGasRate::MissingToken => Err(RoutingError::InvalidSnapshot(
+                "gas conversion target token missing from PoolSnapshot",
+            )),
+            ResolvedTokenGasRate::DirectPools {
+                native_pool,
+                wrapped_pool,
+                decimals,
+                target_hint_e18,
+            } => {
+                let mut quoted = None;
+                for pool_opt in [native_pool, wrapped_pool] {
+                    if let Some(cp) = pool_opt
+                        && let Some(val) =
+                            eval_cached_gas_pool(self.snapshot, cp, target_token, total_wei)
+                    {
+                        quoted = Some(val);
+                        break;
+                    }
+                }
+                match quoted {
+                    Some(val) => Ok(val),
+                    None => wei_to_token_via_hints(
+                        total_wei,
+                        self.native_hint_e18,
+                        decimals,
+                        target_hint_e18,
+                        target_token,
+                    ),
+                }
+            }
+            ResolvedTokenGasRate::HintOnly {
+                decimals,
+                target_hint_e18,
+            } => wei_to_token_via_hints(
+                total_wei,
+                self.native_hint_e18,
+                decimals,
+                target_hint_e18,
+                target_token,
+            ),
+        }?;
+        self.record_quote(target_token, total_wei, result);
+        Ok(result)
+    }
+
+    fn token_rate(&mut self, target_token: TokenId) -> ResolvedTokenGasRate {
+        for &(tok, rate) in &self.token_rates {
+            if tok == target_token {
+                return rate;
+            }
+        }
+        let rate = self.resolve_token_rate(target_token);
+        if self.token_rates.len() < 8 {
+            self.token_rates.push((target_token, rate));
+        } else {
+            let slot_idx = self.rate_cursor % 8;
+            if let Some(slot) = self.token_rates.get_mut(slot_idx) {
+                *slot = (target_token, rate);
+            }
+            self.rate_cursor = self.rate_cursor.wrapping_add(1);
+        }
+        rate
+    }
+
+    fn resolve_token_rate(&self, target_token: TokenId) -> ResolvedTokenGasRate {
+        let Some(meta) = self.snapshot.token_meta(target_token) else {
+            return ResolvedTokenGasRate::MissingToken;
+        };
+        if meta.custody_kind == CustodyKind::Native {
+            return ResolvedTokenGasRate::Identity;
+        }
+        if self.wrapped_addr == Some(meta.address.to_address()) && meta.decimals == 18 {
+            return ResolvedTokenGasRate::Identity;
+        }
+        let build_pool = |source_opt: Option<TokenId>| -> Option<CachedGasPool> {
+            let source = source_opt?;
+            let pool = select_deepest_verified_gas_pool(self.snapshot, source, target_token)?;
+            let ref_probe_out = hpm_protocols::math::quote_pool_swap(
+                self.snapshot,
+                pool,
+                source,
+                target_token,
+                GAS_PROBE_REF_WEI,
+            )
+            .ok()
+            .filter(|q| !q.amount_out.is_zero())
+            .map(|q| q.amount_out);
+            Some(CachedGasPool {
+                source,
+                pool,
+                ref_probe_out,
+            })
+        };
+        let native_pool = build_pool(self.native_tid);
+        let wrapped_pool = if self.wrapped_tid == self.native_tid {
+            None
+        } else {
+            build_pool(self.wrapped_tid)
+        };
+        if native_pool.is_some() || wrapped_pool.is_some() {
+            ResolvedTokenGasRate::DirectPools {
+                native_pool,
+                wrapped_pool,
+                decimals: meta.decimals,
+                target_hint_e18: meta.base_price_hint_e18,
+            }
+        } else {
+            ResolvedTokenGasRate::HintOnly {
+                decimals: meta.decimals,
+                target_hint_e18: meta.base_price_hint_e18,
+            }
+        }
+    }
+
+    fn record_quote(&mut self, target_token: TokenId, total_wei: U256, out: U256) {
+        if self.last_quotes.len() < 8 {
+            self.last_quotes.push((target_token, total_wei, out));
+        } else {
+            let slot_idx = self.quote_cursor % 8;
+            if let Some(slot) = self.last_quotes.get_mut(slot_idx) {
+                *slot = (target_token, total_wei, out);
+            }
+            self.quote_cursor = self.quote_cursor.wrapping_add(1);
+        }
+    }
+}
+
+fn eval_cached_gas_pool(
+    snapshot: &PoolSnapshot,
+    cp: CachedGasPool,
+    target: TokenId,
+    total_wei: U256,
+) -> Option<U256> {
+    if total_wei <= GAS_PROBE_REF_WEI {
+        let probe = cp
+            .ref_probe_out
+            .and_then(|out| u256_mul_div_ceil(total_wei, out, GAS_PROBE_REF_WEI).ok());
+        let direct =
+            hpm_protocols::math::quote_pool_swap(snapshot, cp.pool, cp.source, target, total_wei)
+                .ok()
+                .map(|q| q.amount_out.saturating_add(U256::from(1u64)));
+        probe.into_iter().chain(direct).max()
+    } else {
+        // When `total_wei > GAS_PROBE_REF_WEI`, `probe_wei == total_wei`, so a single quote
+        // produces both `probe` (`q.amount_out`) and `direct` (`q.amount_out + 1`), whose max is
+        // `q.amount_out + 1`.
+        hpm_protocols::math::quote_pool_swap(snapshot, cp.pool, cp.source, target, total_wei)
+            .ok()
+            .map(|q| q.amount_out.saturating_add(U256::from(1u64)))
+    }
+}
+
+fn wei_to_token_via_hints(
+    total_wei: U256,
+    native_hint_opt: Option<u128>,
+    decimals: u8,
+    target_hint_e18: u128,
+    target_token: TokenId,
+) -> Result<U256, RoutingError> {
+    let wad = U256::from(WAD);
+    let dec_scale = pow10_u256(decimals).ok_or(RoutingError::MathOverflow)?;
+    if let Some(native_hint_e18) = native_hint_opt
+        && target_hint_e18 > 0
+    {
+        let value_base_e18 = u256_mul_div_ceil(total_wei, U256::from(native_hint_e18), wad)?;
+        return u256_mul_div_ceil(value_base_e18, dec_scale, U256::from(target_hint_e18));
+    }
+    if native_hint_opt.is_some() {
+        return Err(RoutingError::GasUnpriced {
+            token_id: target_token,
+        });
+    }
+    Err(RoutingError::InvalidSnapshot(
+        "cannot convert non-zero gas wei to target token without verified native/target price hints or active native pool",
+    ))
 }
 
 /// Resolves the snapshot's native gas token ID and its `base_price_hint_e18` (if present and > 0).
@@ -807,8 +2140,8 @@ fn resolve_native_token_and_hint(snapshot: &PoolSnapshot) -> (Option<TokenId>, O
 /// Enforces dimensional unit integrity: NEVER falls back to `$1/ETH`, `1 ETH == 1 token`, or raw
 /// unscaled wei for a non-native token! Uses:
 /// 1. Exact 1:1 identity when `target_token` is `CustodyKind::Native`.
-/// 2. Verified `base_price_hint_e18` ratio when both native and target carry positive hints.
-/// 3. Active direct native-to-target pool spot quote via `hpm-protocols::math` when hints are absent.
+/// 2. Direct native or wrapped-native rates from verified active pools on the pinned snapshot.
+/// 3. Snapshot price hints when a verified direct quote is unavailable.
 /// 4. Fails closed otherwise: [`RoutingError::GasUnpriced`] when only the target is unpriced,
 ///    [`RoutingError::InvalidSnapshot`] when the native token is.
 fn wei_to_token_units_ceil(
@@ -830,70 +2163,59 @@ fn wei_to_token_units_ceil(
         return Ok(total_wei);
     }
 
-    let (native_tid_opt, native_hint_opt) = native_info;
-    let wad = U256::from(WAD);
-    let dec_scale = pow10_u256(meta.decimals).ok_or(RoutingError::MathOverflow)?;
-
-    if let Some(native_hint_e18) = native_hint_opt
-        && meta.base_price_hint_e18 > 0
-    {
-        let value_base_e18 = u256_mul_div_ceil(total_wei, U256::from(native_hint_e18), wad)?;
-        return u256_mul_div_ceil(
-            value_base_e18,
-            dec_scale,
-            U256::from(meta.base_price_hint_e18),
-        );
+    let (native_tid, native_hint_opt) = native_info;
+    let wrapped = wrapped_native(snapshot.header.chain_id);
+    if wrapped == Some(meta.address.to_address()) && meta.decimals == 18 {
+        return Ok(total_wei);
     }
-
-    // Fallback ONLY to the deepest verified, hook-safe active direct pool quoting
-    // `native -> target_token`, computing a conservative ceiling (`>= 1` on nonzero gas).
-    if let Some(native_tid) = native_tid_opt
-        && let Some(best_pid) = select_deepest_verified_gas_pool(snapshot, native_tid, target_token)
-    {
-        // Compute a conservative ceiling: probe a reference spot notional (`>= 0.001 ETH`)
-        // when available so sub-unit L2 gas fees round UP cleanly instead of truncating to 0.
-        let probe_wei = total_wei.max(U256::from(1_000_000_000_000_000u64));
-        let probe_ceil = hpm_protocols::math::quote_pool_swap(
-            snapshot,
-            best_pid,
-            native_tid,
-            target_token,
-            probe_wei,
-        )
-        .ok()
-        .filter(|q| !q.amount_out.is_zero())
-        .and_then(|q| u256_mul_div_ceil(total_wei, q.amount_out, probe_wei).ok());
-
-        if let Ok(direct) = hpm_protocols::math::quote_pool_swap(
-            snapshot,
-            best_pid,
-            native_tid,
-            target_token,
-            total_wei,
-        ) {
-            let direct_ceil = if direct.amount_out.is_zero() {
-                U256::from(1u64)
-            } else {
-                direct.amount_out.saturating_add(U256::from(1u64))
-            };
-            let conservative = probe_ceil
-                .map_or(direct_ceil, |p| p.max(direct.amount_out))
-                .max(U256::from(1u64));
-            return Ok(conservative);
-        }
-        if let Some(p) = probe_ceil {
-            return Ok(p.max(U256::from(1u64)));
+    let wrapped_tid = wrapped.and_then(|address| snapshot.token_id(address));
+    for source in [native_tid, wrapped_tid].into_iter().flatten() {
+        if let Some(quoted) = quote_native_gas_in_token(snapshot, total_wei, source, target_token) {
+            return Ok(quoted);
         }
     }
 
-    if native_hint_opt.is_some() {
-        return Err(RoutingError::GasUnpriced {
-            token_id: target_token,
-        });
+    wei_to_token_via_hints(
+        total_wei,
+        native_hint_opt,
+        meta.decimals,
+        meta.base_price_hint_e18,
+        target_token,
+    )
+}
+
+const fn wrapped_native(chain_id: u64) -> Option<Address> {
+    match chain_id {
+        1 => Some(address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2")),
+        10 | 8453 => Some(address!("4200000000000000000000000000000000000006")),
+        42161 => Some(address!("82aF49447D8a07e3bd95BD0d56f35241523fBab1")),
+        _ => None,
     }
-    Err(RoutingError::InvalidSnapshot(
-        "cannot convert non-zero gas wei to target token without verified native/target price hints or active native pool",
-    ))
+}
+
+fn quote_native_gas_in_token(
+    snapshot: &PoolSnapshot,
+    total_wei: U256,
+    native: TokenId,
+    target: TokenId,
+) -> Option<U256> {
+    let pool = select_deepest_verified_gas_pool(snapshot, native, target)?;
+    if total_wei <= GAS_PROBE_REF_WEI {
+        let quote =
+            |amount| hpm_protocols::math::quote_pool_swap(snapshot, pool, native, target, amount);
+        let probe = quote(GAS_PROBE_REF_WEI)
+            .ok()
+            .filter(|q| !q.amount_out.is_zero())
+            .and_then(|q| u256_mul_div_ceil(total_wei, q.amount_out, GAS_PROBE_REF_WEI).ok());
+        let direct = quote(total_wei)
+            .ok()
+            .map(|q| q.amount_out.saturating_add(U256::from(1u64)));
+        probe.into_iter().chain(direct).max()
+    } else {
+        hpm_protocols::math::quote_pool_swap(snapshot, pool, native, target, total_wei)
+            .ok()
+            .map(|q| q.amount_out.saturating_add(U256::from(1u64)))
+    }
 }
 
 fn select_deepest_verified_gas_pool(
@@ -902,9 +2224,16 @@ fn select_deepest_verified_gas_pool(
     target_token: TokenId,
 ) -> Option<PoolId> {
     type PoolRank = (bool, u64, std::cmp::Reverse<u32>);
-    let pools = snapshot.pools_for_token(native_tid)?;
+    let native_pools = snapshot.pools_for_token(native_tid)?;
+    let target_pools = snapshot.pools_for_token(target_token)?;
+    // Iterate the smaller adjacency list so non-hub targets never scan 2,000+ WETH pools.
+    let (scan_pools, other_token) = if target_pools.len() < native_pools.len() {
+        (target_pools, native_tid)
+    } else {
+        (native_pools, target_token)
+    };
     let mut best: Option<(PoolRank, PoolId)> = None;
-    for &pid in pools {
+    for &pid in scan_pools {
         if !snapshot.bitmaps.active_pools.contains(pid.0)
             || !snapshot.bitmaps.hook_safe_pools.contains(pid.0)
         {
@@ -923,7 +2252,7 @@ fn select_deepest_verified_gas_pool(
         if !snapshot
             .csr
             .tokens_for_pool(pid)
-            .is_some_and(|toks| toks.contains(&target_token))
+            .is_some_and(|toks| toks.contains(&other_token))
         {
             continue;
         }

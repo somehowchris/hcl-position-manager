@@ -1343,26 +1343,30 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
               ) : undefined
             }
             metaSlot={
-              <div className="review-verdict-meta flex flex-wrap items-center gap-x-3 gap-y-1.5 type-caption">
+              <div className={`review-verdict-meta flex flex-wrap items-center gap-x-2.5 gap-y-1 type-caption ${hasPanorama ? "review-verdict-meta-panorama" : ""}`}>
                 <span
-                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 ${
-                    (verdict.code === "ready_to_sign" || Boolean(sealed)) && !isPreviewOnly
-                      ? "bg-on-glacier/15 text-on-glacier border border-on-glacier/25"
-                      : "bg-well text-ink border border-rule"
-                  }`}
+                  className={
+                    hasPanorama
+                      ? "inline-flex items-center gap-1 text-on-glacier/85"
+                      : "inline-flex items-center gap-1.5 rounded-md px-2.5 py-0.5 bg-well text-ink border border-rule"
+                  }
                 >
                   <span>{t("review.planLabel")}</span>
                   <span className="type-hash">{truncateAddress(review.planId, 6, 4)}</span>
                 </span>
                 {hasPanorama && ttlVisible && remainingSecs !== null && (
-                  <span className="review-verdict-expiry tabular-nums" data-warning={isExpiringSoon}>
-                    {countdownText}
-                  </span>
+                  <>
+                    <span aria-hidden="true" className="opacity-50">·</span>
+                    <span className="review-verdict-expiry tabular-nums" data-warning={isExpiringSoon}>
+                      {countdownText}
+                    </span>
+                  </>
                 )}
+                {hasPanorama && <span aria-hidden="true" className="opacity-50">·</span>}
                 <span
                   data-testid="hero-block-anchor"
                   data-ui-number="true"
-                  className={(verdict.code === "ready_to_sign" || Boolean(sealed)) && !isPreviewOnly ? "text-on-glacier/90" : "text-ink-2"}
+                  className={hasPanorama ? "text-on-glacier/85" : "text-ink-2"}
                 >
                   {locale === "de-CH" ? `${t("review.pinnedAt")} · ` : `${t("review.pinnedAt")} `}
                   {review.pinnedBlocks.length > 0
@@ -1454,56 +1458,56 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         className={hasPanorama ? "review-constellation-band" : "workbench-content review-workspace-top"}
         data-sealed={verifiedPayloadPanel ? "true" : undefined}
       >
-        {hasPanorama && !verifiedPayloadPanel && (
-          <svg
-            className="review-constellation-rays"
-            viewBox="0 0 1440 620"
-            preserveAspectRatio="xMidYMid slice"
-            aria-hidden="true"
-          >
-            {/* Primary diagonal radial spokes sweeping edge-to-edge from centerpiece card ports */}
-            <line x1="512" y1="210" x2="-180" y2="52" className="review-ray-primary" vectorEffect="non-scaling-stroke" />
-            <line x1="512" y1="418" x2="-180" y2="576" className="review-ray-primary" vectorEffect="non-scaling-stroke" />
-            <line x1="928" y1="210" x2="1620" y2="52" className="review-ray-primary" vectorEffect="non-scaling-stroke" />
-            <line x1="928" y1="418" x2="1620" y2="576" className="review-ray-primary" vectorEffect="non-scaling-stroke" />
-            {/* Secondary architectural mid-datum rays */}
-            <line x1="512" y1="314" x2="-180" y2="314" className="review-ray-secondary" vectorEffect="non-scaling-stroke" />
-            <line x1="928" y1="314" x2="1620" y2="314" className="review-ray-secondary" vectorEffect="non-scaling-stroke" />
-            {/* Crisp dusk-plum & poppy-vermilion constellation nodes placed along each spoke */}
-            <circle cx="512" cy="210" r="3.5" className="review-ray-dot" />
-            <circle cx="452" cy="196" r="3.5" className="review-ray-dot-poppy" />
-            <circle cx="240" cy="148" r="3.5" className="review-ray-dot" />
-            <circle cx="56" cy="106" r="3" className="review-ray-dot-muted" />
-            <circle cx="512" cy="418" r="3.5" className="review-ray-dot" />
-            <circle cx="452" cy="432" r="3.5" className="review-ray-dot-poppy" />
-            <circle cx="240" cy="480" r="3.5" className="review-ray-dot" />
-            <circle cx="56" cy="522" r="3" className="review-ray-dot-muted" />
-            <circle cx="928" cy="210" r="3.5" className="review-ray-dot" />
-            <circle cx="988" cy="196" r="3.5" className="review-ray-dot-poppy" />
-            <circle cx="1200" cy="148" r="3.5" className="review-ray-dot" />
-            <circle cx="1384" cy="106" r="3" className="review-ray-dot-muted" />
-            <circle cx="928" cy="418" r="3.5" className="review-ray-dot" />
-            <circle cx="988" cy="432" r="3.5" className="review-ray-dot-poppy" />
-            <circle cx="1200" cy="480" r="3.5" className="review-ray-dot" />
-            <circle cx="1384" cy="522" r="3" className="review-ray-dot-muted" />
-            <circle cx="320" cy="314" r="2.75" className="review-ray-dot-muted" />
-            <circle cx="1120" cy="314" r="2.75" className="review-ray-dot-muted" />
-          </svg>
-        )}
-        <div className={hasPanorama ? "workbench-content" : undefined}>
         <div
           className={hasPanorama ? "review-certificate-scene" : undefined}
           data-sealed={verifiedPayloadPanel ? "true" : undefined}
           data-testid={hasPanorama ? "review-certificate-scene" : undefined}
         >
+        {hasPanorama && !verifiedPayloadPanel && (
+          <>
+            <svg
+              className="review-constellation-rays"
+              viewBox="0 0 100 100"
+              preserveAspectRatio="none"
+              aria-hidden="true"
+            >
+              {/* Four clean diagonal hairline rays converging on the centerpiece instrument */}
+              <line x1="38.2" y1="37.5" x2="0" y2="7.5" className="review-ray-primary" vectorEffect="non-scaling-stroke" />
+              <line x1="38.2" y1="62.5" x2="0" y2="92.5" className="review-ray-primary" vectorEffect="non-scaling-stroke" />
+              <line x1="61.8" y1="37.5" x2="100" y2="7.5" className="review-ray-primary" vectorEffect="non-scaling-stroke" />
+              <line x1="61.8" y1="62.5" x2="100" y2="92.5" className="review-ray-primary" vectorEffect="non-scaling-stroke" />
+            </svg>
+            <div className="review-constellation-dots" aria-hidden="true">
+              <span className="review-ray-node review-ray-node-ul-in" />
+              <span className="review-ray-node review-ray-node-ll-in" />
+              <span className="review-ray-node review-ray-node-ur-in" />
+              <span className="review-ray-node review-ray-node-lr-in" />
+              <span className="review-ray-node review-ray-node-mid review-ray-node-ul-out" />
+              <span className="review-ray-node review-ray-node-mid review-ray-node-ll-out" />
+              <span className="review-ray-node review-ray-node-mid review-ray-node-ur-out" />
+              <span className="review-ray-node review-ray-node-mid review-ray-node-lr-out" />
+            </div>
+          </>
+        )}
         <aside aria-labelledby="review-export-title">
           <EditorialSheet elevated className="review-decision" data-testid="review-decision">
             <header className="review-decision-heading">
-              <div className="flex items-center gap-2 min-w-0">
-                {hasPanorama && <AlpineBrandMark size={18} />}
-                <h2 id="review-export-title" className="type-title review-anchor" tabIndex={-1}>{t("review.signRailTitle")}</h2>
+              <div className="flex items-center gap-2.5 min-w-0">
+                {hasPanorama && (
+                  <span className="review-card-emblem" aria-hidden="true">
+                    <AlpineBrandMark size={16} />
+                  </span>
+                )}
+                <div className="min-w-0">
+                  <h2 id="review-export-title" className="review-card-title type-title review-anchor" tabIndex={-1}>{t("review.signRailTitle")}</h2>
+                  {hasPanorama && !verifiedPayloadPanel && (
+                    <p className="review-card-subtitle type-caption" data-ui-number="true">
+                      {soloBasisLabel} · {guardsPassed}/{review.guards.length} {t("review.guardsShort")}
+                    </p>
+                  )}
+                </div>
               </div>
-              <span data-testid="sign-rail-status" className="inline-flex items-center gap-1.5 type-caption font-medium text-ink">
+              <span data-testid="sign-rail-status" className="inline-flex items-center gap-1.5 type-caption font-medium text-ink shrink-0">
                 <StatusGlyph state={railStatus.state} size={14} decorative />
                 {t(railStatus.key)}
               </span>
@@ -1511,12 +1515,10 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
             <div className="review-decision-body">
               <div className="review-decision-chamber">
                 {hasPanorama && !verifiedPayloadPanel && (
-                  <div className="review-chamber-pill" data-ui-number="true">
-                    <span>{soloBasisLabel}</span>
+                  <div className="review-chamber-bubble" data-ui-number="true">
+                    <span>{t("review.planLabel")} {truncateAddress(review.planId, 6, 4)}</span>
                     <span aria-hidden="true">·</span>
-                    <span>
-                      {guardsPassed}/{review.guards.length} {t("review.guardsShort")}
-                    </span>
+                    <span>{pinnedBlocksDisplay}</span>
                   </div>
                 )}
                 {/* The export summary describes the reviewed simulation. Joint stays in the evidence panel. */}
@@ -1538,31 +1540,81 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                       />
                     </dd>
                   </div>
-                  <div className="flex items-baseline justify-between gap-2">
-                    <dt className="text-ink-2">{t("review.accountingMark")}</dt>
-                    <dd>
-                      <Amount value={review.onchainMarkBase} denom={ccy} outcome={review.markOutcome} className="type-body-sm" />
-                    </dd>
-                  </div>
-                  <div className="flex items-baseline justify-between gap-2">
-                    <dt className="text-ink-2">{t("review.inefficiencyGap")}</dt>
-                    <dd className="inline-flex items-baseline gap-1.5" data-testid="rail-gap-figure">
-                      <Amount
-                        value={soloGapBase}
-                        denom={ccy}
-                        signed
-                        outcome={review.unwindOutcome}
-                        className="type-body-sm"
-                      />
-                      {soloGapBps !== null && (
-                        <span className="type-caption text-ink-2" data-ui-number="true">
-                          ({formatBps(soloGapBps, locale, { decimals: 0 })})
-                        </span>
-                      )}
-                    </dd>
-                  </div>
                 </dl>
-                {!verdict.isHazardSlab && (
+                <div className="review-chamber-inset">
+                  {!verdict.isHazardSlab && hasPanorama && !verifiedPayloadPanel && (
+                    <div
+                      data-testid="certificate-expiry-box"
+                      className={`review-chamber-expiry ${
+                        isExpired && ttlVisible
+                          ? "border-t border-garnet-ink pt-2.5"
+                          : isExpiringSoon
+                            ? "border-t border-saffron-ink pt-2.5"
+                            : ""
+                      }`.trim()}
+                    >
+                      <div className="review-chamber-pill">
+                        <StatusGlyph state={railStatus.state} size={12} decorative />
+                        <span>{t("review.certificate")}</span>
+                        <span aria-hidden="true">·</span>
+                        <time
+                          data-testid="certificate-countdown-time"
+                          dateTime={expiresAt && ttlVisible ? new Date(expiresAt * 1000).toISOString() : undefined}
+                          className="tabular-nums"
+                        >
+                          {countdownText}
+                        </time>
+                      </div>
+                      {ttlVisible && remainingSecs !== null && !isPreviewOnly && (
+                        <div
+                          role="meter"
+                          data-testid="certificate-ttl-meter"
+                          aria-label={t("review.cert.ttlLabel")}
+                          aria-valuemin={0}
+                          aria-valuemax={totalTtlSecs}
+                          aria-valuenow={remainingSecs}
+                          aria-valuetext={countdownText}
+                          className="firn-ttl-track"
+                        >
+                          <div
+                            className="firn-ttl-fill"
+                            data-tone={isExpired ? "expired" : isExpiringSoon ? "warn" : "rest"}
+                            style={{ width: `${Math.round(remainingRatio * 100)}%` }}
+                          />
+                        </div>
+                      )}
+                      <p className="sr-only" role="status" aria-live="polite" data-testid="ttl-live-region">
+                        {ttlAnnouncement}
+                      </p>
+                    </div>
+                  )}
+                  <dl className="review-chamber-kvs type-body-sm">
+                    <div className="review-chamber-kv">
+                      <dt className="text-ink-2">{t("review.accountingMark")}</dt>
+                      <dd>
+                        <Amount value={review.onchainMarkBase} denom={ccy} outcome={review.markOutcome} className="type-body-sm" />
+                      </dd>
+                    </div>
+                    <div className="review-chamber-kv">
+                      <dt className="text-ink-2">{t("review.inefficiencyGap")}</dt>
+                      <dd className="inline-flex items-baseline gap-1.5" data-testid="rail-gap-figure">
+                        <Amount
+                          value={soloGapBase}
+                          denom={ccy}
+                          signed
+                          outcome={review.unwindOutcome}
+                          className="type-body-sm"
+                        />
+                        {soloGapBps !== null && (
+                          <span className="type-caption text-ink-2" data-ui-number="true">
+                            ({formatBps(soloGapBps, locale, { decimals: 0 })})
+                          </span>
+                        )}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+                {!verdict.isHazardSlab && !(hasPanorama && !verifiedPayloadPanel) && (
                   <div
                     data-testid="certificate-expiry-box"
                     className={`review-decision-certificate space-y-2 border-t pt-3.5 ${
@@ -1640,7 +1692,6 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                 </div>
               ) : (
                 <>
-                  {/* ONE primary Cobalt action in hero + architectural Cobalt export bar & Download inside Certificate */}
                   <div className="review-decision-actions space-y-2" data-ui-actions="review-sign-rail">
                     {unwindMode === "joint" && (
                       <p className="type-caption text-ink-2" data-testid="certified-basis-note">
@@ -1660,19 +1711,47 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
 
                     {!hasPanorama && exportAction}
 
-                    {hasPanorama && !sealed && !isExpired && (
+                    {hasPanorama && !sealed && !isExpired ? (
+                      <div className="review-card-footer">
+                        <div className="review-card-footer-meta">
+                          <span className="inline-flex items-center gap-1.5 type-caption text-ink-2">
+                            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-glacier shrink-0">
+                              <path d="M12 1.5C12.85 7.4 16.6 11.15 22.5 12C16.6 12.85 12.85 16.6 12 22.5C11.15 16.6 7.4 12.85 1.5 12C7.4 11.15 11.15 7.4 12 1.5Z" fill="currentColor" />
+                            </svg>
+                            <span>{t("review.satelliteZeroCustody")}</span>
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="download-unsigned-btn"
+                            disabled={!exportUnlocked || isVerifying}
+                            aria-describedby={lockDescribedBy}
+                            onClick={handleDownloadUnsigned}
+                            className="review-card-download-btn type-caption"
+                          >
+                            {t("review.downloadUnsigned")}
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="certificate-export-btn"
+                          disabled={!exportUnlocked || isVerifying}
+                          aria-describedby={lockDescribedBy}
+                          onClick={handleCopyUnsigned}
+                          className="review-desktop-export review-card-cta w-full min-h-11 type-body-sm"
+                        >
+                          <span className="truncate">{isVerifying ? t("review.export.verifying") : t("review.signAction")}</span>
+                        </button>
+                      </div>
+                    ) : (
                       <button
                         type="button"
-                        data-testid="certificate-export-btn"
+                        data-testid="download-unsigned-btn"
                         disabled={!exportUnlocked || isVerifying}
                         aria-describedby={lockDescribedBy}
-                        onClick={handleCopyUnsigned}
-                        className="review-desktop-export review-card-cta w-full min-h-11 px-4 py-2.5 type-body-medium"
+                        onClick={handleDownloadUnsigned}
+                        className="firn-ghost-btn rounded-lg w-full type-caption min-h-10"
                       >
-                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                          <path d="M4.5 11.5L11.5 4.5M11.5 4.5H6M11.5 4.5V10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-                        </svg>
-                        <span>{isVerifying ? t("review.export.verifying") : t("review.signAction")}</span>
+                        {t("review.downloadUnsigned")}
                       </button>
                     )}
 
@@ -1688,26 +1767,17 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                       </p>
                     )}
 
-                    <button
-                      type="button"
-                      data-testid="download-unsigned-btn"
-                      disabled={!exportUnlocked || isVerifying}
-                      aria-describedby={lockDescribedBy}
-                      onClick={handleDownloadUnsigned}
-                      className="firn-ghost-btn rounded-lg w-full type-caption min-h-10"
-                    >
-                      {t("review.downloadUnsigned")}
-                    </button>
-
-                    <p role="status" className="type-caption text-ink-2">
-                      {exportError ? (
-                        <span className="text-garnet-ink">{exportError.message}</span>
-                      ) : sealedButWithdrawn ? (
-                        <span className="text-garnet-ink">{t("review.sealed.expired")}</span>
-                      ) : (
-                        exportNotice
-                      )}
-                    </p>
+                    {(exportError || sealedButWithdrawn || exportNotice) && (
+                      <p role="status" className="type-caption text-ink-2">
+                        {exportError ? (
+                          <span className="text-garnet-ink">{exportError.message}</span>
+                        ) : sealedButWithdrawn ? (
+                          <span className="text-garnet-ink">{t("review.sealed.expired")}</span>
+                        ) : (
+                          exportNotice
+                        )}
+                      </p>
+                    )}
                   </div>
                 </>
               )}
@@ -2151,29 +2221,44 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         {hasPanorama && !verifiedPayloadPanel && (
           <div className="review-constellation-satellites" aria-hidden="true">
             <span className="review-satellite-pill review-satellite-ul" data-ui-number="true">
-              {t("review.pinnedAt")} {pinnedBlocksDisplay}
+              <span className="review-satellite-icon">
+                <svg width="10" height="10" viewBox="0 0 16 16" fill="none">
+                  <path d="M8 2L13 5V11L8 14L3 11V5L8 2Z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" />
+                </svg>
+              </span>
+              <span className="truncate">{t("review.pinnedAt")} {pinnedBlocksDisplay}</span>
             </span>
             <span className="review-satellite-pill review-satellite-ur" data-ui-number="true">
-              {t("review.satelliteGas")} · {formatDecimalString(review.gasBreakdown.totalFeeBase, { locale })} {ccy}
+              <span className="review-satellite-icon">
+                <svg width="10" height="10" viewBox="0 0 16 16" fill="none">
+                  <path d="M4.5 8.25L7 10.75L11.75 5.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </span>
+              <span className="truncate">{t("review.satelliteGas")} · {formatDecimalString(review.gasBreakdown.totalFeeBase, { locale })} {ccy}</span>
             </span>
             <span className="review-satellite-pill review-satellite-ll">
-              {t("review.satelliteZeroCustody")}
+              <span className="review-satellite-icon">
+                <svg width="10" height="10" viewBox="0 0 16 16" fill="none">
+                  <rect x="4" y="7" width="8" height="6" rx="1.25" stroke="currentColor" strokeWidth="1.6" />
+                  <path d="M5.75 7V5.25a2.25 2.25 0 0 1 4.5 0V7" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                </svg>
+              </span>
+              <span className="truncate">{t("review.satelliteZeroCustody")}</span>
             </span>
             <span className="review-satellite-pill review-satellite-lr">
-              {t("review.satelliteLocalRevm")}
+              <span className="review-satellite-icon">
+                <svg width="10" height="10" viewBox="0 0 16 16" fill="none">
+                  <path d="M4.5 8.25L7 10.75L11.75 5.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </span>
+              <span className="truncate">{t("review.satelliteLocalRevm")}</span>
             </span>
           </div>
         )}
         </div>
-        </div>
       </div>
 
       <div className="workbench-content review-workspace" data-panorama={hasPanorama}>
-        <div className="review-lifecycle">
-          <StepStrip steps={stepItems} ariaLabel={t("step.lifecycleLabel")} />
-          <p className="type-caption text-ink-2">{t("fin.zeroCustodyNote")}</p>
-        </div>
-
         {hasPanorama && (
           <section className="review-editorial-statement" aria-labelledby="review-editorial-heading">
             <svg
@@ -2197,6 +2282,11 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
             <p className="review-editorial-sub type-body-sm">{t("review.statementSub")}</p>
           </section>
         )}
+
+        <div className="review-lifecycle">
+          <StepStrip steps={stepItems} ariaLabel={t("step.lifecycleLabel")} />
+          <p className="type-caption text-ink-2">{t("fin.zeroCustodyNote")}</p>
+        </div>
 
         <div className="review-analysis space-y-10 min-w-0">
           {/* Dual valuation: Firn & Ice comparator + Gap Lens + Proceeds Bridge */}
@@ -2291,7 +2381,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                           </span>
                           <span
                             data-testid="active-basis-badge"
-                            className="rounded-full border border-rule bg-well px-2 py-0.5 type-caption text-ink-2"
+                            className="rounded bg-well px-1.5 py-0.5 type-caption text-ink-2"
                           >
                             {activeBasisLabel}
                           </span>

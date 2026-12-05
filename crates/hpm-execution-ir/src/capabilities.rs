@@ -67,8 +67,7 @@ pub const fn backend_capabilities(target: ExecutionTarget) -> BackendCapabilitie
             flags: BackendCapFlags::new(
                 BackendCapFlags::ATOMIC_MULTI_CALL
                     | BackendCapFlags::RUNTIME_RETURN_WIRING
-                    | BackendCapFlags::SUPPORTS_NATIVE_VALUE
-                    | BackendCapFlags::SUPPORTS_DELEGATECALL,
+                    | BackendCapFlags::SUPPORTS_NATIVE_VALUE,
             ),
             max_state_slots: 127,
         },
@@ -212,9 +211,9 @@ mod tests {
     }
 
     #[test]
-    fn backend_matrix_keeps_its_v1_bits() {
+    fn backend_matrix_matches_the_pinned_compilers() {
         let bits = |target| backend_capabilities(target).flags.bits();
-        assert_eq!(bits(ExecutionTarget::Weiroll), 0b0000_1111);
+        assert_eq!(bits(ExecutionTarget::Weiroll), 0b0000_0111);
         assert_eq!(bits(ExecutionTarget::Multicall3), 0b0000_0101);
         assert_eq!(
             bits(ExecutionTarget::Makina {

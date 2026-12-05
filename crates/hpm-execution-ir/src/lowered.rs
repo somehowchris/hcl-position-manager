@@ -352,6 +352,119 @@ pub struct RawCallTx {
     pub call_data: Bytes,
 }
 
+/// Extra ABI arguments shared by `Caliber` and `MakinaXModule` instruction dispatch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakinaCaliberDispatch {
+    /// Position identifier of the primary instruction and any paired accounting instruction.
+    pub position_id: U256,
+    /// Whether the position represents a debt.
+    pub is_debt: bool,
+    /// Group identifier of the primary instruction.
+    pub group_id: U256,
+    /// Tokens whose balances the primary instruction affects.
+    pub affected_tokens: Vec<Address>,
+    /// Position tokens tracked by the primary instruction.
+    pub position_tokens: Vec<Address>,
+    /// Top-level entrypoint and its additional arguments.
+    pub entrypoint: MakinaCaliberEntrypoint,
+}
+
+/// Top-level `Caliber` and `MakinaXModule` calls supported by the lowering pipeline.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of standalone Makina entrypoints"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MakinaCaliberEntrypoint {
+    /// `managePosition(primary, accounting)`, using a default struct when accounting is absent.
+    ManagePosition {
+        /// Secondary accounting instruction verified under the same Merkle root.
+        paired_accounting: Option<Box<MakinaAccountingDispatch>>,
+    },
+    /// `accountForPosition(primary)`.
+    AccountForPosition,
+    /// `harvest(primary, swapOrders)`.
+    Harvest {
+        /// Ordered swaps executed alongside the harvest instruction.
+        swap_orders: Vec<MakinaDispatchSwapOrder>,
+    },
+}
+
+impl MakinaCaliberEntrypoint {
+    /// Returns the Solidity `uint8` instruction type corresponding to this entrypoint.
+    #[must_use]
+    pub const fn instruction_type(&self) -> u8 {
+        match self {
+            Self::ManagePosition { .. } => 0,
+            Self::AccountForPosition => 1,
+            Self::Harvest { .. } => 2,
+        }
+    }
+}
+
+/// Accounting instruction paired with a `managePosition` call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakinaAccountingDispatch {
+    /// Group identifier of the accounting instruction.
+    pub group_id: U256,
+    /// Tokens whose balances the accounting instruction affects.
+    pub affected_tokens: Vec<Address>,
+    /// Position tokens tracked by the accounting instruction.
+    pub position_tokens: Vec<Address>,
+    /// Weiroll command words for accounting.
+    pub commands: Vec<B256>,
+    /// Initial Weiroll state slots for accounting.
+    pub state: Vec<Bytes>,
+    /// Checked accounting state slots.
+    pub state_bitmap: u128,
+    /// Sibling nodes for the accounting instruction's Merkle proof.
+    pub merkle_proof: Vec<B256>,
+}
+
+/// ABI fields of a `SwapOrder` passed to a Makina `harvest` call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakinaDispatchSwapOrder {
+    /// External swapper identifier.
+    pub swapper_id: u16,
+    /// Swapper calldata.
+    pub data: Bytes,
+    /// Input token address.
+    pub input_token: Address,
+    /// Output token address.
+    pub output_token: Address,
+    /// Exact input token amount.
+    pub input_amount: U256,
+    /// Minimum output token amount.
+    pub min_output_amount: U256,
+}
+
+/// Top-level ABI dispatch derived from a [`LoweredPayload`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "dispatch for every supported lowered payload"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoweredDispatch<'a> {
+    /// `Multicall3.aggregate3` when all calls forward zero ETH.
+    Multicall3Aggregate3,
+    /// `Multicall3.aggregate3Value` when any call forwards ETH.
+    Multicall3Aggregate3Value,
+    /// One transaction per raw calldata statement.
+    RawCalldata,
+    /// Enso Weiroll `execute(bytes32[],bytes[])`.
+    WeirollExecute,
+    /// Medici `executeAndReturnData11818653(bytes32[],bytes[],uint128,bytes32[])`.
+    MediciV1,
+    /// `Caliber` or `MakinaXModule`, with extra arguments on newly lowered payloads.
+    MakinaCaliber {
+        /// Verifier dialect of the call.
+        dialect: MakinaDialect,
+        /// `None` when reading a legacy payload that predates the dispatch commitment.
+        dispatch: Option<&'a MakinaCaliberDispatch>,
+    },
+}
+
 /// Closed concrete backend executable payload emitted by `hpm-lowering` BEFORE local REVM
 /// simulation and user approval.
 #[expect(
@@ -359,7 +472,7 @@ pub struct RawCallTx {
     reason = "closed lowered execution payload ontology matching ExecutionTarget 1:1"
 )]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "backend", rename_all = "snake_case")]
+#[serde(tag = "backend", rename_all = "snake_case", try_from = "PayloadFields")]
 pub enum LoweredPayload {
     /// Enso/standard Weiroll atomic VM commands + state slots (selector-pinned, zero unchecked raw-data).
     Weiroll {
@@ -384,6 +497,9 @@ pub enum LoweredPayload {
         merkle_proof: Vec<B256>,
         /// Active onchain Merkle root verified at Stage 2.
         expected_root: B256,
+        /// Additional calldata arguments for Core V2 and `MakinaX` dispatch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch: Option<Box<MakinaCaliberDispatch>>,
     },
     /// Canonical `Multicall3` batch (`aggregate3` / `aggregate3Value`).
     Multicall3 {
@@ -397,7 +513,90 @@ pub enum LoweredPayload {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PayloadBackend {
+    Weiroll,
+    Makina,
+    Multicall3,
+    RawCalldata,
+}
+
+// Deserializing an internally tagged enum via Serde's buffered content loses support for
+// JSON u128 values. Read the fields directly so legacy numeric Makina bitmaps round-trip.
+#[derive(Deserialize)]
+struct PayloadFields {
+    backend: PayloadBackend,
+    commands: Option<Vec<B256>>,
+    state: Option<Vec<Bytes>>,
+    dialect: Option<MakinaDialect>,
+    checked_bitmap: Option<u128>,
+    merkle_leaf: Option<B256>,
+    merkle_proof: Option<Vec<B256>>,
+    expected_root: Option<B256>,
+    dispatch: Option<Box<MakinaCaliberDispatch>>,
+    calls: Option<Vec<Multicall3Call>>,
+    txs: Option<Vec<RawCallTx>>,
+}
+
+impl TryFrom<PayloadFields> for LoweredPayload {
+    type Error = &'static str;
+
+    fn try_from(fields: PayloadFields) -> Result<Self, Self::Error> {
+        Ok(match fields.backend {
+            PayloadBackend::Weiroll => Self::Weiroll {
+                commands: fields.commands.ok_or("missing field commands")?,
+                state: fields.state.ok_or("missing field state")?,
+            },
+            PayloadBackend::Makina => Self::Makina {
+                dialect: fields.dialect.ok_or("missing field dialect")?,
+                commands: fields.commands.ok_or("missing field commands")?,
+                state: fields.state.ok_or("missing field state")?,
+                checked_bitmap: fields
+                    .checked_bitmap
+                    .ok_or("missing field checked_bitmap")?,
+                merkle_leaf: fields.merkle_leaf.ok_or("missing field merkle_leaf")?,
+                merkle_proof: fields.merkle_proof.ok_or("missing field merkle_proof")?,
+                expected_root: fields.expected_root.ok_or("missing field expected_root")?,
+                dispatch: fields.dispatch,
+            },
+            PayloadBackend::Multicall3 => Self::Multicall3 {
+                calls: fields.calls.ok_or("missing field calls")?,
+            },
+            PayloadBackend::RawCalldata => Self::RawCalldata {
+                txs: fields.txs.ok_or("missing field txs")?,
+            },
+        })
+    }
+}
+
 impl LoweredPayload {
+    /// Identifies the exact top-level ABI dispatch represented by this payload.
+    #[must_use]
+    pub fn dispatch(&self) -> LoweredDispatch<'_> {
+        match self {
+            Self::Weiroll { .. } => LoweredDispatch::WeirollExecute,
+            Self::Makina {
+                dialect: MakinaDialect::MediciV1,
+                ..
+            } => LoweredDispatch::MediciV1,
+            Self::Makina {
+                dialect, dispatch, ..
+            } => LoweredDispatch::MakinaCaliber {
+                dialect: *dialect,
+                dispatch: dispatch.as_deref(),
+            },
+            Self::Multicall3 { calls } => {
+                if calls.iter().any(|call| !call.value.is_zero()) {
+                    LoweredDispatch::Multicall3Aggregate3Value
+                } else {
+                    LoweredDispatch::Multicall3Aggregate3
+                }
+            }
+            Self::RawCalldata { .. } => LoweredDispatch::RawCalldata,
+        }
+    }
+
     /// Writes exact canonical payload bytes into `w`.
     pub fn write_canonical(&self, w: &mut CanonicalWriter) {
         match self {
@@ -413,6 +612,7 @@ impl LoweredPayload {
                 merkle_leaf,
                 merkle_proof,
                 expected_root,
+                dispatch,
             } => {
                 w.write_u8(1).write_u8(match dialect {
                     MakinaDialect::MediciV1 => 0,
@@ -426,6 +626,11 @@ impl LoweredPayload {
                     .write_u32(u32::try_from(merkle_proof.len()).unwrap_or(u32::MAX));
                 for node in merkle_proof {
                     w.write_b256(*node);
+                }
+                // Preserve the v1 canonical bytes of legacy artifacts without dispatch metadata.
+                if let Some(dispatch) = dispatch {
+                    w.write_u8(1);
+                    dispatch.write_canonical(w);
                 }
             }
             Self::Multicall3 { calls } => {
@@ -456,6 +661,54 @@ impl LoweredPayload {
         let mut w = CanonicalWriter::new("hpm.dev/v1/lowered-payload");
         self.write_canonical(&mut w);
         w.finalize()
+    }
+}
+
+impl MakinaCaliberDispatch {
+    fn write_canonical(&self, w: &mut CanonicalWriter) {
+        w.write_u256(self.position_id)
+            .write_u8(u8::from(self.is_debt))
+            .write_u256(self.group_id);
+        write_addresses(w, &self.affected_tokens);
+        write_addresses(w, &self.position_tokens);
+        w.write_u8(self.entrypoint.instruction_type());
+        match &self.entrypoint {
+            MakinaCaliberEntrypoint::ManagePosition { paired_accounting } => {
+                if let Some(accounting) = paired_accounting {
+                    w.write_u8(1).write_u256(accounting.group_id);
+                    write_addresses(w, &accounting.affected_tokens);
+                    write_addresses(w, &accounting.position_tokens);
+                    write_weiroll_body(w, &accounting.commands, &accounting.state);
+                    w.write_u128(accounting.state_bitmap).write_u32(
+                        u32::try_from(accounting.merkle_proof.len()).unwrap_or(u32::MAX),
+                    );
+                    for node in &accounting.merkle_proof {
+                        w.write_b256(*node);
+                    }
+                } else {
+                    w.write_u8(0);
+                }
+            }
+            MakinaCaliberEntrypoint::AccountForPosition => {}
+            MakinaCaliberEntrypoint::Harvest { swap_orders } => {
+                w.write_u32(u32::try_from(swap_orders.len()).unwrap_or(u32::MAX));
+                for order in swap_orders {
+                    w.write_u16(order.swapper_id)
+                        .write_bytes(&order.data)
+                        .write_address(order.input_token)
+                        .write_address(order.output_token)
+                        .write_u256(order.input_amount)
+                        .write_u256(order.min_output_amount);
+                }
+            }
+        }
+    }
+}
+
+fn write_addresses(w: &mut CanonicalWriter, addresses: &[Address]) {
+    w.write_u32(u32::try_from(addresses.len()).unwrap_or(u32::MAX));
+    for address in addresses {
+        w.write_address(*address);
     }
 }
 
@@ -752,6 +1005,21 @@ impl LoweredBundle {
     }
 
     fn validate_payload_tx_consistency(&self) -> Result<(), IrError> {
+        if let (
+            ExecutionTarget::Makina {
+                dialect: target_dialect,
+            },
+            LoweredPayload::Makina {
+                dialect, dispatch, ..
+            },
+        ) = (&self.target, &self.payload)
+            && (dialect != target_dialect
+                || (*dialect == MakinaDialect::MediciV1 && dispatch.is_some()))
+        {
+            return Err(IrError::InvalidSealedBundle(
+                "sealed Makina target, payload dialect, and dispatch metadata disagree".to_owned(),
+            ));
+        }
         match (&self.target, &self.payload) {
             (ExecutionTarget::Weiroll, LoweredPayload::Weiroll { .. })
             | (ExecutionTarget::Makina { .. }, LoweredPayload::Makina { .. })
@@ -824,24 +1092,57 @@ impl LoweredBundle {
     }
 }
 
+fn validate_single_code_pin(pin: &SealedCodePin) -> Result<(), IrError> {
+    if is_empty_or_zero_hash(pin.expected_runtime_codehash) {
+        return Err(IrError::InvalidSealedBundle(format!(
+            "sealed code pin for {} has zero or empty runtime codehash",
+            pin.address
+        )));
+    }
+    validate_sealed_proxy_expectation(pin.address, &pin.proxy)
+}
+
 fn validate_sealed_code_pins(pins: &[SealedCodePin]) -> Result<(), IrError> {
-    let mut seen_pins: BTreeMap<Address, &SealedCodePin> = BTreeMap::new();
-    for pin in pins {
-        if is_empty_or_zero_hash(pin.expected_runtime_codehash) {
-            return Err(IrError::InvalidSealedBundle(format!(
-                "sealed code pin for {} has zero or empty runtime codehash",
-                pin.address
-            )));
-        }
-        validate_sealed_proxy_expectation(pin.address, &pin.proxy)?;
-        if let Some(prev) = seen_pins.insert(pin.address, pin)
-            && *prev != *pin
+    // Fast path: when pins are strictly sorted by address (`prev < pin.address`), uniqueness is
+    // proven in a single O(N) pass with zero heap allocations.
+    let mut prev_addr: Option<Address> = None;
+    for (idx, pin) in pins.iter().enumerate() {
+        validate_single_code_pin(pin)?;
+        if let Some(prev) = prev_addr
+            && prev >= pin.address
         {
-            return Err(IrError::InvalidSealedBundle(format!(
-                "contradictory duplicate sealed_code_pins for {}",
-                pin.address
-            )));
+            // Fallback for unsorted or duplicate-address slices, preserving exact validation and
+            // contradiction-detection order from `idx` onward.
+            let mut seen_pins: BTreeMap<Address, &SealedCodePin> = BTreeMap::new();
+            if let Some(prefix) = pins.get(..idx) {
+                for prior in prefix {
+                    seen_pins.insert(prior.address, prior);
+                }
+            }
+            if let Some(prev_pin) = seen_pins.insert(pin.address, pin)
+                && *prev_pin != *pin
+            {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "contradictory duplicate sealed_code_pins for {}",
+                    pin.address
+                )));
+            }
+            if let Some(rest) = pins.get(idx.saturating_add(1)..) {
+                for later in rest {
+                    validate_single_code_pin(later)?;
+                    if let Some(prev_pin) = seen_pins.insert(later.address, later)
+                        && *prev_pin != *later
+                    {
+                        return Err(IrError::InvalidSealedBundle(format!(
+                            "contradictory duplicate sealed_code_pins for {}",
+                            later.address
+                        )));
+                    }
+                }
+            }
+            return Ok(());
         }
+        prev_addr = Some(pin.address);
     }
     Ok(())
 }
@@ -995,4 +1296,90 @@ fn validate_postcondition_commitment(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{Address, B256};
+
+    use super::{SealedCodePin, SealedProxyExpectation, validate_sealed_code_pins};
+    use crate::graph::IrError;
+
+    fn plain_pin(byte: u8, hash_byte: u8) -> SealedCodePin {
+        SealedCodePin {
+            address: Address::repeat_byte(byte),
+            expected_runtime_codehash: B256::repeat_byte(hash_byte),
+            proxy: SealedProxyExpectation::None,
+            invoked_selectors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn validate_sealed_code_pins_handles_sorted_fast_path_and_unsorted_fallback() {
+        // Empty and strictly sorted slices pass via zero-alloc fast path.
+        assert!(validate_sealed_code_pins(&[]).is_ok());
+        assert!(
+            validate_sealed_code_pins(&[
+                plain_pin(0x01, 0xaa),
+                plain_pin(0x02, 0xbb),
+                plain_pin(0x03, 0xcc),
+            ])
+            .is_ok()
+        );
+
+        // Unsorted distinct pins pass via fallback.
+        assert!(
+            validate_sealed_code_pins(&[
+                plain_pin(0x03, 0xcc),
+                plain_pin(0x01, 0xaa),
+                plain_pin(0x02, 0xbb),
+            ])
+            .is_ok()
+        );
+
+        // Identical duplicate pin is allowed.
+        assert!(
+            validate_sealed_code_pins(&[
+                plain_pin(0x01, 0xaa),
+                plain_pin(0x02, 0xbb),
+                plain_pin(0x01, 0xaa),
+            ])
+            .is_ok()
+        );
+
+        // Contradictory duplicate (both adjacent and non-adjacent) fails closed.
+        let adj_dup = validate_sealed_code_pins(&[plain_pin(0x01, 0xaa), plain_pin(0x01, 0xbb)]);
+        assert!(matches!(adj_dup, Err(IrError::InvalidSealedBundle(_))));
+
+        let far_dup = validate_sealed_code_pins(&[
+            plain_pin(0x01, 0xaa),
+            plain_pin(0x02, 0xcc),
+            plain_pin(0x01, 0xbb),
+        ]);
+        assert!(matches!(far_dup, Err(IrError::InvalidSealedBundle(_))));
+
+        // Zero codehash fails in both sorted fast path and unsorted tail.
+        let bad_sorted = validate_sealed_code_pins(&[
+            plain_pin(0x01, 0xaa),
+            SealedCodePin {
+                address: Address::repeat_byte(0x02),
+                expected_runtime_codehash: B256::ZERO,
+                proxy: SealedProxyExpectation::None,
+                invoked_selectors: Vec::new(),
+            },
+        ]);
+        assert!(matches!(bad_sorted, Err(IrError::InvalidSealedBundle(_))));
+
+        let bad_unsorted = validate_sealed_code_pins(&[
+            plain_pin(0x03, 0xaa),
+            plain_pin(0x01, 0xbb),
+            SealedCodePin {
+                address: Address::repeat_byte(0x02),
+                expected_runtime_codehash: B256::ZERO,
+                proxy: SealedProxyExpectation::None,
+                invoked_selectors: Vec::new(),
+            },
+        ]);
+        assert!(matches!(bad_unsorted, Err(IrError::InvalidSealedBundle(_))));
+    }
 }

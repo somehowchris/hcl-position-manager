@@ -321,7 +321,16 @@ fn format_node_token_hint(node: &FlowNode) -> String {
         let _ = write!(hint, " [in: {}]", first_in.display);
     }
     if let Some(first_out) = node.token_out.first() {
-        let _ = write!(hint, " [out: {}]", first_out.display);
+        let is_duplicate_min = node
+            .min_amount_out
+            .as_ref()
+            .is_some_and(|min_out| first_out == min_out || first_out.display == min_out.display);
+        if !is_duplicate_min {
+            let _ = write!(hint, " [out: {}]", first_out.display);
+        }
+    }
+    if let Some(min_out) = &node.min_amount_out {
+        let _ = write!(hint, " [{}]", min_out.display);
     }
     hint
 }
@@ -387,4 +396,75 @@ pub fn short_hex(hex_str: &str) -> String {
         .rev()
         .collect();
     format!("{prefix}…{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hpm_domain::{AssetId, Chain, GraphIdx, Stage, TokenAmountDto};
+
+    fn sample_swap_node(
+        token_out: Vec<TokenAmountDto>,
+        min_amount_out: Option<TokenAmountDto>,
+    ) -> FlowNode {
+        let eth = AssetId::native(Chain::EthereumMainnet);
+        FlowNode {
+            idx: GraphIdx(0),
+            label: String::from("swap.test"),
+            kind: FlowNodeKind::ConvexSwap,
+            chain: Chain::EthereumMainnet,
+            position_id: None,
+            pool_id: None,
+            wave: 0,
+            bundle_id: Some(0),
+            stage: Stage::Transaction,
+            state: NodeStateDto::Ready,
+            token_in: vec![TokenAmountDto {
+                asset: eth,
+                amount_raw: String::from("1000"),
+                display: String::from("in 1000"),
+            }],
+            token_out,
+            min_amount_out,
+            source_span: None,
+        }
+    }
+
+    #[test]
+    fn token_hint_formats_floor_only_and_estimate_plus_floor_without_duplication() {
+        let eth = AssetId::native(Chain::EthereumMainnet);
+        let floor = TokenAmountDto {
+            asset: eth,
+            amount_raw: String::from("2900"),
+            display: String::from("min_out 2900"),
+        };
+
+        // 1. Floor-only (e.g. Example 14 / route_fill): renders ONLY `[min_out ...]`, never `[out: ...]`.
+        let floor_only = sample_swap_node(Vec::new(), Some(floor.clone()));
+        assert_eq!(
+            format_node_token_hint(&floor_only),
+            " [in: in 1000] [min_out 2900]"
+        );
+
+        // 2. Distinct estimate + floor: renders BOTH `[out: ...]` and `[min_out ...]`.
+        let estimate_plus_floor = sample_swap_node(
+            vec![TokenAmountDto {
+                asset: eth,
+                amount_raw: String::from("3000"),
+                display: String::from("out 3000"),
+            }],
+            Some(floor.clone()),
+        );
+        assert_eq!(
+            format_node_token_hint(&estimate_plus_floor),
+            " [in: in 1000] [out: out 3000] [min_out 2900]"
+        );
+
+        // 3. Defensive dedup: identical `token_out` and `min_amount_out` MUST NOT duplicate.
+        let duplicate = sample_swap_node(vec![floor.clone()], Some(floor));
+        assert_eq!(
+            format_node_token_hint(&duplicate),
+            " [in: in 1000] [min_out 2900]"
+        );
+    }
 }

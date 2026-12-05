@@ -1,0 +1,1195 @@
+//! Exact `U256`/`I256`/`U512`/`I512` Gyroscope elliptic concentrated-liquidity pool math for
+//! Balancer v2 & v3 Vaults:
+//! - `GyroFlavor::Gyro2` (2-CLP concentrated constant product `(x + L/sqrt_beta)(y + L*sqrt_alpha) = L^2`)
+//! - `GyroFlavor::Gyro3` (3-CLP symmetric cubic `(x + aL)(y + aL)(z + aL) = L^3`)
+//! - `GyroFlavor::GyroE` (E-CLP asymmetric rotated & stretched ellipse over `c, s, alpha, beta, lambda`
+//!   and `1e38`-scaled derived constants `tau_alpha, tau_beta, u, v, w, z, d_sq`).
+//!
+//! Zero floats, strict conservative rounding against the trader, and real-reserve depletion guards.
+
+use alloy_primitives::{I256, U256, U512};
+use hpm_kernel::{KernelMathError, Rounding};
+use hpm_pool_state::GyroFlavor;
+
+use crate::error::ProtocolError;
+use crate::math::fixed::{
+    I512, WAD, WAD_U512, div_ceil_u512, div_wad_down, i256_to_i512, isqrt_u512, isqrt_u512_ceil,
+    mul_div_u512, mul_wad_down, mul_wad_up, u256_to_u512, u512_to_u256,
+};
+
+/// Estimated gas for a Balancer v2/v3 Gyroscope swap leg.
+pub const GYRO_SWAP_GAS: u64 = 175_000;
+/// `10^38` extended precision denominator (`ONE_XP` in `GyroEMath.sol`).
+pub const ONE_XP_U512: U512 = one_xp_u512();
+
+/// Exact `10^38` (`ONE_XP`) as `U512` (`10^18 * 10^18 * 100`).
+#[inline]
+#[must_use]
+pub const fn one_xp_u512() -> U512 {
+    // 10^38 = 0x4b3b4ca85a86c47a098a224000000000
+    U512::from_limbs([
+        0x098a_2240_0000_0000_u64,
+        0x4b3b_4ca8_5a86_c47a_u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ])
+}
+
+/// Exact `10^36` (`WAD^2`) as `U512`.
+#[inline]
+#[must_use]
+pub const fn wad_sq_u512() -> U512 {
+    // 10^36 = 0xc097ce7bc90715b34b9f1000000000
+    U512::from_limbs([
+        0xb34b_9f10_0000_0000_u64,
+        0x00c0_97ce_7bc9_0715_u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ])
+}
+
+/// Gyroscope E-CLP parameters (`1e18` base + `1e38` derived constants matching `GyroEMath.sol`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GyroEParams {
+    /// Rotation cosine `c` (`1e18`).
+    pub c: I256,
+    /// Rotation sine `s` (`1e18`).
+    pub s: I256,
+    /// Lower price bound `alpha` (`1e18`; `sqrt_alpha` for `Gyro2`, `root3_alpha` for `Gyro3`).
+    pub alpha: I256,
+    /// Upper price bound `beta` (`1e18`; `sqrt_beta` for `Gyro2`).
+    pub beta: I256,
+    /// Stretching factor `lambda` (`1e18`, `>= 1e18`).
+    pub lambda: I256,
+    /// Derived `tauAlpha.x` (`1e38`).
+    pub tau_alpha_x: I256,
+    /// Derived `tauAlpha.y` (`1e38`).
+    pub tau_alpha_y: I256,
+    /// Derived `tauBeta.x` (`1e38`).
+    pub tau_beta_x: I256,
+    /// Derived `tauBeta.y` (`1e38`).
+    pub tau_beta_y: I256,
+    /// Derived `u = s * c * (tauBeta.x - tauAlpha.x)` (`1e38`).
+    pub u: I256,
+    /// Derived `v = s^2 * tauBeta.y + c^2 * tauAlpha.y` (`1e38`).
+    pub v: I256,
+    /// Derived `w = s * c * (tauBeta.y - tauAlpha.y)` (`1e38`).
+    pub w: I256,
+    /// Derived `z = c^2 * tauBeta.x + s^2 * tauAlpha.x` (`1e38`).
+    pub z: I256,
+    /// Derived `dSq = (c^2 + s^2) * 100` (`1e38`).
+    pub d_sq: I256,
+}
+
+impl GyroEParams {
+    /// Returns an all-zero parameter struct (used to skip unpacking GyroE-only columns for
+    /// `Gyro2` and `Gyro3`).
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            c: I256::ZERO,
+            s: I256::ZERO,
+            alpha: I256::ZERO,
+            beta: I256::ZERO,
+            lambda: I256::ZERO,
+            tau_alpha_x: I256::ZERO,
+            tau_alpha_y: I256::ZERO,
+            tau_beta_x: I256::ZERO,
+            tau_beta_y: I256::ZERO,
+            u: I256::ZERO,
+            v: I256::ZERO,
+            w: I256::ZERO,
+            z: I256::ZERO,
+            d_sq: I256::ZERO,
+        }
+    }
+}
+
+/// Borrowed Gyroscope pool state matching `hpm_pool_state::GyroSoA`.
+#[derive(Clone, Copy, Debug)]
+pub struct GyroPoolView<'a> {
+    /// Gyroscope curve flavor (`Gyro2`, `Gyro3`, or `GyroE`).
+    pub flavor: GyroFlavor,
+    /// Raw token balances (`2` for `Gyro2`/`GyroE`, `3` for `Gyro3`).
+    pub balances: &'a [U256],
+    /// Per-token scaling factors (`1e18` WAD).
+    pub scaling_factors: &'a [U256],
+    /// Swap fee percentage (`1e18` WAD).
+    pub swap_fee_wad: u64,
+    /// Geometric & derived E-CLP/2-CLP/3-CLP parameters.
+    pub params: GyroEParams,
+}
+
+/// Exact output and updated balances of a Gyroscope swap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GyroSwapQuote {
+    /// Exact input amount consumed.
+    pub amount_in: U256,
+    /// Exact output amount received (strictly rounded down).
+    pub amount_out: U256,
+    /// Swap fee paid in input-token units (rounded up).
+    pub fee_paid: U256,
+    /// Updated raw balance of input token.
+    pub new_balance_in: U256,
+    /// Updated raw balance of output token.
+    pub new_balance_out: U256,
+}
+
+/// Derives exact `1e38`-scaled Gyroscope E-CLP `DerivedParams` from base `(c, s, alpha, beta, lambda)`
+/// (`1e18` WAD) using pure `U512`/`I512` integer arithmetic (zero floats).
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::InvalidParameters`] or [`ProtocolError::Math`].
+pub fn derive_eclp_params(
+    c: I256,
+    s: I256,
+    alpha: I256,
+    beta: I256,
+    lambda: I256,
+) -> Result<GyroEParams, ProtocolError> {
+    if c.is_negative() || s.is_negative() || (c.is_zero() && s.is_zero()) {
+        return Err(ProtocolError::InvalidParameters(
+            "GyroE c and s must be non-negative and not both zero",
+        ));
+    }
+    if alpha <= I256::ZERO || beta <= alpha {
+        return Err(ProtocolError::InvalidParameters(
+            "GyroE requires 0 < alpha < beta",
+        ));
+    }
+    let wad_i = I256::try_from(WAD).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    if lambda < wad_i {
+        return Err(ProtocolError::InvalidParameters(
+            "GyroE stretching factor lambda must be >= 1e18",
+        ));
+    }
+
+    let c512 = i256_to_i512(c);
+    let s512 = i256_to_i512(s);
+    let l512 = i256_to_i512(lambda);
+    let wad_i512 = I512::from_raw(WAD_U512);
+    let wad_sq_i512 = I512::from_raw(wad_sq_u512());
+    let xp_u512 = one_xp_u512();
+
+    let (alpha_x, alpha_y) = compute_tau_xp(c512, s512, i256_to_i512(alpha), l512)?;
+    let (beta_x, beta_y) = compute_tau_xp(c512, s512, i256_to_i512(beta), l512)?;
+
+    let c2 = c512
+        .checked_mul(c512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let s2 = s512
+        .checked_mul(s512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let sc = s512
+        .checked_mul(c512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    // d_sq in 1e38 = (c^2 + s^2) * 100
+    let d_sq_512 = c2
+        .checked_add(s2)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        .checked_mul(I512::from_raw(U512::from(100u64)))
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    // u = s * c * (tauBeta.x - tauAlpha.x) / WAD^2
+    let u_512 = signed_mul_div_i512(
+        sc,
+        beta_x
+            .checked_sub(alpha_x)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        wad_sq_i512,
+    )?;
+    // v = (s^2 * tauBeta.y + c^2 * tauAlpha.y) / WAD^2
+    let v_512 = signed_mul_div_i512(s2, beta_y, wad_sq_i512)?
+        .checked_add(signed_mul_div_i512(c2, alpha_y, wad_sq_i512)?)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    // w = s * c * (tauBeta.y - tauAlpha.y) / WAD^2
+    let w_512 = signed_mul_div_i512(
+        sc,
+        beta_y
+            .checked_sub(alpha_y)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        wad_sq_i512,
+    )?;
+    // z = (c^2 * tauBeta.x + s^2 * tauAlpha.x) / WAD^2
+    let z_512 = signed_mul_div_i512(c2, beta_x, wad_sq_i512)?
+        .checked_add(signed_mul_div_i512(s2, alpha_x, wad_sq_i512)?)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    let _ = (wad_i512, xp_u512);
+    Ok(GyroEParams {
+        c,
+        s,
+        alpha,
+        beta,
+        lambda,
+        tau_alpha_x: i512_to_i256(alpha_x)?,
+        tau_alpha_y: i512_to_i256(alpha_y)?,
+        tau_beta_x: i512_to_i256(beta_x)?,
+        tau_beta_y: i512_to_i256(beta_y)?,
+        u: i512_to_i256(u_512)?,
+        v: i512_to_i256(v_512)?,
+        w: i512_to_i256(w_512)?,
+        z: i512_to_i256(z_512)?,
+        d_sq: i512_to_i256(d_sq_512)?,
+    })
+}
+
+/// Computes `tau(p) = (lambda * (c * p - s), c + p * s) / norm` scaled by `1e38` (`ONE_XP`).
+fn compute_tau_xp(c: I512, s: I512, p: I512, lambda: I512) -> Result<(I512, I512), ProtocolError> {
+    let wad_i = I512::from_raw(WAD_U512);
+    // d0 = (c * p / WAD) - s  (1e18)
+    let cp = signed_mul_div_i512(c, p, wad_i)?;
+    let d0 = cp
+        .checked_sub(s)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    // raw_x = lambda * d0 / WAD  (1e18)
+    let raw_x = signed_mul_div_i512(lambda, d0, wad_i)?;
+    // raw_y = c + (s * p / WAD)  (1e18, strictly > 0)
+    let sp = signed_mul_div_i512(s, p, wad_i)?;
+    let raw_y = c
+        .checked_add(sp)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    let abs_x = raw_x.unsigned_abs();
+    let abs_y = raw_y.unsigned_abs();
+    let norm_sq = abs_x
+        .checked_mul(abs_x)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        .checked_add(
+            abs_y
+                .checked_mul(abs_y)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        )
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let norm = isqrt_u512(norm_sq);
+    if norm.is_zero() {
+        return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
+    }
+
+    let xp_u = one_xp_u512();
+    let mag_x = mul_div_u512(abs_x, xp_u, norm, Rounding::Down)?;
+    let mag_y = mul_div_u512(abs_y, xp_u, norm, Rounding::Down)?;
+    let tx = if raw_x.is_negative() {
+        I512::from_raw(mag_x).wrapping_neg()
+    } else {
+        I512::from_raw(mag_x)
+    };
+    let ty = if raw_y.is_negative() {
+        I512::from_raw(mag_y).wrapping_neg()
+    } else {
+        I512::from_raw(mag_y)
+    };
+    Ok((tx, ty))
+}
+
+/// Quotes an exact-input Balancer v2/v3 Gyroscope swap (`Gyro2`, `Gyro3`, or `GyroE`).
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::ZeroInputAmount`], [`ProtocolError::InvalidParameters`],
+/// [`ProtocolError::InsufficientLiquidity`], or [`ProtocolError::Math`].
+pub fn quote_gyro_exact_in(
+    view: &GyroPoolView<'_>,
+    idx_in: usize,
+    idx_out: usize,
+    amount_in: U256,
+) -> Result<GyroSwapQuote, ProtocolError> {
+    if amount_in.is_zero() {
+        return Err(ProtocolError::ZeroInputAmount);
+    }
+    let expected_tokens = usize::try_from(view.flavor.expected_token_count())
+        .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    if view.balances.len() != expected_tokens
+        || view.scaling_factors.len() != expected_tokens
+        || idx_in == idx_out
+        || idx_in >= expected_tokens
+        || idx_out >= expected_tokens
+    {
+        return Err(ProtocolError::InvalidParameters(
+            "invalid Gyro pool token count or swap indices",
+        ));
+    }
+    let fee_wad = U256::from(view.swap_fee_wad);
+    if fee_wad >= WAD {
+        return Err(ProtocolError::InvalidParameters(
+            "Gyro swap_fee_wad must be < 1e18",
+        ));
+    }
+
+    let bal_in_raw = view
+        .balances
+        .get(idx_in)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters("Gyro balance_in missing"))?;
+    let bal_out_raw = view
+        .balances
+        .get(idx_out)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters("Gyro balance_out missing"))?;
+    let scale_in = view
+        .scaling_factors
+        .get(idx_in)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters("Gyro scale_in missing"))?;
+    let scale_out = view
+        .scaling_factors
+        .get(idx_out)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters("Gyro scale_out missing"))?;
+    if scale_in.is_zero() || scale_out.is_zero() {
+        return Err(ProtocolError::InvalidParameters(
+            "Gyro scaling factors must be non-zero",
+        ));
+    }
+    if bal_out_raw.is_zero() {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Gyro output reserve is zero",
+        });
+    }
+
+    let fee_paid = mul_wad_up(amount_in, fee_wad)?;
+    let dx_net_raw = amount_in
+        .checked_sub(fee_paid)
+        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+    let dx_scaled = mul_wad_down(dx_net_raw, scale_in)?;
+
+    if dx_scaled.is_zero() {
+        let new_balance_in = bal_in_raw
+            .checked_add(amount_in)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        return Ok(GyroSwapQuote {
+            amount_in,
+            amount_out: U256::ZERO,
+            fee_paid,
+            new_balance_in,
+            new_balance_out: bal_out_raw,
+        });
+    }
+
+    let out_scaled = match view.flavor {
+        GyroFlavor::Gyro2 => quote_gyro2_scaled(view, idx_in, idx_out, dx_scaled)?,
+        GyroFlavor::Gyro3 => quote_gyro3_scaled(view, idx_in, idx_out, dx_scaled)?,
+        GyroFlavor::GyroE => quote_gyroe_scaled(view, idx_in, idx_out, dx_scaled)?,
+    };
+
+    let amount_out = div_wad_down(out_scaled, scale_out)?;
+    if amount_out >= bal_out_raw {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Gyro swap cannot drain output reserve",
+        });
+    }
+
+    let new_balance_in = bal_in_raw
+        .checked_add(amount_in)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let new_balance_out = bal_out_raw
+        .checked_sub(amount_out)
+        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+
+    Ok(GyroSwapQuote {
+        amount_in,
+        amount_out,
+        fee_paid,
+        new_balance_in,
+        new_balance_out,
+    })
+}
+
+/// Exact Gyro2 (2-CLP) scaled output: `(x + L / sqrt_beta)(y + L * sqrt_alpha) = L^2`.
+fn quote_gyro2_scaled(
+    view: &GyroPoolView<'_>,
+    idx_in: usize,
+    idx_out: usize,
+    dx_scaled: U256,
+) -> Result<U256, ProtocolError> {
+    if view.params.alpha <= I256::ZERO || view.params.beta <= view.params.alpha {
+        return Err(ProtocolError::InvalidParameters(
+            "Gyro2 requires 0 < sqrt_alpha < sqrt_beta",
+        ));
+    }
+    let sqrt_alpha = u256_to_u512(view.params.alpha.unsigned_abs());
+    let sqrt_beta = u256_to_u512(view.params.beta.unsigned_abs());
+
+    let b0 = scaled_balance(view, 0)?;
+    let b1 = scaled_balance(view, 1)?;
+    if b0.is_zero() && b1.is_zero() {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Gyro2 pool has zero balances",
+        });
+    }
+
+    // Solve A * L^2 - B * L - C = 0 where:
+    //   A = WAD - (sqrt_alpha * WAD / sqrt_beta) > 0
+    //   B = (b1 * WAD / sqrt_beta) + (b0 * sqrt_alpha / WAD)
+    //   C = b0 * b1
+    // In WAD-scaled quadratic: a_wad * L^2 - b * WAD * L - c * WAD = 0.
+    let alpha_over_beta = mul_div_u512(sqrt_alpha, WAD_U512, sqrt_beta, Rounding::Up)?;
+    if alpha_over_beta >= WAD_U512 {
+        return Err(ProtocolError::InvalidParameters(
+            "Gyro2 sqrt_alpha / sqrt_beta must be < 1",
+        ));
+    }
+    let a_wad = WAD_U512.saturating_sub(alpha_over_beta);
+    let b_term1 = mul_div_u512(b1, WAD_U512, sqrt_beta, Rounding::Down)?;
+    let b_term2 = mul_div_u512(b0, sqrt_alpha, WAD_U512, Rounding::Down)?;
+    let b_val = b_term1
+        .checked_add(b_term2)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let b_wad = b_val
+        .checked_mul(WAD_U512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    // disc = (b_val * WAD)^2 + 4 * a_wad * (b0 * b1 * WAD)
+    let c_prod = b0
+        .checked_mul(b1)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let four_a_c = U512::from(4u64)
+        .checked_mul(a_wad)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        .checked_mul(WAD_U512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        .checked_mul(c_prod)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let b_wad_sq = b_wad
+        .checked_mul(b_wad)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let disc = b_wad_sq
+        .checked_add(four_a_c)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let sqrt_disc = isqrt_u512(disc);
+    let two_a = U512::from(2u64)
+        .checked_mul(a_wad)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let inv_l = b_wad
+        .checked_add(sqrt_disc)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        .checked_div(two_a)
+        .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
+
+    // Virtual offsets: a = L / sqrt_beta, b = L * sqrt_alpha.
+    // Round virt_in UP and virt_out DOWN conservatively against trader!
+    let (bal_in, bal_out, virt_in, virt_out) = if idx_in == 0 && idx_out == 1 {
+        let a_up = mul_div_u512(inv_l, WAD_U512, sqrt_beta, Rounding::Up)?;
+        let b_down = mul_div_u512(inv_l, sqrt_alpha, WAD_U512, Rounding::Down)?;
+        (b0, b1, a_up, b_down)
+    } else {
+        let b_up = mul_div_u512(inv_l, sqrt_alpha, WAD_U512, Rounding::Up)?;
+        let a_down = mul_div_u512(inv_l, WAD_U512, sqrt_beta, Rounding::Down)?;
+        (b1, b0, b_up, a_down)
+    };
+
+    let in_512 = u256_to_u512(dx_scaled);
+    let eff_in = bal_in
+        .checked_add(virt_in)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let eff_out = bal_out
+        .checked_add(virt_out)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let denom = eff_in
+        .checked_add(in_512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let out_512 = mul_div_u512(eff_out, in_512, denom, Rounding::Down)?;
+
+    if out_512 >= bal_out {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Gyro2 swap exceeds real scaled output balance",
+        });
+    }
+    u512_to_u256(out_512)
+}
+
+/// Exact Gyro3 (3-CLP) scaled output: `(x + aL)(y + aL)(z + aL) = L^3` where `a = root3_alpha`.
+fn quote_gyro3_scaled(
+    view: &GyroPoolView<'_>,
+    idx_in: usize,
+    idx_out: usize,
+    dx_scaled: U256,
+) -> Result<U256, ProtocolError> {
+    let wad_i = I256::try_from(WAD).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    if view.params.alpha <= I256::ZERO || view.params.alpha >= wad_i {
+        return Err(ProtocolError::InvalidParameters(
+            "Gyro3 requires 0 < root3_alpha < 1e18",
+        ));
+    }
+    let a = u256_to_u512(view.params.alpha.unsigned_abs());
+    let one_minus_a = WAD_U512.saturating_sub(a);
+
+    let b0 = scaled_balance(view, 0)?;
+    let b1 = scaled_balance(view, 1)?;
+    let b2 = scaled_balance(view, 2)?;
+    let b_min = b0.min(b1).min(b2);
+    let b_max = b0.max(b1).max(b2);
+    if b_max.is_zero() {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Gyro3 pool has zero balances",
+        });
+    }
+
+    // Exact bracket: L* in [b_min / (1 - a), b_max / (1 - a)] where
+    // F(L) = (WAD * L)^3 - (WAD * b0 + a * L)(WAD * b1 + a * L)(WAD * b2 + a * L)
+    // is strictly increasing and strictly convex for all L >= L*, with F(lo) <= 0 <= F(hi).
+    let lo_bound =
+        mul_div_u512(b_min, WAD_U512, one_minus_a, Rounding::Down)?.max(U512::from(1u64));
+    let hi_bound = mul_div_u512(b_max, WAD_U512, one_minus_a, Rounding::Up)?.max(lo_bound);
+    let (lo, hi) = solve_gyro3_invariant(a, [b0, b1, b2], lo_bound, hi_bound)?;
+
+    let bal_in = scaled_balance(view, idx_in)?;
+    let bal_out = scaled_balance(view, idx_out)?;
+    // Round virt_in UP (using hi) and virt_out DOWN (using lo) conservatively!
+    let virt_in = mul_div_u512(hi, a, WAD_U512, Rounding::Up)?;
+    let virt_out = mul_div_u512(lo, a, WAD_U512, Rounding::Down)?;
+
+    let in_512 = u256_to_u512(dx_scaled);
+    let eff_in = bal_in
+        .checked_add(virt_in)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let eff_out = bal_out
+        .checked_add(virt_out)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let denom = eff_in
+        .checked_add(in_512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let out_512 = mul_div_u512(eff_out, in_512, denom, Rounding::Down)?;
+
+    if out_512 >= bal_out {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Gyro3 swap exceeds real scaled output balance",
+        });
+    }
+    u512_to_u256(out_512)
+}
+
+/// Evaluates whether exact scaled Gyro3 polynomial
+/// `F(L) = (WAD * L)^3 - (WAD * b0 + a * L)(WAD * b1 + a * L)(WAD * b2 + a * L) >= 0`.
+#[inline]
+fn gyro3_exact_nonneg(l: U512, a: U512, [wb0, wb1, wb2]: [U512; 3]) -> Option<bool> {
+    let al = a.checked_mul(l)?;
+    let p0 = wb0.checked_add(al)?;
+    let p1 = wb1.checked_add(al)?;
+    let p2 = wb2.checked_add(al)?;
+    let rhs = p0.checked_mul(p1)?.checked_mul(p2)?;
+    let wl = WAD_U512.checked_mul(l)?;
+    let lhs = wl.checked_mul(wl)?.checked_mul(wl)?;
+    Some(lhs >= rhs)
+}
+
+/// Checked integer Newton-Raphson solver for the exact Gyro3 cubic `F(L) = 0`, returning the exact
+/// 1-wei bracket `(lo, hi)` where `hi` is the smallest integer in `[lo_bound, hi_bound]` with
+/// `F(hi) >= 0`, or `None` on intermediate 512-bit overflow (caller falls back to binary search).
+fn solve_gyro3_newton(
+    a: U512,
+    [b0, b1, b2]: [U512; 3],
+    lo_bound: U512,
+    hi_bound: U512,
+) -> Option<(U512, U512)> {
+    let one = U512::from(1u64);
+    let three_wad = WAD_U512.checked_mul(U512::from(3u64))?;
+    let wb0 = WAD_U512.checked_mul(b0)?;
+    let wb1 = WAD_U512.checked_mul(b1)?;
+    let wb2 = WAD_U512.checked_mul(b2)?;
+    let wb = [wb0, wb1, wb2];
+    // Quick overflow pre-check: ensure `(WAD * hi_bound)^3` fits in `U512`.
+    let wl_hi = WAD_U512.checked_mul(hi_bound)?;
+    let _ = wl_hi.checked_mul(wl_hi)?.checked_mul(wl_hi)?;
+
+    let mut l = hi_bound;
+    for _ in 0..32u8 {
+        let al = a.checked_mul(l)?;
+        let p0 = wb0.checked_add(al)?;
+        let p1 = wb1.checked_add(al)?;
+        let p2 = wb2.checked_add(al)?;
+        let p01 = p0.checked_mul(p1)?;
+        let rhs = p01.checked_mul(p2)?;
+        let wl = WAD_U512.checked_mul(l)?;
+        let wl_sq = wl.checked_mul(wl)?;
+        let lhs = wl_sq.checked_mul(wl)?;
+
+        if lhs < rhs {
+            break;
+        }
+        let f_val = lhs.checked_sub(rhs)?;
+        if f_val.is_zero() {
+            break;
+        }
+        // F'(L) = 3 * WAD * (WAD * L)^2 - a * (p0*p1 + p0*p2 + p1*p2) > 0 for all L >= L*.
+        let p02 = p0.checked_mul(p2)?;
+        let p12 = p1.checked_mul(p2)?;
+        let sum_pairs = p01.checked_add(p02)?.checked_add(p12)?;
+        let deriv = three_wad
+            .checked_mul(wl_sq)?
+            .checked_sub(a.checked_mul(sum_pairs)?)?;
+        if deriv.is_zero() {
+            return None;
+        }
+        let step = f_val.checked_div(deriv)?;
+        if step.is_zero() {
+            break;
+        }
+        let next = l.saturating_sub(step).max(lo_bound);
+        if next >= l {
+            break;
+        }
+        l = next;
+    }
+
+    // Exact integer bracket verification guaranteeing smallest `l >= lo_bound` with `F(l) >= 0`.
+    for _ in 0..8u8 {
+        if l >= hi_bound || gyro3_exact_nonneg(l, a, wb)? {
+            break;
+        }
+        l = l.checked_add(one)?;
+    }
+    for _ in 0..8u8 {
+        if l <= lo_bound {
+            break;
+        }
+        let prev = l.checked_sub(one)?;
+        if !gyro3_exact_nonneg(prev, a, wb)? {
+            break;
+        }
+        l = prev;
+    }
+
+    if !gyro3_exact_nonneg(l, a, wb)? {
+        return None;
+    }
+    if l > lo_bound && gyro3_exact_nonneg(l.checked_sub(one)?, a, wb)? {
+        return None;
+    }
+    let lo_out = l.saturating_sub(one).max(lo_bound);
+    Some((lo_out, l))
+}
+
+fn solve_gyro3_invariant(
+    a: U512,
+    b: [U512; 3],
+    lo_bound: U512,
+    hi_bound: U512,
+) -> Result<(U512, U512), ProtocolError> {
+    let one = U512::from(1u64);
+    if hi_bound.saturating_sub(lo_bound) <= one {
+        return Ok((lo_bound, hi_bound));
+    }
+    if let Some(bracket) = solve_gyro3_newton(a, b, lo_bound, hi_bound) {
+        return Ok(bracket);
+    }
+
+    // Fallback: WAD-scaled 160-iteration binary search for ultra-large balances where (WAD*L)^3
+    // exceeds 512 bits.
+    let [b0, b1, b2] = b;
+    let mut lo = lo_bound;
+    let mut hi = hi_bound;
+    for _ in 0..160u16 {
+        if hi.saturating_sub(lo) <= one {
+            break;
+        }
+        let mid = lo
+            .checked_add(hi)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+            >> 1;
+        let v = mul_div_u512(mid, a, WAD_U512, Rounding::Down)?;
+        let r0 = mul_div_u512(b0.saturating_add(v), WAD_U512, mid, Rounding::Down)?;
+        let r1 = mul_div_u512(b1.saturating_add(v), WAD_U512, mid, Rounding::Down)?;
+        let r2 = mul_div_u512(b2.saturating_add(v), WAD_U512, mid, Rounding::Down)?;
+        let r01 = mul_div_u512(r0, r1, WAD_U512, Rounding::Down)?;
+        let prod_wad = mul_div_u512(r01, r2, WAD_U512, Rounding::Down)?;
+        if prod_wad > WAD_U512 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok((lo, hi))
+}
+
+/// Exact `GyroE` (E-CLP) rotated/stretched ellipse swap math in `I512`/`U512`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete exact E-CLP invariant r, virtual offsets (a, b), and rotated ellipse quadratic"
+)]
+fn quote_gyroe_scaled(
+    view: &GyroPoolView<'_>,
+    idx_in: usize,
+    idx_out: usize,
+    dx_scaled: U256,
+) -> Result<U256, ProtocolError> {
+    let p = &view.params;
+    if p.c.is_negative() || p.s.is_negative() || (p.c.is_zero() && p.s.is_zero()) {
+        return Err(ProtocolError::InvalidParameters(
+            "GyroE c and s must be non-negative and not both zero",
+        ));
+    }
+    let wad_i = I256::try_from(WAD).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    if p.lambda < wad_i || p.d_sq <= I256::ZERO {
+        return Err(ProtocolError::InvalidParameters(
+            "GyroE requires lambda >= 1e18 and d_sq > 0",
+        ));
+    }
+
+    let x_u = scaled_balance(view, 0)?;
+    let y_u = scaled_balance(view, 1)?;
+    if x_u.is_zero() && y_u.is_zero() {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "GyroE pool has zero balances",
+        });
+    }
+
+    let c_i = i256_to_i512(p.c);
+    let s_i = i256_to_i512(p.s);
+    let l_i = i256_to_i512(p.lambda);
+    let u_i = i256_to_i512(p.u);
+    let v_i = i256_to_i512(p.v);
+    let w_i = i256_to_i512(p.w);
+    let z_i = i256_to_i512(p.z);
+    let d_sq_i = i256_to_i512(p.d_sq);
+    let alpha_x = i256_to_i512(p.tau_alpha_x);
+    let alpha_y = i256_to_i512(p.tau_alpha_y);
+    let beta_x = i256_to_i512(p.tau_beta_x);
+    let beta_y = i256_to_i512(p.tau_beta_y);
+
+    let wad_i512 = I512::from_raw(WAD_U512);
+    let xp_scale_u = one_xp_u512();
+    let xp_scale_i = I512::from_raw(xp_scale_u);
+
+    // 1. Compute chi = A^-1 * (a_bar, b_bar) in 1e38 precision:
+    //    chi_x = (z + w * WAD / lambda) * ONE_XP / d_sq
+    //    chi_y = (lambda * u / WAD + v) * ONE_XP / d_sq
+    let w_div_l = signed_mul_div_i512(w_i, wad_i512, l_i)?;
+    let num_chi_x = z_i
+        .checked_add(w_div_l)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let chi_x = signed_mul_div_i512(num_chi_x, xp_scale_i, d_sq_i)?;
+
+    let lu = signed_mul_div_i512(l_i, u_i, wad_i512)?;
+    let num_chi_y = lu
+        .checked_add(v_i)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let chi_y = signed_mul_div_i512(num_chi_y, xp_scale_i, d_sq_i)?;
+
+    // 2. Compute A^-1 * t in units of t (1e18):
+    //    at_x = ((c * x - s * y) * ONE_XP / d_sq) / lambda
+    //    at_y = ((s * x + c * y) * ONE_XP / d_sq) / WAD
+    let x_i = I512::try_from(x_u).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    let y_i = I512::try_from(y_u).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    let cx_minus_sy = c_i
+        .checked_mul(x_i)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        .checked_sub(
+            s_i.checked_mul(y_i)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        )
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let sx_plus_cy = s_i
+        .checked_mul(x_i)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        .checked_add(
+            c_i.checked_mul(y_i)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        )
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    let at_x = signed_mul_div_i512(cx_minus_sy, xp_scale_i, d_sq_i)?
+        .checked_div(l_i)
+        .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
+    let at_y = signed_mul_div_i512(sx_plus_cy, xp_scale_i, d_sq_i)?
+        .checked_div(wad_i512)
+        .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
+
+    // 3. Solve invariant quadratic: (chi.chi - 1) * r^2 - 2 * (at.chi) * r + (at.at) = 0
+    //    a_quad = (chi_x^2 + chi_y^2) / ONE_XP - ONE_XP  (1e38, > 0)
+    //    b_quad = at_x * chi_x + at_y * chi_y            (t * 1e38)
+    //    c_quad = (at_x^2 + at_y^2) * ONE_XP             (t^2 * 1e38)
+    let chi_sq_u = chi_x
+        .unsigned_abs()
+        .checked_mul(chi_x.unsigned_abs())
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        .checked_add(
+            chi_y
+                .unsigned_abs()
+                .checked_mul(chi_y.unsigned_abs())
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        )
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let chi_dot_xp = chi_sq_u
+        .checked_div(xp_scale_u)
+        .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
+    if chi_dot_xp <= xp_scale_u {
+        return Err(ProtocolError::InvalidParameters(
+            "GyroE derived params have chi^T chi <= 1 (invalid alpha < beta range)",
+        ));
+    }
+    let a_quad_u = chi_dot_xp.saturating_sub(xp_scale_u);
+
+    let b_quad_i = at_x
+        .checked_mul(chi_x)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        .checked_add(
+            at_y.checked_mul(chi_y)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        )
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    if b_quad_i <= I512::ZERO {
+        return Err(ProtocolError::InvalidParameters(
+            "GyroE invariant linear term <= 0",
+        ));
+    }
+    let b_quad_u = b_quad_i.unsigned_abs();
+
+    let at_sq_u = at_x
+        .unsigned_abs()
+        .checked_mul(at_x.unsigned_abs())
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        .checked_add(
+            at_y.unsigned_abs()
+                .checked_mul(at_y.unsigned_abs())
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        )
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let c_quad_u = at_sq_u
+        .checked_mul(xp_scale_u)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    let b_sq = b_quad_u
+        .checked_mul(b_quad_u)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let a_c = a_quad_u
+        .checked_mul(c_quad_u)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let disc = b_sq.saturating_sub(a_c);
+    // Round r UP conservatively so the post-swap ellipse radius is >= pre-swap radius!
+    let sqrt_disc = isqrt_u512_ceil(disc);
+    let r = div_ceil_u512(
+        b_quad_u
+            .checked_add(sqrt_disc)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        a_quad_u,
+    )?;
+
+    // 4. Virtual offsets a = r * (c * lambda * tauBeta.x / WAD^2 + s * tauBeta.y / WAD) / ONE_XP
+    //                    b = r * (-s * lambda * tauAlpha.x / WAD^2 + c * tauAlpha.y / WAD) / ONE_XP
+    let cl_tbx = signed_mul_div_i512(
+        c_i.checked_mul(l_i)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        beta_x,
+        I512::from_raw(wad_sq_u512()),
+    )?;
+    let s_tby = signed_mul_div_i512(s_i, beta_y, wad_i512)?;
+    let a_bar_xp = cl_tbx
+        .checked_add(s_tby)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    let neg_sl_tax = signed_mul_div_i512(
+        s_i.checked_mul(l_i)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+            .checked_neg()
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        alpha_x,
+        I512::from_raw(wad_sq_u512()),
+    )?;
+    let c_tay = signed_mul_div_i512(c_i, alpha_y, wad_i512)?;
+    let b_bar_xp = neg_sl_tax
+        .checked_add(c_tay)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    if a_bar_xp <= I512::ZERO || b_bar_xp <= I512::ZERO {
+        return Err(ProtocolError::InvalidParameters(
+            "GyroE virtual offsets must be positive",
+        ));
+    }
+    let off_a = mul_div_u512(r, a_bar_xp.unsigned_abs(), xp_scale_u, Rounding::Up)?;
+    let off_b = mul_div_u512(r, b_bar_xp.unsigned_abs(), xp_scale_u, Rounding::Up)?;
+
+    // 5. Solve rotated ellipse quadratic for new output reserve (rounded UP -> output DOWN).
+    let cos_512 = u256_to_u512(p.c.unsigned_abs());
+    let sin_512 = u256_to_u512(p.s.unsigned_abs());
+    let lam_512 = u256_to_u512(p.lambda.unsigned_abs());
+    let cos_sq = cos_512
+        .checked_mul(cos_512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let sin_sq = sin_512
+        .checked_mul(sin_512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let lam_sq = lam_512
+        .checked_mul(lam_512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let w2_u = wad_sq_u512();
+    let d2_u = cos_sq
+        .checked_add(sin_sq)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    let cs_factor_e36 = mul_div_u512(
+        cos_512
+            .checked_mul(sin_512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        lam_sq.saturating_sub(w2_u),
+        lam_sq,
+        Rounding::Down,
+    )?;
+    // r_scaled = r * (c^2 + s^2) / WAD^2
+    let r_scaled = mul_div_u512(r, d2_u, w2_u, Rounding::Up)?;
+    let dx_512 = u256_to_u512(dx_scaled);
+
+    if idx_in == 0 && idx_out == 1 {
+        let x_new = x_u
+            .checked_add(dx_512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let cap_x = I512::try_from(off_a)
+            .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?
+            .checked_sub(
+                I512::try_from(x_new)
+                    .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?,
+            )
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let a_y_e36 = mul_div_u512(sin_sq, w2_u, lam_sq, Rounding::Down)?
+            .checked_add(cos_sq)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let cap_y = solve_ellipse_coord(a_y_e36, cs_factor_e36, d2_u, lam_512, r_scaled, cap_x)?;
+        // y_new = off_b - cap_y (round y_new UP by +1 wei conservatively!).
+        let y_new = off_b
+            .checked_sub(cap_y)
+            .ok_or(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "GyroE swap exceeds lower price bound alpha",
+            })?
+            .checked_add(U512::from(1u64))
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        if y_new >= y_u {
+            return Ok(U256::ZERO);
+        }
+        let dy = y_u.saturating_sub(y_new);
+        if dy >= y_u {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "GyroE swap exceeds token1 scaled reserve",
+            });
+        }
+        u512_to_u256(dy)
+    } else {
+        let y_new = y_u
+            .checked_add(dx_512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let cap_y = I512::try_from(off_b)
+            .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?
+            .checked_sub(
+                I512::try_from(y_new)
+                    .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?,
+            )
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let a_x_e36 = mul_div_u512(cos_sq, w2_u, lam_sq, Rounding::Down)?
+            .checked_add(sin_sq)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let cap_x = solve_ellipse_coord(a_x_e36, cs_factor_e36, d2_u, lam_512, r_scaled, cap_y)?;
+        let x_new = off_a
+            .checked_sub(cap_x)
+            .ok_or(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "GyroE swap exceeds upper price bound beta",
+            })?
+            .checked_add(U512::from(1u64))
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        if x_new >= x_u {
+            return Ok(U256::ZERO);
+        }
+        let dx_out = x_u.saturating_sub(x_new);
+        if dx_out >= x_u {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "GyroE swap exceeds token0 scaled reserve",
+            });
+        }
+        u512_to_u256(dx_out)
+    }
+}
+
+/// Solves `a_e36 * U^2 + 2 * cs_e36 * V * U + ... = 0` for the upper branch `U > 0`
+/// (rounded DOWN so `bal_new = offset - U` rounds UP conservatively against the trader).
+fn solve_ellipse_coord(
+    a_e36: U512,
+    cs_factor_e36: U512,
+    d2_u: U512,
+    lambda_u: U512,
+    r_scaled: U512,
+    other_coord: I512,
+) -> Result<U512, ProtocolError> {
+    if a_e36.is_zero() {
+        return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
+    }
+    let other_abs = other_coord.unsigned_abs();
+    // term1 = a_e36 * r_scaled^2 (scale 1e36 * t^2)
+    let r_sq = r_scaled
+        .checked_mul(r_scaled)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let term1 = a_e36
+        .checked_mul(r_sq)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    // term2 = (d2_u * |other| / lambda_u)^2 (scale 1e36 * t^2)
+    let dx_div_l = mul_div_u512(d2_u, other_abs, lambda_u, Rounding::Up)?;
+    let term2 = dx_div_l
+        .checked_mul(dx_div_l)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    if term2 > term1 {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "GyroE swap exceeds ellipse price boundary",
+        });
+    }
+    let sqrt_disc_e18 = isqrt_u512(term1.saturating_sub(term2));
+    // q_e18 = cs_factor_e36 * other / WAD (signed!)
+    let q_mag_e18 = mul_div_u512(cs_factor_e36, other_abs, WAD_U512, Rounding::Up)?;
+    let numer_e18 = if other_coord.is_negative() {
+        // -q is positive: sqrt_disc + |q|
+        sqrt_disc_e18
+            .checked_add(q_mag_e18)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+    } else if sqrt_disc_e18 > q_mag_e18 {
+        sqrt_disc_e18.saturating_sub(q_mag_e18)
+    } else {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "GyroE swap crossed beyond ellipse tangent boundary",
+        });
+    };
+    // Round U DOWN so new_balance = offset - U rounds UP (conservative against trader).
+    mul_div_u512(numer_e18, WAD_U512, a_e36, Rounding::Down)
+}
+
+fn scaled_balance(view: &GyroPoolView<'_>, idx: usize) -> Result<U512, ProtocolError> {
+    let bal = view
+        .balances
+        .get(idx)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters(
+            "Gyro balance out of bounds",
+        ))?;
+    let scale = view
+        .scaling_factors
+        .get(idx)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters("Gyro scale out of bounds"))?;
+    Ok(u256_to_u512(mul_wad_down(bal, scale)?))
+}
+
+fn signed_mul_div_i512(a: I512, b: I512, d: I512) -> Result<I512, ProtocolError> {
+    if d.is_zero() {
+        return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
+    }
+    let neg = (a.is_negative() ^ b.is_negative()) ^ d.is_negative();
+    let mag = mul_div_u512(
+        a.unsigned_abs(),
+        b.unsigned_abs(),
+        d.unsigned_abs(),
+        Rounding::Down,
+    )?;
+    let pos = I512::try_from(mag).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    if neg {
+        pos.checked_neg()
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+    } else {
+        Ok(pos)
+    }
+}
+
+fn i512_to_i256(val: I512) -> Result<I256, ProtocolError> {
+    let mag_u256 = u512_to_u256(val.unsigned_abs())?;
+    let pos =
+        I256::try_from(mag_u256).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    if val.is_negative() {
+        pos.checked_neg()
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+    } else {
+        Ok(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::U512;
+    use hpm_kernel::Rounding;
+    use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
+
+    use super::{
+        WAD_U512, gyro3_exact_nonneg, mul_div_u512, solve_gyro3_invariant, solve_gyro3_newton,
+    };
+
+    /// Exact 160-iteration binary search reference over the exact Gyro3 cubic `F(L) >= 0`.
+    fn ref_gyro3_exact_bsearch(
+        a: U512,
+        b: [U512; 3],
+        lo_bound: U512,
+        hi_bound: U512,
+    ) -> (U512, U512) {
+        let one = U512::from(1u64);
+        let [b0, b1, b2] = b;
+        let wb = [WAD_U512 * b0, WAD_U512 * b1, WAD_U512 * b2];
+        let mut lo = lo_bound;
+        let mut hi = hi_bound;
+        for _ in 0..160u16 {
+            if hi.saturating_sub(lo) <= one {
+                break;
+            }
+            let mid = (lo + hi) >> 1;
+            if gyro3_exact_nonneg(mid, a, wb).unwrap() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        if gyro3_exact_nonneg(lo, a, wb).unwrap() {
+            (lo, lo)
+        } else {
+            (lo, hi)
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Checked integer Newton-Raphson for Gyro3 matches exact 160-iter binary search to 0 wei.
+        #[test]
+        fn gyro3_newton_matches_exact_binary_search_zero_wei(
+            b0_u in 1_000u128..10_000_000_000u128,
+            b1_u in 1_000u128..10_000_000_000u128,
+            b2_u in 1_000u128..10_000_000_000u128,
+            alpha_bps in 1_000u64..9_990u64,
+        ) {
+            let scale = U512::from(1_000_000_000_000u64);
+            let b0 = U512::from(b0_u) * scale;
+            let b1 = U512::from(b1_u) * scale;
+            let b2 = U512::from(b2_u) * scale;
+            let a = U512::from(alpha_bps) * (WAD_U512 / U512::from(10_000u64));
+            let one_minus_a = WAD_U512 - a;
+            let b_min = b0.min(b1).min(b2);
+            let b_max = b0.max(b1).max(b2);
+            let lo_bound =
+                mul_div_u512(b_min, WAD_U512, one_minus_a, Rounding::Down).unwrap().max(U512::ONE);
+            let hi_bound = mul_div_u512(b_max, WAD_U512, one_minus_a, Rounding::Up)
+                .unwrap()
+                .max(lo_bound);
+
+            let newton = solve_gyro3_newton(a, [b0, b1, b2], lo_bound, hi_bound).unwrap();
+            let reference = ref_gyro3_exact_bsearch(a, [b0, b1, b2], lo_bound, hi_bound);
+            prop_assert_eq!(newton, reference);
+            prop_assert_eq!(
+                solve_gyro3_invariant(a, [b0, b1, b2], lo_bound, hi_bound).unwrap(),
+                reference
+            );
+        }
+    }
+}

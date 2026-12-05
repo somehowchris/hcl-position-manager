@@ -290,7 +290,7 @@ impl RiskMandate {
                     }
                     Some(q) => {
                         w.write_u8(1);
-                        w.write_str(&q.asset().to_string());
+                        w.write_asset_id(q.asset());
                         w.write_u256(q.raw());
                     }
                 }

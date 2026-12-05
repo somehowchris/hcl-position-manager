@@ -174,6 +174,30 @@ pub enum RegistryEnforcement {
     AllowUnregisteredDryRun,
 }
 
+/// Controls whether committed EVM logs are ABI-decoded eagerly or deferred until winner selection.
+///
+/// When [`Self::Deferred`] is selected on `Simulator`, raw committed logs are retained inside
+/// [`SimulationOutput`] until [`SimulationOutput::decode_deferred_events`] is called.
+///
+/// [`SimulationOutput`]: crate::SimulationOutput
+/// [`SimulationOutput::decode_deferred_events`]: crate::SimulationOutput::decode_deferred_events
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-state event decoding mode (eager vs deferred)"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DecodeEventsMode {
+    /// Decode every committed log immediately into `report.decoded_events` (default, 100%
+    /// backward compatible).
+    #[default]
+    Eager,
+    /// Skip per-log ABI decoding during multi-candidate screening; retain raw logs inside
+    /// `SimulationOutput` so callers can decode ONLY the winning candidate via
+    /// `SimulationOutput::decode_deferred_events`. `SimulationReport`'s digests and certificates
+    /// are completely unaffected.
+    Deferred,
+}
+
 /// Complete configuration for running the 7-step local REVM simulation pipeline on a
 /// [`LoweredBundle`].
 ///

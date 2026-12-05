@@ -23,9 +23,14 @@ alloy-rpc-types-eth.workspace = true
 alloy-sol-types.workspace = true
 alloy-trie.workspace = true
 base-common-chains.workspace = true
+base-common-consensus.workspace = true
 base-common-evm.workspace = true
+base-common-flz.workspace = true
+base-common-genesis.workspace = true
+base-common-l1-fees.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+evm2.workspace = true
 hashbrown.workspace = true
 hex.workspace = true
 hpm-domain.workspace = true
@@ -37,7 +42,6 @@ hpm-routing.workspace = true
 hpm-rpc.workspace = true
 parking_lot.workspace = true
 revm.workspace = true
-revm-inspectors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
@@ -51,6 +55,10 @@ proptest.workspace = true
 
 [[bench]]
 name = "revm_sim_bench"
+harness = false
+
+[[bench]]
+name = "evm2_sim_bench"
 harness = false
 
 [lints]

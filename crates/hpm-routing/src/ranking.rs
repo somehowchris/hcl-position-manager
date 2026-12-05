@@ -5,14 +5,106 @@
 //! winner selection are sealed exclusively inside `hpm-sim` directly beside the local REVM 42
 //! executor so no external caller can forge a `SimulationReport` or verified quote receipt.
 
-use alloy_primitives::U256;
+use alloy_primitives::{B256, I256, U256};
 
 use crate::error::RoutingError;
 use crate::num::u256_mul_div_floor;
 use crate::types::{
+    CandidateValidation, CandidateValidationOutcome, CandidateValidationStatus,
     EMPTY_CALLDATA_KECCAK256, ExternalQuoteSubmission, RevmVerificationState, RouteCandidate,
-    SwapRouter,
+    SwapDemandKind, SwapRouter,
 };
+
+/// Selects by measured signed output less fees, or by smallest measured input plus fees.
+///
+/// `finalists` contains stable IDs in analytical rank order. Observations for a portfolio
+/// must already share a common score currency. Diagnostics are returned in analytical order.
+///
+/// # Errors
+///
+/// Returns an invalid request error for missing, duplicate or inconsistent validation
+/// records, and a math error if a score does not fit its checked representation.
+pub fn rank_candidate_validations<'a>(
+    kind: SwapDemandKind,
+    finalists: &[B256],
+    validations: &'a mut [CandidateValidation],
+) -> Result<CandidateValidationOutcome<'a>, RoutingError> {
+    if finalists.is_empty() || finalists.len() != validations.len() {
+        return Err(RoutingError::InvalidRequest(
+            "every finalist requires one terminal validation",
+        ));
+    }
+    validations.sort_by_key(|result| result.analytical_rank);
+    let mut winner: Option<(usize, I256)> = None;
+    for (index, (result, expected_id)) in validations.iter_mut().zip(finalists).enumerate() {
+        if usize::from(result.analytical_rank) != index.saturating_add(1)
+            || result.candidate_id != *expected_id
+            || finalists.iter().take(index).any(|id| id == expected_id)
+        {
+            return Err(RoutingError::InvalidRequest(
+                "validation does not match the analytical shortlist",
+            ));
+        }
+        if result.status != CandidateValidationStatus::Verified {
+            continue;
+        }
+        let (Some(input), Some(output), Some(_), Some(_)) = (
+            result.observed_in,
+            result.observed_out,
+            result.execution_id,
+            result.gas_used,
+        ) else {
+            return Err(RoutingError::InvalidRequest(
+                "verified candidate is missing execution observations",
+            ));
+        };
+        if let SwapDemandKind::CoverDeficit { amount_out } = kind
+            && output < amount_out
+        {
+            result.status = CandidateValidationStatus::FloorMissed;
+            result.failure_detail.get_or_insert_with(|| {
+                format!("measured output {output} is below exact-output target {amount_out}")
+            });
+            continue;
+        }
+        let fee = result.total_fee_in_score_units;
+        let score = match kind {
+            SwapDemandKind::SpendBucket => signed_difference(output, fee)?,
+            SwapDemandKind::CoverDeficit { .. } => signed_difference(
+                U256::ZERO,
+                input.checked_add(fee).ok_or(RoutingError::MathOverflow)?,
+            )?,
+        };
+        result.signed_score = score;
+        if winner.is_none_or(|(_, best)| score > best) {
+            winner = Some((index, score));
+        }
+    }
+    Ok(winner.and_then(|(index, _)| validations.get(index)).map_or(
+        CandidateValidationOutcome::NoPassingCandidate {
+            diagnostics: validations,
+        },
+        |winner| CandidateValidationOutcome::Winner {
+            winner,
+            diagnostics: validations,
+        },
+    ))
+}
+
+fn signed_difference(lhs: U256, rhs: U256) -> Result<I256, RoutingError> {
+    if lhs >= rhs {
+        I256::try_from(lhs.saturating_sub(rhs)).map_err(|_| RoutingError::MathOverflow)
+    } else {
+        let magnitude = rhs.saturating_sub(lhs);
+        if magnitude == I256::MIN.unsigned_abs() {
+            return Ok(I256::MIN);
+        }
+        I256::try_from(magnitude)
+            .ok()
+            .and_then(I256::checked_neg)
+            .ok_or(RoutingError::MathOverflow)
+    }
+}
 
 /// Re-ranks Stage-5 finalists strictly by local REVM-observed net-of-gas value in `base_currency`
 /// (`SPEC-06 §5.5`), rejecting unverified or reverted candidates fail-closed.
@@ -22,11 +114,19 @@ use crate::types::{
 ///
 /// # Errors
 ///
-/// Returns [`RoutingError::ExternalQuoteUnverified`] if zero finalists carry
-/// [`RevmVerificationState::Verified`].
+/// Returns [`RoutingError::ExternalQuoteUnverified`] if any finalist is pending or
+/// if no finalist passed. Use [`rank_candidate_validations`] for signed measured scores.
 pub fn rerank_candidates_with_revm(
     candidates: &mut [RouteCandidate],
 ) -> Result<&RouteCandidate, RoutingError> {
+    if candidates
+        .iter()
+        .any(|candidate| candidate.revm_verified == RevmVerificationState::PendingSimulation)
+    {
+        return Err(RoutingError::ExternalQuoteUnverified(
+            "every finalist requires a terminal verification",
+        ));
+    }
     if !candidates
         .iter()
         .any(|c| matches!(c.revm_verified, RevmVerificationState::Verified { .. }))
@@ -157,5 +257,68 @@ pub fn signed_bps_delta(local_net: U256, external_net: U256) -> i64 {
         let mag = u256_mul_div_floor(diff, bps_scale, external_net).unwrap_or(U256::ZERO);
         let mag_i64 = i64::try_from(mag).unwrap_or(i64::MAX);
         mag_i64.saturating_neg()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hpm_domain::ExecutionId;
+
+    use super::*;
+
+    #[test]
+    fn measured_fee_rank_promotes_the_best_passing_finalist_even_with_negative_net() {
+        let ids = [1, 2, 3, 4, 5].map(B256::repeat_byte);
+        let observation = |rank: u8, status, output: u64, fee: u64| CandidateValidation {
+            candidate_id: B256::repeat_byte(rank),
+            analytical_rank: rank,
+            execution_id: Some(ExecutionId(B256::repeat_byte(rank))),
+            status,
+            quoted_in: U256::from(99),
+            quoted_out: U256::from(100),
+            observed_in: Some(U256::from(99)),
+            observed_out: Some(U256::from(output)),
+            gas_used: Some(21_000),
+            execution_fee_wei: U256::from(fee),
+            da_fee_wei: U256::ZERO,
+            operator_fee_wei: U256::ZERO,
+            total_fee_in_score_units: U256::from(fee),
+            signed_score: I256::ZERO,
+            failure_detail: None,
+        };
+        let mut attempts = [
+            observation(5, CandidateValidationStatus::Verified, 100, 120),
+            observation(1, CandidateValidationStatus::Reverted, 0, 1000),
+            observation(2, CandidateValidationStatus::FloorMissed, 10, 100),
+            observation(3, CandidateValidationStatus::Verified, 120, 121),
+            observation(4, CandidateValidationStatus::Verified, 130, 135),
+        ];
+        assert!(
+            rank_candidate_validations(SwapDemandKind::SpendBucket, &ids, &mut attempts[..4])
+                .is_err()
+        );
+        let result = rank_candidate_validations(SwapDemandKind::SpendBucket, &ids, &mut attempts)
+            .expect("complete shortlist");
+        assert!(
+            matches!(result, CandidateValidationOutcome::Winner { .. }),
+            "passing finalists"
+        );
+        let CandidateValidationOutcome::Winner {
+            winner,
+            diagnostics,
+        } = result
+        else {
+            return;
+        };
+        assert_eq!(winner.analytical_rank, 3);
+        assert_eq!(winner.signed_score, I256::MINUS_ONE);
+        assert_eq!(diagnostics.len(), 5);
+        for attempt in &mut attempts {
+            attempt.status = CandidateValidationStatus::Reverted;
+        }
+        assert!(matches!(
+            rank_candidate_validations(SwapDemandKind::SpendBucket, &ids, &mut attempts),
+            Ok(CandidateValidationOutcome::NoPassingCandidate { diagnostics }) if diagnostics.len() == 5
+        ));
     }
 }

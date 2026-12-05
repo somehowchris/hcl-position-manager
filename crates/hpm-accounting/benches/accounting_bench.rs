@@ -218,6 +218,62 @@ fn build_365_day_series() -> Vec<HistoricalCheckpointInput> {
     series
 }
 
+fn bench_multi_pos_ledger(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    base_weth: AssetId,
+) {
+    let multi_pos_ids: Vec<PositionId> = (0u32..10u32)
+        .filter_map(|p| PositionId::new(format!("nuanced_pos_{p}")).ok())
+        .collect();
+    let multi_assets: Vec<AssetId> = (0u32..10u32)
+        .map(|p| AssetId::erc20(Chain::Base, make_token_addr(2_000u32.saturating_add(p))))
+        .collect();
+    group.bench_function("nuanced_multi_pos_fifo_and_specific_id_365", |b| {
+        b.iter(|| {
+            let mut ledger = LotLedger::new(black_box(base_weth), CostBasisMethod::Fifo);
+            for i in 0u64..365u64 {
+                let slot = usize::try_from(i % 10).unwrap_or(0);
+                if let (Some(pid), Some(&ast)) = (multi_pos_ids.get(slot), multi_assets.get(slot)) {
+                    let _ = ledger.record_acquisition(AcquisitionRequest {
+                        lot_id: format!("nlot-{i}"),
+                        position_id: pid.clone(),
+                        asset: ast,
+                        timestamp_unix_secs: 1_767_225_600u64
+                            .saturating_add(i.saturating_mul(86_400)),
+                        quantity: U256::from(1_000u64.saturating_add(i % 250)),
+                        cost_base: U256::from(10_000u64.saturating_add(i.saturating_mul(7))),
+                        cash_flow_kind: CashFlowKind::ExternalDeposit,
+                    });
+                }
+            }
+            for i in 0u64..180u64 {
+                let slot = usize::try_from(i % 10).unwrap_or(0);
+                if let (Some(pid), Some(&ast)) = (multi_pos_ids.get(slot), multi_assets.get(slot)) {
+                    let _ = ledger.record_disposal(&DisposalRequest {
+                        position_id: pid.clone(),
+                        asset: ast,
+                        timestamp_unix_secs: 1_798_761_600u64
+                            .saturating_add(i.saturating_mul(86_400)),
+                        quantity: U256::from(1_200u64.saturating_add(i % 100)),
+                        proceeds_base: U256::from(14_000u64.saturating_add(i)),
+                        specific_lot_id: None,
+                        cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+                    });
+                }
+            }
+            let mut total_pos_basis = U256::ZERO;
+            for pid in &multi_pos_ids {
+                total_pos_basis = total_pos_basis.saturating_add(
+                    ledger
+                        .remaining_cost_basis_for_position(pid)
+                        .unwrap_or(U256::ZERO),
+                );
+            }
+            black_box((ledger.total_remaining_cost_basis(), total_pos_basis))
+        });
+    });
+}
+
 fn bench_accounting(c: &mut Criterion) {
     let mut group = c.benchmark_group("hpm_accounting");
     let policy = DualValuationPolicy::standard(Bps::new(200).unwrap_or(Bps::ZERO), 5);
@@ -274,6 +330,16 @@ fn bench_accounting(c: &mut Criterion) {
             black_box(ledger.total_remaining_cost_basis())
         });
     });
+
+    if let Ok(exp_for_csv) =
+        build_historical_analytics_export(OWNER, base_weth, CostBasisMethod::Fifo, &series_365)
+    {
+        group.bench_function("export_historical_csv_only_365d", |b| {
+            b.iter(|| black_box(export_historical_csv(black_box(&exp_for_csv))));
+        });
+    }
+
+    bench_multi_pos_ledger(&mut group, base_weth);
 
     group.finish();
 }

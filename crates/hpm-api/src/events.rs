@@ -2,8 +2,8 @@
 //! `Last-Event-ID` replay (`SPEC-09 §4.5`).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use hpm_domain::SCHEMA_VERSION;
 use parking_lot::Mutex;
@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use utoipa::ToSchema;
 
+static EMPTY_SERIALIZED_JSON: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(""));
+
 /// Typed real-time telemetry event envelope emitted on `GET /v1/events` (SSE) and `GET /v1/ws`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct StreamEventEnvelope {
     /// Canonical schema version (`"1.0.0"`).
     pub schema_version: String,
@@ -36,6 +38,31 @@ pub struct StreamEventEnvelope {
     pub session_key: Option<String>,
     /// Structured JSON payload for this event topic.
     pub data: serde_json::Value,
+    /// Pre-serialized wire JSON cached once on publish for O(1) zero-reserialization SSE/WS fanout.
+    #[serde(skip)]
+    pub serialized_json: Arc<str>,
+}
+
+impl PartialEq for StreamEventEnvelope {
+    fn eq(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.seq == other.seq
+            && self.event == other.event
+            && self.timestamp_unix_ms == other.timestamp_unix_ms
+            && self.plan_id == other.plan_id
+            && self.run_id == other.run_id
+            && self.session_key == other.session_key
+            && self.data == other.data
+    }
+}
+
+impl Eq for StreamEventEnvelope {}
+
+fn with_pre_serialized_json(mut envelope: StreamEventEnvelope) -> StreamEventEnvelope {
+    if let Ok(json) = serde_json::to_string(&envelope) {
+        envelope.serialized_json = Arc::from(json);
+    }
+    envelope
 }
 
 impl StreamEventEnvelope {
@@ -138,7 +165,7 @@ impl EventBus {
         // `seq = N + 1` ahead of `seq = N` (which caused SSE `ev.seq <= last_sent_seq` drops!).
         let mut ring = self.ring.lock();
         let seq = self.next_seq.load(Ordering::Relaxed);
-        let envelope = Arc::new(StreamEventEnvelope {
+        let envelope = Arc::new(with_pre_serialized_json(StreamEventEnvelope {
             schema_version: String::from(SCHEMA_VERSION),
             seq,
             event: String::from(event),
@@ -147,7 +174,8 @@ impl EventBus {
             run_id,
             session_key,
             data,
-        });
+            serialized_json: Arc::clone(&EMPTY_SERIALIZED_JSON),
+        }));
         if ring.len() >= self.capacity {
             let _ = ring.pop_front();
         }
@@ -237,7 +265,7 @@ pub fn resync_required_event(
     oldest_available_seq: u64,
     timestamp_unix_ms: u64,
 ) -> StreamEventEnvelope {
-    StreamEventEnvelope {
+    with_pre_serialized_json(StreamEventEnvelope {
         schema_version: String::from(SCHEMA_VERSION),
         seq,
         event: String::from("stream.resync_required"),
@@ -250,13 +278,14 @@ pub fn resync_required_event(
             "oldest_available_seq": oldest_available_seq,
             "action": "invalidate_queries_and_resync"
         }),
-    }
+        serialized_json: Arc::clone(&EMPTY_SERIALIZED_JSON),
+    })
 }
 
 /// Builds a canonical `heartbeat` keepalive event envelope (`SPEC-09 §4.5`).
 #[must_use]
 pub fn heartbeat_event(latest_seq: u64, timestamp_unix_ms: u64) -> StreamEventEnvelope {
-    StreamEventEnvelope {
+    with_pre_serialized_json(StreamEventEnvelope {
         schema_version: String::from(SCHEMA_VERSION),
         seq: latest_seq,
         event: String::from("heartbeat"),
@@ -268,5 +297,71 @@ pub fn heartbeat_event(latest_seq: u64, timestamp_unix_ms: u64) -> StreamEventEn
             "status": "ok",
             "latest_seq": latest_seq
         }),
+        serialized_json: Arc::clone(&EMPTY_SERIALIZED_JSON),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EventBus, StreamEventEnvelope, heartbeat_event, resync_required_event};
+
+    #[test]
+    fn publish_scoped_pre_serializes_wire_json_omitting_session_key() {
+        let bus = EventBus::new(16);
+        let seq = bus.publish_scoped(
+            "simulation.completed",
+            1_795_876_200_000,
+            Some(String::from("0xplan")),
+            Some(String::from("0xexec")),
+            Some(String::from("secret-session-slot")),
+            serde_json::json!({ "ok": true }),
+        );
+        assert_eq!(seq, 1, "first sequence id must be 1");
+
+        let snap = bus.snapshot();
+        let Some(ev) = snap.first() else {
+            assert!(!snap.is_empty(), "snapshot must contain published event");
+            return;
+        };
+        assert!(
+            !ev.serialized_json.is_empty(),
+            "published event must pre-populate serialized_json"
+        );
+        assert!(
+            !ev.serialized_json.contains("secret-session-slot"),
+            "pre-serialized JSON must NEVER leak session_key"
+        );
+        assert_eq!(
+            serde_json::to_string(ev.as_ref()).ok().as_deref(),
+            Some(ev.serialized_json.as_ref()),
+            "pre-serialized JSON must match serde_json::to_string byte-for-byte"
+        );
+
+        // Round-trip deserialization ignores `serialized_json` in PartialEq.
+        let parsed: Option<StreamEventEnvelope> =
+            serde_json::from_str(ev.serialized_json.as_ref()).ok();
+        let mut expected_no_session = (**ev).clone();
+        expected_no_session.session_key = None;
+        assert_eq!(
+            parsed,
+            Some(expected_no_session),
+            "deserialized envelope must equal published wire fields"
+        );
+    }
+
+    #[test]
+    fn heartbeat_and_resync_events_pre_serialize_wire_json() {
+        let hb = heartbeat_event(7, 1_795_876_200_000);
+        assert_eq!(
+            serde_json::to_string(&hb).ok().as_deref(),
+            Some(hb.serialized_json.as_ref()),
+            "heartbeat_event serialized_json must match serde_json::to_string"
+        );
+        let resync = resync_required_event(4, 5, 1_795_876_201_000);
+        assert_eq!(
+            serde_json::to_string(&resync).ok().as_deref(),
+            Some(resync.serialized_json.as_ref()),
+            "resync_required_event serialized_json must match serde_json::to_string"
+        );
     }
 }

@@ -8,12 +8,15 @@ use std::path::{Path, PathBuf};
 
 use alloy_json_abi::JsonAbi;
 use alloy_primitives::keccak256;
-use hpm_domain::{ChainId, ProtocolArchetype};
+use hpm_domain::{Chain, ChainId, ProtocolArchetype};
 use hpm_execution_ir::guard_artifact::{
-    CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, DETERMINISTIC_DEPLOYMENT_PROXY,
-    HPM_POST_CONDITION_GUARD_ADDRESS, HPM_POST_CONDITION_GUARD_CREATION_CODE,
-    HPM_POST_CONDITION_GUARD_INITCODE_KECCAK, HPM_POST_CONDITION_GUARD_RUNTIME_CODE,
-    HPM_POST_CONDITION_GUARD_SALT,
+    CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, CANONICAL_HPM_POST_CONDITION_GUARD_V2_CODEHASH,
+    DETERMINISTIC_DEPLOYMENT_PROXY, HPM_POST_CONDITION_GUARD_ADDRESS,
+    HPM_POST_CONDITION_GUARD_CREATION_CODE, HPM_POST_CONDITION_GUARD_INITCODE_KECCAK,
+    HPM_POST_CONDITION_GUARD_RUNTIME_CODE, HPM_POST_CONDITION_GUARD_SALT,
+    HPM_POST_CONDITION_GUARD_V2_ADDRESS, HPM_POST_CONDITION_GUARD_V2_CREATION_CODE,
+    HPM_POST_CONDITION_GUARD_V2_INITCODE_KECCAK, HPM_POST_CONDITION_GUARD_V2_RUNTIME_CODE,
+    HPM_POST_CONDITION_GUARD_V2_SALT,
 };
 use hpm_registry::manifest::DeploymentStatus;
 use hpm_registry::registry::Create2Deployment;
@@ -163,10 +166,11 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     }
 
     let guard_pins = check_guard_pins(&registry)?;
+    let guard_v2_pins = check_guard_v2_pins(&registry)?;
 
     let counts = ManifestCounts::of(&toml_manifest);
     Ok(format!(
-        "verify-contracts PASS: manifest.toml == manifest.json ({} contracts of which {} predicted, {} standards), {} ABI files SHA-256 & JsonAbi verified, all EIP-55 addresses valid, {guard_pins} guard pins equal to the guard artifact (codehash and CREATE2 address)",
+        "verify-contracts PASS: manifest.toml == manifest.json ({} contracts of which {} predicted, {} standards), {} ABI files SHA-256 & JsonAbi verified, all EIP-55 addresses valid, {guard_pins} v1 + {guard_v2_pins} v2 guard pins equal to the guard artifacts (codehash and CREATE2 address)",
         registry.contract_count(),
         counts.predicted,
         toml_manifest.standards.len(),
@@ -279,6 +283,104 @@ fn check_guard_pin(registry: &ContractRegistry, chain: ChainId) -> Result<(), St
     Ok(())
 }
 
+/// The v2 guard's CREATE2 recipe as the artifact pins it: the proxy, v2 salt, and v2 init-code hash.
+const GUARD_V2_RECIPE: Create2Deployment = Create2Deployment {
+    factory: DETERMINISTIC_DEPLOYMENT_PROXY,
+    salt: HPM_POST_CONDITION_GUARD_V2_SALT,
+    initcode_keccak: HPM_POST_CONDITION_GUARD_V2_INITCODE_KECCAK,
+};
+
+/// Holds every `PostConditionGuardV2` pin to the v2 guard artifact across all supported chains,
+/// offline (`SPEC-14 §3.5–3.6`, `ADR-030`).
+fn check_guard_v2_pins(registry: &ContractRegistry) -> Result<usize, String> {
+    check_guard_v2_artifact()?;
+    let mut chains: BTreeSet<ChainId> = Chain::ALL.into_iter().map(Chain::chain_id).collect();
+    for c in registry
+        .iter_contracts()
+        .filter(|c| c.archetype == ProtocolArchetype::PostConditionGuardV2)
+    {
+        chains.insert(c.chain_id);
+    }
+    for &chain in &chains {
+        check_guard_v2_pin(registry, chain)?;
+    }
+    Ok(chains.len())
+}
+
+/// The v2 artifact against itself: its runtime hashes to the pinned codehash, its creation code
+/// hashes to the pinned init-code hash, and its recipe deploys to the pinned address.
+fn check_guard_v2_artifact() -> Result<(), String> {
+    let runtime_hash = keccak256(HPM_POST_CONDITION_GUARD_V2_RUNTIME_CODE);
+    if runtime_hash != CANONICAL_HPM_POST_CONDITION_GUARD_V2_CODEHASH {
+        return Err(format!(
+            "keccak256 of the v2 guard artifact's runtime is {runtime_hash}, not \
+             CANONICAL_HPM_POST_CONDITION_GUARD_V2_CODEHASH {CANONICAL_HPM_POST_CONDITION_GUARD_V2_CODEHASH}"
+        ));
+    }
+    let initcode_hash = keccak256(HPM_POST_CONDITION_GUARD_V2_CREATION_CODE);
+    if initcode_hash != HPM_POST_CONDITION_GUARD_V2_INITCODE_KECCAK {
+        return Err(format!(
+            "keccak256 of the v2 guard artifact's creation code is {initcode_hash}, not \
+             HPM_POST_CONDITION_GUARD_V2_INITCODE_KECCAK {HPM_POST_CONDITION_GUARD_V2_INITCODE_KECCAK}"
+        ));
+    }
+    let address = GUARD_V2_RECIPE.address();
+    if address != HPM_POST_CONDITION_GUARD_V2_ADDRESS {
+        return Err(format!(
+            "the v2 guard artifact's CREATE2 recipe deploys to {address}, not \
+             HPM_POST_CONDITION_GUARD_V2_ADDRESS {HPM_POST_CONDITION_GUARD_V2_ADDRESS}"
+        ));
+    }
+    Ok(())
+}
+
+/// The single `PostConditionGuardV2` pin on `chain` verified against the v2 guard artifact.
+fn check_guard_v2_pin(registry: &ContractRegistry, chain: ChainId) -> Result<(), String> {
+    let mut guards = registry
+        .iter_contracts()
+        .filter(|c| c.chain_id == chain && c.archetype == ProtocolArchetype::PostConditionGuardV2);
+    let guard = guards
+        .next()
+        .ok_or_else(|| format!("chain {chain}: the manifest pins no PostConditionGuardV2"))?;
+    if let Some(second) = guards.next() {
+        return Err(format!(
+            "chain {chain}: the manifest pins more than one PostConditionGuardV2 ({} and {})",
+            guard.id, second.id
+        ));
+    }
+    match guard.deployment {
+        None => {
+            return Err(format!(
+                "{}: a v2 guard pin needs its CREATE2 recipe",
+                guard.id
+            ));
+        }
+        Some(recipe) if recipe != GUARD_V2_RECIPE => {
+            return Err(format!(
+                "{}: its CREATE2 recipe ({recipe}) is not the v2 guard artifact's ({GUARD_V2_RECIPE})",
+                guard.id
+            ));
+        }
+        Some(_) => {}
+    }
+    if guard.codehash != CANONICAL_HPM_POST_CONDITION_GUARD_V2_CODEHASH {
+        return Err(format!(
+            "{}: manifest codehash {} is not the v2 guard artifact's {CANONICAL_HPM_POST_CONDITION_GUARD_V2_CODEHASH}",
+            guard.id, guard.codehash
+        ));
+    }
+    registry
+        .get_by_address(chain, DETERMINISTIC_DEPLOYMENT_PROXY)
+        .filter(|f| f.archetype == ProtocolArchetype::DeterministicDeployer)
+        .ok_or_else(|| {
+            format!(
+                "{}: the manifest pins no DeterministicDeployer at {DETERMINISTIC_DEPLOYMENT_PROXY} on chain {chain}",
+                guard.id
+            )
+        })?;
+    Ok(())
+}
+
 /// Refuses a computed `count` of `what` below its `floor`.
 fn check_floor(what: &str, count: usize, floor: usize) -> Result<(), String> {
     if count < floor {
@@ -353,14 +455,15 @@ mod tests {
     use alloy_primitives::{Address, B256};
     use hpm_execution_ir::guard_artifact::{
         DETERMINISTIC_DEPLOYMENT_PROXY, HPM_POST_CONDITION_GUARD_INITCODE_KECCAK,
-        HPM_POST_CONDITION_GUARD_SALT,
+        HPM_POST_CONDITION_GUARD_SALT, HPM_POST_CONDITION_GUARD_V2_INITCODE_KECCAK,
+        HPM_POST_CONDITION_GUARD_V2_SALT,
     };
     use hpm_registry::manifest::DeploymentRecipe;
     use hpm_registry::{ContractEntry, ContractRegistry, ManifestFile};
 
     use super::{
         MIN_CONTRACTS, MIN_DISK_ABIS, ManifestCounts, check_floor, check_guard_pins,
-        manifest_counts, run,
+        check_guard_v2_pins, manifest_counts, run,
     };
 
     const BASE: u64 = 8453;
@@ -602,5 +705,72 @@ status = "predicted"
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let summary = run(&root).unwrap();
         assert!(summary.starts_with("verify-contracts PASS"), "{summary}");
+    }
+
+    #[test]
+    fn verify_contracts_guard_v2_pins_cover_all_four_chains() {
+        let registry = ContractRegistry::load_from_dir(&contracts_dir()).unwrap();
+        assert_eq!(
+            check_guard_v2_pins(&registry),
+            Ok(4),
+            "Ethereum, Optimism, Base, and Arbitrum"
+        );
+    }
+
+    #[test]
+    fn verify_contracts_refuses_tampered_or_missing_guard_v2_pins() {
+        let bad_hash = edited_registry(|contracts| {
+            for c in contracts
+                .iter_mut()
+                .filter(|c| c.archetype == "PostConditionGuardV2")
+            {
+                c.codehash = B256::repeat_byte(0x99).to_string();
+            }
+        });
+        let err = check_guard_v2_pins(&bad_hash).unwrap_err();
+        assert!(err.contains("is not the v2 guard artifact's"), "{err}");
+
+        let bad_recipe = edited_registry(|contracts| {
+            for c in contracts
+                .iter_mut()
+                .filter(|c| c.archetype == "PostConditionGuardV2")
+            {
+                (c.address, c.deployment) = create2_entry(
+                    DETERMINISTIC_DEPLOYMENT_PROXY,
+                    HPM_POST_CONDITION_GUARD_V2_SALT,
+                    B256::repeat_byte(0x2d),
+                );
+            }
+        });
+        let err = check_guard_v2_pins(&bad_recipe).unwrap_err();
+        assert!(
+            err.contains("CREATE2 recipe") && err.contains("is not the v2 guard artifact's"),
+            "{err}"
+        );
+
+        let missing_chain = edited_registry(|contracts| {
+            contracts.retain(|c| c.id != "hpm_post_condition_guard_v2_arb");
+        });
+        let err = check_guard_v2_pins(&missing_chain).unwrap_err();
+        assert!(
+            err.contains("chain 42161: the manifest pins no PostConditionGuardV2"),
+            "{err}"
+        );
+
+        let duplicate = edited_registry(|contracts| {
+            let mut second = base_entry(contracts, "PostConditionGuardV2").clone();
+            second.id = "hpm_post_condition_guard_v2_base_second".to_owned();
+            (second.address, second.deployment) = create2_entry(
+                DETERMINISTIC_DEPLOYMENT_PROXY,
+                B256::repeat_byte(0x7e),
+                HPM_POST_CONDITION_GUARD_V2_INITCODE_KECCAK,
+            );
+            contracts.push(second);
+        });
+        let err = check_guard_v2_pins(&duplicate).unwrap_err();
+        assert!(
+            err.starts_with("chain 8453: the manifest pins more than one PostConditionGuardV2"),
+            "{err}"
+        );
     }
 }

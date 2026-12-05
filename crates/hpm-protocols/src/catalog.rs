@@ -228,69 +228,9 @@ pub struct ProtocolDescriptor {
     pub manifest_slug: &'static str,
 }
 
-/// All Top-50 `DeFi` protocols (plus bridge suite & canonical infrastructure) in deterministic order.
-pub const ALL_PROTOCOLS: &[ProtocolId] = &[
-    ProtocolId::Weth,
-    ProtocolId::AerodromeV2,
-    ProtocolId::AerodromeSlipstream,
-    ProtocolId::VelodromeV2,
-    ProtocolId::VelodromeSlipstream,
-    ProtocolId::AaveV2,
-    ProtocolId::AaveV3,
-    ProtocolId::AaveV4,
-    ProtocolId::MoonwellCore,
-    ProtocolId::MoonwellMetaMorpho,
-    ProtocolId::BeefyV7,
-    ProtocolId::BeefyClm,
-    ProtocolId::PendleV4,
-    ProtocolId::SpectraV2,
-    ProtocolId::Makina,
-    ProtocolId::UniswapV2,
-    ProtocolId::UniswapV3,
-    ProtocolId::UniswapV4,
-    ProtocolId::MorphoBlue,
-    ProtocolId::MetaMorpho,
-    ProtocolId::CurveStableSwapNg,
-    ProtocolId::CurveCryptoSwap,
-    ProtocolId::BalancerV2,
-    ProtocolId::BalancerV3,
-    ProtocolId::Lido,
-    ProtocolId::Spark,
-    ProtocolId::CompoundV3,
-    ProtocolId::Fluid,
-    ProtocolId::EulerV2,
-    ProtocolId::Sky,
-    ProtocolId::Ethena,
-    ProtocolId::EtherFi,
-    ProtocolId::RocketPool,
-    ProtocolId::CoinbaseWrapped,
-    ProtocolId::Usual,
-    ProtocolId::Lombard,
-    ProtocolId::Convex,
-    ProtocolId::Aura,
-    ProtocolId::YearnV3,
-    ProtocolId::Frax,
-    ProtocolId::Silo,
-    ProtocolId::Gearbox,
-    ProtocolId::MaverickV2,
-    ProtocolId::PancakeSwapV3,
-    ProtocolId::SushiSwap,
-    ProtocolId::Seamless,
-    ProtocolId::ExtraFinance,
-    ProtocolId::CurveLlamaLend,
-    ProtocolId::Gyroscope,
-    ProtocolId::AcrossV3,
-    ProtocolId::CctpV2,
-    ProtocolId::StargateV2,
-    ProtocolId::ChainlinkCcip,
-    ProtocolId::Everclear,
-    ProtocolId::Relay,
-    ProtocolId::Hyperlane,
-    ProtocolId::SuperchainErc20,
-    ProtocolId::OpStackNativeBridge,
-    ProtocolId::Multicall3,
-    ProtocolId::Permit2,
-];
+/// All closed `DeFi` protocols (Top-50 + all 29 verified AMM/DEX protocols + bridges + infra)
+/// in deterministic dense discriminant order (`0..ProtocolId::COUNT`).
+pub const ALL_PROTOCOLS: &[ProtocolId] = &ProtocolId::ALL;
 
 /// Closed static-dispatch protocol adapter enum (`SPEC-05 §3.2`, zero `dyn`, zero `Box`).
 #[expect(
@@ -388,12 +328,13 @@ impl ProtocolAdapter {
             ProtocolId::MetaMorpho | ProtocolId::Sky | ProtocolId::Usual | ProtocolId::YearnV3 => {
                 Some(Self::Erc4626Vault(id))
             }
-            ProtocolId::CurveStableSwapNg | ProtocolId::CurveCryptoSwap => {
-                Some(Self::CurveStableSwapNg(id))
-            }
-            ProtocolId::BalancerV2 | ProtocolId::BalancerV3 | ProtocolId::Gyroscope => {
-                Some(Self::BalancerWeightedV3(id))
-            }
+            ProtocolId::CurveStableSwapNg
+            | ProtocolId::CurveCryptoSwap
+            | ProtocolId::CurveStableV1 => Some(Self::CurveStableSwapNg(id)),
+            ProtocolId::BalancerV2
+            | ProtocolId::BalancerV3
+            | ProtocolId::Gyroscope
+            | ProtocolId::CowAmm => Some(Self::BalancerWeightedV3(id)),
             ProtocolId::MorphoBlue
             | ProtocolId::Spark
             | ProtocolId::CompoundV3
@@ -412,9 +353,40 @@ impl ProtocolAdapter {
             | ProtocolId::CoinbaseWrapped
             | ProtocolId::Lombard => Some(Self::LiquidStaking(id)),
             ProtocolId::Convex | ProtocolId::Aura => Some(Self::GaugeBooster(id)),
-            ProtocolId::MaverickV2 | ProtocolId::PancakeSwapV3 | ProtocolId::SushiSwap => {
-                Some(Self::PerpSpotVault(id))
-            }
+            ProtocolId::MaverickV1
+            | ProtocolId::MaverickV2
+            | ProtocolId::PancakeSwapV2
+            | ProtocolId::PancakeSwapV3
+            | ProtocolId::PancakeSwapStable
+            | ProtocolId::PancakeSwapInfinity
+            | ProtocolId::SushiSwap
+            | ProtocolId::SushiSwapV2
+            | ProtocolId::SushiSwapV3
+            | ProtocolId::SushiTrident
+            | ProtocolId::AeroMetaDex
+            | ProtocolId::FluidDex
+            | ProtocolId::TraderJoeLb
+            | ProtocolId::KyberSwapClassic
+            | ProtocolId::KyberSwapElastic
+            | ProtocolId::Ambient
+            | ProtocolId::CamelotV2
+            | ProtocolId::CamelotV3
+            | ProtocolId::RamsesV1
+            | ProtocolId::RamsesCl
+            | ProtocolId::AlienBaseV2
+            | ProtocolId::AlienBaseV3
+            | ProtocolId::BaseSwapV2
+            | ProtocolId::BaseSwapV3
+            | ProtocolId::SwapBasedV2
+            | ProtocolId::SwapBasedV3
+            | ProtocolId::Dodo
+            | ProtocolId::Fraxswap
+            | ProtocolId::BancorV3
+            | ProtocolId::CarbonDefi
+            | ProtocolId::WooFi
+            | ProtocolId::Ekubo
+            | ProtocolId::SmarDex
+            | ProtocolId::Equalizer => Some(Self::PerpSpotVault(id)),
             ProtocolId::AcrossV3
             | ProtocolId::CctpV2
             | ProtocolId::StargateV2
@@ -449,6 +421,11 @@ impl ProtocolAdapter {
             PoolKindTag::Balancer => Self::BalancerWeightedV3(ProtocolId::BalancerV3),
             PoolKindTag::Pendle => Self::PendleV4,
             PoolKindTag::Erc4626 => Self::Erc4626Vault(ProtocolId::MetaMorpho),
+            PoolKindTag::CurveCrypto => Self::CurveStableSwapNg(ProtocolId::CurveCryptoSwap),
+            PoolKindTag::GyroElliptic => Self::BalancerWeightedV3(ProtocolId::Gyroscope),
+            PoolKindTag::DiscreteBin => Self::PerpSpotVault(ProtocolId::TraderJoeLb),
+            PoolKindTag::ProactivePmm => Self::PerpSpotVault(ProtocolId::Dodo),
+            PoolKindTag::ShiftedCp => Self::PerpSpotVault(ProtocolId::FluidDex),
         }
     }
 
@@ -610,6 +587,7 @@ pub fn protocol_from_manifest_fields(
 ) -> Option<ProtocolId> {
     match protocol_slug {
         "weth" => Some(ProtocolId::Weth),
+        "aero" => Some(ProtocolId::AeroMetaDex),
         "aerodrome" => match archetype {
             ProtocolArchetype::ClmmSolidly | ProtocolArchetype::ClmmSolidlyPool => {
                 Some(ProtocolId::AerodromeSlipstream)
@@ -1908,6 +1886,325 @@ pub const fn describe_protocol(id: ProtocolId) -> ProtocolDescriptor {
             },
             manifest_slug: "permit2",
         },
+        ProtocolId::AeroMetaDex => ProtocolDescriptor {
+            id,
+            display_name: "Aero.xyz MetaDEX",
+            tier: ProtocolTier::Tier1Mandatory,
+            primary_archetype: ProtocolArchetype::ClmmSolidly,
+            secondary_archetype: Some(ProtocolArchetype::SolidlyAmm),
+            chains: C_BASE,
+            verbs: V_CLMM,
+            custody: CustodyProfile {
+                receipt_standard: ReceiptStandard::Erc721Nft,
+                sy_composability: SyComposability::RequiresWrapper(ProtocolId::BeefyClm),
+                secondary_receipt: Some(ReceiptStandard::Erc20Fungible),
+            },
+            yield_meta: YieldMetadata {
+                primary_yield: YieldComponentKind::SwapFees,
+                fee_component: Some(YieldComponentKind::SwapFees),
+                incentive_component: Some(YieldComponentKind::IncentiveEmissions),
+                exit_liquidity: ExitLiquidityKind::InstantAtomic,
+                attribution_note: "Aero.xyz v1.1.0 unified MetaRouter + CL + V2 + DynamicSwapFeeHook",
+            },
+            manifest_slug: "aero",
+        },
+        ProtocolId::CurveStableV1 => amm_descriptor(
+            id,
+            "Curve StableSwap v1",
+            ProtocolArchetype::StableSwapNg,
+            ChainMask::ALL,
+            ReceiptStandard::Erc20Fungible,
+            "Curve v1 plain, lending, and MetaPool StableSwap",
+        ),
+        ProtocolId::CowAmm => amm_descriptor(
+            id,
+            "CoW AMM",
+            ProtocolArchetype::SingletonVaultAmm,
+            C_ETH_BASE_ARB,
+            ReceiptStandard::Erc20Fungible,
+            "MEV-capturing 0-fee weighted BCoWPool batch settlement AMM",
+        ),
+        ProtocolId::SushiSwapV2 => amm_descriptor(
+            id,
+            "SushiSwap v2",
+            ProtocolArchetype::ConstantProductAmm,
+            ChainMask::ALL,
+            ReceiptStandard::Erc20Fungible,
+            "Constant-product x*y=k AMM (30 bps swap fee)",
+        ),
+        ProtocolId::SushiSwapV3 => amm_descriptor(
+            id,
+            "SushiSwap v3",
+            ProtocolArchetype::ClmmV3,
+            ChainMask::ALL,
+            ReceiptStandard::Erc721Nft,
+            "Concentrated-liquidity Q64.96 tick AMM",
+        ),
+        ProtocolId::SushiTrident => amm_descriptor(
+            id,
+            "Sushi Trident",
+            ProtocolArchetype::ConstantProductAmm,
+            ChainMask::ALL,
+            ReceiptStandard::Erc20Fungible,
+            "Sushi Trident constant-product and stable pools",
+        ),
+        ProtocolId::PancakeSwapV2 => amm_descriptor(
+            id,
+            "PancakeSwap v2",
+            ProtocolArchetype::ConstantProductAmm,
+            C_ETH_BASE_ARB,
+            ReceiptStandard::Erc20Fungible,
+            "Constant-product x*y=k AMM (25 bps swap fee)",
+        ),
+        ProtocolId::PancakeSwapStable => amm_descriptor(
+            id,
+            "PancakeSwap StableSwap",
+            ProtocolArchetype::StableSwapNg,
+            C_ETH_BASE_ARB,
+            ReceiptStandard::Erc20Fungible,
+            "Amplified StableSwap pools on PancakeSwap",
+        ),
+        ProtocolId::PancakeSwapInfinity => amm_descriptor(
+            id,
+            "PancakeSwap Infinity",
+            ProtocolArchetype::SingletonHookAmm,
+            C_ETH_BASE_ARB,
+            ReceiptStandard::Erc6909,
+            "Singleton CL and Bin PoolManager with hooks",
+        ),
+        ProtocolId::MaverickV1 => amm_descriptor(
+            id,
+            "Maverick v1",
+            ProtocolArchetype::ClmmV3,
+            C_ETH_BASE,
+            ReceiptStandard::Erc20Fungible,
+            "Directional moving-bin discrete-liquidity AMM v1",
+        ),
+        ProtocolId::FluidDex => amm_descriptor(
+            id,
+            "Fluid DEX",
+            ProtocolArchetype::ConstantProductAmm,
+            C_ETH_BASE_ARB,
+            ReceiptStandard::Erc20Fungible,
+            "Smart-collateral / smart-debt shifted-range constant-product AMM",
+        ),
+        ProtocolId::TraderJoeLb => amm_descriptor(
+            id,
+            "Trader Joe / LFJ Liquidity Book",
+            ProtocolArchetype::ClmmV3,
+            C_ETH_ARB,
+            ReceiptStandard::Erc20Fungible,
+            "Discrete constant-sum Liquidity Book bins with dynamic volatility fee",
+        ),
+        ProtocolId::KyberSwapClassic => amm_descriptor(
+            id,
+            "KyberSwap Classic DMM",
+            ProtocolArchetype::ConstantProductAmm,
+            C_ETH,
+            ReceiptStandard::Erc20Fungible,
+            "Amplified virtual-reserve DMM constant-product AMM",
+        ),
+        ProtocolId::KyberSwapElastic => amm_descriptor(
+            id,
+            "KyberSwap Elastic",
+            ProtocolArchetype::ClmmV3,
+            ChainMask::new(ChainMask::ETHEREUM | ChainMask::OPTIMISM | ChainMask::ARBITRUM),
+            ReceiptStandard::Erc721Nft,
+            "Concentrated-liquidity CLMM with reinvestment curve",
+        ),
+        ProtocolId::Ambient => amm_descriptor(
+            id,
+            "Ambient / CrocSwap",
+            ProtocolArchetype::SingletonHookAmm,
+            C_ETH,
+            ReceiptStandard::Erc20Fungible,
+            "Singleton CrocSwapDex combining ambient full-range and concentrated liquidity",
+        ),
+        ProtocolId::CamelotV2 => amm_descriptor(
+            id,
+            "Camelot v2",
+            ProtocolArchetype::ConstantProductAmm,
+            ChainMask::new(ChainMask::ARBITRUM),
+            ReceiptStandard::Erc20Fungible,
+            "Directional asymmetric-fee constant-product AMM on Arbitrum",
+        ),
+        ProtocolId::CamelotV3 => amm_descriptor(
+            id,
+            "Camelot v3 Algebra",
+            ProtocolArchetype::ClmmV3,
+            ChainMask::new(ChainMask::ARBITRUM),
+            ReceiptStandard::Erc721Nft,
+            "Algebra dynamic directional-fee CLMM on Arbitrum",
+        ),
+        ProtocolId::RamsesV1 => amm_descriptor(
+            id,
+            "Ramses v1",
+            ProtocolArchetype::SolidlyAmm,
+            ChainMask::new(ChainMask::ARBITRUM),
+            ReceiptStandard::Erc20Fungible,
+            "Solidly volatile & stable ve(3,3) AMM on Arbitrum",
+        ),
+        ProtocolId::RamsesCl => amm_descriptor(
+            id,
+            "Ramses CL",
+            ProtocolArchetype::ClmmV3,
+            ChainMask::new(ChainMask::ARBITRUM),
+            ReceiptStandard::Erc721Nft,
+            "Ramses v2/v3 concentrated-liquidity CLMM on Arbitrum",
+        ),
+        ProtocolId::AlienBaseV2 => amm_descriptor(
+            id,
+            "AlienBase v2",
+            ProtocolArchetype::ConstantProductAmm,
+            C_BASE,
+            ReceiptStandard::Erc20Fungible,
+            "Constant-product AMM on Base",
+        ),
+        ProtocolId::AlienBaseV3 => amm_descriptor(
+            id,
+            "AlienBase v3",
+            ProtocolArchetype::ClmmV3,
+            C_BASE,
+            ReceiptStandard::Erc721Nft,
+            "Concentrated-liquidity CLMM on Base",
+        ),
+        ProtocolId::BaseSwapV2 => amm_descriptor(
+            id,
+            "BaseSwap v2",
+            ProtocolArchetype::ConstantProductAmm,
+            C_BASE,
+            ReceiptStandard::Erc20Fungible,
+            "Constant-product AMM on Base",
+        ),
+        ProtocolId::BaseSwapV3 => amm_descriptor(
+            id,
+            "BaseSwap v3",
+            ProtocolArchetype::ClmmV3,
+            C_BASE,
+            ReceiptStandard::Erc721Nft,
+            "Concentrated-liquidity CLMM on Base",
+        ),
+        ProtocolId::SwapBasedV2 => amm_descriptor(
+            id,
+            "SwapBased v2",
+            ProtocolArchetype::ConstantProductAmm,
+            C_BASE,
+            ReceiptStandard::Erc20Fungible,
+            "Constant-product / Solidly AMM on Base",
+        ),
+        ProtocolId::SwapBasedV3 => amm_descriptor(
+            id,
+            "SwapBased v3 Algebra",
+            ProtocolArchetype::ClmmV3,
+            C_BASE,
+            ReceiptStandard::Erc721Nft,
+            "Algebra dynamic-fee CLMM on Base",
+        ),
+        ProtocolId::Dodo => amm_descriptor(
+            id,
+            "DODO v2 PMM",
+            ProtocolArchetype::ConstantProductAmm,
+            C_ETH_BASE_ARB,
+            ReceiptStandard::Erc20Fungible,
+            "Proactive Market Maker (DVM/DSP) with oracle guide price and slippage k",
+        ),
+        ProtocolId::Fraxswap => amm_descriptor(
+            id,
+            "Fraxswap TWAMM",
+            ProtocolArchetype::ConstantProductAmm,
+            C_ETH_ARB,
+            ReceiptStandard::Erc20Fungible,
+            "Time-weighted average market maker constant-product AMM",
+        ),
+        ProtocolId::BancorV3 => amm_descriptor(
+            id,
+            "Bancor v3",
+            ProtocolArchetype::ConstantProductAmm,
+            C_ETH,
+            ReceiptStandard::Erc20Fungible,
+            "Single-sided virtual-reserve BNT constant-product AMM",
+        ),
+        ProtocolId::CarbonDefi => amm_descriptor(
+            id,
+            "Carbon DeFi",
+            ProtocolArchetype::ConstantProductAmm,
+            C_ETH_BASE,
+            ReceiptStandard::Erc20Fungible,
+            "Asymmetric linked-order shifted constant-product range AMM",
+        ),
+        ProtocolId::WooFi => amm_descriptor(
+            id,
+            "WOOFi sPMM v2",
+            ProtocolArchetype::ConstantProductAmm,
+            C_BASE_OP_ARB,
+            ReceiptStandard::Erc20Fungible,
+            "Oracle-guided synthetic proactive market maker (sPMM)",
+        ),
+        ProtocolId::Ekubo => amm_descriptor(
+            id,
+            "Ekubo Core",
+            ProtocolArchetype::SingletonHookAmm,
+            C_ETH,
+            ReceiptStandard::Erc721Nft,
+            "Singleton Q128.128 (1.000001^tick) flash-accounting CLMM",
+        ),
+        ProtocolId::SmarDex => amm_descriptor(
+            id,
+            "SmarDex",
+            ProtocolArchetype::ConstantProductAmm,
+            C_ETH_BASE_ARB,
+            ReceiptStandard::Erc20Fungible,
+            "Fictitious-reserve shifted constant-product AMM",
+        ),
+        ProtocolId::Equalizer => amm_descriptor(
+            id,
+            "Equalizer",
+            ProtocolArchetype::SolidlyAmm,
+            C_BASE,
+            ReceiptStandard::Erc20Fungible,
+            "Solidly v2 volatile & stable ve(3,3) AMM",
+        ),
+    }
+}
+
+const fn amm_descriptor(
+    id: ProtocolId,
+    display_name: &'static str,
+    archetype: ProtocolArchetype,
+    chains: ChainMask,
+    receipt_standard: ReceiptStandard,
+    attribution_note: &'static str,
+) -> ProtocolDescriptor {
+    let sy_composability = match receipt_standard {
+        ReceiptStandard::Erc721Nft => SyComposability::RequiresWrapper(ProtocolId::BeefyClm),
+        ReceiptStandard::Erc20Fungible
+        | ReceiptStandard::Erc4626Share
+        | ReceiptStandard::RebasingToken => SyComposability::DirectlyComposableErc20,
+        _ => SyComposability::NonComposable,
+    };
+    ProtocolDescriptor {
+        id,
+        display_name,
+        tier: ProtocolTier::Tier2Production,
+        primary_archetype: archetype,
+        secondary_archetype: None,
+        chains,
+        verbs: ProtocolVerbMask::new(
+            ProtocolVerbMask::DEPOSIT | ProtocolVerbMask::WITHDRAW | ProtocolVerbMask::SWAP,
+        ),
+        custody: CustodyProfile {
+            receipt_standard,
+            sy_composability,
+            secondary_receipt: None,
+        },
+        yield_meta: YieldMetadata {
+            primary_yield: YieldComponentKind::SwapFees,
+            fee_component: Some(YieldComponentKind::SwapFees),
+            incentive_component: None,
+            exit_liquidity: ExitLiquidityKind::InstantAtomic,
+            attribution_note,
+        },
+        manifest_slug: "",
     }
 }
 

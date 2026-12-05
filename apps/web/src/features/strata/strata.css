@@ -135,8 +135,8 @@
 
 .strata-owned-summary {
   display: grid;
-  gap: .45rem;
-  padding: .75rem 1.05rem;
+  gap: .35rem;
+  padding: 0;
 }
 
 .strata-owned-heading {
@@ -181,44 +181,45 @@
   gap: clamp(1.15rem, 2.2vw, 1.75rem);
 }
 
-/* Boxy architectural ledger card for the Position Hierarchy treegrid. */
+/* Flat open editorial ledger for the Position Hierarchy treegrid (zero outer box). */
 .strata-claim-field {
   min-inline-size: 0;
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 24%, var(--rule));
-  border-radius: .625rem;
-  background: var(--sheet);
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
 }
 
 .strata-claim-head {
-  padding: .85rem 1.15rem .35rem;
+  padding: 0 0 .5rem;
   border-block-end: 1px solid var(--rule);
-  background: color-mix(in oklch, var(--well) 44%, var(--sheet));
+  background: transparent;
 }
 
 .strata-table-head {
-  background: color-mix(in oklch, var(--glacier) 10%, var(--well));
+  background: var(--paper);
 }
 
 .strata-table-foot {
-  background: var(--well);
+  background: var(--paper);
 }
 
 .strata-composition-legend {
-  padding: .65rem 1.15rem;
+  padding: .75rem 0 0;
   border-block-start: 1px solid var(--rule);
-  background: color-mix(in oklch, var(--well) 44%, var(--sheet));
+  background: transparent;
 }
 
-/* Boxy architectural inspector card with Velvet Dusk-Plum readout header chamber. */
+/* Flat hairline-separated Layer Attribution rail directly on the parchment canvas. */
 .strata-detail {
   min-inline-size: 0;
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 24%, var(--rule));
-  border-radius: .625rem;
-  background: var(--sheet);
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
+  border: 0;
+  border-block-start: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding-block-start: 1.25rem;
 }
 
 .strata-plate-heading {
@@ -300,35 +301,13 @@
 }
 
 .strata-detail-header {
-  padding: 1rem 1.15rem 1.1rem;
+  margin: 0;
+  padding: 0 0 1rem;
+  border-radius: 0;
+  border: 0;
   border-block-end: 1px solid var(--rule);
-}
-
-@media (forced-colors: none) {
-  .strata-detail-header {
-    --ink: var(--field-ink);
-    --ink-2: var(--field-ink-2);
-    --ink-3: var(--field-ink-3);
-    --rule: var(--field-rule);
-    --line-control: color-mix(in oklch, var(--on-glacier) 44%, var(--glacier-field));
-    --sheet: var(--glacier-field);
-    --well: var(--field-wash);
-    background: linear-gradient(
-      160deg,
-      color-mix(in oklch, var(--glacier) 78%, var(--glacier-field)),
-      var(--glacier-field)
-    );
-    color: var(--field-ink);
-    border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 32%, var(--field-rule));
-  }
-
-  [data-scheme="dark"] .strata-detail-header {
-    background: linear-gradient(
-      160deg,
-      color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
-      var(--glacier-field)
-    );
-  }
+  background: transparent;
+  color: var(--ink);
 }
 
 .strata-detail-eyebrow {
@@ -345,7 +324,7 @@
 }
 
 .strata-selected-label {
-  margin-block-start: .55rem;
+  margin-block-start: .5rem;
   color: var(--ink);
   font-size: 1rem;
   font-weight: 500;
@@ -356,18 +335,18 @@
 .strata-ownership-label {
   display: inline-flex;
   align-items: center;
-  padding: .15rem .5rem;
-  border-radius: .375rem;
-  border: 1px solid var(--rule);
+  padding: .15rem .45rem;
+  border-radius: .25rem;
+  border: 0;
   background: var(--well);
   color: var(--ink-2);
-  font-size: .75rem;
+  font-size: .6875rem;
   font-weight: 500;
 }
 
 .strata-ownership-label[data-owned="true"] {
+  background: var(--well);
   color: var(--ink);
-  border-color: color-mix(in oklch, var(--ember-mark) 48%, var(--rule));
 }
 
 .strata-detail-exit {
@@ -387,7 +366,7 @@
 
 .strata-detail-exit-value bdi {
   font-family: var(--font-sans);
-  font-size: 1.45rem;
+  font-size: 1.5rem;
   font-weight: 500;
   letter-spacing: -.025em;
   line-height: 1.1;
@@ -395,12 +374,20 @@
 }
 
 .strata-detail-body {
-  padding: .85rem 1.15rem 1.2rem;
+  padding: .85rem 0 0;
 }
 
 @media (width >= 80rem) {
   .strata-analysis {
     grid-template-columns: minmax(44rem, 1fr) minmax(18rem, .38fr);
+    gap: clamp(1.5rem, 2.8vw, 2.5rem);
+  }
+
+  .strata-detail {
+    border-block-start: 0;
+    padding-block-start: 0;
+    border-inline-start: 1px solid var(--rule);
+    padding-inline-start: clamp(1.25rem, 2.2vw, 2rem);
   }
 }
 

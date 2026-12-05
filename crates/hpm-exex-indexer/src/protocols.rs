@@ -1,0 +1,1462 @@
+//! Extended Protocol State Indexer (`ProtocolStateSnapshot`) & Governance/Timelock/Oracle/Vault
+//! Risk Detectors (`SPEC-15 §3.3`, `ADR-030`).
+//!
+//! Indexes all five extended protocol verticals into a reorg-reversible [`ProtocolStateSnapshot`]:
+//! 1. **Lending Markets (`LendingMarketState`):** Aave v3/v4 (`ReserveDataUpdated` +
+//!    `ReserveConfigurationMap` bitfields), Morpho Blue (direct slot `3` decoding), Compound v3
+//!    `Comet` (5 pause bits), Euler v2 `EVault`, and Moonwell.
+//! 2. **Vaults (`VaultProtocolState`):** ERC-4626, Convex, and Makina vaults with exact zero-float
+//!    `U256` share-price computation and sudden single-block share-price drop alerts.
+//! 3. **Staking & Gauges (`StakingGaugeState`):** `sAERO` / `veAERO` / `Voter` / `LeafVoter`
+//!    (`GaugeCreated` / `GaugeKilled`) and Convex/LST staking metrics.
+//! 4. **Price Oracles (`OracleFeedState`):** Chainlink (`AnswerUpdated`), Pyth (`PriceFeedUpdate`
+//!    with exact `hpm_kernel::mul_div_ceil_u128` confidence bps), Chronicle (`OpPoked`), and CLMM
+//!    TWAPs — emitting `ProtocolRiskKind::OracleAnomaly` on deviation, staleness, or circuit
+//!    breaker bounds.
+//! 5. **Governance, Timelock & Diamond Detectors:** `OpenZeppelin` `TimelockController`, Compound
+//!    `Timelock`, `AccessControl`, `Paused`/`Unpaused`, and EIP-2535 `DiamondCut` — emitting
+//!    high-priority `lane_id = 0` [`ProtocolRiskSignal`] alerts for `ExEx` #1 (`hpm-exex-sentinel`).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use alloy_primitives::{Address, B256, I256, U256};
+use alloy_sol_types::{SolEvent, sol};
+use hpm_domain::{Chain, ProtocolId};
+use hpm_exex_core::{
+    BundleDiffView, CanonicalBlockFrame, ProtocolRiskKind, ProtocolRiskSignal, RiskSeverity,
+    TimelockStage,
+};
+use hpm_kernel::{BPS_DENOMINATOR, mul_div_ceil_u128};
+use hpm_pool_state::{AddressBytes, B256Bytes, I256Bytes, U256Bytes};
+use rkyv::rancor::Error as RkyvError;
+use rkyv::util::AlignedVec;
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
+use crate::bridges::write_bytes_crash_atomic;
+use crate::error::ExExIndexerError;
+use crate::extract::{BlockExtractionResult, Channel1LogKind};
+use crate::materialize::{decode_morpho_blue_market, morpho_blue_market_slots};
+
+/// WAD scaling constant (`1e18`).
+pub const WAD_SCALE: u128 = 1_000_000_000_000_000_000;
+
+/// Lending status flag bit 0: market active.
+pub const LENDING_FLAG_ACTIVE: u16 = 1 << 0;
+/// Lending status flag bit 1: market paused.
+pub const LENDING_FLAG_PAUSED: u16 = 1 << 1;
+/// Lending status flag bit 2: market frozen.
+pub const LENDING_FLAG_FROZEN: u16 = 1 << 2;
+/// Lending status flag bit 3: borrowing enabled.
+pub const LENDING_FLAG_BORROWING_ENABLED: u16 = 1 << 3;
+
+/// Staking gauge status flag bit 0: alive.
+pub const GAUGE_FLAG_ALIVE: u8 = 1 << 0;
+/// Staking gauge status flag bit 1: killed.
+pub const GAUGE_FLAG_KILLED: u8 = 1 << 1;
+/// Staking gauge status flag bit 2: chain active.
+pub const GAUGE_FLAG_CHAIN_ACTIVE: u8 = 1 << 2;
+
+/// Oracle kind tag: Chainlink `AggregatorV3Interface` / OCR2.
+pub const ORACLE_KIND_CHAINLINK: u8 = 0;
+/// Oracle kind tag: Pyth `IPyth`.
+pub const ORACLE_KIND_PYTH: u8 = 1;
+/// Oracle kind tag: Chronicle `IChronicle`.
+pub const ORACLE_KIND_CHRONICLE: u8 = 2;
+/// Oracle kind tag: CLMM TWAP observation ring.
+pub const ORACLE_KIND_CLMM_TWAP: u8 = 3;
+
+mod proto_sol {
+    use super::sol;
+
+    sol! {
+        // Aave v3/v4 reserve updates & pause
+        event ReserveDataUpdated(
+            address indexed reserve,
+            uint256 liquidityRate,
+            uint256 stableBorrowRate,
+            uint256 variableBorrowRate,
+            uint256 liquidityIndex,
+            uint256 variableBorrowIndex
+        );
+        event Paused(address account);
+        event Unpaused(address account);
+
+        // Aero / Velodrome Gauge lifecycle
+        event GaugeCreated(
+            address indexed poolFactory,
+            address indexed votingRewardsFactory,
+            address indexed gaugeFactory,
+            address pool,
+            address bribeVotingReward,
+            address feeVotingReward,
+            address gauge,
+            address creator
+        );
+        event GaugeKilled(address indexed gauge);
+
+        // Price oracles
+        event AnswerUpdated(int256 indexed current, uint256 indexed roundId, uint256 updatedAt);
+        event PriceFeedUpdate(bytes32 indexed id, uint64 publishTime, int64 price, uint64 conf);
+        event OpPoked(address indexed caller, uint256 val, uint256 age);
+
+        // OpenZeppelin TimelockController
+        event CallScheduled(
+            bytes32 indexed id,
+            uint256 indexed index,
+            address target,
+            uint256 value,
+            bytes data,
+            bytes32 predecessor,
+            uint256 delay
+        );
+        event CallExecuted(
+            bytes32 indexed id,
+            uint256 indexed index,
+            address target,
+            uint256 value,
+            bytes data
+        );
+        event Cancelled(bytes32 indexed id);
+        event MinDelayChange(uint256 oldDuration, uint256 newDuration);
+
+        // Compound Timelock
+        event QueueTransaction(
+            bytes32 indexed txHash,
+            address indexed target,
+            uint256 value,
+            string signature,
+            bytes data,
+            uint256 eta
+        );
+        event ExecuteTransaction(
+            bytes32 indexed txHash,
+            address indexed target,
+            uint256 value,
+            string signature,
+            bytes data,
+            uint256 eta
+        );
+        event CancelTransaction(
+            bytes32 indexed txHash,
+            address indexed target,
+            uint256 value,
+            string signature,
+            bytes data,
+            uint256 eta
+        );
+
+        // EIP-2535 DiamondCut
+        struct FacetCut {
+            address facetAddress;
+            uint8 action;
+            bytes4[] functionSelectors;
+        }
+        event DiamondCut(FacetCut[] _diamondCut, address _init, bytes _calldata);
+    }
+}
+
+/// Lending market state tracked across Aave v3/v4, Morpho Blue, Compound v3, Euler v2, and
+/// Moonwell (`SPEC-15 §5.3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct LendingMarketState {
+    /// Encoded `hpm_domain::ProtocolId` tag.
+    pub protocol_id: u8,
+    /// Pool, Comet, `EVault`, or Morpho contract address.
+    pub market_address: AddressBytes,
+    /// Optional isolated market ID (e.g., Morpho Blue `Id`).
+    pub market_id: Option<B256Bytes>,
+    /// Underlying reserve asset address.
+    pub asset: AddressBytes,
+    /// Total supplied underlying assets.
+    pub total_supply_assets: U256Bytes,
+    /// Total borrowed underlying assets.
+    pub total_borrow_assets: U256Bytes,
+    /// Supply liquidity index in RAY (`1e27`).
+    pub liquidity_index_ray: U256Bytes,
+    /// Variable borrow index in RAY (`1e27`).
+    pub borrow_index_ray: U256Bytes,
+    /// Current supply rate in RAY (`1e27`).
+    pub supply_rate_ray: U256Bytes,
+    /// Current borrow rate in RAY (`1e27`).
+    pub borrow_rate_ray: U256Bytes,
+    /// Reserve supply cap.
+    pub supply_cap: U256Bytes,
+    /// Reserve borrow cap.
+    pub borrow_cap: U256Bytes,
+    /// Loan-to-value ratio in basis points (`0..=10_000`).
+    pub ltv_bps: u16,
+    /// Liquidation threshold in basis points (`0..=10_000`).
+    pub liquidation_threshold_bps: u16,
+    /// Status bitflags (`LENDING_FLAG_*`).
+    pub status_flags: u16,
+    /// Last reserve update Unix timestamp in seconds.
+    pub last_update_ts: u64,
+}
+
+/// ERC-4626, Convex, or Makina vault telemetry (`SPEC-15 §5.3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct VaultProtocolState {
+    /// Encoded `hpm_domain::ProtocolId` tag.
+    pub protocol_id: u8,
+    /// Vault contract address.
+    pub vault: AddressBytes,
+    /// Underlying asset address.
+    pub underlying_asset: AddressBytes,
+    /// Live `totalAssets()`.
+    pub total_assets: U256Bytes,
+    /// Live `totalSupply()`.
+    pub total_supply: U256Bytes,
+    /// Exact integer share price (`floor(total_assets * 1e18 / total_supply)`).
+    pub share_price_wad: U256Bytes,
+    /// Live `maxDeposit()`.
+    pub max_deposit: U256Bytes,
+    /// Live `maxRedeem()`.
+    pub max_redeem: U256Bytes,
+    /// Queued redemption finalization delay in seconds (Makina `Redeemer` / `MetaMorpho`).
+    pub queued_exit_delay_secs: u64,
+    /// Vault pause / recovery bitflags.
+    pub pause_flags: u8,
+}
+
+/// Staking, vote-escrow (`sAERO`/`veAERO`), and reward gauge telemetry (`SPEC-15 §5.3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct StakingGaugeState {
+    /// Encoded `hpm_domain::ProtocolId` tag.
+    pub protocol_id: u8,
+    /// Gauge or vote-escrow contract address.
+    pub gauge_or_escrow: AddressBytes,
+    /// Backing LP pool or staked token address.
+    pub pool_or_token: AddressBytes,
+    /// Total staked liquidity or locked vote-escrow balance.
+    pub total_staked_or_locked: U256Bytes,
+    /// Current reward rate per second.
+    pub reward_rate_per_sec: U256Bytes,
+    /// Current epoch emission cap.
+    pub emission_cap: U256Bytes,
+    /// Allocation or unlock cooldown duration in seconds.
+    pub cooldown_secs: u64,
+    /// Status flags (`GAUGE_FLAG_*`).
+    pub status_flags: u8,
+}
+
+/// Price oracle feed telemetry (`SPEC-15 §5.3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct OracleFeedState {
+    /// Oracle kind (`0 = Chainlink`, `1 = Pyth`, `2 = Chronicle`, `3 = ClmmTwap`).
+    pub oracle_kind: u8,
+    /// Oracle contract address.
+    pub contract: AddressBytes,
+    /// Optional feed identifier (e.g. Pyth `bytes32` feed ID).
+    pub feed_id: Option<B256Bytes>,
+    /// Latest signed oracle answer.
+    pub answer: I256Bytes,
+    /// Answer decimal precision.
+    pub decimals: u8,
+    /// Confidence interval ratio in basis points (Pyth `ceil(conf * 10_000 / |price|)`).
+    pub confidence_bps: u16,
+    /// Timestamp of latest oracle publication in Unix seconds.
+    pub updated_at_secs: u64,
+    /// Expected maximum heartbeat interval in seconds.
+    pub heartbeat_secs: u64,
+    /// Lower circuit-breaker answer bound (`I256::MIN` if unbounded).
+    pub min_answer: I256Bytes,
+    /// Upper circuit-breaker answer bound (`I256::MAX` if unbounded).
+    pub max_answer: I256Bytes,
+}
+
+/// Tracked governance timelock operation persisted inside [`ProtocolStateSnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct TimelockOperationState {
+    /// Timelock controller address.
+    pub timelock: AddressBytes,
+    /// Operation identifier hash.
+    pub op_id: B256Bytes,
+    /// Latest lifecycle stage (`Queued`, `Executed`, `Cancelled`, `MinDelayChanged`).
+    pub stage: TimelockStage,
+    /// Earliest execution Unix timestamp in seconds.
+    pub eta_unix_secs: u64,
+    /// Target contract of the queued call.
+    pub target: AddressBytes,
+    /// 4-byte function selector of the queued call.
+    pub selector: [u8; 4],
+    /// Block height where this stage transition was observed.
+    pub observed_block: u64,
+}
+
+/// Immutable, `rkyv`-archivable extended protocol state snapshot published alongside
+/// `PoolSnapshot` v8 (`SPEC-15 §5.3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct ProtocolStateSnapshot {
+    /// Numeric EVM chain ID.
+    pub chain_id: u64,
+    /// Canonical block height.
+    pub block_number: u64,
+    /// Canonical block hash.
+    pub block_hash: B256Bytes,
+    /// Lending markets across Aave, Morpho, Compound, Euler, and Moonwell.
+    pub lending_markets: Vec<LendingMarketState>,
+    /// ERC-4626, Convex, and Makina vault states.
+    pub vaults: Vec<VaultProtocolState>,
+    /// Staking and vote-escrow gauges.
+    pub staking_gauges: Vec<StakingGaugeState>,
+    /// Price oracle feeds.
+    pub oracles: Vec<OracleFeedState>,
+    /// Observed governance timelock operations.
+    pub timelock_ops: Vec<TimelockOperationState>,
+}
+
+impl ProtocolStateSnapshot {
+    /// Creates an empty [`ProtocolStateSnapshot`] pinned to `(chain, block_number, block_hash)`.
+    #[must_use]
+    pub const fn empty(chain: Chain, block_number: u64, block_hash: B256Bytes) -> Self {
+        Self {
+            chain_id: chain.chain_id().0,
+            block_number,
+            block_hash,
+            lending_markets: Vec::new(),
+            vaults: Vec::new(),
+            staking_gauges: Vec::new(),
+            oracles: Vec::new(),
+            timelock_ops: Vec::new(),
+        }
+    }
+
+    /// Serializes this snapshot into aligned `rkyv 0.8.18` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] on serialization failure.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExIndexerError> {
+        rkyv::to_bytes::<RkyvError>(self).map_err(|e| {
+            ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize protocol snapshot: {e}"))
+        })
+    }
+
+    /// Validates (`bytecheck`) and deserializes a [`ProtocolStateSnapshot`] from raw `rkyv` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] on validation failure.
+    pub fn from_rkyv_bytes(bytes: &[u8]) -> Result<Self, ExExIndexerError> {
+        if bytes.as_ptr().align_offset(16) == 0 {
+            return Self::from_aligned_rkyv_bytes(bytes);
+        }
+        let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
+        aligned.extend_from_slice(bytes);
+        Self::from_aligned_rkyv_bytes(aligned.as_slice())
+    }
+
+    fn from_aligned_rkyv_bytes(bytes: &[u8]) -> Result<Self, ExExIndexerError> {
+        let archived =
+            rkyv::access::<ArchivedProtocolStateSnapshot, RkyvError>(bytes).map_err(|e| {
+                ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                    "protocol snapshot bytecheck: {e}"
+                ))
+            })?;
+        rkyv::deserialize::<Self, RkyvError>(archived).map_err(|e| {
+            ExExIndexerError::WalOrCheckpointCorrupt(format!("protocol snapshot deserialize: {e}"))
+        })
+    }
+
+    /// Persists this snapshot crash-atomically (`tmp -> sync_all -> rename -> parent dir sync_all`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::Io`] or [`ExExIndexerError::WalOrCheckpointCorrupt`] on failure.
+    pub fn write_rkyv_file(&self, path: &Path) -> Result<(), ExExIndexerError> {
+        let bytes = self.to_rkyv_bytes()?;
+        write_bytes_crash_atomic(path, bytes.as_slice())
+    }
+}
+
+/// Integer risk thresholds governing automatic [`ProtocolRiskSignal`] generation (zero floats).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProtocolRiskThresholds {
+    /// Single-update oracle price jump threshold in basis points (default `500` = `5.00%`).
+    pub oracle_jump_alert_bps: u32,
+    /// Single-block vault share-price drop threshold in basis points (default `100` = `1.00%`).
+    pub vault_share_drop_bps: u32,
+    /// Default oracle heartbeat staleness bound in seconds (default `3_600` = 1 hour).
+    pub default_oracle_heartbeat_secs: u64,
+}
+
+impl Default for ProtocolRiskThresholds {
+    fn default() -> Self {
+        Self {
+            oracle_jump_alert_bps: 500,
+            vault_share_drop_bps: 100,
+            default_oracle_heartbeat_secs: 3_600,
+        }
+    }
+}
+
+/// Reversible per-block extended protocol undo record stored inside `exex_protocol_undo`
+/// (`SPEC-15 §4.3.1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct ProtocolBlockUndo {
+    /// Block height being reversed.
+    pub block_number: u64,
+    /// Previous snapshot block number.
+    pub prev_block_number: u64,
+    /// Previous snapshot block hash.
+    pub prev_block_hash: B256Bytes,
+    /// Reversed lending market diffs `(key, prev_state)`.
+    pub lending_diffs: Vec<(B256Bytes, Option<LendingMarketState>)>,
+    /// Reversed vault diffs `(vault_address, prev_state)`.
+    pub vault_diffs: Vec<(AddressBytes, Option<VaultProtocolState>)>,
+    /// Reversed staking gauge diffs `(gauge_address, prev_state)`.
+    pub gauge_diffs: Vec<(AddressBytes, Option<StakingGaugeState>)>,
+    /// Reversed oracle diffs `(oracle_key, prev_state)`.
+    pub oracle_diffs: Vec<(B256Bytes, Option<OracleFeedState>)>,
+    /// Reversed timelock op diffs `(op_key, prev_state)`.
+    pub timelock_diffs: Vec<(B256Bytes, Option<TimelockOperationState>)>,
+}
+
+/// Output of one block's extended protocol indexing pass.
+#[derive(Clone, Debug, Default)]
+pub struct ProtocolBlockOutcome {
+    /// High-priority `lane_id = 0` risk signals (pauses, timelocks, diamond cuts, oracle anomalies,
+    /// vault share-price drops).
+    pub risk_signals: Vec<ProtocolRiskSignal>,
+    /// Reversible undo record for `exex_protocol_undo`.
+    pub undo: ProtocolBlockUndo,
+}
+
+/// Extended protocol state indexer maintaining lending markets, vaults, staking gauges, oracles,
+/// and governance timelocks with exact reorg unwind and `lane_id = 0` risk alert generation.
+#[derive(Clone, Debug)]
+pub struct ProtocolStateIndexer {
+    chain: Chain,
+    block_number: u64,
+    block_hash: B256Bytes,
+    thresholds: ProtocolRiskThresholds,
+    lending_markets: BTreeMap<B256, LendingMarketState>,
+    vaults: BTreeMap<Address, VaultProtocolState>,
+    staking_gauges: BTreeMap<Address, StakingGaugeState>,
+    oracles: BTreeMap<B256, OracleFeedState>,
+    timelock_ops: BTreeMap<B256, TimelockOperationState>,
+    /// Tracked Morpho Blue `(morpho_contract, market_id, [slot0, slot1, slot2])` tuples watched
+    /// directly in Channel 2 (slots precomputed once at registration).
+    morpho_watched_markets: Vec<(Address, B256, [U256; 3])>,
+}
+
+impl ProtocolStateIndexer {
+    /// Creates a new [`ProtocolStateIndexer`] for `chain` with `thresholds`.
+    #[must_use]
+    pub const fn new(chain: Chain, thresholds: ProtocolRiskThresholds) -> Self {
+        Self {
+            chain,
+            block_number: 0,
+            block_hash: B256Bytes([0u8; 32]),
+            thresholds,
+            lending_markets: BTreeMap::new(),
+            vaults: BTreeMap::new(),
+            staking_gauges: BTreeMap::new(),
+            oracles: BTreeMap::new(),
+            timelock_ops: BTreeMap::new(),
+            morpho_watched_markets: Vec::new(),
+        }
+    }
+
+    /// Registers an initial oracle baseline (decimals, heartbeat, circuit-breaker min/max bounds).
+    pub fn register_oracle(&mut self, feed: OracleFeedState) {
+        let key = oracle_key(
+            feed.contract.to_address(),
+            feed.feed_id.map(B256Bytes::to_b256),
+        );
+        self.oracles.insert(key, feed);
+    }
+
+    /// Registers a Morpho Blue `(morpho_contract, market_id)` for direct Channel-2 slot `3`
+    /// tracking, precomputing its three `keccak256(id, 3) + {0, 1, 2}` storage slots once.
+    pub fn register_morpho_market(&mut self, morpho_contract: Address, market_id: B256) {
+        if !self
+            .morpho_watched_markets
+            .iter()
+            .any(|(addr, id, _)| *addr == morpho_contract && *id == market_id)
+        {
+            let slots = morpho_blue_market_slots(market_id);
+            self.morpho_watched_markets
+                .push((morpho_contract, market_id, slots));
+        }
+    }
+
+    /// Seeds a baseline vault state so single-block share-price drops can be detected immediately.
+    pub fn register_vault(&mut self, vault: VaultProtocolState) {
+        self.vaults.insert(vault.vault.to_address(), vault);
+    }
+
+    /// Seeds a baseline lending market state.
+    pub fn register_lending_market(&mut self, market: LendingMarketState) {
+        let key = lending_key(
+            market.market_address.to_address(),
+            market.market_id.map(B256Bytes::to_b256),
+            market.asset.to_address(),
+        );
+        self.lending_markets.insert(key, market);
+    }
+
+    /// Updates a vault's `(total_assets, total_supply, max_deposit, max_redeem)` reversibly and
+    /// emits `ProtocolRiskKind::ProtocolPausedOrCapChanged` if the single-block share price drops
+    /// by more than `thresholds.vault_share_drop_bps`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit integer vault metrics avoiding float share-price calculation"
+    )]
+    pub fn record_vault_update(
+        &mut self,
+        vault_addr: Address,
+        underlying_asset: Address,
+        total_assets: U256,
+        total_supply: U256,
+        max_deposit: U256,
+        max_redeem: U256,
+        block_number: u64,
+        block_hash: B256Bytes,
+        tx_hash: B256,
+        tx_index: u32,
+        outcome: &mut ProtocolBlockOutcome,
+    ) {
+        let prev = self.vaults.get(&vault_addr).copied();
+        let share_price = compute_share_price_wad(total_assets, total_supply);
+        let next = VaultProtocolState {
+            protocol_id: prev.map_or(ProtocolId::MetaMorpho.as_u8(), |v| v.protocol_id),
+            vault: AddressBytes::from(vault_addr),
+            underlying_asset: AddressBytes::from(underlying_asset),
+            total_assets: U256Bytes::from(total_assets),
+            total_supply: U256Bytes::from(total_supply),
+            share_price_wad: U256Bytes::from(share_price),
+            max_deposit: U256Bytes::from(max_deposit),
+            max_redeem: U256Bytes::from(max_redeem),
+            queued_exit_delay_secs: prev.map_or(0, |v| v.queued_exit_delay_secs),
+            pause_flags: prev.map_or(0, |v| v.pause_flags),
+        };
+        self.vaults.insert(vault_addr, next);
+        outcome
+            .undo
+            .vault_diffs
+            .push((AddressBytes::from(vault_addr), prev));
+
+        if let Some(old) = prev {
+            let old_price = old.share_price_wad.to_u256();
+            if old_price > share_price {
+                let drop_bps = compute_deviation_bps_u256(old_price, share_price);
+                if drop_bps > self.thresholds.vault_share_drop_bps {
+                    outcome.risk_signals.push(ProtocolRiskSignal {
+                        chain_id: self.chain.chain_id().0,
+                        block_number,
+                        block_hash,
+                        tx_hash: B256Bytes::from(tx_hash),
+                        tx_index,
+                        severity: RiskSeverity::Critical,
+                        kind: ProtocolRiskKind::ProtocolPausedOrCapChanged {
+                            protocol_id: next.protocol_id,
+                            target: AddressBytes::from(vault_addr),
+                            pause_mask: 0x0100, // sudden share-price drop alert bit
+                            new_supply_cap: Some(U256Bytes::from(max_deposit)),
+                            new_borrow_cap: Some(U256Bytes::from(max_redeem)),
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    /// Builds an immutable [`ProtocolStateSnapshot`] of the current indexed state.
+    #[must_use]
+    pub fn snapshot(&self) -> ProtocolStateSnapshot {
+        ProtocolStateSnapshot {
+            chain_id: self.chain.chain_id().0,
+            block_number: self.block_number,
+            block_hash: self.block_hash,
+            lending_markets: self.lending_markets.values().copied().collect(),
+            vaults: self.vaults.values().copied().collect(),
+            staking_gauges: self.staking_gauges.values().copied().collect(),
+            oracles: self.oracles.values().copied().collect(),
+            timelock_ops: self.timelock_ops.values().copied().collect(),
+        }
+    }
+
+    /// Processes all lending, vault, staking, oracle, timelock, and diamond events + Morpho Blue
+    /// Channel-2 slot diffs for one canonical block.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "closed multi-vertical extended protocol indexer handling all 5 SPEC-15 §3.3 verticals"
+    )]
+    pub fn process_block(
+        &mut self,
+        frame: &CanonicalBlockFrame,
+        diff: &BundleDiffView,
+        extracted: &BlockExtractionResult,
+    ) -> ProtocolBlockOutcome {
+        let prev_block_number = self.block_number;
+        let prev_block_hash = self.block_hash;
+        let block_number = frame.header.number;
+        let block_hash = B256Bytes::from(frame.header.hash);
+        let chain_id = self.chain.chain_id().0;
+
+        self.block_number = block_number;
+        self.block_hash = block_hash;
+
+        let mut outcome = ProtocolBlockOutcome {
+            undo: ProtocolBlockUndo {
+                block_number,
+                prev_block_number,
+                prev_block_hash,
+                ..ProtocolBlockUndo::default()
+            },
+            risk_signals: Vec::new(),
+        };
+
+        // 1. Direct Channel-2 Morpho Blue slot-3 updates (zero logs needed!)
+        for idx in 0..self.morpho_watched_markets.len() {
+            let Some(&(morpho_addr, market_id, [s0, s1, s2])) =
+                self.morpho_watched_markets.get(idx)
+            else {
+                break;
+            };
+            let mut w0 = None;
+            let mut w1 = None;
+            let mut w2 = None;
+            if let Some(diffs) = extracted.ch2.storage_by_address.get(&morpho_addr) {
+                for d in diffs {
+                    if d.slot == s0 {
+                        w0 = Some(d.next_value);
+                    } else if d.slot == s1 {
+                        w1 = Some(d.next_value);
+                    } else if d.slot == s2 {
+                        w2 = Some(d.next_value);
+                    }
+                }
+            } else {
+                for d in &diff.storage_diffs {
+                    if d.address != morpho_addr || d.prev_value == d.next_value {
+                        continue;
+                    }
+                    if d.slot == s0 {
+                        w0 = Some(d.next_value);
+                    } else if d.slot == s1 {
+                        w1 = Some(d.next_value);
+                    } else if d.slot == s2 {
+                        w2 = Some(d.next_value);
+                    }
+                }
+            }
+            if w0.is_some() || w1.is_some() || w2.is_some() {
+                let key = lending_key(morpho_addr, Some(market_id), Address::ZERO);
+                let prev = self.lending_markets.get(&key).copied();
+                let decoded = decode_morpho_blue_market(
+                    w0.unwrap_or(U256::ZERO),
+                    w1.unwrap_or(U256::ZERO),
+                    w2.unwrap_or(U256::ZERO),
+                );
+                let mut next = prev.unwrap_or_else(|| LendingMarketState {
+                    protocol_id: ProtocolId::MorphoBlue.as_u8(),
+                    market_address: AddressBytes::from(morpho_addr),
+                    market_id: Some(B256Bytes::from(market_id)),
+                    asset: AddressBytes::default(),
+                    total_supply_assets: U256Bytes::default(),
+                    total_borrow_assets: U256Bytes::default(),
+                    liquidity_index_ray: U256Bytes::default(),
+                    borrow_index_ray: U256Bytes::default(),
+                    supply_rate_ray: U256Bytes::default(),
+                    borrow_rate_ray: U256Bytes::default(),
+                    supply_cap: U256Bytes::default(),
+                    borrow_cap: U256Bytes::default(),
+                    ltv_bps: 0,
+                    liquidation_threshold_bps: 0,
+                    status_flags: LENDING_FLAG_ACTIVE | LENDING_FLAG_BORROWING_ENABLED,
+                    last_update_ts: frame.header.timestamp,
+                });
+                if w0.is_some() {
+                    next.total_supply_assets =
+                        U256Bytes::from(U256::from(decoded.total_supply_assets));
+                }
+                if w1.is_some() {
+                    next.total_borrow_assets =
+                        U256Bytes::from(U256::from(decoded.total_borrow_assets));
+                }
+                if w2.is_some() {
+                    next.last_update_ts =
+                        u64::try_from(decoded.last_update).unwrap_or(frame.header.timestamp);
+                }
+                self.lending_markets.insert(key, next);
+                outcome
+                    .undo
+                    .lending_diffs
+                    .push((B256Bytes::from(key), prev));
+            }
+        }
+
+        // 2. Channel-1 Logs across Lending, Staking, Oracles, Governance/Timelock, and DiamondCut
+        for sig in &extracted.ch1_signals {
+            let Some(log) = diff.receipt_logs.get(sig.receipt_log_idx) else {
+                continue;
+            };
+
+            match sig.kind {
+                Channel1LogKind::LendingOrVaultOrStaking => {
+                    if sig.topic0 == proto_sol::ReserveDataUpdated::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::ReserveDataUpdated::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        let key = lending_key(log.address, None, ev.reserve);
+                        let prev = self.lending_markets.get(&key).copied();
+                        let next = LendingMarketState {
+                            protocol_id: prev.map_or(ProtocolId::AaveV3.as_u8(), |m| m.protocol_id),
+                            market_address: AddressBytes::from(log.address),
+                            market_id: None,
+                            asset: AddressBytes::from(ev.reserve),
+                            total_supply_assets: prev
+                                .map_or_else(U256Bytes::default, |m| m.total_supply_assets),
+                            total_borrow_assets: prev
+                                .map_or_else(U256Bytes::default, |m| m.total_borrow_assets),
+                            liquidity_index_ray: U256Bytes::from(ev.liquidityIndex),
+                            borrow_index_ray: U256Bytes::from(ev.variableBorrowIndex),
+                            supply_rate_ray: U256Bytes::from(ev.liquidityRate),
+                            borrow_rate_ray: U256Bytes::from(ev.variableBorrowRate),
+                            supply_cap: prev.map_or_else(U256Bytes::default, |m| m.supply_cap),
+                            borrow_cap: prev.map_or_else(U256Bytes::default, |m| m.borrow_cap),
+                            ltv_bps: prev.map_or(0, |m| m.ltv_bps),
+                            liquidation_threshold_bps: prev
+                                .map_or(0, |m| m.liquidation_threshold_bps),
+                            status_flags: prev.map_or(
+                                LENDING_FLAG_ACTIVE | LENDING_FLAG_BORROWING_ENABLED,
+                                |m| m.status_flags,
+                            ),
+                            last_update_ts: frame.header.timestamp,
+                        };
+                        self.lending_markets.insert(key, next);
+                        outcome
+                            .undo
+                            .lending_diffs
+                            .push((B256Bytes::from(key), prev));
+                    } else if sig.topic0 == proto_sol::GaugeCreated::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::GaugeCreated::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        let prev = self.staking_gauges.get(&ev.gauge).copied();
+                        let next = StakingGaugeState {
+                            protocol_id: ProtocolId::AeroMetaDex.as_u8(),
+                            gauge_or_escrow: AddressBytes::from(ev.gauge),
+                            pool_or_token: AddressBytes::from(ev.pool),
+                            total_staked_or_locked: U256Bytes::default(),
+                            reward_rate_per_sec: U256Bytes::default(),
+                            emission_cap: U256Bytes::default(),
+                            cooldown_secs: 0,
+                            status_flags: GAUGE_FLAG_ALIVE | GAUGE_FLAG_CHAIN_ACTIVE,
+                        };
+                        self.staking_gauges.insert(ev.gauge, next);
+                        outcome
+                            .undo
+                            .gauge_diffs
+                            .push((AddressBytes::from(ev.gauge), prev));
+                    } else if sig.topic0 == proto_sol::GaugeKilled::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::GaugeKilled::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        let prev = self.staking_gauges.get(&ev.gauge).copied();
+                        let mut next = prev.unwrap_or_else(|| StakingGaugeState {
+                            protocol_id: ProtocolId::AeroMetaDex.as_u8(),
+                            gauge_or_escrow: AddressBytes::from(ev.gauge),
+                            pool_or_token: AddressBytes::default(),
+                            total_staked_or_locked: U256Bytes::default(),
+                            reward_rate_per_sec: U256Bytes::default(),
+                            emission_cap: U256Bytes::default(),
+                            cooldown_secs: 0,
+                            status_flags: 0,
+                        });
+                        next.status_flags =
+                            (next.status_flags & !GAUGE_FLAG_ALIVE) | GAUGE_FLAG_KILLED;
+                        self.staking_gauges.insert(ev.gauge, next);
+                        outcome
+                            .undo
+                            .gauge_diffs
+                            .push((AddressBytes::from(ev.gauge), prev));
+                    }
+                }
+                Channel1LogKind::OracleUpdate => {
+                    if sig.topic0 == proto_sol::AnswerUpdated::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::AnswerUpdated::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        let updated_at =
+                            u64::try_from(ev.updatedAt).unwrap_or(frame.header.timestamp);
+                        self.apply_oracle_update(
+                            ORACLE_KIND_CHAINLINK,
+                            log.address,
+                            None,
+                            ev.current,
+                            0,
+                            updated_at,
+                            frame.header.timestamp,
+                            block_number,
+                            block_hash,
+                            log.tx_hash,
+                            log.tx_index,
+                            &mut outcome,
+                        );
+                    } else if sig.topic0 == proto_sol::PriceFeedUpdate::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::PriceFeedUpdate::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        let abs_price = u128::from(ev.price.unsigned_abs());
+                        let conf_bps_u128 = if abs_price > 0 {
+                            mul_div_ceil_u128(
+                                u128::from(ev.conf),
+                                u128::from(BPS_DENOMINATOR),
+                                abs_price,
+                            )
+                            .unwrap_or_else(|_| u128::from(u16::MAX))
+                        } else {
+                            u128::from(u16::MAX)
+                        };
+                        let conf_bps = u16::try_from(conf_bps_u128).unwrap_or(u16::MAX);
+                        let answer = I256::try_from(ev.price).unwrap_or(I256::ZERO);
+                        self.apply_oracle_update(
+                            ORACLE_KIND_PYTH,
+                            log.address,
+                            Some(ev.id),
+                            answer,
+                            conf_bps,
+                            ev.publishTime,
+                            frame.header.timestamp,
+                            block_number,
+                            block_hash,
+                            log.tx_hash,
+                            log.tx_index,
+                            &mut outcome,
+                        );
+                    } else if sig.topic0 == proto_sol::OpPoked::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::OpPoked::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        let answer = I256::from_raw(ev.val);
+                        let updated_at = u64::try_from(ev.age).unwrap_or(frame.header.timestamp);
+                        self.apply_oracle_update(
+                            ORACLE_KIND_CHRONICLE,
+                            log.address,
+                            None,
+                            answer,
+                            0,
+                            updated_at,
+                            frame.header.timestamp,
+                            block_number,
+                            block_hash,
+                            log.tx_hash,
+                            log.tx_index,
+                            &mut outcome,
+                        );
+                    }
+                }
+                Channel1LogKind::DiamondCut => {
+                    if let Ok(ev) = proto_sol::DiamondCut::decode_raw_log(
+                        log.topics.iter().copied(),
+                        log.data.as_ref(),
+                    ) {
+                        let mut selectors: Vec<[u8; 4]> = Vec::new();
+                        for cut in &ev._diamondCut {
+                            for sel in &cut.functionSelectors {
+                                selectors.push(sel.0);
+                            }
+                        }
+                        outcome.risk_signals.push(ProtocolRiskSignal {
+                            chain_id,
+                            block_number,
+                            block_hash,
+                            tx_hash: B256Bytes::from(log.tx_hash),
+                            tx_index: log.tx_index,
+                            severity: RiskSeverity::Critical,
+                            kind: ProtocolRiskKind::DiamondFacetCut {
+                                diamond: AddressBytes::from(log.address),
+                                affected_selectors: selectors,
+                            },
+                        });
+                    }
+                }
+                Channel1LogKind::GovernanceOrTimelock => {
+                    if sig.topic0 == proto_sol::CallScheduled::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::CallScheduled::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        let delay_secs = u64::try_from(ev.delay).unwrap_or(0);
+                        let eta = frame.header.timestamp.saturating_add(delay_secs);
+                        let selector = extract_selector_4(ev.data.as_ref());
+                        self.record_timelock_event(
+                            log.address,
+                            ev.id,
+                            TimelockStage::Queued,
+                            eta,
+                            ev.target,
+                            selector,
+                            block_number,
+                            block_hash,
+                            log.tx_hash,
+                            log.tx_index,
+                            &mut outcome,
+                        );
+                    } else if sig.topic0 == proto_sol::CallExecuted::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::CallExecuted::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        let selector = extract_selector_4(ev.data.as_ref());
+                        self.record_timelock_event(
+                            log.address,
+                            ev.id,
+                            TimelockStage::Executed,
+                            frame.header.timestamp,
+                            ev.target,
+                            selector,
+                            block_number,
+                            block_hash,
+                            log.tx_hash,
+                            log.tx_index,
+                            &mut outcome,
+                        );
+                    } else if sig.topic0 == proto_sol::Cancelled::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::Cancelled::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        self.record_timelock_event(
+                            log.address,
+                            ev.id,
+                            TimelockStage::Cancelled,
+                            frame.header.timestamp,
+                            Address::ZERO,
+                            [0u8; 4],
+                            block_number,
+                            block_hash,
+                            log.tx_hash,
+                            log.tx_index,
+                            &mut outcome,
+                        );
+                    } else if sig.topic0 == proto_sol::MinDelayChange::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::MinDelayChange::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        let new_delay = u64::try_from(ev.newDuration).unwrap_or(0);
+                        self.record_timelock_event(
+                            log.address,
+                            log.tx_hash,
+                            TimelockStage::MinDelayChanged,
+                            new_delay,
+                            log.address,
+                            [0u8; 4],
+                            block_number,
+                            block_hash,
+                            log.tx_hash,
+                            log.tx_index,
+                            &mut outcome,
+                        );
+                    } else if sig.topic0 == proto_sol::QueueTransaction::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::QueueTransaction::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        let eta = u64::try_from(ev.eta).unwrap_or(frame.header.timestamp);
+                        let selector = extract_selector_4(ev.data.as_ref());
+                        self.record_timelock_event(
+                            log.address,
+                            ev.txHash,
+                            TimelockStage::Queued,
+                            eta,
+                            ev.target,
+                            selector,
+                            block_number,
+                            block_hash,
+                            log.tx_hash,
+                            log.tx_index,
+                            &mut outcome,
+                        );
+                    } else if sig.topic0 == proto_sol::ExecuteTransaction::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::ExecuteTransaction::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        let eta = u64::try_from(ev.eta).unwrap_or(frame.header.timestamp);
+                        let selector = extract_selector_4(ev.data.as_ref());
+                        self.record_timelock_event(
+                            log.address,
+                            ev.txHash,
+                            TimelockStage::Executed,
+                            eta,
+                            ev.target,
+                            selector,
+                            block_number,
+                            block_hash,
+                            log.tx_hash,
+                            log.tx_index,
+                            &mut outcome,
+                        );
+                    } else if sig.topic0 == proto_sol::CancelTransaction::SIGNATURE_HASH
+                        && let Ok(ev) = proto_sol::CancelTransaction::decode_raw_log(
+                            log.topics.iter().copied(),
+                            log.data.as_ref(),
+                        )
+                    {
+                        let eta = u64::try_from(ev.eta).unwrap_or(frame.header.timestamp);
+                        let selector = extract_selector_4(ev.data.as_ref());
+                        self.record_timelock_event(
+                            log.address,
+                            ev.txHash,
+                            TimelockStage::Cancelled,
+                            eta,
+                            ev.target,
+                            selector,
+                            block_number,
+                            block_hash,
+                            log.tx_hash,
+                            log.tx_index,
+                            &mut outcome,
+                        );
+                    } else if sig.topic0 == proto_sol::Paused::SIGNATURE_HASH {
+                        outcome.risk_signals.push(ProtocolRiskSignal {
+                            chain_id,
+                            block_number,
+                            block_hash,
+                            tx_hash: B256Bytes::from(log.tx_hash),
+                            tx_index: log.tx_index,
+                            severity: RiskSeverity::Critical,
+                            kind: ProtocolRiskKind::ProtocolPausedOrCapChanged {
+                                protocol_id: ProtocolId::AaveV3.as_u8(),
+                                target: AddressBytes::from(log.address),
+                                pause_mask: LENDING_FLAG_PAUSED,
+                                new_supply_cap: None,
+                                new_borrow_cap: None,
+                            },
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        outcome
+    }
+
+    /// Reverses one [`ProtocolBlockUndo`] record bit-for-bit during `ChainReverted` / `ChainReorged`.
+    pub fn apply_undo(&mut self, undo: &ProtocolBlockUndo) {
+        for (key, prev) in undo.lending_diffs.iter().rev() {
+            match prev {
+                Some(old) => {
+                    self.lending_markets.insert(key.to_b256(), *old);
+                }
+                None => {
+                    self.lending_markets.remove(&key.to_b256());
+                }
+            }
+        }
+        for (addr, prev) in undo.vault_diffs.iter().rev() {
+            match prev {
+                Some(old) => {
+                    self.vaults.insert(addr.to_address(), *old);
+                }
+                None => {
+                    self.vaults.remove(&addr.to_address());
+                }
+            }
+        }
+        for (addr, prev) in undo.gauge_diffs.iter().rev() {
+            match prev {
+                Some(old) => {
+                    self.staking_gauges.insert(addr.to_address(), *old);
+                }
+                None => {
+                    self.staking_gauges.remove(&addr.to_address());
+                }
+            }
+        }
+        for (key, prev) in undo.oracle_diffs.iter().rev() {
+            match prev {
+                Some(old) => {
+                    self.oracles.insert(key.to_b256(), *old);
+                }
+                None => {
+                    self.oracles.remove(&key.to_b256());
+                }
+            }
+        }
+        for (key, prev) in undo.timelock_diffs.iter().rev() {
+            match prev {
+                Some(old) => {
+                    self.timelock_ops.insert(key.to_b256(), *old);
+                }
+                None => {
+                    self.timelock_ops.remove(&key.to_b256());
+                }
+            }
+        }
+        self.block_number = undo.prev_block_number;
+        self.block_hash = undo.prev_block_hash;
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal oracle update helper checking deviation, staleness, and circuit breaker"
+    )]
+    fn apply_oracle_update(
+        &mut self,
+        oracle_kind: u8,
+        contract: Address,
+        feed_id: Option<B256>,
+        new_answer: I256,
+        confidence_bps: u16,
+        updated_at_secs: u64,
+        block_timestamp: u64,
+        block_number: u64,
+        block_hash: B256Bytes,
+        tx_hash: B256,
+        tx_index: u32,
+        outcome: &mut ProtocolBlockOutcome,
+    ) {
+        let key = oracle_key(contract, feed_id);
+        let prev = self.oracles.get(&key).copied();
+        let decimals = prev.map_or(8, |o| o.decimals);
+        let heartbeat_secs = prev.map_or(self.thresholds.default_oracle_heartbeat_secs, |o| {
+            o.heartbeat_secs
+        });
+        let min_answer = prev.map_or(I256::MIN, |o| o.min_answer.to_i256());
+        let max_answer = prev.map_or(I256::MAX, |o| o.max_answer.to_i256());
+
+        let next = OracleFeedState {
+            oracle_kind,
+            contract: AddressBytes::from(contract),
+            feed_id: feed_id.map(B256Bytes::from),
+            answer: I256Bytes::from(new_answer),
+            decimals,
+            confidence_bps,
+            updated_at_secs,
+            heartbeat_secs,
+            min_answer: I256Bytes::from(min_answer),
+            max_answer: I256Bytes::from(max_answer),
+        };
+        self.oracles.insert(key, next);
+        outcome.undo.oracle_diffs.push((B256Bytes::from(key), prev));
+
+        let old_e18 = prev.map_or(U256::ZERO, |o| {
+            normalize_oracle_answer_e18(o.answer.to_i256(), o.decimals)
+        });
+        let new_e18 = normalize_oracle_answer_e18(new_answer, decimals);
+        let deviation_bps = if prev.is_some() && !old_e18.is_zero() {
+            compute_deviation_bps_u256(old_e18, new_e18)
+        } else {
+            0
+        };
+        let stale_secs = block_timestamp.saturating_sub(updated_at_secs);
+        let circuit_breaker_hit = (min_answer != I256::MIN && new_answer <= min_answer)
+            || (max_answer != I256::MAX && new_answer >= max_answer)
+            || new_answer <= I256::ZERO;
+
+        if deviation_bps > self.thresholds.oracle_jump_alert_bps
+            || (heartbeat_secs > 0 && stale_secs > heartbeat_secs)
+            || circuit_breaker_hit
+        {
+            outcome.risk_signals.push(ProtocolRiskSignal {
+                chain_id: self.chain.chain_id().0,
+                block_number,
+                block_hash,
+                tx_hash: B256Bytes::from(tx_hash),
+                tx_index,
+                severity: RiskSeverity::Critical,
+                kind: ProtocolRiskKind::OracleAnomaly {
+                    oracle: AddressBytes::from(contract),
+                    feed_id: feed_id.map(B256Bytes::from),
+                    old_answer_e18: U256Bytes::from(old_e18),
+                    new_answer_e18: U256Bytes::from(new_e18),
+                    deviation_bps,
+                    stale_secs,
+                },
+            });
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal timelock helper storing operation and emitting GovernanceTimelockEvent"
+    )]
+    fn record_timelock_event(
+        &mut self,
+        timelock: Address,
+        op_id: B256,
+        stage: TimelockStage,
+        eta_unix_secs: u64,
+        target: Address,
+        selector: [u8; 4],
+        block_number: u64,
+        block_hash: B256Bytes,
+        tx_hash: B256,
+        tx_index: u32,
+        outcome: &mut ProtocolBlockOutcome,
+    ) {
+        let key = timelock_key(timelock, op_id);
+        let prev = self.timelock_ops.get(&key).copied();
+        let op = TimelockOperationState {
+            timelock: AddressBytes::from(timelock),
+            op_id: B256Bytes::from(op_id),
+            stage,
+            eta_unix_secs,
+            target: AddressBytes::from(target),
+            selector,
+            observed_block: block_number,
+        };
+        self.timelock_ops.insert(key, op);
+        outcome
+            .undo
+            .timelock_diffs
+            .push((B256Bytes::from(key), prev));
+
+        let severity = match stage {
+            TimelockStage::Queued | TimelockStage::Executed | TimelockStage::MinDelayChanged => {
+                RiskSeverity::High
+            }
+            TimelockStage::Cancelled => RiskSeverity::Info,
+        };
+        outcome.risk_signals.push(ProtocolRiskSignal {
+            chain_id: self.chain.chain_id().0,
+            block_number,
+            block_hash,
+            tx_hash: B256Bytes::from(tx_hash),
+            tx_index,
+            severity,
+            kind: ProtocolRiskKind::GovernanceTimelockEvent {
+                timelock: AddressBytes::from(timelock),
+                op_id: B256Bytes::from(op_id),
+                stage,
+                eta_unix_secs,
+                target: AddressBytes::from(target),
+                selector,
+            },
+        });
+    }
+}
+
+/// Computes exact integer vault share price (`floor(total_assets * 1e18 / total_supply)`),
+/// returning `1e18` when `total_supply == 0`.
+#[must_use]
+pub fn compute_share_price_wad(total_assets: U256, total_supply: U256) -> U256 {
+    if total_supply.is_zero() {
+        return U256::from(WAD_SCALE);
+    }
+    total_assets
+        .saturating_mul(U256::from(WAD_SCALE))
+        .checked_div(total_supply)
+        .unwrap_or(U256::ZERO)
+}
+
+/// Computes `|new - old| * 10_000 / old` in exact integer basis points.
+#[must_use]
+pub fn compute_deviation_bps_u256(old: U256, new: U256) -> u32 {
+    if old.is_zero() {
+        return 0;
+    }
+    let diff = if new >= old {
+        new.saturating_sub(old)
+    } else {
+        old.saturating_sub(new)
+    };
+    let bps = diff
+        .saturating_mul(U256::from(BPS_DENOMINATOR))
+        .checked_div(old)
+        .unwrap_or(U256::ZERO);
+    u32::try_from(bps).unwrap_or(u32::MAX)
+}
+
+fn normalize_oracle_answer_e18(answer: I256, decimals: u8) -> U256 {
+    if answer <= I256::ZERO {
+        return U256::ZERO;
+    }
+    let raw = answer.unsigned_abs();
+    match decimals.cmp(&18) {
+        core::cmp::Ordering::Less => {
+            let shift = u32::from(18u8.saturating_sub(decimals));
+            let factor = U256::from(10u64).saturating_pow(U256::from(shift));
+            raw.saturating_mul(factor)
+        }
+        core::cmp::Ordering::Greater => {
+            let shift = u32::from(decimals.saturating_sub(18));
+            let factor = U256::from(10u64).saturating_pow(U256::from(shift));
+            raw.checked_div(factor).unwrap_or(U256::ZERO)
+        }
+        core::cmp::Ordering::Equal => raw,
+    }
+}
+
+fn extract_selector_4(data: &[u8]) -> [u8; 4] {
+    data.get(0..4)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .unwrap_or([0u8; 4])
+}
+
+fn lending_key(market: Address, market_id: Option<B256>, asset: Address) -> B256 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hpm.exex.proto.lending.v1");
+    hasher.update(market.as_slice());
+    if let Some(id) = market_id {
+        hasher.update(&[1u8]);
+        hasher.update(id.as_slice());
+    } else {
+        hasher.update(&[0u8]);
+    }
+    hasher.update(asset.as_slice());
+    B256::new(*hasher.finalize().as_bytes())
+}
+
+fn oracle_key(contract: Address, feed_id: Option<B256>) -> B256 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hpm.exex.proto.oracle.v1");
+    hasher.update(contract.as_slice());
+    if let Some(id) = feed_id {
+        hasher.update(&[1u8]);
+        hasher.update(id.as_slice());
+    } else {
+        hasher.update(&[0u8]);
+    }
+    B256::new(*hasher.finalize().as_bytes())
+}
+
+fn timelock_key(timelock: Address, op_id: B256) -> B256 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hpm.exex.proto.timelock.v1");
+    hasher.update(timelock.as_slice());
+    hasher.update(op_id.as_slice());
+    B256::new(*hasher.finalize().as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::{ExtractionWatchSets, ThreeChannelExtractor};
+    use alloy_primitives::LogData;
+    use hpm_domain::BlockRef;
+    use hpm_exex_core::CommittedReceiptLog;
+
+    #[test]
+    fn oracle_anomaly_and_timelock_scheduled_emit_critical_and_high_risk_signals_and_unwind() {
+        let oracle = Address::repeat_byte(0xAA);
+        let timelock = Address::repeat_byte(0xBB);
+        let mut indexer = ProtocolStateIndexer::new(Chain::Base, ProtocolRiskThresholds::default());
+        indexer.register_oracle(OracleFeedState {
+            oracle_kind: ORACLE_KIND_CHAINLINK,
+            contract: AddressBytes::from(oracle),
+            feed_id: None,
+            answer: I256Bytes::from(I256::try_from(300_000_000_000_i64).expect("i256")), // $3000 (8 dec)
+            decimals: 8,
+            confidence_bps: 0,
+            updated_at_secs: 1_793_901_600,
+            heartbeat_secs: 3_600,
+            min_answer: I256Bytes::from(I256::try_from(10_000_000_000_i64).expect("i256")),
+            max_answer: I256Bytes::from(I256::try_from(5_000_000_000_000_i64).expect("i256")),
+        });
+        let baseline = indexer.snapshot();
+
+        // 10% drop to $2700 (> 500 bps alert threshold) + Timelock CallScheduled
+        let ans_data: LogData = proto_sol::AnswerUpdated {
+            current: I256::try_from(270_000_000_000_i64).expect("i256"),
+            roundId: U256::from(100u64),
+            updatedAt: U256::from(1_793_901_700u64),
+        }
+        .encode_log_data();
+        let tl_data: LogData = proto_sol::CallScheduled {
+            id: B256::repeat_byte(0x99),
+            index: U256::ZERO,
+            target: Address::repeat_byte(0xCC),
+            value: U256::ZERO,
+            data: alloy_primitives::Bytes::from_static(&[0x36, 0x59, 0xcf, 0xe6]),
+            predecessor: B256::ZERO,
+            delay: U256::from(86_400u64),
+        }
+        .encode_log_data();
+
+        let frame = CanonicalBlockFrame {
+            header: BlockRef {
+                chain: Chain::Base,
+                number: 10,
+                hash: B256::repeat_byte(0x10),
+                parent_hash: B256::repeat_byte(0x09),
+                state_root: B256::repeat_byte(0x20),
+                timestamp: 1_793_901_700,
+            },
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: B256::ZERO,
+            timestamp_ms: None,
+            transactions: Vec::new(),
+        };
+        let diff = BundleDiffView {
+            first_block: 10,
+            receipt_logs: vec![
+                CommittedReceiptLog {
+                    block_number: 10,
+                    tx_index: 0,
+                    tx_hash: B256::repeat_byte(0x01),
+                    log_index: 0,
+                    address: oracle,
+                    topics: ans_data.topics().iter().copied().collect(),
+                    data: ans_data.data,
+                },
+                CommittedReceiptLog {
+                    block_number: 10,
+                    tx_index: 1,
+                    tx_hash: B256::repeat_byte(0x02),
+                    log_index: 1,
+                    address: timelock,
+                    topics: tl_data.topics().iter().copied().collect(),
+                    data: tl_data.data,
+                },
+            ],
+            ..BundleDiffView::default()
+        };
+
+        let mut watch = ExtractionWatchSets::for_chain(Chain::Base);
+        watch.watched_oracles.insert(oracle);
+        watch.watched_protocols_and_proxies.insert(timelock);
+        let extracted = ThreeChannelExtractor::new(Chain::Base)
+            .extract_block(&frame, &diff, &watch, None)
+            .expect("extract");
+
+        let out = indexer.process_block(&frame, &diff, &extracted);
+        assert_eq!(out.risk_signals.len(), 2);
+        assert!(out.risk_signals.iter().any(|s| matches!(
+            s.kind,
+            ProtocolRiskKind::OracleAnomaly {
+                deviation_bps: 1_000,
+                ..
+            }
+        )));
+        assert!(out.risk_signals.iter().any(|s| matches!(
+            s.kind,
+            ProtocolRiskKind::GovernanceTimelockEvent {
+                stage: TimelockStage::Queued,
+                selector: [0x36, 0x59, 0xcf, 0xe6],
+                ..
+            }
+        )));
+
+        // Reorg unwind restores exact bit-for-bit baseline snapshot!
+        indexer.apply_undo(&out.undo);
+        assert_eq!(indexer.snapshot(), baseline);
+    }
+}

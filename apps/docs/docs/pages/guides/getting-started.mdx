@@ -55,7 +55,7 @@ target/debug/hpm protocols --verify
 
 ### 3. Plan a strategy
 
-`hpm plan` compiles the strategy and prints the flow graph of actions it would run.
+`hpm plan` compiles the strategy and prints the flow graph of actions it would run. See [Real-world strategy examples](/guides/hcl#real-world-strategy-examples) for the full progression across Base, Ethereum Mainnet, Arbitrum One, and Optimism.
 
 ```bash
 target/debug/hpm --color never plan examples/03-base-stablecoin-portfolio.hcl \
@@ -64,17 +64,27 @@ target/debug/hpm --color never plan examples/03-base-stablecoin-portfolio.hcl \
 
 ### 4. Simulate and export unsigned transactions
 
-This step needs an RPC endpoint, such as a local Anvil node or an eRPC endpoint, and a strategy with concrete ABI `call` blocks. The bundled examples have none, so `strategy.hcl` stands for your own file (see [Custom Protocols](/guides/custom-protocol)).
+`hpm simulate` rehearses concrete ABI `call` blocks on local REVM and prints the 6-zone safety screen. Example `06` is a bundled concrete-`call` strategy built for offline local REVM simulation with zero RPC—inspect its safety screen directly without handing an offline witness digest into `hpm execute`.
 
-`hpm simulate` rehearses the plan on the local fork and prints a safety screen with the approval digest. Pass that digest to `hpm execute` to write unsigned EIP-1559 JSON that you sign elsewhere, such as on a hardware wallet.
+For live fork rehearsal and unsigned EIP-1559 export (for signing on a hardware wallet, Safe, or HSM), pass both `--rpc-url` (such as Anvil or eRPC) and a deployed `HpmPostConditionGuard` via `--guard-address` (see [Custom Protocols](/guides/custom-protocol)). Run a single interactive `hpm execute --unsigned-out` invocation: `hpm execute` performs its own fresh live-fork REVM simulation at the pinned block, displays the exact approval challenge digest for that invocation on the safety screen, and prompts you to confirm its last 6 hex characters before writing `./unsigned-bundle.json`.
 
 ```bash
-# 1. Rehearse on the local fork and review the safety screen
-target/debug/hpm simulate strategy.hcl --backend multicall3 --rpc-url http://127.0.0.1:8545
+# 1. Offline local REVM simulation only (zero RPC, no signing/export handoff)
+target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl
 
-# 2. Export unsigned EIP-1559 transactions for that approval digest
+# 2. Optional read-only live fork rehearsal against an RPC endpoint + deployed guard
+#    Export GUARD_ADDRESS="0x..." before running commands 2 and 3.
+target/debug/hpm simulate strategy.hcl \
+  --backend multicall3 \
+  --rpc-url http://127.0.0.1:8545 \
+  --guard-address "${GUARD_ADDRESS:?set deployed HpmPostConditionGuard address}"
+
+# 3. Interactive live fork simulation + unsigned EIP-1559 export in one invocation
+#    (re-simulates live on REVM and prompts for that invocation's 6-hex approval digest suffix)
 target/debug/hpm execute strategy.hcl \
-  --approve-digest 0x<64-hex-approval-digest> \
+  --backend multicall3 \
+  --rpc-url http://127.0.0.1:8545 \
+  --guard-address "${GUARD_ADDRESS:?set deployed HpmPostConditionGuard address}" \
   --unsigned-out ./unsigned-bundle.json
 ```
 

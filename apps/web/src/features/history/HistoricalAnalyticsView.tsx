@@ -1220,7 +1220,7 @@ export function HistoricalAnalyticsView({
                           y={labelY}
                           textAnchor={labelAnchor}
                           fill={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
-                          stroke="var(--sheet)"
+                          stroke="var(--paper)"
                           strokeWidth="4"
                           strokeLinejoin="round"
                           paintOrder="stroke"
@@ -1295,7 +1295,7 @@ export function HistoricalAnalyticsView({
                         {val === null ? (
                           <g pointerEvents="none">
                             <rect x={cx - 8} y={chartGeometry.chartTop - 10} width="16" height={chartGeometry.chartBottom - chartGeometry.chartTop + 10} fill="var(--well)" fillOpacity="0.5" />
-                            <circle cx={cx} cy={chartGeometry.chartBottom} r="4.5" fill="var(--sheet)" stroke={isCursor || isPinned ? "var(--glacier)" : "var(--ink-2)"} strokeWidth="1.5" />
+                            <circle cx={cx} cy={chartGeometry.chartBottom} r="4.5" fill="var(--paper)" stroke={isCursor || isPinned ? "var(--glacier)" : "var(--ink-2)"} strokeWidth="1.5" />
                             <text x={clampedLabelX} y={chartGeometry.chartBottom + 22} textAnchor="middle" fill="var(--ink-2)" fontSize="11">
                               <tspan fontFamily="var(--font-mono)">{c.dateLabel}</tspan>
                               {` · ${t(c.completeness === "unpriced" ? "fin.unpriced" : "history.unavailablePoint")}`}
@@ -1307,7 +1307,7 @@ export function HistoricalAnalyticsView({
                               cy={chartGeometry.yForVal(val)}
                               r={isPinned ? 4.5 : isCursor ? 3.5 : 2.25}
                               fill={isPinned || isCursor ? "var(--glacier)" : "var(--lagoon-ink)"}
-                              stroke={isPinned ? "var(--sheet)" : "none"}
+                              stroke={isPinned ? "var(--paper)" : "none"}
                               strokeWidth={isPinned ? 1.5 : 0}
                               pointerEvents="none"
                             />
@@ -1657,7 +1657,7 @@ export function HistoricalAnalyticsView({
                           cx={cx}
                           cy="100"
                           r="3.5"
-                          fill="var(--sheet)"
+                          fill="var(--paper)"
                           stroke="var(--ink-2)"
                           strokeWidth="1.25"
                         />

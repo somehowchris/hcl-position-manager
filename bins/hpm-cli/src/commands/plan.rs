@@ -15,43 +15,47 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, keccak256};
 use clap::Args;
 use hpm_domain::{
-    AssetId, AssetKind, Chain, DiagCode, ExecutionTarget, FileId, Known, PlanResponse,
-    RawCalldataPolicy, SourceFile,
+    AssetId, AssetKind, Chain, ExecutionTarget, FileId, Known, PlanResponse, RawCalldataPolicy,
+    SourceFile,
 };
 use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
 use hpm_hcl::{CompileMode, CompiledProgram, compile_source, render_envelope};
 use hpm_indexer::IndexerStore;
 use hpm_indexer::history::fetch_canonical_block_pricing;
 use hpm_lowering::{
-    AtomicityRequirement, BalanceFloorCheck, CallFailureMode, CallKind, CallerContextRequirement,
-    CodehashCheck, EncodedSwapBatch, LoweringCall, LoweringPolicy, LoweringRequest,
-    MAINNET_USDT_ADDRESS, PostConditionBundle, PostConditionGuardPolicy, ReturnCaptureMode,
-    SafeErc20ReturnPolicy, SwapBatchLeg, SwapBatchLowering, SwapBatchPlan, SwapOutputFloor,
-    SwapVenueEncoding, build_post_condition_guard_spec, resolve_manifest_router,
+    AtomicityRequirement, CallFailureMode, CallKind, CallerContextRequirement, LoweringCall,
+    LoweringPolicy, LoweringRequest, PostConditionGuardPolicy, ReturnCaptureMode,
+    SafeErc20ReturnPolicy,
 };
-use hpm_pool_state::{
-    HookPolicy, PoolKindTag, PoolSnapshot, SolidlyCurveKind, SubgraphFilterFlags,
+#[cfg(test)]
+use hpm_lowering::{
+    EncodedSwapBatch, MAINNET_USDT_ADDRESS, SwapBatchLeg, SwapBatchLowering, SwapBatchPlan,
+    SwapOutputFloor, SwapVenueEncoding,
 };
+use hpm_pool_state::PoolSnapshot;
+
 use hpm_routing::{
-    ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission, ProtocolMask,
-    RevmVerificationState, RouteCandidate, RouteRequest, RoutingResult, SwapLeg, TokenDemand,
-    compute_external_calldata_hash, convert_wei_fee_to_token_units_ceil,
+    ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission, RevmVerificationState,
+    RouteRequest, RoutingResult, TokenDemand, compute_external_calldata_hash,
 };
+#[cfg(test)]
+use hpm_routing::{RouteCandidate, SwapLeg, convert_wei_fee_to_token_units_ceil};
 use hpm_runtime::{
-    ExternalQuoteCompareRequest, HpmRuntime, LowerAndSimulateRequest, PlanAndRouteRequest,
-    PlanInput, RuntimeConfig, SimulationContextInput,
+    ExternalQuoteCompareRequest, HpmRuntime, PlanAndRouteRequest, PlanInput, RuntimeConfig,
+    SimulationContextInput,
 };
+#[cfg(test)]
+use hpm_sim::CallFrameKind;
 use hpm_sim::{
-    AssetBasePrice, BaseL1FeeConfig, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, CallFrameKind,
+    AssetBasePrice, BaseL1FeeConfig, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
     PostConditionEnforcement, RegistryEnforcement, SimulationBlockMode, TrackedBalanceQuery,
 };
 use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
 
 use crate::error::CliError;
 use crate::lowering_bridge::{
     CANONICAL_MULTICALL3, DEFAULT_PREVIEW_SENDER, build_simulation_mandate, current_unix_secs,
-    estimate_bundle_gas_limit, infer_primary_chain, weth_for_chain,
+    infer_primary_chain, weth_for_chain,
 };
 use crate::output::{
     EvaluatedOutputJson, JsonMode, OutputFormat, TerminalStyle, build_evaluated_outputs_json,
@@ -59,7 +63,7 @@ use crate::output::{
     write_stdout_json, write_stdout_line,
 };
 use crate::render_dag::render_plan_dag;
-use crate::rpc_bridge::connect_chain_rpc;
+use crate::rpc_bridge::{ManagedErpcClient, connect_chain_rpc};
 use crate::workspace::{
     WorkspaceRegistries, parse_async_strategy_arg, parse_backend_arg, parse_var_bindings,
     resolve_base_currency,
@@ -73,6 +77,9 @@ pub struct PlanArgs {
     /// Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`).
     #[arg(long)]
     pub backend: Option<String>,
+    /// Backend deployment and route validation options.
+    #[command(flatten)]
+    pub execution: crate::lowering_bridge::ExecutionOptions,
     /// Optional cross-chain async strategy override (`parallel_pre_async` or `sequential_source_first`).
     #[arg(long)]
     pub async_mode: Option<String>,
@@ -98,7 +105,7 @@ pub struct PlanArgs {
     /// Exact raw integer swap input amount for `--compare-1inch` / convex routing quote.
     #[arg(long)]
     pub swap_amount: Option<String>,
-    /// Optional explicit RPC URL used for live REVM verification of `--compare-1inch`.
+    /// Optional explicit RPC URL for pinned swap hydration and live REVM verification.
     #[arg(long)]
     pub rpc_url: Option<String>,
     /// Deployed `HpmPostConditionGuard` contract address verified onchain for `--compare-1inch`.
@@ -270,22 +277,96 @@ pub async fn run(
 
     let route_request =
         build_optional_route_request(args, chain, base.asset_id, active_snapshot.as_deref())?;
-
     let mut planned = runtime.plan_and_route(PlanAndRouteRequest {
-        input: PlanInput::Compiled {
-            program: &program,
-            default_target: Some(target),
-            default_sender: sender,
-            default_executor: CANONICAL_MULTICALL3,
+        input: if args.backend.is_some() {
+            let executor = if target == ExecutionTarget::RawCalldata {
+                sender
+            } else {
+                args.execution.executor.unwrap_or(CANONICAL_MULTICALL3)
+            };
+            PlanInput::for_backend(&program, target, sender, executor)?
+        } else {
+            PlanInput::Compiled {
+                program: &program,
+                default_target: Some(target),
+                default_sender: sender,
+                default_executor: args.execution.executor.unwrap_or(CANONICAL_MULTICALL3),
+            }
         },
         planner_config: None,
-        initial_diagnostics: Vec::new(),
-        route_request: route_request.as_ref(),
-        pool_snapshot: active_snapshot.as_ref().map(Arc::clone),
+        initial_diagnostics: outcome.diagnostics.diagnostics,
+        route_request: None,
+        pool_snapshot: None,
     })?;
-
-    // Strictly opt-in external quote comparison (`INV-CLI-05`):
-    // ZERO HTTP calls unless `--compare-1inch` is explicitly set, and ALWAYS locally REVM-simulated!
+    let mut routed_bundles = planned
+        .plan
+        .response
+        .dag
+        .atomic_bundles
+        .iter()
+        .filter(|bundle| {
+            hpm_runtime::compiled_bundle_swaps(&program, bundle)
+                .next()
+                .is_some()
+        });
+    let routed_bundle = routed_bundles.next();
+    if route_request.is_none()
+        && (args.rpc_url.is_some() || active_snapshot.is_some())
+        && (routed_bundles.next().is_some() || routed_bundle.is_some_and(|bundle| bundle.wave != 0))
+    {
+        return Err(CliError::policy_blocked(
+            "live route validation requires one Wave 0 routed bundle with settled dependencies",
+        ));
+    }
+    let managed_rpc = if route_request.is_some()
+        || (routed_bundle.is_some() && (args.rpc_url.is_some() || active_snapshot.is_some()))
+    {
+        let managed = connect_chain_rpc(chain, args.rpc_url.as_deref(), erpc_base_url).await?;
+        runtime = runtime.with_erpc(managed.client());
+        Some(managed)
+    } else {
+        None
+    };
+    let validated = if let Some(managed) = &managed_rpc {
+        let snapshot = active_snapshot.as_ref().map(Arc::clone);
+        let erpc = managed.client();
+        let header = if let Some(snapshot) = &snapshot {
+            erpc.fetch_block_by_hash(chain, snapshot.header.block_hash.to_b256())
+                .await?
+        } else {
+            erpc.fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+                .await?
+        };
+        let result = Box::pin(validate_plan_routes(ValidatePlanRoutes {
+            args,
+            program: &program,
+            runtime: &runtime,
+            header,
+            erpc: &erpc,
+            snapshot,
+            route: route_request,
+            bundle: routed_bundle,
+            target,
+            sender,
+            base_currency: base.asset_id,
+            base_decimals: base.decimals,
+            plan_id: planned.plan.response.plan_id,
+        }))
+        .await?;
+        if result.winner.is_none()
+            && (result.cow_netting.is_empty() || !result.routing.trades.is_empty())
+        {
+            return Err(CliError::policy_blocked(format!(
+                "all routed finalists failed validation: {:?}",
+                result.validations
+            )));
+        }
+        planned.route = result.legacy_route();
+        Some(result)
+    } else {
+        None
+    };
+    // External quote HTTP requests are opt-in and always verified locally with REVM.
     let external_comparison = if args.compare_1inch {
         let cmp = run_opt_in_one_inch_revm_compare(OneInchCompareCtx {
             args,
@@ -296,11 +377,11 @@ pub async fn run(
             sender,
             base_currency: base.asset_id,
             base_decimals: base.decimals,
-            snapshot: active_snapshot.as_deref(),
-            local_route: planned.route.as_mut(),
+            snapshot: validated.as_ref().map(|v| v.snapshot.as_ref()),
+            local_route: planned.route.as_ref(),
             program_id: planned.plan.program_id,
             plan_id: planned.plan.response.plan_id,
-            erpc_base_url,
+            rpc: managed_rpc.as_ref(),
         })
         .await?;
         Some(cmp)
@@ -387,39 +468,158 @@ fn build_optional_route_request(
     let amount_in = U256::from_str(raw_amt.trim())
         .map_err(|_| CliError::usage(format!("invalid --swap-amount integer '{raw_amt}'")))?;
 
-    let mut demands = SmallVec::new();
-    demands.push(TokenDemand::simple(
+    let demand = TokenDemand::simple(
         AssetId::erc20(chain, token_in),
         AssetId::erc20(chain, token_out),
         amount_in,
         U256::ZERO,
-    ));
+    );
+    let block = snap
+        .header
+        .to_block_ref()
+        .map_err(|error| CliError::rpc_or_index(error.to_string()))?;
+    let mut request = RouteRequest::single_swap(block, demand, base_currency, 0);
+    request.max_slippage_bps = 100;
+    Ok(Some(request))
+}
 
-    Ok(Some(RouteRequest {
-        chain_id: chain.chain_id(),
-        snapshot_block: hpm_domain::BlockRef {
-            chain,
-            number: snap.header.block_number,
-            hash: snap.header.block_hash.to_b256(),
-            parent_hash: snap.header.parent_hash.to_b256(),
-            state_root: B256::ZERO,
-            timestamp: snap.header.timestamp,
+struct ValidatePlanRoutes<'a> {
+    args: &'a PlanArgs,
+    program: &'a CompiledProgram,
+    runtime: &'a HpmRuntime,
+    header: hpm_rpc::SnapshotHeader,
+    erpc: &'a hpm_rpc::ErpcClient,
+    snapshot: Option<Arc<PoolSnapshot>>,
+    route: Option<RouteRequest>,
+    bundle: Option<&'a hpm_domain::AtomicBundle>,
+    target: ExecutionTarget,
+    sender: Address,
+    base_currency: AssetId,
+    base_decimals: u8,
+    plan_id: hpm_domain::PlanId,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "initializes pinned execution and routing metadata"
+)]
+async fn validate_plan_routes(
+    ctx: ValidatePlanRoutes<'_>,
+) -> Result<hpm_runtime::RouteValidationOutput, CliError> {
+    let chain = ctx.header.chain;
+    let executor = ctx.args.execution.executor.unwrap_or(ctx.sender);
+    let guard = ctx
+        .args
+        .guard_address
+        .as_deref()
+        .map(|address| {
+            Address::from_str(address).map_err(|_| CliError::usage("invalid --guard-address"))
+        })
+        .transpose()?;
+    let mandate = build_simulation_mandate(chain, ctx.program)?;
+    let translated = if ctx.route.is_none() {
+        ctx.bundle
+            .map(|bundle| crate::lowering_bridge::translate_compiled_calls(ctx.program, bundle))
+            .transpose()?
+    } else {
+        None
+    };
+    let (calls, native_value) = translated.map_or_else(
+        || (Vec::new(), U256::ZERO),
+        |bundle| (bundle.calls, bundle.total_native_value),
+    );
+    let lowering = LoweringRequest {
+        bundle_id: ctx.bundle.map_or(0, |bundle| bundle.bundle_id),
+        program_id: ctx.program.program_id,
+        wave: ctx.bundle.map_or(0, |bundle| bundle.wave),
+        required_boundaries: ctx
+            .bundle
+            .into_iter()
+            .flat_map(|bundle| bundle.required_boundaries.iter().copied())
+            .collect(),
+        chain,
+        target: ctx.target,
+        sender: ctx.sender,
+        executor,
+        target_address: executor,
+        native_value,
+        nonce: ctx
+            .erpc
+            .get_transaction_count_pinned(&ctx.header, ctx.sender)
+            .await?,
+        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: 0,
+        gas_limit: 2_000_000,
+        block_ref: ctx.header.to_block_ref(),
+        verified_codehashes: BTreeMap::new(),
+        verified_impl_codehashes: BTreeMap::new(),
+        sealed_code_pins: Vec::new(),
+        mandate_hash: mandate.canonical_hash(),
+        expires_at_unix_secs: ctx.header.timestamp.saturating_add(600),
+        atomicity: AtomicityRequirement::AtomicSingleTx,
+        calls,
+        post_condition_guard: None,
+        makina: ctx.args.execution.load_makina_context()?,
+    };
+    let simulation = SimulationContextInput {
+        plan_id: ctx.plan_id,
+        header: ctx.header,
+        block_mode: SimulationBlockMode::HypotheticalChildBlock {
+            next_block_number: ctx.header.block_number.saturating_add(1),
+            next_timestamp: ctx.header.timestamp.saturating_add(12),
+            next_base_fee: None,
         },
-        demands,
-        base_currency,
-        max_hops: 3,
-        max_splits: 4,
-        max_slippage_bps: 100,
-        gas_price_wei: 1_000_000_000,
-        l1_base_fee_wei: None,
-        exclude_protocols: ProtocolMask::NONE,
-        budget: hpm_routing::SolveBudget::WallClock { ms: 500 },
-        top_m_candidates: 3,
-        filter_flags: SubgraphFilterFlags::DEFAULT_ROUTING,
-        netting: hpm_routing::NettingMode::RouterCow,
-        allowed_pools: None,
-        path_families: hpm_routing::PathFamilies::Mixed,
-    }))
+        beneficiary: Address::ZERO,
+        prevrandao: ctx
+            .header
+            .prevrandao
+            .unwrap_or_else(|| B256::repeat_byte(0x42)),
+        base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
+        mandate,
+        base_currency: Some(ctx.base_currency),
+        postcondition_enforcement: None,
+        registry_enforcement: None,
+        contract_checks: Vec::new(),
+        tracked_balances: Vec::new(),
+        tracked_allowances: Vec::new(),
+        allowed_spenders: BTreeSet::new(),
+        allowed_recipients: BTreeSet::new(),
+        managed_accounts: BTreeSet::new(),
+        void_return_erc20_allowlist: hpm_sim::default_void_return_erc20_allowlist(chain),
+        expected_safe_module: None,
+        asset_prices: fetch_pinned_block_asset_prices(
+            ctx.erpc,
+            ctx.runtime.registry(),
+            ctx.header,
+            ctx.base_currency,
+            ctx.base_decimals,
+        )
+        .await,
+        realizable_unwind_override_base: None,
+        health_readings: Vec::new(),
+        health_probes: Vec::new(),
+        expected_outputs: Vec::new(),
+        max_call_frames: None,
+    };
+    Ok(ctx
+        .runtime
+        .validate_live_routes(hpm_runtime::LiveRouteRequest {
+            program: ctx.program,
+            bundle: ctx.bundle,
+            route: ctx.route,
+            snapshot: ctx.snapshot,
+            rpc: ctx.erpc,
+            backend: ctx.runtime.build_live_fork_db(ctx.header)?,
+            lowering: &lowering,
+            holder: ctx.sender,
+            vm: guard.map(|guard| hpm_lowering::SwapVmConfig {
+                guard,
+                delta_math: ctx.args.execution.delta_math,
+            }),
+            simulation: &simulation,
+            limit: ctx.args.execution.finalist_limit()?,
+        })
+        .await?)
 }
 
 struct OneInchCompareCtx<'a> {
@@ -432,10 +632,10 @@ struct OneInchCompareCtx<'a> {
     base_currency: AssetId,
     base_decimals: u8,
     snapshot: Option<&'a PoolSnapshot>,
-    local_route: Option<&'a mut RoutingResult>,
+    local_route: Option<&'a RoutingResult>,
     program_id: hpm_domain::ProgramId,
     plan_id: hpm_domain::PlanId,
-    erpc_base_url: &'a str,
+    rpc: Option<&'a ManagedErpcClient>,
 }
 
 #[expect(
@@ -464,9 +664,14 @@ async fn run_opt_in_one_inch_revm_compare(
             "--compare-1inch requires an active PoolSnapshot in IndexerStore (`hpm index`) to pin snapshot_block_hash for local REVM verification",
         ));
     };
-    let Some(local_cand): Option<&mut RouteCandidate> =
-        ctx.local_route.and_then(|r| r.finalists.first_mut())
-    else {
+    let Some(local_cand) = ctx.local_route.and_then(|r| {
+        r.finalists.iter().find(|candidate| {
+            matches!(
+                candidate.revm_verified,
+                RevmVerificationState::Verified { .. }
+            )
+        })
+    }) else {
         return Err(CliError::usage(
             "--compare-1inch requires a local convex route candidate for apples-to-apples Stage-5 REVM comparison",
         ));
@@ -576,7 +781,9 @@ async fn run_opt_in_one_inch_revm_compare(
 
     // Pin live EIP-1898 REVM fork DB at the exact `snapshot_block_hash` and simulate via
     // `HpmRuntime::simulate_and_compare_external_quote` (NEVER trusting offchain quote!).
-    let managed = connect_chain_rpc(chain, args.rpc_url.as_deref(), ctx.erpc_base_url).await?;
+    let managed = ctx
+        .rpc
+        .ok_or_else(|| CliError::rpc_or_index("no RPC client for pinned swap verification"))?;
     let erpc = managed.client();
     let header = erpc
         .fetch_snapshot_header(chain, BlockNumberOrTag::Number(snap.header.block_number))
@@ -604,6 +811,7 @@ async fn run_opt_in_one_inch_revm_compare(
         AssetKind::Erc20(_) => U256::ZERO,
     };
     let expires_at = header.timestamp.saturating_add(600);
+    let gas_quote = erpc.fetch_pinned_gas_quote(&header).await?;
     let mut verified_codehashes = BTreeMap::new();
     verified_codehashes.insert(router_target, router_codehash);
 
@@ -628,38 +836,6 @@ async fn run_opt_in_one_inch_revm_compare(
     )
     .await;
 
-    // Stage-5 REVM verification of the local candidate at the exact pinned snapshot block BEFORE
-    // comparing against the external 1inch quote (zero fabricated `Verified` status!).
-    if matches!(
-        local_cand.revm_verified,
-        RevmVerificationState::PendingSimulation
-    ) {
-        let local_mandate = build_simulation_mandate(chain, ctx.program)?;
-        verify_local_candidate_at_pinned_block(LocalVerifyCtx {
-            program_id: ctx.program_id,
-            plan_id: ctx.plan_id,
-            chain,
-            sender,
-            nonce,
-            base_currency,
-            token_in,
-            token_out,
-            amount_in,
-            guard_address,
-            guard_codehash,
-            header,
-            expires_at,
-            mandate: local_mandate,
-            snapshot: snap,
-            contracts: ctx.contracts.as_ref(),
-            erpc: erpc.as_ref(),
-            live_rt: &live_rt,
-            asset_prices: &asset_prices,
-            local_cand,
-        })
-        .await?;
-    }
-
     // Lower external 1inch swap quote as a single raw-calldata EOA transaction (`ExecutionTarget::RawCalldata`)
     // because `Multicall3` forbids opaque `raw_calldata_override` (`E5005`), while preserving
     // strict `RegistryEnforcement::RequireManifestForCertification` and onchain guard verification above.
@@ -675,8 +851,11 @@ async fn run_opt_in_one_inch_revm_compare(
         target_address: router_target,
         native_value,
         nonce,
-        max_fee_per_gas: header.base_fee_per_gas.saturating_mul(2).max(2_000_000_000),
-        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: gas_quote
+            .base_fee_wei
+            .saturating_mul(2)
+            .saturating_add(gas_quote.priority_fee_wei),
+        max_priority_fee_per_gas: gas_quote.priority_fee_wei,
         gas_limit: quote.tx.gas.max(500_000),
         block_ref: header.to_block_ref(),
         verified_codehashes,
@@ -782,7 +961,6 @@ async fn run_opt_in_one_inch_revm_compare(
             })?;
 
     // Keep loopback relay alive until REVM 43 has completed all fork reads.
-    drop(managed);
 
     Ok(compared.comparison)
 }
@@ -849,36 +1027,7 @@ async fn fetch_pinned_block_asset_prices(
     prices
 }
 
-struct LocalVerifyCtx<'a> {
-    program_id: hpm_domain::ProgramId,
-    plan_id: hpm_domain::PlanId,
-    chain: Chain,
-    sender: Address,
-    nonce: u64,
-    base_currency: AssetId,
-    token_in: AssetId,
-    token_out: AssetId,
-    amount_in: U256,
-    guard_address: Address,
-    guard_codehash: B256,
-    header: hpm_rpc::SnapshotHeader,
-    expires_at: u64,
-    mandate: hpm_domain::RiskMandate,
-    snapshot: &'a PoolSnapshot,
-    contracts: &'a hpm_registry::ContractRegistry,
-    erpc: &'a hpm_rpc::ErpcClient,
-    live_rt: &'a HpmRuntime,
-    asset_prices: &'a BTreeMap<AssetId, AssetBasePrice>,
-    local_cand: &'a mut RouteCandidate,
-}
-
-const fn asset_contract_addr(asset: AssetId) -> Option<Address> {
-    match asset.kind {
-        AssetKind::Erc20(addr) => Some(addr),
-        AssetKind::Native => None,
-    }
-}
-
+#[cfg(test)]
 fn validate_local_candidate_plan_parity(
     local_cand: &RouteCandidate,
     snapshot: &PoolSnapshot,
@@ -929,351 +1078,7 @@ fn validate_local_candidate_plan_parity(
     Ok(())
 }
 
-fn resolve_solidly_v2_venue(
-    leg: &SwapLeg,
-    row: usize,
-    snapshot: &PoolSnapshot,
-    contracts: &hpm_registry::ContractRegistry,
-    chain: Chain,
-) -> Result<SwapVenueEncoding, CliError> {
-    let (router_abi, factory_abi) = match chain {
-        Chain::Optimism => (
-            "abis/velodrome/Router.json",
-            "abis/velodrome/PoolFactory.json",
-        ),
-        _ => (
-            "abis/aerodrome/Router.json",
-            "abis/aerodrome/PoolFactory.json",
-        ),
-    };
-    let router = resolve_manifest_router(contracts, chain, router_abi).ok_or_else(|| {
-        CliError::policy_blocked(format!(
-            "INV-CLI-05: AeroV2/Solidly leg for pool {:#x} on {chain} has no manifest-verified router ({router_abi})",
-            leg.pool_address
-        ))
-    })?;
-    let factory = resolve_manifest_router(contracts, chain, factory_abi).ok_or_else(|| {
-        CliError::policy_blocked(format!(
-            "INV-CLI-05: AeroV2/Solidly leg for pool {:#x} on {chain} has no manifest-verified factory ({factory_abi})",
-            leg.pool_address
-        ))
-    })?;
-    let curve = snapshot
-        .aero_v2
-        .curve_kind
-        .get(row)
-        .copied()
-        .ok_or_else(|| {
-            CliError::policy_blocked(format!(
-                "INV-CLI-05: AeroV2 pool {:#x} missing curve_kind row {row} in pinned PoolSnapshot",
-                leg.pool_address
-            ))
-        })?;
-    Ok(SwapVenueEncoding::AeroV2 {
-        router,
-        factory,
-        stable: curve == SolidlyCurveKind::Stable,
-    })
-}
-
-fn resolve_univ4_venue(
-    leg: &SwapLeg,
-    row: usize,
-    snapshot: &PoolSnapshot,
-    contracts: &hpm_registry::ContractRegistry,
-    chain: Chain,
-) -> Result<SwapVenueEncoding, CliError> {
-    let universal_router =
-        resolve_manifest_router(contracts, chain, "abis/uniswap/UniversalRouter.json").ok_or_else(
-            || {
-                CliError::policy_blocked(format!(
-                    "INV-CLI-05: UniV4 leg for pool {:#x} on {chain} has no manifest-verified UniversalRouter",
-                    leg.pool_address
-                ))
-            },
-        )?;
-    let hook_policy = snapshot
-        .uni_v4
-        .hook_policy
-        .get(row)
-        .copied()
-        .unwrap_or(HookPolicy::Denied);
-    if matches!(hook_policy, HookPolicy::Denied) {
-        return Err(CliError::policy_blocked(format!(
-            "INV-CLI-05: UniV4 pool {:#x} has HookPolicy::Denied; refusing swap calldata synthesis",
-            leg.pool_address
-        )));
-    }
-    let key = snapshot.uni_v4.pool_keys.get(row).ok_or_else(|| {
-        CliError::policy_blocked(format!(
-            "INV-CLI-05: UniV4 pool {:#x} missing PoolKey row {row} in pinned PoolSnapshot",
-            leg.pool_address
-        ))
-    })?;
-    let currency0 = key.currency0.to_address();
-    let currency1 = key.currency1.to_address();
-    if currency0.is_zero() || currency1.is_zero() {
-        return Err(CliError::policy_blocked(format!(
-            "INV-CLI-05: UniV4 pool {:#x} uses native ETH currency0; refusing unverified native swap synthesis",
-            leg.pool_address
-        )));
-    }
-    Ok(SwapVenueEncoding::UniV4 {
-        universal_router,
-        currency0,
-        currency1,
-        fee_ppm: key.fee,
-        tick_spacing: key.tick_spacing,
-        hooks: key.hooks.to_address(),
-    })
-}
-
-fn resolve_pendle_venue(
-    leg: &SwapLeg,
-    in_addr: Address,
-    out_addr: Address,
-    snapshot: &PoolSnapshot,
-    contracts: &hpm_registry::ContractRegistry,
-    chain: Chain,
-) -> Result<SwapVenueEncoding, CliError> {
-    let router = resolve_manifest_router(contracts, chain, "abis/pendle/PendleRouterV4.json")
-        .ok_or_else(|| {
-            CliError::policy_blocked(format!(
-                "INV-CLI-05: Pendle leg for market {:#x} on {chain} has no manifest-verified PendleRouterV4",
-                leg.pool_address
-            ))
-        })?;
-    let pool_tokens = snapshot.csr.tokens_for_pool(leg.pool_id).ok_or_else(|| {
-        CliError::policy_blocked(format!(
-            "INV-CLI-05: Pendle market {:#x} missing CSR token incidence",
-            leg.pool_address
-        ))
-    })?;
-    let (Some(&pt_tok), Some(&sy_tok)) = (pool_tokens.first(), pool_tokens.get(1)) else {
-        return Err(CliError::policy_blocked(format!(
-            "INV-CLI-05: Pendle market {:#x} must expose exactly [PT, SY] tokens",
-            leg.pool_address
-        )));
-    };
-    let in_tok = snapshot.token_id(in_addr).ok_or_else(|| {
-        CliError::policy_blocked("INV-CLI-05: Pendle leg token_in missing from snapshot")
-    })?;
-    let out_tok = snapshot.token_id(out_addr).ok_or_else(|| {
-        CliError::policy_blocked("INV-CLI-05: Pendle leg token_out missing from snapshot")
-    })?;
-    let sy_to_pt = if in_tok == sy_tok && out_tok == pt_tok {
-        true
-    } else if in_tok == pt_tok && out_tok == sy_tok {
-        false
-    } else {
-        return Err(CliError::policy_blocked(format!(
-            "INV-CLI-05: Pendle market {:#x} leg tokens do not match [PT, SY] pair",
-            leg.pool_address
-        )));
-    };
-    Ok(SwapVenueEncoding::Pendle {
-        router,
-        market: leg.pool_address,
-        sy_to_pt,
-    })
-}
-
-fn resolve_curve_ng_venue(
-    leg: &SwapLeg,
-    in_addr: Address,
-    out_addr: Address,
-    snapshot: &PoolSnapshot,
-) -> Result<SwapVenueEncoding, CliError> {
-    let pool_tokens = snapshot.csr.tokens_for_pool(leg.pool_id).ok_or_else(|| {
-        CliError::policy_blocked(format!(
-            "INV-CLI-05: CurveNg pool {:#x} missing CSR token incidence",
-            leg.pool_address
-        ))
-    })?;
-    let in_tok = snapshot.token_id(in_addr).ok_or_else(|| {
-        CliError::policy_blocked("INV-CLI-05: CurveNg leg token_in missing from snapshot")
-    })?;
-    let out_tok = snapshot.token_id(out_addr).ok_or_else(|| {
-        CliError::policy_blocked("INV-CLI-05: CurveNg leg token_out missing from snapshot")
-    })?;
-    let i_idx = pool_tokens
-        .iter()
-        .position(|&t| t == in_tok)
-        .ok_or_else(|| {
-            CliError::policy_blocked("INV-CLI-05: CurveNg token_in absent from pool coins")
-        })?;
-    let j_idx = pool_tokens
-        .iter()
-        .position(|&t| t == out_tok)
-        .ok_or_else(|| {
-            CliError::policy_blocked("INV-CLI-05: CurveNg token_out absent from pool coins")
-        })?;
-    let i = i128::try_from(i_idx)
-        .map_err(|_| CliError::policy_blocked("INV-CLI-05: CurveNg coin index i overflow"))?;
-    let j = i128::try_from(j_idx)
-        .map_err(|_| CliError::policy_blocked("INV-CLI-05: CurveNg coin index j overflow"))?;
-    Ok(SwapVenueEncoding::CurveNg { i, j })
-}
-
-fn resolve_erc4626_venue(
-    leg: &SwapLeg,
-    row: usize,
-    in_addr: Address,
-    out_addr: Address,
-    snapshot: &PoolSnapshot,
-) -> Result<SwapVenueEncoding, CliError> {
-    let asset_tok = snapshot
-        .erc4626
-        .asset_token
-        .get(row)
-        .copied()
-        .ok_or_else(|| CliError::policy_blocked("INV-CLI-05: ERC-4626 missing asset_token row"))?;
-    let share_tok = snapshot
-        .erc4626
-        .share_token
-        .get(row)
-        .copied()
-        .ok_or_else(|| CliError::policy_blocked("INV-CLI-05: ERC-4626 missing share_token row"))?;
-    let in_tok = snapshot.token_id(in_addr).ok_or_else(|| {
-        CliError::policy_blocked("INV-CLI-05: ERC-4626 leg token_in missing from snapshot")
-    })?;
-    let out_tok = snapshot.token_id(out_addr).ok_or_else(|| {
-        CliError::policy_blocked("INV-CLI-05: ERC-4626 leg token_out missing from snapshot")
-    })?;
-    if in_tok == asset_tok && out_tok == share_tok {
-        Ok(SwapVenueEncoding::Erc4626 { is_deposit: true })
-    } else if in_tok == share_tok && out_tok == asset_tok {
-        Ok(SwapVenueEncoding::Erc4626 { is_deposit: false })
-    } else {
-        Err(CliError::policy_blocked(format!(
-            "INV-CLI-05: ERC-4626 vault {:#x} leg tokens do not match (asset, share)",
-            leg.pool_address
-        )))
-    }
-}
-
-fn resolve_balancer_venue(
-    leg: &SwapLeg,
-    contracts: &hpm_registry::ContractRegistry,
-    chain: Chain,
-) -> Result<SwapVenueEncoding, CliError> {
-    let router = resolve_manifest_router(contracts, chain, "abis/tier2/BalancerV3Router.json")
-        .ok_or_else(|| {
-            CliError::policy_blocked(format!(
-                "INV-CLI-05: Balancer pool {:#x} on {chain} has no manifest-verified BalancerV3Router; refusing unverified fallback to strategy contract_calls",
-                leg.pool_address
-            ))
-        })?;
-    let permit2 =
-        resolve_manifest_router(contracts, chain, "abis/standards/Permit2.json").ok_or_else(
-            || {
-                CliError::policy_blocked(format!(
-                    "INV-CLI-05: Balancer pool {:#x} on {chain} has no manifest-verified canonical Permit2 allowance router",
-                    leg.pool_address
-                ))
-            },
-        )?;
-    Ok(SwapVenueEncoding::Balancer {
-        router,
-        pool: leg.pool_address,
-        permit2,
-    })
-}
-
-fn resolve_swap_leg_venue(
-    leg: &SwapLeg,
-    snapshot: &PoolSnapshot,
-    contracts: &hpm_registry::ContractRegistry,
-    chain: Chain,
-) -> Result<SwapVenueEncoding, CliError> {
-    let in_addr = asset_contract_addr(leg.token_in).ok_or_else(|| {
-        CliError::policy_blocked(format!(
-            "INV-CLI-05: local route leg for pool {:#x} uses native asset without ERC-20 wrapper; refusing unverified fallback",
-            leg.pool_address
-        ))
-    })?;
-    let out_addr = asset_contract_addr(leg.token_out).ok_or_else(|| {
-        CliError::policy_blocked(format!(
-            "INV-CLI-05: local route leg for pool {:#x} outputs native asset without ERC-20 wrapper; refusing unverified fallback",
-            leg.pool_address
-        ))
-    })?;
-    let loc = snapshot.csr.locator(leg.pool_id).ok_or_else(|| {
-        CliError::policy_blocked(format!(
-            "INV-CLI-05: local route leg pool {:?} ({:#x}) missing from pinned PoolSnapshot CSR",
-            leg.pool_id, leg.pool_address
-        ))
-    })?;
-    let row = usize::try_from(loc.row_index).map_err(|_| {
-        CliError::policy_blocked("INV-CLI-05: pool snapshot row_index overflows usize")
-    })?;
-
-    match leg.protocol_tag {
-        PoolKindTag::UniV2 => {
-            let router =
-                resolve_manifest_router(contracts, chain, "abis/uniswap/UniswapV2Router02.json")
-                    .ok_or_else(|| {
-                        CliError::policy_blocked(format!(
-                            "INV-CLI-05: UniV2 leg for pool {:#x} on {chain} has no manifest-verified UniswapV2Router02",
-                            leg.pool_address
-                        ))
-                    })?;
-            Ok(SwapVenueEncoding::UniV2 { router })
-        }
-        PoolKindTag::AeroV2 => resolve_solidly_v2_venue(leg, row, snapshot, contracts, chain),
-        PoolKindTag::UniV3 => {
-            let router =
-                resolve_manifest_router(contracts, chain, "abis/uniswap/UniswapV3SwapRouter02.json")
-                    .ok_or_else(|| {
-                        CliError::policy_blocked(format!(
-                            "INV-CLI-05: UniV3 leg for pool {:#x} on {chain} has no manifest-verified UniswapV3SwapRouter02",
-                            leg.pool_address
-                        ))
-                    })?;
-            let fee_ppm = snapshot.uni_v3.fee_ppm.get(row).copied().ok_or_else(|| {
-                CliError::policy_blocked(format!(
-                    "INV-CLI-05: UniV3 pool {:#x} missing fee_ppm row {row}",
-                    leg.pool_address
-                ))
-            })?;
-            Ok(SwapVenueEncoding::UniV3 { router, fee_ppm })
-        }
-        PoolKindTag::AeroCl => {
-            let router =
-                resolve_manifest_router(contracts, chain, "abis/aerodrome/CLSwapRouter.json")
-                    .ok_or_else(|| {
-                        CliError::policy_blocked(format!(
-                            "INV-CLI-05: AeroCl leg for pool {:#x} on {chain} has no manifest-verified CLSwapRouter",
-                            leg.pool_address
-                        ))
-                    })?;
-            let tick_spacing =
-                snapshot
-                    .aero_cl
-                    .tick_spacing
-                    .get(row)
-                    .copied()
-                    .ok_or_else(|| {
-                        CliError::policy_blocked(format!(
-                            "INV-CLI-05: AeroCl pool {:#x} missing tick_spacing row {row}",
-                            leg.pool_address
-                        ))
-                    })?;
-            Ok(SwapVenueEncoding::AeroCl {
-                router,
-                tick_spacing,
-            })
-        }
-        PoolKindTag::CurveNg => resolve_curve_ng_venue(leg, in_addr, out_addr, snapshot),
-        PoolKindTag::Erc4626 => resolve_erc4626_venue(leg, row, in_addr, out_addr, snapshot),
-        PoolKindTag::Pendle => {
-            resolve_pendle_venue(leg, in_addr, out_addr, snapshot, contracts, chain)
-        }
-        PoolKindTag::UniV4 => resolve_univ4_venue(leg, row, snapshot, contracts, chain),
-        PoolKindTag::Balancer => resolve_balancer_venue(leg, contracts, chain),
-    }
-}
-
+#[cfg(test)]
 struct LocalCandidateBuildInput<'a> {
     local_cand: &'a RouteCandidate,
     snapshot: &'a PoolSnapshot,
@@ -1291,13 +1096,23 @@ struct LocalCandidateBuildInput<'a> {
 ///
 /// FAILS CLOSED whenever any leg's venue cannot be synthesized directly from `local_cand.plan.legs`
 /// and the manifest — NEVER falls back to unrelated strategy `program.contract_calls`!
-fn build_local_candidate_executable(
+#[cfg(test)]
+fn build_local_candidate_executable<F>(
     input: &LocalCandidateBuildInput<'_>,
-) -> Result<EncodedSwapBatch, CliError> {
+    resolve_venue: F,
+) -> Result<EncodedSwapBatch, CliError>
+where
+    F: Fn(
+        &SwapLeg,
+        &PoolSnapshot,
+        &hpm_registry::ContractRegistry,
+        Chain,
+    ) -> Result<SwapVenueEncoding, CliError>,
+{
     let legs = &input.local_cand.plan.legs;
     let mut batch_legs = Vec::with_capacity(legs.len());
     for leg in legs {
-        let venue = resolve_swap_leg_venue(leg, input.snapshot, input.contracts, input.chain)?;
+        let venue = resolve_venue(leg, input.snapshot, input.contracts, input.chain)?;
         batch_legs.push(SwapBatchLeg {
             pool_address: leg.pool_address,
             token_in: leg.token_in,
@@ -1331,6 +1146,7 @@ fn build_local_candidate_executable(
     })
 }
 
+#[cfg(test)]
 fn parse_signed_delta_u256(raw: &str) -> Result<(bool, U256), CliError> {
     let trimmed = raw.trim();
     if let Some(neg) = trimmed.strip_prefix('-') {
@@ -1351,6 +1167,7 @@ fn parse_signed_delta_u256(raw: &str) -> Result<(bool, U256), CliError> {
     }
 }
 
+#[cfg(test)]
 fn extract_local_input_debit(
     report: &hpm_domain::SimulationReport,
     sender: Address,
@@ -1384,6 +1201,7 @@ fn extract_local_input_debit(
     }
 }
 
+#[cfg(test)]
 fn extract_local_output_credit(
     report: &hpm_domain::SimulationReport,
     sender: Address,
@@ -1437,6 +1255,7 @@ fn extract_local_output_credit(
     Ok(observed_gross_out)
 }
 
+#[cfg(test)]
 struct LocalReconcileInput<'a> {
     local_cand: &'a RouteCandidate,
     snapshot: &'a PoolSnapshot,
@@ -1450,6 +1269,7 @@ struct LocalReconcileInput<'a> {
     call_frames: &'a [hpm_sim::CallFrame],
 }
 
+#[cfg(test)]
 fn verify_candidate_pool_frames(
     legs: &[SwapLeg],
     call_frames: &[hpm_sim::CallFrame],
@@ -1472,6 +1292,7 @@ fn verify_candidate_pool_frames(
     Ok(())
 }
 
+#[cfg(test)]
 fn verify_swap_output_floors(
     output_floors: &[SwapOutputFloor],
     report: &hpm_domain::SimulationReport,
@@ -1494,70 +1315,7 @@ fn verify_swap_output_floors(
     Ok(())
 }
 
-fn encode_erc20_balance_of_calldata(account: Address) -> bytes::Bytes {
-    // `balanceOf(address)` selector `0x70a08231` || 12 zero bytes || 20-byte account
-    let mut buf = Vec::with_capacity(36);
-    buf.extend_from_slice(&[0x70, 0xa0, 0x82, 0x31]);
-    buf.extend_from_slice(&[0u8; 12]);
-    buf.extend_from_slice(account.as_slice());
-    bytes::Bytes::from(buf)
-}
-
-async fn build_balance_floor_checks_at_pinned_block(
-    erpc: &hpm_rpc::ErpcClient,
-    header: &hpm_rpc::SnapshotHeader,
-    output_floors: &[SwapOutputFloor],
-) -> Result<Vec<BalanceFloorCheck>, CliError> {
-    let mut checks = Vec::with_capacity(output_floors.len());
-    for floor in output_floors {
-        let (token_addr, pre_bal) = match floor.token.kind {
-            AssetKind::Native => {
-                let bal = erpc.get_balance_pinned(header, floor.recipient).await?;
-                (Address::ZERO, bal)
-            }
-            AssetKind::Erc20(addr) => {
-                let raw = erpc
-                    .eth_call_pinned(
-                        header,
-                        addr,
-                        encode_erc20_balance_of_calldata(floor.recipient),
-                    )
-                    .await?;
-                if raw.len() < 32 {
-                    return Err(CliError::policy_blocked(format!(
-                        "INV-CLI-05: pre-state balanceOf({:#x}) on token {addr:#x} returned fewer than 32 bytes",
-                        floor.recipient
-                    )));
-                }
-                let word = raw.get(..32).ok_or_else(|| {
-                    CliError::policy_blocked("INV-CLI-05: missing balanceOf 32-byte word")
-                })?;
-                (addr, U256::from_be_slice(word))
-            }
-        };
-        let min_post_bal = pre_bal.checked_add(floor.min_amount_out).ok_or_else(|| {
-            CliError::policy_blocked(format!(
-                "INV-CLI-05: BalanceFloorCheck pre_bal ({pre_bal}) + min_amount_out ({}) overflowed U256",
-                floor.min_amount_out
-            ))
-        })?;
-        checks.push(BalanceFloorCheck {
-            token: token_addr,
-            account: floor.recipient,
-            minPostBal: min_post_bal,
-        });
-    }
-    Ok(checks)
-}
-
-/// Fail-closed atomic enforcement gate (`ADR-029` §3 / Wave-7b):
-///
-/// Any route requiring an external post-condition output floor (such as ERC-4626 `deposit`/`redeem`
-/// where the vault itself carries no on-chain `minAmountOut` parameter) MUST execute inside ONE
-/// atomic single-tx executor (`PrivateExecutorBatch` / Weiroll / Safe) so a `HpmPostConditionGuard`
-/// shortfall reverts the vault call atomically. Appending `HpmPostConditionGuard.assertPostConditions`
-/// as a separate follow-up EOA `RawCalldata` transaction is strictly forbidden because a guard
-/// revert in tx 2 would leave tx 1 committed onchain!
+#[cfg(test)]
 fn ensure_atomic_output_floor_enforcement(executable: &EncodedSwapBatch) -> Result<(), CliError> {
     if executable.requires_output_floor_guard()
         && !matches!(executable, EncodedSwapBatch::PrivateExecutorBatch { .. })
@@ -1579,6 +1337,7 @@ fn ensure_atomic_output_floor_enforcement(executable: &EncodedSwapBatch) -> Resu
 /// 4. Deducts REVM's native gas fee converted into `token_out` units via
 ///    `convert_wei_fee_to_token_units_ceil` (identical pricing basis as external 1inch receipts)
 ///    so both sides are ranked fairly after gas!
+#[cfg(test)]
 fn reconcile_local_candidate_simulation(
     input: &LocalReconcileInput<'_>,
 ) -> Result<RevmVerificationState, CliError> {
@@ -1692,499 +1451,6 @@ fn reconcile_local_candidate_simulation(
     })
 }
 
-struct PreparedLocalVerifyLowering {
-    local_req: LoweringRequest,
-    lowering_policy: LoweringPolicy,
-    postcondition_enforcement: PostConditionEnforcement,
-    allowed_recipients: BTreeSet<Address>,
-    allowed_spenders: BTreeSet<Address>,
-    output_floors: Vec<SwapOutputFloor>,
-}
-
-async fn pin_targets_for_batch(
-    erpc: &hpm_rpc::ErpcClient,
-    header: &hpm_rpc::SnapshotHeader,
-    target_selectors: BTreeMap<Address, Vec<[u8; 4]>>,
-    verified_codehashes: &mut BTreeMap<Address, B256>,
-    allowed_recipients: &mut BTreeSet<Address>,
-    sealed_code_pins: &mut Vec<SealedCodePin>,
-) -> Result<Vec<CodehashCheck>, CliError> {
-    let mut guard_code_checks = Vec::with_capacity(target_selectors.len());
-    for (target, selectors) in target_selectors {
-        let code = erpc.get_code_pinned(header, target).await?;
-        let codehash = keccak256(code.as_ref());
-        verified_codehashes.insert(target, codehash);
-        allowed_recipients.insert(target);
-        guard_code_checks.push(CodehashCheck {
-            target,
-            expectedHash: codehash,
-        });
-        sealed_code_pins.push(SealedCodePin {
-            address: target,
-            expected_runtime_codehash: codehash,
-            invoked_selectors: selectors,
-            proxy: SealedProxyExpectation::None,
-        });
-    }
-    Ok(guard_code_checks)
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "closed 3-variant EncodedSwapBatch dispatch with mandatory output-floor guard wiring"
-)]
-async fn prepare_local_verify_lowering(
-    ctx: &LocalVerifyCtx<'_>,
-    executable: EncodedSwapBatch,
-    mut verified_codehashes: BTreeMap<Address, B256>,
-    mut sealed_code_pins: Vec<SealedCodePin>,
-    mut allowed_recipients: BTreeSet<Address>,
-    max_fee_per_gas: u128,
-    max_priority_fee_per_gas: u128,
-) -> Result<PreparedLocalVerifyLowering, CliError> {
-    ensure_atomic_output_floor_enforcement(&executable)?;
-    let mut allowed_spenders = BTreeSet::new();
-
-    match executable {
-        EncodedSwapBatch::DirectRawCall {
-            target,
-            selector,
-            calldata,
-            native_value,
-            approvals,
-            output_floors,
-            ..
-        } => {
-            for appr in &approvals {
-                allowed_spenders.insert(appr.spender);
-            }
-            let code = ctx.erpc.get_code_pinned(&ctx.header, target).await?;
-            let codehash = keccak256(code.as_ref());
-            verified_codehashes.insert(target, codehash);
-            allowed_recipients.insert(target);
-            sealed_code_pins.push(SealedCodePin {
-                address: target,
-                expected_runtime_codehash: codehash,
-                invoked_selectors: vec![selector],
-                proxy: SealedProxyExpectation::None,
-            });
-            let calls = vec![LoweringCall {
-                target,
-                selector: Some(selector),
-                raw_calldata_override: Some(bytes::Bytes::from(calldata)),
-                call_kind: if native_value > U256::ZERO {
-                    CallKind::CallWithValue
-                } else {
-                    CallKind::Call
-                },
-                native_value,
-                args: Vec::new(),
-                return_mode: ReturnCaptureMode::Discard,
-                caller_context: CallerContextRequirement::ContextAgnostic,
-                failure_mode: CallFailureMode::MustSucceed,
-            }];
-            let gas_limit = ctx
-                .local_cand
-                .plan
-                .expected_gas_units
-                .saturating_mul(2)
-                .max(500_000);
-            let local_req = LoweringRequest {
-                bundle_id: 0,
-                program_id: ctx.program_id,
-                wave: 0,
-                required_boundaries: Vec::new(),
-                chain: ctx.chain,
-                target: ExecutionTarget::RawCalldata,
-                sender: ctx.sender,
-                executor: ctx.sender,
-                target_address: target,
-                native_value,
-                nonce: ctx.nonce,
-                max_fee_per_gas,
-                max_priority_fee_per_gas,
-                gas_limit,
-                block_ref: ctx.header.to_block_ref(),
-                verified_codehashes,
-                verified_impl_codehashes: BTreeMap::new(),
-                sealed_code_pins,
-                mandate_hash: ctx.mandate.canonical_hash(),
-                expires_at_unix_secs: ctx.expires_at,
-                atomicity: AtomicityRequirement::AtomicSingleTx,
-                calls,
-                post_condition_guard: None,
-                makina: None,
-            };
-            let lowering_policy = LoweringPolicy {
-                raw_calldata: RawCalldataPolicy::Allowed,
-                post_condition_guard_policy: PostConditionGuardPolicy::AllowUnguardedSequential,
-                erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
-                ..LoweringPolicy::default()
-            };
-            Ok(PreparedLocalVerifyLowering {
-                local_req,
-                lowering_policy,
-                postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
-                allowed_recipients,
-                allowed_spenders,
-                output_floors,
-            })
-        }
-        EncodedSwapBatch::DirectHolderSequence {
-            direct_calls,
-            target_selectors,
-            total_native_value,
-            approvals,
-            permit2_approvals,
-            output_floors,
-            ..
-        } => {
-            for appr in &approvals {
-                allowed_spenders.insert(appr.spender);
-            }
-            for p2 in &permit2_approvals {
-                allowed_spenders.insert(p2.permit2);
-                allowed_spenders.insert(p2.spender);
-            }
-            let _guard_code_checks = pin_targets_for_batch(
-                ctx.erpc,
-                &ctx.header,
-                target_selectors,
-                &mut verified_codehashes,
-                &mut allowed_recipients,
-                &mut sealed_code_pins,
-            )
-            .await?;
-            let first_target = direct_calls.first().map(|c| c.target).ok_or_else(|| {
-                CliError::policy_blocked("INV-CLI-05: DirectHolderSequence contained zero calls")
-            })?;
-            let gas_limit = estimate_bundle_gas_limit(&direct_calls);
-            let local_req = LoweringRequest {
-                bundle_id: 0,
-                program_id: ctx.program_id,
-                wave: 0,
-                required_boundaries: Vec::new(),
-                chain: ctx.chain,
-                target: ExecutionTarget::RawCalldata,
-                sender: ctx.sender,
-                executor: ctx.sender,
-                target_address: first_target,
-                native_value: total_native_value,
-                nonce: ctx.nonce,
-                max_fee_per_gas,
-                max_priority_fee_per_gas,
-                gas_limit,
-                block_ref: ctx.header.to_block_ref(),
-                verified_codehashes,
-                verified_impl_codehashes: BTreeMap::new(),
-                sealed_code_pins,
-                mandate_hash: ctx.mandate.canonical_hash(),
-                expires_at_unix_secs: ctx.expires_at,
-                atomicity: AtomicityRequirement::SequentialAllowed,
-                calls: direct_calls,
-                post_condition_guard: None,
-                makina: None,
-            };
-            let lowering_policy = LoweringPolicy {
-                post_condition_guard_policy: PostConditionGuardPolicy::AllowUnguardedSequential,
-                erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
-                ..LoweringPolicy::default()
-            };
-            Ok(PreparedLocalVerifyLowering {
-                local_req,
-                lowering_policy,
-                postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
-                allowed_recipients,
-                allowed_spenders,
-                output_floors,
-            })
-        }
-        EncodedSwapBatch::PrivateExecutorBatch {
-            executor,
-            calls,
-            target_selectors,
-            total_native_value,
-            approvals,
-            permit2_approvals,
-            output_floors,
-            ..
-        } => {
-            for appr in &approvals {
-                allowed_spenders.insert(appr.spender);
-            }
-            for p2 in &permit2_approvals {
-                allowed_spenders.insert(p2.permit2);
-                allowed_spenders.insert(p2.spender);
-            }
-            let exec_code = ctx.erpc.get_code_pinned(&ctx.header, executor).await?;
-            let exec_codehash = keccak256(exec_code.as_ref());
-            verified_codehashes.insert(executor, exec_codehash);
-            verified_codehashes.insert(ctx.guard_address, ctx.guard_codehash);
-            allowed_recipients.insert(executor);
-            allowed_recipients.insert(ctx.guard_address);
-            let guard_code_checks = pin_targets_for_batch(
-                ctx.erpc,
-                &ctx.header,
-                target_selectors,
-                &mut verified_codehashes,
-                &mut allowed_recipients,
-                &mut sealed_code_pins,
-            )
-            .await?;
-            let balance_floors =
-                build_balance_floor_checks_at_pinned_block(ctx.erpc, &ctx.header, &output_floors)
-                    .await?;
-            let guard_bundle = PostConditionBundle {
-                deadline: U256::from(ctx.expires_at),
-                codeChecks: guard_code_checks,
-                balanceFloors: balance_floors,
-                ..PostConditionBundle::default()
-            };
-            let gas_limit = estimate_bundle_gas_limit(&calls);
-            let local_req = LoweringRequest {
-                bundle_id: 0,
-                program_id: ctx.program_id,
-                wave: 0,
-                required_boundaries: Vec::new(),
-                chain: ctx.chain,
-                target: ExecutionTarget::Multicall3,
-                sender: ctx.sender,
-                executor,
-                target_address: executor,
-                native_value: total_native_value,
-                nonce: ctx.nonce,
-                max_fee_per_gas,
-                max_priority_fee_per_gas,
-                gas_limit,
-                block_ref: ctx.header.to_block_ref(),
-                verified_codehashes,
-                verified_impl_codehashes: BTreeMap::new(),
-                sealed_code_pins,
-                mandate_hash: ctx.mandate.canonical_hash(),
-                expires_at_unix_secs: ctx.expires_at,
-                atomicity: AtomicityRequirement::AtomicSingleTx,
-                calls,
-                post_condition_guard: Some(build_post_condition_guard_spec(
-                    ctx.guard_address,
-                    &guard_bundle,
-                )),
-                makina: None,
-            };
-            let lowering_policy = LoweringPolicy {
-                erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
-                ..LoweringPolicy::default()
-            };
-            Ok(PreparedLocalVerifyLowering {
-                local_req,
-                lowering_policy,
-                postcondition_enforcement: PostConditionEnforcement::MandatoryForStateChanging,
-                allowed_recipients,
-                allowed_spenders,
-                output_floors,
-            })
-        }
-    }
-}
-
-fn collect_tracked_balances_for_local_verify(
-    sender: Address,
-    token_in: AssetId,
-    token_out: AssetId,
-    output_floors: &[SwapOutputFloor],
-) -> Vec<TrackedBalanceQuery> {
-    let mut tracked_balances = Vec::new();
-    if let Some(in_addr) = asset_contract_addr(token_in) {
-        tracked_balances.push(TrackedBalanceQuery {
-            account: sender,
-            token: in_addr,
-        });
-    }
-    if let Some(out_addr) = asset_contract_addr(token_out) {
-        tracked_balances.push(TrackedBalanceQuery {
-            account: sender,
-            token: out_addr,
-        });
-    }
-    for floor in output_floors {
-        if let Some(floor_addr) = asset_contract_addr(floor.token) {
-            let query = TrackedBalanceQuery {
-                account: floor.recipient,
-                token: floor_addr,
-            };
-            if !tracked_balances
-                .iter()
-                .any(|t| t.account == query.account && t.token == query.token)
-            {
-                tracked_balances.push(query);
-            }
-        }
-    }
-    tracked_balances
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit fields move RiskMandate by value without cloning"
-)]
-fn build_local_verify_sim_context(
-    plan_id: hpm_domain::PlanId,
-    header: hpm_rpc::SnapshotHeader,
-    chain: Chain,
-    sender: Address,
-    token_in: AssetId,
-    token_out: AssetId,
-    base_currency: AssetId,
-    asset_prices: &BTreeMap<AssetId, AssetBasePrice>,
-    mandate: hpm_domain::RiskMandate,
-    prepared: &mut PreparedLocalVerifyLowering,
-) -> SimulationContextInput {
-    let mut local_prices = BTreeMap::new();
-    for (&k, &v) in asset_prices {
-        let _ = local_prices.insert(k, v);
-    }
-    let tracked_balances = collect_tracked_balances_for_local_verify(
-        sender,
-        token_in,
-        token_out,
-        &prepared.output_floors,
-    );
-    SimulationContextInput {
-        plan_id,
-        header,
-        block_mode: SimulationBlockMode::HypotheticalChildBlock {
-            next_block_number: header.block_number.saturating_add(1),
-            next_timestamp: header.timestamp.saturating_add(12),
-            next_base_fee: None,
-        },
-        beneficiary: Address::ZERO,
-        prevrandao: header
-            .prevrandao
-            .filter(|p| !p.is_zero())
-            .unwrap_or_else(|| B256::repeat_byte(0x42)),
-        base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
-        mandate,
-        base_currency: Some(base_currency),
-        postcondition_enforcement: Some(prepared.postcondition_enforcement),
-        registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
-        contract_checks: Vec::new(),
-        tracked_balances,
-        tracked_allowances: Vec::new(),
-        allowed_spenders: std::mem::take(&mut prepared.allowed_spenders),
-        allowed_recipients: std::mem::take(&mut prepared.allowed_recipients),
-        managed_accounts: BTreeSet::new(),
-        void_return_erc20_allowlist: hpm_sim::default_void_return_erc20_allowlist(chain),
-        expected_safe_module: None,
-        asset_prices: local_prices,
-        realizable_unwind_override_base: None,
-        health_readings: Vec::new(),
-        health_probes: Vec::new(),
-        expected_outputs: Vec::new(),
-        max_call_frames: None,
-    }
-}
-
-async fn verify_local_candidate_at_pinned_block(ctx: LocalVerifyCtx<'_>) -> Result<(), CliError> {
-    validate_local_candidate_plan_parity(
-        ctx.local_cand,
-        ctx.snapshot,
-        ctx.header.block_hash,
-        ctx.token_in,
-        ctx.token_out,
-        ctx.amount_in,
-    )?;
-
-    let executable = build_local_candidate_executable(&LocalCandidateBuildInput {
-        local_cand: ctx.local_cand,
-        snapshot: ctx.snapshot,
-        contracts: ctx.contracts,
-        chain: ctx.chain,
-        sender: ctx.sender,
-        token_in: ctx.token_in,
-        token_out: ctx.token_out,
-        amount_in: ctx.amount_in,
-        expires_at: ctx.expires_at,
-    })?;
-
-    let mut verified_codehashes = BTreeMap::new();
-    let sealed_code_pins = Vec::new();
-    let mut allowed_recipients = BTreeSet::new();
-    allowed_recipients.insert(ctx.sender);
-    for leg in &ctx.local_cand.plan.legs {
-        allowed_recipients.insert(leg.pool_address);
-        let code = ctx
-            .erpc
-            .get_code_pinned(&ctx.header, leg.pool_address)
-            .await?;
-        verified_codehashes.insert(leg.pool_address, keccak256(code.as_ref()));
-    }
-
-    let max_fee_per_gas = ctx
-        .header
-        .base_fee_per_gas
-        .saturating_mul(2)
-        .max(2_000_000_000);
-    let max_priority_fee_per_gas = 1_000_000_000u128;
-
-    let mut prepared = Box::pin(prepare_local_verify_lowering(
-        &ctx,
-        executable,
-        verified_codehashes,
-        sealed_code_pins,
-        allowed_recipients,
-        max_fee_per_gas,
-        max_priority_fee_per_gas,
-    ))
-    .await?;
-
-    let sim_context = build_local_verify_sim_context(
-        ctx.plan_id,
-        ctx.header,
-        ctx.chain,
-        ctx.sender,
-        ctx.token_in,
-        ctx.token_out,
-        ctx.base_currency,
-        ctx.asset_prices,
-        ctx.mandate,
-        &mut prepared,
-    );
-    let fork_db = ctx.live_rt.build_live_fork_db(ctx.header)?;
-    let sim_out = ctx.live_rt.lower_and_simulate(LowerAndSimulateRequest {
-        lowering_request: &prepared.local_req,
-        lowering_policy: Some(&prepared.lowering_policy),
-        plan_output: None,
-        accounting: None,
-        backend: fork_db,
-        sim_context,
-        now_unix_secs: current_unix_secs(),
-        expected_approval_digest: None,
-    })?;
-
-    match reconcile_local_candidate_simulation(&LocalReconcileInput {
-        local_cand: ctx.local_cand,
-        snapshot: ctx.snapshot,
-        header_block_hash: ctx.header.block_hash,
-        sender: ctx.sender,
-        token_in: ctx.token_in,
-        token_out: ctx.token_out,
-        expected_amount_in: ctx.amount_in,
-        output_floors: &prepared.output_floors,
-        report: &sim_out.simulation.report,
-        call_frames: &sim_out.simulation.call_frames,
-    }) {
-        Ok(verified) => {
-            ctx.local_cand.revm_verified = verified;
-            Ok(())
-        }
-        Err(err) => {
-            ctx.local_cand.revm_verified = RevmVerificationState::Rejected {
-                diag_code: DiagCode::E5010,
-            };
-            Err(err)
-        }
-    }
-}
-
 fn resolve_explicit_guard_address(raw: Option<&str>) -> Result<Address, CliError> {
     let Some(val) = raw else {
         return Err(CliError::policy_blocked(
@@ -2251,6 +1517,22 @@ fn parse_external_quoted_out(raw: &str) -> Result<U256, CliError> {
 
 #[cfg(test)]
 mod tests {
+    fn resolve_legacy_test_venue(
+        leg: &hpm_routing::SwapLeg,
+        snapshot: &PoolSnapshot,
+        contracts: &hpm_registry::ContractRegistry,
+        chain: Chain,
+    ) -> Result<hpm_lowering::SwapVenueEncoding, CliError> {
+        hpm_runtime::resolve_swap_leg_venue_with(
+            leg,
+            snapshot,
+            contracts,
+            chain,
+            hpm_protocols::amm_registry::router_for_venue,
+        )
+        .map_err(|err| CliError::policy_blocked(format!("INV-CLI-05: {err}")))
+    }
+
     use std::fs;
     use std::path::Path;
 
@@ -2443,6 +1725,7 @@ mod tests {
             reserve1: vec![1_000_000_000_000_000_000_000u128],
             fee_bps: vec![30],
             gas_overhead: vec![110_000],
+            ..UniV2SoA::default()
         };
         snap.uni_v3 = ClmmSoA {
             pool_ids: vec![PoolId(1)],
@@ -2456,6 +1739,7 @@ mod tests {
             tick_page_range: vec![RangeU32 { start: 0, len: 0 }],
             hydrated_word_bounds: vec![TickWordCoverage::default()],
             ticks: TickPageStore::default(),
+            ..ClmmSoA::default()
         };
         snap
     }
@@ -2641,17 +1925,20 @@ mod tests {
             revm_verified: RevmVerificationState::PendingSimulation,
         };
 
-        let built = build_local_candidate_executable(&LocalCandidateBuildInput {
-            local_cand: &local_cand,
-            snapshot: &snap,
-            contracts: &contracts,
-            chain: Chain::Base,
-            sender,
-            token_in,
-            token_out,
-            amount_in,
-            expires_at: 1_740_000_600,
-        })
+        let built = build_local_candidate_executable(
+            &LocalCandidateBuildInput {
+                local_cand: &local_cand,
+                snapshot: &snap,
+                contracts: &contracts,
+                chain: Chain::Base,
+                sender,
+                token_in,
+                token_out,
+                amount_in,
+                expires_at: 1_740_000_600,
+            },
+            resolve_legacy_test_venue,
+        )
         .map_err(|e| format!("build_local_candidate_executable failed: {e}"))?;
 
         match built {
@@ -2719,17 +2006,20 @@ mod tests {
             },
             revm_verified: RevmVerificationState::PendingSimulation,
         };
-        let built_v2 = build_local_candidate_executable(&LocalCandidateBuildInput {
-            local_cand: &v2_cand,
-            snapshot: &snap,
-            contracts: &contracts,
-            chain: Chain::Base,
-            sender,
-            token_in,
-            token_out,
-            amount_in,
-            expires_at: 1_740_000_600,
-        })
+        let built_v2 = build_local_candidate_executable(
+            &LocalCandidateBuildInput {
+                local_cand: &v2_cand,
+                snapshot: &snap,
+                contracts: &contracts,
+                chain: Chain::Base,
+                sender,
+                token_in,
+                token_out,
+                amount_in,
+                expires_at: 1_740_000_600,
+            },
+            resolve_legacy_test_venue,
+        )
         .map_err(|e| format!("UniV2 synthesis failed: {e}"))?;
         match built_v2 {
             EncodedSwapBatch::DirectRawCall {
@@ -2862,6 +2152,7 @@ mod tests {
             tick_page_range: vec![RangeU32 { start: 0, len: 0 }],
             hydrated_word_bounds: vec![TickWordCoverage::default()],
             ticks: TickPageStore::default(),
+            ..ClmmSoA::default()
         };
         snap.curve_ng = CurveNgSoA {
             pool_ids: vec![PoolId(1)],
@@ -2882,6 +2173,7 @@ mod tests {
             fee: vec![4_000_000],
             offpeg_fee_multiplier: vec![20_000_000_000],
             admin_fee: vec![5_000_000_000],
+            ..CurveNgSoA::default()
         };
         snap.balancer = BalancerSoA {
             pool_ids: vec![PoolId(2)],
@@ -2901,6 +2193,7 @@ mod tests {
             ],
             swap_fee_wad: vec![3_000_000_000_000_000],
             amplification: vec![0],
+            ..BalancerSoA::default()
         };
 
         let token_in = AssetId::erc20(chain, weth);
@@ -2940,17 +2233,20 @@ mod tests {
             },
             revm_verified: RevmVerificationState::PendingSimulation,
         };
-        if build_local_candidate_executable(&LocalCandidateBuildInput {
-            local_cand: &unsupported_cand,
-            snapshot: &snap,
-            contracts: &contracts,
-            chain,
-            sender,
-            token_in,
-            token_out,
-            amount_in: U256::from(1_000u64),
-            expires_at: 1_740_000_600,
-        })
+        if build_local_candidate_executable(
+            &LocalCandidateBuildInput {
+                local_cand: &unsupported_cand,
+                snapshot: &snap,
+                contracts: &contracts,
+                chain,
+                sender,
+                token_in,
+                token_out,
+                amount_in: U256::from(1_000u64),
+                expires_at: 1_740_000_600,
+            },
+            resolve_legacy_test_venue,
+        )
         .is_ok()
         {
             return Err(String::from(
@@ -3009,17 +2305,20 @@ mod tests {
             },
             revm_verified: RevmVerificationState::PendingSimulation,
         };
-        let built_split = build_local_candidate_executable(&LocalCandidateBuildInput {
-            local_cand: &split_curve_cand,
-            snapshot: &snap,
-            contracts: &contracts,
-            chain,
-            sender,
-            token_in,
-            token_out,
-            amount_in: U256::from(1_000u64),
-            expires_at: 1_740_000_600,
-        })
+        let built_split = build_local_candidate_executable(
+            &LocalCandidateBuildInput {
+                local_cand: &split_curve_cand,
+                snapshot: &snap,
+                contracts: &contracts,
+                chain,
+                sender,
+                token_in,
+                token_out,
+                amount_in: U256::from(1_000u64),
+                expires_at: 1_740_000_600,
+            },
+            resolve_legacy_test_venue,
+        )
         .map_err(|e| format!("multi-leg UniV3 + CurveNg synthesis failed: {e}"))?;
 
         let EncodedSwapBatch::DirectHolderSequence {
@@ -3811,17 +3110,20 @@ mod tests {
             revm_verified: RevmVerificationState::PendingSimulation,
         };
 
-        let built = build_local_candidate_executable(&LocalCandidateBuildInput {
-            local_cand: &vault_cand,
-            snapshot: &snap,
-            contracts: &contracts,
-            chain,
-            sender,
-            token_in,
-            token_out,
-            amount_in,
-            expires_at: 1_740_000_600,
-        })
+        let built = build_local_candidate_executable(
+            &LocalCandidateBuildInput {
+                local_cand: &vault_cand,
+                snapshot: &snap,
+                contracts: &contracts,
+                chain,
+                sender,
+                token_in,
+                token_out,
+                amount_in,
+                expires_at: 1_740_000_600,
+            },
+            resolve_legacy_test_venue,
+        )
         .map_err(|e| format!("ERC-4626 synthesis failed: {e}"))?;
 
         if !built.requires_output_floor_guard() {
@@ -3859,6 +3161,7 @@ mod tests {
             approvals: Vec::new(),
             permit2_approvals: Vec::new(),
             output_floors: vec![expected_floor],
+            intermediate_checks: Vec::new(),
             requires_output_floor_guard: true,
         };
         ensure_atomic_output_floor_enforcement(&atomic_batch)
@@ -3976,6 +3279,298 @@ mod tests {
         .map_err(|e| format!("valid ERC-4626 route above floor should pass: {e}"))?;
         if !matches!(ok_res, RevmVerificationState::Verified { .. }) {
             return Err(format!("expected Verified, got {ok_res:?}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies end-to-end CLI build_local_candidate_executable driven by PoolVenueMeta + amm_registry::router_for_venue"
+    )]
+    fn pool_venue_meta_drives_cli_local_candidate_without_brand_guessing() -> Result<(), String> {
+        use alloy_primitives::address;
+        use hpm_domain::{BlockRef, ProtocolId, ProtocolVersion, SwapWireAbi};
+        use hpm_lowering::{
+            AERO_METAROUTER_EXECUTE_SELECTOR, BALANCER_V3_SWAP_SINGLE_EXACT_IN_SELECTOR,
+            EncodedSwapBatch, PERMIT2_APPROVE_SELECTOR, WOOFI_ROUTER_SWAP_SELECTOR,
+        };
+        use hpm_pool_state::{
+            AddressBytes, BalancerSoA, ClmmSoA, CustodyKind, PmmFlavor, PoolBitmaps, PoolFlags,
+            PoolGraphCsr, PoolId, PoolKindTag, PoolLocator, PoolSnapshotHeader, PoolVenueMeta,
+            ProactivePmmSoA, RangeU32, TickPageStore, TickWordCoverage, TokenFlags, TokenId,
+            TokenMeta, U256Bytes,
+        };
+        use hpm_protocols::amm_registry::{
+            AERO_META_ROUTER_BASE, BALANCER_V3_ROUTER_BASE, BALANCER_V3_VAULT, WOOFI_ROUTER_V2,
+            WOOFI_WOO_PP_V2,
+        };
+        use hpm_registry::ContractRegistry;
+        use hpm_routing::{
+            RevmVerificationState, RouteCandidate, RoutePlan, SolverTelemetry, SwapLeg, SwapRouter,
+        };
+        use smallvec::smallvec;
+
+        use super::{LocalCandidateBuildInput, build_local_candidate_executable};
+
+        let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| String::from("missing workspace root"))?;
+        let contracts = ContractRegistry::load_from_dir(&manifest_root.join("contracts"))
+            .map_err(|e| format!("load contracts: {e}"))?;
+
+        let chain = Chain::Base;
+        let block_hash = B256::repeat_byte(0x77);
+        let weth = address!("0x4200000000000000000000000000000000000006");
+        let usdc = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        let sender = address!("0x3333333333333333333333333333333333333333");
+        let aero_cl_pool = address!("0x422df9aa896e883c9cdcbad309c0785b7364a1cf");
+        let bal_v3_pool = address!("0x9999999999999999999999999999999999999999");
+
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain,
+            number: 64_184_800,
+            hash: block_hash,
+            parent_hash: B256::repeat_byte(0x76),
+            state_root: B256::repeat_byte(0x78),
+            timestamp: 1_795_000_000,
+        });
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(weth),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(usdc),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let active =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroCl,
+                flags: active,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::Balancer,
+                flags: active,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::ProactivePmm,
+                flags: active,
+                row_index: 0,
+            },
+        ];
+        let pair_tokens: [&[TokenId]; 3] = [&[TokenId(0), TokenId(1)]; 3];
+        let csr = PoolGraphCsr::build(2, &pair_tokens, locators)
+            .map_err(|e| format!("build csr: {e}"))?;
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        snap.aero_cl = ClmmSoA {
+            pool_ids: vec![PoolId(0)],
+            addresses: vec![AddressBytes::from(aero_cl_pool)],
+            sqrt_price_x96: vec![U256Bytes::from(U256::from(1u128 << 96))],
+            tick: vec![0],
+            liquidity: vec![1_000_000_000_000u128],
+            fee_ppm: vec![500],
+            tick_spacing: vec![100],
+            tick_page_range: vec![RangeU32 { start: 0, len: 0 }],
+            hydrated_word_bounds: vec![TickWordCoverage::None],
+            ticks: TickPageStore::default(),
+            ..ClmmSoA::default()
+        };
+        snap.balancer = BalancerSoA {
+            pool_ids: vec![PoolId(1)],
+            addresses: vec![AddressBytes::from(bal_v3_pool)],
+            token_range: vec![RangeU32 { start: 0, len: 2 }],
+            balances: vec![U256Bytes::from(U256::from(1_000_000u64)); 2],
+            weights_wad: vec![U256Bytes::from(U256::from(500_000_000_000_000_000u128)); 2],
+            scaling_factors: vec![U256Bytes::from(U256::from(1_000_000_000_000_000_000u128)); 2],
+            swap_fee_wad: vec![3_000_000_000_000_000],
+            amplification: vec![0],
+            ..BalancerSoA::default()
+        };
+        snap.proactive_pmm = ProactivePmmSoA {
+            pool_ids: vec![PoolId(2)],
+            addresses: vec![AddressBytes::from(WOOFI_WOO_PP_V2)],
+            flavor: vec![PmmFlavor::WooFiSpmm],
+            reserve0: vec![U256Bytes::from(U256::from(1_000_000u64))],
+            reserve1: vec![U256Bytes::from(U256::from(1_000_000u64))],
+            guide_price_e18: vec![U256Bytes::from(U256::from(1_000_000_000_000_000_000u128))],
+            k_e18: vec![U256Bytes::default()],
+            b0: vec![U256Bytes::default()],
+            q0: vec![U256Bytes::default()],
+            r_state: vec![0],
+            lp_fee_e18: vec![0],
+            mt_fee_e18: vec![0],
+            spread_e18: vec![0],
+            coeff_e18: vec![0],
+            max_gamma_e18: vec![0],
+            ..ProactivePmmSoA::default()
+        };
+        snap.set_venue_meta(vec![
+            PoolVenueMeta {
+                protocol_id: ProtocolId::AeroMetaDex,
+                version: ProtocolVersion::MetaDex,
+                wire_abi: SwapWireAbi::AeroMetaRouter,
+                venue_anchor: AddressBytes::from(address!(
+                    "0x9CB220581b91b0C83223012FE69688b92aD07a76"
+                )),
+                base_gas_units: 118_000,
+                per_step_gas_units: 30_000,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::BalancerV3,
+                version: ProtocolVersion::V3,
+                wire_abi: SwapWireAbi::BalancerV3Router,
+                venue_anchor: AddressBytes::from(BALANCER_V3_VAULT),
+                base_gas_units: 145_000,
+                per_step_gas_units: 0,
+                singleton_group: 3,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::WooFi,
+                version: ProtocolVersion::Spmm,
+                wire_abi: SwapWireAbi::WooFiRouter,
+                venue_anchor: AddressBytes::from(WOOFI_WOO_PP_V2),
+                base_gas_units: 120_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+        ])
+        .map_err(|e| format!("set_venue_meta: {e}"))?;
+
+        let token_in = AssetId::erc20(chain, weth);
+        let token_out = AssetId::erc20(chain, usdc);
+        let multi_cand = RouteCandidate {
+            rank: 1,
+            plan: RoutePlan {
+                source: SwapRouter::LocalConvex,
+                snapshot_block_hash: block_hash,
+                legs: vec![
+                    SwapLeg {
+                        pool_id: PoolId(0),
+                        pool_address: aero_cl_pool,
+                        protocol_tag: PoolKindTag::AeroCl,
+                        protocol_id: ProtocolId::AeroMetaDex,
+                        token_in,
+                        token_out,
+                        amount_in: U256::from(400u64),
+                        expected_amount_out: U256::from(396u64),
+                        min_amount_out: U256::from(390u64),
+                        estimated_gas: 118_000,
+                        crossed_ticks: 0,
+                        split_index: 0,
+                    },
+                    SwapLeg {
+                        pool_id: PoolId(1),
+                        pool_address: bal_v3_pool,
+                        protocol_tag: PoolKindTag::Balancer,
+                        protocol_id: ProtocolId::BalancerV3,
+                        token_in,
+                        token_out,
+                        amount_in: U256::from(300u64),
+                        expected_amount_out: U256::from(297u64),
+                        min_amount_out: U256::from(294u64),
+                        estimated_gas: 145_000,
+                        crossed_ticks: 0,
+                        split_index: 1,
+                    },
+                    SwapLeg {
+                        pool_id: PoolId(2),
+                        pool_address: WOOFI_WOO_PP_V2,
+                        protocol_tag: PoolKindTag::ProactivePmm,
+                        protocol_id: ProtocolId::WooFi,
+                        token_in,
+                        token_out,
+                        amount_in: U256::from(300u64),
+                        expected_amount_out: U256::from(298u64),
+                        min_amount_out: U256::from(295u64),
+                        estimated_gas: 120_000,
+                        crossed_ticks: 0,
+                        split_index: 2,
+                    },
+                ],
+                cow_netting: Vec::new(),
+                position_allocations: Vec::new(),
+                net_in_by_token: smallvec![(token_in, U256::from(1_000u64))],
+                net_out_by_token: smallvec![(token_out, U256::from(991u64))],
+                expected_gas_units: 383_000,
+                gas_cost_base: U256::ZERO,
+                gas_cost_out_token: U256::ZERO,
+                net_output_after_gas: U256::from(991u64),
+                price_impact_bps: 9,
+                telemetry: SolverTelemetry::default(),
+            },
+            revm_verified: RevmVerificationState::PendingSimulation,
+        };
+
+        let built = build_local_candidate_executable(
+            &LocalCandidateBuildInput {
+                local_cand: &multi_cand,
+                snapshot: &snap,
+                contracts: &contracts,
+                chain,
+                sender,
+                token_in,
+                token_out,
+                amount_in: U256::from(1_000u64),
+                expires_at: 1_795_000_600,
+            },
+            resolve_legacy_test_venue,
+        )
+        .map_err(|e| format!("PoolVenueMeta multi-venue build failed: {e}"))?;
+
+        let EncodedSwapBatch::DirectHolderSequence {
+            direct_calls,
+            permit2_approvals,
+            ..
+        } = built
+        else {
+            return Err(String::from(
+                "expected DirectHolderSequence for 3-venue split route",
+            ));
+        };
+
+        if !direct_calls.iter().any(|c| {
+            c.target == AERO_META_ROUTER_BASE
+                && c.selector == Some(AERO_METAROUTER_EXECUTE_SELECTOR)
+        }) {
+            return Err(String::from("missing AeroMetaRouter execute call"));
+        }
+        if !direct_calls.iter().any(|c| {
+            c.target == BALANCER_V3_ROUTER_BASE
+                && c.selector == Some(BALANCER_V3_SWAP_SINGLE_EXACT_IN_SELECTOR)
+        }) {
+            return Err(String::from(
+                "missing Balancer V3 swap call via amm_registry",
+            ));
+        }
+        if !direct_calls
+            .iter()
+            .any(|c| c.selector == Some(PERMIT2_APPROVE_SELECTOR))
+            || permit2_approvals.len() != 1
+        {
+            return Err(String::from(
+                "missing canonical Permit2 approval for Balancer V3",
+            ));
+        }
+        if !direct_calls
+            .iter()
+            .any(|c| c.target == WOOFI_ROUTER_V2 && c.selector == Some(WOOFI_ROUTER_SWAP_SELECTOR))
+        {
+            return Err(String::from("missing WOOFi WooRouterV2 swap call"));
         }
         Ok(())
     }

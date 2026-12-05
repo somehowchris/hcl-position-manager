@@ -23,6 +23,8 @@ import {
 import { AddressChip } from "@/components/glacier/FinancialPrimitives";
 import { fetchLatestReview } from "@/lib/api/client";
 import {
+  assetLabelFromId,
+  normalizeAssetChainKey,
   RAIL_LANE_HEIGHT,
   RAIL_NODE_GAP_X,
   RAIL_NODE_H,
@@ -152,6 +154,8 @@ function softBreakLabel(label: string): React.ReactNode {
 
 const KNOWN_TOKEN_DECIMALS: Readonly<Record<string, number>> = {
   USDC: 6,
+  "USDC.E": 6,
+  USDBC: 6,
   USDT: 6,
   EURC: 6,
   WBTC: 8,
@@ -162,25 +166,1434 @@ const KNOWN_TOKEN_DECIMALS: Readonly<Record<string, number>> = {
   STETH: 18,
   CBETH: 18,
   RETH: 18,
+  WEETH: 18,
   DAI: 18,
+  DOLA: 18,
   USDS: 18,
   USDE: 18,
   SUSDE: 18,
+  USDAI: 18,
+  SUSDAI: 18,
   AERO: 18,
   SAERO: 18,
+  VELO: 18,
+  MOOAEROCLM: 18,
+  "PT-MOOAEROCLM": 18,
 };
 
-function extractKnownToken(raw: string | null | undefined): { symbol: string; decimals: number } | null {
-  if (!raw) return null;
-  const tokens = raw.match(/[A-Za-z][A-Za-z0-9-]{1,12}/g);
-  if (!tokens) return null;
-  for (const tok of tokens) {
-    const decimals = KNOWN_TOKEN_DECIMALS[tok.toUpperCase()];
-    if (decimals !== undefined) {
-      return { symbol: tok, decimals };
+const ZERO_EVM_ADDRESS = "0x0000000000000000000000000000000000000000";
+const SUPPORTED_SYMBOLIC_CHAINS = new Set(["1", "10", "8453", "42161"]);
+
+/**
+ * Canonical wrapped-native (WETH) asset IDs for the 4 supported chains.
+ * Across V3 SpokePool (`depositV3`) encodes native ETH inputs/outputs using each chain's
+ * canonical WETH address (`crates/hpm-bridge/src/adapters.rs`).
+ */
+const CANONICAL_WRAPPED_NATIVE_BY_CHAIN: Readonly<Record<string, string>> = {
+  "1": "1:0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  "8453": "8453:0x4200000000000000000000000000000000000006",
+  "10": "10:0x4200000000000000000000000000000000000006",
+  "42161": "42161:0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+};
+
+const ACROSS_V3_CONTRACT_NAMES = new Set([
+  "acrossv3spokepool",
+  "acrossv3 spokepool",
+  "acrossspokepool",
+  "spokepool",
+  "spokepoolv3",
+]);
+const ACROSS_V3_METHODS = new Set(["depositv3", "depositv3now"]);
+const ACROSS_V3_PROTOCOLS = new Set(["across_v3", "acrossv3", "across"]);
+
+function stripCallValueSuffix(fn: string): string {
+  return fn
+    .trim()
+    .replace(/\s*\{value:\s*[0-9]+(?:\.[0-9]+)?(?:\s+[A-Za-z0-9]+)?\s*\}\s*$/i, "")
+    .trim();
+}
+
+function isAcrossV3SpokePoolDeposit(
+  fn: string,
+  protocol: string | null | undefined,
+  kind: string | null | undefined,
+): boolean {
+  if ((kind ?? "").trim().toLowerCase() !== "bridge") {
+    return false;
+  }
+  const normalizedProtocol = (protocol ?? "").trim().toLowerCase();
+  if (normalizedProtocol && !ACROSS_V3_PROTOCOLS.has(normalizedProtocol)) {
+    return false;
+  }
+  const cleanedFn = stripCallValueSuffix(fn);
+  const dotParts = cleanedFn.split(".");
+  if (dotParts.length !== 2) {
+    return false;
+  }
+  const fnContract = (dotParts[0] ?? "").trim().toLowerCase();
+  const fnMethod = (dotParts[1] ?? "").trim().toLowerCase();
+  return ACROSS_V3_CONTRACT_NAMES.has(fnContract) && ACROSS_V3_METHODS.has(fnMethod);
+}
+
+function extractCallContractName(fn: string): string {
+  const cleanedFn = stripCallValueSuffix(fn);
+  const dotIdx = cleanedFn.lastIndexOf(".");
+  return dotIdx > 0 ? cleanedFn.slice(0, dotIdx).trim().toLowerCase() : "";
+}
+
+function extractCallMethodName(fn: string): string {
+  const cleanedFn = stripCallValueSuffix(fn);
+  const dotIdx = cleanedFn.lastIndexOf(".");
+  return (dotIdx >= 0 ? cleanedFn.slice(dotIdx + 1) : cleanedFn).trim().toLowerCase();
+}
+
+const MORPHO_BLUE_CONTRACT_NAMES = new Set(["morphoblue", "morpho", "morpho blue", "imorpho"]);
+const MORPHO_BLUE_VIRTUAL_SHARE_METHODS = new Set(["supply", "repay", "borrow", "withdraw"]);
+
+function isMorphoBlueVirtualSharesCall(
+  fnContract: string,
+  fnMethod: string,
+  protocol: string | null | undefined,
+): boolean {
+  if (!MORPHO_BLUE_VIRTUAL_SHARE_METHODS.has(fnMethod)) {
+    return false;
+  }
+  if (MORPHO_BLUE_CONTRACT_NAMES.has(fnContract)) {
+    return true;
+  }
+  return !fnContract && (protocol ?? "").trim().toLowerCase() === "morpho_blue";
+}
+
+const STARGATE_V2_CONTRACT_NAMES = new Set([
+  "stargatev2pool",
+  "stargatepool",
+  "stargatepoolnative",
+  "stargatepoolusdc",
+]);
+const STARGATE_V2_PROTOCOLS = new Set(["stargate_v2", "stargatev2"]);
+const STARGATE_V2_SEND_METHODS = new Set(["send", "sendtoken", "redeemsend"]);
+const STARGATE_SEND_PARAM_FIELDS: ReadonlySet<string> = new Set(["amountld", "minamountld"]);
+
+function isStargateV2Call(fnContract: string, protocol: string | null | undefined): boolean {
+  if (STARGATE_V2_CONTRACT_NAMES.has(fnContract)) {
+    return true;
+  }
+  return !fnContract && STARGATE_V2_PROTOCOLS.has((protocol ?? "").trim().toLowerCase());
+}
+
+const PENDLE_ROUTER_CONTRACT_NAMES = new Set(["pendlerouterv4", "ipallactionv3", "pendlerouter"]);
+const PENDLE_OUTPUT_TUPLE_METHODS = new Set([
+  "swapexactptfortoken",
+  "swapexactytfortoken",
+  "removeliquiditysingletoken",
+  "removeliquiditydualtokenandpt",
+  "exitpostexptotoken",
+  "exitpreexptotoken",
+  "redeempytotoken",
+  "redeemsytotoken",
+]);
+const PENDLE_OUTPUT_TUPLE_FIELDS: ReadonlySet<string> = new Set(["tokenout", "mintokenout"]);
+const PENDLE_INPUT_TUPLE_METHODS = new Set([
+  "swapexacttokenforpt",
+  "swapexacttokenforptsimple",
+  "swapexacttokenforyt",
+  "swapexacttokenforytsimple",
+  "swaptokentotokenviasy",
+  "mintpyfromtoken",
+  "mintsyfromtoken",
+  "addliquiditysingletoken",
+  "addliquiditysingletokensimple",
+  "addliquiditysingletokenkeepyt",
+  "addliquiditydualtokenandpt",
+]);
+const PENDLE_INPUT_TUPLE_FIELDS: ReadonlySet<string> = new Set(["tokenin", "nettokenin"]);
+
+const UNISWAP_V3_ROUTER_CONTRACT_NAMES = new Set([
+  "uniswapv3swaprouter02",
+  "swaprouter02",
+  "swaprouter",
+  "clswaprouter",
+]);
+const UNISWAP_V3_EXACT_IN_SINGLE_FIELDS: ReadonlySet<string> = new Set([
+  "tokenin",
+  "tokenout",
+  "amountin",
+  "amountoutminimum",
+]);
+const UNISWAP_V3_EXACT_IN_FIELDS: ReadonlySet<string> = new Set(["amountin", "amountoutminimum"]);
+const UNISWAP_V3_EXACT_OUT_SINGLE_FIELDS: ReadonlySet<string> = new Set([
+  "tokenin",
+  "tokenout",
+  "amountout",
+  "amountinmaximum",
+]);
+const UNISWAP_V3_EXACT_OUT_FIELDS: ReadonlySet<string> = new Set(["amountout", "amountinmaximum"]);
+const UNISWAP_V3_ROUTER_LIQ_FIELDS: ReadonlySet<string> = new Set([
+  "token0",
+  "token1",
+  "amount0min",
+  "amount1min",
+]);
+
+const UNISWAP_V3_NFPM_CONTRACT_NAMES = new Set([
+  "uniswapv3nfpm",
+  "nonfungiblepositionmanager",
+  "inonfungiblepositionmanager",
+  "clnonfungiblepositionmanager",
+]);
+const UNISWAP_V3_NFPM_MINT_FIELDS: ReadonlySet<string> = new Set([
+  "token0",
+  "token1",
+  "amount0desired",
+  "amount1desired",
+  "amount0min",
+  "amount1min",
+]);
+const UNISWAP_V3_NFPM_INCREASE_FIELDS: ReadonlySet<string> = new Set([
+  "amount0desired",
+  "amount1desired",
+  "amount0min",
+  "amount1min",
+]);
+const UNISWAP_V3_NFPM_DECREASE_FIELDS: ReadonlySet<string> = new Set(["amount0min", "amount1min"]);
+const UNISWAP_V3_NFPM_COLLECT_FIELDS: ReadonlySet<string> = new Set(["amount0max", "amount1max"]);
+
+const BALANCER_V3_ADD_LIQ_FIELDS: ReadonlySet<string> = new Set(["pool", "minbptamountout"]);
+const BALANCER_V3_REMOVE_LIQ_FIELDS: ReadonlySet<string> = new Set(["pool", "maxbptamountin"]);
+const PERMIT2_TRANSFER_DETAILS_FIELDS: ReadonlySet<string> = new Set(["requestedamount"]);
+const PERMIT2_PERMITTED_FIELDS: ReadonlySet<string> = new Set(["token", "amount"]);
+const BEEFY_CLM_CONTRACT_NAMES = new Set(["beefyclmvault", "beefyvaultconcliq", "beefyvaultv7"]);
+
+const LOCAL_ONLY_OUTPUT_CONTRACTS = new Set([
+  ...PENDLE_ROUTER_CONTRACT_NAMES,
+  "pendlestandardizedyield",
+  "pendlemarketv3",
+  ...UNISWAP_V3_ROUTER_CONTRACT_NAMES,
+  ...UNISWAP_V3_NFPM_CONTRACT_NAMES,
+  "uniswapv2router02",
+  "aerodromerouter",
+  "velodromerouter",
+  "aerodromeclswaprouter",
+  "balancerv3router",
+  "balancerv3vault",
+  "convexroutemerger",
+  "curvestableswapngpool",
+  "spectraprincipaltoken",
+  "spectrarouter",
+  "merc20delegator",
+  ...BEEFY_CLM_CONTRACT_NAMES,
+]);
+
+function normalizeDottedKey(key: string): string {
+  const segments = key
+    .trim()
+    .toLowerCase()
+    .split(".")
+    .map((seg) => seg.trim().replace(/_/g, ""));
+  if (segments.some((seg) => !seg)) {
+    return "";
+  }
+  return segments.join(".");
+}
+
+function parseTupleFields(
+  rawValue: string,
+): readonly { readonly key: string | null; readonly value: string }[] | null {
+  const trimmed = rawValue.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+    return null;
+  }
+  const stack: string[] = [];
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "{") stack.push("}");
+    else if (ch === "(") stack.push(")");
+    else if (ch === "[") stack.push("]");
+    else if (ch === "}" || ch === ")" || ch === "]") {
+      if (stack.length === 0 || stack[stack.length - 1] !== ch) {
+        return null;
+      }
+      stack.pop();
+      if (stack.length === 0 && i < trimmed.length - 1) {
+        return null;
+      }
+    }
+  }
+  if (stack.length !== 0) {
+    return null;
+  }
+
+  const inner = trimmed.slice(1, -1).trim();
+  if (!inner) {
+    return null;
+  }
+
+  const parts: string[] = [];
+  let buf = "";
+  let depth = 0;
+  for (const ch of inner) {
+    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+    else if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
+    if (ch === "," && depth === 0) {
+      parts.push(buf.trim());
+      buf = "";
+    } else {
+      buf += ch;
+    }
+  }
+  parts.push(buf.trim());
+  if (parts.length === 0) {
+    return null;
+  }
+
+  return parts.map((part) => {
+    const eq = part.search(/[=:]/);
+    if (eq > 0 && /^[A-Za-z_][\w.]*$/.test(part.slice(0, eq).trim())) {
+      return { key: part.slice(0, eq).trim(), value: part.slice(eq + 1).trim() };
+    }
+    return { key: null, value: part };
+  });
+}
+
+function getAllowedTupleFields(
+  fnContract: string,
+  fnMethod: string,
+  tupleArgKey: string,
+  protocol: string | null | undefined,
+): ReadonlySet<string> | null {
+  const tupleParam = tupleArgKey.trim().toLowerCase().replace(/^_+/, "").replace(/_/g, "");
+  if (!tupleParam) {
+    return null;
+  }
+
+  if (
+    isStargateV2Call(fnContract, protocol) &&
+    STARGATE_V2_SEND_METHODS.has(fnMethod) &&
+    tupleParam === "sendparam"
+  ) {
+    return STARGATE_SEND_PARAM_FIELDS;
+  }
+
+  if (PENDLE_ROUTER_CONTRACT_NAMES.has(fnContract)) {
+    if (tupleParam === "output" && PENDLE_OUTPUT_TUPLE_METHODS.has(fnMethod)) {
+      return PENDLE_OUTPUT_TUPLE_FIELDS;
+    }
+    if (tupleParam === "input" && PENDLE_INPUT_TUPLE_METHODS.has(fnMethod)) {
+      return PENDLE_INPUT_TUPLE_FIELDS;
+    }
+  }
+
+  if (UNISWAP_V3_ROUTER_CONTRACT_NAMES.has(fnContract) && tupleParam === "params") {
+    switch (fnMethod) {
+      case "exactinputsingle":
+        return UNISWAP_V3_EXACT_IN_SINGLE_FIELDS;
+      case "exactinput":
+        return UNISWAP_V3_EXACT_IN_FIELDS;
+      case "exactoutputsingle":
+        return UNISWAP_V3_EXACT_OUT_SINGLE_FIELDS;
+      case "exactoutput":
+        return UNISWAP_V3_EXACT_OUT_FIELDS;
+      case "mint":
+      case "increaseliquidity":
+        return UNISWAP_V3_ROUTER_LIQ_FIELDS;
+      default:
+        return null;
+    }
+  }
+
+  if (UNISWAP_V3_NFPM_CONTRACT_NAMES.has(fnContract) && tupleParam === "params") {
+    switch (fnMethod) {
+      case "mint":
+        return UNISWAP_V3_NFPM_MINT_FIELDS;
+      case "increaseliquidity":
+        return UNISWAP_V3_NFPM_INCREASE_FIELDS;
+      case "decreaseliquidity":
+        return UNISWAP_V3_NFPM_DECREASE_FIELDS;
+      case "collect":
+        return UNISWAP_V3_NFPM_COLLECT_FIELDS;
+      default:
+        return null;
+    }
+  }
+
+  if (fnContract === "balancerv3vault" && tupleParam === "params") {
+    if (fnMethod === "addliquidity") return BALANCER_V3_ADD_LIQ_FIELDS;
+    if (fnMethod === "removeliquidity") return BALANCER_V3_REMOVE_LIQ_FIELDS;
+  }
+
+  if (
+    fnContract === "permit2" &&
+    tupleParam === "transferdetails" &&
+    (fnMethod === "permittransferfrom" || fnMethod === "permitwitnesstransferfrom")
+  ) {
+    return PERMIT2_TRANSFER_DETAILS_FIELDS;
+  }
+
+  return null;
+}
+
+function normalizeUnsignedDecimal(rawValue: string): string | null {
+  const trimmed = rawValue.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  return trimmed.replace(/^0+(?=\d)/, "");
+}
+
+function admitCorroboratedSlots<T extends string>(
+  fieldGroups: ReadonlyMap<string, { readonly slot: T; readonly values: readonly string[] }>,
+): Set<T> {
+  const slotValidity = new Map<T, boolean>();
+  for (const { slot, values } of fieldGroups.values()) {
+    let groupValid = values.length > 0;
+    let firstNormalized: string | null = null;
+    for (const rawValue of values) {
+      const normalized = normalizeUnsignedDecimal(rawValue);
+      if (normalized === null) {
+        groupValid = false;
+        break;
+      }
+      if (firstNormalized === null) {
+        firstNormalized = normalized;
+      } else if (normalized !== firstNormalized) {
+        groupValid = false;
+        break;
+      }
+    }
+    const prev = slotValidity.get(slot);
+    slotValidity.set(slot, prev === undefined ? groupValid : prev && groupValid);
+  }
+  const admitted = new Set<T>();
+  for (const [slot, isValid] of slotValidity) {
+    if (isValid) {
+      admitted.add(slot);
+    }
+  }
+  return admitted;
+}
+
+function extractAllowlistedDottedLeaf(
+  semanticKey: string,
+  fnContract: string,
+  fnMethod: string,
+  protocol: string | null | undefined,
+): string | null {
+  const normalized = normalizeDottedKey(semanticKey);
+  if (!normalized || !normalized.includes(".")) {
+    return null;
+  }
+  const segments = normalized.split(".");
+  if (segments.length === 2) {
+    const [tupleName, fieldKey] = segments;
+    if (!tupleName || !fieldKey) return null;
+    const allowedFields = getAllowedTupleFields(fnContract, fnMethod, tupleName, protocol);
+    if (allowedFields && allowedFields.has(fieldKey)) {
+      return fieldKey;
+    }
+  }
+  if (
+    segments.length === 3 &&
+    fnContract === "permit2" &&
+    (fnMethod === "permittransferfrom" || fnMethod === "permitwitnesstransferfrom") &&
+    segments[0] === "permit" &&
+    segments[1] === "permitted" &&
+    segments[2] &&
+    PERMIT2_PERMITTED_FIELDS.has(segments[2])
+  ) {
+    return segments[2];
+  }
+  return null;
+}
+
+type PendleTokenRole = "sy" | "pt" | "yt" | "py" | "lp";
+
+/**
+ * Exact closed set of generic swap/bridge/vault output amount keys (normalized by lowercasing
+ * and stripping `_`), audited across all 112 pinned ABIs in `contracts/abis/`. Any key outside
+ * these closed sets and anchored indexed-slot matchers fails closed to raw integer display.
+ */
+const EXPLICIT_GENERIC_OUT_KEYS = new Set([
+  "outputamount",
+  "amountout",
+  "outamount",
+  "minout",
+  "minoutput",
+  "minamountout",
+  "amountoutmin",
+  "amountoutminimum",
+  "minimumamountout",
+  "minoutputamount",
+  "outputamountmin",
+  "minamountreceived",
+  "minreceived",
+  "minreturn",
+  "minreturnamount",
+  "minshares",
+  "minsharesout",
+  "sharesout",
+  "minassets",
+  "assetsout",
+  "minassetsout",
+  "minbptamountout",
+  "mindy",
+  "minmintamount",
+  "minibt",
+  "minibts",
+  "borrowamount",
+  "withdrawamount",
+  "exactamountout",
+  "expectedamountout",
+  "netamountout",
+  "tokenoutamount",
+  "amounttokenout",
+  "mintokenout",
+  "nettokenout",
+]);
+
+/**
+ * Exact closed map of role-specific Pendle/LP output amount keys (normalized `compactKey` ->
+ * Pendle role). These keys resolve ONLY against a matching role-specific token arg
+ * (`pt`/`sy`/`yt`/`py`/`lp`/`market`) and NEVER borrow generic `tokenOut`/`outputToken`.
+ */
+const ROLE_SPECIFIC_OUT_ROLE: ReadonlyMap<string, PendleTokenRole> = new Map([
+  ["minsyout", "sy"],
+  ["netsyout", "sy"],
+  ["amountsyout", "sy"],
+  ["exactsyout", "sy"],
+  ["minptout", "pt"],
+  ["netptout", "pt"],
+  ["amountptout", "pt"],
+  ["exactptout", "pt"],
+  ["minytout", "yt"],
+  ["netytout", "yt"],
+  ["amountytout", "yt"],
+  ["exactytout", "yt"],
+  ["minpyout", "py"],
+  ["netpyout", "py"],
+  ["amountpyout", "py"],
+  ["exactpyout", "py"],
+  ["minlpout", "lp"],
+  ["netlpout", "lp"],
+  ["amountlpout", "lp"],
+  ["exactlpout", "lp"],
+]);
+
+/**
+ * Exact closed map of role-specific Pendle/LP input amount keys. Mirrors `ROLE_SPECIFIC_OUT_ROLE`
+ * so multi-input Pendle calls never borrow generic `tokenIn`/`inputToken` for `exactPtIn`/`netPtIn`/`netLpIn`.
+ */
+const ROLE_SPECIFIC_IN_ROLE: ReadonlyMap<string, PendleTokenRole> = new Map([
+  ["exactsyin", "sy"],
+  ["exactptin", "pt"],
+  ["exactytin", "yt"],
+  ["exactpyin", "py"],
+  ["exactlpin", "lp"],
+  ["netsyin", "sy"],
+  ["netptin", "pt"],
+  ["netytin", "yt"],
+  ["netpyin", "py"],
+  ["netlpin", "lp"],
+  ["netlptoremove", "lp"],
+  ["netlptoburn", "lp"],
+  ["netptdesired", "pt"],
+  ["netsydesired", "sy"],
+  ["amountsyin", "sy"],
+  ["amountptin", "pt"],
+  ["amountytin", "yt"],
+  ["amountpyin", "py"],
+  ["amountlpin", "lp"],
+  ["maxsyin", "sy"],
+  ["maxptin", "pt"],
+  ["maxytin", "yt"],
+  ["maxpyin", "py"],
+  ["maxlpin", "lp"],
+  ["syamountin", "sy"],
+  ["ptamountin", "pt"],
+  ["ytamountin", "yt"],
+  ["pyamountin", "py"],
+  ["lpamountin", "lp"],
+]);
+
+/**
+ * Exact closed map of token-named input amount keys (`_stETHAmount` -> `"STETH"`,
+ * `_wstETHAmount` -> `"WSTETH"`). These resolve ONLY when the inferred input token symbol
+ * matches the expected symbol exactly — never labeling `stETHAmount` as `USDC` or `wstETH`.
+ */
+const TOKEN_SPECIFIC_IN_SYMBOL: ReadonlyMap<string, string> = new Map([
+  ["stethamount", "STETH"],
+  ["wstethamount", "WSTETH"],
+]);
+
+/**
+ * Exact closed set of input / generic single-asset amount keys (normalized `compactKey`),
+ * audited across all 112 pinned ABIs in `contracts/abis/`. Direction-sensitive vault/bridge keys
+ * (`assets`, `shares`, `amountld`, `minamountld`, `ibts`, `redeemamount`) are classified via `classifyAmountKey`.
+ */
+const EXPLICIT_IN_KEYS = new Set([
+  "inputamount",
+  "amountin",
+  "inamount",
+  "exactamountin",
+  "exacttokenin",
+  "maxamountin",
+  "maxtokenin",
+  "amountinmax",
+  "amountinmaximum",
+  "maximumamountin",
+  "netamountin",
+  "nettokenin",
+  "tokeninamount",
+  "amounttokenin",
+  "amounttokentodeposit",
+  "amountsharestoredeem",
+  "amount",
+  "value",
+  "wad",
+  "dx",
+  "burnamount",
+  "maxburnamount",
+  "maxbptamountin",
+  "maxshares",
+  "assetamount",
+  "deposit",
+  "depositamount",
+  "principal",
+  "qty",
+  "quantity",
+  "netamount",
+  "repayamount",
+  "stakeamount",
+  "mintamount",
+  "redeemtokens",
+  "requestedamount",
+]);
+
+const OUTPUT_SHARES_ROLE_KEYS = new Set(["minshares", "minsharesout", "sharesout"]);
+const OUTPUT_ASSETS_ROLE_KEYS = new Set(["minassets", "assetsout", "minassetsout"]);
+const INPUT_SHARES_ROLE_KEYS = new Set(["maxshares", "amountsharestoredeem", "redeemtokens"]);
+const LOCAL_ONLY_GENERIC_OUT_KEYS = new Set([
+  "minibt",
+  "minibts",
+  "minbptamountout",
+  "borrowamount",
+  "withdrawamount",
+]);
+
+const V2_PAIR_LIQUIDITY_METHODS = new Set([
+  "addliquidity",
+  "removeliquidity",
+  "removeliquiditywithpermit",
+]);
+const V2_ETH_LIQUIDITY_METHOD_RE =
+  /^(?:addliquidityeth|removeliquidityeth(?:withpermit)?(?:supportingfeeontransfertokens)?)$/;
+
+type ClassifiedAmountKey =
+  | { readonly kind: "indexed"; readonly slot: string; readonly direction: "out" | "in" | "neutral" }
+  | { readonly kind: "pair_letter"; readonly slot: "a" | "b"; readonly direction: "in" | "out" }
+  | { readonly kind: "pair_token"; readonly direction: "in" | "out" }
+  | { readonly kind: "pair_eth"; readonly direction: "in" | "out" }
+  | { readonly kind: "generic_out"; readonly roleBucket: string; readonly localOutputOnly?: boolean }
+  | { readonly kind: "role_out"; readonly role: PendleTokenRole; readonly roleBucket: string }
+  | { readonly kind: "role_in"; readonly role: PendleTokenRole; readonly roleBucket: string }
+  | { readonly kind: "token_specific_in"; readonly expectedSymbol: string; readonly roleBucket: string }
+  | { readonly kind: "generic_in"; readonly roleBucket: string };
+
+function classifyAmountKey(
+  compactKey: string,
+  fnContract: string,
+  fnMethod: string,
+  protocol: string | null | undefined,
+): ClassifiedAmountKey | null {
+  const indexed = matchIndexedAmountKey(compactKey);
+  if (indexed) {
+    return { kind: "indexed", slot: indexed.slot, direction: indexed.direction };
+  }
+
+  // Direction-sensitive ERC-4626 / Spectra / Morpho / Beefy keys:
+  // - `assets` is local same-chain OUTPUT on `withdraw*`/`borrow*`, otherwise INPUT (`deposit`/`supply`/`repay`/`lock`)
+  // - `shares` is excluded on Morpho Blue virtual share methods (`supply`/`repay`/`borrow`/`withdraw`),
+  //   local same-chain OUTPUT on `mint` (`ERC4626.mint(shares)`), otherwise INPUT (`redeem`/`withdraw`)
+  if (compactKey === "assets") {
+    return /^(?:withdraw|borrow)/i.test(fnMethod)
+      ? { kind: "generic_out", roleBucket: "assets", localOutputOnly: true }
+      : { kind: "generic_in", roleBucket: "assets" };
+  }
+  if (compactKey === "shares") {
+    if (isMorphoBlueVirtualSharesCall(fnContract, fnMethod, protocol)) {
+      return null;
+    }
+    return /^mint(?:$|\b)/i.test(fnMethod)
+      ? { kind: "generic_out", roleBucket: "shares", localOutputOnly: true }
+      : { kind: "generic_in", roleBucket: "shares" };
+  }
+
+  // Stargate V2 Local Decimals (`amountLD` / `minAmountLD`):
+  // Direction overrides are gated strictly on Stargate V2 contract identity:
+  // - `amountLD` is local destination OUTPUT on Stargate V2 `retryReceiveToken`, else INPUT
+  // - `minAmountLD` is source-pool INPUT on Stargate V2 `send`/`sendToken`/`redeemSend` (sharing
+  //   "generic" bucket with `amountLD`), else OUTPUT
+  if (compactKey === "amountld") {
+    return isStargateV2Call(fnContract, protocol) && fnMethod === "retryreceivetoken"
+      ? { kind: "generic_out", roleBucket: "generic", localOutputOnly: true }
+      : { kind: "generic_in", roleBucket: "generic" };
+  }
+  if (compactKey === "minamountld") {
+    return isStargateV2Call(fnContract, protocol) && STARGATE_V2_SEND_METHODS.has(fnMethod)
+      ? { kind: "generic_in", roleBucket: "generic" }
+      : { kind: "generic_out", roleBucket: "generic" };
+  }
+
+  // Spectra `ibts` (strictly scoped to `depositIBT` / `withdrawIBT`)
+  if (compactKey === "ibts") {
+    if (fnMethod === "depositibt") {
+      return { kind: "generic_in", roleBucket: "ibt" };
+    }
+    if (fnMethod === "withdrawibt") {
+      return { kind: "generic_out", roleBucket: "ibt", localOutputOnly: true };
+    }
+    return null;
+  }
+
+  // Compound / Moonwell `redeemAmount` (strictly scoped to `redeemUnderlying`)
+  if (compactKey === "redeemamount") {
+    return fnMethod === "redeemunderlying"
+      ? { kind: "generic_out", roleBucket: "generic", localOutputOnly: true }
+      : null;
+  }
+
+  // Uniswap V2 / Aerodrome / Velodrome pair liquidity methods
+  if (V2_PAIR_LIQUIDITY_METHODS.has(fnMethod)) {
+    const direction: "in" | "out" = fnMethod === "addliquidity" ? "in" : "out";
+    if (compactKey === "amountamin" || compactKey === "amountadesired") {
+      return { kind: "pair_letter", slot: "a", direction };
+    }
+    if (compactKey === "amountbmin" || compactKey === "amountbdesired") {
+      return { kind: "pair_letter", slot: "b", direction };
+    }
+  }
+  if (V2_ETH_LIQUIDITY_METHOD_RE.test(fnMethod)) {
+    const direction: "in" | "out" = fnMethod === "addliquidityeth" ? "in" : "out";
+    if (compactKey === "amounttokendesired" || compactKey === "amounttokenmin") {
+      return { kind: "pair_token", direction };
+    }
+    if (compactKey === "amountethmin") {
+      return { kind: "pair_eth", direction };
+    }
+  }
+
+  if (EXPLICIT_GENERIC_OUT_KEYS.has(compactKey)) {
+    const roleBucket = OUTPUT_SHARES_ROLE_KEYS.has(compactKey)
+      ? "shares"
+      : OUTPUT_ASSETS_ROLE_KEYS.has(compactKey)
+        ? "assets"
+        : compactKey === "minbptamountout"
+          ? "bpt"
+          : compactKey === "minibt" || compactKey === "minibts"
+            ? "ibt"
+            : "generic";
+    return LOCAL_ONLY_GENERIC_OUT_KEYS.has(compactKey)
+      ? { kind: "generic_out", roleBucket, localOutputOnly: true }
+      : { kind: "generic_out", roleBucket };
+  }
+
+  const roleOut = ROLE_SPECIFIC_OUT_ROLE.get(compactKey);
+  if (roleOut !== undefined) {
+    return { kind: "role_out", role: roleOut, roleBucket: `role:${roleOut}` };
+  }
+
+  const roleIn = ROLE_SPECIFIC_IN_ROLE.get(compactKey);
+  if (roleIn !== undefined) {
+    return { kind: "role_in", role: roleIn, roleBucket: `role:${roleIn}` };
+  }
+
+  const expectedSymbol = TOKEN_SPECIFIC_IN_SYMBOL.get(compactKey);
+  if (expectedSymbol !== undefined) {
+    return {
+      kind: "token_specific_in",
+      expectedSymbol,
+      roleBucket: `token:${expectedSymbol.toLowerCase()}`,
+    };
+  }
+
+  if (EXPLICIT_IN_KEYS.has(compactKey)) {
+    const roleBucket = INPUT_SHARES_ROLE_KEYS.has(compactKey)
+      ? "shares"
+      : compactKey === "assetamount"
+        ? "assets"
+        : compactKey === "maxbptamountin"
+          ? "bpt"
+          : "generic";
+    return { kind: "generic_in", roleBucket };
+  }
+
+  return null;
+}
+
+const GENERIC_OUT_TOKEN_KEYS: readonly string[] = [
+  "outputtoken",
+  "tokenout",
+  "output_token",
+  "token_out",
+  "outputasset",
+  "assetout",
+  "output_asset",
+  "asset_out",
+  "currencyout",
+  "currency_out",
+];
+
+const GENERIC_IN_TOKEN_KEYS: readonly string[] = [
+  "inputtoken",
+  "tokenin",
+  "input_token",
+  "token_in",
+  "inputasset",
+  "assetin",
+  "input_asset",
+  "asset_in",
+  "currencyin",
+  "currency_in",
+  "burntoken",
+  "burn_token",
+  "asset",
+  "token",
+];
+
+const DEST_CHAIN_KEYS: readonly string[] = [
+  "destinationchainid",
+  "destination_chain_id",
+  "destchainid",
+  "dest_chain_id",
+  "dstchainid",
+  "dst_chain_id",
+  "destinationchain",
+  "destination_chain",
+  "destchain",
+  "dest_chain",
+  "dstchain",
+  "dst_chain",
+];
+
+function getRoleTokenKeys(role: PendleTokenRole): readonly string[] {
+  switch (role) {
+    case "pt":
+      return ["pt", "pttoken", "pt_token"];
+    case "sy":
+      return ["sy", "sytoken", "sy_token"];
+    case "yt":
+      return ["yt", "yttoken", "yt_token"];
+    case "py":
+      return ["py", "pytoken", "py_token"];
+    case "lp":
+      return ["lp", "lptoken", "lp_token", "market"];
+  }
+}
+
+/**
+ * Anchored full-key matcher for indexed slot amount keys (`amount0`, `minAmount0`, `amount0Min`,
+ * `amount0Desired`, `amountOut0`, `amountIn1`, `minOut0`, `token0Amount`, `token0Out`, ...).
+ * Returns `{ slot, direction }` or `null`; any ambiguous/unrecognized numbered key returns `null`.
+ */
+function matchIndexedAmountKey(
+  compactKey: string,
+): { readonly slot: string; readonly direction: "out" | "in" | "neutral" } | null {
+  if (!/\d/.test(compactKey)) {
+    return null;
+  }
+
+  // Explicitly output-indexed slot keys (`amountout0`, `minout0`, `minamountout0`, `amountoutmin0`,
+  // `amount0out`, `token0out`, `token0amountout`). Never matches combined `in`+`out` keys.
+  const outPrefixMatch =
+    /^(?:(?:min|minimum|exact|expected|net|desired)?(?:amounts?|assets|shares)(?:out|output)(?:min|minimum)?|(?:min|minimum|exact|expected|net|desired)(?:out|output)(?:amounts?|assets|shares)?(?:min|minimum)?|(?:out|output)(?:amounts?|assets|shares)(?:min|minimum)?)(\d+)(?:min|minimum)?$/.exec(
+      compactKey,
+    );
+  if (outPrefixMatch?.[1]) {
+    return { slot: outPrefixMatch[1], direction: "out" };
+  }
+  const outSuffixMatch =
+    /^(?:(?:min|minimum|exact|expected|net|desired)?(?:amounts?|assets|shares)|(?:token|asset|currency))(\d+)(?:min|minimum)?(?:amounts?|qty)?(?:out|output)(?:min|minimum)?$/.exec(
+      compactKey,
+    );
+  if (outSuffixMatch?.[1]) {
+    return { slot: outSuffixMatch[1], direction: "out" };
+  }
+
+  // Explicitly input-indexed slot keys (`amountin0`, `maxamountin0`, `amountinmax0`, `inamount0`,
+  // `inputamount0`, `amount0in`, `token0in`, `token0amountin`).
+  const inPrefixMatch =
+    /^(?:(?:max|maximum|exact|net|desired)?(?:amounts?|assets|shares)(?:in|input)(?:max|maximum)?|(?:max|maximum|exact|net|desired)(?:in|input)(?:amounts?|assets|shares)?(?:max|maximum)?|(?:in|input)(?:amounts?|assets|shares)(?:max|maximum)?)(\d+)(?:max|maximum)?$/.exec(
+      compactKey,
+    );
+  if (inPrefixMatch?.[1]) {
+    return { slot: inPrefixMatch[1], direction: "in" };
+  }
+  const inSuffixMatch =
+    /^(?:(?:max|maximum|exact|net|desired)?(?:amounts?|assets|shares)|(?:token|asset|currency))(\d+)(?:max|maximum)?(?:amounts?|qty)?(?:in|input)(?:max|maximum)?$/.exec(
+      compactKey,
+    );
+  if (inSuffixMatch?.[1]) {
+    return { slot: inSuffixMatch[1], direction: "in" };
+  }
+
+  // Direction-neutral indexed pair/slot keys (`amount0`, `minamount0`, `amount0min`,
+  // `amount0desired`, `amount0owed`, `amount0requested`, `assets0`, `shares0`, `token0amount`).
+  const neutralMatch =
+    /^(?:(?:min|minimum|max|maximum)?(?:amounts?|assets|shares))(\d+)(?:min|minimum|max|maximum|desired|delta|received|owed|requested)?$/.exec(
+      compactKey,
+    ) ??
+    /^(?:token|asset|currency)(\d+)(?:min|minimum|max|maximum)?(?:amounts?|qty|desired)(?:min|minimum|max|maximum)?$/.exec(
+      compactKey,
+    );
+  if (neutralMatch?.[1]) {
+    return { slot: neutralMatch[1], direction: "neutral" };
+  }
+
+  return null;
+}
+
+interface TokenMeta {
+  readonly symbol: string;
+  readonly decimals: number;
+}
+
+interface TokenArgHint {
+  readonly known: TokenMeta | null;
+  readonly canonicalAssetId: string | null;
+  readonly explicitChainKey: string | null;
+  readonly explicitUnknown: boolean;
+}
+
+function normalizeCanonicalAssetId(assetId: string): string | null {
+  const trimmed = assetId.trim();
+  if (!trimmed) return null;
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx < 0) return null;
+  const chainKey = normalizeAssetChainKey(trimmed.slice(0, colonIdx));
+  const suffix = trimmed.slice(colonIdx + 1).trim().toLowerCase();
+  if (!chainKey || !suffix) return null;
+  return `${chainKey}:${suffix}`;
+}
+
+function assetsMatch(assetA: string, assetB: string): boolean {
+  const normA = normalizeCanonicalAssetId(assetA);
+  const normB = normalizeCanonicalAssetId(assetB);
+  if (normA !== null && normB !== null) {
+    return normA === normB;
+  }
+  return assetA.trim().toLowerCase() === assetB.trim().toLowerCase();
+}
+
+const EMPTY_TOKEN_HINT: TokenArgHint = {
+  known: null,
+  canonicalAssetId: null,
+  explicitChainKey: null,
+  explicitUnknown: false,
+};
+
+const UNKNOWN_TOKEN_HINT: TokenArgHint = {
+  known: null,
+  canonicalAssetId: null,
+  explicitChainKey: null,
+  explicitUnknown: true,
+};
+
+function tokenHintsAgree(a: TokenArgHint, b: TokenArgHint): boolean {
+  if (!a.known || !b.known) {
+    return false;
+  }
+  if (a.explicitChainKey && b.explicitChainKey && a.explicitChainKey !== b.explicitChainKey) {
+    return false;
+  }
+  if (
+    a.canonicalAssetId &&
+    b.canonicalAssetId &&
+    !assetsMatch(a.canonicalAssetId, b.canonicalAssetId)
+  ) {
+    return false;
+  }
+  return (
+    a.known.symbol.toUpperCase() === b.known.symbol.toUpperCase() &&
+    a.known.decimals === b.known.decimals
+  );
+}
+
+function resolveAliasTokenHint(
+  argLookup: ReadonlyMap<string, readonly string[]>,
+  keys: readonly string[],
+  expectedChain: string,
+): TokenArgHint {
+  let resolved: TokenArgHint | null = null;
+  let hasBlank = false;
+  let hasNonBlank = false;
+  for (const key of keys) {
+    const rawValues = argLookup.get(key);
+    if (!rawValues || rawValues.length === 0) continue;
+    for (const rawVal of rawValues) {
+      if (!rawVal.trim()) {
+        hasBlank = true;
+        continue;
+      }
+      hasNonBlank = true;
+      const next = resolveTokenHintFromArg(rawVal, expectedChain);
+      if (next.explicitUnknown) {
+        return UNKNOWN_TOKEN_HINT;
+      }
+      if (!next.known) continue;
+      if (!resolved) {
+        resolved = next;
+      } else if (!tokenHintsAgree(resolved, next)) {
+        return UNKNOWN_TOKEN_HINT;
+      } else {
+        const prev: TokenArgHint = resolved;
+        const useNextKnown = !prev.canonicalAssetId && Boolean(next.canonicalAssetId);
+        const canonicalAssetId = prev.canonicalAssetId ?? next.canonicalAssetId;
+        const explicitChainKey = prev.explicitChainKey ?? next.explicitChainKey;
+        if (
+          useNextKnown ||
+          canonicalAssetId !== prev.canonicalAssetId ||
+          explicitChainKey !== prev.explicitChainKey
+        ) {
+          resolved = {
+            known: useNextKnown ? next.known : prev.known,
+            canonicalAssetId,
+            explicitChainKey,
+            explicitUnknown: false,
+          };
+        }
+      }
+    }
+  }
+  if (hasBlank && hasNonBlank) {
+    return UNKNOWN_TOKEN_HINT;
+  }
+  return resolved ?? EMPTY_TOKEN_HINT;
+}
+
+interface ResolvedDestinationChain {
+  readonly chain: string | null;
+  readonly chainKey: string | null;
+  readonly conflict: boolean;
+}
+
+function resolveDestinationChain(
+  argLookup: ReadonlyMap<string, readonly string[]>,
+): ResolvedDestinationChain {
+  let chain: string | null = null;
+  let chainKey: string | null = null;
+  let hasBlank = false;
+  let hasNonBlank = false;
+  for (const key of DEST_CHAIN_KEYS) {
+    const rawValues = argLookup.get(key);
+    if (!rawValues || rawValues.length === 0) continue;
+    for (const rawVal of rawValues) {
+      const trimmed = rawVal.trim();
+      if (!trimmed) {
+        hasBlank = true;
+        continue;
+      }
+      hasNonBlank = true;
+      const normalized = normalizeAssetChainKey(trimmed);
+      if (!normalized || !/^(?:[1-9]\d*|[a-z][a-z0-9 _-]*)$/i.test(normalized)) {
+        return { chain: null, chainKey: null, conflict: true };
+      }
+      if (chainKey === null) {
+        chain = trimmed;
+        chainKey = normalized;
+      } else if (chainKey !== normalized) {
+        return { chain: null, chainKey: null, conflict: true };
+      }
+    }
+  }
+  if (hasBlank && hasNonBlank) {
+    return { chain: null, chainKey: null, conflict: true };
+  }
+  return { chain, chainKey, conflict: false };
+}
+
+function resolveTokenHintFromArg(argVal: string | undefined, expectedChain: string): TokenArgHint {
+  if (!argVal) {
+    return { known: null, canonicalAssetId: null, explicitChainKey: null, explicitUnknown: false };
+  }
+  const trimmed = argVal.trim();
+  if (!trimmed) {
+    return { known: null, canonicalAssetId: null, explicitChainKey: null, explicitUnknown: false };
+  }
+
+  const expectedChainKey = normalizeAssetChainKey(expectedChain);
+
+  // 1. Unqualified 20-byte EVM address (`0x...`) resolved strictly on `expectedChainKey`.
+  // Zero address (`0x000...000`) is unresolved evidence and always fails closed to raw rather
+  // than silently inheriting an ERC-20 structured floor.
+  if (isFullEvmAddress(trimmed)) {
+    if (trimmed.toLowerCase() === ZERO_EVM_ADDRESS) {
+      return { known: null, canonicalAssetId: null, explicitChainKey: null, explicitUnknown: true };
+    }
+    if (!expectedChainKey) {
+      return { known: null, canonicalAssetId: null, explicitChainKey: null, explicitUnknown: true };
+    }
+    const canonicalAssetId = `${expectedChainKey}:${trimmed.toLowerCase()}`;
+    const meta = assetLabelFromId(canonicalAssetId);
+    return meta.decimals !== null
+      ? {
+          known: { symbol: meta.symbol, decimals: meta.decimals },
+          canonicalAssetId,
+          explicitChainKey: expectedChainKey,
+          explicitUnknown: false,
+        }
+      : {
+          known: null,
+          canonicalAssetId,
+          explicitChainKey: expectedChainKey,
+          explicitUnknown: true,
+        };
+  }
+
+  // 2. Explicit chain-qualified `<chain>:<addr|native>` (`1:0xa0b8...`, `mainnet:0x...`, `8453:native`).
+  const qualifiedMatch = /^([0-9]+|[a-z][a-z0-9 _-]*):(native|0x[0-9a-fA-F]{40})$/i.exec(trimmed);
+  if (qualifiedMatch && qualifiedMatch[1] && qualifiedMatch[2]) {
+    const argChainKey = normalizeAssetChainKey(qualifiedMatch[1]);
+    if (!expectedChainKey || argChainKey !== expectedChainKey) {
+      return {
+        known: null,
+        canonicalAssetId: null,
+        explicitChainKey: argChainKey || null,
+        explicitUnknown: true,
+      };
+    }
+    const suffixLower = qualifiedMatch[2].toLowerCase();
+    const canonicalAssetId = `${argChainKey}:${suffixLower}`;
+    if (suffixLower === "native" && !SUPPORTED_SYMBOLIC_CHAINS.has(argChainKey)) {
+      return {
+        known: null,
+        canonicalAssetId,
+        explicitChainKey: argChainKey,
+        explicitUnknown: true,
+      };
+    }
+    const meta = assetLabelFromId(canonicalAssetId);
+    return meta.decimals !== null
+      ? {
+          known: { symbol: meta.symbol, decimals: meta.decimals },
+          canonicalAssetId,
+          explicitChainKey: argChainKey,
+          explicitUnknown: false,
+        }
+      : {
+          known: null,
+          canonicalAssetId,
+          explicitChainKey: argChainKey,
+          explicitUnknown: true,
+        };
+  }
+
+  // 3. Bare known symbol (`WETH`, `USDC`, `mooAeroCLM`, `PT-mooAeroCLM`, ...), strictly on supported chains.
+  if (SUPPORTED_SYMBOLIC_CHAINS.has(expectedChainKey)) {
+    const directDecimals = KNOWN_TOKEN_DECIMALS[trimmed.toUpperCase()];
+    if (directDecimals !== undefined) {
+      return {
+        known: { symbol: trimmed, decimals: directDecimals },
+        canonicalAssetId: null,
+        explicitChainKey: null,
+        explicitUnknown: false,
+      };
+    }
+
+    // 4. Symbolic `<SYMBOL>_<CHAIN>` (`WETH_BASE`, `USDC_MAINNET`, ...): chain suffix MUST match `expectedChainKey`
+    // and is preserved on `explicitChainKey` for cross-checking against structured asset IDs.
+    const chainTagged = /^([A-Za-z][A-Za-z0-9.-]{1,18})_([A-Za-z0-9_-]+)$/.exec(trimmed);
+    if (chainTagged && chainTagged[1] && chainTagged[2]) {
+      const argChainKey = normalizeAssetChainKey(chainTagged[2].replace(/_/g, " "));
+      if (argChainKey !== expectedChainKey) {
+        return {
+          known: null,
+          canonicalAssetId: null,
+          explicitChainKey: argChainKey || null,
+          explicitUnknown: true,
+        };
+      }
+      const decimals = KNOWN_TOKEN_DECIMALS[chainTagged[1].toUpperCase()];
+      if (decimals !== undefined) {
+        return {
+          known: { symbol: chainTagged[1], decimals },
+          canonicalAssetId: null,
+          explicitChainKey: argChainKey,
+          explicitUnknown: false,
+        };
+      }
+    }
+  }
+
+  return { known: null, canonicalAssetId: null, explicitChainKey: null, explicitUnknown: true };
+}
+
+function isAcrossCanonicalWrappedNativeMatch(
+  argHint: TokenArgHint,
+  structuredAssetId: string,
+): boolean {
+  if (!argHint.known) return false;
+  const structCanonical = normalizeCanonicalAssetId(structuredAssetId);
+  if (!structCanonical || !structCanonical.endsWith(":native")) return false;
+  const chainKey = structCanonical.slice(0, -":native".length);
+  const canonicalWrapped = CANONICAL_WRAPPED_NATIVE_BY_CHAIN[chainKey];
+  if (!canonicalWrapped) return false;
+  if (argHint.canonicalAssetId) {
+    return assetsMatch(argHint.canonicalAssetId, canonicalWrapped);
+  }
+  return (
+    argHint.known.symbol.toUpperCase() === "WETH" &&
+    argHint.known.decimals === 18 &&
+    (argHint.explicitChainKey === null || argHint.explicitChainKey === chainKey)
+  );
+}
+
+function resolveConsistentTokenMeta(
+  argHint: TokenArgHint,
+  structuredAssetId: string | null,
+  explicitExpectedChainKey?: string | null,
+  allowAcrossWrappedNative = false,
+): TokenMeta | null {
+  if (argHint.explicitUnknown) {
+    return null;
+  }
+
+  if (
+    explicitExpectedChainKey &&
+    argHint.explicitChainKey &&
+    explicitExpectedChainKey !== argHint.explicitChainKey
+  ) {
+    return null;
+  }
+  const requiredChainKey = explicitExpectedChainKey ?? argHint.explicitChainKey;
+
+  let structMeta: TokenMeta | null = null;
+  if (structuredAssetId) {
+    if (requiredChainKey) {
+      const structCanonical = normalizeCanonicalAssetId(structuredAssetId);
+      if (!structCanonical) {
+        return null;
+      }
+      const colonIdx = structCanonical.indexOf(":");
+      const structChainKey = colonIdx >= 0 ? structCanonical.slice(0, colonIdx) : "";
+      if (structChainKey !== requiredChainKey) {
+        return null;
+      }
+    }
+    const rawMeta = assetLabelFromId(structuredAssetId);
+    if (rawMeta.decimals === null) {
+      return null;
+    }
+    structMeta = { symbol: rawMeta.symbol, decimals: rawMeta.decimals };
+  }
+
+  if (argHint.known && structMeta) {
+    if (
+      allowAcrossWrappedNative &&
+      structuredAssetId &&
+      isAcrossCanonicalWrappedNativeMatch(argHint, structuredAssetId)
+    ) {
+      return argHint.known;
+    }
+    if (argHint.canonicalAssetId && structuredAssetId) {
+      if (!assetsMatch(argHint.canonicalAssetId, structuredAssetId)) {
+        return null;
+      }
+    }
+    if (
+      argHint.known.symbol.toUpperCase() !== structMeta.symbol.toUpperCase() ||
+      argHint.known.decimals !== structMeta.decimals
+    ) {
+      return null;
+    }
+    return structMeta;
+  }
+
+  if (structMeta) {
+    return structMeta;
+  }
+  if (argHint.known) {
+    return argHint.known;
+  }
+  return null;
+}
+
+function shouldSuppressScalarFloorOnMultiOutput(
+  hint: TokenArgHint,
+  minAmountOutAsset: string | null | undefined,
+  explicitTokenOutAssets: readonly string[] | undefined,
+  explicitDestChainKey: string | null,
+  allowAcrossWrappedNative: boolean,
+): boolean {
+  const explicitOuts = explicitTokenOutAssets ?? [];
+  const minOut = minAmountOutAsset?.trim() || null;
+  if (!minOut || explicitOuts.length <= 1 || !hint.known) {
+    return false;
+  }
+  if (!explicitOuts.some((asset) => assetsMatch(minOut, asset))) {
+    return false;
+  }
+  return explicitOuts.some(
+    (asset) =>
+      !assetsMatch(minOut, asset) &&
+      resolveConsistentTokenMeta(hint, asset, explicitDestChainKey, allowAcrossWrappedNative) !== null,
+  );
+}
+
+function resolvePairSlotTokenMeta(
+  hint: TokenArgHint,
+  structuredAssets: readonly string[] | undefined,
+  sourceChainKey: string | null,
+): TokenMeta | null {
+  if (!hint.known || hint.explicitUnknown) {
+    return null;
+  }
+  const assets = structuredAssets ?? [];
+  if (assets.length === 0) {
+    return hint.known;
+  }
+  for (const asset of assets) {
+    const matched = resolveConsistentTokenMeta(hint, asset, sourceChainKey, false);
+    if (matched) {
+      return matched;
     }
   }
   return null;
+}
+
+function resolvePairSlotOutputTokenMeta(
+  hint: TokenArgHint,
+  abiOutputSlotHints: readonly TokenArgHint[],
+  minAmountOutAsset: string | null | undefined,
+  explicitTokenOutAssets: readonly string[] | undefined,
+  sourceChainKey: string | null,
+): TokenMeta | null {
+  if (!hint.known || hint.explicitUnknown) {
+    return null;
+  }
+  const explicitOuts = explicitTokenOutAssets ?? [];
+  const minOut = minAmountOutAsset?.trim() || null;
+  if (minOut) {
+    const floorMatchesAnyAbiSlot = abiOutputSlotHints.some(
+      (slotHint) =>
+        slotHint.known !== null &&
+        !slotHint.explicitUnknown &&
+        resolveConsistentTokenMeta(slotHint, minOut, sourceChainKey, false) !== null,
+    );
+    if (!floorMatchesAnyAbiSlot) {
+      return null;
+    }
+  }
+  if (explicitOuts.length === 0) {
+    if (minOut) {
+      return resolveConsistentTokenMeta(hint, minOut, sourceChainKey, false);
+    }
+    return hint.known;
+  }
+  if (minOut && !explicitOuts.some((asset) => assetsMatch(minOut, asset))) {
+    return null;
+  }
+  for (const asset of explicitOuts) {
+    const matched = resolveConsistentTokenMeta(hint, asset, sourceChainKey, false);
+    if (matched) {
+      return matched;
+    }
+  }
+  return null;
+}
+
+function resolveConsistentOutputMeta(
+  outArgHint: TokenArgHint,
+  minAmountOutAsset: string | null | undefined,
+  explicitTokenOutAssets: readonly string[] | undefined,
+  explicitDestChainKey: string | null,
+  allowAcrossWrappedNative = false,
+): TokenMeta | null {
+  if (outArgHint.explicitUnknown) return null;
+  const explicitOuts = explicitTokenOutAssets ?? [];
+  const minOutAsset = minAmountOutAsset?.trim() || null;
+
+  if (minOutAsset) {
+    if (explicitOuts.length === 1) {
+      const onlyOut = explicitOuts[0];
+      if (onlyOut && !assetsMatch(minOutAsset, onlyOut)) {
+        return null;
+      }
+    } else if (explicitOuts.length > 1) {
+      if (!explicitOuts.some((asset) => assetsMatch(minOutAsset, asset))) {
+        return null;
+      }
+    }
+    return resolveConsistentTokenMeta(
+      outArgHint,
+      minOutAsset,
+      explicitDestChainKey,
+      allowAcrossWrappedNative,
+    );
+  }
+
+  if (explicitOuts.length === 1) {
+    return resolveConsistentTokenMeta(
+      outArgHint,
+      explicitOuts[0] ?? null,
+      explicitDestChainKey,
+      allowAcrossWrappedNative,
+    );
+  }
+  if (explicitOuts.length > 1) {
+    if (!outArgHint.known) return null;
+    for (const asset of explicitOuts) {
+      const matched = resolveConsistentTokenMeta(
+        outArgHint,
+        asset,
+        explicitDestChainKey,
+        allowAcrossWrappedNative,
+      );
+      if (matched) return matched;
+    }
+    return null;
+  }
+  return resolveConsistentTokenMeta(
+    outArgHint,
+    null,
+    explicitDestChainKey,
+    allowAcrossWrappedNative,
+  );
+}
+
+function resolveConsistentInputMeta(
+  inArgHint: TokenArgHint,
+  explicitTokenInAssets: readonly string[] | undefined,
+  sourceChainKey: string | null,
+  allowAcrossWrappedNative = false,
+): TokenMeta | null {
+  if (inArgHint.explicitUnknown) return null;
+  const explicitIns = explicitTokenInAssets ?? [];
+  if (explicitIns.length === 1) {
+    return resolveConsistentTokenMeta(
+      inArgHint,
+      explicitIns[0] ?? null,
+      sourceChainKey,
+      allowAcrossWrappedNative,
+    );
+  }
+  if (explicitIns.length > 1) {
+    if (!inArgHint.known) return null;
+    for (const asset of explicitIns) {
+      const matched = resolveConsistentTokenMeta(
+        inArgHint,
+        asset,
+        sourceChainKey,
+        allowAcrossWrappedNative,
+      );
+      if (matched) return matched;
+    }
+    return null;
+  }
+  return resolveConsistentTokenMeta(
+    inArgHint,
+    null,
+    sourceChainKey,
+    allowAcrossWrappedNative,
+  );
 }
 
 function isFullEvmAddress(raw: string): boolean {
@@ -643,15 +2056,45 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       : "—";
 
   const tokenOutText = (node: RailNodeData): string =>
-    node.tokenOut ?? (node.stage === "RCPT" ? t("rails.balanceFloor") : t("rails.receiptPosition"));
+    node.tokenOut ??
+    node.minAmountOut ??
+    (node.stage === "RCPT" ? t("rails.balanceFloor") : t("rails.receiptPosition"));
   const tokenInText = (node: RailNodeData): string => node.tokenIn ?? t("rails.declaredFunding");
 
   const boundaryText = (ab: RailAsyncBoundaryData): string =>
     `${humanizeIdentifier(ab.protocol)} · ${t(boundaryStatusKey(ab.actualElapsed))} · ${ab.scheduledEta}`;
 
+  const minOutTooltip = [
+    selectedNode.minAmountOutRaw ? `${selectedNode.minAmountOutRaw} raw` : null,
+    selectedNode.minAmountOutAsset ?? null,
+  ]
+    .filter((part): part is string => part !== null)
+    .join(" · ");
+
   const inspectorRows: HairlineRow[] = [
     { id: "in", term: t("rails.inspector.input"), detail: tokenInText(selectedNode) },
-    { id: "out", term: t("rails.inspector.output"), detail: tokenOutText(selectedNode) },
+    ...(selectedNode.tokenOut !== null || !selectedNode.minAmountOut
+      ? [
+          {
+            id: "out",
+            term: t("rails.inspector.output"),
+            detail: selectedNode.tokenOut ?? tokenOutText(selectedNode),
+          },
+        ]
+      : []),
+    ...(selectedNode.minAmountOut
+      ? [
+          {
+            id: "min-out",
+            term: t("rails.inspector.minOutput"),
+            detail: (
+              <span data-ui-number="true" title={minOutTooltip || undefined}>
+                {selectedNode.minAmountOut}
+              </span>
+            ),
+          },
+        ]
+      : []),
     {
       id: "value",
       term: t("rails.inspector.value"),
@@ -700,39 +2143,733 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   // and human-formatted token amounts paired with exact raw wei.
   const loweredCallRows: HairlineRow[] = (() => {
     if (!selectedNode.abiCall) return [];
-    const call = tidyEllipsis(selectedNode.abiCall);
-    const parts = splitDecodedCall(call);
+    const parts = splitDecodedCall(selectedNode.abiCall);
     if (!parts) {
-      return [{ id: "call", term: t("review.hazard.function"), detail: softBreakLabel(call), mono: true }];
+      return [
+        {
+          id: "call",
+          term: t("review.hazard.function"),
+          detail: softBreakLabel(tidyEllipsis(selectedNode.abiCall)),
+          mono: true,
+        },
+      ];
     }
 
-    const argLookup = new Map<string, string>();
-    for (const a of parts.args) {
-      if (a.key) argLookup.set(a.key.toLowerCase(), a.value);
+    const isAcrossV3Call = isAcrossV3SpokePoolDeposit(
+      parts.fn,
+      selectedNode.protocol,
+      selectedNode.kind,
+    );
+    const sourceChainKey = normalizeAssetChainKey(selectedNode.chain) || null;
+    const fnContract = extractCallContractName(parts.fn);
+    const fnMethod = extractCallMethodName(parts.fn);
+
+    interface ExpandedCallArg {
+      readonly displayKey: string | null;
+      readonly semanticKey: string | null;
+      readonly value: string;
+      readonly rawOnly?: boolean;
     }
 
-    const formatArgDetail = (key: string | null, rawValue: string): { detail: React.ReactNode; mono: boolean } => {
+    const isPermit2TransferMethod =
+      fnContract === "permit2" &&
+      (fnMethod === "permittransferfrom" || fnMethod === "permitwitnesstransferfrom");
+
+    let permit2OpaqueToken = false;
+    let permit2HasFlattenedPermitArg = false;
+    let permit2HasNonBlankCanonicalToken = false;
+    const expandedArgs: ExpandedCallArg[] = [];
+    const expandPermit2Permitted = (
+      prefix: string,
+      rawValue: string,
+    ): { readonly expanded: boolean; readonly extractedToken: boolean } => {
+      const permittedFields = parseTupleFields(rawValue);
+      if (!permittedFields || permittedFields.length === 0) {
+        permit2OpaqueToken = true;
+        return { expanded: false, extractedToken: false };
+      }
+      let fieldExtractedToken = false;
+      let hasInvalidField = false;
+      permittedFields.forEach((nested, nIdx) => {
+        if (!nested.key || (nested.key.includes(".") && !normalizeDottedKey(nested.key))) {
+          hasInvalidField = true;
+        }
+        const compactNestedKey = (nested.key ?? "").trim().toLowerCase().replace(/_/g, "");
+        const allowed = Boolean(nested.key) && PERMIT2_PERMITTED_FIELDS.has(compactNestedKey);
+        if (allowed && compactNestedKey === "token" && nested.value.trim()) {
+          fieldExtractedToken = true;
+        }
+        expandedArgs.push({
+          displayKey: nested.key ? `${prefix}.${nested.key}` : `${prefix}[${nIdx}]`,
+          semanticKey: allowed ? compactNestedKey : null,
+          value: nested.value,
+          rawOnly: !allowed,
+        });
+      });
+      if (!fieldExtractedToken || hasInvalidField) {
+        permit2OpaqueToken = true;
+      }
+      return { expanded: true, extractedToken: fieldExtractedToken };
+    };
+
+    for (let argIdx = 0; argIdx < parts.args.length; argIdx += 1) {
+      const arg = parts.args[argIdx];
+      if (!arg) continue;
+      const tupleParam = (arg.key ?? "").trim().toLowerCase().replace(/^_+/, "").replace(/_/g, "");
+      if (isPermit2TransferMethod) {
+        if (arg.key && tupleParam === "permit") {
+          let extractedPermitToken = false;
+          const permitFields = parseTupleFields(arg.value);
+          if (permitFields && permitFields.length > 0) {
+            permitFields.forEach((field, fIdx) => {
+              if (!field.key) {
+                permit2OpaqueToken = true;
+              }
+              const compactFieldKey = (field.key ?? "").trim().toLowerCase().replace(/_/g, "");
+              const normalizedFieldDotted = field.key ? normalizeDottedKey(field.key) : "";
+              if (field.key && field.key.includes(".") && !normalizedFieldDotted) {
+                permit2OpaqueToken = true;
+              }
+              if (field.key && compactFieldKey === "permitted") {
+                const res = expandPermit2Permitted(`${arg.key}.${field.key}`, field.value);
+                if (res.extractedToken) {
+                  extractedPermitToken = true;
+                  permit2HasNonBlankCanonicalToken = true;
+                }
+                if (res.expanded) {
+                  return;
+                }
+              }
+              if (field.key && normalizedFieldDotted === "permitted.token") {
+                if (field.value.trim()) {
+                  extractedPermitToken = true;
+                  permit2HasNonBlankCanonicalToken = true;
+                }
+                expandedArgs.push({
+                  displayKey: `${arg.key}.${field.key}`,
+                  semanticKey: "permit.permitted.token",
+                  value: field.value,
+                  rawOnly: false,
+                });
+                return;
+              }
+              if (field.key && normalizedFieldDotted === "permitted.amount") {
+                expandedArgs.push({
+                  displayKey: `${arg.key}.${field.key}`,
+                  semanticKey: "amount",
+                  value: field.value,
+                  rawOnly: false,
+                });
+                return;
+              }
+              expandedArgs.push({
+                displayKey: field.key ? `${arg.key}.${field.key}` : `${arg.key}[${fIdx}]`,
+                semanticKey: null,
+                value: field.value,
+                rawOnly: true,
+              });
+            });
+            if (!extractedPermitToken) {
+              permit2OpaqueToken = true;
+            }
+            continue;
+          }
+          permit2OpaqueToken = true;
+        } else if (arg.key && arg.key.includes(".")) {
+          const firstDotSegment = arg.key
+            .trim()
+            .toLowerCase()
+            .split(".")[0]
+            ?.trim()
+            .replace(/_/g, "");
+          if (firstDotSegment === "permit") {
+            permit2HasFlattenedPermitArg = true;
+            const normalizedDotted = normalizeDottedKey(arg.key);
+            if (!normalizedDotted) {
+              permit2OpaqueToken = true;
+            } else if (normalizedDotted === "permit.permitted") {
+              const res = expandPermit2Permitted(arg.key, arg.value);
+              if (res.extractedToken) {
+                permit2HasNonBlankCanonicalToken = true;
+              }
+              if (res.expanded) {
+                continue;
+              }
+            } else if (normalizedDotted === "permit.permitted.token" && arg.value.trim()) {
+              permit2HasNonBlankCanonicalToken = true;
+            }
+          }
+        } else if (arg.key === null) {
+          const trimmedVal = arg.value.trim();
+          const lhsFirstSegment = trimmedVal
+            .split(/[.=:\u2026\s[({]/, 1)[0]
+            ?.trim()
+            .toLowerCase()
+            .replace(/_/g, "");
+          if (argIdx === 0 || lhsFirstSegment === "permit") {
+            permit2OpaqueToken = true;
+          }
+        }
+      }
+
+      const allowedFields = arg.key
+        ? getAllowedTupleFields(fnContract, fnMethod, arg.key, selectedNode.protocol)
+        : null;
+      const tupleFields = allowedFields ? parseTupleFields(arg.value) : null;
+      if (arg.key && allowedFields && tupleFields && tupleFields.length > 0) {
+        tupleFields.forEach((field, fIdx) => {
+          const compactFieldKey = (field.key ?? "").trim().toLowerCase().replace(/_/g, "");
+          const allowed = Boolean(field.key) && allowedFields.has(compactFieldKey);
+          expandedArgs.push({
+            displayKey: field.key ? `${arg.key}.${field.key}` : `${arg.key}[${fIdx}]`,
+            semanticKey: allowed ? compactFieldKey : null,
+            value: field.value,
+            rawOnly: !allowed,
+          });
+        });
+      } else {
+        expandedArgs.push({
+          displayKey: arg.key,
+          semanticKey: arg.key,
+          value: arg.value,
+          rawOnly: false,
+        });
+      }
+    }
+
+    if (isPermit2TransferMethod && permit2HasFlattenedPermitArg && !permit2HasNonBlankCanonicalToken) {
+      permit2OpaqueToken = true;
+    }
+
+    const argLookup = new Map<string, string[]>();
+    const recordArgLookup = (lookupKey: string, value: string): void => {
+      if (!lookupKey) return;
+      const trimmed = value.trim();
+      const list = argLookup.get(lookupKey);
+      if (list) {
+        list.push(trimmed);
+      } else {
+        argLookup.set(lookupKey, [trimmed]);
+      }
+    };
+    for (const a of expandedArgs) {
+      if (a.semanticKey) {
+        const lower = a.semanticKey.trim().toLowerCase();
+        recordArgLookup(lower, a.value);
+        const stripped = lower.replace(/^_+/, "");
+        if (stripped && stripped !== lower) {
+          recordArgLookup(stripped, a.value);
+        }
+        if (lower.includes(".")) {
+          const dotted = normalizeDottedKey(lower);
+          if (dotted && dotted !== lower && dotted !== stripped) {
+            recordArgLookup(dotted, a.value);
+          }
+        } else {
+          const compact = lower.replace(/_/g, "");
+          if (compact && compact !== lower && compact !== stripped) {
+            recordArgLookup(compact, a.value);
+          }
+        }
+      }
+    }
+
+    const isUniswapV3LiqContract =
+      UNISWAP_V3_NFPM_CONTRACT_NAMES.has(fnContract) ||
+      UNISWAP_V3_ROUTER_CONTRACT_NAMES.has(fnContract);
+    const isUniswapV3LiqInputMethod =
+      isUniswapV3LiqContract && (fnMethod === "mint" || fnMethod === "increaseliquidity");
+    const isUniswapV3LiqOutputMethod =
+      isUniswapV3LiqContract && (fnMethod === "decreaseliquidity" || fnMethod === "collect");
+    const isUniswapV3LiqMethod =
+      (UNISWAP_V3_ROUTER_CONTRACT_NAMES.has(fnContract) &&
+        (fnMethod === "mint" || fnMethod === "increaseliquidity")) ||
+      (UNISWAP_V3_NFPM_CONTRACT_NAMES.has(fnContract) &&
+        (fnMethod === "mint" ||
+          fnMethod === "increaseliquidity" ||
+          fnMethod === "decreaseliquidity" ||
+          fnMethod === "collect"));
+    const isBeefyClmDeposit = BEEFY_CLM_CONTRACT_NAMES.has(fnContract) && fnMethod === "deposit";
+    const isBeefyClmWithdraw =
+      BEEFY_CLM_CONTRACT_NAMES.has(fnContract) &&
+      (fnMethod === "withdraw" || fnMethod === "withdrawall");
+    const isPendleOutputTupleCall =
+      PENDLE_ROUTER_CONTRACT_NAMES.has(fnContract) && PENDLE_OUTPUT_TUPLE_METHODS.has(fnMethod);
+    const isPendleInputTupleCall =
+      PENDLE_ROUTER_CONTRACT_NAMES.has(fnContract) && PENDLE_INPUT_TUPLE_METHODS.has(fnMethod);
+    const isUniswapV3SingleSwapCall =
+      UNISWAP_V3_ROUTER_CONTRACT_NAMES.has(fnContract) &&
+      (fnMethod === "exactinputsingle" || fnMethod === "exactoutputsingle");
+    const isLocalOnlyUniversalRouterSwap =
+      fnContract === "universalrouter" &&
+      fnMethod === "execute" &&
+      /^(?:convex_swap|swap)$/i.test((selectedNode.kind ?? "").trim());
+    const isLocalOnlyContract =
+      LOCAL_ONLY_OUTPUT_CONTRACTS.has(fnContract) || isLocalOnlyUniversalRouterSwap;
+
+    const resolveClassifiedKey = (semanticKey: string | null): string => {
+      if (!semanticKey) return "";
+      if (semanticKey.includes(".")) {
+        return (
+          extractAllowlistedDottedLeaf(
+            semanticKey,
+            fnContract,
+            fnMethod,
+            selectedNode.protocol,
+          ) ?? ""
+        );
+      }
+      return semanticKey.trim().toLowerCase().replace(/_/g, "");
+    };
+
+    const distinctOutputRoles = new Set<string>();
+    const distinctInputRoles = new Set<string>();
+    const indexedOutFieldValues = new Map<
+      string,
+      { readonly slot: string; readonly values: string[] }
+    >();
+    const pairOutFieldValues = new Map<
+      string,
+      { readonly slot: "a" | "b"; readonly values: string[] }
+    >();
+    const ethPairOutFieldValues = new Map<
+      string,
+      { readonly slot: "token" | "eth"; readonly values: string[] }
+    >();
+    const recordOutFieldValue = <T extends string>(
+      map: Map<string, { readonly slot: T; readonly values: string[] }>,
+      slot: T,
+      compactKey: string,
+      rawValue: string,
+    ): void => {
+      const groupKey = `${slot}\0${compactKey}`;
+      const existing = map.get(groupKey);
+      if (existing) {
+        existing.values.push(rawValue);
+      } else {
+        map.set(groupKey, { slot, values: [rawValue] });
+      }
+    };
+    for (const arg of expandedArgs) {
+      if (arg.rawOnly) continue;
+      const compactKey = resolveClassifiedKey(arg.semanticKey);
+      if (!compactKey) continue;
+      const classified = classifyAmountKey(compactKey, fnContract, fnMethod, selectedNode.protocol);
+      if (!classified) continue;
+      switch (classified.kind) {
+        case "indexed":
+          if (classified.direction === "out") {
+            distinctOutputRoles.add(`slot:${classified.slot}`);
+            recordOutFieldValue(indexedOutFieldValues, classified.slot, compactKey, arg.value);
+          } else if (classified.direction === "in") {
+            distinctInputRoles.add(`slot:${classified.slot}`);
+          } else if (isBeefyClmWithdraw) {
+            distinctOutputRoles.add(`slot:${classified.slot}`);
+            recordOutFieldValue(indexedOutFieldValues, classified.slot, compactKey, arg.value);
+          } else if (isUniswapV3LiqOutputMethod) {
+            recordOutFieldValue(indexedOutFieldValues, classified.slot, compactKey, arg.value);
+          }
+          break;
+        case "pair_letter":
+          if (classified.direction === "out") {
+            distinctOutputRoles.add(`slot:${classified.slot}`);
+            recordOutFieldValue(pairOutFieldValues, classified.slot, compactKey, arg.value);
+          } else {
+            distinctInputRoles.add(`slot:${classified.slot}`);
+          }
+          break;
+        case "pair_token":
+          if (classified.direction === "out") {
+            distinctOutputRoles.add("slot:token");
+            recordOutFieldValue(ethPairOutFieldValues, "token", compactKey, arg.value);
+          } else {
+            distinctInputRoles.add("slot:token");
+          }
+          break;
+        case "pair_eth":
+          if (classified.direction === "out") {
+            distinctOutputRoles.add("slot:eth");
+            recordOutFieldValue(ethPairOutFieldValues, "eth", compactKey, arg.value);
+          } else {
+            distinctInputRoles.add("slot:eth");
+          }
+          break;
+        case "generic_out":
+        case "role_out":
+          distinctOutputRoles.add(classified.roleBucket);
+          break;
+        case "role_in":
+        case "token_specific_in":
+        case "generic_in":
+          distinctInputRoles.add(classified.roleBucket);
+          break;
+      }
+    }
+    const presentIndexedOutputSlots = admitCorroboratedSlots(indexedOutFieldValues);
+    const presentPairOutputSlots = admitCorroboratedSlots(pairOutFieldValues);
+    const presentEthPairOutputSlots = admitCorroboratedSlots(ethPairOutFieldValues);
+
+    const isMultiOutputMethod =
+      (/(?:dual|multi)/i.test(fnMethod) && !/^(?:add|deposit|enter|supply|provide)/i.test(fnMethod)) ||
+      /keepyt/i.test(fnMethod);
+    const isMultiInputMethod =
+      (/(?:dual|multi)/i.test(fnMethod) && !/^(?:remove|withdraw|redeem|claim|burn)/i.test(fnMethod)) ||
+      /^exit(?:post|pre)exp/i.test(fnMethod);
+
+    const isMultiOutputCall =
+      (selectedNode.explicitTokenOutAssets?.length ?? 0) > 1 ||
+      distinctOutputRoles.size > 1 ||
+      isMultiOutputMethod;
+    const isMultiInputCall =
+      (selectedNode.explicitTokenInAssets?.length ?? 0) > 1 ||
+      distinctInputRoles.size > 1 ||
+      isMultiInputMethod;
+
+    const destChain = resolveDestinationChain(argLookup);
+
+    const getIndexedSlotKeys = (slot: string): readonly string[] => [
+      `token${slot}`,
+      `token_${slot}`,
+      `asset${slot}`,
+      `asset_${slot}`,
+      `currency${slot}`,
+      `currency_${slot}`,
+      ...(isUniswapV3LiqMethod ? [`params.token${slot}`] : []),
+    ];
+
+    const getPresentIndexedOutputSlotHints = (): readonly TokenArgHint[] =>
+      [...presentIndexedOutputSlots].map((s) =>
+        resolveAliasTokenHint(argLookup, getIndexedSlotKeys(s), selectedNode.chain),
+      );
+
+    const formatArgDetail = (
+      key: string | null,
+      rawValue: string,
+      rawOnly = false,
+    ): { detail: React.ReactNode; mono: boolean } => {
       const trimmed = rawValue.trim();
+      if (rawOnly) {
+        return {
+          detail: isFullEvmAddress(trimmed) ? trimmed : softBreakLabel(tidyEllipsis(trimmed)),
+          mono: true,
+        };
+      }
       if (isFullEvmAddress(trimmed)) {
         return { detail: <AddressChip address={toChecksumAddress(trimmed)} />, mono: false };
       }
 
-      const lowerKey = (key ?? "").toLowerCase();
-      const isAmountKey =
-        /(amount|qty|value|minout|shares|deposit|assets|principal)/.test(lowerKey) &&
-        !/(chain|deadline|timestamp|nonce|fee|bps|index|id)/.test(lowerKey);
+      const compactKey = resolveClassifiedKey(key);
 
-      if (isAmountKey && /^\d{5,}$/.test(trimmed)) {
-        const tokenHint = lowerKey.includes("output") || lowerKey.includes("minout")
-          ? extractKnownToken(argLookup.get("outputtoken")) ??
-            extractKnownToken(selectedNode.tokenOut) ??
-            extractKnownToken(selectedNode.tokenIn)
-          : extractKnownToken(argLookup.get("inputtoken")) ??
-            extractKnownToken(selectedNode.tokenIn) ??
-            extractKnownToken(selectedNode.tokenOut);
+      if (compactKey && /^\d{5,}$/.test(trimmed)) {
+        const classified = classifyAmountKey(
+          compactKey,
+          fnContract,
+          fnMethod,
+          selectedNode.protocol,
+        );
 
-        const inferred =
-          tokenHint ?? (trimmed.length >= 16 ? { symbol: "", decimals: 18 } : null);
+        let inferred: TokenMeta | null = null;
+
+        if (classified?.kind === "indexed") {
+          // Rule A: Anchored indexed slot keys (`amount0`, `minAmount0`, `amount0Min`,
+          // `amount0Desired`, `amountOut0`, `amountIn1`, `minOut0`, `token0Amount`, `token0Out`, ...).
+          // Resolve strictly from matching `token{slot}` / `asset{slot}` / `currency{slot}` arg;
+          // Uniswap V3 liquidity slots, Beefy CLM deposit/withdraw slots, and local-only indexed
+          // slots cross-check against structured node assets on `sourceChainKey`.
+          const { slot, direction } = classified;
+          const slotKeys = getIndexedSlotKeys(slot);
+          if (
+            (isUniswapV3LiqInputMethod && direction !== "out") ||
+            (isBeefyClmDeposit && direction !== "out") ||
+            (direction === "in" && isLocalOnlyContract)
+          ) {
+            if (!sourceChainKey) {
+              inferred = null;
+            } else {
+              const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, selectedNode.chain);
+              inferred = resolvePairSlotTokenMeta(
+                indexedTokenHint,
+                selectedNode.explicitTokenInAssets,
+                sourceChainKey,
+              );
+            }
+          } else if (
+            (isUniswapV3LiqOutputMethod && direction !== "in") ||
+            (isBeefyClmWithdraw && direction !== "in") ||
+            (direction === "out" && isLocalOnlyContract)
+          ) {
+            if (!sourceChainKey) {
+              inferred = null;
+            } else {
+              const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, selectedNode.chain);
+              inferred = resolvePairSlotOutputTokenMeta(
+                indexedTokenHint,
+                getPresentIndexedOutputSlotHints(),
+                selectedNode.minAmountOutAsset,
+                selectedNode.explicitTokenOutAssets,
+                sourceChainKey,
+              );
+            }
+          } else if (direction === "out" && destChain.conflict) {
+            inferred = null;
+          } else {
+            const slotChain =
+              direction === "out" ? (destChain.chain ?? selectedNode.chain) : selectedNode.chain;
+            const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, slotChain);
+            if (!indexedTokenHint.explicitUnknown) {
+              inferred = indexedTokenHint.known;
+            }
+          }
+        } else if (classified?.kind === "pair_letter") {
+          // Rule A2: Uniswap V2 / Aerodrome / Velodrome liquidity pair slots (`amountAMin`,
+          // `amountADesired`, `amountBMin`, `amountBDesired`). Bind strictly to `tokenA`/`tokenB`
+          // on `selectedNode.chain`, verified against structured assets (and scalar floor for outputs).
+          const tokenAHint = resolveAliasTokenHint(
+            argLookup,
+            ["tokena", "token_a"],
+            selectedNode.chain,
+          );
+          const tokenBHint = resolveAliasTokenHint(
+            argLookup,
+            ["tokenb", "token_b"],
+            selectedNode.chain,
+          );
+          const pairHint = classified.slot === "a" ? tokenAHint : tokenBHint;
+          const presentPairSlotHints: TokenArgHint[] = [];
+          if (presentPairOutputSlots.has("a")) presentPairSlotHints.push(tokenAHint);
+          if (presentPairOutputSlots.has("b")) presentPairSlotHints.push(tokenBHint);
+          inferred =
+            classified.direction === "out"
+              ? resolvePairSlotOutputTokenMeta(
+                  pairHint,
+                  presentPairSlotHints,
+                  selectedNode.minAmountOutAsset,
+                  selectedNode.explicitTokenOutAssets,
+                  sourceChainKey,
+                )
+              : resolvePairSlotTokenMeta(
+                  pairHint,
+                  selectedNode.explicitTokenInAssets,
+                  sourceChainKey,
+                );
+        } else if (classified?.kind === "pair_token") {
+          // Rule A3a: Uniswap V2 / Aero / Velo `addLiquidityETH` / `removeLiquidityETH*` token slot
+          // (`amountTokenDesired` / `amountTokenMin`). Bind strictly to `token` arg on `selectedNode.chain`.
+          const tokenHint = resolveAliasTokenHint(argLookup, ["token"], selectedNode.chain);
+          const nativeEthHint: TokenArgHint =
+            sourceChainKey && SUPPORTED_SYMBOLIC_CHAINS.has(sourceChainKey)
+              ? {
+                  known: { symbol: "ETH", decimals: 18 },
+                  canonicalAssetId: `${sourceChainKey}:native`,
+                  explicitChainKey: sourceChainKey,
+                  explicitUnknown: false,
+                }
+              : EMPTY_TOKEN_HINT;
+          const presentEthPairSlotHints: TokenArgHint[] = [];
+          if (presentEthPairOutputSlots.has("token")) presentEthPairSlotHints.push(tokenHint);
+          if (presentEthPairOutputSlots.has("eth")) presentEthPairSlotHints.push(nativeEthHint);
+          inferred =
+            classified.direction === "out"
+              ? resolvePairSlotOutputTokenMeta(
+                  tokenHint,
+                  presentEthPairSlotHints,
+                  selectedNode.minAmountOutAsset,
+                  selectedNode.explicitTokenOutAssets,
+                  sourceChainKey,
+                )
+              : resolvePairSlotTokenMeta(
+                  tokenHint,
+                  selectedNode.explicitTokenInAssets,
+                  sourceChainKey,
+                );
+        } else if (classified?.kind === "pair_eth") {
+          // Rule A3b: Uniswap V2 / Aero / Velo `amountETHMin` on supported EVM ETH chains.
+          if (sourceChainKey && SUPPORTED_SYMBOLIC_CHAINS.has(sourceChainKey)) {
+            const tokenHint = resolveAliasTokenHint(argLookup, ["token"], selectedNode.chain);
+            const nativeEthHint: TokenArgHint = {
+              known: { symbol: "ETH", decimals: 18 },
+              canonicalAssetId: `${sourceChainKey}:native`,
+              explicitChainKey: sourceChainKey,
+              explicitUnknown: false,
+            };
+            const presentEthPairSlotHints: TokenArgHint[] = [];
+            if (presentEthPairOutputSlots.has("token")) presentEthPairSlotHints.push(tokenHint);
+            if (presentEthPairOutputSlots.has("eth")) presentEthPairSlotHints.push(nativeEthHint);
+            inferred =
+              classified.direction === "out"
+                ? resolvePairSlotOutputTokenMeta(
+                    nativeEthHint,
+                    presentEthPairSlotHints,
+                    selectedNode.minAmountOutAsset,
+                    selectedNode.explicitTokenOutAssets,
+                    sourceChainKey,
+                  )
+                : resolvePairSlotTokenMeta(
+                    nativeEthHint,
+                    selectedNode.explicitTokenInAssets,
+                    sourceChainKey,
+                  );
+          }
+        } else if (classified?.kind === "generic_out") {
+          // Rule B1: Exact generic/swap/bridge/vault output keys (including local-only same-chain
+          // outputs `assets` on `withdraw`/`borrow`, `shares` on `mint`, `amountLD` on Stargate V2
+          // `retryReceiveToken`, `ibts` on `withdrawIBT`, `redeemAmount` on `redeemUnderlying`,
+          // `minIBT`/`minIBTs`, `minBptAmountOut`, `borrowAmount`, `withdrawAmount`, and outputs on
+          // allowlisted local-only DeFi contracts). On multi-output calls (`isMultiOutputCall`),
+          // REQUIRE an explicit matching output token arg and suppress scalar `minAmountOutAsset`
+          // ONLY when multiple structured outputs corroborate another leg.
+          const localOnly = classified.localOutputOnly === true || isLocalOnlyContract;
+          if (localOnly ? !sourceChainKey : destChain.conflict) {
+            inferred = null;
+          } else {
+            const effectiveOutChain = localOnly
+              ? selectedNode.chain
+              : (destChain.chain ?? selectedNode.chain);
+            const effectiveDestChainKey = localOnly ? sourceChainKey : destChain.chainKey;
+            const outTokenKeys = [
+              ...GENERIC_OUT_TOKEN_KEYS,
+              ...(isPendleOutputTupleCall ? ["output.tokenout"] : []),
+              ...(isUniswapV3SingleSwapCall ? ["params.tokenout"] : []),
+              ...(classified.roleBucket === "bpt" &&
+              fnContract === "balancerv3vault" &&
+              fnMethod === "addliquidity"
+                ? ["pool", "params.pool"]
+                : []),
+            ];
+            const outArgHint = resolveAliasTokenHint(argLookup, outTokenKeys, effectiveOutChain);
+            const effectiveMinOutAsset = shouldSuppressScalarFloorOnMultiOutput(
+              outArgHint,
+              selectedNode.minAmountOutAsset,
+              selectedNode.explicitTokenOutAssets,
+              effectiveDestChainKey,
+              isAcrossV3Call,
+            )
+              ? null
+              : selectedNode.minAmountOutAsset;
+            inferred =
+              isMultiOutputCall && !outArgHint.known
+                ? null
+                : resolveConsistentOutputMeta(
+                    outArgHint,
+                    effectiveMinOutAsset,
+                    selectedNode.explicitTokenOutAssets,
+                    effectiveDestChainKey,
+                    isAcrossV3Call,
+                  );
+          }
+        } else if (classified?.kind === "role_out") {
+          // Rule B2: Exact role-specific Pendle/LP output keys (`minPtOut`, `minPyOut`, `minSyOut`,
+          // `minYtOut`, `minLpOut`, `exactPtOut`, ...). Look ONLY for a matching role-specific token
+          // arg — NEVER borrow generic `tokenOut`/`outputToken` — and on multi-output calls
+          // (`isMultiOutputCall`) REQUIRE that role-specific arg rather than falling back to
+          // `explicitTokenOutAssets[0]` or a scalar `minAmountOutAsset`.
+          const localOnly = isLocalOnlyContract;
+          if (localOnly ? !sourceChainKey : destChain.conflict) {
+            inferred = null;
+          } else {
+            const effectiveOutChain = localOnly
+              ? selectedNode.chain
+              : (destChain.chain ?? selectedNode.chain);
+            const effectiveDestChainKey = localOnly ? sourceChainKey : destChain.chainKey;
+            const roleOutArgHint = resolveAliasTokenHint(
+              argLookup,
+              getRoleTokenKeys(classified.role),
+              effectiveOutChain,
+            );
+            const effectiveMinOutAsset = shouldSuppressScalarFloorOnMultiOutput(
+              roleOutArgHint,
+              selectedNode.minAmountOutAsset,
+              selectedNode.explicitTokenOutAssets,
+              effectiveDestChainKey,
+              isAcrossV3Call,
+            )
+              ? null
+              : selectedNode.minAmountOutAsset;
+            inferred =
+              isMultiOutputCall && !roleOutArgHint.known
+                ? null
+                : resolveConsistentOutputMeta(
+                    roleOutArgHint,
+                    effectiveMinOutAsset,
+                    selectedNode.explicitTokenOutAssets,
+                    effectiveDestChainKey,
+                    isAcrossV3Call,
+                  );
+          }
+        } else if (classified?.kind === "role_in") {
+          // Rule C1: Exact role-specific Pendle/LP input keys (`exactPtIn`, `netPtIn`, `netSyIn`,
+          // `netYtIn`, `netPyIn`, `netLpIn`, `netLpToRemove`, ...). Look ONLY for a matching
+          // role-specific token arg — NEVER borrow generic `tokenIn`/`inputToken` — and on
+          // multi-input calls (`isMultiInputCall`) REQUIRE that role-specific arg rather than
+          // falling back to `explicitTokenInAssets[0]`.
+          const roleInArgHint = resolveAliasTokenHint(
+            argLookup,
+            getRoleTokenKeys(classified.role),
+            selectedNode.chain,
+          );
+          inferred =
+            isMultiInputCall && !roleInArgHint.known
+              ? null
+              : resolveConsistentInputMeta(
+                  roleInArgHint,
+                  selectedNode.explicitTokenInAssets,
+                  sourceChainKey,
+                  isAcrossV3Call,
+                );
+        } else if (classified?.kind === "token_specific_in") {
+          // Rule C2a: Token-named input keys (`_stETHAmount` -> STETH, `_wstETHAmount` -> WSTETH).
+          // Fail closed to raw whenever the resolved input token symbol does not match exactly.
+          const inArgHint = resolveAliasTokenHint(argLookup, GENERIC_IN_TOKEN_KEYS, selectedNode.chain);
+          const candidate =
+            isMultiInputCall && !inArgHint.known
+              ? null
+              : resolveConsistentInputMeta(
+                  inArgHint,
+                  selectedNode.explicitTokenInAssets,
+                  sourceChainKey,
+                  isAcrossV3Call,
+                );
+          inferred =
+            candidate && candidate.symbol.toUpperCase() === classified.expectedSymbol
+              ? candidate
+              : null;
+        } else if (classified?.kind === "generic_in") {
+          // Rule C2b: Exact input / generic single-asset keys ONLY (`inputAmount`, `amountIn`,
+          // `amountLD`/`minAmountLD` on Stargate V2 sends, `netTokenIn`, `amount`, `value`, `wad`,
+          // `dx`, `maxShares`, `maxBptAmountIn`, `ibts` on `depositIBT`, plus direction-sensitive
+          // `assets`/`shares` on input methods). On multi-input calls (`isMultiInputCall`), REQUIRE
+          // an explicit matching input token arg.
+          const inTokenKeys = [
+            ...GENERIC_IN_TOKEN_KEYS,
+            ...(isPendleInputTupleCall ? ["input.tokenin"] : []),
+            ...(isUniswapV3SingleSwapCall ? ["params.tokenin"] : []),
+            ...(isPermit2TransferMethod ? ["permit.permitted.token"] : []),
+            ...(classified.roleBucket === "bpt" &&
+            fnContract === "balancerv3vault" &&
+            fnMethod === "removeliquidity"
+              ? ["pool", "params.pool"]
+              : []),
+          ];
+          const inArgHint =
+            isPermit2TransferMethod && permit2OpaqueToken
+              ? UNKNOWN_TOKEN_HINT
+              : resolveAliasTokenHint(argLookup, inTokenKeys, selectedNode.chain);
+          inferred =
+            isMultiInputCall && !inArgHint.known
+              ? null
+              : resolveConsistentInputMeta(
+                  inArgHint,
+                  selectedNode.explicitTokenInAssets,
+                  sourceChainKey,
+                  isAcrossV3Call,
+                );
+        } else {
+          // Closed-set fail-closed guard: EVERY unrecognized key (`inputAmountUSD`, `exoticAmountOut`,
+          // `minFoobar`, `amountInA`, `amountInUSD`, `inputOutputAmount`, `amount_in_out`,
+          // `amountSD`, `minAmountSD`, `updatedOutputAmount`, Morpho Blue virtual `shares`, ...)
+          // stays strictly raw integer.
+          inferred = null;
+        }
 
         if (
           inferred &&
@@ -762,16 +2899,23 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         }
       }
 
-      return { detail: softBreakLabel(trimmed), mono: true };
+      return { detail: softBreakLabel(tidyEllipsis(trimmed)), mono: true };
     };
 
     return [
-      { id: "fn", term: t("review.hazard.function"), detail: softBreakLabel(parts.fn), mono: true },
-      ...parts.args.map((arg, idx) => {
-        const formatted = formatArgDetail(arg.key, arg.value);
+      {
+        id: "fn",
+        term: t("review.hazard.function"),
+        detail: softBreakLabel(tidyEllipsis(parts.fn)),
+        mono: true,
+      },
+      ...expandedArgs.map((arg, idx) => {
+        const formatted = formatArgDetail(arg.semanticKey, arg.value, arg.rawOnly);
         return {
           id: `arg-${idx}`,
-          term: arg.key ? softBreakLabel(arg.key) : `${t("review.hazard.argument")} ${idx + 1}`,
+          term: arg.displayKey
+            ? softBreakLabel(tidyEllipsis(arg.displayKey))
+            : `${t("review.hazard.argument")} ${idx + 1}`,
           detail: formatted.detail,
           mono: formatted.mono,
         };
@@ -786,7 +2930,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         subtitle={t("rails.titleContext")}
         rightSlot={
           <div className="operate-glass-tray">
-            <div role="group" aria-label={t("rails.strategyLabel")} className="inline-flex flex-wrap items-center gap-1">
+            <div role="group" aria-label={t("rails.strategyLabel")} className="inline-flex flex-wrap items-center gap-4">
               <button
                 type="button"
                 data-testid="async-mode-parallel"
@@ -807,7 +2951,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               </button>
             </div>
             <span aria-hidden="true" className="operate-glass-divider hidden sm:block" />
-            <div role="group" aria-label={t("rails.modeLabel")} className="inline-flex items-center gap-1">
+            <div role="group" aria-label={t("rails.modeLabel")} className="inline-flex items-center gap-4">
               <button
                 type="button"
                 data-testid="rails-view-canvas"
@@ -1381,7 +3525,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               />
               <a
                 href="#rail-selected-step"
-                className="operate-glass-btn type-caption"
+                className="firn-ghost-btn min-h-11 type-caption"
                 onClick={(ev) => {
                   ev.preventDefault();
                   focusRailEvidence("rail-selected-step");

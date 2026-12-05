@@ -625,7 +625,7 @@ fn compile_per_leg(
         ));
     };
     let resolved = namespaces.resolve(namespace, chain, *call_span)?;
-    let abi = Namespace::from_abi(resolved.abi());
+    let abi = Namespace::from_abi_for_expr(resolved.abi(), namespace, &call_expr);
     let env = namespaces.recipe_env(chain, Site::Eligibility);
     let typed_call = recipe::typecheck_with_abi(&call_expr, &env, namespace, &abi)?;
     let Node::Call { function, .. } = &typed_call.node else {
@@ -1134,7 +1134,7 @@ fn compile_twap(
     let pin = compile_venue_pin(arena, pin_id, namespaces, chain, block.ident_span)?;
 
     let resolved = namespaces.resolve(namespace, chain, *span)?;
-    let abi = Namespace::from_abi(resolved.abi());
+    let abi = Namespace::from_abi_for_expr(resolved.abi(), namespace, &substituted);
     let env = namespaces.recipe_env(chain, Site::Eligibility);
     let typed = recipe::typecheck_with_abi(&substituted, &env, namespace, &abi)?;
     let Node::Call { function, .. } = &typed.node else {
@@ -1253,7 +1253,7 @@ fn compile_venue_call_expr(
     env: &recipe::Env,
 ) -> Result<(ReadTemplate, CompiledVenueRead), Diagnostic> {
     let resolved = namespaces.resolve(namespace, chain, span)?;
-    let abi = Namespace::from_abi(resolved.abi());
+    let abi = Namespace::from_abi_for_expr(resolved.abi(), namespace, lowered);
     let typed = recipe::typecheck_with_abi(lowered, env, namespace, &abi)?;
     let Node::Call { function, .. } = &typed.node else {
         return Err(error(DiagCode::E3102, typed.span, "expected ABI call"));
@@ -1953,6 +1953,9 @@ fn decode_return_single(shape: &AbiShape, data: &[u8]) -> Result<AbiValue, ()> {
 // Pure ABI & AST helper utilities
 // ============================================================================
 
+/// Precomputed 4-byte selector for `multicall(uint256,bytes[])` (`0x5ae401dc`).
+const DEADLINE_MULTICALL_SELECTOR: [u8; 4] = [0x5a, 0xe4, 0x01, 0xdc];
+
 fn resolve_selector_in_abi(
     contract: &CompiledContract,
     sig: &str,
@@ -1963,10 +1966,12 @@ fn resolve_selector_in_abi(
     if let Some(prefix) = expected.as_slice().get(..4) {
         sel.copy_from_slice(prefix);
     }
+    let fn_name = sig.split_once('(').map_or(sig, |(name, _)| name);
     let found = contract
         .abi_ref()
-        .functions()
-        .any(|f| f.selector().as_slice() == sel);
+        .functions
+        .get(fn_name)
+        .is_some_and(|overloads| overloads.iter().any(|f| f.selector().0 == sel));
     if !found {
         return Err(error(
             DiagCode::E3102,
@@ -1978,16 +1983,16 @@ fn resolve_selector_in_abi(
 }
 
 fn find_deadline_multicall_selector(contract: &CompiledContract) -> Option<[u8; 4]> {
-    let want = keccak256(b"multicall(uint256,bytes[])");
-    let mut sel = [0_u8; 4];
-    if let Some(prefix) = want.as_slice().get(..4) {
-        sel.copy_from_slice(prefix);
-    }
     contract
         .abi_ref()
-        .functions()
-        .any(|f| f.selector().as_slice() == sel)
-        .then_some(sel)
+        .functions
+        .get("multicall")
+        .is_some_and(|overloads| {
+            overloads
+                .iter()
+                .any(|f| f.selector().0 == DEADLINE_MULTICALL_SELECTOR)
+        })
+        .then_some(DEADLINE_MULTICALL_SELECTOR)
 }
 
 fn parse_command_fields(raw: &[(&str, SourceSpan)]) -> Result<Vec<CommandField>, Diagnostic> {
@@ -2360,5 +2365,20 @@ fn copy_read_template(r: &ReadTemplate) -> ReadTemplate {
         input: String::from(r.input.as_str()),
         output: copy_abi_shape(&r.output),
         pin: crate::observe::copy_code_identity(&r.pin),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_multicall_selector_matches_keccak256() {
+        let digest = keccak256(b"multicall(uint256,bytes[])");
+        assert_eq!(
+            digest.as_slice().get(..4),
+            Some(DEADLINE_MULTICALL_SELECTOR.as_slice()),
+            "DEADLINE_MULTICALL_SELECTOR must match keccak256(\"multicall(uint256,bytes[])\")[..4]"
+        );
     }
 }

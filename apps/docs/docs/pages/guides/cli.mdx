@@ -26,13 +26,13 @@ Output honors `NO_COLOR`. Pass `--format json` or `--format ndjson` for machine-
 {/* hpm:snippet-start snippets/golden/plan-03-dag.txt text */}
 ```text
 ╭─ HPM FLOW EXECUTION DAG ───────────────────────────────────────────────╮
-│ Plan: 0x60133721…c0d792 │ Strategy: parallel_pre_async (DEFAULT) │ Approval: ⏸ SIMULATION REQUIRED │
+│ Plan: 0x1a90ac00…982a1d │ Strategy: parallel_pre_async (DEFAULT) │ Approval: ⏸ SIMULATION REQUIRED │
 ├─ OPTIMIZATION TELEMETRY (5-PASS COMPILER) ───────────────────────────────────────────┤
 │  ● Pooled RPC reads: 0   │ Coalesced approvals: 0   │ Merged swaps: 0
 │  ● Netted flows: 0       │ Eliminated bridges: 0    │ Est. gas saved: 0 units
 ├─ FLOW GRAPH TOPOLOGY (14 nodes · 11 edges · 1 atomic bundles · 0 async boundaries) ─┤
 │  WAVE 0 — PRE-ASYNC (parallel_pre_async (DEFAULT))
-│  ┌─ ⟦ B0: base · Weiroll · Atomic · exec=0x52f76a12…2f8241 ⟧ ─┐
+│  ┌─ ⟦ B0: base · Weiroll · Atomic · exec=0x74af59e1…2bd7e7 ⟧ ─┐
 │  │  ├─▶ ● [#1] convex_swap: swap.fund_aero_usdt_leg
 │  │  ├─▶ ● [#3] deposit: deposit.deploy_aero_cl_10pct
 │  │  ├─▶ ● [#5] deposit: deposit.deploy_morpho_vault_50pct
@@ -133,7 +133,8 @@ Keystore signing also needs the local fork to run against live chain state (`--r
 
 ```bash
 hpm execute strategy.hcl --approve-digest 0x... --keystore ~/.ethereum/key.json \
-  --rpc-url <RPC_URL> --guard-address <GUARD_ADDRESS>
+  --rpc-url "${RPC_URL:?set RPC URL}" \
+  --guard-address "${GUARD_ADDRESS:?set deployed HpmPostConditionGuard address}"
 ```
 
 ## Pool indexing and routing
@@ -169,8 +170,10 @@ Keep the two latency numbers separate:
 ```bash
 # Compare hpm's route with a 1inch quote; the 1inch calldata is simulated locally first
 hpm plan strategy.hcl --compare-1inch \
-  --swap-in <TOKEN_IN> --swap-out <TOKEN_OUT> --swap-amount <RAW_AMOUNT> \
-  --guard-address <GUARD_ADDRESS>
+  --swap-in "${TOKEN_IN:?set input token address}" \
+  --swap-out "${TOKEN_OUT:?set output token address}" \
+  --swap-amount "${RAW_AMOUNT:?set raw integer input amount}" \
+  --guard-address "${GUARD_ADDRESS:?set deployed HpmPostConditionGuard address}"
 ```
 
 ## Cross-chain runs
@@ -194,18 +197,25 @@ hpm analyze --address 0xYourWalletAddress --chain base \
 
 ## Example strategies
 
-These three examples run offline:
+`examples/` spans beginner wraps through multi-chain institutional treasuries across Base, Ethereum Mainnet, Arbitrum One, and Optimism. See [Real-world strategy examples](/guides/hcl#real-world-strategy-examples) for the full catalog.
 
 ```bash
-# Aave v3 USDC lending on Base
+# Foundations: passive Aave v3 lending and offline REVM simulation (Base)
 hpm check --strict examples/01-aave-v3-lending.hcl
+hpm simulate examples/06-base-weth-concrete-revm-call.hcl
 
-# Aerodrome Slipstream auto-compounding
+# Intermediate: Aerodrome auto-compounding (Base) and 3-chain CCTP v2 bridge routing
 hpm check --strict examples/02-aerodrome-cl-autocompound.hcl \
   --var gas_cost_usdc=0.45 --var swap_fee_bps=25
+hpm plan examples/11-multichain-cctp-treasury-bridge.hcl
 
-# Base stablecoin portfolio across Morpho, Aave v3, Moonwell, and Aerodrome
-hpm plan examples/03-base-stablecoin-portfolio.hcl --var total_capital_usdc=100000
+# Advanced: 4-chain institutional ladder (9 AsyncBoundary checkpoints default, 10 highest_apy, 11 per_position; Base Uni v4 pool_id bound in IR) and Mainnet ETH/WBTC 5 bps (fee=500) Uni v4 4-hop MetaMorpho deleverage (`withdraw -> swap WBTC->ETH -> WETH9 wrap -> repay`, exact-size quote + `min_amount_out` bound in IR)
+hpm plan examples/13-multichain-4chain-institutional-treasury.hcl
+hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
+  --var observed_health_bps=15000
+
+# Declarative schema 2.0.0 examples (compiled via hpm_hcl::compile_any + production loader parity)
+cargo nextest run -p hpm-hcl --test desired_v2_examples -p hpm-protocols --test desired_v2_examples_production_loader --locked
 ```
 
 See the [CLI reference](/reference/cli) for every flag, environment variable, and exit code.

@@ -1,11 +1,11 @@
-# Specification 03: Local REVM Simulation & Foundry Ephemeral Fork Verification
+# Specification 03: Local `evm2` Simulation & Foundry Ephemeral Fork Verification
 
 - **Spec ID**: `SPEC-03`
-- **Status**: `DRAFT (Phase 1 — OpenSpec Normative Contract)`
+- **Status**: `IMPLEMENTED (Phase 1–6 Core + evm2 1.0.0 Migration)`
 - **Owner**: `@lang-sim-architect`
 - **Primary Crate(s)**: `crates/hpm-sim`, `crates/hpm-rpc`, `crates/hpm-domain`, `crates/hpm-registry`
-- **Stack Qualification Basis**: Qualified single-family Rust/EVM dependency pins (`ADR-013`, amended by decision D4 on 2026-11-30: revm `43.0.3` with Base commit `990694f`) verified with zero duplicate core crates and zero `secp256k1`
-- **Amended**: 2026-11-30 by [ADR-003](../adr/003-real-eoa-ephemeral-fork-proofs.md) Amendment 1 (D7, fork-proof clock control), D4 (Base Denim rules in-process) and [ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) (sealed executables)
+- **Stack Qualification Basis**: Qualified single-family Rust/EVM dependency pins (`ADR-013`, amended by decision D4 on 2026-11-30 and `evm2 =1.0.0` migration on 2026-12-03: `evm2 =1.0.0` with `default-features = false, features = ["std", "map-foldhash", "parse", "asm-keccak", "c-kzg", "blst", "portable"]`, engine-neutral `base-common-{genesis,l1-fees,flz,consensus}@990694f`, quarantined single-file `base_b20_fallback.rs` on `base-common-evm@990694f`, zero `revm-inspectors`, zero `secp256k1`, zero `gmp-mpfr-sys`, zero duplicate core crates)
+- **Amended**: 2026-11-30 by [ADR-003](../adr/003-real-eoa-ephemeral-fork-proofs.md) Amendment 1 (D7, fork-proof clock control), D4 (Base Denim rules in-process), [ADR-029](../adr/029-accounts-enforcement-approval-and-state.md) (sealed executables); 2026-12-03/04 by `evm2 =1.0.0` engine migration and [ADR-030](../adr/030-reth-exex-live-simulation-and-state-indexing.md) (`Evm2ReplaySession`, `LayeredOverlayDb`, `CoWStateDelta`, `derive_subblock_overlay`)
 - **Related Specifications**:
   - [01-hcl-language.md](./01-hcl-language.md) (Compiled IR & contract verification)
   - [02-flow-graph-and-execution.md](./02-flow-graph-and-execution.md) (Lowered `AtomicBundle`s & async boundary re-simulation)
@@ -13,46 +13,68 @@
   - [05-protocols-and-contracts.md](./05-protocols-and-contracts.md) (Verified ABIs & codehashes for revert/event decoding)
   - [08-erpc-and-data-layer.md](./08-erpc-and-data-layer.md) (eRPC RPC-only gateway)
   - [13-desired-state-engine.md](./13-desired-state-engine.md) (gate before each signature, state lifecycle and crash points of the schema-2.0.0 engine)
+  - [14-reth-exex-live-protection-and-onnx.md](./14-reth-exex-live-protection-and-onnx.md) (ExEx #1 live counterfactual replay over `Evm2ReplaySession` & `LayeredOverlayDb`)
+  - [15-reth-exex-state-discovery-and-indexer.md](./15-reth-exex-state-discovery-and-indexer.md) (ExEx #2 selective Channel-3 deep-call replay & Tier-B local views over `Evm2ReplaySession`)
 
 ---
 
 ## 1. Non-Negotiable Simulation & Fork Proof Invariants
 
-1. **100% Local EVM Execution (`REQ-D01`)**: Every transaction simulation runs **100% locally in-process** inside `revm` (`=43.0.3` since the DS-0 bump of decision D4; `=42.0.1` before it) via `alloy-evm` (`=0.39.0`) and `base-common-evm` at `base/base` commit `990694f` (the commit `base-anvil` v1.5.1 is built from; decision D4 amends `ADR-013`, fallback commit `a9f6cc9` on revm 42 with the same Denim whitelist). Base upgrades are whitelisted up to **Denim**; B20 precompile tokens execute in-process; no static activation admin is wired. A step is refused with `E7103` when the block's Base upgrade is above the supported ceiling, the approval window crosses a scheduled upgrade, a pinned Base predeploy's codehash differs from the manifest, or the B20 canary (one version-sensitive read by `eth_call` and by `hpm-sim` at the same block) disagrees; a daily `base-upgrade-watch` job reports upstream upgrades the pin does not schedule, and from DS-1 (task 26.2) v2 certification also requires live L1 `ProtocolVersions` schedule evidence. External simulation APIs (Tenderly, Alchemy Simulate, Blowfish, Blocknative, MetaMask Simulation) are **strictly forbidden** in all production and CLI paths.
+1. **100% Local EVM Execution (`REQ-D01`)**: Every transaction simulation runs **100% locally in-process** inside **`evm2` (`=1.0.0`)** (`default-features = false, features = ["std", "map-foldhash", "parse", "asm-keccak", "c-kzg", "blst", "portable"]` — zero `revm-inspectors`, zero `secp256k1`, zero `gmp-mpfr-sys`, zero `op-revm`) across **Ethereum Mainnet**, **Optimism Mainnet**, **Arbitrum One**, and all **standard Base DeFi transactions** (via native `OpBaseEvmTypes` + `TxHandlerHooks` and engine-neutral `base-common-{genesis,l1-fees,flz,consensus}@990694f`). Base Beryl/Cobalt/Denim native precompile calls (`B20_FACTORY`, `ACTIVATION_REGISTRY`, `POLICY_REGISTRY`, `NONCE_MANAGER`, `TX_CONTEXT`, and dynamic `0xb2...` / `[0xef]` B20 tokens) transparently dispatch through a **single quarantined crate-private file** (`crates/hpm-sim/src/base_b20_fallback.rs` backed by `base-common-evm@990694f` / `revm =43.0.3` / `alloy-evm =0.39.0`, matching `base-anvil` v1.5.1 byte-for-byte under decision D4) until `base/base` PR `#6268` and `base-anvil` land on `evm2 1.0.0`. Zero `evm2`, `revm`, `alloy-evm`, or `base-common-evm` types leak into `hpm-sim`'s public API, and active `evm2::Version::memory_limit` (`64 MiB` default `DEFAULT_SIM_MEMORY_LIMIT_BYTES`) maps OOM halts (`InstrStop::MemoryLimitOOG`) cleanly to `SimError::ResourceBudgetExceeded`. Base upgrades are whitelisted up to **Denim** (`BaseUpgradeId::Denim`, `BASE_DENIM_TIMESTAMP = 1_793_901_600`); B20 precompile tokens execute in-process; no static activation admin is wired. A step is refused with `E7103` when the block's Base upgrade is above the supported ceiling, the approval window crosses a scheduled upgrade, a pinned Base predeploy's codehash differs from the manifest, or the B20 canary (one version-sensitive read by `eth_call` and by `hpm-sim` at the same block) disagrees; a daily `base-upgrade-watch` job reports upstream upgrades the pin does not schedule, and from DS-1 (task 26.2) v2 certification also requires live L1 `ProtocolVersions` schedule evidence. External simulation APIs (Tenderly, Alchemy Simulate, Blowfish, Blocknative, MetaMask Simulation) are **strictly forbidden** in all production and CLI paths.
 2. **RPC-Only State Backing**: Remote chain state is fetched exclusively via `ErpcClient` (`crates/hpm-rpc`) pointed at the local eRPC gateway (`http://127.0.0.1:4000/main/evm/{chain_id}`), pinned to an explicit **block hash** (`BlockRef`). Missing RPC state returns `SimError::MissingWitness` / `RpcUnavailable` — NEVER an empty account or zero storage slot.
 3. **Final Lowered Artifact Fidelity**: Simulation MUST execute the **exact final lowered artifact** (`Weiroll` payload, `Makina` proof-wrapped calldata, `Multicall3` batch, or `RawCalldata` sequence) from the exact `sender` / `executor` context after all flow-graph optimizations (netting, approval coalescing, swap consolidation) have completed. Simulating individual pre-optimization fragments does NOT qualify a plan for approval. On the schema-2.0.0 path the exact final artefact is the `SealedExecutable` (an EOA transaction or a SafeTx): its unsigned bytes are simulated as a sequence at the plan block and again at every gate block, and its exact signed envelope is simulated from the real submitter before broadcast ([SPEC-13](./13-desired-state-engine.md) §3).
-4. **Untrusted External Swap Quotes Verified Locally (`XSPEC-07`)**: When a user explicitly opts into a CLI external swap quote provider (e.g., 1inch v6), the returned opaque calldata is treated as untrusted bytes and MUST execute inside local REVM as part of the composed bundle before approval.
+4. **Untrusted External Swap Quotes Verified Locally (`XSPEC-07`)**: When a user explicitly opts into a CLI external swap quote provider (e.g., 1inch v6), the returned opaque calldata is treated as untrusted bytes and MUST execute inside local `evm2` as part of the composed bundle before approval (preserving the wire-compatible receipt domain `EXTERNAL_QUOTE_RECEIPT_DOMAIN = "hpm.dev/v1/external-quote-revm-receipt"`).
 5. **ZERO Account Impersonation on Ephemeral Fork Proofs (`REQ-D03`)**: End-to-end Foundry fork proofs on **Ethereum Mainnet** and **Base** MUST NEVER use sender-impersonation cheatcodes or RPC impersonation methods (specifically, `vm.prank`, `vm.startPrank`, and `anvil_impersonateAccount` are **strictly prohibited** in execution proofs). Proofs MUST fund a real derived ephemeral EOA on the local fork and broadcast **real ECDSA-signed EIP-1559 transactions** through the exact compiled calldata/Weiroll/Multicall3 pipeline. State cheats (`anvil_setBalance`, `anvil_setStorageAt`, `anvil_setCode`, `anvil_setNonce`, `anvil_dealERC20`, `anvil_setERC20Allowance`, `vm.deal`, `vm.store`, `vm.etch`) and the other impersonation methods (`anvil_autoImpersonateAccount`, `hardhat_impersonateAccount`, `--auto-impersonate`) are equally prohibited, and so is every other `anvil_*`, `hardhat_*` or `evm_*` method and Forge `vm.*` cheatcode except the clock pair below (closed allowlist, ADR-003 C8; the pinned `base-anvil` also accepts the `hardhat_*` aliases of the state cheats (`hardhat_setBalance`, `hardhat_setStorageAt`, `hardhat_setCode`, `hardhat_setNonce`), `hardhat_mine`, `evm_snapshot`/`evm_revert`, `anvil_snapshot`/`anvil_revert`, `anvil_reset`, `anvil_loadState` and `anvil_setBlockTimestampInterval`). The node's genesis account #0 is the single permitted funding source and only ever sends signed transfers and swaps to fresh keys; no genesis account is a holder, owner, submitter, trader or recipient. **Permitted clock control (ADR-003 Amendment 1, D7):** a fork proof MAY advance a local fork's clock forward only, with `evm_increaseTime` immediately followed by `evm_mine` (and `evm_mine` alone to reach a confirmation depth), issued only by `ChainClock` in the fork-proof crate's clock module, never through eRPC, and only across a named gate shown from both sides (conditions C1 to C7 of ADR-003; requirement `SIM-003`).
 
 ---
 
-## 2. Local REVM Simulation Engine Architecture (`REQ-D01`)
+## 2. Local `evm2` Simulation Engine Architecture (`REQ-D01`)
 
-### 2.1 Dual Concrete Database Backends (Zero `dyn`)
+### 2.1 Engine-Agnostic State Backends, Zero-Clone Overlays & Replay Session (Zero `dyn`)
+
+All public `hpm-sim` types are engine-neutral (zero `evm2`, `revm`, `alloy-evm`, or `base-common-evm` types in public signatures):
 
 ```rust
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, Bytes, U256};
 
-/// Closed enum selecting the local REVM database backing — static enum dispatch, zero trait objects.
-#[derive(Debug)]
-pub enum SimBackendDb {
-    /// Hash-pinned JSON-RPC fork backed strictly by local eRPC (`http://127.0.0.1:4000/main/evm/{id}`).
-    ErpcFork(ErpcCacheDb),
-    /// 100% offline air-gapped witness database loaded from `fixtures/witnesses/<chain>/<block_hash>/`.
-    OfflineWitness(WitnessCacheDb),
+/// Static-dispatch read trait (zero `dyn`) bridged into `evm2` via `LayeredOverlayDb`.
+/// Enforces `TMPO19-13`/`19` (absent accounts return `Ok(None)`) and `TMPO19-29` (`code: None`).
+pub trait SimStateRead {
+    fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError>;
+    fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError>;
+    fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError>;
+    fn block_hash(&self, block_number: u64) -> Result<B256, SimError>;
 }
 
-/// Closed enum dispatching chain-specific EVM execution without trait objects.
-#[derive(Debug)]
+/// Closed enum selecting the local `evm2` database backing — static enum dispatch, zero trait objects.
+#[derive(Clone, Debug)]
+pub enum SimBackendDb {
+    /// 100% offline air-gapped witness database loaded from `fixtures/witnesses/<chain>/<block_hash>/`.
+    OfflineWitness(OfflineWitnessDb),
+    /// Hash-pinned JSON-RPC fork backed strictly by local eRPC (`http://127.0.0.1:4000/main/evm/{id}`).
+    ErpcFork(ErpcForkDb),
+}
+
+/// Zero-clone Copy-on-Write layered read stack (`active -> l2 -> l1 -> base`).
+/// Replaces all `CacheDB::clone()` calls in `hpm-sim` and backs `hpm-exex-core::StateOverlayStack`.
+pub struct LayeredOverlayDb<'a, B: SimStateRead> { /* base, l1, l2, active: Option<&'a CoWStateDelta> */ }
+
+/// Closed enum dispatching chain-specific local `evm2` rules without trait objects (`FC-08`).
+#[derive(Clone, Debug)]
 pub enum ChainSimulator {
-    /// Ethereum Mainnet (`EthEvmFactory`, `SpecId::OSAKA`, explicit `BlobParams` from `EthSpec::mainnet()`).
+    /// Ethereum Mainnet (`chain_id = 1`, `evm2` Cancun/Prague/Osaka + BPO1/BPO2 `BlobParams`).
     EthereumMainnet(MainnetSimContext),
-    /// Base L2 (`BaseEvmFactory`, `BaseSpecId::from_timestamp`, Fjord/Jovian L1 data fee + operator fee).
+    /// Base Mainnet (`chain_id = 8453`, native `evm2` `OpBaseEvmTypes` + quarantined `base_b20_fallback.rs`).
     BaseMainnet(BaseSimContext),
+    /// Optimism Mainnet (`chain_id = 10`, native `evm2` `OpBaseEvmTypes` + OP Stack L1 DA/operator fees).
+    Optimism(BaseSimContext),
+    /// Arbitrum One (`chain_id = 42161`, native `evm2` + 32M gas cap + Nitro Brotli posting fees).
+    ArbitrumOne(ArbitrumSimContext),
 }
 
 /// Exact simulation failure taxonomy (zero panics, zero silent zero fallbacks).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum SimError {
     #[error("missing state witness for key: {key}")]
     MissingWitness { key: String },
@@ -75,25 +97,41 @@ pub enum SimError {
         chain: hpm_domain::Chain,
         timestamp: u64,
     },
+    // Plus ScheduleUnverified, VerificationFailed, ExecutionIdMismatch, ContextMismatch, Math, Domain.
 }
 ```
 
-### 2.2 Chain-Specific Execution Context Rules (Qualified Stack Rules)
+- **Unified Warm Replay Surface (`crates/hpm-sim/src/replay.rs`):** `Evm2ReplaySession<'a, B: SimStateRead>` retains `evm2`'s warm `InterpreterPool` and `StoragePool` across multi-tx execution (`execute_tx`, `execute_eth_tx`, `execute_raw_eip2718_tx` including OP `0x7e` deposits), zero-fee static reads (`static_view_call` / `static_view_bytes` via `Evm::call_tx` with `EvmFeatures::LOG_COLLECTION` disabled and zero Base L1/operator fees), and counterfactual rollback (`ReplayCommitMode::Commit` vs `ReplayCommitMode::Discard`). The free function `derive_subblock_overlay(&ChainSimulator, &B, &[Bytes], memory_limit_bytes) -> Result<CoWStateDelta, SimError>` executes OP 200 ms Flashblocks transactions on the fast uninspected `evm2` path for Layer-1 preconfirmation overlays (`SPEC-14` / `SPEC-15`).
+
+### 2.2 Chain-Specific Execution Context Rules & `evm2` Audit Invariants (`TMPO19-*`)
 
 1. **Ethereum Mainnet (`chain_id = 1`)**:
-   - Constructed via `EthEvmFactory::default().create_evm(db, EvmEnv::for_eth_block(header, EthSpec::mainnet(), 1, Some(blob_params)))`.
-   - **Critical `revm` BPO Rule** (stated for `revm 42`; `revm 43.0.3` still has no BPO `SpecId`): `revm` has NO distinct `SpecId` for BPO1/BPO2 — execution remains on `SpecId::OSAKA` while blob schedules travel in `EvmEnv` via `BlobParams` (`BlobParams::bpo2()` gives target 14, max 21, update fraction `11_684_671`, `max_blobs_per_tx = 6`, and EIP-7825 `tx_gas_limit_cap = Some(16_777_216)`). Because `revm 42` ignored `CfgEnv::blob_base_fee_update_fraction`, `hpm-sim` MUST ALWAYS pass the block-timestamp-derived `BlobParams` to `EvmEnv::for_eth_block` so `BlockEnv::blob_excess_gas_and_price` is priced accurately.
-   - **Gas Accounting**: Use `result.tx_gas_used()` (NOT deprecated `result.gas_used()` under EIP-8037). Effective gas price $= \min(\text{max\_fee\_per\_gas}, \text{base\_fee} + \text{max\_priority\_fee\_per\_gas})$. Base fee is burned; priority fee credits `block.beneficiary`.
+   - Executes 100% natively on `evm2 1.0.0` (`BaseEvmTypes`, `SpecId::CANCUN..=AMSTERDAM`) via `ExecutionConfig::for_spec_and_version(spec_id, version)` with `Version::memory_limit = 64 MiB` (`DEFAULT_SIM_MEMORY_LIMIT_BYTES`, configurable via `Simulator::with_memory_limit_bytes`) and EIP-7825 `tx_gas_limit_cap = Some(16_777_216)` from Osaka onward.
+   - **BPO1/BPO2 Blob Pricing Rule**: Execution remains on `SpecId::OSAKA` while block-timestamp-derived `BlobParams` (`EthSpec::mainnet()`, e.g., `BlobParams::bpo2()` with target 14, max 21, update fraction `11_684_671`, `max_blobs_per_tx = 6`) explicitly populate `BlockEnv` blob fee parameters so `BLOBBASEFEE` and EIP-4844 pricing match Mainnet exactly.
+   - **Gas Accounting**: Reports `tx_gas_used`, EIP-8037 `state_gas_spent`, and EIP-7623 `floor_gas` directly from `evm2::TxResult`. Effective gas price $= \min(\text{max\_fee\_per\_gas}, \text{base\_fee} + \text{max\_priority\_fee\_per\_gas})$. Base fee is burned; priority fee credits `block.beneficiary`.
 
-2. **Base Mainnet (`chain_id = 8453`)**:
-   - Constructed via `BaseEvmFactory::default().create_evm(db, EvmEnv::new(cfg, block))` through the exact same `alloy_evm::EvmFactory` / `Evm` traits as Ethereum Mainnet — **WITHOUT** linking `reth` (`BaseEvmEnvBuilder` is mirrored directly: `chain_id = 8453`, EIP-7825 gas cap from Azul onward, constant L2 blob price `{ excess_blob_gas: 0, blob_gasprice: 1 }`).
-   - **Hardfork Resolution**: `BaseSpecId::from_timestamp(&ChainUpgrades::mainnet(), header.timestamp)` (supports Jovian, Azul, Beryl, Cobalt, and future upgrades).
-   - **L1 Data Fee & Operator Fee**: Over forked state, `BaseEvm` reloads `L1BlockInfo` from the OP Stack L1Block predeploy (`0x4200000000000000000000000000000000000015`) automatically; over offline witness DBs, `L1BlockInfo` slots are captured in the witness or injected explicitly with `l2_block = Some(U256::from(block_number))`.
-   - **Fee Vault Accounting**: Unlike Mainnet, Base credits `BaseFeeVault` (`0x4200...0019`), `L1FeeVault` (`0x4200...001a`), and `OperatorFeeVault` (`0x4200...001b`). `GasBreakdown` reports L2 execution gas fee, Fjord/Ecotone L1 DA fee (`L1BlockInfo::calculate_tx_l1_cost`), and Jovian operator fee as **distinct line items** alongside total cost in `base_currency`.
+2. **Base Mainnet (`chain_id = 8453`) & Optimism Mainnet (`chain_id = 10`)**:
+   - **100% Native `evm2 1.0.0` Path (`crates/hpm-sim/src/op_base_evm.rs`)**: All Optimism transactions and all standard Base DeFi transactions execute natively on `evm2 1.0.0` using custom `OpBaseEvmTypes`, `OpBaseTxHooks` (`TxHandlerHooks<OpBaseEvmTypes>`), `OpBasePrecompileProvider` (`PrecompileProvider<OpBaseEvmTypes>`), and engine-neutral `base-common-{genesis,l1-fees,flz,consensus}@990694f` — **WITHOUT** linking `reth` or touching `revm`:
+     - **Hardfork Resolution (`BaseUpgradeId`):** Resolves `Fjord..=Denim` (`BASE_DENIM_TIMESTAMP = 1_793_901_600`, `resolve_base_upgrade`) and fails closed (`SimError::UnsupportedFork`) on unknown/future upgrades (`Everest`, `Zenith`) or pre-Fjord blocks. Enforces Fjord..=Jovian `P256VERIFY` (`3,450` gas; Azul/Osaka uses `P256VERIFY_OSAKA` `6,900` gas), Granite (`112,687 B`) / Jovian (`81,984 B`) BN254 pairing input caps, and Isthmus/Jovian BLS12-381 input caps.
+     - **L1 Data Fee, Operator Fee & Fee Vaults:** Over forked state (`BaseL1FeeConfig::LoadFromPredeploy`), `OpBaseTxHooks` reads `L1Block` (`0x4200000000000000000000000000000000000015`) slots `1, 5, 7, 8` via `evm.state_mut().storage_slot_untracked(...)`; over offline witness DBs, `BaseL1BlockInfo` maps directly to `base_common_l1_fees::L1FeeParams`. `OpBaseTxHooks::settle_transaction` refunds unused operator fee and credits `BaseFeeVault` (`0x4200...0019`), `L1FeeVault` (`0x4200...001a`), and `OperatorFeeVault` (`0x4200...001b`). `GasBreakdown` reports L2 execution gas fee, Fjord/Ecotone L1 DA fee (`L1FeeParams::calculate_tx_l1_cost`), and Jovian operator fee as **distinct line items** alongside total cost in `base_currency`. On `OpBaseFeeMode::StaticView` (`Evm::call_tx`), all L1/operator fees and fee-vault credits are skipped with zero dummy EIP-1559 envelope overhead.
+   - **Quarantined Single-File Base B20 Fallback (`crates/hpm-sim/src/base_b20_fallback.rs`)**: Because `base/base@990694f` (`base-anvil v1.5.1`) still binds B20/policy/activation precompiles (`base-common-precompiles`) to `revm 43.0.3` + `alloy-evm 0.39.0` until upstream Draft PR `#6268` lands on `evm2 1.0.0`, `base-common-evm@990694f` + `base-common-chains@990694f` are strictly quarantined inside this single `pub(crate)` file. Any Base `>= Beryl` transaction or static view touching `B20_FACTORY` (`0xB20F...0000`), `ACTIVATION_REGISTRY` (`0x8453...0001`), `POLICY_REGISTRY` (`0x8453...0002`), `NONCE_MANAGER` (`0x8130...aa01`), `TX_CONTEXT` (`0x8130...aa02`), or a dynamic `0xb2...` / `[0xef]` B20 token is transparently routed through `base_b20_fallback.rs` (preserving exact `252,941` / `54,758` B20 gas parity with `base-anvil v1.5.1`) and its state diff is committed cleanly back into `CoWStateDelta`. Bit-for-bit `0-gas`, `0-wei` differential parity between native `OpBaseEvmTypes` and `base_b20_fallback.rs` is asserted in CI across Jovian & Denim (`pipeline::base_differential_parity_tests`).
 
-3. **Async Runtime Isolation & Concurrency**:
-   - `revm` execution is synchronous CPU-bound work; `hpm-sim` MUST execute REVM on a bounded dedicated blocking thread pool (`max_concurrent_sims = min(available_parallelism, 4)`, or `1` under the 1-vCPU benchmark envelope) and bridge `ErpcForkDb` misses through a dedicated runtime channel — NEVER calling `block_on` directly on a single-threaded Tokio reactor worker (prevents deadlock!).
-   - Candidate simulations share an immutable base `Arc<ReadOnlySnapshot>` with lightweight per-candidate `CacheDB` overlays, resetting transaction warmth, refunds, and EIP-1153 transient storage cleanly between transactions inside a multi-tx sequence.
+3. **Arbitrum One (`chain_id = 42161`)**:
+   - Executes natively on `evm2 1.0.0` (`CANCUN`/`PRAGUE`/`OSAKA`) with `ARBITRUM_TX_GAS_LIMIT_CAP = 32_000_000` and `ArbitrumSimContext` Nitro Brotli posting-fee accounting (plus `collects_tips` priority-tip support).
+
+4. **Async Runtime Isolation, Zero-Clone Overlays & Concurrency**:
+   - `evm2` execution is synchronous CPU-bound work; `hpm-sim` executes on a bounded dedicated blocking thread pool (`max_concurrent_sims = min(available_parallelism, 4)`, or `1` under the 1-vCPU benchmark envelope) and bridges `ErpcForkDb` misses through a dedicated runtime channel (parallelizing cold-account `get_balance`/`get_transaction_count`/`get_code` fetches via `tokio::try_join!`) — NEVER calling `block_on` directly on a single-threaded Tokio reactor worker.
+   - Candidate simulations share ONE immutable `&SimBackendDb` read cache (with `Arc`-shared `SimBytecode` and lazily analyzed SIMD jump tables) layered under zero-clone `LayeredOverlayDb` / `CoWStateDelta` overlays (zero `CacheDB::clone()`, zero `HpmInspector::clone()`), resetting transaction warmth, refunds, and EIP-1153 transient storage cleanly between multi-tx steps.
+
+5. **Enforced `evm2` Security & Sigma Prime Audit Invariants (`TMPO19-*`)**:
+   - **Active Memory Ceiling (`Version::memory_limit`):** Default `64 MiB` (`DEFAULT_SIM_MEMORY_LIMIT_BYTES`) enforced inside `Memory::resize_evm`; `InstrStop::MemoryLimitOOG` maps deterministically to `SimError::ResourceBudgetExceeded` across Mainnet, Base/OP, Arbitrum, and `static_view_call`.
+   - **`TMPO19-02` (Drop-Safe Scratch & Scoped Inspection):** `ExecutedTx` auto-discards uncommitted scratch state on `Drop` and forbids swapping inspectors mid-frame.
+   - **`TMPO19-08` (Legacy Flat `gasPrice`):** Legacy envelopes never zero `max_priority_fee_per_gas` on flat `gasPrice`.
+   - **`TMPO19-13` & `TMPO19-19` (Absent vs Empty & Deletion Shadowing):** Absent/destroyed accounts return `Ok(None)`, never fabricated `Ok(Some(empty))`; `CoWStateDelta` shadows deletions with explicit `None` and wipes storage (`AccountStorageOverlay { wiped: true, .. }`) across recreate boundaries.
+   - **`TMPO19-16` & `TMPO19-20` (Full `U256` `BlockEnv`):** Block environment preserves full-width `U256` fields without lossy narrowing.
+   - **`TMPO19-24` (Epoch Cache Hygiene):** `Evm2ReplaySession` invalidates internal read caches on every overlay mutation or block/chain context reset.
+   - **`TMPO19-25` (Precompile Warmth Delegation):** `OpBasePrecompileProvider` delegates `precompile_ids()` faithfully to `evm2`'s prewarming logic.
+   - **`TMPO19-29` (Code-Stripped Account Info):** `SimStateRead::basic_account` returns `SimAccountInfo { code: None, .. }`; bytecode is loaded strictly through `code_by_hash` (with fail-closed rejection of malformed EIP-7702 bytecodes and balanced `CallFrame` accounting on top-level runtime OOG).
 
 ---
 
@@ -103,12 +141,12 @@ pub enum SimError {
 
 For every `AtomicBundle` (or sequential `RawCalldata` batch):
 1. **Pin & Verify Context**: Pin `BlockRef(chain, number, hash, parent_hash, state_root, timestamp)` via eRPC using **EIP-1898 block-hash parameters** wherever supported (explicitly distinguishing a **hypothetical child block** for pre-submission simulation vs. **historical pre-tx replay** starting from parent block state plus preceding transactions and required system transitions); verify all referenced `ContractSource` runtime codehashes across all **6 live proxy kinds** (`Eip1967`, `Eip1967Beacon`, `Eip1167Clone`, `Eip2535Diamond` per-selector facets, `CompoundMTokenDelegator`, `CompoundUnitroller`), check for CREATE2 metamorphic `SELFDESTRUCT` (`E3033`), and detect unexpected EIP-7702 (`0xef0100`) EOA delegations on senders/targets/recipients (`E3034` / `AnomalyKind::UntrustedCodeExecution`) against `contracts/manifest.toml` (`E3031`/`E3032` on drift — GPT-6.2-sol Failure Case #2). If the pinned EVM adapter cannot match the block's hardfork rules, fail closed with `SimError::UnsupportedFork` (GPT-6.2-sol Failure Case #8).
-2. **Pre-State Observation**: Inside the pinned REVM DB (before state mutation), observe exact pre-state native ETH balance, ERC-20 `balanceOf` and `allowance` for all touched `(owner, token, spender)` tuples, ERC-721/1155 ownership, and protocol-level debt/collateral/health-factor readings via `ProtocolAdapter::observe`. (Never guess ERC-20 storage slot layouts!)
-3. **Exact Artifact Execution with Inspector**: Execute the compiled artifact (`Weiroll` / `Makina` / `Multicall3` / `RawCalldata`) with a concrete static-dispatch `HpmInspector` (optionally paired with `revm_inspectors::access_list::AccessListInspector` `0.42.2` for gas-accurate EIP-2930 access lists) recording:
-   - Full internal call tree (`CallFrame`: depth, call type `CALL`/`STATICCALL`/`DELEGATECALL`/`CREATE`, caller, target, value, gas_used, input, output, success/revert)
-   - Every emitted EVM log (`address`, `topics`, `data`) — **including mandatory detection of Gnosis Safe `ExecutionFromModuleFailure(address)` (`MODULE_FAILURE_SIG`, `keccak256("ExecutionFromModuleFailure(address)")`)** so a Safe module execution whose top-level call returned `true` while emitting `ExecutionFromModuleFailure` is NEVER misclassified as `success = true`!
-   - Touched accounts, storage slot reads/writes (`slot -> (pre_val, post_val)`), and code deployments/modifications.
-4. **Post-State Observation & Reconciliation**: Commit the simulated state onto the candidate overlay (never onchain!) and re-run `balanceOf`, `allowance`, and `ProtocolAdapter::observe` on the post-state. Reconcile log-derived `Transfer` deltas against actual post-minus-pre `balanceOf` deltas (catches fee-on-transfer, rebasing tokens like `stETH`, and silent non-standard transfers that omit `Transfer` logs!).
+2. **Pre-State Observation**: Inside the pinned `evm2` state (before state mutation), observe exact pre-state native ETH balance, ERC-20 `balanceOf` and `allowance` for all touched `(owner, token, spender)` tuples, ERC-721/1155 ownership, and protocol-level debt/collateral/health-factor readings via warm `Evm2ReplaySession::static_view_call` / `static_view_bytes` (`Evm::call_tx`, `LOG_COLLECTION` disabled, zero Base L1/operator fees, transparent B20 read fallback) and `ProtocolAdapter::observe`. (Never guess ERC-20 storage slot layouts!)
+3. **Exact Artifact Execution with Inspector**: Execute the compiled artifact (`Weiroll` / `Makina` / `Multicall3` / `RawCalldata`) with concrete static-dispatch `HpmInspector` (`InspectorConfig::without_steps()` — zero per-opcode stepping overhead) composed via `evm2`'s tuple combinator with the native `SparseTable` `HpmAccessListInspector` (`ACCESS_LIST_OPCODES` = 11 account/storage opcodes when `AccessListMode::Enabled` for final certification; zero-overhead `AccessListMode::Disabled` during `simulate_candidates` top-N screening; zero `revm-inspectors`, zero `evm2-inspectors`, zero inspector cloning) recording:
+   - Full internal call tree (`CallFrame`: depth, call type `CALL`/`STATICCALL`/`DELEGATECALL`/`CREATE`/`CREATE2`, caller, target, bytecode_address, codehash, value, gas_used, input, output, succeeded, committed)
+   - Every emitted EVM log (`address`, `topics`, `data`) — **including mandatory detection of Gnosis Safe `ExecutionFromModuleFailure(address)` (`MODULE_FAILURE_SIG`, `keccak256("ExecutionFromModuleFailure(address)")`)** and committed ERC-20 silent `false` returns (`E7002-ERC20-FALSE`) so a Safe module or silent-false ERC-20 call whose top-level transaction returned `true` is NEVER misclassified as `success = true`!
+   - Touched accounts, storage slot reads/writes (`slot -> (pre_val, post_val)`), `SELFDESTRUCT` records, and code deployments/modifications.
+4. **Post-State Observation & Reconciliation**: Commit the simulated state onto the isolated `CoWStateDelta` overlay (never onchain!) and re-run `balanceOf`, `allowance`, and `ProtocolAdapter::observe` on the post-state via the same warm `Evm2ReplaySession`. Reconcile log-derived `Transfer` deltas against actual post-minus-pre `balanceOf` deltas (catches fee-on-transfer, rebasing tokens like `stETH`, and silent non-standard transfers that omit `Transfer` logs!).
 5. **Revert & Event Decoding**:
    - On revert: decode standard `Error(string)` (`0x08c379a0`), Solidity `Panic(uint256)` (`0x4e487b71` with exact panic reason name), and custom errors against `hpm-registry` verified ABIs via `alloy-dyn-abi`, attaching the deepest failing `CallFrame` and HCL `SourceSpan`.
    - On success: decode all logs against verified ABIs into typed `DecodedEvent` entries.
@@ -225,9 +263,9 @@ pub struct GasBreakdown {
     pub priority_fee_wei: String,
     pub effective_gas_price_wei: String,
     pub execution_fee_wei: String,
-    /// Non-zero on Base (Fjord/Ecotone L1 DA cost via `L1BlockInfo::calculate_tx_l1_cost`).
+    /// Non-zero on Base / Optimism (Fjord/Ecotone L1 DA cost via `base_common_l1_fees::L1FeeParams::calculate_tx_l1_cost`).
     pub l1_data_fee_wei: String,
-    /// Non-zero on Base (Jovian operator fee).
+    /// Non-zero on Base / Optimism (Jovian operator fee).
     pub operator_fee_wei: String,
     pub total_native_fee_wei: String,
     pub total_fee_base_raw: String,
@@ -239,7 +277,7 @@ If a simulated bundle (including an external 1inch swap route) transfers out `10
 
 ##### Scenario: Malicious external quote draining funds to attacker address
 - **GIVEN** an opt-in external swap quote whose returned calldata sends `90%` of output tokens to an unauthorized address `0xBAD0...`
-- **WHEN** `hpm simulate` executes the exact returned calldata locally in REVM
+- **WHEN** `hpm simulate` executes the exact returned calldata locally in `evm2`
 - **THEN** post-state `balanceOf` reconciliation detects both `AnomalyKind::RecipientMismatch` and `AnomalyKind::NetBaseValueDrain` (`9,000 bps > 75 bps`)
 - **AND** `SimulationReport.certificate` is `None`, `can_approve` is `false`, and CLI/UI display a blocking Critical Scam/Drain Warning.
 
@@ -247,7 +285,7 @@ If a simulated bundle (including an external 1inch swap route) transfers out `10
 
 ## 4. End-to-End Foundry Ephemeral Fork Proofs Without Sender Impersonation (`REQ-D03`)
 
-Local REVM simulation proves deterministic EVM semantics inside our simulator; **Foundry Ephemeral Fork Proofs** independently prove end-to-end real-world execution (real RLP-encoded EIP-1559 envelopes, real secp256k1 ECDSA signatures, real `ecrecover`, real nonces, real mempool/mining inclusion, and real onchain contract interactions) on live **Ethereum Mainnet** and **Base** forks using Foundry `anvil`, `forge`, and `cast` (`v1.10.0`).
+Local `evm2` simulation proves deterministic EVM semantics inside our simulator; **Foundry Ephemeral Fork Proofs** independently prove end-to-end real-world execution (real RLP-encoded EIP-1559 envelopes, real secp256k1 ECDSA signatures, real `ecrecover`, real nonces, real mempool/mining inclusion, and real onchain contract interactions) on live **Ethereum Mainnet** and **Base** forks using Foundry `anvil`, `forge`, and `cast` (`v1.10.0`).
 
 ### 4.1 Strict Anti-Fake-Execution Policy
 
@@ -321,7 +359,7 @@ Every end-to-end fork proof executes this exact 6-step protocol:
 5. **Broadcast Real Signed Transaction(s) to Anvil & Verify Failure Guards**:
    - Sign the exact compiled transaction envelope(s) with the ephemeral EOA key, broadcast via `eth_sendRawTransaction`, and await mined `TransactionReceipt` (`status == 1`, exact nonce progression, approvals, native and token deltas).
    - **Mandatory Post-Approval Drift Revert Test (GPT-6.2-sol Failure Case #10)**: For every core strategy, also execute a negative fork test where an intervening swap moves the pool/lending state between approval and inclusion, proving the compiled onchain `min_amount_out` / `deadline` / health-factor guard reverts cleanly onchain with the expected revert reason and bounded gas cost!
-6. **Bit-for-Bit Parity Assertion (`REVM == Real Fork`)**:
+6. **Bit-for-Bit Parity Assertion (`evm2 == Real Fork`)**:
    - Assert exact equality between `hpm-sim`'s predicted `SimulationReport` and the actual mined Anvil post-state:
      - `mined_receipt.status == sim.success`
      - `mined_receipt.gas_used == sim.gas_breakdown.tx_gas_used` (within exact deterministic tolerance `0` gas for pinned identical block header!)
@@ -339,30 +377,33 @@ The verification suite SHALL maintain reproducible ephemeral fork proofs coverin
 
 ---
 
-## 5. Alloy, REVM, Base EVM & Reth Compatibility Plan (`REQ-D04`)
+## 5. Alloy, `evm2`, Base EVM & Reth Compatibility Plan (`REQ-D04`)
 
-All pinned crate versions below are qualified as a single unified dependency family (qualified against `base/base` commit `990694f` per decision D4, which amends `ADR-013`; verified on `rustc 1.100.0`, `forge/anvil/cast 1.10.0`). The CI gate "Zero Duplicate EVM Crates" forces the stack to move atomically, and an xtask check asserts that the Base rev equals `BASE_NODE_COMMIT` in `scripts/base-anvil/install.sh`. The matrix is the D4 pin, which the DS-0 bump (PR-03) put in place; before it, the workspace pinned `revm =42.0.1`, `revm-inspectors 0.42`, `alloy-evm =0.38.0` and `base/base` `5034ef8`:
+All pinned crate versions below are qualified as a single unified dependency family (`evm2 =1.0.0` from crates.io + `base/base` commit `990694f` per decision D4 and the 2026-12-03 `evm2` migration amending `ADR-013`; verified on `rustc 1.100.0`, `forge/anvil/cast 1.10.0`). The CI gate "Zero Duplicate EVM Crates" (`DUP_EVM`) forces the stack to move atomically, and `xtask check-base-rev` asserts that every `base/base` pin equals `BASE_NODE_COMMIT` in `scripts/base-anvil/install.sh`.
 
 ### 5.1 Qualified Crate Matrix (Single Unified Family — Zero Splits)
 
-All crates declare `default-features = false` unless noted, eliminating `secp256k1` completely and keeping exactly ONE version of `alloy-primitives`, `ruint`, `revm*`, and `alloy-evm` across the entire dependency graph:
+All crates declare `default-features = false` unless noted, eliminating `secp256k1`, `gmp-mpfr-sys`, `op-revm`, and `revm-inspectors` completely while keeping exactly ONE version of `alloy-primitives`, `ruint`, `evm2*`, `revm*`, and `alloy-evm` across the entire dependency graph:
 
 | Crate | Pinned Requirement | Qualified Locked Version | Required Features | Notes |
 |---|---|---|---|---|
-| `revm` | `=43.0.3` | `43.0.3` | `std`, `c-kzg`, `blst`, `portable`, `memory_limit` | Drops default `secp256k1` & `tracer` (D4; was `=42.0.1`) |
-| `revm-inspectors` | `=0.43.0` | `0.43.0` | `std` | Call/log/state-diff inspectors; access-list output byte-identical |
-| `alloy-evm` | `=0.39.0` | `0.39.0` | `std` | Unified `EvmFactory`/`Evm` for Mainnet & Base |
-| `base-common-evm` | git `base/base` rev `990694fce8f1358b71cf0854e871f74e2a3e2cb9` | *(git)* | *(none)* | Base Azul/Beryl/Cobalt/**Denim** + Fjord/Jovian fees and `base-common-precompiles` (B20); the commit `base-anvil` v1.5.1 is built from (`BASE_NODE_COMMIT` in `scripts/base-anvil/install.sh`); was `5034ef8` (`1.4.2`), which lacked the Denim schedule |
-| `base-common-chains` | git `base/base` same rev | *(git)* | *(none)* | `ChainUpgrades::mainnet()` timestamp ladder including Denim (`1_793_901_600`) |
-| `alloy-primitives` | `1.7.3` | `1.7.3` | `std`, `serde` | `U256`/`U512` (`ruint 1.20.1`), `Address`, `B256` |
+| `evm2` | `=1.0.0` | `1.0.0` | `std`, `map-foldhash`, `parse`, `asm-keccak`, `c-kzg`, `blst`, `portable` | Primary local EVM engine for Mainnet, Optimism, Arbitrum One, and standard Base DeFi (Sigma Prime audited, `rust-version = 1.100`, pure-Rust `k256/p256 0.14`, `ark-bn254`, `aurora-engine-modexp`; drops default `secp256k1`, `gmp`, `p256-aws-lc-rs`, `bn254-mcl`) |
+| `base-common-genesis`, `base-common-l1-fees`, `base-common-flz`, `base-common-consensus` | git `base/base` rev `990694fce8f1358b71cf0854e871f74e2a3e2cb9` | *(git)* | *(none; `default-features = false`)* | Engine-neutral Base/OP crates powering native `evm2 1.0.0` `OpBaseEvmTypes` + `OpBaseTxHooks` (upgrades up to Denim `1_793_901_600`, Fjord FastLZ L1 DA, Jovian operator fees, `0x7e` deposits) |
+| `base-common-evm`, `base-common-chains` *(quarantined)* | git `base/base` same rev `990694f...` | *(git)* | *(none; `default-features = false`)* | Strictly quarantined inside `crates/hpm-sim/src/base_b20_fallback.rs` ONLY for Base Beryl/Cobalt/Denim B20 & native registry precompiles (`base-anvil v1.5.1` parity) until `base/base` PR `#6268` + `base-anvil` land on `evm2 1.0.0` |
+| `revm` / `alloy-evm` *(quarantined)* | `=43.0.3` / `=0.39.0` | `43.0.3` / `0.39.0` | `std`, `c-kzg`, `blst`, `portable`, `memory_limit` / `std` | Transitive dependency of quarantined `base_b20_fallback.rs` only; zero public API exposure; deleted in Stage-2 once `base/base` PR `#6268` lands |
+| `revm-inspectors` / `evm2-inspectors` | *(REMOVED / SKIPPED)* | — | — | `revm-inspectors` removed completely from workspace; `evm2-inspectors 1.0.0` skipped (requires `alloy-rpc-types-trace ^2.7.0`); replaced by native `SparseTable` `HpmAccessListInspector` |
+| `alloy-primitives` | `1.7.3` | `1.7.3` | `std`, `serde` | `U256`/`U512` (`ruint 1.21.1`), `Address`, `B256` |
 | `alloy-json-abi` / `alloy-dyn-abi` | `1.7.3` | `1.7.3` | `std`, `serde_json` (json-abi) | Zero-`dyn` runtime ABI enums |
 | `alloy-sol-types` | `1.7.3` | `1.7.3` | `std` | Static `sol!` bindings in adapters & tests |
-| `alloy-consensus`, `alloy-eips`, `alloy-rpc-types-eth`, `alloy-rpc-client`, `alloy-transport-http`, `alloy-json-rpc` | `2.5` | `2.5.0` | narrow (`std`, `serde`, `reqwest` on rpc-client; NO `alloy` meta-crate) | Single alloy 2.5 family |
+| `alloy-consensus`, `alloy-eips`, `alloy-rpc-types-eth`, `alloy-rpc-client`, `alloy-transport-http`, `alloy-json-rpc` | `=2.5.0` | `2.5.0` | narrow (`std`, `serde`, `reqwest` on rpc-client; NO `alloy` meta-crate) | Single alloy 2.5 family |
+| `alloy-eip7928` | `=0.4.13` | `0.4.13` | *(none)* | Bumped from `0.4.11` -> `0.4.13` for `evm2 1.0.0` (`^0.4.12`) & `alloy-eips 2.5.0` compatibility |
 | `alloy-rlp` / `alloy-trie` / `alloy-hardforks` | `0.3.16` / `0.9.8` / `0.4.9` | `0.3.16` / `0.9.8` / `0.4.9` | `std` | Mainnet Osaka/BPO1/BPO2 fork timestamps |
 
-### 5.2 Why `op-revm` Is Explicitly Rejected
-- Crates.io `op-revm` releases depend on `revm ^38`, which cannot coexist in the same graph as the qualified `revm` (`43.0.3` required by `alloy-evm 0.39.0` and `base/base` `990694f` since D4; `42.0.1` with `alloy-evm 0.38.0` and `reth v2.5.2` before).
-- Base ships independent protocol upgrades (**Azul**, **Beryl**, **Cobalt**, **Denim**) tracked directly in `base/base` (`base-common-evm`), NOT generic Optimism specs.
+### 5.2 Why `op-revm`, `gmp-mpfr-sys`, `secp256k1`, `evm2-inspectors`, and `evm2-jit` Are Excluded
+- **`op-revm`**: Crates.io `op-revm` releases target incompatible older `revm` versions and do not track Base's independent protocol upgrades (**Azul**, **Beryl**, **Cobalt**, **Denim**); HPM runs OP Stack & Base natively on `evm2 1.0.0` via `OpBaseEvmTypes` + engine-neutral `base-common-*@990694f` (with quarantined `base_b20_fallback.rs` for Base B20).
+- **`secp256k1` & `gmp-mpfr-sys` & `p256-aws-lc-rs` & `bn254-mcl`**: `evm2` default features pull C `secp256k1` (banned), `gmp-mpfr-sys` (LGPL-3.0+ banned in `deny.toml`), `p256-aws-lc-rs` (`MIT-0` + CMake), and C++ `bn254-mcl`. Pinning `default-features = false` keeps the dependency graph 100% policy-clean (`k256/p256 0.14`, `ark-bn254`, `aurora-engine-modexp`, Apache-2.0 `blst`/`c-kzg`).
+- **`evm2-inspectors`**: `evm2-inspectors 1.0.0` requires `alloy-rpc-types-trace ^2.7.0`, conflicting with HPM's locked `alloy-* =2.5.0` family; HPM's native `SparseTable` `HpmAccessListInspector` delivers deterministic EIP-2930 access lists with zero extra crates.
+- **`evm2-jit`**: Excluded from default builds because it requires system LLVM 23 (`llvm-sys = "231"`) and `Evm::run_interpreter` bypasses JIT whenever an `Inspector` (`HpmInspector`) is attached.
 
 ### 5.3 Qualified Hardfork Timestamp Ladder
 
@@ -372,40 +413,42 @@ All crates declare `default-features = false` unless noted, eliminating `secp256
 | Ethereum Mainnet | BPO1 | `1,765,290,071` | `2025-12-09T14:21:11Z` | `EthSpec::mainnet()` (`BlobParams::bpo1()`) |
 | Ethereum Mainnet | BPO2 | `1,767,747,671` | `2026-01-07T01:01:11Z` | `EthSpec::mainnet()` (`BlobParams::bpo2()`) |
 | Ethereum Mainnet | Amsterdam | Unscheduled | — | `ForkCondition::Never` |
-| Base Mainnet | Jovian | `1,764,691,201` | `2025-12-02T16:00:01Z` | `ChainUpgrades::mainnet()` (`base/base` rev `5034ef8`) |
-| Base Mainnet | Azul | `1,779,991,200` | `2026-05-28T18:00:00Z` | `ChainUpgrades::mainnet()` |
-| Base Mainnet | Beryl | `1,782,410,400` | `2026-06-25T18:00:00Z` | `ChainUpgrades::mainnet()` |
-| Base Mainnet | Cobalt | `1,790,791,200` | `2026-09-30T18:00:00Z` | `ChainUpgrades::mainnet()` |
-| Base Mainnet | Denim | Unscheduled | — | `ChainUpgrades::mainnet()` |
+| Base Mainnet | Jovian | `1,764,691,201` | `2025-12-02T16:00:01Z` | `base-common-genesis` (`base/base` rev `990694f`) |
+| Base Mainnet | Azul | `1,779,991,200` | `2026-05-28T18:00:00Z` | `base-common-genesis` (`base/base` rev `990694f`) |
+| Base Mainnet | Beryl | `1,782,410,400` | `2026-06-25T18:00:00Z` | `base-common-genesis` (`base/base` rev `990694f`) |
+| Base Mainnet | Cobalt | `1,790,791,200` | `2026-09-30T18:00:00Z` | `base-common-genesis` (`base/base` rev `990694f`) |
+| Base Mainnet | Denim | `1,793,901,600` | `2026-11-05T18:00:00Z` | `base-common-genesis` (`base/base` rev `990694f`, `BASE_DENIM_TIMESTAMP`) |
 
 - **Post-Yank Lock Hygiene**: `yoke-derive` is pinned at `0.8.4` (avoiding yanked `0.8.3`).
-- **Base `v1.4.2` Git Provenance** (the pin before D4): `base-common-evm 1.4.2` and `base-common-chains 1.4.2` are workspace packages from `https://github.com/base/base` at exact commit SHA `5034ef80bc90261ff6c4841fdf4baed34283abad` (`v1.4.2`, whose own lockfile locks `revm 42.0.1` and `alloy-evm 0.38.0`).
+- **Base `990694f` Git Provenance (D4)**: All `base-common-*` crates are pinned to `https://github.com/base/base` commit SHA `990694fce8f1358b71cf0854e871f74e2a3e2cb9` (the exact commit `base-anvil` v1.5.1 is built from, verified by `xtask check-base-rev`; prior pre-D4 pin was `5034ef8` / `v1.4.2`).
 
-### 5.4 Isolated Reth Integration Workspaces (`integrations/`) & Upstream `evm2` Evolution
+### 5.4 Isolated Reth Integration Workspaces (`integrations/`) & Upstream `evm2` Alignment
 
-Per `ADR-009`, `ADR-013`, and GPT-6.2-sol §4:
+Per `ADR-009`, `ADR-013`, and [ADR-030](../adr/030-reth-exex-live-simulation-and-state-indexing.md):
 - `reth` MUST NEVER enter the root workspace or `crates/*`:
   1. `reth-mdbx-sys` declares no Cargo `links` key, so combining `paradigmxyz/reth` (Mainnet) and `base/reth` (Base) in one workspace causes duplicate `libmdbx` C symbol link collisions!
-  2. Upstream **Ethereum Reth switched from `revm` to `evm2` in `v2.9.0` and moved block execution into `evm2::block` in `v2.11.0`**. Keeping Reth strictly behind eRPC (`SPEC-08`) in the main application and isolating optional ExEx observers in standalone workspaces cleanly insulates `hpm-sim` (`revm 43.0.3`) from upstream Reth execution-engine transitions!
+  2. Although both `hpm-sim` and upstream Ethereum Reth (`v2.9.0`–`v2.11.0+`) now execute on `evm2`, keeping Reth strictly behind eRPC (`SPEC-08`) and isolated standalone ExEx host workspaces (`integrations/`) insulates root workspace dependency pins (`alloy-* =2.5.0`, `evm2 =1.0.0`) from upstream Reth crate churn and confines Reth's `Box<dyn StateProvider + Send>` outside `crates/`.
   3. Reth compilation requires $\ge 40$ GiB disk and heavy clang/bindgen toolchains unnecessary for core CLI/API/simulation workflows.
-- Optional self-hosted Reth ExEx state observers live in **two isolated standalone workspaces** excluded from root `Cargo.toml` (CI-only verification; status `UNVERIFIED` until first CI workflow dispatch):
-  - `integrations/hpm-reth-mainnet` (`paradigmxyz/reth` tag `v2.5.2`, rev `5a6940e351fed80458fe6c9da8581cbe4b8bd036` — or qualified `v2.11+` behind RPC/ExEx boundary in Phase 5)
-  - `integrations/hpm-reth-base` (`base/base` `base-node-runner` rev `5034ef8...` + `base/reth` `reth-exex` tag `base-v2.5.2.6`, rev `5877708bbf9219c44758cd2ce28a365f738661f7`)
+- Optional self-hosted Reth ExEx hosts live in **isolated standalone workspaces** excluded from root `Cargo.toml` (each with its own `Cargo.lock`):
+  - `integrations/hpm-reth-mainnet` (`paradigmxyz/reth`)
+  - `integrations/hpm-reth-base` (`base/base` `base-reth-node` `v1.5.1+`, rev `990694f`)
+  - `integrations/hpm-op-reth` (`op-reth` + 200 ms Flashblocks WS)
 
 ### 5.5 Automated CI Compatibility & Qualification Gates
 
-Any dependency bump MUST pass all 4 qualification checks inside `compat/stack-qualification` before updating root `Cargo.toml`:
-1. `cargo test --locked` (Mainnet BPO2 + Base Beryl/Cobalt deterministic transfer & fee-vault parity tests)
-2. `cargo deny check` (`advisories ok, bans ok, licenses ok, sources ok`; `allow-git` restricted strictly to `https://github.com/base/base`)
-3. **Zero Duplicate Core Family Check** (version-aware, handles host proc-macro features cleanly):
+Any dependency bump MUST pass all qualification checks before updating root `Cargo.toml`:
+1. `cargo nextest run -p hpm-sim --locked` (Mainnet BPO2, Base Jovian/Denim differential parity, B20 gas parity, `Version::memory_limit` OOM -> `SimError::ResourceBudgetExceeded`, and `TMPO19-*` security invariants)
+2. `cargo deny check` (`advisories ok, bans ok, licenses ok, sources ok`; `gmp-mpfr-sys`, `secp256k1`, `op-revm` banned; `allow-git` restricted strictly to `https://github.com/base/base`)
+3. **Zero Duplicate Core Family Check (`DUP_EVM`)** (version-aware, handles host proc-macro features cleanly):
    ```sh
    cargo tree -d -e normal --locked --depth 0 --prefix none --format '{p}' | sort -u > dup.txt
    awk '{print $1}' dup.txt | uniq -d > dup-names.txt
-   ! grep -E '^(alloy-primitives|ruint|revm[a-z-]*|alloy-evm)$' dup-names.txt
+   ! grep -E '^(alloy-primitives|ruint|revm[a-z-]*|alloy-evm|evm2[a-z-]*)$' dup-names.txt
    ```
-4. **Zero `secp256k1` Check**:
+4. **Forbidden Crate Check (`secp256k1`, `op-revm`, `gmp-mpfr-sys`)**:
    ```sh
    cargo tree -e all --locked --target all --prefix none --format '{p}' > all.txt
-   ! grep -E '^secp256k1' all.txt
+   ! grep -E '^(secp256k1|op-revm|gmp-mpfr-sys) ' all.txt
    ```
-5. **Signer Isolation Gate**: `cargo xtask check-signer-isolation` verifies `alloy-signer-local` and key-custody crates appear ONLY in `crates/hpm-exec` (and test-only `crates/hpm-fork-proofs`), NEVER in `hpm-domain`, `hpm-hcl`, `hpm-flow`, `hpm-sim`, `hpm-accounting`, `hpm-routing`, or `hpm-api`.
+5. **Base Commit & SAST Gates**: `cargo run --locked -p xtask -- check-base-rev` asserts all `base/base` pins match `BASE_NODE_COMMIT`; `.opengrep/rules/hpm-rust-security.yaml` (`hpm-rust-no-global-revm-check-disabling`, `TM-22`) forbids stripping `EvmFeatures::(EIP3607|BASE_FEE_CHECK|BALANCE_CHECK|BLOCK_GAS_LIMIT_CHECK)` across `crates/hpm-sim/**`, `crates/hpm-runtime/**`, and `crates/hpm-exex-*/**`.
+6. **Signer Isolation Gate**: `cargo run --locked -p xtask -- check-signer-isolation` verifies `alloy-signer-local` and key-custody crates appear ONLY in `crates/hpm-exec` (and test-only `crates/hpm-fork-proofs`), NEVER in `hpm-domain`, `hpm-hcl`, `hpm-flow`, `hpm-sim`, `hpm-accounting`, `hpm-routing`, `hpm-api`, or `hpm-exex-*`.

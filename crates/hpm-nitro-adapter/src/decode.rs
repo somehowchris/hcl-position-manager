@@ -1,0 +1,2450 @@
+//! Arbitrum Nitro Broadcast Feed v2 frame parser, signature verifier, and `ArbOS` fee-mode probe.
+//!
+//! Decodes `BroadcastMessage` / `BroadcastFeedMessage` frames, enforces strict sequence continuity
+//! (`E9004`), verifies optional pure-Rust `k256` ECDSA sequencer signatures (`E9006`), unpacks
+//! base64 + bounded Brotli `l2Msg` batches and delayed L1-to-L2 inbox payloads, and classifies
+//! `ArbOS` v60+ 125 ms PGA vs FCFS ordering (`SPEC-14 §2.3`, `ADR-030`).
+
+use std::io::Read as _;
+
+use alloy_consensus::transaction::{SignerRecoverable, Transaction as _};
+use alloy_consensus::{EthereumTxEnvelope, TxEip4844};
+use alloy_eips::eip2718::Decodable2718;
+use alloy_primitives::{Address, B256, Bytes, Keccak256, TxKind, U256, address, keccak256};
+use alloy_sol_types::{SolCall, sol};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use hpm_domain::Chain;
+use hpm_rpc::RollupDaModel;
+use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+use serde::{Deserialize, Deserializer, Serialize, de};
+
+use crate::error::NitroAdapterError;
+
+/// Arbitrum Nitro Broadcast Feed v2 wire version (`version = 1` in Nitro `BroadcastMessage`).
+pub const NITRO_BROADCAST_FEED_VERSION: u32 = 1;
+
+/// Default maximum decompressed payload size in bytes for bounded Brotli decoding (4 MiB).
+pub const DEFAULT_MAX_DECOMPRESSED_L2_MSG_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default maximum nested `L2MessageKind::Batch` / `BrotliCompressed` recursion depth.
+pub const DEFAULT_MAX_L2_BATCH_DEPTH: usize = 4;
+
+/// Default maximum number of messages decoded from a single Nitro batch frame.
+pub const DEFAULT_MAX_L2_BATCH_ITEMS: usize = 4_096;
+
+/// Canonical Arbitrum `ArbSys` precompile (`0x0000000000000000000000000000000000000064`).
+pub const ARB_SYS_PRECOMPILE: Address = address!("0x0000000000000000000000000000000000000064");
+
+/// Canonical Arbitrum `ArbOwnerPublic` precompile (`0x000000000000000000000000000000000000006b`).
+pub const ARB_OWNER_PUBLIC_PRECOMPILE: Address =
+    address!("0x000000000000000000000000000000000000006b");
+
+/// Canonical Arbitrum `ArbGasInfo` precompile (`0x000000000000000000000000000000000000006c`).
+pub const ARB_GAS_INFO_PRECOMPILE: Address = address!("0x000000000000000000000000000000000000006c");
+
+/// Offset added by `ArbSys.arbOSVersion()` on top of Nitro's internal `ArbOS` protocol version.
+pub const ARBOS_VERSION_OFFSET: u64 = 55;
+
+/// `ArbSys.arbOSVersion()` value corresponding to `ArbOS` v60 (`55 + 60 = 115`), which activates
+/// post-Timeboost 125 ms Priority Gas Auction (PGA) rounds governed by `getCollectTips()`.
+pub const ARBOS_V60_VERSION_NUMBER: u64 = 115;
+
+/// Legacy `ArbSys.arbOSVersion()` value for `ArbOS` v9 (`55 + 9 = 64`) that collected tips.
+pub const ARBOS_V9_VERSION_NUMBER: u64 = 64;
+
+/// `ArbSys.arbOSVersion()` threshold (`55 + 20 = 75`) above which `getBrotliCompressionLevel()` is
+/// queried dynamically.
+pub const ARBOS_V20_VERSION_NUMBER: u64 = 75;
+
+/// Canonical Arbitrum One L2 block interval in milliseconds (`250 ms`).
+pub const ARBITRUM_BLOCK_INTERVAL_MS: u64 = 250;
+
+/// Post-Timeboost Arbitrum One PGA ordering round interval in milliseconds (`125 ms`).
+pub const ARBITRUM_PGA_ROUND_INTERVAL_MS: u64 = 125;
+
+/// Domain-separation prefix hashed into Arbitrum Nitro Feed v2 sequencer message digests.
+pub const NITRO_FEED_V2_DOMAIN: &[u8] = b"Arbitrum Feed item:";
+
+/// Maximum valid Nitro Brotli compression quality level (`0..=11`).
+pub const MAX_NITRO_BROTLI_LEVEL: u8 = 11;
+
+sol! {
+    /// `ArbGasInfo` / `ArbOwnerPublic` `getCollectTips() -> bool` (`ArbOS` v60+ PGA toggle).
+    function getCollectTips() external view returns (bool);
+    /// `ArbGasInfo.getL1BaseFeeEstimate() -> uint256`.
+    function getL1BaseFeeEstimate() external view returns (uint256);
+    /// `ArbSys.arbOSVersion() -> uint256`.
+    function arbOSVersion() external view returns (uint256);
+    /// `ArbOwnerPublic.getBrotliCompressionLevel() -> uint64`.
+    function getBrotliCompressionLevel() external view returns (uint64);
+    /// `ArbGasInfo.getPricesInWei()` 6-tuple gas price breakdown.
+    function getPricesInWei() external view returns (
+        uint256 perL2Tx,
+        uint256 perL1CalldataByte,
+        uint256 perStorageAllocation,
+        uint256 perArbGasBase,
+        uint256 perArbGasCongestion,
+        uint256 perArbGasTotal
+    );
+}
+
+/// Top-level JSON frame streamed by an Arbitrum Nitro Broadcast Feed v2 relay (`ws://127.0.0.1:9642`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastMessage {
+    /// Feed protocol version (`1` for Nitro Broadcast Feed v2).
+    pub version: u32,
+    /// Ordered sequencer broadcast messages in this WebSocket frame.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub messages: Vec<BroadcastFeedMessage>,
+    /// Optional sequencer confirmation watermark advancing confirmed sequence number.
+    #[serde(default, rename = "confirmedSequenceNumberMessage")]
+    pub confirmed_sequence_number_message: Option<ConfirmedSequenceNumberMessage>,
+}
+
+/// Confirmation watermark carried by a [`BroadcastMessage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmedSequenceNumberMessage {
+    /// Highest confirmed sequencer message index.
+    #[serde(rename = "sequenceNumber")]
+    pub sequence_number: u64,
+}
+
+/// One sequenced Arbitrum Nitro broadcast item with metadata and optional ECDSA signature.
+///
+/// Accepts both canonical Go Nitro nested JSON
+/// (`{"sequenceNumber": ..., "message": {"message": {"header": ..., "l2Msg": ...}, "delayedMessagesRead": ...}, "signature": ...}`)
+/// and flattened `SPEC-14` shorthand JSON
+/// (`{"sequenceNumber": ..., "message": {"header": ..., "l2Msg": ...}, "delayedMessagesRead": ..., "signature": ...}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BroadcastFeedMessage {
+    /// Strictly contiguous zero-gap sequencer message index.
+    #[serde(rename = "sequenceNumber")]
+    pub sequence_number: u64,
+    /// Incoming L1/L2 message paired with its monotonic delayed inbox read counter.
+    pub message: MessageWithMetadata,
+    /// Optional base64-encoded (or `0x`-hex) 65-byte secp256k1 sequencer signature (`r || s || v`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+/// Intermediate wire helper supporting both Go Nitro nested and flattened `SPEC-14` JSON shapes.
+#[derive(Deserialize)]
+struct BroadcastFeedMessageWire {
+    #[serde(rename = "sequenceNumber")]
+    sequence_number: u64,
+    message: MessageOrIncomingWire,
+    #[serde(default, rename = "delayedMessagesRead")]
+    delayed_messages_read: Option<u64>,
+    #[serde(default)]
+    signature: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MessageOrIncomingWire {
+    Nested(MessageWithMetadata),
+    Flat(L1IncomingMessage),
+}
+
+impl<'de> Deserialize<'de> for BroadcastFeedMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = BroadcastFeedMessageWire::deserialize(deserializer)?;
+        let message = match wire.message {
+            MessageOrIncomingWire::Nested(meta) => meta,
+            MessageOrIncomingWire::Flat(incoming) => MessageWithMetadata {
+                message: incoming,
+                delayed_messages_read: wire.delayed_messages_read.unwrap_or(0),
+            },
+        };
+        Ok(Self {
+            sequence_number: wire.sequence_number,
+            message,
+            signature: wire.signature,
+        })
+    }
+}
+
+/// Arbitrum Nitro `MessageWithMetadata` pairing an [`L1IncomingMessage`] with the delayed L1-to-L2
+/// inbox read counter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageWithMetadata {
+    /// Incoming header and base64-encoded `l2Msg` bytes.
+    pub message: L1IncomingMessage,
+    /// Monotonic count of delayed L1-to-L2 inbox messages read through this sequence number.
+    #[serde(default, rename = "delayedMessagesRead")]
+    pub delayed_messages_read: u64,
+}
+
+/// Arbitrum Nitro `L1IncomingMessage` carrying header metadata and base64-encoded `l2Msg`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L1IncomingMessage {
+    /// Message header (`kind`, `sender`, L1 `blockNumber`, L2 `timestamp`, optional `requestId` and
+    /// `baseFeeL1`).
+    pub header: L1IncomingMessageHeader,
+    /// Base64-encoded raw message bytes (`l2Msg`).
+    #[serde(default, rename = "l2Msg")]
+    pub l2_msg: String,
+}
+
+/// Arbitrum Nitro `L1IncomingMessageHeader` describing message provenance and block context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L1IncomingMessageHeader {
+    /// Arbitrum Nitro L1 incoming message kind discriminant (see [`L1MessageKind`]).
+    pub kind: u8,
+    /// Origin sender address (or `Address::ZERO` for sequencer-batched user messages).
+    pub sender: Address,
+    /// Associated L1 block number.
+    #[serde(rename = "blockNumber")]
+    pub block_number: u64,
+    /// L2 block Unix timestamp in seconds.
+    pub timestamp: u64,
+    /// Optional 32-byte L1 inbox request identifier (present on delayed L1-to-L2 messages).
+    #[serde(default, rename = "requestId")]
+    pub request_id: Option<B256>,
+    /// Optional L1 base fee in wei reported by the inbox header.
+    #[serde(
+        default,
+        rename = "baseFeeL1",
+        deserialize_with = "deserialize_optional_u256_flexible"
+    )]
+    pub base_fee_l1: Option<U256>,
+}
+
+impl L1IncomingMessageHeader {
+    /// Returns the typed [`L1MessageKind`] for [`Self::kind`].
+    #[must_use]
+    pub const fn message_kind(&self) -> L1MessageKind {
+        L1MessageKind::from_u8(self.kind)
+    }
+}
+
+/// Arbitrum Nitro `L1MessageType` discriminants carried in [`L1IncomingMessageHeader::kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum L1MessageKind {
+    /// Standard sequencer L2 message (`3`) whose `l2Msg` starts with an [`L2MessageKind`] tag.
+    L2Message,
+    /// L1-funded L2 contract/user call (`4`).
+    L2FundedByL1,
+    /// Explicit `ArbOS` end-of-block marker (`7`).
+    EndOfBlock,
+    /// Delayed L1-to-L2 retryable ticket submission (`9`).
+    SubmitRetryable,
+    /// Sequencer batch used for gas estimation (`10`).
+    BatchForGasEstimation,
+    /// Chain initialization system message (`11`).
+    Initialize,
+    /// Delayed L1-to-L2 ETH deposit (`12`).
+    EthDeposit,
+    /// `ArbOS` batch posting fee report (`13`).
+    BatchPostingReport,
+    /// Explicit invalid-message tombstone (`14`).
+    Invalid,
+    /// Unrecognized future `ArbOS` L1 message kind.
+    Unknown(u8),
+}
+
+impl L1MessageKind {
+    /// Converts a wire `u8` discriminant into [`L1MessageKind`].
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            3 => Self::L2Message,
+            4 => Self::L2FundedByL1,
+            7 => Self::EndOfBlock,
+            9 => Self::SubmitRetryable,
+            10 => Self::BatchForGasEstimation,
+            11 => Self::Initialize,
+            12 => Self::EthDeposit,
+            13 => Self::BatchPostingReport,
+            14 => Self::Invalid,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Returns the canonical wire `u8` discriminant for this kind.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::L2Message => 3,
+            Self::L2FundedByL1 => 4,
+            Self::EndOfBlock => 7,
+            Self::SubmitRetryable => 9,
+            Self::BatchForGasEstimation => 10,
+            Self::Initialize => 11,
+            Self::EthDeposit => 12,
+            Self::BatchPostingReport => 13,
+            Self::Invalid => 14,
+            Self::Unknown(raw) => raw,
+        }
+    }
+}
+
+/// Arbitrum Nitro `L2MessageKind` leading-byte discriminants inside `l2Msg` payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum L2MessageKind {
+    /// Unsigned L2 user transaction (`0x00`).
+    UnsignedUserTx,
+    /// L1-originated contract call transaction (`0x01`).
+    ContractTx,
+    /// Non-mutating static call (`0x02`).
+    NonmutatingCall,
+    /// Length-prefixed (`u64` big-endian) nested batch of L2 messages (`0x03`).
+    Batch,
+    /// Signed Ethereum legacy / EIP-2718 transaction (`0x04`).
+    SignedTx,
+    /// Deprecated sequencer heartbeat keepalive (`0x06`).
+    Heartbeat,
+    /// Brotli-compressed signed Ethereum EIP-2718 transaction (`0x07`).
+    SignedCompressedTx,
+    /// Brotli-compressed nested `L2Message` envelope or batch (`0x08`).
+    BrotliCompressed,
+    /// Unrecognized `L2MessageKind` byte.
+    Unknown(u8),
+}
+
+impl L2MessageKind {
+    /// Converts a leading `l2Msg` tag byte into [`L2MessageKind`].
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::UnsignedUserTx,
+            1 => Self::ContractTx,
+            2 => Self::NonmutatingCall,
+            3 => Self::Batch,
+            4 => Self::SignedTx,
+            6 => Self::Heartbeat,
+            7 => Self::SignedCompressedTx,
+            8 => Self::BrotliCompressed,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Returns the leading wire byte for this [`L2MessageKind`].
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::UnsignedUserTx => 0,
+            Self::ContractTx => 1,
+            Self::NonmutatingCall => 2,
+            Self::Batch => 3,
+            Self::SignedTx => 4,
+            Self::Heartbeat => 6,
+            Self::SignedCompressedTx => 7,
+            Self::BrotliCompressed => 8,
+            Self::Unknown(raw) => raw,
+        }
+    }
+}
+
+/// Decoded delayed L1-to-L2 Arbitrum retryable ticket (`L1MessageKind::SubmitRetryable`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryableTicketTx {
+    /// L1 delayed inbox request identifier.
+    pub request_id: Option<B256>,
+    /// Retryable ticket submitter address.
+    pub sender: Address,
+    /// Target L2 address (`None` if zero address).
+    pub dest_address: Option<Address>,
+    /// Call value forwarded to L2 execution in wei.
+    pub l2_call_value: U256,
+    /// Total ETH deposited on L1 in wei.
+    pub l1_value: U256,
+    /// Maximum retryable submission fee in wei.
+    pub max_submission_fee: U256,
+    /// Excess fee refund recipient on L2.
+    pub excess_fee_refund_address: Address,
+    /// Call value refund recipient on L2.
+    pub call_value_refund_address: Address,
+    /// Auto-redeem gas limit.
+    pub gas_limit: u64,
+    /// Maximum fee per gas in wei.
+    pub max_fee_per_gas: u128,
+    /// Retryable execution calldata bytes.
+    pub data: Bytes,
+}
+
+/// Decoded transaction or system action extracted from an Arbitrum Nitro [`BroadcastFeedMessage`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecodedNitroTx {
+    /// Standard Ethereum legacy or typed EIP-2718 signed transaction (`L2MessageKind::SignedTx` or
+    /// `SignedCompressedTx`).
+    SignedEip2718 {
+        /// Exact raw EIP-2718 (or legacy RLP) transaction bytes ready for `evm2` replay.
+        raw_eip2718: Bytes,
+        /// Transaction hash (`keccak256(raw_eip2718)`).
+        tx_hash: B256,
+        /// Recovered ECDSA sender address, if signature recovery succeeded.
+        sender: Option<Address>,
+        /// Target contract or `None` for deployment.
+        to: Option<Address>,
+        /// Account nonce.
+        nonce: u64,
+        /// Transaction gas limit.
+        gas_limit: u64,
+        /// `true` when extracted from a Brotli-compressed `SignedCompressedTx` (`0x07`) payload.
+        compressed: bool,
+    },
+    /// Unsigned user transaction (`L2MessageKind::UnsignedUserTx`).
+    UnsignedUserTx {
+        /// Sender address from [`L1IncomingMessageHeader::sender`].
+        sender: Address,
+        /// Gas limit.
+        gas_limit: u64,
+        /// Maximum fee per gas in wei.
+        max_fee_per_gas: u128,
+        /// Account nonce.
+        nonce: u64,
+        /// Destination address (`None` for contract deployment).
+        to: Option<Address>,
+        /// Native ETH value in wei.
+        value: U256,
+        /// Transaction calldata bytes.
+        data: Bytes,
+    },
+    /// L1-originated contract transaction (`L2MessageKind::ContractTx`).
+    ContractTx {
+        /// Aliased L1 contract sender address from [`L1IncomingMessageHeader::sender`].
+        sender: Address,
+        /// Gas limit.
+        gas_limit: u64,
+        /// Maximum fee per gas in wei.
+        max_fee_per_gas: u128,
+        /// Destination address (`None` for contract deployment).
+        to: Option<Address>,
+        /// Native ETH value in wei.
+        value: U256,
+        /// Calldata bytes.
+        data: Bytes,
+    },
+    /// Delayed L1-to-L2 retryable ticket (`L1MessageKind::SubmitRetryable`).
+    RetryableTicket(Box<RetryableTicketTx>),
+    /// Delayed L1-to-L2 ETH deposit (`L1MessageKind::EthDeposit`).
+    EthDeposit {
+        /// L1 delayed inbox request identifier.
+        request_id: Option<B256>,
+        /// L1 sender address from header.
+        sender: Address,
+        /// Credited L2 destination address.
+        dest: Address,
+        /// Deposited ETH amount in wei.
+        amount: U256,
+    },
+    /// `ArbOS` internal system message (`EndOfBlock`, `Initialize`, `BatchPostingReport`, etc.).
+    ArbOsInternal {
+        /// Underlying L1 message kind.
+        l1_kind: L1MessageKind,
+        /// Optional L1 request identifier.
+        request_id: Option<B256>,
+        /// Header sender address.
+        sender: Address,
+        /// Raw message payload bytes.
+        raw_payload: Bytes,
+    },
+}
+
+/// Fully validated and decoded Arbitrum Nitro sequencer feed message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedFeedMessage {
+    /// Verified contiguous sequence number.
+    pub sequence_number: u64,
+    /// Cumulative `delayedMessagesRead` counter.
+    pub delayed_messages_read: u64,
+    /// Number of newly read delayed L1-to-L2 inbox messages compared to the previous sequence.
+    pub delayed_inbox_delta: u64,
+    /// Header provenance and L1/L2 block timing metadata.
+    pub header: L1IncomingMessageHeader,
+    /// Parsed [`L1MessageKind`].
+    pub l1_kind: L1MessageKind,
+    /// Decoded raw `l2Msg` bytes (after base64 decode).
+    pub raw_l2_msg: Bytes,
+    /// Ordered transactions and system actions decoded from this sequencer message.
+    pub transactions: Vec<DecodedNitroTx>,
+    /// Number of `L2MessageKind::Heartbeat` keepalive entries encountered.
+    pub heartbeat_count: u32,
+    /// `true` when canonical Nitro RPC reconciliation is mandatory (delayed inbox advancement,
+    /// retryable tickets, ETH deposits, `ArbOS` internal frames, or unsigned/contract txs).
+    pub requires_canonical_reconciliation: bool,
+    /// Recovered and verified sequencer signer address when signature verification is enabled.
+    pub verified_signer: Option<Address>,
+}
+
+impl DecodedFeedMessage {
+    /// Extracts all raw EIP-2718 signed transaction payloads (`O(1)` `Bytes::clone`) for
+    /// speculative Layer-1 `PreconfDelta` replay.
+    #[must_use]
+    pub fn signed_eip2718_payloads(&self) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        for tx in &self.transactions {
+            if let DecodedNitroTx::SignedEip2718 { raw_eip2718, .. } = tx {
+                out.push(Bytes::clone(raw_eip2718));
+            }
+        }
+        out
+    }
+}
+
+/// Hashing convention used when verifying Nitro sequencer ECDSA signatures.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-mode ECDSA digest convention for Arbitrum Nitro feed signatures"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SignatureHashMode {
+    /// Canonical Nitro Broadcast Feed v2 domain-separated `keccak256` digest.
+    #[default]
+    NitroFeedV2,
+    /// EIP-191 `"\x19Ethereum Signed Message:\n32" || digest` personal-sign envelope.
+    Eip191PersonalSign,
+}
+
+/// Pure-Rust `k256` sequencer ECDSA signature verifier (fail-closed `E9006`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NitroSignatureVerifier {
+    /// Expected secp256k1 sequencer feed signer address.
+    pub expected_signer: Address,
+    /// Digest hashing convention applied before ECDSA recovery.
+    pub hash_mode: SignatureHashMode,
+}
+
+impl NitroSignatureVerifier {
+    /// Constructs a strict verifier pinning `expected_signer` under [`SignatureHashMode::NitroFeedV2`].
+    #[must_use]
+    pub const fn new(expected_signer: Address) -> Self {
+        Self {
+            expected_signer,
+            hash_mode: SignatureHashMode::NitroFeedV2,
+        }
+    }
+
+    /// Constructs a strict verifier pinning `expected_signer` with an explicit [`SignatureHashMode`].
+    #[must_use]
+    pub const fn with_mode(expected_signer: Address, hash_mode: SignatureHashMode) -> Self {
+        Self {
+            expected_signer,
+            hash_mode,
+        }
+    }
+
+    /// Verifies `msg`'s ECDSA signature against [`Self::expected_signer`] (`E9006` fail-closed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError::InvalidSignature`] (`E9006`) if `signature` is absent,
+    /// malformed, non-65-byte, high-s malleable, unrecoverable, or recovered to a different
+    /// address than [`Self::expected_signer`].
+    pub fn verify_feed_message(
+        &self,
+        chain_id: u64,
+        msg: &BroadcastFeedMessage,
+        raw_l2_msg: &[u8],
+    ) -> Result<Address, NitroAdapterError> {
+        let Some(sig_encoded) = msg.signature.as_deref() else {
+            return Err(NitroAdapterError::InvalidSignature(format!(
+                "missing sequencer signature on sequence {}",
+                msg.sequence_number
+            )));
+        };
+        let sig_bytes = decode_signature_bytes(sig_encoded)?;
+        let digest = compute_feed_message_hash(chain_id, msg, raw_l2_msg, self.hash_mode);
+        verify_ecdsa_signature_bytes(digest, &sig_bytes, self.expected_signer)
+    }
+}
+
+/// Strict zero-gap sequence tracker detecting Arbitrum Nitro feed gaps and delayed-inbox
+/// regressions (`E9004`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NitroSequenceTracker {
+    expected_next_seq: Option<u64>,
+    last_confirmed_seq: Option<u64>,
+    last_delayed_messages_read: Option<u64>,
+}
+
+impl NitroSequenceTracker {
+    /// Creates a new tracker that anchors on the first observed sequence number.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            expected_next_seq: None,
+            last_confirmed_seq: None,
+            last_delayed_messages_read: None,
+        }
+    }
+
+    /// Creates a tracker expecting the exact first incoming sequence number `next_seq`.
+    #[must_use]
+    pub const fn starting_at(next_seq: u64) -> Self {
+        Self {
+            expected_next_seq: Some(next_seq),
+            last_confirmed_seq: None,
+            last_delayed_messages_read: None,
+        }
+    }
+
+    /// Returns the next contiguous sequence number expected, if anchored.
+    #[must_use]
+    pub const fn expected_next_seq(&self) -> Option<u64> {
+        self.expected_next_seq
+    }
+
+    /// Returns the highest confirmed sequencer watermark observed, if any.
+    #[must_use]
+    pub const fn last_confirmed_seq(&self) -> Option<u64> {
+        self.last_confirmed_seq
+    }
+
+    /// Returns the last observed monotonic `delayedMessagesRead` counter, if any.
+    #[must_use]
+    pub const fn last_delayed_messages_read(&self) -> Option<u64> {
+        self.last_delayed_messages_read
+    }
+
+    /// Validates strict sequence continuity (`expected_seq == observed_seq`) and monotonic
+    /// `delayed_messages_read`, advancing internal watermarks and returning the delayed-inbox
+    /// message delta.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError::SequenceGap`] (`E9004`) if `observed_seq != expected_seq`,
+    /// or [`NitroAdapterError::DelayedMessagesRegression`] (`E9004`) if `delayed_messages_read`
+    /// decreases.
+    pub fn observe_message(
+        &mut self,
+        observed_seq: u64,
+        delayed_messages_read: u64,
+    ) -> Result<u64, NitroAdapterError> {
+        if let Some(expected) = self.expected_next_seq
+            && observed_seq != expected
+        {
+            return Err(NitroAdapterError::SequenceGap {
+                expected,
+                observed: observed_seq,
+            });
+        }
+
+        let delayed_delta = if let Some(prev) = self.last_delayed_messages_read {
+            if delayed_messages_read < prev {
+                return Err(NitroAdapterError::DelayedMessagesRegression {
+                    previous: prev,
+                    observed: delayed_messages_read,
+                });
+            }
+            delayed_messages_read.saturating_sub(prev)
+        } else {
+            0
+        };
+
+        let next_seq = observed_seq.checked_add(1).ok_or_else(|| {
+            NitroAdapterError::Decode("sequencer message index overflowed u64::MAX".to_owned())
+        })?;
+        self.expected_next_seq = Some(next_seq);
+        self.last_delayed_messages_read = Some(delayed_messages_read);
+        Ok(delayed_delta)
+    }
+
+    /// Records a monotonic `confirmedSequenceNumberMessage` watermark.
+    pub fn observe_confirmed_sequence(&mut self, confirmed_seq: u64) {
+        self.last_confirmed_seq = Some(
+            self.last_confirmed_seq
+                .map_or(confirmed_seq, |prev| prev.max(confirmed_seq)),
+        );
+    }
+
+    /// Re-anchors the expected next sequence number after canonical reconciliation / reconnect
+    /// recovery following an `E9004` gap.
+    pub const fn resync_expected_sequence(&mut self, next_seq: u64) {
+        self.expected_next_seq = Some(next_seq);
+    }
+
+    /// Clears the expected sequence anchor so the next message after canonical recovery anchors
+    /// cleanly without false gap rejections.
+    pub const fn clear_sequence_anchor(&mut self) {
+        self.expected_next_seq = None;
+    }
+}
+
+/// Configuration for [`NitroFrameDecoder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NitroDecoderConfig {
+    /// Expected Arbitrum chain ID (`42_161` for Arbitrum One).
+    pub chain_id: u64,
+    /// Optional sequencer ECDSA verifier (`None` skips signature verification).
+    pub signature_verifier: Option<NitroSignatureVerifier>,
+    /// Maximum decompressed Brotli payload length in bytes (`E9007` bomb cap).
+    pub max_decompressed_bytes: usize,
+    /// Maximum nested `Batch`/`BrotliCompressed` recursion depth.
+    pub max_batch_depth: usize,
+    /// Maximum number of decoded transactions per feed message.
+    pub max_batch_items: usize,
+    /// Optional initial sequence number anchor.
+    pub initial_sequence_number: Option<u64>,
+}
+
+impl Default for NitroDecoderConfig {
+    fn default() -> Self {
+        Self {
+            chain_id: Chain::ArbitrumOne.chain_id().0,
+            signature_verifier: None,
+            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_L2_MSG_BYTES,
+            max_batch_depth: DEFAULT_MAX_L2_BATCH_DEPTH,
+            max_batch_items: DEFAULT_MAX_L2_BATCH_ITEMS,
+            initial_sequence_number: None,
+        }
+    }
+}
+
+/// Controls whether EIP-2718 signed transactions run `k256` ECDSA `recover_signer()` during Nitro
+/// feed frame decoding (explicit two-variant enum, zero `bool` parameters).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-variant sender recovery policy for Nitro feed decoding"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SenderRecoveryMode {
+    /// Recover sender addresses via `k256` ECDSA during decoding.
+    Recover,
+    /// Validate exact EIP-2718 framing and compute `tx_hash` without `k256` `recover_signer()`
+    /// (hot path for `PreconfDelta` subblock streaming where `evm2` recovers lazily).
+    Skip,
+}
+
+/// Stateful Arbitrum Nitro Broadcast Feed v2 frame decoder enforcing sequence continuity (`E9004`),
+/// optional ECDSA signature verification (`E9006`), and bounded Brotli / `l2Msg` decoding (`E9007`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NitroFrameDecoder {
+    config: NitroDecoderConfig,
+    tracker: NitroSequenceTracker,
+}
+
+impl NitroFrameDecoder {
+    /// Creates a new [`NitroFrameDecoder`] from `config`.
+    #[must_use]
+    pub const fn new(config: NitroDecoderConfig) -> Self {
+        let tracker = match config.initial_sequence_number {
+            Some(seq) => NitroSequenceTracker::starting_at(seq),
+            None => NitroSequenceTracker::new(),
+        };
+        Self { config, tracker }
+    }
+
+    /// Borrows the active [`NitroDecoderConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &NitroDecoderConfig {
+        &self.config
+    }
+
+    /// Borrows the active [`NitroSequenceTracker`].
+    #[must_use]
+    pub const fn tracker(&self) -> &NitroSequenceTracker {
+        &self.tracker
+    }
+
+    /// Mutably borrows the active [`NitroSequenceTracker`] for reconnect re-anchoring.
+    pub const fn tracker_mut(&mut self) -> &mut NitroSequenceTracker {
+        &mut self.tracker
+    }
+
+    /// Parses and validates a raw JSON Broadcast Feed v2 WebSocket frame, recovering EIP-2718
+    /// transaction senders.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError`] (`E9004`, `E9006`, or `E9007`) on malformed JSON, unsupported
+    /// feed version, sequence gap, invalid sequencer signature, or malformed `l2Msg` payload.
+    pub fn decode_json_frame(
+        &mut self,
+        raw_json: &str,
+    ) -> Result<Vec<DecodedFeedMessage>, NitroAdapterError> {
+        let frame = parse_broadcast_message(raw_json)?;
+        self.decode_broadcast_message_with_recovery(&frame, SenderRecoveryMode::Recover)
+    }
+
+    /// Fast-path Broadcast Feed v2 WebSocket frame parser validating EIP-2718 framing and
+    /// extracting `tx_hash` WITHOUT running per-tx `k256` ECDSA `recover_signer()` (intended for
+    /// `PreconfDelta` streaming where `evm2` executes raw EIP-2718 bytes directly).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError`] (`E9004`, `E9006`, or `E9007`) on malformed JSON, unsupported
+    /// feed version, sequence gap, invalid sequencer signature, or malformed `l2Msg` payload.
+    pub fn decode_json_frame_fast(
+        &mut self,
+        raw_json: &str,
+    ) -> Result<Vec<DecodedFeedMessage>, NitroAdapterError> {
+        let frame = parse_broadcast_message(raw_json)?;
+        self.decode_broadcast_message_with_recovery(&frame, SenderRecoveryMode::Skip)
+    }
+
+    /// Validates and decodes every [`BroadcastFeedMessage`] inside a parsed [`BroadcastMessage`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError`] (`E9004`, `E9006`, or `E9007`) on version mismatch, sequence
+    /// gap, invalid signature, or payload decoding failure.
+    pub fn decode_broadcast_message(
+        &mut self,
+        frame: &BroadcastMessage,
+    ) -> Result<Vec<DecodedFeedMessage>, NitroAdapterError> {
+        self.decode_broadcast_message_with_recovery(frame, SenderRecoveryMode::Recover)
+    }
+
+    /// Validates and decodes every [`BroadcastFeedMessage`] inside `frame` under `recovery`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError`] (`E9004`, `E9006`, or `E9007`) on version mismatch, sequence
+    /// gap, invalid signature, or payload decoding failure.
+    pub fn decode_broadcast_message_with_recovery(
+        &mut self,
+        frame: &BroadcastMessage,
+        recovery: SenderRecoveryMode,
+    ) -> Result<Vec<DecodedFeedMessage>, NitroAdapterError> {
+        if frame.version != NITRO_BROADCAST_FEED_VERSION {
+            return Err(NitroAdapterError::Decode(format!(
+                "unsupported Nitro broadcast feed version {}, expected {NITRO_BROADCAST_FEED_VERSION}",
+                frame.version
+            )));
+        }
+        if let Some(confirmed) = frame.confirmed_sequence_number_message {
+            self.tracker
+                .observe_confirmed_sequence(confirmed.sequence_number);
+        }
+
+        let mut decoded = Vec::with_capacity(frame.messages.len());
+        for msg in &frame.messages {
+            decoded.push(self.decode_single_feed_message_with_recovery(msg, recovery)?);
+        }
+        Ok(decoded)
+    }
+
+    /// Validates signature (if configured), checks strict sequence continuity, and decodes one
+    /// [`BroadcastFeedMessage`].
+    ///
+    /// Signature verification executes BEFORE advancing the sequence tracker so a tampered message
+    /// (`E9006`) never mutates sequence state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError::InvalidSignature`] (`E9006`), [`NitroAdapterError::SequenceGap`]
+    /// (`E9004`), [`NitroAdapterError::DelayedMessagesRegression`] (`E9004`),
+    /// [`NitroAdapterError::DecompressionLimitExceeded`] (`E9007`), or
+    /// [`NitroAdapterError::Decode`] (`E9007`).
+    pub fn decode_single_feed_message(
+        &mut self,
+        msg: &BroadcastFeedMessage,
+    ) -> Result<DecodedFeedMessage, NitroAdapterError> {
+        self.decode_single_feed_message_with_recovery(msg, SenderRecoveryMode::Recover)
+    }
+
+    /// Validates signature (if configured), checks strict sequence continuity, and decodes one
+    /// [`BroadcastFeedMessage`] using the chosen [`SenderRecoveryMode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError::InvalidSignature`] (`E9006`), [`NitroAdapterError::SequenceGap`]
+    /// (`E9004`), [`NitroAdapterError::DelayedMessagesRegression`] (`E9004`),
+    /// [`NitroAdapterError::DecompressionLimitExceeded`] (`E9007`), or
+    /// [`NitroAdapterError::Decode`] (`E9007`).
+    pub fn decode_single_feed_message_with_recovery(
+        &mut self,
+        msg: &BroadcastFeedMessage,
+        recovery: SenderRecoveryMode,
+    ) -> Result<DecodedFeedMessage, NitroAdapterError> {
+        let raw_l2_msg = decode_base64_payload(&msg.message.message.l2_msg)?;
+
+        // Fail-closed E9006 BEFORE advancing sequence tracker!
+        let verified_signer = match self.config.signature_verifier {
+            Some(verifier) => {
+                Some(verifier.verify_feed_message(self.config.chain_id, msg, &raw_l2_msg)?)
+            }
+            None => None,
+        };
+
+        let header = msg.message.message.header;
+        let l1_kind = header.message_kind();
+        let (transactions, heartbeat_count) = decode_l2_message_payload_with_recovery(
+            &header,
+            &raw_l2_msg,
+            self.config.max_decompressed_bytes,
+            self.config.max_batch_depth,
+            self.config.max_batch_items,
+            recovery,
+        )?;
+
+        let delayed_inbox_delta = self
+            .tracker
+            .observe_message(msg.sequence_number, msg.message.delayed_messages_read)?;
+
+        let has_non_signed_or_delayed = delayed_inbox_delta > 0
+            || !matches!(l1_kind, L1MessageKind::L2Message)
+            || transactions
+                .iter()
+                .any(|tx| !matches!(tx, DecodedNitroTx::SignedEip2718 { .. }));
+
+        Ok(DecodedFeedMessage {
+            sequence_number: msg.sequence_number,
+            delayed_messages_read: msg.message.delayed_messages_read,
+            delayed_inbox_delta,
+            header,
+            l1_kind,
+            raw_l2_msg,
+            transactions,
+            heartbeat_count,
+            requires_canonical_reconciliation: has_non_signed_or_delayed,
+            verified_signer,
+        })
+    }
+}
+
+/// Parses a raw Arbitrum Nitro Broadcast Feed v2 JSON frame into [`BroadcastMessage`].
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] (`E9007`) if the JSON is malformed.
+pub fn parse_broadcast_message(raw_json: &str) -> Result<BroadcastMessage, NitroAdapterError> {
+    serde_json::from_str(raw_json)
+        .map_err(|err| NitroAdapterError::Decode(format!("invalid BroadcastMessage JSON: {err}")))
+}
+
+/// Decodes a standard base64-encoded Nitro `l2Msg` string into [`Bytes`].
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] (`E9007`) on invalid base64 syntax.
+pub fn decode_base64_payload(encoded: &str) -> Result<Bytes, NitroAdapterError> {
+    if encoded.is_empty() {
+        return Ok(Bytes::new());
+    }
+    let decoded = BASE64_STANDARD
+        .decode(encoded.trim())
+        .map_err(|err| NitroAdapterError::Decode(format!("invalid base64 payload: {err}")))?;
+    Ok(Bytes::from(decoded))
+}
+
+/// Decompresses a Brotli stream with a hard upper bound `max_bytes` preventing decompression bombs.
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::DecompressionLimitExceeded`] (`E9007`) if the decompressed stream
+/// exceeds `max_bytes`, or [`NitroAdapterError::Decode`] (`E9007`) if the Brotli bitstream is
+/// corrupt.
+pub fn decompress_brotli_bounded(
+    compressed: &[u8],
+    max_bytes: usize,
+) -> Result<Bytes, NitroAdapterError> {
+    if compressed.is_empty() {
+        return Err(NitroAdapterError::Decode(
+            "empty Brotli payload in Nitro message".to_owned(),
+        ));
+    }
+    let read_cap = u64::try_from(max_bytes)
+        .ok()
+        .and_then(|limit| limit.checked_add(1))
+        .ok_or(NitroAdapterError::DecompressionLimitExceeded { max_bytes })?;
+    let mut decoder = brotli::Decompressor::new(compressed, 4_096).take(read_cap);
+    let initial_cap = compressed
+        .len()
+        .saturating_mul(4)
+        .min(max_bytes)
+        .max(256.min(max_bytes));
+    let mut out = Vec::with_capacity(initial_cap);
+    decoder.read_to_end(&mut out).map_err(|err| {
+        NitroAdapterError::Decode(format!("Nitro Brotli decompression failed: {err}"))
+    })?;
+    if out.len() > max_bytes {
+        return Err(NitroAdapterError::DecompressionLimitExceeded { max_bytes });
+    }
+    Ok(Bytes::from(out))
+}
+
+/// Compresses `raw` using Nitro's canonical Brotli window (`lgwin = 22`) and `quality` (`0..=11`).
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] (`E9007`) if `quality > 11` or Brotli compression fails.
+pub fn compress_brotli_nitro(raw: &[u8], quality: u8) -> Result<Bytes, NitroAdapterError> {
+    if quality > MAX_NITRO_BROTLI_LEVEL {
+        return Err(NitroAdapterError::Decode(format!(
+            "invalid Nitro Brotli compression quality {quality} (max {MAX_NITRO_BROTLI_LEVEL})"
+        )));
+    }
+    let params = brotli::enc::BrotliEncoderParams {
+        quality: i32::from(quality),
+        lgwin: 22,
+        ..Default::default()
+    };
+    let mut reader = raw;
+    let mut out = Vec::new();
+    brotli::BrotliCompress(&mut reader, &mut out, &params).map_err(|err| {
+        NitroAdapterError::Decode(format!("Nitro Brotli compression failed: {err}"))
+    })?;
+    Ok(Bytes::from(out))
+}
+
+/// Computes the canonical signing digest for a Nitro [`BroadcastFeedMessage`] with zero heap
+/// allocations via streaming [`Keccak256`].
+#[must_use]
+pub fn compute_feed_message_hash(
+    chain_id: u64,
+    msg: &BroadcastFeedMessage,
+    raw_l2_msg: &[u8],
+    mode: SignatureHashMode,
+) -> B256 {
+    let header = msg.message.message.header;
+    let l2_msg_hash = keccak256(raw_l2_msg);
+    let mut hasher = Keccak256::new();
+    hasher.update(NITRO_FEED_V2_DOMAIN);
+    hasher.update(chain_id.to_be_bytes());
+    hasher.update(msg.sequence_number.to_be_bytes());
+    hasher.update(msg.message.delayed_messages_read.to_be_bytes());
+    hasher.update([header.kind]);
+    hasher.update(header.sender.as_slice());
+    hasher.update(header.block_number.to_be_bytes());
+    hasher.update(header.timestamp.to_be_bytes());
+    match header.request_id {
+        Some(req_id) => hasher.update(req_id.as_slice()),
+        None => hasher.update(B256::ZERO.as_slice()),
+    }
+    match header.base_fee_l1 {
+        Some(base_fee) => hasher.update(base_fee.to_be_bytes::<32>()),
+        None => hasher.update(B256::ZERO.as_slice()),
+    }
+    hasher.update(l2_msg_hash.as_slice());
+
+    let item_hash = hasher.finalize();
+    match mode {
+        SignatureHashMode::NitroFeedV2 => item_hash,
+        SignatureHashMode::Eip191PersonalSign => {
+            let mut prefixed = Keccak256::new();
+            prefixed.update(b"\x19Ethereum Signed Message:\n32");
+            prefixed.update(item_hash.as_slice());
+            prefixed.finalize()
+        }
+    }
+}
+
+/// Verifies a 65-byte secp256k1 ECDSA signature (`r || s || v`) against `digest` and
+/// `expected_signer` using pure-Rust `k256`, rejecting malleable high-s signatures fail-closed.
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::InvalidSignature`] (`E9006`) if `sig_bytes` is not 65 bytes, has
+/// an invalid recovery byte `v`, is high-s malleable, fails public-key recovery, or recovers to a
+/// different address than `expected_signer`.
+pub fn verify_ecdsa_signature_bytes(
+    digest: B256,
+    sig_bytes: &[u8],
+    expected_signer: Address,
+) -> Result<Address, NitroAdapterError> {
+    let Some(sig_rs) = sig_bytes.get(0..64) else {
+        return Err(NitroAdapterError::InvalidSignature(format!(
+            "expected 65-byte ECDSA signature, got {} bytes",
+            sig_bytes.len()
+        )));
+    };
+    let Some(&v_byte) = sig_bytes.get(64) else {
+        return Err(NitroAdapterError::InvalidSignature(format!(
+            "expected 65-byte ECDSA signature, got {} bytes",
+            sig_bytes.len()
+        )));
+    };
+    if sig_bytes.len() != 65 {
+        return Err(NitroAdapterError::InvalidSignature(format!(
+            "expected exact 65-byte ECDSA signature, got {} bytes",
+            sig_bytes.len()
+        )));
+    }
+
+    let rec_byte = match v_byte {
+        0 | 27 => 0u8,
+        1 | 28 => 1u8,
+        other => {
+            return Err(NitroAdapterError::InvalidSignature(format!(
+                "invalid ECDSA recovery id v={other} (expected 0, 1, 27, or 28)"
+            )));
+        }
+    };
+    let recovery_id = RecoveryId::try_from(rec_byte).map_err(|err| {
+        NitroAdapterError::InvalidSignature(format!("invalid ECDSA recovery id: {err}"))
+    })?;
+
+    let signature = Signature::from_slice(sig_rs).map_err(|err| {
+        NitroAdapterError::InvalidSignature(format!("malformed secp256k1 r/s signature: {err}"))
+    })?;
+    // Enforce EIP-2 low-s canonicalization to prevent signature malleability.
+    if signature.normalize_s().is_some() {
+        return Err(NitroAdapterError::InvalidSignature(
+            "non-canonical high-s ECDSA signature rejected".to_owned(),
+        ));
+    }
+
+    let verifying_key =
+        VerifyingKey::recover_from_prehash(digest.as_slice(), &signature, recovery_id).map_err(
+            |err| {
+                NitroAdapterError::InvalidSignature(format!("secp256k1 key recovery failed: {err}"))
+            },
+        )?;
+    let recovered = address_from_verifying_key(&verifying_key)?;
+    if recovered != expected_signer {
+        return Err(NitroAdapterError::InvalidSignature(format!(
+            "sequencer signer mismatch: expected {expected_signer}, recovered {recovered}"
+        )));
+    }
+    Ok(recovered)
+}
+
+/// Derives an Ethereum 20-byte [`Address`] from a `k256` [`VerifyingKey`].
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::InvalidSignature`] (`E9006`) if the uncompressed SEC1 point is
+/// malformed.
+pub fn address_from_verifying_key(key: &VerifyingKey) -> Result<Address, NitroAdapterError> {
+    let encoded = key.to_encoded_point(false);
+    let Some(uncompressed_xy) = encoded.as_bytes().get(1..65) else {
+        return Err(NitroAdapterError::InvalidSignature(
+            "unexpected uncompressed secp256k1 public key length".to_owned(),
+        ));
+    };
+    let hash = keccak256(uncompressed_xy);
+    let Some(tail) = hash.as_slice().get(12..32) else {
+        return Err(NitroAdapterError::InvalidSignature(
+            "keccak256 digest slice failure".to_owned(),
+        ));
+    };
+    Ok(Address::from_slice(tail))
+}
+
+fn decode_signature_bytes(encoded: &str) -> Result<Vec<u8>, NitroAdapterError> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Err(NitroAdapterError::InvalidSignature(
+            "empty sequencer signature string".to_owned(),
+        ));
+    }
+    if let Some(hex_body) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return hex::decode(hex_body).map_err(|err| {
+            NitroAdapterError::InvalidSignature(format!("invalid hex signature: {err}"))
+        });
+    }
+    BASE64_STANDARD.decode(trimmed).map_err(|err| {
+        NitroAdapterError::InvalidSignature(format!("invalid base64 signature: {err}"))
+    })
+}
+
+/// Decodes an Arbitrum Nitro `l2Msg` byte payload according to [`L1IncomingMessageHeader::kind`].
+///
+/// Supports `L2Message` (`UnsignedUserTx`, `ContractTx`, `NonmutatingCall`, recursive `Batch`,
+/// `SignedTx`, `Heartbeat`, `SignedCompressedTx`, `BrotliCompressed`), `L2FundedByL1`,
+/// `SubmitRetryable`, `EthDeposit`, and `ArbOS` internal frames (`EndOfBlock`, `Initialize`,
+/// `BatchPostingReport`, `BatchForGasEstimation`).
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] or [`NitroAdapterError::DecompressionLimitExceeded`]
+/// (`E9007`) on truncated, unknown, or malformed payloads.
+pub fn decode_l2_message_payload(
+    header: &L1IncomingMessageHeader,
+    raw_l2_msg: &[u8],
+    max_decompressed_bytes: usize,
+    max_batch_depth: usize,
+    max_batch_items: usize,
+) -> Result<(Vec<DecodedNitroTx>, u32), NitroAdapterError> {
+    decode_l2_message_payload_with_recovery(
+        header,
+        raw_l2_msg,
+        max_decompressed_bytes,
+        max_batch_depth,
+        max_batch_items,
+        SenderRecoveryMode::Recover,
+    )
+}
+
+/// Decodes an Arbitrum Nitro `l2Msg` byte payload with configurable [`SenderRecoveryMode`].
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] or [`NitroAdapterError::DecompressionLimitExceeded`]
+/// (`E9007`) on truncated, unknown, or malformed payloads.
+pub fn decode_l2_message_payload_with_recovery(
+    header: &L1IncomingMessageHeader,
+    raw_l2_msg: &[u8],
+    max_decompressed_bytes: usize,
+    max_batch_depth: usize,
+    max_batch_items: usize,
+    recovery: SenderRecoveryMode,
+) -> Result<(Vec<DecodedNitroTx>, u32), NitroAdapterError> {
+    let mut txs = Vec::new();
+    let mut heartbeats = 0u32;
+
+    match header.message_kind() {
+        L1MessageKind::L2Message | L1MessageKind::L2FundedByL1 => {
+            let limits = L2DecodeLimits {
+                max_decompressed_bytes,
+                max_batch_depth,
+                max_batch_items,
+                recovery,
+            };
+            decode_l2_inner(header, raw_l2_msg, limits, 0, &mut txs, &mut heartbeats)?;
+        }
+        L1MessageKind::SubmitRetryable => {
+            let ticket = decode_submit_retryable(header, raw_l2_msg)?;
+            txs.push(ticket);
+        }
+        L1MessageKind::EthDeposit => {
+            let deposit = decode_eth_deposit(header, raw_l2_msg)?;
+            txs.push(deposit);
+        }
+        other @ (L1MessageKind::EndOfBlock
+        | L1MessageKind::BatchForGasEstimation
+        | L1MessageKind::Initialize
+        | L1MessageKind::BatchPostingReport
+        | L1MessageKind::Invalid
+        | L1MessageKind::Unknown(_)) => {
+            txs.push(DecodedNitroTx::ArbOsInternal {
+                l1_kind: other,
+                request_id: header.request_id,
+                sender: header.sender,
+                raw_payload: Bytes::copy_from_slice(raw_l2_msg),
+            });
+        }
+    }
+
+    Ok((txs, heartbeats))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct L2DecodeLimits {
+    max_decompressed_bytes: usize,
+    max_batch_depth: usize,
+    max_batch_items: usize,
+    recovery: SenderRecoveryMode,
+}
+
+fn decode_l2_inner(
+    header: &L1IncomingMessageHeader,
+    payload: &[u8],
+    limits: L2DecodeLimits,
+    depth: usize,
+    out_txs: &mut Vec<DecodedNitroTx>,
+    out_heartbeats: &mut u32,
+) -> Result<(), NitroAdapterError> {
+    if depth > limits.max_batch_depth {
+        return Err(NitroAdapterError::Decode(format!(
+            "Nitro L2Message batch recursion depth exceeded limit {}",
+            limits.max_batch_depth
+        )));
+    }
+    let Some((&kind_byte, body)) = payload.split_first() else {
+        return Err(NitroAdapterError::Decode(
+            "empty Nitro l2Msg payload".to_owned(),
+        ));
+    };
+
+    match L2MessageKind::from_u8(kind_byte) {
+        L2MessageKind::UnsignedUserTx => {
+            ensure_tx_budget(out_txs.len(), limits.max_batch_items)?;
+            out_txs.push(decode_unsigned_user_tx(header.sender, body)?);
+        }
+        L2MessageKind::ContractTx => {
+            ensure_tx_budget(out_txs.len(), limits.max_batch_items)?;
+            out_txs.push(decode_contract_tx(header.sender, body)?);
+        }
+        L2MessageKind::NonmutatingCall => {
+            // Read-only non-mutating call produces no state-mutating tx.
+        }
+        L2MessageKind::Batch => {
+            decode_l2_batch(header, body, limits, depth, out_txs, out_heartbeats)?;
+        }
+        L2MessageKind::SignedTx => {
+            ensure_tx_budget(out_txs.len(), limits.max_batch_items)?;
+            out_txs.push(decode_signed_eip2718_tx_with_mode(
+                body,
+                SignedTxEncoding::Plain,
+                limits.recovery,
+            )?);
+        }
+        L2MessageKind::Heartbeat => {
+            *out_heartbeats = out_heartbeats.saturating_add(1);
+        }
+        L2MessageKind::SignedCompressedTx => {
+            ensure_tx_budget(out_txs.len(), limits.max_batch_items)?;
+            let decompressed = decompress_brotli_bounded(body, limits.max_decompressed_bytes)?;
+            out_txs.push(decode_signed_eip2718_tx_with_mode(
+                &decompressed,
+                SignedTxEncoding::BrotliCompressed,
+                limits.recovery,
+            )?);
+        }
+        L2MessageKind::BrotliCompressed => {
+            let decompressed = decompress_brotli_bounded(body, limits.max_decompressed_bytes)?;
+            let next_depth = depth.checked_add(1).ok_or_else(|| {
+                NitroAdapterError::Decode("compressed batch recursion depth overflow".to_owned())
+            })?;
+            decode_l2_inner(
+                header,
+                &decompressed,
+                limits,
+                next_depth,
+                out_txs,
+                out_heartbeats,
+            )?;
+        }
+        L2MessageKind::Unknown(raw) => {
+            return Err(NitroAdapterError::Decode(format!(
+                "unsupported Nitro L2MessageKind byte 0x{raw:02x}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn decode_l2_batch(
+    header: &L1IncomingMessageHeader,
+    body: &[u8],
+    limits: L2DecodeLimits,
+    depth: usize,
+    out_txs: &mut Vec<DecodedNitroTx>,
+    out_heartbeats: &mut u32,
+) -> Result<(), NitroAdapterError> {
+    let mut cursor = body;
+    let mut item_count = 0usize;
+    while !cursor.is_empty() {
+        item_count = item_count.checked_add(1).ok_or_else(|| {
+            NitroAdapterError::Decode("Nitro batch item counter overflow".to_owned())
+        })?;
+        if item_count > limits.max_batch_items {
+            return Err(NitroAdapterError::Decode(format!(
+                "Nitro batch item count exceeded limit {}",
+                limits.max_batch_items
+            )));
+        }
+        let Some((len_bytes, after_len)) = cursor.split_at_checked(8) else {
+            return Err(NitroAdapterError::Decode(
+                "truncated 8-byte length prefix in Nitro L2MessageKind::Batch".to_owned(),
+            ));
+        };
+        let len_arr = <[u8; 8]>::try_from(len_bytes).map_err(|_| {
+            NitroAdapterError::Decode("invalid batch item length header".to_owned())
+        })?;
+        let item_len_u64 = u64::from_be_bytes(len_arr);
+        let item_len = usize::try_from(item_len_u64).map_err(|_| {
+            NitroAdapterError::Decode(format!(
+                "Nitro batch item length {item_len_u64} exceeds platform usize"
+            ))
+        })?;
+        let Some((item_payload, rest)) = after_len.split_at_checked(item_len) else {
+            return Err(NitroAdapterError::Decode(format!(
+                "truncated Nitro batch item: header claimed {item_len} bytes, only {} remaining",
+                after_len.len()
+            )));
+        };
+        let next_depth = depth.checked_add(1).ok_or_else(|| {
+            NitroAdapterError::Decode("batch recursion depth overflow".to_owned())
+        })?;
+        decode_l2_inner(
+            header,
+            item_payload,
+            limits,
+            next_depth,
+            out_txs,
+            out_heartbeats,
+        )?;
+        cursor = rest;
+    }
+    Ok(())
+}
+
+fn ensure_tx_budget(current_len: usize, max_items: usize) -> Result<(), NitroAdapterError> {
+    if current_len >= max_items {
+        return Err(NitroAdapterError::Decode(format!(
+            "decoded transaction count exceeded max_batch_items limit {max_items}"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignedTxEncoding {
+    Plain,
+    BrotliCompressed,
+}
+
+/// Validates exact EIP-2718 framing and computes `tx_hash` without running `k256` ECDSA recovery.
+///
+/// Sets `sender: None` to eliminate per-transaction secp256k1 point recovery overhead on
+/// speculative preconfirmation feed streams.
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] (`E9007`) if `raw` is empty or fails strict EIP-2718
+/// decoding.
+pub fn decode_signed_eip2718_tx_fast(raw: &[u8]) -> Result<DecodedNitroTx, NitroAdapterError> {
+    decode_signed_eip2718_tx_with_mode(raw, SignedTxEncoding::Plain, SenderRecoveryMode::Skip)
+}
+
+fn decode_signed_eip2718_tx_with_mode(
+    raw: &[u8],
+    encoding: SignedTxEncoding,
+    recovery: SenderRecoveryMode,
+) -> Result<DecodedNitroTx, NitroAdapterError> {
+    if raw.is_empty() {
+        return Err(NitroAdapterError::Decode(
+            "empty SignedTx payload in Nitro l2Msg".to_owned(),
+        ));
+    }
+    let envelope = EthereumTxEnvelope::<TxEip4844>::decode_2718_exact(raw).map_err(|err| {
+        NitroAdapterError::Decode(format!("invalid EIP-2718 SignedTx in Nitro l2Msg: {err}"))
+    })?;
+    let sender = match recovery {
+        SenderRecoveryMode::Recover => envelope.recover_signer().ok(),
+        SenderRecoveryMode::Skip => None,
+    };
+    let to = match envelope.kind() {
+        TxKind::Call(addr) => Some(addr),
+        TxKind::Create => None,
+    };
+    let nonce = envelope.nonce();
+    let gas_limit = envelope.gas_limit();
+    let tx_hash = keccak256(raw);
+    Ok(DecodedNitroTx::SignedEip2718 {
+        raw_eip2718: Bytes::copy_from_slice(raw),
+        tx_hash,
+        sender,
+        to,
+        nonce,
+        gas_limit,
+        compressed: matches!(encoding, SignedTxEncoding::BrotliCompressed),
+    })
+}
+
+fn decode_unsigned_user_tx(
+    sender: Address,
+    body: &[u8],
+) -> Result<DecodedNitroTx, NitroAdapterError> {
+    let (gas_limit_u256, rest) = read_u256_be(body, "UnsignedUserTx.gas_limit")?;
+    let (max_fee_u256, rest) = read_u256_be(rest, "UnsignedUserTx.max_fee_per_gas")?;
+    let (nonce_u256, rest) = read_u256_be(rest, "UnsignedUserTx.nonce")?;
+    let (to_word, rest) = read_word32(rest, "UnsignedUserTx.to")?;
+    let (value, data) = read_u256_be(rest, "UnsignedUserTx.value")?;
+
+    let gas_limit = u64::try_from(gas_limit_u256).map_err(|_| {
+        NitroAdapterError::Decode("UnsignedUserTx gas_limit exceeds u64".to_owned())
+    })?;
+    let max_fee_per_gas = u128::try_from(max_fee_u256).map_err(|_| {
+        NitroAdapterError::Decode("UnsignedUserTx max_fee_per_gas exceeds u128".to_owned())
+    })?;
+    let nonce = u64::try_from(nonce_u256)
+        .map_err(|_| NitroAdapterError::Decode("UnsignedUserTx nonce exceeds u64".to_owned()))?;
+    let to = address_from_word32_optional(&to_word);
+
+    Ok(DecodedNitroTx::UnsignedUserTx {
+        sender,
+        gas_limit,
+        max_fee_per_gas,
+        nonce,
+        to,
+        value,
+        data: Bytes::copy_from_slice(data),
+    })
+}
+
+fn decode_contract_tx(sender: Address, body: &[u8]) -> Result<DecodedNitroTx, NitroAdapterError> {
+    let (gas_limit_u256, rest) = read_u256_be(body, "ContractTx.gas_limit")?;
+    let (max_fee_u256, rest) = read_u256_be(rest, "ContractTx.max_fee_per_gas")?;
+    let (to_word, rest) = read_word32(rest, "ContractTx.to")?;
+    let (value, data) = read_u256_be(rest, "ContractTx.value")?;
+
+    let gas_limit = u64::try_from(gas_limit_u256)
+        .map_err(|_| NitroAdapterError::Decode("ContractTx gas_limit exceeds u64".to_owned()))?;
+    let max_fee_per_gas = u128::try_from(max_fee_u256).map_err(|_| {
+        NitroAdapterError::Decode("ContractTx max_fee_per_gas exceeds u128".to_owned())
+    })?;
+    let to = address_from_word32_optional(&to_word);
+
+    Ok(DecodedNitroTx::ContractTx {
+        sender,
+        gas_limit,
+        max_fee_per_gas,
+        to,
+        value,
+        data: Bytes::copy_from_slice(data),
+    })
+}
+
+fn decode_submit_retryable(
+    header: &L1IncomingMessageHeader,
+    body: &[u8],
+) -> Result<DecodedNitroTx, NitroAdapterError> {
+    let (dest_word, rest) = read_word32(body, "SubmitRetryable.dest")?;
+    let (l2_call_value, rest) = read_u256_be(rest, "SubmitRetryable.l2_call_value")?;
+    let (l1_value, rest) = read_u256_be(rest, "SubmitRetryable.l1_value")?;
+    let (max_submission_fee, rest) = read_u256_be(rest, "SubmitRetryable.max_submission_fee")?;
+    let (excess_refund_word, rest) = read_word32(rest, "SubmitRetryable.excess_refund")?;
+    let (call_value_refund_word, rest) = read_word32(rest, "SubmitRetryable.call_value_refund")?;
+    let (gas_limit_u256, rest) = read_u256_be(rest, "SubmitRetryable.gas_limit")?;
+    let (max_fee_u256, rest) = read_u256_be(rest, "SubmitRetryable.max_fee_per_gas")?;
+    let (data_len_u256, rest) = read_u256_be(rest, "SubmitRetryable.data_len")?;
+
+    let gas_limit = u64::try_from(gas_limit_u256).map_err(|_| {
+        NitroAdapterError::Decode("SubmitRetryable gas_limit exceeds u64".to_owned())
+    })?;
+    let max_fee_per_gas = u128::try_from(max_fee_u256).map_err(|_| {
+        NitroAdapterError::Decode("SubmitRetryable max_fee_per_gas exceeds u128".to_owned())
+    })?;
+    let data_len = usize::try_from(data_len_u256).map_err(|_| {
+        NitroAdapterError::Decode("SubmitRetryable data_len exceeds platform usize".to_owned())
+    })?;
+    let Some((data_slice, _trailing)) = rest.split_at_checked(data_len) else {
+        return Err(NitroAdapterError::Decode(format!(
+            "truncated SubmitRetryable data: expected {data_len} bytes, got {}",
+            rest.len()
+        )));
+    };
+
+    Ok(DecodedNitroTx::RetryableTicket(Box::new(
+        RetryableTicketTx {
+            request_id: header.request_id,
+            sender: header.sender,
+            dest_address: address_from_word32_optional(&dest_word),
+            l2_call_value,
+            l1_value,
+            max_submission_fee,
+            excess_fee_refund_address: address_from_word32(&excess_refund_word),
+            call_value_refund_address: address_from_word32(&call_value_refund_word),
+            gas_limit,
+            max_fee_per_gas,
+            data: Bytes::copy_from_slice(data_slice),
+        },
+    )))
+}
+
+fn decode_eth_deposit(
+    header: &L1IncomingMessageHeader,
+    body: &[u8],
+) -> Result<DecodedNitroTx, NitroAdapterError> {
+    let Some((dest_bytes, rest)) = body.split_at_checked(20) else {
+        return Err(NitroAdapterError::Decode(format!(
+            "truncated EthDeposit payload: expected 52 bytes, got {}",
+            body.len()
+        )));
+    };
+    let (amount, trailing) = read_u256_be(rest, "EthDeposit.amount")?;
+    if !trailing.is_empty() {
+        return Err(NitroAdapterError::Decode(format!(
+            "unexpected {} trailing bytes in EthDeposit payload",
+            trailing.len()
+        )));
+    }
+    Ok(DecodedNitroTx::EthDeposit {
+        request_id: header.request_id,
+        sender: header.sender,
+        dest: Address::from_slice(dest_bytes),
+        amount,
+    })
+}
+
+fn read_word32<'a>(
+    input: &'a [u8],
+    field: &'static str,
+) -> Result<([u8; 32], &'a [u8]), NitroAdapterError> {
+    let Some((head, rest)) = input.split_at_checked(32) else {
+        return Err(NitroAdapterError::Decode(format!(
+            "truncated 32-byte field {field}: only {} bytes remaining",
+            input.len()
+        )));
+    };
+    let word = <[u8; 32]>::try_from(head)
+        .map_err(|_| NitroAdapterError::Decode(format!("invalid 32-byte field {field}")))?;
+    Ok((word, rest))
+}
+
+fn read_u256_be<'a>(
+    input: &'a [u8],
+    field: &'static str,
+) -> Result<(U256, &'a [u8]), NitroAdapterError> {
+    let (word, rest) = read_word32(input, field)?;
+    Ok((U256::from_be_bytes(word), rest))
+}
+
+fn address_from_word32(word: &[u8; 32]) -> Address {
+    let mut addr = [0u8; 20];
+    if let Some(tail) = word.get(12..32) {
+        addr.copy_from_slice(tail);
+    }
+    Address::from(addr)
+}
+
+fn address_from_word32_optional(word: &[u8; 32]) -> Option<Address> {
+    let addr = address_from_word32(word);
+    if addr.is_zero() { None } else { Some(addr) }
+}
+
+// =================================================================================================
+// ArbOS v60+ ArbGasInfo / ArbOwnerPublic PGA Fee-Mode Probe & ABI Helpers
+// =================================================================================================
+
+/// Active Arbitrum One sequencer transaction ordering mode (`SPEC-14 §2.3`, `ADR-030`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-mode Arbitrum ordering ontology (PGA 125ms vs FCFS fallback)"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArbitrumOrderingMode {
+    /// `ArbOS` v60+ Priority Gas Auction rounds (`125 ms` rounds post-Timeboost sunset).
+    PriorityGasAuction {
+        /// Ordering round interval in milliseconds (`125` on Arbitrum One).
+        round_interval_ms: u64,
+    },
+    /// Graceful First-Come-First-Served fallback when `collects_tips == false`.
+    FirstComeFirstServed,
+}
+
+impl ArbitrumOrderingMode {
+    /// Returns `true` iff priority fee tips influence sequencer ordering (PGA mode).
+    #[must_use]
+    pub const fn is_pga(self) -> bool {
+        matches!(self, Self::PriorityGasAuction { .. })
+    }
+}
+
+/// Decoded 6-tuple returned by `ArbGasInfo.getPricesInWei()` (`0x0000...006c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArbGasPricesInWei {
+    /// Estimated wei per L2 transaction overhead.
+    pub per_l2_tx_wei: u128,
+    /// Wei per compressed L1 calldata byte.
+    pub per_l1_calldata_byte_wei: u128,
+    /// Wei per storage allocation unit.
+    pub per_storage_allocation_wei: u128,
+    /// Base `ArbGas` price in wei.
+    pub per_arb_gas_base_wei: u128,
+    /// Congestion component of `ArbGas` price in wei.
+    pub per_arb_gas_congestion_wei: u128,
+    /// Total `ArbGas` price (`base + congestion`) in wei.
+    pub per_arb_gas_total_wei: u128,
+}
+
+/// Complete Arbitrum One fee & ordering mode snapshot combining `ArbSys`, `ArbGasInfo`, and
+/// `ArbOwnerPublic` probes into [`RollupDaModel::ArbitrumNitro`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArbitrumFeeModeSnapshot {
+    /// Raw `ArbSys.arbOSVersion()` value (`55 + internal_protocol_version`).
+    pub arbos_version: u64,
+    /// Internal `ArbOS` protocol version (`arbos_version.saturating_sub(55)`).
+    pub arbos_protocol_version: u64,
+    /// Effective `collects_tips` setting (`true` -> PGA, `false` -> FCFS fallback).
+    pub collects_tips: bool,
+    /// Classified sequencer ordering mode (`125 ms` PGA vs FCFS fallback).
+    pub ordering_mode: ArbitrumOrderingMode,
+    /// Exact `hpm-rpc` [`RollupDaModel::ArbitrumNitro`] ready for protection/routing fee math.
+    pub da_model: RollupDaModel,
+}
+
+/// ABI-encodes `getCollectTips()` calldata (`0x...`, 4 bytes).
+#[must_use]
+pub fn encode_get_collect_tips_call() -> Bytes {
+    Bytes::copy_from_slice(&getCollectTipsCall::SELECTOR)
+}
+
+/// ABI-encodes `getPricesInWei()` calldata (4 bytes).
+#[must_use]
+pub fn encode_get_prices_in_wei_call() -> Bytes {
+    Bytes::copy_from_slice(&getPricesInWeiCall::SELECTOR)
+}
+
+/// ABI-encodes `getL1BaseFeeEstimate()` calldata (4 bytes).
+#[must_use]
+pub fn encode_get_l1_base_fee_estimate_call() -> Bytes {
+    Bytes::copy_from_slice(&getL1BaseFeeEstimateCall::SELECTOR)
+}
+
+/// ABI-encodes `arbOSVersion()` calldata (4 bytes).
+#[must_use]
+pub fn encode_arbos_version_call() -> Bytes {
+    Bytes::copy_from_slice(&arbOSVersionCall::SELECTOR)
+}
+
+/// ABI-encodes `getBrotliCompressionLevel()` calldata (4 bytes).
+#[must_use]
+pub fn encode_get_brotli_compression_level_call() -> Bytes {
+    Bytes::copy_from_slice(&getBrotliCompressionLevelCall::SELECTOR)
+}
+
+/// ABI-decodes the `bool` return payload of `getCollectTips()`.
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] (`E9007`) if `data` is not a valid ABI-encoded `bool`.
+pub fn decode_collect_tips_return(data: &[u8]) -> Result<bool, NitroAdapterError> {
+    getCollectTipsCall::abi_decode_returns_validate(data).map_err(|err| {
+        NitroAdapterError::Decode(format!("invalid getCollectTips() return data: {err}"))
+    })
+}
+
+/// ABI-decodes the 6-tuple `uint256` return payload of `ArbGasInfo.getPricesInWei()`.
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] (`E9007`) if ABI decoding fails or any component overflows
+/// `u128`.
+pub fn decode_prices_in_wei_return(data: &[u8]) -> Result<ArbGasPricesInWei, NitroAdapterError> {
+    let decoded = getPricesInWeiCall::abi_decode_returns_validate(data).map_err(|err| {
+        NitroAdapterError::Decode(format!("invalid getPricesInWei() return data: {err}"))
+    })?;
+    Ok(ArbGasPricesInWei {
+        per_l2_tx_wei: narrow_u256_u128(decoded.perL2Tx, "perL2Tx")?,
+        per_l1_calldata_byte_wei: narrow_u256_u128(decoded.perL1CalldataByte, "perL1CalldataByte")?,
+        per_storage_allocation_wei: narrow_u256_u128(
+            decoded.perStorageAllocation,
+            "perStorageAllocation",
+        )?,
+        per_arb_gas_base_wei: narrow_u256_u128(decoded.perArbGasBase, "perArbGasBase")?,
+        per_arb_gas_congestion_wei: narrow_u256_u128(
+            decoded.perArbGasCongestion,
+            "perArbGasCongestion",
+        )?,
+        per_arb_gas_total_wei: narrow_u256_u128(decoded.perArbGasTotal, "perArbGasTotal")?,
+    })
+}
+
+/// ABI-decodes the `uint256` return payload of `ArbGasInfo.getL1BaseFeeEstimate()`.
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] (`E9007`) on invalid ABI bytes or `u128` overflow.
+pub fn decode_l1_base_fee_estimate_return(data: &[u8]) -> Result<u128, NitroAdapterError> {
+    let val = getL1BaseFeeEstimateCall::abi_decode_returns_validate(data).map_err(|err| {
+        NitroAdapterError::Decode(format!("invalid getL1BaseFeeEstimate() return data: {err}"))
+    })?;
+    narrow_u256_u128(val, "getL1BaseFeeEstimate")
+}
+
+/// ABI-decodes the `uint256` return payload of `ArbSys.arbOSVersion()`.
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] (`E9007`) on invalid ABI bytes or `u64` overflow.
+pub fn decode_arbos_version_return(data: &[u8]) -> Result<u64, NitroAdapterError> {
+    let val = arbOSVersionCall::abi_decode_returns_validate(data).map_err(|err| {
+        NitroAdapterError::Decode(format!("invalid arbOSVersion() return data: {err}"))
+    })?;
+    u64::try_from(val)
+        .map_err(|_| NitroAdapterError::Decode("arbOSVersion() exceeds u64".to_owned()))
+}
+
+/// ABI-decodes the `uint64` return payload of `ArbOwnerPublic.getBrotliCompressionLevel()`.
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] (`E9007`) on invalid ABI bytes or quality `> 11`.
+pub fn decode_brotli_level_return(data: &[u8]) -> Result<u8, NitroAdapterError> {
+    let raw = getBrotliCompressionLevelCall::abi_decode_returns_validate(data).map_err(|err| {
+        NitroAdapterError::Decode(format!(
+            "invalid getBrotliCompressionLevel() return data: {err}"
+        ))
+    })?;
+    u8::try_from(raw)
+        .ok()
+        .filter(|&level| level <= MAX_NITRO_BROTLI_LEVEL)
+        .ok_or_else(|| {
+            NitroAdapterError::Decode(format!(
+                "invalid Nitro Brotli compression level {raw} (expected 0..={MAX_NITRO_BROTLI_LEVEL})"
+            ))
+        })
+}
+
+/// Classifies Arbitrum One's ordering mode (125 ms PGA vs graceful FCFS fallback) and constructs a
+/// pinned [`ArbitrumFeeModeSnapshot`].
+///
+/// Resolution rules matching `crates/hpm-rpc/src/fees.rs` and `ADR-030`:
+/// - When `collects_tips_return` is `Some(bytes)`, decodes the `bool` directly (`true` -> 125 ms
+///   PGA, `false` -> FCFS fallback).
+/// - When `collects_tips_return` is `None` (e.g. `getCollectTips()` reverted on pre-v60 `ArbOS`),
+///   falls back to `arbos_version == ARBOS_V9_VERSION_NUMBER` (`64`), otherwise graceful
+///   [`ArbitrumOrderingMode::FirstComeFirstServed`].
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] (`E9007`) if `collects_tips_return` is present but
+/// malformed or if `brotli_level > 11`.
+pub fn classify_arbitrum_fee_mode(
+    arbos_version: u64,
+    collects_tips_return: Option<&[u8]>,
+    l1_base_fee_estimate_wei: u128,
+    prices: ArbGasPricesInWei,
+    brotli_level: u8,
+) -> Result<ArbitrumFeeModeSnapshot, NitroAdapterError> {
+    if brotli_level > MAX_NITRO_BROTLI_LEVEL {
+        return Err(NitroAdapterError::Decode(format!(
+            "invalid Nitro Brotli compression level {brotli_level} (expected 0..={MAX_NITRO_BROTLI_LEVEL})"
+        )));
+    }
+    let collects_tips = match collects_tips_return {
+        Some(raw) => decode_collect_tips_return(raw)?,
+        None => arbos_version == ARBOS_V9_VERSION_NUMBER,
+    };
+    let ordering_mode = if collects_tips {
+        ArbitrumOrderingMode::PriorityGasAuction {
+            round_interval_ms: ARBITRUM_PGA_ROUND_INTERVAL_MS,
+        }
+    } else {
+        ArbitrumOrderingMode::FirstComeFirstServed
+    };
+    let arbos_protocol_version = arbos_version.saturating_sub(ARBOS_VERSION_OFFSET);
+    Ok(ArbitrumFeeModeSnapshot {
+        arbos_version,
+        arbos_protocol_version,
+        collects_tips,
+        ordering_mode,
+        da_model: RollupDaModel::ArbitrumNitro {
+            l1_base_fee_estimate_wei,
+            per_l1_calldata_byte_wei: prices.per_l1_calldata_byte_wei,
+            l2_base_fee_wei: prices.per_arb_gas_total_wei,
+            brotli_level,
+            collects_tips,
+        },
+    })
+}
+
+fn narrow_u256_u128(value: U256, field: &'static str) -> Result<u128, NitroAdapterError> {
+    u128::try_from(value)
+        .map_err(|_| NitroAdapterError::Decode(format!("ArbGasInfo field {field} exceeds u128")))
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_optional_u256_flexible<'de, D>(deserializer: D) -> Result<Option<U256>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum FlexibleU256 {
+        U64(u64),
+        Str(String),
+    }
+
+    let Some(val) = Option::<FlexibleU256>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match val {
+        FlexibleU256::U64(n) => Ok(Some(U256::from(n))),
+        FlexibleU256::Str(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .map_or_else(
+                    || {
+                        U256::from_str_radix(trimmed, 10)
+                            .map(Some)
+                            .map_err(de::Error::custom)
+                    },
+                    |hex_digits| {
+                        U256::from_str_radix(hex_digits, 16)
+                            .map(Some)
+                            .map_err(de::Error::custom)
+                    },
+                )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::{SignableTransaction as _, TxEip1559};
+    use alloy_eips::eip2718::Encodable2718 as _;
+    use alloy_eips::eip2930::AccessList;
+    use alloy_primitives::Signature as AlloySignature;
+    use hpm_domain::DiagCode;
+    use k256::ecdsa::SigningKey;
+
+    fn test_signing_key(seed_byte: u8) -> (SigningKey, Address) {
+        let mut key_bytes = [seed_byte; 32];
+        if let Some(first) = key_bytes.first_mut() {
+            *first = seed_byte.max(1);
+        }
+        let sk = SigningKey::from_slice(&key_bytes).expect("valid test secp256k1 key");
+        let addr = address_from_verifying_key(sk.verifying_key()).expect("address from vk");
+        (sk, addr)
+    }
+
+    fn sign_digest_65(sk: &SigningKey, digest: B256) -> Vec<u8> {
+        let (sig, rec_id) = sk
+            .sign_prehash_recoverable(digest.as_slice())
+            .expect("sign prehash");
+        let mut out = Vec::with_capacity(65);
+        out.extend_from_slice(&sig.to_bytes());
+        out.push(rec_id.to_byte());
+        out
+    }
+
+    fn build_signed_eip1559_bytes(nonce: u64, to: Address, seed_byte: u8) -> (Bytes, Address) {
+        let (sk, sender) = test_signing_key(seed_byte);
+        let tx = TxEip1559 {
+            chain_id: Chain::ArbitrumOne.chain_id().0,
+            nonce,
+            gas_limit: 120_000,
+            max_fee_per_gas: 100_000_000,
+            max_priority_fee_per_gas: 10_000_000,
+            to: TxKind::Call(to),
+            value: U256::from(1_000u64),
+            input: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+            access_list: AccessList::default(),
+        };
+        let sighash = tx.signature_hash();
+        let (sig, rec_id) = sk
+            .sign_prehash_recoverable(sighash.as_slice())
+            .expect("sign eip1559");
+        let sig_bytes = sig.to_bytes();
+        let r = U256::from_be_slice(sig_bytes.get(0..32).expect("r slice"));
+        let s = U256::from_be_slice(sig_bytes.get(32..64).expect("s slice"));
+        let alloy_sig = AlloySignature::new(r, s, rec_id.is_y_odd());
+        let signed = tx.into_signed(alloy_sig);
+        let envelope = EthereumTxEnvelope::<TxEip4844>::Eip1559(signed);
+        (Bytes::from(envelope.encoded_2718()), sender)
+    }
+
+    fn word32_from_address(addr: Address) -> [u8; 32] {
+        let mut word = [0u8; 32];
+        if let Some(tail) = word.get_mut(12..32) {
+            tail.copy_from_slice(addr.as_slice());
+        }
+        word
+    }
+
+    fn build_batch_payload(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![L2MessageKind::Batch.as_u8()];
+        for item in items {
+            let len = u64::try_from(item.len()).expect("len u64");
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    fn build_unsigned_user_tx_payload(target: Address, nonce: u64, value: u64) -> Vec<u8> {
+        let mut out = vec![L2MessageKind::UnsignedUserTx.as_u8()];
+        out.extend_from_slice(&U256::from(250_000u64).to_be_bytes::<32>());
+        out.extend_from_slice(&U256::from(100_000_000u64).to_be_bytes::<32>());
+        out.extend_from_slice(&U256::from(nonce).to_be_bytes::<32>());
+        out.extend_from_slice(&word32_from_address(target));
+        out.extend_from_slice(&U256::from(value).to_be_bytes::<32>());
+        out.extend_from_slice(&[0xaa, 0xbb]);
+        out
+    }
+
+    fn build_retryable_payload(target: Address, refund: Address) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&word32_from_address(target));
+        out.extend_from_slice(&U256::from(10u64).to_be_bytes::<32>());
+        out.extend_from_slice(&U256::from(500u64).to_be_bytes::<32>());
+        out.extend_from_slice(&U256::from(25u64).to_be_bytes::<32>());
+        out.extend_from_slice(&word32_from_address(refund));
+        out.extend_from_slice(&word32_from_address(refund));
+        out.extend_from_slice(&U256::from(500_000u64).to_be_bytes::<32>());
+        out.extend_from_slice(&U256::from(100_000_000u64).to_be_bytes::<32>());
+        out.extend_from_slice(&U256::from(4u64).to_be_bytes::<32>());
+        out.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        out
+    }
+
+    fn make_feed_msg(
+        seq: u64,
+        delayed_read: u64,
+        kind: L1MessageKind,
+        sender: Address,
+        l2_raw: &[u8],
+        signer: Option<&SigningKey>,
+    ) -> BroadcastFeedMessage {
+        let mut msg = BroadcastFeedMessage {
+            sequence_number: seq,
+            message: MessageWithMetadata {
+                message: L1IncomingMessage {
+                    header: L1IncomingMessageHeader {
+                        kind: kind.as_u8(),
+                        sender,
+                        block_number: 21_500_000,
+                        timestamp: 1_796_340_000u64.saturating_add(seq),
+                        request_id: (kind != L1MessageKind::L2Message)
+                            .then_some(B256::repeat_byte(0xAA)),
+                        base_fee_l1: Some(U256::from(15_000_000_000u64)),
+                    },
+                    l2_msg: BASE64_STANDARD.encode(l2_raw),
+                },
+                delayed_messages_read: delayed_read,
+            },
+            signature: None,
+        };
+        if let Some(sk) = signer {
+            let digest = compute_feed_message_hash(
+                Chain::ArbitrumOne.chain_id().0,
+                &msg,
+                l2_raw,
+                SignatureHashMode::NitroFeedV2,
+            );
+            let sig = sign_digest_65(sk, digest);
+            msg.signature = Some(BASE64_STANDARD.encode(sig));
+        }
+        msg
+    }
+
+    fn build_full_broadcast_fixture(
+        seq_sk: &SigningKey,
+        target: Address,
+        refund: Address,
+    ) -> (BroadcastMessage, Bytes, Address, Bytes, Address) {
+        let (raw_tx1, sender1) = build_signed_eip1559_bytes(0, target, 0x31);
+        let mut l2_single = vec![L2MessageKind::SignedCompressedTx.as_u8()];
+        l2_single.extend_from_slice(&compress_brotli_nitro(&raw_tx1, 4).expect("compress tx1"));
+
+        let (raw_tx2, sender2) = build_signed_eip1559_bytes(1, target, 0x32);
+        let mut item_signed = vec![L2MessageKind::SignedTx.as_u8()];
+        item_signed.extend_from_slice(&raw_tx2);
+        let batch_raw = build_batch_payload(&[
+            item_signed,
+            build_unsigned_user_tx_payload(target, 7, 555),
+            vec![L2MessageKind::Heartbeat.as_u8()],
+        ]);
+        let mut l2_batch = vec![L2MessageKind::BrotliCompressed.as_u8()];
+        l2_batch.extend_from_slice(&compress_brotli_nitro(&batch_raw, 4).expect("compress batch"));
+
+        let retryable_raw = build_retryable_payload(target, refund);
+        let mut eth_deposit_raw = Vec::with_capacity(52);
+        eth_deposit_raw.extend_from_slice(refund.as_slice());
+        eth_deposit_raw
+            .extend_from_slice(&U256::from(1_000_000_000_000_000_000u64).to_be_bytes::<32>());
+
+        let frame = BroadcastMessage {
+            version: NITRO_BROADCAST_FEED_VERSION,
+            messages: vec![
+                make_feed_msg(
+                    100,
+                    10,
+                    L1MessageKind::L2Message,
+                    Address::ZERO,
+                    &l2_single,
+                    Some(seq_sk),
+                ),
+                make_feed_msg(
+                    101,
+                    10,
+                    L1MessageKind::L2Message,
+                    Address::repeat_byte(0x99),
+                    &l2_batch,
+                    Some(seq_sk),
+                ),
+                make_feed_msg(
+                    102,
+                    11,
+                    L1MessageKind::SubmitRetryable,
+                    Address::repeat_byte(0x55),
+                    &retryable_raw,
+                    Some(seq_sk),
+                ),
+                make_feed_msg(
+                    103,
+                    12,
+                    L1MessageKind::EthDeposit,
+                    Address::repeat_byte(0x66),
+                    &eth_deposit_raw,
+                    Some(seq_sk),
+                ),
+            ],
+            confirmed_sequence_number_message: Some(ConfirmedSequenceNumberMessage {
+                sequence_number: 99,
+            }),
+        };
+        (frame, raw_tx1, sender1, raw_tx2, sender2)
+    }
+
+    #[test]
+    fn decodes_brotli_signed_tx_batch_heartbeat_and_delayed_l1_messages() {
+        let (seq_sk, seq_addr) = test_signing_key(0x21);
+        let target = Address::repeat_byte(0x42);
+        let refund = Address::repeat_byte(0x77);
+        let (frame, raw_tx1, sender1, raw_tx2, sender2) =
+            build_full_broadcast_fixture(&seq_sk, target, refund);
+
+        let raw_json = serde_json::to_string(&frame).expect("serialize BroadcastMessage");
+        let mut frame_decoder = NitroFrameDecoder::new(NitroDecoderConfig {
+            signature_verifier: Some(NitroSignatureVerifier::new(seq_addr)),
+            initial_sequence_number: Some(100),
+            ..NitroDecoderConfig::default()
+        });
+        let items = frame_decoder
+            .decode_json_frame(&raw_json)
+            .expect("decode valid signed Nitro feed frame");
+        assert_eq!(items.len(), 4);
+        assert_eq!(frame_decoder.tracker().expected_next_seq(), Some(104));
+        assert_eq!(frame_decoder.tracker().last_confirmed_seq(), Some(99));
+
+        let msg0 = items.first().expect("msg 0");
+        assert_eq!(msg0.verified_signer, Some(seq_addr));
+        assert!(!msg0.requires_canonical_reconciliation);
+        assert_eq!(msg0.signed_eip2718_payloads(), vec![raw_tx1]);
+        assert!(matches!(
+            msg0.transactions.first(),
+            Some(DecodedNitroTx::SignedEip2718 {
+                sender,
+                compressed: true,
+                to,
+                ..
+            }) if *sender == Some(sender1) && *to == Some(target)
+        ));
+
+        let msg1 = items.get(1).expect("msg 1");
+        assert_eq!(msg1.heartbeat_count, 1);
+        assert_eq!(msg1.transactions.len(), 2);
+        assert!(msg1.requires_canonical_reconciliation);
+        assert_eq!(msg1.signed_eip2718_payloads(), vec![raw_tx2]);
+        assert!(matches!(
+            msg1.transactions.first(),
+            Some(DecodedNitroTx::SignedEip2718 { sender, .. }) if *sender == Some(sender2)
+        ));
+        assert!(matches!(
+            msg1.transactions.get(1),
+            Some(DecodedNitroTx::UnsignedUserTx { nonce: 7, value, data, .. })
+                if *value == U256::from(555u64) && data.as_ref() == [0xaa, 0xbb]
+        ));
+
+        let msg2 = items.get(2).expect("msg 2");
+        assert_eq!(msg2.delayed_inbox_delta, 1);
+        assert!(msg2.requires_canonical_reconciliation);
+        assert!(matches!(
+            msg2.transactions.first(),
+            Some(DecodedNitroTx::RetryableTicket(ticket))
+                if ticket.dest_address == Some(target)
+                    && ticket.gas_limit == 500_000
+                    && ticket.data.as_ref() == [0x01, 0x02, 0x03, 0x04]
+        ));
+
+        let msg3 = items.get(3).expect("msg 3");
+        assert_eq!(msg3.delayed_inbox_delta, 1);
+        assert!(matches!(
+            msg3.transactions.first(),
+            Some(DecodedNitroTx::EthDeposit { dest, amount, .. })
+                if *dest == refund && *amount == U256::from(1_000_000_000_000_000_000u64)
+        ));
+    }
+
+    #[test]
+    fn rejects_high_s_malleable_sig_and_verifies_eip191_mode() {
+        let (seq_sk, seq_addr) = test_signing_key(0x55);
+        let heartbeat = vec![L2MessageKind::Heartbeat.as_u8()];
+        let mut msg = make_feed_msg(
+            1,
+            0,
+            L1MessageKind::L2Message,
+            Address::ZERO,
+            &heartbeat,
+            None,
+        );
+        let digest = compute_feed_message_hash(
+            Chain::ArbitrumOne.chain_id().0,
+            &msg,
+            &heartbeat,
+            SignatureHashMode::Eip191PersonalSign,
+        );
+        let valid_sig = sign_digest_65(&seq_sk, digest);
+        msg.signature = Some(format!("0x{}", hex::encode(&valid_sig)));
+
+        let verifier =
+            NitroSignatureVerifier::with_mode(seq_addr, SignatureHashMode::Eip191PersonalSign);
+        let recovered = verifier
+            .verify_feed_message(Chain::ArbitrumOne.chain_id().0, &msg, &heartbeat)
+            .expect("valid EIP-191 signature");
+        assert_eq!(recovered, seq_addr);
+
+        // Replace s with n - s (secp256k1 order) to craft a high-s malleable signature.
+        let secp_n = U256::from_str_radix(
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141",
+            16,
+        )
+        .expect("secp256k1 order");
+        let s_low = U256::from_be_slice(valid_sig.get(32..64).expect("s bytes"));
+        let s_high = secp_n.saturating_sub(s_low);
+        let mut high_s_sig = valid_sig;
+        if let Some(s_slice) = high_s_sig.get_mut(32..64) {
+            s_slice.copy_from_slice(&s_high.to_be_bytes::<32>());
+        }
+        if let Some(v_slot) = high_s_sig.get_mut(64) {
+            *v_slot ^= 1;
+        }
+        let err = verify_ecdsa_signature_bytes(digest, &high_s_sig, seq_addr)
+            .expect_err("high-s malleable signature must fail closed");
+        assert_eq!(err.diag_code(), DiagCode::E9006);
+    }
+
+    #[test]
+    fn rejects_delayed_inbox_regression_and_excessive_batch_depth() {
+        let heartbeat = vec![L2MessageKind::Heartbeat.as_u8()];
+        let mut frame_decoder = NitroFrameDecoder::new(NitroDecoderConfig {
+            max_batch_depth: 1,
+            ..NitroDecoderConfig::default()
+        });
+        let msg0 = make_feed_msg(
+            10,
+            5,
+            L1MessageKind::L2Message,
+            Address::ZERO,
+            &heartbeat,
+            None,
+        );
+        frame_decoder
+            .decode_single_feed_message(&msg0)
+            .expect("initial message");
+
+        let regressed = make_feed_msg(
+            11,
+            4,
+            L1MessageKind::L2Message,
+            Address::ZERO,
+            &heartbeat,
+            None,
+        );
+        let err = frame_decoder
+            .decode_single_feed_message(&regressed)
+            .expect_err("delayedMessagesRead regression must fail with E9004");
+        assert_eq!(err.diag_code(), DiagCode::E9004);
+        assert!(matches!(
+            err,
+            NitroAdapterError::DelayedMessagesRegression {
+                previous: 5,
+                observed: 4
+            }
+        ));
+
+        // Nested batch exceeding max_batch_depth = 1 fails with E9007.
+        let inner = build_batch_payload(&[heartbeat]);
+        let outer = build_batch_payload(&[inner]);
+        let deep_msg = make_feed_msg(11, 5, L1MessageKind::L2Message, Address::ZERO, &outer, None);
+        let err = frame_decoder
+            .decode_single_feed_message(&deep_msg)
+            .expect_err("excessive batch depth must fail");
+        assert_eq!(err.diag_code(), DiagCode::E9007);
+    }
+
+    #[test]
+    fn rejects_sequence_gap_with_e9004_and_tampered_signature_with_e9006() {
+        let (seq_sk, seq_addr) = test_signing_key(0x44);
+        let heartbeat = vec![L2MessageKind::Heartbeat.as_u8()];
+
+        let mut frame_decoder = NitroFrameDecoder::new(NitroDecoderConfig {
+            signature_verifier: Some(NitroSignatureVerifier::new(seq_addr)),
+            initial_sequence_number: Some(50),
+            ..NitroDecoderConfig::default()
+        });
+
+        // Tampered signature MUST fail closed with E9006 without advancing sequence tracker!
+        let mut tampered = make_feed_msg(
+            50,
+            1,
+            L1MessageKind::L2Message,
+            Address::ZERO,
+            &heartbeat,
+            Some(&seq_sk),
+        );
+        let mut sig_bytes = BASE64_STANDARD
+            .decode(tampered.signature.as_ref().expect("sig"))
+            .expect("decode sig");
+        if let Some(byte) = sig_bytes.get_mut(10) {
+            *byte ^= 0xff;
+        }
+        tampered.signature = Some(BASE64_STANDARD.encode(sig_bytes));
+
+        let err = frame_decoder
+            .decode_single_feed_message(&tampered)
+            .expect_err("tampered sig must fail closed");
+        assert_eq!(err.diag_code(), DiagCode::E9006);
+        assert!(err.is_signature_failure());
+        assert_eq!(frame_decoder.tracker().expected_next_seq(), Some(50));
+
+        // Missing signature when verifier configured also fails closed with E9006.
+        let unsigned = make_feed_msg(
+            50,
+            1,
+            L1MessageKind::L2Message,
+            Address::ZERO,
+            &heartbeat,
+            None,
+        );
+        let err = frame_decoder
+            .decode_single_feed_message(&unsigned)
+            .expect_err("missing sig must fail closed");
+        assert_eq!(err.diag_code(), DiagCode::E9006);
+
+        // Valid seq 50 succeeds, then jumping to seq 52 triggers E9004!
+        let valid_50 = make_feed_msg(
+            50,
+            1,
+            L1MessageKind::L2Message,
+            Address::ZERO,
+            &heartbeat,
+            Some(&seq_sk),
+        );
+        frame_decoder
+            .decode_single_feed_message(&valid_50)
+            .expect("seq 50 valid");
+        assert_eq!(frame_decoder.tracker().expected_next_seq(), Some(51));
+
+        let gap_52 = make_feed_msg(
+            52,
+            1,
+            L1MessageKind::L2Message,
+            Address::ZERO,
+            &heartbeat,
+            Some(&seq_sk),
+        );
+        let err = frame_decoder
+            .decode_single_feed_message(&gap_52)
+            .expect_err("sequence gap 51 -> 52 must emit E9004");
+        assert_eq!(err.diag_code(), DiagCode::E9004);
+        assert!(matches!(
+            err,
+            NitroAdapterError::SequenceGap {
+                expected: 51,
+                observed: 52
+            }
+        ));
+    }
+
+    #[test]
+    fn enforces_brotli_decompression_bomb_limit() {
+        let zeros = vec![0u8; 64 * 1024];
+        let compressed = compress_brotli_nitro(&zeros, 6).expect("compress zeros");
+        assert!(compressed.len() < 128, "zeros compress tiny");
+
+        let err = decompress_brotli_bounded(&compressed, 1024)
+            .expect_err("decompression exceeding 1024 bytes must fail");
+        assert_eq!(err.diag_code(), DiagCode::E9007);
+        assert!(matches!(
+            err,
+            NitroAdapterError::DecompressionLimitExceeded { max_bytes: 1024 }
+        ));
+    }
+
+    #[test]
+    fn classifies_arbos_v60_pga_vs_fcfs_fallback() {
+        let prices = ArbGasPricesInWei {
+            per_l2_tx_wei: 0,
+            per_l1_calldata_byte_wei: 1_500_000_000,
+            per_storage_allocation_wei: 2_000_000_000,
+            per_arb_gas_base_wei: 10_000_000,
+            per_arb_gas_congestion_wei: 5_000_000,
+            per_arb_gas_total_wei: 15_000_000,
+        };
+
+        let true_encoded = getCollectTipsCall::abi_encode_returns(&true);
+        let pga = classify_arbitrum_fee_mode(
+            ARBOS_V60_VERSION_NUMBER,
+            Some(&true_encoded),
+            20_000_000_000,
+            prices,
+            1,
+        )
+        .expect("classify PGA");
+        assert!(pga.collects_tips);
+        assert_eq!(pga.arbos_protocol_version, 60);
+        assert_eq!(
+            pga.ordering_mode,
+            ArbitrumOrderingMode::PriorityGasAuction {
+                round_interval_ms: ARBITRUM_PGA_ROUND_INTERVAL_MS
+            }
+        );
+        assert!(pga.ordering_mode.is_pga());
+        assert_eq!(
+            pga.da_model,
+            RollupDaModel::ArbitrumNitro {
+                l1_base_fee_estimate_wei: 20_000_000_000,
+                per_l1_calldata_byte_wei: 1_500_000_000,
+                l2_base_fee_wei: 15_000_000,
+                brotli_level: 1,
+                collects_tips: true,
+            }
+        );
+
+        let false_encoded = getCollectTipsCall::abi_encode_returns(&false);
+        let fcfs = classify_arbitrum_fee_mode(
+            ARBOS_V60_VERSION_NUMBER,
+            Some(&false_encoded),
+            20_000_000_000,
+            prices,
+            1,
+        )
+        .expect("classify FCFS");
+        assert!(!fcfs.collects_tips);
+        assert_eq!(
+            fcfs.ordering_mode,
+            ArbitrumOrderingMode::FirstComeFirstServed
+        );
+        assert!(!fcfs.ordering_mode.is_pga());
+
+        // Pre-v60 revert fallback: None on v55 -> graceful FCFS.
+        let fallback_fcfs = classify_arbitrum_fee_mode(110, None, 20_000_000_000, prices, 1)
+            .expect("fallback fcfs");
+        assert!(!fallback_fcfs.collects_tips);
+        assert_eq!(
+            fallback_fcfs.ordering_mode,
+            ArbitrumOrderingMode::FirstComeFirstServed
+        );
+    }
+
+    #[test]
+    fn parses_spec14_flattened_broadcast_feed_message_json() {
+        let heartbeat_b64 = BASE64_STANDARD.encode([L2MessageKind::Heartbeat.as_u8()]);
+        let json = format!(
+            r#"{{
+                "version": 1,
+                "messages": [
+                    {{
+                        "sequenceNumber": 7,
+                        "message": {{
+                            "header": {{
+                                "kind": 3,
+                                "sender": "0x0000000000000000000000000000000000000000",
+                                "blockNumber": 22000000,
+                                "timestamp": 1796340100,
+                                "requestId": null,
+                                "baseFeeL1": "0x3b9aca00"
+                            }},
+                            "l2Msg": "{heartbeat_b64}"
+                        }},
+                        "delayedMessagesRead": 42
+                    }}
+                ]
+            }}"#
+        );
+        let mut frame_decoder = NitroFrameDecoder::new(NitroDecoderConfig::default());
+        let items = frame_decoder
+            .decode_json_frame(&json)
+            .expect("parse flat JSON");
+        assert_eq!(items.len(), 1);
+        let first = items.first().expect("first decoded item");
+        assert_eq!(first.sequence_number, 7);
+        assert_eq!(first.delayed_messages_read, 42);
+        assert_eq!(first.heartbeat_count, 1);
+        assert_eq!(first.header.base_fee_l1, Some(U256::from(1_000_000_000u64)));
+    }
+}

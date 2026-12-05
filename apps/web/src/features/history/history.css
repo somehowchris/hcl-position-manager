@@ -1,7 +1,7 @@
-/* Historical Wallet Analytics stylesheet — 100% canonical OKLCH tokens, Lonser boxy chambers & Dusk-Plum ribbon. */
+/* Historical Wallet Analytics stylesheet — 100% canonical OKLCH tokens, flat editorial canvas. */
 .history-workbench {
   --history-heading: var(--ink);
-  --history-field: var(--sheet);
+  --history-field: transparent;
   min-inline-size: 0;
 }
 
@@ -35,15 +35,17 @@
 }
 
 .history-header-tray {
-  padding: .45rem .65rem;
+  padding: 0;
+  border: 0;
 }
 
 .history-query-editor {
-  padding: 1.05rem 1.2rem;
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
-  border-radius: .625rem;
-  background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  padding: 0 0 1.25rem;
+  border: 0;
+  border-block-end: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .history-query-form {
@@ -51,7 +53,7 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: start;
-  gap: .85rem .75rem;
+  gap: .85rem 1.15rem;
 }
 
 .history-query-address,
@@ -62,7 +64,7 @@
 .history-query-field {
   display: grid;
   min-inline-size: 0;
-  gap: .3rem;
+  gap: .25rem;
 }
 
 .history-field {
@@ -70,11 +72,12 @@
   inline-size: 100%;
   min-inline-size: 0;
   min-block-size: 2.75rem;
-  border: 1px solid var(--line-control);
-  border-radius: .375rem;
+  border: 0;
+  border-block-end: 1px solid var(--line-control);
+  border-radius: 0;
   color: var(--ink);
   background: var(--history-field);
-  padding: .45rem .65rem;
+  padding: .45rem .15rem;
   font-size: .875rem;
   font-variant-numeric: tabular-nums;
 }
@@ -133,35 +136,25 @@
   font-weight: 600;
 }
 
-/* Lonser boxy tactile Poppy-Vermilion (Light) / Poppy-Coral (Dark) submit CTA matching Review Desk hero. */
+/* Flat borderless primary submit button matching the Review Desk hero action. */
 .history-submit {
   padding-inline: 1.25rem;
-  border: 1px solid color-mix(in oklch, var(--on-glacier) 28%, transparent);
+  border: 0;
   border-radius: .375rem;
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklch, var(--ember-ink) 86%, var(--ember-mark)),
-    var(--ember-ink)
-  );
+  background: var(--ember-ink);
   color: var(--on-glacier);
   font-weight: 500;
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 26%, transparent),
-    0 10px 20px -12px color-mix(in oklch, var(--ember-mark) 52%, transparent);
-  transition: transform 140ms var(--ease-enter), opacity 140ms var(--ease-enter);
+  box-shadow: none;
+  transition: opacity 140ms var(--ease-enter);
 }
 
 [data-scheme="dark"] .history-submit {
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklch, var(--glacier) 90%, var(--on-glacier) 10%),
-    var(--glacier)
-  );
+  background: var(--glacier);
   color: var(--canvas);
 }
 
 .history-submit:enabled:hover {
-  transform: translateY(-1px);
+  opacity: .92;
 }
 
 .history-submit:disabled {
@@ -264,27 +257,28 @@
 
 .history-plot-stack {
   min-inline-size: 0;
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
-  border-radius: .625rem;
-  overflow: hidden;
-  background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  border: 0;
+  border-block: 1px solid var(--rule);
+  border-radius: 0;
+  overflow: visible;
+  background: transparent;
+  box-shadow: none;
 }
 
 .history-equity-plot {
   min-inline-size: 0;
-  background: linear-gradient(0deg, var(--sheet), color-mix(in oklch, var(--sheet) 92%, var(--well)));
+  background: transparent;
   -webkit-tap-highlight-color: transparent;
 }
 
 .history-gap-plot {
-  background: var(--sheet);
+  background: transparent;
   border-block-start: 1px solid var(--rule);
 }
 
 .history-gap-plot > p {
-  padding-inline: .75rem;
-  padding-block-start: .45rem;
+  padding-inline: 0;
+  padding-block-start: .55rem;
 }
 
 .history-checkpoint-control {
@@ -339,66 +333,38 @@
 .history-arrow {
   display: grid;
   place-items: center;
-  min-inline-size: 2.75rem;
-  min-block-size: 2.75rem;
-  border: 1px solid var(--line-control);
-  border-radius: .375rem;
-  background: var(--sheet);
-  color: var(--glacier);
-  transition: background-color 120ms var(--ease-enter), border-color 120ms var(--ease-enter);
+  min-inline-size: 2.5rem;
+  min-block-size: 2.5rem;
+  border: 0;
+  border-radius: .25rem;
+  background: transparent;
+  color: var(--ink-2);
+  transition: background-color 120ms var(--ease-enter), color 120ms var(--ease-enter);
 }
 
 .history-arrow:enabled:hover {
   background: var(--well);
-  border-color: var(--glacier);
+  color: var(--ink);
 }
 
 .history-arrow:disabled {
   color: var(--ink-3);
-  border-color: var(--rule);
 }
 
-/* Velvet Dusk-Plum Pinned Checkpoint readout ribbon directly below the equity/gap charts. */
+/* Flat hairline-ruled Pinned Checkpoint readout directly on the warm parchment canvas. */
 .history-pinned-record {
   position: relative;
   display: grid;
   gap: 1rem 2rem;
   min-inline-size: 0;
-  margin-block-start: .85rem;
-  padding: 1.2rem 1.45rem;
-  border-radius: .625rem;
-  border: 1px solid var(--rule);
+  margin-block-start: .5rem;
+  padding: 1.15rem 0;
+  border-radius: 0;
+  border: 0;
+  border-block-end: 1px solid var(--rule);
+  background: transparent;
+  color: var(--ink);
   scroll-margin-block-start: 4rem;
-}
-
-@media (forced-colors: none) {
-  .history-pinned-record {
-    --ink: var(--field-ink);
-    --ink-2: var(--field-ink-2);
-    --ink-3: var(--field-ink-3);
-    --rule: var(--field-rule);
-    --line-control: color-mix(in oklch, var(--on-glacier) 44%, var(--glacier-field));
-    --sheet: var(--glacier-field);
-    --well: var(--field-wash);
-    background: linear-gradient(
-      160deg,
-      color-mix(in oklch, var(--glacier) 78%, var(--glacier-field)),
-      var(--glacier-field)
-    );
-    color: var(--field-ink);
-    border-color: color-mix(in oklch, var(--ember-mark) 34%, var(--field-rule));
-    box-shadow:
-      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 18%, transparent),
-      0 14px 30px -16px color-mix(in oklch, var(--glacier-field) 72%, transparent);
-  }
-
-  [data-scheme="dark"] .history-pinned-record {
-    background: linear-gradient(
-      160deg,
-      color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
-      var(--glacier-field)
-    );
-  }
 }
 
 .history-pin-identity {
@@ -468,30 +434,41 @@
   font-weight: 500;
 }
 
-/* Boxy frosted-alabaster architectural cards for Window Performance KPIs. */
+/* Flat hairline-divided Window Performance figure strip & open EditorialSheet sections (zero boxed KPI tiles). */
 .history-window-values {
   margin-block-start: .75rem;
-  gap: .85rem;
+  gap: 0;
+  border-block: 1px solid var(--rule);
 }
 
 .history-window-values > div {
-  padding: .95rem 1.1rem;
-  border: 1px solid color-mix(in oklch, var(--glacier) 20%, var(--rule));
-  border-radius: .625rem;
-  background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  padding: .95rem 1.15rem .95rem 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.history-window-values > div:nth-child(even) {
+  border-inline-start: 1px solid var(--rule);
+  padding-inline-start: 1.15rem;
+}
+
+.history-window-values > div:nth-child(n + 3) {
+  border-block-start: 1px solid var(--rule);
 }
 
 .history-card {
-  padding: 1.15rem 1.25rem;
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
-  border-radius: .625rem;
-  background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  padding: 1.5rem 0 0;
+  border: 0;
+  border-block-start: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .history-card .firn-scroll-x-cue {
-  --paper: var(--sheet);
+  --paper: var(--canvas);
 }
 
 @container history (min-width: 48rem) {
@@ -506,9 +483,10 @@
 }
 
 .history-period-plot {
-  background: var(--sheet);
-  border: 1px solid var(--rule);
-  border-radius: .625rem;
+  background: transparent;
+  border: 0;
+  border-block: 1px solid var(--rule);
+  border-radius: 0;
 }
 
 /* Mobile responsive Lot Ledger record stacking (zero silent clipping on 320px/390px phones). */
@@ -568,6 +546,15 @@
 
   .history-window-values {
     grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .history-window-values > div:nth-child(n + 3) {
+    border-block-start: 0;
+  }
+
+  .history-window-values > div:nth-child(n + 2) {
+    border-inline-start: 1px solid var(--rule);
+    padding-inline-start: 1.15rem;
   }
 
   .history-pin-details {

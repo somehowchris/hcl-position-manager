@@ -1,0 +1,1074 @@
+//! Zero-float fixed-point protection cost optimizer & multi-chain inclusion planner
+//! (`SPEC-14 §3.3 & §3.6`, `ADR-029` D1, `ADR-030`).
+//!
+//! Delegates all `(I1)` strict economic margin, `(I2)` hard exit-cost ceiling with bounded
+//! catastrophic override, `(I3)` joint optimal bribe ceiling, and conservative rounding
+//! conversions directly to the Creusot/Z3-verified `hpm_kernel::protection_math` kernel.
+//!
+//! Supports all 4 HPM chains with ZERO custom bribe contracts (`ADR-029` D1):
+//! - **Ethereum Mainnet:** PBS bundle (`AtomicBackrun`, `ConditionalFrontrun`, `PrivateStandalone`)
+//!   + EIP-1559 priority tip.
+//! - **Base:** Post-Denim 200 ms canonical block `N+1` PGA priority tip + Denim/Fjord L1 DA +
+//!   Jovian/Isthmus operator fee.
+//! - **Optimism:** 200 ms Flashblocks subblock `k+1` PGA priority tip + Fjord L1 DA + operator fee.
+//! - **Arbitrum One:** 125 ms PGA priority tip + Nitro Brotli posting fee (with automatic FCFS
+//!   zero-tip fallback whenever `collects_tips == false`).
+
+use alloy_primitives::U256;
+use hpm_domain::Chain;
+use hpm_exex_core::BundleConditioningMode;
+use hpm_kernel::{
+    BPS_DENOMINATOR, BidTierCandidate, CatastrophicOverride, ConfirmationTier,
+    ProtectionCostInputs, ProtectionDecision, SelectedBidTier, SuppressReason,
+    base_units_to_wei_floor, evaluate_protection_trigger, reentry_buffer_ceil,
+    wei_to_base_units_ceil,
+};
+use hpm_rpc::RollupDaModel;
+use hpm_sim::{BaseL1BlockInfo, BaseUpgradeId};
+use smallvec::SmallVec;
+
+use crate::error::SentinelError;
+use crate::policy::ProtectPolicySpec;
+
+/// OP Stack Isthmus activation timestamp on Mainnet/Base/OP (`2025-05-09T16:00:01Z`).
+const OP_ISTHMUS_TIMESTAMP: u64 = 1_746_806_401;
+
+/// OP Stack Jovian activation timestamp on Mainnet/Base/OP (`2025-12-02T16:00:01Z`).
+const OP_JOVIAN_TIMESTAMP: u64 = 1_764_691_201;
+
+/// Chain-specific execution, L1 DA, and operator fee environment driving exact wei fee sizing.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed four-chain HPM inclusion & fee ontology (Ethereum, Base, Optimism, Arbitrum)"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChainFeeEnvironment {
+    /// Ethereum Mainnet (`chain_id = 1`, EIP-1559 + PBS bundle priority tip).
+    EthereumMainnet {
+        /// Effective block EIP-1559 base fee per gas in wei.
+        base_fee_wei: u128,
+    },
+    /// Base Mainnet post-Denim 200 ms canonical block (`chain_id = 8453`).
+    BasePostDenim {
+        /// L2 base fee per gas in wei.
+        l2_base_fee_wei: u128,
+        /// Pinned `hpm-rpc` OP Stack DA & operator fee oracle model.
+        da_model: RollupDaModel,
+        /// Optional exact `L1Block` predeploy snapshot from `hpm-sim` (preferred when present).
+        l1_block_info: Option<BaseL1BlockInfo>,
+        /// Active Base upgrade (default [`BaseUpgradeId::Denim`]).
+        upgrade: BaseUpgradeId,
+        /// Effective block Unix timestamp in seconds (selects Isthmus vs Jovian operator formula
+        /// when `l1_block_info` is absent).
+        block_timestamp: u64,
+    },
+    /// Optimism Mainnet 200 ms Flashblocks (`chain_id = 10`).
+    OptimismFlashblocks {
+        /// L2 base fee per gas in wei.
+        l2_base_fee_wei: u128,
+        /// Pinned `hpm-rpc` OP Stack DA & operator fee oracle model.
+        da_model: RollupDaModel,
+        /// Optional exact `L1Block` predeploy snapshot from `hpm-sim`.
+        l1_block_info: Option<BaseL1BlockInfo>,
+        /// Active OP Stack upgrade (e.g., [`BaseUpgradeId::Jovian`] or [`BaseUpgradeId::Azul`]).
+        upgrade: BaseUpgradeId,
+        /// Effective block Unix timestamp in seconds.
+        block_timestamp: u64,
+    },
+    /// Arbitrum One 125 ms Nitro (`chain_id = 42161`).
+    ArbitrumNitro {
+        /// L2 base fee per gas in wei (`ArbGasInfo.perArbGasTotal`).
+        l2_base_fee_wei: u128,
+        /// Pinned `hpm-rpc` Nitro DA model (carries `collects_tips` and Brotli level).
+        da_model: RollupDaModel,
+    },
+}
+
+impl ChainFeeEnvironment {
+    /// Returns the [`Chain`] corresponding to this fee environment.
+    #[must_use]
+    pub const fn chain(&self) -> Chain {
+        match self {
+            Self::EthereumMainnet { .. } => Chain::EthereumMainnet,
+            Self::BasePostDenim { .. } => Chain::Base,
+            Self::OptimismFlashblocks { .. } => Chain::Optimism,
+            Self::ArbitrumNitro { .. } => Chain::ArbitrumOne,
+        }
+    }
+
+    /// Returns the effective L1/L2 execution base fee per gas in wei.
+    #[must_use]
+    pub const fn base_fee_wei(&self) -> u128 {
+        match self {
+            Self::EthereumMainnet { base_fee_wei } => *base_fee_wei,
+            Self::BasePostDenim {
+                l2_base_fee_wei, ..
+            }
+            | Self::OptimismFlashblocks {
+                l2_base_fee_wei, ..
+            }
+            | Self::ArbitrumNitro {
+                l2_base_fee_wei, ..
+            } => *l2_base_fee_wei,
+        }
+    }
+
+    /// Returns `false` when Arbitrum Nitro currently disables priority tips (`collects_tips == false`).
+    #[must_use]
+    pub const fn supports_priority_tips(&self) -> bool {
+        match self {
+            Self::ArbitrumNitro {
+                da_model:
+                    RollupDaModel::ArbitrumNitro {
+                        collects_tips: false,
+                        ..
+                    },
+                ..
+            } => false,
+            Self::EthereumMainnet { .. }
+            | Self::BasePostDenim { .. }
+            | Self::OptimismFlashblocks { .. }
+            | Self::ArbitrumNitro { .. } => true,
+        }
+    }
+}
+
+/// Selected multi-chain inclusion submission rail (`SPEC-14 §3.6`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed five-rail multi-chain inclusion ontology covering all 4 HPM networks"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InclusionRail {
+    /// Ethereum Mainnet PBS bundle + EIP-1559 priority tip (zero custom bribe contract).
+    EthereumPbsBundle {
+        /// Exact Layer-1 bundle conditioning mode.
+        mode: BundleConditioningMode,
+    },
+    /// Base post-Denim 200 ms canonical block `N+1` priority-gas-auction lane.
+    BaseDenim200msPga,
+    /// Optimism 200 ms Flashblocks subblock `k+1` priority-gas-auction lane.
+    OptimismFlashblocks200msPga,
+    /// Arbitrum One 125 ms priority-gas-auction round (`collects_tips == true`).
+    Arbitrum125msPga,
+    /// Arbitrum One zero-tip first-come-first-served fallback (`collects_tips == false`).
+    ArbitrumFcfsFallback,
+}
+
+/// Exact rational exchange quote converting native wei (`10^18` wei = 1 ETH) into `base_currency`
+/// smallest integer units.
+///
+/// For example, `$3,000` USDC(6) per ETH is represented losslessly as
+/// `native_price_base_num = 3_000_000_000`, `native_price_base_den = 1_000_000_000_000_000_000`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NativePriceQuote {
+    /// Numerator in `base_currency` smallest integer units per `native_price_base_den` wei.
+    pub native_price_base_num: U256,
+    /// Non-zero denominator in wei (typically `10^18`).
+    pub native_price_base_den: U256,
+}
+
+impl NativePriceQuote {
+    /// Builds a quote priced per `1 ETH` (`10^18` wei).
+    #[must_use]
+    pub const fn per_eth(base_units_per_eth: U256) -> Self {
+        Self {
+            native_price_base_num: base_units_per_eth,
+            native_price_base_den: U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]),
+        }
+    }
+}
+
+/// Candidate competitive priority-fee bid tier evaluated by [`optimize_protection_exit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BidTierSpec {
+    /// Human-readable tier label (e.g., `"p50"`, `"p75"`, `"p90"`, `"fcfs"`).
+    pub label: &'static str,
+    /// Proposed EIP-1559 `maxPriorityFeePerGas` in wei.
+    pub priority_fee_per_gas_wei: u128,
+    /// Calibrated probability of next-block/subblock inclusion in basis points (`0..=10_000`).
+    pub p_incl_bps: u16,
+}
+
+/// Exact itemized transaction fees in native wei.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ChainFeeBreakdownWei {
+    /// Execution base-fee charge (`gas_limit * base_fee_wei`).
+    pub exec_gas_wei: U256,
+    /// Rollup L1 data-availability / Nitro posting fee (`0` on Ethereum Mainnet).
+    pub l1_da_wei: U256,
+    /// OP Stack Isthmus/Jovian operator fee (`0` outside OP Stack).
+    pub operator_fee_wei: U256,
+    /// EIP-1559 priority-fee / builder tip (`gas_limit * priority_fee_per_gas_wei`).
+    pub priority_tip_wei: U256,
+    /// Sum of all four fee components in wei.
+    pub total_wei: U256,
+}
+
+/// Computes exact chain-specific transaction fees in wei and selects the [`InclusionRail`].
+///
+/// Automatically enforces Arbitrum FCFS fallback (`priority_tip_wei = 0`,
+/// [`InclusionRail::ArbitrumFcfsFallback`]) whenever `collects_tips == false`.
+#[must_use]
+pub fn estimate_chain_fees_wei(
+    env: &ChainFeeEnvironment,
+    gas_limit: u64,
+    tx_rlp: &[u8],
+    priority_fee_per_gas_wei: u128,
+    l1_bundle_mode: Option<BundleConditioningMode>,
+) -> (ChainFeeBreakdownWei, InclusionRail) {
+    let gas_u256 = U256::from(gas_limit);
+    let exec_gas_wei = gas_u256.saturating_mul(U256::from(env.base_fee_wei()));
+
+    match env {
+        ChainFeeEnvironment::EthereumMainnet { .. } => {
+            let priority_tip_wei = gas_u256.saturating_mul(U256::from(priority_fee_per_gas_wei));
+            let mode = l1_bundle_mode.unwrap_or(BundleConditioningMode::L1AtomicBackrun);
+            (
+                build_fee_breakdown(exec_gas_wei, U256::ZERO, U256::ZERO, priority_tip_wei),
+                InclusionRail::EthereumPbsBundle { mode },
+            )
+        }
+        ChainFeeEnvironment::BasePostDenim {
+            da_model,
+            l1_block_info,
+            upgrade,
+            block_timestamp,
+            ..
+        } => {
+            let (l1_da_wei, operator_fee_wei) = compute_op_stack_l1_and_operator_wei(
+                da_model,
+                l1_block_info.as_ref(),
+                *upgrade,
+                *block_timestamp,
+                tx_rlp,
+                gas_limit,
+            );
+            let priority_tip_wei = gas_u256.saturating_mul(U256::from(priority_fee_per_gas_wei));
+            (
+                build_fee_breakdown(exec_gas_wei, l1_da_wei, operator_fee_wei, priority_tip_wei),
+                InclusionRail::BaseDenim200msPga,
+            )
+        }
+        ChainFeeEnvironment::OptimismFlashblocks {
+            da_model,
+            l1_block_info,
+            upgrade,
+            block_timestamp,
+            ..
+        } => {
+            let (l1_da_wei, operator_fee_wei) = compute_op_stack_l1_and_operator_wei(
+                da_model,
+                l1_block_info.as_ref(),
+                *upgrade,
+                *block_timestamp,
+                tx_rlp,
+                gas_limit,
+            );
+            let priority_tip_wei = gas_u256.saturating_mul(U256::from(priority_fee_per_gas_wei));
+            (
+                build_fee_breakdown(exec_gas_wei, l1_da_wei, operator_fee_wei, priority_tip_wei),
+                InclusionRail::OptimismFlashblocks200msPga,
+            )
+        }
+        ChainFeeEnvironment::ArbitrumNitro { da_model, .. } => {
+            let l1_da_wei = U256::from(da_model.estimate_l1_da_fee_wei(tx_rlp));
+            let (priority_tip_wei, rail) = if env.supports_priority_tips() {
+                (
+                    gas_u256.saturating_mul(U256::from(priority_fee_per_gas_wei)),
+                    InclusionRail::Arbitrum125msPga,
+                )
+            } else {
+                (U256::ZERO, InclusionRail::ArbitrumFcfsFallback)
+            };
+            (
+                build_fee_breakdown(exec_gas_wei, l1_da_wei, U256::ZERO, priority_tip_wei),
+                rail,
+            )
+        }
+    }
+}
+
+const fn build_fee_breakdown(
+    exec_gas_wei: U256,
+    l1_da_wei: U256,
+    operator_fee_wei: U256,
+    priority_tip_wei: U256,
+) -> ChainFeeBreakdownWei {
+    let total_wei = exec_gas_wei
+        .saturating_add(l1_da_wei)
+        .saturating_add(operator_fee_wei)
+        .saturating_add(priority_tip_wei);
+    ChainFeeBreakdownWei {
+        exec_gas_wei,
+        l1_da_wei,
+        operator_fee_wei,
+        priority_tip_wei,
+        total_wei,
+    }
+}
+
+fn compute_op_stack_l1_and_operator_wei(
+    da_model: &RollupDaModel,
+    l1_block_info: Option<&BaseL1BlockInfo>,
+    upgrade: BaseUpgradeId,
+    block_timestamp: u64,
+    tx_rlp: &[u8],
+    gas_limit: u64,
+) -> (U256, U256) {
+    if let Some(info) = l1_block_info {
+        let l1_da = info.calculate_tx_l1_cost(tx_rlp, upgrade);
+        let op_fee = info.operator_fee_charge(tx_rlp, gas_limit, upgrade);
+        return (l1_da, op_fee);
+    }
+
+    let l1_da = U256::from(da_model.estimate_l1_da_fee_wei(tx_rlp));
+    let op_fee =
+        compute_op_stack_operator_wei(da_model, None, upgrade, block_timestamp, tx_rlp, gas_limit);
+    (l1_da, op_fee)
+}
+
+fn compute_op_stack_operator_wei(
+    da_model: &RollupDaModel,
+    l1_block_info: Option<&BaseL1BlockInfo>,
+    upgrade: BaseUpgradeId,
+    block_timestamp: u64,
+    tx_rlp: &[u8],
+    gas_limit: u64,
+) -> U256 {
+    if let Some(info) = l1_block_info {
+        return info.operator_fee_charge(tx_rlp, gas_limit, upgrade);
+    }
+    match *da_model {
+        RollupDaModel::OpStack {
+            operator_fee_scalar,
+            operator_fee_constant,
+            ..
+        } => {
+            if block_timestamp >= OP_JOVIAN_TIMESTAMP
+                || upgrade.is_enabled_in(BaseUpgradeId::Jovian)
+            {
+                U256::from(gas_limit)
+                    .saturating_mul(U256::from(operator_fee_scalar))
+                    .saturating_mul(U256::from(100u64))
+                    .saturating_add(U256::from(operator_fee_constant))
+            } else if block_timestamp >= OP_ISTHMUS_TIMESTAMP
+                || upgrade.is_enabled_in(BaseUpgradeId::Isthmus)
+            {
+                U256::from(gas_limit)
+                    .saturating_mul(U256::from(operator_fee_scalar))
+                    .checked_div(U256::from(1_000_000u64))
+                    .unwrap_or(U256::ZERO)
+                    .saturating_add(U256::from(operator_fee_constant))
+            } else {
+                U256::ZERO
+            }
+        }
+        RollupDaModel::None | RollupDaModel::ArbitrumNitro { .. } => U256::ZERO,
+    }
+}
+
+/// Complete inputs to [`optimize_protection_exit`].
+#[derive(Clone, Debug)]
+pub struct ExitOptimizationInput<'a> {
+    /// Active validated `policy "protect"` specification.
+    pub policy: &'a ProtectPolicySpec,
+    /// Confirmation confidence tier (`Tier0`, `Tier1`, or `Tier2`).
+    pub confirmation_tier: ConfirmationTier,
+    /// Chain-specific execution, L1 DA, and operator fee environment.
+    pub fee_env: &'a ChainFeeEnvironment,
+    /// Exact rational ETH/native-gas-token price quote in `base_currency` units.
+    pub native_price: NativePriceQuote,
+    /// Pre-threat realizable position value (`V_pre`) in `base_currency` units.
+    pub v_pre_base: U256,
+    /// Counterfactual unprotected post-threat value (`V_post,unprotected`) in `base_currency` units.
+    pub v_post_unprotected_base: U256,
+    /// Exact `evm2`-simulated exit slippage / unwind impact cost (`C_slippage`) in `base_currency`.
+    pub c_slippage_base: U256,
+    /// Conservative forgone yield over `forgone_yield_horizon_secs` in `base_currency`.
+    pub forgone_yield_base: U256,
+    /// Exit transaction gas limit (`>= 21_000`).
+    pub exit_gas_limit: u64,
+    /// Estimated future re-entry transaction gas limit.
+    pub reentry_gas_limit: u64,
+    /// Raw or representative signed/unsigned exit transaction RLP bytes for L1 DA sizing.
+    pub exit_tx_rlp: &'a [u8],
+    /// Calibrated threat materialization probability in basis points (`0..=10_000`).
+    pub p_material_bps: u16,
+    /// Optional Ethereum L1 bundle conditioning mode selected by Layer-1 anti-bait.
+    pub l1_bundle_mode: Option<BundleConditioningMode>,
+    /// Candidate priority-fee bid tiers (evaluated in order for minimum total cost).
+    pub bid_tiers: &'a [BidTierSpec],
+}
+
+/// Optimal feasible exit inclusion plan authorized by `(I1)`, `(I2)`, and `(I3)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InclusionPlan {
+    /// Selected chain-specific submission rail.
+    pub rail: InclusionRail,
+    /// Index of the selected tier in `input.bid_tiers`.
+    pub selected_tier_index: usize,
+    /// Label of the selected tier.
+    pub selected_tier_label: &'static str,
+    /// Recommended EIP-1559 `maxPriorityFeePerGas` in wei (`0` on Arbitrum FCFS fallback).
+    pub recommended_priority_fee_per_gas_wei: u128,
+    /// Hard priority-fee ceiling per gas in wei derived conservatively (`Rounding::Down`) from `(I3)` `C_bribe_max`.
+    pub max_priority_fee_per_gas_wei: u128,
+    /// Exact itemized transaction fees in native wei for the selected tier.
+    pub fees_wei: ChainFeeBreakdownWei,
+    /// Avoidable loss `sat_sub(V_pre, V_post,unprotected)` in `base_currency` units.
+    pub delta_loss_base: U256,
+    /// Total all-in exit cost (`C_total`) in `base_currency` units.
+    pub c_total_base: U256,
+    /// Selected tier priority-fee cost (`C_bribe`) in `base_currency` units.
+    pub c_bribe_base: U256,
+    /// Joint `(I1)/(I2)/(I3)` bribe ceiling (`C_bribe_max`) in `base_currency` units.
+    pub c_bribe_max_base: U256,
+    /// Threat materialization probability in basis points.
+    pub p_material_bps: u16,
+    /// Selected inclusion probability in basis points.
+    pub p_incl_bps: u16,
+    /// Applied confirmation-tier safety multiplier in basis points.
+    pub m_tier_bps: u32,
+    /// `true` iff bounded catastrophic override of `(I2)` was invoked.
+    pub used_catastrophic_override: bool,
+}
+
+/// Deterministic decision returned by [`optimize_protection_exit`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-outcome protection exit optimizer decision (Fire vs SuppressAlertOnly)"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExitOptimizationOutcome {
+    /// All of `(I1)`, `(I2)`, and `(I3)` succeeded; dispatch exit with [`InclusionPlan`].
+    Fire(Box<InclusionPlan>),
+    /// No candidate bid tier satisfied `(I1)/(I2)/(I3)`; suppress automated exit cleanly.
+    SuppressAlertOnly {
+        /// Avoidable loss in `base_currency` units.
+        delta_loss_base: U256,
+        /// Minimum total exit cost observed across evaluated candidate tiers.
+        min_candidate_cost_base: U256,
+        /// Primary kernel suppression reason.
+        reason: SuppressReason,
+    },
+}
+
+/// Computes exact fixed-point fees and selects the minimum-cost bid tier satisfying `(I1)`,
+/// `(I2)`, and `(I3)` via `hpm_kernel::protection_math` (`SPEC-14 §3.3 & §3.6`).
+///
+/// # Errors
+///
+/// Returns [`SentinelError::ProtectPolicyInvalidThresholdBps`] (`E9101`) if `exit_gas_limit == 0`,
+/// `bid_tiers` is empty, `native_price_base_den == 0`, or kernel arithmetic detects invalid bounds.
+pub fn optimize_protection_exit(
+    input: &ExitOptimizationInput<'_>,
+) -> Result<ExitOptimizationOutcome, SentinelError> {
+    validate_optimization_input(input)?;
+
+    let (base_inputs, rail, base_fees_wei) = build_base_cost_inputs(input)?;
+    let (candidates, tier_tips_wei, tier_breakdowns) =
+        build_bid_tier_candidates(input, base_fees_wei)?;
+
+    match evaluate_bid_tiers_single_pass(input, &base_inputs, &candidates)? {
+        SinglePassTierOutcome::Fire(selected) => {
+            let plan = materialize_selected_plan(
+                input,
+                rail,
+                selected,
+                &tier_tips_wei,
+                &tier_breakdowns,
+                base_inputs.m_tier_bps,
+            )?;
+            Ok(ExitOptimizationOutcome::Fire(Box::new(plan)))
+        }
+        SinglePassTierOutcome::Suppress(outcome) => Ok(outcome),
+    }
+}
+
+fn validate_optimization_input(input: &ExitOptimizationInput<'_>) -> Result<(), SentinelError> {
+    if input.exit_gas_limit == 0 {
+        return Err(SentinelError::ProtectPolicyInvalidThresholdBps(
+            "exit_gas_limit must be > 0".to_owned(),
+        ));
+    }
+    if input.bid_tiers.is_empty() {
+        return Err(SentinelError::ProtectPolicyInvalidThresholdBps(
+            "at least one candidate bid tier is required".to_owned(),
+        ));
+    }
+    if input.native_price.native_price_base_den.is_zero() {
+        return Err(SentinelError::ProtectPolicyInvalidThresholdBps(
+            "native_price_base_den must be non-zero".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn build_base_cost_inputs(
+    input: &ExitOptimizationInput<'_>,
+) -> Result<(ProtectionCostInputs, InclusionRail, ChainFeeBreakdownWei), SentinelError> {
+    let price_num = input.native_price.native_price_base_num.into_limbs();
+    let price_den = input.native_price.native_price_base_den.into_limbs();
+
+    let (base_fees_wei, rail) = estimate_chain_fees_wei(
+        input.fee_env,
+        input.exit_gas_limit,
+        input.exit_tx_rlp,
+        0,
+        input.l1_bundle_mode,
+    );
+    let c_exec_gas_base = wei_to_base_units_ceil(
+        base_fees_wei.exec_gas_wei.into_limbs(),
+        price_num,
+        price_den,
+    )?;
+    let c_l1_da_base =
+        wei_to_base_units_ceil(base_fees_wei.l1_da_wei.into_limbs(), price_num, price_den)?;
+    let c_operator_base = wei_to_base_units_ceil(
+        base_fees_wei.operator_fee_wei.into_limbs(),
+        price_num,
+        price_den,
+    )?;
+
+    // Reuse already-computed L1 DA cost for the representative tx_rlp when estimating re-entry gas,
+    // avoiding a second RLP / Brotli DA pass!
+    let reentry_total_wei = if input.reentry_gas_limit == input.exit_gas_limit {
+        base_fees_wei.total_wei
+    } else {
+        let reentry_exec_wei = U256::from(input.reentry_gas_limit)
+            .saturating_mul(U256::from(input.fee_env.base_fee_wei()));
+        let reentry_op_fee_wei = match input.fee_env {
+            ChainFeeEnvironment::BasePostDenim {
+                da_model,
+                l1_block_info,
+                upgrade,
+                block_timestamp,
+                ..
+            }
+            | ChainFeeEnvironment::OptimismFlashblocks {
+                da_model,
+                l1_block_info,
+                upgrade,
+                block_timestamp,
+                ..
+            } => compute_op_stack_operator_wei(
+                da_model,
+                l1_block_info.as_ref(),
+                *upgrade,
+                *block_timestamp,
+                input.exit_tx_rlp,
+                input.reentry_gas_limit,
+            ),
+            ChainFeeEnvironment::EthereumMainnet { .. }
+            | ChainFeeEnvironment::ArbitrumNitro { .. } => U256::ZERO,
+        };
+        reentry_exec_wei
+            .saturating_add(base_fees_wei.l1_da_wei)
+            .saturating_add(reentry_op_fee_wei)
+    };
+    let reentry_gas_base =
+        wei_to_base_units_ceil(reentry_total_wei.into_limbs(), price_num, price_den)?;
+    let c_reentry_buf_base = reentry_buffer_ceil(
+        input.v_pre_base.into_limbs(),
+        input.policy.economics.reentry_slippage_bps,
+        reentry_gas_base,
+        input.forgone_yield_base.into_limbs(),
+    )?;
+
+    let (allow_catastrophic_override, catastrophic_loss_bps) =
+        match input.policy.economics.catastrophic_override {
+            CatastrophicOverride::Disabled => (false, 0),
+            CatastrophicOverride::Enabled { min_loss_bps } => (true, min_loss_bps),
+        };
+    let m_tier_bps = input
+        .policy
+        .economics
+        .safety_mult_bps(input.confirmation_tier);
+
+    let base_inputs = ProtectionCostInputs {
+        v_pre_base: input.v_pre_base.into_limbs(),
+        v_post_unprotected_base: input.v_post_unprotected_base.into_limbs(),
+        c_slippage_base: input.c_slippage_base.into_limbs(),
+        c_exec_gas_base,
+        c_l1_da_base,
+        c_operator_base,
+        c_bribe_base: [0; 4],
+        c_reentry_buf_base,
+        p_material_bps: input.p_material_bps,
+        p_incl_bps: 0,
+        m_tier_bps,
+        max_exit_cost_bps: input.policy.economics.max_exit_cost_bps,
+        allow_catastrophic_override,
+        catastrophic_loss_bps,
+        policy_fee_ceiling_base: input.policy.economics.policy_fee_ceiling_base.into_limbs(),
+    };
+    Ok((base_inputs, rail, base_fees_wei))
+}
+
+#[expect(
+    clippy::type_complexity,
+    reason = "internal tuple of three parallel SmallVecs matching input.bid_tiers length"
+)]
+fn build_bid_tier_candidates(
+    input: &ExitOptimizationInput<'_>,
+    base_fees_wei: ChainFeeBreakdownWei,
+) -> Result<
+    (
+        SmallVec<[BidTierCandidate; 8]>,
+        SmallVec<[u128; 8]>,
+        SmallVec<[ChainFeeBreakdownWei; 8]>,
+    ),
+    SentinelError,
+> {
+    let price_num = input.native_price.native_price_base_num.into_limbs();
+    let price_den = input.native_price.native_price_base_den.into_limbs();
+    let tips_supported = input.fee_env.supports_priority_tips();
+    let exit_gas_u256 = U256::from(input.exit_gas_limit);
+
+    let mut candidates: SmallVec<[BidTierCandidate; 8]> =
+        SmallVec::with_capacity(input.bid_tiers.len());
+    let mut tier_tips_wei: SmallVec<[u128; 8]> = SmallVec::with_capacity(input.bid_tiers.len());
+    let mut tier_breakdowns: SmallVec<[ChainFeeBreakdownWei; 8]> =
+        SmallVec::with_capacity(input.bid_tiers.len());
+
+    for tier in input.bid_tiers {
+        let effective_tip_per_gas = if tips_supported {
+            tier.priority_fee_per_gas_wei
+        } else {
+            0
+        };
+        let priority_tip_wei = exit_gas_u256.saturating_mul(U256::from(effective_tip_per_gas));
+        let fees_wei = ChainFeeBreakdownWei {
+            exec_gas_wei: base_fees_wei.exec_gas_wei,
+            l1_da_wei: base_fees_wei.l1_da_wei,
+            operator_fee_wei: base_fees_wei.operator_fee_wei,
+            priority_tip_wei,
+            total_wei: base_fees_wei.total_wei.saturating_add(priority_tip_wei),
+        };
+        let c_bribe_base = if priority_tip_wei.is_zero() {
+            [0u64; 4]
+        } else {
+            wei_to_base_units_ceil(priority_tip_wei.into_limbs(), price_num, price_den)?
+        };
+        candidates.push(BidTierCandidate {
+            c_bribe_base,
+            p_incl_bps: tier.p_incl_bps,
+        });
+        tier_tips_wei.push(effective_tip_per_gas);
+        tier_breakdowns.push(fees_wei);
+    }
+
+    Ok((candidates, tier_tips_wei, tier_breakdowns))
+}
+
+fn materialize_selected_plan(
+    input: &ExitOptimizationInput<'_>,
+    rail: InclusionRail,
+    selected: SelectedBidTier,
+    tier_tips_wei: &[u128],
+    tier_breakdowns: &[ChainFeeBreakdownWei],
+    m_tier_bps: u32,
+) -> Result<InclusionPlan, SentinelError> {
+    let Some(&tier_spec) = input.bid_tiers.get(selected.tier_index) else {
+        return Err(SentinelError::ProtectPolicyInvalidThresholdBps(
+            "selected bid tier index out of bounds".to_owned(),
+        ));
+    };
+    let Some(&recommended_tip) = tier_tips_wei.get(selected.tier_index) else {
+        return Err(SentinelError::ProtectPolicyInvalidThresholdBps(
+            "selected tier tip index out of bounds".to_owned(),
+        ));
+    };
+    let Some(&fees_wei) = tier_breakdowns.get(selected.tier_index) else {
+        return Err(SentinelError::ProtectPolicyInvalidThresholdBps(
+            "selected tier breakdown index out of bounds".to_owned(),
+        ));
+    };
+
+    let max_priority_fee_per_gas_wei = if !input.fee_env.supports_priority_tips() {
+        0
+    } else if input.native_price.native_price_base_num.is_zero() {
+        recommended_tip
+    } else {
+        let max_bribe_wei_limbs = base_units_to_wei_floor(
+            selected.c_bribe_max_base,
+            input.native_price.native_price_base_num.into_limbs(),
+            input.native_price.native_price_base_den.into_limbs(),
+        )?;
+        let max_bribe_wei = U256::from_limbs(max_bribe_wei_limbs);
+        let per_gas_u256 = max_bribe_wei
+            .checked_div(U256::from(input.exit_gas_limit))
+            .unwrap_or(U256::ZERO);
+        u128::try_from(per_gas_u256).unwrap_or(u128::MAX)
+    };
+
+    Ok(InclusionPlan {
+        rail,
+        selected_tier_index: selected.tier_index,
+        selected_tier_label: tier_spec.label,
+        recommended_priority_fee_per_gas_wei: recommended_tip,
+        max_priority_fee_per_gas_wei,
+        fees_wei,
+        delta_loss_base: input
+            .v_pre_base
+            .saturating_sub(input.v_post_unprotected_base),
+        c_total_base: U256::from_limbs(selected.c_total_base),
+        c_bribe_base: U256::from_limbs(selected.c_bribe_base),
+        c_bribe_max_base: U256::from_limbs(selected.c_bribe_max_base),
+        p_material_bps: input.p_material_bps,
+        p_incl_bps: tier_spec.p_incl_bps,
+        m_tier_bps,
+        used_catastrophic_override: selected.used_catastrophic_override,
+    })
+}
+
+enum SinglePassTierOutcome {
+    Fire(SelectedBidTier),
+    Suppress(ExitOptimizationOutcome),
+}
+
+fn evaluate_bid_tiers_single_pass(
+    input: &ExitOptimizationInput<'_>,
+    base_inputs: &ProtectionCostInputs,
+    candidates: &[BidTierCandidate],
+) -> Result<SinglePassTierOutcome, SentinelError> {
+    let mut best_fire: Option<(SelectedBidTier, u16)> = None;
+    let mut best_suppress: Option<(U256, U256, SuppressReason)> = None;
+
+    for (tier_index, cand) in candidates.iter().enumerate() {
+        if u32::from(cand.p_incl_bps) > BPS_DENOMINATOR {
+            return Err(SentinelError::ProtectPolicyInvalidThresholdBps(format!(
+                "bid tier p_incl_bps {} exceeds {BPS_DENOMINATOR}",
+                cand.p_incl_bps
+            )));
+        }
+        let cand_bribe = U256::from_limbs(cand.c_bribe_base);
+        if let Some((prev, prev_p_incl)) = best_fire {
+            let prev_bribe = U256::from_limbs(prev.c_bribe_base);
+            let dominated = cand_bribe > prev_bribe
+                || (cand_bribe == prev_bribe && cand.p_incl_bps <= prev_p_incl);
+            if dominated {
+                continue;
+            }
+        }
+
+        let mut eval_inputs = *base_inputs;
+        eval_inputs.c_bribe_base = cand.c_bribe_base;
+        eval_inputs.p_incl_bps = cand.p_incl_bps;
+
+        match evaluate_protection_trigger(&eval_inputs)? {
+            ProtectionDecision::Fire {
+                c_total_base,
+                c_bribe_max_base,
+                used_catastrophic_override,
+                ..
+            } => {
+                let candidate_selected = SelectedBidTier {
+                    tier_index,
+                    c_total_base,
+                    c_bribe_base: cand.c_bribe_base,
+                    c_bribe_max_base,
+                    used_catastrophic_override,
+                };
+                let replace = match best_fire {
+                    None => true,
+                    Some((prev, prev_p_incl)) => {
+                        let c_new = U256::from_limbs(c_total_base);
+                        let c_prev = U256::from_limbs(prev.c_total_base);
+                        c_new < c_prev || (c_new == c_prev && cand.p_incl_bps > prev_p_incl)
+                    }
+                };
+                if replace {
+                    best_fire = Some((candidate_selected, cand.p_incl_bps));
+                }
+            }
+            ProtectionDecision::SuppressAlertOnly {
+                delta_loss_base,
+                c_total_base,
+                reason,
+            } => {
+                if best_fire.is_none() {
+                    let cost = U256::from_limbs(c_total_base);
+                    let replace = match best_suppress {
+                        None => true,
+                        Some((_, prev_cost, _)) => cost < prev_cost,
+                    };
+                    if replace {
+                        best_suppress = Some((U256::from_limbs(delta_loss_base), cost, reason));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((selected, _)) = best_fire {
+        return Ok(SinglePassTierOutcome::Fire(selected));
+    }
+
+    let (delta_loss_base, min_candidate_cost_base, reason) = best_suppress.unwrap_or_else(|| {
+        (
+            input
+                .v_pre_base
+                .saturating_sub(input.v_post_unprotected_base),
+            U256::ZERO,
+            SuppressReason::EconomicMarginBelowHurdle,
+        )
+    });
+
+    Ok(SinglePassTierOutcome::Suppress(
+        ExitOptimizationOutcome::SuppressAlertOnly {
+            delta_loss_base,
+            min_candidate_cost_base,
+            reason,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{ProtectPolicySpec, parse_protect_policies_hcl};
+
+    fn base_policy() -> ProtectPolicySpec {
+        let hcl = r#"
+policy "protect" "test_shield" {
+  version = "1.0.0"
+  risk_mandate = risk_mandate.guard
+  scope {
+    positions = [position.lp_main]
+    base_currency = asset.usdc
+    exit_sink_asset = asset.usdc
+    exit_recipient = "holder"
+  }
+  triggers {
+    pool_reserve_drain {
+      max_reserve_drain_bps = bps(1500)
+    }
+  }
+  economics {
+    max_exit_cost_bps = bps(200)
+    reentry_slippage_bps = bps(35)
+    forgone_yield_horizon_secs = 86400
+    tier0_safety_mult_bps = 30000
+    tier1_safety_mult_bps = 15000
+    tier2_safety_mult_bps = 11500
+    allow_catastrophic_override = true
+    catastrophic_loss_bps = bps(2500)
+  }
+}
+"#;
+        parse_protect_policies_hcl(hcl)
+            .expect("valid policy")
+            .into_iter()
+            .next()
+            .expect("one policy")
+    }
+
+    #[test]
+    fn base_post_denim_200ms_pga_fires_and_selects_optimal_tier() {
+        // Mirrors SPEC-14 §3.3 Worked Example 1: $500k position, $18k avoidable loss, Base 200ms.
+        let policy = base_policy();
+        let env = ChainFeeEnvironment::BasePostDenim {
+            l2_base_fee_wei: 10_000_000, // 0.01 gwei
+            da_model: RollupDaModel::OpStack {
+                l1_base_fee_wei: 15_000_000_000,
+                blob_base_fee_wei: 1_000_000_000,
+                base_fee_scalar: 1_368,
+                blob_fee_scalar: 810_949,
+                is_fjord: true,
+                operator_fee_scalar: 200,
+                operator_fee_constant: 500_000,
+            },
+            l1_block_info: None,
+            upgrade: BaseUpgradeId::Denim,
+            block_timestamp: 1_793_901_700,
+        };
+        let tiers = [
+            BidTierSpec {
+                label: "p50",
+                priority_fee_per_gas_wei: 50_000_000,
+                p_incl_bps: 8_500,
+            },
+            BidTierSpec {
+                label: "p90",
+                priority_fee_per_gas_wei: 2_000_000_000,
+                p_incl_bps: 9_800,
+            },
+        ];
+        // $3,000 USDC(6) per 1 ETH
+        let quote = NativePriceQuote::per_eth(U256::from(3_000_000_000u64));
+        let tx_rlp = [0xab_u8; 420];
+        let input = ExitOptimizationInput {
+            policy: &policy,
+            confirmation_tier: ConfirmationTier::Tier2CanonicalBlock,
+            fee_env: &env,
+            native_price: quote,
+            v_pre_base: U256::from(500_000_000_000u64), // $500,000 USDC(6)
+            v_post_unprotected_base: U256::from(482_000_000_000u64), // $18,000 loss
+            c_slippage_base: U256::from(2_100_000_000u64), // $2,100
+            forgone_yield_base: U256::from(150_000_000u64), // $150
+            exit_gas_limit: 450_000,
+            reentry_gas_limit: 350_000,
+            exit_tx_rlp: &tx_rlp,
+            p_material_bps: 10_000,
+            l1_bundle_mode: None,
+            bid_tiers: &tiers,
+        };
+
+        let decision = optimize_protection_exit(&input).expect("optimizer must succeed");
+        let plan = match decision {
+            ExitOptimizationOutcome::Fire(plan) => Some(plan),
+            ExitOptimizationOutcome::SuppressAlertOnly { .. } => None,
+        }
+        .expect("expected Fire on Base $18k avoidable loss");
+        assert_eq!(plan.rail, InclusionRail::BaseDenim200msPga);
+        assert_eq!(plan.selected_tier_label, "p50");
+        assert!(plan.fees_wei.l1_da_wei > U256::ZERO);
+        assert!(plan.fees_wei.operator_fee_wei > U256::ZERO);
+        assert!(plan.c_bribe_max_base >= plan.c_bribe_base);
+        assert!(plan.max_priority_fee_per_gas_wei >= plan.recommended_priority_fee_per_gas_wei);
+        assert!(!plan.used_catastrophic_override);
+    }
+
+    #[test]
+    fn mainnet_tier0_low_confidence_bait_suppressed_by_3x_hurdle() {
+        // Mirrors SPEC-14 §3.3 Worked Example 2: Tier-0 unconfirmed 3.00x safety multiplier suppresses!
+        let policy = base_policy();
+        let env = ChainFeeEnvironment::EthereumMainnet {
+            base_fee_wei: 30_000_000_000, // 30 gwei
+        };
+        let tiers = [BidTierSpec {
+            label: "pbs_p75",
+            priority_fee_per_gas_wei: 5_000_000_000,
+            p_incl_bps: 8_500,
+        }];
+        let quote = NativePriceQuote::per_eth(U256::from(3_000_000_000u64));
+        let input = ExitOptimizationInput {
+            policy: &policy,
+            confirmation_tier: ConfirmationTier::Tier0UnconfirmedMempool,
+            fee_env: &env,
+            native_price: quote,
+            v_pre_base: U256::from(200_000_000_000u64), // $200,000
+            v_post_unprotected_base: U256::from(195_500_000_000u64), // $4,500 avoidable loss
+            c_slippage_base: U256::from(900_000_000u64), // $900
+            forgone_yield_base: U256::from(80_000_000u64), // $80
+            exit_gas_limit: 400_000,
+            reentry_gas_limit: 300_000,
+            exit_tx_rlp: &[0u8; 256],
+            p_material_bps: 5_500, // unconfirmed Tier-0 probability
+            l1_bundle_mode: Some(BundleConditioningMode::L1AtomicBackrun),
+            bid_tiers: &tiers,
+        };
+
+        let decision = optimize_protection_exit(&input).expect("optimizer must succeed");
+        assert!(matches!(
+            decision,
+            ExitOptimizationOutcome::SuppressAlertOnly {
+                reason: SuppressReason::EconomicMarginBelowHurdle,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn arbitrum_falls_back_to_fcfs_zero_tip_when_collects_tips_is_false() {
+        let policy = base_policy();
+        let env = ChainFeeEnvironment::ArbitrumNitro {
+            l2_base_fee_wei: 100_000_000, // 0.1 gwei
+            da_model: RollupDaModel::ArbitrumNitro {
+                l1_base_fee_estimate_wei: 10_000_000_000,
+                per_l1_calldata_byte_wei: 160_000_000_000,
+                l2_base_fee_wei: 100_000_000,
+                brotli_level: 0,
+                collects_tips: false,
+            },
+        };
+        let tiers = [BidTierSpec {
+            label: "p90",
+            priority_fee_per_gas_wei: 5_000_000_000, // ignored when collects_tips == false
+            p_incl_bps: 9_600,
+        }];
+        let quote = NativePriceQuote::per_eth(U256::from(3_000_000_000u64));
+        let input = ExitOptimizationInput {
+            policy: &policy,
+            confirmation_tier: ConfirmationTier::Tier1SequencerPreconf,
+            fee_env: &env,
+            native_price: quote,
+            v_pre_base: U256::from(300_000_000_000u64), // $300k
+            v_post_unprotected_base: U256::from(270_000_000_000u64), // $30k avoidable loss
+            c_slippage_base: U256::from(1_500_000_000u64),
+            forgone_yield_base: U256::from(50_000_000u64),
+            exit_gas_limit: 500_000,
+            reentry_gas_limit: 400_000,
+            exit_tx_rlp: &[0x55u8; 320],
+            p_material_bps: 9_500,
+            l1_bundle_mode: None,
+            bid_tiers: &tiers,
+        };
+
+        let decision = optimize_protection_exit(&input).expect("optimizer must succeed");
+        let plan = match decision {
+            ExitOptimizationOutcome::Fire(plan) => Some(plan),
+            ExitOptimizationOutcome::SuppressAlertOnly { .. } => None,
+        }
+        .expect("expected Fire on Arbitrum FCFS");
+        assert_eq!(plan.rail, InclusionRail::ArbitrumFcfsFallback);
+        assert_eq!(plan.recommended_priority_fee_per_gas_wei, 0);
+        assert_eq!(plan.max_priority_fee_per_gas_wei, 0);
+        assert_eq!(plan.fees_wei.priority_tip_wei, U256::ZERO);
+    }
+
+    #[test]
+    fn catastrophic_override_authorizes_exit_above_standard_i2_ceiling() {
+        let policy = base_policy();
+        let env = ChainFeeEnvironment::OptimismFlashblocks {
+            l2_base_fee_wei: 10_000_000,
+            da_model: RollupDaModel::OpStack {
+                l1_base_fee_wei: 10_000_000_000,
+                blob_base_fee_wei: 1_000_000_000,
+                base_fee_scalar: 1_368,
+                blob_fee_scalar: 810_949,
+                is_fjord: true,
+                operator_fee_scalar: 100,
+                operator_fee_constant: 100_000,
+            },
+            l1_block_info: None,
+            upgrade: BaseUpgradeId::Jovian,
+            block_timestamp: 1_770_000_000,
+        };
+        let tiers = [BidTierSpec {
+            label: "flashblock_p95",
+            priority_fee_per_gas_wei: 100_000_000,
+            p_incl_bps: 9_700,
+        }];
+        let quote = NativePriceQuote::per_eth(U256::from(3_000_000_000u64));
+        // $100k position facing $40k catastrophic exploit (40% >= 25% override threshold),
+        // with $3,000 slippage (3% > 2% standard max_exit_cost_bps, but << $40k loss).
+        let input = ExitOptimizationInput {
+            policy: &policy,
+            confirmation_tier: ConfirmationTier::Tier1SequencerPreconf,
+            fee_env: &env,
+            native_price: quote,
+            v_pre_base: U256::from(100_000_000_000u64),
+            v_post_unprotected_base: U256::from(60_000_000_000u64),
+            c_slippage_base: U256::from(3_000_000_000u64),
+            forgone_yield_base: U256::from(10_000_000u64),
+            exit_gas_limit: 400_000,
+            reentry_gas_limit: 300_000,
+            exit_tx_rlp: &[0x11u8; 300],
+            p_material_bps: 9_800,
+            l1_bundle_mode: None,
+            bid_tiers: &tiers,
+        };
+
+        let decision = optimize_protection_exit(&input).expect("optimizer must succeed");
+        let plan = match decision {
+            ExitOptimizationOutcome::Fire(plan) => Some(plan),
+            ExitOptimizationOutcome::SuppressAlertOnly { .. } => None,
+        }
+        .expect("expected catastrophic override Fire");
+        assert_eq!(plan.rail, InclusionRail::OptimismFlashblocks200msPga);
+        assert!(plan.used_catastrophic_override);
+    }
+}

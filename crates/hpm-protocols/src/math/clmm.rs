@@ -8,11 +8,42 @@
 //! - Strict hydrated tick-window capacity guard (`ProtocolError::TickWindowExhausted`) so
 //!   unhydrated liquidity is NEVER extrapolated!
 
-use alloy_primitives::U256;
+use alloy_primitives::{I256, U256, U512};
 use hpm_kernel::{KernelMathError, Rounding};
+use hpm_pool_state::{ClmmFlavor, TickWordCoverage};
 
 use crate::error::ProtocolError;
-use crate::math::fixed::{PPM_DENOM, Q96, mul_div, mul_div_down, mul_div_up};
+use crate::math::fixed::{
+    PPM_DENOM, Q96, Q128_U512, div_ceil_u256, div_ceil_u512, mul_div, mul_div_down, mul_div_u512,
+    mul_div_up, mul_shr_u256, u256_to_u512, u512_to_u256,
+};
+
+/// Minimum valid tick in Ekubo EVM V2 Core.
+pub const MIN_EKUBO_TICK: i32 = -88_722_835;
+/// Maximum valid tick in Ekubo EVM V2 Core.
+pub const MAX_EKUBO_TICK: i32 = 88_722_835;
+/// Largest tick spacing in Ekubo EVM V2 Core. Zero identifies a full-range pool.
+pub const MAX_EKUBO_TICK_SPACING: i32 = 698_605;
+/// Offset of the zero compressed tick in Ekubo EVM V2 Core's bitmap.
+pub const EKUBO_BITMAP_OFFSET: i32 = 89_421_695;
+/// Minimum expanded sqrt ratio in Ekubo EVM V2 Core.
+pub const MIN_EKUBO_SQRT_RATIO: U256 = U256::from_limbs([
+    0x0001_96a0_5dfe_b89c,
+    0x0000_0000_0000_0001,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+]);
+/// Maximum expanded sqrt ratio in Ekubo EVM V2 Core.
+pub const MAX_EKUBO_SQRT_RATIO: U256 = U256::from_limbs([
+    0x0000_0000_0000_0000,
+    0x6906_a28c_0000_0000,
+    0xfffe_6962_27de_541a,
+    0x0000_0000_0000_0000,
+]);
+/// Base execution gas for an Ekubo Core Q128.128 swap.
+pub const EKUBO_BASE_SWAP_GAS: u64 = 90_000;
+/// Base execution gas for an Ambient / `CrocSwap` swap.
+pub const AMBIENT_BASE_SWAP_GAS: u64 = 105_000;
 
 /// Minimum valid CLMM tick (`-887_272`).
 pub const MIN_TICK: i32 = -887_272;
@@ -85,6 +116,8 @@ pub struct ClmmSwapQuote {
     pub amount_out: U256,
     /// Total swap fee paid in input-token units.
     pub fee_paid: U256,
+    /// Portion of the fee allocated to the protocol, in input-token units.
+    pub protocol_fee_paid: U256,
     /// Number of initialized tick boundaries crossed.
     pub crossed_ticks: u16,
     /// Estimated execution gas (`CLMM_BASE_SWAP_GAS + crossed_ticks * CLMM_PER_TICK_GAS`).
@@ -162,6 +195,49 @@ pub fn get_sqrt_ratio_at_tick(tick: i32) -> Result<U256, ProtocolError> {
     }
 }
 
+/// Controls whether CLMM / Ekubo quoting recovers the exact post-swap active tick on exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComputePostTick {
+    /// Recover exact `post_state.tick` via `get_tick_at_sqrt_ratio` / `get_ekubo_tick_at_sqrt_ratio`.
+    Compute,
+    /// Skip post-swap tick recovery when the caller discards `post_state` (read-only quotes).
+    Skip,
+}
+
+const fn i256_from_u128(v: u128) -> I256 {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = v.to_le_bytes();
+    let lo = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let hi = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    I256::from_raw(U256::from_limbs([lo, hi, 0, 0]))
+}
+
+#[inline]
+const fn i256_asr_128(val: I256) -> i128 {
+    let [_, _, l2, l3] = *val.into_raw().as_limbs();
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = l2.to_le_bytes();
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = l3.to_le_bytes();
+    i128::from_le_bytes([
+        a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+    ])
+}
+
 /// Exact inverse of [`get_sqrt_ratio_at_tick`]: returns the unique `tick` in `[MIN_TICK, MAX_TICK]`
 /// satisfying `get_sqrt_ratio_at_tick(tick) <= sqrt_price_x96 < get_sqrt_ratio_at_tick(tick + 1)`.
 ///
@@ -170,6 +246,12 @@ pub fn get_sqrt_ratio_at_tick(tick: i32) -> Result<U256, ProtocolError> {
 /// Returns [`ProtocolError::InvalidParameters`] if `sqrt_price_x96` is outside
 /// `[MIN_SQRT_RATIO, MAX_SQRT_RATIO]`.
 pub fn get_tick_at_sqrt_ratio(sqrt_price_x96: U256) -> Result<i32, ProtocolError> {
+    const LOG2_TO_LOG_SQRT10001: I256 = i256_from_u128(255_738_958_999_603_826_347_141_u128);
+    const TICK_LOW_OFFSET: I256 =
+        i256_from_u128(3_402_992_956_809_132_418_596_140_100_660_247_210_u128);
+    const TICK_HIGH_OFFSET: I256 =
+        i256_from_u128(291_339_464_771_989_622_907_027_621_153_398_088_495_u128);
+
     if sqrt_price_x96 < MIN_SQRT_RATIO || sqrt_price_x96 > MAX_SQRT_RATIO {
         return Err(ProtocolError::InvalidParameters(
             "sqrtPriceX96 outside [MIN_SQRT_RATIO, MAX_SQRT_RATIO]",
@@ -179,20 +261,67 @@ pub fn get_tick_at_sqrt_ratio(sqrt_price_x96: U256) -> Result<i32, ProtocolError
         return Ok(MAX_TICK);
     }
 
-    let mut lo: i32 = MIN_TICK;
-    let mut hi: i32 = MAX_TICK;
-    while lo < hi {
-        // Upper midpoint avoiding overflow: lo + (hi - lo + 1) / 2.
-        let diff = hi.saturating_sub(lo);
-        let mid = lo.saturating_add(diff.saturating_add(1) / 2);
-        let mid_ratio = get_sqrt_ratio_at_tick(mid)?;
-        if mid_ratio <= sqrt_price_x96 {
-            lo = mid;
-        } else {
-            hi = mid.saturating_sub(1);
+    // Uniswap v3 exact integer MSB + 14-step squaring bit-log2 algorithm (zero floats, zero casts).
+    let ratio = sqrt_price_x96 << 32usize;
+    let msb = ratio.bit_len().saturating_sub(1);
+    let mut r: U256 = if msb >= 128 {
+        ratio >> (msb - 127)
+    } else {
+        ratio << (127 - msb)
+    };
+
+    let msb_i128 =
+        i128::try_from(msb).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    let mut log_2: i128 = (msb_i128 - 128) << 64;
+
+    // Extract fractional bits 63..=50; invariant `2^127 <= r < 2^128` ensures `r * r < 2^256`.
+    let mut shift: u32 = 63;
+    while shift >= 50 {
+        r = r.wrapping_mul(r) >> 127usize;
+        if r.bit(128) {
+            log_2 |= 1i128 << shift;
+            r >>= 1usize;
         }
+        shift -= 1;
     }
-    Ok(lo)
+
+    let log_2_i256 =
+        I256::try_from(log_2).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    let log_sqrt10001 = log_2_i256.wrapping_mul(LOG2_TO_LOG_SQRT10001);
+    let tick_low_i128 = i256_asr_128(log_sqrt10001.wrapping_sub(TICK_LOW_OFFSET));
+    let tick_high_i128 = i256_asr_128(log_sqrt10001.wrapping_add(TICK_HIGH_OFFSET));
+
+    let tick_low = i32::try_from(tick_low_i128)
+        .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?
+        .clamp(MIN_TICK, MAX_TICK);
+    let tick_high = i32::try_from(tick_high_i128)
+        .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?
+        .clamp(MIN_TICK, MAX_TICK);
+
+    let mut tick = if tick_low == tick_high {
+        tick_low
+    } else if get_sqrt_ratio_at_tick(tick_high)? <= sqrt_price_x96 {
+        let mut t = tick_high;
+        while t < MAX_TICK && get_sqrt_ratio_at_tick(t.saturating_add(1))? <= sqrt_price_x96 {
+            t = t.saturating_add(1);
+        }
+        return Ok(t);
+    } else if tick_high == tick_low.saturating_add(1) {
+        let mut t = tick_low;
+        while t > MIN_TICK && get_sqrt_ratio_at_tick(t)? > sqrt_price_x96 {
+            t = t.saturating_sub(1);
+        }
+        return Ok(t);
+    } else {
+        tick_low
+    };
+    while tick > MIN_TICK && get_sqrt_ratio_at_tick(tick)? > sqrt_price_x96 {
+        tick = tick.saturating_sub(1);
+    }
+    while tick < MAX_TICK && get_sqrt_ratio_at_tick(tick.saturating_add(1))? <= sqrt_price_x96 {
+        tick = tick.saturating_add(1);
+    }
+    Ok(tick)
 }
 
 /// Exact Uniswap v3 `SqrtPriceMath.getAmount0Delta(sqrtA, sqrtB, liquidity, rounding)`.
@@ -252,7 +381,7 @@ pub fn get_amount1_delta(
     let diff = high
         .checked_sub(low)
         .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-    mul_div(U256::from(liquidity), diff, Q96, rounding)
+    mul_shr_u256(U256::from(liquidity), diff, 96, rounding)
 }
 
 /// Computes next `sqrtPriceX96` when adding `amount_in` of `token0` (`ZeroForOne`), rounding UP
@@ -430,14 +559,76 @@ pub fn next_word_boundary_tick(
 /// Returns [`ProtocolError::ZeroInputAmount`], [`ProtocolError::InvalidParameters`],
 /// [`ProtocolError::TickWindowExhausted`], [`ProtocolError::InsufficientLiquidity`], or
 /// [`ProtocolError::Math`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-loop UniswapV3Pool.sol word-boundary + initialized-tick swap state machine"
-)]
 pub fn quote_clmm_exact_in(
     pool: &ClmmPoolView<'_>,
     direction: SwapDirection,
     amount_in: U256,
+) -> Result<ClmmSwapQuote, ProtocolError> {
+    quote_clmm_with_fee_split(
+        pool,
+        direction,
+        amount_in,
+        ClmmFeeSplit::None,
+        ComputePostTick::Compute,
+    )
+}
+
+/// Combines a protocol fee charged first and an LP fee on the remaining input.
+///
+/// # Errors
+///
+/// Returns an invalid-parameters error when either fee is at least 100%.
+pub fn composite_swap_fee_ppm(protocol_ppm: u32, lp_ppm: u32) -> Result<u32, ProtocolError> {
+    if protocol_ppm >= 1_000_000 || lp_ppm >= 1_000_000 {
+        return Err(ProtocolError::InvalidParameters(
+            "protocol and LP fees must be < 1_000_000 ppm",
+        ));
+    }
+    let overlap = u64::from(protocol_ppm) * u64::from(lp_ppm) / 1_000_000;
+    let overlap =
+        u32::try_from(overlap).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    Ok(protocol_ppm + lp_ppm - overlap)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ClmmFeeSplit {
+    None,
+    Singleton { protocol_ppm: u32, swap_ppm: u32 },
+    Ambient(u8),
+}
+
+impl ClmmFeeSplit {
+    fn protocol_fee(self, step: &StepOutcome) -> Result<U256, ProtocolError> {
+        match self {
+            Self::None => Ok(U256::ZERO),
+            Self::Ambient(take) => {
+                mul_shr_u256(step.fee_amount, U256::from(take), 8, Rounding::Down)
+            }
+            Self::Singleton {
+                protocol_ppm,
+                swap_ppm,
+            } if protocol_ppm == swap_ppm => Ok(step.fee_amount),
+            Self::Singleton { protocol_ppm, .. } => mul_div_down(
+                step.amount_in
+                    .checked_add(step.fee_amount)
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+                U256::from(protocol_ppm),
+                U256::from(1_000_000u32),
+            ),
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-loop UniswapV3Pool.sol word-boundary + initialized-tick swap state machine"
+)]
+pub(super) fn quote_clmm_with_fee_split(
+    pool: &ClmmPoolView<'_>,
+    direction: SwapDirection,
+    amount_in: U256,
+    fee_split: ClmmFeeSplit,
+    post_tick: ComputePostTick,
 ) -> Result<ClmmSwapQuote, ProtocolError> {
     if amount_in.is_zero() {
         return Err(ProtocolError::ZeroInputAmount);
@@ -475,6 +666,7 @@ pub fn quote_clmm_exact_in(
     let mut amount_remaining = amount_in;
     let mut total_out = U256::ZERO;
     let mut total_fee = U256::ZERO;
+    let mut protocol_fee_paid = U256::ZERO;
     let mut crossed_ticks: u16 = 0;
 
     // Locate starting hydrated initialized-tick index in the direction of movement.
@@ -562,6 +754,9 @@ pub fn quote_clmm_exact_in(
             total_fee = total_fee
                 .checked_add(step.fee_amount)
                 .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            protocol_fee_paid = protocol_fee_paid
+                .checked_add(fee_split.protocol_fee(&step)?)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
             sqrt_price = step.sqrt_next;
         } else {
             // Zero-liquidity gap between ticks: jump to target tick / word boundary.
@@ -607,7 +802,7 @@ pub fn quote_clmm_exact_in(
                 break;
             }
         } else {
-            if sqrt_price != sqrt_start {
+            if matches!(post_tick, ComputePostTick::Compute) && sqrt_price != sqrt_start {
                 current_tick = get_tick_at_sqrt_ratio(sqrt_price)?;
             }
             break;
@@ -621,6 +816,7 @@ pub fn quote_clmm_exact_in(
         amount_in,
         amount_out: total_out,
         fee_paid: total_fee,
+        protocol_fee_paid,
         crossed_ticks,
         estimated_gas,
         post_state: ClmmPostState {
@@ -733,21 +929,673 @@ fn apply_liquidity_delta(liquidity: u128, delta: i128) -> Result<u128, ProtocolE
     }
 }
 
+#[inline]
 fn div_ceil(a: U256, b: U256) -> Result<U256, ProtocolError> {
-    if b.is_zero() {
+    div_ceil_u256(a, b)
+}
+
+/// Returns V2 Core's compact tick sqrt ratio expanded to Q128.128.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::InvalidParameters`] if `tick` lies outside
+/// `[MIN_EKUBO_TICK, MAX_EKUBO_TICK]`.
+pub fn get_ekubo_sqrt_ratio_at_tick(tick: i32) -> Result<U256, ProtocolError> {
+    const EKUBO_FACTORS: [u128; 27] = [
+        0xffff_f79c_8499_329c_7cbb_2510_d893_283b,
+        0xffff_ef39_0978_c398_134b_4ff3_764f_e410,
+        0xffff_de72_140b_00a3_54bd_3dc8_28e9_76c9,
+        0xffff_bce4_2c7b_e6c9_98ad_6318_193c_0b18,
+        0xffff_79c8_6a8f_6150_a32d_9778_ecee_f97c,
+        0xfffe_f391_1b7c_ff24_ba1b_3dbb_5f8f_5974,
+        0xfffd_e723_5072_5cc4_ea8f_eece_3b5f_13c8,
+        0xfffb_ce4b_06c1_96e9_247a_c876_95d5_3c60,
+        0xfff7_9ca7_a4d1_bf1e_e855_6cea_23cd_baa5,
+        0xffef_3995_a5b6_a626_7530_f207_142a_5764,
+        0xffde_7444_b281_4550_8125_d100_77ba_83b8,
+        0xffbc_ecee_b791_747f_10df_216f_2e53_ec57,
+        0xff79_eb70_6b9a_64c6_431d_76e6_3531_e929,
+        0xfef4_1d1a_5f2a_e3a2_0676_bec6_f7f9_459a,
+        0xfde9_5287_d26d_81be_a159_c370_7312_2c73,
+        0xfbd7_01c7_cbc4_c8a6_bb81_efd2_32d1_e4e7,
+        0xf7bf_5211_c72f_5185_f372_aeb1_d48f_937e,
+        0xefc2_bf59_df33_ecc2_8125_cf78_ec4f_167f,
+        0xe08d_3570_6200_7962_73f0_b3a9_81d9_0cfd,
+        0xc4f7_6b68_9474_82dc_198a_48a5_4348_c4ed,
+        0x978b_cb98_9431_7807_e5fa_4498_eee7_c0fa,
+        0x59b6_3684_b86e_9f48_6ec5_4727_371b_a6ca,
+        0x1f70_3399_d88f_6aa8_3a28_b22d_4a1f_56e3,
+        0x03dc_5dac_7376_e20f_c867_9758_d1bc_dcfc,
+        0x000e_e7e3_2d61_fdb0_a5e6_22b8_20f6_81d0,
+        0x0000_00de_2ee4_bc38_1afa_7089_aa84_bb66,
+        0x0000_0000_0000_c0d5_5d4d_7152_c25f_b139,
+    ];
+
+    if !(MIN_EKUBO_TICK..=MAX_EKUBO_TICK).contains(&tick) {
+        return Err(ProtocolError::InvalidParameters(
+            "Ekubo tick outside [MIN_EKUBO_TICK, MAX_EKUBO_TICK]",
+        ));
+    }
+    let abs_tick = tick.unsigned_abs();
+    let mut ratio: U256 = U256::from(1u64) << 128;
+    for (bit, factor) in EKUBO_FACTORS.into_iter().enumerate() {
+        if (abs_tick & (1 << bit)) != 0 {
+            ratio = (ratio.wrapping_mul(U256::from(factor))) >> 128;
+        }
+    }
+    if tick > 0 {
+        ratio = U256::MAX
+            .checked_div(ratio)
+            .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
+    }
+    Ok(round_ekubo_sqrt_ratio(ratio, Rounding::Down))
+}
+
+// Each compact price tier stores 94 significand bits and discards a different number of bits.
+fn round_ekubo_sqrt_ratio(ratio: U256, rounding: Rounding) -> U256 {
+    for shift in [2usize, 34, 66, 98] {
+        let addend = match rounding {
+            Rounding::Down => U256::ZERO,
+            Rounding::Up => (U256::ONE << shift) - U256::ONE,
+        };
+        if ratio < (U256::ONE << (94 + shift)) - addend {
+            return ((ratio + addend) >> shift) << shift;
+        }
+    }
+    // A candidate above the compact container always exceeds the swap's price limit.
+    U256::MAX
+}
+
+/// Exact inverse of [`get_ekubo_sqrt_ratio_at_tick`] via binary search over
+/// `[MIN_EKUBO_TICK, MAX_EKUBO_TICK]`.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::InvalidParameters`] if `sqrt_x128` is out of range.
+pub fn get_ekubo_tick_at_sqrt_ratio(sqrt_x128: U256) -> Result<i32, ProtocolError> {
+    get_ekubo_tick_at_sqrt_ratio_bounded(sqrt_x128, MIN_EKUBO_TICK, MAX_EKUBO_TICK)
+}
+
+fn get_ekubo_tick_at_sqrt_ratio_bounded(
+    sqrt_x128: U256,
+    lo_hint: i32,
+    hi_hint: i32,
+) -> Result<i32, ProtocolError> {
+    if sqrt_x128 < MIN_EKUBO_SQRT_RATIO || sqrt_x128 > MAX_EKUBO_SQRT_RATIO {
+        return Err(ProtocolError::InvalidParameters(
+            "Ekubo sqrtRatioX128 outside [MIN_EKUBO_SQRT_RATIO, MAX_EKUBO_SQRT_RATIO]",
+        ));
+    }
+    if sqrt_x128 == MAX_EKUBO_SQRT_RATIO {
+        return Ok(MAX_EKUBO_TICK);
+    }
+    let mut lo = lo_hint.min(hi_hint).clamp(MIN_EKUBO_TICK, MAX_EKUBO_TICK);
+    let mut hi = lo_hint.max(hi_hint).clamp(MIN_EKUBO_TICK, MAX_EKUBO_TICK);
+    if lo > MIN_EKUBO_TICK && get_ekubo_sqrt_ratio_at_tick(lo)? > sqrt_x128 {
+        lo = MIN_EKUBO_TICK;
+    }
+    if hi < MAX_EKUBO_TICK && get_ekubo_sqrt_ratio_at_tick(hi.saturating_add(1))? <= sqrt_x128 {
+        hi = MAX_EKUBO_TICK;
+    }
+    while lo < hi {
+        let diff = hi.saturating_sub(lo);
+        let mid = lo.saturating_add(diff.saturating_add(1) / 2);
+        let mid_ratio = get_ekubo_sqrt_ratio_at_tick(mid)?;
+        if mid_ratio <= sqrt_x128 {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    Ok(lo)
+}
+
+fn ekubo_amount0_delta(
+    sqrt_a: U256,
+    sqrt_b: U256,
+    liquidity: u128,
+    rounding: Rounding,
+) -> Result<U256, ProtocolError> {
+    let (low, high) = if sqrt_a <= sqrt_b {
+        (sqrt_a, sqrt_b)
+    } else {
+        (sqrt_b, sqrt_a)
+    };
+    if low.is_zero() {
         return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
     }
-    let q = a
-        .checked_div(b)
-        .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
-    let r = a
-        .checked_rem(b)
-        .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
-    if r.is_zero() {
-        Ok(q)
+    if liquidity == 0 || low == high {
+        return Ok(U256::ZERO);
+    }
+    let liq_x128: U512 = U512::from(liquidity) << 128usize;
+    let diff = u256_to_u512(high.saturating_sub(low));
+    let step1 = mul_div_u512(liq_x128, diff, u256_to_u512(high), rounding)?;
+    let low_512 = u256_to_u512(low);
+    let out_512 = match rounding {
+        Rounding::Down => step1
+            .checked_div(low_512)
+            .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?,
+        Rounding::Up => div_ceil_u512(step1, low_512)?,
+    };
+    u512_to_u256(out_512)
+}
+
+fn ekubo_amount1_delta(
+    sqrt_a: U256,
+    sqrt_b: U256,
+    liquidity: u128,
+    rounding: Rounding,
+) -> Result<U256, ProtocolError> {
+    let (low, high) = if sqrt_a <= sqrt_b {
+        (sqrt_a, sqrt_b)
     } else {
-        q.checked_add(U256::from(1u64))
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+        (sqrt_b, sqrt_a)
+    };
+    if liquidity == 0 || low == high {
+        return Ok(U256::ZERO);
+    }
+    let diff = high.saturating_sub(low);
+    mul_shr_u256(U256::from(liquidity), diff, 128, rounding)
+}
+
+fn ekubo_next_sqrt_from_amount0_up(
+    sqrt_x128: U256,
+    liquidity: u128,
+    amount_in: U256,
+) -> Result<U256, ProtocolError> {
+    if amount_in.is_zero() {
+        return Ok(sqrt_x128);
+    }
+    let liq_x128 = U256::from(liquidity) << 128usize;
+    // Core floors liquidity / sqrt price before adding the input, then rounds the ratio up.
+    let denom = (liq_x128 / sqrt_x128)
+        .checked_add(amount_in)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    Ok(round_ekubo_sqrt_ratio(
+        div_ceil(liq_x128, denom)?,
+        Rounding::Up,
+    ))
+}
+
+fn ekubo_next_sqrt_from_amount1_down(
+    sqrt_x128: U256,
+    liquidity: u128,
+    amount_in: U256,
+) -> Result<U256, ProtocolError> {
+    if amount_in.is_zero() {
+        return Ok(sqrt_x128);
+    }
+    let q = mul_div_u512(
+        u256_to_u512(amount_in),
+        Q128_U512,
+        U512::from(liquidity),
+        Rounding::Down,
+    )?;
+    let next = u512_to_u256(u256_to_u512(sqrt_x128) + q)?;
+    Ok(round_ekubo_sqrt_ratio(next, Rounding::Down))
+}
+
+/// Quotes an exact-input Ekubo V2 swap with the native Q0.64 fee from the pool key.
+/// Without bitmap coverage metadata, the first and last supplied ticks bound the quote.
+///
+/// # Errors
+///
+/// Returns a validation, arithmetic, or tick-window error.
+pub fn quote_ekubo_exact_in(
+    pool: &ClmmPoolView<'_>,
+    fee_q64: u64,
+    direction: SwapDirection,
+    amount_in: U256,
+) -> Result<ClmmSwapQuote, ProtocolError> {
+    quote_ekubo_with_coverage(
+        pool,
+        None,
+        fee_q64,
+        direction,
+        amount_in,
+        ComputePostTick::Compute,
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete Ekubo V2 tick walk with bitmap and hydrated window guards"
+)]
+pub(super) fn quote_ekubo_with_coverage(
+    pool: &ClmmPoolView<'_>,
+    coverage: Option<TickWordCoverage>,
+    fee_q64: u64,
+    direction: SwapDirection,
+    amount_in: U256,
+    post_tick: ComputePostTick,
+) -> Result<ClmmSwapQuote, ProtocolError> {
+    if amount_in.is_zero() {
+        return Err(ProtocolError::ZeroInputAmount);
+    }
+    if pool.ticks.len() != pool.liquidity_net.len() {
+        return Err(ProtocolError::InvalidParameters(
+            "Ekubo tick page slice lengths disagree",
+        ));
+    }
+    if pool.sqrt_price_x96 < MIN_EKUBO_SQRT_RATIO || pool.sqrt_price_x96 > MAX_EKUBO_SQRT_RATIO {
+        return Err(ProtocolError::InvalidParameters(
+            "Ekubo sqrtRatioX128 out of range",
+        ));
+    }
+    if amount_in > U256::from(i128::MAX.unsigned_abs()) {
+        return Err(ProtocolError::Math(KernelMathError::Overflow));
+    }
+    if !(0..=MAX_EKUBO_TICK_SPACING).contains(&pool.tick_spacing)
+        || !(MIN_EKUBO_TICK - 1..=MAX_EKUBO_TICK).contains(&pool.tick)
+    {
+        return Err(ProtocolError::InvalidParameters(
+            "invalid Ekubo tick or spacing",
+        ));
+    }
+    let window_boundary =
+        ekubo_window_boundary(pool, coverage.and_then(TickWordCoverage::bounds), direction)?;
+
+    let q64 = U256::ONE << 64;
+    let fee_rate = U256::from(fee_q64);
+    let fee_complement = q64 - fee_rate;
+    let mut sqrt_price = pool.sqrt_price_x96;
+    let mut current_tick = pool.tick;
+    let mut liquidity = pool.liquidity;
+    let mut amount_remaining = amount_in;
+    let mut total_out = U256::ZERO;
+    let mut total_fee = U256::ZERO;
+    let mut crossed_ticks: u16 = 0;
+
+    let pos = pool.ticks.partition_point(|&t| t <= current_tick);
+    let mut next_idx = match direction {
+        SwapDirection::ZeroForOne => pos.checked_sub(1),
+        SwapDirection::OneForZero => Some(pos),
+    };
+    let price_limit = match direction {
+        SwapDirection::ZeroForOne => MIN_EKUBO_SQRT_RATIO,
+        SwapDirection::OneForZero => MAX_EKUBO_SQRT_RATIO,
+    };
+
+    while !amount_remaining.is_zero() {
+        if sqrt_price == price_limit {
+            return Err(ProtocolError::TickWindowExhausted {
+                current_tick,
+                boundary_tick: window_boundary,
+            });
+        }
+        let bitmap_boundary = ekubo_bitmap_boundary(current_tick, pool.tick_spacing, direction);
+        let next_initialized = next_idx
+            .and_then(|idx| pool.ticks.get(idx).copied())
+            .filter(|&tick| match direction {
+                SwapDirection::ZeroForOne => tick >= bitmap_boundary,
+                SwapDirection::OneForZero => tick <= bitmap_boundary,
+            })
+            .filter(|_| pool.tick_spacing != 0);
+        let next_tick = next_initialized.unwrap_or(bitmap_boundary);
+        let target_tick = match direction {
+            SwapDirection::ZeroForOne => next_tick.max(window_boundary),
+            SwapDirection::OneForZero => next_tick.min(window_boundary),
+        };
+        let sqrt_target = get_ekubo_sqrt_ratio_at_tick(target_tick)?;
+        if match direction {
+            SwapDirection::ZeroForOne => sqrt_target > sqrt_price,
+            SwapDirection::OneForZero => sqrt_target < sqrt_price,
+        } {
+            return Err(ProtocolError::TickWindowExhausted {
+                current_tick,
+                boundary_tick: window_boundary,
+            });
+        }
+        let sqrt_start = sqrt_price;
+
+        if sqrt_price != sqrt_target && liquidity > 0 {
+            let fee = mul_shr_u256(amount_remaining, fee_rate, 64, Rounding::Up)?;
+            let net = amount_remaining - fee;
+            let candidate = match direction {
+                SwapDirection::ZeroForOne => {
+                    ekubo_next_sqrt_from_amount0_up(sqrt_price, liquidity, net)?
+                }
+                SwapDirection::OneForZero => {
+                    ekubo_next_sqrt_from_amount1_down(sqrt_price, liquidity, net)?
+                }
+            };
+            let hit_limit = match direction {
+                SwapDirection::ZeroForOne => candidate < sqrt_target,
+                SwapDirection::OneForZero => candidate > sqrt_target,
+            };
+            let sqrt_next = if hit_limit { sqrt_target } else { candidate };
+            let step_out = match direction {
+                SwapDirection::ZeroForOne => {
+                    ekubo_amount1_delta(sqrt_next, sqrt_price, liquidity, Rounding::Down)?
+                }
+                SwapDirection::OneForZero => {
+                    ekubo_amount0_delta(sqrt_price, sqrt_next, liquidity, Rounding::Down)?
+                }
+            };
+            let (consumed, step_fee) = if hit_limit {
+                let step_in = match direction {
+                    SwapDirection::ZeroForOne => {
+                        ekubo_amount0_delta(sqrt_next, sqrt_price, liquidity, Rounding::Up)?
+                    }
+                    SwapDirection::OneForZero => {
+                        ekubo_amount1_delta(sqrt_price, sqrt_next, liquidity, Rounding::Up)?
+                    }
+                };
+                let step_fee = mul_div_up(step_in, fee_rate, fee_complement)?;
+                let consumed = step_in
+                    .checked_add(step_fee)
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+                (consumed, step_fee)
+            } else if sqrt_next == sqrt_price {
+                (amount_remaining, amount_remaining)
+            } else {
+                (amount_remaining, fee)
+            };
+            amount_remaining = amount_remaining
+                .checked_sub(consumed)
+                .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+            total_out = total_out
+                .checked_add(step_out)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            total_fee = total_fee
+                .checked_add(step_fee)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            sqrt_price = sqrt_next;
+        } else {
+            sqrt_price = sqrt_target;
+        }
+
+        if sqrt_price != sqrt_target {
+            if matches!(post_tick, ComputePostTick::Compute) && sqrt_price != sqrt_start {
+                current_tick =
+                    get_ekubo_tick_at_sqrt_ratio_bounded(sqrt_price, current_tick, target_tick)?;
+            }
+            break;
+        }
+        if target_tick != next_tick {
+            if !amount_remaining.is_zero() {
+                return Err(ProtocolError::TickWindowExhausted {
+                    current_tick,
+                    boundary_tick: window_boundary,
+                });
+            }
+            if matches!(post_tick, ComputePostTick::Compute) {
+                current_tick =
+                    get_ekubo_tick_at_sqrt_ratio_bounded(sqrt_price, target_tick, target_tick)?;
+            }
+            break;
+        }
+        if next_initialized.is_some()
+            && let Some(idx) = next_idx
+        {
+            let delta =
+                pool.liquidity_net
+                    .get(idx)
+                    .copied()
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "Ekubo liquidity_net index out of bounds",
+                    ))?;
+            liquidity = match direction {
+                SwapDirection::ZeroForOne if delta == i128::MIN => liquidity
+                    .checked_add(delta.unsigned_abs())
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+                SwapDirection::ZeroForOne => apply_liquidity_delta(liquidity, -delta)?,
+                SwapDirection::OneForZero => apply_liquidity_delta(liquidity, delta)?,
+            };
+            crossed_ticks = crossed_ticks
+                .checked_add(1)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            next_idx = match direction {
+                SwapDirection::ZeroForOne => idx.checked_sub(1),
+                SwapDirection::OneForZero => idx.checked_add(1),
+            };
+        }
+        current_tick = match direction {
+            SwapDirection::ZeroForOne => target_tick - 1,
+            SwapDirection::OneForZero => target_tick,
+        };
+    }
+    // The V2 router negates the output delta as int128 for its minimum-output check.
+    if total_out > U256::from(i128::MAX.unsigned_abs()) {
+        return Err(ProtocolError::Math(KernelMathError::Overflow));
+    }
+
+    let estimated_gas = EKUBO_BASE_SWAP_GAS
+        .saturating_add(u64::from(crossed_ticks).saturating_mul(CLMM_PER_TICK_GAS));
+
+    Ok(ClmmSwapQuote {
+        amount_in,
+        amount_out: total_out,
+        fee_paid: total_fee,
+        protocol_fee_paid: U256::ZERO,
+        crossed_ticks,
+        estimated_gas,
+        post_state: ClmmPostState {
+            sqrt_price_x96: sqrt_price,
+            tick: current_tick,
+            liquidity,
+        },
+    })
+}
+
+fn ekubo_window_boundary(
+    pool: &ClmmPoolView<'_>,
+    covered_words: Option<(i32, i32)>,
+    direction: SwapDirection,
+) -> Result<i32, ProtocolError> {
+    let (lower, upper) = if pool.tick_spacing == 0 {
+        (MIN_EKUBO_TICK, MAX_EKUBO_TICK)
+    } else if let Some((first, last)) = covered_words {
+        (
+            first.saturating_mul(256).saturating_mul(pool.tick_spacing),
+            last.saturating_mul(256)
+                .saturating_add(255)
+                .saturating_mul(pool.tick_spacing),
+        )
+    } else if let (Some(&first), Some(&last)) = (pool.ticks.first(), pool.ticks.last()) {
+        (first, last)
+    } else {
+        return Err(ProtocolError::TickWindowExhausted {
+            current_tick: pool.tick,
+            boundary_tick: pool.tick,
+        });
+    };
+    Ok(match direction {
+        SwapDirection::ZeroForOne => lower.max(MIN_EKUBO_TICK),
+        SwapDirection::OneForZero => upper.min(MAX_EKUBO_TICK),
+    })
+}
+
+fn ekubo_bitmap_boundary(tick: i32, spacing: i32, direction: SwapDirection) -> i32 {
+    if spacing == 0 {
+        return match direction {
+            SwapDirection::ZeroForOne => MIN_EKUBO_TICK,
+            SwapDirection::OneForZero => MAX_EKUBO_TICK,
+        };
+    }
+    let offset_tick = tick.div_euclid(spacing) + EKUBO_BITMAP_OFFSET;
+    let edge = match direction {
+        SwapDirection::ZeroForOne => offset_tick.div_euclid(256) * 256,
+        SwapDirection::OneForZero => (offset_tick + 1).div_euclid(256) * 256 + 255,
+    };
+    ((edge - EKUBO_BITMAP_OFFSET) * spacing).clamp(MIN_EKUBO_TICK, MAX_EKUBO_TICK)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ClmmFlavorExtras {
+    pub(super) fee_otz_ppm: u32,
+    pub(super) ambient_liq: u128,
+    pub(super) protocol_take: u8,
+}
+
+/// Quotes an exact-input CLMM swap parameterized by [`ClmmFlavor`]:
+/// - [`ClmmFlavor::UniV3Q96`]: standard Q64.96 tick walk
+/// - [`ClmmFlavor::AlgebraDynFee`]: directional dynamic fee (`pool.fee_ppm` for `ZeroForOne`,
+///   `fee_otz_ppm` for `OneForZero`)
+/// - [`ClmmFlavor::AmbientL`]: combines concentrated `liquidity` with full-range `ambient_liq`
+///   (supports pure ambient full-range swaps even when `pool.ticks` is empty, and preserves
+///   `post_state.liquidity` as concentrated-only so overlay replay never double-adds `ambient_liq`)
+///
+/// Use [`quote_ekubo_exact_in`] with the native Q0.64 fee for [`ClmmFlavor::EkuboQ128`].
+///
+/// # Errors
+///
+/// Propagates underlying CLMM / Ekubo validation, liquidity, or tick-window errors.
+pub fn quote_clmm_with_flavor(
+    pool: &ClmmPoolView<'_>,
+    flavor: ClmmFlavor,
+    fee_otz_ppm: u32,
+    ambient_liq: u128,
+    direction: SwapDirection,
+    amount_in: U256,
+) -> Result<ClmmSwapQuote, ProtocolError> {
+    quote_clmm_with_flavor_and_protocol_take(
+        pool,
+        flavor,
+        ClmmFlavorExtras {
+            fee_otz_ppm,
+            ambient_liq,
+            protocol_take: 0,
+        },
+        direction,
+        amount_in,
+        ComputePostTick::Compute,
+    )
+}
+
+fn quote_ambient_full_range(
+    pool: &ClmmPoolView<'_>,
+    total_liq: u128,
+    protocol_take: u8,
+    direction: SwapDirection,
+    amount_in: U256,
+    post_tick: ComputePostTick,
+) -> Result<ClmmSwapQuote, ProtocolError> {
+    if total_liq == 0 {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Ambient pool has zero total liquidity",
+        });
+    }
+    if pool.sqrt_price_x96 < MIN_SQRT_RATIO || pool.sqrt_price_x96 > MAX_SQRT_RATIO {
+        return Err(ProtocolError::InvalidParameters(
+            "Ambient sqrtPriceX96 out of range",
+        ));
+    }
+    let sqrt_bound = match direction {
+        SwapDirection::ZeroForOne => MIN_SQRT_RATIO,
+        SwapDirection::OneForZero => MAX_SQRT_RATIO,
+    };
+    let step = compute_swap_step_exact_in(
+        pool.sqrt_price_x96,
+        sqrt_bound,
+        total_liq,
+        amount_in,
+        pool.fee_ppm,
+        direction,
+    )?;
+    let consumed = step
+        .amount_in
+        .checked_add(step.fee_amount)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    if consumed < amount_in && step.sqrt_next == sqrt_bound {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Ambient full-range swap reached price boundary",
+        });
+    }
+    let new_tick =
+        if matches!(post_tick, ComputePostTick::Skip) || step.sqrt_next == pool.sqrt_price_x96 {
+            pool.tick
+        } else {
+            get_tick_at_sqrt_ratio(step.sqrt_next)?
+        };
+    Ok(ClmmSwapQuote {
+        amount_in,
+        amount_out: step.amount_out,
+        fee_paid: step.fee_amount,
+        protocol_fee_paid: ClmmFeeSplit::Ambient(protocol_take).protocol_fee(&step)?,
+        crossed_ticks: 0,
+        estimated_gas: AMBIENT_BASE_SWAP_GAS,
+        post_state: ClmmPostState {
+            sqrt_price_x96: step.sqrt_next,
+            tick: new_tick,
+            liquidity: pool.liquidity,
+        },
+    })
+}
+
+pub(super) fn quote_clmm_with_flavor_and_protocol_take(
+    pool: &ClmmPoolView<'_>,
+    flavor: ClmmFlavor,
+    extras: ClmmFlavorExtras,
+    direction: SwapDirection,
+    amount_in: U256,
+    post_tick: ComputePostTick,
+) -> Result<ClmmSwapQuote, ProtocolError> {
+    match flavor {
+        ClmmFlavor::UniV3Q96 => {
+            quote_clmm_with_fee_split(pool, direction, amount_in, ClmmFeeSplit::None, post_tick)
+        }
+        ClmmFlavor::AlgebraDynFee => {
+            let dir_fee = match direction {
+                SwapDirection::ZeroForOne => pool.fee_ppm,
+                SwapDirection::OneForZero => extras.fee_otz_ppm,
+            };
+            let view = ClmmPoolView {
+                fee_ppm: dir_fee,
+                ..*pool
+            };
+            quote_clmm_with_fee_split(&view, direction, amount_in, ClmmFeeSplit::None, post_tick)
+        }
+        ClmmFlavor::AmbientL => {
+            if amount_in.is_zero() {
+                return Err(ProtocolError::ZeroInputAmount);
+            }
+            if pool.fee_ppm >= 1_000_000 {
+                return Err(ProtocolError::InvalidParameters(
+                    "Ambient fee_ppm must be < 1_000_000",
+                ));
+            }
+            let total_liq = pool
+                .liquidity
+                .checked_add(extras.ambient_liq)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            if pool.ticks.is_empty() {
+                return quote_ambient_full_range(
+                    pool,
+                    total_liq,
+                    extras.protocol_take,
+                    direction,
+                    amount_in,
+                    post_tick,
+                );
+            }
+
+            let view = ClmmPoolView {
+                liquidity: total_liq,
+                ..*pool
+            };
+            let mut quote = quote_clmm_with_fee_split(
+                &view,
+                direction,
+                amount_in,
+                ClmmFeeSplit::Ambient(extras.protocol_take),
+                post_tick,
+            )?;
+            // Strip baseline `ambient_liq` back out so `post_state.liquidity` stores concentrated
+            // liquidity only (prevents double-counting on subsequent overlay swaps).
+            quote.post_state.liquidity = quote
+                .post_state
+                .liquidity
+                .saturating_sub(extras.ambient_liq);
+            quote.estimated_gas = AMBIENT_BASE_SWAP_GAS
+                .saturating_add(u64::from(quote.crossed_ticks).saturating_mul(CLMM_PER_TICK_GAS));
+            Ok(quote)
+        }
+        ClmmFlavor::EkuboQ128 => Err(ProtocolError::InvalidParameters(
+            "Ekubo quoting requires a native Q0.64 fee",
+        )),
     }
 }
 
@@ -759,7 +1607,175 @@ mod tests {
         Just, ProptestConfig, prop_assert, prop_assert_eq, prop_oneof, proptest,
     };
 
-    use super::{ClmmPoolView, SwapDirection, get_sqrt_ratio_at_tick, quote_clmm_exact_in};
+    use super::{
+        ClmmFeeSplit, ClmmPoolView, ComputePostTick, MAX_EKUBO_TICK, MAX_SQRT_RATIO, MAX_TICK,
+        MIN_EKUBO_TICK, MIN_SQRT_RATIO, MIN_TICK, SwapDirection, get_ekubo_sqrt_ratio_at_tick,
+        get_ekubo_tick_at_sqrt_ratio, get_ekubo_tick_at_sqrt_ratio_bounded, get_sqrt_ratio_at_tick,
+        get_tick_at_sqrt_ratio, quote_clmm_exact_in, quote_clmm_with_fee_split,
+        quote_ekubo_with_coverage,
+    };
+
+    fn ref_get_tick_at_sqrt_ratio(sqrt_price_x96: U256) -> i32 {
+        if sqrt_price_x96 == MAX_SQRT_RATIO {
+            return MAX_TICK;
+        }
+        let mut lo: i32 = MIN_TICK;
+        let mut hi: i32 = MAX_TICK;
+        while lo < hi {
+            let diff = hi.saturating_sub(lo);
+            let mid = lo.saturating_add(diff.saturating_add(1) / 2);
+            if get_sqrt_ratio_at_tick(mid).unwrap() <= sqrt_price_x96 {
+                lo = mid;
+            } else {
+                hi = mid.saturating_sub(1);
+            }
+        }
+        lo
+    }
+
+    #[test]
+    fn get_tick_at_sqrt_ratio_matches_binary_search_across_full_tick_range() {
+        let one = U256::from(1u64);
+        // Check dense band around 0, extreme boundaries, and a strided full-range sweep.
+        let mut ticks: Vec<i32> = Vec::new();
+        for t in MIN_TICK..=(MIN_TICK + 64) {
+            ticks.push(t);
+        }
+        for t in -512..=512 {
+            ticks.push(t);
+        }
+        for t in (MAX_TICK - 64)..=MAX_TICK {
+            ticks.push(t);
+        }
+        let mut t = MIN_TICK;
+        while t <= MAX_TICK {
+            ticks.push(t);
+            t = t.saturating_add(751);
+        }
+        for tick in ticks {
+            let ratio = get_sqrt_ratio_at_tick(tick).unwrap();
+            assert_eq!(
+                get_tick_at_sqrt_ratio(ratio).unwrap(),
+                tick,
+                "exact ratio mismatch at tick {tick}"
+            );
+            if tick > MIN_TICK {
+                let prev_ratio = ratio - one;
+                assert_eq!(
+                    get_tick_at_sqrt_ratio(prev_ratio).unwrap(),
+                    tick - 1,
+                    "ratio - 1 mismatch at tick {tick}"
+                );
+            }
+            if tick < MAX_TICK {
+                let next_ratio = get_sqrt_ratio_at_tick(tick + 1).unwrap();
+                let mid_ratio = ratio + ((next_ratio - ratio) >> 1usize);
+                assert_eq!(
+                    get_tick_at_sqrt_ratio(mid_ratio).unwrap(),
+                    ref_get_tick_at_sqrt_ratio(mid_ratio),
+                    "mid ratio mismatch at tick {tick}"
+                );
+            }
+        }
+        assert!(
+            get_tick_at_sqrt_ratio(MIN_SQRT_RATIO - one).is_err(),
+            "below MIN_SQRT_RATIO must fail"
+        );
+        assert!(
+            get_tick_at_sqrt_ratio(MAX_SQRT_RATIO + one).is_err(),
+            "above MAX_SQRT_RATIO must fail"
+        );
+    }
+
+    #[test]
+    fn compute_post_tick_skip_preserves_quote_fields_and_ekubo_bounded_handles_bad_hints() {
+        let input = U256::from(2_000_000_000_000_000u64);
+        for side in [SwapDirection::ZeroForOne, SwapDirection::OneForZero] {
+            let full = quote_clmm_with_fee_split(
+                &view(3_000),
+                side,
+                input,
+                ClmmFeeSplit::None,
+                ComputePostTick::Compute,
+            )
+            .unwrap();
+            let skipped = quote_clmm_with_fee_split(
+                &view(3_000),
+                side,
+                input,
+                ClmmFeeSplit::None,
+                ComputePostTick::Skip,
+            )
+            .unwrap();
+            assert_eq!(full.amount_in, skipped.amount_in);
+            assert_eq!(full.amount_out, skipped.amount_out);
+            assert_eq!(full.fee_paid, skipped.fee_paid);
+            assert_eq!(full.protocol_fee_paid, skipped.protocol_fee_paid);
+            assert_eq!(full.crossed_ticks, skipped.crossed_ticks);
+            assert_eq!(full.estimated_gas, skipped.estimated_gas);
+        }
+
+        // Ekubo bounded lookup must match unbounded even when hint is intentionally wrong.
+        for tick in [
+            MIN_EKUBO_TICK,
+            -1_000_000,
+            -1,
+            0,
+            1,
+            1_000_000,
+            MAX_EKUBO_TICK,
+        ] {
+            let ratio = get_ekubo_sqrt_ratio_at_tick(tick).unwrap();
+            let expected = get_ekubo_tick_at_sqrt_ratio(ratio).unwrap();
+            assert_eq!(
+                get_ekubo_tick_at_sqrt_ratio_bounded(
+                    ratio,
+                    tick.saturating_sub(10),
+                    tick.saturating_add(10)
+                )
+                .unwrap(),
+                expected
+            );
+            assert_eq!(
+                get_ekubo_tick_at_sqrt_ratio_bounded(ratio, 0, 100).unwrap(),
+                expected
+            );
+        }
+
+        let ekubo_ticks = [-1_000, 0, 1_000];
+        let ekubo_liq_net = [500_000_000_000_000_000i128, 0, -500_000_000_000_000_000];
+        let ekubo_view = ClmmPoolView {
+            sqrt_price_x96: get_ekubo_sqrt_ratio_at_tick(0).unwrap(),
+            tick: 0,
+            liquidity: LIQUIDITY,
+            fee_ppm: 0,
+            tick_spacing: 10,
+            ticks: &ekubo_ticks,
+            liquidity_net: &ekubo_liq_net,
+        };
+        let fee_q64 = (1u64 << 63) / 500;
+        let e_full = quote_ekubo_with_coverage(
+            &ekubo_view,
+            None,
+            fee_q64,
+            SwapDirection::ZeroForOne,
+            U256::from(100_000_000_000u64),
+            ComputePostTick::Compute,
+        )
+        .unwrap();
+        let e_skip = quote_ekubo_with_coverage(
+            &ekubo_view,
+            None,
+            fee_q64,
+            SwapDirection::ZeroForOne,
+            U256::from(100_000_000_000u64),
+            ComputePostTick::Skip,
+        )
+        .unwrap();
+        assert_eq!(e_full.amount_out, e_skip.amount_out);
+        assert_eq!(e_full.fee_paid, e_skip.fee_paid);
+        assert_eq!(e_full.crossed_ticks, e_skip.crossed_ticks);
+    }
 
     const LIQUIDITY: u128 = 1_000_000_000_000_000_000;
     const TICKS: [i32; 4] = [-200, -100, 100, 200];
@@ -787,28 +1803,40 @@ mod tests {
     /// input below this bound fills, and an input above `5.02e15` crosses a tick at a low fee.
     const FILLABLE_INPUT: u128 = 7_500_000_000_000_000;
 
-    /// The cap a capped row's replay fee resolves to quotes below the row's pinned fee. This is
-    /// the fee arithmetic only; which fee the router's replay reads is `math::mod`'s.
     #[test]
-    fn a_capped_fee_quotes_below_the_pinned_fee() {
+    fn live_clmm_fee_is_independent_of_slippage_bound() {
         let table = ClmmSoA {
             fee_ppm: vec![500],
             fee_cap_ppm: vec![10_000],
             ..ClmmSoA::default()
         };
-        let amount_in = U256::from(10u64).pow(U256::from(15u64));
-        let replay_fee = table.replay_fee_ppm(0).unwrap();
-        assert_eq!(replay_fee, 10_000);
-        let capped =
-            quote_clmm_exact_in(&view(replay_fee), SwapDirection::ZeroForOne, amount_in).unwrap();
-        let pinned = quote_clmm_exact_in(&view(500), SwapDirection::ZeroForOne, amount_in).unwrap();
-        assert!(
-            capped.amount_out < pinned.amount_out,
-            "the cap's floor sits below the pinned fee's: {} vs {}",
-            capped.amount_out,
-            pinned.amount_out
-        );
-        assert!(capped.fee_paid > pinned.fee_paid);
+        let input = U256::from(10u64).pow(U256::from(15u64));
+        let live = table.replay_fee_ppm(0).unwrap();
+        let bound = table.fee_caps().replay_fee_ppm(0).unwrap();
+        assert_eq!((live, bound), (500, 10_000));
+        let quote =
+            |fee| quote_clmm_exact_in(&view(fee), SwapDirection::ZeroForOne, input).unwrap();
+        assert!(quote(live).amount_out > quote(bound).amount_out);
+    }
+
+    #[test]
+    fn singleton_lp_and_protocol_fee_compose_before_quoting() {
+        let swap_ppm = super::composite_swap_fee_ppm(3_000, 1_000).unwrap();
+        assert_eq!(swap_ppm, 3_997);
+        let input = U256::from(1_000_000u32);
+        let q = quote_clmm_with_fee_split(
+            &view(swap_ppm),
+            SwapDirection::ZeroForOne,
+            input,
+            ClmmFeeSplit::Singleton {
+                protocol_ppm: 3_000,
+                swap_ppm,
+            },
+            ComputePostTick::Compute,
+        )
+        .unwrap();
+        assert_eq!(q.fee_paid, U256::from(3_997u32));
+        assert_eq!(q.protocol_fee_paid, U256::from(3_000u32));
     }
 
     #[test]

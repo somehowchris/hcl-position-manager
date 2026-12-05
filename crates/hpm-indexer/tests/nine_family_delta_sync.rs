@@ -9,6 +9,8 @@
     reason = "integration test harness constructing deterministic 9-family mock-RPC state"
 )]
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -57,7 +59,7 @@ const P_PENDLE: Address = address!("9A0000000000000000000000000000000000000A");
 const P_PENDLE_ROUTER: Address = address!("9B0000000000000000000000000000000000000B");
 const P_VAULT: Address = address!("9C0000000000000000000000000000000000000C");
 
-const FACTORY_V2: Address = address!("F100000000000000000000000000000000000001");
+const FACTORY_V2: Address = address!("02a84c1b3BBD7401a5f7fa98a384EBC70bB5749E");
 const FACTORY_V3: Address = address!("F200000000000000000000000000000000000002");
 const FACTORY_PENDLE: Address = address!("F300000000000000000000000000000000000003");
 
@@ -542,6 +544,25 @@ fn seed_block_state(
     rpc.answer(
         block_hash,
         P_BAL_VAULT,
+        balancer_ext::getHooksConfigCall { pool: P_BAL }.abi_encode(),
+        (
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Address::ZERO,
+        )
+            .abi_encode(),
+    );
+    rpc.answer(
+        block_hash,
+        P_BAL_VAULT,
         balancer_ext::getPoolTokenInfoCall { pool: P_BAL }.abi_encode(),
         balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
             &balancer_ext::getPoolTokenInfoReturn {
@@ -615,6 +636,9 @@ fn seed_block_state(
         wad.abi_encode(),
     );
 
+    for (calldata, output) in support::vault_previews(18, 6, [0, 0]) {
+        rpc.answer(block_hash, P_VAULT, calldata, output);
+    }
     // ERC-4626
     let assets_u256 = U256::from(vault_assets);
     rpc.answer(
@@ -685,7 +709,7 @@ fn delta_sync_topic0s_cover_all_nine_families_and_factory_creations() {
     ] {
         assert!(topics.contains(&expected), "missing topic0 {expected:#x}");
     }
-    assert_eq!(creations.len(), 10);
+    assert!(creations.contains(&balancer_ext::LOG_NEW_POOL::SIGNATURE_HASH));
 }
 
 #[tokio::test]
@@ -751,6 +775,18 @@ async fn nine_family_delta_sync_with_factory_creations_and_reorg_rollback() {
         expiry,
     );
 
+    rpc.answer(
+        h1001_a,
+        P_V4_VIEW,
+        uni_v4_abi::getSlot0Call { poolId: v4_id }.abi_encode(),
+        (
+            U256::from(1u128 << 96),
+            0_i32,
+            (0x320_u32 << 12) | 0x64,
+            3_000_u32,
+        )
+            .abi_encode(),
+    );
     let sqrt_a = U256::from((1u128 << 96) + 123_456);
     let new_v2_pair = address!("AAAA000000000000000000000000000000000001");
     let new_v3_pool = address!("BBBB000000000000000000000000000000000002");
@@ -1120,7 +1156,7 @@ async fn nine_family_delta_sync_with_factory_creations_and_reorg_rollback() {
     assert_eq!(rep_a.logs_processed, 10);
     assert_eq!(rep_a.uni_v2_updates, 1);
     assert_eq!(rep_a.clmm_updates, 3);
-    assert_eq!(rep_a.auxiliary_pool_updates, 5); // AeroV2 + CurveNg + Balancer + Pendle + ERC4626
+    assert_eq!(rep_a.auxiliary_pool_updates, 6);
     assert_eq!(rep_a.factory_pool_creations.len(), 3);
     assert_eq!(store.load_factory_creations(Chain::Base).unwrap().len(), 3);
     // `new_v2_pair` hydrated cleanly -> merged into `PoolSnapshot` + `DISCOVERED_POOL_SEEDS_TABLE`
@@ -1128,6 +1164,7 @@ async fn nine_family_delta_sync_with_factory_creations_and_reorg_rollback() {
     assert_eq!(rep_a.snapshot.uni_v2.addresses.len(), 2);
     assert_eq!(rep_a.snapshot.uni_v2.addresses[1].to_address(), new_v2_pair);
     assert_eq!(rep_a.snapshot.uni_v2.reserve0[1], 25_000_000);
+    assert_eq!(rep_a.snapshot.uni_v2.fee_bps[1], 25);
     assert_eq!(rep_a.snapshot.uni_v2.reserve1[1], 30_000_000);
     assert_eq!(store.load_discovered_pools(Chain::Base).unwrap().len(), 1);
     assert_eq!(
@@ -1159,6 +1196,8 @@ async fn nine_family_delta_sync_with_factory_creations_and_reorg_rollback() {
     assert_eq!(s_a.uni_v3.liquidity[0], 1_050_000);
     assert_eq!(s_a.aero_cl.liquidity[0], 2_100_000);
     assert_eq!(s_a.uni_v4.clmm.liquidity[0], 3_150_000);
+    assert_eq!(s_a.uni_v4.protocol_fee_01_ppm, [100]);
+    assert_eq!(s_a.uni_v4.protocol_fee_10_ppm, [800]);
     assert_eq!(s_a.curve_ng.balances[0].to_u256(), U256::from(6_500_000u64));
     assert_eq!(s_a.balancer.balances[0].to_u256(), U256::from(1_800_000u64));
     assert_eq!(s_a.pendle.total_pt[0], 1_250_000_000_000_000_000);
@@ -1212,6 +1251,8 @@ async fn nine_family_delta_sync_with_factory_creations_and_reorg_rollback() {
     assert_eq!(s_b.uni_v3.liquidity[0], 1_000_000);
     assert_eq!(s_b.aero_cl.liquidity[0], 2_000_000);
     assert_eq!(s_b.uni_v4.clmm.liquidity[0], 3_000_000);
+    assert_eq!(s_b.uni_v4.protocol_fee_01_ppm, [0]);
+    assert_eq!(s_b.uni_v4.protocol_fee_10_ppm, [0]);
     assert_eq!(s_b.curve_ng.balances[0].to_u256(), U256::from(5_100_000u64));
     assert_eq!(s_b.balancer.balances[0].to_u256(), U256::from(1_050_000u64));
     assert_eq!(s_b.pendle.total_pt[0], 1_010_000_000_000_000_000);

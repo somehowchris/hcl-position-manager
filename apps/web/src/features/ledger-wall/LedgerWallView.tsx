@@ -660,7 +660,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                     y={gapMap.yFor(RISK_THRESHOLDS.spreadCapBps) - 5}
                     textAnchor="start"
                     fill="var(--saffron-ink)"
-                    stroke="var(--sheet)"
+                    stroke="var(--paper)"
                     strokeWidth="4"
                     strokeLinejoin="round"
                     paintOrder="stroke"
@@ -743,7 +743,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                           y={o.ly}
                           textAnchor={o.anchor}
                           fill="var(--ink)"
-                          stroke="var(--sheet)"
+                          stroke="var(--paper)"
                           strokeWidth="4"
                           strokeLinejoin="round"
                           paintOrder="stroke"
@@ -1200,7 +1200,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                   </div>
                   <div role="gridcell" className="portfolio-ledger-risk text-end">
                     <span
-                      className={`inline-block rounded-full px-2.5 py-0.5 type-caption font-medium ${bandPillClass(row.riskBand)}`}
+                      className={`inline-block rounded px-2 py-0.5 type-caption font-medium ${bandPillClass(row.riskBand)}`}
                     >
                       {t(BAND_KEYS[row.riskBand])}
                     </span>

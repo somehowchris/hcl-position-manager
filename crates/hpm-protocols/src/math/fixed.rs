@@ -1,13 +1,18 @@
 //! Checked pure-integer fixed-point arithmetic (`WAD = 1e18`, `RAY = 1e27`, `Q96 = 2^96`),
 //! exact `hpm-kernel` 512-bit `mul_div`, and pure-integer `ln`/`exp`/`pow` (zero `f32`/`f64`).
 
-use alloy_primitives::{I256, U256};
+use alloy_primitives::{I256, Signed, U256, U512, Uint};
 use hpm_kernel::{KernelMathError, Rounding, checked_mul_div_u256};
 
 use crate::error::ProtocolError;
 
+/// Signed 512-bit two's-complement fixed-point integer (`alloy_primitives::Signed<512, 8>`).
+pub type I512 = Signed<512, 8>;
+
 /// `10^18` WAD fixed-point unit.
 pub const WAD: U256 = U256::from_limbs([1_000_000_000_000_000_000u64, 0, 0, 0]);
+/// `10^18` WAD fixed-point unit in `U512`.
+pub const WAD_U512: U512 = U512::from_limbs([1_000_000_000_000_000_000u64, 0, 0, 0, 0, 0, 0, 0]);
 /// `10^27` RAY fixed-point unit (Aave index precision: `0x033b2e3c9fd0803ce8000000`).
 pub const RAY: U256 = U256::from_limbs([0x9fd0_803c_e800_0000_u64, 0x033b_2e3c_u64, 0, 0]);
 /// Basis-point denominator (`10_000 = 100%`).
@@ -16,6 +21,10 @@ pub const BPS_DENOM: U256 = U256::from_limbs([10_000u64, 0, 0, 0]);
 pub const PPM_DENOM: U256 = U256::from_limbs([1_000_000u64, 0, 0, 0]);
 /// `2^96` Q64.96 fixed-point denominator (Uniswap v3 / v4 / Slipstream).
 pub const Q96: U256 = U256::from_limbs([0, 1u64 << 32, 0, 0]);
+/// `2^128` Q128.128 fixed-point denominator (Liquidity Book / Ekubo).
+pub const Q128: U256 = U256::from_limbs([0, 0, 1u64, 0]);
+/// `2^128` Q128.128 fixed-point denominator in `U512`.
+pub const Q128_U512: U512 = U512::from_limbs([0, 0, 1u64, 0, 0, 0, 0, 0]);
 
 /// Exact `10^27` RAY value (`1_000_000_000_000_000_000_000_000_000`).
 #[must_use]
@@ -41,6 +50,116 @@ const SQRT2_E24_U128: u128 = 1_414_213_562_373_095_048_801_689;
 const INV_SQRT2_E24_U128: u128 = 707_106_781_186_547_524_400_844;
 /// Maximum `|x|` in WAD permitted by [`exp_wad`] (`130 * 1e18`).
 const MAX_EXP_WAD_MAG: u128 = 130_000_000_000_000_000_000;
+const QUARTER_WAD: U256 = U256::from_limbs([250_000_000_000_000_000u64, 0, 0, 0]);
+const HALF_WAD: U256 = U256::from_limbs([500_000_000_000_000_000u64, 0, 0, 0]);
+const TWO_WAD: U256 = U256::from_limbs([2_000_000_000_000_000_000u64, 0, 0, 0]);
+const THREE_WAD: U256 = U256::from_limbs([3_000_000_000_000_000_000u64, 0, 0, 0]);
+const FOUR_WAD: U256 = U256::from_limbs([4_000_000_000_000_000_000u64, 0, 0, 0]);
+const POW_GUARD_DENOM: U256 = U256::from_limbs([1_000_000_000_000u64, 0, 0, 0]);
+
+/// Exact checked `(a * b) / 2^shift` over [`U256`] using a widening 512-bit product and right
+/// shift with zero division instructions.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Math`] on 256-bit overflow.
+#[inline]
+pub fn mul_shr_u256(
+    a: U256,
+    b: U256,
+    shift: u32,
+    rounding: Rounding,
+) -> Result<U256, ProtocolError> {
+    let shift_usize =
+        usize::try_from(shift).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    let prod: U512 = a.widening_mul(b);
+    if shift_usize >= 512 {
+        return Ok(if matches!(rounding, Rounding::Up) && !prod.is_zero() {
+            U256::ONE
+        } else {
+            U256::ZERO
+        });
+    }
+    let q = u512_to_u256(prod >> shift_usize)?;
+    if matches!(rounding, Rounding::Up) && prod.trailing_zeros() < shift_usize {
+        q.checked_add(U256::ONE)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+    } else {
+        Ok(q)
+    }
+}
+
+/// Exact checked `(a * b) / 2^shift` over [`U512`] using a fast 512-bit multiply with 1024-bit
+/// widening fallback and right shift (zero division instructions).
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Math`] on 512-bit overflow.
+#[inline]
+pub fn mul_shr_u512(
+    a: U512,
+    b: U512,
+    shift: u32,
+    rounding: Rounding,
+) -> Result<U512, ProtocolError> {
+    let shift_usize =
+        usize::try_from(shift).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    if let Some(prod) = a.checked_mul(b) {
+        if shift_usize >= 512 {
+            return Ok(if matches!(rounding, Rounding::Up) && !prod.is_zero() {
+                U512::ONE
+            } else {
+                U512::ZERO
+            });
+        }
+        let q = prod >> shift_usize;
+        return if matches!(rounding, Rounding::Up) && prod.trailing_zeros() < shift_usize {
+            q.checked_add(U512::ONE)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+        } else {
+            Ok(q)
+        };
+    }
+
+    let prod: Uint<1024, 16> = a.widening_mul(b);
+    if shift_usize >= 1024 {
+        return Ok(if matches!(rounding, Rounding::Up) && !prod.is_zero() {
+            U512::ONE
+        } else {
+            U512::ZERO
+        });
+    }
+    let shifted = prod >> shift_usize;
+    let limbs = shifted.as_limbs();
+    let [
+        l0,
+        l1,
+        l2,
+        l3,
+        l4,
+        l5,
+        l6,
+        l7,
+        l8,
+        l9,
+        l10,
+        l11,
+        l12,
+        l13,
+        l14,
+        l15,
+    ] = *limbs;
+    if (l8 | l9 | l10 | l11 | l12 | l13 | l14 | l15) != 0 {
+        return Err(ProtocolError::Math(KernelMathError::Overflow));
+    }
+    let q = U512::from_limbs([l0, l1, l2, l3, l4, l5, l6, l7]);
+    if matches!(rounding, Rounding::Up) && prod.trailing_zeros() < shift_usize {
+        q.checked_add(U512::ONE)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+    } else {
+        Ok(q)
+    }
+}
 
 /// Exact checked `a * b / d` over `U256` delegating directly to `hpm-kernel`.
 ///
@@ -152,6 +271,72 @@ pub fn isqrt_u256(n: U256) -> U256 {
     }
 }
 
+/// O(1) `bit_len()` range reduction promoting `x_wad` (`1e18`) into `(m, k)` where `m` is in
+/// `[inv_sqrt2, sqrt2]` at `1e24` precision and `x_wad * 1e6 ≈ m * 2^k`.
+fn reduce_ln_mantissa_e24(x_wad: U256) -> Result<(U256, i32), ProtocolError> {
+    let sqrt2 = U256::from(SQRT2_E24_U128);
+    let inv_sqrt2 = U256::from(INV_SQRT2_E24_U128);
+
+    // Promote x_wad (1e18) -> x_e24 (1e24) with O(1) bit_len() power-of-2 reduction if huge.
+    let mut k: i32 = 0;
+    let mut val = x_wad;
+    // Ensure val * 1e6 won't overflow U256 (threshold 2^220).
+    let val_bits = val.bit_len();
+    if val_bits > 220 {
+        let pre_shift = val_bits - 220;
+        val >>= pre_shift;
+        k = i32::try_from(pre_shift).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    }
+    let mut m = val
+        .checked_mul(U256::from(E24_TO_WAD_DIV))
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    // O(1) bit_len() range reduction of m into [inv_sqrt2, sqrt2] (sqrt2 has 81 bits, inv_sqrt2 80).
+    if m > sqrt2 {
+        let bits = m.bit_len();
+        if bits > 81 {
+            let shift = bits - 81;
+            let half = U256::ONE << (shift - 1);
+            m = m
+                .checked_add(half)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+                >> shift;
+            let delta_k =
+                i32::try_from(shift).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+            k = k
+                .checked_add(delta_k)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        }
+        if m > sqrt2 {
+            m = m
+                .checked_add(U256::ONE)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+                >> 1;
+            k = k
+                .checked_add(1)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        }
+    } else if m < inv_sqrt2 {
+        let bits = m.bit_len();
+        if bits < 80 {
+            let shift = 80 - bits;
+            m <<= shift;
+            let delta_k = i32::try_from(shift)
+                .map_err(|_| ProtocolError::Math(KernelMathError::Underflow))?;
+            k = k
+                .checked_sub(delta_k)
+                .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+        }
+        if m < inv_sqrt2 {
+            m <<= 1;
+            k = k
+                .checked_sub(1)
+                .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+        }
+    }
+    Ok((m, k))
+}
+
 /// Computes `ln(x / 1e18)` scaled by `10^24` using pure-integer range reduction into
 /// `[sqrt(0.5), sqrt(2)]` and the rapidly convergent odd hyperbolic series
 /// `2 * sum_{k=0}^{10} z^(2k+1) / (2k+1)` where `z = (m - 1) / (m + 1)`.
@@ -165,41 +350,7 @@ pub(crate) fn ln_wad_to_e24(x_wad: U256) -> Result<I256, ProtocolError> {
     }
 
     let s24 = scale_e24();
-    let sqrt2 = U256::from(SQRT2_E24_U128);
-    let inv_sqrt2 = U256::from(INV_SQRT2_E24_U128);
-
-    // Promote x_wad (1e18) -> x_e24 (1e24) with power-of-2 reduction first if x_wad is huge.
-    let mut k: i32 = 0;
-    let mut val = x_wad;
-    // Ensure val * 1e6 won't overflow U256 (threshold ~ 2^230).
-    let pre_shift_limit = U256::from(1u64).wrapping_shl(220);
-    while val >= pre_shift_limit {
-        val >>= 1;
-        k = k
-            .checked_add(1)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    }
-    let mut m = val
-        .checked_mul(U256::from(E24_TO_WAD_DIV))
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-
-    // Range reduce m into [inv_sqrt2, sqrt2].
-    while m > sqrt2 {
-        // Divide by 2 with rounding to nearest to keep 24-digit precision.
-        m = m
-            .checked_add(U256::from(1u64))
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
-            >> 1;
-        k = k
-            .checked_add(1)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    }
-    while m < inv_sqrt2 {
-        m <<= 1;
-        k = k
-            .checked_sub(1)
-            .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-    }
+    let (m, k) = reduce_ln_mantissa_e24(x_wad)?;
 
     // Compute |z| = |m - 1| / (m + 1) in 1e24 precision.
     let z_neg = m < s24;
@@ -222,6 +373,9 @@ pub(crate) fn ln_wad_to_e24(x_wad: U256) -> Result<I256, ProtocolError> {
     let mut denom_odd: u64 = 3;
     while denom_odd <= 23 {
         term = mul_div_down(term, z2, s24)?;
+        if term.is_zero() {
+            break;
+        }
         let contrib = term
             .checked_div(U256::from(denom_odd))
             .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
@@ -332,26 +486,29 @@ pub(crate) fn exp_e24_to_wad(x_e24: I256, rounding: Rounding) -> Result<U256, Pr
         .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
     let mut term = s24_i;
     let mut sum = s24_i;
-    let mut n: u64 = 1;
-    while n <= 24 {
-        let n_i = I256::try_from(n).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
-        let denom = s24_i
-            .checked_mul(n_i)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        term = term
-            .checked_mul(r)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
-            .checked_div(denom)
-            .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
-        sum = sum
-            .checked_add(term)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        if term.is_zero() {
-            break;
+    if !r.is_zero() {
+        let mut n: u64 = 1;
+        while n <= 24 {
+            let n_i =
+                I256::try_from(n).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+            let denom = s24_i
+                .checked_mul(n_i)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            term = term
+                .checked_mul(r)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+                .checked_div(denom)
+                .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
+            if term.is_zero() {
+                break;
+            }
+            sum = sum
+                .checked_add(term)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            n = n
+                .checked_add(1)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
         }
-        n = n
-            .checked_add(1)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
     }
 
     if sum.is_negative() {
@@ -423,11 +580,32 @@ pub fn pow_wad_up(base: U256, exp: U256) -> Result<U256, ProtocolError> {
     if exp == WAD {
         return Ok(base);
     }
-    let two_wad = WAD
-        .checked_mul(U256::from(2u64))
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    if exp == two_wad {
+    if exp == TWO_WAD {
         return mul_wad_up(base, base);
+    }
+    if exp == THREE_WAD {
+        let sq = mul_wad_up(base, base)?;
+        return mul_wad_up(sq, base);
+    }
+    if exp == FOUR_WAD {
+        let sq = mul_wad_up(base, base)?;
+        return mul_wad_up(sq, sq);
+    }
+    if exp == HALF_WAD {
+        let scaled = u256_to_u512(base)
+            .checked_mul(WAD_U512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        return u512_to_u256(isqrt_u512_ceil(scaled));
+    }
+    if exp == QUARTER_WAD {
+        let scaled = u256_to_u512(base)
+            .checked_mul(WAD_U512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let s1 = isqrt_u512_ceil(scaled);
+        let scaled2 = s1
+            .checked_mul(WAD_U512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        return u512_to_u256(isqrt_u512_ceil(scaled2));
     }
 
     let ln_b_e24 = ln_wad_to_e24(base)?;
@@ -435,8 +613,7 @@ pub fn pow_wad_up(base: U256, exp: U256) -> Result<U256, ProtocolError> {
     let raw = exp_e24_to_wad(prod_e24, Rounding::Up)?;
     // Add a 1e-12 relative guard margin (at least 2 wei) matching Balancer's `powUp` safety envelope
     // so truncation inside ln/exp can NEVER under-estimate `powUp`.
-    let margin =
-        mul_div_up(raw, U256::from(1u64), U256::from(1_000_000_000_000u64))?.max(U256::from(2u64));
+    let margin = div_ceil_u256(raw, POW_GUARD_DENOM)?.max(U256::from(2u64));
     raw.checked_add(margin)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))
 }
@@ -456,18 +633,38 @@ pub fn pow_wad_down(base: U256, exp: U256) -> Result<U256, ProtocolError> {
     if exp == WAD {
         return Ok(base);
     }
-    let two_wad = WAD
-        .checked_mul(U256::from(2u64))
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    if exp == two_wad {
+    if exp == TWO_WAD {
         return mul_wad_down(base, base);
+    }
+    if exp == THREE_WAD {
+        let sq = mul_wad_down(base, base)?;
+        return mul_wad_down(sq, base);
+    }
+    if exp == FOUR_WAD {
+        let sq = mul_wad_down(base, base)?;
+        return mul_wad_down(sq, sq);
+    }
+    if exp == HALF_WAD {
+        let scaled = u256_to_u512(base)
+            .checked_mul(WAD_U512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        return u512_to_u256(isqrt_u512(scaled));
+    }
+    if exp == QUARTER_WAD {
+        let scaled = u256_to_u512(base)
+            .checked_mul(WAD_U512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let s1 = isqrt_u512(scaled);
+        let scaled2 = s1
+            .checked_mul(WAD_U512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        return u512_to_u256(isqrt_u512(scaled2));
     }
 
     let ln_b_e24 = ln_wad_to_e24(base)?;
     let prod_e24 = mul_i256_by_u256_div_wad(ln_b_e24, exp, Rounding::Down)?;
     let raw = exp_e24_to_wad(prod_e24, Rounding::Down)?;
-    let margin =
-        mul_div_up(raw, U256::from(1u64), U256::from(1_000_000_000_000u64))?.max(U256::from(2u64));
+    let margin = div_ceil_u256(raw, POW_GUARD_DENOM)?.max(U256::from(2u64));
     Ok(raw.saturating_sub(margin))
 }
 
@@ -503,4 +700,303 @@ fn mul_i256_by_u256_div_wad(
     };
     let scaled = mul_div(mag, unsigned, WAD, mag_rounding)?;
     signed_from_u256(scaled, sign)
+}
+
+/// Widens a [`U256`] into a [`U512`] without loss or `as` casts.
+#[inline]
+#[must_use]
+pub const fn u256_to_u512(val: U256) -> U512 {
+    let [l0, l1, l2, l3] = *val.as_limbs();
+    U512::from_limbs([l0, l1, l2, l3, 0, 0, 0, 0])
+}
+
+/// Narrows a [`U512`] into a [`U256`], failing closed with [`KernelMathError::Overflow`] if any
+/// upper limb (`4..8`) is non-zero.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Math`] with [`KernelMathError::Overflow`] if `val > U256::MAX`.
+#[inline]
+pub const fn u512_to_u256(val: U512) -> Result<U256, ProtocolError> {
+    let [l0, l1, l2, l3, l4, l5, l6, l7] = *val.as_limbs();
+    if (l4 | l5 | l6 | l7) != 0 {
+        return Err(ProtocolError::Math(KernelMathError::Overflow));
+    }
+    Ok(U256::from_limbs([l0, l1, l2, l3]))
+}
+
+/// Widens an [`I256`] into an [`I512`] preserving two's-complement sign.
+#[inline]
+#[must_use]
+pub fn i256_to_i512(val: I256) -> I512 {
+    let mag = u256_to_u512(val.unsigned_abs());
+    let pos = I512::from_raw(mag);
+    if val.is_negative() {
+        pos.wrapping_neg()
+    } else {
+        pos
+    }
+}
+
+/// Checked ceiling division `ceil(a / b)` over [`U256`].
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Math`] on division by zero or overflow.
+#[inline]
+pub fn div_ceil_u256(a: U256, b: U256) -> Result<U256, ProtocolError> {
+    if b.is_zero() {
+        return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
+    }
+    let (q, r) = a.div_rem(b);
+    if r.is_zero() {
+        Ok(q)
+    } else {
+        q.checked_add(U256::from(1u64))
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+    }
+}
+
+/// Checked ceiling division `ceil(a / b)` over [`U512`].
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Math`] on division by zero or overflow.
+#[inline]
+pub fn div_ceil_u512(a: U512, b: U512) -> Result<U512, ProtocolError> {
+    if b.is_zero() {
+        return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
+    }
+    let (q, r) = a.div_rem(b);
+    if r.is_zero() {
+        Ok(q)
+    } else {
+        q.checked_add(U512::from(1u64))
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+    }
+}
+
+/// Checked `a * b / d` over [`U512`] with directed [`Rounding`].
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Math`] on division by zero or 512-bit overflow.
+#[inline]
+pub fn mul_div_u512(a: U512, b: U512, d: U512, rounding: Rounding) -> Result<U512, ProtocolError> {
+    if d.is_zero() {
+        return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
+    }
+    let prod = a
+        .checked_mul(b)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    match rounding {
+        Rounding::Down => prod
+            .checked_div(d)
+            .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero)),
+        Rounding::Up => div_ceil_u512(prod, d),
+    }
+}
+
+/// Exact integer `floor(sqrt(n))` via Newton-Raphson over [`U512`].
+#[must_use]
+pub fn isqrt_u512(n: U512) -> U512 {
+    if n <= U512::from(1u64) {
+        return n;
+    }
+    let bits = n.bit_len();
+    let shift = bits.saturating_add(1) / 2;
+    let mut x = U512::from(1u64).wrapping_shl(shift);
+    loop {
+        let q = n.checked_div(x).unwrap_or(U512::ZERO);
+        let next = x.saturating_add(q) >> 1;
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}
+
+/// Exact integer `ceil(sqrt(n))` over [`U512`].
+#[must_use]
+pub fn isqrt_u512_ceil(n: U512) -> U512 {
+    let root = isqrt_u512(n);
+    if root.saturating_mul(root) < n {
+        root.saturating_add(U512::from(1u64))
+    } else {
+        root
+    }
+}
+
+/// Exact integer `floor(cbrt(n))` via Newton-Raphson over [`U512`].
+#[must_use]
+pub fn icbrt_u512(n: U512) -> U512 {
+    if n <= U512::from(1u64) {
+        return n;
+    }
+    let bits = n.bit_len();
+    let shift = bits.saturating_add(2) / 3;
+    let mut x = U512::from(1u64).wrapping_shl(shift);
+    let two = U512::from(2u64);
+    let three = U512::from(3u64);
+    loop {
+        let x2 = x.saturating_mul(x);
+        if x2.is_zero() {
+            return U512::from(1u64);
+        }
+        let q = n.checked_div(x2).unwrap_or(U512::ZERO);
+        let next = two
+            .saturating_mul(x)
+            .saturating_add(q)
+            .checked_div(three)
+            .unwrap_or(U512::ZERO);
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{U256, U512};
+    use hpm_kernel::Rounding;
+    use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
+
+    use super::{
+        FOUR_WAD, HALF_WAD, QUARTER_WAD, THREE_WAD, TWO_WAD, WAD, div_ceil_u256, div_ceil_u512,
+        exp_wad, ln_wad, mul_div, mul_div_u512, mul_shr_u256, mul_shr_u512, pow_wad_down,
+        pow_wad_up,
+    };
+
+    #[test]
+    fn mul_shr_and_div_ceil_edge_cases() {
+        assert_eq!(
+            mul_shr_u256(U256::MAX, U256::from(2u64), 1, Rounding::Down).unwrap(),
+            U256::MAX
+        );
+        assert!(
+            mul_shr_u256(U256::MAX, U256::from(3u64), 1, Rounding::Up).is_err(),
+            "overflow on U256::MAX * 3 / 2"
+        );
+        assert_eq!(
+            mul_shr_u256(U256::from(1u64), U256::from(1u64), 512, Rounding::Down).unwrap(),
+            U256::ZERO
+        );
+        assert_eq!(
+            mul_shr_u256(U256::from(1u64), U256::from(1u64), 512, Rounding::Up).unwrap(),
+            U256::ONE
+        );
+        // 1024-bit widening fallback in mul_shr_u512 avoids spurious intermediate U512 overflow.
+        assert_eq!(
+            mul_shr_u512(U512::MAX, U512::from(2u64), 1, Rounding::Down).unwrap(),
+            U512::MAX
+        );
+        assert_eq!(
+            mul_shr_u512(U512::from(3u64), U512::from(5u64), 2, Rounding::Up).unwrap(),
+            U512::from(4u64)
+        );
+        assert!(div_ceil_u256(U256::ONE, U256::ZERO).is_err(), "div by zero");
+        assert!(div_ceil_u512(U512::ONE, U512::ZERO).is_err(), "div by zero");
+    }
+
+    #[test]
+    fn pow_wad_fast_paths_are_strictly_conservative_and_tight() {
+        let bases = [
+            U256::from(1u64),
+            WAD / U256::from(10u64),
+            WAD / U256::from(2u64),
+            U256::from(900_000_000_000_000_000u64),
+            WAD,
+            U256::from(1_500_000_000_000_000_000u64),
+            U256::from(10u64) * WAD,
+        ];
+        let exps = [QUARTER_WAD, HALF_WAD, WAD, TWO_WAD, THREE_WAD, FOUR_WAD];
+        for base in bases {
+            for exp in exps {
+                let lo = pow_wad_down(base, exp).unwrap();
+                let hi = pow_wad_up(base, exp).unwrap();
+                assert!(
+                    lo <= hi,
+                    "pow_wad_down({base}, {exp}) = {lo} > pow_wad_up = {hi}"
+                );
+            }
+        }
+        // Check exact square root identity: (sqrt(b))^2 brackets b.
+        let b = U256::from(750_000_000_000_000_000u64);
+        let s_lo = pow_wad_down(b, HALF_WAD).unwrap();
+        let s_hi = pow_wad_up(b, HALF_WAD).unwrap();
+        assert!(
+            s_hi - s_lo <= U256::ONE,
+            "sqrt fast path should bracket within 1 wei: {s_lo}..={s_hi}"
+        );
+        assert!(
+            super::mul_wad_down(s_lo, s_lo).unwrap() <= b,
+            "s_lo^2 must be <= b"
+        );
+        assert!(
+            super::mul_wad_up(s_hi, s_hi).unwrap() >= b,
+            "s_hi^2 must be >= b"
+        );
+        // Huge x_wad > 2^220 exercises pre-shift in ln_wad.
+        let huge = U256::ONE << 230usize;
+        let ln_huge = ln_wad(huge).unwrap();
+        assert!(ln_huge.is_positive(), "ln(2^230 / 1e18) must be positive");
+        // exp(ln(x)) roundtrip accuracy across range.
+        for x in [
+            WAD / U256::from(1000u64),
+            WAD / U256::from(2u64),
+            U256::from(100u64) * WAD,
+        ] {
+            let round = exp_wad(ln_wad(x).unwrap(), Rounding::Down).unwrap();
+            assert!(
+                round.abs_diff(x) <= x / U256::from(1_000_000_000_000u64) + U256::from(10u64),
+                "exp(ln({x})) drifted too far: {round}"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn mul_shr_u256_matches_mul_div_for_all_power_of_two_shifts(
+            a in 0u128..u128::MAX,
+            b in 0u128..u128::MAX,
+            shift in 0u32..255u32,
+        ) {
+            let a_u = U256::from(a);
+            let b_u = U256::from(b);
+            let denom = U256::ONE << usize::try_from(shift).unwrap();
+            for rounding in [Rounding::Down, Rounding::Up] {
+                prop_assert_eq!(
+                    mul_shr_u256(a_u, b_u, shift, rounding).ok(),
+                    mul_div(a_u, b_u, denom, rounding).ok()
+                );
+            }
+        }
+
+        #[test]
+        fn mul_shr_u512_matches_mul_div_u512(
+            a in 0u128..u128::MAX,
+            b in 0u128..u128::MAX,
+            shift in 0u32..256u32,
+        ) {
+            let a_512 = U512::from(a);
+            let b_512 = U512::from(b);
+            let denom = U512::ONE << usize::try_from(shift).unwrap();
+            for rounding in [Rounding::Down, Rounding::Up] {
+                prop_assert_eq!(
+                    mul_shr_u512(a_512, b_512, shift, rounding).unwrap(),
+                    mul_div_u512(a_512, b_512, denom, rounding).unwrap()
+                );
+            }
+        }
+
+        #[test]
+        fn div_ceil_matches_quotient_plus_remainder(a in 0u128..u128::MAX, b in 1u128..u128::MAX) {
+            let expected = a / b + u128::from(!a.is_multiple_of(b));
+            prop_assert_eq!(div_ceil_u256(U256::from(a), U256::from(b)).unwrap(), U256::from(expected));
+            prop_assert_eq!(div_ceil_u512(U512::from(a), U512::from(b)).unwrap(), U512::from(expected));
+        }
+    }
 }

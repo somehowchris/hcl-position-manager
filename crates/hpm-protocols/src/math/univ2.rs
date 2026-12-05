@@ -3,8 +3,10 @@
 
 use alloy_primitives::U256;
 use hpm_kernel::KernelMathError;
+use hpm_pool_state::UniV2Flavor;
 
 use crate::error::ProtocolError;
+use crate::math::clmm::SwapDirection;
 use crate::math::fixed::{BPS_DENOM, PPM_DENOM, mul_div_down, mul_div_up};
 
 /// Estimated gas for a single constant-product AMM swap leg.
@@ -142,4 +144,68 @@ pub fn apply_exact_in_bps(
     *reserve_in = quote.new_reserve_in;
     *reserve_out = quote.new_reserve_out;
     Ok(quote)
+}
+
+/// Applies a signed Fraxswap TWAMM virtual-order reserve offset to a raw reserve before quoting.
+///
+/// Fails closed with [`ProtocolError::InsufficientLiquidity`] if a negative offset would reduce
+/// the effective reserve to zero or below.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::InsufficientLiquidity`] or [`ProtocolError::Math`].
+pub fn apply_twamm_virtual_offset(reserve: U256, offset: i128) -> Result<U256, ProtocolError> {
+    if offset >= 0 {
+        let add = U256::from(offset.unsigned_abs());
+        reserve
+            .checked_add(add)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+    } else {
+        let sub = U256::from(offset.unsigned_abs());
+        if sub >= reserve {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Fraxswap TWAMM virtual offset drains effective reserve",
+            });
+        }
+        reserve
+            .checked_sub(sub)
+            .ok_or(ProtocolError::Math(KernelMathError::Underflow))
+    }
+}
+
+/// Quotes an exact-input `UniV2` swap honoring directional asymmetric fees (`fee_ppm_01` /
+/// `fee_ppm_10`, e.g., Camelot v2) and optional Fraxswap TWAMM virtual-order reserve pre-step.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::ZeroInputAmount`], [`ProtocolError::InsufficientLiquidity`],
+/// [`ProtocolError::InvalidParameters`], or [`ProtocolError::Math`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "complete UniV2 flavor + asymmetric fee + TWAMM virtual offset swap parameters"
+)]
+pub fn quote_univ2_with_flavor(
+    reserve0: U256,
+    reserve1: U256,
+    direction: SwapDirection,
+    amount_in: U256,
+    fee_ppm_01: u32,
+    fee_ppm_10: u32,
+    flavor: UniV2Flavor,
+    twamm_offset0: i128,
+    twamm_offset1: i128,
+) -> Result<ConstantProductQuote, ProtocolError> {
+    let (eff_r0, eff_r1) = match flavor {
+        UniV2Flavor::FraxswapTwamm => (
+            apply_twamm_virtual_offset(reserve0, twamm_offset0)?,
+            apply_twamm_virtual_offset(reserve1, twamm_offset1)?,
+        ),
+        UniV2Flavor::Standard | UniV2Flavor::AsymmetricFee => (reserve0, reserve1),
+    };
+    let (res_in, res_out, fee_ppm) = match direction {
+        SwapDirection::ZeroForOne => (eff_r0, eff_r1, fee_ppm_01),
+        SwapDirection::OneForZero => (eff_r1, eff_r0, fee_ppm_10),
+    };
+    quote_exact_in_ppm(res_in, res_out, amount_in, fee_ppm)
 }

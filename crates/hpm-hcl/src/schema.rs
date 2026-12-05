@@ -10,12 +10,33 @@ use hpm_domain::{
 
 use crate::ast::{ActionKind, AstArena, BlockKind, BlockNode, ExprKind};
 
+/// Zero-allocation block descriptor formatted only inside the cold `E1002` diagnostic branch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BlockLabel<'a> {
+    /// Plain block description such as `"health block"`, `"facet block"`, or `"interface"`.
+    Plain(&'a str),
+    /// Named block formatted as `{kind} "{name}"`.
+    Named { kind: &'a str, name: &'a str },
+    /// Backtick-quoted named block formatted as `` `{kind} "{name}"` ``.
+    BacktickNamed { kind: &'a str, name: &'a str },
+}
+
+impl core::fmt::Display for BlockLabel<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::Plain(label) => f.write_str(label),
+            Self::Named { kind, name } => write!(f, "{kind} \"{name}\""),
+            Self::BacktickNamed { kind, name } => write!(f, "`{kind} \"{name}\"`"),
+        }
+    }
+}
+
 /// Checks that every attribute key on `block` belongs to `allowed`, emitting `E1002` for each
 /// unrecognized attribute without aborting compilation.
 pub(crate) fn check_allowed_attributes(
     arena: &AstArena,
     block: &BlockNode,
-    block_label: &str,
+    block_label: BlockLabel<'_>,
     allowed: &[&str],
     diagnostics: &mut DiagnosticEnvelope,
 ) {
@@ -162,6 +183,7 @@ const POSITION_ATTRS: &[&str] = &[
     "receipt_standard",
     "receipt_asset",
     "pool_address",
+    "pool_id",
     "yield_sources",
     "incentives",
     "market",
@@ -769,6 +791,7 @@ const SWAP_ATTRS: &[&str] = &[
     "asset_out",
     "amount_in",
     "amount_out",
+    "min_amount_out",
     "router",
     "max_slippage_bps",
     "max_hops",

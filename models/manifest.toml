@@ -1,0 +1,40 @@
+# HPM ONNX Sentinel Model Manifest (SPEC-14 §4.3 / ADR-030)
+# All model artifacts, golden vectors, and calibration corpora are SHA-256 pinned.
+# Any mismatch at sidecar startup fails closed with E9121 (SentinelOnnxManifestMismatch).
+schema_version = "1.0.0"
+
+[[models]]
+model_id = "hpm-sentinel-tier-a-v1"
+tier = "tier_a"
+onnx_path = "models/fixtures/tier_a_sentinel_v1.onnx"
+onnx_sha256 = "52e06862c79c787e60f1c0e1bedaab09e486dcc5c36382dcd38bca1668f4b817"
+opset = 21
+quantization = "int8_qdq_static"
+input_shapes = { calldata_tokens = [1, 1024], target_code_tokens = [1, 2048], tier_a_meta = [1, 32] }
+class_labels = ["benign", "flashloan_drain", "oracle_manipulation", "reentrancy_exploit", "proxy_upgrade_rug", "governance_hijack", "approval_drain", "toxic_sandwich"]
+temperature_q16 = 65536
+calibration_corpus_path = "models/fixtures/calibration_corpus.json"
+calibration_corpus_sha256 = "03860da65c81e1ded878dc51d00820a35c9ebe6444bddb096006d0344bd85d12"
+golden_vectors_path = "models/fixtures/golden_vectors.json"
+golden_vectors_sha256 = "31901d132c2a15269237547b563a2938ae4bc27b804faabd0718fa16354c932d"
+max_fpr_bps = 5
+max_fp32_drift_bps = 15
+rollout_mode = "shadow"
+
+[[models]]
+model_id = "hpm-sentinel-tier-b-v1"
+tier = "tier_b"
+onnx_path = "models/fixtures/tier_b_sentinel_v1.onnx"
+onnx_sha256 = "d2c268f8f51dfca871244a55be4bccdc587d0e912be6e9c644a926c79f6176b9"
+opset = 21
+quantization = "int8_qdq_static"
+input_shapes = { frame_calldata_tokens = [1, 32, 256], frame_meta = [1, 32, 16], state_diff_features = [1, 64] }
+class_labels = ["benign", "flashloan_drain", "oracle_manipulation", "reentrancy_exploit", "proxy_upgrade_rug", "governance_hijack", "approval_drain", "toxic_sandwich"]
+temperature_q16 = 65536
+calibration_corpus_path = "models/fixtures/calibration_corpus.json"
+calibration_corpus_sha256 = "03860da65c81e1ded878dc51d00820a35c9ebe6444bddb096006d0344bd85d12"
+golden_vectors_path = "models/fixtures/golden_vectors.json"
+golden_vectors_sha256 = "31901d132c2a15269237547b563a2938ae4bc27b804faabd0718fa16354c932d"
+max_fpr_bps = 5
+max_fp32_drift_bps = 15
+rollout_mode = "shadow"

@@ -1,0 +1,98 @@
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "hpm-op-reth"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Isolated Optimism Mainnet op-reth Execution Extension host installing hpm-indexer, hpm-sentinel, and 200ms Flashblocks WS client (SPEC-14, SPEC-15, ADR-030)"
+
+[dependencies]
+# === HPM First-Party Core & ExEx Engines (Zero Custody / Zero hpm-exec) ===
+hpm-domain = { path = "../../crates/hpm-domain" }
+hpm-exex-core = { path = "../../crates/hpm-exex-core" }
+hpm-exex-indexer = { path = "../../crates/hpm-exex-indexer" }
+hpm-exex-sentinel = { path = "../../crates/hpm-exex-sentinel" }
+hpm-pool-state = { path = "../../crates/hpm-pool-state" }
+hpm-sim = { path = "../../crates/hpm-sim" }
+
+# === Pinned Upstream ethereum-optimism/optimism op-reth/v2.10.0 (alloy-* =2.5.0 & revm =43.0.3) ===
+op-alloy-consensus = { git = "https://github.com/ethereum-optimism/optimism", tag = "op-reth/v2.10.0", default-features = false, features = ["std"] }
+reth-optimism-chainspec = { git = "https://github.com/ethereum-optimism/optimism", tag = "op-reth/v2.10.0" }
+reth-optimism-cli = { git = "https://github.com/ethereum-optimism/optimism", tag = "op-reth/v2.10.0" }
+reth-optimism-node = { git = "https://github.com/ethereum-optimism/optimism", tag = "op-reth/v2.10.0" }
+reth-optimism-primitives = { git = "https://github.com/ethereum-optimism/optimism", tag = "op-reth/v2.10.0", features = ["serde"] }
+
+# === Matching Optimism Reth Base Crates (ethereum-optimism/reth op-v2.7.0-2) ===
+reth-cli-util = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2" }
+reth-db = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2", default-features = false, features = ["mdbx"] }
+reth-execution-types = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2" }
+reth-exex = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2" }
+reth-exex-types = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2" }
+reth-node-api = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2" }
+reth-node-builder = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2" }
+reth-primitives-traits = { version = "0.8.2", default-features = false }
+reth-provider = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2" }
+reth-storage-errors = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2" }
+
+# === Shared Alloy / REVM / Flashblocks WS / Async Runtime ===
+alloy-consensus = { version = "=2.5.0", default-features = false, features = ["std"] }
+alloy-eips = { version = "=2.5.0", default-features = false, features = ["std"] }
+alloy-primitives = { version = "1.7.3", default-features = false, features = ["std", "serde"] }
+revm = { version = "=43.0.3", default-features = false, features = ["std"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+eyre = "0.6"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smallvec = "1.15"
+thiserror = "2.0"
+tokio = { version = "1.48", default-features = false, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.28.0", default-features = false, features = ["connect", "handshake", "stream", "rustls-tls-native-roots"] }
+tracing = "0.1"
+url = "2.5"
+
+[dev-dependencies]
+k256 = { version = "0.13.4", default-features = false, features = ["ecdsa", "sha256"] }
+reth-provider = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2", features = ["test-utils"] }
+tempfile = "3.20"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"
+dbg_macro = "deny"
+wildcard_imports = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.maxperf]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+incremental = false

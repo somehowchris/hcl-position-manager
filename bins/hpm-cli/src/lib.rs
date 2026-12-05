@@ -233,7 +233,7 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
             .await
         }
         Command::Plan(ref args) => {
-            commands::plan::run(
+            Box::pin(commands::plan::run(
                 args,
                 workspace_root.as_deref(),
                 &data_dir,
@@ -241,7 +241,7 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
                 &base_currency,
                 cli.format,
                 style,
-            )
+            ))
             .await
         }
         Command::Simulate(ref args) => {
@@ -275,7 +275,7 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
                 global_format: cli.format,
                 style,
             };
-            commands::execute::run(args, ctx).await
+            Box::pin(commands::execute::run(args, ctx)).await
         }
         Command::Status(ref args) => commands::status::run(args, &data_dir, cli.format, style),
         Command::Serve(ref args) => {
@@ -326,7 +326,7 @@ pub async fn run_cli() -> ExitCode {
         }
     };
 
-    match dispatch(cli).await {
+    match Box::pin(dispatch(cli)).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = write_stderr_line(&format!("error [exit {}]: {err}", err.exit_code_u8()));

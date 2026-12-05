@@ -35,7 +35,6 @@ use std::sync::Arc;
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, sol};
-use base_common_evm::BaseUpgrade;
 use hpm_domain::{
     AssetId, BorrowAuthority, Bps, Chain, ExecutionTarget, HealthBand, MandateMode,
     MetamorphicPolicy, PlanId, ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate,
@@ -47,8 +46,8 @@ use hpm_fork_proofs::{
 };
 use hpm_rpc::{DEFAULT_ERPC_BASE_URL, ErpcClient, ErpcConfig, RpcError, SnapshotHeader};
 use hpm_sim::{
-    BaseL1FeeConfig, ChainSimulator, ErpcForkDb, PostConditionEnforcement, RegistryEnforcement,
-    SimBackendDb, SimulationBlockMode, SimulationRequest, Simulator,
+    BaseL1FeeConfig, BaseUpgradeId, ChainSimulator, ErpcForkDb, PostConditionEnforcement,
+    RegistryEnforcement, SimBackendDb, SimulationBlockMode, SimulationRequest, Simulator,
 };
 use url::Url;
 
@@ -340,7 +339,7 @@ async fn b20_reads_in_hpm_sim_equal_eth_call_at_the_pinned_block() {
     )
     .expect("hpm-sim supports the pinned block");
     assert!(
-        matches!(&rules, ChainSimulator::BaseMainnet(ctx) if ctx.spec_id.upgrade() == BaseUpgrade::Denim),
+        matches!(&rules, ChainSimulator::BaseMainnet(ctx) if ctx.upgrade == BaseUpgradeId::Denim),
         "block {PIN_BLOCK} runs under Denim rules in hpm-sim"
     );
 

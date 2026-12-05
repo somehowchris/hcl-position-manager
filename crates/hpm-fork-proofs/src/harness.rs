@@ -31,7 +31,6 @@ use alloy_eips::{BlockId, BlockNumberOrTag, RpcBlockHash};
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256, address, keccak256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionReceipt, TransactionRequest};
 use alloy_sol_types::SolCall;
-use base_common_evm::L1BlockInfo;
 use hpm_domain::{
     AssetId, BorrowAuthority, Bps, Chain, ExecutionTarget, HealthBand, MandateMode,
     MetamorphicPolicy, ProtocolId, RawCalldataPolicy, RiskMandate,
@@ -56,9 +55,9 @@ use hpm_runtime::{
     LowerAndSimulateRequest, RuntimeConfig, SimulationContextInput,
 };
 use hpm_sim::{
-    AssetBasePrice, BASE_L1_BLOCK_PREDEPLOY, BaseL1FeeConfig, BaseSimContext, EnvelopeFeeInput,
-    PostConditionEnforcement, RegistryEnforcement, SimulationBlockMode, TrackedBalanceQuery,
-    encode_placeholder_eip1559_envelope,
+    AssetBasePrice, BASE_L1_BLOCK_PREDEPLOY, BaseL1BlockInfo, BaseL1FeeConfig, BaseSimContext,
+    EnvelopeFeeInput, PostConditionEnforcement, RegistryEnforcement, SimulationBlockMode,
+    TrackedBalanceQuery, encode_placeholder_eip1559_envelope,
 };
 use tempfile::TempDir;
 use url::Url;
@@ -1127,7 +1126,7 @@ impl EphemeralAnvilHarness {
         &self,
         header: &SnapshotHeader,
         target_block_number: u64,
-    ) -> Result<L1BlockInfo, ForkProofError> {
+    ) -> Result<BaseL1BlockInfo, ForkProofError> {
         if self.chain != Chain::Base {
             return Err(ForkProofError::AssertionFailed {
                 detail: format!(
@@ -1141,7 +1140,7 @@ impl EphemeralAnvilHarness {
             .get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
-                L1BlockInfo::L1_BASE_FEE_SLOT,
+                BaseL1BlockInfo::L1_BASE_FEE_SLOT,
             )
             .await?;
         let ecotone_scalars_word = self
@@ -1149,7 +1148,7 @@ impl EphemeralAnvilHarness {
             .get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
-                L1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT,
+                BaseL1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT,
             )
             .await?;
         let blob_base_fee_word = self
@@ -1157,7 +1156,7 @@ impl EphemeralAnvilHarness {
             .get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
-                L1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT,
+                BaseL1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT,
             )
             .await?;
         let operator_word = self
@@ -1165,31 +1164,31 @@ impl EphemeralAnvilHarness {
             .get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
-                L1BlockInfo::OPERATOR_FEE_SCALARS_SLOT,
+                BaseL1BlockInfo::OPERATOR_FEE_SCALARS_SLOT,
             )
             .await?;
 
         let scalars_bytes = ecotone_scalars_word.as_slice();
         let base_fee_scalar_slice = scalars_bytes
             .get(
-                L1BlockInfo::BASE_FEE_SCALAR_OFFSET
-                    ..L1BlockInfo::BASE_FEE_SCALAR_OFFSET.saturating_add(4),
+                BaseL1BlockInfo::BASE_FEE_SCALAR_OFFSET
+                    ..BaseL1BlockInfo::BASE_FEE_SCALAR_OFFSET.saturating_add(4),
             )
             .ok_or_else(|| ForkProofError::AssertionFailed {
                 detail: String::from("invalid Ecotone base fee scalar byte range"),
             })?;
         let blob_fee_scalar_slice = scalars_bytes
             .get(
-                L1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET
-                    ..L1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET.saturating_add(4),
+                BaseL1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET
+                    ..BaseL1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET.saturating_add(4),
             )
             .ok_or_else(|| ForkProofError::AssertionFailed {
                 detail: String::from("invalid Ecotone blob fee scalar byte range"),
             })?;
         let combined_scalars = scalars_bytes
             .get(
-                L1BlockInfo::BASE_FEE_SCALAR_OFFSET
-                    ..L1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET.saturating_add(4),
+                BaseL1BlockInfo::BASE_FEE_SCALAR_OFFSET
+                    ..BaseL1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET.saturating_add(4),
             )
             .ok_or_else(|| ForkProofError::AssertionFailed {
                 detail: String::from("invalid combined Ecotone scalar byte range"),
@@ -1197,28 +1196,28 @@ impl EphemeralAnvilHarness {
         let op_bytes = operator_word.as_slice();
         let op_scalar_slice = op_bytes
             .get(
-                L1BlockInfo::OPERATOR_FEE_SCALAR_OFFSET
-                    ..L1BlockInfo::OPERATOR_FEE_SCALAR_OFFSET.saturating_add(4),
+                BaseL1BlockInfo::OPERATOR_FEE_SCALAR_OFFSET
+                    ..BaseL1BlockInfo::OPERATOR_FEE_SCALAR_OFFSET.saturating_add(4),
             )
             .ok_or_else(|| ForkProofError::AssertionFailed {
                 detail: String::from("invalid Isthmus operator fee scalar byte range"),
             })?;
         let op_const_slice = op_bytes
             .get(
-                L1BlockInfo::OPERATOR_FEE_CONSTANT_OFFSET
-                    ..L1BlockInfo::OPERATOR_FEE_CONSTANT_OFFSET.saturating_add(8),
+                BaseL1BlockInfo::OPERATOR_FEE_CONSTANT_OFFSET
+                    ..BaseL1BlockInfo::OPERATOR_FEE_CONSTANT_OFFSET.saturating_add(8),
             )
             .ok_or_else(|| ForkProofError::AssertionFailed {
                 detail: String::from("invalid Isthmus operator fee constant byte range"),
             })?;
         let da_scalar_bytes = [
             *op_bytes
-                .get(L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET)
+                .get(BaseL1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET)
                 .ok_or_else(|| ForkProofError::AssertionFailed {
                     detail: String::from("invalid Jovian DA footprint scalar byte 0"),
                 })?,
             *op_bytes
-                .get(L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET.saturating_add(1))
+                .get(BaseL1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET.saturating_add(1))
                 .ok_or_else(|| ForkProofError::AssertionFailed {
                     detail: String::from("invalid Jovian DA footprint scalar byte 1"),
                 })?,
@@ -1227,14 +1226,14 @@ impl EphemeralAnvilHarness {
         let l1_base_fee_scalar = U256::from_be_slice(base_fee_scalar_slice);
         let l1_blob_base_fee_scalar = U256::from_be_slice(blob_fee_scalar_slice);
         let empty_ecotone_scalars =
-            l1_blob_base_fee_scalar.is_zero() && combined_scalars == L1BlockInfo::EMPTY_SCALARS;
+            l1_blob_base_fee_scalar.is_zero() && combined_scalars == BaseL1BlockInfo::EMPTY_SCALARS;
         let l1_fee_overhead = if empty_ecotone_scalars {
             let overhead_word = self
                 .erpc
                 .get_storage_at_pinned(
                     header,
                     BASE_L1_BLOCK_PREDEPLOY,
-                    L1BlockInfo::L1_OVERHEAD_SLOT,
+                    BaseL1BlockInfo::L1_OVERHEAD_SLOT,
                 )
                 .await?;
             Some(U256::from_be_bytes(overhead_word.0))
@@ -1242,8 +1241,8 @@ impl EphemeralAnvilHarness {
             None
         };
 
-        Ok(L1BlockInfo {
-            l2_block: Some(U256::from(target_block_number)),
+        Ok(BaseL1BlockInfo {
+            l2_block: Some(target_block_number),
             l1_base_fee: U256::from_be_bytes(l1_base_fee_word.0),
             l1_fee_overhead,
             l1_base_fee_scalar,
@@ -1253,7 +1252,6 @@ impl EphemeralAnvilHarness {
             operator_fee_constant: Some(U256::from_be_slice(op_const_slice)),
             da_footprint_gas_scalar: Some(u16::from_be_bytes(da_scalar_bytes)),
             empty_ecotone_scalars,
-            tx_l1_cost: None,
         })
     }
 
@@ -1686,19 +1684,7 @@ pub fn build_authorised_proof_mandate(chain: Chain) -> Result<RiskMandate, ForkP
 /// gas accounting for exact 0-wei ETH parity while running genuine `BaseEvm` / Beryl rules.
 #[must_use]
 pub fn zero_l1_fee_base_config(block_number: u64) -> BaseL1FeeConfig {
-    BaseL1FeeConfig::explicit(L1BlockInfo {
-        l2_block: Some(U256::from(block_number)),
-        l1_base_fee: U256::ZERO,
-        l1_fee_overhead: None,
-        l1_base_fee_scalar: U256::ZERO,
-        l1_blob_base_fee: Some(U256::ZERO),
-        l1_blob_base_fee_scalar: Some(U256::ZERO),
-        operator_fee_scalar: Some(U256::ZERO),
-        operator_fee_constant: Some(U256::ZERO),
-        da_footprint_gas_scalar: Some(0),
-        empty_ecotone_scalars: false,
-        tx_l1_cost: None,
-    })
+    BaseL1FeeConfig::zero(block_number)
 }
 
 /// Resolves the workspace root directory from `CARGO_MANIFEST_DIR`.

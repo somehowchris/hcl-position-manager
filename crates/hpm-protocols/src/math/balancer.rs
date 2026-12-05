@@ -3,15 +3,20 @@
 
 use alloy_primitives::U256;
 use hpm_kernel::KernelMathError;
+use hpm_pool_state::BalancerFlavor;
+use smallvec::SmallVec;
 
 use crate::error::ProtocolError;
-use crate::math::curve_ng::{A_PRECISION, CurveNgPoolView, quote_curve_ng_exchange};
+use crate::math::curve_ng::{MAX_STACK_COINS, compute_d_with_precision, compute_y_with_precision};
 use crate::math::fixed::{
     WAD, div_wad_down, div_wad_up, mul_div_down, mul_wad_down, mul_wad_up, pow_wad_up,
 };
+use crate::math::shifted_cp::quote_shifted_cp_wad_fee;
 
 /// Balancer `MAX_IN_RATIO = 0.30 * 1e18` (single swap cannot exceed 30% of `balance_in`).
 pub const MAX_IN_RATIO_WAD: U256 = U256::from_limbs([300_000_000_000_000_000u64, 0, 0, 0]);
+/// Balancer `getAmplificationParameter()` canonical precision (`1_000`, distinct from Curve's `100`).
+pub const BALANCER_AMP_PRECISION: u64 = 1_000;
 /// Estimated gas for a Balancer v3 singleton `Vault.swap` leg.
 pub const BALANCER_SWAP_GAS: u64 = 155_000;
 
@@ -158,6 +163,102 @@ pub fn quote_weighted_exact_in(
     })
 }
 
+const COW_MAX_IN_RATIO: U256 = U256::from_limbs([500_000_000_000_000_000, 0, 0, 0]);
+const COW_POW_PRECISION: U256 = U256::from_limbs([100_000_000, 0, 0, 0]);
+
+// BPool's fixed-point operations round half up. The Vault kernels use directed rounding.
+fn bpool_mul_div(a: U256, b: U256, denominator: U256) -> Result<U256, ProtocolError> {
+    let numerator = a
+        .checked_mul(b)
+        .and_then(|product| product.checked_add(denominator >> 1))
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    numerator
+        .checked_div(denominator)
+        .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))
+}
+
+fn bpool_pow(base: U256, exponent: U256) -> Result<U256, ProtocolError> {
+    let mut whole = exponent / WAD;
+    let remainder = exponent % WAD;
+    let mut factor = base;
+    let mut whole_pow = WAD;
+    while !whole.is_zero() {
+        if whole.bit(0) {
+            whole_pow = bpool_mul_div(whole_pow, factor, WAD)?;
+        }
+        whole >>= 1;
+        if !whole.is_zero() {
+            factor = bpool_mul_div(factor, factor, WAD)?;
+        }
+    }
+    if remainder.is_zero() || base == WAD {
+        return Ok(whole_pow);
+    }
+
+    // Within MAX_IN_RATIO the base is in [2/3, 1]. For a fractional exponent every
+    // nonconstant binomial term in (1 - x)^exponent is negative on this interval.
+    let x = WAD - base;
+    let mut term = WAD;
+    let mut sum = WAD;
+    let mut k = WAD;
+    while term >= COW_POW_PRECISION {
+        let coefficient = remainder.abs_diff(k - WAD);
+        term = bpool_mul_div(term, bpool_mul_div(coefficient, x, WAD)?, k)?;
+        sum = sum
+            .checked_sub(term)
+            .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+        k += WAD;
+    }
+    bpool_mul_div(whole_pow, sum, WAD)
+}
+
+fn quote_cow_bpool_exact_in(
+    params: WeightedSwapParams,
+    amount_in: U256,
+) -> Result<BalancerSwapQuote, ProtocolError> {
+    if params.balance_in.is_zero()
+        || params.balance_out.is_zero()
+        || params.weight_in.is_zero()
+        || params.weight_out.is_zero()
+        || U256::from(params.swap_fee_wad) >= WAD
+    {
+        return Err(ProtocolError::InvalidParameters(
+            "invalid CoW BPool balance, weight or swap fee",
+        ));
+    }
+    let max_in = bpool_mul_div(params.balance_in, COW_MAX_IN_RATIO, WAD)?;
+    if amount_in > max_in {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "CoW BPool input exceeds MAX_IN_RATIO (half the input reserve)",
+        });
+    }
+
+    let adjusted_in = bpool_mul_div(amount_in, WAD - U256::from(params.swap_fee_wad), WAD)?;
+    let denominator = params
+        .balance_in
+        .checked_add(adjusted_in)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let base = bpool_mul_div(params.balance_in, WAD, denominator)?;
+    let exponent = bpool_mul_div(params.weight_in, WAD, params.weight_out)?;
+    let amount_out = bpool_mul_div(params.balance_out, WAD - bpool_pow(base, exponent)?, WAD)?;
+    let new_balance_in = params
+        .balance_in
+        .checked_add(amount_in)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let new_balance_out = params
+        .balance_out
+        .checked_sub(amount_out)
+        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+    Ok(BalancerSwapQuote {
+        amount_in,
+        amount_out,
+        fee_paid: amount_in - adjusted_in,
+        new_balance_in,
+        new_balance_out,
+    })
+}
+
 /// Borrowed Balancer v2/v3 pool slice parameters matching `hpm_pool_state::BalancerSoA`.
 #[derive(Clone, Copy, Debug)]
 pub struct BalancerPoolView<'a> {
@@ -173,6 +274,36 @@ pub struct BalancerPoolView<'a> {
     pub amplification: u64,
 }
 
+/// Extended Balancer v2 / v3 / `CoW` AMM pool view supporting all [`BalancerFlavor`] variants
+/// (`Weighted`, `Stable` with exact `amp_precision`, `StableSurge` dynamic surge fee, and
+/// `ReClamm` virtual balances).
+#[derive(Clone, Copy, Debug)]
+pub struct BalancerExtendedView<'a> {
+    /// Curve flavor discriminator.
+    pub flavor: BalancerFlavor,
+    /// Raw per-token pool balances.
+    pub balances: &'a [U256],
+    /// Normalized token weights (`1e18` WAD; used for `Weighted`).
+    pub weights_wad: &'a [U256],
+    /// Per-token scaling factors (`1e18` WAD).
+    pub scaling_factors: &'a [U256],
+    /// Static base swap fee percentage (`1e18` WAD).
+    pub swap_fee_wad: u64,
+    /// Amplification parameter `A * amp_precision` (for `Stable` / `StableSurge`).
+    pub amplification: u64,
+    /// Amplification precision divisor (`1_000` for Balancer `getAmplificationParameter()`, `1` for
+    /// legacy unscaled rows).
+    pub amp_precision: u64,
+    /// Maximum surge fee (`1e18` WAD, for [`BalancerFlavor::StableSurge`]).
+    pub max_surge_fee_wad: u64,
+    /// Imbalance threshold triggering surge fee (`1e18` WAD, for [`BalancerFlavor::StableSurge`]).
+    pub surge_threshold_wad: u64,
+    /// Virtual token 0 balance (for [`BalancerFlavor::ReClamm`]).
+    pub virtual_balance_0: U256,
+    /// Virtual token 1 balance (for [`BalancerFlavor::ReClamm`]).
+    pub virtual_balance_1: U256,
+}
+
 /// Quotes an exact-input Balancer pool row (dispatches to [`quote_weighted_exact_in`] when
 /// `amplification == 0` or `StableSwap` when `amplification > 0`).
 ///
@@ -185,107 +316,671 @@ pub fn quote_balancer_pool_slice(
     idx_out: usize,
     amount_in: U256,
 ) -> Result<BalancerSwapQuote, ProtocolError> {
+    let flavor = if view.amplification > 0 {
+        BalancerFlavor::Stable
+    } else {
+        BalancerFlavor::Weighted
+    };
+    let ext = BalancerExtendedView {
+        flavor,
+        balances: view.balances,
+        weights_wad: view.weights_wad,
+        scaling_factors: view.scaling_factors,
+        swap_fee_wad: view.swap_fee_wad,
+        amplification: view.amplification,
+        amp_precision: 1,
+        max_surge_fee_wad: 0,
+        surge_threshold_wad: 0,
+        virtual_balance_0: U256::ZERO,
+        virtual_balance_1: U256::ZERO,
+    };
+    quote_balancer_with_flavor(&ext, idx_in, idx_out, amount_in)
+}
+
+/// Quotes an exact-input Balancer v2/v3/`CoW` AMM swap honoring [`BalancerFlavor`] and exact
+/// `amp_precision` (e.g. `1_000` for Balancer v2/v3 `getAmplificationParameter()` vs Curve's `100`).
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::ZeroInputAmount`], [`ProtocolError::InvalidParameters`],
+/// [`ProtocolError::InsufficientLiquidity`], [`ProtocolError::CurveNoConvergence`], or
+/// [`ProtocolError::Math`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatch across weighted, StableSwap, ReClamm and CoW BPool layouts"
+)]
+pub fn quote_balancer_with_flavor(
+    view: &BalancerExtendedView<'_>,
+    idx_in: usize,
+    idx_out: usize,
+    amount_in: U256,
+) -> Result<BalancerSwapQuote, ProtocolError> {
+    if amount_in.is_zero() {
+        return Err(ProtocolError::ZeroInputAmount);
+    }
     if idx_in == idx_out {
         return Err(ProtocolError::InvalidParameters(
             "Balancer idx_in and idx_out must be distinct",
         ));
     }
-    if view.amplification > 0 {
-        // Balancer ComposableStable / Stable v3 uses StableSwap invariant with `A_PRECISION = 100`
-        // and `fee` mapped from 1e18 WAD -> 1e10 Curve fee units (rounded UP).
-        let fee_e10_u256 = mul_div_down(
-            U256::from(view.swap_fee_wad).saturating_add(U256::from(99_999_999u64)),
-            U256::from(1u64),
-            U256::from(100_000_000u64),
-        )?;
-        let fee_e10 = u64::try_from(fee_e10_u256)
-            .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
-        let amp_precise = view
-            .amplification
-            .checked_mul(A_PRECISION)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let curve_view = CurveNgPoolView {
-            balances: view.balances,
-            stored_rates: view.scaling_factors,
-            initial_a: amp_precise,
-            future_a: amp_precise,
-            initial_a_time: 0,
-            future_a_time: 0,
-            fee: fee_e10,
-            offpeg_fee_multiplier: 0,
-            admin_fee: 0,
-            now_timestamp: 0,
-        };
-        let q = quote_curve_ng_exchange(&curve_view, idx_in, idx_out, amount_in)?;
-        return Ok(BalancerSwapQuote {
-            amount_in: q.amount_in,
-            amount_out: q.amount_out,
-            fee_paid: q.fee_paid,
-            new_balance_in: q.new_balance_in,
-            new_balance_out: q.new_balance_out,
-        });
+
+    match view.flavor {
+        BalancerFlavor::Weighted | BalancerFlavor::CowBPool => {
+            let balance_in =
+                view.balances
+                    .get(idx_in)
+                    .copied()
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "Balancer idx_in out of bounds",
+                    ))?;
+            let balance_out =
+                view.balances
+                    .get(idx_out)
+                    .copied()
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "Balancer idx_out out of bounds",
+                    ))?;
+            let weight_in =
+                view.weights_wad
+                    .get(idx_in)
+                    .copied()
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "Balancer weight_in out of bounds",
+                    ))?;
+            let weight_out =
+                view.weights_wad
+                    .get(idx_out)
+                    .copied()
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "Balancer weight_out out of bounds",
+                    ))?;
+            let scale_in = view.scaling_factors.get(idx_in).copied().ok_or(
+                ProtocolError::InvalidParameters("Balancer scale_in out of bounds"),
+            )?;
+            let scale_out = view.scaling_factors.get(idx_out).copied().ok_or(
+                ProtocolError::InvalidParameters("Balancer scale_out out of bounds"),
+            )?;
+            let params = WeightedSwapParams {
+                balance_in,
+                weight_in,
+                scale_in,
+                balance_out,
+                weight_out,
+                scale_out,
+                swap_fee_wad: view.swap_fee_wad,
+            };
+            if view.flavor == BalancerFlavor::CowBPool {
+                quote_cow_bpool_exact_in(params, amount_in)
+            } else {
+                quote_weighted_exact_in(params, amount_in)
+            }
+        }
+        BalancerFlavor::Stable => quote_balancer_stable_exact_in(
+            view.balances,
+            view.scaling_factors,
+            view.amplification,
+            view.amp_precision,
+            view.swap_fee_wad,
+            idx_in,
+            idx_out,
+            amount_in,
+        ),
+        BalancerFlavor::StableSurge => {
+            // Prepare scaled balances `xp` and invariant `D` ONCE and reuse them across the
+            // zero-fee gross preview, surge imbalance fee calculation, and fee-adjusted solve.
+            let ctx = prepare_balancer_stable_context(
+                view.balances,
+                view.scaling_factors,
+                view.amplification,
+                view.amp_precision,
+                (idx_in, idx_out),
+            )?;
+            let preview = quote_balancer_stable_with_context(&ctx, 0, amount_in)?;
+            let eff_fee_wad = compute_stable_surge_fee_from_xp(
+                &ctx.xp,
+                (ctx.scale_in, ctx.scale_out),
+                (idx_in, idx_out),
+                (preview.new_balance_in, preview.new_balance_out),
+                SurgeFeeConfig {
+                    base_fee: view.swap_fee_wad,
+                    max_surge_fee: view.max_surge_fee_wad,
+                    surge_threshold: view.surge_threshold_wad,
+                },
+            )?;
+            if eff_fee_wad == 0 {
+                return Ok(preview);
+            }
+            quote_balancer_stable_with_context(&ctx, eff_fee_wad, amount_in)
+        }
+        BalancerFlavor::ReClamm => {
+            if view.balances.len() != 2 || idx_in >= 2 || idx_out >= 2 {
+                return Err(ProtocolError::InvalidParameters(
+                    "Balancer ReClamm requires exactly 2 tokens",
+                ));
+            }
+            let bal0 = view
+                .balances
+                .first()
+                .copied()
+                .ok_or(ProtocolError::InvalidParameters("ReClamm balance0 missing"))?;
+            let bal1 = view
+                .balances
+                .get(1)
+                .copied()
+                .ok_or(ProtocolError::InvalidParameters("ReClamm balance1 missing"))?;
+            let (real_in, real_out, virt_in, virt_out) = if idx_in == 0 {
+                (bal0, bal1, view.virtual_balance_0, view.virtual_balance_1)
+            } else {
+                (bal1, bal0, view.virtual_balance_1, view.virtual_balance_0)
+            };
+            let (amount_out, fee_paid, new_balance_in, new_balance_out) = quote_shifted_cp_wad_fee(
+                real_in,
+                real_out,
+                virt_in,
+                virt_out,
+                amount_in,
+                view.swap_fee_wad,
+            )?;
+            Ok(BalancerSwapQuote {
+                amount_in,
+                amount_out,
+                fee_paid,
+                new_balance_in,
+                new_balance_out,
+            })
+        }
+    }
+}
+
+/// Computes Balancer v3 `StableSurgeHook` dynamic fee in `1e18` WAD (`[base_fee, max_surge_fee]`).
+///
+/// Surge activates ONLY when `new_imbalance > surge_threshold_wad` AND `new_imbalance > old_imbalance`
+/// (trade pushes the pool further off-peg past threshold).
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::InvalidParameters`] or [`ProtocolError::Math`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure Balancer v3 StableSurgeHook dynamic fee formula over pre/post balances"
+)]
+pub fn compute_stable_surge_fee_wad(
+    balances: &[U256],
+    scaling_factors: &[U256],
+    idx_in: usize,
+    idx_out: usize,
+    post_bal_in: U256,
+    post_bal_out: U256,
+    base_fee_wad: u64,
+    max_surge_fee_wad: u64,
+    surge_threshold_wad: u64,
+) -> Result<u64, ProtocolError> {
+    if max_surge_fee_wad <= base_fee_wad {
+        return Ok(base_fee_wad);
+    }
+    let threshold = U256::from(surge_threshold_wad);
+    let max_fee = U256::from(max_surge_fee_wad);
+    if max_fee >= WAD || threshold >= WAD {
+        return Err(ProtocolError::InvalidParameters(
+            "StableSurge max_surge_fee_wad and surge_threshold_wad must be < 1e18",
+        ));
     }
 
-    let balance_in = view
-        .balances
+    let n = balances.len();
+    if n < 2 || n != scaling_factors.len() {
+        return Err(ProtocolError::InvalidParameters(
+            "StableSurge requires >= 2 tokens with matching scaling_factors",
+        ));
+    }
+
+    let mut pre_xp: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::with_capacity(n);
+    let mut post_xp: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::with_capacity(n);
+    for (i, (&b, &s)) in balances.iter().zip(scaling_factors.iter()).enumerate() {
+        let pre = mul_wad_down(b, s)?;
+        pre_xp.push(pre);
+        let post = if i == idx_in {
+            mul_wad_down(post_bal_in, s)?
+        } else if i == idx_out {
+            mul_wad_down(post_bal_out, s)?
+        } else {
+            pre
+        };
+        post_xp.push(post);
+    }
+
+    finalize_stable_surge_fee(
+        &mut pre_xp,
+        &mut post_xp,
+        SurgeFeeConfig {
+            base_fee: base_fee_wad,
+            max_surge_fee: max_surge_fee_wad,
+            surge_threshold: surge_threshold_wad,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct SurgeFeeConfig {
+    base_fee: u64,
+    max_surge_fee: u64,
+    surge_threshold: u64,
+}
+
+fn compute_stable_surge_fee_from_xp(
+    pre_xp_slice: &[U256],
+    (scale_in, scale_out): (U256, U256),
+    (idx_in, idx_out): (usize, usize),
+    (post_bal_in, post_bal_out): (U256, U256),
+    cfg: SurgeFeeConfig,
+) -> Result<u64, ProtocolError> {
+    if cfg.max_surge_fee <= cfg.base_fee {
+        return Ok(cfg.base_fee);
+    }
+    let threshold = U256::from(cfg.surge_threshold);
+    let max_fee = U256::from(cfg.max_surge_fee);
+    if max_fee >= WAD || threshold >= WAD {
+        return Err(ProtocolError::InvalidParameters(
+            "StableSurge max_surge_fee_wad and surge_threshold_wad must be < 1e18",
+        ));
+    }
+    let mut pre_xp: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::from_slice(pre_xp_slice);
+    let mut post_xp: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::from_slice(pre_xp_slice);
+    if let Some(slot) = post_xp.get_mut(idx_in) {
+        *slot = mul_wad_down(post_bal_in, scale_in)?;
+    }
+    if let Some(slot) = post_xp.get_mut(idx_out) {
+        *slot = mul_wad_down(post_bal_out, scale_out)?;
+    }
+    finalize_stable_surge_fee(&mut pre_xp, &mut post_xp, cfg)
+}
+
+fn finalize_stable_surge_fee(
+    pre_xp: &mut [U256],
+    post_xp: &mut [U256],
+    cfg: SurgeFeeConfig,
+) -> Result<u64, ProtocolError> {
+    let threshold = U256::from(cfg.surge_threshold);
+    let max_fee = U256::from(cfg.max_surge_fee);
+    let old_imb = stable_imbalance_wad(pre_xp)?;
+    let new_imb = stable_imbalance_wad(post_xp)?;
+    if new_imb <= threshold || new_imb <= old_imb {
+        return Ok(cfg.base_fee);
+    }
+
+    // SurgeHookCommon divides down in WAD and then multiplies down.
+    let excess = new_imb.saturating_sub(threshold);
+    let span = WAD.saturating_sub(threshold);
+    let delta_fee = U256::from(cfg.max_surge_fee.saturating_sub(cfg.base_fee));
+    let boost = mul_wad_down(delta_fee, div_wad_down(excess, span)?)?;
+    let eff = U256::from(cfg.base_fee)
+        .checked_add(boost)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        .min(max_fee);
+    u64::try_from(eff).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))
+}
+
+/// Computes `sum(|xp_k - median|) / sum(xp)` in WAD.
+fn stable_imbalance_wad(xp: &mut [U256]) -> Result<U256, ProtocolError> {
+    xp.sort_unstable();
+    let mid = xp.len() / 2;
+    let mut median = xp.get(mid).copied().unwrap_or_default();
+    if xp.len().is_multiple_of(2)
+        && let Some(&lower) = xp.get(mid.saturating_sub(1))
+    {
+        median = lower + (median - lower) / U256::from(2);
+    }
+    let mut total = U256::ZERO;
+    let mut diff_sum = U256::ZERO;
+    for &x in xp.iter() {
+        total = total
+            .checked_add(x)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        diff_sum = diff_sum
+            .checked_add(x.abs_diff(median))
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    }
+    if total.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    mul_div_down(diff_sum, WAD, total)
+}
+
+struct BalancerStableContext {
+    xp: SmallVec<[U256; MAX_STACK_COINS]>,
+    bal_in: U256,
+    bal_out: U256,
+    scale_in: U256,
+    scale_out: U256,
+    xp_in: U256,
+    xp_out: U256,
+    idx_in: usize,
+    idx_out: usize,
+    amp: U256,
+    amp_precision: u64,
+    invariant_d: U256,
+}
+
+fn prepare_balancer_stable_context(
+    balances: &[U256],
+    scaling_factors: &[U256],
+    amplification: u64,
+    amp_precision: u64,
+    (idx_in, idx_out): (usize, usize),
+) -> Result<BalancerStableContext, ProtocolError> {
+    let n = balances.len();
+    if n < 2 || n != scaling_factors.len() || idx_in >= n || idx_out >= n {
+        return Err(ProtocolError::InvalidParameters(
+            "invalid Balancer Stable pool dimensions or token indices",
+        ));
+    }
+    if amplification == 0 || amp_precision == 0 {
+        return Err(ProtocolError::InvalidParameters(
+            "Balancer Stable amplification and amp_precision must be > 0",
+        ));
+    }
+    let bal_in = balances
         .get(idx_in)
         .copied()
         .ok_or(ProtocolError::InvalidParameters(
-            "Balancer idx_in out of bounds",
+            "Balancer balance_in missing",
         ))?;
-    let balance_out =
-        view.balances
-            .get(idx_out)
-            .copied()
-            .ok_or(ProtocolError::InvalidParameters(
-                "Balancer idx_out out of bounds",
-            ))?;
-    let weight_in =
-        view.weights_wad
-            .get(idx_in)
-            .copied()
-            .ok_or(ProtocolError::InvalidParameters(
-                "Balancer weight_in out of bounds",
-            ))?;
-    let weight_out =
-        view.weights_wad
-            .get(idx_out)
-            .copied()
-            .ok_or(ProtocolError::InvalidParameters(
-                "Balancer weight_out out of bounds",
-            ))?;
-    let scale_in =
-        view.scaling_factors
-            .get(idx_in)
-            .copied()
-            .ok_or(ProtocolError::InvalidParameters(
-                "Balancer scale_in out of bounds",
-            ))?;
+    let bal_out = balances
+        .get(idx_out)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters(
+            "Balancer balance_out missing",
+        ))?;
+    let scale_in = scaling_factors
+        .get(idx_in)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters(
+            "Balancer scale_in missing",
+        ))?;
     let scale_out =
-        view.scaling_factors
+        scaling_factors
             .get(idx_out)
             .copied()
             .ok_or(ProtocolError::InvalidParameters(
-                "Balancer scale_out out of bounds",
+                "Balancer scale_out missing",
             ))?;
+    if scale_in.is_zero() || scale_out.is_zero() {
+        return Err(ProtocolError::InvalidParameters(
+            "Balancer scaling factors must be non-zero",
+        ));
+    }
 
-    quote_weighted_exact_in(
-        WeightedSwapParams {
-            balance_in,
-            weight_in,
-            scale_in,
-            balance_out,
-            weight_out,
-            scale_out,
-            swap_fee_wad: view.swap_fee_wad,
-        },
+    let mut xp: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::with_capacity(n);
+    for (&b, &s) in balances.iter().zip(scaling_factors.iter()) {
+        if s.is_zero() {
+            return Err(ProtocolError::InvalidParameters(
+                "Balancer scaling factor must be non-zero",
+            ));
+        }
+        xp.push(mul_wad_down(b, s)?);
+    }
+
+    let xp_in = xp
+        .get(idx_in)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters("Balancer xp_in missing"))?;
+    let xp_out = xp
+        .get(idx_out)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters("Balancer xp_out missing"))?;
+    let amp = U256::from(amplification);
+    let invariant_d = compute_d_with_precision(&xp, amp, amp_precision)?;
+    if invariant_d.is_zero() {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Balancer Stable invariant D == 0",
+        });
+    }
+
+    Ok(BalancerStableContext {
+        xp,
+        bal_in,
+        bal_out,
+        scale_in,
+        scale_out,
+        xp_in,
+        xp_out,
+        idx_in,
+        idx_out,
+        amp,
+        amp_precision,
+        invariant_d,
+    })
+}
+
+fn quote_balancer_stable_with_context(
+    ctx: &BalancerStableContext,
+    swap_fee_wad: u64,
+    amount_in: U256,
+) -> Result<BalancerSwapQuote, ProtocolError> {
+    let fee_wad = U256::from(swap_fee_wad);
+    if fee_wad >= WAD {
+        return Err(ProtocolError::InvalidParameters(
+            "Balancer Stable swap_fee_wad must be < 1e18",
+        ));
+    }
+    let fee_paid = mul_wad_up(amount_in, fee_wad)?;
+    let dx_net = amount_in
+        .checked_sub(fee_paid)
+        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+    if dx_net.is_zero() {
+        let new_balance_in = ctx
+            .bal_in
+            .checked_add(amount_in)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        return Ok(BalancerSwapQuote {
+            amount_in,
+            amount_out: U256::ZERO,
+            fee_paid,
+            new_balance_in,
+            new_balance_out: ctx.bal_out,
+        });
+    }
+    let dx_scaled = mul_wad_down(dx_net, ctx.scale_in)?;
+    let x_new = ctx
+        .xp_in
+        .checked_add(dx_scaled)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let post_y = compute_y_with_precision(
+        ctx.idx_in,
+        ctx.idx_out,
+        x_new,
+        &ctx.xp,
+        ctx.amp,
+        ctx.invariant_d,
+        ctx.amp_precision,
+    )?;
+    let out_scaled = ctx.xp_out.saturating_sub(post_y);
+    let amount_out = div_wad_down(out_scaled, ctx.scale_out)?;
+
+    if amount_out >= ctx.bal_out {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Balancer Stable swap cannot drain output reserve",
+        });
+    }
+
+    let new_balance_in = ctx
+        .bal_in
+        .checked_add(amount_in)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let new_balance_out = ctx
+        .bal_out
+        .checked_sub(amount_out)
+        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+
+    Ok(BalancerSwapQuote {
         amount_in,
-    )
+        amount_out,
+        fee_paid,
+        new_balance_in,
+        new_balance_out,
+    })
+}
+
+/// Exact Balancer v2/v3 `StableMath` honoring `amp_precision` (e.g. `1_000`) and WAD swap fees.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Balancer StableMath exchange helper parameterized by amp_precision and WAD swap fee"
+)]
+fn quote_balancer_stable_exact_in(
+    balances: &[U256],
+    scaling_factors: &[U256],
+    amplification: u64,
+    amp_precision: u64,
+    swap_fee_wad: u64,
+    idx_in: usize,
+    idx_out: usize,
+    amount_in: U256,
+) -> Result<BalancerSwapQuote, ProtocolError> {
+    let n = balances.len();
+    if n < 2 || n != scaling_factors.len() || idx_in >= n || idx_out >= n {
+        return Err(ProtocolError::InvalidParameters(
+            "invalid Balancer Stable pool dimensions or token indices",
+        ));
+    }
+    if amplification == 0 || amp_precision == 0 {
+        return Err(ProtocolError::InvalidParameters(
+            "Balancer Stable amplification and amp_precision must be > 0",
+        ));
+    }
+    let fee_wad = U256::from(swap_fee_wad);
+    if fee_wad >= WAD {
+        return Err(ProtocolError::InvalidParameters(
+            "Balancer Stable swap_fee_wad must be < 1e18",
+        ));
+    }
+
+    let bal_in = balances
+        .get(idx_in)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters(
+            "Balancer balance_in missing",
+        ))?;
+    let bal_out = balances
+        .get(idx_out)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters(
+            "Balancer balance_out missing",
+        ))?;
+    let scale_in = scaling_factors
+        .get(idx_in)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters(
+            "Balancer scale_in missing",
+        ))?;
+    let scale_out =
+        scaling_factors
+            .get(idx_out)
+            .copied()
+            .ok_or(ProtocolError::InvalidParameters(
+                "Balancer scale_out missing",
+            ))?;
+    if scale_in.is_zero() || scale_out.is_zero() {
+        return Err(ProtocolError::InvalidParameters(
+            "Balancer scaling factors must be non-zero",
+        ));
+    }
+
+    // Balancer charges swap fee on input (rounded UP conservatively).
+    let fee_paid = mul_wad_up(amount_in, fee_wad)?;
+    let dx_net = amount_in
+        .checked_sub(fee_paid)
+        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+    if dx_net.is_zero() {
+        let new_balance_in = bal_in
+            .checked_add(amount_in)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        return Ok(BalancerSwapQuote {
+            amount_in,
+            amount_out: U256::ZERO,
+            fee_paid,
+            new_balance_in,
+            new_balance_out: bal_out,
+        });
+    }
+
+    let ctx = prepare_balancer_stable_context(
+        balances,
+        scaling_factors,
+        amplification,
+        amp_precision,
+        (idx_in, idx_out),
+    )?;
+    quote_balancer_stable_with_context(&ctx, swap_fee_wad, amount_in)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_surge_measures_median_and_requires_worsening() {
+        let mut balances = [400, 100, 100].map(U256::from);
+        assert_eq!(
+            stable_imbalance_wad(&mut balances).unwrap(),
+            WAD / U256::from(2)
+        );
+        let mut even = [400, 100, 100, 200].map(U256::from);
+        assert_eq!(
+            stable_imbalance_wad(&mut even).unwrap(),
+            WAD / U256::from(2)
+        );
+
+        let fee = 1_000_000_000_000_000;
+        let max_fee = 10 * fee;
+        let threshold = 550_000_000_000_000_000;
+        let scales = [WAD; 3];
+        assert_eq!(
+            compute_stable_surge_fee_wad(
+                &balances,
+                &scales,
+                2,
+                0,
+                U256::from(410),
+                U256::from(90),
+                fee,
+                max_fee,
+                threshold,
+            )
+            .unwrap(),
+            fee
+        );
+        assert_eq!(
+            compute_stable_surge_fee_wad(
+                &balances,
+                &scales,
+                0,
+                2,
+                U256::from(101),
+                U256::from(399),
+                fee,
+                max_fee,
+                0,
+            )
+            .unwrap(),
+            fee
+        );
+        assert!(
+            compute_stable_surge_fee_wad(
+                &balances,
+                &scales,
+                2,
+                0,
+                U256::from(480),
+                U256::from(20),
+                fee,
+                max_fee,
+                threshold,
+            )
+            .unwrap()
+                > fee
+        );
+    }
 
     #[test]
     fn weighted_balancer_rejects_self_swap_idx_in_eq_idx_out() {
@@ -306,5 +1001,151 @@ mod tests {
         let err = quote_balancer_pool_slice(&view, 0, 0, wad)
             .expect_err("self-swap idx_in == idx_out MUST fail closed");
         assert!(matches!(err, ProtocolError::InvalidParameters(_)));
+    }
+}
+
+#[cfg(test)]
+mod bpool_tests {
+    use super::*;
+
+    #[test]
+    fn composable_stable_quotes_with_only_its_swap_tokens() {
+        let balances = [U256::from(1_000_000u32) * WAD; 2];
+        let view = BalancerExtendedView {
+            flavor: BalancerFlavor::Stable,
+            balances: &balances,
+            weights_wad: &[],
+            scaling_factors: &[WAD; 2],
+            swap_fee_wad: 10_000_000_000_000_000,
+            amplification: 100_000,
+            amp_precision: BALANCER_AMP_PRECISION,
+            surge_threshold_wad: 0,
+            max_surge_fee_wad: 0,
+            virtual_balance_0: U256::ZERO,
+            virtual_balance_1: U256::ZERO,
+        };
+        let input = U256::from(1_000u16) * WAD;
+        let quote = quote_balancer_with_flavor(&view, 0, 1, input).unwrap();
+        assert!(quote.amount_out > U256::from(989u16) * WAD);
+        assert!(quote.amount_out < U256::from(990u16) * WAD);
+        assert!(quote_balancer_with_flavor(&view, 0, 2, input).is_err());
+    }
+
+    #[test]
+    fn cow_bpool_charges_its_fee_and_guards_gross_input_at_one_half() {
+        let balances = [U256::from(1_000u16); 2];
+        let factors = [WAD; 2];
+        let view = BalancerExtendedView {
+            flavor: BalancerFlavor::CowBPool,
+            balances: &balances,
+            weights_wad: &factors,
+            scaling_factors: &factors,
+            swap_fee_wad: 10_000_000_000_000_000,
+            amplification: 0,
+            amp_precision: BALANCER_AMP_PRECISION,
+            surge_threshold_wad: 0,
+            max_surge_fee_wad: 0,
+            virtual_balance_0: U256::ZERO,
+            virtual_balance_1: U256::ZERO,
+        };
+        let q = quote_balancer_with_flavor(&view, 0, 1, U256::from(500u16)).unwrap();
+        assert_eq!(q.fee_paid, U256::from(5u8));
+        assert_eq!(q.amount_out, U256::from(331u16));
+        assert!(quote_balancer_with_flavor(&view, 0, 1, U256::from(501u16)).is_err());
+        assert!(
+            quote_balancer_with_flavor(
+                &BalancerExtendedView {
+                    flavor: BalancerFlavor::Weighted,
+                    ..view
+                },
+                0,
+                1,
+                U256::from(500u16)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn stable_surge_context_reuse_matches_two_pass_reference_zero_wei() {
+        let balances = [
+            U256::from(1_500_000u64) * WAD,
+            U256::from(1_000_000u64) * WAD,
+            U256::from(1_000_000u64) * WAD,
+        ];
+        let scales = [WAD; 3];
+        for (base_fee, max_surge, threshold, amount_in) in [
+            (
+                0u64,
+                50_000_000_000_000_000u64,
+                500_000_000_000_000_000u64,
+                U256::from(1_000u64) * WAD,
+            ),
+            (
+                1_000_000_000_000_000,
+                100_000_000_000_000_000,
+                50_000_000_000_000_000,
+                U256::from(250_000u64) * WAD,
+            ),
+            (
+                2_000_000_000_000_000,
+                80_000_000_000_000_000,
+                10_000_000_000_000_000,
+                U256::from(500_000u64) * WAD,
+            ),
+        ] {
+            let view = BalancerExtendedView {
+                flavor: BalancerFlavor::StableSurge,
+                balances: &balances,
+                weights_wad: &[],
+                scaling_factors: &scales,
+                swap_fee_wad: base_fee,
+                amplification: 200_000,
+                amp_precision: BALANCER_AMP_PRECISION,
+                max_surge_fee_wad: max_surge,
+                surge_threshold_wad: threshold,
+                virtual_balance_0: U256::ZERO,
+                virtual_balance_1: U256::ZERO,
+            };
+            let fast = quote_balancer_with_flavor(&view, 0, 1, amount_in).unwrap();
+            let preview = quote_balancer_stable_exact_in(
+                &balances,
+                &scales,
+                200_000,
+                BALANCER_AMP_PRECISION,
+                0,
+                0,
+                1,
+                amount_in,
+            )
+            .unwrap();
+            let eff_fee = compute_stable_surge_fee_wad(
+                &balances,
+                &scales,
+                0,
+                1,
+                preview.new_balance_in,
+                preview.new_balance_out,
+                base_fee,
+                max_surge,
+                threshold,
+            )
+            .unwrap();
+            let reference = quote_balancer_stable_exact_in(
+                &balances,
+                &scales,
+                200_000,
+                BALANCER_AMP_PRECISION,
+                eff_fee,
+                0,
+                1,
+                amount_in,
+            )
+            .unwrap();
+            assert_eq!(
+                fast, reference,
+                "StableSurge context reuse must match two-pass exactly"
+            );
+        }
     }
 }

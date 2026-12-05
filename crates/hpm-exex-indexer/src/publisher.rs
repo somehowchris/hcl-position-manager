@@ -1,0 +1,1185 @@
+//! Crash-atomic `.rkyv` snapshot publication, lock-free in-process sharing (`scc::HashMap` +
+//! `tokio::sync::watch`), and dual-lane `HPMX` Unix-domain-socket server (`SPEC-15 §5.3 & §5.4`).
+//!
+//! Strictly safe Rust (`#![forbid(unsafe_code)]`, ZERO `mmap`, ZERO `dyn`, ZERO locks held across
+//! `.await`):
+//! - Every `PoolSnapshot` v8 publication runs [`PoolSnapshot::validate_invariants`] (`E9205`),
+//!   computes a BLAKE3 integrity digest, writes crash-atomically via
+//!   [`PoolSnapshot::write_rkyv_file`] (`tmp + fsync + atomic rename + dir fsync`), retains the
+//!   latest `N` generations (`DEFAULT_RETAINED_GENERATIONS = 4`), and swaps into `scc::HashMap`
+//!   and `tokio::sync::watch`.
+//! - IPC streaming uses [`DualLaneChannel`] (`lane_id = 0` non-droppable `ProtocolRiskSignal` /
+//!   `EntityReorged` / `WatchlistAck` vs `lane_id = 1` coalesce-on-lag `SnapshotPublished` /
+//!   `BlockDelta` / `EntityDiscovered` emitting `W9252`) over [`SecureUdsListener`] (`0600` +
+//!   Linux `SO_PEERCRED`), with reverse `lane_id = 2` [`SentinelWatchlistSync`] ingestion.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hpm_domain::Chain;
+use hpm_exex_core::{
+    BulkSendOutcome, DEFAULT_BULK_LANE_CAPACITY, DEFAULT_MAX_HPMX_FRAME_BYTES,
+    DEFAULT_PRIORITY_LANE_CAPACITY, DualLaneChannel, DualLaneItem, DualLaneReceiver,
+    DualLaneSender, DualLaneTrySendError, ExExCoreError, HPMX_FLAG_RESPONSE, HPMX_HEADER_LEN,
+    HPMX_WIRE_VERSION, HpmxHeader, INDEXER_LANE_WATCHLIST_SYNC, IndexerIpcEvent, PeerIdentity,
+    PeerUidAllowlist, PublishedSnapshotHeader, SecureUdsListener, SentinelWatchlistSync,
+    WatchlistAck, crc32c, deserialize_rkyv_payload, read_hpmx_frame_into, rkyv_to_aligned_bytes,
+    write_preencoded_hpmx_frame_vectored,
+};
+use hpm_pool_state::{B256Bytes, PoolSnapshot};
+use parking_lot::Mutex;
+use rkyv::util::AlignedVec;
+use tokio::sync::{mpsc, watch};
+
+use crate::bridges::BridgeStateSnapshot;
+use crate::error::{ExExIndexerError, ExExIndexerWarning};
+use crate::protocols::ProtocolStateSnapshot;
+
+/// Default number of historical on-disk `.rkyv` snapshot generations retained for in-flight readers
+/// (`SPEC-15 §5.3`).
+pub const DEFAULT_RETAINED_GENERATIONS: usize = 4;
+
+/// Default bounded capacity for incoming [`SentinelWatchlistSync`] control messages.
+pub const DEFAULT_WATCHLIST_CHANNEL_CAPACITY: usize = 256;
+
+/// Complete immutable snapshot published atomically by `ExEx` #2 (`SPEC-15 §5.3`).
+#[derive(Debug)]
+pub struct PublishedSnapshot {
+    /// Versioned publication header (`format_version == PoolSnapshot::FORMAT_VERSION == 8`,
+    /// BLAKE3 integrity digest, and crash-atomic `.rkyv` paths).
+    pub header: PublishedSnapshotHeader,
+    /// Immutable `PoolSnapshot` v8 (shared via `Arc` in-process and `.rkyv` on disk).
+    pub pools: Arc<PoolSnapshot>,
+    /// Immutable cross-chain bridge corridor & in-flight message snapshot.
+    pub bridges: Arc<BridgeStateSnapshot>,
+    /// Immutable extended `DeFi` protocol, oracle, vault, staking & timelock snapshot.
+    pub protocols: Arc<ProtocolStateSnapshot>,
+}
+
+/// Controls whether a [`SnapshotPublisher`] publication writes fresh crash-atomic `.rkyv` files
+/// immediately or follows `rkyv_checkpoint_cadence_blocks`.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-mode disk persistence policy avoiding bool function parameters"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SnapshotDiskPolicy {
+    /// Persist fresh crash-atomic `.rkyv` files only on generation 1 or cadence boundaries.
+    OnCadence,
+    /// Unconditionally write fresh crash-atomic `.rkyv` files (used for genesis, structural pool
+    /// admissions, and canonical reorg/revert publications).
+    ForceWrite,
+}
+
+/// Controls whether [`SnapshotPublisher::stage_publication_with_delta_digest`] runs full
+/// `O(N_pools)` [`PoolSnapshot::validate_invariants`] or trusts prior caller validation.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-state pool validation indicator avoiding bool function parameters"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PoolValidationState {
+    /// Snapshot has not yet been validated; publisher runs full [`PoolSnapshot::validate_invariants`].
+    Unvalidated,
+    /// Caller already validated invariants (e.g. incremental reserve validation or full validation).
+    Validated,
+}
+
+/// Domain separator for O(delta) rolling BLAKE3 state digests on non-disk-write cadence blocks.
+const ROLLING_SNAPSHOT_DIGEST_DOMAIN: &[u8] = b"hpm.exex.pool_snapshot.rolling.v1";
+
+/// Configuration for [`SnapshotPublisher`] and [`IndexerUdsServer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotPublisherConfig {
+    /// Directory where crash-atomic `.rkyv` snapshots are written (e.g., `/run/hpm/snapshots`).
+    pub snapshot_dir: PathBuf,
+    /// Number of rolling `.rkyv` snapshot generations retained on disk (`>= 1`, default `4`).
+    pub retained_generations: usize,
+    /// Write `.rkyv` checkpoint files every `N` blocks (`1` = every published generation;
+    /// reorgs and genesis ALWAYS write fresh crash-atomic `.rkyv` files).
+    pub rkyv_checkpoint_cadence_blocks: u64,
+    /// Whether to write paired crash-atomic `bridges-*.rkyv` and `protocols-*.rkyv` files
+    /// alongside `pools-*.rkyv`.
+    pub write_bridge_and_protocol_files: bool,
+    /// Maximum `HPMX` wire payload size in bytes.
+    pub max_hpmx_frame_bytes: u32,
+    /// Bounded non-droppable `lane_id = 0` capacity per subscriber (`4_096`).
+    pub priority_lane_capacity: usize,
+    /// Bounded coalesce-on-lag `lane_id = 1` capacity per subscriber (`1_024`).
+    pub bulk_lane_capacity: usize,
+}
+
+impl SnapshotPublisherConfig {
+    /// Creates a canonical production configuration rooted at `snapshot_dir`.
+    #[must_use]
+    pub fn new(snapshot_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            snapshot_dir: snapshot_dir.into(),
+            retained_generations: DEFAULT_RETAINED_GENERATIONS,
+            rkyv_checkpoint_cadence_blocks: 1,
+            write_bridge_and_protocol_files: true,
+            max_hpmx_frame_bytes: DEFAULT_MAX_HPMX_FRAME_BYTES,
+            priority_lane_capacity: DEFAULT_PRIORITY_LANE_CAPACITY,
+            bulk_lane_capacity: DEFAULT_BULK_LANE_CAPACITY,
+        }
+    }
+}
+
+/// Staged crash-atomic snapshot publication whose `.rkyv` files are durably `fsync`ed on disk
+/// (`E9205`-validated) but not yet swapped into live in-memory maps or broadcast to IPC peers.
+///
+/// Allows [`crate::engine::ExExIndexerEngine`] to commit `ExExUndoWal` (`Durability::Immediate`)
+/// strictly **after** `.rkyv` files are durable and strictly **before** activating readers and
+/// emitting `FinishedHeight` (`SPEC-15 §4.3.2`).
+#[derive(Debug)]
+pub struct StagedPublication {
+    chain: Chain,
+    published: Arc<PublishedSnapshot>,
+}
+
+impl StagedPublication {
+    /// Returns the staged [`PublishedSnapshotHeader`] (carrying the durable `.rkyv` path and
+    /// BLAKE3 digest to record inside `ExExCheckpoint`).
+    #[must_use]
+    pub fn header(&self) -> &PublishedSnapshotHeader {
+        &self.published.header
+    }
+}
+
+/// Output of a single [`SnapshotPublisher::publish`] or [`SnapshotPublisher::activate_staged`]
+/// call.
+#[derive(Debug)]
+pub struct SnapshotPublicationOutcome {
+    /// Newly published immutable snapshot bundle.
+    pub snapshot: Arc<PublishedSnapshot>,
+    /// Any `W9252` warnings emitted if a slow subscriber coalesced on `lane_id = 1`.
+    pub warnings: Vec<ExExIndexerWarning>,
+}
+
+/// Pre-encoded `HPMX` header + 16-byte-aligned `rkyv` payload shared via `Arc` across all UDS
+/// subscribers so serialization and Castagnoli CRC32C execute strictly once per broadcast event.
+#[derive(Debug)]
+struct PreencodedHpmxFrame {
+    header_bytes: [u8; HPMX_HEADER_LEN],
+    payload: AlignedVec<16>,
+}
+
+/// Type alias for a dual-lane subscriber receiver consuming zero-copy shared `Arc<IndexerIpcEvent>`
+/// items (`lane_id = 0` priority strictly ahead of `lane_id = 1` bulk).
+pub type IndexerSubscriberReceiver = DualLaneReceiver<Arc<IndexerIpcEvent>, Arc<IndexerIpcEvent>>;
+
+type IndexerSubscriberSender = DualLaneSender<Arc<IndexerIpcEvent>, Arc<IndexerIpcEvent>>;
+type UdsFrameReceiver = DualLaneReceiver<Arc<PreencodedHpmxFrame>, Arc<PreencodedHpmxFrame>>;
+type UdsFrameSender = DualLaneSender<Arc<PreencodedHpmxFrame>, Arc<PreencodedHpmxFrame>>;
+
+#[derive(Debug)]
+struct SubscriberSlot {
+    id: u64,
+    sender: IndexerSubscriberSender,
+}
+
+#[derive(Debug)]
+struct UdsSubscriberSlot {
+    id: u64,
+    sender: UdsFrameSender,
+}
+
+#[derive(Debug)]
+struct RetainedGenerationFiles {
+    pools: PathBuf,
+    bridges: Option<PathBuf>,
+    protocols: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+struct LastDiskSnapshot {
+    pools: String,
+    bridges: Option<String>,
+    protocols: Option<String>,
+    last_digest: B256Bytes,
+}
+
+/// Lock-free in-process snapshot registry (`scc::HashMap` + `watch::Sender`), crash-atomic `.rkyv`
+/// writer, and dual-lane `IndexerIpcEvent` fan-out hub (`SPEC-15 §5.3 & §5.4`).
+#[derive(Debug)]
+pub struct SnapshotPublisher {
+    config: SnapshotPublisherConfig,
+    generation: AtomicU64,
+    next_subscriber_id: AtomicU64,
+    latest_by_chain: Arc<scc::HashMap<Chain, Arc<PublishedSnapshot>>>,
+    watch_tx: watch::Sender<Option<Arc<PublishedSnapshot>>>,
+    subscribers: Mutex<Vec<SubscriberSlot>>,
+    uds_subscribers: Mutex<Vec<UdsSubscriberSlot>>,
+    retained_files: Mutex<VecDeque<RetainedGenerationFiles>>,
+    last_disk: Mutex<Option<LastDiskSnapshot>>,
+}
+
+impl SnapshotPublisher {
+    /// Initializes a [`SnapshotPublisher`] and ensures `config.snapshot_dir` exists on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::Io`] if `snapshot_dir` cannot be created.
+    pub fn new(config: SnapshotPublisherConfig) -> Result<Self, ExExIndexerError> {
+        fs::create_dir_all(&config.snapshot_dir)?;
+        let (watch_tx, _watch_rx) = watch::channel(None);
+        Ok(Self {
+            config,
+            generation: AtomicU64::new(0),
+            next_subscriber_id: AtomicU64::new(1),
+            latest_by_chain: Arc::new(scc::HashMap::new()),
+            watch_tx,
+            subscribers: Mutex::new(Vec::new()),
+            uds_subscribers: Mutex::new(Vec::new()),
+            retained_files: Mutex::new(VecDeque::new()),
+            last_disk: Mutex::new(None),
+        })
+    }
+
+    /// Returns the active publisher configuration.
+    #[must_use]
+    pub const fn config(&self) -> &SnapshotPublisherConfig {
+        &self.config
+    }
+
+    /// Returns the shared lock-free `scc::HashMap` mapping each [`Chain`] to its latest
+    /// immutable [`PublishedSnapshot`].
+    #[must_use]
+    pub fn snapshot_map(&self) -> Arc<scc::HashMap<Chain, Arc<PublishedSnapshot>>> {
+        Arc::clone(&self.latest_by_chain)
+    }
+
+    /// Returns the latest published immutable [`PublishedSnapshot`] for `chain`, if any.
+    #[must_use]
+    pub fn latest_for_chain(&self, chain: Chain) -> Option<Arc<PublishedSnapshot>> {
+        self.latest_by_chain.read_sync(&chain, |_, v| Arc::clone(v))
+    }
+
+    /// Subscribes an in-process `tokio::sync::watch` consumer to immutable [`PublishedSnapshot`]
+    /// pointer swaps (e.g., co-located `ExEx` #1 Sentinel).
+    #[must_use]
+    pub fn subscribe_watch(&self) -> watch::Receiver<Option<Arc<PublishedSnapshot>>> {
+        self.watch_tx.subscribe()
+    }
+
+    /// Registers a new dual-lane [`IndexerSubscriberReceiver`] (`lane_id = 0` non-droppable,
+    /// `lane_id = 1` coalesce-on-lag). Returns `(subscriber_id, receiver)`.
+    #[must_use]
+    pub fn subscribe_events(&self) -> (u64, IndexerSubscriberReceiver) {
+        let id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = DualLaneChannel::with_capacities(
+            self.config.priority_lane_capacity,
+            self.config.bulk_lane_capacity,
+        );
+        self.subscribers.lock().push(SubscriberSlot { id, sender });
+        (id, receiver)
+    }
+
+    fn subscribe_uds_frames(&self) -> (u64, UdsFrameReceiver) {
+        let id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = DualLaneChannel::with_capacities(
+            self.config.priority_lane_capacity,
+            self.config.bulk_lane_capacity,
+        );
+        self.uds_subscribers
+            .lock()
+            .push(UdsSubscriberSlot { id, sender });
+        (id, receiver)
+    }
+
+    /// Unregisters a previously subscribed receiver by `subscriber_id`.
+    pub fn unsubscribe_events(&self, subscriber_id: u64) {
+        self.subscribers
+            .lock()
+            .retain(|slot| slot.id != subscriber_id);
+        self.uds_subscribers
+            .lock()
+            .retain(|slot| slot.id != subscriber_id);
+    }
+
+    /// Returns the number of currently attached event subscribers (in-process + UDS).
+    #[must_use]
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers
+            .lock()
+            .len()
+            .saturating_add(self.uds_subscribers.lock().len())
+    }
+
+    /// Returns `true` iff at least one in-process or UDS subscriber is currently attached.
+    #[must_use]
+    pub fn has_subscribers(&self) -> bool {
+        !self.subscribers.lock().is_empty() || !self.uds_subscribers.lock().is_empty()
+    }
+
+    /// Returns the most recently assigned monotonic publication generation.
+    #[must_use]
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Validates `pools` (`E9205`), writes crash-atomic `.rkyv` files (when `disk_policy` is
+    /// [`SnapshotDiskPolicy::ForceWrite`] or the cadence boundary is reached), and returns a
+    /// [`StagedPublication`] WITHOUT yet swapping live in-memory readers or emitting IPC events.
+    ///
+    /// Call [`Self::activate_staged`] strictly after committing the `redb` undo WAL!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::PoolSnapshotV8InvariantViolation`] (`E9205`) if
+    /// [`PoolSnapshot::validate_invariants`] fails, or [`ExExIndexerError::WalOrCheckpointCorrupt`]
+    /// / [`ExExIndexerError::Io`] on archive write failure.
+    pub fn stage_publication(
+        &self,
+        chain: Chain,
+        pools: Arc<PoolSnapshot>,
+        bridges: Arc<BridgeStateSnapshot>,
+        protocols: Arc<ProtocolStateSnapshot>,
+        disk_policy: SnapshotDiskPolicy,
+    ) -> Result<StagedPublication, ExExIndexerError> {
+        self.stage_publication_with_delta_digest(
+            chain,
+            pools,
+            bridges,
+            protocols,
+            disk_policy,
+            PoolValidationState::Unvalidated,
+            None,
+        )
+    }
+
+    /// High-throughput publication staging entry point supporting caller-verified snapshots
+    /// ([`PoolValidationState::Validated`]) and O(delta) rolling BLAKE3 state digests on
+    /// `OnCadence` non-disk-write blocks (avoiding discarded multi-megabyte `rkyv` serialization).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::PoolSnapshotV8InvariantViolation`] (`E9205`) if validation
+    /// fails, or [`ExExIndexerError::WalOrCheckpointCorrupt`] / [`ExExIndexerError::Io`] on
+    /// archive write failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "staged publication accepts explicit chain, snapshots, disk policy, validation state, and optional delta digest without bool flags"
+    )]
+    pub fn stage_publication_with_delta_digest(
+        &self,
+        chain: Chain,
+        pools: Arc<PoolSnapshot>,
+        bridges: Arc<BridgeStateSnapshot>,
+        protocols: Arc<ProtocolStateSnapshot>,
+        disk_policy: SnapshotDiskPolicy,
+        validation: PoolValidationState,
+        delta_digest: Option<&[u8]>,
+    ) -> Result<StagedPublication, ExExIndexerError> {
+        if matches!(validation, PoolValidationState::Unvalidated) {
+            pools
+                .validate_invariants()
+                .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
+        }
+
+        let gen_id = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let cadence = self.config.rkyv_checkpoint_cadence_blocks.max(1);
+        let needs_disk_write = matches!(disk_policy, SnapshotDiskPolicy::ForceWrite)
+            || gen_id == 1
+            || pools.header.block_number.rem_euclid(cadence) == 0
+            || self.last_disk.lock().is_none();
+
+        let (
+            rkyv_snapshot_path,
+            pool_snapshot_blake3,
+            bridge_snapshot_path,
+            protocol_snapshot_path,
+        ) = if needs_disk_write {
+            self.write_generation_files(chain, gen_id, &pools, &bridges, &protocols)?
+        } else {
+            let rolling = {
+                let mut last_guard = self.last_disk.lock();
+                last_guard.as_mut().map(|prev| {
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(ROLLING_SNAPSHOT_DIGEST_DOMAIN);
+                    hasher.update(&prev.last_digest.0);
+                    hasher.update(&pools.header.block_number.to_le_bytes());
+                    hasher.update(&pools.header.block_hash.0);
+                    hasher.update(&pools.header.parent_hash.0);
+                    if let Some(delta_bytes) = delta_digest {
+                        hasher.update(delta_bytes);
+                    }
+                    let digest = B256Bytes(*hasher.finalize().as_bytes());
+                    prev.last_digest = digest;
+                    (
+                        String::from(prev.pools.as_str()),
+                        digest,
+                        prev.bridges.as_deref().map(String::from),
+                        prev.protocols.as_deref().map(String::from),
+                    )
+                })
+            };
+            match rolling {
+                Some(tuple) => tuple,
+                None => self.write_generation_files(chain, gen_id, &pools, &bridges, &protocols)?,
+            }
+        };
+
+        let header = PublishedSnapshotHeader {
+            chain_id: chain.chain_id().0,
+            block_number: pools.header.block_number,
+            block_hash: pools.header.block_hash,
+            parent_hash: pools.header.parent_hash,
+            state_root: pools.header.state_root,
+            timestamp: pools.header.timestamp,
+            generation: gen_id,
+            format_version: PoolSnapshot::FORMAT_VERSION,
+            pool_snapshot_blake3,
+            rkyv_snapshot_path,
+            bridge_snapshot_path,
+            protocol_snapshot_path,
+        };
+        header.validate_format_version()?;
+
+        let published = Arc::new(PublishedSnapshot {
+            header,
+            pools,
+            bridges,
+            protocols,
+        });
+
+        Ok(StagedPublication { chain, published })
+    }
+
+    /// Atomically activates a previously [`Self::stage_publication`] snapshot into `scc::HashMap`
+    /// and `tokio::sync::watch`, and broadcasts [`IndexerIpcEvent::SnapshotPublished`] on
+    /// `lane_id = 1`.
+    #[must_use]
+    pub fn activate_staged(&self, staged: StagedPublication) -> SnapshotPublicationOutcome {
+        let _ = self
+            .latest_by_chain
+            .upsert_sync(staged.chain, Arc::clone(&staged.published));
+        let _ = self
+            .watch_tx
+            .send_replace(Some(Arc::clone(&staged.published)));
+
+        let warnings = if self.has_subscribers() {
+            let event_header = copy_published_header(&staged.published.header);
+            self.broadcast_event(&Arc::new(IndexerIpcEvent::SnapshotPublished(event_header)))
+        } else {
+            Vec::new()
+        };
+
+        SnapshotPublicationOutcome {
+            snapshot: staged.published,
+            warnings,
+        }
+    }
+
+    /// Convenience wrapper staging and immediately activating a snapshot publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::PoolSnapshotV8InvariantViolation`] (`E9205`) or I/O error.
+    pub fn publish(
+        &self,
+        chain: Chain,
+        pools: Arc<PoolSnapshot>,
+        bridges: Arc<BridgeStateSnapshot>,
+        protocols: Arc<ProtocolStateSnapshot>,
+        disk_policy: SnapshotDiskPolicy,
+    ) -> Result<SnapshotPublicationOutcome, ExExIndexerError> {
+        let staged = self.stage_publication(chain, pools, bridges, protocols, disk_policy)?;
+        Ok(self.activate_staged(staged))
+    }
+
+    /// Fans out `event` across all attached dual-lane subscribers on its canonical `HPMX` lane:
+    /// - `lane_id = 0` (`ProtocolRiskSignal`, `EntityReorged`, `WatchlistAck`): non-droppable
+    ///   priority queue (closed receivers are pruned; full queues emit an error log without
+    ///   silently coalescing).
+    /// - `lane_id = 1` (`SnapshotPublished`, `BlockDelta`, `EntityDiscovered`): coalesce-on-lag
+    ///   bulk queue returning [`ExExIndexerWarning::SlowIpcSubscriberCoalesced`] (`W9252`) when a
+    ///   slow peer lags behind.
+    ///
+    /// When UDS subscribers are attached, `event` is serialized (`rkyv`) and checksummed
+    /// (`CRC32C`) strictly **once** into a shared `Arc<PreencodedHpmxFrame>` fanned out across
+    /// every UDS peer.
+    pub fn broadcast_event(&self, event: &Arc<IndexerIpcEvent>) -> Vec<ExExIndexerWarning> {
+        let mut warnings = Vec::new();
+        let is_priority = event.is_priority_lane();
+
+        // 1. In-process subscribers (zero serialization).
+        {
+            let mut subs = self.subscribers.lock();
+            if !subs.is_empty() {
+                let mut dead_ids = Vec::new();
+                for slot in subs.iter() {
+                    if is_priority {
+                        match slot.sender.try_send_priority(Arc::clone(event)) {
+                            Ok(()) => {}
+                            Err(DualLaneTrySendError::Closed(_)) => {
+                                dead_ids.push(slot.id);
+                            }
+                            Err(DualLaneTrySendError::Full(_)) => {
+                                tracing::error!(
+                                    subscriber_id = slot.id,
+                                    priority_capacity = slot.sender.priority_capacity(),
+                                    "lane_id = 0 priority queue full on subscriber; priority alert backpressured"
+                                );
+                            }
+                        }
+                    } else if let BulkSendOutcome::Coalesced {
+                        total_coalesced, ..
+                    } = slot.sender.send_bulk(Arc::clone(event))
+                    {
+                        warnings.push(ExExIndexerWarning::SlowIpcSubscriberCoalesced {
+                            total_coalesced,
+                        });
+                    }
+                }
+                if !dead_ids.is_empty() {
+                    subs.retain(|slot| !dead_ids.contains(&slot.id));
+                }
+            }
+        }
+
+        // 2. UDS subscribers: pre-encode HPMX frame ONCE and fan out shared Arc.
+        let has_uds = !self.uds_subscribers.lock().is_empty();
+        if has_uds {
+            match encode_shared_hpmx_frame(event.as_ref(), self.config.max_hpmx_frame_bytes) {
+                Ok(frame) => {
+                    let mut uds_subs = self.uds_subscribers.lock();
+                    let mut dead_ids = Vec::new();
+                    for slot in uds_subs.iter() {
+                        if is_priority {
+                            match slot.sender.try_send_priority(Arc::clone(&frame)) {
+                                Ok(()) => {}
+                                Err(DualLaneTrySendError::Closed(_)) => {
+                                    dead_ids.push(slot.id);
+                                }
+                                Err(DualLaneTrySendError::Full(_)) => {
+                                    tracing::error!(
+                                        subscriber_id = slot.id,
+                                        priority_capacity = slot.sender.priority_capacity(),
+                                        "lane_id = 0 priority queue full on UDS subscriber; priority alert backpressured"
+                                    );
+                                }
+                            }
+                        } else if let BulkSendOutcome::Coalesced {
+                            total_coalesced, ..
+                        } = slot.sender.send_bulk(Arc::clone(&frame))
+                        {
+                            warnings.push(ExExIndexerWarning::SlowIpcSubscriberCoalesced {
+                                total_coalesced,
+                            });
+                        }
+                    }
+                    if !dead_ids.is_empty() {
+                        uds_subs.retain(|slot| !dead_ids.contains(&slot.id));
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "[E9007] failed to pre-encode HPMX broadcast frame for UDS peers"
+                    );
+                }
+            }
+        }
+
+        warnings
+    }
+
+    fn write_generation_files(
+        &self,
+        chain: Chain,
+        generation: u64,
+        pools: &PoolSnapshot,
+        bridges: &BridgeStateSnapshot,
+        protocols: &ProtocolStateSnapshot,
+    ) -> Result<(String, B256Bytes, Option<String>, Option<String>), ExExIndexerError> {
+        let cid = chain.chain_id().0;
+        let pool_path = self
+            .config
+            .snapshot_dir
+            .join(format!("pools-chain-{cid}-gen-{generation}.rkyv"));
+        let pool_bytes = pools.to_rkyv_bytes()?;
+        let pool_blake3 = B256Bytes(*blake3::hash(pool_bytes.as_slice()).as_bytes());
+        PoolSnapshot::write_preencoded_rkyv_file(pool_bytes.as_slice(), &pool_path)?;
+
+        let (bridge_path_buf, bridge_path_str, protocol_path_buf, protocol_path_str) =
+            if self.config.write_bridge_and_protocol_files {
+                let b_path = self
+                    .config
+                    .snapshot_dir
+                    .join(format!("bridges-chain-{cid}-gen-{generation}.rkyv"));
+                bridges.write_rkyv_file(&b_path)?;
+
+                let p_path = self
+                    .config
+                    .snapshot_dir
+                    .join(format!("protocols-chain-{cid}-gen-{generation}.rkyv"));
+                protocols.write_rkyv_file(&p_path)?;
+
+                let b_str = b_path.to_string_lossy().into_owned();
+                let p_str = p_path.to_string_lossy().into_owned();
+                (Some(b_path), Some(b_str), Some(p_path), Some(p_str))
+            } else {
+                (None, None, None, None)
+            };
+
+        let pool_path_str = pool_path.to_string_lossy().into_owned();
+        {
+            let mut last = self.last_disk.lock();
+            *last = Some(LastDiskSnapshot {
+                pools: String::from(pool_path_str.as_str()),
+                bridges: bridge_path_str.as_deref().map(String::from),
+                protocols: protocol_path_str.as_deref().map(String::from),
+                last_digest: pool_blake3,
+            });
+        }
+
+        // Enforce rolling retained-generations cleanup (never delete currently published file).
+        let retained_limit = self.config.retained_generations.max(1);
+        let mut stale = Vec::new();
+        {
+            let mut q = self.retained_files.lock();
+            q.push_back(RetainedGenerationFiles {
+                pools: pool_path,
+                bridges: bridge_path_buf,
+                protocols: protocol_path_buf,
+            });
+            while q.len() > retained_limit {
+                if let Some(old) = q.pop_front() {
+                    stale.push(old);
+                }
+            }
+        }
+        for old in stale {
+            let _ = fs::remove_file(&old.pools);
+            if let Some(bp) = old.bridges {
+                let _ = fs::remove_file(&bp);
+            }
+            if let Some(pp) = old.protocols {
+                let _ = fs::remove_file(&pp);
+            }
+        }
+
+        Ok((
+            pool_path_str,
+            pool_blake3,
+            bridge_path_str,
+            protocol_path_str,
+        ))
+    }
+}
+
+/// Safe-Rust zero-copy reader verifying `format_version == 8`, BLAKE3 integrity digest, and `rkyv
+/// 0.8.18` `bytecheck` alignment over a crash-atomic `.rkyv` file (`SPEC-15 §5.3`, ZERO `unsafe`,
+/// ZERO `mmap`).
+///
+/// # Errors
+///
+/// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] (`E9001`) if `format_version` mismatches,
+/// the BLAKE3 digest does not match [`PublishedSnapshotHeader::pool_snapshot_blake3`], or
+/// [`PoolSnapshot::access_archived`] fails `bytecheck`.
+pub fn verify_and_read_pool_snapshot(
+    header: &PublishedSnapshotHeader,
+) -> Result<AlignedVec, ExExIndexerError> {
+    header.validate_format_version()?;
+    let bytes = PoolSnapshot::read_aligned_file(Path::new(&header.rkyv_snapshot_path))?;
+    let actual_blake3 = B256Bytes(*blake3::hash(bytes.as_slice()).as_bytes());
+    if actual_blake3 != header.pool_snapshot_blake3 {
+        return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+            "PoolSnapshot BLAKE3 mismatch at {}: expected {}, computed {}",
+            header.rkyv_snapshot_path, header.pool_snapshot_blake3, actual_blake3
+        )));
+    }
+    let _archived = PoolSnapshot::access_archived(bytes.as_slice()).map_err(|err| {
+        ExExIndexerError::WalOrCheckpointCorrupt(format!("PoolSnapshot bytecheck failed: {err}"))
+    })?;
+    Ok(bytes)
+}
+
+/// Safe-Rust `HPMX` Unix-domain-socket server for `ExEx` #2 (`SPEC-15 §5.4`).
+///
+/// Streams `lane_id = 0` priority events (`ProtocolRiskSignal`, `EntityReorged`, `WatchlistAck`)
+/// strictly ahead of `lane_id = 1` bulk events (`SnapshotPublished`, `BlockDelta`,
+/// `EntityDiscovered`), while ingesting reverse `lane_id = 2` [`SentinelWatchlistSync`] frames.
+#[derive(Debug)]
+pub struct IndexerUdsServer {
+    listener: SecureUdsListener,
+    publisher: Arc<SnapshotPublisher>,
+    watchlist_tx: mpsc::Sender<SentinelWatchlistSync>,
+    max_hpmx_frame_bytes: u32,
+}
+
+impl IndexerUdsServer {
+    /// Binds a `0600` + `SO_PEERCRED`-enforced [`SecureUdsListener`] at `socket_path` and returns
+    /// `(server, watchlist_rx)`.
+    ///
+    /// Incoming [`SentinelWatchlistSync`] messages sent by verified peers on `lane_id = 2` are
+    /// delivered on `watchlist_rx` for the single-writer [`crate::engine::ExExIndexerEngine`] to
+    /// apply and acknowledge with [`WatchlistAck`] on `lane_id = 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::Core`] (`E9007` / `Io`) if the socket cannot be bound safely.
+    pub fn bind(
+        socket_path: impl AsRef<Path>,
+        allowlist: PeerUidAllowlist,
+        publisher: Arc<SnapshotPublisher>,
+    ) -> Result<(Self, mpsc::Receiver<SentinelWatchlistSync>), ExExIndexerError> {
+        let listener = SecureUdsListener::bind(socket_path, allowlist)?;
+        let (watchlist_tx, watchlist_rx) = mpsc::channel(DEFAULT_WATCHLIST_CHANNEL_CAPACITY);
+        let max_hpmx_frame_bytes = publisher.config().max_hpmx_frame_bytes;
+        Ok((
+            Self {
+                listener,
+                publisher,
+                watchlist_tx,
+                max_hpmx_frame_bytes,
+            },
+            watchlist_rx,
+        ))
+    }
+
+    /// Returns the bound Unix socket filesystem path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        self.listener.socket_path()
+    }
+
+    /// Returns the attached [`SnapshotPublisher`].
+    #[must_use]
+    pub const fn publisher(&self) -> &Arc<SnapshotPublisher> {
+        &self.publisher
+    }
+
+    /// Accepts one verified `SO_PEERCRED` peer connection and spawns its full-duplex outbound
+    /// (`lane_id = 0`/`1`) and inbound (`lane_id = 2`) `HPMX` session tasks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::Core`] (`E9130` for unauthorized peer UID or I/O error).
+    pub async fn accept_and_spawn_one(&self) -> Result<PeerIdentity, ExExIndexerError> {
+        let (stream, identity) = self.listener.accept_verified().await?;
+        let (sub_id, receiver) = self.publisher.subscribe_uds_frames();
+        let (read_half, write_half) = stream.into_split();
+
+        let publisher_out = Arc::clone(&self.publisher);
+        tokio::spawn(async move {
+            run_outbound_peer_loop(sub_id, receiver, write_half, publisher_out).await;
+        });
+
+        let watchlist_tx = self.watchlist_tx.clone();
+        let max_bytes_in = self.max_hpmx_frame_bytes;
+        tokio::spawn(async move {
+            run_inbound_peer_loop(identity, read_half, watchlist_tx, max_bytes_in).await;
+        });
+
+        Ok(identity)
+    }
+
+    /// Runs the accept loop until `shutdown` transitions to `true`.
+    pub async fn serve(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                accepted = self.accept_and_spawn_one() => {
+                    match accepted {
+                        Ok(peer) => {
+                            tracing::debug!(
+                                peer_uid = peer.uid,
+                                peer_pid = ?peer.pid,
+                                "accepted verified HPMX ExEx indexer peer"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                diag = %err.diag_code(),
+                                error = %err,
+                                "rejected or failed accepting UDS peer on exex-indexer socket"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Convenience helper constructing an [`IndexerIpcEvent::WatchlistAck`] and publishing it on
+    /// high-priority `lane_id = 0`.
+    pub fn send_watchlist_ack(&self, ack: WatchlistAck) -> Vec<ExExIndexerWarning> {
+        self.publisher
+            .broadcast_event(&Arc::new(IndexerIpcEvent::from(ack)))
+    }
+}
+
+fn copy_published_header(header: &PublishedSnapshotHeader) -> PublishedSnapshotHeader {
+    PublishedSnapshotHeader {
+        chain_id: header.chain_id,
+        block_number: header.block_number,
+        block_hash: header.block_hash,
+        parent_hash: header.parent_hash,
+        state_root: header.state_root,
+        timestamp: header.timestamp,
+        generation: header.generation,
+        format_version: header.format_version,
+        pool_snapshot_blake3: header.pool_snapshot_blake3,
+        rkyv_snapshot_path: String::from(header.rkyv_snapshot_path.as_str()),
+        bridge_snapshot_path: header.bridge_snapshot_path.as_deref().map(String::from),
+        protocol_snapshot_path: header.protocol_snapshot_path.as_deref().map(String::from),
+    }
+}
+
+fn encode_shared_hpmx_frame(
+    event: &IndexerIpcEvent,
+    max_frame_bytes: u32,
+) -> Result<Arc<PreencodedHpmxFrame>, ExExCoreError> {
+    let payload = rkyv_to_aligned_bytes(event)?;
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| ExExCoreError::IpcFraming("outbound payload exceeds u32::MAX".to_owned()))?;
+    if payload_len == 0 || payload_len > max_frame_bytes {
+        return Err(ExExCoreError::IpcFraming(format!(
+            "invalid outbound HPMX payload_len {payload_len} (allowed 1..={max_frame_bytes})"
+        )));
+    }
+    let header_bytes = HpmxHeader {
+        wire_ver: HPMX_WIRE_VERSION,
+        lane_id: event.lane_id(),
+        flags: HPMX_FLAG_RESPONSE,
+        payload_len,
+        crc32c: crc32c(payload.as_slice()),
+    }
+    .encode();
+    Ok(Arc::new(PreencodedHpmxFrame {
+        header_bytes,
+        payload,
+    }))
+}
+
+async fn run_outbound_peer_loop(
+    subscriber_id: u64,
+    mut receiver: UdsFrameReceiver,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    publisher: Arc<SnapshotPublisher>,
+) {
+    while let Some(item) = receiver.recv().await {
+        let frame = match item {
+            DualLaneItem::Priority(f) | DualLaneItem::Bulk(f) => f,
+        };
+        if let Err(err) = write_preencoded_hpmx_frame_vectored(
+            &mut writer,
+            &frame.header_bytes,
+            frame.payload.as_slice(),
+        )
+        .await
+        {
+            tracing::debug!(
+                subscriber_id,
+                error = %err,
+                "closing HPMX outbound peer stream"
+            );
+            break;
+        }
+    }
+    publisher.unsubscribe_events(subscriber_id);
+}
+
+async fn run_inbound_peer_loop(
+    identity: PeerIdentity,
+    mut reader: tokio::net::unix::OwnedReadHalf,
+    watchlist_tx: mpsc::Sender<SentinelWatchlistSync>,
+    max_frame_bytes: u32,
+) {
+    let mut scratch = AlignedVec::<16>::new();
+    loop {
+        match read_hpmx_frame_into(&mut reader, &mut scratch, max_frame_bytes).await {
+            Ok(header) => {
+                if header.lane_id != INDEXER_LANE_WATCHLIST_SYNC {
+                    tracing::warn!(
+                        peer_uid = identity.uid,
+                        lane_id = header.lane_id,
+                        "[E9007] unexpected inbound lane_id on exex-indexer socket; closing peer"
+                    );
+                    break;
+                }
+                match deserialize_rkyv_payload::<SentinelWatchlistSync>(&scratch) {
+                    Ok(sync) => {
+                        if watchlist_tx.send(sync).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            peer_uid = identity.uid,
+                            error = %err,
+                            "[E9007] malformed SentinelWatchlistSync payload; closing peer"
+                        );
+                        break;
+                    }
+                }
+            }
+            Err(ExExCoreError::PeerClosed) => break,
+            Err(err) => {
+                tracing::warn!(
+                    peer_uid = identity.uid,
+                    error = %err,
+                    "[E9007] HPMX inbound framing error; closing peer"
+                );
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hpm_domain::{BlockRef, DiagCode};
+    use hpm_exex_core::{
+        HPMX_FLAG_REQUEST, INDEXER_LANE_BULK, INDEXER_LANE_PRIORITY, ProtocolRiskKind,
+        ProtocolRiskSignal, RiskSeverity, read_hpmx_frame, write_hpmx_rkyv,
+    };
+    use hpm_pool_state::{AddressBytes, PoolBitmaps, PoolGraphCsr, PoolSnapshotHeader};
+    use tempfile::tempdir;
+    use tokio::net::UnixStream;
+
+    fn empty_pool_snapshot(block_number: u64) -> PoolSnapshot {
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: block_number,
+            hash: alloy_primitives::B256::repeat_byte(
+                u8::try_from(block_number % 250).unwrap_or(1),
+            ),
+            parent_hash: alloy_primitives::B256::repeat_byte(
+                u8::try_from(block_number.saturating_sub(1) % 250).unwrap_or(0),
+            ),
+            state_root: alloy_primitives::B256::repeat_byte(0xAA),
+            timestamp: 1_750_000_000u64.saturating_add(block_number),
+        });
+        let csr = PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr");
+        PoolSnapshot::new(header, Vec::new(), csr, PoolBitmaps::default())
+    }
+
+    #[test]
+    fn crash_atomic_publish_writes_verifiable_rkyv_and_prunes_old_generations() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = SnapshotPublisherConfig::new(dir.path().join("snaps"));
+        cfg.retained_generations = 2;
+        let publisher = SnapshotPublisher::new(cfg).expect("publisher");
+
+        let mut watch_rx = publisher.subscribe_watch();
+        let mut headers = Vec::new();
+        for blk in 1u64..=4u64 {
+            let outcome = publisher
+                .publish(
+                    Chain::Base,
+                    Arc::new(empty_pool_snapshot(blk)),
+                    Arc::new(BridgeStateSnapshot::empty(
+                        Chain::Base,
+                        blk,
+                        B256Bytes([1; 32]),
+                    )),
+                    Arc::new(ProtocolStateSnapshot::empty(
+                        Chain::Base,
+                        blk,
+                        B256Bytes([1; 32]),
+                    )),
+                    SnapshotDiskPolicy::ForceWrite,
+                )
+                .expect("publish");
+            headers.push(outcome.snapshot.header.clone());
+        }
+
+        // Latest two generations remain on disk and pass zero-copy BLAKE3 + bytecheck read.
+        let h0 = headers.first().expect("h0");
+        let h1 = headers.get(1).expect("h1");
+        let h2 = headers.get(2).expect("h2");
+        let h3 = headers.get(3).expect("h3");
+        assert!(!Path::new(&h0.rkyv_snapshot_path).exists());
+        assert!(!Path::new(&h1.rkyv_snapshot_path).exists());
+        assert!(Path::new(&h2.rkyv_snapshot_path).exists());
+        assert!(Path::new(&h3.rkyv_snapshot_path).exists());
+
+        let aligned = verify_and_read_pool_snapshot(h3).expect("zero-copy verified read");
+        let archived = PoolSnapshot::access_archived(aligned.as_slice()).expect("archived");
+        assert_eq!(archived.format_version, PoolSnapshot::FORMAT_VERSION);
+        assert_eq!(archived.header.block_number, 4);
+
+        // Both scc::HashMap and watch::Receiver reflect generation 4.
+        let from_map = publisher.latest_for_chain(Chain::Base).expect("map latest");
+        assert_eq!(from_map.header.generation, 4);
+        let from_watch = watch_rx.borrow_and_update().clone().expect("watch latest");
+        assert_eq!(from_watch.header.generation, 4);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "full live UnixStream HPMX dual-lane priority preemption and watchlist sync integration test"
+    )]
+    async fn live_uds_dual_lane_prioritizes_lane0_under_bulk_flood_and_round_trips_watchlist() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = SnapshotPublisherConfig::new(dir.path().join("snaps"));
+        cfg.bulk_lane_capacity = 4; // small bulk lane to provoke W9252 coalescing under flood
+        let publisher = Arc::new(SnapshotPublisher::new(cfg).expect("publisher"));
+
+        let sock_path = dir.path().join("exex-indexer.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid allowlist");
+        let (server, mut watchlist_rx) =
+            IndexerUdsServer::bind(&sock_path, allowlist, Arc::clone(&publisher))
+                .expect("bind uds");
+        let server = Arc::new(server);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn({
+            let srv = Arc::clone(&server);
+            async move {
+                srv.serve(shutdown_rx).await;
+            }
+        });
+
+        let stream = UnixStream::connect(&sock_path).await.expect("connect uds");
+        let (mut client_read, mut client_write) = stream.into_split();
+
+        // Wait until server registers the connected subscriber.
+        for _ in 0..50 {
+            if publisher.subscriber_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(publisher.subscriber_count(), 1);
+
+        // Flood lane_id = 1 with 12 bulk SnapshotPublished events (capacity = 4 -> W9252 coalescing).
+        let mut coalesced_warnings = 0usize;
+        for blk in 1u64..=12u64 {
+            let outcome = publisher
+                .publish(
+                    Chain::Base,
+                    Arc::new(empty_pool_snapshot(blk)),
+                    Arc::new(BridgeStateSnapshot::empty(
+                        Chain::Base,
+                        blk,
+                        B256Bytes([2; 32]),
+                    )),
+                    Arc::new(ProtocolStateSnapshot::empty(
+                        Chain::Base,
+                        blk,
+                        B256Bytes([2; 32]),
+                    )),
+                    SnapshotDiskPolicy::OnCadence,
+                )
+                .expect("publish");
+            for w in &outcome.warnings {
+                if w.diag_code() == DiagCode::W9252 {
+                    coalesced_warnings = coalesced_warnings.saturating_add(1);
+                }
+            }
+        }
+        assert!(coalesced_warnings > 0, "expected W9252 bulk coalescing");
+
+        // Now send a high-priority lane_id = 0 ProtocolRiskSignal while bulk events are queued.
+        let risk = ProtocolRiskSignal {
+            chain_id: Chain::Base.chain_id().0,
+            block_number: 12,
+            block_hash: B256Bytes([0x12; 32]),
+            tx_hash: B256Bytes([0x99; 32]),
+            tx_index: 0,
+            severity: RiskSeverity::Critical,
+            kind: ProtocolRiskKind::ProxyImplementationChanged {
+                contract: AddressBytes([0xAA; 20]),
+                proxy_kind: 1,
+                old_impl: AddressBytes([0xBB; 20]),
+                new_impl: AddressBytes([0xCC; 20]),
+                old_codehash: B256Bytes([0x11; 32]),
+                new_codehash: B256Bytes([0x22; 32]),
+            },
+        };
+        publisher.broadcast_event(&Arc::new(IndexerIpcEvent::ProtocolRiskSignal(risk.clone())));
+
+        // Client sends SentinelWatchlistSync on lane_id = 2.
+        let sync = SentinelWatchlistSync {
+            chain_id: Chain::Base.chain_id().0,
+            watchlist_revision: 42,
+            watched_pools: vec![AddressBytes([0x55; 20])],
+            watched_singleton_pool_ids: Vec::new(),
+            watched_protocols_and_proxies: vec![AddressBytes([0xAA; 20])],
+            watched_oracles: Vec::new(),
+            watched_bridges: Vec::new(),
+            watched_custody_accounts: Vec::new(),
+        };
+        write_hpmx_rkyv(
+            &mut client_write,
+            INDEXER_LANE_WATCHLIST_SYNC,
+            HPMX_FLAG_REQUEST,
+            &sync,
+            DEFAULT_MAX_HPMX_FRAME_BYTES,
+        )
+        .await
+        .expect("send watchlist sync");
+
+        // Server receives SentinelWatchlistSync and emits WatchlistAck on lane_id = 0.
+        let received_sync =
+            tokio::time::timeout(std::time::Duration::from_secs(2), watchlist_rx.recv())
+                .await
+                .expect("timeout")
+                .expect("watchlist sync received");
+        assert_eq!(received_sync, sync);
+        server.send_watchlist_ack(WatchlistAck {
+            chain_id: sync.chain_id,
+            revision: sync.watchlist_revision,
+        });
+
+        // Drain wire frames and assert BOTH lane_id = 0 frames arrive intact (zero drops!)
+        // alongside bulk lane_id = 1 frames.
+        let mut saw_risk = false;
+        let mut saw_ack = false;
+        let mut saw_bulk = false;
+        for _ in 0..32 {
+            let frame = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                read_hpmx_frame(&mut client_read, DEFAULT_MAX_HPMX_FRAME_BYTES),
+            )
+            .await
+            .expect("frame timeout")
+            .expect("read frame");
+            let ev: IndexerIpcEvent = frame.deserialize_payload().expect("decode event");
+            match (&frame.header.lane_id, ev) {
+                (&INDEXER_LANE_PRIORITY, IndexerIpcEvent::ProtocolRiskSignal(sig)) => {
+                    assert_eq!(sig, risk);
+                    saw_risk = true;
+                }
+                (&INDEXER_LANE_PRIORITY, IndexerIpcEvent::WatchlistAck { chain_id, revision }) => {
+                    assert_eq!(chain_id, Chain::Base.chain_id().0);
+                    assert_eq!(revision, 42);
+                    saw_ack = true;
+                }
+                (&INDEXER_LANE_BULK, IndexerIpcEvent::SnapshotPublished(_)) => {
+                    saw_bulk = true;
+                }
+                _ => {}
+            }
+            if saw_risk && saw_ack && saw_bulk {
+                break;
+            }
+        }
+        assert!(saw_risk, "lane_id = 0 ProtocolRiskSignal must never drop");
+        assert!(saw_ack, "lane_id = 0 WatchlistAck must never drop");
+        assert!(saw_bulk, "lane_id = 1 SnapshotPublished expected");
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
+    }
+}

@@ -36,6 +36,7 @@
 use alloy_primitives::U256;
 
 use crate::error::RoutingError;
+use crate::num::u256_mul_div_ceil;
 
 /// Most bisection steps one exact-output solve takes after its first probe.
 pub const MAX_BISECTION_ITERATIONS: u32 = 128;
@@ -116,15 +117,98 @@ enum Probe {
     Rejected,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeStep {
+    Midpoint,
+    Secant,
+}
+
+#[derive(Clone, Copy)]
+struct SecantState {
+    short: U256,
+    out_short: U256,
+    upper: U256,
+    out_upper: Option<U256>,
+    prev_cover: Option<(U256, U256)>,
+    prev_gap: U256,
+    last_step: ProbeStep,
+    stall_count: u8,
+    secant_streak: u8,
+    upper_streak: u8,
+    short_streak: u8,
+}
+
+impl SecantState {
+    fn next_probe(&mut self, target: U256, gap: U256, rem: usize) -> U256 {
+        let one = U256::from(1u64);
+        let two = U256::from(2u64);
+        if self.last_step == ProbeStep::Secant {
+            if gap.saturating_mul(two) > self.prev_gap {
+                self.stall_count = self.stall_count.saturating_add(1);
+            } else {
+                self.stall_count = 0;
+            }
+        }
+        let midpoint = self.short.saturating_add(gap.wrapping_shr(1));
+        let gap_bits = gap.saturating_sub(one).bit_len();
+        let force_midpoint = rem == 0 || self.stall_count >= 2 || self.secant_streak >= 4;
+
+        let mut chosen = midpoint;
+        let mut step_kind = ProbeStep::Midpoint;
+        if !force_midpoint {
+            let (lo_safe, hi_safe) = if rem > gap_bits {
+                // Strictly positive budget slack: allow unclamped secant anywhere in (short, upper);
+                // if slack ever reaches zero, remaining probes default to exact midpoint bisection.
+                (
+                    self.short.saturating_add(one),
+                    self.upper.saturating_sub(one),
+                )
+            } else {
+                let half_budget = one.wrapping_shl(rem.saturating_sub(1));
+                (
+                    self.upper
+                        .saturating_sub(half_budget)
+                        .max(self.short.saturating_add(one)),
+                    self.short
+                        .saturating_add(half_budget)
+                        .min(self.upper.saturating_sub(one)),
+                )
+            };
+            if lo_safe <= hi_safe
+                && let Some(cand) = secant_estimate(self, target, gap)
+            {
+                let clamped = cand.clamp(lo_safe, hi_safe);
+                chosen = clamped;
+                if clamped != midpoint {
+                    step_kind = ProbeStep::Secant;
+                }
+            }
+        }
+        match step_kind {
+            ProbeStep::Secant => {
+                self.secant_streak = self.secant_streak.saturating_add(1);
+            }
+            ProbeStep::Midpoint => {
+                self.stall_count = 0;
+                self.secant_streak = 0;
+            }
+        }
+        self.last_step = step_kind;
+        self.prev_gap = gap;
+        chosen
+    }
+}
+
 /// The search behind [`solve_exact_in_for_out`], starting at `hint` (clamped into the planning
 /// range) instead of the ceiling when one is given.
 ///
 /// Every probe lands strictly between `short`, the largest input probed short (zero before
 /// any), and `upper`, the least input probed covering or rejected (`cap + 1` before any); when
-/// the replay is monotone the least covering input lies in `(short, upper]`. The gap is at most
-/// `cap` after the first probe and each probe halves it, so at most `⌈log₂ cap⌉ ≤ 128` probes
-/// follow; the loop bound enforces that limit independently. A covering probe is never
-/// discarded, so a later probe can only lower the input returned.
+/// the replay is monotone the least covering input lies in `(short, upper]`. Uses safeguarded
+/// exact-integer `U256` secant-bisection constrained to preserve `gap <= 2^(rem)` at every step
+/// (where `rem = ceil_log2(cap) - iterations`), guaranteeing at most `⌈log₂ cap⌉ ≤ 128` probes
+/// on every monotone or non-monotone replay while converging superlinearly on smooth AMM curves.
+/// A covering probe is never discarded, so a later probe can only lower the input returned.
 ///
 /// # Errors
 ///
@@ -144,30 +228,81 @@ where
             "exact-output target and spend ceiling must be non-zero",
         ));
     }
+    let one = U256::from(1u64);
     let cap = max_amount_in.min(U256::from(u128::MAX));
-    let (mut short, mut max_out) = (U256::ZERO, U256::ZERO);
-    let mut upper = cap.saturating_add(U256::from(1u64));
+    let cap_bits = cap.saturating_sub(one).bit_len();
+    let budget_iters = if cap_bits <= 8 {
+        cap_bits
+    } else {
+        usize::try_from(MAX_BISECTION_ITERATIONS).unwrap_or(128)
+    };
+    let initial_upper = cap.saturating_add(one);
+    let mut state = SecantState {
+        short: U256::ZERO,
+        out_short: U256::ZERO,
+        upper: initial_upper,
+        out_upper: None,
+        prev_cover: None,
+        prev_gap: initial_upper,
+        last_step: ProbeStep::Midpoint,
+        stall_count: 0,
+        secant_streak: 0,
+        upper_streak: 0,
+        short_streak: 0,
+    };
+    let mut max_out = U256::ZERO;
     let mut cover: Option<(U256, U256)> = None;
-    let mut probe_at = hint.map_or(cap, |hint| hint.clamp(U256::from(1u64), cap));
+    let mut probe_at = hint.map_or(cap, |hint| hint.clamp(one, cap));
     let mut probes = 0u32;
     loop {
         probes = probes.saturating_add(1);
         match classify(replay_out(probe_at), target)? {
             Probe::Covers(out) => {
+                if let Some(prev_ou) = state.out_upper {
+                    state.prev_cover = Some((state.upper, prev_ou));
+                }
                 cover = Some((probe_at, out));
-                upper = probe_at;
+                state.upper = probe_at;
+                state.out_upper = Some(out);
+                state.upper_streak = state.upper_streak.saturating_add(1);
+                state.short_streak = 0;
             }
             Probe::Short(out) => {
-                short = probe_at;
+                state.short = probe_at;
+                state.out_short = out;
                 max_out = max_out.max(out);
+                state.short_streak = state.short_streak.saturating_add(1);
+                state.upper_streak = 0;
             }
-            Probe::Rejected => upper = probe_at,
+            Probe::Rejected => {
+                state.upper = probe_at;
+                state.out_upper = None;
+                state.prev_cover = None;
+                state.upper_streak = 0;
+                state.short_streak = 0;
+            }
         }
-        let gap = upper.saturating_sub(short);
-        if gap <= U256::from(1u64) || probes > MAX_BISECTION_ITERATIONS {
+        let gap = state.upper.saturating_sub(state.short);
+        if gap <= one || probes > MAX_BISECTION_ITERATIONS {
             break;
         }
-        probe_at = short.saturating_add(gap.wrapping_shr(1));
+        let iters_done = usize::try_from(probes.saturating_sub(1)).unwrap_or(usize::MAX);
+        let rem = budget_iters.saturating_sub(iters_done);
+        let gap_bits = gap.saturating_sub(one).bit_len();
+        probe_at = if state.out_upper.is_none()
+            && state.upper == initial_upper
+            && state.short < cap
+            && rem > gap_bits
+        {
+            // Initial hint fell short and `cap` has not been tested yet: probe `cap` immediately
+            // so unreachable paths terminate in 2 probes instead of ~65, and reachable paths
+            // immediately gain a full `(short, cap)` bracket for secant interpolation.
+            state.last_step = ProbeStep::Midpoint;
+            state.prev_gap = gap;
+            cap
+        } else {
+            state.next_probe(target, gap, rem)
+        };
     }
     Ok(match cover {
         Some((amount_in, amount_out)) => CoverOutcome::Covered(ExactOutSolution {
@@ -176,10 +311,96 @@ where
             iterations: probes.saturating_sub(1),
         }),
         None => CoverOutcome::Unreachable {
-            max_feasible_in: short,
+            max_feasible_in: state.short,
             max_out,
         },
     })
+}
+
+#[inline]
+fn fast_mul_div_ceil(a: U256, b: U256, d: U256) -> Option<U256> {
+    if d.is_zero() {
+        return None;
+    }
+    if a.bit_len().saturating_add(b.bit_len()) <= 128
+        && let (Ok(au), Ok(bu), Ok(du)) = (u128::try_from(a), u128::try_from(b), u128::try_from(d))
+    {
+        return au.checked_mul(bu).map(|prod| U256::from(prod.div_ceil(du)));
+    }
+    u256_mul_div_ceil(a, b, d).ok()
+}
+
+/// Exact integer `U256` Illinois-modified secant estimate strictly in integer arithmetic (zero floats).
+fn secant_estimate(state: &SecantState, target: U256, gap: U256) -> Option<U256> {
+    let short = state.short;
+    let out_short = state.out_short;
+    let upper = state.upper;
+    if state.out_upper == Some(target) {
+        // Jump across a quantized output plateau (`f(x) == target`) by one output unit's width
+        // estimated from the current bracket slope (or `upper / target` if `short == 0`).
+        let one = U256::from(1u64);
+        let unit_step = if !short.is_zero() && target > out_short {
+            gap.checked_div(target.saturating_sub(out_short))
+                .unwrap_or(one)
+        } else {
+            upper.checked_div(target).unwrap_or(one)
+        }
+        .max(one);
+        return upper.checked_sub(unit_step);
+    }
+    if !short.is_zero()
+        && !out_short.is_zero()
+        && let Some(ou) = state.out_upper
+        && ou > out_short
+        && target > out_short
+        && target < ou
+    {
+        // Illinois-modified bracketed secant between (short, out_short) and (upper, ou):
+        // when one endpoint stays fixed for >= 2 steps, scale the moving residual so the next
+        // probe crosses cleanly to the other side of the root for superlinear convergence.
+        let base_lo = target.saturating_sub(out_short);
+        let base_hi = ou.saturating_sub(target);
+        let base_den = ou.saturating_sub(out_short);
+        let (num, den) = if state.upper_streak >= 2 {
+            let mult = U256::from(1u64 << state.upper_streak.saturating_sub(1).min(4));
+            base_hi
+                .checked_mul(mult)
+                .and_then(|wh| base_lo.checked_add(wh))
+                .map_or((base_lo, base_den), |d| (base_lo, d))
+        } else if state.short_streak >= 2 {
+            let mult = U256::from(1u64 << state.short_streak.saturating_sub(1).min(4));
+            base_lo
+                .checked_mul(mult)
+                .and_then(|wl| wl.checked_add(base_hi).map(|d| (wl, d)))
+                .unwrap_or((base_lo, base_den))
+        } else {
+            (base_lo, base_den)
+        };
+        let delta = fast_mul_div_ceil(gap, num, den)?;
+        return short.checked_add(delta);
+    }
+    if let Some(ou) = state.out_upper
+        && ou > target
+    {
+        if let Some((prev_x, prev_ou)) = state.prev_cover
+            && prev_x > upper
+            && prev_ou > ou
+            && let Some(step) = fast_mul_div_ceil(
+                prev_x.saturating_sub(upper),
+                ou.saturating_sub(target),
+                prev_ou.saturating_sub(ou),
+            )
+            && let Some(est) = upper.checked_sub(step)
+            && est > short
+        {
+            return Some(est);
+        }
+        return fast_mul_div_ceil(upper, target, ou);
+    }
+    if !short.is_zero() && !out_short.is_zero() && target > out_short {
+        return fast_mul_div_ceil(short, target, out_short);
+    }
+    None
 }
 
 fn classify(replayed: Result<U256, RoutingError>, target: U256) -> Result<Probe, RoutingError> {

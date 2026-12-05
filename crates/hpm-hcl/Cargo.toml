@@ -39,6 +39,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["fs", "std"]
 criterion.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

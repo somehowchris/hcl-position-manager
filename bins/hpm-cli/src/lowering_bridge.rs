@@ -147,6 +147,43 @@ pub struct SimulatedStrategyBundle {
     pub sim: LowerAndSimulateOutput,
 }
 
+/// Execution configuration shared by plan, simulate, and execute.
+#[derive(clap::Args, Debug)]
+pub struct ExecutionOptions {
+    /// Maximum number of route finalists to validate (1–16).
+    #[arg(long, default_value_t = hpm_routing::FinalistLimit::DEFAULT.get(), value_parser = clap::value_parser!(u8).range(1..=16))]
+    pub finalists: u8,
+    /// Deployed private Multicall3 executor, Weiroll VM, or Makina executor.
+    #[arg(long)]
+    pub executor: Option<Address>,
+    /// JSON file containing the active Makina root, instruction metadata, and Merkle proof.
+    #[arg(long)]
+    pub makina_context: Option<std::path::PathBuf>,
+    /// Verified pure subtraction contract for piping balance-delta outputs into VM swaps.
+    #[arg(long)]
+    pub delta_math: Option<Address>,
+}
+
+impl ExecutionOptions {
+    pub(crate) fn finalist_limit(&self) -> Result<hpm_routing::FinalistLimit, CliError> {
+        hpm_routing::FinalistLimit::new(self.finalists).map_err(|e| CliError::usage(e.to_string()))
+    }
+
+    pub(crate) fn load_makina_context(
+        &self,
+    ) -> Result<Option<hpm_lowering::MakinaContext>, CliError> {
+        self.makina_context
+            .as_deref()
+            .map(|path| {
+                let data =
+                    std::fs::read(path).map_err(|e| CliError::io("read Makina context", e))?;
+                serde_json::from_slice(&data)
+                    .map_err(|e| CliError::usage(format!("invalid Makina context: {e}")))
+            })
+            .transpose()
+    }
+}
+
 /// Parameters controlling [`plan_lower_and_simulate`].
 #[derive(Debug)]
 pub struct SimulateStrategyParams<'a> {
@@ -170,6 +207,8 @@ pub struct SimulateStrategyParams<'a> {
     pub base_currency_raw: &'a str,
     /// Optional nonce override (queried live from RPC when live fork is used).
     pub nonce_override: Option<u64>,
+    /// Backend deployment and routing options.
+    pub execution: Option<&'a ExecutionOptions>,
 }
 
 /// Controls whether explicit RPC connections select direct-vs-relay automatically or force the
@@ -219,15 +258,59 @@ pub async fn plan_lower_and_simulate_with_mode(
         .filter(|a| !a.is_zero())
         .unwrap_or(DEFAULT_PREVIEW_SENDER);
 
-    // Honor explicit `--backend` override: fail explicitly instead of silently substituting Multicall3.
-    let effective_target = match params.backend_override {
-        Some(ExecutionTarget::Multicall3) | None => ExecutionTarget::Multicall3,
-        Some(other) => {
-            return Err(CliError::usage(format!(
-                "CLI lowering currently supports `--backend multicall3` atomic bundles; requested `--backend {other:?}` requires dedicated executor deployment context"
-            )));
-        }
+    let configured_executor = params.execution.and_then(|options| options.executor);
+    let effective_target = params
+        .backend_override
+        .or_else(|| configured_executor.map(|_| params.program.workspace.default_backend))
+        .unwrap_or(ExecutionTarget::Multicall3);
+    let has_swaps = params
+        .program
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .any(|node| matches!(node.op, hpm_execution_ir::IrOp::Swap { .. }));
+    if !has_swaps && params.program.contract_calls.is_empty() {
+        return Err(CliError::policy_blocked(
+            "INV-CLI-07: strategy declares zero concrete `call` blocks or routed swaps",
+        ));
+    }
+    let executor = match effective_target {
+        ExecutionTarget::RawCalldata => sender,
+        ExecutionTarget::Multicall3 => configured_executor.unwrap_or(if has_swaps {
+            sender
+        } else {
+            CANONICAL_MULTICALL3
+        }),
+        ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. } => configured_executor
+            .ok_or_else(|| CliError::usage("the selected VM backend requires --executor"))?,
     };
+    let makina = params
+        .execution
+        .map(ExecutionOptions::load_makina_context)
+        .transpose()?
+        .flatten();
+    let target_address = match makina.as_ref().map(|context| &context.metadata) {
+        Some(hpm_lowering::MakinaInstructionMetadata::MakinaX { module_address, .. }) => {
+            *module_address
+        }
+        _ => executor,
+    };
+    let direct = effective_target == ExecutionTarget::RawCalldata;
+    let needs_guard = !(direct
+        || has_swaps && effective_target == ExecutionTarget::Multicall3 && executor == sender);
+    if has_swaps && params.rpc_url.is_none() {
+        return Err(CliError::usage("routed strategy swaps require --rpc-url"));
+    }
+    if matches!(
+        effective_target,
+        ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. }
+    ) && (params.rpc_url.is_none() || params.guard_address_override.is_none())
+    {
+        return Err(CliError::usage(
+            "VM simulation requires a live --rpc-url and --guard-address",
+        ));
+    }
 
     // Build fail-closed runtime config with authorized mandate matching compiled strategy
     let mut rt_cfg = RuntimeConfig::strict_defaults(AssetId::native(chain))?;
@@ -239,25 +322,33 @@ pub async fn plan_lower_and_simulate_with_mode(
 
     let runtime_base = HpmRuntime::new(rt_cfg, Arc::clone(&params.contracts));
     let mut planned = runtime_base.plan_and_route(PlanAndRouteRequest {
-        input: PlanInput::Compiled {
-            program: params.program,
-            default_target: Some(effective_target),
-            default_sender: sender,
-            default_executor: CANONICAL_MULTICALL3,
-        },
+        input: PlanInput::for_backend(params.program, effective_target, sender, executor)?,
         planner_config: None,
         initial_diagnostics: Vec::new(),
         route_request: None,
         pool_snapshot: None,
     })?;
 
-    let bundle_id = planned
-        .plan
-        .response
-        .dag
-        .atomic_bundles
-        .first()
-        .map_or(0, |b| b.bundle_id);
+    let bundles = &planned.plan.response.dag.atomic_bundles;
+    if bundles.iter().any(|bundle| bundle.chain != chain) {
+        return Err(CliError::policy_blocked(
+            "cross-chain bundles require separate pinned simulations",
+        ));
+    }
+    let [bundle] = bundles.as_slice() else {
+        return Err(CliError::policy_blocked(
+            "simulation requires exactly one bundle on the target chain",
+        ));
+    };
+    if bundle.chain != chain || bundle.wave != 0 || !bundle.required_boundaries.is_empty() {
+        return Err(CliError::policy_blocked(
+            "simulation requires a Wave 0 bundle without pending boundaries",
+        ));
+    }
+    let bundle_id = bundle.bundle_id;
+    let routed = hpm_runtime::compiled_bundle_swaps(params.program, bundle)
+        .next()
+        .is_some();
 
     let now_unix_secs = current_unix_secs();
 
@@ -268,9 +359,15 @@ pub async fn plan_lower_and_simulate_with_mode(
 
     // Translate compiled HCL `call` blocks 1:1 into LoweringCalls (strictly fail-closed on empty
     // call lists or cross-chain call mixing; pins ALL distinct target addresses).
-    let translated = translate_compiled_calls(params.program, chain)?;
+    let translated = translate_compiled_calls(params.program, bundle)?;
     let lowering_calls = translated.calls;
-    let target_selectors = translated.target_selectors;
+    let mut target_selectors = translated.target_selectors;
+    if needs_guard && target_address != CANONICAL_MULTICALL3 {
+        target_selectors.entry(target_address).or_default();
+    }
+    if needs_guard && executor != CANONICAL_MULTICALL3 && executor != sender {
+        target_selectors.entry(executor).or_default();
+    }
     let total_native_value = translated.total_native_value;
 
     let guard_address = params
@@ -334,19 +431,28 @@ pub async fn plan_lower_and_simulate_with_mode(
             fetched_targets.insert(target_addr, code.to_vec());
         }
 
-        if guard_matches_onchain && !mc3_code.is_empty() && all_targets_have_live_code {
+        if (!needs_guard || guard_matches_onchain)
+            && (executor != CANONICAL_MULTICALL3 || !mc3_code.is_empty())
+            && all_targets_have_live_code
+        {
             let mc3_hash = keccak256(mc3_code.as_ref());
             let mut v_hashes = BTreeMap::new();
-            v_hashes.insert(CANONICAL_MULTICALL3, mc3_hash);
-            v_hashes.insert(guard_address, guard_codehash);
+            if executor == CANONICAL_MULTICALL3 {
+                v_hashes.insert(CANONICAL_MULTICALL3, mc3_hash);
+            }
+            if needs_guard {
+                v_hashes.insert(guard_address, guard_codehash);
+            }
 
             let mut pins = Vec::with_capacity(target_selectors.len().saturating_add(1));
-            pins.push(SealedCodePin {
-                address: CANONICAL_MULTICALL3,
-                expected_runtime_codehash: mc3_hash,
-                invoked_selectors: Vec::new(),
-                proxy: SealedProxyExpectation::None,
-            });
+            if executor == CANONICAL_MULTICALL3 {
+                pins.push(SealedCodePin {
+                    address: CANONICAL_MULTICALL3,
+                    expected_runtime_codehash: mc3_hash,
+                    invoked_selectors: Vec::new(),
+                    proxy: SealedProxyExpectation::None,
+                });
+            }
             let mut checks = Vec::with_capacity(target_selectors.len());
             for (target_addr, selectors) in target_selectors {
                 let code_bytes = fetched_targets
@@ -381,7 +487,11 @@ pub async fn plan_lower_and_simulate_with_mode(
                 checks,
                 RegistryEnforcement::RequireManifestForCertification,
                 SimulationMode::LiveFork,
-                GuardVerificationStatus::VerifiedOnchain,
+                if needs_guard {
+                    GuardVerificationStatus::VerifiedOnchain
+                } else {
+                    GuardVerificationStatus::OfflineWitnessOnly
+                },
             )
         } else {
             // Live guard not deployed onchain at `guard_address` or target missing bytecode:
@@ -535,8 +645,20 @@ pub async fn plan_lower_and_simulate_with_mode(
         ..PostConditionBundle::default()
     };
 
-    let max_fee = header.base_fee_per_gas.saturating_mul(2).max(2_000_000_000);
-    let max_priority = 1_000_000_000u128.min(max_fee);
+    let gas_quote = if !routed && simulation_mode == SimulationMode::LiveFork {
+        if let Some(managed) = &managed_rpc_guard {
+            Some(managed.client().fetch_pinned_gas_quote(&header).await?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let max_priority = gas_quote.map_or(0, |quote| quote.priority_fee_wei);
+    let max_fee = header
+        .base_fee_per_gas
+        .saturating_mul(2)
+        .saturating_add(max_priority);
 
     let mandate = build_simulation_mandate(chain, params.program)?;
     let mandate_hash = mandate.canonical_hash();
@@ -547,13 +669,17 @@ pub async fn plan_lower_and_simulate_with_mode(
 
     let mut allowed_recipients = BTreeSet::new();
     allowed_recipients.insert(sender);
-    allowed_recipients.insert(CANONICAL_MULTICALL3);
+    allowed_recipients.insert(executor);
     allowed_recipients.insert(guard_address);
 
     let mut tracked_balances = Vec::new();
     for &addr in verified_codehashes.keys() {
         allowed_recipients.insert(addr);
-        if addr != CANONICAL_MULTICALL3 && addr != guard_address {
+        if addr != executor
+            && addr != target_address
+            && addr != CANONICAL_MULTICALL3
+            && addr != guard_address
+        {
             // Only canonical WETH on `chain` has exact mathematical 1:1 identity with native ETH;
             // non-WETH ERC-20 targets remain honestly unpriced unless priced by canonical oracle.
             if addr == weth_for_chain {
@@ -564,13 +690,17 @@ pub async fn plan_lower_and_simulate_with_mode(
                 token: addr,
             });
             tracked_balances.push(TrackedBalanceQuery {
-                account: CANONICAL_MULTICALL3,
+                account: executor,
                 token: addr,
             });
         }
     }
 
-    let gas_limit = estimate_bundle_gas_limit(&lowering_calls);
+    let gas_limit = if routed {
+        2_000_000
+    } else {
+        estimate_bundle_gas_limit(&lowering_calls)
+    };
     let lowering_req = LoweringRequest {
         bundle_id,
         program_id: planned.plan.program_id,
@@ -579,8 +709,8 @@ pub async fn plan_lower_and_simulate_with_mode(
         chain,
         target: effective_target,
         sender,
-        executor: CANONICAL_MULTICALL3,
-        target_address: CANONICAL_MULTICALL3,
+        executor,
+        target_address,
         native_value: total_native_value,
         nonce,
         max_fee_per_gas: max_fee,
@@ -592,13 +722,15 @@ pub async fn plan_lower_and_simulate_with_mode(
         sealed_code_pins,
         mandate_hash,
         expires_at_unix_secs: expires_at,
-        atomicity: AtomicityRequirement::AtomicSingleTx,
+        atomicity: if direct {
+            AtomicityRequirement::SequentialAllowed
+        } else {
+            AtomicityRequirement::AtomicSingleTx
+        },
         calls: lowering_calls,
-        post_condition_guard: Some(build_post_condition_guard_spec(
-            guard_address,
-            &guard_bundle,
-        )),
-        makina: None,
+        post_condition_guard: (needs_guard && !routed)
+            .then(|| build_post_condition_guard_spec(guard_address, &guard_bundle)),
+        makina,
     };
 
     let next_block_number = header.block_number.saturating_add(1);
@@ -628,7 +760,11 @@ pub async fn plan_lower_and_simulate_with_mode(
         base_l1_fee_config,
         mandate,
         base_currency: Some(native_asset),
-        postcondition_enforcement: Some(PostConditionEnforcement::MandatoryForStateChanging),
+        postcondition_enforcement: Some(if needs_guard {
+            PostConditionEnforcement::MandatoryForStateChanging
+        } else {
+            PostConditionEnforcement::AllowUnguardedDryRun
+        }),
         registry_enforcement: Some(registry_enforcement),
         contract_checks: Vec::new(),
         tracked_balances,
@@ -647,16 +783,59 @@ pub async fn plan_lower_and_simulate_with_mode(
     };
 
     // Never self-approving: `expected_approval_digest: None` keeps `can_approve == false`!
-    let sim = runtime_base.lower_and_simulate(LowerAndSimulateRequest {
-        lowering_request: &lowering_req,
-        lowering_policy: None,
-        backend,
-        sim_context: sim_ctx,
-        accounting: None,
-        plan_output: Some(&mut planned.plan),
-        expected_approval_digest: None,
-        now_unix_secs: header.timestamp.saturating_add(1),
-    })?;
+    let sim = if routed {
+        let managed = managed_rpc_guard
+            .as_ref()
+            .filter(|_| simulation_mode == SimulationMode::LiveFork)
+            .ok_or_else(|| {
+                CliError::policy_blocked("routed swaps require a live pinned witness")
+            })?;
+        let erpc = managed.client();
+        let result = Box::pin(
+            runtime_base.validate_live_routes(hpm_runtime::LiveRouteRequest {
+                program: params.program,
+                bundle: Some(bundle),
+                route: None,
+                snapshot: None,
+                rpc: &erpc,
+                backend,
+                lowering: &lowering_req,
+                holder: sender,
+                vm: Some(hpm_lowering::SwapVmConfig {
+                    guard: guard_address,
+                    delta_math: params.execution.and_then(|options| options.delta_math),
+                }),
+                simulation: &sim_ctx,
+                limit: params
+                    .execution
+                    .map(ExecutionOptions::finalist_limit)
+                    .transpose()?
+                    .unwrap_or_default(),
+            }),
+        )
+        .await?;
+        result.into_winner(&mut planned.plan, header.timestamp.saturating_add(1))?
+    } else {
+        let raw_policy = hpm_lowering::LoweringPolicy {
+            post_condition_guard_policy:
+                hpm_lowering::PostConditionGuardPolicy::AllowUnguardedSequential,
+            erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+            ..hpm_lowering::LoweringPolicy::default()
+        };
+        runtime_base.lower_and_simulate_with_gas_quote(
+            LowerAndSimulateRequest {
+                lowering_request: &lowering_req,
+                lowering_policy: direct.then_some(&raw_policy),
+                backend,
+                sim_context: sim_ctx,
+                accounting: None,
+                plan_output: Some(&mut planned.plan),
+                expected_approval_digest: None,
+                now_unix_secs: header.timestamp.saturating_add(1),
+            },
+            gas_quote,
+        )?
+    };
 
     // Release the loopback RPC relay ONLY after REVM 43 has completed all lazy fork reads.
     drop(managed_rpc_guard);
@@ -686,21 +865,38 @@ pub(crate) struct TranslatedCalls {
     pub(crate) total_native_value: U256,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "translates each compiled call argument and seals membership order"
+)]
 pub(crate) fn translate_compiled_calls(
     program: &CompiledProgram,
-    chain: Chain,
+    bundle: &hpm_domain::AtomicBundle,
 ) -> Result<TranslatedCalls, CliError> {
-    if program.contract_calls.is_empty() {
-        return Err(CliError::policy_blocked(
-            "INV-CLI-07: strategy declares zero concrete `call` blocks; refusing to fabricate synthetic value-moving transactions",
-        ));
-    }
-
-    let mut calls = Vec::with_capacity(program.contract_calls.len());
+    let routed = hpm_runtime::compiled_bundle_swaps(program, bundle)
+        .next()
+        .is_some();
+    let chain = bundle.chain;
+    let mut calls = Vec::with_capacity(bundle.node_indices.len());
     let mut target_selectors: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
     let mut total_value = U256::ZERO;
 
-    for cc in &program.contract_calls {
+    for &member in &bundle.node_indices {
+        let Some(cc) = program.contract_call_for_node(hpm_execution_ir::NodeId(member.0)) else {
+            if routed
+                && program
+                    .ir
+                    .graph
+                    .get_node(hpm_execution_ir::NodeId(member.0))
+                    .is_some_and(|node| matches!(node.op, hpm_execution_ir::IrOp::Swap { .. }))
+            {
+                continue;
+            }
+            return Err(CliError::policy_blocked(format!(
+                "bundle member {} has no concrete lowering",
+                member.0
+            )));
+        };
         if cc.chain != chain {
             return Err(CliError::policy_blocked(format!(
                 "call '{}' targets chain {:?} which disagrees with bundle chain {:?}; cross-chain calls cannot be mixed into a single-chain atomic bundle",
@@ -792,6 +988,15 @@ pub(crate) fn translate_compiled_calls(
 pub fn infer_primary_chain(program: &CompiledProgram) -> Chain {
     if let Some(first_call) = program.contract_calls.first() {
         return first_call.chain;
+    }
+    if let Some(node) = program
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .find(|node| matches!(node.op, hpm_execution_ir::IrOp::Swap { .. }))
+    {
+        return node.chain;
     }
     if let Some(first_pos) = program.positions.first() {
         return first_pos.chain;
@@ -1213,6 +1418,7 @@ mod tests {
                     serde_json::Value::String(String::from("0x0"))
                 }
             }
+            "eth_maxPriorityFeePerGas" => serde_json::json!("0x3b9aca00"),
             "eth_getTransactionCount" => serde_json::Value::String(String::from("0x0")),
             "eth_getStorageAt" => {
                 let _ = lazy_reads.fetch_add(1, Ordering::Relaxed);
@@ -1323,6 +1529,7 @@ use "wrap_eth" {{
                 erpc_base_url: hpm_rpc::DEFAULT_ERPC_BASE_URL,
                 base_currency_raw: "USDC",
                 nonce_override: None,
+                execution: None,
             },
             RpcConnectMode::ForceLoopbackRelay,
         )

@@ -911,7 +911,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                                 toggleExpand(node.positionId);
                               }}
                               onKeyDown={(ev) => onTreeKeyDown(ev, rowIndex, node)}
-                              className="portfolio-claims-action relative z-10 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-rule bg-sheet text-ink hover:bg-well"
+                              className="portfolio-claims-action relative z-10 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-2 hover:bg-well hover:text-ink"
                             >
                               <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
                                 <path
@@ -970,7 +970,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                               {node.maturityDate && ownsMaturity(node) && (
                                 <span
                                   data-testid="strata-maturity-pill"
-                                  className="shrink-0 whitespace-nowrap rounded-full border border-saffron-ink bg-saffron-wash px-2 py-0.5 font-medium text-saffron-ink"
+                                  className="shrink-0 whitespace-nowrap rounded bg-saffron-wash px-1.5 py-0.5 font-medium text-saffron-ink"
                                   title={humanizeFlag(node.maturityDate, t, locale)}
                                 >
                                   {humanizeFlag(node.maturityDate, t, locale)}
@@ -978,10 +978,10 @@ export function StrataView({ initialResult }: StrataViewProps) {
                               )}
                               {muted && (
                                 <span
-                                  className="shrink-0 whitespace-nowrap rounded-full border border-dashed border-line-control px-1.5 text-ink-2"
+                                  className="shrink-0 whitespace-nowrap text-ink-2"
                                   title={t("fin.lookThroughExposure")}
                                 >
-                                  {t("fin.lookThroughExposure")}
+                                  · {t("fin.lookThroughExposure")}
                                 </span>
                               )}
                               {(node.healthFactorBps !== null ||
@@ -1158,7 +1158,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
 
               {/* Sticky Anti-Double-Counting Footer */}
               <tfoot className="strata-table-foot sticky bottom-0 z-20">
-                <tr className="border-t-2 border-line-control">
+                <tr className="border-t border-line-control">
                   <td className="py-3 ps-3 pe-2">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <StatusGlyph state="final-sealed" size={16} decorative />

@@ -15,7 +15,7 @@ use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore};
 use hpm_domain::{BoundaryId, Chain, ExecutableId, ExecutionId, IntentId, SimulationCertificate};
 use hpm_execution_ir::LoweredBundle;
 use hpm_execution_ir::model::FeeCeiling;
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ExecError, FeeKind};
@@ -193,6 +193,93 @@ const EXECUTION_JOURNAL_TABLE: TableDefinition<'_, &[u8; 36], &[u8]> =
 const NONCE_LEASES_TABLE: TableDefinition<'_, &[u8; 36], &[u8]> =
     TableDefinition::new("nonce_leases");
 
+/// `redb` metadata table storing durable schema/index versions (`#36`).
+const JOURNAL_META_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("journal_meta");
+
+/// Key inside [`JOURNAL_META_TABLE`] storing the fully migrated journal schema version.
+const META_SCHEMA_VERSION_KEY: &str = "schema_version";
+
+/// `redb` secondary index mapping pending `[execution_id(32) || tx_index_be(4)]` -> `()`
+/// for rows where [`TxJournalState::is_pending_reconciliation`] is `true` (`#36`).
+const PENDING_JOURNAL_INDEX: TableDefinition<'_, &[u8; 36], ()> =
+    TableDefinition::new("pending_journal_index");
+
+/// Compact `"0x..."` hex serialization for `Vec<u8>` fields with seamless backward-compatible
+/// deserialization of legacy JSON integer arrays (`[2, 249, ...]`) (`#36`).
+mod hex_or_byte_array {
+    use std::fmt;
+
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+    pub(super) fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut out = Vec::with_capacity(bytes.len().saturating_mul(2).saturating_add(2));
+        out.extend_from_slice(b"0x");
+        for &byte in bytes {
+            let hi = usize::from(byte >> 4);
+            let lo = usize::from(byte & 0x0f);
+            if let (Some(&h), Some(&l)) = (HEX_LOWER.get(hi), HEX_LOWER.get(lo)) {
+                out.push(h);
+                out.push(l);
+            }
+        }
+        let encoded = String::from_utf8(out).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&encoded)
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BytesOrHexVisitor;
+
+        impl<'de> Visitor<'de> for BytesOrHexVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a 0x-prefixed hex string or byte array")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let stripped = value
+                    .strip_prefix("0x")
+                    .or_else(|| value.strip_prefix("0X"))
+                    .unwrap_or(value);
+                hex::decode(stripped).map_err(E::custom)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let cap = seq.size_hint().unwrap_or(0).min(1_048_576);
+                let mut out = Vec::with_capacity(cap);
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    out.push(byte);
+                }
+                Ok(out)
+            }
+
+            fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(value.to_vec())
+            }
+        }
+
+        deserializer.deserialize_any(BytesOrHexVisitor)
+    }
+}
+
 /// Closed EVM receipt execution status persisted inside [`TxJournalState::Confirmed`].
 #[expect(
     clippy::exhaustive_enums,
@@ -334,7 +421,7 @@ pub struct JournalEntry {
     pub raw_tx_digest: B256,
     /// Exact signed EIP-2718 raw RLP wire bytes persisted BEFORE RPC submission so crash-before-send
     /// recovery can resume the exact original transaction without stranding the nonce (`M3`).
-    #[serde(default)]
+    #[serde(default, with = "hex_or_byte_array")]
     pub raw_eip2718: Vec<u8>,
     /// Persisted bundle / certificate expiration Unix timestamp in seconds (`R2-B1`).
     #[serde(default)]
@@ -526,6 +613,9 @@ impl ExecutionJournal {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ExecError> {
         let db = Database::create(path.as_ref())
             .map_err(|e| ExecError::JournalStorage(format!("failed opening redb journal: {e}")))?;
+        if is_journal_up_to_date(&db)? {
+            return Ok(Self { db });
+        }
         let mut write_txn = db
             .begin_write()
             .map_err(|e| ExecError::JournalStorage(format!("begin_write failed: {e}")))?;
@@ -539,12 +629,31 @@ impl ExecutionJournal {
             let _ = write_txn.open_table(NONCE_LEASES_TABLE).map_err(|e| {
                 ExecError::JournalStorage(format!("open nonce_leases table failed: {e}"))
             })?;
-            migrate_v2_rows(&mut journal)?;
+            let mut pending_idx = write_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
+                ExecError::JournalStorage(format!("open pending_journal_index table failed: {e}"))
+            })?;
+            let mut meta = write_txn.open_table(JOURNAL_META_TABLE).map_err(|e| {
+                ExecError::JournalStorage(format!("open journal_meta table failed: {e}"))
+            })?;
+            migrate_v2_rows_and_backfill_pending_index(&mut journal, &mut pending_idx)?;
+            let _ = meta
+                .insert(
+                    META_SCHEMA_VERSION_KEY,
+                    u64::from(CURRENT_JOURNAL_SCHEMA_VERSION),
+                )
+                .map_err(|e| {
+                    ExecError::JournalStorage(format!("write journal schema_version failed: {e}"))
+                })?;
         }
         write_txn.commit().map_err(|e| {
             ExecError::JournalStorage(format!("initial journal commit failed: {e}"))
         })?;
         Ok(Self { db })
+    }
+
+    /// Borrows the underlying durable `redb` [`Database`] for crate-internal guardian tables.
+    pub(crate) const fn database(&self) -> &Database {
+        &self.db
     }
 
     /// Atomically acquires durable [`NonceLease`]s AND persists
@@ -798,6 +907,9 @@ impl ExecutionJournal {
             let mut journal = write_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
                 ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
             })?;
+            let mut pending_idx = write_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
+                ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
+            })?;
             let mut inserted = false;
             for req in reqs {
                 let journal_key = encode_journal_key(req.execution_id, req.tx_index);
@@ -820,6 +932,11 @@ impl ExecutionJournal {
                                     "execution_journal insert failed: {e}"
                                 ))
                             })?;
+                        let _ = pending_idx.insert(&journal_key, ()).map_err(|e| {
+                            ExecError::JournalStorage(format!(
+                                "pending_journal_index insert failed: {e}"
+                            ))
+                        })?;
                         inserted = true;
                     }
                 }
@@ -1091,6 +1208,46 @@ impl ExecutionJournal {
         Ok(Some(entry))
     }
 
+    /// Loads multiple executable journal rows (`executable_id ‖ 0`) inside a SINGLE `redb` read
+    /// transaction and table handle (`#74`).
+    ///
+    /// Returns entries in the exact input order of `ids`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::JournalStorage`] on read or deserialization failure.
+    pub fn load_executable_entries_batch(
+        &self,
+        ids: &[ExecutableId],
+    ) -> Result<Vec<Option<JournalEntry>>, ExecError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| ExecError::JournalStorage(format!("begin_read failed: {e}")))?;
+        let table = read_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
+            ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
+        })?;
+        let mut out = Vec::with_capacity(ids.len());
+        for &exe_id in ids {
+            let (execution_id, tx_index) = executable_row(exe_id);
+            let key = encode_journal_key(execution_id, tx_index);
+            let entry = match table
+                .get(&key)
+                .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
+            {
+                Some(guard) => Some(serde_json::from_slice(guard.value()).map_err(|e| {
+                    ExecError::JournalStorage(format!("corrupt journal entry: {e}"))
+                })?),
+                None => None,
+            };
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
     /// Loads the durable [`NonceLeaseRecord`] for `(chain, sender, nonce)`.
     ///
     /// # Errors
@@ -1335,6 +1492,9 @@ impl ExecutionJournal {
             let leases = write_txn
                 .open_table(NONCE_LEASES_TABLE)
                 .map_err(|e| ExecError::JournalStorage(format!("open nonce_leases failed: {e}")))?;
+            let mut pending_idx = write_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
+                ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
+            })?;
 
             let mut entry = load_owned_journal_entry_in_txn(
                 &journal,
@@ -1379,6 +1539,7 @@ impl ExecutionJournal {
             journal
                 .insert(&journal_key, new_entry_bytes.as_slice())
                 .map_err(|e| ExecError::JournalStorage(format!("journal insert failed: {e}")))?;
+            sync_pending_index_entry(&mut pending_idx, &journal_key, &entry.state)?;
             entry
         };
 
@@ -1391,6 +1552,9 @@ impl ExecutionJournal {
     /// Lists every journal entry currently pending crash-recovery reconciliation
     /// (`ReservedPendingBroadcast`, `Broadcasted`, or `Reorged`).
     ///
+    /// Uses the internal `PENDING_JOURNAL_INDEX` table for `O(K_pending)` lookups instead of
+    /// scanning all historical confirmed/replaced rows (`#36`).
+    ///
     /// # Errors
     ///
     /// Returns [`ExecError::JournalStorage`] on iteration or deserialization failure.
@@ -1399,17 +1563,26 @@ impl ExecutionJournal {
             .db
             .begin_read()
             .map_err(|e| ExecError::JournalStorage(format!("begin_read failed: {e}")))?;
+        let pending_idx = read_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
+            ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
+        })?;
         let table = read_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
             ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
         })?;
         let mut out = Vec::new();
-        let iter = table
-            .iter()
-            .map_err(|e| ExecError::JournalStorage(format!("journal iter failed: {e}")))?;
+        let iter = pending_idx.iter().map_err(|e| {
+            ExecError::JournalStorage(format!("pending_journal_index iter failed: {e}"))
+        })?;
         for row in iter {
-            let (_k, v) = row.map_err(|e| {
-                ExecError::JournalStorage(format!("journal iter entry failed: {e}"))
+            let (key, _unit) = row.map_err(|e| {
+                ExecError::JournalStorage(format!("pending_journal_index entry failed: {e}"))
             })?;
+            let Some(v) = table
+                .get(key.value())
+                .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
+            else {
+                continue;
+            };
             let entry: JournalEntry = serde_json::from_slice(v.value())
                 .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?;
             if entry.state.is_pending_reconciliation() {
@@ -1445,8 +1618,11 @@ impl ExecutionJournal {
             let mut leases = write_txn
                 .open_table(NONCE_LEASES_TABLE)
                 .map_err(|e| ExecError::JournalStorage(format!("open nonce_leases failed: {e}")))?;
+            let mut pending_idx = write_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
+                ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
+            })?;
 
-            let existing_entry_bytes = {
+            let mut entry: JournalEntry = {
                 let Some(guard) = journal
                     .get(&journal_key)
                     .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
@@ -1457,13 +1633,12 @@ impl ExecutionJournal {
                         detail: Cow::Borrowed("journal entry not found"),
                     });
                 };
-                guard.value().to_vec()
+                serde_json::from_slice(guard.value())
+                    .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?
             };
-            let mut entry: JournalEntry = serde_json::from_slice(&existing_entry_bytes)
-                .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?;
 
             let lease_key = encode_nonce_key(entry.chain, entry.sender, entry.nonce);
-            let existing_lease_bytes = {
+            let mut lease: NonceLeaseRecord = {
                 let Some(guard) = leases.get(&lease_key).map_err(|e| {
                     ExecError::JournalStorage(format!("nonce_leases get failed: {e}"))
                 })?
@@ -1474,10 +1649,9 @@ impl ExecutionJournal {
                         detail: Cow::Borrowed("matching nonce lease record missing"),
                     });
                 };
-                guard.value().to_vec()
+                serde_json::from_slice(guard.value())
+                    .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?
             };
-            let mut lease: NonceLeaseRecord = serde_json::from_slice(&existing_lease_bytes)
-                .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?;
 
             if lease.execution_id != entry.execution_id || lease.tx_index != entry.tx_index {
                 return Err(ExecError::JournalTransitionError {
@@ -1508,6 +1682,7 @@ impl ExecutionJournal {
                 .map_err(|e| {
                     ExecError::JournalStorage(format!("nonce_leases insert failed: {e}"))
                 })?;
+            sync_pending_index_entry(&mut pending_idx, &journal_key, &entry.state)?;
             entry
         };
 
@@ -1679,11 +1854,82 @@ pub(crate) fn check_fee_bump(current: TxFees, offered: TxFees) -> Result<(), Exe
     Ok(())
 }
 
+/// Checks in a single read-only transaction (zero write txn, zero `fsync`) whether `db` already
+/// has all journal tables initialized and `journal_meta["schema_version"] == CURRENT`.
+fn is_journal_up_to_date(db: &Database) -> Result<bool, ExecError> {
+    let read_txn = db
+        .begin_read()
+        .map_err(|e| ExecError::JournalStorage(format!("begin_read failed: {e}")))?;
+    let meta = match read_txn.open_table(JOURNAL_META_TABLE) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(e) => {
+            return Err(ExecError::JournalStorage(format!(
+                "open journal_meta failed: {e}"
+            )));
+        }
+    };
+    let Some(version_guard) = meta.get(META_SCHEMA_VERSION_KEY).map_err(|e| {
+        ExecError::JournalStorage(format!("read journal schema_version failed: {e}"))
+    })?
+    else {
+        return Ok(false);
+    };
+    let current = u64::from(CURRENT_JOURNAL_SCHEMA_VERSION);
+    let stored = version_guard.value();
+    if stored > current {
+        return Err(ExecError::JournalStorage(format!(
+            "journal schema_version {stored} is newer than supported {current}"
+        )));
+    }
+    if stored != current {
+        return Ok(false);
+    }
+    for check in [
+        read_txn.open_table(EXECUTION_JOURNAL_TABLE).map(drop),
+        read_txn.open_table(NONCE_LEASES_TABLE).map(drop),
+        read_txn.open_table(PENDING_JOURNAL_INDEX).map(drop),
+    ] {
+        match check {
+            Ok(()) => {}
+            Err(TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(e) => {
+                return Err(ExecError::JournalStorage(format!(
+                    "open journal table during boot check failed: {e}"
+                )));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Atomically keeps [`PENDING_JOURNAL_INDEX`] in lockstep with `state` inside a write transaction.
+fn sync_pending_index_entry(
+    pending_idx: &mut redb::Table<'_, &[u8; 36], ()>,
+    journal_key: &[u8; 36],
+    state: &TxJournalState,
+) -> Result<(), ExecError> {
+    if state.is_pending_reconciliation() {
+        let _ = pending_idx.insert(journal_key, ()).map_err(|e| {
+            ExecError::JournalStorage(format!("pending_journal_index insert failed: {e}"))
+        })?;
+    } else {
+        let _ = pending_idx.remove(journal_key).map_err(|e| {
+            ExecError::JournalStorage(format!("pending_journal_index remove failed: {e}"))
+        })?;
+    }
+    Ok(())
+}
+
 /// Rewrites every row of schema [`MIGRATED_JOURNAL_SCHEMA_VERSION`] as
-/// [`CURRENT_JOURNAL_SCHEMA_VERSION`]: its new fields default to no executable record and no
-/// logs. Rows that do not parse are left as they are, so reading them still reports them.
-fn migrate_v2_rows(journal: &mut redb::Table<'_, &[u8; 36], &[u8]>) -> Result<(), ExecError> {
+/// [`CURRENT_JOURNAL_SCHEMA_VERSION`] and backfills [`PENDING_JOURNAL_INDEX`] for all pending
+/// entries (including pre-v2 legacy pending rows). Rows that do not parse are left untouched.
+fn migrate_v2_rows_and_backfill_pending_index(
+    journal: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+    pending_idx: &mut redb::Table<'_, &[u8; 36], ()>,
+) -> Result<(), ExecError> {
     let mut migrated: Vec<([u8; 36], Vec<u8>)> = Vec::new();
+    let mut pending_keys: Vec<[u8; 36]> = Vec::new();
     for row in journal
         .iter()
         .map_err(|e| ExecError::JournalStorage(format!("journal iter failed: {e}")))?
@@ -1693,6 +1939,9 @@ fn migrate_v2_rows(journal: &mut redb::Table<'_, &[u8; 36], &[u8]>) -> Result<()
         let Ok(mut entry) = serde_json::from_slice::<JournalEntry>(value.value()) else {
             continue;
         };
+        if entry.state.is_pending_reconciliation() {
+            pending_keys.push(*key.value());
+        }
         if entry.schema_version == MIGRATED_JOURNAL_SCHEMA_VERSION {
             entry.schema_version = CURRENT_JOURNAL_SCHEMA_VERSION;
             let bytes = serde_json::to_vec(&entry).map_err(|e| {
@@ -1705,6 +1954,25 @@ fn migrate_v2_rows(journal: &mut redb::Table<'_, &[u8; 36], &[u8]>) -> Result<()
         journal
             .insert(&key, bytes.as_slice())
             .map_err(|e| ExecError::JournalStorage(format!("journal migration failed: {e}")))?;
+    }
+    let stale_keys: Vec<[u8; 36]> = pending_idx
+        .iter()
+        .map_err(|e| ExecError::JournalStorage(format!("pending_journal_index iter failed: {e}")))?
+        .map(|row| {
+            row.map(|(k, _)| *k.value()).map_err(|e| {
+                ExecError::JournalStorage(format!("pending_journal_index entry failed: {e}"))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    for key in stale_keys {
+        let _ = pending_idx.remove(&key).map_err(|e| {
+            ExecError::JournalStorage(format!("pending_journal_index clear failed: {e}"))
+        })?;
+    }
+    for key in pending_keys {
+        let _ = pending_idx.insert(&key, ()).map_err(|e| {
+            ExecError::JournalStorage(format!("pending_journal_index backfill failed: {e}"))
+        })?;
     }
     Ok(())
 }
@@ -2234,6 +2502,23 @@ pub(crate) mod tests {
     /// Writes `entry` and an active lease for it straight into the tables.
     pub(crate) fn put_entry(journal: &ExecutionJournal, entry: &JournalEntry) {
         put_row(journal, entry, &serde_json::to_value(entry).expect("json"));
+        let write = journal.db.begin_write().expect("write");
+        {
+            let mut pending = write
+                .open_table(PENDING_JOURNAL_INDEX)
+                .expect("pending index");
+            let key = encode_journal_key(entry.execution_id, entry.tx_index);
+            sync_pending_index_entry(&mut pending, &key, &entry.state).expect("sync pending");
+        }
+        write.commit().expect("commit");
+    }
+
+    /// Removes schema metadata and secondary pending index to simulate a pre-v3 on-disk DB.
+    fn clear_meta_and_pending_index(journal: &ExecutionJournal) {
+        let write = journal.db.begin_write().expect("write");
+        let _ = write.delete_table(JOURNAL_META_TABLE);
+        let _ = write.delete_table(PENDING_JOURNAL_INDEX);
+        write.commit().expect("commit");
     }
 
     /// Writes `row` (any JSON) and an active lease for `entry` straight into the tables.
@@ -2342,6 +2627,9 @@ pub(crate) mod tests {
                 &legacy,
                 &serde_json::to_value(&legacy).expect("json"),
             );
+            // Simulate a genuine pre-v3 on-disk DB created before `journal_meta` and
+            // `pending_journal_index` existed.
+            clear_meta_and_pending_index(&journal);
         }
 
         let journal = ExecutionJournal::open(&path).expect("reopen migrates");
@@ -2686,6 +2974,154 @@ pub(crate) mod tests {
         assert!(
             serde_json::from_str::<JournalEntry>(&crafted).is_err(),
             "an executable record refuses unknown fields"
+        );
+    }
+
+    #[test]
+    fn raw_eip2718_serializes_compact_hex_and_deserializes_legacy_byte_arrays() {
+        let entry = executable_entry();
+        let value = serde_json::to_value(&entry).expect("to_value");
+        assert_eq!(
+            value.get("raw_eip2718").and_then(Value::as_str),
+            Some("0x0201"),
+            "new writes must serialize raw_eip2718 as compact 0x-prefixed hex"
+        );
+        let from_hex: JournalEntry = serde_json::from_value(value.clone()).expect("from hex");
+        assert_eq!(from_hex, entry, "compact hex round-trips identically");
+
+        // Legacy v2/v3 JSON array `[2, 1]` must also deserialize identically.
+        let mut legacy_val = value.clone();
+        let _ = legacy_val
+            .as_object_mut()
+            .expect("object")
+            .insert("raw_eip2718".to_owned(), serde_json::json!([2, 1]));
+        let from_array: JournalEntry = serde_json::from_value(legacy_val).expect("from byte array");
+        assert_eq!(
+            from_array, entry,
+            "legacy integer array round-trips identically"
+        );
+
+        // Pre-v2 rows omitting raw_eip2718 default to empty vec.
+        let mut omitted_val = value;
+        let _ = omitted_val
+            .as_object_mut()
+            .expect("object")
+            .remove("raw_eip2718");
+        let from_omitted: JournalEntry = serde_json::from_value(omitted_val).expect("from omitted");
+        assert!(
+            from_omitted.raw_eip2718.is_empty(),
+            "missing raw_eip2718 must default to empty"
+        );
+    }
+
+    #[test]
+    fn pending_index_tracks_full_lifecycle_and_batch_loader_preserves_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lifecycle.redb");
+        let store = ExecutionJournal::open(&path).expect("open");
+        let key = local_signer(9);
+        let exe0 = eoa_executable(key.address(), 0, 10);
+        let exe1 = eoa_executable(key.address(), 1, 11);
+        let id0 = ExecutableId(B256::repeat_byte(0xa1));
+        let id1 = ExecutableId(B256::repeat_byte(0xa2));
+        let id_missing = ExecutableId(B256::repeat_byte(0xa3));
+        let s0 = sign_eoa_executable(&key, &exe0, &FEES, 90_000).expect("sign 0");
+        let s1 = sign_eoa_executable(&key, &exe1, &FEES, 90_000).expect("sign 1");
+
+        reserve(&store, id0, &s0, AttemptKind::Submit).expect("reserve 0");
+        reserve(&store, id1, &s1, AttemptKind::Submit).expect("reserve 1");
+        assert_eq!(
+            store.list_pending_entries().expect("pending").len(),
+            2,
+            "both reserved rows indexed as pending"
+        );
+
+        let (row_a, row_a_tx_idx) = executable_row(id0);
+        let (row_b, _row_b_tx_idx) = executable_row(id1);
+        let _ = store
+            .mark_broadcasted(row_a, row_a_tx_idx, s0.tx_hash(), 1_794_000_110)
+            .expect("broadcast 0");
+        assert_eq!(
+            store.list_pending_entries().expect("pending").len(),
+            2,
+            "broadcasted rows remain in pending index"
+        );
+
+        let _ = store
+            .mark_confirmed(row_a, row_a_tx_idx, confirmation(s0.tx_hash(), Vec::new()))
+            .expect("confirm 0");
+        let pending = store.list_pending_entries().expect("pending");
+        assert_eq!(pending.len(), 1, "confirmed row removed from pending index");
+        assert_eq!(
+            pending.first().map(|e| e.execution_id),
+            Some(row_b),
+            "only unconfirmed row remains pending"
+        );
+
+        // Reorging a confirmed entry must re-insert it into PENDING_JOURNAL_INDEX.
+        let _ = store
+            .mark_reorged(row_a, row_a_tx_idx, B256::repeat_byte(0xb1), 1_794_000_250)
+            .expect("reorg 0");
+        assert_eq!(
+            store.list_pending_entries().expect("pending").len(),
+            2,
+            "reorged row re-added to pending index"
+        );
+
+        // Replacing removes the row from PENDING_JOURNAL_INDEX.
+        let _ = store
+            .mark_replaced(
+                row_a,
+                row_a_tx_idx,
+                B256::repeat_byte(0xcc),
+                3_000_000_000,
+                2_000_000,
+                1_794_000_260,
+            )
+            .expect("replace 0");
+        assert_eq!(
+            store.list_pending_entries().expect("pending").len(),
+            1,
+            "replaced row removed from pending index"
+        );
+
+        // Batch load preserves exact input order and returns None for missing IDs.
+        let batch = store
+            .load_executable_entries_batch(&[id1, id_missing, id0])
+            .expect("batch load");
+        assert_eq!(batch.len(), 3, "batch length matches input");
+        assert_eq!(
+            batch
+                .first()
+                .and_then(|e| e.as_ref())
+                .map(|e| e.execution_id),
+            Some(row_b),
+            "slot 0 matches id1"
+        );
+        assert!(
+            batch.get(1).is_some_and(Option::is_none),
+            "slot 1 is None for missing executable"
+        );
+        assert_eq!(
+            batch
+                .get(2)
+                .and_then(|e| e.as_ref())
+                .map(|e| e.execution_id),
+            Some(row_a),
+            "slot 2 matches id0"
+        );
+
+        // Reopen hits O(1) read-only fast path and preserves pending index intact.
+        drop(store);
+        let reopened = ExecutionJournal::open(&path).expect("reopen fast path");
+        assert!(
+            is_journal_up_to_date(reopened.database()).expect("meta check"),
+            "journal_meta schema_version is current"
+        );
+        assert_eq!(
+            reopened.list_pending_entries().expect("pending").len(),
+            1,
+            "pending index intact across fast-path reopen"
         );
     }
 }

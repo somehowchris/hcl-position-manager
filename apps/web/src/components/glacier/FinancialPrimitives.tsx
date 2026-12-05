@@ -234,7 +234,7 @@ export function AddressChip({
     <span
       data-slot="address-chip"
       data-testid={testId}
-      className={`inline-flex items-center gap-1.5 rounded-lg border border-rule bg-well px-2.5 py-1 ${className}`.trim()}
+      className={`inline-flex items-center gap-1.5 rounded bg-well/60 px-2 py-0.5 ${className}`.trim()}
     >
       {label && <span className="type-caption text-ink-2">{label}</span>}
       <bdi dir="ltr" title={address} className="type-hash text-ink select-all">
@@ -254,7 +254,7 @@ export function AddressChip({
         onClick={handleCopy}
         aria-label={`${t("fin.copyAddress")}: ${address}`}
         title={address}
-        className="inline-flex min-h-6 min-w-6 items-center justify-center rounded px-2 py-0.5 type-caption text-ink-2 hover:bg-sheet hover:text-ink transition-colors transition-quick max-lg:min-h-11 max-lg:px-3"
+        className="inline-flex min-h-6 min-w-6 items-center justify-center rounded px-1.5 py-0.5 type-caption text-ink-2 hover:text-ink hover:underline underline-offset-4 transition-colors transition-quick max-lg:min-h-11 max-lg:px-3"
       >
         {copied ? t("fin.copied") : t("fin.copy")}
       </button>

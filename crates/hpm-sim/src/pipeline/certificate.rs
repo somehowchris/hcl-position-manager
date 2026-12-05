@@ -14,7 +14,7 @@ use hpm_registry::LiveVerificationReceipt;
 
 use super::execute::{ConcreteCall, ExecutedBundle};
 use super::report::{AssembleContext, EffectiveOutcome, EvaluatedEconomics, SimulationOutput};
-use super::request::RegistryEnforcement;
+use super::request::{DecodeEventsMode, RegistryEnforcement};
 use crate::chain_rules::SimulationBlockMode;
 use crate::decode::decode_log_event;
 use crate::error::SimError;
@@ -407,17 +407,20 @@ pub(super) fn finalize_simulation_report(
 ) -> (SimulationReport, SimulationOutcomeEvidence) {
     let effective_outcome = parts.econ.effective_outcome;
     let effective_success = effective_outcome == EffectiveOutcome::Succeeded;
-    let decoded_events = executed
-        .committed_logs
-        .iter()
-        .map(|log| decode_log_event(log, ctx.req.registry, ctx.bundle.chain.chain_id()))
-        .collect();
+    let decoded_events = match ctx.decode_events_mode {
+        DecodeEventsMode::Eager => executed
+            .committed_logs
+            .iter()
+            .map(|log| decode_log_event(log, ctx.req.registry, ctx.bundle.chain.chain_id()))
+            .collect(),
+        DecodeEventsMode::Deferred => Vec::new(),
+    };
     let state_diff_summary = StateDiffSummary {
         touched_accounts: u32::try_from(executed.touched_accounts.len()).unwrap_or(u32::MAX),
         storage_writes: executed.storage_writes,
         emitted_logs: u32::try_from(executed.committed_logs.len()).unwrap_or(u32::MAX),
     };
-    let execution_id = ctx.bundle.compute_execution_id();
+    let execution_id = ctx.execution_id;
     let context_digest = compute_simulation_context_digest(&ApprovalDigestInput {
         execution_id,
         bundle: ctx.bundle,

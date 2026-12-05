@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use alloy_primitives::Address;
 use hpm_domain::{Chain, ContractId, FileId, Severity, SourceFile};
@@ -139,7 +140,7 @@ pub struct CompiledDiscoveryBinding {
 #[derive(Debug)]
 pub struct ProtocolModuleRegistry {
     entries: BTreeMap<String, ProtocolModuleEntry>,
-    sources: BTreeMap<String, String>,
+    sources: Arc<BTreeMap<String, String>>,
     contracts_dir: Option<PathBuf>,
 }
 
@@ -232,7 +233,7 @@ impl ProtocolModuleRegistry {
         let contracts_dir = workspace_root.join("contracts");
         Ok(Self {
             entries,
-            sources,
+            sources: Arc::new(sources),
             contracts_dir: contracts_dir.is_dir().then_some(contracts_dir),
         })
     }
@@ -273,8 +274,7 @@ impl ProtocolModuleRegistry {
             depends_on,
             protocols: Vec::new(),
         };
-        self.sources
-            .insert(String::from(path), String::from(source));
+        Arc::make_mut(&mut self.sources).insert(String::from(path), String::from(source));
         self.entries.insert(String::from(path), entry);
         Ok(pinned)
     }
@@ -316,18 +316,15 @@ impl ProtocolModuleRegistry {
     }
 
     /// Builds [`CompileOptions`] with every registered `.hcl` protocol & archetype module mounted
-    /// in memory plus `contracts_dir` wired for Mode-A ABI file verification.
+    /// via zero-copy `Arc`-shared `shared_virtual_modules` plus `contracts_dir` wired for Mode-A
+    /// ABI file verification.
     #[must_use]
     pub fn build_compile_options(&self, mode: CompileMode) -> CompileOptions {
-        let mut modules: BTreeMap<String, String> = BTreeMap::new();
-        for (path, src) in &self.sources {
-            modules.insert(String::from(path.as_str()), String::from(src.as_str()));
-        }
         CompileOptions {
             mode,
             module_resolution: ModuleResolutionPolicy::RegistryOnly,
             contracts_dir: self.contracts_dir.as_deref().map(PathBuf::from),
-            modules,
+            shared_virtual_modules: Some(Arc::clone(&self.sources)),
             ..CompileOptions::default()
         }
     }
@@ -831,5 +828,60 @@ fn format_compile_failure(
         module_path: String::from(module_path),
         error_count,
         summary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use hpm_hcl::CompileMode;
+
+    use super::ProtocolModuleRegistry;
+
+    #[test]
+    fn build_compile_options_shares_virtual_modules_zero_copy_and_cows_on_custom_register() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let mut reg = ProtocolModuleRegistry::load_from_workspace(workspace_root).unwrap();
+
+        let opts_a = reg.build_compile_options(CompileMode::Check);
+        let opts_b = reg.build_compile_options(CompileMode::Plan);
+        assert!(
+            opts_a.modules.is_empty(),
+            "build_compile_options must leave per-call modules empty"
+        );
+        let shared_a = opts_a
+            .shared_virtual_modules
+            .as_ref()
+            .expect("shared_virtual_modules must be populated");
+        let shared_b = opts_b
+            .shared_virtual_modules
+            .as_ref()
+            .expect("shared_virtual_modules must be populated");
+        assert!(
+            Arc::ptr_eq(shared_a, shared_b),
+            "repeated build_compile_options calls must share the exact same Arc"
+        );
+        assert_eq!(shared_a.len(), reg.len());
+
+        // Registering a custom module CoWs cleanly without mutating previously built options.
+        let custom_path = "protocols/custom_test_mod/protocol.hcl";
+        let _digest = reg
+            .register_custom_module(custom_path, "protocol \"custom_test_mod\" {}\n")
+            .unwrap();
+        let opts_c = reg.build_compile_options(CompileMode::Check);
+        let shared_c = opts_c.shared_virtual_modules.as_ref().unwrap();
+        assert!(
+            !shared_a.contains_key(custom_path),
+            "prior snapshot Arc must remain immutable"
+        );
+        assert!(
+            shared_c.contains_key(custom_path),
+            "new options must include newly registered custom module"
+        );
     }
 }

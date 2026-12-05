@@ -26,11 +26,14 @@ use std::iter;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use hpm_domain::{AssetId, ExecutableId};
 use hpm_execution_ir::model::{
-    ApprovalSpec, BoundCall, BoundKind, Envelope, EoaTx, SealedExecutable, StepBound, YieldClass,
-    YieldClassMap,
+    ApprovalSpec, BoundCall, BoundKind, Envelope, EoaTx, IntentIndex, SealedExecutable, StepBound,
+    YieldClass, YieldClassMap,
 };
 
-use crate::enforcement::{assign_eoa, verify_allowance_caps, verify_exact_approvals};
+use crate::enforcement::{
+    assign_atomic, assign_eoa, verify_allowance_caps, verify_exact_approvals,
+};
+use crate::guard::SnapshotPostConditionBundle;
 use crate::multicall3::ERC20_APPROVE_SELECTOR;
 use crate::seal::v2::compute_executable_id;
 use crate::spec::LoweringPolicy;
@@ -50,6 +53,24 @@ pub(crate) fn lower_eoa_round(
     req: &RoundLoweringRequest<'_>,
     holder: Address,
 ) -> Result<Vec<SealedExecutable>, RoundLoweringError> {
+    let assigned = assign_ordered_round(req, holder, BTreeMap::new())?;
+    req.calls
+        .iter()
+        .zip(assigned.bounds)
+        .map(|(call, bounds)| seal_step(req, holder, call, bounds))
+        .collect()
+}
+
+pub(crate) struct AssignedRound {
+    pub(crate) bounds: Vec<Vec<StepBound>>,
+    pub(crate) guards: BTreeMap<u16, SnapshotPostConditionBundle>,
+}
+
+pub(crate) fn assign_ordered_round(
+    req: &RoundLoweringRequest<'_>,
+    holder: Address,
+    mut routed_bounds: BTreeMap<u16, Vec<StepBound>>,
+) -> Result<AssignedRound, RoundLoweringError> {
     if req.plan_block.chain != req.chain {
         return Err(RoundLoweringError::WrongChain {
             subject: ChainSubject::PlanBlock,
@@ -59,29 +80,42 @@ pub(crate) fn lower_eoa_round(
     }
     for (position, call) in req.calls.iter().enumerate() {
         check_call_shape(req, position, call)?;
+        if crate::approval::unsafe_approval_calldata(call.target, holder, &call.calldata) {
+            return Err(RoundLoweringError::PolicyRefused {
+                call: call.index,
+                rule: PolicyRule::Spender,
+            });
+        }
         check_policy(req.policy, call)?;
     }
     refuse_unenforced_spends(req.calls, req.classes)?;
+    let mut guards = BTreeMap::new();
     let assigned = req
         .calls
         .iter()
         .map(|call| {
-            assign_eoa(
-                holder,
-                call,
-                req.call_shapes.get(&call.index),
-                req.classes,
-                req.deadline,
-            )
+            if let Some(bounds) = routed_bounds.remove(&call.index) {
+                return Ok(bounds);
+            }
+            let shape = req.call_shapes.get(&call.index);
+            if req.atomic.is_some() {
+                let (bounds, guard) =
+                    assign_atomic(holder, call, shape, req.classes, req.deadline)?;
+                if !guard.snapshotMaxSpends.is_empty() || !guard.snapshotBalanceDeltas.is_empty() {
+                    guards.insert(call.index, guard);
+                }
+                Ok(bounds)
+            } else {
+                assign_eoa(holder, call, shape, req.classes, req.deadline)
+            }
         })
         .collect::<Result<Vec<_>, _>>()?;
     verify_allowance_caps(req.calls, &assigned)?;
     verify_exact_approvals(req.calls)?;
-    req.calls
-        .iter()
-        .zip(assigned)
-        .map(|(call, bounds)| seal_step(req, holder, call, bounds))
-        .collect()
+    Ok(AssignedRound {
+        bounds: assigned,
+        guards,
+    })
 }
 
 /// The transaction that cancels an expired step: a zero-value self-send at its nonce (DD-42).
@@ -100,7 +134,7 @@ pub const fn build_cancel(holder: Address, nonce: u64) -> EoaTx {
 }
 
 /// Position, chain (of the call and of every bounded asset) and approval shape of one call.
-fn check_call_shape(
+pub(crate) fn check_call_shape(
     req: &RoundLoweringRequest<'_>,
     position: usize,
     call: &BoundCall,
@@ -271,11 +305,23 @@ fn discovered_yields<'a>(
 }
 
 /// Seals call `call` as step `call.index` of the holder.
-fn seal_step(
+pub(crate) fn seal_step(
     req: &RoundLoweringRequest<'_>,
     holder: Address,
     call: &BoundCall,
     bounds: Vec<StepBound>,
+) -> Result<SealedExecutable, RoundLoweringError> {
+    seal_step_with_intents(req, holder, call, bounds, vec![call.intent])
+}
+
+/// Seals call `call` as step `call.index` of the holder with caller-supplied `intents`,
+/// computing [`compute_executable_id`] exactly once.
+pub(crate) fn seal_step_with_intents(
+    req: &RoundLoweringRequest<'_>,
+    holder: Address,
+    call: &BoundCall,
+    bounds: Vec<StepBound>,
+    intents: Vec<IntentIndex>,
 ) -> Result<SealedExecutable, RoundLoweringError> {
     let nonce = req.first_nonce.checked_add(u64::from(call.index)).ok_or(
         RoundLoweringError::NonceOverflow {
@@ -299,7 +345,7 @@ fn seal_step(
         gas_ceiling: 0,
         deadline: req.deadline,
         verify: call.verify.clone(),
-        intents: vec![call.intent],
+        intents,
     };
     executable.id = compute_executable_id(&executable, req.plan_block);
     Ok(executable)

@@ -35,6 +35,19 @@ use crate::passes::MAINNET_USDT_ADDRESS;
 /// Conservative default per-leg gas estimate attached to materialized `SwapLeg` vertices.
 const DEFAULT_SWAP_LEG_GAS_UNITS: u64 = 140_000;
 
+/// Pinned pricing accompanying a routed answer, in the same order as its swap legs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteFillPricing {
+    /// Execution gas per routed leg, including venue and tick costs.
+    pub leg_gas_units: Vec<u64>,
+    /// Estimated total execution gas, including approval, funding, and dispatch.
+    pub total_gas_units: u64,
+    /// Total gas, DA and operator fees in the route's output token units.
+    pub total_fee_in_output_units: U256,
+    /// Total gas, DA and operator fees in the route's base valuation units.
+    pub total_fee_in_base_units: U256,
+}
+
 /// Configuration governing how [`fill_routed_queries`] materializes swap and approval vertices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteFillConfig {
@@ -54,6 +67,8 @@ pub struct RouteFillConfig {
     pub observed_balances: BTreeMap<(HolderRef, AssetId), U256>,
     /// Default slippage cap (bps) annotated onto materialized `FlowNodePayload::SwapLeg` nodes.
     pub default_max_slippage_bps: u32,
+    /// Pricing carried alongside routed answers by query ID.
+    pub route_pricing: BTreeMap<RouteQueryId, RouteFillPricing>,
 }
 
 impl RouteFillConfig {
@@ -70,6 +85,7 @@ impl RouteFillConfig {
             demand_consumer_nodes: BTreeMap::new(),
             observed_balances: BTreeMap::new(),
             default_max_slippage_bps: 50,
+            route_pricing: BTreeMap::new(),
         }
     }
 }
@@ -87,6 +103,12 @@ pub struct FilledRouteRecord {
     pub total_amount_in: u128,
     /// Enforced aggregate minimum output delivered across terminal legs.
     pub enforced_min_out: u128,
+    /// Total estimated execution gas when pricing was provided.
+    pub total_gas_units: Option<u64>,
+    /// Total priced fee in the output asset's smallest units when provided.
+    pub total_fee_in_output_units: Option<U256>,
+    /// Total priced fee in the supplied base valuation units.
+    pub total_fee_in_base_units: Option<U256>,
 }
 
 /// Output of [`fill_routed_queries`].
@@ -126,6 +148,13 @@ pub fn fill_routed_queries(
 
     // 1. Validate every `(query, answer)` up-front via `hpm_kernel::verify_flow_rewrite` and
     //    compute exact-sum approvals across all queries BEFORE mutating `arena`!
+    let mut spenders_by_chain: BTreeMap<Chain, BTreeMap<&str, Address>> = BTreeMap::new();
+    for ((chain, venue), &addr) in &config.venue_spenders {
+        spenders_by_chain
+            .entry(*chain)
+            .or_default()
+            .insert(venue.as_str(), addr);
+    }
     let mut validated: Vec<ValidatedFill<'_>> = Vec::with_capacity(queries.len());
     let mut exact_approvals: BTreeMap<(HolderRef, Address, Address), u128> = BTreeMap::new();
     let mut terminal_min_out_by_holder_asset: BTreeMap<(HolderRef, AssetId), U256> =
@@ -138,7 +167,7 @@ pub fn fill_routed_queries(
                 query.id
             ))
         })?;
-        let fill = validate_query_answer(query, answer, config)?;
+        let fill = validate_query_answer(query, answer, config, &spenders_by_chain)?;
         for &(token, spender, amt) in &fill.leg_approvals {
             let entry = exact_approvals
                 .entry((query.holder, token, spender))
@@ -256,7 +285,7 @@ fn validate_query_legs(
     legs: &[SwapLegSpec],
     asset_in: AssetId,
     asset_out: AssetId,
-    config: &RouteFillConfig,
+    spenders_by_chain: &BTreeMap<Chain, BTreeMap<&str, Address>>,
 ) -> Result<CheckedLegs, FlowGraphError> {
     let mut root_leg_ins: Vec<u128> = Vec::new();
     let mut terminal_leg_outs: Vec<u128> = Vec::new();
@@ -339,7 +368,7 @@ fn validate_query_legs(
             })?;
         }
 
-        let spender_opt = resolve_leg_approval(query, venue, leg, config)?;
+        let spender_opt = resolve_leg_approval(query, venue, leg, spenders_by_chain)?;
         if let Some((token_addr, spender)) = spender_opt {
             leg_approvals.push((token_addr, spender, leg_in));
         }
@@ -419,6 +448,7 @@ fn validate_query_answer<'a>(
     query: &'a RouteQuery,
     answer: &'a RouteAnswer,
     config: &RouteFillConfig,
+    spenders_by_chain: &BTreeMap<Chain, BTreeMap<&str, Address>>,
 ) -> Result<ValidatedFill<'a>, FlowGraphError> {
     let RouteAnswer::Routed {
         venue,
@@ -436,6 +466,8 @@ fn validate_query_answer<'a>(
             query.id
         )));
     };
+
+    validate_route_pricing(query.id, legs.len(), config.route_pricing.get(&query.id))?;
 
     if legs.is_empty() {
         return Err(FlowGraphError::InvalidInput(format!(
@@ -495,7 +527,7 @@ fn validate_query_answer<'a>(
         FlowGraphError::InvalidInput(format!("RouteQueryId({}) min_out overflows u128", query.id))
     })?;
 
-    let checked = validate_query_legs(query, venue, legs, asset_in, asset_out, config)?;
+    let checked = validate_query_legs(query, venue, legs, asset_in, asset_out, spenders_by_chain)?;
     let enforced_min_out = verify_fill_conservation_kernel(
         query.id,
         asset_in,
@@ -518,11 +550,33 @@ fn validate_query_answer<'a>(
     })
 }
 
+fn validate_route_pricing(
+    query_id: RouteQueryId,
+    leg_count: usize,
+    pricing: Option<&RouteFillPricing>,
+) -> Result<(), FlowGraphError> {
+    if pricing.is_some_and(|pricing| {
+        pricing.leg_gas_units.len() != leg_count
+            || pricing
+                .leg_gas_units
+                .iter()
+                .copied()
+                .fold(0_u64, u64::saturating_add)
+                > pricing.total_gas_units
+    }) {
+        return Err(FlowGraphError::InvalidInput(format!(
+            "RouteQueryId({query_id}) pricing does not match its swap legs"
+        )));
+    }
+
+    Ok(())
+}
+
 fn resolve_leg_approval(
     query: &RouteQuery,
     venue: &str,
     leg: &SwapLegSpec,
-    config: &RouteFillConfig,
+    spenders_by_chain: &BTreeMap<Chain, BTreeMap<&str, Address>>,
 ) -> Result<Option<(Address, Address)>, FlowGraphError> {
     let AssetKind::Erc20(token_addr) = leg.token_in.kind else {
         return Ok(None);
@@ -530,10 +584,9 @@ fn resolve_leg_approval(
     match &leg.kind {
         LegKind::WrapNative => Ok(None),
         LegKind::Pool { pools, .. } => {
-            if let Some(&spender) = config
-                .venue_spenders
-                .iter()
-                .find_map(|((c, v), addr)| (*c == query.holder.chain && v == venue).then_some(addr))
+            if let Some(&spender) = spenders_by_chain
+                .get(&query.holder.chain)
+                .and_then(|by_venue| by_venue.get(venue))
             {
                 if spender.is_zero() {
                     return Err(FlowGraphError::InvalidInput(format!(
@@ -571,6 +624,7 @@ fn push_approval_vertex(
         kind: FlowNodeKind::Update,
         chain: holder.chain,
         position_id: None,
+        pool_id: None,
         target: config.target,
         sender: holder.holder,
         executor: config.executor,
@@ -591,6 +645,7 @@ fn push_approval_vertex(
             display: format!("approve {amount}"),
         }],
         token_out: SmallVec::new(),
+        min_amount_out: None,
         makina_lock: MakinaLockStatus::Unlocked,
         pre_async_safety: PreAsyncSafetyFlags::default(),
         payload: FlowNodePayload::Approval {
@@ -618,6 +673,7 @@ fn build_swap_leg_vertex(
         kind: FlowNodeKind::ConvexSwap,
         chain: fill.query.holder.chain,
         position_id: None,
+        pool_id: None,
         target: config.target,
         sender: fill.query.holder.holder,
         executor: config.executor,
@@ -637,11 +693,12 @@ fn build_swap_leg_vertex(
             amount_raw: leg_in.to_string(),
             display: format!("in {leg_in}"),
         }],
-        token_out: smallvec![TokenAmountDto {
+        token_out: SmallVec::new(),
+        min_amount_out: Some(TokenAmountDto {
             asset: leg.token_out,
-            amount_raw: leg_min_out.to_string(),
+            amount_raw: format!("{leg_min_out}"),
             display: format!("min_out {leg_min_out}"),
-        }],
+        }),
         makina_lock: MakinaLockStatus::Unlocked,
         pre_async_safety: PreAsyncSafetyFlags::default(),
         payload: FlowNodePayload::SwapLeg {
@@ -650,8 +707,14 @@ fn build_swap_leg_vertex(
             amount_in: leg_in,
             expected_out: leg_min_out,
             min_amount_out: leg_min_out,
+            exact_min_amount_out: Some(U256::from(leg_min_out)),
             max_slippage_bps: config.default_max_slippage_bps,
-            isolated_gas_units: DEFAULT_SWAP_LEG_GAS_UNITS,
+            isolated_gas_units: config
+                .route_pricing
+                .get(&fill.query.id)
+                .and_then(|pricing| pricing.leg_gas_units.get(idx))
+                .copied()
+                .unwrap_or(DEFAULT_SWAP_LEG_GAS_UNITS),
         },
         source_span: None,
     }
@@ -735,6 +798,18 @@ fn materialize_query_swaps(
         swap_nodes,
         total_amount_in: fill.total_amount_in,
         enforced_min_out: fill.enforced_min_out,
+        total_gas_units: config
+            .route_pricing
+            .get(&fill.query.id)
+            .map(|price| price.total_gas_units),
+        total_fee_in_output_units: config
+            .route_pricing
+            .get(&fill.query.id)
+            .map(|price| price.total_fee_in_output_units),
+        total_fee_in_base_units: config
+            .route_pricing
+            .get(&fill.query.id)
+            .map(|price| price.total_fee_in_base_units),
     })
 }
 
@@ -870,6 +945,15 @@ mod tests {
         let mut cfg = RouteFillConfig::new(ExecutionTarget::Multicall3, EXECUTOR);
         cfg.venue_spenders
             .insert((chain, "uniswap_v3".to_owned()), ROUTER_V3);
+        cfg.route_pricing.insert(
+            RouteQueryId(0),
+            RouteFillPricing {
+                leg_gas_units: vec![88_000, 107_000],
+                total_gas_units: 249_000,
+                total_fee_in_output_units: U256::from(17),
+                total_fee_in_base_units: U256::from(42),
+            },
+        );
         cfg.observed_balances
             .insert((holder, usdc), U256::from(500u64));
 
@@ -897,6 +981,59 @@ mod tests {
                 amount: 1_500,
                 requires_zero_reset: false,
             }
+        );
+
+        // SwapLegSpec carries only `min_out` (no distinct expected output): `token_out` MUST stay
+        // empty and `min_amount_out` MUST carry the floor without duplicating into `token_out`.
+        let first_swap_idx = report
+            .filled
+            .first()
+            .and_then(|r| r.swap_nodes.first())
+            .copied()
+            .ok_or_else(|| FlowGraphError::InvalidInput("missing first swap node".to_owned()))?;
+        let Some(first_swap_v) = arena.get(first_swap_idx) else {
+            return Err(FlowGraphError::InvalidNode(
+                first_swap_idx,
+                arena.node_count(),
+            ));
+        };
+        assert!(
+            matches!(
+                first_swap_v.payload,
+                FlowNodePayload::SwapLeg {
+                    isolated_gas_units: 88_000,
+                    ..
+                }
+            ),
+            "the first hop keeps its routed gas"
+        );
+        let first_fill = report
+            .filled
+            .first()
+            .ok_or_else(|| FlowGraphError::InvalidInput("missing priced fill".to_owned()))?;
+        assert_eq!(
+            first_fill.total_gas_units,
+            Some(249_000),
+            "total execution gas"
+        );
+        assert_eq!(
+            first_fill.total_fee_in_output_units,
+            Some(U256::from(17)),
+            "total priced fee"
+        );
+        assert!(first_swap_v.token_out.is_empty());
+        assert_eq!(
+            first_fill.total_fee_in_base_units,
+            Some(U256::from(42)),
+            "base valuation fee"
+        );
+        assert_eq!(
+            first_swap_v.min_amount_out,
+            Some(TokenAmountDto {
+                asset: usdc,
+                amount_raw: "2900".to_owned(),
+                display: "min_out 2900".to_owned(),
+            })
         );
 
         // Balance checks: USDC = 500 pre + 1500 min_out = 2000; wstETH = 0 pre + 880 = 880
